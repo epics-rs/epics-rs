@@ -54,7 +54,7 @@ pub struct ConversionFields {
     /// fields the special() handler leaves untouched.
     pub fof: i16,
     pub vof: i16,
-    pub set: bool,
+    pub set: i16,
     /// SSET/SUSE momentary command fields (C special, motorRecord.cc:
     /// 2963-2972): any write forces SET to Set/Use mode.
     pub sset: i16,
@@ -64,8 +64,8 @@ pub struct ConversionFields {
     pub eres: f64,
     pub srev: i32,
     pub urev: f64,
-    pub ueip: bool,
-    pub urip: bool,
+    pub ueip: i16,
+    pub urip: i16,
     pub rres: f64,
     pub rdbl_value: Option<f64>,
     /// Restore mode for autosaved DVAL at init (C: `2906f3d8`, PR #160).
@@ -84,11 +84,11 @@ pub struct ConversionFields {
 impl Default for ConversionFields {
     fn default() -> Self {
         Self {
-            dir: MotorDir::Pos,
-            foff: FreezeOffset::Variable,
+            dir: MotorDir::POS,
+            foff: FreezeOffset::VARIABLE,
             fof: 0,
             vof: 0,
-            set: false,
+            set: 0,
             sset: 0,
             suse: 0,
             igset: 0,
@@ -103,11 +103,11 @@ impl Default for ConversionFields {
             // "configured by the .db" and derives MRES from it; a
             // nonzero default here would clobber every loaded MRES.
             urev: 0.0,
-            ueip: false,
-            urip: false,
+            ueip: 0,
+            urip: 0,
             rres: 0.0,
             rdbl_value: None,
-            rstm: RestoreMode::NearZero,
+            rstm: RestoreMode::NEAR_ZERO,
             rdbl_error: false,
             loadpos_blocked: false,
         }
@@ -155,7 +155,7 @@ impl Default for VelocityFields {
             smax: 0.0,
             accl: 0.2,
             accs: 0.0,
-            accu: AccsUsed::Accl,
+            accu: AccsUsed::ACCL,
             bvel: 0.0,
             bacc: 0.5,
             // JVEL/HVEL have no initial() in motorRecord.dbd — 0.0 means
@@ -191,7 +191,7 @@ impl Default for RetryFields {
             rdbd: 0.0,
             spdb: 0.0,
             rtry: 10,
-            rmod: RetryMode::Default,
+            rmod: RetryMode::DEFAULT,
             rcnt: 0,
             miss: 0,
         }
@@ -253,13 +253,13 @@ pub struct ControlFields {
     pub twf: i16,
     pub twr: i16,
     pub twv: f64,
-    pub cnen: bool,
+    pub cnen: i16,
 }
 
 impl Default for ControlFields {
     fn default() -> Self {
         Self {
-            spmg: SpmgMode::Go,
+            spmg: SpmgMode::GO,
             stop: 0,
             homf: 0,
             homr: 0,
@@ -268,7 +268,7 @@ impl Default for ControlFields {
             twf: 0,
             twr: 0,
             twv: 0.0,
-            cnen: false,
+            cnen: 0,
         }
     }
 }
@@ -280,7 +280,6 @@ pub struct StatusFields {
     pub movn: i16,
     pub msta: MstaFlags,
     pub mip: MipFlags,
-    pub phase: MotionPhase,
     pub cdir: i16,
     pub tdir: i16,
     pub athm: i16,
@@ -302,7 +301,6 @@ impl Default for StatusFields {
             movn: 0,
             msta: MstaFlags::empty(),
             mip: MipFlags::empty(),
-            phase: MotionPhase::Idle,
             cdir: 0,
             tdir: 0,
             athm: 0,
@@ -397,7 +395,7 @@ pub struct AlarmFields {
 #[derive(Debug, Clone)]
 pub struct TimingFields {
     pub dly: f64,
-    pub ntm: bool,
+    pub ntm: i16,
     /// C motorRecord.dbd:789 — NTMF is DBF_USHORT, not a float.
     pub ntmf: u16,
 }
@@ -406,14 +404,14 @@ impl Default for TimingFields {
     fn default() -> Self {
         Self {
             dly: 0.0,
-            ntm: true,
+            ntm: 1,
             ntmf: 2,
         }
     }
 }
 
 /// A row of the record's post table: C `mmap_field`'s bits as they sit in
-/// MMAP, `nmap_field`'s 32 up (motorRecord.cc:333-389), and between and past
+/// MMAP, `nmap_field`'s 32 up (motorRecord.cc:334-392), and between and past
 /// them the posts C makes without a mark.
 pub mod m {
     pub const VAL: u64 = 1 << 0;
@@ -485,6 +483,17 @@ pub mod m {
     /// the tail post every MRES put makes.
     pub const PUT_HLM_SWAP: u64 = 1 << 55;
     pub const PUT_LLM_SWAP: u64 = 1 << 56;
+    // The literal posts made on the way to `monitor()`: devMotorAsyn's
+    // update_values (devMotorAsyn.c:452-474), do_work's tweak and SYNC
+    // releases (motorRecord.cc:2171-2180, 2544) and enforceMinRetryDeadband
+    // (566).
+    pub const POST_RMP: u64 = 1 << 57;
+    pub const POST_REP: u64 = 1 << 58;
+    pub const POST_RVEL: u64 = 1 << 59;
+    pub const POST_TWF: u64 = 1 << 60;
+    pub const POST_TWR: u64 = 1 << 61;
+    pub const POST_SYNC: u64 = 1 << 62;
+    pub const POST_RDBD: u64 = 1 << 63;
 }
 
 /// Internal bookkeeping fields (not directly exposed as PVs).
@@ -505,17 +514,12 @@ pub struct InternalFields {
     pub nmap: u32,
     /// `process_motor_info`'s UEIP post, made without a mark (3671-3675).
     pub ueip_posted: bool,
-    /// The cycle that set this ran `process()`, so the next take of the
-    /// post marks is its `monitor()`; any other take is a put's.
-    pub monitor_due: bool,
     /// The last pass committed STAT = COMM_ALARM: what C `build_trans`
     /// reads during the next pass's `do_work`, ahead of its `alarm_sub`.
     pub comm_alarm: bool,
-    /// `monitor()` found a mark below its short circuit this cycle
-    /// (motorRecord.cc:3550-3551), so an alarm move posts that group too.
-    pub monitor_lower_marked: bool,
-    /// The literal `DBE_VAL_LOG` posts `special()` makes itself, drained
-    /// by the put that ran it ([`m`]'s `PUT_*` bits).
+    /// The literal `DBE_VAL_LOG` posts `special()` and `process()` make
+    /// themselves ([`m`]'s `PUT_*` and `POST_*` bits), drained by the put or
+    /// the `monitor()` that follows.
     pub put_posted: u64,
     /// The posts a put's `special()` made with the value C's call copied:
     /// `motor_end_trans_com`'s DMOV, one per transaction, drained by the
@@ -535,7 +539,8 @@ pub struct InternalFields {
     /// never sets it — that is what keeps a paused move's target alive in
     /// VAL/DVAL for the Go resume instead of syncing it back to readback.
     pub pp: i16,
-    /// Backlash final move pending after MainMove completes
+    /// The MIP_MOVE leg in flight ends at the backlash pretarget, so its
+    /// completion dispatches the MIP_MOVE_BL final leg.
     pub backlash_pending: bool,
     /// A jog/home command that arrived while the axis was already moving.
     /// The record stops the current motion first and re-issues this once the
@@ -583,13 +588,4 @@ pub struct InternalFields {
     /// `set_resolved_input_links`, consumed by `check_alarms`, which
     /// owns the framework `CommonFields.udf` handoff.
     pub dol_udf: Option<bool>,
-    /// One-pass mark: this process pass carries an idle-phase device
-    /// status that `determine_event` consumed in place (it applies the
-    /// readback and reports no event). The C equivalent is
-    /// `process_reason == CALLBACK_DATA` — the pass must run the
-    /// idle-completion pipeline (LOAD_P collapse, pp sync, C
-    /// 1396-1409) and must NOT fire the put-pass-only implicit
-    /// GET_INFO (C 2546 gates on `proc_ind == NOTHING_DONE`). Set by
-    /// `determine_event`, consumed at `do_process_inner` entry.
-    pub idle_status_pass: bool,
 }

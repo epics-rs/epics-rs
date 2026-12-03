@@ -2,7 +2,7 @@
 //! path. A local target named with `CA` is written in-process and
 //! processed with its own alarm; an unresolved one (`CA`, or
 //! a bare unknown name, which C makes a CA link) alarms the source
-//! LINK/INVALID "field OUT" (`dbCa.c:558-560`, `dbLink.c:443-446`). Pinned
+//! LINK/INVALID "field OUT" (`dbCa.c:558-560`, `dbLink.c:441-444`). Pinned
 //! to oracleStdIoc (C ground truth §5.15, its DB verbatim).
 #![cfg(feature = "client-core")]
 #![cfg(tokio_backend)]
@@ -14,7 +14,6 @@ use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::calink::install_calink_resolver;
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
 const DB: &str = r#"
 record(ao,"TT"){field(HIHI,"10") field(HHSV,"MAJOR")}
@@ -60,8 +59,10 @@ async fn put_until(db: &PvDatabase, src: &str, v: f64, pv: &str, want: f64) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_ca_out_link_writes_a_local_target_and_alarms_on_an_unresolved_one() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .db_string(DB, &HashMap::new())
@@ -70,11 +71,11 @@ async fn a_ca_out_link_writes_a_local_target_and_alarms_on_an_unresolved_one() {
         .await
         .unwrap();
     let port = server.udp_port();
-    // SAFETY: `#[serial(epics_env)]` keeps every env-touching test apart.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
     let db = server.database().clone();
     let resolver = install_calink_resolver(

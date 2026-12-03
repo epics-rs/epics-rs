@@ -333,8 +333,8 @@ mod tests {
             ("2 minutes", Duration::from_secs(120)),
             ("1 hour", Duration::from_secs(3600)),
             ("2 hours", Duration::from_secs(7200)),
-            ("60 Hz", Duration::from_secs_f64(1.0 / 60.0)),
-            ("60 hertz", Duration::from_secs_f64(1.0 / 60.0)),
+            ("60 Hz", Duration::from_nanos(16_666_667)),
+            ("60 hertz", Duration::from_nanos(16_666_667)),
             ("0.5 Hertz", Duration::from_secs(2)),
         ] {
             assert_eq!(period_of(choice), Some(want), "choice {choice:?}");
@@ -375,7 +375,7 @@ mod tests {
             &["Passive", "Event", "I/O Intr", "60 Hz", "5 minutes"];
         let m = MenuScan::from_choices(choices);
         assert_eq!(m.n_periodic(), 2);
-        assert_eq!(m.period_at(3), Some(Duration::from_secs_f64(1.0 / 60.0)));
+        assert_eq!(m.period_at(3), Some(Duration::from_nanos(16_666_667)));
         assert_eq!(m.period_at(4), Some(Duration::from_secs(300)));
         assert_eq!(m.label_at(4), Some("5 minutes"));
         assert_eq!(m.index_of("60 Hz"), Some(3));

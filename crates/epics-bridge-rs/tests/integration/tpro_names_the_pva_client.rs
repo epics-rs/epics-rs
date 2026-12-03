@@ -102,7 +102,6 @@ async fn a_pva_put_traces_with_the_peer_s_name() {
     let composite = epics_pva_rs::server_native::CompositeSource::new();
     QsrvMount {
         store: Arc::new(store),
-        acf: epics_base_rs::server::access_security::new_acf_cell(None),
     }
     .install_channel_sources(&db, &composite)
     .expect("qsrv sources mount");

@@ -42,6 +42,21 @@ fn ctx_to_creds(ctx: &epics_pva_rs::server_native::source::ChannelContext) -> Cl
     }
 }
 
+fn put_not_permitted(
+    checked: &epics_pva_rs::server_native::source::AccessChecked,
+    ctx: &epics_pva_rs::server_native::source::ChannelContext,
+) -> OpError {
+    let detail = format!(
+        "'{}' from {}@{}",
+        checked.pv_name(),
+        ctx.creds.account,
+        ctx.creds.host
+    );
+    OpError::denied(super::put_status::wire_message(
+        &super::put_status::put_not_permitted(&detail),
+    ))
+}
+
 /// pvxs's `qsrvGroup` source, backed by a qsrv [`BridgeProvider`].
 ///
 /// Serves group composite PVs and nothing else: single records are
@@ -410,12 +425,7 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
         let cache = self.channel_cache.clone();
         async move {
             if !checked.allows_write() {
-                return Err(OpError::denied(format!(
-                    "PUT denied by access security: '{}' from {}@{}",
-                    checked.pv_name(),
-                    ctx.creds.account,
-                    ctx.creds.host
-                )));
+                return Err(put_not_permitted(&checked, &ctx));
             }
             let name = checked.pv_name().clone();
             let pv = match value {
@@ -496,12 +506,7 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
         let cache = self.channel_cache.clone();
         async move {
             if !checked.allows_write() {
-                return Err(OpError::denied(format!(
-                    "PUT denied by access security: '{}' from {}@{}",
-                    checked.pv_name(),
-                    ctx.creds.account,
-                    ctx.creds.host
-                )));
+                return Err(put_not_permitted(&checked, &ctx));
             }
             let name = checked.pv_name().clone();
             let init_req = match ctx.pv_request {
@@ -849,9 +854,6 @@ pub struct QsrvMount {
     /// `server_native/source.rs:2361` supplies object safety, so there is no
     /// adapter and no boxing here).
     pub store: Arc<QsrvPvStore>,
-    /// The IOC's live ACF cell, so `qsrvSingle` gates on the same policy
-    /// the bridge's `AcfAccessControl` adopts for groups.
-    pub acf: epics_base_rs::server::access_security::AcfCell,
 }
 
 /// Build the served QSRV mount: apply the QSRV2 enable decision, construct
@@ -875,11 +877,13 @@ pub struct QsrvMount {
 /// are built. What the caller still owns is the other half — bind and start
 /// accepting only after `add_source`.
 ///
-/// `acf` is the IOC's live access-security policy cell — the SAME cell the
-/// CA/PVA servers and the iocsh `asInit` command use (`IocRunConfig.acf`),
-/// which is what keeps every protocol on one policy and lets a runtime
-/// `asInit`/ACF reload re-gate QSRV operations. A cell holding `None`
-/// behaves as `AllowAllAccess` until a policy is stored.
+/// The mount gates on `db`'s policy cell ([`PvDatabase::acf`]), the one the
+/// IOC's CA/PVA servers and its shells' `asInit` use, which is what keeps
+/// every protocol on one policy and lets a runtime `asInit`/ACF reload
+/// re-gate QSRV operations. A cell holding no policy behaves as
+/// `AllowAllAccess` until one is stored.
+///
+/// [`PvDatabase::acf`]: epics_base_rs::server::database::PvDatabase::acf
 ///
 /// `group_files` carries `dbLoadGroup` requests the caller obtained by some
 /// route other than the iocsh command — which on the RTEMS target is the
@@ -896,22 +900,18 @@ pub struct QsrvMount {
 /// store already existed.
 pub async fn build_qsrv_mount(
     db: &Arc<epics_base_rs::server::database::PvDatabase>,
-    acf: epics_base_rs::server::access_security::AcfCell,
     group_files: &[epics_base_rs::server::ioc_app::GroupLoadRequest],
 ) -> QsrvMount {
     let provider = Arc::new(BridgeProvider::new(db.clone()));
 
-    // Install the IOC-wide ACF cell on the QSRV bridge so PVA
-    // single-record / group operations enforce the same policy the CA
-    // server does. Installed unconditionally — a cell holding `None`
-    // grants like `AllowAllAccess`, and installing it even then is what
-    // lets a post-boot `asInit` (which stores into this same cell) turn
-    // access security ON for QSRV without a restart.
-    provider.set_access_control(Arc::new(super::provider::AcfAccessControl::adopting(
-        db.clone(),
-        acf.clone(),
-    )));
-    if acf.load().is_some() {
+    // Gate the QSRV bridge on `db`'s cell so PVA single-record / group
+    // operations enforce the same policy the CA server does. Installed
+    // unconditionally — a cell holding no policy grants like
+    // `AllowAllAccess`, and installing it even then is what lets a
+    // post-boot `asInit` (which stores into this same cell) turn access
+    // security ON for QSRV without a restart.
+    provider.set_access_control(Arc::new(super::provider::AcfAccessControl::new(db.clone())));
+    if db.acf().load_full().is_some() {
         tracing::info!("qsrv: ACF installed on BridgeProvider");
     }
 
@@ -934,7 +934,6 @@ pub async fn build_qsrv_mount(
                 .expect("build_qsrv_mount is awaited on the IOC's reactor"),
             provider,
         )),
-        acf,
     }
 }
 
@@ -957,10 +956,7 @@ impl QsrvMount {
     ) -> Result<(), String> {
         composite.add_source(
             "qsrvSingle",
-            Arc::new(epics_pva_rs::server::PvDatabaseSource::new_with_acf(
-                db.clone(),
-                self.acf.clone(),
-            )),
+            Arc::new(epics_pva_rs::server::PvDatabaseSource::new(db.clone())),
             0,
         )?;
         composite.add_source("qsrvGroup", self.store.clone(), 1)
@@ -1069,8 +1065,8 @@ where
     let app = epics_pva_rs::pvalink::register_pva_link_app(app);
     let slot = Arc::new(parking_lot::Mutex::new(None::<QsrvMount>));
     let built = slot.clone();
-    let app = app.register_after_init_database(move |db, acf| async move {
-        *built.lock() = Some(build_qsrv_mount(&db, acf, &group_files).await);
+    let app = app.register_after_init_database(move |db| async move {
+        *built.lock() = Some(build_qsrv_mount(&db, &group_files).await);
     });
     app.run(move |config| async move {
         let mount = slot
@@ -1090,7 +1086,6 @@ async fn serve_ca_pva_qsrv(
     use epics_base_rs::error::CaError;
 
     let db = config.db.clone();
-    let ca_port = config.port;
 
     // ── QSRV bridge ──
     // Built by `build_qsrv_mount` at `initHookAfterInitDatabase` — the one
@@ -1134,24 +1129,19 @@ async fn serve_ca_pva_qsrv(
         store.provider().clone(),
     ));
 
-    // ── CA server (background) ──
-    let ca_serving = epics_ca_rs::server::RsrvServing::start(
-        db.clone(),
-        ca_port,
-        config.tcp_port,
-        config.acf.clone(),
+    // ── CA server (background), unless rsrv is off the server list ──
+    let ca_serving = match epics_ca_rs::server::take_rsrv_sockets(&mut config.servers) {
         // Autosave is the PVA server's below: C has one save task per IOC.
-        None,
-        None,
-        &mut config.servers,
-    )
-    .await?;
+        Some(sockets) => {
+            Some(epics_ca_rs::server::RsrvServing::start(db.clone(), sockets, None, None).await?)
+        }
+        None => None,
+    };
 
     // ── PVA server (foreground with iocsh) ──
     let pva_server = epics_pva_rs::server::PvaServer::from_parts(
         db,
         None,
-        config.acf,
         config.autosave_config,
         config.autosave_manager,
     )
@@ -1165,7 +1155,9 @@ async fn serve_ca_pva_qsrv(
         })
         .await
         .map_err(|e| CaError::InvalidValue(e.to_string()));
-    ca_serving.shutdown();
+    if let Some(ca_serving) = ca_serving {
+        ca_serving.shutdown();
+    }
     result
 }
 
@@ -1255,7 +1247,6 @@ mod tests {
         let provider = Arc::new(BridgeProvider::new(db.clone()));
         let mount = QsrvMount {
             store: Arc::new(QsrvPvStore::new(crate::test_reactor(), provider)),
-            acf: epics_base_rs::server::access_security::new_acf_cell(None),
         };
         (db, mount)
     }
@@ -1269,7 +1260,6 @@ mod tests {
         let composite = epics_pva_rs::server_native::composite::CompositeSource::new();
         QsrvMount {
             store: Arc::new(QsrvPvStore::new(crate::test_reactor(), provider)),
-            acf: epics_base_rs::server::access_security::new_acf_cell(None),
         }
         .install_channel_sources(&db, &composite)
         .unwrap();
@@ -1657,6 +1647,11 @@ mod tests {
     /// so its other member keeps no subscription.
     #[epics_base_rs::epics_test]
     async fn a_full_subscriber_cap_refuses_single_and_group_monitors_with_pvxss_line() {
+        // The errlog is the process's one: in a shared process the capture
+        // below also hears every other test's lines.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use epics_base_rs::server::database::PvDatabase;
         use epics_base_rs::server::records::ai::AiRecord;
         use epics_pva_rs::server_native::ChannelSource;
@@ -1690,7 +1685,6 @@ mod tests {
         let composite = epics_pva_rs::server_native::CompositeSource::new();
         QsrvMount {
             store: Arc::new(QsrvPvStore::new(crate::test_reactor(), provider)),
-            acf: epics_base_rs::server::access_security::new_acf_cell(None),
         }
         .install_channel_sources(&db, &composite)
         .expect("qsrv sources mount");
@@ -1860,8 +1854,7 @@ mod tests {
     /// notification: a record whose FLNK targets a second record must
     /// process that target before the operation replies success. pvxs
     /// routes it through `dbProcess` (iocsource.cpp:397-421), which runs
-    /// FLNK / OUT links; the bare
-    /// `process_record` (process_local + notify) would skip them.
+    /// FLNK / OUT links.
     ///
     /// Discriminator: B is processed only when A's FLNK chain fires,
     /// which advances B's `common.time`. With the pre-fix local-only

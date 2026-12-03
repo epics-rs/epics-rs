@@ -1,8 +1,9 @@
 use crate::error::{CaError, CaResult};
 use crate::server::record::{
-    CycleMarks, CyclePostMask, FieldMetadataOverride, Ftype, InputFetchPolicy, InputLinkRequest,
-    LinkReadAs, MonitorValueClasses, ProcessOutcome, Record,
+    FieldMetadataOverride, Ftype, InputFetchPolicy, InputLinkRequest, LinkReadAs, ProcessOutcome,
+    Record,
 };
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::{EpicsValue, PvString};
 
 /// Number of aSub channels. C `aSubRecord.c`: `NUM_ARGS == 21`
@@ -13,9 +14,9 @@ const NUM_ARGS: usize = 21;
 /// `FTx`/`FTVx` to `DOUBLE`.
 const FTYPE_DOUBLE: i16 = 10;
 
-/// `EFLG` (`menu(aSubEFLG)`) — when the record posts output-array DB events.
+/// `EFLG` (`menu(aSubEFLG)`) — when the record posts output-array DB events;
+/// 0 is NEVER.
 /// C `aSubRecord.c::monitor` (the `switch (prec->eflg)`).
-const EFLG_NEVER: i16 = 0;
 const EFLG_ON_CHANGE: i16 = 1;
 const EFLG_ALWAYS: i16 = 2;
 
@@ -34,52 +35,6 @@ const ASUB_LFLG_CHOICES: &[&str] = &["IGNORE", "READ"];
 /// name; in READ mode a SNAM put is not validated.
 const LFLG_IGNORE: i16 = 0;
 
-/// The output-array fields whose monitor posting `EFLG` gates: `VALA..VALU`
-/// (the output values) and `NEVA..NEVU` (their element counts). C
-/// `aSubRecord.c::monitor` posts `vala[i]` and `neva[i]` together inside the
-/// `EFLG` switch. Channel `i` is entries `2i` (`VALx`) and `2i + 1` (`NEVx`).
-const OUTPUT_EVENT_FIELDS: [&str; 2 * NUM_ARGS] = [
-    "VALA", "NEVA", "VALB", "NEVB", "VALC", "NEVC", "VALD", "NEVD", "VALE", "NEVE", "VALF", "NEVF",
-    "VALG", "NEVG", "VALH", "NEVH", "VALI", "NEVI", "VALJ", "NEVJ", "VALK", "NEVK", "VALL", "NEVL",
-    "VALM", "NEVM", "VALN", "NEVN", "VALO", "NEVO", "VALP", "NEVP", "VALQ", "NEVQ", "VALR", "NEVR",
-    "VALS", "NEVS", "VALT", "NEVT", "VALU", "NEVU",
-];
-
-/// `monitor()`'s output posts, `monitor_mask|DBE_VALUE|DBE_LOG` each.
-static OUTPUT_EVENT_POSTS: [(crate::server::record::FieldIx, CyclePostMask); 2 * NUM_ARGS] =
-    crate::server::record::uniform_post_table(
-        crate::server::record::dbd_generated::A_SUB_FIELDS,
-        &OUTPUT_EVENT_FIELDS,
-        CyclePostMask::MonitorValueLog,
-    );
-
-fn asub_output_event_fields() -> &'static [&'static str] {
-    &OUTPUT_EVENT_FIELDS
-}
-
-/// The CLOSED set of fields a process cycle of an aSub may post, under
-/// `EFLG != NEVER`: `VAL` plus [`asub_output_event_fields`]. `VAL` belongs in
-/// it because the deadband post is a post and the framework routes it through
-/// the same gate; the `EFLG == NEVER` arm is `VAL` alone.
-fn asub_posted_fields() -> crate::server::record::DeclaredFields {
-    static POSTED: [crate::server::record::FieldIx; 1 + 2 * NUM_ARGS] =
-        crate::server::record::declared_set(
-            crate::server::record::dbd_generated::A_SUB_FIELDS,
-            POSTED_FIELDS,
-        );
-    &POSTED
-}
-
-const POSTED_FIELDS: [&str; 1 + 2 * NUM_ARGS] = {
-    let mut t = ["VAL"; 1 + 2 * NUM_ARGS];
-    let mut i = 0;
-    while i < 2 * NUM_ARGS {
-        t[i + 1] = OUTPUT_EVENT_FIELDS[i];
-        i += 1;
-    }
-    t
-};
-
 /// aSub (array subroutine) record.
 ///
 /// C `aSubRecord.c` exposes 21 input channels `A..U` (fed from
@@ -94,75 +49,93 @@ const POSTED_FIELDS: [&str; 1 + 2 * NUM_ARGS] = {
 /// [`EpicsValue`], which represents any scalar or array type — the
 /// `FTx` field selects the interpretation. The subroutine itself is
 /// invoked by the framework (`RecordInstance::subroutine`).
+#[derive(RecordFields)]
+#[record(type = "aSub", link_else = Self::link_other_text, get_else = Self::get_channel, put_else = Self::put_channel)]
 pub struct ASubRecord {
     /// The subroutine return status, published as VAL (`aSubRecord.c:224`
     /// `prec->val = status`). VAL is `DBF_LONG` (`aSubRecord.dbd.pod:126`), i.e.
     /// `epicsInt32`, so a string caput parses via `epicsParseLong` and an
     /// out-of-i32-range or fractional value is REFUSED — modeling it as i32
     /// keys the put on the integer row instead of accepting any double.
+    #[field(put = Self::put_val)]
     pub val: i32,
     /// The VAL `monitor()` last posted (`aSubRecord.c:414-416`), seeded from
     /// VAL by the init tail.
+    #[field(put = Self::put_oval)]
     pub oval: i32,
     pub snam: PvString,
     pub inam: PvString,
     /// Input links `INPA..INPU`. Private with `fta`: [`Self::put_field`] is
     /// their one writer, and it moves `links_generation`.
+    #[state]
     inp: [PvString; NUM_ARGS],
     /// Input values `A..U` — native typed via `fta`.
+    #[state]
     pub a: [EpicsValue; NUM_ARGS],
     /// Output values `VALA..VALU` — native typed via `ftva`. Private with
     /// `neva`: [`Self::put_field`] is their one writer, and it sets `out_dirty`.
+    #[state]
     vala: [EpicsValue; NUM_ARGS],
     /// `OVLA..OVLU` / `ONVA..ONVU`: the `vala`/`neva` that `monitor()` last
     /// posted (`aSubRecord.c:422-438`), seeded from them by the init tail.
+    #[state]
     ovla: [EpicsValue; NUM_ARGS],
+    #[state]
     onva: [i32; NUM_ARGS],
-    /// Bit `i`: `monitor()` posts `VALx` (`val_marks`) / `NEVx` (`nev_marks`)
-    /// this cycle, drained by [`Record::take_cycle_posted_fields`].
-    val_marks: u32,
-    nev_marks: u32,
     /// Bit `i`: `vala[i]`/`neva[i]` written since the last ON CHANGE
     /// `monitor()`, which left every clean channel equal to its `OVLx`.
+    #[state]
     out_dirty: u32,
     /// Output links `OUTA..OUTU`. Private with `wired_outs`: [`Self::put_field`]
     /// is their one writer.
+    #[state]
     out: [PvString; NUM_ARGS],
     /// The `(OUTx, VALx)` pairs whose `OUTx` is set, in channel order: what
     /// C's push loop does work for, `dbPutLink` on an unset link being a no-op.
+    #[state]
     wired_outs: Vec<(&'static str, &'static str)>,
     /// Input element-type menu `FTA..FTU` (`menuFtype`).
+    #[state]
     fta: [i16; NUM_ARGS],
     /// Output element-type menu `FTVA..FTVU` (`menuFtype`).
+    #[state]
     pub ftva: [i16; NUM_ARGS],
     /// Input max-element counts `NOA..NOU`.
+    #[state]
     pub noa: [i32; NUM_ARGS],
     /// Output max-element counts `NOVA..NOVU`.
+    #[state]
     pub nova: [i32; NUM_ARGS],
     /// Input elements-used `NEA..NEU`.
+    #[state]
     pub nea: [i32; NUM_ARGS],
     /// Output elements-used `NEVA..NEVU`.
+    #[state]
     neva: [i32; NUM_ARGS],
     /// Bad-return severity (`menuAlarmSevr`, default NO_ALARM). C
     /// `aSubRecord.c::do_sub` raises `SOFT_ALARM` at this severity when the
     /// subroutine returns a negative status (applied by the framework's
     /// `run_registered_subroutine`, which also publishes the status as VAL).
+    #[field(put = Self::put_brsv)]
     pub brsv: i16,
     /// Display precision `PREC` for VAL. C `aSubRecord.c::get_precision`
     /// returns `prec->prec` as the precision of VAL (and any non-link field);
     /// the per-channel value fields use their link's precision, which the port
     /// does not track.
+    #[field(put = Self::put_prec)]
     pub prec: i16,
     /// Output event flag `EFLG` (`menu(aSubEFLG)`, default ON CHANGE). C
     /// `aSubRecord.c::monitor` gates `VALA..VALU`/`NEVA..NEVU` event posting:
     /// NEVER (never post), ON CHANGE (post on change — the framework default),
     /// ALWAYS (post every process).
+    #[field(put = Self::put_eflg)]
     pub eflg: i16,
     /// Subroutine-name input mode `LFLG` (`menu(aSubLFLG)`, default IGNORE). C
     /// `aSubRecord.c::fetch_values`: READ re-reads SNAM from the SUBL link
     /// each process and re-resolves the subroutine when it changes (the
     /// framework's processing path performs the read + re-resolution, as it
     /// owns the link and subroutine registry).
+    #[field(put = Self::put_lflg)]
     pub lflg: i16,
     /// Subroutine-name input link `SUBL` (`DBF_INLINK`). C `init_record`
     /// seeds SNAM from a constant SUBL; with LFLG=READ, `fetch_values` reads
@@ -178,9 +151,11 @@ pub struct ASubRecord {
     /// whole gate: `0` drives OUTA..OUTU, anything else drives nothing. A record
     /// that has never processed starts non-zero — no outputs before the first
     /// successful `do_sub`.
+    #[state]
     sub_status: i64,
     /// [`Record::input_links_generation`]: moved on by every write of an
     /// `INPx` text or of the `FTx`/`NOx` that [`Record::input_link_request`] reads.
+    #[state]
     links_generation: u64,
 }
 
@@ -251,8 +226,6 @@ impl Default for ASubRecord {
             vala: std::array::from_fn(|_| channel_default(FTYPE_DOUBLE, 1)),
             ovla: std::array::from_fn(|_| channel_default(FTYPE_DOUBLE, 1)),
             onva: [1; NUM_ARGS],
-            val_marks: 0,
-            nev_marks: 0,
             out_dirty: 0,
             out: std::array::from_fn(|_| PvString::new()),
             wired_outs: Vec::new(),
@@ -482,270 +455,9 @@ fn copy_output(dst: &mut EpicsValue, src: &EpicsValue) {
 }
 
 impl ASubRecord {
-    /// [`Record::monitor_value_classes`] on a cycle with a `VALx`/`NEVx`
-    /// written since the last one: out of line, so a clean cycle takes no
-    /// frame.
-    #[inline(never)]
-    fn monitor_outputs(&mut self, changed: bool) -> MonitorValueClasses {
-        let marked = self.eflg == EFLG_ON_CHANGE && self.mark_changed_outputs();
-        monitor_classes(changed, marked)
-    }
-
-    /// The ON CHANGE arm of C `monitor()` (`aSubRecord.c:422-438`) over the
-    /// channels written since it last ran; true when it marked any.
-    fn mark_changed_outputs(&mut self) -> bool {
-        let mut dirty = std::mem::take(&mut self.out_dirty);
-        while dirty != 0 {
-            let i = dirty.trailing_zeros() as usize;
-            dirty &= dirty - 1;
-            let nev = self.neva[i];
-            if nev != self.onva[i] || !same_prefix(&self.ovla[i], &self.vala[i], nev) {
-                copy_output(&mut self.ovla[i], &self.vala[i]);
-                self.val_marks |= 1 << i;
-                if nev != self.onva[i] {
-                    self.onva[i] = nev;
-                    self.nev_marks |= 1 << i;
-                }
-            }
-        }
-        self.val_marks != 0
-    }
-
-    #[inline(never)]
-    fn take_output_marks(&mut self) -> CycleMarks {
-        let val_marks = std::mem::take(&mut self.val_marks);
-        let nev_marks = std::mem::take(&mut self.nev_marks);
-        let mut bits = 0u64;
-        for i in 0..NUM_ARGS {
-            bits |= u64::from(val_marks >> i & 1) << (2 * i);
-            bits |= u64::from(nev_marks >> i & 1) << (2 * i + 1);
-        }
-        CycleMarks::of(&OUTPUT_EVENT_POSTS, u128::from(bits))
-    }
-}
-
-fn monitor_classes(changed: bool, marked: bool) -> MonitorValueClasses {
-    MonitorValueClasses {
-        value: changed,
-        archive: changed,
-        hash_changed: false,
-        marked,
-    }
-}
-
-/// C's `memcmp(povl, pval, dbValueSize(ftv) * nev)` (`aSubRecord.c:432`): the
-/// first `nev` elements compared as bytes, so a NaN equals its own bits.
-fn same_prefix(old: &EpicsValue, new: &EpicsValue, nev: i32) -> bool {
-    fn head<T>(v: &[T], n: usize) -> &[T] {
-        &v[..n.min(v.len())]
-    }
-    fn bits<T: Copy, K: PartialEq>(a: &[T], b: &[T], n: usize, key: fn(T) -> K) -> bool {
-        head(a, n)
-            .iter()
-            .map(|v| key(*v))
-            .eq(head(b, n).iter().map(|v| key(*v)))
-    }
-    let n = nev.max(0) as usize;
-    if n == 0 {
-        return true;
-    }
-    use EpicsValue as V;
-    match (old, new) {
-        (V::Double(a), V::Double(b)) => a.to_bits() == b.to_bits(),
-        (V::Float(a), V::Float(b)) => a.to_bits() == b.to_bits(),
-        (V::DoubleArray(a), V::DoubleArray(b)) => bits(a, b, n, f64::to_bits),
-        (V::FloatArray(a), V::FloatArray(b)) => bits(a, b, n, f32::to_bits),
-        (V::CharArray(a), V::CharArray(b)) => head(a, n) == head(b, n),
-        (V::UCharArray(a), V::UCharArray(b)) => head(a, n) == head(b, n),
-        (V::ShortArray(a), V::ShortArray(b)) => head(a, n) == head(b, n),
-        (V::UShortArray(a), V::UShortArray(b)) => head(a, n) == head(b, n),
-        (V::LongArray(a), V::LongArray(b)) => head(a, n) == head(b, n),
-        (V::ULongArray(a), V::ULongArray(b)) => head(a, n) == head(b, n),
-        (V::Int64Array(a), V::Int64Array(b)) => head(a, n) == head(b, n),
-        (V::UInt64Array(a), V::UInt64Array(b)) => head(a, n) == head(b, n),
-        (V::StringArray(a), V::StringArray(b)) => head(a, n) == head(b, n),
-        (a, b) => a == b,
-    }
-}
-
-impl Record for ASubRecord {
-    crate::slot_map!(crate::server::record::dbd_generated::slots::aSub;
-        fields:
-        VAL => val,
-        OVAL => oval,
-        SNAM => snam,
-        INAM => inam,
-        ONAM => onam,
-        PREC => prec;
-        custom: LFLG, SUBL, BRSV, EFLG, INPA, INPB, INPC, INPD, INPE, INPF, INPG, INPH, INPI,
-            INPJ, INPK, INPL, INPM, INPN, INPO, INPP, INPQ, INPR, INPS, INPT, INPU, A, B, C, D,
-            E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, FTA, FTB, FTC, FTD, FTE, FTF,
-            FTG, FTH, FTI, FTJ, FTK, FTL, FTM, FTN, FTO, FTP, FTQ, FTR, FTS, FTT, FTU, NOA, NOB,
-            NOC, NOD, NOE, NOF, NOG, NOH, NOI, NOJ, NOK, NOL, NOM, NON, NOO, NOP, NOQ, NOR, NOS,
-            NOT, NOU, NEA, NEB, NEC, NED, NEE, NEF, NEG, NEH, NEI, NEJ, NEK, NEL, NEM, NEN, NEO,
-            NEP, NEQ, NER, NES, NET, NEU, ONVA, ONVB, ONVC, ONVD, ONVE, ONVF, ONVG, ONVH, ONVI,
-            ONVJ, ONVK, ONVL, ONVM, ONVN, ONVO, ONVP, ONVQ, ONVR, ONVS, ONVT, ONVU, OUTA, OUTB, OUTC, OUTD, OUTE, OUTF, OUTG, OUTH, OUTI,
-            OUTJ, OUTK, OUTL, OUTM, OUTN, OUTO, OUTP, OUTQ, OUTR, OUTS, OUTT, OUTU, VALA, VALB,
-            VALC, VALD, VALE, VALF, VALG, VALH, VALI, VALJ, VALK, VALL, VALM, VALN, VALO, VALP,
-            VALQ, VALR, VALS, VALT, VALU, FTVA, FTVB, FTVC, FTVD, FTVE, FTVF, FTVG, FTVH, FTVI,
-            FTVJ, FTVK, FTVL, FTVM, FTVN, FTVO, FTVP, FTVQ, FTVR, FTVS, FTVT, FTVU, NOVA, NOVB,
-            NOVC, NOVD, NOVE, NOVF, NOVG, NOVH, NOVI, NOVJ, NOVK, NOVL, NOVM, NOVN, NOVO, NOVP,
-            NOVQ, NOVR, NOVS, NOVT, NOVU, NEVA, NEVB, NEVC, NEVD, NEVE, NEVF, NEVG, NEVH, NEVI,
-            NEVJ, NEVK, NEVL, NEVM, NEVN, NEVO, NEVP, NEVQ, NEVR, NEVS, NEVT, NEVU;
-        spill: SADR, CADR, OVLA, OVLB, OVLC, OVLD, OVLE, OVLF, OVLG, OVLH, OVLI, OVLJ, OVLK,
-            OVLL, OVLM, OVLN, OVLO, OVLP, OVLQ, OVLR, OVLS, OVLT, OVLU);
-
-    fn acts_before_process(&self) -> bool {
-        false
-    }
-
-    fn cycle_hooks(&self) -> crate::server::record::CycleHooks {
-        crate::server::record::CycleHooks::MONITOR_SETS
-    }
-
-    fn has_array_monitor_post(&self) -> bool {
-        false
-    }
-
-    /// C `monitor()` (`aSubRecord.c:405-451`), entered once per cycle: VAL
-    /// against OVAL (`:414-417`), then under `EFLG=ON CHANGE` each `VALx`
-    /// against the `OVLx` it last posted, not against the cycle's start
-    /// (`:422-438`): a client put to `VALx` moves neither copy, so the next
-    /// cycle posts it again. The marks are made here and reported as
-    /// `marked`, so the cycle that made them takes them.
-    fn monitor_value_classes(
-        &mut self,
-        _gate: crate::server::record::MonitorValueGate,
-        _last_posted: &mut [f64; 2],
-    ) -> MonitorValueClasses {
-        let changed = self.monitor_value_changed() == Some(true);
-        if self.out_dirty == 0 {
-            return monitor_classes(changed, false);
-        }
-        self.monitor_outputs(changed)
-    }
-
-    /// `aSubRecord.c:414-417`.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.val != self.oval;
-        if changed {
-            self.oval = self.val;
-        }
-        Some(changed)
-    }
-
-    fn take_cycle_posted_fields(&mut self) -> CycleMarks {
-        if self.val_marks == 0 {
-            return CycleMarks::NONE;
-        }
-        self.take_output_marks()
-    }
-
-    /// `VALx`/`NEVx` post from `monitor()`'s own `OVLx` test (or EFLG=ALWAYS),
-    /// never from the framework's change detection.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        asub_output_event_fields()
-    }
-
-    /// C `initFields` (`aSubRecord.c:118-121`, `:176-206`): pass 0 runs before
-    /// any SNAM early return, so `ONVx` is `NOVx` even when init fails.
-    fn init_record(&mut self, pass: u8) -> CaResult<()> {
-        if pass == 0 {
-            self.nea = self.noa;
-            self.neva = self.nova;
-            self.onva = self.neva;
-        }
-        Ok(())
-    }
-
-    fn init_record_tail(&mut self, _: &mut crate::server::record::CommonFields) {
-        // C `init_record`'s tail (`aSubRecord.c:164-171`).
-        self.ovla = self.vala.clone();
-        self.onva = self.neva;
-        self.out_dirty = 0;
-    }
-
-    fn alarm_alone_posts_value(&self) -> bool {
-        false
-    }
-
-    fn record_type(&self) -> &'static str {
-        "aSub"
-    }
-
-    /// `aSubRecord.c:294-304` — the ONE record type that routes metadata
-    /// through OUT links as well: `get_inlinkNumber` maps `A`..`U` onto
-    /// `INPA`..`INPU`, `get_outlinkNumber` maps `VALA`..`VALU` onto
-    /// `OUTA`..`OUTU`, and all four metadata slots consult both
-    /// (`:306-403`).
-    fn link_backed_metadata_field(&self, field: &str) -> Option<String> {
-        use crate::server::record::{arg_letter_offset, arg_link_field};
-        let n = NUM_ARGS as u8;
-        arg_letter_offset(field, "", n)
-            .map(|i| arg_link_field("INP", i))
-            .or_else(|| arg_letter_offset(field, "VAL", n).map(|i| arg_link_field("OUT", i)))
-    }
-
-    /// `aSubRecord.c::process` has no unconditional UDF re-derive: UDF is
-    /// cleared only inside `do_sub` when the subroutine actually ran and
-    /// returned `>= 0` (`aSubRecord.c:469-470` `prec->udf = FALSE`). The
-    /// framework performs that clear in `run_registered_subroutine` (C
-    /// `do_sub`'s home); a process cycle that runs no subroutine — e.g. a
-    /// `caput .UDF 1` on a Passive record with no SNAM — sources nothing and
-    /// must keep the client's UDF put. Opt out of the per-cycle blanket
-    /// re-derive.
-    fn clears_udf(&self) -> bool {
-        false
-    }
-
-    /// `aSubRecord.c` has NO `recGblCheckUdf` anywhere — an undefined aSub
-    /// raises NO alarm from UDF (softIoc: a fresh `record(aSub,"X"){}` reports
-    /// UDF 1 with STAT/SEVR = NO_ALARM, unlike `sub` which raises UDF/INVALID).
-    /// With `clears_udf` false, UDF can now legitimately stay 1 on a cycle that
-    /// sourced nothing (or on a negative `do_sub` status), so this MUST be false
-    /// or the framework's `rec_gbl_check_udf` would invent an alarm C never
-    /// raises. See [`Record::raises_udf_alarm`]; same shape as `event`/`swait`.
-    fn raises_udf_alarm(&self) -> bool {
-        false
-    }
-
-    fn process(&mut self) -> CaResult<ProcessOutcome> {
-        // Subroutine is invoked externally via RecordInstance.subroutine.
-        Ok(ProcessOutcome::complete())
-    }
-
-    /// C `cvt_dbaddr` (`aSubRecord.c:476-495`) reads the capacity out of the
-    /// channel's own count field — `(&prec->noa)[offset]` for `A..U`,
-    /// `(&prec->nova)[offset]` for `VALA..VALU` — while `get_array_info` serves
-    /// `NEx`/`NEVx`, the elements the last link fetch or subroutine actually
-    /// delivered. `initFields` allocates each cell at its full `NOx` and never
-    /// resizes it, so the capacity belongs to the declaration and only the
-    /// served count moves.
-    fn dbaddr_capacity(&self, field: &str) -> Option<u32> {
-        let (chan, idx) = parse_channel(field)?;
-        match chan {
-            Chan::Value => Some(self.noa[idx].max(0) as u32),
-            Chan::Val => Some(self.nova[idx].max(0) as u32),
-            _ => None,
-        }
-    }
-
-    fn dbaddr_capacity_inputs(&self) -> Option<&'static [&'static str]> {
-        Some(&[])
-    }
-
-    fn dbaddr_stored_as_scalar(&self, field: &str) -> bool {
-        match parse_channel(field) {
-            Some((Chan::Value, idx)) => !self.a[idx].is_array(),
-            Some((Chan::Val, idx)) => channel_is_scalar(&self.vala[idx]),
-            _ => false,
-        }
-    }
-
-    /// C reads `prec->inpa..inpu` off the record and copies nothing; the generic
-    /// `get_field` path hands back an owned `EpicsValue` per link, which is
-    /// 21 clones on every cycle of a record that wires none of them.
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
+    /// The link fields no member stores.
+    #[inline(always)]
+    fn link_other_text(&self, link_field: &str) -> Option<&[u8]> {
         let [b'I', b'N', b'P', slot] = *link_field.as_bytes() else {
             return None;
         };
@@ -753,128 +465,28 @@ impl Record for ASubRecord {
         self.inp.get(slot).map(PvString::as_bytes)
     }
 
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        // Channels first: no scalar name below parses as one, and the OUT
-        // multi-output dispatch asks for all 21 `OUTx` every cycle.
-        if let Some((chan, idx)) = parse_channel(name) {
-            return Some(match chan {
-                Chan::Value => self.a[idx].clone(),
-                Chan::Inp => EpicsValue::String(self.inp[idx].clone().into()),
-                Chan::Val => channel_get(&self.vala[idx]),
-                Chan::Out => EpicsValue::String(self.out[idx].clone().into()),
-                Chan::Ft => EpicsValue::Short(self.fta[idx]),
-                Chan::Ftv => EpicsValue::Short(self.ftva[idx]),
-                // DBF_ULONG: the bits C's epicsUInt32 holds.
-                Chan::No => EpicsValue::ULong(self.noa[idx] as u32),
-                Chan::Nov => EpicsValue::ULong(self.nova[idx] as u32),
-                Chan::Ne => EpicsValue::ULong(self.nea[idx] as u32),
-                Chan::Nev => EpicsValue::ULong(self.neva[idx] as u32),
-                Chan::Onv => EpicsValue::ULong(self.onva[idx] as u32),
-            });
-        }
-        match name {
-            "VAL" => Some(EpicsValue::Long(self.val)),
-            "OVAL" => Some(EpicsValue::Long(self.oval)),
-            "SNAM" => Some(EpicsValue::String(self.snam.clone())),
-            "INAM" => Some(EpicsValue::String(self.inam.clone())),
-            "BRSV" => Some(EpicsValue::Short(self.brsv)),
-            "PREC" => Some(EpicsValue::Short(self.prec)),
-            "EFLG" => Some(EpicsValue::Short(self.eflg)),
-            "LFLG" => Some(EpicsValue::Short(self.lflg)),
-            "SUBL" => Some(EpicsValue::String(self.subl.clone().into())),
-            "ONAM" => Some(EpicsValue::String(self.onam.clone())),
-            _ => None,
-        }
+    /// The `A`..`U` channel fields' get.
+    #[inline(always)]
+    fn get_channel(&self, name: &str) -> Option<EpicsValue> {
+        let (chan, idx) = parse_channel(name)?;
+        Some(match chan {
+            Chan::Value => self.a[idx].clone(),
+            Chan::Inp => EpicsValue::String(self.inp[idx].clone().into()),
+            Chan::Val => channel_get(&self.vala[idx]),
+            Chan::Out => EpicsValue::String(self.out[idx].clone().into()),
+            Chan::Ft => EpicsValue::Short(self.fta[idx]),
+            Chan::Ftv => EpicsValue::Short(self.ftva[idx]),
+            // DBF_ULONG: the bits C's epicsUInt32 holds.
+            Chan::No => EpicsValue::ULong(self.noa[idx] as u32),
+            Chan::Nov => EpicsValue::ULong(self.nova[idx] as u32),
+            Chan::Ne => EpicsValue::ULong(self.nea[idx] as u32),
+            Chan::Nev => EpicsValue::ULong(self.neva[idx] as u32),
+            Chan::Onv => EpicsValue::ULong(self.onva[idx] as u32),
+        })
     }
 
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => {
-                // VAL is DBF_LONG; the string→native put parse already rejects a
-                // fractional / out-of-i32 caput in `coerce_put_value` (target is
-                // DBF_LONG from `get_field`). Here VAL is also the status field
-                // that subroutine closures and the framework assign directly with
-                // whatever numeric they hold — C `prec->val = status` truncates
-                // any arithmetic value to epicsInt32, so accept any numeric and
-                // project it onto DBF_LONG rather than rejecting a Double writer.
-                self.val = value
-                    .to_dbf_i32()
-                    .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
-                return Ok(());
-            }
-            // SPC_NOMOD: only the init tail writes it.
-            "OVAL" => {
-                self.oval = value
-                    .to_dbf_i32()
-                    .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
-                return Ok(());
-            }
-            "SNAM" => {
-                return match value {
-                    EpicsValue::String(s) => {
-                        self.snam = s;
-                        Ok(())
-                    }
-                    _ => Err(CaError::TypeMismatch(name.into())),
-                };
-            }
-            "INAM" => {
-                return match value {
-                    EpicsValue::String(s) => {
-                        self.inam = s;
-                        Ok(())
-                    }
-                    _ => Err(CaError::TypeMismatch(name.into())),
-                };
-            }
-            "BRSV" => {
-                self.brsv = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("BRSV".into()))?
-                    as i16;
-                return Ok(());
-            }
-            "PREC" => {
-                self.prec = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("PREC".into()))?
-                    as i16;
-                return Ok(());
-            }
-            "EFLG" => {
-                self.eflg = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("EFLG".into()))?
-                    as i16;
-                return Ok(());
-            }
-            "LFLG" => {
-                self.lflg = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("LFLG".into()))?
-                    as i16;
-                return Ok(());
-            }
-            "SUBL" => {
-                return match value {
-                    EpicsValue::String(s) => {
-                        self.subl = s;
-                        Ok(())
-                    }
-                    _ => Err(CaError::TypeMismatch(name.into())),
-                };
-            }
-            "ONAM" => {
-                return match value {
-                    EpicsValue::String(s) => {
-                        self.onam = s;
-                        Ok(())
-                    }
-                    _ => Err(CaError::TypeMismatch(name.into())),
-                };
-            }
-            _ => {}
-        }
+    /// The `A`..`U` channel fields' put.
+    fn put_channel(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
         let (chan, idx) =
             parse_channel(name).ok_or_else(|| CaError::FieldNotFound(name.to_string()))?;
         if matches!(chan, Chan::Val | Chan::Ftv | Chan::Nov | Chan::Nev) {
@@ -974,6 +586,276 @@ impl Record for ASubRecord {
         Ok(())
     }
 
+    /// The ON CHANGE arm of C `monitor()` (`aSubRecord.c:422-438`) over the
+    /// channels written since it last ran: a clean one still equals its
+    /// `OVLx`/`ONVx`.
+    #[inline(never)]
+    fn post_changed_outputs(
+        &mut self,
+        m: &mut crate::server::record::Monitor<'_>,
+        mask: crate::server::recgbl::EventMask,
+    ) {
+        use crate::server::record::FieldSlot;
+        use crate::server::record::dbd_generated::slots::aSub;
+        let mut dirty = std::mem::take(&mut self.out_dirty);
+        while dirty != 0 {
+            let i = dirty.trailing_zeros() as usize;
+            dirty &= dirty - 1;
+            let nev = self.neva[i];
+            if nev != self.onva[i] || !same_prefix(&self.ovla[i], &self.vala[i], nev) {
+                copy_output(&mut self.ovla[i], &self.vala[i]);
+                m.post(FieldSlot(aSub::VALA.0 + i as u16), mask);
+                if nev != self.onva[i] {
+                    self.onva[i] = nev;
+                    m.post(FieldSlot(aSub::NEVA.0 + i as u16), mask);
+                }
+            }
+        }
+    }
+}
+
+/// C's `memcmp(povl, pval, dbValueSize(ftv) * nev)` (`aSubRecord.c:432`): the
+/// first `nev` elements compared as bytes, so a NaN equals its own bits.
+fn same_prefix(old: &EpicsValue, new: &EpicsValue, nev: i32) -> bool {
+    fn head<T>(v: &[T], n: usize) -> &[T] {
+        &v[..n.min(v.len())]
+    }
+    fn bits<T: Copy, K: PartialEq>(a: &[T], b: &[T], n: usize, key: fn(T) -> K) -> bool {
+        head(a, n)
+            .iter()
+            .map(|v| key(*v))
+            .eq(head(b, n).iter().map(|v| key(*v)))
+    }
+    let n = nev.max(0) as usize;
+    if n == 0 {
+        return true;
+    }
+    use EpicsValue as V;
+    match (old, new) {
+        (V::Double(a), V::Double(b)) => a.to_bits() == b.to_bits(),
+        (V::Float(a), V::Float(b)) => a.to_bits() == b.to_bits(),
+        (V::DoubleArray(a), V::DoubleArray(b)) => bits(a, b, n, f64::to_bits),
+        (V::FloatArray(a), V::FloatArray(b)) => bits(a, b, n, f32::to_bits),
+        (V::CharArray(a), V::CharArray(b)) => head(a, n) == head(b, n),
+        (V::UCharArray(a), V::UCharArray(b)) => head(a, n) == head(b, n),
+        (V::ShortArray(a), V::ShortArray(b)) => head(a, n) == head(b, n),
+        (V::UShortArray(a), V::UShortArray(b)) => head(a, n) == head(b, n),
+        (V::LongArray(a), V::LongArray(b)) => head(a, n) == head(b, n),
+        (V::ULongArray(a), V::ULongArray(b)) => head(a, n) == head(b, n),
+        (V::Int64Array(a), V::Int64Array(b)) => head(a, n) == head(b, n),
+        (V::UInt64Array(a), V::UInt64Array(b)) => head(a, n) == head(b, n),
+        (V::StringArray(a), V::StringArray(b)) => head(a, n) == head(b, n),
+        (a, b) => a == b,
+    }
+}
+
+impl ASubRecord {
+    #[inline(always)]
+    fn put_val(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        // VAL is DBF_LONG; the string→native put parse already rejects a
+        // fractional / out-of-i32 caput in `coerce_put_value` (target is
+        // DBF_LONG from `get_field`). Here VAL is also the status field
+        // that subroutine closures and the framework assign directly with
+        // whatever numeric they hold — C `prec->val = status` truncates
+        // any arithmetic value to epicsInt32, so accept any numeric and
+        // project it onto DBF_LONG rather than rejecting a Double writer.
+        self.val = value
+            .to_dbf_i32()
+            .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
+        Ok(())
+    }
+
+    // SPC_NOMOD: only the init tail writes it.
+    #[inline(always)]
+    fn put_oval(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.oval = value
+            .to_dbf_i32()
+            .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_brsv(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.brsv = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("BRSV".into()))? as i16;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_prec(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.prec = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("PREC".into()))? as i16;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_eflg(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.eflg = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("EFLG".into()))? as i16;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_lflg(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.lflg = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("LFLG".into()))? as i16;
+        Ok(())
+    }
+}
+
+#[record_impl]
+impl Record for ASubRecord {
+    crate::slot_map!(crate::server::record::dbd_generated::slots::aSub;
+        fields:
+        VAL => val,
+        OVAL => oval,
+        SNAM => snam,
+        INAM => inam,
+        ONAM => onam,
+        PREC => prec;
+        custom: LFLG, SUBL, BRSV, EFLG, INPA, INPB, INPC, INPD, INPE, INPF, INPG, INPH, INPI,
+            INPJ, INPK, INPL, INPM, INPN, INPO, INPP, INPQ, INPR, INPS, INPT, INPU, A, B, C, D,
+            E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, FTA, FTB, FTC, FTD, FTE, FTF,
+            FTG, FTH, FTI, FTJ, FTK, FTL, FTM, FTN, FTO, FTP, FTQ, FTR, FTS, FTT, FTU, NOA, NOB,
+            NOC, NOD, NOE, NOF, NOG, NOH, NOI, NOJ, NOK, NOL, NOM, NON, NOO, NOP, NOQ, NOR, NOS,
+            NOT, NOU, NEA, NEB, NEC, NED, NEE, NEF, NEG, NEH, NEI, NEJ, NEK, NEL, NEM, NEN, NEO,
+            NEP, NEQ, NER, NES, NET, NEU, ONVA, ONVB, ONVC, ONVD, ONVE, ONVF, ONVG, ONVH, ONVI,
+            ONVJ, ONVK, ONVL, ONVM, ONVN, ONVO, ONVP, ONVQ, ONVR, ONVS, ONVT, ONVU, OUTA, OUTB, OUTC, OUTD, OUTE, OUTF, OUTG, OUTH, OUTI,
+            OUTJ, OUTK, OUTL, OUTM, OUTN, OUTO, OUTP, OUTQ, OUTR, OUTS, OUTT, OUTU, VALA, VALB,
+            VALC, VALD, VALE, VALF, VALG, VALH, VALI, VALJ, VALK, VALL, VALM, VALN, VALO, VALP,
+            VALQ, VALR, VALS, VALT, VALU, FTVA, FTVB, FTVC, FTVD, FTVE, FTVF, FTVG, FTVH, FTVI,
+            FTVJ, FTVK, FTVL, FTVM, FTVN, FTVO, FTVP, FTVQ, FTVR, FTVS, FTVT, FTVU, NOVA, NOVB,
+            NOVC, NOVD, NOVE, NOVF, NOVG, NOVH, NOVI, NOVJ, NOVK, NOVL, NOVM, NOVN, NOVO, NOVP,
+            NOVQ, NOVR, NOVS, NOVT, NOVU, NEVA, NEVB, NEVC, NEVD, NEVE, NEVF, NEVG, NEVH, NEVI,
+            NEVJ, NEVK, NEVL, NEVM, NEVN, NEVO, NEVP, NEVQ, NEVR, NEVS, NEVT, NEVU;
+        spill: SADR, CADR, OVLA, OVLB, OVLC, OVLD, OVLE, OVLF, OVLG, OVLH, OVLI, OVLJ, OVLK,
+            OVLL, OVLM, OVLN, OVLO, OVLP, OVLQ, OVLR, OVLS, OVLT, OVLU);
+
+    fn acts_before_process(&self) -> bool {
+        false
+    }
+
+    fn cycle_hooks(&self) -> crate::server::record::CycleHooks {
+        crate::server::record::CycleHooks::NONE
+    }
+
+    /// C `initFields` (`aSubRecord.c:118-121`, `:176-206`): pass 0 runs before
+    /// any SNAM early return, so `ONVx` is `NOVx` even when init fails.
+    fn init_record(&mut self, pass: u8) -> CaResult<()> {
+        if pass == 0 {
+            self.nea = self.noa;
+            self.neva = self.nova;
+            self.onva = self.neva;
+        }
+        Ok(())
+    }
+
+    fn init_record_tail(&mut self, _: &mut crate::server::record::CommonFields) {
+        // C `init_record`'s tail (`aSubRecord.c:164-171`).
+        self.ovla = self.vala.clone();
+        self.onva = self.neva;
+        self.out_dirty = 0;
+    }
+
+    /// C `aSubRecord.c:406-451`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::FieldSlot;
+        use crate::server::record::dbd_generated::slots::aSub;
+        let mask = m.alarm_mask() | EventMask::VALUE | EventMask::LOG;
+        if self.val != self.oval {
+            m.post(aSub::VAL, mask);
+            self.oval = self.val;
+        }
+        match self.eflg {
+            EFLG_ON_CHANGE if self.out_dirty != 0 => self.post_changed_outputs(m, mask),
+            EFLG_ALWAYS => {
+                for i in 0..NUM_ARGS as u16 {
+                    m.post(FieldSlot(aSub::VALA.0 + i), mask);
+                    m.post(FieldSlot(aSub::NEVA.0 + i), mask);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_type(&self) -> &'static str {
+        "aSub"
+    }
+
+    /// `aSubRecord.c:294-304` — the ONE record type that routes metadata
+    /// through OUT links as well: `get_inlinkNumber` maps `A`..`U` onto
+    /// `INPA`..`INPU`, `get_outlinkNumber` maps `VALA`..`VALU` onto
+    /// `OUTA`..`OUTU`, and all four metadata slots consult both
+    /// (`:306-403`).
+    fn link_backed_metadata_field(&self, field: &str) -> Option<String> {
+        use crate::server::record::{arg_letter_offset, arg_link_field};
+        let n = NUM_ARGS as u8;
+        arg_letter_offset(field, "", n)
+            .map(|i| arg_link_field("INP", i))
+            .or_else(|| arg_letter_offset(field, "VAL", n).map(|i| arg_link_field("OUT", i)))
+    }
+
+    /// `aSubRecord.c::process` has no unconditional UDF re-derive: UDF is
+    /// cleared only inside `do_sub` when the subroutine actually ran and
+    /// returned `>= 0` (`aSubRecord.c:469-470` `prec->udf = FALSE`). The
+    /// framework performs that clear in `run_registered_subroutine` (C
+    /// `do_sub`'s home); a process cycle that runs no subroutine — e.g. a
+    /// `caput .UDF 1` on a Passive record with no SNAM — sources nothing and
+    /// must keep the client's UDF put. Opt out of the per-cycle blanket
+    /// re-derive.
+    fn clears_udf(&self) -> bool {
+        false
+    }
+
+    /// `aSubRecord.c` has NO `recGblCheckUdf` anywhere — an undefined aSub
+    /// raises NO alarm from UDF (softIoc: a fresh `record(aSub,"X"){}` reports
+    /// UDF 1 with STAT/SEVR = NO_ALARM, unlike `sub` which raises UDF/INVALID).
+    /// With `clears_udf` false, UDF can now legitimately stay 1 on a cycle that
+    /// sourced nothing (or on a negative `do_sub` status), so this MUST be false
+    /// or the framework's `rec_gbl_check_udf` would invent an alarm C never
+    /// raises. See [`Record::raises_udf_alarm`]; same shape as `event`/`swait`.
+    fn raises_udf_alarm(&self) -> bool {
+        false
+    }
+
+    fn process(&mut self) -> CaResult<ProcessOutcome> {
+        // Subroutine is invoked externally via RecordInstance.subroutine.
+        Ok(ProcessOutcome::complete())
+    }
+
+    /// C `cvt_dbaddr` (`aSubRecord.c:476-495`) reads the capacity out of the
+    /// channel's own count field — `(&prec->noa)[offset]` for `A..U`,
+    /// `(&prec->nova)[offset]` for `VALA..VALU` — while `get_array_info` serves
+    /// `NEx`/`NEVx`, the elements the last link fetch or subroutine actually
+    /// delivered. `initFields` allocates each cell at its full `NOx` and never
+    /// resizes it, so the capacity belongs to the declaration and only the
+    /// served count moves.
+    fn dbaddr_capacity(&self, field: &str) -> Option<u32> {
+        let (chan, idx) = parse_channel(field)?;
+        match chan {
+            Chan::Value => Some(self.noa[idx].max(0) as u32),
+            Chan::Val => Some(self.nova[idx].max(0) as u32),
+            _ => None,
+        }
+    }
+
+    fn dbaddr_capacity_inputs(&self) -> Option<&'static [&'static str]> {
+        Some(&[])
+    }
+
+    fn dbaddr_stored_as_scalar(&self, field: &str) -> bool {
+        match parse_channel(field) {
+            Some((Chan::Value, idx)) => !self.a[idx].is_array(),
+            Some((Chan::Val, idx)) => channel_is_scalar(&self.vala[idx]),
+            _ => false,
+        }
+    }
+
     /// C `aSubRecord.c::special` (SPC_MOD on SNAM) resolves the name via
     /// `registryFunctionFind` and returns `S_db_BadSub` for a non-empty
     /// unregistered name — but ONLY when `LFLG == IGNORE` (`:557-558`). In
@@ -994,49 +876,6 @@ impl Record for ASubRecord {
             "LFLG" => Some(ASUB_LFLG_CHOICES),
             _ => None,
         }
-    }
-
-    fn force_posted_fields(&self) -> crate::server::record::DeclaredFields {
-        // EFLG=ALWAYS: C `monitor()` posts every `vala[i]`/`neva[i]` each
-        // process regardless of change — the framework's force-post path.
-        static OUTPUT_EVENTS: [crate::server::record::FieldIx; 2 * NUM_ARGS] =
-            crate::server::record::declared_set(
-                crate::server::record::dbd_generated::A_SUB_FIELDS,
-                OUTPUT_EVENT_FIELDS,
-            );
-        if self.eflg == EFLG_ALWAYS {
-            &OUTPUT_EVENTS
-        } else {
-            &[]
-        }
-    }
-
-    /// C `aSubRecord.c` holds exactly five `db_post_events` calls, all inside
-    /// `monitor()` (`:405-451`): `VAL` on `val != oval`, and the
-    /// `vala[i]`/`neva[i]` pairs inside `switch (prec->eflg)`. There is none
-    /// for `a[i]`, `nea[i]`, `snam`/`onam`, `FTx`, `NOx` or `INPx` — yet
-    /// `fetch_values` (`:250-289`) writes `a[i]` and `nea[i]` on every cycle,
-    /// and under `LFLG=READ` rewrites `snam`/`onam` too. Naming the set C
-    /// posts is what keeps those writes silent; the blacklist this replaces
-    /// would have had to name every field the record may ever write, and the
-    /// ones `fetch_values` touches were missing from it, so an `INPA` that
-    /// moved emitted `.A` and `.NEA` events C cannot produce.
-    ///
-    /// The three-way `EFLG` switch is here, in one place: `NEVER` admits
-    /// `VAL` alone, the other two arms also admit the output pairs. They
-    /// differ only in whether an UNCHANGED pair still posts, which is
-    /// [`Record::force_posted_fields`].
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(if self.eflg == EFLG_NEVER {
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::A_SUB_FIELDS,
-                    ["VAL"],
-                )
-            }
-        } else {
-            asub_posted_fields()
-        })
     }
 
     fn field_metadata_override(&self, field: &str) -> Option<FieldMetadataOverride> {
@@ -1181,6 +1020,8 @@ impl Record for ASubRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::recgbl::EventMask;
+    use crate::server::record::monitor::monitor_posts;
 
     /// Only wired OUTx pairs are driven, rewired by a put to OUTx and
     /// withheld while the cycle status is non-zero.
@@ -1219,13 +1060,18 @@ mod tests {
             EpicsValue::String(s) => s.as_bytes().as_ptr(),
             other => panic!("OVLA is {other:?}"),
         };
+        let posts_vala = |rec: &mut ASubRecord| {
+            monitor_posts(rec, EventMask::NONE)
+                .iter()
+                .any(|(name, _)| name == "VALA")
+        };
         rec.put_field("VALA", EpicsValue::String("first".into()))
             .unwrap();
-        assert!(rec.mark_changed_outputs());
+        assert!(posts_vala(&mut rec));
         let first = ovl_ptr(&rec);
         rec.put_field("VALA", EpicsValue::String("other".into()))
             .unwrap();
-        assert!(rec.mark_changed_outputs());
+        assert!(posts_vala(&mut rec));
         assert_eq!(ovl_ptr(&rec), first);
         assert_eq!(rec.ovla[0], EpicsValue::String("other".into()));
     }
@@ -1547,53 +1393,35 @@ mod tests {
         assert!(rec.field_metadata_override("SNAM").is_none());
     }
 
-    /// EFLG gates output-array posting. C `aSubRecord.c::monitor`:
-    /// NEVER posts no `VALx`/`NEVx`; ON CHANGE (default) leaves them to the
-    /// framework's change-detection; ALWAYS force-posts them every process.
+    /// EFLG gates output-array posting (`aSubRecord.c:418-451`): NEVER posts
+    /// no `VALx`/`NEVx`, ON CHANGE (default) the ones that moved, ALWAYS all
+    /// of them every cycle.
     #[test]
     fn eflg_drives_output_event_posting_policy() {
         let mut rec = ASubRecord::default();
-        // Default ON CHANGE: neither force-post nor suppress.
-        assert_eq!(rec.eflg, EFLG_ON_CHANGE);
-        assert!(rec.force_posted_fields().is_empty());
-        let names = |set: &[crate::server::record::FieldIx]| {
-            set.iter()
-                .map(|&ix| {
-                    crate::server::record::field_at(
-                        crate::server::record::dbd_generated::A_SUB_FIELDS,
-                        ix,
-                    )
-                    .expect("declared")
-                    .name
-                })
-                .collect::<Vec<_>>()
+        let posted = |rec: &mut ASubRecord| -> Vec<String> {
+            monitor_posts(rec, EventMask::NONE)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
         };
-        let posted = names(rec.process_posted_fields().expect("aSub closes the set"));
-        assert_eq!(posted.len(), NUM_ARGS * 2 + 1);
-        assert!(posted.contains(&"VAL"));
-        assert!(posted.contains(&"VALA"));
-        assert!(posted.contains(&"NEVU"));
-        // The input side is outside the set in every arm.
-        assert!(!posted.contains(&"A"));
-        assert!(!posted.contains(&"NEA"));
+        assert_eq!(rec.eflg, EFLG_ON_CHANGE);
+        rec.put_field("VALA", EpicsValue::Double(1.0)).unwrap();
+        assert_eq!(posted(&mut rec), ["VALA"]);
+        assert!(posted(&mut rec).is_empty());
 
-        // ALWAYS: VALx/NEVx force-posted every cycle (21 + 21 = 42 fields).
         rec.put_field("EFLG", EpicsValue::Short(EFLG_ALWAYS))
             .unwrap();
         assert_eq!(rec.get_field("EFLG"), Some(EpicsValue::Short(2)));
-        assert_eq!(rec.force_posted_fields().len(), NUM_ARGS * 2);
-        assert!(names(rec.force_posted_fields()).contains(&"VALA"));
-        assert!(names(rec.force_posted_fields()).contains(&"NEVU"));
-        assert_eq!(
-            rec.process_posted_fields().map(<[_]>::len),
-            Some(NUM_ARGS * 2 + 1)
-        );
+        let all = posted(&mut rec);
+        assert_eq!(all.len(), NUM_ARGS * 2);
+        assert!(all.iter().any(|name| name == "VALA"));
+        assert!(all.iter().any(|name| name == "NEVU"));
 
-        // NEVER: the set narrows to VAL, which C posts outside the switch.
-        rec.put_field("EFLG", EpicsValue::Short(EFLG_NEVER))
-            .unwrap();
-        assert!(rec.force_posted_fields().is_empty());
-        assert_eq!(rec.process_posted_fields().map(names), Some(vec!["VAL"]));
+        // NEVER (0).
+        rec.put_field("EFLG", EpicsValue::Short(0)).unwrap();
+        rec.put_field("VALA", EpicsValue::Double(2.0)).unwrap();
+        assert!(posted(&mut rec).is_empty());
     }
 
     /// EFLG loads from a `.db` menu label (C `field(EFLG,"ALWAYS")`).

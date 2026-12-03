@@ -22,53 +22,40 @@ impl MotorRecord {
     /// with `needUpdate`, the settle delay's expiry, a model-1 driver's
     /// `mr->cdir` — so the callback's own later pass reads nothing new.
     pub(crate) fn determine_event(&mut self) -> Option<MotorEvent> {
-        let (cdir, delay_id, new_status) = self.device_state.as_ref().and_then(|state| {
+        let (cdir, delay_id, update) = self.device_state.as_ref().and_then(|state| {
             let mut ds = state.lock().ok()?;
             Some((
                 ds.driver_cdir.take(),
                 ds.expired_delay_id.take(),
-                ds.update_values(),
+                ds.update_values().map(MotorEvent::DeviceUpdate),
             ))
         })?;
         if let Some(cdir) = cdir {
             self.stat.cdir = i16::from(cdir);
         }
-        self.trace_update_values(new_status.is_some());
+        self.trace_update_values(update.is_some());
         // A stale delay (its wait rescinded by a later dispatch) is ignored.
         let delay = delay_id.is_some_and(|id| id == self.next_delay_id.wrapping_sub(1));
 
-        if let Some(status) = &new_status {
-            // C process_exit (1498-1502): a CALLBACK_DATA pass returns a
-            // BUSY STUP to OFF — the GET_INFO response has arrived. The
-            // pre-clear value is latched one pass so the done branch can
-            // apply the C 1345 gate (the ack is not a motion completion).
-            if self.stat.stup == 2 {
-                self.stat.stup = 0;
-                self.mark(m::STUP);
-                self.internal.stup_ack = true;
-            }
-            // The callback block reads the status before the delay's ACK
-            // (C 1300, 1416).
-            if delay || self.stat.phase == MotionPhase::Idle {
-                self.process_motor_info(status);
-            }
+        // C process_exit (1498-1502): a CALLBACK_DATA pass returns a BUSY
+        // STUP to OFF — the GET_INFO response has arrived. The pre-clear
+        // value is latched one pass so the done branch can apply the C 1345
+        // gate (the ack is not a motion completion).
+        if update.is_some() && self.stat.stup == 2 {
+            self.stat.stup = 0;
+            self.mark(m::STUP);
+            self.internal.stup_ack = true;
         }
         if delay {
+            // The callback block reads the status before the delay's ACK
+            // (C 1299, 1416).
+            if let Some(MotorEvent::DeviceUpdate(status)) = &update {
+                self.process_motor_info(status);
+            }
             return Some(MotorEvent::DelayExpired);
         }
-
-        let status = new_status?;
-        if self.stat.phase == MotionPhase::Idle {
-            // C process_reason: this pass IS a CALLBACK_DATA pass even
-            // though no event is reported — mark it so do_process_inner
-            // routes it through the idle completion pipeline (LOAD_P
-            // collapse, pp sync, C 1396-1409) and keeps the implicit
-            // GET_INFO (C 2546) off, which is C's status-refresh loop
-            // prevention.
-            self.internal.idle_status_pass = true;
-            return None;
-        }
-        Some(MotorEvent::DeviceUpdate(status))
+        // C process_reason == CALLBACK_DATA, whatever the record is doing.
+        update
     }
 
     /// Convert ProcessEffects to DeviceActions for the shared mailbox.
@@ -86,14 +73,6 @@ impl MotorRecord {
             force_poll: effects.request_poll,
             schedule_delay,
         }
-    }
-
-    /// Compute DMOV from current state.
-    pub fn compute_dmov(&self) -> bool {
-        let driver_done =
-            self.stat.msta.contains(MstaFlags::DONE) && !self.stat.msta.contains(MstaFlags::MOVING);
-        let no_pending = self.stat.phase == MotionPhase::Idle;
-        driver_done && no_pending
     }
 
     /// Update readback positions from driver status. The runtime poll path
@@ -127,9 +106,17 @@ impl MotorRecord {
         // `(epicsInt32)floor(x + 0.5)`, half toward +inf and INT_MIN out of
         // range (x86) — not NINT, which the other raw conversions in this
         // file (rdif, rval, URIP rrbv) use.
-        self.pos.rmp = epics_base_rs::types::c_cast::f64_to_i32((status.position() + 0.5).floor());
-        self.pos.rep =
+        let rmp = epics_base_rs::types::c_cast::f64_to_i32((status.position() + 0.5).floor());
+        if self.pos.rmp != rmp {
+            self.pos.rmp = rmp;
+            self.internal.put_posted |= m::POST_RMP;
+        }
+        let rep =
             epics_base_rs::types::c_cast::f64_to_i32((status.encoder_position() + 0.5).floor());
+        if self.pos.rep != rep {
+            self.pos.rep = rep;
+            self.internal.put_posted |= m::POST_REP;
+        }
         let msta = MstaFlags::from_status(status);
         // C process() 1277-1278, right after update_values.
         if msta != self.stat.msta {
@@ -138,7 +125,11 @@ impl MotorRecord {
         self.stat.msta = msta;
         self.stat.vbas_unsupported = !status.vbas_supported;
         // C devMotorAsyn.c:469-474.
-        self.stat.rvel = epics_base_rs::types::c_cast::f64_to_i32(status.velocity().floor());
+        let rvel = epics_base_rs::types::c_cast::f64_to_i32(status.velocity().floor());
+        if self.stat.rvel != rvel {
+            self.stat.rvel = rvel;
+            self.internal.put_posted |= m::POST_RVEL;
+        }
     }
 
     /// C `process_motor_info` (motorRecord.cc:3652-3768), which reads the
@@ -150,8 +141,8 @@ impl MotorRecord {
         // what vets a .db-loaded UEIP=Yes: dbLoadRecords writes field()
         // values raw, and the first poll performs the encoder check.
         // C posts the change without MARKing M_UEIP, so no re-anchor.
-        if self.conv.ueip && !msta.contains(MstaFlags::ENCODER_PRESENT) {
-            self.conv.ueip = false;
+        if self.conv.ueip == 1 && !msta.contains(MstaFlags::ENCODER_PRESENT) {
+            self.conv.ueip = 0;
             self.internal.ueip_posted = true;
         }
         let (old_rrbv, old_drbv, old_rbv) = (self.pos.rrbv, self.pos.drbv, self.pos.rbv);
@@ -162,7 +153,9 @@ impl MotorRecord {
         // (3687-3697) flags the stop ahead of process()'s external-move
         // marking; the stop is consumed where the pass reaches do_work
         // (check_completion).
-        if !self.derive_readback(self.conv.urip && !initcall) && !self.stat.mip.is_empty() {
+        if !self.derive_readback(self.conv.ueip == 1, self.conv.urip == 1 && !initcall)
+            && !self.stat.mip.is_empty()
+        {
             self.clear_buttons();
             self.ctrl.stop = 1;
             self.mark(m::STOP);
@@ -170,7 +163,7 @@ impl MotorRecord {
 
         // RBV from DRBV
         self.pos.rbv = coordinate::dial_to_user(self.pos.drbv, self.conv.dir, self.pos.off);
-        // C 3711-3720.
+        // C 3711-3719.
         if self.pos.rrbv != old_rrbv {
             self.mark(m::RRBV);
         }
@@ -204,18 +197,16 @@ impl MotorRecord {
         // pending motion, this is an externally initiated move (someone called
         // the controller directly, or another record drove the same axis).
         // C runs this in process() only, never at init_record.
-        if !initcall
-            && self.stat.movn != 0
-            && self.stat.dmov != 0
-            && self.stat.phase == MotionPhase::Idle
-            && !self.stat.mip.contains(MipFlags::EXTERNAL)
-        {
-            self.stat.dmov = 0;
-            self.stat.mip |= MipFlags::EXTERNAL;
-            // C process 1315-1320: pp makes the stopped callback
-            // post-process the move like any other.
-            self.internal.pp = 1;
-            self.mark(m::DMOV | m::MIP);
+        if !initcall && self.stat.movn != 0 && self.stat.dmov != 0 {
+            std::hint::cold_path();
+            if !self.stat.mip.contains(MipFlags::EXTERNAL) {
+                self.stat.dmov = 0;
+                self.stat.mip |= MipFlags::EXTERNAL;
+                // C process 1316-1321: pp makes the stopped callback
+                // post-process the move like any other.
+                self.internal.pp = 1;
+                self.mark(m::DMOV | m::MIP);
+            }
         }
 
         // Raw limit switch readbacks (C 3727-3728), then the user-mapped
@@ -223,7 +214,7 @@ impl MotorRecord {
         // hls = ((dir == Pos) == (mres >= 0)) ? rhls : rlls).
         self.limits.rhls = i16::from(high_limit);
         self.limits.rlls = i16::from(low_limit);
-        let same_polarity = (self.conv.dir == MotorDir::Pos) == (self.conv.mres >= 0.0);
+        let same_polarity = (self.conv.dir == MotorDir::POS) == (self.conv.mres >= 0.0);
         if same_polarity {
             self.limits.hls = self.limits.rhls;
             self.limits.lls = self.limits.rlls;
@@ -248,7 +239,7 @@ impl MotorRecord {
         // encoder's home signal when UEIP=Yes — on every poll. It is
         // pure switch readback, not a "has homed" latch (that is MSTA
         // bit 14, RA_HOMED).
-        self.stat.athm = i16::from(if self.conv.ueip {
+        self.stat.athm = i16::from(if self.conv.ueip != 0 {
             msta.contains(MstaFlags::EA_HOME)
         } else {
             msta.contains(MstaFlags::HOME_LS)
@@ -294,26 +285,24 @@ impl MotorRecord {
         self.pos.rdif = 0;
     }
 
-    /// C's readback chain (process_motor_info 3676-3705, syncTargetPosition
-    /// 4422-4446): REP at ERES under UEIP, the RDBL read at RRES/MRES under
-    /// `urip`, else RMP at MRES. False when the RDBL read failed, which
-    /// leaves RRBV and DRBV as they were.
-    pub(crate) fn derive_readback(&mut self, urip: bool) -> bool {
-        let urip = urip && !self.conv.ueip;
+    /// C's readback chain (process_motor_info 3676-3709, syncTargetPosition
+    /// 4423-4445): REP at ERES under `encoder`, the RDBL read at RRES/MRES
+    /// under `urip`, else RMP at MRES. The callers test UEIP and URIP as
+    /// their C site does: `== Yes` in process_motor_info, truth in
+    /// syncTargetPosition. False when the RDBL read failed, which leaves
+    /// RRBV and DRBV as they were.
+    pub(crate) fn derive_readback(&mut self, encoder: bool, urip: bool) -> bool {
+        let urip = urip && !encoder;
         if urip && self.conv.rdbl_error {
             return false;
         }
-        self.pos.rrbv = if self.conv.ueip {
-            self.pos.rep
-        } else {
-            self.pos.rmp
-        };
+        self.pos.rrbv = if encoder { self.pos.rep } else { self.pos.rmp };
         if let Some(rdbl_value) = self.conv.rdbl_value.filter(|_| urip) {
             self.pos.rrbv =
                 coordinate::to_long(((rdbl_value * self.conv.rres) / self.conv.mres).round());
         }
         let eres_valid = self.conv.eres.is_finite() && self.conv.eres != 0.0;
-        let resolution = if self.conv.ueip && eres_valid {
+        let resolution = if encoder && eres_valid {
             self.conv.eres
         } else {
             self.conv.mres
@@ -322,7 +311,7 @@ impl MotorRecord {
         true
     }
 
-    /// The drive values and their lasts take the readback (C 4452-4457).
+    /// The drive values and their lasts take the readback (C 4451-4456).
     pub(crate) fn sync_targets(&mut self) {
         self.pos.dval = self.pos.drbv;
         self.pos.val = self.pos.rbv;
@@ -353,7 +342,7 @@ impl MotorRecord {
         }
     }
 
-    /// C `init_record`'s device half (motorRecord.cc:646-733 with
+    /// C `init_record`'s device half (motorRecord.cc:645-733 with
     /// devMotorAsyn.c `init_controller`), run from the device init and never
     /// on a process pass: C processes a record only from its callbacks, and
     /// a record on a missing axis never gets one. The commands it returns
@@ -372,7 +361,7 @@ impl MotorRecord {
     }
 
     /// C `init_record` up to motorRecord's `update_values` (motorRecord.cc:
-    /// 646-690): the dset's init on the status `readGenericPointer` read,
+    /// 645-690): the dset's init on the status `readGenericPointer` read,
     /// devMotorAsyn's `init_controller` (devMotorAsyn.c:166-239). Its writes,
     /// and the autosaved DVAL the position load among them restores.
     ///
@@ -456,7 +445,7 @@ impl MotorRecord {
         // C sends the encoder and motor pulses per unit, whose ratio this
         // is, only for an encoder in use, defending the division in the
         // record's own fields.
-        if status.has_encoder && self.conv.ueip {
+        if status.has_encoder && self.conv.ueip != 0 {
             if self.conv.mres.abs() < 1e-9 {
                 self.conv.mres = 1.0;
             }

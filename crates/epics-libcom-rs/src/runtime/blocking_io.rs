@@ -1014,6 +1014,18 @@ pub fn write_frame_deadline(
     frame: &[u8],
     send_timeout: Duration,
 ) -> io::Result<()> {
+    write_frame(sock, frame, send_timeout, || false)
+}
+
+/// [`write_frame_deadline`], except that when `send_timeout` passes with the
+/// frame incomplete, `rearm` decides: `true` waits another `send_timeout` for
+/// the rest of the frame, `false` fails as [`write_frame_deadline`] does.
+fn write_frame(
+    sock: &TcpStream,
+    frame: &[u8],
+    send_timeout: Duration,
+    mut rearm: impl FnMut() -> bool,
+) -> io::Result<()> {
     // Here, not at the call sites, so that no caller can be the one that forgot
     // — including a caller that reached this socket without going through
     // `drive_socket_blocking`. Idempotent, so the writer pump paying for it once
@@ -1022,13 +1034,17 @@ pub fn write_frame_deadline(
     // `impl Write for &TcpStream`: rebind so `write`/`flush` have a mutable
     // place to borrow, without needing `&mut TcpStream` from the caller.
     let mut sock = sock;
-    let deadline = deadline_from_now(send_timeout);
+    let mut deadline = deadline_from_now(send_timeout);
     let mut off = 0;
     while off < frame.len() {
         // The one gate, ahead of every syscall, so every way round the loop is
         // bounded — a stalled peer, a trickling one, and an `Interrupted`
         // storm alike.
         if !wait_writable(sock, deadline)? {
+            if rearm() {
+                deadline = deadline_from_now(send_timeout);
+                continue;
+            }
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "send deadline expired with the frame incomplete",
@@ -1052,8 +1068,24 @@ pub fn write_frame_deadline(
     sock.flush()
 }
 
+/// Who decides that a peer which stopped draining has ended the connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendStallOwner {
+    /// The writer pump: a frame that misses `send_timeout` ends the
+    /// connection, as the hosted writer's bounded `write_all` does.
+    Pump,
+    /// The protocol above, which watches its own sends and may keep a stalled
+    /// connection open while it probes (CA's `send_on_circuit`, C's
+    /// `tcpSendWatchdog`). While the guard holds its sender the pump only
+    /// re-arms `send_timeout`; once the guard lets go, `send_timeout` bounds
+    /// each frame of the drain as under [`Pump`](Self::Pump), which is what
+    /// bounds [`WriterPumpGuard`]'s join.
+    Caller,
+}
+
 /// Drain frames to the socket in order. Ends when the guard drops the last
-/// strong sender, or on the first write error / send-deadline expiry.
+/// strong sender, or on the first write error / send-deadline expiry that
+/// `stall` gives the pump.
 ///
 /// Whichever of those ends it, it shuts the socket on the way out. A dead
 /// writer means the connection is over, and the consumer must not wait up to a
@@ -1066,6 +1098,7 @@ fn writer_pump(
     mut rx: mpsc::Receiver<Vec<u8>>,
     room: Arc<WriteRoom>,
     send_timeout: Duration,
+    stall: SendStallOwner,
     label: String,
 ) {
     // `Ok(None)` = the guard let go of its sender; `Err(_)` = this thread
@@ -1073,7 +1106,10 @@ fn writer_pump(
     while let Ok(Some(frame)) = block_on_sync(rx.recv()) {
         // A slot just opened; let a parked `poll_write` retry.
         room.wake();
-        if let Err(e) = write_frame_deadline(&sock, &frame, send_timeout) {
+        // `is_closed` counts strong senders only, so [`ChannelWriter`]'s weak
+        // one does not hold it open: it turns when the guard lets go.
+        let rearm = || stall == SendStallOwner::Caller && !rx.is_closed();
+        if let Err(e) = write_frame(&sock, &frame, send_timeout, rearm) {
             debug!(label, error = %e, "blocking writer: send failed, ending connection");
             break;
         }
@@ -1129,12 +1165,31 @@ impl Drop for WriterPumpGuard {
 /// the same backpressure a blocking socket write would.
 ///
 /// `send_timeout` bounds one whole frame and needs no cooperation from the
-/// caller: [`write_frame_deadline`] owns the wait it is enforced by.
+/// caller: [`write_frame_deadline`] owns the wait it is enforced by. The pump
+/// owns the stall verdict ([`SendStallOwner::Pump`]).
 pub fn spawn_writer_pump(
     worker: Worker,
     sock: Arc<TcpStream>,
     label: &str,
     send_timeout: Duration,
+    queue_depth: usize,
+) -> (ChannelWriter, WriterPumpGuard) {
+    spawn_writer_pump_with_stall(
+        worker,
+        sock,
+        label,
+        send_timeout,
+        SendStallOwner::Pump,
+        queue_depth,
+    )
+}
+
+fn spawn_writer_pump_with_stall(
+    worker: Worker,
+    sock: Arc<TcpStream>,
+    label: &str,
+    send_timeout: Duration,
+    stall: SendStallOwner,
     queue_depth: usize,
 ) -> (ChannelWriter, WriterPumpGuard) {
     let (tx, rx) = mpsc::channel::<Vec<u8>>(queue_depth);
@@ -1144,7 +1199,7 @@ pub fn spawn_writer_pump(
         room: room.clone(),
     };
     let pump_label = label.to_string();
-    let job = worker.run(move || writer_pump(sock, rx, room, send_timeout, pump_label));
+    let job = worker.run(move || writer_pump(sock, rx, room, send_timeout, stall, pump_label));
     (
         adapter,
         WriterPumpGuard {
@@ -1224,6 +1279,9 @@ pub struct PumpConfig {
     pub read_timeout: Duration,
     /// The bound on writing one whole frame; see [`write_frame_deadline`].
     pub send_timeout: Duration,
+    /// Whether missing `send_timeout` ends the connection while the writer
+    /// is held; see [`SendStallOwner`].
+    pub stall_owner: SendStallOwner,
     /// Bytes per blocking read. [`DEFAULT_READ_CHUNK`] unless the consumer's
     /// hosted reader uses a different one.
     pub chunk_size: usize,
@@ -1236,6 +1294,7 @@ impl Default for PumpConfig {
         Self {
             read_timeout: Duration::from_secs(64_000),
             send_timeout: Duration::from_secs(30),
+            stall_owner: SendStallOwner::Pump,
             chunk_size: DEFAULT_READ_CHUNK,
             queue_depth: 1,
         }
@@ -1311,11 +1370,12 @@ pub fn drive_socket_blocking(
         config.queue_depth,
         Some(config.read_timeout),
     );
-    let (writer, writer_guard) = spawn_writer_pump(
+    let (writer, writer_guard) = spawn_writer_pump_with_stall(
         writer_worker,
         stream,
         label,
         config.send_timeout,
+        config.stall_owner,
         config.queue_depth,
     );
 
@@ -1757,51 +1817,11 @@ mod tests {
 
     // ── loss announcements ──────────────────────────────────────────────
 
-    /// A subscriber that keeps what was emitted, so a test can assert an
-    /// announcement actually happened.
-    ///
-    /// `errlog_sev_printf` routes through `tracing` on the
-    /// `epics_base_rs::errlog` target *and* to the console fallback; the
-    /// `tracing` half is the observable one from in-process, and installing
-    /// this for the duration of a drop is how these tests read it.
-    #[derive(Clone, Default)]
-    struct CapturedLines(Arc<Mutex<Vec<String>>>);
-
-    impl tracing::Subscriber for CapturedLines {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn event(&self, event: &tracing::Event<'_>) {
-            struct Fields<'a>(&'a mut String);
-            impl tracing::field::Visit for Fields<'_> {
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    use std::fmt::Write;
-                    let _ = write!(self.0, " {}={value:?}", field.name());
-                }
-            }
-            let mut line = event.metadata().target().to_string();
-            event.record(&mut Fields(&mut line));
-            self.0.lock().expect("captured lines").push(line);
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
-    /// Everything emitted on the calling thread while `f` runs.
+    /// Every errlog line posted while `f` runs.
     fn lines_while(f: impl FnOnce()) -> Vec<String> {
-        let captured = CapturedLines::default();
-        tracing::subscriber::with_default(captured.clone(), f);
-        let lines = captured.0.lock().expect("captured lines");
-        lines.clone()
+        let capture = crate::runtime::log::ErrlogCapture::start();
+        f();
+        capture.finish()
     }
 
     /// The guards made a lost pump *survivable*; this is what makes it
@@ -1824,10 +1844,7 @@ mod tests {
             };
         });
         assert!(
-            lines
-                .iter()
-                .any(|l| l.starts_with("epics_base_rs::errlog")
-                    && l.contains("reader thread panicked")),
+            lines.iter().any(|l| l.contains("reader thread panicked")),
             "a panicked reader must reach errlog, which prints whatever the log \
              configuration is — including an RTEMS console. Captured: {lines:?}"
         );
@@ -1847,10 +1864,7 @@ mod tests {
             };
         });
         assert!(
-            lines
-                .iter()
-                .any(|l| l.starts_with("epics_base_rs::errlog")
-                    && l.contains("writer thread panicked")),
+            lines.iter().any(|l| l.contains("writer thread panicked")),
             "a panicked writer dropped whatever frames were still queued; that \
              must not be silent. Captured: {lines:?}"
         );
@@ -1867,14 +1881,16 @@ mod tests {
         let lines = lines_while(|| {
             let _guard = ReaderPumpGuard {
                 sock: Arc::new(client),
-                label: "PVA connection 127.0.0.1:0".to_string(),
+                label: "PVA connection 127.0.0.1:1".to_string(),
                 job: Some(reader_worker.run(|| {})),
             };
         });
+        // Its own label: errlog is process-wide, and a test beside this one
+        // may be announcing its own loss.
         assert!(
             !lines
                 .iter()
-                .any(|l| l.contains("was lost") || l.contains("panicked")),
+                .any(|l| l.starts_with("PVA connection 127.0.0.1:1:")),
             "an ordinary connection teardown must print nothing: {lines:?}"
         );
         drop(lease);

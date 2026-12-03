@@ -14,6 +14,11 @@ use epics_base_rs::types::EpicsValue;
 // built; the reactor comes from `#[tokio::test]` itself.
 #[tokio::test]
 async fn std_time_of_day_dtyps_extend_the_base_menus_stdsupport_dbd_18() {
+    // The menus are the process's: a test that registered asyn's devices
+    // first would put them between base's lines and std's.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db_content = r#"
 record(ai, "SEC") { field(DTYP, "Sec Past Epoch") }
 record(stringin, "STR") { field(DTYP, "Time of Day") }

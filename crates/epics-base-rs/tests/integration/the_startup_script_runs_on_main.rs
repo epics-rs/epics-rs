@@ -35,6 +35,9 @@ fn probe(into: Arc<Mutex<Vec<Names>>>) -> CommandDef {
 
 #[epics_macros_rs::epics_test]
 async fn script_and_after_ioc_running_lines_run_on_main() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let seen = Arc::new(Mutex::new(Vec::new()));
     let script = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("main_thread.cmd");
     std::fs::write(

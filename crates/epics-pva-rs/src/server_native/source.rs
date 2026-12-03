@@ -2506,7 +2506,9 @@ pub struct SourceShow {
 /// containment structural rather than a rule each call site has to remember.
 /// No call site in `server_native` wraps these callbacks itself.
 fn contain_callback_panic(what: &str, name: &[u8], f: impl FnOnce()) {
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+    if epics_base_rs::runtime::background::facility::contain(std::panic::AssertUnwindSafe(f))
+        .is_err()
+    {
         // pvxs logs and carries on (`log_err_printf(connsetup, ...)`); the
         // transition the callback was reporting has already been committed by
         // the caller, so there is nothing to roll back.

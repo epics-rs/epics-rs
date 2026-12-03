@@ -99,6 +99,7 @@ finds them; only the parameters `HscDriver` implements appear.
 | `mini:hsc1:r` / `rRB` | Right blade setpoint / readback (mm) |
 | `mini:hsc1:busy` | Done / Moving — any blade in motion |
 | `mini:hsc1:power` / `powerRB` | Drive power level 0-2 |
+| `mini:hsc1:error` / `errMsg` | Error code / message — 15 and "H/V soft limits exceeded" on a refused move, 0 and "no error" on an accepted one |
 
 ### Quad BPM
 
@@ -111,10 +112,10 @@ the position given to `simQxbpmCreate`.
 | PV | Description |
 |----|-------------|
 | `mini:bpm1:pos:x` / `pos:y` | Beam position (mm) |
-| `mini:bpm1:current:a` … `:d` | Diode currents (nA) |
-| `mini:bpm1:current:total` | Summed diode current (nA) |
+| `mini:bpm1:current:a` … `:d` | Diode currents (A) |
+| `mini:bpm1:current:total` | Summed diode current (A) |
 | `mini:bpm1:current:low` | Ok / Low — below the current limit |
-| `mini:bpm1:gain` / `gainRB` | Current range: 1 uA, 100 nA, 10 nA, 1 nA |
+| `mini:bpm1:gain` / `gainRB` | Current range: 350 nA, 700 nA, 1400 nA, 7 uA, 70 uA, 700 uA |
 | `mini:bpm1:mode` / `modeRB` | Signal mode: Single, Average, Window |
 
 ### Motors

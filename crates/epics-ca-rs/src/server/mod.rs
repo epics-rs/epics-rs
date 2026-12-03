@@ -38,7 +38,7 @@ pub mod udp;
 #[cfg(tokio_backend)]
 pub use ca_server::{AccessRightsNotifier, CaServer, CaServerBuilder};
 
-/// The name RSRV's init is registered under — C's `dbServer.name` for RSRV
+/// RSRV's name on the server list — C's `dbServer.name` for RSRV
 /// (`caservertask.c:1562`).
 pub const RSRV_SERVER: &str = "rsrv";
 
@@ -48,10 +48,10 @@ pub type RsrvSockets = ca_server::RsrvSockets;
 #[cfg(exec_backend)]
 pub type RsrvSockets = blocking_serving::BlockingRsrvSockets;
 
-/// C `rsrv_init`, RSRV's `dbServer.init`: what
-/// [`epics_base_rs::server::ioc_app::IocApplication::register_server_init`]
-/// runs under [`RSRV_SERVER`], on either backend, so a CA port this IOC
-/// cannot have fails `iocInit` and not a later line.
+/// C `rsrv_init`, RSRV's `dbServer.init`, which
+/// [`iocsh::register_ca_db_server`] lists: `iocInit` runs it on either
+/// backend, so a CA port this IOC cannot have fails `iocInit` and not a later
+/// line.
 pub async fn rsrv_init(
     args: epics_base_rs::server::ioc_app::ServerInitArgs,
 ) -> epics_base_rs::error::CaResult<RsrvSockets> {
@@ -62,30 +62,32 @@ pub async fn rsrv_init(
         .map_err(|e| epics_base_rs::error::CaError::InvalidValue(e.to_string()))
 }
 
-/// The blocking RSRV on the sockets its init bound into `servers`, or bound
-/// here for a runner given an `IocRunConfig` by hand.
+/// The sockets [`rsrv_init`] bound, for the runner to serve on. `None` when
+/// RSRV is not on the server list — never registered, or refused or ignored
+/// by `dbRegisterServer` — so it has nothing to serve: its `iocRun` work is
+/// then done, and announced so `iocInit` returns.
+pub fn take_rsrv_sockets(
+    servers: &mut epics_base_rs::server::ioc_app::InitializedServers,
+) -> Option<RsrvSockets> {
+    let sockets = servers.take::<RsrvSockets>(RSRV_SERVER);
+    if sockets.is_none() {
+        epics_base_rs::server::db_server::announce_serving(RSRV_SERVER);
+    }
+    sockets
+}
+
+/// The blocking RSRV on the sockets its init bound.
 #[cfg(exec_backend)]
 fn serve_blocking(
-    servers: &mut epics_base_rs::server::ioc_app::InitializedServers,
-    port: u16,
-    tcp_port: Option<u16>,
+    sockets: RsrvSockets,
     db: std::sync::Arc<epics_base_rs::server::database::PvDatabase>,
-    acf: epics_base_rs::server::access_security::AcfCell,
 ) -> epics_base_rs::error::CaResult<blocking_serving::BlockingCaServing> {
-    let invalid = |e: blocking_serving::ServeError| {
-        epics_base_rs::error::CaError::InvalidValue(e.to_string())
-    };
-    let sockets = match servers.take::<RsrvSockets>(RSRV_SERVER) {
-        Some(sockets) => sockets,
-        None => RsrvSockets::bind(port, tcp_port.unwrap_or(port)).map_err(invalid)?,
-    };
     blocking_serving::BlockingCaServing::serve(
         sockets,
         db,
-        acf,
         std::sync::Arc::new(ServerStats::default()),
     )
-    .map_err(invalid)
+    .map_err(|e| epics_base_rs::error::CaError::InvalidValue(e.to_string()))
 }
 /// Live-connection / byte / channel / subscription counters. Runtime-agnostic
 /// (pure atomics) and shared by the async server and the blocking driver's
@@ -113,9 +115,9 @@ pub(crate) use epics_base_rs::server::database::dbr_delivery::DeliveryStage;
 /// runner here is what removes the choice: the head that wants a CA server
 /// says so once, and gets the registrar with it.
 ///
-/// `IocApplication::run(run_ca_ioc)` still works and still registers `casr`
-/// on the INTERACTIVE shell — it is the startup shell, the one `st.cmd`
-/// executes on, that only this entry point can reach.
+/// `IocApplication::run(run_ca_ioc)` alone serves no CA: RSRV is bound and
+/// served only from the server list, which this entry point's registrar puts
+/// it on before the script runs.
 ///
 /// The `ca` link set comes with it for the same reason: C's dbCa is in every
 /// IOC, so it is the runner's to install, not each head's. It needs the CA
@@ -146,10 +148,9 @@ pub async fn run_ca_ioc_app(app: epics_base_rs::server::ioc_app::IocApplication)
 /// .await
 /// ```
 ///
-/// [`run_ca_ioc_app`] rather than `.run(run_ca_ioc)`: a head that hands this
-/// runner to `IocApplication::run` directly gets `casr` on the prompt but not
-/// on the script, because this function is dispatched after the script has
-/// already run.
+/// [`run_ca_ioc_app`] rather than `.run(run_ca_ioc)`: this runner serves only
+/// an RSRV on the server list ([`take_rsrv_sockets`]), which the registrar
+/// puts there, and runs the shell alone otherwise.
 #[cfg(tokio_backend)]
 pub async fn run_ca_ioc(mut config: IocRunConfig) -> CaResult<()> {
     // For a caller that reaches the CA server only through this runner: C's
@@ -158,14 +159,13 @@ pub async fn run_ca_ioc(mut config: IocRunConfig) -> CaResult<()> {
     // the startup script, which has already run by the time this runner is
     // dispatched; `run_ca_ioc_app` is the entry point that is early enough.
     iocsh::declare_rsrv_registrar();
-    let mut builder = CaServerBuilder::serving(
-        config.db,
-        config.acf,
-        config.autosave_config,
-        config.autosave_manager,
-    )
-    .port(config.port)
-    .bound_at_init(&mut config.servers);
+    let Some(sockets) = take_rsrv_sockets(&mut config.servers) else {
+        return config.run_shell(iocsh::ca_server_commands()).await;
+    };
+    let mut builder =
+        CaServerBuilder::serving(config.db, config.autosave_config, config.autosave_manager)
+            .port(config.port)
+            .bound(sockets);
     if let Some(tcp_port) = config.tcp_port {
         builder = builder.tcp_port(tcp_port);
     }
@@ -186,20 +186,15 @@ pub async fn run_ca_ioc(mut config: IocRunConfig) -> CaResult<()> {
 }
 
 /// [`run_ca_ioc`] on the exec backend: RSRV through
-/// [`blocking_serving::BlockingCaServing`], then the same `dbServer` join and
-/// shell the tokio `CaServer::run_with_shell` gives.
+/// [`blocking_serving::BlockingCaServing`], then the shell the tokio
+/// `CaServer::run_with_shell` gives.
 #[cfg(exec_backend)]
 pub async fn run_ca_ioc(mut config: IocRunConfig) -> CaResult<()> {
     iocsh::declare_rsrv_registrar();
-    let serving = serve_blocking(
-        &mut config.servers,
-        config.port,
-        config.tcp_port,
-        config.db.clone(),
-        config.acf.clone(),
-    )?;
-    iocsh::register_ca_db_server();
-    epics_base_rs::server::db_server::db_run_servers();
+    let Some(sockets) = take_rsrv_sockets(&mut config.servers) else {
+        return config.run_shell(iocsh::ca_server_commands()).await;
+    };
+    let serving = serve_blocking(sockets, config.db.clone())?;
     epics_base_rs::server::db_server::announce_serving(RSRV_SERVER);
     let result = config.run_shell(iocsh::ca_server_commands()).await;
     serving.shutdown();
@@ -211,8 +206,8 @@ pub async fn run_ca_ioc(mut config: IocRunConfig) -> CaResult<()> {
 /// [`blocking_serving::BlockingCaServing`] threads under `exec_backend`.
 ///
 /// For a head that serves CA beside something else in the foreground (a PVA
-/// shell, a second server). Bound, joined to `dbServer` and announced by the
-/// time [`Self::start`] returns, as C's `rsrv_run` has when `iocRun` returns.
+/// shell, a second server). Serving and announced by the time [`Self::start`]
+/// returns, as C's `rsrv_run` has when `iocRun` returns.
 pub struct RsrvServing {
     #[cfg(tokio_backend)]
     task: epics_base_rs::runtime::task::TaskHandle<CaResult<()>>,
@@ -221,28 +216,22 @@ pub struct RsrvServing {
 }
 
 impl RsrvServing {
-    /// Serve `db` on UDP `port` and TCP `tcp_port` (`None` shares `port`),
-    /// on the sockets RSRV's init bound into `servers` when it ran.
+    /// Serve `db` on the `sockets` RSRV's init bound ([`take_rsrv_sockets`]).
     pub async fn start(
         db: std::sync::Arc<epics_base_rs::server::database::PvDatabase>,
-        port: u16,
-        tcp_port: Option<u16>,
-        acf: epics_base_rs::server::access_security::AcfCell,
+        sockets: RsrvSockets,
         autosave_config: Option<(
             epics_base_rs::server::autosave::SaveSetConfig,
             epics_base_rs::server::autosave::SaveStrategy,
         )>,
         autosave_manager: Option<std::sync::Arc<epics_base_rs::server::autosave::AutosaveManager>>,
-        servers: &mut epics_base_rs::server::ioc_app::InitializedServers,
     ) -> CaResult<Self> {
         #[cfg(tokio_backend)]
         {
-            let mut builder =
-                CaServerBuilder::serving(db, acf, autosave_config, autosave_manager).port(port);
-            if let Some(tcp_port) = tcp_port {
-                builder = builder.tcp_port(tcp_port);
-            }
-            let server = builder.bound_at_init(servers).build().await?;
+            let server = CaServerBuilder::serving(db, autosave_config, autosave_manager)
+                .bound(sockets)
+                .build()
+                .await?;
             // `CaServer::run` drives `tokio::net`, so the task goes on the
             // tokio runtime this is awaited on.
             let task = tokio::runtime::Handle::try_current()
@@ -261,9 +250,7 @@ impl RsrvServing {
             // The blocking server has no autosave tail; the PVA server or the
             // IOC head runs it.
             let _ = (autosave_config, autosave_manager);
-            let serving = serve_blocking(servers, port, tcp_port, db, acf)?;
-            iocsh::register_ca_db_server();
-            epics_base_rs::server::db_server::db_run_servers();
+            let serving = serve_blocking(sockets, db)?;
             epics_base_rs::server::db_server::announce_serving(RSRV_SERVER);
             Ok(Self { serving })
         }
@@ -425,7 +412,7 @@ mod spawn_capability_guard {
         let anchors = [
             ("ca_server.rs", "pub async fn run("),
             ("tcp.rs", "fn write_notify_queue("),
-            ("blocking.rs", "fn command_drives_without_spawn("),
+            ("blocking.rs", "fn handle_client_blocking("),
             ("monitor.rs", "fn deliver_monitor_event"),
         ];
 

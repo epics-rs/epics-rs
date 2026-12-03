@@ -63,6 +63,9 @@ fn st_cmd(name: &str, lines: &[&str]) -> String {
 /// the process's table.
 #[epics_macros_rs::epics_test]
 async fn one_registration_reaches_the_script_and_the_prompt() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let calls = Arc::new(Mutex::new(Vec::new()));
     let script = st_cmd(
         "one_command_table.cmd",

@@ -138,10 +138,6 @@ impl Drop for StallRig {
         self.proxy.abort();
         let _ = self.ioc.kill();
         let _ = self.ioc.wait();
-        for var in ["EPICS_CA_NAME_SERVERS", "EPICS_CA_CONN_TMO"] {
-            // SAFETY: nextest runs each test in its own process.
-            unsafe { std::env::remove_var(var) };
-        }
     }
 }
 
@@ -228,14 +224,14 @@ impl StallRig {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        // SAFETY: nextest runs each test in its own process.
+        // SAFETY: the one test of its process, before its CA client exists.
         unsafe {
-            std::env::set_var("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{port}"));
-            std::env::set_var("EPICS_CA_ADDR_LIST", "");
-            std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-            std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+            own_process::set_in_own_process("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{port}"));
+            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
+            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+            own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
             // The echo watchdog arms after this much silence.
-            std::env::set_var("EPICS_CA_CONN_TMO", "1");
+            own_process::set_in_own_process("EPICS_CA_CONN_TMO", "1");
         }
         rig
     }
@@ -468,6 +464,9 @@ struct Back {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns the EPICS base softIoc from $EPICS_BASE; runs in --profile interop"]
 async fn a_write_right_is_held_through_an_unresponsive_window() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let granted = (true, true);
     let acf = "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\n";
     let back = after_an_unresponsive_window(acf, granted, None, |_| {}, granted).await;
@@ -477,6 +476,9 @@ async fn a_write_right_is_held_through_an_unresponsive_window() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns the EPICS base softIoc from $EPICS_BASE; runs in --profile interop"]
 async fn a_read_only_right_is_held_through_an_unresponsive_window() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let read_only = (true, false);
     let acf = "ASG(DEFAULT) {\n RULE(1, READ)\n}\n";
     let back = after_an_unresponsive_window(acf, read_only, None, |_| {}, read_only).await;
@@ -489,6 +491,9 @@ async fn a_read_only_right_is_held_through_an_unresponsive_window() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns the EPICS base softIoc from $EPICS_BASE; runs in --profile interop"]
 async fn a_rights_change_inside_an_unresponsive_window_is_applied_after_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let acf = "ASG(DEFAULT) {\n INPA(\"GW:gate\")\n RULE(1, READ)\n \
                RULE(1, WRITE) {\n  CALC(\"A=1\")\n }\n}\n";
     let (granted, read_only) = ((true, true), (true, false));
@@ -510,6 +515,9 @@ async fn a_rights_change_inside_an_unresponsive_window_is_applied_after_it() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns the EPICS base softIoc from $EPICS_BASE; runs in --profile interop"]
 async fn an_event_held_across_an_unresponsive_window_does_not_revive_the_pv() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let granted = (true, true);
     let acf = "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\n";
     let back = after_an_unresponsive_window(

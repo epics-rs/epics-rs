@@ -37,7 +37,9 @@
 //! table here, the one numbering a `FieldSlot` uses. Names are as
 //! declared; a name that is not a Rust identifier has each other
 //! character replaced by `_`, a leading digit prefixed by `_`, and a
-//! keyword suffixed by `_`.
+//! keyword suffixed by `_`. The same path names, as a type, the field's
+//! storage class (`server::record::store`), which `#[derive(EpicsRecord)]`
+//! stores a member of that name through.
 
 #![allow(clippy::all)]
 

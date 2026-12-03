@@ -1,3 +1,4 @@
+use epics_base_rs::server::record::{RecordFields, record_impl};
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -6,10 +7,11 @@ use super::dbd_generated;
 use crate::device_support::scaler_asyn::ScalerDriver;
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::database::sync_driver_wait;
+use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::{
-    CycleMarks, CyclePostMask, DeclaredFields, DelayedCallback, DelayedCallbackOutcome, FieldDesc,
-    FieldIx, FieldMetadataOverride, PostTable, ProcessAction, ProcessOutcome, Record,
-    declared_post_table, declared_set,
+    CycleMarks, CyclePostMask, DelayedCallback, DelayedCallbackOutcome, FieldDesc, FieldIx,
+    FieldMetadataOverride, PostTable, ProcessAction, ProcessOutcome, Record, declared_post_table,
+    declared_set,
 };
 use epics_base_rs::types::{EpicsValue, PvString};
 
@@ -71,6 +73,8 @@ const DELAY_CALLBACK: DelayedCallback = DelayedCallback::new(1);
 /// autocount hold.
 const AUTO_CALLBACK: DelayedCallback = DelayedCallback::new(2);
 
+#[derive(RecordFields)]
+#[record(type = "scaler", crate_path = "epics_base_rs", slots = "crate::records::dbd_generated::slots", get_else = Self::get_other_field, put_else = Self::put_other_field)]
 pub struct ScalerRecord {
     // --- Control/Status ---
     pub val: f64,
@@ -96,18 +100,25 @@ pub struct ScalerRecord {
     pub coutp: PvString,
 
     // --- Per-channel arrays (64 channels) ---
+    #[state]
     pub d: [i16; MAX_SCALER_CHANNELS],
+    #[state]
     pub g: [i16; MAX_SCALER_CHANNELS],
+    #[state]
     pub pr: [u32; MAX_SCALER_CHANNELS],
+    #[state]
     pub s: [u32; MAX_SCALER_CHANNELS],
+    #[state]
     pub nm: [PvString; MAX_SCALER_CHANNELS],
 
     /// The dset `process()` calls; `None` until device support binds one.
+    #[state]
     dset: Option<ScalerDset>,
 
     /// C devScalerAsyn `pPvt->done`: raised by the driver's done interrupt
     /// ([`DoneInterrupt`](crate::device_support::scaler_asyn::DoneInterrupt)),
     /// read and cleared by `process()`.
+    #[state]
     done: Arc<AtomicBool>,
 
     /// Channel-1 preset captured by `process()` at the start of a
@@ -118,6 +129,7 @@ pub struct ScalerRecord {
     /// alone changed PR1 (e.g. the user wrote TP and `frac(tp*freq)
     /// >= 0.5`). `process()` writes this; `run_start_count` reads it
     /// as the true pre-guard baseline for `count_start_finalize_tp`.
+    #[state]
     pub(crate) reqstart_old_pr1: u32,
 
     /// Carries C's `special()` COUTP put — and only that one.
@@ -132,6 +144,7 @@ pub struct ScalerRecord {
     /// It is NOT the record's "should COUTP fire" state: C's other COUTP put
     /// (`:463`, on the finish edge) is independent, is emitted by `process()` on
     /// its own, and both fire on a user stop. Never merge the two.
+    #[state]
     special_actions: Vec<ProcessAction>,
 
     /// The `db_post_events` calls C's `special()` made on the put now in flight,
@@ -143,6 +156,7 @@ pub struct ScalerRecord {
     /// its `after == false` pre-pass — which the framework runs on EVERY put
     /// (`field_io.rs:937`) — retires the previous put's list, and each `after`
     /// arm records exactly what C's matching case posts.
+    #[state]
     side_effect_posts: PostTable,
 
     /// The forward-link decision C makes *inside* `process()`.
@@ -156,14 +170,17 @@ pub struct ScalerRecord {
     /// there answers a different question than C asked. `process()` is
     /// the single owner: it clears this flag on entry and sets it at
     /// exactly C's `recGblFwdLink` line; the hook only reports it.
+    #[state]
     fire_fwd_link: bool,
 
     /// The `db_post_events` C's `process()` and `updateCounts()` make ahead of
     /// `monitor()`, a bit per `PROCESS_POSTS` entry: CNT (`:372`), PR1/TP
-    /// (`:425-427`), FREQ (`:430`), `Sn` (`:582`), T (`:588`). Each
+    /// (`:425-427`), FREQ (`:430`), `Sn` (`:582`), T (`:588`), and VAL
+    /// (`:478`), which C posts after it. Each
     /// carries the alarm `recGblResetAlarms` (`:764`) has not yet committed,
     /// and posts on a cycle that never reaches `monitor()` too. Set where C
     /// posts, taken by [`Record::take_process_posted_fields`].
+    #[state]
     process_posts: u128,
 }
 
@@ -251,6 +268,11 @@ fn parse_indexed_field(name: &str, prefix: &str) -> Option<usize> {
 impl ScalerRecord {
     fn mark_post(&mut self, entry: usize) {
         self.process_posts |= 1 << entry;
+    }
+
+    /// `S1..Snch`, the channels `monitor()` sweeps.
+    fn swept(&self) -> &'static [FieldIx] {
+        &SN_SET[..self.active_channels()]
     }
 
     pub fn update_time(&mut self) {
@@ -581,36 +603,19 @@ impl ScalerRecord {
 /// read: they are read from `special()` and the cycle hooks with the record
 /// locked.
 ///
-/// `SN_FIELD_NAMES` — `S1..S64`, sliced to `nch` by
-/// [`ScalerRecord::log_swept_fields`]: C `monitor()` sweeps `S1..Snch` with a
-/// literal `DBE_LOG` on every idle process (`scalerRecord.c:770-772`).
+/// `SN_FIELD_NAMES` — `S1..S64`, sliced to `nch` by `monitor()`, which sweeps
+/// `S1..Snch` with a literal `DBE_LOG` on every idle process
+/// (`scalerRecord.c:770-772`).
 ///
 /// `DG_POSTS_BY_CHANNEL` — `Dn`/`Gn`, C's `special()` posts when a `PRn` write
 /// forces the channel on (`:702-706`); `PR_POSTS_BY_CHANNEL` — `PRn`, posted
 /// when a `Gn` write defaults it to 1000 (`:717-719`).
 ///
-/// `VALUE_ONLY_FIELDS` — every scaler post outside the idle `monitor()` sweep
-/// carries a literal `DBE_VALUE` in C: the process/updateCounts posts
-/// (:316/322/329/334/372/425/427/430/478/530/582/588) and the `special()` posts
-/// (:673-676 PR1/D1/G1, :682-687 TP/D1/G1, :692 TP, :705-706 Dn/Gn, :719 PRn).
-/// `DBE_LOG` appears ONLY in the sweep (:771). Returning a field from
-/// [`ScalerRecord::value_only_change_fields`] makes the framework strip the
-/// LOG bit from its change post and its `special()` post, so a `DBE_LOG`-only
-/// subscriber sees `Sn` on the sweep alone and never `PRn`/`Gn`/`Dn`. The six
-/// fixed names (`PR1` among them: process posts it at :425/:427 whatever `nch`
-/// is), then one group per channel, so the first `nch` channels are a prefix.
-///
-/// `PROCESS_POSTED_FIELDS` — the fields a process cycle's epilogue may post,
-/// [`ScalerRecord::process_posted_fields`]: `VAL` (:478) and the `S1..Snch`
-/// `monitor()` sweep (:771). Every other process post precedes `monitor()` and
-/// is a mark in `PROCESS_POSTS`, but the autocount's FREQ (:530), which follows
-/// the epilogue and is a `PostAfterEpilogue` action. C writes `D1..Dnch` in process (:413-414,
-/// :525-526) and posts none of them, and posts `Gn`/`PRn`(n>1) only from
-/// `special()`. Sliced to `nch`, as C's post loops are bounded by `nch`.
-///
-/// `PROCESS_POSTS` — C's posts ahead of `monitor()`, each a literal
+/// `PROCESS_POSTS` — C's posts from a process cycle, each a literal
 /// `DBE_VALUE`, in C's order, which is the order the take posts them in: CNT
-/// (:372), PR1 (:425), TP (:427), FREQ (:430), `S1..S64` (:582), T (:588).
+/// (:372), PR1 (:425), TP (:427), FREQ (:430), `S1..S64` (:582), T (:588),
+/// VAL (:478). The autocount's FREQ (:530), which follows the epilogue, is a
+/// `PostAfterEpilogue` action instead.
 macro_rules! channel_tables {
     ($first:literal $($n:literal)*) => {
         static SN_FIELD_NAMES: [&str; MAX_SCALER_CHANNELS] =
@@ -621,20 +626,12 @@ macro_rules! channel_tables {
         ];
         static PR_POSTS_NAMED: [[(&str, CyclePostMask); 1]; MAX_SCALER_CHANNELS] =
             [[(concat!("PR", $first), CyclePostMask::Value)] $(, [(concat!("PR", $n), CyclePostMask::Value)])*];
-        static VALUE_ONLY_FIELDS: [&str; 6 + 4 * MAX_SCALER_CHANNELS - 1] = [
-            "CNT", "T", "VAL", "PR1", "TP", "FREQ",
-            concat!("S", $first), concat!("D", $first), concat!("G", $first)
-            $(, concat!("S", $n), concat!("PR", $n), concat!("D", $n), concat!("G", $n))*
-        ];
-        static PROCESS_POSTED_FIELDS: [&str; 1 + MAX_SCALER_CHANNELS] = [
-            "VAL", concat!("S", $first) $(, concat!("S", $n))*
-        ];
-        static PROCESS_POSTS_NAMED: [(&str, CyclePostMask); POST_T + 1] = [
+        static PROCESS_POSTS_NAMED: [(&str, CyclePostMask); POST_VAL + 1] = [
             ("CNT", CyclePostMask::Value), ("PR1", CyclePostMask::Value),
             ("TP", CyclePostMask::Value), ("FREQ", CyclePostMask::Value),
             (concat!("S", $first), CyclePostMask::Value)
             $(, (concat!("S", $n), CyclePostMask::Value))*,
-            ("T", CyclePostMask::Value)
+            ("T", CyclePostMask::Value), ("VAL", CyclePostMask::Value)
         ];
     };
 }
@@ -644,13 +641,12 @@ const POST_TP: usize = 2;
 const POST_FREQ: usize = 3;
 const POST_S1: usize = 4;
 const POST_T: usize = POST_S1 + MAX_SCALER_CHANNELS;
+const POST_VAL: usize = POST_T + 1;
 
 /// The tables a post or a declared-field set reads, resolved at compile time.
 static SN_SET: [FieldIx; MAX_SCALER_CHANNELS] =
     declared_set(dbd_generated::SCALER_FIELDS, SN_FIELD_NAMES);
-static PROCESS_POSTED_SET: [FieldIx; 1 + MAX_SCALER_CHANNELS] =
-    declared_set(dbd_generated::SCALER_FIELDS, PROCESS_POSTED_FIELDS);
-static PROCESS_POSTS: [(FieldIx, CyclePostMask); POST_T + 1] =
+static PROCESS_POSTS: [(FieldIx, CyclePostMask); POST_VAL + 1] =
     declared_post_table(dbd_generated::SCALER_FIELDS, PROCESS_POSTS_NAMED);
 static DG_POSTS_BY_CHANNEL: [[(FieldIx, CyclePostMask); 2]; MAX_SCALER_CHANNELS] = {
     let mut t = [[(FieldIx::UNDECLARED, CyclePostMask::Value); 2]; MAX_SCALER_CHANNELS];
@@ -705,6 +701,94 @@ fn cycle_outcome(emit: bool, actions: Vec<ProcessAction>) -> ProcessOutcome {
     }
 }
 
+impl ScalerRecord {
+    /// The fields no member stores.
+    #[inline(always)]
+    fn get_other_field(&self, name: &str) -> Option<EpicsValue> {
+        if let Some(i) = parse_indexed_field(name, "NM") {
+            return Some(EpicsValue::String(self.nm[i].clone()));
+        }
+        if let Some(i) = parse_indexed_field(name, "PR") {
+            // PR1..PR64 are DBF_ULONG (scalerRecord.dbd:945-1323).
+            return Some(EpicsValue::ULong(self.pr[i]));
+        }
+        if let Some(i) = parse_indexed_field(name, "S") {
+            // S1..S64 are DBF_ULONG (scalerRecord.dbd:1334-1649).
+            return Some(EpicsValue::ULong(self.s[i]));
+        }
+        if let Some(i) = parse_indexed_field(name, "G") {
+            return Some(EpicsValue::Short(self.g[i]));
+        }
+        if let Some(i) = parse_indexed_field(name, "D") {
+            return Some(EpicsValue::Short(self.d[i]));
+        }
+        None
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn put_other_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        if let Some(i) = parse_indexed_field(name, "NM") {
+            match value {
+                EpicsValue::String(v) => {
+                    self.nm[i] = v;
+                    Ok(())
+                }
+                _ => Err(CaError::TypeMismatch(name.into())),
+            }
+        } else if let Some(i) = parse_indexed_field(name, "PR") {
+            // PR1..PR64 are DBF_ULONG (scalerRecord.dbd:945-1323):
+            // accept the native ULong and tolerate the legacy signed
+            // Long carrier (the reinterpret preserves the bit pattern).
+            match value {
+                EpicsValue::ULong(v) => {
+                    self.pr[i] = v;
+                    Ok(())
+                }
+                EpicsValue::Long(v) => {
+                    self.pr[i] = v as u32;
+                    Ok(())
+                }
+                _ => Err(CaError::TypeMismatch(name.into())),
+            }
+        } else if let Some(i) = parse_indexed_field(name, "G") {
+            match value {
+                EpicsValue::Short(v) => {
+                    self.g[i] = v;
+                    Ok(())
+                }
+                _ => Err(CaError::TypeMismatch(name.into())),
+            }
+        } else if let Some(i) = parse_indexed_field(name, "D") {
+            match value {
+                EpicsValue::Short(v) => {
+                    self.d[i] = v;
+                    Ok(())
+                }
+                _ => Err(CaError::TypeMismatch(name.into())),
+            }
+        } else if let Some(i) = parse_indexed_field(name, "S") {
+            // S1..S64 are DBF_ULONG (scalerRecord.dbd:1334-1649):
+            // accept the native ULong and tolerate the legacy signed
+            // Long carrier.
+            match value {
+                EpicsValue::ULong(v) => {
+                    self.s[i] = v;
+                    Ok(())
+                }
+                EpicsValue::Long(v) => {
+                    self.s[i] = v as u32;
+                    Ok(())
+                }
+                _ => Err(CaError::TypeMismatch(name.into())),
+            }
+        } else {
+            Err(CaError::FieldNotFound(name.into()))
+        }
+    }
+}
+
+#[record_impl(crate_path = "epics_base_rs")]
 impl Record for ScalerRecord {
     fn record_type(&self) -> &'static str {
         "scaler"
@@ -857,6 +941,7 @@ impl Record for ScalerRecord {
         if emit && self.pcnt == 0 && self.us == USER_STATE_IDLE {
             if prev_scaler_state == SCALER_STATE_COUNTING {
                 self.val = self.t;
+                self.mark_post(POST_VAL);
             }
             self.fire_fwd_link = true;
         }
@@ -1081,262 +1166,6 @@ impl Record for ScalerRecord {
         self.fire_fwd_link
     }
 
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => return Some(EpicsValue::Double(self.val)),
-            "FREQ" => return Some(EpicsValue::Double(self.freq)),
-            "CNT" => return Some(EpicsValue::Short(self.cnt)),
-            "PCNT" => return Some(EpicsValue::Short(self.pcnt)),
-            "SS" => return Some(EpicsValue::Short(self.ss)),
-            "US" => return Some(EpicsValue::Short(self.us)),
-            "CONT" => return Some(EpicsValue::Short(self.cont)),
-            "RATE" => return Some(EpicsValue::Float(self.rate)),
-            "RAT1" => return Some(EpicsValue::Float(self.rat1)),
-            "DLY" => return Some(EpicsValue::Float(self.dly)),
-            "DLY1" => return Some(EpicsValue::Float(self.dly1)),
-            "NCH" => return Some(EpicsValue::Short(self.nch)),
-            "TP" => return Some(EpicsValue::Double(self.tp)),
-            "TP1" => return Some(EpicsValue::Double(self.tp1)),
-            "T" => return Some(EpicsValue::Double(self.t)),
-            "VERS" => return Some(EpicsValue::Float(self.vers)),
-            "PREC" => return Some(EpicsValue::Short(self.prec)),
-            "EGU" => return Some(EpicsValue::String(self.egu.clone())),
-            "OUT" => return Some(EpicsValue::String(self.out.clone())),
-            "COUT" => return Some(EpicsValue::String(self.cout.clone())),
-            "COUTP" => return Some(EpicsValue::String(self.coutp.clone())),
-            _ => {}
-        }
-        if let Some(i) = parse_indexed_field(name, "NM") {
-            return Some(EpicsValue::String(self.nm[i].clone()));
-        }
-        if let Some(i) = parse_indexed_field(name, "PR") {
-            // PR1..PR64 are DBF_ULONG (scalerRecord.dbd:945-1323).
-            return Some(EpicsValue::ULong(self.pr[i]));
-        }
-        if let Some(i) = parse_indexed_field(name, "S") {
-            // S1..S64 are DBF_ULONG (scalerRecord.dbd:1334-1649).
-            return Some(EpicsValue::ULong(self.s[i]));
-        }
-        if let Some(i) = parse_indexed_field(name, "G") {
-            return Some(EpicsValue::Short(self.g[i]));
-        }
-        if let Some(i) = parse_indexed_field(name, "D") {
-            return Some(EpicsValue::Short(self.d[i]));
-        }
-        None
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.val = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "FREQ" => match value {
-                EpicsValue::Double(v) => {
-                    self.freq = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "CNT" => match value {
-                EpicsValue::Short(v) => {
-                    self.cnt = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "CONT" => match value {
-                EpicsValue::Short(v) => {
-                    self.cont = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "RATE" => match value {
-                EpicsValue::Float(v) => {
-                    self.rate = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "RAT1" => match value {
-                EpicsValue::Float(v) => {
-                    self.rat1 = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DLY" => match value {
-                EpicsValue::Float(v) => {
-                    self.dly = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DLY1" => match value {
-                EpicsValue::Float(v) => {
-                    self.dly1 = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "TP" => match value {
-                EpicsValue::Double(v) => {
-                    self.tp = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "TP1" => match value {
-                EpicsValue::Double(v) => {
-                    self.tp1 = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "PREC" => match value {
-                EpicsValue::Short(v) => {
-                    self.prec = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "EGU" => match value {
-                EpicsValue::String(v) => {
-                    self.egu = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OUT" => match value {
-                EpicsValue::String(v) => {
-                    self.out = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "COUT" => match value {
-                EpicsValue::String(v) => {
-                    self.cout = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "COUTP" => match value {
-                EpicsValue::String(v) => {
-                    self.coutp = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "PCNT" => match value {
-                EpicsValue::Short(v) => {
-                    self.pcnt = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SS" => match value {
-                EpicsValue::Short(v) => {
-                    self.ss = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "US" => match value {
-                EpicsValue::Short(v) => {
-                    self.us = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "NCH" => match value {
-                EpicsValue::Short(v) => {
-                    self.nch = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "T" => match value {
-                EpicsValue::Double(v) => {
-                    self.t = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "VERS" => match value {
-                EpicsValue::Float(v) => {
-                    self.vers = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            _ => {
-                if let Some(i) = parse_indexed_field(name, "NM") {
-                    match value {
-                        EpicsValue::String(v) => {
-                            self.nm[i] = v;
-                            Ok(())
-                        }
-                        _ => Err(CaError::TypeMismatch(name.into())),
-                    }
-                } else if let Some(i) = parse_indexed_field(name, "PR") {
-                    // PR1..PR64 are DBF_ULONG (scalerRecord.dbd:945-1323):
-                    // accept the native ULong and tolerate the legacy signed
-                    // Long carrier (the reinterpret preserves the bit pattern).
-                    match value {
-                        EpicsValue::ULong(v) => {
-                            self.pr[i] = v;
-                            Ok(())
-                        }
-                        EpicsValue::Long(v) => {
-                            self.pr[i] = v as u32;
-                            Ok(())
-                        }
-                        _ => Err(CaError::TypeMismatch(name.into())),
-                    }
-                } else if let Some(i) = parse_indexed_field(name, "G") {
-                    match value {
-                        EpicsValue::Short(v) => {
-                            self.g[i] = v;
-                            Ok(())
-                        }
-                        _ => Err(CaError::TypeMismatch(name.into())),
-                    }
-                } else if let Some(i) = parse_indexed_field(name, "D") {
-                    match value {
-                        EpicsValue::Short(v) => {
-                            self.d[i] = v;
-                            Ok(())
-                        }
-                        _ => Err(CaError::TypeMismatch(name.into())),
-                    }
-                } else if let Some(i) = parse_indexed_field(name, "S") {
-                    // S1..S64 are DBF_ULONG (scalerRecord.dbd:1334-1649):
-                    // accept the native ULong and tolerate the legacy signed
-                    // Long carrier.
-                    match value {
-                        EpicsValue::ULong(v) => {
-                            self.s[i] = v;
-                            Ok(())
-                        }
-                        EpicsValue::Long(v) => {
-                            self.s[i] = v as u32;
-                            Ok(())
-                        }
-                        _ => Err(CaError::TypeMismatch(name.into())),
-                    }
-                } else {
-                    Err(CaError::FieldNotFound(name.into()))
-                }
-            }
-        }
-    }
-
     fn declared_fields(&self) -> &'static [FieldDesc] {
         dbd_generated::SCALER_FIELDS
     }
@@ -1349,77 +1178,25 @@ impl Record for ScalerRecord {
         dbd_generated::SCALER_NOACCESS
     }
 
-    /// C `scalerRecord.c:471,770-772`: `monitor()` re-posts every active
-    /// channel `S1..Snch` with a literal `DBE_LOG` regardless of change — so
-    /// an archiver `camonitor SCALER:Sn` receives an event on every idle scan,
-    /// even when the count is unchanged. Only a cycle `process()` completed
-    /// (`ss` IDLE at `:470`) reaches the framework's `monitor()`; re-reading
-    /// `ss` here would see the auto-count block's re-arm (`:534`) instead.
+    /// C `monitor()` (`scalerRecord.c:758-774`), run only on a cycle that
+    /// leaves `ss` IDLE (`:470-471`): every active channel `S1..Snch`, changed
+    /// or not, with a literal `DBE_LOG`. On the count-completion cycle that is
+    /// the second post of an `Sn` `updateCounts()` already posted with
+    /// `DBE_VALUE` (`:582`).
     ///
-    /// The sweep is INDEPENDENT of the change post, and the
-    /// count-completion cycle is where that matters: the done-interrupt
-    /// sets `ss = IDLE` (`:367`), `updateCounts()` posts each changed `Sn`
-    /// with `DBE_VALUE` (`:582`), and `monitor()` then posts the SAME `Sn`
-    /// with `DBE_LOG` (`:771`). Both events fire on that one cycle, so the
-    /// framework emits the sweep post in addition to the change post — the
-    /// final counts are the only `Sn` value a `DBE_LOG`-only archiver ever
-    /// cares about.
-    ///
-    /// The framework posts this sweep with `DBE_LOG | <alarm-transition bits>`.
-    /// DEVIATION from C, deliberate — CBUG-B19: C's `monitor()` computes
-    /// `monitor_mask = recGblResetAlarms(pscal)` (`:764`), ORs `DBE_VALUE|DBE_LOG`
-    /// into it (`:766`), and then posts with a literal `DBE_LOG` (`:771`) —
-    /// `monitor_mask` is never read, so the alarm bit is dropped and a client
+    /// DEVIATION from C, deliberate — CBUG-B19: C computes `monitor_mask =
+    /// recGblResetAlarms(pscal)` (`:764`) and never reads it, so a client
     /// subscribed to `Sn` with `DBE_ALARM` receives nothing on a severity
-    /// transition.
-    fn log_swept_fields(&self) -> DeclaredFields {
-        &SN_SET[..self.active_channels()]
-    }
-
-    /// Every C scaler post outside the idle `monitor()` sweep is a literal
-    /// `DBE_VALUE` — see `VALUE_ONLY_FIELDS`, which lists them. The framework
-    /// strips the LOG bit from the change post (and from `VAL`'s deadband
-    /// post) of every field returned here, so a
-    /// `DBE_LOG`-only subscriber sees `Sn` on the idle sweep alone and never
-    /// sees `PRn`/`Gn`/`Dn`, matching C.
-    fn value_only_change_fields(&self) -> &'static [&'static str] {
-        // Channel 1's group is three long: its PR1 is in the fixed head.
-        let nch = self.active_channels();
-        &VALUE_ONLY_FIELDS[..6 + 4 * nch - nch.min(1)]
-    }
-
-    /// C's scaler posts a FIXED list from a process cycle (see
-    /// `PROCESS_POSTED_FIELDS`) and leaves every other field it wrote silent.
-    /// Declaring that list closes the spurious-event family the framework's
-    /// generic "post whatever changed" rule opened:
-    ///
-    /// * `D1..Dnch` — `process()` copies the gates into them on every count
-    ///   start (`scalerRecord.c:413-414`, `:525-526`) and posts NOTHING; C's
-    ///   only `Dn` posts are in `special()` (`:675`, `:685`, `:705`). The port
-    ///   change-detected the copy and fired a `Dn` monitor C never sends.
-    ///
-    /// `G1..Gnch` and `PR2..PRnch` stay outside the set for the same C reason —
-    /// `process()` posts no `Gn` at all, and `PRn` only for n = 1 — NOT to
-    /// compensate for a framework defect: the put-time double post (R11-C10,
-    /// `last_posted` not advanced by the put's own post) is fixed at the
-    /// framework, in `RecordInstance::notify_field_with_origin`.
-    ///
-    /// `PR1`, `TP`, `FREQ`, `T` and `CNT` stay outside it too: C posts them
-    /// ahead of `monitor()`, which `PROCESS_POSTS` marks where C posts, or
-    /// after the epilogue (FREQ `:530`), which `dset_start_autocount` hands
-    /// the framework as a `PostAfterEpilogue` action.
-    fn process_posted_fields(&self) -> Option<DeclaredFields> {
-        Some(&PROCESS_POSTED_SET[..1 + self.active_channels()])
+    /// transition; the port posts the sweep with `DBE_LOG` and the alarm bit.
+    fn monitor(&mut self, m: &mut epics_base_rs::server::record::Monitor<'_>) {
+        let mask = m.alarm_mask() | EventMask::LOG;
+        for &ix in self.swept() {
+            m.post_ix(ix, mask);
+        }
     }
 
     fn take_process_posted_fields(&mut self) -> CycleMarks {
         CycleMarks::of(&PROCESS_POSTS, std::mem::take(&mut self.process_posts))
-    }
-
-    /// `Sn` stays in `PROCESS_POSTED_FIELDS` for the `monitor()` sweep alone:
-    /// its `DBE_VALUE` post is the `:582` mark, never change detection.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &SN_FIELD_NAMES[..self.active_channels()]
     }
 
     /// The `db_post_events` calls C's `special()` makes inline, for the put that
@@ -1559,27 +1336,13 @@ mod menu_choice_tests {
 
 #[cfg(test)]
 mod channel_table_tests {
-    use super::{
-        FieldIx, MAX_SCALER_CHANNELS, PROCESS_POSTED_FIELDS, SCALER_STATE_IDLE, ScalerRecord,
-        dbd_generated,
-    };
-    use epics_base_rs::server::record::{Record, field_at};
-    use std::collections::BTreeSet;
+    use super::{MAX_SCALER_CHANNELS, SCALER_STATE_IDLE, ScalerRecord, dbd_generated};
+    use epics_base_rs::server::record::field_at;
 
-    /// Each `nch` slice holds exactly its channels' names: the empty record,
-    /// channel 1 (whose PR1 sits in the fixed head), and every count up to the
-    /// table's end. The process-posted head is read from the table itself:
-    /// which fixed names it holds is the table's decision, not this test's.
+    /// The sweep holds exactly the active channels, in order, for the empty
+    /// record and every count up to the table's end.
     #[test]
-    fn sliced_tables_hold_exactly_the_active_channels() {
-        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
-        let head = PROCESS_POSTED_FIELDS.len() - MAX_SCALER_CHANNELS;
-        let all_sn: Vec<String> = (1..=MAX_SCALER_CHANNELS).map(|i| format!("S{i}")).collect();
-        assert_eq!(
-            PROCESS_POSTED_FIELDS[head..],
-            all_sn,
-            "the channels follow the head"
-        );
+    fn sweep_holds_exactly_the_active_channels() {
         for nch in 0..=MAX_SCALER_CHANNELS {
             let rec = ScalerRecord {
                 nch: nch as i16,
@@ -1587,31 +1350,17 @@ mod channel_table_tests {
                 ..Default::default()
             };
             let sn: Vec<String> = (1..=nch).map(|i| format!("S{i}")).collect();
-            let mut value_only = set(&["CNT", "T", "VAL", "PR1", "TP", "FREQ"]);
-            let mut posted = set(&PROCESS_POSTED_FIELDS[..head]);
-            for i in 1..=nch {
-                value_only.extend([
-                    format!("S{i}"),
-                    format!("PR{i}"),
-                    format!("D{i}"),
-                    format!("G{i}"),
-                ]);
-                posted.insert(format!("S{i}"));
-            }
-            let names = |set: &[FieldIx]| {
-                set.iter()
-                    .map(|&ix| field_at(dbd_generated::SCALER_FIELDS, ix).unwrap().name)
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(names(rec.log_swept_fields()), sn, "nch {nch}");
-            let got = rec.value_only_change_fields();
-            assert_eq!(
-                (got.len(), set(got)),
-                (value_only.len(), value_only),
-                "nch {nch}"
-            );
-            let got = names(rec.process_posted_fields().unwrap());
-            assert_eq!((got.len(), set(&got)), (posted.len(), posted), "nch {nch}");
+            let got: Vec<&str> = rec
+                .swept()
+                .iter()
+                .map(|&ix| field_at(dbd_generated::SCALER_FIELDS, ix).unwrap().name)
+                .collect();
+            assert_eq!(got, sn, "nch {nch}");
         }
+        let rec = ScalerRecord {
+            nch: MAX_SCALER_CHANNELS as i16 + 5,
+            ..Default::default()
+        };
+        assert_eq!(rec.swept().len(), MAX_SCALER_CHANNELS, "nch clamps");
     }
 }

@@ -14,6 +14,9 @@ use epics_base_rs::types::EpicsValue;
 
 #[test]
 fn a_bare_shell_ioc_init_refuses_an_io_intr_record_without_a_hook() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut errlog = ErrlogCapture::start();
     let mut said = || {
         errlog

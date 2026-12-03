@@ -71,8 +71,8 @@ pub struct CaServerBuilder {
     /// "trust the username string" behaviour.
     #[cfg(feature = "cap-tokens")]
     cap_token_verifier: Option<Arc<crate::cap_token::TokenVerifier>>,
-    /// Sockets `iocInit` already bound ([`Self::bound_at_init`]); `None`
-    /// binds in [`Self::build`].
+    /// Sockets `iocInit` already bound ([`Self::bound`]); `None` binds in
+    /// [`Self::build`].
     bound: Option<RsrvSockets>,
 }
 
@@ -109,7 +109,6 @@ impl RsrvSockets {
 /// route again.
 struct AdoptedDatabase {
     db: Arc<PvDatabase>,
-    acf: epics_base_rs::server::access_security::AcfCell,
     autosave_config: Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
     autosave_manager: Option<Arc<autosave::AutosaveManager>>,
 }
@@ -144,13 +143,11 @@ impl CaServerBuilder {
         }
     }
 
-    /// Serve on the sockets `iocInit` bound, when RSRV's init ran; the
-    /// port settings are then the ones it bound with.
-    pub fn bound_at_init(
-        mut self,
-        servers: &mut epics_base_rs::server::ioc_app::InitializedServers,
-    ) -> Self {
-        self.bound = servers.take::<RsrvSockets>(crate::server::RSRV_SERVER);
+    /// Serve on the sockets RSRV's init bound at `iocInit`
+    /// ([`take_rsrv_sockets`](crate::server::take_rsrv_sockets)); the port
+    /// settings are then the ones it bound with.
+    pub fn bound(mut self, sockets: RsrvSockets) -> Self {
+        self.bound = Some(sockets);
         self
     }
 
@@ -356,19 +353,17 @@ impl CaServerBuilder {
             .expect("CaServerBuilder::build is awaited on a runtime");
         // The one place a database becomes a served database, whichever
         // side it came from.
-        let (db, acf, autosave_config, autosave_manager) = match self.served {
+        let (db, autosave_config, autosave_manager) = match self.served {
             None => {
                 let (db, autosave_config) = self.ioc.build_served().await?;
-                let acf =
-                    epics_base_rs::server::access_security::new_acf_cell_watching(self.acf, &db);
-                (db, acf, autosave_config, None)
+                epics_base_rs::server::access_security::serve_acf(&db, self.acf);
+                (db, autosave_config, None)
             }
             Some(AdoptedDatabase {
                 db,
-                acf,
                 autosave_config,
                 autosave_manager,
-            }) => (db, acf, autosave_config, autosave_manager),
+            }) => (db, autosave_config, autosave_manager),
         };
         #[cfg(feature = "experimental-rust-tls")]
         let tls = self.tls.and_then(|t| match t {
@@ -397,7 +392,6 @@ impl CaServerBuilder {
             tcp,
             udp,
             stats: Arc::new(ServerStats::default()),
-            acf,
             acf_source_path: std::sync::Mutex::new(self.acf_path),
             acf_reload_tx,
             autosave_config,
@@ -448,22 +442,20 @@ impl CaServerBuilder {
     /// A builder that serves a database someone else already built —
     /// `IocApplication`'s, after its startup script and its `iocInit`.
     ///
-    /// The `acf` cell is ADOPTED, not re-created, so this server, the
-    /// sibling PVA/QSRV servers and the iocsh `asInit` command all gate on
-    /// one cell. The database-building methods (`pv`, `record`, `db_file`,
+    /// It enforces `db`'s own policy cell ([`PvDatabase::acf`]), so this
+    /// server, the sibling PVA/QSRV servers and the iocsh `asInit` command
+    /// all gate on one cell. The database-building methods (`pv`, `record`, `db_file`,
     /// `register_*`) belong to [`Self::new`]'s route and do nothing here;
     /// every SERVER-side option — port, TLS, mDNS, DNS-UPDATE, audit,
     /// introspection, drain — applies to both.
     pub fn serving(
         db: Arc<PvDatabase>,
-        acf: epics_base_rs::server::access_security::AcfCell,
         autosave_config: Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
         autosave_manager: Option<Arc<autosave::AutosaveManager>>,
     ) -> Self {
         Self {
             served: Some(AdoptedDatabase {
                 db,
-                acf,
                 autosave_config,
                 autosave_manager,
             }),
@@ -570,11 +562,6 @@ pub struct CaServer {
     /// `start()` that subscribes to `conn_events`. Surfaced via
     /// [`Self::stats`] and the `casr` iocsh command.
     stats: Arc<ServerStats>,
-    /// Active access security configuration. A lock-free snapshot cell so
-    /// `reload_acf` can swap it without restarting the server: an access
-    /// check takes an `Arc` of the policy and never blocks, and a reload
-    /// publishes a new one without waiting for in-flight checks.
-    acf: epics_base_rs::server::access_security::AcfCell,
     /// Path the ACF was originally loaded from, retained so the no-arg
     /// `reload_acf()` knows which file to re-read. None when the server
     /// was built via the in-memory `acf(config)` setter.
@@ -672,11 +659,9 @@ impl CaServer {
     /// TCP override (`EPICS_CAS_SERVER_PORT`); pass `None` to share the
     /// UDP discovery port with the TCP listener.
     ///
-    /// `acf` is the IOC's live policy cell, ADOPTED rather than
-    /// re-created: the runner passes `IocRunConfig.acf` so this server,
-    /// the sibling PVA/QSRV servers, and the iocsh `asInit` command all
-    /// gate on one cell. A standalone caller creates its own with
-    /// [`epics_base_rs::server::access_security::new_acf_cell`].
+    /// It enforces `db`'s policy cell ([`PvDatabase::acf`]), so this
+    /// server, the sibling PVA/QSRV servers, and the iocsh `asInit` command
+    /// all gate on one cell.
     ///
     /// Binds the TCP and UDP sockets, because it IS
     /// [`CaServerBuilder::build`] — the returned server is already
@@ -691,12 +676,11 @@ impl CaServer {
         db: Arc<PvDatabase>,
         port: u16,
         tcp_port: Option<u16>,
-        acf: epics_base_rs::server::access_security::AcfCell,
         autosave_config: Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
         autosave_manager: Option<Arc<autosave::AutosaveManager>>,
     ) -> CaResult<Self> {
         let mut builder =
-            CaServerBuilder::serving(db, acf, autosave_config, autosave_manager).port(port);
+            CaServerBuilder::serving(db, autosave_config, autosave_manager).port(port);
         if let Some(tcp_port) = tcp_port {
             builder = builder.tcp_port(tcp_port);
         }
@@ -744,7 +728,7 @@ impl CaServer {
     /// Re-read ACF from an arbitrary path. Use this when the source has
     /// moved or when the server was originally configured in-memory.
     pub async fn reload_acf_from(&self, path: &str) -> CaResult<()> {
-        Self::reload_acf_inner(path, &self.acf, &self.acf_reload_tx).await?;
+        Self::reload_acf_inner(path, self.db.acf(), &self.acf_reload_tx).await?;
         if let Ok(mut p) = self.acf_source_path.lock() {
             *p = Some(path.to_string());
         }
@@ -961,7 +945,6 @@ impl CaServer {
         F: FnOnce(&iocsh::IocShell) + Send + 'static,
     {
         let db = self.db.clone();
-        let acf = self.acf.clone();
         let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
 
         let server = Arc::new(self);
@@ -1025,9 +1008,9 @@ impl CaServer {
         // C runs `iocsh()` on the thread `epicsThreadInit` listed as `_main_`
         // (`osdThread.c:406-412`), after whatever `main` ran there first.
         let shell_result = match epics_base_rs::runtime::task::run_on_main_thread(move || {
-            // The shell administers this server's live policy cell so an
-            // interactive `asInit` is a real ACF (re)load, not a dead-end.
-            let shell = iocsh::IocShell::new_with_acf(db, bridge, acf);
+            // The shell administers the policy cell this server enforces,
+            // `db`'s, so an interactive `asInit` is a real ACF (re)load.
+            let shell = iocsh::IocShell::new(db, bridge);
             for cmd in ca_cmds {
                 shell.register(cmd);
             }
@@ -1142,7 +1125,6 @@ impl CaServer {
 
         let db_udp = self.db.clone();
         let db_tcp = self.db.clone();
-        let acf = self.acf.clone();
         // Sockets were bound at construction (`bind_sockets`), so the
         // TCP port is already final — no start-up handshake back from
         // the listener task, and nothing downstream (beacon, SEARCH
@@ -1230,7 +1212,6 @@ impl CaServer {
                 tcp::run_tcp_listener(
                     db_tcp,
                     bound_tcp,
-                    acf,
                     acf_reload_tx,
                     conn_events,
                     audit_for_tcp,
@@ -1247,7 +1228,6 @@ impl CaServer {
                 tcp::run_tcp_listener(
                     db_tcp,
                     bound_tcp,
-                    acf,
                     acf_reload_tx,
                     conn_events,
                     audit_for_tcp,
@@ -1281,7 +1261,7 @@ impl CaServer {
                 .map(epics_base_rs::runtime::task::Period::from_secs);
             let path = self.acf_source_path();
             if let (Some(period), Some(path)) = (period, path) {
-                let acf = self.acf.clone();
+                let acf = self.db.acf().clone();
                 let reload_tx = self.acf_reload_tx.clone();
                 Some(reactor.spawn(async move {
                     let mut tick = epics_base_rs::runtime::task::interval(period);
@@ -1448,7 +1428,7 @@ impl CaServer {
             let state = state.with_drain(drain.clone());
             let state = state.with_reload_acf(Self::reload_acf_hook(
                 self.acf_source_path(),
-                self.acf.clone(),
+                self.db.acf().clone(),
                 self.acf_reload_tx.clone(),
                 reactor.clone(),
             ));
@@ -1689,7 +1669,7 @@ mod reload_acf_hook_tests {
             r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#,
         )
         .unwrap();
-        let acf = epics_base_rs::server::access_security::new_acf_cell_watching(None, &db);
+        let acf = epics_base_rs::server::access_security::serve_acf(&db, None);
         let (reload_tx, mut refreshed) = tokio::sync::broadcast::channel(4);
         let hook = CaServer::reload_acf_hook(
             Some(path.to_string_lossy().into()),
@@ -1734,7 +1714,7 @@ mod reload_acf_hook_tests {
             r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#,
         )
         .unwrap();
-        let acf = epics_base_rs::server::access_security::new_acf_cell_watching(None, &db);
+        let acf = epics_base_rs::server::access_security::serve_acf(&db, None);
         let (reload_tx, _refreshed) = tokio::sync::broadcast::channel(4);
         let (locked, held) = std::sync::mpsc::channel();
         let rec = db.get_record("rv").unwrap();
@@ -1768,16 +1748,9 @@ mod access_notifier_tests {
 
     async fn empty_server() -> CaServer {
         let db = Arc::new(PvDatabase::new());
-        CaServer::from_parts(
-            db,
-            0,
-            None,
-            epics_base_rs::server::access_security::new_acf_cell(None),
-            None,
-            None,
-        )
-        .await
-        .expect("bind ephemeral server")
+        CaServer::from_parts(db, 0, None, None, None)
+            .await
+            .expect("bind ephemeral server")
     }
 
     // The detachable handle must keep firing after the CaServer value is
@@ -1871,6 +1844,9 @@ mod listeners_need_the_tokio_runtime {
     #[cfg(exec_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_accepted_client_reads_a_value_on_the_exec_backend() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let server = super::CaServer::builder()
             .port(0)
             .pv("EXEC:VAL", epics_base_rs::types::EpicsValue::Long(4242))
@@ -1894,9 +1870,12 @@ mod listeners_need_the_tokio_runtime {
         });
 
         unsafe {
-            std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-            std::env::set_var("EPICS_CA_ADDR_LIST", "");
-            std::env::set_var("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{tcp_port}"));
+            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
+            own_process::set_in_own_process(
+                "EPICS_CA_NAME_SERVERS",
+                format!("127.0.0.1:{tcp_port}"),
+            );
         }
 
         let client = crate::client::CaClient::new()
@@ -1925,12 +1904,10 @@ mod bind_sockets_tests {
     /// listener too, as `rsrv_init`'s `cleanup:` does.
     #[tokio::test]
     async fn an_interface_whose_udp_bind_failed_loses_its_tcp_listener() {
-        let lo2 = std::net::Ipv4Addr::new(127, 0, 0, 2);
-        // SAFETY: nextest runs this test alone in its process; the list is
-        // read once, memoized.
-        unsafe {
-            std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1 127.0.0.2");
+        if own_process::rerun_with_env(&[("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1 127.0.0.2")]) {
+            return;
         }
+        let lo2 = std::net::Ipv4Addr::new(127, 0, 0, 2);
         // A stranger may hold the picked number on 127.0.0.1 as well, which
         // fails the start for a reason that says nothing about the rule.
         let (_held, tcp, udp) = {
@@ -1953,8 +1930,8 @@ mod bind_sockets_tests {
     /// and never reaches the UDP bind, so the start serves on the rest.
     #[tokio::test]
     async fn an_address_that_is_no_interface_is_dropped_before_the_udp_bind() {
-        unsafe {
-            std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1 192.0.2.1");
+        if own_process::rerun_with_env(&[("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1 192.0.2.1")]) {
+            return;
         }
         let (tcp, udp) = bind_sockets(0, 0).await.expect("127.0.0.1 serves");
         assert_eq!(udp.interfaces(), [std::net::Ipv4Addr::LOCALHOST]);
@@ -1968,23 +1945,18 @@ mod tls_paths_tests {
     use std::os::unix::ffi::OsStrExt;
 
     #[test]
-    #[serial_test::serial(epics_env)]
     fn a_non_utf8_tls_path_keeps_its_bytes() {
+        if own_process::rerun_with_env(&[("EPICS_CAS_TLS_CLIENT_CA_FILE", None)]) {
+            return;
+        }
         let cert = std::ffi::OsStr::from_bytes(b"/c\xff.pem");
         let key = std::ffi::OsStr::from_bytes(b"/k\xff.pem");
-        // SAFETY: single-threaded under the `epics_env` serial group.
+        // SAFETY: no other thread of the child reads the environment.
         unsafe {
-            std::env::set_var("EPICS_CAS_TLS_CERT_FILE", cert);
-            std::env::set_var("EPICS_CAS_TLS_KEY_FILE", key);
-            std::env::remove_var("EPICS_CAS_TLS_CLIENT_CA_FILE");
+            own_process::set_in_own_process("EPICS_CAS_TLS_CERT_FILE", cert);
+            own_process::set_in_own_process("EPICS_CAS_TLS_KEY_FILE", key);
         }
-        let paths = tls_paths_from_env();
-        // SAFETY: same serial group.
-        unsafe {
-            std::env::remove_var("EPICS_CAS_TLS_CERT_FILE");
-            std::env::remove_var("EPICS_CAS_TLS_KEY_FILE");
-        }
-        let paths = paths.expect("cert and key are set");
+        let paths = tls_paths_from_env().expect("cert and key are set");
         assert_eq!(paths.cert.as_os_str(), cert);
         assert_eq!(paths.key.as_os_str(), key);
         assert_eq!(paths.client_ca, None);

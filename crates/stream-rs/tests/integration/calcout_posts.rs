@@ -6,7 +6,7 @@ use crate::common;
 
 use std::collections::HashMap;
 use std::sync::Weak;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use epics_base_rs::server::database::PvDatabase;
@@ -14,11 +14,14 @@ use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::pv::MonitorEvent;
 use epics_base_rs::server::recgbl::EventMask;
+use epics_base_rs::server::record::AlarmSeverity;
 use epics_base_rs::types::EpicsValue;
 use stream_rs::bus::{self, Client, ReadInput, StreamBusInterface, StreamIoStatus};
 
 /// What the bus answers every `in`.
 static ANSWER: AtomicI32 = AtomicI32::new(0);
+/// The bus's answers whose callback has not returned yet.
+static ANSWERING: AtomicUsize = AtomicUsize::new(0);
 
 /// Answers each request from a thread of its own, as an asynchronous asyn
 /// port does.
@@ -29,10 +32,12 @@ struct TestBus {
 impl TestBus {
     fn answer(&self, f: impl FnOnce(&dyn Client) + Send + 'static) -> bool {
         let client = self.client.clone();
+        ANSWERING.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
             if let Some(client) = client.upgrade() {
                 f(&*client);
             }
+            ANSWERING.fetch_sub(1, Ordering::SeqCst);
         });
         true
     }
@@ -68,21 +73,25 @@ fn test_bus(
     (busname == "T").then(|| Box::new(TestBus { client }) as _)
 }
 
-/// The events `sub` takes within a second, until `n`, and any after.
-async fn events(sub: &mut DbSubscription, n: usize) -> Vec<(f64, EventMask)> {
-    let mut got = Vec::new();
-    let start = Instant::now();
-    while got.len() < n && start.elapsed() < Duration::from_secs(1) {
-        match sub.try_recv_event() {
-            Ok(e) => got.push(value(&e)),
-            Err(_) => epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await,
-        }
-    }
+/// The events `sub` took by now, and any that follow within 50 ms: the
+/// caller waited on the fact its posts are out, so these are strays.
+async fn events(sub: &mut DbSubscription) -> Vec<(f64, EventMask)> {
     epics_base_rs::runtime::task::sleep(Duration::from_millis(50)).await;
+    let mut got = Vec::new();
     while let Ok(e) = sub.try_recv_event() {
         got.push(value(&e));
     }
     got
+}
+
+/// Every answer the bus gave has returned, and with it the posts its
+/// callback made.
+async fn answered() {
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while ANSWERING.load(Ordering::SeqCst) != 0 {
+        assert!(Instant::now() < deadline, "a bus answer never returned");
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 fn value(e: &MonitorEvent) -> (f64, EventMask) {
@@ -108,17 +117,15 @@ fn field(db: &PvDatabase, name: &str) -> Option<EpicsValue> {
 async fn run() {
     common::setup();
     bus::register_stream_bus_interface("Test", test_bus);
-    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("calcout_posts");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(
-        dir.join("cp.proto"),
+        dir.path().join("cp.proto"),
         "w { out \"W%f\"; @init { out \"I\"; in \"%d\"; } }\n\
          rb { out \"W%f\"; in \"%d\"; }\n",
     )
     .unwrap();
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process, and this is set before any of its threads reads it.
-    unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", &dir) };
+    // SAFETY: set before any of the test's threads reads it.
+    unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", dir.path()) };
 
     ANSWER.store(5, Ordering::SeqCst);
     let db_text = "record(calcout, \"co\") { field(DTYP, \"stream\") field(OUT, \"@cp.proto w T\") \
@@ -140,8 +147,8 @@ async fn run() {
     db.put_record_field_from_ca_no_notify("co", "PROC", EpicsValue::Long(1))
         .await
         .unwrap();
-    let got = events(&mut sevr, 1).await;
-    assert_eq!(got, vec![(1.0, EventMask::VALUE)]);
+    common::cycle_ended(&db, "co", |r| r.common.sevr == AlarmSeverity::Minor).await;
+    assert_eq!(events(&mut sevr).await, vec![(1.0, EventMask::VALUE)]);
     assert_eq!(field(&db, "ALST"), Some(EpicsValue::Double(10.0)));
 
     // The @init rerun reads 9: the alarm reset and the VAL change post
@@ -150,15 +157,16 @@ async fn run() {
     let mut val = subscribe(&db, "co").await;
     ANSWER.store(9, Ordering::SeqCst);
     assert_eq!(epics_base_rs::server::ioc_app::ioc_pause(), 0);
+    // The @init run's posts come before the bus's answer returns; C
+    // makes them before iocRun returns, here they can follow it.
     assert_eq!(epics_base_rs::server::ioc_app::ioc_run(), 0);
-    let got = events(&mut val, 1).await;
+    answered().await;
     assert_eq!(
-        got,
+        events(&mut val).await,
         vec![(9.0, EventMask::VALUE | EventMask::LOG | EventMask::ALARM)]
     );
     // recGblResetAlarms' SEVR post, DBE_VALUE (`recGbl.c:204`)
-    let got = events(&mut sevr, 1).await;
-    assert_eq!(got, vec![(0.0, EventMask::VALUE)]);
+    assert_eq!(events(&mut sevr).await, vec![(0.0, EventMask::VALUE)]);
     assert_eq!(field(&db, "MLST"), Some(EpicsValue::Double(9.0)));
     assert_eq!(field(&db, "ALST"), Some(EpicsValue::Double(9.0)));
 
@@ -171,17 +179,22 @@ async fn run() {
     db.put_record_field_from_ca_no_notify("rb", "PROC", EpicsValue::Long(1))
         .await
         .unwrap();
-    let got = events(&mut val, 1).await;
+    common::cycle_ended(&db, "rb", |r| {
+        r.record.get_field("VAL") == Some(EpicsValue::Double(7.0))
+    })
+    .await;
     assert_eq!(
-        got,
+        events(&mut val).await,
         vec![(7.0, EventMask::VALUE | EventMask::LOG | EventMask::ALARM)]
     );
-    let got = events(&mut sevr, 1).await;
-    assert_eq!(got, vec![(1.0, EventMask::VALUE)]);
+    assert_eq!(events(&mut sevr).await, vec![(1.0, EventMask::VALUE)]);
     assert_eq!(field(&db, "rb.OVAL"), Some(EpicsValue::Double(10.0)));
 }
 
 #[test]
 fn an_init_rerun_posts_val_with_the_reset_mask() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     epics_base_rs::runtime::task::test_block_on(run());
 }

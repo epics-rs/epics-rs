@@ -51,9 +51,6 @@ impl Record for EarlyReturnRecord {
         }
         CycleMarks::of(&TABLE, 0b1)
     }
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &NAMES
-    }
     fn get_field(&self, name: &str) -> Option<EpicsValue> {
         NAMES.contains(&name).then_some(EpicsValue::Double(0.0))
     }

@@ -16,11 +16,12 @@ use epics_base_rs::server::records::mbbo::MbboRecord;
 use epics_ca_rs::EpicsValue;
 use epics_ca_rs::client::CaClient;
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn caput_leaves_the_parse_to_the_server() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut mbbo = MbboRecord::new(0);
     mbbo.zrst = "a".into();
     mbbo.onst = "b".into();
@@ -36,11 +37,11 @@ async fn caput_leaves_the_parse_to_the_server() {
         .expect("build CA server");
     let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
-    // SAFETY: `#[serial(epics_env)]`, set before the client snapshots it.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
     let client = CaClient::new().await.expect("client");
 

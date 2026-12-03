@@ -29,6 +29,9 @@ fn steps(db: &PvDatabase) -> [f64; 4] {
 
 #[epics_macros_rs::epics_test]
 async fn every_pause_and_run_runs_its_pini_passes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()
@@ -62,6 +65,9 @@ async fn every_pause_and_run_runs_its_pini_passes() {
 /// Both builds are isolated, as `testdb` boots every IOC of one process.
 #[epics_macros_rs::epics_test]
 async fn a_rebuild_runs_its_passes_on_the_new_database_only() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let build = || async {
         IocBuilder::new()
             .build_mode(BuildMode::Isolated)

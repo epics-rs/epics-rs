@@ -8,13 +8,11 @@ use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::iocsh::IocShell;
 
 fn run(shell: &IocShell, line: &str) -> String {
-    let out = std::env::temp_dir().join(format!("mca-dbstatic-{}", std::process::id()));
+    let out = tempfile::NamedTempFile::new().unwrap();
     shell
-        .execute_line(format!("{line} > \"{}\"", out.display()))
+        .execute_line(format!("{line} > \"{}\"", out.path().display()))
         .unwrap();
-    let text = std::fs::read_to_string(&out).unwrap();
-    std::fs::remove_file(&out).unwrap();
-    text
+    std::fs::read_to_string(out.path()).unwrap()
 }
 
 // RTEMS-EXEC-MODEL-ALLOW(1): checked, not waived — ran and passed on the

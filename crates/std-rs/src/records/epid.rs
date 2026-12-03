@@ -1,15 +1,15 @@
+use epics_base_rs::server::record::{RecordFields, record_impl};
 use std::any::Any;
 use std::time::Instant;
 
 use super::dbd_generated;
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::device_support::Dpvt;
-use epics_base_rs::server::recgbl::{self, alarm_status};
+use epics_base_rs::server::recgbl::{self, EventMask, alarm_status};
 use epics_base_rs::server::record::{
-    AlarmSeverity, CommonFields, CycleCell, CycleHooks, CycleMarks, CyclePostMask, CycleRead,
-    CycleValue, FieldDesc, FieldMetadataOverride, LinkType, OutTarget, ProcessAction,
-    ProcessActions, ProcessContext, ProcessOutcome, Record, ResolvedInputLinks, parse_link_v2,
-    parse_output_link_v2,
+    AlarmSeverity, CommonFields, CycleHooks, CycleMarks, CyclePostMask, FieldDesc,
+    FieldMetadataOverride, LinkType, OutTarget, ProcessAction, ProcessActions, ProcessContext,
+    ProcessOutcome, Record, ResolvedInputLinks, parse_link_v2, parse_output_link_v2,
 };
 use epics_base_rs::types::{EpicsValue, PvString};
 
@@ -71,6 +71,12 @@ impl From<i16> for FeedbackState {
 /// Ported from EPICS std module `epidRecord.c`.
 /// Supports PID and Max/Min feedback modes with anti-windup,
 /// bumpless turn-on, output deadband, and hysteresis-based alarms.
+#[derive(RecordFields)]
+#[record(
+    type = "epid",
+    crate_path = "epics_base_rs",
+    slots = "crate::records::dbd_generated::slots"
+)]
 pub struct EpidRecord {
     // --- PID control ---
     /// Setpoint (VAL)
@@ -180,15 +186,18 @@ pub struct EpidRecord {
 
     // --- Internal time tracking ---
     /// Current time (CT) — used for delta-T computation
+    #[state]
     pub(crate) ct: Instant,
     /// Previous time (CTP) — tracked for monitor change detection
     #[allow(dead_code)]
+    #[state]
     pub(crate) ctp: Instant,
 
     // --- Internal flags ---
     /// Set by the framework (via set_device_did_compute) to indicate
     /// device support's read() already performed the PID computation.
     /// process() checks this to avoid running the built-in PID a second time.
+    #[state]
     device_did_compute: bool,
     /// Set by `do_pid` when the `INP` link is a CONSTANT link (a literal
     /// value, not a PV reference). C `devEpidSoft.c:110-112`
@@ -197,12 +206,15 @@ pub struct EpidRecord {
     /// control", so the PID compute is skipped and SOFT/INVALID is
     /// raised. The framework `check_alarms` hook reads this flag and
     /// applies the severity via `recGblSetSevr`.
+    #[state]
     pub inp_constant: bool,
     /// This cycle's `do_pid` status, which `epidRecord.c:214` returns:
     /// the `1` of a sub-MDT pass (`devEpidSoft.c:125`). Taken by `process`.
+    #[state]
     pub(crate) pid_status: epics_base_rs::error::DbResult,
     /// The `MONITOR_POSTS` entries whose field moved off its own old copy this
     /// cycle, taken by `take_cycle_posted_fields`.
+    #[state]
     monitor_marks: u128,
     /// The `dbCommon.udf` byte, pushed by the framework via
     /// [`Record::set_process_context`] immediately before `process()`.
@@ -210,8 +222,10 @@ pub struct EpidRecord {
     /// matching `UDF_ALARM` (C `epidRecord.c:199`,
     /// `recGblSetSevr(pepid,UDF_ALARM,pepid->udfs)`) is raised by the
     /// framework's centralised `rec_gbl_check_udf` after `process()`.
+    #[state]
     udf: u8,
     /// UDFS, pushed with `udf` for the gate's raise (`epidRecord.c:199`).
+    #[state]
     udfs: AlarmSeverity,
     /// True iff the device-support compute decided to write the OUTL
     /// output link this cycle. In C the OUTL `dbPutLink` lives INSIDE
@@ -227,13 +241,16 @@ pub struct EpidRecord {
     /// `do_pid` (Fast) leave it false → no framework OUTL write, matching
     /// C. The CONSTANT/empty-link skip (`outl.type != CONSTANT`) is the
     /// framework's no-op on a constant OUTL `WriteDbLink`.
+    #[state]
     outl_write: bool,
     /// This cycle's way through `process()` and `do_pid`, decided by the
     /// input stage and taken by `process()`. `None` on a cycle with no input
-    /// stage (`process_local`), where `process()` asks [`EpidRecord::judge_gate`].
+    /// stage, where `process()` asks [`EpidRecord::judge_gate`].
+    #[state]
     pub(crate) course: Option<Course>,
     /// `do_pid` met a C `recGblSetSevr(pepid,LINK_ALARM,INVALID_ALARM)` site;
     /// `check_alarms` raises it.
+    #[state]
     pub(crate) link_failed: bool,
     /// The OUTL readback captured for THIS cycle's bumpless turn-on, or
     /// `None` if OUTL was not read.
@@ -248,12 +265,14 @@ pub struct EpidRecord {
     /// by `do_pid` at C's line. A gated cycle simply leaves it unconsumed —
     /// no field write, no monitor, and FBOP stays 0 so the next full cycle
     /// re-reads and seeds for real.
+    #[state]
     pub(crate) outl_seed: Option<f64>,
     /// Whether the record runs `devEpidSoftCallback` (`devEpidSoftCallback.c`,
     /// which drives the TRIG readback link) rather than `devEpidSoft`
     /// (`devEpidSoft.c`, no TRIG). Taken from the dset bound at init through
     /// [`Record::set_process_context`]; a runtime DTYP put leaves it, as C
     /// leaves `prec->dset`.
+    #[state]
     async_callback: bool,
     /// This cycle reached a C `udf = FALSE` site; the `check_alarms` hook,
     /// sole owner of `common.udf` ([`Record::clears_udf`] is false), applies
@@ -261,10 +280,12 @@ pub struct EpidRecord {
     /// ([`Record::post_init_finalize_undef`]) and on a closed-loop
     /// `dbGetLink(stpl)` success (`epidRecord.c:191-193`), so any other byte,
     /// 2 included, stands.
+    #[state]
     udf_cleared: bool,
     /// TRIG's `plink->type` after `dbInitLink`, handed in by this cycle's
     /// `ResolveOutTarget`: only the stored link knows a DB name this IOC
     /// does not serve is a `CA_LINK`.
+    #[state]
     trig_type: LinkType,
 }
 
@@ -473,17 +494,9 @@ impl EpidRecord {
             }
         }
 
-        // VAL deadband baselines (MLST/ALST) are NOT advanced here. C
-        // `epidRecord.c:346-374` `monitor()` computes `delta = mlst - val`,
-        // posts VAL when `delta > mdel`, and only THEN sets `mlst = val`
-        // — the post and the advance are one owner. In Rust that owner is
-        // the framework's `check_deadband_ext`: it reads MLST, fires the
-        // VAL monitor, then advances `mlst`/`alst` through
-        // `Record::put_cycle_cell`. Advancing
-        // them here (before that runs) made the framework see a zero delta
-        // and silently suppress every VAL post. `update_monitors` owns only
-        // the epid-specific previous-value fields above (`pp`/`ip`/`dp`/
-        // `cvlp`/...), not the MLST/ALST deadband state.
+        // VAL deadband baselines (MLST/ALST) are NOT advanced here: C
+        // `epidRecord.c:346-374` posts VAL and advances them in one place,
+        // `monitor()`, and advancing them first suppressed every VAL post.
     }
 }
 
@@ -501,41 +514,16 @@ const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 7] = [
     ("CVAL", CyclePostMask::ValueLog),
 ];
 
-const PROCESS_POSTED: [&str; 8] = ["VAL", "OVAL", "P", "I", "D", "DT", "ERR", "CVAL"];
 static MONITOR_POSTS: [(epics_base_rs::server::record::FieldIx, CyclePostMask); 7] =
     epics_base_rs::server::record::declared_post_table(
         dbd_generated::EPID_FIELDS,
         MONITOR_POSTS_NAMED,
     );
-static PROCESS_POSTED_SET: [epics_base_rs::server::record::FieldIx; 8] =
-    epics_base_rs::server::record::declared_set(dbd_generated::EPID_FIELDS, PROCESS_POSTED);
 
+#[record_impl(crate_path = "epics_base_rs")]
 impl Record for EpidRecord {
     fn record_type(&self) -> &'static str {
         "epid"
-    }
-
-    /// MLST and ALST are `SPC_NOMOD` to a client, so `put_field` refuses them;
-    /// the deadband's advance comes through here instead. Without it MLST
-    /// stayed 0 and a held VAL posted on every cycle.
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
-            CycleCell::Mdel => CycleRead::Value(CycleValue::Double(self.mdel)),
-            CycleCell::Adel => CycleRead::Value(CycleValue::Double(self.adel)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Double(self.mlst)),
-            CycleCell::Alst => CycleRead::Value(CycleValue::Double(self.alst)),
-            _ => CycleRead::ByName,
-        }
-    }
-
-    fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
-        match (cell, value) {
-            (CycleCell::Mlst, CycleValue::Double(v)) => self.mlst = v,
-            (CycleCell::Alst, CycleValue::Double(v)) => self.alst = v,
-            (cell, value) => return self.put_field(cell.name(), value.into()),
-        }
-        Ok(())
     }
 
     /// `epidRecord.c:238-261` and `:263-286` are one switch with TWO windows,
@@ -725,419 +713,26 @@ impl Record for EpidRecord {
         CycleMarks::of(&MONITOR_POSTS, std::mem::take(&mut self.monitor_marks))
     }
 
-    /// `monitor()` posts VAL and its secondaries alone.
-    fn process_posted_fields(&self) -> Option<epics_base_rs::server::record::DeclaredFields> {
-        Some(&PROCESS_POSTED_SET)
-    }
-
-    /// The secondaries post from their own old copies, so a put that moved one
-    /// must not make the next cycle's walk post it again.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &PROCESS_POSTED[1..]
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::Double(self.val)),
-            "SMSL" => Some(EpicsValue::Short(self.smsl)),
-            "STPL" => Some(EpicsValue::String(self.stpl.clone())),
-            "INP" => Some(EpicsValue::String(self.inp.clone())),
-            "OUTL" => Some(EpicsValue::String(self.outl.clone())),
-            "TRIG" => Some(EpicsValue::String(self.trig.clone())),
-            "TVAL" => Some(EpicsValue::Double(self.tval)),
-            "CVAL" => Some(EpicsValue::Double(self.cval)),
-            "CVLP" => Some(EpicsValue::Double(self.cvlp)),
-            "OVAL" => Some(EpicsValue::Double(self.oval)),
-            "OVLP" => Some(EpicsValue::Double(self.ovlp)),
-            "KP" => Some(EpicsValue::Double(self.kp)),
-            "KI" => Some(EpicsValue::Double(self.ki)),
-            "KD" => Some(EpicsValue::Double(self.kd)),
-            "P" => Some(EpicsValue::Double(self.p)),
-            "PP" => Some(EpicsValue::Double(self.pp)),
-            "I" => Some(EpicsValue::Double(self.i)),
-            "IP" => Some(EpicsValue::Double(self.ip)),
-            "D" => Some(EpicsValue::Double(self.d)),
-            "DP" => Some(EpicsValue::Double(self.dp)),
-            "ERR" => Some(EpicsValue::Double(self.err)),
-            "ERRP" => Some(EpicsValue::Double(self.errp)),
-            "DT" => Some(EpicsValue::Double(self.dt)),
-            "DTP" => Some(EpicsValue::Double(self.dtp)),
-            "MDT" => Some(EpicsValue::Double(self.mdt)),
-            "FMOD" => Some(EpicsValue::Short(self.fmod)),
-            "FBON" => Some(EpicsValue::Short(self.fbon)),
-            "FBOP" => Some(EpicsValue::Short(self.fbop)),
-            "ODEL" => Some(EpicsValue::Double(self.odel)),
-            "PREC" => Some(EpicsValue::Short(self.prec)),
-            "EGU" => Some(EpicsValue::String(self.egu.clone())),
-            "HOPR" => Some(EpicsValue::Double(self.hopr)),
-            "LOPR" => Some(EpicsValue::Double(self.lopr)),
-            "DRVH" => Some(EpicsValue::Double(self.drvh)),
-            "DRVL" => Some(EpicsValue::Double(self.drvl)),
-            "HIHI" => Some(EpicsValue::Double(self.hihi)),
-            "LOLO" => Some(EpicsValue::Double(self.lolo)),
-            "HIGH" => Some(EpicsValue::Double(self.high)),
-            "LOW" => Some(EpicsValue::Double(self.low)),
-            "HHSV" => Some(EpicsValue::Short(self.hhsv)),
-            "LLSV" => Some(EpicsValue::Short(self.llsv)),
-            "HSV" => Some(EpicsValue::Short(self.hsv)),
-            "LSV" => Some(EpicsValue::Short(self.lsv)),
-            "HYST" => Some(EpicsValue::Double(self.hyst)),
-            "LALM" => Some(EpicsValue::Double(self.lalm)),
-            "ADEL" => Some(EpicsValue::Double(self.adel)),
-            "MDEL" => Some(EpicsValue::Double(self.mdel)),
-            "ALST" => Some(EpicsValue::Double(self.alst)),
-            "MLST" => Some(EpicsValue::Double(self.mlst)),
-            _ => None,
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.val = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SMSL" => match value {
-                EpicsValue::Short(v) => {
-                    self.smsl = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "STPL" => match value {
-                EpicsValue::String(v) => {
-                    self.stpl = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "INP" => match value {
-                EpicsValue::String(v) => {
-                    self.inp = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OUTL" => match value {
-                EpicsValue::String(v) => {
-                    self.outl = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "TRIG" => match value {
-                EpicsValue::String(v) => {
-                    self.trig = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "TVAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.tval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "KP" => match value {
-                EpicsValue::Double(v) => {
-                    self.kp = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "KI" => match value {
-                EpicsValue::Double(v) => {
-                    self.ki = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "KD" => match value {
-                EpicsValue::Double(v) => {
-                    self.kd = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "I" => match value {
-                EpicsValue::Double(v) => {
-                    self.i = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "IP" => match value {
-                EpicsValue::Double(v) => {
-                    self.ip = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DT" => match value {
-                EpicsValue::Double(v) => {
-                    self.dt = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "MDT" => match value {
-                EpicsValue::Double(v) => {
-                    self.mdt = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "FMOD" => match value {
-                EpicsValue::Short(v) => {
-                    self.fmod = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "FBON" => match value {
-                EpicsValue::Short(v) => {
-                    self.fbon = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ODEL" => match value {
-                EpicsValue::Double(v) => {
-                    self.odel = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "PREC" => match value {
-                EpicsValue::Short(v) => {
-                    self.prec = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "EGU" => match value {
-                EpicsValue::String(v) => {
-                    self.egu = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "HOPR" => match value {
-                EpicsValue::Double(v) => {
-                    self.hopr = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "LOPR" => match value {
-                EpicsValue::Double(v) => {
-                    self.lopr = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DRVH" => match value {
-                EpicsValue::Double(v) => {
-                    self.drvh = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DRVL" => match value {
-                EpicsValue::Double(v) => {
-                    self.drvl = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "HIHI" => match value {
-                EpicsValue::Double(v) => {
-                    self.hihi = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "LOLO" => match value {
-                EpicsValue::Double(v) => {
-                    self.lolo = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "HIGH" => match value {
-                EpicsValue::Double(v) => {
-                    self.high = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "LOW" => match value {
-                EpicsValue::Double(v) => {
-                    self.low = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "HHSV" => match value {
-                EpicsValue::Short(v) => {
-                    self.hhsv = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "LLSV" => match value {
-                EpicsValue::Short(v) => {
-                    self.llsv = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "HSV" => match value {
-                EpicsValue::Short(v) => {
-                    self.hsv = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "LSV" => match value {
-                EpicsValue::Short(v) => {
-                    self.lsv = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "HYST" => match value {
-                EpicsValue::Double(v) => {
-                    self.hyst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ADEL" => match value {
-                EpicsValue::Double(v) => {
-                    self.adel = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "MDEL" => match value {
-                EpicsValue::Double(v) => {
-                    self.mdel = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "CVAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.cval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "CVLP" => match value {
-                EpicsValue::Double(v) => {
-                    self.cvlp = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OVAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.oval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OVLP" => match value {
-                EpicsValue::Double(v) => {
-                    self.ovlp = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "P" => match value {
-                EpicsValue::Double(v) => {
-                    self.p = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "PP" => match value {
-                EpicsValue::Double(v) => {
-                    self.pp = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "D" => match value {
-                EpicsValue::Double(v) => {
-                    self.d = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DP" => match value {
-                EpicsValue::Double(v) => {
-                    self.dp = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DTP" => match value {
-                EpicsValue::Double(v) => {
-                    self.dtp = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ERR" => match value {
-                EpicsValue::Double(v) => {
-                    self.err = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ERRP" => match value {
-                EpicsValue::Double(v) => {
-                    self.errp = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "LALM" => match value {
-                EpicsValue::Double(v) => {
-                    self.lalm = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ALST" => match value {
-                EpicsValue::Double(v) => {
-                    self.alst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "MLST" => match value {
-                EpicsValue::Double(v) => {
-                    self.mlst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "FBOP" => match value {
-                EpicsValue::Short(v) => {
-                    self.fbop = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            _ => Err(CaError::FieldNotFound(name.into())),
-        }
+    /// C `monitor()` (`epidRecord.c:340-410`): VAL against MDEL/ADEL with the
+    /// alarm mask, then the secondaries `update_monitors` marked.
+    fn monitor(&mut self, m: &mut epics_base_rs::server::record::Monitor<'_>) {
+        let mut mask = m.alarm_mask();
+        recgbl::check_open_coded_deadband(
+            &mut self.mlst,
+            self.val,
+            self.mdel,
+            &mut mask,
+            EventMask::VALUE,
+        );
+        recgbl::check_open_coded_deadband(
+            &mut self.alst,
+            self.val,
+            self.adel,
+            &mut mask,
+            EventMask::LOG,
+        );
+        m.post_val(mask);
+        m.post_marks(self.take_cycle_posted_fields(), mask);
     }
 
     fn declared_fields(&self) -> &'static [FieldDesc] {

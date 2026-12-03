@@ -1,8 +1,6 @@
 use crate::error::{CaError, CaResult};
-use crate::server::record::{CycleCell, CycleRead, CycleValue, OutView};
-use crate::server::record::{
-    FieldMetadataOverride, MENU_SIMM, ProcessOutcome, Record, ValuePostGate,
-};
+use crate::server::record::{CycleCell, CycleValue, OutView, RecordFields, record_impl};
+use crate::server::record::{FieldMetadataOverride, MENU_SIMM, ProcessOutcome, Record};
 use crate::types::{EpicsValue, PvString};
 
 /// Choice labels for the output-increment-format menu, in index order.
@@ -13,8 +11,11 @@ const AO_OIF_CHOICES: &[&str] = &["Full", "Incremental"];
 
 /// Analog output record with conversion and output policy support.
 /// LINR: 0=NO_CONVERSION, 1=SLOPE, 2=LINEAR
+#[derive(RecordFields)]
+#[record(type = "ao")]
 pub struct AoRecord {
     // Display
+    #[field(accept(Long))]
     pub val: f64,
     pub egu: PvString,
     pub hopr: f64,
@@ -25,17 +26,20 @@ pub struct AoRecord {
     // Conversion
     pub rval: i32,
     pub oraw: i32, // old raw value for monitor
+    pub rbv: i32,  // readback value
+    pub orbv: i32, // old readback value
+    pub oval: f64,
     /// C `aoRecord.c:482` `prec->omod = (prec->oval != value);` — "the output
     /// moved this cycle". It opens the OVAL/RVAL/RBV post block on a cycle
     /// where VAL's own monitor mask is empty (`:535`), which is why it is a
     /// field and not a local: OROC can walk OVAL one step per cycle toward a
     /// VAL that has not moved since MLST.
     pub omod: u8,
-    pub rbv: i32,  // readback value
-    pub orbv: i32, // old readback value
-    pub oval: f64,
+    #[field(put = Self::put_linr)]
     pub linr: i16, // 0=NO_CONVERSION, 1=SLOPE, 2=LINEAR
+    #[field(put = Self::put_eguf)]
     pub eguf: f64,
+    #[field(put = Self::put_egul)]
     pub egul: f64,
     pub eslo: f64, // default 1.0
     pub eoff: f64, // engineering offset (defaults to egul for LINEAR)
@@ -44,6 +48,7 @@ pub struct AoRecord {
     // that value (promoted to DBR_DOUBLE over CA) and the RVAL+ROFF convert
     // uses C's epicsUInt32 addend. Storing it signed made a high-bit put read
     // back negative and convert with the wrong sign.
+    #[field(accept(Long))]
     pub roff: u32,
     /// `ASLO` — raw-to-engineering slope applied ahead of ESLO. `aoRecord.dbd`
     /// gives it NO `initial()`, so C's calloc'd record starts at 0.0 and every
@@ -77,32 +82,30 @@ pub struct AoRecord {
     /// fails — the table could not be resolved, or the engineering value
     /// fell past an end of the table. C `aoRecord.c::convert` raises
     /// `SOFT_ALARM/MAJOR_ALARM` and returns (rval left unchanged) in both
-    /// cases (aoRecord.c:494-499); `check_alarms` consumes this flag to do
-    /// the same.
+    /// cases (aoRecord.c:494-499). Only `check_alarms` clears it, as it
+    /// raises it, so the alarm belongs to the cycle whose convert failed.
+    #[state]
     bpt_error: bool,
-    /// Set by `convert_readback()` when the asyn `raw → eng` readback's
-    /// `LINR >= 3` breakpoint conversion fails (out of range or unresolvable
-    /// table). C `processAo` raises `WRITE_ALARM/INVALID_ALARM` and returns,
-    /// leaving `VAL` unchanged (devAsynInt32.c:988-990) — a different alarm
-    /// from the forward `convert()`'s `SOFT/MAJOR`, so it has its own flag.
-    /// `check_alarms` consumes it.
-    readback_bpt_error: bool,
     /// The database breakpoint-table registry (`install_breaktable_registry`),
     /// used to resolve the `LINR >= 3` table lazily.
+    #[state]
     bpt_registry: Option<std::sync::Arc<crate::server::cvt_bpt::BreakTableRegistry>>,
     /// The resolved breakpoint table for the current `LINR` (C `pbrk` cache);
     /// reset to `None` when `LINR` changes so the next conversion re-resolves.
+    #[state]
     bpt_table: Option<std::sync::Arc<crate::server::cvt_bpt::BrkTable>>,
     /// Cached last breakpoint interval index (C `lbrk`).
+    #[state]
     lbrk: usize,
-    /// Set by [`Record::set_device_did_compute`] when asyn device support has
-    /// already produced the final `VAL`/`RVAL` from a raw device readback (the
-    /// `raw → eng` inverse convert, [`AoRecord::convert_readback`]). When set,
-    /// `process()` skips its forward `VAL → RVAL` `convert()` so the readback is
-    /// not overwritten — the output analogue of `ai`'s `skip_convert`, and the
-    /// faithful mirror of C `processAo`'s readback branch, which sets `rval`/
-    /// `val` directly and returns without calling `convertAo` (devAsynInt32.c:
-    /// 970-994). One-shot: cleared at the end of `process()`.
+    /// Set by [`Record::set_device_did_compute`] when a device without the
+    /// callback-readback contract read `VAL` ahead of `process()` on a driver
+    /// callback, and by [`Record::closed_loop_dol_read_failed`]; `process()` then
+    /// skips its forward `convert()`. One-shot: cleared at the end of
+    /// `process()`. An `asyn:READBACK` cycle does not set it: `convert()` runs
+    /// and the readback lands after it, in the OUT stage, as C's `processAo`
+    /// branch runs in `writeValue` after aoRecord.c:188's convert
+    /// (devAsynInt32.c:970-994).
+    #[state]
     skip_convert: bool,
     // Simulation
     pub simm: i16,
@@ -150,7 +153,6 @@ impl Default for AoRecord {
             mlst: 0.0,
             init: 0,
             bpt_error: false,
-            readback_bpt_error: false,
             bpt_registry: None,
             bpt_table: None,
             lbrk: 0,
@@ -169,6 +171,73 @@ impl AoRecord {
         Self {
             val,
             ..Default::default()
+        }
+    }
+
+    // SPC_LINCONV parity (aoRecord.c:249-267): LINR / EGUF / EGUL are
+    // tagged `special(SPC_LINCONV)` in aoRecord.dbd. C's `special()`
+    // rebases `eoff = egul` INSIDE `if ((linr == menuConvertLINEAR) &&
+    // pdset->special_linconv)` — the rebase is the device support's,
+    // and no soft dset supplies `special_linconv` (`devAoSoftRaw.c`,
+    // like `devAiSoftRaw.c:32-35`, leaves that dset slot NULL). On an
+    // ao the ungated rebase was worse than on an ai: EOFF feeds the
+    // VAL→RVAL convert, so retuning the display range EGUL moved the
+    // hardware output. See `ai.rs` for the full C excerpt.
+    // `special(SPC_LINCONV)` in aoRecord.dbd — C `special()` sets
+    // `prec->init = TRUE` for a put to any of LINR / EGUF / EGUL
+    // (aoRecord.c:254), so the retuned conversion starts fresh.
+    //
+    // The arm C opens with — `if (pdset->common.number < 6) {
+    // recGblDbaddrError(S_db_noMod, paddr, "ao: special"); return
+    // S_db_noMod; }` (aoRecord.c:250-253), refusing a legacy 5-entry
+    // DSET table that has no `special_linconv` slot — is deliberately
+    // absent here: every base-supplied soft dset declares `{6, ...}`
+    // (devAoSoft.c:39, devAoSoftRaw.c:38) so the refusal is
+    // unreachable through base's own device support, and this port's
+    // device support is the `DeviceSupport` trait
+    // (`server/device_support.rs:96`), which has no `number` field and
+    // no function-pointer table, so a short dset is unrepresentable by
+    // type rather than rejected at run time.
+    #[inline(always)]
+    fn put_linr(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::Short(v) => {
+                self.linr = v;
+                self.init = 1;
+                // A LINR change re-selects the breakpoint table (C
+                // `special_linconv`); drop the cached table + interval
+                // index so the next conversion resolves the new LINR.
+                self.bpt_table = None;
+                self.lbrk = 0;
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch(name.into())),
+        }
+    }
+
+    /// [`Self::put_linr`]'s SPC_LINCONV `init` for EGUF.
+    #[inline(always)]
+    fn put_eguf(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::Double(v) => {
+                self.eguf = v;
+                self.init = 1;
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch(name.into())),
+        }
+    }
+
+    /// [`Self::put_linr`]'s SPC_LINCONV `init` for EGUL.
+    #[inline(always)]
+    fn put_egul(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::Double(v) => {
+                self.egul = v;
+                self.init = 1;
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch(name.into())),
         }
     }
 
@@ -205,10 +274,6 @@ impl AoRecord {
 
         // convert(): engineering units to raw value
         // Step 1: linearization (SLOPE or LINEAR)
-        self.bpt_error = false;
-        // Clear the readback-failure flag so a stale prior readback alarm
-        // cannot survive into this forward convert's check_alarms.
-        self.readback_bpt_error = false;
         match self.linr {
             1 | 2 => {
                 // SLOPE/LINEAR: (value - eoff) / eslo
@@ -282,70 +347,25 @@ impl AoRecord {
         // `note_secondary_value_posted` is the owner.
     }
 
-    /// C `processAo` readback `raw → eng` inverse convert (devAsynInt32.c:
-    /// 973-994), the exact inverse of [`AoRecord::convert`] in reverse field
-    /// order: un-ROFF, un-ASLO/AOFF, then the raw→engineering linearisation.
-    /// Used when asyn device support reads the device's current value back
-    /// into an output record (init seed + driver readback callback) — the
-    /// output analogue of `ai`'s `RVAL → VAL` `convert()`. Sets `VAL` from
-    /// `RVAL`; the caller has already stored the raw value into `RVAL`.
-    fn convert_readback(&mut self) {
-        // C: value = rval + roff; if(aslo!=0) value *= aslo; value += aoff;
-        let mut value = self.rval as f64 + self.roff as f64;
-        if self.aslo != 0.0 {
-            value *= self.aslo;
+    /// `cvtRawToEngBpt` for [`Record::apply_raw_readback`]: `None` where C's
+    /// fails, off the table or with no table for LINR. Out of line, so a
+    /// readback without a table pays none of its register saves.
+    #[inline(never)]
+    fn raw_to_eng_bpt(&mut self, value: f64) -> Option<f64> {
+        if self.bpt_table.is_none() {
+            self.bpt_table = self
+                .bpt_registry
+                .as_ref()
+                .and_then(|reg| reg.table_for_linr(self.linr));
         }
-        value += self.aoff;
-
-        // C: NO_CONVERSION → passthrough; LINEAR/SLOPE → value*eslo + eoff;
-        // LINR >= 3 → `cvtRawToEngBpt`. On a breakpoint failure (out of range
-        // OR unresolvable table) C's asyn ao readback (`processAo`,
-        // devAsynInt32.c:988-990) raises `recGblSetSevr(WRITE_ALARM,
-        // INVALID_ALARM)` and `return -1`, which SKIPS `pr->val = value`
-        // (:993) — so VAL is left unchanged and the record goes INVALID. This
-        // is a different alarm from the forward `convert()`'s SOFT/MAJOR, so
-        // it sets `readback_bpt_error` (consumed by `check_alarms`).
-        self.bpt_error = false;
-        self.readback_bpt_error = false;
-        match self.linr {
-            0 => {}
-            1 | 2 => {
-                value = value * self.eslo + self.eoff;
-            }
-            _ => {
-                if self.bpt_table.is_none() {
-                    self.bpt_table = self
-                        .bpt_registry
-                        .as_ref()
-                        .and_then(|reg| reg.table_for_linr(self.linr));
-                }
-                match &self.bpt_table {
-                    Some(table) => {
-                        let (eng, status) = crate::server::cvt_bpt::cvt_raw_to_eng_bpt(
-                            value,
-                            table,
-                            &mut self.lbrk,
-                        );
-                        if status == crate::server::cvt_bpt::BptStatus::OutOfRange {
-                            // C `return -1`: VAL frozen, WRITE/INVALID alarm.
-                            self.readback_bpt_error = true;
-                            return;
-                        }
-                        value = eng;
-                    }
-                    None => {
-                        // Unresolvable table: same failure path as C
-                        // `cvtRawToEngBpt != 0`.
-                        self.readback_bpt_error = true;
-                        return;
-                    }
-                }
-            }
-        }
-        self.val = value;
+        let table = self.bpt_table.as_ref()?;
+        let (eng, status) =
+            crate::server::cvt_bpt::cvt_raw_to_eng_bpt(value, table, &mut self.lbrk);
+        (status != crate::server::cvt_bpt::BptStatus::OutOfRange).then_some(eng)
     }
 }
 
+#[record_impl]
 impl Record for AoRecord {
     // LINR/EGUF/EGUL reset the convert in `put_field`; menus are stored as
     // `i16` and served as ENUM, so neither maps.
@@ -402,8 +422,42 @@ impl Record for AoRecord {
         crate::server::record::CycleHooks::NONE
     }
 
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `aoRecord.c:520-551`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::{EventMask, check_deadband};
+        use crate::server::record::dbd_generated::slots::ao;
+        let mut mask = m.alarm_mask();
+        check_deadband(
+            &mut self.mlst,
+            self.val,
+            self.mdel,
+            &mut mask,
+            EventMask::VALUE,
+        );
+        check_deadband(
+            &mut self.alst,
+            self.val,
+            self.adel,
+            &mut mask,
+            EventMask::LOG,
+        );
+        m.post(ao::VAL, mask);
+        if self.omod != 0 {
+            mask |= EventMask::VALUE | EventMask::LOG;
+        }
+        if !mask.is_empty() {
+            self.omod = 0;
+            m.post(ao::OVAL, mask);
+            let raw = mask | EventMask::VALUE | EventMask::LOG;
+            if self.oraw != self.rval {
+                m.post(ao::RVAL, raw);
+                self.oraw = self.rval;
+            }
+            if self.orbv != self.rbv {
+                m.post(ao::RBV, raw);
+                self.orbv = self.rbv;
+            }
+        }
     }
 
     fn record_type(&self) -> &'static str {
@@ -497,12 +551,8 @@ impl Record for AoRecord {
     /// then `udf = isnan(value)`. A breakpoint failure `break`s with VAL and
     /// UDF untouched and raises nothing at init.
     fn dset_init_convert(&mut self) -> Option<bool> {
-        self.convert_readback();
-        if self.readback_bpt_error {
-            self.readback_bpt_error = false;
-            return None;
-        }
-        Some(self.val.is_nan())
+        let applied = self.apply_raw_readback(self.rval);
+        (applied == crate::server::record::RawReadback::Applied).then(|| self.val.is_nan())
     }
 
     /// C `aoRecord.c:155-161`: `oval = pval = val`, the deadband trackers,
@@ -535,6 +585,10 @@ impl Record for AoRecord {
             .ok_or_else(|| CaError::TypeMismatch("IVOV".into()))?;
         self.val = v;
         self.process()?;
+        // C raises this convert's SOFT/MAJOR under the INVALID that chose
+        // IVOV, where `recGblSetSevr` changes nothing; it must not reach the
+        // next cycle's `check_alarms`.
+        self.bpt_error = false;
         Ok(())
     }
 
@@ -563,55 +617,6 @@ impl Record for AoRecord {
         Ok(())
     }
 
-    /// C `aoRecord.c::monitor` (`:535-548`): OVAL whenever the guard
-    /// `omod` widens fires, with that guard as its mask; RVAL and RBV inside
-    /// it, each behind its own `oraw != rval` / `orbv != rbv` test, with
-    /// `monitor_mask|DBE_VALUE|DBE_LOG`. Measured on softIoc R7.0.10: an
-    /// alarm-only cycle posts OVAL with `DBE_ALARM` alone, and a cycle that
-    /// moves nothing posts none of the three.
-    fn fields_posted_with_value_mask(&self) -> &'static [(&'static str, ValuePostGate)] {
-        &[
-            ("OVAL", ValuePostGate::Guarded),
-            ("RVAL", ValuePostGate::OnChangeForced),
-            ("RBV", ValuePostGate::OnChangeForced),
-        ]
-    }
-
-    /// `monitor()` decides all three from the record's own `omod`, `oraw`
-    /// and `orbv`, so the framework keeps no published copy of them.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["OVAL", "RVAL", "RBV"]
-    }
-
-    /// C `aoRecord.c:535` — `omod` opens the block above without opening VAL's
-    /// own post, which is the case OROC creates: VAL sits at the target while
-    /// OVAL steps toward it, so VAL crosses no deadband and the output still
-    /// has to reach its monitors.
-    ///
-    /// C `if(prec->oraw != prec->rval) { db_post_events(...); prec->oraw =
-    /// prec->rval; }` (`aoRecord.c:541-543`) and its RBV twin (`:545-548`),
-    /// minus the post. `oraw`/`orbv` are written NOWHERE else — `convert()`
-    /// used to assign `oraw = rval` eagerly, which made this comparison
-    /// unable to ever be true.
-    fn take_secondary_value_changes(
-        &mut self,
-        value_mask: crate::server::recgbl::EventMask,
-    ) -> crate::server::record::SecondaryTake {
-        // C clears `omod` only inside `if (monitor_mask)`, so the shut block
-        // leaves it untouched and the idle cycle stores nothing. One OR, so
-        // the idle exit is one branch.
-        if value_mask.bits() | u16::from(self.omod) == 0 {
-            return crate::server::record::SecondaryTake::NONE;
-        }
-        let widened = std::mem::take(&mut self.omod) != 0;
-        let rval = crate::server::record::SecondaryTake::advance(&mut self.oraw, self.rval);
-        let rbv = crate::server::record::SecondaryTake::advance(&mut self.orbv, self.rbv);
-        crate::server::record::SecondaryTake::new(
-            1 | u64::from(rval) << 1 | u64::from(rbv) << 2,
-            widened,
-        )
-    }
-
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         // DOL/OMSL handling is done by the framework (processing.rs):
         // - A real (DB/CA/PVA) link is fetched and applied to VAL before
@@ -621,12 +626,9 @@ impl Record for AoRecord {
         //   C `aoRecord.c:442` gates fetch_value on `!dbLinkIsConstant`,
         //   so a client caput to VAL is never clobbered by the constant.
         //
-        // skip_convert: asyn device support has already produced VAL/RVAL from
-        // a raw device readback via convert_readback(); running the forward
-        // convert() would recompute RVAL from VAL (and apply OROC/drive limits
-        // C's readback path does not). C `processAo` returns from its readback
-        // branch without calling convertAo (devAsynInt32.c:970-994) — mirror
-        // that by skipping the forward convert this cycle.
+        // skip_convert: VAL was read ahead of process(), or a closed-loop DOL
+        // read failed (aoRecord.c:188). An asyn:READBACK cycle converts here;
+        // its readback overwrites RVAL/VAL later, in the OUT stage.
         if !self.skip_convert {
             self.convert();
         }
@@ -673,25 +675,48 @@ impl Record for AoRecord {
     }
 
     /// Apply a raw device readback to this output record: store the raw value
-    /// into `RVAL` and compute the engineering `VAL` via the `raw → eng`
-    /// inverse convert (`AoRecord::convert_readback`). Returns `true` so the
-    /// asyn store path treats `VAL` as final and skips the framework's forward
-    /// convert (paired with `skip_convert` for the process-time readback). C
-    /// `processAo`/`initAo` readback: `pr->rval = value; <raw→eng>; pr->val =
-    /// value` (devAsynInt32.c:973-994, :955-957).
-    fn apply_raw_readback(&mut self, raw: i32) -> bool {
+    /// into `RVAL` and the engineering `VAL` the `raw → eng` inverse convert
+    /// gives it. `Applied` makes the asyn store path treat `VAL` as final; a
+    /// process-time readback runs in the OUT stage, after the forward convert,
+    /// and overwrites what it computed. C `processAo`/`initAo` readback:
+    /// `pr->rval = value; <raw→eng>; pr->val = value` (devAsynInt32.c:973-994,
+    /// :955-957), the exact inverse of `convert` in reverse field order:
+    /// un-ROFF, un-ASLO/AOFF, then the raw→engineering linearisation. A value
+    /// off the breakpoint table changes neither field.
+    fn apply_raw_readback(&mut self, raw: i32) -> crate::server::record::RawReadback {
+        // C: value = rval + roff; if(aslo!=0) value *= aslo; value += aoff;
+        let mut value = raw as f64 + self.roff as f64;
+        if self.aslo != 0.0 {
+            value *= self.aslo;
+        }
+        value += self.aoff;
+
+        // C: NO_CONVERSION → passthrough; LINEAR/SLOPE → value*eslo + eoff;
+        // LINR >= 3 → `cvtRawToEngBpt`, whose failure (out of range OR
+        // unresolvable table) skips `pr->val = value` in every C caller
+        // (devAsynInt32.c:983-993, devOpcua.cpp:676-686, aoRecord.c:143-146).
+        match self.linr {
+            0 => {}
+            1 | 2 => {
+                value = value * self.eslo + self.eoff;
+            }
+            _ => match self.raw_to_eng_bpt(value) {
+                Some(eng) => value = eng,
+                None => return crate::server::record::RawReadback::Rejected,
+            },
+        }
         self.rval = raw;
-        self.convert_readback();
-        true
+        self.val = value;
+        crate::server::record::RawReadback::Applied
     }
 
     /// Apply an `asynFloat64` device readback: seed `VAL` with the forward
     /// `ASLO`/`AOFF` linear scaling (`VAL = value * ASLO + AOFF`). C `initAo`
     /// (devAsynFloat64.c:628-630) seeds the init read and `processAo`
     /// (:647-649) the output-callback read with the identical conversion;
-    /// neither touches `RVAL` (float64 `ao` has no raw path). Returns `true` so
-    /// the asyn store path skips the forward convert. The reverse scaling
-    /// `(OVAL - AOFF) / ASLO` lives on the device-write side
+    /// neither touches `RVAL` (float64 `ao` has no raw path). Returns `true`:
+    /// `VAL` is final. The reverse scaling `(OVAL - AOFF) / ASLO` lives on the
+    /// device-write side
     /// (devAsynFloat64.c:651-654).
     fn apply_float64_readback(&mut self, raw: f64) -> bool {
         let mut value = raw;
@@ -703,369 +728,12 @@ impl Record for AoRecord {
         true
     }
 
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "DOL" => Some(self.dol.as_bytes()),
-            "SIML" => Some(self.siml.as_bytes()),
-            "SIOL" => Some(self.siol.as_bytes()),
-            _ => None,
-        }
-    }
-
-    fn simm_cells(&self) -> Option<crate::server::record::SimmCells> {
-        Some(crate::server::record::SimmCells {
-            simm: self.simm,
-            sims: self.sims,
-            sdly: self.sdly,
-        })
-    }
-
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
-            CycleCell::Oval => CycleRead::Value(CycleValue::Double(self.oval)),
-            CycleCell::Mdel => CycleRead::Value(CycleValue::Double(self.mdel)),
-            CycleCell::Adel => CycleRead::Value(CycleValue::Double(self.adel)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Double(self.mlst)),
-            CycleCell::Alst => CycleRead::Value(CycleValue::Double(self.alst)),
-            CycleCell::Lalm => CycleRead::Value(CycleValue::Double(self.lalm)),
-            _ => CycleRead::Absent,
-        }
-    }
-
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::Double(v)) => self.lalm = v,
-            (CycleCell::Alst, CycleValue::Double(v)) => self.alst = v,
-            (CycleCell::Mlst, CycleValue::Double(v)) => self.mlst = v,
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
         Ok(())
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::Double(self.val)),
-            "EGU" => Some(EpicsValue::String(self.egu.clone())),
-            "HOPR" => Some(EpicsValue::Double(self.hopr)),
-            "LOPR" => Some(EpicsValue::Double(self.lopr)),
-            "PREC" => Some(EpicsValue::Short(self.prec)),
-            "DRVH" => Some(EpicsValue::Double(self.drvh)),
-            "DRVL" => Some(EpicsValue::Double(self.drvl)),
-            "RVAL" => Some(EpicsValue::Long(self.rval)),
-            "ORAW" => Some(EpicsValue::Long(self.oraw)),
-            "RBV" => Some(EpicsValue::Long(self.rbv)),
-            "ORBV" => Some(EpicsValue::Long(self.orbv)),
-            "OVAL" => Some(EpicsValue::Double(self.oval)),
-            "OMOD" => Some(EpicsValue::UChar(self.omod)),
-            "LINR" => Some(EpicsValue::Short(self.linr)),
-            "EGUF" => Some(EpicsValue::Double(self.eguf)),
-            "EGUL" => Some(EpicsValue::Double(self.egul)),
-            "ESLO" => Some(EpicsValue::Double(self.eslo)),
-            "EOFF" => Some(EpicsValue::Double(self.eoff)),
-            "ROFF" => Some(EpicsValue::ULong(self.roff)),
-            "ASLO" => Some(EpicsValue::Double(self.aslo)),
-            "AOFF" => Some(EpicsValue::Double(self.aoff)),
-            "OMSL" => Some(EpicsValue::Short(self.omsl)),
-            "DOL" => Some(EpicsValue::String(self.dol.clone().into())),
-            "OIF" => Some(EpicsValue::Short(self.oif)),
-            "OROC" => Some(EpicsValue::Double(self.oroc)),
-            "PVAL" => Some(EpicsValue::Double(self.pval)),
-            "IVOA" => Some(EpicsValue::Short(self.ivoa)),
-            "IVOV" => Some(EpicsValue::Double(self.ivov)),
-            "ADEL" => Some(EpicsValue::Double(self.adel)),
-            "MDEL" => Some(EpicsValue::Double(self.mdel)),
-            "LALM" => Some(EpicsValue::Double(self.lalm)),
-            "ALST" => Some(EpicsValue::Double(self.alst)),
-            "MLST" => Some(EpicsValue::Double(self.mlst)),
-            "INIT" => Some(EpicsValue::Short(self.init)),
-            "SIMM" => Some(EpicsValue::Short(self.simm)),
-            "SIML" => Some(EpicsValue::String(self.siml.clone().into())),
-            "SIOL" => Some(EpicsValue::String(self.siol.clone().into())),
-            "SIMS" => Some(EpicsValue::Short(self.sims)),
-            "SDLY" => Some(EpicsValue::Double(self.sdly)),
-            _ => None,
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.val = v;
-                    Ok(())
-                }
-                EpicsValue::Long(v) => {
-                    self.val = v as f64;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "EGU" => match value {
-                EpicsValue::String(v) => {
-                    self.egu.set_bytes(v.as_bytes());
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "HOPR" => match value {
-                EpicsValue::Double(v) => {
-                    self.hopr = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "LOPR" => match value {
-                EpicsValue::Double(v) => {
-                    self.lopr = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "PREC" => match value {
-                EpicsValue::Short(v) => {
-                    self.prec = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DRVH" => match value {
-                EpicsValue::Double(v) => {
-                    self.drvh = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DRVL" => match value {
-                EpicsValue::Double(v) => {
-                    self.drvl = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "RVAL" => match value {
-                EpicsValue::Long(v) => {
-                    self.rval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OVAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.oval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            // SPC_LINCONV parity (aoRecord.c:249-267): LINR / EGUF / EGUL are
-            // tagged `special(SPC_LINCONV)` in aoRecord.dbd. C's `special()`
-            // rebases `eoff = egul` INSIDE `if ((linr == menuConvertLINEAR) &&
-            // pdset->special_linconv)` — the rebase is the device support's,
-            // and no soft dset supplies `special_linconv` (`devAoSoftRaw.c`,
-            // like `devAiSoftRaw.c:32-35`, leaves that dset slot NULL). On an
-            // ao the ungated rebase was worse than on an ai: EOFF feeds the
-            // VAL→RVAL convert, so retuning the display range EGUL moved the
-            // hardware output. See `ai.rs` for the full C excerpt.
-            // `special(SPC_LINCONV)` in aoRecord.dbd — C `special()` sets
-            // `prec->init = TRUE` for a put to any of LINR / EGUF / EGUL
-            // (aoRecord.c:254), so the retuned conversion starts fresh.
-            //
-            // The arm C opens with — `if (pdset->common.number < 6) {
-            // recGblDbaddrError(S_db_noMod, paddr, "ao: special"); return
-            // S_db_noMod; }` (aoRecord.c:250-253), refusing a legacy 5-entry
-            // DSET table that has no `special_linconv` slot — is deliberately
-            // absent here: every base-supplied soft dset declares `{6, ...}`
-            // (devAoSoft.c:39, devAoSoftRaw.c:38) so the refusal is
-            // unreachable through base's own device support, and this port's
-            // device support is the `DeviceSupport` trait
-            // (`server/device_support.rs:96`), which has no `number` field and
-            // no function-pointer table, so a short dset is unrepresentable by
-            // type rather than rejected at run time.
-            "LINR" => match value {
-                EpicsValue::Short(v) => {
-                    self.linr = v;
-                    self.init = 1;
-                    // A LINR change re-selects the breakpoint table (C
-                    // `special_linconv`); drop the cached table + interval
-                    // index so the next conversion resolves the new LINR.
-                    self.bpt_table = None;
-                    self.lbrk = 0;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "EGUF" => match value {
-                EpicsValue::Double(v) => {
-                    self.eguf = v;
-                    self.init = 1;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "EGUL" => match value {
-                EpicsValue::Double(v) => {
-                    self.egul = v;
-                    self.init = 1;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ESLO" => match value {
-                EpicsValue::Double(v) => {
-                    self.eslo = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "EOFF" => match value {
-                EpicsValue::Double(v) => {
-                    self.eoff = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            // DBF_ULONG: accept the native unsigned carrier and the legacy signed
-            // Long (bit-preserving), so a full-range caput (4294967295) stores
-            // rather than being rejected as a type mismatch.
-            "ROFF" => match value {
-                EpicsValue::ULong(v) => {
-                    self.roff = v;
-                    Ok(())
-                }
-                EpicsValue::Long(v) => {
-                    self.roff = v as u32;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ASLO" => match value {
-                EpicsValue::Double(v) => {
-                    self.aslo = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "AOFF" => match value {
-                EpicsValue::Double(v) => {
-                    self.aoff = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OMSL" => match value {
-                EpicsValue::Short(v) => {
-                    self.omsl = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DOL" => match value {
-                EpicsValue::String(v) => {
-                    self.dol = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OIF" => match value {
-                EpicsValue::Short(v) => {
-                    self.oif = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OROC" => match value {
-                EpicsValue::Double(v) => {
-                    self.oroc = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "IVOA" => match value {
-                EpicsValue::Short(v) => {
-                    self.ivoa = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "IVOV" => match value {
-                EpicsValue::Double(v) => {
-                    self.ivov = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ADEL" => match value {
-                EpicsValue::Double(v) => {
-                    self.adel = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "MDEL" => match value {
-                EpicsValue::Double(v) => {
-                    self.mdel = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "LALM" => match value {
-                EpicsValue::Double(v) => {
-                    self.lalm = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ALST" => match value {
-                EpicsValue::Double(v) => {
-                    self.alst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "MLST" => match value {
-                EpicsValue::Double(v) => {
-                    self.mlst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIMM" => match value {
-                EpicsValue::Short(v) => {
-                    self.simm = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIML" => match value {
-                EpicsValue::String(v) => {
-                    self.siml = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIOL" => match value {
-                EpicsValue::String(v) => {
-                    self.siol = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIMS" => match value {
-                EpicsValue::Short(v) => {
-                    self.sims = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SDLY" => match value {
-                EpicsValue::Double(v) => {
-                    self.sdly = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            _ => Err(CaError::FieldNotFound(name.into())),
-        }
     }
 
     /// `SIMM` is `DBF_MENU menu(menuSimm)` and `OIF` is `menu(aoOIF)`
@@ -1080,30 +748,21 @@ impl Record for AoRecord {
         }
     }
 
-    /// Breakpoint-table failures raise the same alarms C does. The forward
-    /// `convert()` (eng→raw) raises `SOFT_ALARM/MAJOR_ALARM` (aoRecord.c:
-    /// 494-499); the asyn `convert_readback()` (raw→eng) raises
-    /// `WRITE_ALARM/INVALID_ALARM` (devAsynInt32.c:988). The two are mutually
-    /// exclusive within a single process (forward XOR readback), each clearing
-    /// the other's flag, so at most one fires.
+    /// The forward `convert()`'s (eng→raw) breakpoint failure raises
+    /// `SOFT_ALARM/MAJOR_ALARM` (aoRecord.c:494-499), consumed as it is
+    /// raised, so a cycle that skips convert raises none. A readback's
+    /// failure raises what its device support raises (`RawReadback::Rejected`).
     fn check_alarms(&mut self, common: &mut crate::server::record::CommonFields) {
-        // C uses the no-message `recGblSetSevr` on BOTH ao bpt paths —
-        // forward `aoRecord.c:497` and asyn readback `devAsynInt32.c:988` —
-        // so the ao AMSG stays empty on a bpt failure. This is asymmetric
-        // with ai (`aiRecord.c:435` uses `recGblSetSevrMsg(…,"BPT Error")`):
-        // ai carries the message, ao does not. Match C — no message here.
+        // C uses the no-message `recGblSetSevr` (`aoRecord.c:497`), so the
+        // ao AMSG stays empty on a bpt failure. This is asymmetric with ai
+        // (`aiRecord.c:435` uses `recGblSetSevrMsg(…,"BPT Error")`): ai
+        // carries the message, ao does not. Match C — no message here.
         if self.bpt_error {
+            self.bpt_error = false;
             crate::server::recgbl::rec_gbl_set_sevr(
                 common,
                 crate::server::recgbl::alarm_status::SOFT_ALARM,
                 crate::server::record::AlarmSeverity::Major,
-            );
-        }
-        if self.readback_bpt_error {
-            crate::server::recgbl::rec_gbl_set_sevr(
-                common,
-                crate::server::recgbl::alarm_status::WRITE_ALARM,
-                crate::server::record::AlarmSeverity::Invalid,
             );
         }
     }
@@ -1255,102 +914,52 @@ mod tests {
         );
     }
 
-    /// In-range asyn readback `convert_readback()` (raw -> eng) applies the
-    /// table and raises no error.
-    #[test]
-    fn linr_breaktable_readback_converts_raw_to_eng_in_range() {
+    fn ramp_ao(linr: i16) -> AoRecord {
         let mut rec = AoRecord::default();
         rec.install_breaktable_registry(ramp_registry());
         rec.aslo = 1.0;
-        rec.aoff = 0.0;
-        rec.roff = 0;
-        rec.put_field(
-            "LINR",
-            EpicsValue::Short(crate::server::cvt_bpt::LINR_FIRST_USER_TABLE),
-        )
-        .unwrap(); // "ramp" -> first user-table index (15)
-        rec.rval = 200; // raw from the device
+        rec.put_field("LINR", EpicsValue::Short(linr)).unwrap();
+        rec
+    }
 
-        rec.convert_readback();
+    /// An in-range raw readback (raw -> eng) lands in both RVAL and VAL.
+    #[test]
+    fn linr_breaktable_readback_converts_raw_to_eng_in_range() {
+        use crate::server::record::RawReadback;
+
+        let mut rec = ramp_ao(crate::server::cvt_bpt::LINR_FIRST_USER_TABLE);
+
+        assert_eq!(rec.apply_raw_readback(200), RawReadback::Applied);
 
         // raw 200 in [100,300] -> eng = 10 + (200-100)*0.1 = 20.0.
         assert_eq!(rec.val, 20.0);
-        assert!(!rec.readback_bpt_error, "in-range readback must not error");
+        assert_eq!(rec.rval, 200);
         assert!(!rec.bpt_error);
     }
 
-    /// Out-of-range asyn readback: C `processAo` raises WRITE/INVALID and
-    /// `return -1`, leaving VAL unchanged (devAsynInt32.c:988-993).
+    /// A raw readback past the table, or with no table, changes neither RVAL
+    /// nor VAL and raises nothing of the record's own: the alarm, if any, is
+    /// the device support's (devAsynInt32.c:983-991 raises one, devOpcua.cpp
+    /// :676-681 does not).
     #[test]
-    fn linr_breaktable_readback_out_of_range_freezes_val_and_flags() {
-        let mut rec = AoRecord::default();
-        rec.install_breaktable_registry(ramp_registry());
-        rec.aslo = 1.0;
-        rec.aoff = 0.0;
-        rec.roff = 0;
-        rec.put_field(
-            "LINR",
-            EpicsValue::Short(crate::server::cvt_bpt::LINR_FIRST_USER_TABLE),
-        )
-        .unwrap(); // "ramp" -> first user-table index (15)
-        rec.val = 99.0; // sentinel: must survive the readback failure
-        rec.rval = 400; // raw past the table's high end (300)
+    fn linr_breaktable_readback_rejected_changes_nothing() {
+        use crate::server::record::{AlarmSeverity, CommonFields, RawReadback};
 
-        rec.convert_readback();
+        for (linr, raw) in [
+            (crate::server::cvt_bpt::LINR_FIRST_USER_TABLE, 400),
+            (crate::server::cvt_bpt::LINR_FIRST_USER_TABLE + 1, 200),
+        ] {
+            let mut rec = ramp_ao(linr);
+            rec.val = 99.0;
+            rec.rval = 7;
 
-        assert!(
-            rec.readback_bpt_error,
-            "out-of-range readback must raise the readback BPT error"
-        );
-        assert_eq!(rec.val, 99.0, "C return -1 skips VAL update on failure");
-    }
+            assert_eq!(rec.apply_raw_readback(raw), RawReadback::Rejected);
 
-    /// Unresolvable-table asyn readback: same WRITE/INVALID + VAL-frozen path.
-    #[test]
-    fn linr_breaktable_readback_not_found_freezes_val_and_flags() {
-        let mut rec = AoRecord::default();
-        rec.install_breaktable_registry(ramp_registry());
-        rec.aslo = 1.0;
-        rec.put_field(
-            "LINR",
-            EpicsValue::Short(crate::server::cvt_bpt::LINR_FIRST_USER_TABLE + 1),
-        )
-        .unwrap(); // user-block index with no loaded table
-        rec.val = 42.0;
-        rec.rval = 200;
-
-        rec.convert_readback();
-
-        assert!(
-            rec.readback_bpt_error,
-            "unresolved table must flag readback"
-        );
-        assert_eq!(rec.val, 42.0, "VAL frozen when the table is missing");
-    }
-
-    /// The readback failure flag maps to WRITE_ALARM/INVALID_ALARM in
-    /// check_alarms — distinct from the forward path's SOFT/MAJOR.
-    #[test]
-    fn readback_bpt_error_raises_write_invalid_alarm() {
-        use crate::server::recgbl::alarm_status;
-        use crate::server::record::{AlarmSeverity, CommonFields};
-
-        let mut rec = AoRecord::default();
-        rec.readback_bpt_error = true;
-        let mut common = CommonFields::default();
-
-        rec.check_alarms(&mut common);
-
-        // check_alarms raises the *pending* alarm (nsev/nsta); the commit to
-        // sevr/stat happens later in rec_gbl_reset_alarms.
-        assert_eq!(common.nsev, AlarmSeverity::Invalid);
-        assert_eq!(common.nsta, alarm_status::WRITE_ALARM);
-        // C uses no-message recGblSetSevr on the ao readback bpt path
-        // (devAsynInt32.c:988) — AMSG stays empty, unlike ai's "BPT Error".
-        assert!(
-            common.namsg.is_empty(),
-            "ao bpt readback AMSG must be empty"
-        );
+            assert_eq!((rec.val, rec.rval), (99.0, 7), "LINR {linr}");
+            let mut common = CommonFields::default();
+            rec.check_alarms(&mut common);
+            assert_eq!(common.nsev, AlarmSeverity::NoAlarm, "LINR {linr}");
+        }
     }
 
     /// The forward-convert failure (`bpt_error`) raises SOFT/MAJOR with an
@@ -1369,5 +978,32 @@ mod tests {
         assert_eq!(common.nsev, AlarmSeverity::Major);
         assert_eq!(common.nsta, alarm_status::SOFT_ALARM);
         assert!(common.namsg.is_empty(), "ao bpt forward AMSG must be empty");
+    }
+
+    /// A failed closed-loop DOL read skips `convert` (aoRecord.c:188), so
+    /// the previous cycle's off-table convert raises nothing in it.
+    #[test]
+    fn forward_bpt_error_belongs_to_the_cycle_whose_convert_failed() {
+        use crate::server::record::{AlarmSeverity, CommonFields};
+
+        let mut rec = AoRecord::default();
+        rec.install_breaktable_registry(ramp_registry());
+        rec.aslo = 1.0;
+        rec.put_field(
+            "LINR",
+            EpicsValue::Short(crate::server::cvt_bpt::LINR_FIRST_USER_TABLE),
+        )
+        .unwrap();
+        rec.val = 1000.0; // past the table's high end (30)
+        rec.process().unwrap();
+        let mut failed = CommonFields::default();
+        rec.check_alarms(&mut failed);
+        assert_eq!(failed.nsev, AlarmSeverity::Major);
+
+        rec.closed_loop_dol_read_failed();
+        rec.process().unwrap();
+        let mut next = CommonFields::default();
+        rec.check_alarms(&mut next);
+        assert_eq!(next.nsev, AlarmSeverity::NoAlarm);
     }
 }

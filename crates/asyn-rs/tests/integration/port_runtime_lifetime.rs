@@ -11,6 +11,8 @@
 //! Staying alive must be a property of the port being *reachable*, not of
 //! someone remembering to park the runtime handle in a static.
 
+#![allow(clippy::disallowed_methods, reason = "tests may catch_unwind")]
+
 use std::time::Duration;
 
 use asyn_rs::asyn_record::{get_port, register_port};
@@ -38,7 +40,7 @@ fn with_watchdog<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + '
         .expect("spawn");
     match rx.recv_timeout(WATCHDOG) {
         Ok(Ok(value)) => value,
-        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Ok(Err(panic)) => epics_libcom_rs::runtime::background::facility::resume(panic),
         Err(_) => panic!("{what} hung (no result within {WATCHDOG:?})"),
     }
 }

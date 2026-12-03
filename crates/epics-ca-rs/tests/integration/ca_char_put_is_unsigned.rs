@@ -232,14 +232,8 @@ fn write_then_read(
 }
 
 fn against_blocking(pv: &str, write: &dyn Fn(u32) -> Vec<u8>, count: u32) -> Vec<i32> {
-    let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            seed_db(),
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .expect("bind ephemeral port"),
-    );
+    let server =
+        Arc::new(BlockingCaServer::bind("127.0.0.1:0", seed_db()).expect("bind ephemeral port"));
     let addr = server.local_addr().expect("local_addr");
     let srv = server.clone();
     let accept = thread::spawn(move || srv.serve());

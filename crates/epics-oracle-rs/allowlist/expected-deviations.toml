@@ -98,7 +98,7 @@ bucket = "NOT-REPRODUCED"
 upstream = "epics-base / db"
 record_types = ["compress"]
 fields = ["VAL"]
-surface = ["value_string", "value_numeric", "monitor_events"]
+surface = ["value_string", "value_numeric", "value_dbr_string", "monitor_events"]
 classes = ["array-into-non-empty"]
 why = """
 In C, a client dbPut into a compress record's VAL takes its array write offset from
@@ -141,7 +141,7 @@ dbf_types = [
     "DBF_ENUM",
     "DBF_MENU",
 ]
-surface = ["value_string", "value_numeric"]
+surface = ["value_string", "value_numeric", "value_dbr_string"]
 # `over-double-max`, `over-float-max` and `nan` are NOT here: cases.rs generates
 # those three only for DBF_FLOAT/DBF_DOUBLE fields, which `dbf_types` excludes,
 # so listing them would restate a scope the row does not have.
@@ -178,6 +178,30 @@ selects dbConvert's routine. A DBF_FLOAT or DBF_DOUBLE destination takes no inte
 cast and nothing here justifies a difference on one.
 """
 
+[[deviation]]
+id = "CBUG-SSEQ1"
+bucket = "NOT-REPRODUCED"
+upstream = "calc / sseqRecord"
+record_types = ["sseq"]
+fields = ["DLY1"]
+surface = ["value_string", "value_numeric", "value_dbr_string"]
+classes = ["nan", "positive-infinity", "negative-infinity", "over-float-max", "near-double-max"]
+why = """
+sseqRecord's special() rounds a written DLYn to the clock tick with
+NINT(dly/quantum) (sseqRecord.c:67, :1150-1155), a bare (long) cast that is
+UNDEFINED for NaN, infinity and any tick count past 2^63 (C17 6.3.1.4p1). The
+x86-64 softIoc serves quantum * LONG_MIN = -9.22337e+16 for all of them; an
+aarch64 IOC saturates instead. The port leaves such a value as written, and the
+sequence's delay conversion (duration_from_secs) gives it a defined wait.
+
+Only DLY1 is reachable: special() quantizes &pR->dly1 for every DLYn case
+instead of the field written, so C serves DLY2..DLYA as written and agrees with
+the port on these classes.
+
+Expect: after a put of one of these classes to DLY1, C serves -9.22337e+16 and
+the port serves the value written; finite in-range values agree.
+"""
+
 # --------------------------------------------------------------------------
 # DESIGN-DIVERGENCE entries: intentional port design choices, justified by the
 # `why` in place rather than by a CBUG. These match/fire/go-stale like any other
@@ -197,6 +221,7 @@ surface = [
     "access_rights",
     "value_string",
     "value_numeric",
+    "value_dbr_string",
 ]
 why = """
 sCalcoutRecord's cvt_dbaddr, for fieldIndex scalcoutRecordPAA through
@@ -395,7 +420,7 @@ bucket = "NOT-REPRODUCED"
 upstream = "asyn / asynManager"
 record_types = ["asyn"]
 fields = ["ENBL"]
-surface = ["value_numeric", "value_string"]
+surface = ["value_numeric", "value_string", "value_dbr_string"]
 requires = ["multidevice-asyn-port-shutdown"]
 why = """
 asynManager::shutdownPort (asynManager.c:2253-2308) writes enabled=FALSE and

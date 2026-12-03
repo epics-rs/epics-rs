@@ -275,14 +275,13 @@ record(epid, "TEST:PID") {
 }
 
 // ============================================================
-// Epid: PID runs when processed through the `process_record`
-// (process_local) path — regression guard for the overloaded
-// `set_device_did_compute` hook.
+// Epid: PID runs when processed through `db.process_record` —
+// regression guard for the overloaded `set_device_did_compute` hook.
 //
 // A Soft-Channel epid driven via `db.process_record(...)` (the
 // foreign-call path used by, e.g., QSRV group `proc` members)
-// must still run its built-in `do_pid()`. The `process_local`
-// path used to call `set_device_did_compute(true)` for every
+// must still run its built-in `do_pid()`. That path used to
+// call `set_device_did_compute(true)` for every
 // soft input, which `epid` reads as "skip the entire PID
 // compute" — so P stayed 0. The fix gates that call on
 // `soft_channel_skips_convert()` (false for epid), exactly as
@@ -318,17 +317,16 @@ record(epid, "TEST:PID2") {
     // Setpoint VAL is seeded from the constant STPL at init
     // (C `recGblInitConstantLink`).
 
-    // Process twice via the `process_record` (process_local) path —
-    // NOT the PROC-field / process_record_with_links path — with a
-    // gap so dt > 0.
+    // Process twice via `db.process_record` — NOT a PROC-field put —
+    // with a gap so dt > 0.
     db.process_record("TEST:PID2").await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     db.process_record("TEST:PID2").await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
     // P = KP * (VAL - CVAL) = 2.0 * (100 - 0) = 200.0.
-    // Before the fix, process_local set device_did_compute=true and
-    // epid skipped do_pid(), leaving P = 0.
+    // Before the fix, that path set device_did_compute=true and epid
+    // skipped do_pid(), leaving P = 0.
     let p = server.get("TEST:PID2.P").await.unwrap();
     match p {
         EpicsValue::Double(v) => {
@@ -1448,20 +1446,19 @@ record(epid, "E") {
 }
 "#;
     let (name, factory) = std_rs::epid_record_factory();
-    let ioc = epics_base_rs::server::ioc_builder::IocBuilder::new()
-        .register_record_type(name, factory)
-        .register_link_type("ca", |db| async move {
-            db.register_link_set("ca", std::sync::Arc::new(Up)).await;
-            Vec::new()
-        })
-        .db_string(db_str, &HashMap::new())
-        .unwrap()
-        .build_ioc()
-        .await
-        .unwrap();
-    let db = ioc.database().clone();
-    // `dbCaRun`: before it no CA link is connected (`dbCa.c:529-532`).
-    assert!(ioc.run().await);
+    // `dbCaRun` is past when it returns: before it no CA link is connected
+    // (`dbCa.c:529-532`).
+    let (db, _scan) = crate::common::serve(
+        epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .register_record_type(name, factory)
+            .register_link_type("ca", |db| async move {
+                db.register_link_set("ca", std::sync::Arc::new(Up)).await;
+                Vec::new()
+            })
+            .db_string(db_str, &HashMap::new())
+            .unwrap(),
+    )
+    .await;
     db.put_record_field_from_ca("E", "PROC", EpicsValue::Char(1))
         .await
         .unwrap();
@@ -1875,36 +1872,6 @@ record(epid, "EE") { field(SMSL, "closed_loop") field(KP, "1") field(INP, "CV") 
     assert_eq!((num("T"), num("T2")), (0.0, 0.0));
     assert_eq!(read("EC"), (1, UDF_ALARM, 3, 0.0));
     assert_eq!(read("EE"), (0, 0, 0, 0.5));
-}
-
-/// The softIoc sequence of `epid_skipped_cycle_commits_no_alarm` through
-/// `process_local` (`db.process_record`, QSRV group members): the skipped
-/// cycle's UDF raise is committed by the next cycle on this path too.
-#[tokio::test]
-async fn epid_skipped_cycle_raise_survives_process_local() {
-    let db_str = r#"
-record(ao, "E:CV") {}
-record(epid, "E") { field(KP, "1") field(INP, "E:CV") }
-"#;
-    let (name, factory) = std_rs::epid_record_factory();
-    let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
-        .register_record_type(name, factory)
-        .db_string(db_str, &HashMap::new())
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
-    let rec = db.get_record("E").unwrap();
-    let cycle = |udf: u8| {
-        let mut g = rec.write();
-        g.common.udf = udf;
-        g.process_local().unwrap();
-        (g.common.stat, g.common.sevr as u16)
-    };
-    assert_eq!(cycle(0), (0, 0));
-    assert_eq!(cycle(1), (0, 0));
-    assert_eq!(cycle(0), (17, 3));
-    assert_eq!(cycle(0), (0, 0));
 }
 
 /// `do_pid` returns 1 inside MDT (`devEpidSoft.c:125`) and `epidRecord.c:214`

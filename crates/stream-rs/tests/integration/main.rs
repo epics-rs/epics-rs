@@ -8,9 +8,11 @@ mod common;
 mod dbior_boot;
 #[path = "dbior/harness.rs"]
 mod dbior_harness;
+mod record_seam_gate;
 mod redirect;
 
 mod a_link_put_lands_before_the_record_completes;
+mod an_event_crossing_its_timeout;
 mod asyn;
 mod bo;
 mod calcout_posts;
@@ -40,6 +42,7 @@ mod field_redirect_lockset;
 mod field_redirect_match;
 mod gate;
 mod init_order;
+mod init_posts_before_ioc_run_returns;
 mod lock_partners_join_with_no_set_held;
 mod lso_posts;
 mod mantissa_exponent_converter;

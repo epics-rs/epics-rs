@@ -16,7 +16,9 @@ use asyn_rs::port::DrvUserRequest;
 fn the_circular_buffer_is_counted_on_the_plugin_pool() {
     let wiring = Arc::new(WiringRegistry::new());
     let (ts, _jh) = create_plugin_runtime(
-        &asyn_rs::asyn_record::claim_port("TSPOOL").unwrap(),
+        &asyn_rs::registry::PortRegistry::new()
+            .claim("TSPOOL")
+            .unwrap(),
         TimeSeriesProcessor::new(3),
         0,
         10,

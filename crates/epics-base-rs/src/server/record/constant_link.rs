@@ -70,7 +70,7 @@ fn load_constant_link<R: Record + ?Sized>(
     // C loads into the target field's own DBF type
     // (`recGblInitConstantLink(plink, DBF_USHORT, &prec->seln)`) through
     // `dbLoadLink`, which is the link's `loadScalar` (`recGbl.c:175`,
-    // `dbLink.c:238`). A runtime-typed target (`mbbo.VAL`, whose type C's
+    // `dbLink.c:236`). A runtime-typed target (`mbbo.VAL`, whose type C's
     // `cvt_dbaddr` derives from SDEF) has no type in its declaration, so the
     // variant it currently holds is the type C would load into.
     let target_type = super::record_instance::addressed_field_type_of(record, seed.target_field)?

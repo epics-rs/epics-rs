@@ -9,6 +9,7 @@ use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::iocsh::register_command;
 use epics_base_rs::server::iocsh::registry::{
     ArgDesc, ArgType, ArgValue, CommandContext, CommandDef, CommandOutcome, CommandResult,
+    IocshString, ival, sval,
 };
 use parking_lot::Mutex;
 
@@ -60,7 +61,8 @@ struct SequencerProgram {
 struct Globals {
     /// The latest registration first.
     programs: Vec<SequencerProgram>,
-    pv_sys: Option<PvSystem>,
+    /// The process's one pv system and the database it was created on.
+    pv_sys: Option<(PvDatabase, PvSystem)>,
 }
 
 static GLOBALS: Mutex<Globals> = Mutex::new(Globals {
@@ -98,16 +100,19 @@ pub fn traverse_sequencer_programs(
         .any(|sp| f(sp.prog, &mut sp.instances))
 }
 
-/// `createOrAttachPvSystem`: the IOC's one [`PvSystem`], created by the
-/// first program to start and attached to by the rest.
-pub fn create_or_attach_pv_system(db: &PvDatabase) -> PvSystem {
+/// `createOrAttachPvSystem`: the process's one [`PvSystem`], created on
+/// `db` by the first program to start and attached to by the rest. A
+/// program on any other database is refused, as its pvs would resolve
+/// through the first one's.
+pub fn create_or_attach_pv_system(db: &PvDatabase) -> Result<PvSystem, String> {
     let pv_sys = &mut GLOBALS.lock().pv_sys;
     match pv_sys {
-        Some(sys) => {
+        Some((bound, sys)) if bound.ptr_eq(db) => {
             sys.attach();
-            sys.clone()
+            Ok(sys.clone())
         }
-        None => pv_sys.insert(PvSystem::create(db)).clone(),
+        Some(_) => Err("the pv system is bound to another database".into()),
+        None => Ok(pv_sys.insert((db.clone(), PvSystem::create(db))).1.clone()),
     }
 }
 
@@ -126,28 +131,13 @@ fn find_thread(name: &[u8]) -> Option<SeqThreadId> {
     None
 }
 
-fn str_arg(args: &[ArgValue], i: usize) -> Option<&[u8]> {
-    match args.get(i) {
-        Some(ArgValue::String(s)) => Some(s.as_bytes()),
-        _ => None,
-    }
-}
-
-/// C's `ival`: 0 when absent.
-fn int_arg(args: &[ArgValue], i: usize) -> i32 {
-    match args.get(i) {
-        Some(ArgValue::Int(v)) => *v as i32,
-        _ => 0,
-    }
-}
-
 /// `seqCallFunc`.
 fn seq_call(args: &[ArgValue], db: &PvDatabase) {
-    let Some(table) = str_arg(args, 0) else {
+    let Some(table) = sval(args, 0).map(IocshString::as_bytes) else {
         pr!("No sequencer specified.\n");
         return;
     };
-    let stack_size = int_arg(args, 2);
+    let stack_size = ival(args, 2) as i32;
     if stack_size < 0 {
         errlog_sev_printf(
             ErrlogSevEnum::Fatal,
@@ -166,7 +156,7 @@ fn seq_call(args: &[ArgValue], db: &PvDatabase) {
     });
     match found {
         Some(prog) => {
-            let macro_def = str_arg(args, 1).map(String::from_utf8_lossy);
+            let macro_def = sval(args, 1).map(IocshString::to_str_lossy);
             prog.start(macro_def.as_deref().unwrap_or(""), stack_size as u32, db);
         }
         None => pr!(
@@ -178,7 +168,7 @@ fn seq_call(args: &[ArgValue], db: &PvDatabase) {
 
 /// `seqShowCallFunc`.
 fn seq_show_call(args: &[ArgValue]) {
-    match str_arg(args, 0) {
+    match sval(args, 0).map(IocshString::as_bytes) {
         None => seq_show(None),
         Some(name) => {
             if let Some(tid) = find_thread(name) {
@@ -191,7 +181,10 @@ fn seq_show_call(args: &[ArgValue]) {
 /// What `seqQueueShowCallFunc`, `seqStopCallFunc` and `seqChanShowCallFunc`
 /// share: `f` on the thread argument 0 names, else the program list.
 fn with_task(args: &[ArgValue], f: impl FnOnce(SeqThreadId)) {
-    match str_arg(args, 0).and_then(find_thread) {
+    match sval(args, 0)
+        .map(IocshString::as_bytes)
+        .and_then(find_thread)
+    {
         Some(tid) => f(tid),
         None => {
             pr!("No sequencer task specified.\n");
@@ -252,12 +245,12 @@ pub fn seq_register_sequencer_commands() {
         "seqChanShow",
         vec![s("program/threadID"), s("channel")],
         |args, _| {
-            let chan = str_arg(args, 1).map(String::from_utf8_lossy);
+            let chan = sval(args, 1).map(IocshString::to_str_lossy);
             with_task(args, |tid| seq_chan_show(Some(tid), chan.as_deref()))
         },
     ));
     register_command(command("seqcar", vec![int("verbosity")], |args, _| {
-        seqcar(int_arg(args, 0))
+        seqcar(ival(args, 0) as i32)
     }));
 }
 
@@ -377,12 +370,12 @@ mod tests {
 
     #[test]
     fn registration_prepends_and_ignores_a_second_registration() {
-        static A: Named = Named("cmdTestA");
-        static B: Named = Named("cmdTestB");
+        static A: Named = Named("regTestA");
+        static B: Named = Named("regTestB");
         seq_register_sequencer_program(&A);
         seq_register_sequencer_program(&B);
         seq_register_sequencer_program(&A);
-        assert_eq!(names("cmdTest"), ["cmdTestB", "cmdTestA"]);
+        assert_eq!(names("regTest"), ["regTestB", "regTestA"]);
     }
 
     #[test]

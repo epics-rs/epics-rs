@@ -124,16 +124,12 @@ pub fn thread_sleep_quantum() -> f64 {
 /// ```
 ///
 /// (`sseqRecord.c:67`, `:198-199`.) The `NINT` cast is to a C `long` (i64),
-/// NOT an f64 round, and the served DLY must reproduce that cast byte-for-byte
-/// — see `c_long_cast`. Two boundaries C's cast owns that an `f64::trunc`
-/// port gets wrong:
+/// not an f64 round. Two boundaries an `f64::trunc` port gets wrong:
 ///
-///   * **Overflow.** A `dly` large enough that `ticks` rounds past 2^63
-///     overflows the `(long)` cast. On x86-64 (the target the oracle runs on)
-///     `cvttsd2si` maps every out-of-range value — and NaN/±inf — to
-///     i64::MIN = `0x8000_0000_0000_0000`, so the field becomes `quantum *
-///     i64::MIN` ≈ -9.22e16, exactly what C serves for a huge `caput`. An
-///     `f64::trunc` port instead keeps the huge value (or `inf`).
+///   * **Overflow.** A NaN, infinite or past-2^63 tick count is undefined for
+///     C's `(long)` cast (x86-64 serves `quantum * i64::MIN` ≈ -9.22e16,
+///     aarch64 saturates). It is returned as written instead;
+///     [`duration_from_secs`] gives it a defined delay.
 ///   * **Negative zero.** A `dly` that rounds to zero yields the *integer* 0,
 ///     and `quantum * 0` is `+0.0`. An `f64::trunc` port produces `-0.0` for
 ///     the `0.0` default (`(-0.0 - 0.5).trunc()` = `-0.0`) and for any tiny or
@@ -148,33 +144,16 @@ pub fn quantize_to_sleep_quantum(seconds: f64) -> f64 {
         return seconds;
     }
     let ticks = seconds / quantum;
+    if ticks.is_nan() || ticks.abs() >= 9_223_372_036_854_775_808.0 {
+        return seconds;
+    }
     // C `NINT(f) = (long)((f) > 0 ? (f) + 0.5 : (f) - 0.5)`.
     let rounded = if ticks > 0.0 {
         ticks + 0.5
     } else {
         ticks - 0.5
     };
-    quantum * c_long_cast(rounded) as f64
-}
-
-/// Reproduce C's `(long)` cast of a `double` with x86-64 `cvttsd2si`
-/// semantics: an in-range finite value truncates toward zero (as Rust's
-/// `as i64` already does); every out-of-range value and NaN/±inf yields
-/// i64::MIN, the "integer indefinite" the instruction returns.
-///
-/// Rust's own `as i64` *saturates* out-of-range inputs instead (2^63 →
-/// i64::MAX, -inf → i64::MIN, NaN → 0), so the explicit range check is what
-/// makes the port match C on the overflow boundary.
-fn c_long_cast(f: f64) -> i64 {
-    // i64::MIN is exactly -2^63 and representable as f64; i64::MAX rounds up to
-    // 2^63 as f64 (out of range), so the upper bound is a strict `< 2^63`.
-    const MIN: f64 = -9_223_372_036_854_775_808.0; // -2^63
-    const LIMIT: f64 = 9_223_372_036_854_775_808.0; //  2^63
-    if f.is_nan() || f < MIN || f >= LIMIT {
-        i64::MIN
-    } else {
-        f as i64
-    }
+    quantum * (rounded as i64) as f64
 }
 
 /// Seconds as an `f64` → [`Duration`], without the panic
@@ -396,31 +375,9 @@ mod tests {
         assert!(deadline <= crate::runtime::time::deadline_after(before, Duration::from_secs(11)));
     }
 
-    /// C's `(long)` cast, boundary by boundary: in-range truncation toward
-    /// zero, and i64::MIN for everything x86-64 `cvttsd2si` cannot represent.
-    #[test]
-    fn c_long_cast_matches_cvttsd2si() {
-        // In range: plain truncation toward zero, both signs.
-        assert_eq!(c_long_cast(0.0), 0);
-        assert_eq!(c_long_cast(-0.0), 0);
-        assert_eq!(c_long_cast(0.5), 0);
-        assert_eq!(c_long_cast(-0.5), 0); // toward zero, NOT -1
-        assert_eq!(c_long_cast(1.9), 1);
-        assert_eq!(c_long_cast(-1.9), -1);
-        // The representable extremes.
-        assert_eq!(c_long_cast(-9_223_372_036_854_775_808.0), i64::MIN);
-        // Out of range and non-finite all collapse to the "integer indefinite".
-        assert_eq!(c_long_cast(9_223_372_036_854_775_808.0), i64::MIN); // +2^63
-        assert_eq!(c_long_cast(1e300), i64::MIN);
-        assert_eq!(c_long_cast(-1e300), i64::MIN);
-        assert_eq!(c_long_cast(f64::INFINITY), i64::MIN);
-        assert_eq!(c_long_cast(f64::NEG_INFINITY), i64::MIN);
-        assert_eq!(c_long_cast(f64::NAN), i64::MIN);
-    }
-
     /// The DLY quantization the served value must match, by invariant boundary.
     #[test]
-    fn quantize_dly_boundaries_match_c() {
+    fn quantize_dly_boundaries() {
         let q = thread_sleep_quantum();
         assert!(q > 0.0, "test assumes a positive clock quantum, got {q}");
 
@@ -461,26 +418,14 @@ mod tests {
         assert_eq!(quantize_to_sleep_quantum(1.5 * q), 2.0 * q);
         assert_eq!(quantize_to_sleep_quantum(-1.5 * q), -2.0 * q);
 
-        // A huge finite `dly` overflows the `(long)` cast to i64::MIN, so the
-        // served value is `quantum * i64::MIN` — negative, and NOT `inf`.
-        let huge = quantize_to_sleep_quantum(1e300);
-        assert_eq!(huge, q * (i64::MIN as f64));
-        assert!(
-            huge.is_finite() && huge < 0.0,
-            "a huge +dly must serve C's ~-9.22e16, not inf, got {huge}"
-        );
-        // A huge negative `dly` overflows the same way.
-        let huge_neg = quantize_to_sleep_quantum(-1e300);
-        assert_eq!(huge_neg, q * (i64::MIN as f64));
-
-        // ±inf also collapses to i64::MIN (an `f64::trunc` port kept inf).
-        assert_eq!(
-            quantize_to_sleep_quantum(f64::INFINITY),
-            q * (i64::MIN as f64)
-        );
+        // A tick count C's `(long)` cast cannot hold is served as written.
+        assert_eq!(quantize_to_sleep_quantum(1e300), 1e300);
+        assert_eq!(quantize_to_sleep_quantum(-1e300), -1e300);
+        assert_eq!(quantize_to_sleep_quantum(f64::INFINITY), f64::INFINITY);
         assert_eq!(
             quantize_to_sleep_quantum(f64::NEG_INFINITY),
-            q * (i64::MIN as f64)
+            f64::NEG_INFINITY
         );
+        assert!(quantize_to_sleep_quantum(f64::NAN).is_nan());
     }
 }

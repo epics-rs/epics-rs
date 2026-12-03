@@ -7,7 +7,7 @@
 // on `exec_backend`.
 #![cfg(tokio_backend)]
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Boot `softioc-rs` on a one-record st.cmd under `eltc {eltc}` and return
 /// (stdout, stderr). stdin is closed, so the shell exits right after the CA
@@ -27,7 +27,7 @@ fn boot(eltc: u8, events_per_chan: &str) -> (String, String) {
         ),
     )
     .expect("write st.cmd");
-    let out = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .args(["--port", "0"])
         .arg(&st)
         .env("EPICS_CAS_MAX_EVENTS_PER_CHAN", events_per_chan)

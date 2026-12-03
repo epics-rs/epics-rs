@@ -174,27 +174,20 @@ async fn settled(
     calls: &Mutex<Vec<Call>>,
     until: impl Fn(&[Call]) -> bool,
 ) -> Vec<Call> {
-    for _ in 0..300 {
-        let dmov = db.get_pv(format!("W:m{card}.DMOV")).unwrap();
-        if until(&calls.lock().unwrap()) && dmov == EpicsValue::Short(1) {
-            return calls.lock().unwrap().clone();
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    let done = || db.get_pv(format!("W:m{card}.DMOV")).unwrap() == EpicsValue::Short(1);
+    if !crate::common::wait_until(|| until(&calls.lock().unwrap()) && done()).await {
+        panic!("never settled: {:?}", calls.lock().unwrap());
     }
-    panic!("never settled: {:?}", calls.lock().unwrap());
+    calls.lock().unwrap().clone()
 }
 
 /// Once `call` reached the card and the record shows MOVN, which a put made
 /// mid-motion branches on (motorRecord.cc:2026).
 async fn running(db: &PvDatabase, card: i32, calls: &Mutex<Vec<Call>>, call: Call) {
-    for _ in 0..300 {
-        let movn = db.get_pv(format!("W:m{card}.MOVN")).unwrap();
-        if calls.lock().unwrap().contains(&call) && movn == EpicsValue::Short(1) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    let movn = || db.get_pv(format!("W:m{card}.MOVN")).unwrap() == EpicsValue::Short(1);
+    if !crate::common::wait_until(|| calls.lock().unwrap().contains(&call) && movn()).await {
+        panic!("{call:?} never ran: {:?}", calls.lock().unwrap());
     }
-    panic!("{call:?} never ran: {:?}", calls.lock().unwrap());
 }
 
 // motorRecord.cc:2527-2534: SET_VELOCITY, SET_VEL_BASE, SET_ACCEL, MOVE_ABS.
@@ -219,7 +212,7 @@ async fn a_jog_writes_base_and_accel_ahead_of_it() {
 }
 
 // The first leg stops BDST short at the slew speeds (motorRecord.cc:
-// 2511-2534); the backlash leg writes SET_VELOCITY BVEL and SET_ACCEL BACC
+// 2515-2534); the backlash leg writes SET_VELOCITY BVEL and SET_ACCEL BACC
 // and no SET_VEL_BASE (:955-968).
 #[tokio::test]
 async fn a_move_s_backlash_leg_writes_velocity_and_accel_alone() {
@@ -242,7 +235,7 @@ async fn a_move_s_backlash_leg_writes_velocity_and_accel_alone() {
 }
 
 // A stopped jog takes the backlash out at the slew speeds (motorRecord.cc:
-// 937-945), then its last leg writes SET_VELOCITY BVEL and SET_ACCEL BACC
+// 936-945), then its last leg writes SET_VELOCITY BVEL and SET_ACCEL BACC
 // and no SET_VEL_BASE (:1004-1017).
 #[tokio::test]
 async fn a_jog_s_backlash_leg_writes_velocity_and_accel_alone() {
@@ -313,7 +306,7 @@ async fn a_home_after_a_stop_writes_velocity_base_and_accel_ahead_of_it() {
     );
 }
 
-// motorRecord.cc:3058-3071: a JVEL write on a running jog writes SET_ACCEL
+// motorRecord.cc:3059-3071: a JVEL write on a running jog writes SET_ACCEL
 // and JOG_VELOCITY. Most model-1 `build_trans` have no JOG_VELOCITY case
 // (devMM3000.cc:333 `default:`) and append nothing for it, so the card sees
 // the SET_ACCEL and no second JOG.
@@ -323,12 +316,9 @@ async fn a_jvel_retune_of_a_running_jog_does_not_jog_again() {
     put(&db, 6, "JOGF", EpicsValue::Short(1)).await;
     running(&db, 6, &calls, Call::Jog(3.0)).await;
     put(&db, 6, "JVEL", EpicsValue::Double(2.0)).await;
-    for _ in 0..300 {
-        if calls.lock().unwrap().len() > 3 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    crate::common::wait_until(|| calls.lock().unwrap().len() > 3).await;
+    // absence-window: a second JOG would come in the SET_ACCEL's batch, so
+    // it lands on the card within 100 ms of it.
     tokio::time::sleep(Duration::from_millis(100)).await;
     use Call::*;
     assert_eq!(

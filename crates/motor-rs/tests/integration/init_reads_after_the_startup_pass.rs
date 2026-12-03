@@ -63,7 +63,7 @@ impl AsynMotor for Parked {
             let _ = entered.send(());
         }
         if let Some(release) = self.release.lock().unwrap().take() {
-            let _ = release.recv_timeout(Duration::from_secs(5));
+            let _ = release.recv_timeout(fact_budget::FACT_BUDGET);
         }
         *status = at_5();
         Ok(())
@@ -75,6 +75,10 @@ impl AsynMotor for Parked {
 /// as the mcb4b-ioc boot that lost acs:m0's status ordered them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_record_initialised_during_the_startup_pass_reads_its_post() {
+    // The IOC's state is the process's, as C's file-static iocState is.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     register_controller_port(&open_owner(), "INITLK", 2, ()).unwrap();
     let (entered0_tx, entered0) = mpsc::channel();
     let (release0, release0_rx) = mpsc::channel();
@@ -105,13 +109,15 @@ async fn a_record_initialised_during_the_startup_pass_reads_its_post() {
     register_axis(axis).unwrap();
     let hour = Duration::from_secs(3600);
     let poller = controller.build(hour, hour, 0).start();
-    tokio::task::spawn_blocking(move || entered0.recv_timeout(Duration::from_secs(5)))
+    tokio::task::spawn_blocking(move || entered0.recv_timeout(fact_budget::FACT_BUDGET))
         .await
         .unwrap()
         .expect("the startup pass polls axis 0");
     // Axis 0's poll ends once the records' init has run, or when it could
     // not run while the pass held the lock.
     std::thread::spawn(move || {
+        // absence-window: 300 ms in which an init that does not wait for
+        // the pass would run.
         let _ = init_done.recv_timeout(Duration::from_millis(300));
         let _ = release0.send(());
     });
@@ -125,7 +131,7 @@ async fn a_record_initialised_during_the_startup_pass_reads_its_post() {
             let _ = entered1
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(5));
+                .recv_timeout(fact_budget::FACT_BUDGET);
         }
     }));
     let (name, factory) = motor_rs::motor_record_factory();
@@ -141,15 +147,16 @@ async fn a_record_initialised_during_the_startup_pass_reads_its_post() {
         .await
         .unwrap();
     let db = ioc.database().clone();
-    tokio::time::sleep(Duration::from_millis(200)).await;
     let msta = MstaFlags::from_status(&at_5()).bits();
-    assert_eq!(
+    let read = || {
         (
             db.get_pv("IL:m0.MSTA").unwrap(),
-            db.get_pv("IL:m0.DRBV").unwrap()
-        ),
-        (EpicsValue::ULong(msta), EpicsValue::Double(5.0)),
-    );
+            db.get_pv("IL:m0.DRBV").unwrap(),
+        )
+    };
+    let want = (EpicsValue::ULong(msta), EpicsValue::Double(5.0));
+    crate::common::wait_until(|| read() == want).await;
+    assert_eq!(read(), want);
     poll_cmd_tx.send(PollCommand::Shutdown).await.unwrap();
     poller.await;
 }

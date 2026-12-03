@@ -7,13 +7,13 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use epics_base_rs::runtime::task::block_on_sync;
-use epics_base_rs::server::event_queue::{EventUser, no_context};
+use epics_base_rs::server::event_queue::{EventReader, EventUser, no_context};
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 
 use super::*;
 use crate::protocol::MAX_TCP;
-use crate::server::tcp::DestroyedCids;
+use crate::server::tcp::{ChannelTarget, DestroyedCids};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 /// A socket that records each write call, or refuses every one once broken.
@@ -164,7 +164,7 @@ fn updates_built_in_place_are_the_frames_built_apart() {
     )| {
         let user = Arc::new(EventUser::new());
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
-        let pvs = circuit_monitored_pvs(N, &user, &ctl_tx);
+        let (pvs, _readers) = circuit_monitored_pvs(N, &user);
         sink(user, ctl_rx, &pvs);
         drop(ctl_tx);
     };
@@ -223,8 +223,8 @@ fn poll_once<F: Future>(fut: std::pin::Pin<&mut F>) -> Poll<F::Output> {
 }
 
 /// `k` SimplePvs, each with one monitor reader on `user`, for the channels
-/// with cids `0..k`.
-fn monitored_pvs(db: &PvDatabase, user: &Arc<EventUser>, k: u32) -> Vec<MonitorDelivery> {
+/// with cids `0..k`. The caller holds the readers, as their channels would.
+fn monitored_pvs(db: &PvDatabase, user: &Arc<EventUser>, k: u32) -> Vec<EventReader> {
     (0..k)
         .map(|cid| {
             let name = format!("SENDBUF:{cid}");
@@ -232,19 +232,14 @@ fn monitored_pvs(db: &PvDatabase, user: &Arc<EventUser>, k: u32) -> Vec<MonitorD
                 .unwrap()
                 .expect("add_pv");
             let pv = db.find_pv(&name).expect("added");
-            let reader = pv
-                .add_subscriber_on(
-                    user,
-                    cid + 1,
-                    DbFieldType::Double,
-                    (EventMask::VALUE | EventMask::LOG).bits(),
-                    no_context(),
-                )
-                .expect("under the per-PV cap");
-            MonitorDelivery {
-                reader,
-                target: ChannelTarget::SimplePv(pv),
-            }
+            pv.add_subscriber_on(
+                user,
+                cid + 1,
+                DbFieldType::Double,
+                (EventMask::VALUE | EventMask::LOG).bits(),
+                no_context(),
+            )
+            .expect("under the per-PV cap")
         })
         .collect()
 }
@@ -258,22 +253,19 @@ fn destroy(db: &PvDatabase, k: u32) {
 }
 
 /// The sweep: `k` channels destroyed together are `k` ready SERVER_DISCONN
-/// frames, one write, and the `Add`s still queued for them stage nothing.
+/// frames, one write, and the streams their destruction ended stage nothing.
 #[test]
 fn retirements_swept_together_reach_the_wire_in_one_write() {
     for k in [1u32, 3] {
         let db = PvDatabase::new();
         let user = Arc::new(EventUser::new());
-        let subs = monitored_pvs(&db, &user, k);
+        let _readers = monitored_pvs(&db, &user, k);
         destroy(&db, k);
         let destroyed = DestroyedCids::default();
         for cid in 0..k {
             destroyed.destroy(cid);
         }
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
-        for d in subs {
-            ctl_tx.send(EventTaskControl::Add(Box::new(d))).unwrap();
-        }
         let wire = Arc::new(Wire::default());
         let sink = EventSendBuf(Arc::new(Mutex::new(SendBuf::new(
             wire.clone(),
@@ -304,11 +296,8 @@ fn streams_ended_together_leave_their_channels_to_the_sweep() {
     for k in [1u32, 3] {
         let db = PvDatabase::new();
         let user = Arc::new(EventUser::new());
-        let subs = monitored_pvs(&db, &user, k);
+        let _readers = monitored_pvs(&db, &user, k);
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
-        for d in subs {
-            ctl_tx.send(EventTaskControl::Add(Box::new(d))).unwrap();
-        }
         let destroyed = DestroyedCids::default();
         let wire = Arc::new(Wire::default());
         let sink = EventSendBuf(Arc::new(Mutex::new(SendBuf::new(
@@ -354,28 +343,28 @@ impl Write for &CountWire {
     }
 }
 
-/// `n` SimplePvs, each with one `CircuitMonitor` on `user` handed over as an
-/// `Add`, so their updates take the real delivery arm.
+/// `n` SimplePvs, each with one `CircuitMonitor` on `user`, so their updates
+/// take the real delivery arm, and the readers the caller holds as their
+/// channels would.
 fn circuit_monitored_pvs(
     n: u32,
     user: &Arc<EventUser>,
-    ctl_tx: &mpsc::UnboundedSender<EventTaskControl>,
-) -> Vec<Arc<epics_base_rs::server::pv::ProcessVariable>> {
-    gated_circuit_monitored_pvs(n, user, ctl_tx)
-        .into_iter()
-        .map(|(pv, _)| pv)
-        .collect()
+) -> (
+    Vec<Arc<epics_base_rs::server::pv::ProcessVariable>>,
+    Vec<EventReader>,
+) {
+    let (pvs, readers) = gated_circuit_monitored_pvs(n, user);
+    (pvs.into_iter().map(|(pv, _)| pv).collect(), readers)
 }
 
-/// [`circuit_monitored_pvs`] with each monitor, for cancelling one.
-fn gated_circuit_monitored_pvs(
-    n: u32,
-    user: &Arc<EventUser>,
-    ctl_tx: &mpsc::UnboundedSender<EventTaskControl>,
-) -> Vec<(
+/// A monitored PV and its monitor, for cancelling it.
+type GatedPv = (
     Arc<epics_base_rs::server::pv::ProcessVariable>,
     Arc<crate::server::tcp::CircuitMonitor>,
-)> {
+);
+
+/// [`circuit_monitored_pvs`] with each monitor.
+fn gated_circuit_monitored_pvs(n: u32, user: &Arc<EventUser>) -> (Vec<GatedPv>, Vec<EventReader>) {
     use epics_base_rs::server::pv::ProcessVariable;
     use epics_base_rs::types::DBR_DOUBLE;
 
@@ -390,9 +379,7 @@ fn gated_circuit_monitored_pvs(
             let monitor = Arc::new(crate::server::tcp::CircuitMonitor {
                 gate: crate::server::outbox::MonitorGate::open(),
                 rights: Arc::new(crate::server::tcp::ChannelRights::new(
-                    Arc::new(crate::server::tcp::CircuitRights::new(
-                        epics_base_rs::server::access_security::new_acf_cell(None),
-                    )),
+                    Arc::new(crate::server::tcp::CircuitRights::new(&db)),
                     target.clone(),
                 )),
                 ended: AtomicBool::new(false),
@@ -416,15 +403,9 @@ fn gated_circuit_monitored_pvs(
                     &context,
                 )
                 .expect("under the per-PV cap");
-            ctl_tx
-                .send(EventTaskControl::Add(Box::new(MonitorDelivery {
-                    reader,
-                    target: ChannelTarget::SimplePv(pv.clone()),
-                })))
-                .unwrap();
-            (pv, monitor)
+            ((pv, monitor), reader)
         })
-        .collect()
+        .unzip()
 }
 
 /// Updates ready together leave in one write: a send per delivered frame is
@@ -435,7 +416,7 @@ fn updates_ready_together_reach_the_wire_in_one_write() {
     const N: u32 = 8;
     let user = Arc::new(EventUser::new());
     let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
-    let pvs = circuit_monitored_pvs(N, &user, &ctl_tx);
+    let (pvs, _readers) = circuit_monitored_pvs(N, &user);
     let wire = Arc::new(Wire::default());
     let sink = EventSendBuf(Arc::new(Mutex::new(SendBuf::new(
         wire.clone(),
@@ -482,7 +463,7 @@ impl crate::server::tcp::EventSink for Calls {
 fn the_last_event_of_a_drained_queue_sends_what_is_staged() {
     let user = Arc::new(EventUser::new());
     let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
-    let pvs = circuit_monitored_pvs(2, &user, &ctl_tx);
+    let (pvs, _readers) = circuit_monitored_pvs(2, &user);
     let calls = Calls::default();
     let mut task = pin!(run_event_task(
         user,
@@ -509,7 +490,7 @@ fn the_last_event_of_a_drained_queue_sends_what_is_staged() {
 fn a_cancelled_last_event_sends_nothing() {
     let user = Arc::new(EventUser::new());
     let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
-    let pvs = gated_circuit_monitored_pvs(2, &user, &ctl_tx);
+    let (pvs, _readers) = gated_circuit_monitored_pvs(2, &user);
     let calls = Calls::default();
     let mut task = pin!(run_event_task(
         user,
@@ -557,8 +538,8 @@ impl crate::server::tcp::EventSink for GoneCalls {
 #[test]
 fn a_failed_send_at_a_drained_queue_ends_the_task() {
     let user = Arc::new(EventUser::new());
-    let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
-    let pvs = circuit_monitored_pvs(1, &user, &ctl_tx);
+    let (_ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+    let (pvs, _readers) = circuit_monitored_pvs(1, &user);
     let sink = GoneCalls::default();
     let destroyed = DestroyedCids::default();
     let mut task = pin!(run_event_task(
@@ -608,7 +589,7 @@ impl crate::server::tcp::EventSink for RefusedStages {
 fn a_failed_update_stage_ends_the_task() {
     let user = Arc::new(EventUser::new());
     let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
-    let pvs = circuit_monitored_pvs(2, &user, &ctl_tx);
+    let (pvs, _readers) = circuit_monitored_pvs(2, &user);
     let sink = RefusedStages::default();
     let mut task = pin!(run_event_task(
         user,
@@ -669,7 +650,7 @@ fn delivering_events_through_the_real_sink_allocates_nothing() {
     const N: u32 = 8;
     let user = Arc::new(EventUser::new());
     let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
-    let pvs = circuit_monitored_pvs(N, &user, &ctl_tx);
+    let (pvs, _readers) = circuit_monitored_pvs(N, &user);
     let wire = Arc::new(CountWire::default());
     let sink = EventSendBuf(Arc::new(Mutex::new(SendBuf::new(
         wire.clone(),

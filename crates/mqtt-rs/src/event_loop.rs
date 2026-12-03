@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use asyn_rs::param::ParamValue;
@@ -17,11 +18,12 @@ use rumqttc::{
     SubAck, SubscribeNoticeError, SubscribeReasonCode,
 };
 use socket2::{Domain, Socket, Type};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc};
 
 use crate::address::{PayloadFormat, TopicAddress, ValueType};
 use crate::config::MqttConfig;
-use crate::driver::{PublishRequest, SharedTopicMap, TopicMap};
+use crate::driver::{PublishRequest, SharedTopicMap, TEARDOWN_TIMEOUT, TopicMap};
 use crate::error::MqttError;
 use crate::payload::{DecodedValue, decode_payload, octet_bytes_cstr, octet_cstr};
 
@@ -35,10 +37,11 @@ pub struct Lifecycle {
     /// Raised by `MqttDriver`'s `Drop`: C disconnects from `~MqttClient`
     /// (mqttClient.cpp:37-41).
     pub shutdown: Arc<Notify>,
-    /// The other end of that `Drop`, which is blocked on it. C's `disconnect()`
-    /// waits for the packet (`->wait()`, mqttClient.cpp:51-55); this is what
-    /// ends the wait. The event loop owns it for its whole life, so every way
-    /// the loop can end releases the driver — see
+    /// The other end of that `Drop`, which waits on it while a session is up.
+    /// C's `disconnect()` waits for the packet (`->wait()`,
+    /// mqttClient.cpp:51-55); this is what ends the wait. The event loop owns
+    /// it for its whole life, so every way the loop can end releases the
+    /// driver — see
     /// [`MqttDriver::teardown_ack`](crate::driver::MqttDriver::teardown_ack).
     pub done: std::sync::mpsc::Sender<()>,
 }
@@ -56,9 +59,53 @@ pub struct Lifecycle {
 /// 3. Dispatches incoming messages to the param cache via `PortHandle`,
 ///    delivering only to interrupt-bound records (drvMqtt.cpp:250-255).
 /// 4. Publishes outgoing messages from EPICS write operations.
-/// 5. On `shutdown` (the driver's `Drop`), sends a DISCONNECT and returns —
-///    C parity: `~MqttClient` calls `disconnect()` (mqttClient.cpp:37-41).
+/// 5. On `shutdown` (the driver's `Drop`), sends a DISCONNECT behind every
+///    write queued before it and returns — C parity: `~MqttClient` calls
+///    `disconnect()` (mqttClient.cpp:37-41).
 pub async fn mqtt_event_loop(
+    config: MqttConfig,
+    topic_map: SharedTopicMap,
+    port_handle: PortHandle,
+    publish_rx: mpsc::UnboundedReceiver<PublishRequest>,
+    connected_param: usize,
+    connected: Arc<AtomicBool>,
+    lifecycle: Lifecycle,
+) {
+    run::<RuntimeTimer, NoProbe>(
+        config,
+        topic_map,
+        port_handle,
+        publish_rx,
+        connected_param,
+        connected,
+        lifecycle,
+    )
+    .await
+}
+
+/// The clock the loop waits out a reconnect interval on.
+trait RetryTimer {
+    fn sleep_until(at: Instant) -> impl Future<Output = ()> + Send;
+}
+
+struct RuntimeTimer;
+
+impl RetryTimer for RuntimeTimer {
+    fn sleep_until(at: Instant) -> impl Future<Output = ()> + Send {
+        sleep_until(at)
+    }
+}
+
+/// Told each time `publish_task` has queued a request on [`Commands`].
+trait QueueProbe: 'static {
+    fn queued() {}
+}
+
+struct NoProbe;
+
+impl QueueProbe for NoProbe {}
+
+async fn run<T: RetryTimer, P: QueueProbe>(
     config: MqttConfig,
     topic_map: SharedTopicMap,
     port_handle: PortHandle,
@@ -80,12 +127,22 @@ pub async fn mqtt_event_loop(
     // keepAlive, no will. rumqttc's v5 client uses `clean_start` (the v5
     // spelling) in place of v3.1.1's `clean_session`.
     mqttoptions.set_clean_start(config.clean_session);
-    mqttoptions.set_socket_connector(|host, _| paho_connect(host));
+    let handback = Handback::default();
+    let lender = handback.clone();
+    mqttoptions.set_socket_connector(move |host, _| {
+        let handback = lender.clone();
+        async move {
+            paho_connect(host).await.map(|stream| Link {
+                stream: Some(stream),
+                handback,
+            })
+        }
+    });
     // paho's `connectTimeout` in C's v5 connect options (MQTTAsync.h:1394).
     mqttoptions.set_connect_timeout(Duration::from_secs(30));
 
     // Unbounded: `Commands` hands with `try_`, also from the task that drains
-    // the channel, and the exit hands everything still waiting at once.
+    // the channel.
     let (client, mut eventloop) = AsyncClient::builder(mqttoptions).unbounded().build();
 
     // `EventLoop::poll()` is not cancel-safe (rumqttc internal iterators can be
@@ -94,17 +151,13 @@ pub async fn mqtt_event_loop(
     // forwarded on a dedicated task, and the main loop only awaits `poll()`.
     let (acks, ack_rx) = mpsc::unbounded_channel();
     tokio::spawn(ack_task(ack_rx, port_handle.clone()));
-    let commands = Commands::new(client.clone(), acks.clone(), port_handle.clone());
-    tokio::spawn(publish_task(commands.clone(), publish_rx));
+    let commands = Commands::new(client, acks.clone(), port_handle.clone());
 
     // MQ4 shutdown. C's `~MqttClient` calls `disconnect()`
-    // (mqttClient.cpp:37-41), which sends a DISCONNECT and waits for the packet
-    // to go out while the session is up (mqttClient.cpp:51-55). Its default
-    // options carry `timeout` 0 (MQTTAsync.h:1484), so paho does not wait for
-    // in-flight QoS 1/2 flows (`MQTTAsync_checkDisconnect`,
-    // MQTTAsyncUtils.c:975-978): `disconnect_now`, not rumqttc's graceful
-    // `disconnect`, which holds the DISCONNECT until every flow is acked.
-    // `poll()` writes AND FLUSHES the packet before it yields
+    // (mqttClient.cpp:37-41), which queues a DISCONNECT
+    // ([`Command::Disconnect`]) and waits for the packet to go out while the
+    // session is up (mqttClient.cpp:51-55). `poll()` writes AND FLUSHES the
+    // packet before it yields
     // `Outgoing::Disconnect` (rumqttc eventloop.rs:1293-1310, :1473-1478,
     // :1506-1533), and the loop breaks on that event — so the break happens
     // after the bytes are on the wire, which is what `disconnect()->wait()`
@@ -112,8 +165,8 @@ pub async fn mqtt_event_loop(
     //
     // Armed here, ahead of the `start` wait below, because an IOC can be told
     // to exit before it finishes booting: a shutdown raised while this task is
-    // still parked on `start` would otherwise be seen by nobody, and the
-    // `Drop` that raised it would wait out its whole timeout.
+    // still parked on `start` would otherwise be seen by nobody, and the task
+    // would stay parked on it.
     let shutting_down = Arc::new(AtomicBool::new(false));
     // A second signal rather than a second waiter on `shutdown`: `notify_one`
     // wakes exactly one waiter, so two waiters on the one signal would race for
@@ -121,19 +174,13 @@ pub async fn mqtt_event_loop(
     // when nobody is waiting yet, so the `select!` below cannot miss it by
     // registering late.
     let abort = Arc::new(Notify::new());
-    {
-        let flag = shutting_down.clone();
-        let dc = client.clone();
-        let abort = abort.clone();
-        let commands = commands.clone();
-        tokio::spawn(async move {
-            shutdown.notified().await;
-            flag.store(true, Ordering::Release);
-            abort.notify_one();
-            commands.close();
-            let _ = dc.disconnect_now().await;
-        });
-    }
+    tokio::spawn(publish_task::<P>(
+        commands.clone(),
+        publish_rx,
+        shutdown,
+        shutting_down.clone(),
+        abort.clone(),
+    ));
 
     // C parity: `drvMqtt` does not connect from its constructor; it registers
     // `setInitHook(initHook)` (drvMqtt.cpp:124) and only calls
@@ -147,9 +194,11 @@ pub async fn mqtt_event_loop(
         _ = start.notified() => {}
         // Shutdown before `AfterScanInit`: the IOC is leaving before it ever
         // connected, and C sends nothing with the session down
-        // (`if (client_.is_connected())`, mqttClient.cpp:52). Returning drops
-        // `done`, which is what releases the driver's `Drop`.
-        _ = abort.notified() => return,
+        // (`if (client_.is_connected())`, mqttClient.cpp:52).
+        _ = abort.notified() => {
+            commands.end();
+            return;
+        }
     }
 
     // Records create their topic params on demand during iocInit
@@ -171,7 +220,7 @@ pub async fn mqtt_event_loop(
     // proof the session is alive, so we use it as a fallback recovery signal.
     let mut session = Session::Booting;
     let mut backoff = Backoff::new(Instant::now());
-    loop {
+    let link = loop {
         match eventloop.poll().await {
             Ok(Event::Incoming(Incoming::Publish(publish))) => {
                 if session != Session::Up {
@@ -264,7 +313,7 @@ pub async fn mqtt_event_loop(
             }
             Ok(Event::Outgoing(Outgoing::Disconnect)) => {
                 tracing::info!("MQTT DISCONNECT sent; event loop exiting");
-                break;
+                break handback.take(eventloop);
             }
             Err(e) => {
                 // rumqttc ends the connection on every error. paho fails what
@@ -277,7 +326,7 @@ pub async fn mqtt_event_loop(
                 // exit without reconnecting rather than sleeping and retrying.
                 if shutting_down.load(Ordering::Acquire) {
                     tracing::info!("MQTT event loop exiting while disconnected: {e}");
-                    break;
+                    break None;
                 }
                 let retry_at = if session == Session::Up {
                     backoff.lost(Instant::now())
@@ -319,25 +368,30 @@ pub async fn mqtt_event_loop(
                 // `poll()` is not running, so this `select!` drops nothing
                 // half-done; a shutdown cannot wait out a 72 s retry.
                 tokio::select! {
-                    _ = sleep_until(retry_at) => {}
+                    _ = T::sleep_until(retry_at) => {}
                     _ = abort.notified() => {
                         tracing::info!("MQTT event loop exiting while disconnected");
-                        break;
+                        break None;
                     }
                 }
             }
             _ => {}
         }
-    }
+    };
     // The loop breaks only after `Outgoing::Disconnect` — the packet is written
     // and flushed by then — or on an error while shutting down, where C sends
     // nothing at all because the session is already down (mqttClient.cpp:52).
     // Either way the goodbye this driver owed its broker is finished, so
-    // release the `Drop` that is blocked waiting for it. Dropping `done` would
-    // release it too; sending first is what lets the far side tell a loop that
-    // ended from a task that died.
+    // release the `Drop` that may be blocked waiting for it. Dropping `done`
+    // would release it too; sending first is what lets the far side tell a
+    // loop that ended from a task that died, and `done` drops only once the
+    // socket below is closed, which `Drop` waits for next.
     end_session(&acks).await;
+    commands.end();
     let _ = done.send(());
+    if let Some(stream) = link {
+        close_after_disconnect(stream).await;
+    }
 }
 
 /// How paho ends one SUBSCRIBE or PUBLISH: `onSuccess` on the granted SUBACK,
@@ -473,10 +527,21 @@ fn print_fail(port_handle: &PortHandle, e: &str) {
     );
 }
 
-/// One SUBSCRIBE or PUBLISH the IOC asked for.
+/// One command for the broker, in the order the driver queued it.
 enum Command {
-    Subscribe { topic: String, qos: rumqttc::QoS },
+    Subscribe {
+        topic: String,
+        qos: rumqttc::QoS,
+    },
     Publish(PublishRequest),
+    /// `~MqttClient`'s `disconnect()`, which paho appends behind every
+    /// command queued before it (MQTTAsyncUtils.c:838-843). rumqttc's
+    /// `disconnect_now` goes ahead of every request it has not taken yet
+    /// (client.rs:2271-2280), so it waits its turn here like any command.
+    /// `_now` because C's `timeout` 0 (MQTTAsync.h:1484) does not wait for
+    /// in-flight QoS 1/2 flows (`MQTTAsync_checkDisconnect`,
+    /// MQTTAsyncUtils.c:975-978).
+    Disconnect,
 }
 
 impl Command {
@@ -484,6 +549,7 @@ impl Command {
         match self {
             Self::Subscribe { .. } => true,
             Self::Publish(p) => p.qos != crate::config::QoS::AtMostOnce,
+            Self::Disconnect => false,
         }
     }
 }
@@ -514,8 +580,6 @@ struct CommandQueue {
     /// paho's `maxInflightMessages`.
     window: u16,
     up: bool,
-    /// The driver is going: what waits is handed at once, or fails.
-    closing: bool,
 }
 
 impl Commands {
@@ -535,7 +599,6 @@ impl Commands {
                 inflight: 0,
                 window: u16::MAX,
                 up: false,
-                closing: false,
             }),
         }))
     }
@@ -592,13 +655,17 @@ impl Commands {
         queue.inflight = 0;
     }
 
-    /// `~MqttClient`: paho sends what it queued ahead of the DISCONNECT
-    /// (MQTTAsyncUtils.c:803-830) and fails what it never could
-    /// (`MQTTAsync_freeCommands`, :1950-1990).
-    fn close(&self) {
+    /// The loop is over: paho's `MQTTAsync_destroy` fails every command it
+    /// never took (`MQTTAsync_freeCommands`, MQTTAsyncUtils.c:1950-1990). A
+    /// DISCONNECT left here prints nothing, as `~MqttClient` catches its
+    /// failure (mqttClient.cpp:37-41).
+    fn end(&self) {
         let mut queue = self.0.queue.lock().unwrap();
-        queue.closing = true;
-        self.feed(&mut queue);
+        for command in queue.waiting.drain(..) {
+            if !matches!(command, Command::Disconnect) {
+                print_fail(&self.0.port_handle, "");
+            }
+        }
     }
 
     /// Hand the head of the queue on while rumqttc can write it at once.
@@ -606,20 +673,16 @@ impl Commands {
     /// while the window is full (MQTTAsyncUtils.c:1252-1262); rumqttc's
     /// holds the publish alone, unwritten, where the loss would fail it.
     fn feed(&self, queue: &mut CommandQueue) {
-        while queue.closing || (queue.up && queue.held.is_none()) {
+        while queue.up && queue.held.is_none() {
             let Some(head) = queue.waiting.front() else {
                 return;
             };
-            if !queue.closing && head.flow_controlled() && queue.inflight >= queue.window {
+            if head.flow_controlled() && queue.inflight >= queue.window {
                 return;
             }
             let Some(command) = queue.waiting.pop_front() else {
                 return;
             };
-            if !queue.up {
-                print_fail(&self.0.port_handle, "");
-                continue;
-            }
             queue.handed += 1;
             if self.hand(command, queue.handed) {
                 queue.held = Some(queue.handed);
@@ -644,6 +707,7 @@ impl Commands {
             }
         };
         let owed = match command {
+            Command::Disconnect => return client.try_disconnect_now().is_ok(),
             Command::Subscribe { topic, qos } => {
                 match client.try_subscribe_tracked(topic.as_str(), qos) {
                     Ok(notice) => Owed {
@@ -821,6 +885,126 @@ fn connect_pending(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::WouldBlock
 }
 
+/// paho shuts the socket down before it closes it (`Socket_close_only`,
+/// Socket.c:953-973). This also reads the broker's end to EOF: a socket
+/// closed with bytes still arriving, such as the PUBACK of the last PUBLISH,
+/// answers them with a reset, and Windows then discards what the broker had
+/// not read yet, the DISCONNECT included, so the broker publishes the Will.
+async fn close_after_disconnect(mut stream: tokio::net::TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let drained = async {
+        if stream.shutdown().await.is_ok() {
+            let mut sink = [0u8; 256];
+            while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
+        }
+    };
+    tokio::select! {
+        () = drained => {}
+        () = sleep_until(deadline_after(Instant::now(), TEARDOWN_TIMEOUT)) => {}
+    }
+}
+
+/// The socket rumqttc reads and writes. Dropped while its [`Handback`] wants
+/// it, it hands the socket over instead of closing it.
+struct Link {
+    /// `None` only once `Drop` has handed it over.
+    stream: Option<tokio::net::TcpStream>,
+    handback: Handback,
+}
+
+impl Link {
+    fn stream(&mut self) -> Pin<&mut tokio::net::TcpStream> {
+        Pin::new(
+            self.stream
+                .as_mut()
+                .expect("the socket leaves a Link only in its Drop"),
+        )
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        let mut handover = self.handback.lock();
+        if matches!(*handover, Handover::Wanted)
+            && let Some(stream) = self.stream.take()
+        {
+            *handover = Handover::Returned(stream);
+        }
+    }
+}
+
+impl AsyncRead for Link {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.get_mut().stream().poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Link {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut().stream().poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut().stream().poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.as_ref().is_some_and(|s| s.is_write_vectored())
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().stream().poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().stream().poll_shutdown(cx)
+    }
+}
+
+/// The run loop's claim on the live [`Link`]'s socket, for the close after
+/// its DISCONNECT. Every other `Link` rumqttc drops (a lost session, a
+/// reconnect) closes its socket.
+#[derive(Clone, Default)]
+struct Handback(Arc<std::sync::Mutex<Handover>>);
+
+#[derive(Default)]
+enum Handover {
+    #[default]
+    Close,
+    Wanted,
+    Returned(tokio::net::TcpStream),
+}
+
+impl Handback {
+    /// Drop `eventloop`, and with it the live `Link`, keeping its socket.
+    fn take(&self, eventloop: rumqttc::EventLoop) -> Option<tokio::net::TcpStream> {
+        *self.lock() = Handover::Wanted;
+        drop(eventloop);
+        match std::mem::take(&mut *self.lock()) {
+            Handover::Returned(stream) => Some(stream),
+            Handover::Close | Handover::Wanted => None,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Handover> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// paho's `automaticReconnect` retry with the v5 connect-option defaults C
 /// builds (`minRetryInterval` 1 s, `maxRetryInterval` 60 s, MQTTAsync.h:1394).
 ///
@@ -908,13 +1092,37 @@ async fn mark_connected(port_handle: &PortHandle, connected_param: usize, connec
         .await;
 }
 
-/// Queue the publish requests of EPICS writes as [`Commands`]. Runs on its
-/// own task so the main event-loop task can own `poll()` exclusively without
-/// cancel-safety hazards.
-async fn publish_task(commands: Commands, mut publish_rx: mpsc::UnboundedReceiver<PublishRequest>) {
-    while let Some(req) = publish_rx.recv().await {
+/// Queue the publish requests of EPICS writes as [`Commands`] and, once the
+/// driver goes, the DISCONNECT behind the last of them: one task owns both,
+/// so none lands behind it. Runs on its own task so the main event-loop task
+/// can own `poll()` exclusively without cancel-safety hazards.
+async fn publish_task<P: QueueProbe>(
+    commands: Commands,
+    mut publish_rx: mpsc::UnboundedReceiver<PublishRequest>,
+    shutdown: Arc<Notify>,
+    shutting_down: Arc<AtomicBool>,
+    abort: Arc<Notify>,
+) {
+    let queue = |req| {
         commands.push(Command::Publish(req));
+        P::queued();
+    };
+    let gone = shutdown.notified();
+    tokio::pin!(gone);
+    loop {
+        tokio::select! {
+            Some(req) = publish_rx.recv() => queue(req),
+            () = &mut gone => break,
+        }
     }
+    // The driver raises `shutdown` from its `Drop`, after its last write.
+    publish_rx.close();
+    while let Some(req) = publish_rx.recv().await {
+        queue(req);
+    }
+    shutting_down.store(true, Ordering::Release);
+    commands.push(Command::Disconnect);
+    abort.notify_one();
 }
 
 /// Build the reverse index `reason -> topic` from the topic map. The ConnAck
@@ -1193,6 +1401,7 @@ async fn handle_incoming_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fact_budget::FACT_BUDGET;
 
     fn addr(topic: &str) -> TopicAddress {
         TopicAddress::parse(&format!("FLAT:INT {topic}")).unwrap()
@@ -1483,7 +1692,7 @@ mod tests {
             .unwrap();
         // PINGREQ, and the connection stays open.
         client.write_all(&[0xC0, 0x00]).await.unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(2), accept_connect(&listener)).await;
+        let _ = tokio::time::timeout(FACT_BUDGET, accept_connect(&listener)).await;
     }
 
     /// Read one MQTT control packet from `sock` and return its type nibble.
@@ -1511,6 +1720,25 @@ mod tests {
         let mut body = vec![0u8; remaining];
         sock.read_exact(&mut body).await.ok()?;
         Some((first >> 4, body))
+    }
+
+    /// A broker's end of the exit: the DISCONNECT, the client's FIN behind
+    /// it, and the broker's own close as `sock` drops. A reset from the
+    /// client is what makes Windows discard the DISCONNECT unread; Linux keeps
+    /// it and reports the reset only through `SO_ERROR`.
+    async fn read_disconnect_and_close(mut sock: tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
+        let eof = sock.read(&mut [0u8; 1]).await;
+        assert!(
+            matches!(eof, Ok(0)),
+            "the client's FIN after its DISCONNECT: {eof:?}"
+        );
+        let reset = sock.take_error().unwrap();
+        assert!(
+            reset.is_none(),
+            "the client reset the connection: {reset:?}"
+        );
     }
 
     /// MQ4: at teardown the broker must receive an MQTT DISCONNECT packet
@@ -1600,19 +1828,19 @@ mod tests {
         // below. Without this the two signals reached `mqtt_event_loop`'s
         // `select!` together and it was free to take the `abort` arm and return
         // before connecting: the broker then saw no connection at all and the
-        // 10 s budget below expired, on 2 of 20 SOLO runs.
-        tokio::time::timeout(Duration::from_secs(10), up_rx)
+        // budget below expired, on 2 of 20 SOLO runs.
+        tokio::time::timeout(FACT_BUDGET, up_rx)
             .await
-            .expect("the broker CONNACKed within 10s")
+            .expect("the broker never CONNACKed")
             .expect("broker task died");
 
         // Stop the port actor, which drops the driver — the production teardown
         // point, and the one C destructs at.
         runtime.shutdown();
 
-        let seen = tokio::time::timeout(Duration::from_secs(10), seen_rx)
+        let seen = tokio::time::timeout(FACT_BUDGET, seen_rx)
             .await
-            .expect("broker saw no further packet within 10s")
+            .expect("broker saw no further packet")
             .expect("broker task died");
         assert_eq!(
             seen,
@@ -1621,7 +1849,7 @@ mod tests {
         );
 
         // And the loop must actually return rather than reconnecting.
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit after DISCONNECT")
             .unwrap();
@@ -1726,7 +1954,7 @@ mod tests {
 
     /// An event loop for a broker at `addr`, its port tracing ERROR and
     /// IO_DRIVER into `file`, started, and the driver's publish channel.
-    fn spawn_traced_loop(
+    fn spawn_traced_loop<T: RetryTimer, P: QueueProbe>(
         port: &str,
         addr: SocketAddr,
         file: std::fs::File,
@@ -1779,7 +2007,7 @@ mod tests {
         let start = Arc::new(Notify::new());
         let loop_start = start.clone();
         let ev = tokio::spawn(async move {
-            mqtt_event_loop(
+            run::<T, P>(
                 config,
                 topic_map,
                 port_handle,
@@ -1798,6 +2026,71 @@ mod tests {
         (runtime, ev, publish_tx)
     }
 
+    /// A retry wait that ends when the test calls `end_retry_wait`, counting
+    /// the waits the loop starts: the loop starts one only after it has
+    /// printed what its error arm prints. The count is process-wide, so one
+    /// test only.
+    struct SteppedTimer;
+
+    static STEPS: std::sync::LazyLock<(tokio::sync::watch::Sender<usize>, tokio::sync::Semaphore)> =
+        std::sync::LazyLock::new(|| {
+            (
+                tokio::sync::watch::Sender::new(0),
+                tokio::sync::Semaphore::new(0),
+            )
+        });
+
+    impl RetryTimer for SteppedTimer {
+        fn sleep_until(_: Instant) -> impl Future<Output = ()> + Send {
+            STEPS.0.send_modify(|n| *n += 1);
+            async { STEPS.1.acquire().await.unwrap().forget() }
+        }
+    }
+
+    async fn retry_waits_reach(n: usize) {
+        let mut waits = STEPS.0.subscribe();
+        tokio::time::timeout(FACT_BUDGET, waits.wait_for(|&w| w >= n))
+            .await
+            .unwrap_or_else(|_| panic!("the loop did not start retry wait {n}"))
+            .unwrap();
+    }
+
+    fn end_retry_wait() {
+        STEPS.1.add_permits(1);
+    }
+
+    /// A retry wait that ends when the test calls [`Self::release`], once its
+    /// broker listens, instead of on paho's 3 s grid. Process-wide per `N`, so
+    /// one `N` per test.
+    struct ReleasedTimer<const N: usize>;
+
+    static RELEASES: [Notify; 4] = [const { Notify::const_new() }; 4];
+
+    impl<const N: usize> ReleasedTimer<N> {
+        fn release() {
+            RELEASES[N].notify_one();
+        }
+    }
+
+    impl<const N: usize> RetryTimer for ReleasedTimer<N> {
+        fn sleep_until(_: Instant) -> impl Future<Output = ()> + Send {
+            RELEASES[N].notified()
+        }
+    }
+
+    /// Counts the requests `publish_task` has queued. Process-wide, so one
+    /// test only.
+    struct QueueCount;
+
+    static QUEUED: std::sync::LazyLock<tokio::sync::watch::Sender<usize>> =
+        std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+
+    impl QueueProbe for QueueCount {
+        fn queued() {
+            QUEUED.send_modify(|n| *n += 1);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn session_edges_print_c_s_trace_lines() {
         use tokio::io::AsyncWriteExt;
@@ -1813,31 +2106,26 @@ mod tests {
             wait_for_n(path, needle, 1).await;
         }
         async fn wait_for_n(path: &std::path::Path, needle: &str, n: usize) {
-            for _ in 0..100 {
-                if std::fs::read_to_string(path)
-                    .unwrap()
-                    .matches(needle)
-                    .count()
-                    >= n
-                {
-                    return;
+            let seen = || std::fs::read_to_string(path).unwrap();
+            tokio::time::timeout(FACT_BUDGET, async {
+                while seen().matches(needle).count() < n {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            panic!(
-                "no '{needle}' in:\n{}",
-                std::fs::read_to_string(path).unwrap()
-            );
+            })
+            .await
+            .unwrap_or_else(|_| panic!("no '{needle}' in:\n{}", seen()));
         }
-        let (runtime, ev, _) = spawn_traced_loop("MQEDGE", addr, file);
+        let (runtime, ev, _) = spawn_traced_loop::<SteppedTimer, NoProbe>("MQEDGE", addr, file);
 
         // The first failed attempt is reported, the retries are not.
         wait_for(&path, "onFailCb: MQTT Operation error: 'Error: ").await;
-        // Past the retry on the 3 s tick.
-        tokio::time::sleep(Duration::from_millis(3500)).await;
+        // A retry, refused, and its error arm done.
+        end_retry_wait();
+        retry_waits_reach(2).await;
 
         // First session, then the broker goes away entirely.
         let listener = port.listen();
+        end_retry_wait();
         let mut sock = accept_connect(&listener).await;
         sock.write_all(&CONNACK).await.unwrap();
         wait_for(&path, CONNACK_ARM_DONE).await;
@@ -1858,11 +2146,13 @@ mod tests {
         drop(listener);
         drop(sock);
         wait_for(&path, "onDisconnectCb: Connection lost. Reconnecting...").await;
-        // The retry on the next 3 s tick is refused.
-        tokio::time::sleep(Duration::from_millis(3500)).await;
+        // The retry after the loss is refused too.
+        end_retry_wait();
+        retry_waits_reach(4).await;
 
         // The broker is back.
         let listener = port.listen();
+        end_retry_wait();
         let mut sock = accept_connect(&listener).await;
         sock.write_all(&CONNACK).await.unwrap();
         wait_for_n(&path, CONNACK_ARM_DONE, 2).await;
@@ -1903,8 +2193,8 @@ mod tests {
         assert_eq!(text.lines().nth(fail + 1), Some("'"), "{text}");
 
         runtime.shutdown();
-        assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        read_disconnect_and_close(sock).await;
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();
@@ -1967,13 +2257,17 @@ mod tests {
         let addr = port.addr;
         let (reader, writer) = std::io::pipe().unwrap();
         let mut filler = writer.try_clone().unwrap();
-        let (runtime, ev, _) =
-            spawn_traced_loop("MQHOLD", addr, std::os::fd::OwnedFd::from(writer).into());
+        let (runtime, ev, _) = spawn_traced_loop::<ReleasedTimer<0>, NoProbe>(
+            "MQHOLD",
+            addr,
+            std::os::fd::OwnedFd::from(writer).into(),
+        );
 
         // The refused boot connect spends the token, so the ConnAck after the
         // retry prints both lines.
         let (reader, boot) = read_through(reader, "Operation error").await;
         let listener = port.listen();
+        ReleasedTimer::<0>::release();
         let mut sock = accept_connect(&listener).await;
         assert_eq!(unread(&reader), 0, "a line after {boot:?}");
 
@@ -1997,8 +2291,8 @@ mod tests {
         drop(reader);
 
         runtime.shutdown();
-        assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        read_disconnect_and_close(sock).await;
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();
@@ -2105,7 +2399,7 @@ mod tests {
         let start = Arc::new(Notify::new());
         let loop_start = start.clone();
         let ev = tokio::spawn(async move {
-            mqtt_event_loop(
+            run::<ReleasedTimer<2>, NoProbe>(
                 config,
                 topic_map,
                 port_handle,
@@ -2121,9 +2415,10 @@ mod tests {
             .await;
         });
         start.notify_one();
+        ReleasedTimer::<2>::release();
 
         let log = || std::fs::read_to_string(&path).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(FACT_BUDGET, async {
             while log().matches("onFailCb: MQTT Operation error").count() < 2 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -2132,7 +2427,7 @@ mod tests {
         .unwrap_or_else(|_| panic!("fewer than two onFailCb lines in:\n{}", log()));
 
         runtime.shutdown();
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();
@@ -2146,10 +2441,10 @@ mod tests {
     ///
     /// There is no session, so there is no DISCONNECT to send: C's
     /// `disconnect()` checks `client_.is_connected()` first
-    /// (mqttClient.cpp:52). But the driver's `Drop` is waiting all the same, so
-    /// the loop must still release it — by returning, not by letting it wait
-    /// out `TEARDOWN_TIMEOUT`. The bounds below are under that timeout, so a
-    /// regression to "nobody is listening on `shutdown` yet" fails here.
+    /// (mqttClient.cpp:52). The loop must still return rather than stay
+    /// parked on `start`. `start` never fires here, so only the shutdown can
+    /// end the loop, and the test holds the far end of `done` in the driver's
+    /// place to see it let go.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_shutdown_before_the_start_hook_still_releases_the_driver() {
         let config = MqttConfig {
@@ -2163,7 +2458,7 @@ mod tests {
 
         let (publish_tx, publish_rx) = mpsc::unbounded_channel();
         let connected = Arc::new(AtomicBool::new(false));
-        let mut driver = crate::driver::MqttDriver::new(
+        let driver = crate::driver::MqttDriver::new(
             "MQ4PREINIT",
             &config,
             Vec::new(),
@@ -2173,13 +2468,13 @@ mod tests {
         let topic_map = driver.topic_map();
         let connected_param = driver.connected_param;
         let shutdown = driver.shutdown_signal();
-        let teardown_done = driver.teardown_ack();
-        let (runtime, actor) = asyn_rs::runtime::port::create_port_runtime_unclaimed(
+        let (runtime, _actor) = asyn_rs::runtime::port::create_port_runtime_unclaimed(
             driver,
             asyn_rs::runtime::config::RuntimeConfig::default(),
         )
         .unwrap();
         let port_handle = runtime.port_handle().clone();
+        let (done, released) = std::sync::mpsc::channel();
 
         let ev = tokio::spawn(async move {
             mqtt_event_loop(
@@ -2192,7 +2487,7 @@ mod tests {
                 Lifecycle {
                     start: Arc::new(Notify::new()),
                     shutdown,
-                    done: teardown_done,
+                    done,
                 },
             )
             .await;
@@ -2200,32 +2495,40 @@ mod tests {
 
         runtime.shutdown();
 
-        tokio::time::timeout(Duration::from_secs(2), ev)
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
-            .expect("the event loop must return when shutdown lands before AfterScanInit")
+            .expect("event loop did not exit")
             .unwrap();
-        // And the actor thread — the one whose driver `Drop` is being released —
-        // must be finished, not still counting down its own timeout.
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::task::spawn_blocking(move || actor.join()),
-        )
-        .await
-        .expect("the port actor must stop once its driver's Drop is released")
-        .unwrap()
-        .unwrap();
+        assert_eq!(
+            released.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected),
+            "the loop returned still holding `done`"
+        );
     }
 
-    /// A shutdown that lands while the loop waits out a retry interval (here
-    /// the third, at least 3 s) releases the driver at once, not after the
-    /// wait.
+    /// A retry wait that never ends on its own, and reports when the loop
+    /// starts it.
+    struct HeldTimer;
+
+    static HELD: std::sync::LazyLock<Notify> = std::sync::LazyLock::new(Notify::new);
+
+    impl RetryTimer for HeldTimer {
+        fn sleep_until(_: Instant) -> impl Future<Output = ()> + Send {
+            HELD.notify_one();
+            std::future::pending()
+        }
+    }
+
+    /// A shutdown that lands while the loop waits out a retry interval
+    /// releases the driver without the wait ending: the wait here never
+    /// ends, so only the shutdown can.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_shutdown_during_a_retry_wait_releases_the_driver() {
-        // Every attempt is accepted and dropped before a CONNACK.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Every attempt is refused.
+        let port = BrokerPort::new();
         let config = MqttConfig {
             broker_host: "127.0.0.1".into(),
-            broker_port: listener.local_addr().unwrap().port(),
+            broker_port: port.addr.port(),
             client_id: "mq-backoff-exit".into(),
             ..MqttConfig::default()
         };
@@ -2251,7 +2554,7 @@ mod tests {
         let start = Arc::new(Notify::new());
         let loop_start = start.clone();
         let ev = tokio::spawn(async move {
-            mqtt_event_loop(
+            run::<HeldTimer, NoProbe>(
                 config,
                 topic_map,
                 port_handle,
@@ -2268,20 +2571,13 @@ mod tests {
         });
         start.notify_one();
 
-        tokio::time::timeout(Duration::from_secs(10), async {
-            for _ in 0..3 {
-                drop(listener.accept().await.unwrap());
-            }
-        })
-        .await
-        .expect("three failed attempts");
-        // Let the third failure reach the loop, which then waits.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
-        runtime.shutdown();
-        tokio::time::timeout(Duration::from_secs(2), ev)
+        tokio::time::timeout(FACT_BUDGET, HELD.notified())
             .await
-            .expect("the event loop must not wait out the retry interval")
+            .expect("the loop never started a retry wait");
+        runtime.shutdown();
+        tokio::time::timeout(FACT_BUDGET, ev)
+            .await
+            .expect("the event loop waited out the retry interval")
             .unwrap();
     }
 
@@ -2384,7 +2680,7 @@ mod tests {
             .unwrap();
 
         let log = || std::fs::read_to_string(&path).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(FACT_BUDGET, async {
             while !log().contains("MqttDriver::onFailCb: MQTT Operation error: 'Error: \n'") {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -2399,7 +2695,7 @@ mod tests {
         .await
         .unwrap();
         let reader = runtime.port_handle().clone();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(FACT_BUDGET, async {
             while reader.read_int32(reason, 0).await.ok() != Some(5) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -2411,8 +2707,8 @@ mod tests {
         assert!(!log().contains("Subscribed to topic"), "{}", log());
 
         runtime.shutdown();
-        assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        read_disconnect_and_close(sock).await;
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();
@@ -2524,7 +2820,7 @@ mod tests {
         let log = || std::fs::read_to_string(&path).unwrap();
         let mut topics = HashSet::new();
         while topics.len() < TOPICS {
-            let (kind, body) = tokio::time::timeout(Duration::from_secs(5), read_packet(&mut sock))
+            let (kind, body) = tokio::time::timeout(FACT_BUDGET, read_packet(&mut sock))
                 .await
                 .unwrap_or_else(|_| panic!("{} of {TOPICS} subscribed:\n{}", topics.len(), log()))
                 .unwrap();
@@ -2536,7 +2832,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(FACT_BUDGET, async {
             while log().matches("onSubscribeCb: Subscribed to topic").count() < TOPICS {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -2546,8 +2842,8 @@ mod tests {
         assert!(!log().contains("onFailCb"), "{}", log());
 
         runtime.shutdown();
-        assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        read_disconnect_and_close(sock).await;
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();
@@ -2629,7 +2925,7 @@ mod tests {
         let start = Arc::new(Notify::new());
         let loop_start = start.clone();
         let ev = tokio::spawn(async move {
-            mqtt_event_loop(
+            run::<ReleasedTimer<3>, NoProbe>(
                 config,
                 topic_map,
                 port_handle,
@@ -2657,7 +2953,7 @@ mod tests {
         };
         let log = || std::fs::read_to_string(&path).unwrap();
         let wait_for = |needle: &'static str, n: usize| async move {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(FACT_BUDGET, async {
                 while log().matches(needle).count() < n {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -2693,6 +2989,7 @@ mod tests {
         // The broker is back: the new session fails nothing again. A stray
         // connection queued ahead of the reconnect is not the client.
         drop(tokio::net::TcpStream::connect(addr).await.unwrap());
+        ReleasedTimer::<3>::release();
         let mut sock = accept_connect(&listener).await;
         sock.write_all(&CONNACK).await.unwrap();
         let (kind, body) = read_packet(&mut sock).await.unwrap();
@@ -2707,8 +3004,8 @@ mod tests {
         publish("dev/exit");
         assert_eq!(read_packet_type(&mut sock).await, Some(3), "PUBLISH");
         runtime.shutdown();
-        assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        read_disconnect_and_close(sock).await;
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();
@@ -2797,7 +3094,7 @@ mod tests {
         }
         let mut seen = 0;
         while seen < SENT {
-            let (kind, body) = tokio::time::timeout(Duration::from_secs(5), read_packet(&mut sock))
+            let (kind, body) = tokio::time::timeout(FACT_BUDGET, read_packet(&mut sock))
                 .await
                 .unwrap_or_else(|_| panic!("publishing stalled after {seen} of {SENT}"))
                 .unwrap();
@@ -2811,8 +3108,8 @@ mod tests {
         }
 
         runtime.shutdown();
-        assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        read_disconnect_and_close(sock).await;
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();
@@ -2830,12 +3127,15 @@ mod tests {
         const FAIL: &str = "MqttDriver::onFailCb: MQTT Operation error: 'Error: \n'";
         let port = BrokerPort::new();
         let path = std::env::temp_dir().join(format!("mqkeep-{}.log", std::process::id()));
-        let (runtime, ev, publish) =
-            spawn_traced_loop("MQKEEP", port.addr, std::fs::File::create(&path).unwrap());
+        let (runtime, ev, publish) = spawn_traced_loop::<ReleasedTimer<1>, QueueCount>(
+            "MQKEEP",
+            port.addr,
+            std::fs::File::create(&path).unwrap(),
+        );
         let log = || std::fs::read_to_string(&path).unwrap();
         /// The topic of a PUBLISH, and its PUBACK.
         async fn read_publish(sock: &mut tokio::net::TcpStream) -> (String, [u8; 4]) {
-            let (kind, body) = tokio::time::timeout(Duration::from_secs(10), read_packet(sock))
+            let (kind, body) = tokio::time::timeout(FACT_BUDGET, read_packet(sock))
                 .await
                 .expect("no PUBLISH")
                 .unwrap();
@@ -2859,15 +3159,18 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(read_publish(&mut sock).await.0, "dev/a");
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), read_packet(&mut sock))
-                .await
-                .is_err(),
-            "a second PUBLISH inside Receive Maximum 1"
-        );
+        // rumqttc yields a's Outgoing event before the loss's error, so with
+        // b and c queued each meets the window with a unacked, and a publish
+        // handed past it is failed with a.
+        let mut queued = QUEUED.subscribe();
+        tokio::time::timeout(FACT_BUDGET, queued.wait_for(|&n| n >= 3))
+            .await
+            .expect("publish_task did not queue dev/b and dev/c")
+            .unwrap();
         drop((listener, sock));
 
         let listener = port.listen();
+        ReleasedTimer::<1>::release();
         let mut sock = accept_connect(&listener).await;
         sock.write_all(&CONNACK).await.unwrap();
         for topic in ["dev/b", "dev/c"] {
@@ -2875,7 +3178,7 @@ mod tests {
             assert_eq!(sent, topic);
             sock.write_all(&puback).await.unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(FACT_BUDGET, async {
             while !log().contains("Published to topic 'dev/c'") {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -2884,15 +3187,19 @@ mod tests {
         .unwrap_or_else(|_| panic!("dev/c not acked in:\n{}", log()));
 
         let text = log();
-        assert_eq!(text.matches(FAIL).count(), 1, "{text}");
+        assert_eq!(
+            text.matches(FAIL).count(),
+            1,
+            "the loss failed more than dev/a:\n{text}"
+        );
         assert!(
             text.find(FAIL).unwrap() < text.find("Connection lost").unwrap(),
             "{text}"
         );
         assert!(text.contains("Published to topic 'dev/b'"), "{text}");
         runtime.shutdown();
-        assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        read_disconnect_and_close(sock).await;
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();
@@ -2969,14 +3276,117 @@ mod tests {
 
         // No PUBACK: the flow stays in flight through the exit.
         runtime.shutdown();
-        let seen = tokio::time::timeout(Duration::from_secs(2), read_packet_type(&mut sock))
+        tokio::time::timeout(FACT_BUDGET, read_disconnect_and_close(sock))
             .await
             .expect("the DISCONNECT waited for the unacked PUBLISH");
-        assert_eq!(seen, Some(14), "DISCONNECT");
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();
+    }
+
+    /// paho appends the exit DISCONNECT behind every command queued before it
+    /// and takes a client's commands in order, Receive Maximum included
+    /// (MQTTAsyncUtils.c:838-843, :1240-1262): both writes the driver made
+    /// before it went reach the broker, `dev/b` once `dev/a` is acked, and
+    /// the DISCONNECT after them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn the_exit_disconnect_follows_every_write_before_it() {
+        use tokio::io::AsyncWriteExt;
+
+        // CONNACK with one property: Receive Maximum (0x21) = 1.
+        const CONNACK: [u8; 8] = [0x20, 0x06, 0x00, 0x00, 0x03, 0x21, 0x00, 0x01];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = MqttConfig {
+            broker_host: "127.0.0.1".into(),
+            broker_port: listener.local_addr().unwrap().port(),
+            client_id: "queued-exit".into(),
+            keep_alive_secs: 3600,
+            ..MqttConfig::default()
+        };
+        let (publish_tx, publish_rx) = mpsc::unbounded_channel();
+        let connected = Arc::new(AtomicBool::new(false));
+        let mut driver = crate::driver::MqttDriver::new(
+            "MQEXIT",
+            &config,
+            Vec::new(),
+            publish_tx.clone(),
+            connected.clone(),
+        );
+        let topic_map = driver.topic_map();
+        let connected_param = driver.connected_param;
+        let shutdown = driver.shutdown_signal();
+        let teardown_done = driver.teardown_ack();
+        let (runtime, _actor) = asyn_rs::runtime::port::create_port_runtime_unclaimed(
+            driver,
+            asyn_rs::runtime::config::RuntimeConfig::default(),
+        )
+        .unwrap();
+        let port_handle = runtime.port_handle().clone();
+        let start = Arc::new(Notify::new());
+        let ev = tokio::spawn(mqtt_event_loop(
+            config,
+            topic_map,
+            port_handle,
+            publish_rx,
+            connected_param,
+            connected.clone(),
+            Lifecycle {
+                start: start.clone(),
+                shutdown: shutdown.clone(),
+                done: teardown_done,
+            },
+        ));
+        start.notify_one();
+
+        let mut sock = accept_connect(&listener).await;
+        sock.write_all(&CONNACK).await.unwrap();
+        // The driver writes only with the session up (mqttClient.cpp:70-72).
+        tokio::time::timeout(FACT_BUDGET, async {
+            while !connected.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the session never came up");
+        // Written, then gone, from one task on the one worker: each wake
+        // lands in its LIFO slot, so the last one woken runs first.
+        tokio::spawn(async move {
+            for topic in ["dev/a", "dev/b"] {
+                publish_tx
+                    .send(PublishRequest {
+                        topic: topic.into(),
+                        payload: b"1".to_vec(),
+                        qos: crate::config::QoS::AtLeastOnce,
+                        retained: false,
+                    })
+                    .unwrap();
+            }
+            shutdown.notify_one();
+        })
+        .await
+        .unwrap();
+
+        for topic in ["dev/a", "dev/b"] {
+            let (kind, body) = tokio::time::timeout(FACT_BUDGET, read_packet(&mut sock))
+                .await
+                .expect("no packet")
+                .expect("closed");
+            assert_eq!(kind, 3, "{topic} must go out before the DISCONNECT");
+            let len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+            assert_eq!(&body[2..2 + len], topic.as_bytes());
+            sock.write_all(&[0x40, 0x02, body[2 + len], body[3 + len]])
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(FACT_BUDGET, read_disconnect_and_close(sock))
+            .await
+            .expect("no DISCONNECT");
+        tokio::time::timeout(FACT_BUDGET, ev)
+            .await
+            .expect("event loop did not exit")
+            .unwrap();
+        runtime.shutdown();
     }
 
     #[test]
@@ -3230,7 +3640,7 @@ mod tests {
             .unwrap();
 
         let log = || std::fs::read_to_string(&path).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(FACT_BUDGET, async {
             while !(log().contains("MqttDriver::onPublishCb: Published to topic 'dev/b'")
                 && log().contains("MqttDriver::onFailCb: MQTT Operation error: 'Error: \n'"))
             {
@@ -3242,8 +3652,8 @@ mod tests {
         assert!(!log().contains("'dev/a'"), "{}", log());
 
         runtime.shutdown();
-        assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        read_disconnect_and_close(sock).await;
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();

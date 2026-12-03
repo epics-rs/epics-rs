@@ -483,6 +483,11 @@ thread_local! {
 
 fn note(call: Counts) {
     let _ = LOCAL.try_with(|l| {
+        // Read at the thread's first heap call, which std makes only once
+        // the thread's handle is set. Left to a later one it can fall in the
+        // thread's exit after std has dropped the handle, where `current()`
+        // panics inside the allocator.
+        let known = l.known();
         if l.quiet.get() != 0 {
             return;
         }
@@ -500,7 +505,7 @@ fn note(call: Counts) {
         }
         // SAFETY: a published `Armed` is leaked, so it outlives every reader.
         let armed = unsafe { &*armed };
-        let slot = match l.known() {
+        let slot = match known {
             Known::Unasked => unreachable!(),
             Known::Unnamed => armed.slot(None, false),
             Known::Named { len, cut } => armed.slot(Some(&l.name.get()[..len]), cut),

@@ -13,6 +13,9 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 
 #[epics_macros_rs::epics_test]
 async fn each_refusal_prints_cs_text() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut errlog = ErrlogCapture::start();
     let (db, _) = IocBuilder::new()
         .db_string("record(ai, \"F\") {}\n", &HashMap::new())

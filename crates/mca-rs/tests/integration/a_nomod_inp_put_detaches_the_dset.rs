@@ -29,16 +29,6 @@ use std::sync::Arc;
 
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::iocsh::IocShell;
-use epics_base_rs::server::record::{DbLinkType, DevSup, Dset, register_device_row};
-
-/// `mcaSupport.dbd`'s `device(mca,CONSTANT,devMCA_soft,"Soft Channel")`, a
-/// row the support's own registration dedups by choice.
-static SOFT_MCA: DevSup = DevSup {
-    name: "devMCA_soft",
-    choice: "Soft Channel",
-    link_type: DbLinkType::Constant,
-    dset: Dset::new(6, &[2, 4, 5], false),
-};
 
 const DB: &str = r#"
 record(waveform, "WF") { field(NELM, "4") field(FTVL, "LONG") }
@@ -47,13 +37,11 @@ record(mca, "MA") { field(DTYP, "Soft Channel") field(INP, "WF") field(NMAX, "4"
 "#;
 
 fn run(shell: &IocShell, line: &str) -> String {
-    let out = std::env::temp_dir().join(format!("mca-nomod-{}", std::process::id()));
+    let out = tempfile::NamedTempFile::new().unwrap();
     shell
-        .execute_line(format!("{line} > \"{}\"", out.display()))
+        .execute_line(format!("{line} > \"{}\"", out.path().display()))
         .unwrap();
-    let text = std::fs::read_to_string(&out).unwrap();
-    std::fs::remove_file(&out).unwrap();
-    text
+    std::fs::read_to_string(out.path()).unwrap()
 }
 
 /// `dbpr`'s cells for `names`, as `NAME: value` with the padding squeezed. A
@@ -121,10 +109,10 @@ fn build(
 ) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (name, factory) = mca_rs::mca_record_factory();
-    register_device_row("mca", &SOFT_MCA);
     let (db, bridge) = rt.block_on(async {
         let (db, _) = IocBuilder::new()
             .register_record_type(name, factory)
+            .register_device_support("mca", &mca_rs::DEV_MCA_SOFT, || Box::new(mca_rs::SoftMca))
             .db_string(db_text, &HashMap::new())
             .unwrap()
             .build()
@@ -141,6 +129,9 @@ fn build(
 
 #[test]
 fn a_nomod_inp_put_detaches_the_dset_as_in_c() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
 
     let (rt, _db, shell) = build(DB);

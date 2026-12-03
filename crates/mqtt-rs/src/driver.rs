@@ -90,7 +90,7 @@ pub struct MqttDriver {
     shutdown: Arc<Notify>,
     /// The event loop's half of the teardown rendezvous, until
     /// [`Self::teardown_ack`] hands it over. While it is still here no event
-    /// loop exists, which is exactly when `Drop` has nothing to wait for.
+    /// loop exists, so `Drop` has nothing to wait for.
     teardown_tx: Option<std::sync::mpsc::Sender<()>>,
     /// This side of it. `Mutex` only because [`PortDriver`] is `Sync` and a
     /// `Receiver` is not; the port actor owns the driver exclusively, so it is
@@ -109,7 +109,7 @@ pub struct MqttDriver {
 /// wait is bounded, and it sits under asyn's five-second
 /// `PORT_EXIT_STOP_TIMEOUT` so the driver reports its own failure rather than
 /// being cut off mid-wait by the port-level one.
-const TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+pub(crate) const TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// C parity (MQ4): `~MqttClient` disconnects (mqttClient.cpp:37-41). The port
 /// actor owns the driver, so this is the teardown point; the event loop turns
@@ -121,9 +121,10 @@ const TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// `stop_port_actor` sees the actor stop, `call_at_exits` returns and the
 /// process exits out from under the event-loop task that was going to write the
 /// packet: measured on this box, the DISCONNECT reached the broker 22 times out
-/// of 30. So `Drop` returning must mean the broker has been told, which is what
-/// it means for every other asyn driver — `DrvAsynSerialPort::drop` calls
-/// `disconnect` and it completes before `drop` returns.
+/// of 30. So `Drop` returning with a session up must mean the broker has been
+/// told, which is what it means for every other asyn driver —
+/// `DrvAsynSerialPort::drop` calls `disconnect` and it completes before `drop`
+/// returns.
 impl Drop for MqttDriver {
     fn drop(&mut self) {
         self.shutdown.notify_one();
@@ -133,15 +134,26 @@ impl Drop for MqttDriver {
             // it could spawn one. Nothing is coming.
             return;
         }
+        // C waits only `if (client_.is_connected())` (mqttClient.cpp:51-55,
+        // from `~MqttDriver`, drvMqtt.cpp:182-183): with no session there is
+        // no DISCONNECT to wait for.
+        if !self.connected.load(Ordering::Acquire) {
+            return;
+        }
+        let start = std::time::Instant::now();
         let rx = self
             .teardown_rx
             .get_mut()
             .unwrap_or_else(|e| e.into_inner());
         match rx.recv_timeout(TEARDOWN_TIMEOUT) {
-            // The loop ended properly (`Ok`), or its task died with the runtime
-            // before it could say so (`Disconnected`). Either way nothing more
-            // is coming and there is nothing left to wait for.
-            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+            // The DISCONNECT is out. The loop drops its sender once it has
+            // closed the socket behind it, within the same bound.
+            Ok(()) => {
+                let _ = rx.recv_timeout(TEARDOWN_TIMEOUT.saturating_sub(start.elapsed()));
+            }
+            // The loop's task died with the runtime before it could say so:
+            // nothing more is coming.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
             // Loud, and on stderr, for the reason asyn's own timeout is: this
             // is the report that the broker was NOT told, and it happens on the
             // way out of a process whose `tracing` subscriber may already be
@@ -1118,5 +1130,72 @@ mod tests {
             ),
             (0xcffb, 0xcff8)
         );
+    }
+
+    /// With no session up there is no DISCONNECT to wait for, so `Drop` does
+    /// not wait out its timeout (`if (client_.is_connected())`,
+    /// mqttClient.cpp:51-55). The timeout's line goes to a stderr libtest
+    /// captures in-process, so each case runs in a child of this test binary,
+    /// whose exit is the end of its `Drop`. The session-up case, whose loop
+    /// never answers, is the control that the line reaches the parent.
+    #[test]
+    fn a_drop_with_no_session_up_does_not_wait_for_the_disconnect() {
+        const TEST: &str =
+            "driver::tests::a_drop_with_no_session_up_does_not_wait_for_the_disconnect";
+        const SESSION_UP: &str = "MQTT_RS_DROP_SESSION_UP";
+        const LINE: &str = "did not get its DISCONNECT out";
+        if let Ok(up) = std::env::var(SESSION_UP) {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let connected = Arc::new(AtomicBool::new(up == "1"));
+            let mut driver =
+                MqttDriver::new("TEST", &MqttConfig::default(), Vec::new(), tx, connected);
+            let _never_answered = driver.teardown_ack();
+            drop(driver);
+            return;
+        }
+        let stderr_of_child = |up: &str| {
+            let mut child =
+                std::process::Command::new(std::env::current_exe().expect("the test binary"))
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env(SESSION_UP, up)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("re-exec the test binary");
+            let mut pipe = child.stderr.take().expect("the child's stderr");
+            let reader = std::thread::spawn(move || {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut pipe, &mut text).expect("read stderr");
+                text
+            });
+            let deadline =
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            let mut status = None;
+            while std::time::Instant::now() < deadline {
+                status = child.try_wait().expect("try_wait");
+                if status.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let Some(status) = status else {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "the child still runs {:?} after it started",
+                    fact_budget::FACT_BUDGET
+                );
+            };
+            let stderr = reader.join().expect("the stderr reader");
+            assert!(status.success(), "the child failed: {status}\n{stderr}");
+            stderr
+        };
+        let up = stderr_of_child("1");
+        assert!(
+            up.contains(LINE),
+            "no timeout line with a session up:\n{up}"
+        );
+        let down = stderr_of_child("0");
+        assert!(!down.contains(LINE), "{down}");
     }
 }

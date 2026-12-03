@@ -606,6 +606,9 @@ fn logged(errlog: &mut epics_base_rs::runtime::log::ErrlogCapture, what: &str) -
 
 #[epics_base_rs::epics_test]
 async fn a_pv_name_written_during_a_connect_that_never_lands_waits_it_out() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc(r#"record(sscan, "S") {}"#).await;
     let mut errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
     put(&db, "S.D01PV", EpicsValue::String("NOBODY".into())).await;
@@ -620,6 +623,9 @@ async fn a_pv_name_written_during_a_connect_that_never_lands_waits_it_out() {
 
 #[epics_base_rs::epics_test]
 async fn a_pv_name_written_during_a_connect_waits_for_it_to_land() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc(r#"record(sscan, "S") {}"#).await;
     let mut errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
     put(&db, "S.P1PV", EpicsValue::String("M".into())).await;
@@ -667,12 +673,18 @@ record(sscan, "S") {
     connected(&db, "S", &["P1NV", "R1NV", "D01NV"]).await;
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // DET processes, under its own lock, and its OUT puts into S, while the
-    // scan holds S and reads DET.
+    // scan holds S and reads DET. The scan starts once the first PROC is
+    // past the stop check, so that PROC runs however late the thread does.
+    let (begun, first) = tokio::sync::oneshot::channel();
     let hammer = {
         let (db, stop) = (db.clone(), stop.clone());
         std::thread::spawn(move || {
             epics_base_rs::runtime::task::test_block_on(async move {
+                let mut begun = Some(begun);
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Some(begun) = begun.take() {
+                        begun.send(()).unwrap();
+                    }
                     db.put_record_field_from_ca("DET", "PROC", EpicsValue::Short(1))
                         .await
                         .unwrap();
@@ -680,6 +692,10 @@ record(sscan, "S") {
             })
         })
     };
+    epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, first)
+        .await
+        .expect("the hammer never began a PROC")
+        .unwrap();
     start(&db, "S").await;
     finished(&db, "S").await;
     stop.store(true, std::sync::atomic::Ordering::Relaxed);

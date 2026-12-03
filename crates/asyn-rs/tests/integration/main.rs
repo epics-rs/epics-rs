@@ -4,12 +4,16 @@
 
 mod a_failed_array_write_raises_read_alarm;
 mod a_plain_put_sees_a_failed_asyn_write_only_on_a_sync_port;
+mod a_readback_past_the_table_raises_write_invalid;
 mod a_refused_octet_or_array_queue_keeps_the_last_alarm;
 mod a_refused_output_queue_raises_its_status_alarm;
 #[cfg(feature = "epics")]
 mod a_special_applies_past_a_full_band;
 #[cfg(feature = "epics")]
 mod a_special_follows_a_prio_put;
+mod an_array_output_reads_nothing_at_init;
+mod an_array_output_takes_its_driver_callback_without_writing;
+mod an_output_on_io_intr_without_readback_is_not_processed;
 mod an_unbounded_connect_retry_keeps_the_port;
 #[cfg(feature = "epics")]
 mod asyn_errs_posts_ahead_of_the_alarm;
@@ -23,6 +27,7 @@ mod asyn_record_refused_io_intr_is_passive;
 mod asyn_special_posts_in_c_order;
 #[cfg(feature = "epics")]
 mod asyn_specials_under_the_hold;
+mod b83_sync_callback_drop;
 mod blocking_read_completes_on_the_callback_band;
 #[cfg(feature = "epics")]
 mod blocking_write_completes_on_the_callback_band;

@@ -9,9 +9,9 @@ use epics_base_rs::server::event_queue::{
 
 #[test]
 fn only_server_start_applies_the_variable() {
-    // Under nextest, the repo's runner, each test runs in its own process, so
-    // nothing races the env.
-    unsafe { std::env::set_var("EPICS_CAS_MAX_EVENTS_PER_CHAN", "70000") };
+    if own_process::rerun_with_env(&[("EPICS_CAS_MAX_EVENTS_PER_CHAN", "70000")]) {
+        return;
+    }
     let _held = attach(&EventUser::new(), 1, LogKind::Val);
     assert_eq!(events_per_que(), 36, "an attach must not read the variable");
     configure_events_per_que();

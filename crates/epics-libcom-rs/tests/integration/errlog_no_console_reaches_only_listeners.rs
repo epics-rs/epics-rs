@@ -10,6 +10,9 @@ use std::io::Read;
 
 #[test]
 fn a_no_console_post_reaches_a_listener_and_not_the_console() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     errlog_init(0);
     let (mut reader, writer) = std::io::pipe().expect("pipe");
     errlog_set_console(std::fs::File::from(std::os::fd::OwnedFd::from(writer)));

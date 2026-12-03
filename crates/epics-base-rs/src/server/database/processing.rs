@@ -127,7 +127,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{CaError, CaResult, DbResult, DbStatus};
 use crate::server::record::record_instance::{
-    FieldMetaSource, ForwardTarget, FwdLink, FwdLinkRest, LinkScanMove, ScanAdd, ScanMove,
+    ForwardTarget, FwdLink, FwdLinkRest, LinkScanMove, ScanAdd, ScanMove,
 };
 use crate::server::record::{
     CycleHooks, CycleLink, DelayedCallback, InputFetchPolicy, NotifyWaitSet, OwnFrame, OwnRecord,
@@ -716,44 +716,196 @@ impl TokenWatch {
     }
 }
 
-/// The timers of a record's [`DelayedCallback`]s, one generation each and
-/// none shared with `reprocess_generation`: C gives every `CALLBACK` its own
-/// timer, so arming or cancelling one leaves the record's others and its
-/// async re-entry pending.
+/// A record's delayed `CALLBACK`s, one [`CallbackCell`] each, built at its
+/// first start: C gives every `CALLBACK` its own timer, so starting or
+/// cancelling one leaves the record's others pending, and a restart keeps the
+/// one timer entry (`timer.cpp:65-126`).
+///
+/// Each start and cancel holds the record's gate (C `dbScanLock`), as does the
+/// run that asks [`CallbackCell::take_due`]; only
+/// [`PvDatabase::cancel_async_reentry`] cancels without it, as C's
+/// `callbackCancelDelayed` does.
+///
+/// [`CallbackCell`]: crate::runtime::background::CallbackCell
+/// [`CallbackCell::take_due`]: crate::runtime::background::CallbackCell::take_due
 #[derive(Default)]
-pub(crate) struct DelayedCallbackTimers(Arc<[AtomicU64; DelayedCallback::COUNT]>);
+pub(crate) struct DelayedCallbackTimers(std::sync::OnceLock<Box<RecordTimers>>);
+
+type TimerCell<B> = Arc<crate::runtime::background::CallbackCell<B>>;
+
+#[derive(Default)]
+struct RecordTimers {
+    callbacks: [std::sync::OnceLock<TimerCell<CallbackTimer>>; DelayedCallback::COUNT],
+    reentry: std::sync::OnceLock<TimerCell<ReentryTimer>>,
+    watchdog: std::sync::OnceLock<TimerCell<WatchdogTimer>>,
+}
 
 impl DelayedCallbackTimers {
-    /// C `callbackRequestDelayed` on one `CALLBACK`: supersede its pending
-    /// timer and answer the one that replaces it.
-    fn arm(&self, name: &[u8], callback: DelayedCallback) -> DelayedCallbackArm {
-        let epoch = PvDatabase::advance_generation(&self.0[callback.index()]);
-        DelayedCallbackArm {
-            name: RecordName::from(name),
-            timers: self.0.clone(),
-            callback,
-            epoch,
-        }
+    fn timers(&self) -> &RecordTimers {
+        self.0.get_or_init(Default::default)
+    }
+
+    fn callback_cell(&self, callback: DelayedCallback) -> Option<&TimerCell<CallbackTimer>> {
+        self.0.get()?.callbacks[callback.index()].get()
+    }
+
+    fn reentry_cell(&self) -> Option<&TimerCell<ReentryTimer>> {
+        self.0.get()?.reentry.get()
+    }
+
+    fn watchdog_cell(&self) -> Option<&TimerCell<WatchdogTimer>> {
+        self.0.get()?.watchdog.get()
     }
 
     /// C `epicsTimerCancel` on one `CALLBACK`.
     fn cancel(&self, callback: DelayedCallback) {
-        PvDatabase::advance_generation(&self.0[callback.index()]);
+        if let Some(cell) = self.callback_cell(callback) {
+            cell.cancel();
+        }
     }
 }
 
-/// One pending timer of a [`DelayedCallback`], current until that callback
-/// is armed again or cancelled.
-struct DelayedCallbackArm {
-    name: RecordName,
-    timers: Arc<[AtomicU64; DelayedCallback::COUNT]>,
-    callback: DelayedCallback,
-    epoch: u64,
+/// Start one of a record's [`DelayedCallbackTimers`] cells. C starts a
+/// record's timers only after `iocBuild`'s `callbackInit` (`iocInit.c:152`);
+/// a database no build ran on processes records too, so this arms bands still
+/// in `cbInit`, as the I/O Intr pump does, or the fire would be refused.
+fn start_timer<B: crate::runtime::background::CallbackBody>(
+    priority: crate::runtime::task::CallbackPriority,
+    delay: std::time::Duration,
+    cell: &TimerCell<B>,
+) {
+    crate::runtime::task::background_arm();
+    crate::runtime::task::start_cell_background(priority, delay, cell);
 }
 
-impl DelayedCallbackArm {
-    fn is_current(&self) -> bool {
-        self.timers[self.callback.index()].load(Ordering::Acquire) == self.epoch
+/// The record a [`DelayedCallbackTimers`] cell runs on, held by name and the
+/// database weakly, as [`ProcessReentry`] holds it.
+struct TimerTarget {
+    db: std::sync::Weak<super::PvDatabaseInner>,
+    name: RecordName,
+}
+
+impl TimerTarget {
+    fn new(db: &PvDatabase, name: &[u8]) -> Self {
+        Self {
+            db: Arc::downgrade(&db.inner),
+            name: RecordName::from(name),
+        }
+    }
+
+    /// `due` in one hold of the record's gate, if `body`'s cell is still the
+    /// record's and the fire that requested this run is still due.
+    fn run_due<B: crate::runtime::background::CallbackBody>(
+        &self,
+        body: &B,
+        cell_of: impl FnOnce(&DelayedCallbackTimers) -> Option<&TimerCell<B>>,
+        due: impl FnOnce(&PvDatabase, InFrame<'_>, &TimerCell<B>),
+    ) {
+        let Some(inner) = self.db.upgrade() else {
+            return;
+        };
+        let db = PvDatabase { inner };
+        let Some(rec) = db.get_record_no_resolve(&self.name) else {
+            return;
+        };
+        let gate = FrameGate::Taken(db.lock_instance(&rec));
+        let frame = gate.frame(&rec);
+        let cell = cell_of(frame.read().delayed_callbacks())
+            .filter(|cell| std::ptr::eq(cell.body(), body))
+            .cloned();
+        if let Some(cell) = cell.filter(|cell| cell.take_due()) {
+            due(&db, frame, &cell);
+        }
+    }
+}
+
+/// The body of a [`DelayedCallback`]'s cell: `boRecord.c::myCallbackFunc`
+/// and its kin.
+struct CallbackTimer {
+    target: TimerTarget,
+    callback: DelayedCallback,
+}
+
+impl crate::runtime::background::CallbackBody for CallbackTimer {
+    fn admits(&self) -> bool {
+        admits_cell_request(&self.target.db)
+    }
+
+    fn run(&self) {
+        let callback = self.callback;
+        self.target.run_due(
+            self,
+            |timers| timers.callback_cell(callback),
+            |db, frame, cell| {
+                if let Some(again) = db.delayed_callback_in(&self.target.name, frame, callback) {
+                    let prio = frame.read().common.callback_priority();
+                    start_timer(prio, again, cell);
+                }
+            },
+        );
+    }
+}
+
+/// The body of the record's re-entry cell, which
+/// [`PvDatabase::schedule_delayed_reprocess`] and
+/// [`PvDatabase::schedule_value_put`] start. They share
+/// `reprocess_generation`, so they share one cell.
+struct ReentryTimer {
+    target: TimerTarget,
+    /// The `reprocess_generation` epoch the last start minted.
+    epoch: AtomicU64,
+    /// Whether the last start was [`PvDatabase::schedule_value_put`]'s.
+    value_put: std::sync::atomic::AtomicBool,
+}
+
+impl crate::runtime::background::CallbackBody for ReentryTimer {
+    fn admits(&self) -> bool {
+        admits_cell_request(&self.target.db)
+    }
+
+    fn run(&self) {
+        self.target
+            .run_due(self, DelayedCallbackTimers::reentry_cell, |db, frame, _| {
+                let current = frame.read().reprocess_generation.load(Ordering::Acquire);
+                // A token minted, or a cancel, since the start supersedes it.
+                if current != self.epoch.load(Ordering::Relaxed) {
+                    return;
+                }
+                let name = &self.target.name;
+                if self.value_put.load(Ordering::Relaxed) {
+                    db.value_put_in(name, frame, &mut ProcStack::new());
+                } else {
+                    let target = ProcessTarget::Resolved(name, frame.unframed());
+                    let _ = db.run_process_frame(target, &mut ProcStack::new(), false, true, false);
+                }
+            });
+    }
+}
+
+/// The body of the record's monitor watchdog cell:
+/// `histogramRecord.c::wdogCallback` (`:102-124`).
+struct WatchdogTimer {
+    target: TimerTarget,
+}
+
+impl crate::runtime::background::CallbackBody for WatchdogTimer {
+    fn admits(&self) -> bool {
+        admits_cell_request(&self.target.db)
+    }
+
+    fn run(&self) {
+        self.target.run_due(
+            self,
+            DelayedCallbackTimers::watchdog_cell,
+            |db, frame, cell| {
+                db.watchdog_tick_in(frame);
+                // C: `if (prec->sdel > 0)` restarts the timer.
+                if let Some(interval) = frame.read().record.watchdog_interval() {
+                    let prio = crate::runtime::task::CallbackPriority::Low;
+                    start_timer(prio, interval, cell);
+                }
+            },
+        );
     }
 }
 
@@ -1229,7 +1381,7 @@ impl AsyncDbHandle {
     }
 
     /// Whether a `callbackRequest` made now would run.
-    pub(crate) fn admits_callback_request(&self) -> bool {
+    pub fn admits_callback_request(&self) -> bool {
         self.db()
             .is_some_and(|db| admits_callback_request(db.scan_control()))
     }
@@ -1539,7 +1691,7 @@ impl AsyncDbHandle {
                 self.ca_client(),
             ))
         });
-        Some(links.clone())
+        links.clone().downcast().ok()
     }
 
     /// C `dbScanLock`, the record's own code, `dbScanUnlock`, from a thread
@@ -1908,15 +2060,14 @@ pub(super) fn ext_time_pair((secs, ns, utag): (i64, i32, u64)) -> (crate::types:
 ///   raised it.
 ///
 /// NOT the single owner of these masks, despite an earlier comment here that
-/// claimed so. Two of the five `recGblResetAlarms` post sites call this helper
+/// claimed so. Two of the four `recGblResetAlarms` post sites call this helper
 /// — the synchronous process epilogue (`process_record_with_links_inner`) and
 /// the `CompleteAlarmOnly` cycle that skips that epilogue (transform
-/// IVLA="Do Nothing"). The other three still open-code the identical mask
+/// IVLA="Do Nothing"). The other two still open-code the identical mask
 /// arithmetic and can therefore drift from it:
 ///
 /// * `complete_async_record_inner` — the async-completion epilogue;
-/// * `sim_process_tail` — the SIMM-mode input tail;
-/// * `RecordInstance::process_local` — the foreign-process / QSRV-group path.
+/// * `sim_process_tail` — the SIMM-mode input tail.
 ///
 /// (The SDIS-disable post in `process_record_with_links_inner` is NOT a
 /// client: it carries C's `dbAccess.c:586-593` mask, not
@@ -2038,13 +2189,6 @@ impl AlarmPosts {
         } else {
             crate::server::recgbl::EventMask::ALARM
         }
-    }
-
-    /// The posts as a list, for the callers that hold them.
-    pub fn to_vec(self) -> Vec<(&'static str, crate::server::recgbl::EventMask)> {
-        let mut out = Vec::new();
-        self.for_each(|desc, mask| out.push((desc.name, mask)));
-        out
     }
 }
 
@@ -2445,15 +2589,10 @@ impl InputLinkTexts {
                 }
                 instance.cached_multi_input(slot, field)
             }
-            None => match instance.declared_record_link(field) {
-                Some(link) => (!matches!(**link, crate::server::record::ParsedLink::None))
-                    .then(|| link.clone()),
-                // A dbCommon link (calcout's OUT) has its own cache, not a slot.
-                None => instance
-                    .stored_link_shared(field)
-                    .filter(|link| !matches!(***link, crate::server::record::ParsedLink::None))
-                    .map(Arc::clone),
-            },
+            None => instance
+                .stored_link_shared(field)
+                .filter(|link| !matches!(***link, crate::server::record::ParsedLink::None))
+                .map(Arc::clone),
         }
     }
 }
@@ -2573,7 +2712,7 @@ impl PvDatabase {
         }
         // C `dbGetLink` on failure: `recGblSetSevrMsg(LINK_ALARM)` — for the
         // types whose fetch IS `dbGetLink`, and not for `S_db_noLSET`
-        // (`dbLink.c:335-336`).
+        // (`dbLink.c:334-337`).
         if read_failed && plan.multi_input_is_db_get_link {
             self.get_link_failed(common, link.parsed, link.link_field);
         }
@@ -2876,30 +3015,30 @@ impl PvDatabase {
         use crate::server::record::{InputLinkRequest, LinkProcessPolicy, LinkReadAs, ParsedLink};
         let (link_field, val_field) = declared[cache_slot];
         let rec = guard.rec;
-        let inst = guard.hold();
-        let generation = inst.record.input_links_generation();
+        let (_, inputs, reader) = guard.hold().split_reader();
+        let generation = reader.record.input_links_generation();
         let entry = ParsedInputLink::validated(
-            &mut inst.parsed_inputs,
-            &*inst.record,
-            &inst.link_slots,
+            inputs,
+            &*reader.record,
+            reader.links.slots(),
             cache_slot,
             declared,
             generation,
         )?;
         let request = if plan.multi_inputs_read_native {
             debug_assert!(
-                inst.record.input_link_request(link_field)
+                reader.record.input_link_request(link_field)
                     == InputLinkRequest::As(LinkReadAs::Native),
                 "{}: input_link_answers_fixed_at_type must be false for a \
                  per-instance input_link_request",
-                inst.record.record_type()
+                reader.record.record_type()
             );
             InputLinkRequest::As(LinkReadAs::Native)
         } else {
-            match entry.link_request(&*inst.record, link_field, generation) {
+            match entry.link_request(&*reader.record, link_field, generation) {
                 // Every link before this one has landed: the loops visit
                 // them in order, under this hold.
-                InputLinkRequest::FromEarlierLinks => inst
+                InputLinkRequest::FromEarlierLinks => reader
                     .record
                     .input_link_read_as_from_earlier_links(link_field)
                     .map_or(InputLinkRequest::NotRead, InputLinkRequest::As),
@@ -2945,8 +3084,14 @@ impl PvDatabase {
         let owned;
         let owned_target;
         let (record, common, parsed, read) = if let Some((db, at)) = held_target {
-            let read = self.read_db_link_at(Some(rec.set()), db, at, request.renders_at_source());
-            (&mut *inst.record, &mut inst.common, parsed, read)
+            let read = self.read_db_link_at(
+                Some(rec.set()),
+                Some((rec.unframed(), &reader)),
+                db,
+                at,
+                request.renders_at_source(),
+            );
+            (&mut *reader.record, &mut *reader.common, parsed, read)
         } else {
             owned_target = target.cloned();
             owned = entry.parsed().clone();
@@ -3706,7 +3851,7 @@ trait SoftDbValue: Sized {
         held: &crate::server::database::SetGuard,
         link: &crate::server::record::ParsedLink,
         at: &crate::server::record::record_instance::ResolvedTarget,
-        dest: &dyn crate::server::record::Record,
+        reader: super::links::HeldReaderAt<'_, '_>,
         request: Self::Request,
     ) -> (Option<Self>, Self::Left, Option<super::links::SourceAlarm>);
     /// Lands [`Self::Left`] in the reader's INP buffer.
@@ -3728,7 +3873,7 @@ impl SoftDbValue for f64 {
         held: &crate::server::database::SetGuard,
         link: &crate::server::record::ParsedLink,
         at: &crate::server::record::record_instance::ResolvedTarget,
-        _: &dyn crate::server::record::Record,
+        _: super::links::HeldReaderAt<'_, '_>,
         _: (),
     ) -> (Option<f64>, (), Option<super::links::SourceAlarm>) {
         match link {
@@ -3756,7 +3901,7 @@ impl SoftDbValue for SoftReading {
         held: &crate::server::database::SetGuard,
         link: &crate::server::record::ParsedLink,
         at: &crate::server::record::record_instance::ResolvedTarget,
-        _: &dyn crate::server::record::Record,
+        reader: super::links::HeldReaderAt<'_, '_>,
         read: SoftRead,
     ) -> (Option<SoftReading>, (), Option<super::links::SourceAlarm>) {
         let crate::server::record::ParsedLink::Db(d) = link else {
@@ -3766,7 +3911,7 @@ impl SoftDbValue for SoftReading {
             let (value, alarm) = db.read_db_link_f64_at(held, d, at);
             return (value.map(|v| read.reading_of_f64(v)), (), alarm);
         }
-        match db.read_db_link_as_at(held, link, at, read.read_as(), ReadDest::None) {
+        match db.read_db_link_as_at(held, Some(reader), link, at, read.read_as(), ReadDest::None) {
             (Ok(value), alarm) => match read.reading_of(&value) {
                 Some(reading) => (Some(reading), (), alarm),
                 None => (None, (), None),
@@ -3789,14 +3934,15 @@ impl SoftDbValue for EpicsValue {
         held: &crate::server::database::SetGuard,
         link: &crate::server::record::ParsedLink,
         at: &crate::server::record::record_instance::ResolvedTarget,
-        dest: &dyn crate::server::record::Record,
+        reader: super::links::HeldReaderAt<'_, '_>,
         read_as: crate::server::record::LinkReadAs,
     ) -> (
         Option<EpicsValue>,
         super::links::ReadLeft,
         Option<super::links::SourceAlarm>,
     ) {
-        match db.read_db_link_as_at(held, link, at, read_as, ReadDest::Record(dest, "INP")) {
+        let dest = ReadDest::Record(&*reader.1.record, "INP");
+        match db.read_db_link_as_at(held, Some(reader), link, at, read_as, dest) {
             (Ok(value), alarm) => (Some(value), None, alarm),
             (Err(left), alarm) => (None, left, alarm),
         }
@@ -3891,17 +4037,77 @@ impl LinkInputs {
     }
 }
 
+/// C `dbProcess`'s `disa == disv` return (`dbAccess.c:570-593`). DISS is
+/// read here, after the SDIS read that may have written it (`:582`). The
+/// engine arm expands it in place: called out of line, even cold, it cost
+/// calc ~30 instructions a cycle that never takes it. The owned arm reaches
+/// it through [`PvDatabase::process_disabled`].
+macro_rules! disabled_exit {
+    ($guard:ident, $traced:ident) => {{
+        let notify = {
+            let instance = $guard.hold();
+            // C `dbAccess.c:570-571`.
+            if $traced {
+                trace_dbprocess(format_args!("dbProcess of Disabled '{}'", instance.name));
+            }
+            // C `dbAccess.c:575-577` — clear rpro/putf and arm
+            // notifyCompletion BEFORE the alarm check. Disabled
+            // records skip processing entirely, so any pending
+            // reprocess request is dropped (the next non-
+            // disabled cycle will pick up fresh state) and the
+            // CA put-notify caller must be released. A disabled
+            // record drives no FLNK/OUT chain, so leaving the
+            // wait-set here is its whole contribution.
+            instance.common.rpro = 0;
+            instance.common.putf = false;
+            let notify = instance.notify.take();
+
+            // C `dbAccess.c:579-580` — a record already in DISABLE_ALARM
+            // skips the transition and its NSTA/NSEV clear, so a LINK alarm
+            // the SDIS read raised stays pending for the next enabled cycle.
+            if instance.common.stat != crate::server::recgbl::alarm_status::DISABLE_ALARM {
+                use crate::server::recgbl::EventMask;
+                instance.common.sevr =
+                    crate::server::record::AlarmSeverity::from_u16(instance.common.diss as u16);
+                instance.common.stat = crate::server::recgbl::alarm_status::DISABLE_ALARM;
+                instance.common.nsev = crate::server::record::AlarmSeverity::NoAlarm;
+                instance.common.nsta = 0;
+                // C `dbAccess.c:586-593` posts each field with
+                // its own mask:
+                //   db_post_events(&stat, DBE_VALUE);
+                //   db_post_events(&sevr, DBE_VALUE);
+                //   db_post_events(&val,  DBE_VALUE|DBE_ALARM);
+                // STAT/SEVR get DBE_VALUE only — a DBE_ALARM-only
+                // subscriber on `.STAT`/`.SEVR` must NOT receive
+                // this disable event. Only the value field
+                // carries DBE_ALARM.
+                instance.notify_field("STAT", EventMask::VALUE);
+                instance.notify_field("SEVR", EventMask::VALUE);
+                instance.notify_field("VAL", EventMask::VALUE | EventMask::ALARM);
+            }
+            notify
+        };
+        $guard.release();
+        // Fire dbNotifyCompletion outside the record lock —
+        // C `dbAccess.c:622-623` runs it at `all_done` after
+        // the disable bail. Without this, a CA WRITE_NOTIFY
+        // landing on a disabled record stalls until socket
+        // disconnect. `leave` fires the completion oneshot when
+        // this empties the wait-set.
+        if let Some(ws) = notify {
+            ws.leave();
+        }
+    }};
+}
+
 impl PvDatabase {
-    /// Process a record by name (process_local + notify).
+    /// Process a record by name, as a C `dbProcess` does.
     /// Alias-aware (epics-base PR #336).
     pub async fn process_record(&self, name: impl AsRef<[u8]>) -> CaResult<()> {
         let name = name.as_ref();
         // Delegate to the canonical engine path so a direct process fetches
         // input links (DOL/INPx), runs the record body, evaluates alarms,
         // writes outputs and dispatches FLNK exactly as a C `dbProcess` does.
-        // The reduced `process_local` path this used to call fetched no links,
-        // so a direct process of a calc/sub/aSub used stale A..U inputs; that
-        // path now exists only as an internal record-body unit-test helper.
         // Acquires the entry record's advisory write gate (foreign caller).
         let mut visited = ProcStack::new();
         self.process_record_with_links(name, &mut visited).await
@@ -4626,14 +4832,17 @@ impl PvDatabase {
     /// Cancel any outstanding async re-entry token for `name` (C
     /// `callbackCancelDelayed`): advance the record's generation counter so
     /// every previously-minted [`AsyncToken`] for it becomes stale and its
-    /// `fire` is a no-op. A subsequent [`Self::mint_async_token`] produces a
-    /// fresh, current token. No-op if the record is absent.
+    /// `fire` is a no-op, and cancel the pending delayed re-entry or value
+    /// put. A subsequent [`Self::mint_async_token`] produces a fresh, current
+    /// token. No-op if the record is absent.
     pub fn cancel_async_reentry(&self, name: impl AsRef<[u8]>) {
         let name = name.as_ref();
         if let Some(rec) = self.get_record_no_resolve(name) {
-            rec.read()
-                .reprocess_generation
-                .fetch_add(1, Ordering::AcqRel);
+            let instance = rec.read();
+            Self::advance_generation(&instance.reprocess_generation);
+            if let Some(cell) = instance.delayed_callbacks().reentry_cell() {
+                cell.cancel();
+            }
         }
     }
 
@@ -4658,25 +4867,48 @@ impl PvDatabase {
         }
     }
 
-    /// Schedule a delayed re-process of `name` — the single owner of the
-    /// "mint a fresh [`AsyncToken`], wait, then fire" pattern. Used by both
+    /// Schedule a delayed re-process of `name`. Used by both
     /// [`ProcessAction::ReprocessAfter`](crate::server::record::ProcessAction::ReprocessAfter) (record-driven owner re-entry: ODLY
     /// output delay, swait, sequence DLYn) and the `SDLY` async-simulation
-    /// defer ([`SimOutcome::DeferRead`]). Minting advances the record's
-    /// generation so a newer schedule supersedes any pending one; a stale
-    /// token's `fire` is a structural no-op. No-op if the record is absent.
+    /// defer ([`SimOutcome::DeferRead`]). See [`Self::start_reentry`].
     fn schedule_delayed_reprocess(
         &self,
         name: &[u8],
         rec: InFrame<'_>,
         delay: std::time::Duration,
     ) {
-        let token = Self::mint_async_token_in(name, rec);
-        let prio = rec.read().common.callback_priority();
-        let db = self.clone();
-        self.spawn_callback_after(prio, delay, async move {
-            let _ = token.fire(&db).await;
-        });
+        self.start_reentry(name, rec, delay, false);
+    }
+
+    /// C `callbackRequestDelayed` of the record's re-entry `CALLBACK`: advance
+    /// its generation, as minting an [`AsyncToken`] does, so every
+    /// outstanding token is superseded, and restart the record's one
+    /// re-entry cell for the epoch that is now current. A start that fired
+    /// and has not run runs for that epoch, as C's queued callback does.
+    fn start_reentry(
+        &self,
+        name: &[u8],
+        rec: InFrame<'_>,
+        delay: std::time::Duration,
+        value_put: bool,
+    ) {
+        let instance = rec.read();
+        let epoch = Self::advance_generation(&instance.reprocess_generation);
+        let cell = instance
+            .delayed_callbacks()
+            .timers()
+            .reentry
+            .get_or_init(|| {
+                crate::runtime::background::CallbackCell::new(ReentryTimer {
+                    target: TimerTarget::new(self, name),
+                    epoch: AtomicU64::new(0),
+                    value_put: std::sync::atomic::AtomicBool::new(false),
+                })
+            });
+        cell.body().epoch.store(epoch, Ordering::Relaxed);
+        cell.body().value_put.store(value_put, Ordering::Relaxed);
+        let prio = instance.common.callback_priority();
+        start_timer(prio, delay, cell);
     }
 
     /// Schedule C `callbackRequestDelayed` with a record-owned handler body —
@@ -4686,7 +4918,7 @@ impl PvDatabase {
     /// The fire runs [`Self::delayed_callback_in`] in one frame of the record
     /// gate (C `dbScanLock`). The handler's mutation is therefore reachable
     /// from the timer alone: no record flag survives the arm, so no other
-    /// process cycle can consume the one-shot. Re-arming `callback` replaces
+    /// process cycle can consume the one-shot. Re-arming `callback` restarts
     /// its pending timer, exactly as C's re-`callbackRequestDelayed` does, and
     /// leaves the record's other callbacks alone ([`DelayedCallbackTimers`]).
     fn schedule_delayed_callback(
@@ -4696,42 +4928,28 @@ impl PvDatabase {
         delay: std::time::Duration,
         callback: DelayedCallback,
     ) {
-        let mut arm = rec.read().delayed_callbacks().arm(name, callback);
-        let prio = rec.read().common.callback_priority();
-        let db = self.clone();
-        self.spawn_callback_after(prio, delay, async move {
-            loop {
-                let Some(rec) = db.get_record_no_resolve(&arm.name) else {
-                    return;
-                };
-                let rearm = {
-                    let gate = FrameGate::Taken(db.lock_instance(&rec));
-                    // Tested under the gate every arm and cancel of the
-                    // callback holds, so neither lands between test and fire.
-                    if !arm.is_current() {
-                        return;
-                    }
-                    db.delayed_callback_in(&arm.name, gate.frame(&rec), arm.callback)
-                };
-                let Some((fresh, again)) = rearm else {
-                    return;
-                };
-                arm = fresh;
-                crate::runtime::task::sleep_background(again).await;
-            }
-        });
+        let instance = rec.read();
+        let cell =
+            instance.delayed_callbacks().timers().callbacks[callback.index()].get_or_init(|| {
+                crate::runtime::background::CallbackCell::new(CallbackTimer {
+                    target: TimerTarget::new(self, name),
+                    callback,
+                })
+            });
+        let prio = instance.common.callback_priority();
+        start_timer(prio, delay, cell);
     }
 
     /// C `myCallbackFunc` inside its one `dbScanLock` (`boRecord.c:107-119`,
     /// `busyRecord.c:112-124`): the PACT test, the handler's VAL=0 and the
     /// `dbProcess` that drives it out share the frame, so no put lands between
-    /// the zero and its pass. Answers the re-arm, minted under the same hold.
+    /// the zero and its pass. Answers the re-arm's delay.
     fn delayed_callback_in(
         &self,
         name: &[u8],
         rec: InFrame<'_>,
         callback: DelayedCallback,
-    ) -> Option<(DelayedCallbackArm, std::time::Duration)> {
+    ) -> Option<std::time::Duration> {
         let outcome = rec.write().delayed_callback_fire_and_drain(callback);
         match outcome {
             crate::server::record::DelayedCallbackOutcome::Reprocess => {
@@ -4746,9 +4964,7 @@ impl PvDatabase {
                 self.scan_once(name);
                 None
             }
-            crate::server::record::DelayedCallbackOutcome::Rearm(again) => {
-                Some((rec.read().delayed_callbacks().arm(name, callback), again))
-            }
+            crate::server::record::DelayedCallbackOutcome::Rearm(again) => Some(again),
             crate::server::record::DelayedCallbackOutcome::Drop => None,
         }
     }
@@ -4756,21 +4972,10 @@ impl PvDatabase {
     /// Schedule [`ProcessAction::ValuePutAfter`](crate::server::record::ProcessAction::ValuePutAfter):
     /// C throttle's `callbackRequestDelayed(&delayFuncCb, delay)`
     /// (`throttleRecord.c:593`). Shares the record's reprocess generation, so
-    /// a newer arm supersedes a pending one as C's single callback does.
+    /// a newer arm supersedes a pending one as C's single callback does. See
+    /// [`Self::start_reentry`].
     fn schedule_value_put(&self, name: &[u8], rec: InFrame<'_>, delay: std::time::Duration) {
-        let token = Self::mint_async_token_in(name, rec);
-        let prio = rec.read().common.callback_priority();
-        let db = self.clone();
-        self.spawn_callback_after(prio, delay, async move {
-            if !token.is_current() {
-                return;
-            }
-            let Some(rec) = db.get_record_no_resolve(&token.name) else {
-                return;
-            };
-            let gate = FrameGate::Taken(db.lock_instance(&rec));
-            db.value_put_in(&token.name, gate.frame(&rec), &mut ProcStack::new());
-        });
+        self.start_reentry(name, rec, delay, true);
     }
 
     /// C `delayFuncCallback` (`throttleRecord.c:530-538`): `valuePut` under
@@ -4818,17 +5023,18 @@ impl PvDatabase {
     /// [`ProcessAction::ArmWatchdog`](crate::server::record::ProcessAction::ArmWatchdog), which a record's `special()` emits when
     /// a put changed the period (histogram SDEL, `:266-268`).
     ///
-    /// Arming bumps the record's `watchdog_generation`, so a tick already in
-    /// flight is superseded and simply exits — C's `callbackRequestDelayed`
-    /// replacing an outstanding delayed callback. The task re-reads the
-    /// interval on every iteration, so an SDEL put to 0 stops the watchdog at
-    /// its next fire without a separate cancel path.
+    /// Arming restarts the record's watchdog cell, as C's
+    /// `callbackRequestDelayed` restarts its pending timer; a tick that fired
+    /// and has not run still runs, as C's queued `wdogCallback` does. An
+    /// SDEL put to 0 leaves a pending tick to fire once, as C's `wdogInit`
+    /// does nothing then (`histogramRecord.c:128`); a tick re-reads the
+    /// interval to restart itself.
     ///
     /// The tick is NOT a process cycle: it takes the record lock (C
     /// `dbScanLock`), lets the record perform its own state change, stamps the
     /// record (C `recGblGetTimeStamp`) and posts `DBE_VALUE | DBE_LOG` monitors
     /// for the fields the record named — no `add_count`, no alarm tail, no
-    /// FLNK. A record with no watchdog (`watchdog_interval() == None`) spawns
+    /// FLNK. A record with no watchdog (`watchdog_interval() == None`) starts
     /// nothing.
     pub(crate) fn arm_watchdog(&self, name: &[u8]) {
         if let Some(rec) = self.get_record_no_resolve(name) {
@@ -4838,73 +5044,46 @@ impl PvDatabase {
 
     /// [`Self::arm_watchdog`] for a caller inside the record's frame.
     pub(crate) fn arm_watchdog_in(&self, frame: InFrame<'_>) {
-        let (generation, epoch, interval) = {
-            let instance = frame.read();
-            let Some(interval) = instance.record.watchdog_interval() else {
-                // Bumping the generation still cancels a watchdog left running
-                // by an earlier arm — an SDEL put to 0 comes through here.
-                instance
-                    .watchdog_generation
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                return;
-            };
-            let generation = instance.watchdog_generation.clone();
-            let epoch = generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-            (generation, epoch, interval)
+        let instance = frame.read();
+        let timers = instance.delayed_callbacks();
+        let Some(interval) = instance.record.watchdog_interval() else {
+            return;
         };
-        let rec = frame.unframed().clone();
-        // C `histogramRecord.c::wdogCallback` stamps with `recGblGetTimeStamp`
-        // (`:113`), TSEL and all, so the tick owes the TSEL read too. Weak, so
-        // a live watchdog never keeps the database alive — the tick simply
-        // stamps without TSEL if the database is already gone.
-        let db = self.async_handle();
+        let cell = timers.timers().watchdog.get_or_init(|| {
+            crate::runtime::background::CallbackCell::new(WatchdogTimer {
+                target: TimerTarget::new(self, &instance.name),
+            })
+        });
         // C `wdogInit` pins the tick to `priorityLow` (`histogramRecord.c:141`),
         // whatever the record's PRIO.
         let prio = crate::runtime::task::CallbackPriority::Low;
-        self.spawn_callback_after(prio, interval, async move {
-            loop {
-                // A newer arm superseded this task while it waited.
-                if generation.load(std::sync::atomic::Ordering::Acquire) != epoch {
-                    return;
-                }
-                'tick: {
-                    // C `wdogCallback`'s one `dbScanLock` (`histogramRecord.c:
-                    // 112-116`): the count reset, the stamp and the post share
-                    // it, so no pass of the record lands between them.
-                    let gate = FrameGate::of_held(rec.lock_record());
-                    let frame = gate.frame(&rec);
-                    let fields = frame.write().record.watchdog_fire();
-                    if fields.is_empty() {
-                        // C `wdogCallback`: `mcnt == 0` -> no stamp, no post;
-                        // the timer still re-arms. C tests `prec->mcnt` before
-                        // it even takes `dbScanLock` (`histogramRecord.c:
-                        // 111-112`), so no TSEL read happens on an empty tick
-                        // either.
-                        break 'tick;
-                    }
-                    let tsel = match db.db() {
-                        // A tick is a chain of its own, as C's `wdogCallback` is.
-                        Some(db) => db.read_tsel(frame, &mut ProcStack::new()),
-                        None => super::TselStamp::None,
-                    };
-                    let mut instance = frame.write();
-                    let inst = &mut *instance;
-                    tsel.stamp(&inst.name, &mut inst.common, || false);
-                    for field in fields {
-                        instance.notify_field(
-                            field,
-                            crate::server::recgbl::EventMask::VALUE
-                                | crate::server::recgbl::EventMask::LOG,
-                        );
-                    }
-                }
-                let Some(interval) = rec.read().record.watchdog_interval() else {
-                    // C: `if (prec->sdel > 0)` fails -> no re-arm.
-                    return;
-                };
-                crate::runtime::task::sleep_background(interval).await;
-            }
-        });
+        start_timer(prio, interval, cell);
+    }
+
+    /// C `wdogCallback`'s one `dbScanLock` (`histogramRecord.c:112-116`): the
+    /// count reset, the stamp and the post share it, so no pass of the record
+    /// lands between them.
+    fn watchdog_tick_in(&self, frame: InFrame<'_>) {
+        let fields = frame.write().record.watchdog_fire();
+        if fields.is_empty() {
+            // C `wdogCallback`: `mcnt == 0` -> no stamp, no post; the timer
+            // still re-arms. C tests `prec->mcnt` before it even takes
+            // `dbScanLock` (`histogramRecord.c:111-112`), so no TSEL read
+            // happens on an empty tick either.
+            return;
+        }
+        // C stamps with `recGblGetTimeStamp` (`:113`), TSEL and all. A tick is
+        // a chain of its own, as C's `wdogCallback` is.
+        let tsel = self.read_tsel(frame, &mut ProcStack::new());
+        let mut instance = frame.write();
+        let inst = &mut *instance;
+        tsel.stamp(&inst.name, &mut inst.common, || false);
+        for field in fields {
+            instance.notify_field(
+                field,
+                crate::server::recgbl::EventMask::VALUE | crate::server::recgbl::EventMask::LOG,
+            );
+        }
     }
 
     /// Post an async-side field update for `name` — the C `db_post_events`
@@ -5345,7 +5524,7 @@ impl PvDatabase {
             visited.claim(&rec);
             // Through the put owner: C `dbPutLinkAsync` raises the source's
             // LINK_ALARM/INVALID on a failed put exactly as the synchronous
-            // `dbPutLink` does (dbLink.c:469-471). The put runs under the
+            // `dbPutLink` does (dbLink.c:467-469). The put runs under the
             // source's set, as C's `processCallback` holds `dbScanLock`.
             // `processCallback` reads no status: sseq's `asyncFinish` returns 0.
             let _ = self.with_frame(&rec, |frame| {
@@ -5683,7 +5862,7 @@ impl PvDatabase {
         )
     }
 
-    /// C `dbGetTimeStampTag` (`dbLink.c:420-432`) — the single owner of "read
+    /// C `dbGetTimeStampTag` (`dbLink.c:418-430`) — the single owner of "read
     /// a link's source timestamp", dispatched to the target's lset.
     /// `dbDbGetTimeStampTag` (`dbDbLink.c`) copies the source record's `time`
     /// and `utag`; the CA lset answers from its cached monitor and the CA wire
@@ -5692,7 +5871,7 @@ impl PvDatabase {
     /// The tag is always returned; C's callers differ only in whether they ask
     /// for it. `recGbl.c:317` passes `&prec->utag`, while every `std/dev` soft
     /// input dset reaches this through the `dbGetTimeStamp` macro
-    /// (`dbLink.c:415-418`), which passes NULL — so those callers DROP the tag,
+    /// (`dbLink.c:413-416`), which passes NULL — so those callers DROP the tag,
     /// and this port drops it at the same call sites C does.
     ///
     /// `None` is C's non-zero return (`S_db_noLSET`, or an unresolvable
@@ -5784,7 +5963,7 @@ impl PvDatabase {
     }
 
     /// The locality half of [`Self::db_get_time_stamp_tag`], shared by every
-    /// link class that names a record: `dbInitLink` (`dbLink.c:115-130`)
+    /// link class that names a record: `dbInitLink` (`dbLink.c:115-128`)
     /// makes a DB-style link naming a record this IOC does not hold a CA
     /// link, so its timestamp comes from the CA lset's cached monitor and
     /// carries no userTag. `open` is that CA link's: the one the record
@@ -6079,14 +6258,24 @@ impl PvDatabase {
         // for. A refused count takes the general path, which carries the
         // refusal.
         let request = if tell_nelements {
-            if !reader.set_inp_nelements(Some(i64::from(at.final_no_elements))) {
+            if !reader
+                .record
+                .set_inp_nelements(Some(i64::from(at.final_no_elements)))
+            {
                 return None;
             }
             V::asking(request, at.final_no_elements as usize)
         } else {
             request
         };
-        let (value, left, alarm) = V::read(self, rec.set(), link, at, &*reader, request);
+        let (value, left, alarm) = V::read(
+            self,
+            rec.set(),
+            link,
+            at,
+            (rec.unframed(), &reader),
+            request,
+        );
         let inherited = self.input_link_inheritance(rec, link, alarm);
         if let Some((ms, alarm)) = inherited {
             super::links::inherit_sevr_msg(&mut instance.common, ms, &alarm);
@@ -6553,7 +6742,7 @@ impl PvDatabase {
         // read the value reads the source's timestamp, under the source's lock
         // and gated on the read having succeeded — `if (!status && pvt->ptime)
         // dbGetTimeStamp(pinp, pvt->ptime)`. The tag half is dropped because
-        // `dbGetTimeStamp` passes NULL for it (`dbLink.c:415-418`); a `lnkCalc`
+        // `dbGetTimeStamp` passes NULL for it (`dbLink.c:413-416`); a `lnkCalc`
         // INP has already copied its own tag in the read.
         let inp_source_time = if let Some(inp_parsed) = inp.as_ref()
             && is_soft
@@ -6622,8 +6811,7 @@ impl PvDatabase {
             });
         // C's `if (status)` on the closed-loop DOL read, read twice below: once
         // by the record's own failure arm at the DOL-apply site, once by the
-        // timestamp gate (mbbo/mbboDirect's `goto CONTINUE` jumps past
-        // `recGblGetTimeStampSimm`, mbboRecord.c:221).
+        // `goto CONTINUE` decision (mbboRecord.c:204-206).
         let dol_read_failed = matches!(
             dol_fetch,
             Some(crate::server::recgbl::simm::LinkFetch::Failed)
@@ -6999,29 +7187,48 @@ impl PvDatabase {
             // Never written: a frame that is no hop frame runs its tail in
             // place.
             let unused = &mut ManuallyDrop::new(None);
-            return match cycle_plan {
-                CyclePlan::General => self.process_cycle::<false, false, false>(
-                    ctx,
-                    &mut cycle_end,
-                    &mut guard,
-                    visited,
-                    unused,
-                ),
-                CyclePlan::ConstSoftIn => self.process_cycle::<true, false, false>(
-                    ctx,
-                    &mut cycle_end,
-                    &mut guard,
-                    visited,
-                    unused,
-                ),
-                CyclePlan::DbSoftIn => self.process_cycle::<true, true, false>(
-                    ctx,
-                    &mut cycle_end,
-                    &mut guard,
-                    visited,
-                    unused,
-                ),
-            };
+            let mut arm = cycle_plan;
+            loop {
+                return match arm {
+                    CyclePlan::General => self.process_cycle::<false, false, false>(
+                        ctx,
+                        &mut cycle_end,
+                        &mut guard,
+                        visited,
+                        unused,
+                    ),
+                    CyclePlan::ConstSoftIn => self.process_cycle::<true, false, false>(
+                        ctx,
+                        &mut cycle_end,
+                        &mut guard,
+                        visited,
+                        unused,
+                    ),
+                    CyclePlan::DbSoftIn => self.process_cycle::<true, true, false>(
+                        ctx,
+                        &mut cycle_end,
+                        &mut guard,
+                        visited,
+                        unused,
+                    ),
+                    CyclePlan::OwnedSoftIn => {
+                        match self.process_owned_cycle(
+                            name,
+                            traced,
+                            &mut cycle_end,
+                            &mut guard,
+                            visited,
+                        ) {
+                            Some(result) => result,
+                            // The arm replan would have given it.
+                            None => {
+                                arm = CyclePlan::ConstSoftIn;
+                                continue;
+                            }
+                        }
+                    }
+                };
+            }
         }
         let parked = visited.parked();
         let mut tail = None;
@@ -7033,13 +7240,15 @@ impl PvDatabase {
                 visited,
                 &mut tail,
             ),
-            CyclePlan::ConstSoftIn => self.process_cycle_outlined::<true, false>(
-                ctx,
-                &mut cycle_end,
-                &mut guard,
-                visited,
-                &mut tail,
-            ),
+            // A hop frame parks its FLNK: the engine arm the owned one folds.
+            CyclePlan::ConstSoftIn | CyclePlan::OwnedSoftIn => self
+                .process_cycle_outlined::<true, false>(
+                    ctx,
+                    &mut cycle_end,
+                    &mut guard,
+                    visited,
+                    &mut tail,
+                ),
             CyclePlan::DbSoftIn => self.process_cycle_outlined::<true, true>(
                 ctx,
                 &mut cycle_end,
@@ -7057,6 +7266,57 @@ impl PvDatabase {
             std::mem::forget(guard);
         }
         result
+    }
+
+    /// A [`CyclePlan::OwnedSoftIn`](crate::server::record::record_instance::CyclePlan::OwnedSoftIn)
+    /// cycle, or `None` with nothing run for a record that no longer answers
+    /// [`Record::process_owner`](crate::server::record::Record::process_owner).
+    /// SDIS is a constant on this arm, so its disable test reads DISA alone.
+    #[inline(never)]
+    fn process_owned_cycle(
+        &self,
+        name: &[u8],
+        traced: bool,
+        cycle_end: &mut CycleEndGuard<'_>,
+        guard: &mut DataGuard<'_>,
+        visited: &mut ProcStack,
+    ) -> Option<CaResult<()>> {
+        let (status, call) = {
+            let instance = guard.hold();
+            if instance.common.disa == instance.common.disv {
+                Self::process_disabled(guard, traced);
+                return Some(Ok(()));
+            }
+            let mut snapshot = crate::server::record::ProcessSnapshot::new();
+            let (status, call, posts) = instance.run_owned_process(&mut snapshot, |name| {
+                if traced {
+                    trace_dbprocess(format_args!("dbProcess of '{name}'"));
+                }
+            })?;
+            cycle_end.merge_in(instance.pact_exit_without_release());
+            publish_cycle(instance, &snapshot, posts);
+            (status, call)
+        };
+        let mut cycle_status = CycleStatus::OK;
+        cycle_status.record(status);
+        Some(self.run_full_tail(
+            name,
+            call,
+            &crate::server::record::record_instance::ProcessPlan::PLAIN_INPUT,
+            false,
+            &mut crate::server::record::ProcessActions::new(),
+            &cycle_status,
+            cycle_end,
+            guard,
+            visited,
+        ))
+    }
+
+    /// [`disabled_exit!`] for the owned arm, kept out of its line.
+    #[cold]
+    #[inline(never)]
+    fn process_disabled(guard: &mut DataGuard<'_>, traced: bool) {
+        disabled_exit!(guard, traced);
     }
 
     /// [`Self::process_cycle`] in a frame of its own, for a hop frame: the
@@ -7144,32 +7404,31 @@ impl PvDatabase {
             // `DISV=3` does NOT disable the record in C (softIoc-verified).
             // Handing back the constant here disabled it forever.
             //
-            // Which of the two it is, is asked in the guard that reads DISV and
-            // DISS: a record with no SDIS source still honours a DISA a client
-            // put there, so the test below stays, but the link clone, the read
-            // and the second guard that re-reads DISA after it all belong to
-            // the sourced case alone.
+            // Which of the two it is, is asked in the guard that compares DISA
+            // with DISV: a record with no SDIS source still honours a DISA a
+            // client put there, so the test below stays, but the link clone, the
+            // read and the second guard that compares them after it all belong
+            // to the sourced case alone. That guard reads DISV anew, as C's
+            // `:569` does: the read may process a source that writes it.
             //
             // The same guard answers the cycle's PACT-exit question. C reads
-            // DISA/DISV/DISS and the record's notify state under the one
+            // DISA/DISV and the record's notify state under the one
             // `dbScanLock`; the port asked for them in two acquisitions with
             // nothing but read-only tests in between.
-            let (sdis_link, disv, diss, disa) = {
+            let (sdis_link, disabled) = {
                 let instance = guard.hold();
                 let sourced = !PLAIN && !instance.parsed_sdis.is_constant();
                 no_sim_pact_exit = instance.pact_exit_without_release();
                 (
                     sourced.then(|| Arc::clone(instance.parsed_sdis.shared())),
-                    instance.common.disv,
-                    instance.common.diss,
-                    instance.common.disa,
+                    instance.common.disa == instance.common.disv,
                 )
             };
 
             // `dbProcess` returns this read's status when the record is disabled
             // (`dbAccess.c:566-572`).
             let mut sdis_status = Ok(());
-            let disa = match sdis_link {
+            let disabled = match sdis_link {
                 Some(sdis_link) => {
                     guard.release();
                     // C `dbGetLink(&prec->sdis, DBR_SHORT, &prec->disa)`, the
@@ -7186,77 +7445,16 @@ impl PvDatabase {
                     if matches!(fetch, crate::server::recgbl::simm::LinkFetch::Failed) {
                         sdis_status = Err(DbStatus::FAILED);
                     }
-                    if let Some(val) = fetch.value() {
-                        let disa_val = val.to_dbf_i16().unwrap_or(0);
-                        guard.hold().common.disa = disa_val;
-                    }
-                    guard.hold().common.disa
-                }
-                None => disa,
-            };
-            if disa == disv {
-                let notify = {
                     let instance = guard.hold();
-                    // C `dbAccess.c:570-571`.
-                    if traced {
-                        trace_dbprocess(format_args!("dbProcess of Disabled '{}'", instance.name));
+                    if let Some(val) = fetch.value() {
+                        instance.common.disa = val.to_dbf_i16().unwrap_or(0);
                     }
-                    // C `dbAccess.c:575-577` — clear rpro/putf and arm
-                    // notifyCompletion BEFORE the alarm check. Disabled
-                    // records skip processing entirely, so any pending
-                    // reprocess request is dropped (the next non-
-                    // disabled cycle will pick up fresh state) and the
-                    // CA put-notify caller must be released. A disabled
-                    // record drives no FLNK/OUT chain, so leaving the
-                    // wait-set here is its whole contribution.
-                    instance.common.rpro = 0;
-                    instance.common.putf = false;
-                    let notify = instance.notify.take();
-
-                    // Reset nsta/nsev so stale alarm state doesn't bleed
-                    // into a subsequent (re-enabled) cycle. C resets
-                    // them after the sevr/stat transition; doing it
-                    // first here is observationally identical because
-                    // the SDIS bail short-circuits any record-support
-                    // path that could read them.
-                    instance.common.nsta = 0;
-                    instance.common.nsev = crate::server::record::AlarmSeverity::NoAlarm;
-
-                    // C `dbAccess.c:580-581` — if already in
-                    // DISABLE_ALARM, the alarm post is skipped entirely
-                    // (the alarm cycle is debounced). The rpro/putf
-                    // clear above still ran, matching C's pre-`goto
-                    // all_done` ordering.
-                    if instance.common.stat != crate::server::recgbl::alarm_status::DISABLE_ALARM {
-                        use crate::server::recgbl::EventMask;
-                        instance.common.sevr =
-                            crate::server::record::AlarmSeverity::from_u16(diss as u16);
-                        instance.common.stat = crate::server::recgbl::alarm_status::DISABLE_ALARM;
-                        // C `dbAccess.c:586-593` posts each field with
-                        // its own mask:
-                        //   db_post_events(&stat, DBE_VALUE);
-                        //   db_post_events(&sevr, DBE_VALUE);
-                        //   db_post_events(&val,  DBE_VALUE|DBE_ALARM);
-                        // STAT/SEVR get DBE_VALUE only — a DBE_ALARM-only
-                        // subscriber on `.STAT`/`.SEVR` must NOT receive
-                        // this disable event. Only the value field
-                        // carries DBE_ALARM.
-                        instance.notify_field("STAT", EventMask::VALUE);
-                        instance.notify_field("SEVR", EventMask::VALUE);
-                        instance.notify_field("VAL", EventMask::VALUE | EventMask::ALARM);
-                    }
-                    notify
-                };
-                guard.release();
-                // Fire dbNotifyCompletion outside the record lock —
-                // C `dbAccess.c:622-623` runs it at `all_done` after
-                // the disable bail. Without this, a CA WRITE_NOTIFY
-                // landing on a disabled record stalls until socket
-                // disconnect. `leave` fires the completion oneshot when
-                // this empties the wait-set.
-                if let Some(ws) = notify {
-                    ws.leave();
+                    instance.common.disa == instance.common.disv
                 }
+                None => disabled,
+            };
+            if disabled {
+                disabled_exit!(guard, traced);
                 return sdis_status.map_err(CaError::ProcessStatus);
             }
         }
@@ -7325,6 +7523,14 @@ impl PvDatabase {
                 }
                 return Err(CaError::ProcessStatus(DbStatus::MISSING_SUP));
             }
+        }
+
+        if !PLAIN
+            && plan
+                .hooks
+                .has(crate::server::record::CycleHooks::PROCESS_ENTRY)
+        {
+            guard.hold().record.process_entry();
         }
 
         // 0.5. An input's `readValue()`: C reads SIML and simulates at the top
@@ -7637,7 +7843,7 @@ impl PvDatabase {
                 {
                     // A soft-channel `read_xxx` is a plain `dbGetLink` on INP
                     // (`devAiSoft.c::read_ai` -> `dbGetLink(&prec->inp, ...)`), so a
-                    // failed read runs `setLinkAlarm` (dbLink.c:322) —
+                    // failed read runs `setLinkAlarm` (dbLink.c:320) —
                     // `recGblSetSevrMsg(LINK_ALARM, INVALID_ALARM, "field INP")`.
                     // Route it through the `setLinkAlarm` owner so it carries C's
                     // message: raising the severity without the AMSG text left the
@@ -8010,7 +8216,13 @@ impl PvDatabase {
             // `!Send`); each branch re-acquires the data lock as it needs it. The
             // Segment-A mutations were committed under that guard and are visible
             // through this fresh acquisition (same `Arc`).
-            let (process_result, process_actions, result_is_defer_output, result_is_alarm_only) = {
+            let (
+                process_result,
+                process_actions,
+                result_is_defer_output,
+                result_is_alarm_only,
+                goto_continue,
+            ) = {
                 let instance = guard.hold();
 
                 // Tell the record which input link fields actually resolved
@@ -8042,22 +8254,11 @@ impl PvDatabase {
                 // skip their built-in computation (e.g., ai skips RVAL->VAL).
                 // Note: field_io.rs may have already called set_device_did_compute(true)
                 // for CA puts to VAL. We only set true here, never reset to false.
-                if device_did_compute {
-                    instance.record.set_device_did_compute(true);
-                } else if plan.skips_forward_convert_when_undefined && instance.common.udf != 0 {
-                    // C output-record `else if (prec->udf) goto CONTINUE`
-                    // (mbboRecord.c:210-213): an output record whose VAL is still
-                    // undefined and had no value source this cycle (no VAL put —
-                    // which clears UDF in `field_io` — and no closed-loop DOL fetch,
-                    // which clears UDF at the DOL-apply site above) SKIPS the
-                    // forward VAL->RVAL convert. Without this a `caput REC.RVAL 1`
-                    // on a bare mbbo is clobbered by `convert()` recomputing
-                    // `RVAL = VAL(=0)`. Same vehicle as the device-compute skip:
-                    // `set_device_did_compute(true)` sets the record's own
-                    // convert-skip flag, which `process()` consumes and clears. The
-                    // per-cycle UDF clear below stays gated on `clears_udf()` /
-                    // `device_did_compute` (both false here), so UDF stays 1 —
-                    // matching C's `goto CONTINUE` leaving `prec->udf` untouched.
+                // [`Record::has_goto_continue`]. A VAL put and a landed
+                // closed-loop DOL read have both cleared UDF by now.
+                let goto_continue = plan.has_goto_continue
+                    && (instance.common.udf != 0 || links.is_some_and(|l| l.dol_read_failed));
+                if device_did_compute || goto_continue {
                     instance.record.set_device_did_compute(true);
                 }
 
@@ -8098,8 +8299,8 @@ impl PvDatabase {
                 // Tell the record whether this is its own scheduled re-entry
                 // (the `ReprocessAfter` timer, a put-notify completion) or a
                 // fresh cycle. Only this path can be a continuation; the
-                // `process_local` and simulated-read paths always run a fresh
-                // `process()`, which is the hook's default.
+                // simulated-read path always runs a fresh `process()`, which is
+                // the hook's default.
                 instance.set_process_continuation(is_continuation);
 
                 // Apply the aSub LFLG=READ resolution computed above (outside the
@@ -8119,7 +8320,7 @@ impl PvDatabase {
                 // alarms (BAD_SUB / SOFT at BRSV) or its `udf = isnan(val)` update
                 // happen. Same one-shot flag the aSub bad-SNAM skip arms, consumed
                 // Invoke the registered subroutine (sub/aSub SNAM) before the
-                // record body, on the same dispatch path as process_local. The
+                // record body. The
                 // framework owns the SubroutineFn registry (the record's own
                 // process() is a no-op for sub/aSub), so without this the main
                 // engine path — SCAN, event, CA-put-to-PP, FLNK — never ran the
@@ -8162,6 +8363,7 @@ impl PvDatabase {
                     process_actions,
                     result_is_defer_output,
                     result_is_alarm_only,
+                    goto_continue,
                 )
             };
 
@@ -8180,9 +8382,9 @@ impl PvDatabase {
                     crate::server::record::RecordProcessResult::CompleteNoEmit { .. }
                 )
             {
-                // This path calls `record.process()` directly, not through
-                // `process_local`'s PACT swap, so an async wait sets PACT here
-                // for the entry guard to refuse the next `dbProcess`.
+                // This path calls `record.process()` directly, so an async wait
+                // sets PACT here for the entry guard to refuse the next
+                // `dbProcess`.
                 if async_pending {
                     guard.hold().enter_pact();
                 } else if let crate::server::record::RecordProcessResult::CompleteNoEmit {
@@ -8253,9 +8455,7 @@ impl PvDatabase {
                     if rec.process_plan().hooks.has(CycleHooks::HAND_POSTED) {
                         super::field_io::emit_cycle_posts(&mut instance);
                     }
-                    // The pass's posts, through the owner this path shares with
-                    // `RecordInstance::process_local`.
-                    let changed_fields = instance.collect_notify_posts(fields);
+                    let posts = instance.collect_notify_posts(fields);
                     // C parity (calcoutRecord.c:277-282, sCalcoutRecord.c:400-404):
                     // a record that defers its output by ODLY via a timer
                     // (`callbackRequestProcessCallbackDelayed`) keeps `pact=TRUE`
@@ -8278,7 +8478,7 @@ impl PvDatabase {
                     if holds_pact_until_continuation {
                         instance.enter_pact();
                     }
-                    changed_fields
+                    posts
                 };
                 // Partition exactly as the synchronous Complete path: link
                 // writes fire here (C `dbPutLink` precedes `monitor()`);
@@ -8464,7 +8664,10 @@ impl PvDatabase {
                     // `if (status == 0)` and never reach it.
                     rec.rdes().rederives_udf_on_computed_read(&*instance.record)
                 } else {
-                    plan.clears_udf || (device_did_compute && plan.soft_read_clears_udf)
+                    // A `has_goto_continue` record that did not jump had UDF 0
+                    // before `process()`: C's `udf = FALSE` is already done.
+                    (plan.clears_udf && !plan.has_goto_continue)
+                        || (device_did_compute && plan.soft_read_clears_udf)
                 };
                 if derive_udf {
                     instance.common.udf = instance.record.value_is_undefined() as u8;
@@ -8523,25 +8726,14 @@ impl PvDatabase {
                 // timestamp; the deferred restamp after the forward-link tail
                 // advances TIME for the BUSY post and the next cycle.
                 //
-                // mbbo/mbboDirect are a second exception: C `mbboRecord.c:210-221`
-                // takes `else if (prec->udf) goto CONTINUE`, jumping PAST this
-                // pre-output `recGblGetTimeStampSimm`. So a soft (sync) UDF
-                // mbbo/mbboDirect never stamps here; TIME stays at the epoch until
-                // VAL is defined. Only the SYNC first-pass stamp is skipped — the
-                // async-completion re-entry (`complete_async_record_inner`) stamps
-                // unconditionally, matching C's `if (pact)` re-stamp
-                // (mbboRecord.c:256-258).
+                // `goto_continue` jumps past this stamp (mbboRecord.c:221). The
+                // async completion re-entry still stamps, as C's `if (pact)`
+                // re-stamp does (mbboRecord.c:256-258).
                 let restamps_after = plan.stamp_point == StampPoint::AfterCompletion;
-                // Either way into C's `goto CONTINUE` skips the same
-                // `recGblGetTimeStampSimm`: `else if (prec->udf)`
-                // (mbboRecord.c:210) and the failed closed-loop DOL read
-                // (mbboRecord.c:205) jump to the identical label.
-                let skips_ts_undef = plan.skips_timestamp_when_undefined
-                    && (instance.common.udf != 0 || links.is_some_and(|l| l.dol_read_failed));
                 // The stamp after `checkAlarms` takes the same `begun`: TIME_LAST
                 // was set before the device time landed.
                 let stamp_after_alarms = if plan.stamps_before_alarms {
-                    if !skips_ts_undef {
+                    if !goto_continue {
                         instance.stamp_time_begun(begun, tsel);
                     }
                     None
@@ -8625,7 +8817,7 @@ impl PvDatabase {
                 // aoRecord.c:197) and at dfanout's push (`dfanoutRecord.c:128`).
                 // An output path that re-reads `nsev` after the writes have begun
                 // reads an alarm the writes THEMSELVES raised (a failed put's
-                // LINK_ALARM/INVALID, dbLink.c:444-446) and acts on a decision C
+                // LINK_ALARM/INVALID, dbLink.c:442-444) and acts on a decision C
                 // never made — e.g. overwriting VAL with IVOV on a cycle whose only
                 // INVALID came from the failed push.
                 //
@@ -8806,7 +8998,7 @@ impl PvDatabase {
                     }
 
                     // OUT stage: soft channel -> link put, non-soft -> device.write()
-                    // Must run BEFORE check_deadband_ext so MLST is not prematurely
+                    // Must run BEFORE monitor() so MLST is not prematurely
                     // updated for async writes that return early.
                     let out_value = if sim_output.is_some() {
                         // Simulated OUTPUT record: C `writeValue` redirects the output
@@ -9027,7 +9219,7 @@ impl PvDatabase {
                 // and `monitor()` is where `recGblResetAlarms` commits the cycle's
                 // alarm (aoRecord.c:196-232 → aoRecord.c `monitor`). A failed
                 // `dbPutLink` raises LINK_ALARM/INVALID from INSIDE the put
-                // (`setLinkAlarm`, dbLink.c:434-448) — so the write alarm must land
+                // (`setLinkAlarm`, dbLink.c:432-446) — so the write alarm must land
                 // in THIS cycle's committed SEVR and this cycle's monitor posts,
                 // not the next one. Every link-carried output of the cycle
                 // therefore runs here, before the commit below:
@@ -9862,7 +10054,7 @@ impl PvDatabase {
     /// Fire a non-DB (external) forward link — an FLNK or a
     /// fanout `LNKn`.
     ///
-    /// C `recGblFwdLink` → `dbScanFwdLink` (`dbLink.c:475-480`) dispatches
+    /// C `recGblFwdLink` → `dbScanFwdLink` (`dbLink.c:473-478`) dispatches
     /// every FLNK uniformly through `plink->lset->scanForward`: a DB lset
     /// runs `scanOnce(target)` — handled directly by the local FLNK §5
     /// path — while the pvalink/calink lset runs `pvaScanForward`, a
@@ -9933,7 +10125,7 @@ impl PvDatabase {
     /// read C calls successful. The multi-input fetch loop, reading the same
     /// links on the same records, always used C's rule.
     ///
-    /// On the `false` side C `dbGetLink` (`dbLink.c:316-323`) runs
+    /// On the `false` side C `dbGetLink` (`dbLink.c:316-321`) runs
     /// `setLinkAlarm(plink)`, i.e. `recGblSetSevrMsg(precord, LINK_ALARM,
     /// INVALID_ALARM, "%s", dbLinkFieldName(plink))` — so the failure raises
     /// LINK/INVALID carrying the link's field name as the AMSG, right here, as
@@ -9978,7 +10170,7 @@ impl PvDatabase {
         // A value the target field REJECTS is a failed read, not a
         // silent no-op: C `dbGetLink`'s conversion failure comes back as
         // a non-zero status and takes the `setLinkAlarm` path
-        // (`dbLink.c:316-323`) exactly like a dead target. Discarding it
+        // (`dbLink.c:316-321`) exactly like a dead target. Discarding it
         // left the target field holding its previous value with no
         // alarm to say so.
         let stored = instance
@@ -10223,7 +10415,7 @@ impl PvDatabase {
         // `TRIG`/`OUTL`); that field may resolve to a CA/PVA
         // link, which C `dbPutLink` routes through the link
         // set's `putValue` identically to a DB link
-        // (dbLink.c:434-448). The field is a `DBF_OUTLINK`, so its
+        // (dbLink.c:432-446). The field is a `DBF_OUTLINK`, so its
         // slot carries the OUT modifier mask
         // (`dbStaticLib.c:2382-2387`); a removed one is
         // `S_db_noLSET` with no alarm.
@@ -10431,8 +10623,8 @@ impl PvDatabase {
                 }
                 ProcessAction::ArmWatchdog => {
                     // C `wdogInit` from `special()` (histogram SDEL,
-                    // histogramRecord.c:266-268). The arm owner supersedes any
-                    // tick already in flight.
+                    // histogramRecord.c:266-268). A tick that has fired still
+                    // runs, and SDEL=0 leaves a pending one to fire once.
                     self.arm_watchdog_in(rec);
                 }
                 ProcessAction::ScanOnce => {
@@ -10651,9 +10843,9 @@ impl PvDatabase {
                 // UDF update before alarm evaluation (C parity — see the
                 // sync process path). A NaN/undefined value keeps UDF true
                 // so `recGblCheckUDF` raises UDF_ALARM this cycle.
-                let clears_udf = rec.process_plan().clears_udf;
-                debug_assert_eq!(clears_udf, instance.record.clears_udf());
-                if clears_udf {
+                let plan = rec.process_plan();
+                debug_assert_eq!(plan.clears_udf, instance.record.clears_udf());
+                if plan.clears_udf && !plan.has_goto_continue {
                     instance.common.udf = instance.record.value_is_undefined() as u8;
                 }
                 // Any soft flavour: the framework owns the transfer, so there
@@ -10713,7 +10905,7 @@ impl PvDatabase {
                 // commits the cycle's alarm — the async-completion re-entry runs
                 // that same `process()` body. A failed `dbPutLink` raises
                 // LINK_ALARM/INVALID inside the put (`setLinkAlarm`,
-                // dbLink.c:434-448), so the commit MUST follow the writes for the
+                // dbLink.c:432-446), so the commit MUST follow the writes for the
                 // alarm to land in this cycle's SEVR and monitor posts.
 
                 // IVOA check — on the PENDING severity, which is what C's
@@ -10881,7 +11073,7 @@ impl PvDatabase {
         // written in the pre-commit output stage above — C `process()` runs
         // `writeValue` before `monitor()`, and a failed `dbPutLink` must be
         // able to raise LINK_ALARM into the alarm this cycle commits
-        // (dbLink.c:434-448). Only the fanout/seq dispatch and the FLNK tail
+        // (dbLink.c:432-446). Only the fanout/seq dispatch and the FLNK tail
         // remain here.
 
         let plan = rec.process_plan();
@@ -10935,7 +11127,7 @@ impl PvDatabase {
 
     /// Process a single CP/CPP target edge, applying the CPP passive gate.
     ///
-    /// C's `CA_DBPROCESS` worker (`dbCa.c:1314-1321`) is `dbScanLock` /
+    /// C's `CA_DBPROCESS` worker (`dbCa.c:1249-1256`) is `dbScanLock` /
     /// `db_process` / `dbScanUnlock` (epics-base a4bc0db6e), so the target
     /// takes `db_process`'s PACT split: RPRO on an active one, PUTF on an
     /// idle one, through [`super::field_io::db_process_claim`].
@@ -10962,7 +11154,7 @@ impl PvDatabase {
         let Some((name, rec)) = &target_rec else {
             return;
         };
-        // `dbScanLock` before `db_process`, given up after it (`dbCa.c:1319-1321`).
+        // `dbScanLock` before `db_process`, given up after it (`dbCa.c:1254-1256`).
         let gate = self.lock_instance(rec);
         if super::field_io::db_process_claim(
             rec,
@@ -10977,7 +11169,7 @@ impl PvDatabase {
     /// set serves (a local record's included). Requested by the link's
     /// monitor callback, this is C `dbCa.c eventCallback` adding
     /// `CA_DBPROCESS` for a CP (or Passive CPP) link (`dbCa.c:958-962`) and
-    /// the worker running `db_process(prec)` (`dbCa.c:1314-1321`) — the only
+    /// the worker running `db_process(prec)` (`dbCa.c:1249-1256`) — the only
     /// trigger a CP holder has. A link removed or no longer CP/CPP processes
     /// nothing, as `dbCaRemoveLink` cancels its pending action; a link whose
     /// edge is not published yet leaves the request to its
@@ -11084,7 +11276,7 @@ impl PvDatabase {
         }
     }
 
-    /// **C `dbTryGetLink`** (`dbLink.c:307-315`) — the bare `lset->getValue`
+    /// **C `dbTryGetLink`** (`dbLink.c:305-313`) — the bare `lset->getValue`
     /// dispatch, classified into the three outcomes C's `(status, buffer)` pair
     /// can carry (see [`crate::server::recgbl::simm::LinkFetch`]) and carrying
     /// the source-alarm tail, but WITHOUT `setLinkAlarm`.
@@ -11172,7 +11364,7 @@ impl PvDatabase {
         (fetch, render)
     }
 
-    /// **C `dbGetLink`** (`dbLink.c:324-340`) — [`Self::db_try_get_link_rendered`] plus the
+    /// **C `dbGetLink`** (`dbLink.c:323-340`) — [`Self::db_try_get_link_rendered`] plus the
     /// failure effect C attaches to it, because in C the two are ONE function:
     ///
     /// ```c
@@ -12587,7 +12779,7 @@ impl PvDatabase {
         // runs, so a body-raised alarm maximizes against it exactly as in C.
         if input_stage {
             // C `swaitRecord.c:416` reads SIOL with a plain `dbGetLink`, so a
-            // FAILED read runs `setLinkAlarm` (dbLink.c:322) inside the read —
+            // FAILED read runs `setLinkAlarm` (dbLink.c:320) inside the read —
             // LINK_ALARM/INVALID with AMSG "field SIOL", raised BEFORE the
             // SIMM_ALARM below because that is swait's order (`dbGetLink` at
             // `swaitRecord.c:416`, then `recGblSetSevr(SIMM_ALARM, sims)` at
@@ -12666,7 +12858,7 @@ impl PvDatabase {
             // reads SIOL with `DBR_STRING` (`stringinRecord.c:208`), lsi via
             // `dbGetLinkLS` (`lsiRecord.c:244`).
             let fetch = self.db_get_link_in(rec, "SIOL", &siol_link, visited);
-            // The read itself raised C's `setLinkAlarm` (dbLink.c:321 ->
+            // The read itself raised C's `setLinkAlarm` (dbLink.c:319 ->
             // `recGblSetSevrMsg(LINK_ALARM, INVALID_ALARM, "field SIOL")`) on a
             // FAILED fetch. For a base record that is AFTER the SIMM_ALARM
             // above (`longinRecord.c:414` then `:416`), so with
@@ -13064,7 +13256,7 @@ fn apply_refused_read_alarm(instance: &mut RecordInstance) {
 /// silently reordered it after the SIOL read.
 ///
 /// The posting masks are per-field, identical to the async-completion
-/// path (`complete_async_record`) and `process_local`:
+/// path (`complete_async_record`):
 ///
 /// * the deadband-tracked field (default `VAL`) posts the classes that
 ///   actually fired — MDEL → `DBE_VALUE`, ADEL → `DBE_LOG`, alarm
@@ -13243,10 +13435,10 @@ impl Drop for CycleEndGuard<'_> {
     }
 }
 
-/// C `CA_DBPROCESS` in one link's `pca->link_action` (`dbCa.c:132-161`):
+/// C `CA_DBPROCESS` in one link's `pca->link_action` (`dbCa.c:130-159`):
 /// link callbacks [`Self::request`] a process of the link's CP/CPP holder,
 /// and [`Self::run_worker`], `dbCaTask`'s twin, runs it, taking the request
-/// before processing (`dbCa.c:1190-1195`). Requests raised before the worker
+/// before processing (`dbCa.c:1125-1130`). Requests raised before the worker
 /// runs are one process; one raised during it is another.
 ///
 /// The worker is the only path that processes the holder, so a callback
@@ -13275,7 +13467,7 @@ pub struct ExternalCpProcess {
     init_ready: std::sync::atomic::AtomicBool,
     /// The `dbCaRun` waits riding on this channel's first event.
     init: parking_lot::Mutex<InitWait>,
-    /// The `workListEvent` signal (`dbCa.c:160`), sent on the 0→1 edge only.
+    /// The `workListEvent` signal (`dbCa.c:158`), sent on the 0→1 edge only.
     wake: crate::runtime::sync::Notify,
     link: super::LinkSerial,
     /// A CP/CPP link: the only kind whose callbacks request a process.
@@ -13330,7 +13522,7 @@ impl ExternalCpProcess {
 
     /// Request a process. A request made while one is pending merges into
     /// it, as the OR into `link_action` does. Only a CP/CPP link's
-    /// callbacks add `CA_DBPROCESS` (`dbCa.c:866-871`, `:1008-1010`); any
+    /// callbacks add `CA_DBPROCESS` (`dbCa.c:823-828`, `:958-962`); any
     /// other link's request nothing, and never wake the worker.
     pub fn request(&self) {
         if !self.processes_holder {
@@ -13534,14 +13726,15 @@ fn seam(at: Seam) {
     }
 }
 
-/// C `dbCaCtl`'s pause and `initOutstanding` (`dbCa.c:68`, `:370-380`).
+/// C `dbCaCtl`'s pause and `initOutstanding` (`dbCa.c:68`, `:370-380` at
+/// `ef4829829`).
 /// `dbCaTask` services nothing queued before `dbCaRun`, and `dbCaRun`
 /// returns once every local link added before it has run its first event's
 /// process.
 ///
 /// At `dbCaRun` each link's `CA_CONNECT` re-queues it at the work list's
 /// tail for its monitor, and a first event's `CA_DBPROCESS` is queued
-/// behind those (`dbCa.c:1209-1236`, `:1312-1319`), so no CP process runs
+/// behind those (`dbCa.c:1209-1236`, `:1249-1256`), so no CP process runs
 /// before every local link added by then has its first event, whenever its
 /// channel opens: each [`CaLinkInit`]'s monitor half.
 ///
@@ -14006,7 +14199,7 @@ mod ls_init_udf_tests {
 
 /// The actions `process()` queues that C makes inside `process()` itself —
 /// `dbPutLink` and `dbGetLink` — so they run in the cycle's link stage, before
-/// `monitor()` commits the alarm a failed one raises (`dbLink.c:316-323`).
+/// `monitor()` commits the alarm a failed one raises (`dbLink.c:316-321`).
 fn runs_in_link_stage(a: &crate::server::record::ProcessAction) -> bool {
     matches!(
         a,
@@ -14321,20 +14514,23 @@ fn dbr_string_at(
             _ => None,
         };
     }
-    if let Some(own) = policy.own(cell) {
-        return crate::server::record::record_instance::own_field_as_dbr_string(
-            own,
-            cell.rdes().meta,
-            field,
-        );
-    }
+    use crate::server::record::record_instance::FieldReader;
     let addr = crate::server::record::record_instance::FieldAddr::resolve_in(cell, field);
-    policy
-        .read(cell, |inst| {
-            let value = db.read_field_at(inst, field, addr)?;
-            inst.source_render_of(field, &value).dbr_string(value)
-        })
-        .flatten()
+    db.read_link_backed(
+        cell,
+        field,
+        &mut std::collections::HashSet::new(),
+        policy,
+        |reader, backing| {
+            let value = match reader {
+                FieldReader::Held(inst) => db.read_field_at(inst, field, addr)?,
+                FieldReader::Own(own, _) => own.resolve_field(field)?,
+            };
+            reader
+                .source_render_of(field, &value, backing)
+                .dbr_string(value)
+        },
+    )
 }
 
 /// `dbGet` of `get` through `field`'s `$` address or attribute text.

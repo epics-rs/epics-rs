@@ -125,6 +125,9 @@ async fn an_lflg_read_asub_does_not_bind_its_snam_at_init() {
 /// C `subRecord.c:118-122` — the report and the PACT park are one branch.
 #[epics_macros_rs::epics_test]
 async fn a_sub_with_an_empty_snam_says_so_on_the_errlog() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = ioc(concat!(
         "record(sub, \"T:EMPTY\") { }\n",
@@ -152,6 +155,9 @@ async fn a_sub_with_an_empty_snam_says_so_on_the_errlog() {
 /// which says nothing at all — the report belongs to `sub` alone.
 #[epics_macros_rs::epics_test]
 async fn an_empty_snam_on_an_asub_is_silent() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = ioc("record(aSub, \"T:A\") { }\n").await;
 

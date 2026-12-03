@@ -25,7 +25,11 @@ async fn nd_codec_settings_saves_c_set() {
     let own: Vec<&str> = list
         .entries
         .iter()
-        .filter_map(|e| e.pv_name.strip_prefix("13SIM1:Codec1:"))
+        .filter_map(|e| {
+            std::str::from_utf8(e.pv_name.as_bytes())
+                .ok()?
+                .strip_prefix("13SIM1:Codec1:")
+        })
         .collect();
     let c = [
         "Mode",

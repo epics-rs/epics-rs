@@ -134,7 +134,7 @@ pub enum ParamUpdate {
     Octet {
         reason: usize,
         addr: i32,
-        value: String,
+        value: Vec<u8>,
     },
     Float64Array {
         reason: usize,
@@ -194,20 +194,20 @@ impl ParamUpdate {
             value,
         }
     }
-    /// Create an Octet (string) update at addr 0.
-    pub fn octet(reason: usize, value: String) -> Self {
+    /// Create an Octet update at addr 0.
+    pub fn octet(reason: usize, value: impl Into<Vec<u8>>) -> Self {
         Self::Octet {
             reason,
             addr: 0,
-            value,
+            value: value.into(),
         }
     }
-    /// Create an Octet (string) update at a specific addr.
-    pub fn octet_addr(reason: usize, addr: i32, value: String) -> Self {
+    /// Create an Octet update at a specific addr.
+    pub fn octet_addr(reason: usize, addr: i32, value: impl Into<Vec<u8>>) -> Self {
         Self::Octet {
             reason,
             addr,
-            value,
+            value: value.into(),
         }
     }
     /// C `callParamCallbacks(addr)`.
@@ -265,12 +265,12 @@ impl ParamUpdate {
 /// `value` as an octet param holds it. The empty string, which a file
 /// plugin sets WriteMessage to with every frame (NDPluginFile.cpp:232),
 /// shares one buffer.
-fn octet(value: &str) -> Arc<[u8]> {
+fn octet(value: &[u8]) -> Arc<[u8]> {
     static EMPTY: std::sync::LazyLock<Arc<[u8]>> = std::sync::LazyLock::new(|| Arc::from(&[][..]));
     if value.is_empty() {
         Arc::clone(&EMPTY)
     } else {
-        value.as_bytes().into()
+        value.into()
     }
 }
 
@@ -772,7 +772,7 @@ pub enum SideParam {
     Octet {
         reason: usize,
         addr: i32,
-        value: String,
+        value: Vec<u8>,
     },
     /// C `doCallbacksFloat64Array`: posted at once, stored nowhere.
     Float64Array {
@@ -922,7 +922,7 @@ impl<T> WriteOutcome<T> {
         self
     }
 
-    pub fn set_octet(mut self, reason: usize, addr: i32, value: impl Into<String>) -> Self {
+    pub fn set_octet(mut self, reason: usize, addr: i32, value: impl Into<Vec<u8>>) -> Self {
         self.side.push(SideParam::Octet {
             reason,
             addr,
@@ -1311,10 +1311,10 @@ trait ValidateWrite: Send + Sync {
         &self,
         reason: usize,
         addr: i32,
-        value: &str,
-        verdict: WriteVerdict<String>,
+        value: &[u8],
+        verdict: WriteVerdict<Vec<u8>>,
         base: &PortDriverBase,
-    ) -> WriteOutcome<String>;
+    ) -> WriteOutcome<Vec<u8>>;
     fn posts_before_write(&self, reason: usize, value: i32) -> bool;
     fn edge_posts(&self) -> Vec<ParamUpdate>;
 }
@@ -1355,10 +1355,10 @@ impl<P: NDPluginProcess> ValidateWrite for P {
         &self,
         reason: usize,
         addr: i32,
-        value: &str,
-        verdict: WriteVerdict<String>,
+        value: &[u8],
+        verdict: WriteVerdict<Vec<u8>>,
         base: &PortDriverBase,
-    ) -> WriteOutcome<String> {
+    ) -> WriteOutcome<Vec<u8>> {
         self.validate_octet(reason, addr, value, verdict, base)
     }
     fn posts_before_write(&self, reason: usize, value: i32) -> bool {
@@ -1516,15 +1516,16 @@ pub trait NDPluginProcess: Send + Sync + 'static {
         verdict.into()
     }
 
-    /// `validate_int32` for a C `writeOctet` override.
+    /// `validate_int32` for a C `writeOctet` override. The value is the
+    /// bytes C's `char *` holds, up to the first NUL.
     fn validate_octet(
         &self,
         _reason: usize,
         _addr: i32,
-        _value: &str,
-        verdict: WriteVerdict<String>,
+        _value: &[u8],
+        verdict: WriteVerdict<Vec<u8>>,
         _params: &PortDriverBase,
-    ) -> WriteOutcome<String> {
+    ) -> WriteOutcome<Vec<u8>> {
         verdict.into()
     }
 
@@ -1906,15 +1907,11 @@ impl SharedProcessorInner {
                 .map(|v| v as i32)
         };
         let color_mode = attr("ColorMode").unwrap_or(array.info().color_mode as i32);
-        // An uncompressed array carries an empty codec name and a compressed
-        // size equal to its byte count.
-        let (codec, compressed) = match &array.codec {
-            Some(codec) => (codec.name.octet(), codec.compressed_size as i32),
-            None => (
-                crate::codec::CodecName::None.octet(),
-                array.info().total_bytes as i32,
-            ),
+        let codec = match &array.codec {
+            Some(codec) => codec.name.octet(),
+            None => crate::codec::CodecName::None.octet(),
         };
+        let compressed = array.compressed_size() as i32;
         [
             (p.array_counter, 0, ParamValue::Int32(self.array_counter)),
             (
@@ -2800,13 +2797,14 @@ impl PluginPortDriver {
     /// `checkPath` (:536) and then overwrites it with callParamCallbacks' at
     /// :540 and again at NDPluginDriver.cpp:845, so the write succeeds; not
     /// copied.
-    fn base_octet(&self, reason: usize, value: &str) -> AsynResult<WriteOutcome<String>> {
-        let refused = |keep: String| {
+    fn base_octet(&self, reason: usize, value: &[u8]) -> AsynResult<WriteOutcome<Vec<u8>>> {
+        let refused = |keep: Vec<u8>| {
             let name = self.base.params.param_name(reason).unwrap_or("");
             WriteVerdict::Refuse {
                 keep,
                 message: format!(
-                    "NDPluginDriver::writeOctet: status=3, function={reason}, paramName={name}, value={value}"
+                    "NDPluginDriver::writeOctet: status=3, function={reason}, paramName={name}, value={}",
+                    String::from_utf8_lossy(value)
                 ),
             }
         };
@@ -2814,24 +2812,26 @@ impl PluginPortDriver {
         if reason == p.nd_array_port {
             // connectToArrayPort reads list 0 (NDPluginDriver.cpp:591).
             let nd_addr = self.base.get_int32_param(p.nd_array_addr, 0)?;
-            return Ok(match self.unresolved(value, nd_addr) {
-                Some(line) => {
-                    WriteOutcome::from(refused(value.to_string())).print(TraceMask::ERROR, line)
-                }
-                None => WriteVerdict::Accept(value.to_string()).into(),
-            });
+            return Ok(
+                match self.unresolved(&String::from_utf8_lossy(value), nd_addr) {
+                    Some(line) => {
+                        WriteOutcome::from(refused(value.to_vec())).print(TraceMask::ERROR, line)
+                    }
+                    None => WriteVerdict::Accept(value.to_vec()).into(),
+                },
+            );
         }
         let nd = &self.ndarray_params;
         if reason != nd.file_path || value.is_empty() {
-            return Ok(WriteVerdict::Accept(value.to_string()).into());
+            return Ok(WriteVerdict::Accept(value.to_vec()).into());
         }
-        let mut path = value.to_string();
-        let mut exists = crate::driver::ndarray_driver::check_path_str(&mut path);
+        let mut path = value.to_vec();
+        let mut exists = crate::driver::ndarray_driver::check_path_bytes(&mut path);
         if !exists {
             let depth = self.base.get_int32_param(nd.create_dir, 0).unwrap_or(0);
             let _ =
                 crate::driver::ndarray_driver::NDArrayDriverBase::create_file_path(value, depth);
-            exists = crate::driver::ndarray_driver::check_path_str(&mut path);
+            exists = crate::driver::ndarray_driver::check_path_bytes(&mut path);
         }
         let verdict = if exists {
             WriteVerdict::Accept(path)
@@ -3403,8 +3403,8 @@ impl PortDriver for PluginPortDriver {
             .base
             .get_address(user.addr, reason)
             .unwrap_or_else(|_| asyn_rs::port::param_list(self.base.flags.multi_device, user.addr));
-        let s = String::from_utf8_lossy(asyn_rs::port::c_str(data));
-        let base = self.base_octet(reason, &s)?;
+        let written = asyn_rs::port::c_str(data);
+        let base = self.base_octet(reason, written)?;
         for (mask, line) in &base.trace {
             self.base.trace_print(*mask, format_args!("{line}"));
         }
@@ -3417,7 +3417,7 @@ impl PortDriver for PluginPortDriver {
             addressed,
         } = self
             .validator
-            .octet(reason, addr, &s, base.verdict.clone(), &self.base);
+            .octet(reason, addr, written, base.verdict.clone(), &self.base);
         let base_ok = matches!(base.verdict, WriteVerdict::Accept(_));
         let verdict = verdict.under(base.verdict);
         let value = verdict.kept();
@@ -3429,7 +3429,7 @@ impl PortDriver for PluginPortDriver {
         // other refusal fails the write, which C overwrites at :845; not copied.
         let ruled = match self.base.write_octet_rule(reason) {
             Some(rule) if reason != self.ndarray_params.file_path => {
-                rule(&mut self.base, addr, value.as_bytes())
+                rule(&mut self.base, addr, &value)
             }
             _ => Ok(()),
         };
@@ -3440,7 +3440,7 @@ impl PortDriver for PluginPortDriver {
                 crate::driver::ndarray_driver::ASYN_ND_ARRAY_DRIVER,
                 user,
                 "writeOctet",
-                format_args!("{s}"),
+                format_args!("{}", String::from_utf8_lossy(written)),
             );
         }
         side.splice(0..0, base.side);
@@ -3450,7 +3450,10 @@ impl PortDriver for PluginPortDriver {
             let _ = self.param_change_tx.send(PluginParamMsg::Change(
                 reason,
                 addr,
-                ParamChangeValue::Octet(value),
+                ParamChangeValue::Octet(
+                    String::from_utf8(value)
+                        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+                ),
             ));
         }
         verdict.into_result().and(ruled).map(|()| data.len())
@@ -4994,19 +4997,18 @@ mod tests {
             &self,
             reason: usize,
             addr: i32,
-            value: &str,
-            verdict: WriteVerdict<String>,
+            value: &[u8],
+            verdict: WriteVerdict<Vec<u8>>,
             params: &PortDriverBase,
-        ) -> WriteOutcome<String> {
-            let refuse = |keep: String| WriteVerdict::Refuse {
+        ) -> WriteOutcome<Vec<u8>> {
+            let refuse = |keep: Vec<u8>| WriteVerdict::Refuse {
                 keep,
                 message: "name".into(),
             };
             match value {
-                "bad" if reason == self.name => refuse(value.into()).into(),
-                "old" if reason == self.name => WriteOutcome::from(refuse(
-                    String::from_utf8_lossy(params.get_string_param(reason, addr).unwrap())
-                        .into_owned(),
+                b"bad" if reason == self.name => refuse(value.into()).into(),
+                b"old" if reason == self.name => WriteOutcome::from(refuse(
+                    params.get_string_param(reason, addr).unwrap().to_vec(),
                 ))
                 .settled(),
                 _ if reason != self.name => WriteVerdict::Accept(verdict.kept()).into(),
@@ -5403,7 +5405,6 @@ mod tests {
     fn level_five_lz4() -> crate::codec::Codec {
         crate::codec::Codec {
             name: crate::codec::CodecName::LZ4,
-            compressed_size: 4,
             level: 5,
             shuffle: 1,
             compressor: 2,
@@ -7810,10 +7811,10 @@ mod tests {
             &self,
             _reason: usize,
             _addr: i32,
-            _value: &str,
-            verdict: WriteVerdict<String>,
+            _value: &[u8],
+            verdict: WriteVerdict<Vec<u8>>,
             _params: &PortDriverBase,
-        ) -> WriteOutcome<String> {
+        ) -> WriteOutcome<Vec<u8>> {
             WriteOutcome::from(verdict).set_int32(self.ids.lock().3, 0, 99)
         }
     }
@@ -9687,16 +9688,16 @@ mod tests {
     /// the instant after it, whatever fraction of it has passed.
     #[test]
     fn sort_buffer_releases_a_head_only_past_sort_time() {
-        const SORT_TIME: f64 = 1.0;
         let mut buf = SortBuffer::new();
         buf.note_emitted(1);
         buf.insert(5, vec![make_test_array(5)], 10);
         let inserted = buf.entries[&5].inserted;
-        let deadline = std::time::Duration::from_secs_f64(SORT_TIME);
+        let deadline = std::time::Duration::from_secs(1);
+        let sort_time = deadline.as_secs_f64();
         for held in [deadline / 2, deadline - deadline / 100, deadline] {
             assert!(
                 buf.drain_ready(
-                    SORT_TIME,
+                    sort_time,
                     epics_libcom_rs::runtime::time::deadline_after(inserted, held)
                 )
                 .is_empty(),
@@ -9708,7 +9709,7 @@ mod tests {
             std::time::Duration::from_nanos(1),
         );
         let ids: Vec<i32> = buf
-            .drain_ready(SORT_TIME, past)
+            .drain_ready(sort_time, past)
             .iter()
             .map(|(id, _)| *id)
             .collect();
@@ -10867,10 +10868,10 @@ mod tests {
             const INTERFACE_MASK: InterfaceMask = InterfaceMask::NONE;
             const INTERRUPT_MASK: InterfaceMask = InterfaceMask::NONE;
             fn process_array(&self, array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
-                let mut out = NDArray::clone(array);
+                let mut out = NDArray::new(vec![NDDimension::new(7)], NDDataType::UInt8);
+                out.unique_id = array.unique_id;
                 out.codec = Some(crate::codec::Codec {
                     name: crate::codec::CodecName::JPEG,
-                    compressed_size: 7,
                     level: 0,
                     shuffle: 0,
                     compressor: 0,
@@ -11043,7 +11044,6 @@ mod tests {
         compressed.unique_id = 1;
         compressed.codec = Some(crate::codec::Codec {
             name: crate::codec::CodecName::JPEG,
-            compressed_size: 16,
             level: 0,
             shuffle: 0,
             compressor: 0,
@@ -11585,7 +11585,6 @@ mod tests {
             a.unique_id = id;
             a.codec = Some(crate::codec::Codec {
                 name: crate::codec::CodecName::JPEG,
-                compressed_size: 16,
                 level: 0,
                 shuffle: 0,
                 compressor: 0,

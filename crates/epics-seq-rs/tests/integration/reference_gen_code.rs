@@ -196,10 +196,12 @@ fn generate(st: &Path, opts: &[&str]) -> Outcome {
     let sink = Sink::default();
     run.snc.set_output(Box::new(sink.clone()));
     let prg = run.prg.as_ref().expect("program");
-    if let Err(panic) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        // C snc builds every program here, so its generator never exits
-        generate_code(&mut run.snc, &run.ast, prg).expect("snc bug")
-    })) {
+    if let Err(panic) =
+        epics_libcom_rs::runtime::background::facility::contain(AssertUnwindSafe(|| {
+            // C snc builds every program here, so its generator never exits
+            generate_code(&mut run.snc, &run.ast, prg).expect("snc bug")
+        }))
+    {
         let message = panic
             .downcast_ref::<String>()
             .cloned()

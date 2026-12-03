@@ -21,7 +21,6 @@ use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::calink::CaLinkResolver;
 use epics_ca_rs::client::{CaClient, CaClientConfig};
 use epics_ca_rs::server::CaServerBuilder;
-use serial_test::serial;
 
 const SRC: &str = "NET:SRC";
 
@@ -45,8 +44,7 @@ async fn serve() -> u16 {
     db.put_pv(SRC, EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into()))
         .await
         .unwrap();
-    let acf = epics_base_rs::server::access_security::new_acf_cell_watching(None, &db);
-    let server = CaServerBuilder::serving(db, acf, None, None)
+    let server = CaServerBuilder::serving(db, None, None)
         .port(0)
         .build()
         .await
@@ -57,15 +55,16 @@ async fn serve() -> u16 {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_network_ca_inp_count_allocates_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let port = serve().await;
-    // SAFETY: every test touching the process-wide CA env is
-    // `#[serial(epics_env)]`.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
     let client = CaClient::new_with_config(CaClientConfig::default())
         .await

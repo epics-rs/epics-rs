@@ -9,7 +9,6 @@
 #![cfg(unix)]
 
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
 
 use epics_base_rs::error::CaError;
 use epics_base_rs::server::ioc_builder::IocBuilder;
@@ -87,14 +86,9 @@ async fn build(texts: &[(&str, &str)], files: &[&str]) -> (CaError, String, Stri
     for (name, text) in texts {
         std::fs::write(dir.path().join(name), text).expect("write");
     }
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: the process-global env and fd 2 are why these tests are `serial`.
-    let saved_err = unsafe {
-        std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path());
-        let saved = libc::dup(2);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
+    let err_sink = own_process::FdCapture::new(2);
     let mut builder = IocBuilder::new();
     for file in files {
         builder = builder
@@ -102,22 +96,19 @@ async fn build(texts: &[(&str, &str)], files: &[&str]) -> (CaError, String, Stri
             .expect("the file parses");
     }
     let built = builder.build().await;
-    // SAFETY: restoring what this call replaced.
-    unsafe {
-        libc::dup2(saved_err, 2);
-        libc::close(saved_err);
-        std::env::remove_var("EPICS_DB_INCLUDE_PATH");
-    }
+    let stderr = err_sink.finish();
     let Err(err) = built else {
         panic!("the load must fail");
     };
-    let stderr = strip_ansi(&std::fs::read_to_string(err_sink.path()).expect("stderr capture"));
+    let stderr = strip_ansi(&stderr);
     (err, stderr, dir.path().display().to_string())
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn each_field_is_reported_at_its_line_and_the_next_load_is_not_read() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (err, stderr, dir) = build(&[("b1.db", B1), ("b2.db", B2)], &["b1.db", "b2.db"]).await;
     assert_eq!(stderr, WANT_B.replace("{dir}", &dir));
     assert!(
@@ -127,8 +118,10 @@ async fn each_field_is_reported_at_its_line_and_the_next_load_is_not_read() {
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn an_included_line_is_reported_with_its_include_frame() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (err, stderr, dir) = build(&[("top.db", TOP), ("inc.db", INC)], &["top.db"]).await;
     assert_eq!(stderr, WANT_TOP.replace("{dir}", &dir));
     assert!(
@@ -140,8 +133,10 @@ async fn an_included_line_is_reported_with_its_include_frame() {
 /// The builder names an unknown type as `dbRecordHead` does; softIoc `-d e.db`
 /// prints these lines and loads nothing after `LT`.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn an_unknown_record_type_is_not_found() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let e = "record(transform, \"LT\") { }\nrecord(ai, \"E2\") { }\n";
     let (err, stderr, dir) = build(&[("e.db", e)], &["e.db"]).await;
     assert_eq!(

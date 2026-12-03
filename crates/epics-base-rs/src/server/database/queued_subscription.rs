@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::ca_client::{ClientChannel, ClientSubscription};
+use crate::error::CaResult;
 use crate::runtime::sync::{Notify, mpsc};
 use crate::runtime::task::block_on_sync;
 use crate::server::snapshot::Snapshot;
@@ -22,7 +23,8 @@ pub struct QueuedSubscription {
 
 impl QueuedSubscription {
     /// `ca_add_masked_array_event` of `count` elements of `dbr_type` whose
-    /// handler `f` sends each value to `tx` through the queue it is given.
+    /// handler `f` sends each value to `tx` through the queue it is given;
+    /// an error event reaches no handler.
     pub async fn new<T: Send + 'static>(
         ch: &dyn ClientChannel,
         dbr_type: u16,
@@ -36,7 +38,11 @@ impl QueuedSubscription {
             tx,
             gone: cleared.clone(),
         };
-        let callback = Box::new(move |s: Snapshot| f(s, &queue));
+        let callback = Box::new(move |event: CaResult<Snapshot>| {
+            if let Ok(s) = event {
+                f(s, &queue)
+            }
+        });
         let sub = ch.subscribe(dbr_type, count, mask, callback).await?;
         Ok(Self { cleared, _sub: sub })
     }

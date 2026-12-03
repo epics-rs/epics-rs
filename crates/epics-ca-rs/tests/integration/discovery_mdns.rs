@@ -32,6 +32,9 @@ use epics_ca_rs::server::CaServer;
 #[ignore = "needs --features discovery and a multicast-capable non-loopback IPv4 interface; run with --profile interop --run-ignored all"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mdns_server_announce_to_client_discover() {
+    if own_process::rerun_with_env(&[("EPICS_CA_ADDR_LIST", None)]) {
+        return;
+    }
     // Without one, the announcer registers no address and the browser
     // never resolves: a 60 s ChannelNotFound, as in ns-run's lo-only netns.
     assert!(
@@ -72,9 +75,8 @@ async fn mdns_server_announce_to_client_discover() {
 
     // Client: ONLY use mDNS discovery, no EPICS_CA_ADDR_LIST.
     unsafe {
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::remove_var("EPICS_CA_ADDR_LIST");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 
     let client = CaClient::new_with_config(CaClientConfig {

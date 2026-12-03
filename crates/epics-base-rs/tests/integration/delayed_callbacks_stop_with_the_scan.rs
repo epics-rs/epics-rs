@@ -25,7 +25,7 @@ use epics_base_rs::server::record::{ProcessAction, ProcessActions, ProcessOutcom
 use epics_base_rs::server::records::swait::SwaitRecord;
 use epics_base_rs::types::EpicsValue;
 
-const DELAY: f64 = 0.3;
+const DELAY: Duration = Duration::from_millis(300);
 
 /// C throttle's cooldown reduced to its timer: each `process()` arms
 /// `delayFuncCb` for `DLY`, and `FIRES` counts the `delayFuncCallback` runs.
@@ -41,7 +41,9 @@ impl Record for Cooldown {
     }
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         Ok(ProcessOutcome::complete_with(vec![
-            ProcessAction::ValuePutAfter(Duration::from_secs_f64(self.dly)),
+            ProcessAction::ValuePutAfter(epics_base_rs::runtime::time::duration_from_secs(
+                self.dly,
+            )),
         ]))
     }
     fn delayed_value_put(&mut self) -> ProcessActions {
@@ -138,13 +140,13 @@ struct BusyBand(Shared);
 
 impl BusyBand {
     fn take() -> Self {
-        let shared = Shared::default();
+        let band = BusyBand(Shared::default());
         request_cell(
             CallbackPriority::Low,
-            &CallbackCell::new(Holder(shared.clone())),
+            &CallbackCell::new(Holder(band.0.clone())),
         )
         .unwrap();
-        let (hold, cv) = &*shared;
+        let (hold, cv) = &*band.0;
         let (held, wait) = cv
             .wait_timeout_while(hold.lock().unwrap(), fact_budget::FACT_BUDGET, |h| {
                 !h.running
@@ -152,7 +154,7 @@ impl BusyBand {
             .unwrap();
         drop(held);
         assert!(!wait.timed_out(), "the low band never took the holder");
-        BusyBand(shared)
+        band
     }
 }
 
@@ -175,7 +177,7 @@ async fn until(what: &str, done: impl Fn() -> bool) {
 /// Past the delay with margin: a callback still due would have run by now.
 async fn past_the_delay() {
     // absence-window: a callback refused at its expiry leaves nothing to wait on.
-    epics_base_rs::runtime::task::sleep(Duration::from_secs_f64(DELAY * 2.0)).await;
+    epics_base_rs::runtime::task::sleep(DELAY * 2).await;
 }
 
 /// A delay of at most `DELAY` armed before this call has expired and made its
@@ -185,7 +187,7 @@ async fn the_delay_expired() {
     let flag = expired.clone();
     drop(spawn_background_after(
         CallbackPriority::High,
-        Duration::from_secs_f64(DELAY),
+        DELAY,
         async move { flag.store(true, Ordering::Release) },
     ));
     until("the delay expired", || expired.load(Ordering::Acquire)).await;
@@ -238,6 +240,9 @@ async fn a_throttle_cooldown_never_fires_once_shutdown_began() {
 
 #[epics_macros_rs::epics_test]
 async fn a_seq_group_requested_before_shutdown_runs_once_the_band_frees() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let band = BusyBand::take();
     process(&db, "S").await;
@@ -252,6 +257,9 @@ async fn a_seq_group_requested_before_shutdown_runs_once_the_band_frees() {
 
 #[epics_macros_rs::epics_test]
 async fn a_seq_group_whose_delay_expired_before_shutdown_runs_once_the_band_frees() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     process(&db, "S").await;
     until("A=1", || read(&db, "A") == 1.0).await;
@@ -265,6 +273,9 @@ async fn a_seq_group_whose_delay_expired_before_shutdown_runs_once_the_band_free
 
 #[epics_macros_rs::epics_test]
 async fn a_throttle_cooldown_that_expired_before_shutdown_fires_once_the_band_frees() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let band = BusyBand::take();
     process(&db, "U").await;
@@ -319,6 +330,9 @@ async fn put(db: &PvDatabase, rec: &str, v: f64) {
 
 #[epics_macros_rs::epics_test]
 async fn a_swait_input_change_after_shutdown_never_processes_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = swait_ioc().await;
     put(&db, "SRC", 3.0).await;
     until("W.A=3", || read(&db, "W.A") == 3.0).await;
@@ -334,6 +348,9 @@ async fn a_swait_input_change_after_shutdown_never_processes_it() {
 
 #[epics_macros_rs::epics_test]
 async fn a_swait_input_change_before_shutdown_processes_it_once_the_band_frees() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = swait_ioc().await;
     let band = BusyBand::take();
     put(&db, "SRC", 5.0).await;

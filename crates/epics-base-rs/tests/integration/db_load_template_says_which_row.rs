@@ -53,30 +53,17 @@ fn stderr_of(line: &str, db: Arc<PvDatabase>) -> String {
 /// `dbLoadTemplate` hands back `yyparse`'s value and a recovered lexer
 /// fault does not change it, so the two have to be read together.
 fn ran_capturing(line: &str, db: Arc<PvDatabase>) -> (String, Result<(), String>) {
-    let sink = tempfile::NamedTempFile::new().expect("capture file");
-    let saved = unsafe { libc::dup(2) };
-    assert!(saved >= 0, "dup(2) failed");
-    let fd = {
-        use std::os::fd::AsRawFd;
-        sink.as_file().as_raw_fd()
-    };
-    assert!(unsafe { libc::dup2(fd, 2) } >= 0, "dup2 onto fd 2 failed");
+    let capture = own_process::FdCapture::new(2);
 
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let owned = line.to_string();
     let ran =
         std::thread::spawn(move || IocShell::new(db, bridge).execute_line_reported(&owned)).join();
 
-    // Restore BEFORE anything can panic on the assertion, or the failure
-    // report has nowhere to go.
-    assert!(unsafe { libc::dup2(saved, 2) } >= 0, "restore fd 2 failed");
-    unsafe { libc::close(saved) };
+    let captured = capture.finish();
     let status = ran.expect("the shell thread");
 
-    (
-        strip_ansi(&std::fs::read_to_string(sink.path()).expect("read the capture")),
-        status,
-    )
+    (strip_ansi(&captured), status)
 }
 
 /// C's SGR sequences, dropped — the port's copy of what `errlog` does when
@@ -112,16 +99,19 @@ fn strip_ansi(s: &str) -> String {
 /// at line 0, column 0: cannot read substitutions file
 /// '<abs>/nosuch.sub': No such file or directory (os error 2)`.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_missing_substitutions_file_gets_cs_open_diagnostic() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     let got = stderr_of(
         "dbLoadTemplate(\"nosuch.sub\")",
         Arc::new(PvDatabase::new()),
     );
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     assert_eq!(
         got, "dbLoadTemplate: error opening sub file nosuch.sub: No such file or directory\n",
@@ -149,8 +139,10 @@ async fn a_missing_substitutions_file_gets_cs_open_diagnostic() {
 /// Also asserted: the file is distinguishable from a row failure — C returns
 /// `yyparse`'s status here and nothing was loaded.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_broken_substitutions_file_gets_cs_grammar_diagnostic() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("good.db"), "record(ai, \"A1\") {}\n").expect("write the .db");
     std::fs::write(
@@ -158,11 +150,12 @@ async fn a_broken_substitutions_file_gets_cs_grammar_diagnostic() {
         "file good.db {\n{ N=1 = 2 }\n}\n",
     )
     .expect("write the .substitutions");
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     let db = Arc::new(PvDatabase::new());
     let got = stderr_of("dbLoadTemplate(\"bad.sub\")", db.clone());
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = "\
 Substitution file error: syntax error
@@ -205,8 +198,10 @@ line 2: '='
 /// next is read — and is asserted here because it is the half a batching
 /// port silently loses.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_row_whose_db_is_missing_reports_it_as_the_dbloadrecords_it_is() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("good.db"), "record(ai, \"A1\") {}\n").expect("write the .db");
     std::fs::write(
@@ -214,11 +209,12 @@ async fn a_row_whose_db_is_missing_reports_it_as_the_dbloadrecords_it_is() {
         "file good.db {\n{ N=1 }\n}\nfile missing.db {\n{ N=2 }\n}\n",
     )
     .expect("write the .substitutions");
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     let db = Arc::new(PvDatabase::new());
     let got = stderr_of("dbLoadTemplate(\"mix.sub\")", db.clone());
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = "\
 ERROR: Can't open file 'missing.db'
@@ -256,18 +252,21 @@ line 5: '}'
 /// stopped — naming the file the operator did not fail to load, and leaving
 /// out the row identity.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_template_row_after_iocinit_names_the_rows_db() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("good.db"), "record(ai, \"A1\") {}\n").expect("write the .db");
     std::fs::write(dir.path().join("ok.sub"), "file good.db {\n{ N=1 }\n}\n")
         .expect("write the .substitutions");
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     let db = Arc::new(PvDatabase::new());
     db.ioc_init().await;
     let got = stderr_of("dbLoadTemplate(\"ok.sub\")", db.clone());
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = "\
 ERROR: Failed to load 'good.db'
@@ -296,17 +295,20 @@ line 2: '}'
 /// smaller database than C's, which is the only one of this file's
 /// deviations that costs records rather than words.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_stray_character_is_reported_and_the_row_still_loads() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("rec.db"), "record(ai, \"$(N)\") {}\n").expect("write the .db");
     std::fs::write(dir.path().join("pct.sub"), "file rec.db {\n{ N=A1 } %\n}\n")
         .expect("write the .substitutions");
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     let db = Arc::new(PvDatabase::new());
     let (got, status) = ran_capturing("dbLoadTemplate(\"pct.sub\")", db.clone());
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = "\
 Substitution file error: invalid character '%'
@@ -339,17 +341,20 @@ line 2: '%'
 ///
 /// Both messages and both position lines are C's, byte for byte.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_stray_character_inside_a_row_reports_twice_in_cs_order() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("rec.db"), "record(ai, \"$(N)\") {}\n").expect("write the .db");
     std::fs::write(dir.path().join("mid.sub"), "file rec.db {\n{ N=A%1 }\n}\n")
         .expect("write the .substitutions");
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     let db = Arc::new(PvDatabase::new());
     let (got, status) = ran_capturing("dbLoadTemplate(\"mid.sub\")", db.clone());
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = "\
 Substitution file error: invalid character '%'
@@ -381,8 +386,10 @@ line 2: '}'
 /// line 5: '='
 /// ```
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_row_before_a_syntax_error_stays_loaded() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("rec.db"), "record(ai, \"$(N)\") {}\n").expect("write the .db");
     std::fs::write(
@@ -390,11 +397,12 @@ async fn a_row_before_a_syntax_error_stays_loaded() {
         "file rec.db {\n{ N=A1 }\n}\nfile rec.db {\n{ N=B1 = 2 }\n}\n",
     )
     .expect("write the .substitutions");
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     let db = Arc::new(PvDatabase::new());
     let (got, status) = ran_capturing("dbLoadTemplate(\"two.sub\")", db.clone());
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = "\
 Substitution file error: syntax error
@@ -432,18 +440,21 @@ line 5: '='
 /// guess from the text: it quoted whatever a `WORD` could not have held and
 /// wrote `N=1` for C's `N="1"`.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_quoted_value_echoes_with_the_quotes_c_gives_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join("q.sub"),
         "file nope.db {\n{ N=\"1\", M=2, P=\"a b\" }\n}\n",
     )
     .expect("write the .substitutions");
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     let got = stderr_of("dbLoadTemplate(\"q.sub\")", Arc::new(PvDatabase::new()));
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = "\
 ERROR: Can't open file 'nope.db'
@@ -463,18 +474,21 @@ line 2: '}'
 /// dbLoadRecords("nope.db", N="1",M=2)
 /// ```
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_quoted_pattern_value_echoes_with_the_quotes_c_gives_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join("qp.sub"),
         "file nope.db {\npattern { N, M }\n{ \"1\", 2 }\n}\n",
     )
     .expect("write the .substitutions");
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     let got = stderr_of("dbLoadTemplate(\"qp.sub\")", Arc::new(PvDatabase::new()));
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = "\
 ERROR: Can't open file 'nope.db'
@@ -500,18 +514,21 @@ line 3: '}'
 /// line 3: '}'
 /// ```
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_multiline_rows_frame_names_its_closing_brace() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join("multi.sub"),
         "file nope.db {\n{ N=P2,\n  M=q }\n}\n",
     )
     .expect("write the .substitutions");
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     let got = stderr_of("dbLoadTemplate(\"multi.sub\")", Arc::new(PvDatabase::new()));
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = "\
 ERROR: Can't open file 'nope.db'
@@ -544,18 +561,21 @@ line 3: '}'
 /// The port had this one on `tracing::warn!`, which the operator watching
 /// stderr never sees.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_surplus_pattern_value_is_reported_on_stderr() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join("many.sub"),
         "file nope.db {\npattern { A, B }\n{ \"1\", \"2\", \"3\"\n}\n}\n",
     )
     .expect("write the .substitutions");
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     let got = stderr_of("dbLoadTemplate(\"many.sub\")", Arc::new(PvDatabase::new()));
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = "\
 dbLoadTemplate: Too many values given, line 3.
@@ -585,8 +605,10 @@ line 4: '}'
 /// The port took the word and said nothing, which is the one option C does
 /// not offer: it accepts the file and warns.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_deprecated_row_is_accepted_and_reported() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("good.db"), "record(ai, \"$(N)\") {}\n").expect("write the .db");
     std::fs::write(
@@ -594,11 +616,12 @@ async fn a_deprecated_row_is_accepted_and_reported() {
         "file good.db {\npattern { N }\nrowname\n{ A1 }\n}\n",
     )
     .expect("write the .substitutions");
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     let db = Arc::new(PvDatabase::new());
     let (got, status) = ran_capturing("dbLoadTemplate(\"dep.sub\")", db.clone());
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = "\
 dbLoadTemplate: Substitution file uses deprecated syntax.
@@ -628,8 +651,10 @@ dbLoadTemplate: Substitution file uses deprecated syntax.
 ///
 /// Both lines are C's; the position line keeps `yytext`'s own quotes.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_quoted_name_is_refused_the_way_c_refuses_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join("qname.sub"),
@@ -641,12 +666,13 @@ async fn a_quoted_name_is_refused_the_way_c_refuses_it() {
         "file nope.db {\n{ \"N\"=1 }\n}\n",
     )
     .expect("write the macro-name file");
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     let db = Arc::new(PvDatabase::new());
     let (name_got, name_status) = ran_capturing("dbLoadTemplate(\"qname.sub\")", db.clone());
     let (macro_got, macro_status) = ran_capturing("dbLoadTemplate(\"qmacro.sub\")", db.clone());
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = "\
 Substitution file error: syntax error
@@ -684,17 +710,20 @@ line 2: '\"N\"'
 /// own answer, so the whole two-line stream matches. The line number is
 /// C's: 3, because both newlines ran `line_num++`.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn end_of_input_matches_cs_sentence_and_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("rec.db"), "record(ai, \"$(N)\") {}\n").expect("write the .db");
     std::fs::write(dir.path().join("eof.sub"), "file rec.db {\n{ N=A1 \n")
         .expect("write the .substitutions");
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     let db = Arc::new(PvDatabase::new());
     let (got, status) = ran_capturing("dbLoadTemplate(\"eof.sub\")", db.clone());
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let mut lines = got.lines();
     assert_eq!(
@@ -737,8 +766,10 @@ async fn end_of_input_matches_cs_sentence_and_line() {
 /// (`:220-255`, `:301-323`), so overrunning it is an overflow with no
 /// diagnostic to match, and the substitution string here is a `String`.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_pattern_name_past_dbtemplatemaxvars_is_reported_and_dropped() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("n0.db"), "record(ai, \"$(N0)\") {}\n").expect("write the .db");
     let names = (0..102)
@@ -754,11 +785,12 @@ async fn a_pattern_name_past_dbtemplatemaxvars_is_reported_and_dropped() {
         format!("file n0.db {{\npattern {{ {names} }}\n{{ {values} }}\n}}\n"),
     )
     .expect("write the .substitutions");
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     let db = Arc::new(PvDatabase::new());
     let (got, status) = ran_capturing("dbLoadTemplate(\"cap.sub\")", db.clone());
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = "\
 More than dbTemplateMaxVars = 100 macro variables used
@@ -785,8 +817,10 @@ line 2: 'N101'
 /// Measured: with `var dbTemplateMaxVars 200`, the 102-name file that
 /// reports twice at the default loads silently.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn var_db_template_max_vars_raises_the_ceiling() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("n0.db"), "record(ai, \"$(N0)\") {}\n").expect("write the .db");
     let names = (0..102)
@@ -802,14 +836,15 @@ async fn var_db_template_max_vars_raises_the_ceiling() {
         format!("file n0.db {{\npattern {{ {names} }}\n{{ {values} }}\n}}\n"),
     )
     .expect("write the .substitutions");
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     let db = Arc::new(PvDatabase::new());
     ran_capturing("var dbTemplateMaxVars 200", db.clone())
         .1
         .expect("var must succeed");
     let (got, status) = ran_capturing("dbLoadTemplate(\"cap.sub\")", db.clone());
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     assert_eq!(got, "", "\n--- got ---\n{got}");
     assert!(db.get_record("0").is_some(), "every name fits now");
@@ -831,8 +866,10 @@ async fn var_db_template_max_vars_raises_the_ceiling() {
 /// and nothing else — no `error opening sub file`, because the file is
 /// never reached.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_non_positive_db_template_max_vars_is_refused_before_the_open() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = Arc::new(PvDatabase::new());
     ran_capturing("var dbTemplateMaxVars 0", db.clone())
         .1

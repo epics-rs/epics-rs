@@ -49,14 +49,30 @@
 //! this workspace's source, and this workspace is where they run.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-/// Slices already computed, keyed by (source address, length, policy).
-type SliceCache = OnceLock<Mutex<HashMap<(usize, usize, Comments), &'static str>>>;
+/// A process-wide memo whose lock covers only the key lookup. Each value is
+/// computed in its own cell after the lock is released, so a computation that
+/// panics — on purpose, for a guard's own test — poisons nothing for the next
+/// caller in the same test binary.
+struct Memo<K, V: 'static>(OnceLock<Mutex<HashMap<K, &'static OnceLock<V>>>>);
 
-/// Directories already walked, keyed by path.
-type SourceCache = OnceLock<Mutex<HashMap<PathBuf, Vec<(&'static str, &'static str)>>>>;
+impl<K: Eq + Hash, V: 'static> Memo<K, V> {
+    const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    fn cell(&'static self, key: K) -> &'static OnceLock<V> {
+        self.0
+            .get_or_init(Default::default)
+            .lock()
+            .expect("source-guard memo")
+            .entry(key)
+            .or_insert_with(|| Box::leak(Box::default()))
+    }
+}
 
 /// Whether [`production`] also removes comments.
 ///
@@ -139,15 +155,10 @@ pub fn production_str(src: &str, comments: Comments) -> String {
 /// times for the same file computes it once, and a test binary that ends after
 /// a few files holds a few slices.
 pub fn production(src: &'static str, comments: Comments) -> &'static str {
-    static SLICES: SliceCache = OnceLock::new();
-    let key = (src.as_ptr() as usize, src.len(), comments);
-    let mut slices = SLICES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .expect("source-guard slice cache");
-    slices
-        .entry(key)
-        .or_insert_with(|| String::leak(production_str(src, comments)))
+    static SLICES: Memo<(usize, usize, Comments), &'static str> = Memo::new();
+    SLICES
+        .cell((src.as_ptr() as usize, src.len(), comments))
+        .get_or_init(|| String::leak(production_str(src, comments)))
 }
 
 /// Per line of `src`: whether it lies in a test-only item, the lines
@@ -551,15 +562,11 @@ macro_rules! module_dir {
 /// passes without checking anything. That is the same failure as an unreadable directory wearing a
 /// different hat, so it fails the same way.
 pub fn rust_sources(dir: impl AsRef<Path>) -> Vec<(&'static str, &'static str)> {
-    static READ: SourceCache = OnceLock::new();
+    static READ: Memo<PathBuf, Vec<(&'static str, &'static str)>> = Memo::new();
     let dir = dir.as_ref();
-    let mut cache = READ
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .expect("source-guard directory cache");
-    let found = cache
-        .entry(dir.to_path_buf())
-        .or_insert_with(|| {
+    let found = READ
+        .cell(dir.to_path_buf())
+        .get_or_init(|| {
             let mut out = Vec::new();
             collect(dir, dir, &mut out);
             out.sort_by_key(|(label, _)| *label);

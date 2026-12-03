@@ -4,6 +4,8 @@
 //! A change inside MDEL that crosses ADEL posts `DBE_LOG` only, and a change
 //! inside both that moves the alarm posts `DBE_ALARM` only; both carry the
 //! new value, and C's attribute keeps the last MDEL-crossing value instead.
+//! The test counts the events on the global asyn trace, which is the
+//! process's, so it runs in a process of its own.
 //!
 //! Needs the `ioc` feature.
 #![cfg(feature = "ioc")]
@@ -17,7 +19,6 @@ use ad_core_rs::plugin::runtime::ASYN_CANBLOCK;
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::services::PortServices;
 use asyn_rs::trace::{TraceFile, TraceMask};
-use epics_base_rs::server::access_security::new_acf_cell;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::records::longin::LonginRecord;
 use epics_ca_rs::EpicsValue;
@@ -76,6 +77,9 @@ fn deadbanded(mdel: i32, adel: i32) -> LonginRecord {
 // its reactor is `#[tokio::test]`'s own, which the backend does not remove.
 #[tokio::test]
 async fn log_only_and_alarm_only_posts_leave_the_attribute_alone() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let log_file = std::env::temp_dir().join(format!(
         "pv-attribute-monitor-mask-{}.log",
         std::process::id()
@@ -96,14 +100,8 @@ async fn log_only_and_alarm_only_posts_leave_the_attribute_alone() {
         .build_served()
         .await
         .expect("build the database");
-    let server = BlockingCaServing::start(
-        0,
-        0,
-        db,
-        new_acf_cell(None),
-        Arc::new(ServerStats::default()),
-    )
-    .expect("serve CA");
+    let server =
+        BlockingCaServing::start(0, 0, db, Arc::new(ServerStats::default())).expect("serve CA");
     let port = server.udp_port();
 
     // SAFETY: under nextest, the repo's runner, each test runs in its own
@@ -114,6 +112,7 @@ async fn log_only_and_alarm_only_posts_leave_the_attribute_alone() {
         std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
         std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
     }
+    let _ioc = crate::ioc_ca_context::ioc("").await;
     let client = Arc::new(CaClient::new().await.expect("CA client"));
 
     let hihi = client.create_channel(format!("{ALARM_PV}.HIHI"));
@@ -154,7 +153,6 @@ async fn log_only_and_alarm_only_posts_leave_the_attribute_alone() {
         InterfaceMask::NONE,
     )
     .expect("driver");
-    drv.set_ca_client(client.clone(), tokio::runtime::Handle::current());
     let xml = format!(
         "<Attributes><Attribute name=\"Log\" type=\"EPICS_PV\" source=\"{LOG_PV}\"/>\
          <Attribute name=\"Alarm\" type=\"EPICS_PV\" source=\"{ALARM_PV}\"/></Attributes>"

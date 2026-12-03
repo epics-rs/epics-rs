@@ -265,7 +265,9 @@ impl PvList {
                     .await
                     {
                         Ok(ip) => ip,
-                        Err(e) => std::panic::resume_unwind(e.into_panic()),
+                        Err(e) => {
+                            epics_base_rs::runtime::background::facility::resume(e.into_panic())
+                        }
                     };
                     match ip {
                         Some(ip) => from_hosts.push(ip.to_string()),

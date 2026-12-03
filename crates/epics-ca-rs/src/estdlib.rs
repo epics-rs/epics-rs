@@ -239,16 +239,18 @@ mod tests {
     #[test]
     fn env_double_treats_empty_as_unset() {
         let name = "EPICS_RS_ESTDLIB_TEST_EMPTY";
-        unsafe { std::env::set_var(name, "") };
+        if own_process::rerun_with_env(&[(name, None)]) {
+            return;
+        }
         assert_eq!(env_double(name), Err(EnvDoubleError::Unset));
-        unsafe { std::env::set_var(name, "inf") };
+        unsafe { own_process::set_in_own_process(name, "") };
+        assert_eq!(env_double(name), Err(EnvDoubleError::Unset));
+        unsafe { own_process::set_in_own_process(name, "inf") };
         assert_eq!(env_double(name), Ok(f64::INFINITY));
-        unsafe { std::env::set_var(name, "1e400") };
+        unsafe { own_process::set_in_own_process(name, "1e400") };
         assert_eq!(
             env_double(name),
             Err(EnvDoubleError::Invalid(ParseDoubleError::Overflow))
         );
-        unsafe { std::env::remove_var(name) };
-        assert_eq!(env_double(name), Err(EnvDoubleError::Unset));
     }
 }

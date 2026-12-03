@@ -38,6 +38,9 @@ async fn booted(files: &[(&str, &str)], line: &str) -> (f64, tempfile::TempDir) 
 /// C opens the name it was given; no `.sav` is added.
 #[epics_macros_rs::epics_test]
 async fn the_file_is_the_name_given() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (value, _dir) = booted(
         &[("s", "# h\nA 5\n<END>\n"), ("s.sav", "# h\nA 6\n<END>\n")],
         "set_pass1_restoreFile(\"s\")",
@@ -53,6 +56,9 @@ const TORN: &str = "# save/restore V5.10\nA 6\n";
 /// `<file>_RBAD_<date>`; the `.savB` is read (dbrestore.c:1252-1256).
 #[epics_macros_rs::epics_test]
 async fn a_bad_sav_falls_back_to_the_savb() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (value, dir) = booted(
         &[("s.sav", TORN), ("s.savB", GOOD)],
         "set_pass1_restoreFile(\"s.sav\")",
@@ -70,6 +76,9 @@ async fn a_bad_sav_falls_back_to_the_savb() {
 /// Then the sequence files (:1258-1305).
 #[epics_macros_rs::epics_test]
 async fn a_bad_savb_falls_back_to_a_sequence_file() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (value, _dir) = booted(
         &[("s.sav", TORN), ("s.savB", TORN), ("s.sav1", GOOD)],
         "set_pass1_restoreFile(\"s.sav\")",
@@ -131,6 +140,9 @@ fn boot_backups(dir: &std::path::Path, stem: &str) -> Vec<std::path::PathBuf> {
 /// A restored file is copied to `<file>_<date>` (dbrestore.c:1031-1051).
 #[epics_macros_rs::epics_test]
 async fn a_restore_writes_a_boot_backup() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_, dir) = booted(&[("s.sav", GOOD)], "set_pass1_restoreFile(\"s.sav\")").await;
     let backups = boot_backups(dir.path(), "s.sav");
     assert_eq!(backups.len(), 1, "{:?}", std::fs::read_dir(dir.path()));
@@ -140,6 +152,9 @@ async fn a_restore_writes_a_boot_backup() {
 /// "don't write boot-time backups for files specified with full path" (:1028).
 #[epics_macros_rs::epics_test]
 async fn an_absolute_name_gets_no_boot_backup() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let other = tempfile::tempdir().unwrap();
     let sav = other.path().join("s.sav");
     std::fs::write(&sav, GOOD).unwrap();
@@ -191,6 +206,9 @@ async fn a_boot_backup_that_cannot_be_written_warns() {
 /// :857-866).
 #[epics_macros_rs::epics_test]
 async fn the_restore_file_macros_expand_each_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (value, _dir) = booted(
         &[("s.sav", "# h\n$(P) 5\n<END>\n")],
         "set_pass1_restoreFile(\"s.sav\", \"P=A\")",

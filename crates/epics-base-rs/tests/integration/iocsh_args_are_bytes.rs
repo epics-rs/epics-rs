@@ -33,6 +33,9 @@ fn run(db: &Arc<PvDatabase>, dir: &std::path::Path, line: &[u8]) -> Vec<u8> {
 
 #[epics_macros_rs::epics_test]
 async fn a_latin1_argument_reaches_the_command_as_its_bytes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("nb.db"),

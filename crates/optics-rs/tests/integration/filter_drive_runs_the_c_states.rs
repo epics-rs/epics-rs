@@ -116,6 +116,9 @@ async fn string_of(ioc: &PvDatabase, pv: &str) -> String {
 /// the init puts set is cleared.
 #[epics_base_rs::epics_test]
 async fn boot_publishes_the_count_and_clears_busy() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(2).await;
     assert_eq!(f64_of(&f.ioc, "F:f:NumFilters").await, 2.0);
     assert_eq!(f64_of(&f.ioc, "F:f:Status").await, 0.0);
@@ -126,6 +129,9 @@ async fn boot_publishes_the_count_and_clears_busy() {
 /// `sync THICK needRecalc`: a thickness change recomputes that blade.
 #[epics_base_rs::epics_test]
 async fn a_thickness_change_recomputes_the_blade() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(2).await;
     let before = f64_of(&f.ioc, "F:f:Fi1:Transmission").await;
     put(&f.ioc, "F:f:Fi1:Thickness", EpicsValue::Double(400.0)).await;
@@ -139,6 +145,9 @@ async fn a_thickness_change_recomputes_the_blade() {
 /// from the readback, and says so.
 #[epics_base_rs::epics_test]
 async fn an_external_out_change_takes_the_blade_set() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(2).await;
     put(&f.ioc, "F:o2", EpicsValue::String("in".into())).await;
     task::sleep(Duration::from_millis(500)).await;
@@ -155,6 +164,9 @@ async fn an_external_out_change_takes_the_blade_set() {
 /// `update_filters`, whose `changeFlag` clears it.
 #[epics_base_rs::epics_test]
 async fn an_outside_busy_is_cleared_by_update_filters() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(2).await;
     put(&f.ioc, "F:f:Status", EpicsValue::Enum(1)).await;
     task::sleep(Duration::from_millis(500)).await;
@@ -166,6 +178,9 @@ async fn an_outside_busy_is_cleared_by_update_filters() {
 /// fall back to the current transmission (`filterDrive.st:534-625`).
 #[epics_base_rs::epics_test]
 async fn no_enabled_blade_leaves_one_pattern() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(2).await;
     assert!(f64_of(&f.ioc, "F:f:TransmissionDown").await < 1.0);
     for pv in ["F:f:Fi1:Enable", "F:f:Fi2:Enable"] {
@@ -190,6 +205,9 @@ async fn no_enabled_blade_leaves_one_pattern() {
 /// CP link has the new output, and the stale `OUTGET` is put back to `Set`.
 #[epics_base_rs::epics_test]
 async fn locked_and_disabled_blades_shape_the_patterns() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(3).await;
     for (pv, v) in [
         ("F:o1", EpicsValue::String("in".into())),
@@ -217,6 +235,9 @@ async fn locked_and_disabled_blades_shape_the_patterns() {
 /// C defect fixed: C read and printed `fltrsIn[-1]` there.
 #[epics_base_rs::epics_test]
 async fn an_unfound_current_pattern_selects_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(2).await;
     for (pv, v) in [
         ("F:f:Debug", EpicsValue::Double(1.0)),
@@ -242,6 +263,9 @@ async fn an_unfound_current_pattern_selects_nothing() {
 /// in was the lowest, and put them in.
 #[epics_base_rs::epics_test]
 async fn no_pattern_below_one_keeps_the_current_one() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(2).await;
     for (pv, v) in [
         ("F:f:TransmissionSetpoint", 0.0001),
@@ -266,6 +290,9 @@ async fn no_pattern_below_one_keeps_the_current_one() {
 /// `0`, and refused every mask but 0.
 #[epics_base_rs::epics_test]
 async fn a_mask_with_32_blades_takes_its_blades() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(32).await;
     for i in 17..=32 {
         put(&f.ioc, &format!("F:f:Fi{i}:Enable"), EpicsValue::Enum(0)).await;
@@ -291,6 +318,9 @@ async fn a_mask_with_32_blades_takes_its_blades() {
 /// C defect fixed: C assigned `THICK[32]`..`OUTGET[32]`, past the arrays.
 #[epics_base_rs::epics_test]
 async fn num_filters_past_max_filters_runs_32_blades() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(33).await;
     assert_eq!(f64_of(&f.ioc, "F:f:NumFilters").await, 32.0);
     assert_eq!(f64_of(&f.ioc, "F:f:Status").await, 0.0);

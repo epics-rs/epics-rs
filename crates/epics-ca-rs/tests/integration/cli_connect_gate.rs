@@ -42,7 +42,7 @@ async fn server_with_ai(pv: &'static str, val: f64) -> u16 {
 /// addressing purely from the environment, so nothing in this process is
 /// mutated.
 async fn run_tool(bin: &str, port: u16, args: &[&str]) -> std::process::Output {
-    Command::new(bin)
+    Command::from(own_process::command(bin))
         .args(args)
         .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"))
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")

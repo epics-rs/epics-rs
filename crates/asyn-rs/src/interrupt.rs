@@ -5,6 +5,7 @@
 // `build.rs` began deriving `tokio_backend`; nothing here builds a CA
 // server, and the reactor these obtain comes from `#[tokio::test]`
 // itself, which the backend does not remove.
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::SystemTime;
@@ -749,27 +750,161 @@ struct SyncCallback {
     id: ClientId,
     filter: InterruptFilter,
     callback: Box<dyn Fn(&InterruptValue) + Send + Sync>,
-    active: AtomicBool,
+    /// [`CLOSED`], and the calls in progress on every thread.
+    calls: AtomicU64,
+    /// Held by a drop around its wait, and by a call ending after it.
+    closing: parking_lot::Mutex<()>,
+    /// A call ended after the drop.
+    ended: parking_lot::Condvar,
 }
 
-/// RAII handle for a synchronous interrupt callback. Dropping it deactivates
-/// the callback and removes it from the shared list (mirrors
-/// [`InterruptSubscription`]).
+/// For good: the subscription was dropped or closed. The bits below count
+/// calls.
+const CLOSED: u64 = 1 << 63;
+
+thread_local! {
+    /// The innermost sync callback call on this thread.
+    static CALL: Cell<*const Call> = const { Cell::new(std::ptr::null()) };
+}
+
+/// A sync callback call in progress, linked to the one it runs inside.
+struct Call {
+    callback: *const SyncCallback,
+    outer: *const Call,
+}
+
+impl SyncCallback {
+    fn is_open(&self) -> bool {
+        self.calls.load(Ordering::Relaxed) & CLOSED == 0
+    }
+
+    /// Calls the callback if `admit` lets it, unless its subscription was
+    /// dropped: C `interruptStart`/`interruptEnd` around the walk
+    /// (asynManager.c:2636-2671).
+    fn call(&self, value: &InterruptValue, admit: &mut impl FnMut() -> bool) {
+        if self.calls.fetch_add(1, Ordering::Relaxed) & CLOSED != 0 {
+            self.end();
+            return;
+        }
+        let call = Call {
+            callback: self,
+            outer: CALL.get(),
+        };
+        CALL.set(&call);
+        let _running = Running {
+            callback: self,
+            outer: call.outer,
+        };
+        if admit() {
+            (self.callback)(value);
+        }
+    }
+
+    fn end(&self) {
+        // Tested on what is left: this call's own count keeps the borrow out
+        // of CLOSED.
+        if self.calls.fetch_sub(1, Ordering::Release).wrapping_sub(1) & CLOSED != 0 {
+            self.wake();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wake(&self) {
+        drop(self.closing.lock());
+        self.ended.notify_all();
+    }
+}
+
+/// Ends a call [`CALL`] was set to, panics included.
+struct Running<'a> {
+    callback: &'a SyncCallback,
+    /// What [`CALL`] was before.
+    outer: *const Call,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        CALL.set(self.outer);
+        self.callback.end();
+    }
+}
+
+/// RAII handle for a synchronous interrupt callback. Dropping it ends the
+/// callback as C `removeInterruptUser` does (asynManager.c:2616-2625): no
+/// call starts after it, and it returns once every call in progress on
+/// another thread has. Calls on its own thread are the dropper's own and
+/// run on, where C deadlocks.
 pub struct SyncCallbackSubscription {
     callback: Arc<SyncCallback>,
     state: Arc<InterruptSharedState>,
 }
 
+impl SyncCallbackSubscription {
+    /// Ends the callback as dropping it does, but without the wait: a call in
+    /// progress on another thread runs to its end after this returns. For a
+    /// holder that ends it under a lock its callback takes, where the wait
+    /// deadlocks as C's does.
+    pub fn close(self) {
+        self.shut();
+    }
+
+    /// Ends the callback as dropping it does, but hands the wait back: for a
+    /// holder that ends it under a lock its callback takes, which drops the
+    /// [`SyncCallbackEnding`] once it has let that lock go.
+    pub fn end(self) -> SyncCallbackEnding {
+        self.shut();
+        SyncCallbackEnding(self.callback.clone())
+    }
+
+    /// Starts no call after it and takes the callback off the list; false if
+    /// [`Self::close`] or [`Self::end`] already did.
+    fn shut(&self) -> bool {
+        if self.callback.calls.fetch_or(CLOSED, Ordering::Relaxed) & CLOSED != 0 {
+            return false;
+        }
+        let mut list = self.state.sync_callbacks.lock();
+        let kept: Arc<[Arc<SyncCallback>]> = list.iter().filter(|c| c.is_open()).cloned().collect();
+        *list = kept;
+        true
+    }
+}
+
 impl Drop for SyncCallbackSubscription {
     fn drop(&mut self) {
-        self.callback.active.store(false, Ordering::Release);
-        let mut list = self.state.sync_callbacks.lock();
-        let kept: Arc<[Arc<SyncCallback>]> = list
-            .iter()
-            .filter(|c| c.active.load(Ordering::Relaxed))
-            .cloned()
-            .collect();
-        *list = kept;
+        if self.shut() {
+            self.callback.wait_out();
+        }
+    }
+}
+
+/// The calls in progress of a callback [`SyncCallbackSubscription::end`]
+/// ended: dropping it returns once every one on another thread has.
+#[must_use = "dropping it waits out the calls in progress"]
+pub struct SyncCallbackEnding(Arc<SyncCallback>);
+
+impl Drop for SyncCallbackEnding {
+    fn drop(&mut self) {
+        self.0.wait_out();
+    }
+}
+
+impl SyncCallback {
+    /// Returns once the closed callback's calls in progress have ended, but
+    /// for those on this thread, which are the caller's own.
+    fn wait_out(&self) {
+        let mut own = 0;
+        let mut call = CALL.get();
+        // SAFETY: each `Call` on the chain is a frame of this thread's stack
+        // that unlinks itself before it goes (`Running`).
+        while let Some(c) = unsafe { call.as_ref() } {
+            own += u64::from(std::ptr::eq(c.callback, self));
+            call = c.outer;
+        }
+        let mut closing = self.closing.lock();
+        while self.calls.load(Ordering::Acquire) & !CLOSED > own {
+            self.ended.wait(&mut closing);
+        }
     }
 }
 
@@ -1051,7 +1186,8 @@ impl InterruptManager {
     /// channel. This is the faithful analogue of C `registerInterruptUser`
     /// (asynPortDriver.cpp), required where the consumer must observe every
     /// sample (e.g. `interruptCallbackAverage`'s `sum += value`). Returns an
-    /// RAII [`SyncCallbackSubscription`]; dropping it unregisters the callback.
+    /// RAII [`SyncCallbackSubscription`]; dropping it unregisters the callback
+    /// and waits out a call in progress on another thread.
     /// The callback must be cheap (it runs on the port-actor thread) and must
     /// not call back into the interrupt system.
     pub fn register_sync_callback<F>(
@@ -1067,7 +1203,9 @@ impl InterruptManager {
             id: self.next_client_id(),
             filter,
             callback: Box::new(callback),
-            active: AtomicBool::new(true),
+            calls: AtomicU64::new(0),
+            closing: parking_lot::Mutex::new(()),
+            ended: parking_lot::Condvar::new(),
         });
         {
             let mut list = self.state.sync_callbacks.lock();
@@ -1146,11 +1284,8 @@ impl InterruptManager {
         // a record's hold: nothing here may allocate.
         let sync_cbs = self.state.sync_callbacks.lock().clone();
         for cb in sync_cbs.iter() {
-            if !cb.active.load(Ordering::Relaxed) {
-                continue;
-            }
-            if pass(Some(cb.id), &cb.filter, &value) && admit() {
-                (cb.callback)(&value);
+            if pass(Some(cb.id), &cb.filter, &value) {
+                cb.call(&value, &mut admit);
             }
         }
 
@@ -1303,7 +1438,7 @@ impl InterruptManager {
                 .sync_callbacks
                 .lock()
                 .iter()
-                .any(|c| c.active.load(Ordering::Relaxed) && c.filter.accepts(reason, addr, iface))
+                .any(|c| c.is_open() && c.filter.accepts(reason, addr, iface))
     }
 
     /// The distinct `(reason, addr)` pairs of every active record binding —
@@ -1346,7 +1481,7 @@ impl InterruptManager {
         let sync_pairs: Vec<(usize, i32)> = {
             let g = self.state.sync_callbacks.lock();
             g.iter()
-                .filter(|c| c.active.load(Ordering::Relaxed))
+                .filter(|c| c.is_open())
                 .filter_map(|c| concrete(&c.filter))
                 .collect()
         };
@@ -1381,7 +1516,7 @@ impl InterruptManager {
         out.extend(
             sync_cbs
                 .iter()
-                .filter(|c| c.active.load(Ordering::Relaxed))
+                .filter(|c| c.is_open())
                 .filter_map(|c| client(c.id, &c.filter)),
         );
         out.sort_by_key(|c| c.id);

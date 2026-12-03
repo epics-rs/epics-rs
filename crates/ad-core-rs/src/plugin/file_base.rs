@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::attributes::{NDAttribute, NDAttributeList};
+use crate::driver::ndarray_driver::os_path;
 use crate::error::{ADError, ADResult};
 use crate::finalize::Finalize;
 use crate::ndarray::NDArray;
@@ -409,7 +410,7 @@ pub enum FlushStep<'a> {
         /// (asynNDArrayDriver.cpp:203-219), and FullFileName with the first
         /// post after it was (NDPluginFile.cpp:51, :280, :321).
         file_number: i32,
-        full_file_name: Option<&'a str>,
+        full_file_name: Option<&'a [u8]>,
         file_path_exists: Option<bool>,
     },
 }
@@ -428,13 +429,16 @@ pub enum FrameStatus<'a> {
 }
 
 /// File path/name management and capture buffering for file plugins.
+///
+/// Paths, names and the template are the bytes C's `char *` holds, as the
+/// driver's are.
 pub struct NDPluginFileBase {
-    pub file_path: String,
-    pub file_name: String,
+    pub file_path: Vec<u8>,
+    pub file_name: Vec<u8>,
     pub file_number: i32,
-    pub file_template: String,
+    pub file_template: Vec<u8>,
     pub auto_increment: bool,
-    pub temp_suffix: String,
+    pub temp_suffix: Vec<u8>,
     pub create_dir: i32,
     pub lazy_open: bool,
     pub delete_driver_file: bool,
@@ -443,7 +447,7 @@ pub struct NDPluginFileBase {
     num_captured: usize,
     is_open: bool,
     mode: NDFileMode,
-    full_file_name: String,
+    full_file_name: Vec<u8>,
     /// `full_file_name` was made by an open and is not posted yet.
     name_unposted: bool,
     /// `NDFilePathExists` as the last `checkPath` left it; `None` until a
@@ -475,12 +479,12 @@ impl InitFrame {
 impl NDPluginFileBase {
     pub fn new() -> Self {
         Self {
-            file_path: String::new(),
-            file_name: String::new(),
+            file_path: Vec::new(),
+            file_name: Vec::new(),
             file_number: 0,
-            file_template: String::new(),
+            file_template: Vec::new(),
             auto_increment: false,
-            temp_suffix: String::new(),
+            temp_suffix: Vec::new(),
             create_dir: 0,
             lazy_open: false,
             delete_driver_file: false,
@@ -489,7 +493,7 @@ impl NDPluginFileBase {
             num_captured: 0,
             is_open: false,
             mode: NDFileMode::Single,
-            full_file_name: String::new(),
+            full_file_name: Vec::new(),
             name_unposted: false,
             file_path_exists: None,
             init_frame: None,
@@ -501,12 +505,12 @@ impl NDPluginFileBase {
     /// Mimics C `epicsSnprintf(buf, ..., template, filePath, fileName, fileNumber)`.
     /// Template uses printf-style: first `%s` → filePath, second `%s` → fileName,
     /// `%d` (with optional width/precision like `%3.3d`) → fileNumber.
-    pub fn create_file_name(&self) -> String {
-        let mut result = String::new();
-        let mut chars = self.file_template.chars().peekable();
+    pub fn create_file_name(&self) -> Vec<u8> {
+        let mut result = Vec::new();
+        let mut chars = self.file_template.iter().copied().peekable();
         let mut s_count = 0;
         while let Some(c) = chars.next() {
-            if c == '%' {
+            if c == b'%' {
                 // Collect printf flags and the width/precision spec:
                 // optional `-` (left-justify) / `0` (zero-pad) flags,
                 // digits (width), `.digits` (precision). C++ uses real
@@ -515,11 +519,11 @@ impl NDPluginFileBase {
                 let mut zero_pad = false;
                 loop {
                     match chars.peek() {
-                        Some('-') => {
+                        Some(b'-') => {
                             left_justify = true;
                             chars.next();
                         }
-                        Some('0') => {
+                        Some(b'0') => {
                             zero_pad = true;
                             chars.next();
                         }
@@ -528,8 +532,8 @@ impl NDPluginFileBase {
                 }
                 let mut spec = String::new();
                 while let Some(&nc) = chars.peek() {
-                    if nc.is_ascii_digit() || nc == '.' {
-                        spec.push(nc);
+                    if nc.is_ascii_digit() || nc == b'.' {
+                        spec.push(char::from(nc));
                         chars.next();
                     } else {
                         break;
@@ -537,16 +541,16 @@ impl NDPluginFileBase {
                 }
                 match chars.next() {
                     // `%%` → literal percent.
-                    Some('%') if spec.is_empty() && !left_justify => result.push('%'),
-                    Some('s') => {
+                    Some(b'%') if spec.is_empty() && !left_justify => result.push(b'%'),
+                    Some(b's') => {
                         s_count += 1;
                         match s_count {
-                            1 => result.push_str(&self.file_path),
-                            2 => result.push_str(&self.file_name),
+                            1 => result.extend_from_slice(&self.file_path),
+                            2 => result.extend_from_slice(&self.file_name),
                             _ => {}
                         }
                     }
-                    Some('d') => {
+                    Some(b'd') => {
                         // `width.precision`: precision = minimum digits
                         // (zero-pad), width = minimum field width
                         // (space-pad unless precision provided).
@@ -563,36 +567,34 @@ impl NDPluginFileBase {
                         // zero-pads (ignored when left-justified or when an
                         // explicit precision is given, per C printf).
                         if digits.len() >= width {
-                            result.push_str(&digits);
+                            result.extend_from_slice(digits.as_bytes());
                         } else if zero_pad && !left_justify && precision == 0 {
-                            result.push_str(&format!(
-                                "{:0>width$}",
-                                self.file_number,
-                                width = width
-                            ));
+                            result.extend_from_slice(
+                                format!("{:0>width$}", self.file_number, width = width).as_bytes(),
+                            );
                         } else {
                             let pad = " ".repeat(width - digits.len());
                             if left_justify {
-                                result.push_str(&digits);
-                                result.push_str(&pad);
+                                result.extend_from_slice(digits.as_bytes());
+                                result.extend_from_slice(pad.as_bytes());
                             } else {
-                                result.push_str(&pad);
-                                result.push_str(&digits);
+                                result.extend_from_slice(pad.as_bytes());
+                                result.extend_from_slice(digits.as_bytes());
                             }
                         }
                     }
                     Some(other) => {
-                        result.push('%');
+                        result.push(b'%');
                         if left_justify {
-                            result.push('-');
+                            result.push(b'-');
                         }
                         if zero_pad {
-                            result.push('0');
+                            result.push(b'0');
                         }
-                        result.push_str(&spec);
+                        result.extend_from_slice(spec.as_bytes());
                         result.push(other);
                     }
-                    None => result.push('%'),
+                    None => result.push(b'%'),
                 }
             } else {
                 result.push(c);
@@ -606,13 +608,14 @@ impl NDPluginFileBase {
         if self.temp_suffix.is_empty() {
             None
         } else {
-            let name = self.create_file_name();
-            Some(PathBuf::from(format!("{}{}", name, self.temp_suffix)))
+            let mut name = self.create_file_name();
+            name.extend_from_slice(&self.temp_suffix);
+            Some(os_path(&name).into_owned())
         }
     }
 
     /// `NDFullFileName`: the name the last open made.
-    pub fn full_file_name(&self) -> &str {
+    pub fn full_file_name(&self) -> &[u8] {
         &self.full_file_name
     }
 
@@ -624,22 +627,22 @@ impl NDPluginFileBase {
     }
 
     /// The name an open made that is not posted yet.
-    pub(crate) fn unposted_name(&self) -> Option<&str> {
-        self.name_unposted.then_some(self.full_file_name.as_str())
+    pub(crate) fn unposted_name(&self) -> Option<&[u8]> {
+        self.name_unposted.then_some(self.full_file_name.as_slice())
     }
 
     /// The name an open made, once: C sets NDFullFileName only where it
     /// names a file (NDPluginFile.cpp:52, :157), so it is posted once per
     /// open, not with every frame written into it.
-    pub(crate) fn post_name(&mut self) -> Option<&str> {
-        std::mem::take(&mut self.name_unposted).then_some(self.full_file_name.as_str())
+    pub(crate) fn post_name(&mut self) -> Option<&[u8]> {
+        std::mem::take(&mut self.name_unposted).then_some(self.full_file_name.as_slice())
     }
 
     /// Store a FilePath write. The port's `writeOctet` has just checked it
     /// (asynNDArrayDriver.cpp:529-536); checking again here keeps
     /// `file_path_exists` the port's FilePathExists.
-    pub(crate) fn set_file_path(&mut self, path: &str) {
-        self.file_path = path.to_owned();
+    pub(crate) fn set_file_path(&mut self, path: &[u8]) {
+        self.file_path = path.to_vec();
         self.check_path();
     }
 
@@ -647,7 +650,7 @@ impl NDPluginFileBase {
     /// it and record whether the directory exists.
     fn check_path(&mut self) {
         if !self.file_path.is_empty() {
-            let exists = crate::driver::ndarray_driver::check_path_str(&mut self.file_path);
+            let exists = crate::driver::ndarray_driver::check_path_bytes(&mut self.file_path);
             self.file_path_exists = Some(exists);
         }
     }
@@ -659,7 +662,7 @@ impl NDPluginFileBase {
     /// C `createFileName` at an open (asynNDArrayDriver.cpp:192-219): the
     /// path is checked, the name is made and AutoIncrement moves FileNumber
     /// past it there, whether or not the open then succeeds.
-    pub fn open_file_name(&mut self) -> String {
+    pub fn open_file_name(&mut self) -> Vec<u8> {
         self.check_path();
         self.full_file_name = self.create_file_name();
         self.name_unposted = true;
@@ -675,7 +678,7 @@ impl NDPluginFileBase {
     /// but in practice create_dir_all handles any depth).
     pub fn ensure_directory(&self) -> ADResult<()> {
         if self.create_dir != 0 && !self.file_path.is_empty() {
-            std::fs::create_dir_all(&self.file_path)?;
+            std::fs::create_dir_all(os_path(&self.file_path))?;
         }
         Ok(())
     }
@@ -686,12 +689,13 @@ impl NDPluginFileBase {
     /// `isFrameValid` (NDPluginFile.cpp:64).
     fn write_path(&mut self, opening: &NDArray) -> (PathBuf, Option<PathBuf>) {
         self.register_init_frame(Some(opening));
-        let final_path = PathBuf::from(self.open_file_name());
+        let mut name = self.open_file_name();
+        let final_path = os_path(&name).into_owned();
         if self.temp_suffix.is_empty() {
             (final_path, None)
         } else {
-            let temp = PathBuf::from(format!("{}{}", final_path.display(), self.temp_suffix));
-            (temp, Some(final_path))
+            name.extend_from_slice(&self.temp_suffix);
+            (os_path(&name).into_owned(), Some(final_path))
         }
     }
 
@@ -947,7 +951,7 @@ impl NDPluginFileBase {
             |elapsed,
              status: FrameStatus<'_>,
              handed_on: Option<&Arc<NDArray>>,
-             (file_number, name, exists): (i32, Option<&str>, Option<bool>)| {
+             (file_number, name, exists): (i32, Option<&[u8]>, Option<bool>)| {
                 left = left.saturating_sub(1);
                 posted(FlushStep::Frame {
                     num_captured: left,
@@ -967,7 +971,7 @@ impl NDPluginFileBase {
             // Left unposted until a frame's post carries it: the writer's
             // attributes read it first, and a failed open posts it at the
             // callback's end.
-            let mut name = lock.base().unposted_name().map(str::to_owned);
+            let mut name = lock.base().unposted_name().map(<[u8]>::to_vec);
             let mut frame_failed = false;
             let written = lock.io(|w| {
                 write_one_file(
@@ -1101,10 +1105,11 @@ impl NDPluginFileBase {
         // C renames the name the open made, NDFullFileName (:96-117).
         let final_name = base.full_file_name.clone();
         let temp_name =
-            (!base.temp_suffix.is_empty()).then(|| format!("{}{}", final_name, base.temp_suffix));
-        let rename = temp_name
+            (!base.temp_suffix.is_empty()).then(|| [&final_name[..], &base.temp_suffix].concat());
+        let paths = temp_name
             .as_deref()
-            .map(|t| (Path::new(t), Path::new(&final_name)));
+            .map(|t| (os_path(t), os_path(&final_name)));
+        let rename = paths.as_ref().map(|(t, f)| (&**t, &**f));
         lock.io(|w| close_file_base(w, rename))
     }
 
@@ -1383,7 +1388,7 @@ mod tests {
         fb.file_path = "/data/".into();
         fb.file_name = "img_".into();
         fb.file_number = 42;
-        assert_eq!(fb.create_file_name(), "");
+        assert_eq!(fb.create_file_name(), b"");
     }
 
     #[test]
@@ -1393,7 +1398,7 @@ mod tests {
         fb.file_name = "img_".into();
         fb.file_number = 5;
         fb.file_template = "%s%s%d.tif".into();
-        assert_eq!(fb.create_file_name(), "/data/img_5.tif");
+        assert_eq!(fb.create_file_name(), b"/data/img_5.tif");
     }
 
     #[test]
@@ -1405,23 +1410,23 @@ mod tests {
         fb.file_number = 7;
 
         fb.file_template = "%s%s_%3.3d.dat".into();
-        assert_eq!(fb.create_file_name(), "/d/f_007.dat");
+        assert_eq!(fb.create_file_name(), b"/d/f_007.dat");
 
         // Width-only → space pad, right-justified.
         fb.file_template = "%s%s_%5d".into();
-        assert_eq!(fb.create_file_name(), "/d/f_    7");
+        assert_eq!(fb.create_file_name(), b"/d/f_    7");
 
         // Left-justify.
         fb.file_template = "%s%s_%-5d".into();
-        assert_eq!(fb.create_file_name(), "/d/f_7    ");
+        assert_eq!(fb.create_file_name(), b"/d/f_7    ");
 
         // Zero-pad flag.
         fb.file_template = "%s%s_%05d".into();
-        assert_eq!(fb.create_file_name(), "/d/f_00007");
+        assert_eq!(fb.create_file_name(), b"/d/f_00007");
 
         // Literal percent.
         fb.file_template = "%s%s_%d%%".into();
-        assert_eq!(fb.create_file_name(), "/d/f_7%");
+        assert_eq!(fb.create_file_name(), b"/d/f_7%");
     }
 
     #[test]
@@ -1460,7 +1465,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fb-tmp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut fb = NDPluginFileBase::new();
-        fb.file_path = format!("{}/", dir.display());
+        fb.file_path = format!("{}/", dir.display()).into();
         fb.file_name = "s".into();
         fb.file_template = "%s%s_%d.h5".into();
         fb.file_number = 3;
@@ -1512,7 +1517,7 @@ mod tests {
             (NDFileMode::Single, "s_1.h5"),
         ] {
             let mut fb = NDPluginFileBase::new();
-            fb.file_path = format!("{}/", dir.display());
+            fb.file_path = format!("{}/", dir.display()).into();
             fb.file_name = "s".into();
             fb.file_template = "%s%s_%d.h5".into();
             fb.file_number = if mode == NDFileMode::Stream { 0 } else { 1 };
@@ -1560,8 +1565,8 @@ mod tests {
 
     fn capture_deleting(tag: &str, num_capture: i32) -> NDPluginFileBase {
         let mut fb = NDPluginFileBase::new();
-        fb.file_path = format!("{}/", std::env::temp_dir().display());
-        fb.file_name = format!("{tag}_");
+        fb.file_path = format!("{}/", std::env::temp_dir().display()).into();
+        fb.file_name = format!("{tag}_").into();
         fb.delete_driver_file = true;
         fb.set_mode(NDFileMode::Capture);
         fb.set_num_capture(num_capture);

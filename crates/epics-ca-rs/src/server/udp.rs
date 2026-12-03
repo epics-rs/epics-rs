@@ -757,7 +757,7 @@ pub(crate) struct SearchReplyBatch {
     send_buf: Vec<u8>,
     /// The minor and `m_cid` of this batch's last VERSION, unsupported ones
     /// included: C `udp_version_action` stores both before refusing
-    /// (`camessage.c:2150-2161`), and the flush keeps the header, echoing
+    /// (`camessage.c:2096-2107`), and the flush keeps the header, echoing
     /// the `m_cid`, only for a CA_V411 minor. C also resets them per
     /// datagram, before flushing the old peer's batch (`cast_server.c:197-212`),
     /// so a batch ending in a VERSION-less datagram or flushed by another
@@ -862,7 +862,7 @@ pub(crate) async fn parse_search_datagram(
     let mut minor = 0;
     let mut offset = 0;
     loop {
-        // `camessage` (`camessage.c:2441-2537`) in its order. Every refusal
+        // `camessage` (`camessage.c:2389-2532`) in its order. Every refusal
         // ends the datagram silently; an unfinished message ends it with the
         // partial line.
         let left = input.len() - offset;
@@ -877,7 +877,7 @@ pub(crate) async fn parse_search_datagram(
             log_partial_datagram(lookup_src, left);
             return;
         };
-        // The UDP half of `camessage.c:2432-2449`: until this datagram's
+        // The UDP half of `camessage.c:2427-2446`: until this datagram's
         // VERSION, its client is too old to answer.
         if hdr.cmmd != CA_PROTO_VERSION && minor < CA_MINIMUM_SUPPORTED_VERSION {
             return;
@@ -956,7 +956,7 @@ pub(crate) async fn parse_search_datagram(
             if !crate::protocol::declares_supported_version(&hdr) {
                 break;
             }
-            // C `search_reply_udp` (rsrv/camessage.c:2210-2214) rejects
+            // C `search_reply_udp` (rsrv/camessage.c:2159-2163) rejects
             // SEARCH whose `m_postsize <= 1` with `log_header` ("empty PV
             // name in UDP search request?") and returns RSRV_OK. The
             // null-terminator alone is 1 byte; a usable PV name
@@ -1429,7 +1429,7 @@ mod per_datagram_minor_tests {
     /// `cast_server.c:197` resets the version before each datagram, so a
     /// VERSION-less SEARCH drained into the batch behind its own source's
     /// VERSION datagram is still unidentified and dropped
-    /// (`camessage.c:2432-2449`).
+    /// (`camessage.c:2427-2446`).
     #[test]
     fn a_drained_datagram_does_not_inherit_the_last_version() {
         let db = PvDatabase::new();
@@ -1743,6 +1743,9 @@ mod responder_bind_tests {
     #[cfg(unix)]
     #[test]
     fn a_stranger_on_a_later_interface_restarts_an_ephemeral_set() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let later = Ipv4Addr::new(127, 0, 0, 4);
         let mut held = Vec::new();
         let mut theirs = std::collections::HashSet::new();
@@ -1854,6 +1857,9 @@ mod responder_bind_tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_udp_name_server_is_listed_by_the_task_watchdog() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         fn table() -> String {
             let out = std::cell::RefCell::new(String::new());
             epics_base_rs::runtime::taskwd::taskwd_show(1, &|line| {

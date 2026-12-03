@@ -155,6 +155,9 @@ pub struct WaveformRecord {
     /// VAL was put before init. A `.db` NORD alone is no data, so the init
     /// rules overwrite it as C's do.
     val_put: bool,
+    /// NORD and BUSY at C `process()`'s entry.
+    entry_nord: i32,
+    entry_busy: i16,
 }
 
 /// Type aliases for documentation / pattern-match clarity. All point
@@ -249,6 +252,8 @@ impl Default for WaveformRecord {
             inp_read_failed: false,
             prebuilt_nord: 0,
             val_put: false,
+            entry_nord: 0,
+            entry_busy: 0,
         }
     }
 }
@@ -807,6 +812,42 @@ impl WaveformRecord {
 /// VAL from DOL each cycle (C `aaoRecord.c::fetchValue`).
 const MENU_OMSL_CLOSED_LOOP: i16 = 1;
 
+impl WaveformRecord {
+    /// C waveform/aai/aao `monitor()` (waveformRecord.c:291-326): MPST/APST
+    /// "Always vs On Change" posting. In Always mode the corresponding bit
+    /// posts every cycle; in On Change mode the array content is hashed
+    /// (`epicsMemHash` over `nord * dbValueSize(ftvl)` native bytes) and the
+    /// bit posts — plus `HASH` is updated and reported changed — only when
+    /// the hash differs from the stored `HASH`. `subArray` has no such
+    /// mechanism and answers `None`.
+    pub fn array_monitor_post(&mut self) -> Option<crate::server::record::ArrayMonitorPost> {
+        if matches!(self.kind, ArrayKind::SubArray) {
+            return None;
+        }
+        let mut post_value = self.mpst == WAVEFORM_POST_ALWAYS;
+        let mut post_archive = self.apst == WAVEFORM_POST_ALWAYS;
+        let mut hash_changed = false;
+        if self.mpst == WAVEFORM_POST_ONCHANGE || self.apst == WAVEFORM_POST_ONCHANGE {
+            let h = epics_mem_hash(&self.array_content_bytes(), 0);
+            if h != self.hash {
+                self.hash = h;
+                hash_changed = true;
+                if self.mpst == WAVEFORM_POST_ONCHANGE {
+                    post_value = true;
+                }
+                if self.apst == WAVEFORM_POST_ONCHANGE {
+                    post_archive = true;
+                }
+            }
+        }
+        Some(crate::server::record::ArrayMonitorPost {
+            post_value,
+            post_archive,
+            hash_changed,
+        })
+    }
+}
+
 /// The members a slot of any of the four kinds names.
 #[derive(Clone, Copy)]
 enum SlotMember {
@@ -1006,10 +1047,61 @@ impl Record for WaveformRecord {
     fn cycle_hooks(&self) -> crate::server::record::CycleHooks {
         crate::server::record::CycleHooks::PRE_INPUT
             .union(crate::server::record::CycleHooks::INPUT_FETCH)
+            .union(crate::server::record::CycleHooks::PROCESS_ENTRY)
     }
 
-    fn has_array_monitor_post(&self) -> bool {
-        !matches!(self.kind, ArrayKind::SubArray)
+    /// C `epicsUInt32 nord = prec->nord;` (`waveformRecord.c:127`,
+    /// `aaiRecord.c:160`, `aaoRecord.c:156`, `subArrayRecord.c:132`), and the
+    /// BUSY the TimeSeries read compares against (`devAsynXXXTimeSeries.h:154`).
+    fn process_entry(&mut self) {
+        self.entry_nord = self.nord;
+        self.entry_busy = self.busy;
+    }
+
+    /// The read's BUSY post (`devAsynXXXTimeSeries.h:154-156`), `process()`'s
+    /// NORD post (`waveformRecord.c:147-148`), then `monitor()`: MPST/APST
+    /// with HASH (`:291-326`) on three kinds, VAL every cycle on subArray
+    /// (`subArrayRecord.c:293-303`).
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::dbd_generated::slots;
+        let (nord, busy, hash) = match self.kind {
+            ArrayKind::Waveform => (
+                slots::waveform::NORD,
+                Some(slots::waveform::BUSY),
+                Some(slots::waveform::HASH),
+            ),
+            ArrayKind::Aai => (slots::aai::NORD, None, Some(slots::aai::HASH)),
+            ArrayKind::Aao => (slots::aao::NORD, None, Some(slots::aao::HASH)),
+            ArrayKind::SubArray => (slots::subArray::NORD, Some(slots::subArray::BUSY), None),
+        };
+        let value_log = EventMask::VALUE | EventMask::LOG;
+        if let Some(busy) = busy
+            && self.busy != self.entry_busy
+        {
+            m.post(busy, value_log);
+        }
+        if self.nord != self.entry_nord {
+            m.post(nord, value_log);
+        }
+        let mut mask = m.alarm_mask();
+        match self.array_monitor_post() {
+            Some(post) => {
+                if post.post_value {
+                    mask |= EventMask::VALUE;
+                }
+                if post.post_archive {
+                    mask |= EventMask::LOG;
+                }
+                if post.hash_changed
+                    && let Some(hash) = hash
+                {
+                    m.post(hash, EventMask::VALUE);
+                }
+            }
+            None => mask |= value_log,
+        }
+        m.post_val(mask);
     }
 
     fn record_type(&self) -> &'static str {
@@ -1239,7 +1331,7 @@ impl Record for WaveformRecord {
     ///
     /// The call is unconditional — no `dbLinkIsConstant` gate — and only the
     /// CONSTANT lset supplies a `loadArray` (`dbConstLink.c:239`; `dbLoadLinkArray`
-    /// returns `S_db_noLSET` otherwise, `dbLink.c:255-264`), so a waveform whose
+    /// returns `S_db_noLSET` otherwise, `dbLink.c:253-262`), so a waveform whose
     /// INP is a real link, or unset, lands in the `else`: NORD = 0. That is why C
     /// serves NORD=0 on a bare `record(waveform,"X"){}` (NELM defaults to 1) while
     /// the identical `aai` serves 1 — `devAaiSoft.c:55` loads only
@@ -1359,53 +1451,6 @@ impl Record for WaveformRecord {
             // menu registry. Only the kinds that carry a sim block answer.
             "SIMM" if self.has_sim_block() => Some(MENU_YES_NO),
             _ => None,
-        }
-    }
-
-    /// C waveform/aai/aao `monitor()` (waveformRecord.c:291-326): MPST/APST
-    /// "Always vs On Change" posting. In Always mode the corresponding bit
-    /// posts every cycle; in On Change mode the array content is hashed
-    /// (`epicsMemHash` over `nord * dbValueSize(ftvl)` native bytes) and the
-    /// bit posts — plus `HASH` is updated and reported changed — only when
-    /// the hash differs from the stored `HASH`. `subArray` has no such
-    /// mechanism, so it (and every non-array record) keeps the default
-    /// `None` and the generic deadband decision.
-    fn array_monitor_post(&mut self) -> Option<crate::server::record::ArrayMonitorPost> {
-        if matches!(self.kind, ArrayKind::SubArray) {
-            return None;
-        }
-        let mut post_value = self.mpst == WAVEFORM_POST_ALWAYS;
-        let mut post_archive = self.apst == WAVEFORM_POST_ALWAYS;
-        let mut hash_changed = false;
-        if self.mpst == WAVEFORM_POST_ONCHANGE || self.apst == WAVEFORM_POST_ONCHANGE {
-            let h = epics_mem_hash(&self.array_content_bytes(), 0);
-            if h != self.hash {
-                self.hash = h;
-                hash_changed = true;
-                if self.mpst == WAVEFORM_POST_ONCHANGE {
-                    post_value = true;
-                }
-                if self.apst == WAVEFORM_POST_ONCHANGE {
-                    post_archive = true;
-                }
-            }
-        }
-        Some(crate::server::record::ArrayMonitorPost {
-            post_value,
-            post_archive,
-            hash_changed,
-        })
-    }
-
-    /// `HASH` is posted by C `monitor()` with a literal `DBE_VALUE` only on
-    /// a hash change (waveformRecord.c:317-319), never through VAL's change
-    /// detection — exclude it from the generic change-detection loop so it
-    /// is neither double-posted nor spuriously posted in Always mode.
-    fn event_posted_fields(&self) -> &'static [&'static str] {
-        if matches!(self.kind, ArrayKind::SubArray) {
-            &[]
-        } else {
-            &["HASH"]
         }
     }
 
@@ -1958,58 +2003,6 @@ impl Record for WaveformRecord {
             return self.inp_read_failed || self.nord <= 0;
         }
         false
-    }
-
-    /// The two auxiliary fields C posts with a LITERAL `DBE_VALUE | DBE_LOG`,
-    /// never with `monitor_mask`.
-    ///
-    /// NORD is the record's own, and it is written the same way in all four
-    /// kinds — `waveformRecord.c:148` (process) and `:213` (`put_array_info`),
-    /// `aaiRecord.c:237`, `aaoRecord.c:242`, `subArrayRecord.c:196`. BUSY is
-    /// the time-series device support's, `devAsynXXXTimeSeries.h:154-156` (asyn
-    /// e2a281e2), and the record posts it nowhere at all.
-    ///
-    /// Without this the framework's default aux mask
-    /// (`alarm_bits | DBE_VALUE | DBE_LOG`) added a `DBE_ALARM` bit on any
-    /// cycle whose alarm moved — the first process of a record always does,
-    /// born-UDF to NO_ALARM — so a `DBE_ALARM`-only subscriber to `.BUSY` woke
-    /// on arming where the C IOC sends it nothing. VAL is deliberately absent:
-    /// its post IS `monitor_mask` (`waveformRecord.c:324`).
-    fn fields_posted_without_alarm_bits(&self) -> &'static [&'static str] {
-        &["NORD", "BUSY"]
-    }
-
-    /// The closed set a process cycle may post, for all four array kinds.
-    ///
-    /// C's posting is enumerable: `waveformRecord.c` has exactly four
-    /// `db_post_events` (NORD `:148` and `:213`, HASH `:319`, VAL `:324`), and
-    /// its aai/aao/subArray twins the same less HASH for subArray. The
-    /// time-series device support adds NORD and BUSY
-    /// (`devAsynXXXTimeSeries.h:150-156`) and nothing else.
-    ///
-    /// Declaring the set is what stops the generic change-detecting walk from
-    /// inventing an event for a field the DEVICE SUPPORT writes silently:
-    /// `devAsynXXXTimeSeries.h:179` resets `pwf->rarm = 0` with no post at
-    /// all, so C's `camonitor .RARM` shows the client's own 1 (from `dbPut`'s
-    /// field tail) and never returns to 0. The port was posting that reset.
-    /// `pwf->udf = 0` on the next line is the same shape; the walk already
-    /// excludes UDF for every record type.
-    ///
-    /// Each kind's set indexes its own table; aai/aao declare no BUSY.
-    /// subArray's BUSY is declared but posted by nothing: waveform's is the
-    /// asyn TimeSeries device's (devAsynXXXTimeSeries.h:156). HASH posts from
-    /// `array_monitor_post` alone and the walk never reads it
-    /// ([`Record::event_posted_fields`]), so no set names it.
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        use crate::server::record::{dbd_generated as t, declared_set};
-        Some(match self.kind {
-            ArrayKind::Waveform => {
-                &const { declared_set(t::WAVEFORM_FIELDS, ["VAL", "NORD", "BUSY"]) }
-            }
-            ArrayKind::Aai => &const { declared_set(t::AAI_FIELDS, ["VAL", "NORD"]) },
-            ArrayKind::Aao => &const { declared_set(t::AAO_FIELDS, ["VAL", "NORD"]) },
-            ArrayKind::SubArray => &const { declared_set(t::SUB_ARRAY_FIELDS, ["VAL", "NORD"]) },
-        })
     }
 
     /// C `devSASoft.c::read_sa` (118-120) runs `subset()` only when the
@@ -2739,7 +2732,6 @@ mod array_kind_tests {
                 }
                 let view = r.monitor_value_view().expect("numeric FTVL lends VAL");
                 assert_eq!(Some(owned(view)), r.get_field("VAL"), "{ty:?}");
-                assert_eq!(r.monitor_deadband_value(), None, "{ty:?}");
             }
         }
         let string = WaveformRecord::new(4, DbFieldType::String);

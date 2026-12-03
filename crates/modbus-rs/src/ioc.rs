@@ -63,7 +63,9 @@ use crate::driver::{
     OctetTransport, TransportFailure,
 };
 use crate::error::{IoStatus, ModbusError, ModbusResult};
-use crate::interpose::{LinkType, MbapAccumulator, TransactionIdCounter};
+use crate::interpose::{
+    LinkRead, LinkType, MbapAccumulator, TransactionIdCounter, closed_before_reply,
+};
 
 /// `drvInfo` used by records that want the port's *default* data type — the C
 /// `MODBUS_DATA_STRING`. Records needing a different type pass the data-type
@@ -368,25 +370,22 @@ impl SyncIoTransport {
     fn frame_from(
         &mut self,
         expected: usize,
-        first: Option<Vec<u8>>,
+        first: Option<LinkRead>,
     ) -> crate::error::ModbusResult<Vec<u8>> {
         let handle = &self.handle;
         let failure = &mut self.failure;
         let mut first = first;
         let mut read_chunk = move |need: usize| match first.take() {
-            Some(buf) => Ok(buf),
+            Some(read) => Ok(read),
             None => rescue(handle.read_octet(0, need), true, failure),
         };
         match self.mbap.as_mut() {
             // Modbus/TCP: one read is a slice of the stream, not a frame.
             Some(acc) => acc.read_frame(expected, read_chunk),
-            None => {
-                let buf = read_chunk(expected)?;
-                if buf.is_empty() {
-                    return Err(ModbusError::Timeout);
-                }
-                Ok(buf)
-            }
+            None => match read_chunk(expected)? {
+                LinkRead::Closed(buf) if buf.is_empty() => Err(closed_before_reply()),
+                LinkRead::Open(buf) | LinkRead::Closed(buf) => Ok(buf),
+            },
         }
     }
 }
@@ -407,7 +406,8 @@ fn rescue(
     read: OctetRead,
     wrote: bool,
     failure: &mut Option<TransportFailure>,
-) -> crate::error::ModbusResult<Vec<u8>> {
+) -> crate::error::ModbusResult<LinkRead> {
+    let closed = read.eom().contains(EomReason::END);
     let (data, status) = read.into_parts();
     match status {
         Err(e) if data.is_empty() => {
@@ -418,7 +418,8 @@ fn rescue(
             });
             Err(from_asyn(e))
         }
-        _ => Ok(data),
+        _ if closed => Ok(LinkRead::Closed(data)),
+        _ => Ok(LinkRead::Open(data)),
     }
 }
 
@@ -524,9 +525,6 @@ impl OctetTransport for SyncIoTransport {
             false,
             &mut self.failure,
         )?;
-        if first.is_empty() {
-            return Err(ModbusError::Timeout);
-        }
         self.frame_from(expected, Some(first))
     }
 }
@@ -2245,22 +2243,19 @@ pub fn modbus_interpose_config_command() -> CommandDef {
 /// back to `DEFAULT_TIMEOUT` (2 s = `READ_TIMEOUT`) when 0/unset; the write
 /// delay is `writeDelayMsec/1000`, zero when 0/unset.
 fn parse_interpose_args(args: &[ArgValue]) -> Result<(String, InterposeSettings), String> {
-    let port = match args.first() {
-        Some(ArgValue::String(s)) => s.to_str()?.to_owned(),
-        _ => return Err("portName required".into()),
+    let port = match sval(args, 0) {
+        Some(s) => s.to_str()?.to_owned(),
+        None => return Err("portName required".into()),
     };
-    let link = match args.get(1) {
-        Some(ArgValue::Int(v)) => {
-            LinkType::from_i32(*v as i32).ok_or_else(|| format!("invalid link type {v}"))?
-        }
-        _ => return Err("linkType required".into()),
-    };
-    let timeout = match args.get(2) {
-        Some(ArgValue::Int(v)) if *v > 0 => Duration::from_millis(*v as u64),
+    let link = ival(args, 1);
+    let link =
+        LinkType::from_i32(link as i32).ok_or_else(|| format!("invalid link type {link}"))?;
+    let timeout = match ival(args, 2) {
+        v if v > 0 => Duration::from_millis(v as u64),
         _ => crate::driver::READ_TIMEOUT,
     };
-    let write_delay = match args.get(3) {
-        Some(ArgValue::Int(v)) if *v > 0 => Duration::from_millis(*v as u64),
+    let write_delay = match ival(args, 3) {
+        v if v > 0 => Duration::from_millis(v as u64),
         _ => Duration::ZERO,
     };
     Ok((
@@ -2346,14 +2341,11 @@ struct ConfigureArgs {
 /// the one argument C resolves before the constructor registers the port
 /// (drvModbusAsyn.cpp:3117-3133), so the one refusal here frees the name.
 fn parse_configure_args(args: &[ArgValue]) -> Result<ConfigureArgs, String> {
-    let s = |i: usize| match &args[i] {
-        ArgValue::String(v) => v.to_str().map(str::to_owned),
-        _ => Err(format!("argument {i} must be a string")),
+    let s = |i: usize| match sval(args, i) {
+        Some(v) => v.to_str().map(str::to_owned),
+        None => Err(format!("argument {i} must be a string")),
     };
-    let n = |i: usize| match &args[i] {
-        ArgValue::Int(v) => Ok(*v as i32),
-        _ => Err(format!("argument {i} must be an integer")),
-    };
+    let n = |i: usize| ival(args, i) as i32;
     let dt_str = s(6)?;
     // drvModbusAsyn.cpp:3120 `atoi`. C hands an index past the table to the
     // constructor unchecked, which later reads `modbusDataTypes[]` out of
@@ -2368,17 +2360,13 @@ fn parse_configure_args(args: &[ArgValue]) -> Result<ConfigureArgs, String> {
     Ok(ConfigureArgs {
         port_name: s(0)?,
         octet_port: s(1)?,
-        slave: n(2)?,
-        function: n(3)?,
-        start_address: n(4)?,
-        length: n(5)?,
+        slave: n(2),
+        function: n(3),
+        start_address: n(4),
+        length: n(5),
         data_type,
-        poll_msec: n(7)?,
-        plc_type: if args.len() > 8 {
-            s(8).unwrap_or_default()
-        } else {
-            String::new()
-        },
+        poll_msec: n(7),
+        plc_type: s(8).unwrap_or_default(),
     })
 }
 
@@ -2590,6 +2578,15 @@ const POLL_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 /// (`epicsThreadSleep(0.1)`, drvModbusAsyn.cpp:1665).
 const INTERRUPT_ACCEPT_RECHECK: Duration = Duration::from_millis(100);
 
+/// How long the poller waits for a period of `secs`, or `None` for C's
+/// block-until-signalled mode.
+///
+/// C's whole rule is `pollDelay_ > 0.0` (drvModbusAsyn.cpp:1631), which zero,
+/// any negative value and NaN all fail.
+fn poll_period(secs: f64) -> Option<Duration> {
+    (secs > 0.0).then(|| epics_base_rs::runtime::time::duration_from_secs(secs))
+}
+
 /// The read-poller task — port of the C `readPoller` thread's loop control
 /// (drvModbusAsyn.cpp:1627-1935). It waits the live poll period, then triggers
 /// one poll cycle by writing the `MODBUS_READ` parameter (C signals
@@ -2602,21 +2599,6 @@ const INTERRUPT_ACCEPT_RECHECK: Duration = Duration::from_millis(100);
 /// alarms the records and a recovered link brings them back with no IOC restart.
 /// The cycle asks for the 1.0 s backoff (`poll_backoff`) once the error is
 /// persistent, exactly as C sleeps before its next `doModbusIO`.
-/// Longest poll period the poller will represent as a `Duration`. Past this
-/// the wait is indistinguishable from block-until-signalled.
-const MAX_POLL_DELAY_SECS: f64 = u32::MAX as f64;
-
-/// How long the poller waits for a period of `secs`, or `None` for C's
-/// block-until-signalled mode.
-///
-/// C's whole rule is `pollDelay_ > 0.0` (drvModbusAsyn.cpp:1631), which zero,
-/// any negative value and NaN all fail. The clamp keeps `from_secs_f64` from
-/// panicking on a `caput POLL_DELAY 1e300`; past that bound a timed wait and
-/// waiting for a signal are the same thing at any real poll rate.
-fn poll_period(secs: f64) -> Option<Duration> {
-    (secs > 0.0).then(|| Duration::from_secs_f64(secs.min(MAX_POLL_DELAY_SECS)))
-}
-
 async fn read_poller(
     handle: asyn_rs::port_handle::PortHandle,
     read_reason: usize,
@@ -3070,6 +3052,74 @@ mod tests {
             err.status(),
             AsynStatus::Timeout,
             "the per-record read must report the timeout too"
+        );
+
+        runtime.shutdown();
+    }
+
+    /// An octet port whose slave has closed the TCP connection: every read
+    /// is the IP port's `recv` of 0, which it reports as a successful read of
+    /// nothing with `ASYN_EOM_END` (drvAsynIPPort.c:869-874).
+    struct ClosedByPeerOctetPort {
+        base: PortDriverBase,
+    }
+
+    impl PortDriver for ClosedByPeerOctetPort {
+        fn base(&self) -> &PortDriverBase {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut PortDriverBase {
+            &mut self.base
+        }
+        fn io_write_octet(&mut self, _user: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {
+            Ok(data.len())
+        }
+        fn io_read_octet(&mut self, _user: &AsynUser, _buf: &mut [u8]) -> OctetReadResult {
+            OctetReadResult::ok(0, EomReason::END)
+        }
+    }
+
+    /// A slave that closes the connection fails C's `writeRead` with
+    /// `asynError` (modbusInterpose.c:346-369 re-reads the closed socket,
+    /// drvAsynIPPort.c:776-784 refuses it), so the records alarm READ/INVALID,
+    /// not TIMEOUT.
+    #[test]
+    fn a_connection_closed_by_the_slave_reaches_the_records_as_an_error() {
+        let (runtime, _jh) = create_port_runtime_unclaimed(
+            ClosedByPeerOctetPort {
+                base: PortDriverBase::new(
+                    "MB_OCTET_CLOSED",
+                    1,
+                    PortFlags::default(),
+                    InterfaceMask::OCTET,
+                    InterfaceMask::NONE,
+                ),
+            },
+            RuntimeConfig::default(),
+        )
+        .expect("port runtime must start");
+        let sync = SyncIOHandle::from_handle(
+            runtime.port_handle().clone(),
+            0,
+            crate::driver::READ_TIMEOUT,
+            InterfaceType::Octet,
+        )
+        .unwrap();
+        let mut driver = test_driver(
+            "MB_CLOSED",
+            test_config(0, 4),
+            LinkType::Tcp,
+            Box::new(SyncIoTransport::new(sync, LinkType::Tcp)),
+        )
+        .expect("a TCP read config must build");
+
+        driver
+            .poll_cycle()
+            .expect("a failed poll is port state, not a cycle error");
+        assert_eq!(
+            driver.io_status,
+            AsynStatus::Error,
+            "a closed connection must reach the records as asynError, not a timeout"
         );
 
         runtime.shutdown();
@@ -4354,7 +4404,7 @@ mod tests {
         assert_eq!(stored(&driver), 0.0002);
         assert_eq!(
             poll_period(stored(&driver)),
-            Some(Duration::from_secs_f64(0.0002)),
+            Some(Duration::from_micros(200)),
             "a sub-millisecond period is still a timed wait, not on-demand"
         );
 
@@ -6640,7 +6690,7 @@ mod tests {
         );
     }
 
-    /// A `RuntimeClient::subscribe` ring on the port sees the offset a
+    /// A `subscribe_async_filtered` ring on the port sees the offset a
     /// record is bound at, read with the port's UINT16, not the record's
     /// INT32_LE.
     #[test]
@@ -7814,6 +7864,15 @@ mod tests {
         assert_eq!(s.timeout, crate::driver::READ_TIMEOUT);
         assert_eq!(s.write_delay, Duration::ZERO);
 
+        // An omitted linkType is C's `args[1].ival` 0, Modbus/TCP
+        // (modbusInterpose.c:521).
+        let (_, s) = parse_interpose_args(&args(vec![
+            ArgValue::String("OCTET4".into()),
+            ArgValue::Missing,
+        ]))
+        .unwrap();
+        assert_eq!(s.link, LinkType::Tcp);
+
         // record/take round-trip preserves the settings.
         record_interpose(
             "OCTET_RT",
@@ -7898,6 +7957,24 @@ mod tests {
         assert_eq!(
             config(3, 126),
             "drvModbusAsyn::drvModbusAsyn, port P memory length=126 too large, max=125"
+        );
+        // An omitted int is C's `ival` 0 (drvModbusAsyn.cpp:3172), so it
+        // reaches the constructor's check rather than a parse refusal.
+        let omitted = parse_configure_args(&args(vec![
+            ArgValue::String("P".into()),
+            ArgValue::String("O".into()),
+            ArgValue::Int(1),
+            ArgValue::Int(3),
+            ArgValue::Int(0),
+            ArgValue::Missing,
+            ArgValue::String("UINT16".into()),
+            ArgValue::Missing,
+        ]))
+        .unwrap();
+        assert_eq!((omitted.length, omitted.poll_msec), (0, 0));
+        assert_eq!(
+            omitted.config().unwrap_err(),
+            "drvModbusAsyn::drvModbusAsyn, port P memory length<=0"
         );
     }
 

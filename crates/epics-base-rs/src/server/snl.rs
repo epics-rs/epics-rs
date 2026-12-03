@@ -383,7 +383,10 @@ async fn serve(
                 let _ = reply.send(db.get_pv(&*name));
             }
             Request::GetText { name, reply } => {
-                let _ = reply.send(db.get_pv(&*name).map(|v| db.pv_dbr_string(&name, &v)));
+                let _ = reply.send(
+                    db.get_pv(&*name)
+                        .map(|v| db.pv_dbr_string(&*name, &v).to_string()),
+                );
             }
             Request::Flush { reply } => {
                 let _ = reply.send(());
@@ -898,6 +901,9 @@ mod tests {
     /// (`seq_if.c:89-136`).
     #[epics_macros_rs::epics_test]
     async fn the_refusals_print_the_variable_and_the_pv() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, q) = circuit().await;
         let errlog = crate::runtime::log::ErrlogCapture::start();
         let b = q.pv("motTTH", "B");

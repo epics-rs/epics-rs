@@ -36,6 +36,7 @@
 //! capture it is to point fd 2 somewhere else and put it back.
 
 #![cfg(unix)]
+#![allow(clippy::disallowed_methods, reason = "tests may catch_unwind")]
 
 use std::collections::HashMap;
 
@@ -44,14 +45,7 @@ use epics_base_rs::server::db_loader::{MacroDefs, MacroExpandOptions, expand_mac
 /// Expand `src` against `defs` with fd 2 pointed at a file, and give back
 /// everything `macLib` wrote.
 fn notices(src: &str, defs: impl Into<MacroDefs>) -> String {
-    let sink = tempfile::NamedTempFile::new().expect("capture file");
-    let saved = unsafe { libc::dup(2) };
-    assert!(saved >= 0, "dup(2) failed");
-    let fd = {
-        use std::os::fd::AsRawFd;
-        sink.as_file().as_raw_fd()
-    };
-    assert!(unsafe { libc::dup2(fd, 2) } >= 0, "dup2 onto fd 2 failed");
+    let capture = own_process::FdCapture::new(2);
 
     let defs = defs.into();
     // A script line runs inside `iocshBody`, which may block (`iocsh.cpp:1122`).
@@ -61,13 +55,10 @@ fn notices(src: &str, defs: impl Into<MacroDefs>) -> String {
         std::panic::catch_unwind(|| expand_macros(src, &defs, MacroExpandOptions::default()).text);
 
     epics_base_rs::runtime::task::set_thread_ok_to_block(was);
-    // Restore BEFORE anything can panic on the assertion, or the failure
-    // report has nowhere to go.
-    assert!(unsafe { libc::dup2(saved, 2) } >= 0, "restore fd 2 failed");
-    unsafe { libc::close(saved) };
+    let captured = capture.finish();
     ran.expect("the expansion");
 
-    strip_ansi(&std::fs::read_to_string(sink.path()).expect("read the capture"))
+    strip_ansi(&captured)
 }
 
 /// C's SGR sequences, dropped — `errlog` strips its own the same way when
@@ -107,8 +98,10 @@ macLib: macro NOPEB is undefined (expanding macro B)
 /// Both directions, because a port that sorts passes one of them. `B`
 /// first is the row a sort gets wrong.
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn the_notice_order_is_the_definition_order() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut b_first = MacroDefs::new();
     b_first.put("B", "$(NOPEB)");
     b_first.put("A", "$(NOPEA)");
@@ -127,8 +120,10 @@ fn the_notice_order_is_the_definition_order() {
 /// does not move it behind `A`. A port that appended would report `A`
 /// first here.
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn a_redefinition_keeps_the_entry_where_it_was() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut defs = MacroDefs::new();
     defs.put("B", "unset");
     defs.put("A", "$(NOPEA)");
@@ -144,8 +139,10 @@ fn a_redefinition_keeps_the_entry_where_it_was() {
 /// it promises is that two runs of the same load agree. Both maps below
 /// hold the same two definitions and are built in opposite orders.
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn a_hash_map_falls_back_to_name_order_whichever_way_it_was_built() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut b_first: HashMap<String, String> = HashMap::new();
     b_first.insert("B".into(), "$(NOPEB)".into());
     b_first.insert("A".into(), "$(NOPEA)".into());

@@ -103,16 +103,71 @@ pub struct SimConfigSnapshot {
     pub color_mode: ColorMode,
     pub max_size_x: usize,
     pub max_size_y: usize,
-    pub size_x: usize,
-    pub size_y: usize,
-    pub min_x: usize,
-    pub min_y: usize,
+    pub x: Axis,
+    pub y: Axis,
     pub acquire_time: f64,
     pub acquire_period: f64,
     pub image_mode: ImageMode,
-    pub num_images: i32,
-    pub array_callbacks: bool,
     pub wait_for_plugins: bool,
+    pub reset_image: bool,
+}
+
+/// One axis of the region `computeImage` converts: `dimsOut`'s offset, size,
+/// binning and reverse (simDetector.cpp:684-690).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Axis {
+    pub min: usize,
+    pub size: usize,
+    pub bin: usize,
+    pub reverse: bool,
+}
+
+/// An axis's region parameters: MinX, SizeX, BinX, ReverseX and MaxSizeX.
+struct AxisParams {
+    min: usize,
+    size: usize,
+    bin: usize,
+    reverse: usize,
+    max: usize,
+}
+
+impl Axis {
+    /// The region `computeImage` fixes to lie in the sensor and to whole
+    /// bins (simDetector.cpp:541-590), each fixed value stored back.
+    fn read_fitted(base: &mut PortDriverBase, p: AxisParams) -> AsynResult<Self> {
+        let get =
+            |base: &PortDriverBase, reason| undefined_as_zero(base.get_int32_param(reason, 0));
+        let (min, size, bin, max) = (
+            get(base, p.min)?,
+            get(base, p.size)?,
+            get(base, p.bin)?,
+            get(base, p.max)?,
+        );
+        let reverse = get(base, p.reverse)? != 0;
+
+        let mut fit_min = min.max(0);
+        if fit_min > max - 1 {
+            fit_min = max - 1;
+        }
+        let fit_size = size.max(1).min(max - fit_min);
+        let fit_bin = bin.max(1).min(fit_size);
+        let fit_size = fit_size / fit_bin * fit_bin;
+        for (reason, read, fit) in [
+            (p.min, min, fit_min),
+            (p.size, size, fit_size),
+            (p.bin, bin, fit_bin),
+        ] {
+            if fit != read {
+                base.set_int32_param(reason, 0, fit)?;
+            }
+        }
+        Ok(Self {
+            min: fit_min as usize,
+            size: fit_size as usize,
+            bin: fit_bin as usize,
+            reverse,
+        })
+    }
 }
 
 /// The layout C `simDetector::computeImage` draws for `NDColorMode`
@@ -130,19 +185,45 @@ impl SimConfigSnapshot {
     /// [`Self::read_from`] under one hold of the port, as C `simTask` reads
     /// its whole config with `getIntegerParam` between one `lock()` and
     /// `unlock()`; a round trip per parameter kept Acquire busy for each one.
+    /// SimResetImage is taken with the read, so a write made while the frame
+    /// computes stays set for the next one.
     pub async fn read_via_handle(handle: &PortHandle) -> AsynResult<Self> {
         handle
             .with_driver(|d: &mut SimDetector| {
-                Self::read_from(&d.ad.port_base, &d.ad.params, &d.sim_params)
+                let config = Self::read_from(&mut d.ad.port_base, &d.ad.params, &d.sim_params)?;
+                d.ad.port_base
+                    .set_int32_param(d.sim_params.reset_image, 0, 0)?;
+                Ok(config)
             })
             .await?
     }
 
     pub fn read_from(
-        base: &PortDriverBase,
+        base: &mut PortDriverBase,
         ad: &ADBaseParams,
         sim: &SimDetectorParams,
     ) -> AsynResult<Self> {
+        let x = Axis::read_fitted(
+            base,
+            AxisParams {
+                min: ad.min_x,
+                size: ad.size_x,
+                bin: ad.bin_x,
+                reverse: ad.reverse_x,
+                max: ad.max_size_x,
+            },
+        )?;
+        let y = Axis::read_fitted(
+            base,
+            AxisParams {
+                min: ad.min_y,
+                size: ad.size_y,
+                bin: ad.bin_y,
+                reverse: ad.reverse_y,
+                max: ad.max_size_y,
+            },
+        )?;
+        let base = &*base;
         let dt_ord = undefined_as_zero(base.get_int32_param(ad.base.data_type, 0))? as u8;
         let data_type = NDDataType::from_ordinal(dt_ord).unwrap_or(NDDataType::UInt8);
 
@@ -206,20 +287,16 @@ impl SimConfigSnapshot {
             color_mode,
             max_size_x: undefined_as_zero(base.get_int32_param(ad.max_size_x, 0))? as usize,
             max_size_y: undefined_as_zero(base.get_int32_param(ad.max_size_y, 0))? as usize,
-            size_x: undefined_as_zero(base.get_int32_param(ad.size_x, 0))? as usize,
-            size_y: undefined_as_zero(base.get_int32_param(ad.size_y, 0))? as usize,
-            min_x: undefined_as_zero(base.get_int32_param(ad.min_x, 0))? as usize,
-            min_y: undefined_as_zero(base.get_int32_param(ad.min_y, 0))? as usize,
+            x,
+            y,
             acquire_time: undefined_as_zero(base.get_float64_param(ad.acquire_time, 0))?,
             acquire_period: undefined_as_zero(base.get_float64_param(ad.acquire_period, 0))?,
             image_mode: ImageMode::from_i32(undefined_as_zero(
                 base.get_int32_param(ad.image_mode, 0),
             )?),
-            num_images: undefined_as_zero(base.get_int32_param(ad.num_images, 0))?,
-            array_callbacks: undefined_as_zero(base.get_int32_param(ad.base.array_callbacks, 0))?
-                != 0,
             wait_for_plugins: undefined_as_zero(base.get_int32_param(ad.base.wait_for_plugins, 0))?
                 != 0,
+            reset_image: undefined_as_zero(base.get_int32_param(sim.reset_image, 0))? != 0,
         })
     }
 }
@@ -286,7 +363,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-            assert_eq!(config.size_x, config.size_y);
+            assert_eq!(config.x.size, config.y.size);
         }
         stop.store(true, Ordering::Relaxed);
         writer.join().unwrap();

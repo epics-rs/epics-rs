@@ -7,6 +7,9 @@ use epics_base_rs::server::ioc_app::IocApplication;
 
 #[epics_macros_rs::epics_test]
 async fn ioc_application_walks_c_build_hooks() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     probe::register();
     IocApplication::new()
         .port(0)

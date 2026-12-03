@@ -57,7 +57,7 @@ pub mod snl;
 pub mod soft;
 
 pub use record::McaRecord;
-pub use soft::SoftMca;
+pub use soft::{DEV_MCA_SOFT, SoftMca};
 
 /// Path to the bundled `.dbd`.
 pub const MCA_DBD_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/dbd");

@@ -10,9 +10,8 @@
 
 use crate::redirect;
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::task::{sleep, test_block_on};
@@ -21,27 +20,28 @@ use epics_base_rs::types::EpicsValue;
 use redirect::{ASYNC_FED, ASYNC_FEED, REPLIES, WRITES, db_path, get, ioc, process};
 
 /// A deadlocked entry keeps its record's set, and the test's next read of
-/// that record waits for it: abort the run instead of hanging it.
-struct Watchdog(Arc<AtomicBool>);
+/// that record waits for it: abort the run instead of hanging it, past the
+/// fact budget so a slow run still fails with its own message, and short of
+/// nextest's kill at twice it.
+struct Watchdog(mpsc::Sender<()>);
 
 impl Watchdog {
     fn arm(what: &'static str) -> Self {
-        let done = Arc::new(AtomicBool::new(false));
-        let flag = done.clone();
+        let (ended, end) = mpsc::channel();
+        let bound = fact_budget::FACT_BUDGET * 3 / 2;
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(60));
-            if !flag.load(Ordering::Acquire) {
-                eprintln!("{what}: still running after 60 s, deadlocked");
+            if end.recv_timeout(bound) == Err(mpsc::RecvTimeoutError::Timeout) {
+                eprintln!("{what}: still running after {bound:?}, deadlocked");
                 std::process::abort();
             }
         });
-        Self(done)
+        Self(ended)
     }
 }
 
 impl Drop for Watchdog {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        let _ = self.0.send(());
     }
 }
 
@@ -65,6 +65,9 @@ async fn put_proc(db: &PvDatabase, record: &str) {
 
 #[test]
 fn two_records_redirecting_into_each_other_from_bus_threads() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     let words: &'static str = vec!["a"; 40].join(" ").leak();
     REPLIES.lock().extend([("CX", words), ("CY", words)]);
     let _watchdog = Watchdog::arm("cross redirect");
@@ -80,7 +83,7 @@ record(ai, "cy") { field(DTYP, "stream") field(INP, "@redirect.proto cross_y R")
             put_proc(&db, "cx").await;
             put_proc(&db, "cy").await;
             let deadline =
-                epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
             while WRITES.lock().len() < before + 2 || processing(&db, "cx") || processing(&db, "cy")
             {
                 assert!(Instant::now() < deadline, "round {round}: still processing");
@@ -97,6 +100,9 @@ record(ai, "cy") { field(DTYP, "stream") field(INP, "@redirect.proto cross_y R")
 /// The bus thread holds `ia` for each input while PROC puts process it.
 #[test]
 fn an_io_intr_input_during_proc_puts_of_the_same_record() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     const INPUTS: usize = 300;
     ASYNC_FEED.store(INPUTS, Ordering::Release);
     let _watchdog = Watchdog::arm("I/O Intr against PROC");
@@ -107,7 +113,7 @@ record(ai, "ia") { field(DTYP, "stream") field(INP, "@redirect.proto intr_feed R
 "#)
         .await;
         assert!(same_set(&db, "ia", "it"));
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(20));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         let mut puts = 0;
         while ASYNC_FED.load(Ordering::Acquire) < INPUTS {
             assert!(Instant::now() < deadline, "{puts} puts, input stalled");
@@ -124,9 +130,11 @@ record(ai, "ia") { field(DTYP, "stream") field(INP, "@redirect.proto intr_feed R
 
 #[test]
 fn a_reload_merges_a_target_the_protocol_gains_and_splits_one_it_drops() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("field_redirect_lockset");
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("reload.proto");
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("reload.proto");
     let protocol = |inputs: &str| {
         let text = format!("Terminator = LF;\np {{ out \"L1\"; in \"{inputs}\"; }}\n");
         std::fs::write(&file, text).unwrap();
@@ -155,7 +163,7 @@ record(ai, "la") {{ field(DTYP, "stream") field(INP, "@{} p R") }}
         reload();
         assert!(same_set(&db, "la", "lt1"));
         assert!(same_set(&db, "la", "lt2"));
-        assert_eq!(process(&db, "la", 1).await, ["L1"]);
+        assert_eq!(process(&db, "la").await, ["L1"]);
         assert_eq!(f(&db, "lt1"), 4.0);
         assert_eq!(f(&db, "lt2"), 5.0);
         assert_eq!(f(&db, "la.SEVR"), 0.0);

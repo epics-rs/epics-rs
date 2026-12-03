@@ -52,10 +52,10 @@ fn context() -> CommandContext {
 
 /// Once `count` shows the startup pass, runs `cmd` on `port`'s poller with a
 /// 10 ms period and waits for ten more: the hour-long period it replaces
-/// makes one, the wakeup's, in the 10 s this allows.
+/// makes one, the wakeup's, in the `FACT_BUDGET` this allows.
 fn ten_after(port: &str, cmd: CommandDef, count: &AtomicUsize) {
     let reach = |n: usize, what: &str| {
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while count.load(Ordering::Relaxed) < n {
             assert!(
                 Instant::now() < deadline,

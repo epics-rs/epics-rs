@@ -30,7 +30,6 @@ use epics_base_rs::error::{CaError, CaOp};
 use epics_ca_rs::client::{CaClient, CaClientConfig};
 use epics_ca_rs::protocol::{ECA_BADTYPE, ECA_NOWTACCESS, ECA_PUTFAIL};
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
 /// The ECA status the server put on the wire for a refused put.
 fn eca_of(err: &CaError) -> u32 {
@@ -58,13 +57,11 @@ async fn serve_one_ai() -> (CaClient, tokio::task::JoinHandle<()>) {
         let _ = server.run().await;
     });
 
-    // SAFETY: the tests that touch the process-wide EPICS env are
-    // `#[serial(epics_env)]`, so no other thread reads/writes these
-    // concurrently.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
     let client = CaClient::new_with_config(CaClientConfig::default())
         .await
@@ -80,8 +77,10 @@ async fn serve_one_ai() -> (CaClient, tokio::task::JoinHandle<()>) {
 /// refuses: `32768` is one over `DBF_SHORT`'s maximum, and `notanumber` does
 /// not parse at all. C answers both with "Channel write request failed".
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_value_the_field_refuses_is_putfail_not_badtype() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (client, server) = serve_one_ai().await;
 
     for (field, value) in [("PHAS", "32768"), ("RVAL", "notanumber")] {
@@ -122,8 +121,10 @@ async fn a_value_the_field_refuses_is_putfail_not_badtype() {
 /// `ECA_NOWTACCESS` while every value-level refusal becomes `ECA_PUTFAIL` — is
 /// pinned on `PutStatus` itself, in `server::tcp`.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_field_the_channel_cannot_write_is_refused_before_the_put() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (client, server) = serve_one_ai().await;
 
     let chan = client.create_channel("PUTSTAT:A.STAT");
@@ -149,8 +150,10 @@ async fn a_field_the_channel_cannot_write_is_refused_before_the_put() {
 /// status, whichever layer refused it: the database, the cached access
 /// rights, or the client's own string-length check.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_refused_put_prints_cs_ca_message() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (client, server) = serve_one_ai().await;
 
     let long = "x".repeat(40);
@@ -180,8 +183,10 @@ async fn a_refused_put_prints_cs_ca_message() {
 /// The accepted put still reports success — the owner must not turn every
 /// put into a failure status.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_value_the_field_accepts_still_succeeds() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (client, server) = serve_one_ai().await;
 
     let chan = client.create_channel("PUTSTAT:A.PHAS");

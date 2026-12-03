@@ -9,8 +9,6 @@
 //! captures in-process, so the server is built in a child run of this binary.
 #![cfg(tokio_backend)]
 
-use std::process::Command;
-
 use epics_ca_rs::server::CaServer;
 
 const CHILD: &str = "CA_BIND_LINES_CHILD";
@@ -36,7 +34,7 @@ fn skip_restart_and_missing_broadcast_lines_are_rsrvs() {
     // Held until the child is done, so its OS-picked restart never repeats it.
     let held = named_port::HeldPort::tcp();
     let requested = held.port;
-    let out = Command::new(std::env::current_exe().unwrap())
+    let out = own_process::command(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "the_ca_server_start_prints_rsrvs_bind_lines::child_builds_the_server",

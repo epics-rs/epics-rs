@@ -1,6 +1,6 @@
 //! A CP/CPP link's holder processes once when the link connects at iocRun —
 //! C `dbCaRun` releasing the first monitor event of every CP link, whose
-//! `eventCallback` adds `CA_DBPROCESS` (`dbCa.c:1005-1012`). `VAL+1` counts
+//! `eventCallback` adds `CA_DBPROCESS` (`dbCa.c:955-962`). `VAL+1` counts
 //! the processes; every number is C softIoc's `dbgf` on the same database
 //! (R7.0.10-146), after init and after `dbpf X 1`.
 
@@ -106,6 +106,9 @@ async fn the_scan_owner_processes_each_cp_holder_once_on_connect() {
 /// The `IocApplication` bring-up: PINI runs in iocBuild, this pass at iocRun.
 #[epics_macros_rs::epics_test]
 async fn ioc_init_processes_each_cp_holder_once_on_connect() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("cp.db");
     std::fs::write(&path, DB).expect("write db");

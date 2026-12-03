@@ -23,6 +23,9 @@ use epics_base_rs::server::ioc_app::{IocApplication, IocInitDecision};
 /// returns, which is not a thing a test can outlive.
 #[epics_macros_rs::epics_test]
 async fn a_skipped_ioc_init_serves_nothing_and_builds_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let announced = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&announced);
     init_hook_register(Arc::new(move |_| {
@@ -56,6 +59,9 @@ async fn a_skipped_ioc_init_serves_nothing_and_builds_nothing() {
 /// never had C's question still boots and still hands off.
 #[epics_macros_rs::epics_test]
 async fn the_run_arm_still_builds_and_hands_off() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let served = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&served);
     IocApplication::new()

@@ -43,6 +43,9 @@ async fn ioc() -> Arc<PvDatabase> {
 
 #[epics_macros_rs::epics_test]
 async fn name_to_addr_counts_the_char_view() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let h = db.async_handle();
     assert_eq!(h.name_to_addr("AI.RTYP$"), Some(40));
@@ -55,6 +58,9 @@ async fn name_to_addr_counts_the_char_view() {
 
 #[epics_macros_rs::epics_test]
 async fn name_to_dbaddr_types_the_char_view() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let h = db.async_handle();
     let addr = |pv| {
@@ -72,6 +78,9 @@ async fn name_to_dbaddr_types_the_char_view() {
 
 #[epics_macros_rs::epics_test]
 async fn has_pv_takes_the_char_view() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let h = db.async_handle();
     for (pv, found) in [
@@ -89,6 +98,9 @@ async fn has_pv_takes_the_char_view() {
 /// serves a `$` link field as `DBR_CHAR` and a plain one as `DBR_STRING`.
 #[epics_macros_rs::epics_test]
 async fn a_link_to_a_char_view_is_a_char_link() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let h = db.async_handle();
     let char = Some(DbfCode::Char);
@@ -112,6 +124,9 @@ async fn a_link_to_a_char_view_is_a_char_link() {
 /// which `getAttrValue` reads as its text (`dbAccess.c:950-953`).
 #[epics_macros_rs::epics_test]
 async fn db_get_reads_the_char_view() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let h = db.async_handle();
     let chars = |pv, n| match h.db_get(pv, DbFieldType::Char, n, None).map(|s| s.value) {
@@ -131,6 +146,9 @@ async fn db_get_reads_the_char_view() {
 /// write the field as characters.
 #[epics_macros_rs::epics_test]
 async fn a_held_put_writes_the_char_view() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let h = db.async_handle();
     let desc = h.name_to_dbaddr("AI.DESC$", None).unwrap();
@@ -165,6 +183,9 @@ fn reads(h: &AsyncDbHandle, pv: &str, n: usize, own: Option<OwnRecord<'_>>) -> R
 /// reads any other record's: no lock is taken either way.
 #[epics_macros_rs::epics_test]
 async fn the_callers_own_record_reads_its_char_view() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     db.put_pv("L.VAL", EpicsValue::String("a long string".into()))
         .await
@@ -190,6 +211,9 @@ async fn the_callers_own_record_reads_its_char_view() {
 /// renders (`dbAccess.c:850-856`).
 #[epics_macros_rs::epics_test]
 async fn the_callers_own_record_reads_as_any_reader() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let h = db.async_handle();
     let mut wrong = Vec::new();
@@ -211,6 +235,9 @@ async fn the_callers_own_record_reads_as_any_reader() {
 /// other record's: by its declaration, not by what the record stores.
 #[epics_macros_rs::epics_test]
 async fn has_pv_finds_the_callers_own_fields() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let h = db.async_handle();
     for pv in ["P.DESC", "P.SCAN", "P.NAME", "P.MLOK", "P.TIME", "P.INP"] {

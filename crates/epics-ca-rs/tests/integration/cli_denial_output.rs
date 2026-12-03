@@ -50,7 +50,7 @@ async fn serve() -> u16 {
 }
 
 async fn run(bin: &str, port: u16, args: &[&str]) -> Output {
-    Command::new(bin)
+    Command::from(own_process::command(bin))
         .args(args)
         .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"))
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")

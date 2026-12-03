@@ -7,15 +7,6 @@
 use std::collections::HashMap;
 
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::server::record::{DbLinkType, DevSup, Dset};
-
-/// `mcaSupport.dbd`'s `device(mca,CONSTANT,devMCA_soft,"Soft Channel")`.
-static SOFT_MCA: DevSup = DevSup {
-    name: "devMCA_soft",
-    choice: "Soft Channel",
-    link_type: DbLinkType::Constant,
-    dset: Dset::new(6, &[2, 4, 5], false),
-};
 
 const DB: &str = r#"
 record(mca, "M:json") { field(DTYP, "Soft Channel") field(SIML, "{const:1}") field(NMAX, "4") }
@@ -27,7 +18,7 @@ async fn a_json_siml_does_not_seed_simm() {
     let (name, factory) = mca_rs::mca_record_factory();
     let (db, _) = IocBuilder::new()
         .register_record_type(name, factory)
-        .register_device_support("mca", &SOFT_MCA, || Box::new(mca_rs::SoftMca))
+        .register_device_support("mca", &mca_rs::DEV_MCA_SOFT, || Box::new(mca_rs::SoftMca))
         .db_string(DB, &HashMap::new())
         .unwrap()
         .build()

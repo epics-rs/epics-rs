@@ -8,6 +8,9 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 
 #[epics_macros_rs::epics_test]
 async fn build_arms_the_callback_bands() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     assert_eq!(probe::request(), Err(CallbackError::NotInit));
     let _ = IocBuilder::new().build().await.unwrap();
     assert_eq!(probe::request(), Ok(()));

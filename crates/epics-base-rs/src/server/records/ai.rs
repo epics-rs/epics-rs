@@ -1,14 +1,17 @@
 use crate::error::{CaError, CaResult};
 use crate::server::record::{
-    CycleCell, CycleRead, CycleValue, FieldMetadataOverride, MENU_SIMM, ProcessOutcome,
-    RawSoftEntry, Record, SimmCells, ValuePostGate,
+    CycleCell, CycleValue, FieldMetadataOverride, MENU_SIMM, ProcessOutcome, RawSoftEntry, Record,
+    RecordFields, record_impl,
 };
 use crate::types::{EpicsValue, PvString};
 
 /// Analog input record with conversion support.
 /// LINR: 0=NO_CONVERSION, 1=SLOPE, 2=LINEAR
+#[derive(RecordFields)]
+#[record(type = "ai")]
 pub struct AiRecord {
     // Display
+    #[field(accept(Long))]
     pub val: f64,
     pub egu: PvString,
     pub hopr: f64,
@@ -17,8 +20,11 @@ pub struct AiRecord {
     // Conversion
     pub rval: i32,
     pub oraw: i32, // old raw value for monitor change detection
+    #[field(put = Self::put_linr)]
     pub linr: i16, // 0=NO_CONVERSION, 1=SLOPE, 2=LINEAR
+    #[field(put = Self::put_eguf)]
     pub eguf: f64,
+    #[field(put = Self::put_egul)]
     pub egul: f64,
     pub eslo: f64, // default 1.0
     pub eoff: f64, // engineering offset (defaults to egul for LINEAR)
@@ -27,6 +33,7 @@ pub struct AiRecord {
     // that value (promoted to DBR_DOUBLE over CA), and the RVAL+ROFF convert
     // uses C's epicsUInt32 addend. Storing it signed made a high-bit put read
     // back negative and convert with the wrong sign.
+    #[field(accept(Long))]
     pub roff: u32,
     pub aslo: f64, // default 1.0
     pub aoff: f64,
@@ -48,23 +55,28 @@ pub struct AiRecord {
     /// Set by `init_record` and by an `SPC_LINCONV` put, cleared at the end of
     /// every `process`.
     pub init: i16,
+    #[state]
     skip_convert: bool,
     /// Set by `process()` when a `LINR >= 3` breakpoint-table conversion
     /// fails — the table could not be resolved, or the raw value fell past
     /// an end of the table. C `aiRecord.c::convert` raises
     /// `SOFT_ALARM/MAJOR_ALARM` ("BPT Error") in both cases
-    /// (aiRecord.c:434-435); `check_alarms` consumes this flag to do the
-    /// same so the misconfiguration / out-of-range is not silent.
+    /// (aiRecord.c:434-435). Only `check_alarms` clears it, as it raises it,
+    /// so the alarm belongs to the cycle whose convert failed.
+    #[state]
     bpt_error: bool,
     /// The database breakpoint-table registry (`install_breaktable_registry`),
     /// used to resolve the `LINR >= 3` table lazily.
+    #[state]
     bpt_registry: Option<std::sync::Arc<crate::server::cvt_bpt::BreakTableRegistry>>,
     /// The resolved breakpoint table for the current `LINR` (C `pbrk` cache).
     /// `None` until the first `LINR >= 3` conversion resolves it; reset to
     /// `None` when `LINR` changes so the next conversion re-resolves.
+    #[state]
     bpt_table: Option<std::sync::Arc<crate::server::cvt_bpt::BrkTable>>,
     /// Cached last breakpoint interval index (C `lbrk`), so a monotonic input
     /// does not re-scan the table from the start each conversion.
+    #[state]
     lbrk: usize,
     // Simulation
     pub simm: i16,
@@ -128,6 +140,84 @@ impl AiRecord {
             ..Default::default()
         }
     }
+
+    // SPC_LINCONV parity (aiRecord.c:182-200): LINR / EGUF / EGUL
+    // are tagged `special(SPC_LINCONV)` in aiRecord.dbd, and C's
+    // `special()` does exactly two things for them:
+    //
+    // ```c
+    // prec->init = TRUE;
+    // if ((prec->linr == menuConvertLINEAR) && pdset->special_linconv) {
+    //     prec->eoff = prec->egul;              /* <- INSIDE the gate */
+    //     status = (*pdset->special_linconv)(prec, after);
+    //     ...
+    // }
+    // return 0;
+    // ```
+    //
+    // The `eoff = egul` rebase belongs to the device support's
+    // `special_linconv` callback, and NO soft dset provides one:
+    // `devAiSoftRaw.c:32-35` is `{{6, NULL, NULL, init_record, NULL},
+    // read_ai, NULL}` — that trailing NULL *is* `special_linconv`. So
+    // on a soft record a put to LINR/EGUF/EGUL sets `init` and touches
+    // nothing else, and an operator retuning the display range EGUL
+    // does not silently re-scale the conversion.
+    //
+    // The arm C opens with — `if (pdset->common.number < 6) {
+    // recGblDbaddrError(S_db_noMod, paddr, "ai: special"); return
+    // S_db_noMod; }` (aiRecord.c:183-186), refusing a legacy 5-entry
+    // DSET table that has no `special_linconv` slot — is deliberately
+    // absent here: every base-supplied soft dset declares `{6, ...}`
+    // (devAiSoft.c:34, devAiSoftRaw.c:33) so the refusal is
+    // unreachable through base's own device support, and this port's
+    // device support is the `DeviceSupport` trait
+    // (`server/device_support.rs:96`), which has no `number` field and
+    // no function-pointer table, so a short dset is unrepresentable by
+    // type rather than rejected at run time.
+    #[inline(always)]
+    fn put_linr(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::Short(v) => {
+                self.linr = v;
+                self.init = 1;
+                // A LINR change re-selects the breakpoint table (C
+                // `special_linconv` sets `init=TRUE`, which makes the next
+                // `cvtRawToEngBpt` re-resolve via `findBrkTable`). Drop the
+                // cached table + interval index so the next conversion
+                // resolves the new LINR.
+                self.bpt_table = None;
+                self.lbrk = 0;
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch(name.into())),
+        }
+    }
+
+    /// [`Self::put_linr`]'s SPC_LINCONV `init` for EGUF.
+    #[inline(always)]
+    fn put_eguf(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::Double(v) => {
+                self.eguf = v;
+                self.init = 1;
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch(name.into())),
+        }
+    }
+
+    /// [`Self::put_linr`]'s SPC_LINCONV `init` for EGUL.
+    #[inline(always)]
+    fn put_egul(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::Double(v) => {
+                self.egul = v;
+                self.init = 1;
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch(name.into())),
+        }
+    }
 }
 
 // Out of line so the cycle that raises nothing does not pay the call's
@@ -142,6 +232,7 @@ fn raise_bpt_error(common: &mut crate::server::record::CommonFields) {
     );
 }
 
+#[record_impl]
 impl Record for AiRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::ai;
         fields:
@@ -173,8 +264,36 @@ impl Record for AiRecord {
         crate::server::record::CycleHooks::NONE
     }
 
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    fn process_owner(&mut self) -> Option<&mut dyn crate::server::record::ProcessOwner> {
+        Some(self)
+    }
+
+    /// C `aiRecord.c:448-467`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::{EventMask, check_deadband};
+        use crate::server::record::dbd_generated::slots::ai;
+        let mut mask = m.alarm_mask();
+        check_deadband(
+            &mut self.mlst,
+            self.val,
+            self.mdel,
+            &mut mask,
+            EventMask::VALUE,
+        );
+        check_deadband(
+            &mut self.alst,
+            self.val,
+            self.adel,
+            &mut mask,
+            EventMask::LOG,
+        );
+        if !mask.is_empty() {
+            m.post(ai::VAL, mask);
+            if self.oraw != self.rval {
+                m.post(ai::RVAL, mask);
+                self.oraw = self.rval;
+            }
+        }
     }
 
     fn record_type(&self) -> &'static str {
@@ -257,7 +376,6 @@ impl Record for AiRecord {
             v += self.aoff;
 
             // Step 2: Apply linearization based on LINR
-            self.bpt_error = false;
             match self.linr {
                 0 => {} // NO_CONVERSION: skip linearization
                 1 | 2 => {
@@ -322,342 +440,13 @@ impl Record for AiRecord {
         Ok(ProcessOutcome::complete())
     }
 
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "SIML" => Some(self.siml.as_bytes()),
-            "SIOL" => Some(self.siol.as_bytes()),
-            _ => None,
-        }
-    }
-
-    fn simm_cells(&self) -> Option<SimmCells> {
-        Some(SimmCells {
-            simm: self.simm,
-            sims: self.sims,
-            sdly: self.sdly,
-        })
-    }
-
-    /// C `monitor()` and `checkAlarms` read these as struct members. `ai`
-    /// declares no OVAL and leaves HYST to `CommonFields`.
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
-            CycleCell::Mdel => CycleRead::Value(CycleValue::Double(self.mdel)),
-            CycleCell::Adel => CycleRead::Value(CycleValue::Double(self.adel)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Double(self.mlst)),
-            CycleCell::Alst => CycleRead::Value(CycleValue::Double(self.alst)),
-            CycleCell::Lalm => CycleRead::Value(CycleValue::Double(self.lalm)),
-            CycleCell::Aftc => CycleRead::Value(CycleValue::Double(self.aftc)),
-            CycleCell::Afvl => CycleRead::Value(CycleValue::Double(self.afvl)),
-            CycleCell::Oval | CycleCell::Hyst => CycleRead::Absent,
-        }
-    }
-
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::Double(v)) => self.lalm = v,
-            (CycleCell::Alst, CycleValue::Double(v)) => self.alst = v,
-            (CycleCell::Mlst, CycleValue::Double(v)) => self.mlst = v,
             (CycleCell::Afvl, CycleValue::Double(v)) => self.afvl = v,
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
         Ok(())
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::Double(self.val)),
-            "EGU" => Some(EpicsValue::String(self.egu.clone())),
-            "HOPR" => Some(EpicsValue::Double(self.hopr)),
-            "LOPR" => Some(EpicsValue::Double(self.lopr)),
-            "PREC" => Some(EpicsValue::Short(self.prec)),
-            "RVAL" => Some(EpicsValue::Long(self.rval)),
-            "ORAW" => Some(EpicsValue::Long(self.oraw)),
-            "LINR" => Some(EpicsValue::Short(self.linr)),
-            "EGUF" => Some(EpicsValue::Double(self.eguf)),
-            "EGUL" => Some(EpicsValue::Double(self.egul)),
-            "ESLO" => Some(EpicsValue::Double(self.eslo)),
-            "EOFF" => Some(EpicsValue::Double(self.eoff)),
-            "ROFF" => Some(EpicsValue::ULong(self.roff)),
-            "ASLO" => Some(EpicsValue::Double(self.aslo)),
-            "AOFF" => Some(EpicsValue::Double(self.aoff)),
-            "SMOO" => Some(EpicsValue::Double(self.smoo)),
-            "ADEL" => Some(EpicsValue::Double(self.adel)),
-            "MDEL" => Some(EpicsValue::Double(self.mdel)),
-            "AFTC" => Some(EpicsValue::Double(self.aftc)),
-            "AFVL" => Some(EpicsValue::Double(self.afvl)),
-            "LALM" => Some(EpicsValue::Double(self.lalm)),
-            "ALST" => Some(EpicsValue::Double(self.alst)),
-            "MLST" => Some(EpicsValue::Double(self.mlst)),
-            "INIT" => Some(EpicsValue::Short(self.init)),
-            "SIMM" => Some(EpicsValue::Short(self.simm)),
-            "SIML" => Some(EpicsValue::String(self.siml.clone().into())),
-            "SIOL" => Some(EpicsValue::String(self.siol.clone().into())),
-            "SIMS" => Some(EpicsValue::Short(self.sims)),
-            "SDLY" => Some(EpicsValue::Double(self.sdly)),
-            "SVAL" => Some(EpicsValue::Double(self.sval)),
-            _ => None,
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.val = v;
-                    Ok(())
-                }
-                EpicsValue::Long(v) => {
-                    self.val = v as f64;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "EGU" => match value {
-                EpicsValue::String(v) => {
-                    self.egu = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "HOPR" => match value {
-                EpicsValue::Double(v) => {
-                    self.hopr = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "LOPR" => match value {
-                EpicsValue::Double(v) => {
-                    self.lopr = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "PREC" => match value {
-                EpicsValue::Short(v) => {
-                    self.prec = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "RVAL" => match value {
-                EpicsValue::Long(v) => {
-                    self.rval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            // SPC_LINCONV parity (aiRecord.c:182-200): LINR / EGUF / EGUL
-            // are tagged `special(SPC_LINCONV)` in aiRecord.dbd, and C's
-            // `special()` does exactly two things for them:
-            //
-            // ```c
-            // prec->init = TRUE;
-            // if ((prec->linr == menuConvertLINEAR) && pdset->special_linconv) {
-            //     prec->eoff = prec->egul;              /* <- INSIDE the gate */
-            //     status = (*pdset->special_linconv)(prec, after);
-            //     ...
-            // }
-            // return 0;
-            // ```
-            //
-            // The `eoff = egul` rebase belongs to the device support's
-            // `special_linconv` callback, and NO soft dset provides one:
-            // `devAiSoftRaw.c:32-35` is `{{6, NULL, NULL, init_record, NULL},
-            // read_ai, NULL}` — that trailing NULL *is* `special_linconv`. So
-            // on a soft record a put to LINR/EGUF/EGUL sets `init` and touches
-            // nothing else, and an operator retuning the display range EGUL
-            // does not silently re-scale the conversion.
-            //
-            // The arm C opens with — `if (pdset->common.number < 6) {
-            // recGblDbaddrError(S_db_noMod, paddr, "ai: special"); return
-            // S_db_noMod; }` (aiRecord.c:183-186), refusing a legacy 5-entry
-            // DSET table that has no `special_linconv` slot — is deliberately
-            // absent here: every base-supplied soft dset declares `{6, ...}`
-            // (devAiSoft.c:34, devAiSoftRaw.c:33) so the refusal is
-            // unreachable through base's own device support, and this port's
-            // device support is the `DeviceSupport` trait
-            // (`server/device_support.rs:96`), which has no `number` field and
-            // no function-pointer table, so a short dset is unrepresentable by
-            // type rather than rejected at run time.
-            //
-            "LINR" => match value {
-                EpicsValue::Short(v) => {
-                    self.linr = v;
-                    self.init = 1;
-                    // A LINR change re-selects the breakpoint table (C
-                    // `special_linconv` sets `init=TRUE`, which makes the next
-                    // `cvtRawToEngBpt` re-resolve via `findBrkTable`). Drop the
-                    // cached table + interval index so the next conversion
-                    // resolves the new LINR.
-                    self.bpt_table = None;
-                    self.lbrk = 0;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "EGUF" => match value {
-                EpicsValue::Double(v) => {
-                    self.eguf = v;
-                    self.init = 1;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "EGUL" => match value {
-                EpicsValue::Double(v) => {
-                    self.egul = v;
-                    self.init = 1;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ESLO" => match value {
-                EpicsValue::Double(v) => {
-                    self.eslo = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "EOFF" => match value {
-                EpicsValue::Double(v) => {
-                    self.eoff = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            // DBF_ULONG: accept the native unsigned carrier and the legacy signed
-            // Long (bit-preserving), so a full-range caput (4294967295) stores
-            // rather than being rejected as a type mismatch.
-            "ROFF" => match value {
-                EpicsValue::ULong(v) => {
-                    self.roff = v;
-                    Ok(())
-                }
-                EpicsValue::Long(v) => {
-                    self.roff = v as u32;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ASLO" => match value {
-                EpicsValue::Double(v) => {
-                    self.aslo = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "AOFF" => match value {
-                EpicsValue::Double(v) => {
-                    self.aoff = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SMOO" => match value {
-                EpicsValue::Double(v) => {
-                    self.smoo = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ADEL" => match value {
-                EpicsValue::Double(v) => {
-                    self.adel = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "MDEL" => match value {
-                EpicsValue::Double(v) => {
-                    self.mdel = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "AFTC" => match value {
-                EpicsValue::Double(v) => {
-                    self.aftc = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            // AFVL is SPC_NOMOD (read-only to clients).
-            "AFVL" => match value {
-                EpicsValue::Double(v) => {
-                    self.afvl = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            // Runtime fields (writable internally)
-            "LALM" => match value {
-                EpicsValue::Double(v) => {
-                    self.lalm = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ALST" => match value {
-                EpicsValue::Double(v) => {
-                    self.alst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "MLST" => match value {
-                EpicsValue::Double(v) => {
-                    self.mlst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIMM" => match value {
-                EpicsValue::Short(v) => {
-                    self.simm = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIML" => match value {
-                EpicsValue::String(v) => {
-                    self.siml = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIOL" => match value {
-                EpicsValue::String(v) => {
-                    self.siol = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIMS" => match value {
-                EpicsValue::Short(v) => {
-                    self.sims = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SDLY" => match value {
-                EpicsValue::Double(v) => {
-                    self.sdly = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SVAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.sval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            _ => Err(CaError::FieldNotFound(name.into())),
-        }
     }
 
     /// `SIMM` is `DBF_MENU menu(menuSimm)` (`aiRecord.dbd.pod`): the analog
@@ -673,12 +462,12 @@ impl Record for AiRecord {
     }
 
     /// C `aiRecord.c::convert` raises `SOFT_ALARM/MAJOR_ALARM` when the
-    /// breakpoint-table conversion fails. epics-base-rs has no
-    /// breakpoint-table registry, so any `LINR >= 3` is an unresolvable
-    /// table — `process()` flags `bpt_error` and this hook raises the
-    /// C-equivalent alarm so the misconfiguration is visible.
+    /// breakpoint-table conversion fails; this raises the failure the
+    /// cycle's `process()` flagged and takes the flag, so a cycle that skips
+    /// convert (`read_ai` returning 2) raises none.
     fn check_alarms(&mut self, common: &mut crate::server::record::CommonFields) {
         if self.bpt_error {
+            self.bpt_error = false;
             raise_bpt_error(common);
         }
     }
@@ -810,55 +599,24 @@ impl Record for AiRecord {
         };
         Some(Ok(()))
     }
+}
 
-    /// C `aiRecord.c:460-465` posts `RVAL` with VAL's own `monitor_mask`,
-    /// nested in `if (monitor_mask)`: RVAL is posted only when VAL is
-    /// posted this cycle (alarm change or MDEL/ADEL crossing) and RVAL
-    /// changed — never with a forced `DBE_VALUE | DBE_LOG`. Under a
-    /// non-default MDEL the raw count can change while VAL stays inside the
-    /// deadband, so RVAL must NOT post on the default aux path.
-    fn fields_posted_with_value_mask(&self) -> &'static [(&'static str, ValuePostGate)] {
-        // C re-tests the raw value inside the guard (`if (prec->oraw !=
-        // prec->rval)`, aiRecord.c:462), so an unchanged RVAL is not re-posted.
-        &[("RVAL", ValuePostGate::OnChange)]
-    }
-
-    /// `monitor()` decides RVAL from the record's own `oraw`, so the
-    /// framework keeps no published copy of it.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["RVAL"]
-    }
-
-    /// `monitor()` posts VAL and RVAL alone (`aiRecord.c:448-467`); INIT,
-    /// which `process()` clears (`:170`), posts nothing.
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::AI_FIELDS,
-                    ["VAL", "RVAL"],
-                )
-            },
-        )
-    }
-
-    /// C `if(prec->oraw != prec->rval) { ...; prec->oraw = prec->rval; }`
-    /// inside `if (monitor_mask)` (aiRecord.c:461-464): ORAW advances only
-    /// on a cycle that posts VAL.
-    fn take_secondary_value_changes(
-        &mut self,
-        value_mask: crate::server::recgbl::EventMask,
-    ) -> crate::server::record::SecondaryTake {
-        if value_mask.is_empty() {
-            return crate::server::record::SecondaryTake::NONE;
+/// C `aiRecord.c:136-173` under `devAiSoft`, whose `read_ai` returns 2 for a
+/// constant INP: no `convert()`, so no BPT Error.
+impl crate::server::record::ProcessOwner for AiRecord {
+    fn process_in(&mut self, cx: &mut crate::server::record::Cycle<'_>) -> crate::error::DbResult {
+        cx.stamp();
+        self.skip_convert = false;
+        cx.common().udf = self.val.is_nan() as u8;
+        cx.check_udf();
+        let common = cx.common();
+        if common.analog_alarm.is_some() {
+            crate::server::record::analog_alarm_ladder(self, common);
         }
-        crate::server::record::SecondaryTake::new(
-            u64::from(crate::server::record::SecondaryTake::advance(
-                &mut self.oraw,
-                self.rval,
-            )),
-            false,
-        )
+        Record::monitor(self, &mut cx.monitor());
+        cx.fwd_link();
+        self.init = 0;
+        Ok(())
     }
 }
 

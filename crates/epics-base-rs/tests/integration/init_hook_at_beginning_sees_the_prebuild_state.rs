@@ -35,6 +35,9 @@ fn position_of(seen: &Seen, state: InitHookState) -> usize {
 
 #[epics_macros_rs::epics_test]
 async fn an_at_beginning_observer_reads_the_state_the_ioc_came_from() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let recorder = Arc::clone(&seen);
     init_hook_register(Arc::new(move |state| {

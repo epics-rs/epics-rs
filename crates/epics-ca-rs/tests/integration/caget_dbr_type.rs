@@ -29,19 +29,16 @@ use epics_base_rs::types::{
 use epics_ca_rs::EpicsValue;
 use epics_ca_rs::client::{CaClient, EnumReadback};
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
 /// Point a soon-to-be-constructed `CaClient` at exactly this server so
 /// it skips UDP search.
 ///
-/// SAFETY: under nextest, the repo's runner, each test runs in its own
-/// process, and the env is set before `CaClient::new()` snapshots its
-/// resolver configuration.
+/// SAFETY: the process reads its environment only through `std::env`.
 fn point_client_at(port: u16) {
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 }
 
@@ -110,8 +107,10 @@ async fn server_with_bi(
 /// the state LABEL, not the numeric index (C `caget.c:178-181`,
 /// server-side `getEnumString`). `bi` VAL=1 with ONAM="On" → "On".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn enum_default_readback_is_state_label() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_client, ch) = server_with_bi("A5R2:BI:LBL", 1, "Off", "On").await;
 
     // What the default (no -d, no -n) caget path requests for an enum.
@@ -134,8 +133,10 @@ async fn enum_default_readback_is_state_label() {
 /// `enum_numeric_readback_via_time_int` below and the
 /// `enum_cli_readback_dbr` unit tests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn enum_native_readback_is_numeric_index() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_client, ch) = server_with_bi("A5R2:BI:NUM", 1, "Off", "On").await;
 
     // The native GET is the plain library API building block.
@@ -157,8 +158,10 @@ async fn enum_native_readback_is_numeric_index() {
 /// index from the server, not fall through to native `DBR_TIME_ENUM`.
 /// `bi` VAL=1 → short `1`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn enum_numeric_readback_via_time_int() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_client, ch) = server_with_bi("A5R2:BI:TINT", 1, "Off", "On").await;
 
     // What the `-n` caget/camonitor path requests for an enum.
@@ -177,8 +180,10 @@ async fn enum_numeric_readback_via_time_int() {
 /// — the `camonitor` default — must deliver the ENUM value as its state
 /// LABEL string (C `camonitor.c:156-160` requests `DBR_TIME_STRING`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn enum_monitor_as_string_delivers_label() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_client, ch) = server_with_bi("A5R2:BI:MONS", 1, "Off", "On").await;
 
     let mut mon = ch
@@ -202,8 +207,10 @@ async fn enum_monitor_as_string_delivers_label() {
 /// gateway consumers still receive numeric enum indices (no silent
 /// behaviour change).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn enum_monitor_native_delivers_index() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_client, ch) = server_with_bi("A5R2:BI:MONN", 1, "Off", "On").await;
 
     let mut mon = ch
@@ -232,8 +239,10 @@ async fn enum_monitor_native_delivers_index() {
 /// `subscribe_with_mask_readback_count` → coordinator →
 /// `subscription_readback_dbr` chain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn enum_monitor_numeric_delivers_index() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_client, ch) = server_with_bi("A5R2:BI:MONI", 1, "Off", "On").await;
 
     let mut mon = ch
@@ -264,8 +273,10 @@ async fn enum_monitor_numeric_delivers_index() {
 /// `DBR_TIME_DOUBLE` request returns DOUBLE, so the two codes are not
 /// interchangeable — the type travels to the wire verbatim.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn caget_dbr_type_honors_exact_value_type() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // 1.5/2.5/3.5 are exactly representable in both f32 and f64, so the
     // FLOAT round-trip is bit-exact and the assertion is not lossy.
     let (_client, ch) = server_with_double_waveform("CAFR4:WF:FLT", vec![1.5, 2.5, 3.5]).await;
@@ -294,8 +305,10 @@ async fn caget_dbr_type_honors_exact_value_type() {
 /// `38` code fell into the `_ => Plain` band and never reached the
 /// server's `DBR_CLASS_NAME` handler.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn caget_dbr_type_reaches_class_name() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_client, ch) = server_with_double_waveform("CAFR4:WF:CLS", vec![0.0, 0.0]).await;
 
     let snap = ch
@@ -316,8 +329,10 @@ async fn caget_dbr_type_reaches_class_name() {
 /// Pre-fix `apply_long_string` emitted `strlen+1` bytes; autosize
 /// `caget PV.VAL$` returned 6 bytes instead of 40 for "hello".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn long_string_autosize_returns_40_nul_padded() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .record("R55:LS:AUTO", StringinRecord::new("hello"))
@@ -368,8 +383,10 @@ async fn long_string_autosize_returns_40_nul_padded() {
 /// `EpicsValue::String::count() == 1` and the predicate `count < 1`
 /// was always false — `caget -# 3 PV.VAL$` returned 40 bytes, not 3.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn long_string_count_clamp_trims_char_array() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .record("R55:LS:CLAMP", StringinRecord::new("hello"))
@@ -416,8 +433,10 @@ async fn long_string_count_clamp_trims_char_array() {
 /// and `no_elements = 1` for printf VAL; the Rust record stores the value
 /// as a CHAR array, so the CA boundary decodes it to a scalar string.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn printf_val_native_type_is_scalar_dbr_string() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .record("R3C2:PF:VAL", PrintfRecord::default())
@@ -470,8 +489,10 @@ async fn printf_val_native_type_is_scalar_dbr_string() {
 /// over-40-char value clips to the 40-byte DBR_STRING slot exactly as C
 /// does (the full value is reachable only via the `$` modifier).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn lsi_val_native_type_is_scalar_dbr_string_and_clips() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // 45 chars: longer than MAX_STRING_SIZE (40) so the DBR_STRING slot clips.
     let long = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHI";
     let server = CaServer::builder()
@@ -539,8 +560,10 @@ async fn lsi_val_native_type_is_scalar_dbr_string_and_clips() {
 /// The scalar put is the case that regressed: the write gate's element bound
 /// returned early for `count == 1`, ahead of the type check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn a_dbr_type_past_the_protocol_bound_never_leaves_the_client() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::error::CaError;
     use epics_base_rs::types::LAST_BUFFER_TYPE;
 

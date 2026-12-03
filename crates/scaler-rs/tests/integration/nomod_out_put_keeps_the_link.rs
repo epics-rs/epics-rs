@@ -73,6 +73,9 @@ fn out(db: &PvDatabase) -> EpicsValue {
 // backend does not remove.
 #[tokio::test]
 async fn a_hardware_out_with_no_device_row_is_bad_hw_addr_and_kept() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = loaded(IocBuilder::new(), "").await;
     for _ in 0..2 {
         let r = put_out(&db).await;

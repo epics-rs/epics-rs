@@ -200,9 +200,10 @@ async fn interop_monitor_b_rust_client_streams_from_pvxs_server() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // Drive pvxput to update the value 5 times. Sleep between
-    // each so the pvxs server can dispatch one MONITOR DATA frame
-    // per put.
+    // Drive pvxput to update the value 5 times, each after the last one
+    // reached the monitor: the put's value is then the PV's latest, which a
+    // monitor always delivers.
+    let budget = fact_budget::FACT_BUDGET;
     let pvxput_p = pvxput.clone();
     let server_str = format!("127.0.0.1:{port}");
     let lib = pvxs_lib_dir().into_os_string();
@@ -230,21 +231,21 @@ async fn interop_monitor_b_rust_client_streams_from_pvxs_server() {
             out.status,
             String::from_utf8_lossy(&out.stderr)
         );
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(budget);
+        while !received.lock().unwrap().contains(&val) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "W:INT {val} never reached the Rust monitor: {:?}",
+                received.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
     handle.stop();
 
     drop(srv);
 
     let seen = received.lock().unwrap().clone();
-    // The first update plus 5 puts; ≥3 proves the MONITOR stream works
-    // without counting on every put arriving as its own update.
-    assert!(
-        seen.len() >= 3,
-        "expected ≥3 monitor events on Rust client, got {}: {seen:?}",
-        seen.len(),
-    );
     for w in seen.windows(2) {
         assert!(
             w[1] >= w[0],

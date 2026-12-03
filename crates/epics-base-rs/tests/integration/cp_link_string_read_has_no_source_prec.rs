@@ -1,7 +1,7 @@
 //! A CP/CPP input link is a `CA_LINK` in C whatever its target, and
 //! `dbCaGetLink` converts its native value with no source address
-//! (`dbCa.c:504-506`): a float read as `DBR_STRING` takes 6 digits, not the
-//! source's PREC. An ENUM channel still reads its label (`:465-482`).
+//! (`dbCa.c:475-477`): a float read as `DBR_STRING` takes 6 digits, not the
+//! source's PREC. An ENUM channel still reads its label (`:436-454`).
 //! Pinned to oracleStdIoc on this DB verbatim.
 
 use crate::calink_ioc;

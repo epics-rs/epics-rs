@@ -605,9 +605,10 @@ mod sys {
     use std::time::Duration;
 
     /// How long a blocking `recv_from` may sit before the pump re-reads the
-    /// stop flag. Only a clean-stop seam — the same 200 ms the blocking CA
-    /// server's SEARCH responder uses, and invisible to the protocol.
-    const PUMP_WAKE_INTERVAL: Duration = Duration::from_millis(200);
+    /// stop flag, where `Drop`'s shutdown does not dislodge it. Only a
+    /// clean-stop seam — the same 200 ms the blocking CA server's SEARCH
+    /// responder uses, and invisible to the protocol.
+    pub(super) const PUMP_WAKE_INTERVAL: Duration = Duration::from_millis(200);
 
     /// IPv4's maximum datagram, matching every other SEARCH receive buffer in
     /// the workspace.
@@ -826,13 +827,16 @@ mod sys {
         /// here makes the release happen by construction rather than
         /// eventually.
         ///
-        /// The wait is bounded by [`PUMP_WAKE_INTERVAL`]: the socket carries
-        /// that as its read timeout, so the pump re-reads the flag at least
-        /// that often. There is no cheaper wake — `shutdown(2)` on an
-        /// unconnected `SOCK_DGRAM` reports `ENOTCONN` on Linux and does not
-        /// interrupt the blocked `recvfrom`.
+        /// The join must not wait out the pump's read timeout: a client drops
+        /// its engine's sockets on the callback band every client shares, so
+        /// each wait there stalls every other client's work. `shutdown(SHUT_RD)`
+        /// on the socket connected to itself dislodges the blocked receive at
+        /// once on Linux, libbsd and XNU; where the connect fails (a second
+        /// socket on the same shared port connected to the same peer at the
+        /// same moment), [`PUMP_WAKE_INTERVAL`] still bounds the wait.
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Release);
+            dislodge_reader(&self.socket);
             if let Some(pump) = self.pump.take() {
                 let _ = pump.join();
             }
@@ -942,15 +946,13 @@ mod sys {
     /// socket is already receiving, and the engine would see every reply twice.
     #[cfg(unix)]
     fn bind_v6(port: u16, share: bool) -> io::Result<UdpSocket> {
-        use std::os::fd::FromRawFd;
-        // SAFETY: `socket()` returns a fresh owned fd or -1.
-        let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, libc::IPPROTO_UDP) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // Owned immediately, so every early return below closes it via `Drop`.
-        // SAFETY: `fd` is a valid, exclusively-owned socket fd just returned.
-        let socket = unsafe { UdpSocket::from_raw_fd(fd) };
+        use std::os::fd::AsRawFd;
+        let socket = UdpSocket::from(crate::runtime::socket::os_socket(
+            libc::AF_INET6,
+            libc::SOCK_DGRAM,
+            libc::IPPROTO_UDP,
+        )?);
+        let fd = socket.as_raw_fd();
         set_int_opt(&socket, sockopt::IPPROTO_IPV6, sockopt::IPV6_V6ONLY, 1)?;
         // Zeroed rather than field-by-field: `sin6_len` exists on the BSD
         // targets and not on Linux, and all-zero is valid for both.
@@ -1025,7 +1027,13 @@ mod sys {
     ) {
         let mut buf = vec![0u8; RECV_BUF];
         while !stop.load(Ordering::Acquire) {
-            match recv_with_pktinfo(socket, &mut buf) {
+            let received = recv_with_pktinfo(socket, &mut buf);
+            // A receive that `Drop`'s shutdown dislodged returns an empty read
+            // or an address error, neither of which is a datagram.
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            match received {
                 Ok((n, src, pktinfo)) => {
                     if tx.send((buf[..n].to_vec(), src, pktinfo)).is_err() {
                         return;
@@ -1105,15 +1113,13 @@ mod sys {
     /// `std::net::UdpSocket::bind` binds as it constructs.
     #[cfg(unix)]
     fn bind_shared_port(port: u16) -> io::Result<UdpSocket> {
-        use std::os::fd::FromRawFd;
-        // SAFETY: `socket()` returns a fresh owned fd or -1.
-        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDP) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // Owned immediately, so every early return below closes it via `Drop`.
-        // SAFETY: `fd` is a valid, exclusively-owned socket fd just returned.
-        let socket = unsafe { UdpSocket::from_raw_fd(fd) };
+        use std::os::fd::AsRawFd;
+        let socket = UdpSocket::from(crate::runtime::socket::os_socket(
+            libc::AF_INET,
+            libc::SOCK_DGRAM,
+            libc::IPPROTO_UDP,
+        )?);
+        let fd = socket.as_raw_fd();
         // Zeroed rather than field-by-field: `sin_len` exists on the BSD
         // targets and not on Linux, and all-zero is valid for both.
         // SAFETY: `sockaddr_in` is plain-old-data.
@@ -1141,6 +1147,27 @@ mod sys {
         )?;
         Ok(socket)
     }
+
+    #[cfg(unix)]
+    fn dislodge_reader(socket: &UdpSocket) {
+        use std::net::{IpAddr, Ipv6Addr};
+        use std::os::fd::AsRawFd;
+        // XNU's shutdown() does nothing on an unconnected socket, so the
+        // socket is first connected to itself.
+        if let Ok(local) = socket.local_addr() {
+            let peer = match local.ip() {
+                IpAddr::V4(ip) if ip.is_unspecified() => (Ipv4Addr::LOCALHOST.into(), local.port()),
+                IpAddr::V6(ip) if ip.is_unspecified() => (Ipv6Addr::LOCALHOST.into(), local.port()),
+                ip => (ip, local.port()),
+            };
+            let _ = socket.connect(SocketAddr::from(peer));
+        }
+        // SAFETY: the fd is owned by `socket` and outlives the call.
+        unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_RD) };
+    }
+
+    #[cfg(not(unix))]
+    fn dislodge_reader(_socket: &UdpSocket) {}
 
     /// `SO_REUSEADDR` + `SO_REUSEPORT`, both or the error.
     #[cfg(unix)]
@@ -1230,22 +1257,35 @@ mod tests {
         }
     }
 
-    /// A fixed-port beacon listener binds and reports that port, on either
-    /// arm — the property the PVA client's optional beacon socket needs, and
-    /// the one the exec arm's hand-rolled `SO_REUSEPORT` bind exists for.
+    /// Dropping a socket dislodges its pump instead of waiting out the read
+    /// timeout, for a beacon on a shared port as for an ephemeral socket.
+    #[cfg(all(exec_backend, unix))]
+    #[epics_macros_rs::epics_test]
+    async fn a_dropped_socket_does_not_wait_out_its_pump() {
+        let (_server, port) = crate::net::fanout::held_fanout_port();
+        let searches: Vec<_> = (0..4).map(|_| bind()).collect();
+        let beacons: Vec<_> = (0..4)
+            .map(|_| {
+                BeaconUdpSocket::bind(port, "test-BEACON", ThreadPriority::Medium)
+                    .expect("beacon bind")
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        drop((searches, beacons));
+        let took = start.elapsed();
+        assert!(
+            took < sys::PUMP_WAKE_INTERVAL,
+            "eight drops took {took:?}, at least one waited out its pump's read timeout"
+        );
+    }
+
+    /// A fixed-port beacon listener binds and reports that port while a
+    /// server's fanout socket holds it, on either arm — the property the PVA
+    /// client's optional beacon socket needs, and the one the exec arm's
+    /// hand-rolled `SO_REUSEPORT` bind exists for.
     #[epics_macros_rs::epics_test]
     async fn beacon_binds_the_port_it_was_given() {
-        // Ephemeral first, only to learn a port nothing else on this machine
-        // holds; dropped before the beacon claims it.
-        let port = {
-            let probe = bind();
-            probe
-                .local_addrs()
-                .iter()
-                .find(|a| a.is_ipv4())
-                .expect("an IPv4 SEARCH address")
-                .port()
-        };
+        let (_server, port) = crate::net::fanout::held_fanout_port();
         let beacon = BeaconUdpSocket::bind(port, "test-BEACON", ThreadPriority::Medium)
             .expect("beacon bind");
         assert!(

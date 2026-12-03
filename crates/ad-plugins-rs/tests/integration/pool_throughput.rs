@@ -477,7 +477,7 @@ fn measure_shipped_plugin_throughput() {
     {
         let mut c = tiff.ctrl.lock();
         c.auto_save = true;
-        c.file_base.file_path = format!("{}/", dir.display());
+        c.file_base.file_path = format!("{}/", dir.display()).into();
         c.file_base.file_name = "pool".into();
         c.file_base.file_template = "%s%s_%3.3d.tif".into();
         c.file_base.auto_increment = true;

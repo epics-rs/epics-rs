@@ -9,7 +9,6 @@
 
 #![cfg(unix)]
 
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use epics_base_rs::server::database::PvDatabase;
@@ -33,14 +32,9 @@ fn strip_ansi(s: &str) -> String {
 fn load(name: &str, body: &str) -> (Arc<PvDatabase>, String, String) {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join(name), body).expect("write the .db");
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: the process-global env and fd 2 are why these tests are `serial`.
-    let saved_err = unsafe {
-        std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path());
-        let saved = libc::dup(2);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
+    let err_sink = own_process::FdCapture::new(2);
     let db = Arc::new(PvDatabase::new());
     let shell_db = Arc::clone(&db);
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
@@ -51,14 +45,9 @@ fn load(name: &str, body: &str) -> (Arc<PvDatabase>, String, String) {
         IocShell::new(shell_db, bridge).execute_line(&line)
     })
     .join();
-    // SAFETY: restoring what this call replaced.
-    unsafe {
-        libc::dup2(saved_err, 2);
-        libc::close(saved_err);
-        std::env::remove_var("EPICS_DB_INCLUDE_PATH");
-    }
+    let stderr = err_sink.finish();
     ran.expect("the shell thread").ok();
-    let err = strip_ansi(&std::fs::read_to_string(err_sink.path()).expect("stderr capture"));
+    let err = strip_ansi(&stderr);
     (db, err, dir.path().display().to_string())
 }
 
@@ -83,8 +72,10 @@ fn field(db: &PvDatabase, rec: &str, field: &str) -> String {
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn an_invalid_character_aborts_and_the_line_ends_in_a_syntax_error() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     check(
         "fb.db",
         r#"record(ai, "JC") { field(DESC, "c") }
@@ -108,8 +99,10 @@ ERROR: Failed to load 'fb.db'
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_json_grammar_error_is_a_syntax_error_at_its_token() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     check(
         "f1.db",
         r#"record(ai, "M1") {}
@@ -130,8 +123,10 @@ ERROR: Failed to load 'f1.db'
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn an_abort_reads_on_to_the_end_of_its_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     check(
         "f3.db",
         r#"record(ai, "M1") { field(INP, {a:1)}) }
@@ -155,8 +150,10 @@ ERROR: Failed to load 'f3.db'
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_bad_json_string_aborts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     check(
         "f4.db",
         r#"record(ai, "M1") { field(INP, {a:"\1"}) }
@@ -178,8 +175,10 @@ ERROR: Failed to load 'f4.db'
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_comment_inside_a_json_value_is_an_invalid_character() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     check(
         "ls.db",
         r#"record(lsi,"LS:PLAIN") { field(INP,{const:"hi there"}) }
@@ -218,8 +217,10 @@ ERROR: Failed to load 'ls.db'
 /// holding `+`, `-` or `.` quoted, a bare value quoted, an element's
 /// trailing comma kept and a member's dropped; softIoc's `dbgf` reads these.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_json_value_is_stored_as_the_grammar_rebuilds_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let body = "record(ai, \"M1\") { field(DESC, {a : 1 ,})\n}\n\
                 record(ai, \"M2\") { field(DESC, [1, 2,]) field(EGU, {\"a.b\":c}) }\n\
                 record(ai, \"M3\") { field(DESC, {d-e:1.5e3, f:nullx, g:[true,null]}) }\n";
@@ -237,8 +238,10 @@ async fn a_json_value_is_stored_as_the_grammar_rebuilds_it() {
 /// A bare value is the `barechar` run (`dbLex.l:24`); what follows it is
 /// read by the grammar again.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_bare_value_ends_at_the_last_barechar() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     check(
         "f8.db",
         r#"record(ai, "M1") { field(INP, X:Y) }
@@ -258,8 +261,10 @@ ERROR: Failed to load 'f8.db'
 
 /// `)` is not JSON punctuation, so an empty value is an invalid character.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn an_empty_value_is_an_invalid_character() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     check(
         "g2.db",
         r#"record(ai, "N1") { field(DESC, ) }
@@ -281,8 +286,10 @@ ERROR: Failed to load 'g2.db'
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn bare_numbers_and_keywords_are_stored_as_written() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let body = "record(ai, \"N1\") { field(DESC, abc) field(PREC, 3) field(EGU, null) }\n\
                 record(ai, \"N2\") { field(DESC, a-b.c+d) field(EGU, 01) }\n";
     let (db, err, _) = load("bare.db", body);

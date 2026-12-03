@@ -24,6 +24,7 @@
 //! process-variable directory (`dbPvdLib.c:193-234`); see
 //! [`cmd_db_pvd_dump`] for what the port measures instead.
 
+use super::commands::check_pdbbase;
 use super::registry::*;
 use crate::server::record::{
     Asl, FieldDeclaration, FieldDesc, HwLink, HwLinkKind, ParsedLink, Special,
@@ -46,23 +47,6 @@ pub(crate) fn register(registry: &mut CommandRegistry) {
     registry.register(cmd_db_pvd_table_size());
     registry.register(cmd_db_report_device_config());
     registry.register(cmd_dbhcr());
-}
-
-/// C's leading `pdbbase` argument (`iocshArgPdbbase`, `dbStaticIocRegister.c:21`):
-/// `cvtArg` (`iocsh.cpp:872-884`) accepts it missing, starting with `0`, or
-/// spelled `pdbbase`, and refuses anything else.
-///
-/// [`super::commands`] has the same check for the three commands it kept from
-/// this C file. Both are eight lines over one C rule; sharing one across the
-/// module boundary would mean widening a private helper's visibility for no
-/// behaviour, and the rule is defined by `iocsh.cpp`, not by either caller.
-fn check_pdbbase(arg: &ArgValue) -> Result<(), String> {
-    if let ArgValue::String(pdbbase) = arg
-        && !(pdbbase.is_empty() || pdbbase.starts_with(b"0") || pdbbase == "pdbbase")
-    {
-        return Err(format!("Expecting 'pdbbase' got '{pdbbase}'."));
-    }
-    Ok(())
 }
 
 /// C `epicsStrPrintEscaped` (`libcom/src/misc/epicsString.c:230-262`) — the
@@ -131,12 +115,10 @@ fn record_names_by_type(ctx: &CommandContext) -> Vec<crate::types::RecordName> {
 /// C's `*`/empty sentinel for a record-type argument: both mean "every type"
 /// (`dbWriteRecordFP`, `dbStaticLib.c:801-804`; `dbDumpDevice`,
 /// `dbStaticLib.c:3434-3437`).
-fn type_filter(arg: &ArgValue) -> Option<std::borrow::Cow<'_, str>> {
-    match arg {
-        // Matched against the record-type names, all text.
-        ArgValue::String(s) if !s.is_empty() && s != "*" => Some(s.to_str_lossy()),
-        _ => None,
-    }
+fn type_filter(arg: Option<&IocshString>) -> Option<std::borrow::Cow<'_, str>> {
+    // Matched against the record-type names, all text.
+    arg.filter(|s| !s.is_empty() && *s != "*")
+        .map(IocshString::to_str_lossy)
 }
 
 /// `dbDumpRecord pdbbase [recordTypeName] [interest level]` — dump the loaded
@@ -181,8 +163,8 @@ fn cmd_db_dump_record() -> CommandDef {
             "If last argument(s) are missing, dump all recordType information in the database.",
         ),
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
-            let wanted = type_filter(&args[1]);
+            check_pdbbase(sval(args, 0))?;
+            let wanted = type_filter(sval(args, 1));
             let wanted = wanted.as_deref();
             let level = match args[2] {
                 ArgValue::Int(n) => n,
@@ -368,7 +350,7 @@ fn cmd_db_dump_menu() -> CommandDef {
             "If last argument(s) are missing, dump all menuNames information in the database.",
         ),
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
+            check_pdbbase(sval(args, 0))?;
             // `dbWriteMenuFP:907-910` — NULL, "" and "*" all mean every menu.
             let wanted = match &args[1] {
                 ArgValue::String(s) if !s.is_empty() && s != "*" => Some(s.clone()),
@@ -442,7 +424,7 @@ fn cmd_db_dump_record_type() -> CommandDef {
             "If last argument(s) are missing, dump fields information for all records in the database.",
         ),
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
+            check_pdbbase(sval(args, 0))?;
             // C `strcmp`, not the `*`/empty sentinel `dbDumpMenu` takes.
             let wanted = match &args[1] {
                 ArgValue::String(s) => Some(s.clone()),
@@ -607,7 +589,7 @@ fn cmd_db_dump_field() -> CommandDef {
             "about all fieldName in all recordTypeName in the database.",
         ),
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
+            check_pdbbase(sval(args, 0))?;
             // C `strcmp`, not the `*`/empty sentinel its neighbours use.
             let name_arg = |arg: &ArgValue| match arg {
                 ArgValue::String(s) => Some(s.clone()),
@@ -686,8 +668,8 @@ fn cmd_db_dump_device() -> CommandDef {
             "information for all records in the database.",
         ),
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
-            let wanted = type_filter(&args[1]);
+            check_pdbbase(sval(args, 0))?;
+            let wanted = type_filter(sval(args, 1));
             for record_type in crate::server::record::record_types() {
                 if let Some(wanted) = wanted.as_deref()
                     && record_type != wanted
@@ -777,7 +759,7 @@ fn cmd_db_dump_driver() -> CommandDef {
             "If the last argument(s) are missing, dump all device support information.",
         ),
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
+            check_pdbbase(sval(args, 0))?;
             // C's order is the loaded `.dbd`'s, which `dbExpand` sorts; the
             // registry keeps registration order, so sort to the same shape.
             let mut names: Vec<String> = crate::server::driver_support::driver_supports()
@@ -842,7 +824,7 @@ fn cmd_db_dump_link() -> CommandDef {
             "Example: dbDumpLink pdbbase",
         ),
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
+            check_pdbbase(sval(args, 0))?;
             for sup in ctx.db().link_list().entries() {
                 ctx.println(&format!("link({},{})", sup.key, sup.jlif_name));
             }
@@ -1066,7 +1048,7 @@ fn cmd_db_dump_registrar() -> CommandDef {
             "If last argument(s) are missing, dump all registered functions",
         ),
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
+            check_pdbbase(sval(args, 0))?;
             for name in registrar_list().lock().unwrap().entries() {
                 ctx.println(&format!("registrar({name})"));
             }
@@ -1100,7 +1082,7 @@ fn cmd_db_dump_function() -> CommandDef {
             "If last argument(s) are missing, dump all registered subroutine functions",
         ),
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
+            check_pdbbase(sval(args, 0))?;
             // `subroutine_entries` is the one accessor over the registry;
             // `registryDump` reads the same call for the address half. C has
             // two structures here — `pdbbase->functionList` in `.dbd`
@@ -1153,7 +1135,7 @@ fn cmd_db_dump_variable() -> CommandDef {
             "If last argument(s) are missing, dump all variables.",
         ),
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
+            check_pdbbase(sval(args, 0))?;
             for (name, dtype) in crate::server::record::dbd_generated::VARIABLES {
                 ctx.println(&format!("variable({name},{dtype})"));
             }
@@ -1210,7 +1192,7 @@ fn cmd_db_pvd_dump() -> CommandDef {
          Example: dbPvdDump pdbbase 1\n\
          If the last argument(s) are missing, dump the directory as though verbose is 0.",
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
+            check_pdbbase(sval(args, 0))?;
             // C gates the name walk on the raw `int` (`dbPvdLib.c:222`), so a
             // negative verbose prints them too and a missing argument does not.
             let verbose = match args[1] {
@@ -1417,7 +1399,7 @@ fn cmd_db_report_device_config() -> CommandDef {
             "Example: dbReportDeviceConfig pdbbase",
         ),
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
+            check_pdbbase(sval(args, 0))?;
             for line in device_config_lines(ctx) {
                 ctx.println(&line);
             }
@@ -2104,6 +2086,9 @@ variable(seqDLYprecision,int)
     /// `pdsxt`.
     #[test]
     fn dump_device_prints_the_devsup_block() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (_db, ctx) = make_ctx();
         let out = run(&ctx, "dbDumpDevice", &["pdbbase", "ai"]).unwrap();
         assert!(out.starts_with("recordtype(ai)\n"), "got:\n{out}");
@@ -2132,6 +2117,9 @@ variable(seqDLYprecision,int)
     /// (`dbStaticLib.c:3438-3442`).
     #[test]
     fn dump_device_without_a_type_walks_them_all() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (_db, ctx) = make_ctx();
         let out = run(&ctx, "dbDumpDevice", &["pdbbase"]).unwrap();
         assert!(out.contains("recordtype(ai)\n") && out.contains("recordtype(bi)\n"));
@@ -2192,6 +2180,9 @@ variable(seqDLYprecision,int)
     /// carries, in C's own order.
     #[test]
     fn db_dump_registrar_reports_the_compiled_in_declarations() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (_db, ctx) = make_ctx();
         assert_eq!(
             run(&ctx, "dbDumpRegistrar", &["pdbbase"]).unwrap(),
@@ -2217,6 +2208,9 @@ variable(seqDLYprecision,int)
     /// pdbbase`, minus the `asSub` line this crate does not carry.
     #[test]
     fn a_registrar_another_crate_owns_lands_in_cs_slot_not_last() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (_db, ctx) = make_ctx();
         super::add_registrars(&["rsrvRegistrar".to_string()]);
         assert_eq!(
@@ -2239,6 +2233,9 @@ variable(seqDLYprecision,int)
     /// append even when they sort ahead of every compiled-in one.
     #[test]
     fn a_runtime_declaration_appends_even_when_it_sorts_first() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use std::io::Write;
         let (_db, ctx) = make_ctx();
         let mut tmp = tempfile::Builder::new().suffix(".dbd").tempfile().unwrap();
@@ -2850,12 +2847,12 @@ variable(seqDLYprecision,int)
     /// C `cvtArg` for `iocshArgPdbbase` (`iocsh.cpp:872-884`).
     #[test]
     fn pdbbase_argument_refuses_anything_else() {
-        assert!(check_pdbbase(&ArgValue::String("pdbbase".into())).is_ok());
-        assert!(check_pdbbase(&ArgValue::String(Default::default())).is_ok());
-        assert!(check_pdbbase(&ArgValue::String("0".into())).is_ok());
-        assert!(check_pdbbase(&ArgValue::Missing).is_ok());
+        assert!(check_pdbbase(Some(&"pdbbase".into())).is_ok());
+        assert!(check_pdbbase(Some(&IocshString::default())).is_ok());
+        assert!(check_pdbbase(Some(&"0".into())).is_ok());
+        assert!(check_pdbbase(None).is_ok());
         assert_eq!(
-            check_pdbbase(&ArgValue::String("pdbase".into())).unwrap_err(),
+            check_pdbbase(Some(&"pdbase".into())).unwrap_err(),
             "Expecting 'pdbbase' got 'pdbase'."
         );
     }

@@ -86,7 +86,7 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
 async fn saved_a(path: &Path) -> f64 {
     let contents = read_save_file(path).await.unwrap().unwrap();
     assert_eq!(contents.entries[0].pv_name, "A");
-    contents.entries[0].value.parse().unwrap()
+    contents.entries[0].value.as_str_lossy().parse().unwrap()
 }
 
 /// The oracle: PP "sub" and NN "named.sav" wrote `sav/sub/named.sav`,

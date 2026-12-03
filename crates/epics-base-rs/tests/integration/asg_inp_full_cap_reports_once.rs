@@ -8,15 +8,16 @@ use std::time::Duration;
 
 use epics_base_rs::runtime::log::ErrlogCapture;
 use epics_base_rs::runtime::task::sleep;
-use epics_base_rs::server::access_security::{
-    new_acf_cell_watching, notify_asg_field_changed, parse_acf,
-};
+use epics_base_rs::server::access_security::{notify_asg_field_changed, parse_acf, serve_acf};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::records::ai::AiRecord;
 use epics_base_rs::types::DbFieldType;
 
 #[epics_macros_rs::epics_test]
 async fn a_full_cap_on_an_asg_input_prints_ascas_exception_once() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = Arc::new(PvDatabase::new());
     db.add_record("CAPR", Box::new(AiRecord::new(0.0)))
         .await
@@ -37,7 +38,7 @@ async fn a_full_cap_on_an_asg_input_prints_ascas_exception_once() {
            ASG(G) { INPA("CAPR.VAL") RULE(1, WRITE) { CALC("A") } }"#,
     )
     .unwrap();
-    let _cell = new_acf_cell_watching(Some(acf), &db);
+    let _cell = serve_acf(&db, Some(acf));
     sleep(Duration::from_millis(200)).await;
     // Each notification is a rebuild, and every rebuild retries the attach.
     for _ in 0..2 {

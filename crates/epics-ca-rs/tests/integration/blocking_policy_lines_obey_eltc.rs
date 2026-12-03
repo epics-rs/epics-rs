@@ -4,8 +4,8 @@
 //! `runtime::log::install_console_subscriber` renders, as realtime-ca-ioc's
 //! does. A `tracing` line there reaches the console whatever `eltc` says.
 //!
-//! Each test is its own process under nextest, which is what lets it set the
-//! policy's environment before the server reads it.
+//! Each test runs in a process of its own, started with the policy's
+//! environment.
 
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
@@ -38,6 +38,7 @@ fn quiet_console() -> &'static PathBuf {
 /// What `send` provokes: the errlog lines naming `peer`, and every console
 /// line written meanwhile, which `eltc 0` leaves empty.
 fn lines_for(peer: SocketAddr, send: impl FnOnce()) -> (Vec<String>, Vec<String>) {
+    own_process::assert_alone("an errlog capture");
     let console = quiet_console();
     let capture = log::ErrlogCapture::start();
     let before = std::fs::metadata(console).expect("the console").len() as usize;
@@ -68,17 +69,15 @@ fn serve(
     (server, addr)
 }
 
-fn set_env(name: &str, value: &str) {
-    // SAFETY: before this process starts any thread that reads the
-    // environment; each test is its own process.
-    unsafe { std::env::set_var(name, value) };
-}
-
 #[test]
 fn the_rate_limit_disconnect_is_an_errlog_line() {
-    set_env("EPICS_CAS_RATE_LIMIT_MSGS_PER_SEC", "1");
-    set_env("EPICS_CAS_RATE_LIMIT_BURST", "8");
-    set_env("EPICS_CAS_RATE_LIMIT_STRIKES", "3");
+    if own_process::rerun_with_env(&[
+        ("EPICS_CAS_RATE_LIMIT_MSGS_PER_SEC", "1"),
+        ("EPICS_CAS_RATE_LIMIT_BURST", "8"),
+        ("EPICS_CAS_RATE_LIMIT_STRIKES", "3"),
+    ]) {
+        return;
+    }
     quiet_console();
     let (_server, addr) = serve(&[]);
     let mut c = std::net::TcpStream::connect(addr).expect("connect");
@@ -107,7 +106,9 @@ fn the_rate_limit_disconnect_is_an_errlog_line() {
 
 #[test]
 fn the_channel_cap_lines_are_errlog_lines() {
-    set_env("EPICS_CAS_MAX_CHANNELS", "10");
+    if own_process::rerun_with_env(&[("EPICS_CAS_MAX_CHANNELS", "10")]) {
+        return;
+    }
     quiet_console();
     let (_server, addr) = serve(&["CAP:A"]);
     let mut c = connect_and_handshake(addr);
@@ -139,7 +140,9 @@ fn the_channel_cap_lines_are_errlog_lines() {
 #[test]
 fn the_pv_subscriber_cap_has_only_its_log_header() {
     // The cap's floor (`server::pv::max_subscribers_per_pv`).
-    set_env("EPICS_CAS_MAX_SUBSCRIBERS_PER_PV", "8");
+    if own_process::rerun_with_env(&[("EPICS_CAS_MAX_SUBSCRIBERS_PER_PV", "8")]) {
+        return;
+    }
     quiet_console();
     let (_server, addr) = serve(&["CAP:B"]);
     let mut c = connect_and_handshake(addr);

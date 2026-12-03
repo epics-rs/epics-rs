@@ -11,7 +11,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -46,10 +46,9 @@ impl Drop for Ioc {
 /// This test run again as the child, with the drain grace `drain` and
 /// `ignore` at `SIG_IGN`.
 fn spawn_child(test: &str, drain: Option<&str>, ignore: Option<i32>) -> (Ioc, Receiver<String>) {
-    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    let mut cmd = own_process::command(std::env::current_exe().unwrap());
     cmd.args([test, "--exact", "--nocapture", "--test-threads=1"])
         .env(CHILD, "1")
-        .env_remove(DRAIN)
         // Held open: at EOF the shell ends and the IOC exits, as C's does.
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

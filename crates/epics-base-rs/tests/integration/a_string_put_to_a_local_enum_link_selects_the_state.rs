@@ -1,5 +1,5 @@
 //! A string put through a CA link to a `DBR_ENUM` channel goes as one
-//! `DBR_STRING` (`dbCa.c:561-575`), so the target resolves the state name,
+//! `DBR_STRING` (`dbCa.c:533-549`), so the target resolves the state name,
 //! on a link served in-process as on a remote one.
 
 use std::collections::HashMap;

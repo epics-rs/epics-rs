@@ -8,6 +8,9 @@ use epics_base_rs::server::ioc_app::{IocApplication, IocInitDecision};
 
 #[test]
 fn unused_dsets_init_in_record_type_order() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     epics_base_rs::runtime::task::test_block_on(async {
         probe::register();
         IocApplication::new()

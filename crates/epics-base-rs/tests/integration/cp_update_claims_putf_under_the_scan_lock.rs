@@ -1,4 +1,4 @@
-//! dbCa's worker holds `dbScanLock` across `db_process` (dbCa.c:1319-1321),
+//! dbCa's worker holds `dbScanLock` across `db_process` (dbCa.c:1254-1256),
 //! and the cycle clears PUTF before the lock is given up, so no other thread
 //! taking the holder's lock ever sees PUTF set.
 
@@ -17,6 +17,9 @@ record(calc, "H") { field(INPA, "S CP") field(CALC, "A") }
 
 #[epics_macros_rs::epics_test]
 async fn cp_update_claims_putf_under_the_scan_lock() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()

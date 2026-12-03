@@ -6,7 +6,7 @@ description = "EPICS IOC for ophyd test suite — replaces Docker-based epics-se
 publish = false
 
 [features]
-ioc = ["dep:epics-base-rs", "dep:epics-ca-rs", "dep:ad-plugins-rs", "ad-plugins-rs/ioc", "ad-plugins-rs/pva", "ad-core-rs/ioc", "asyn-rs/epics", "dep:motor-rs", "dep:sim-detector", "sim-detector/ioc"]
+ioc = ["dep:epics-base-rs", "dep:ad-plugins-rs", "ad-plugins-rs/ioc", "ad-plugins-rs/pva", "ad-core-rs/ioc", "asyn-rs/epics", "dep:motor-rs", "dep:sim-detector", "sim-detector/ioc"]
 
 [dependencies]
 ad-core-rs = { workspace = true }
@@ -19,7 +19,6 @@ parking_lot = "0.12"
 rand = "0.9"
 libm = "0.2"
 epics-base-rs = { workspace = true, optional = true }
-epics-ca-rs = { workspace = true, optional = true }
 
 [[bin]]
 name = "ophyd-test-ioc"
@@ -27,5 +26,6 @@ path = "src/bin/ophyd_test_ioc.rs"
 required-features = ["ioc"]
 
 [dev-dependencies]
+fact-budget = { path = "../../crates/fact-budget" }
 # The boot test names its CA port; the retry rule lives in one place.
 named-port = { path = "../../crates/named-port" }

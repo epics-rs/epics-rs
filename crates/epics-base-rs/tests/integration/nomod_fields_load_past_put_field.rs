@@ -54,13 +54,6 @@ async fn a_runtime_put_to_a_nomod_field_is_refused_by_the_gate() {
             .await
             .unwrap();
         let before = db.get_pv(format!("R.{field}")).unwrap();
-        assert!(
-            matches!(
-                db.check_external_put_preconditions("R", field).await,
-                Err(CaError::ReadOnlyField(_))
-            ),
-            "{rtype}.{field}: check_no_mod must refuse it"
-        );
         let put = db
             .put_record_field_from_ca("R", field, EpicsValue::Long(7))
             .await;

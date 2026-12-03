@@ -41,6 +41,9 @@ async fn warm(db: &epics_base_rs::server::database::PvDatabase) {
 
 #[epics_macros_rs::epics_test]
 async fn ticks_of_a_periodic_scan_allocate_and_free_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()
@@ -73,6 +76,9 @@ async fn ticks_of_a_periodic_scan_allocate_and_free_nothing() {
 /// 2.5 periods, so the scan thread blocks inside the pass.
 #[epics_macros_rs::epics_test]
 async fn a_tick_late_by_more_than_a_period_allocates_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()

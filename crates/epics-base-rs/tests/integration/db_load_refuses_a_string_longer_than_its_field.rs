@@ -33,35 +33,20 @@ fn strip_ansi(s: &str) -> String {
 /// Load `body` as `name` with `dbLoadRecords` and give back the database and
 /// the load's stderr.
 fn load(name: &str, body: &str) -> (Arc<PvDatabase>, String) {
-    use std::os::fd::AsRawFd;
-
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join(name), body).expect("write the .db");
     let db = Arc::new(PvDatabase::new());
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: the process-global env and fd 2 are why this test is `serial`.
-    let saved_err = unsafe {
-        std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path());
-        let saved = libc::dup(2);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
+    let err_sink = own_process::FdCapture::new(2);
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let line = format!("dbLoadRecords(\"{name}\")");
     let shell_db = Arc::clone(&db);
     let ran =
         std::thread::spawn(move || IocShell::new(shell_db, bridge).execute_line(&line)).join();
-    // SAFETY: restoring the descriptor this call replaced.
-    unsafe {
-        libc::dup2(saved_err, 2);
-        libc::close(saved_err);
-        std::env::remove_var("EPICS_DB_INCLUDE_PATH");
-    }
+    let stderr = err_sink.finish();
     ran.expect("the shell thread").ok();
-    (
-        db,
-        strip_ansi(&std::fs::read_to_string(err_sink.path()).expect("stderr capture")),
-    )
+    (db, strip_ansi(&stderr))
 }
 
 fn field(db: &PvDatabase, rec: &str, field: &str) -> String {
@@ -71,8 +56,10 @@ fn field(db: &PvDatabase, rec: &str, field: &str) -> String {
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_desc_past_40_characters_is_refused_and_the_field_kept() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let d41 = "D".repeat(41);
     let e40 = "E".repeat(40);
     let body = format!(
@@ -94,9 +81,29 @@ async fn a_desc_past_40_characters_is_refused_and_the_field_kept() {
     assert_eq!(field(&db, "A3", "DESC"), "keep");
 }
 
+/// The limit counts the bytes C copies: `\xb0` is one byte, though its
+/// lossy decode is three.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
+async fn a_desc_of_39_bytes_fits_whatever_they_decode_to() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let e38 = "E".repeat(38);
+    let body = format!("record(ai, \"A1\") {{ field(DESC, \"{e38}\\xb0\") }}\n");
+    let (db, err) = load("bytes.db", &body);
+    assert!(!err.contains("A1.DESC"), "{err}");
+    let stored = match db.get_pv("A1.DESC").unwrap() {
+        epics_base_rs::types::EpicsValue::String(s) => s.as_bytes().to_vec(),
+        other => panic!("expected String, got {other:?}"),
+    };
+    assert_eq!(stored, [e38.as_bytes(), b"\xb0"].concat());
+}
+
+#[epics_macros_rs::epics_test]
 async fn a_transform_clca_past_119_characters_is_refused() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     epics_base_rs::server::db_loader::register_record_type(
         "transform",
         Box::new(|| Box::new(TransformRecord::default())),

@@ -97,6 +97,9 @@ const fn owns_out_row(link_type: DbLinkType) -> DevSup {
 /// `scaler_init_record`) could not tell two boards apart.
 #[epics_macros_rs::epics_test]
 async fn record_owned_out_link_reaches_device_support_context() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     static ROW: DevSup = owns_out_row(DbLinkType::VmeIo);
     let seen: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&seen);
@@ -157,6 +160,9 @@ record(ownsOut, "SCALER:1") {{
 /// device support) would write that link twice per process cycle.
 #[epics_macros_rs::epics_test]
 async fn record_owned_out_link_does_not_arm_framework_dispatch() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     static ROW: DevSup = owns_out_row(DbLinkType::Constant);
     let db = r#"
 record(ownsOut, "SCALER:2") {

@@ -2,7 +2,7 @@
 //! with `ECA_PUTFAIL`, and a `WRITE_NOTIFY` to the same record normally.
 //!
 //! `write_action` sends `ECA_PUTFAIL` when `dbChannel_put` is negative
-//! (`camessage.c:812`), which it is for every non-zero `dbPutField` status
+//! (`camessage.c:781`), which it is for every non-zero `dbPutField` status
 //! (`db_access.c:980`); `write_notify_action` goes through `dbNotify`, which
 //! never reads the process status. Measured on softIocPVX with
 //! `record(ao,"F:ao"){field(OUT,"NOPV:X CA")}`: `caput F:ao.PROC 1` raises
@@ -62,8 +62,7 @@ async fn serve() -> u16 {
         .await
         .unwrap();
     db.ioc_init().await;
-    let acf = epics_base_rs::server::access_security::new_acf_cell_watching(None, &db);
-    let server = CaServerBuilder::serving(db, acf, None, None)
+    let server = CaServerBuilder::serving(db, None, None)
         .port(0)
         .build()
         .await

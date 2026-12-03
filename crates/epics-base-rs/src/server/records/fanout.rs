@@ -1,16 +1,6 @@
 use crate::types::PvString;
 use epics_macros_rs::EpicsRecord;
 
-/// Choice labels for the `fanout` select-mechanism menu, in index order.
-/// C `menu(fanoutSELM)` (`fanoutRecord.dbd.pod:30-33`): 0=All,
-/// 1=Specified, 2=Mask.
-const FANOUT_SELM_CHOICES: &[&str] = &["All", "Specified", "Mask"];
-
-static FANOUT_POSTED: [crate::server::record::FieldIx; 2] = crate::server::record::declared_set(
-    crate::server::record::dbd_generated::FANOUT_FIELDS,
-    ["VAL", "SELN"],
-);
-
 /// `fanout` record — forward-link fan-out.
 ///
 /// C parity (`fanoutRecord.c:39` `#define NLINKS 16`,
@@ -23,20 +13,13 @@ static FANOUT_POSTED: [crate::server::record::FieldIx; 2] = crate::server::recor
 // C `fanoutRecord.c:88`: `recGblInitConstantLink(&prec->sell, DBF_USHORT,
 // &prec->seln)` — a constant SELL loads SELN ONCE, at init. `dbGetLink` on it
 // at process delivers nothing, so a later `caput REC.SELN` is not stomped.
-// `no_value_monitor`: fanout's VAL is a `pp(TRUE)` "trigger" — C `process()`
-// posts VAL only with alarm events (`if (events) db_post_events(&prec->val,
-// events)`, fanoutRecord.c:148-150), never DBE_VALUE/DBE_LOG. So a run of
-// `caput VAL` posts no per-put value monitor (only the connect-time snapshot).
-// `process_posted_fields`: `process()` posts VAL and SELN alone
-// (`fanoutRecord.c:147-152`; fanout has no `monitor()`).
 // `link_read_as`: SELL is read at `DBR_USHORT` (`fanoutRecord.c:103`), so a
 // source that request cannot convert is a failed read.
 #[record(
     type = "fanout",
     constant_init = "SELL:SELN",
     link_read_as(SELL = UShort),
-    no_value_monitor,
-    process_posted_fields = FANOUT_POSTED,
+    monitor = fanout_monitor,
     spill()
 )]
 pub struct FanoutRecord {
@@ -48,54 +31,36 @@ pub struct FanoutRecord {
     // `DBF_LONG` (i32) is what routes a `DBR_STRING` put through the numeric
     // `c_parse::put_string` Long row; the previous `Enum`/u16 declaration sent it
     // to the enum choice-matcher, which refused a bare "1" as S_db_badChoice.
-    #[field(type = "Long")]
     pub val: i32,
     // SELM is DBF_MENU menu(fanoutSELM) (fanoutRecord.dbd.pod:111): served
-    // as DBR_ENUM with the menu's choice labels (FANOUT_SELM_CHOICES). The
-    // index is stored as a short; the framework promotes it to Enum.
-    #[field(type = "Short", menu_choices = FANOUT_SELM_CHOICES)]
+    // as DBR_ENUM with the menu's choice labels. The index is stored as a
+    // short; the framework promotes it to Enum.
     pub selm: i16,
     // SELN is `DBF_USHORT` (fanoutRecord.dbd.pod:117): unsigned 0..65535.
-    #[field(type = "UShort")]
     pub seln: u16,
-    #[field(type = "PvStr", link)]
     pub lnk0: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk1: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk2: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk3: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk4: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk5: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk6: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk7: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk8: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk9: PvString,
-    #[field(type = "PvStr", link)]
     pub lnka: PvString,
-    #[field(type = "PvStr", link)]
     pub lnkb: PvString,
-    #[field(type = "PvStr", link)]
     pub lnkc: PvString,
-    #[field(type = "PvStr", link)]
     pub lnkd: PvString,
-    #[field(type = "PvStr", link)]
     pub lnke: PvString,
-    #[field(type = "PvStr", link)]
     pub lnkf: PvString,
-    #[field(type = "PvStr", link)]
     pub sell: PvString,
-    #[field(type = "Short")]
     pub offs: i16,
-    #[field(type = "Short")]
     pub shft: i16,
+    /// `seln != oldn` (`fanoutRecord.c:98`, `:151`): the SELL read moved SELN
+    /// off its process-entry value this cycle.
+    #[state]
+    seln_moved: bool,
 }
 
 impl Default for FanoutRecord {
@@ -131,13 +96,45 @@ impl Default for FanoutRecord {
             // default would instead leave SELN unshifted and fire the wrong
             // forward links.
             shft: -1,
+            seln_moved: false,
         }
+    }
+}
+
+/// C `fanoutRecord.c:147-152`, from `process()`: fanout has no `monitor()`.
+fn fanout_monitor(rec: &mut FanoutRecord, m: &mut crate::server::record::Monitor<'_>) {
+    let events = m.alarm_mask();
+    let seln_moved = std::mem::take(&mut rec.seln_moved);
+    // The usual cycle posts nothing; it leaves before the posts' frame.
+    if !events.is_empty() || seln_moved {
+        fanout_posts(m, events, seln_moved);
+    }
+}
+
+#[inline(never)]
+fn fanout_posts(
+    m: &mut crate::server::record::Monitor<'_>,
+    events: crate::server::recgbl::EventMask,
+    seln_moved: bool,
+) {
+    use crate::server::recgbl::EventMask;
+    use crate::server::record::dbd_generated::slots::fanout;
+    m.post(fanout::VAL, events);
+    if seln_moved {
+        m.post(fanout::SELN, events | EventMask::VALUE | EventMask::LOG);
     }
 }
 
 impl FanoutRecord {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// `dbGetLink(&prec->sell, DBR_USHORT, &prec->seln, 0, 0)`
+    /// (`fanoutRecord.c:103`).
+    pub(crate) fn read_sell(&mut self, seln: u16) {
+        self.seln_moved = seln != self.seln;
+        self.seln = seln;
     }
 
     /// Get all non-empty link targets, in `LNK0..LNKF` order.

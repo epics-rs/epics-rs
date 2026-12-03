@@ -11,6 +11,8 @@ use motor_rs::flags::MotorCommand;
 use motor_rs::poll_loop::{execute_commands, execute_model1_commands};
 use motor_rs::trace::{MotorTrace, TraceUser};
 
+use crate::common::own::OwnProcess;
+
 /// An axis whose controller dropped the connection: every write fails the way
 /// the XPS move socket does while asyn holds off its reconnect.
 struct Disconnected;
@@ -387,7 +389,7 @@ fn an_init_that_loads_no_position_says_so_under_flow() {
         rec.put_field("MRES", EpicsValue::Double(0.01)).unwrap();
         rec.put_field(
             "RSTM",
-            EpicsValue::Short(motor_rs::flags::RestoreMode::Never as i16),
+            EpicsValue::Short(motor_rs::flags::RestoreMode::NEVER.0),
         )
         .unwrap();
         rec.put_field("DVAL", EpicsValue::Double(3.0)).unwrap();
@@ -405,12 +407,10 @@ fn an_init_that_loads_no_position_says_so_under_flow() {
 }
 
 /// `user`'s lines for a refused stop, from the port file and the default one.
-fn stop_traced(user: TraceUser) -> Vec<String> {
+fn stop_traced(own: &OwnProcess, user: TraceUser) -> Vec<String> {
     let path = std::env::temp_dir().join(format!("motor-trace-default-{}", std::process::id()));
     let file = std::fs::File::create(&path).unwrap();
-    PortManager::global()
-        .trace_manager()
-        .set_trace_file(None, TraceFile::File(Arc::new(Mutex::new(file))));
+    own.set_global_trace_file(TraceFile::File(Arc::new(Mutex::new(file))));
     let mut lines = traced_by("traceLinesModel1", || {
         let trace = MotorTrace::with_user(user);
         trace.set_record("PIC844:m1");
@@ -433,19 +433,28 @@ fn stop_traced(user: TraceUser) -> Vec<String> {
 
 #[test]
 fn a_model1_axis_prints_nothing_for_a_refused_command() {
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
     assert!(
-        !stop_traced(TraceUser::Asyn {
-            port: "traceLinesModel1".into(),
-            addr: 0
-        })
+        !stop_traced(
+            &own,
+            TraceUser::Asyn {
+                port: "traceLinesModel1".into(),
+                addr: 0
+            }
+        )
         .is_empty()
     );
     assert!(
-        stop_traced(TraceUser::Model1 {
-            device: "traceLinesModel1",
-            card: 0,
-            signal: 0,
-        })
+        stop_traced(
+            &own,
+            TraceUser::Model1 {
+                device: "traceLinesModel1",
+                card: 0,
+                signal: 0,
+            }
+        )
         .is_empty()
     );
 }
@@ -530,6 +539,10 @@ async fn status_callback_and_update_values_print_under_traceio_device() {
         device_support_factory, devices, register_axis, register_controller_port,
     };
 
+    // The IOC's state is the process's, as C's file-static iocState is.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let port = "traceLinesIoDevice";
     // The controller's own user connects device 0 when the port is created
     // (asynPortDriver.cpp:4099), so the record's lines take device 0's
@@ -557,6 +570,7 @@ async fn status_callback_and_update_values_print_under_traceio_device() {
         .build_axis();
     register_axis(axis).unwrap();
     tokio::spawn(poll_loop.start());
+    crate::common::startup_pass_ended().await;
     let (name, factory) = motor_rs::motor_record_factory();
     let ioc = IocBuilder::new()
         .register_record_type(name, factory)
@@ -573,27 +587,28 @@ async fn status_callback_and_update_values_print_under_traceio_device() {
         .unwrap();
     let db = Arc::clone(ioc.database());
     assert!(ioc.run().await);
-    // The boot's line, then 200 ms for any after it.
-    for _ in 0..1000 {
-        if std::fs::read_to_string(&path)
-            .unwrap()
-            .contains("needUpdate=1")
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    assert!(
+        crate::common::wait_until(|| {
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("needUpdate=1")
+        })
+        .await,
+        "the boot printed no update_values"
+    );
+    // absence-window: 20 idle poll periods of 10 ms, any of which would
+    // print a line after the boot's.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let booted = std::fs::read_to_string(&path).unwrap().len();
     db.put_record_field_from_ca("TL:m", "VAL", EpicsValue::Double(0.1))
         .await
         .unwrap();
-    for _ in 0..300 {
-        if db.get_pv("TL:m.DMOV").unwrap() == EpicsValue::Short(1) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    assert!(
+        crate::common::wait_until(|| db.get_pv("TL:m.DMOV").unwrap() == EpicsValue::Short(1)).await,
+        "the move never completed"
+    );
+    // absence-window: 10 idle poll periods of 10 ms, any of which would
+    // print a line after the done pass's.
     tokio::time::sleep(Duration::from_millis(100)).await;
     let text = std::fs::read_to_string(&path).unwrap();
     let _ = std::fs::remove_file(&path);

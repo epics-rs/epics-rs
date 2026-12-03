@@ -17,6 +17,9 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 
 #[epics_macros_rs::epics_test]
 async fn the_ioc_init_caller_flushes_its_own_errlog_lines() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     errlog_init(0);
     let console = tempfile::NamedTempFile::new().expect("console file");
     errlog_set_console(console.reopen().expect("console writer"));

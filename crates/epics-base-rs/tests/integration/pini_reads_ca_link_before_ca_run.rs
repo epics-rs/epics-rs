@@ -1,6 +1,6 @@
 //! PINI (iocInit.c:196) runs before dbCaRun (:260), and dbCaTask services no
 //! connect before it, so a PINI read through a CA link finds it unconnected
-//! (dbCa.c:459) and raises LINK/INVALID, however long the link has had to
+//! (dbCa.c:430) and raises LINK/INVALID, however long the link has had to
 //! connect. The CP connect then clears SEVR; ACKS keeps the INVALID.
 
 use crate::calink_ioc;

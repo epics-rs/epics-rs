@@ -18,7 +18,7 @@
 // on `exec_backend`.
 #![cfg(tokio_backend)]
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const DB: &str = "record(sub, \"BADSUB\") { field(SNAM, \"noSuchSub\") }\n";
 
@@ -27,7 +27,7 @@ fn starting_ioc_init_precedes_the_init_record_report_as_in_soft_ioc() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("badsub.db");
     std::fs::write(&db, DB).expect("write db");
-    let out = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .args(["--port", "0", "-d"])
         .arg(&db)
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")

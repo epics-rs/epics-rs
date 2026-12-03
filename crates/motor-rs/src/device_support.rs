@@ -929,19 +929,11 @@ impl CommandPort {
     /// is doing, on the band of the record's `PRIO`. On expiry it hands the
     /// record its turn and pulses io_intr.
     fn schedule_delay(&self, delay: &DelayRequest) {
-        let (id, duration) = (delay.id, delay.duration);
-        let device_state = self.device_state.clone();
-        let io_intr_tx = self.io_intr_tx.clone();
-        request_callback_after(
+        start_settle_delay(
             &self.device_state,
+            &self.io_intr_tx,
             self.band.priority(),
-            duration,
-            async move {
-                let pulse = device_state.lock().is_ok_and(|mut ds| ds.delay_expired(id));
-                if pulse {
-                    let _ = io_intr_tx.send(()).await;
-                }
-            },
+            delay,
         );
     }
 }
@@ -994,7 +986,7 @@ impl DeviceSupport for MotorDeviceSupport {
             motor_rec.set_trace(self.port.trace.clone());
             motor_rec.set_command_port(self.port.clone());
             if self.disables_ntm {
-                motor_rec.timing.ntm = false;
+                motor_rec.timing.ntm = 0;
             }
         }
 

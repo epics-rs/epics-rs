@@ -96,6 +96,12 @@ fn classes(pvxget: &Path, tcp: u16) -> Vec<Answer> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_search_answers_the_record_and_field_prefix_as_softiocpvx() {
+    if own_process::rerun_with_env(&[
+        ("EPICS_PVAS_SERVER_PORT", "0"),
+        ("EPICS_PVAS_BROADCAST_PORT", "0"),
+    ]) {
+        return;
+    }
     let (ioc_bin, pvxget) = (require_pvxs(SOFT_IOC_PVX), require_pvxs(PVXGET));
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("t.db");
@@ -104,11 +110,6 @@ async fn the_search_answers_the_record_and_field_prefix_as_softiocpvx() {
         .expect("write db");
     let (_ioc, c_tcp) = spawn_soft_ioc_pvx(&ioc_bin, &db_path, dir.path());
 
-    // SAFETY: nextest runs this test alone in its process.
-    unsafe {
-        std::env::set_var("EPICS_PVAS_SERVER_PORT", "0");
-        std::env::set_var("EPICS_PVAS_BROADCAST_PORT", "0");
-    }
     let db = Arc::new(PvDatabase::new());
     db.add_record("R", Box::new(AiRecord::new(1.5)))
         .await
@@ -119,13 +120,7 @@ async fn the_search_answers_the_record_and_field_prefix_as_softiocpvx() {
     db.add_record("SI", Box::new(StringinRecord::new("s")))
         .await
         .unwrap();
-    let server = PvaServer::from_parts(
-        db,
-        None,
-        epics_base_rs::server::access_security::new_acf_cell(None),
-        None,
-        None,
-    );
+    let server = PvaServer::from_parts(db, None, None, None);
     let (tx, mut rx) = watch::channel(None);
     let run = tokio::spawn(async move { server.run_reporting(Some(tx)).await });
     // The kernel picks the port and the server reports it: no number is

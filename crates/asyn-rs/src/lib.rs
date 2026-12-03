@@ -73,6 +73,10 @@
 //! Citations into non-EPICS sources (libc, RTEMS, `rtems-libbsd`, vendored
 //! third-party) are outside this table and carry no pin.
 
+#![cfg_attr(
+    test,
+    allow(clippy::disallowed_methods, reason = "tests may catch_unwind")
+)]
 #![allow(
     unused_imports,
     clippy::approx_constant,
@@ -104,7 +108,6 @@ pub mod param;
 pub mod port;
 pub(crate) mod port_actor;
 pub mod port_handle;
-pub(crate) mod protocol;
 pub mod registry;
 pub mod request;
 pub mod runtime;
@@ -112,7 +115,6 @@ pub mod services;
 pub mod sync_io;
 pub mod timestamp;
 pub mod trace;
-pub(crate) mod transport;
 pub mod user;
 
 /// What C's envPaths names `$(ASYN)`: this crate's directory, holding the

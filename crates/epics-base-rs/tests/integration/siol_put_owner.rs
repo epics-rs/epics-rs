@@ -138,6 +138,6 @@ async fn r15_63_failed_siol_put_is_alarmed_by_the_put_owner() {
         alarm_of(&db, "AO_SIM").await,
         (alarm_status::LINK_ALARM, AlarmSeverity::Invalid),
         "a failed SIOL put raises LINK/INVALID from inside write_out_link_value \
-         (dbLink.c:444-446 setLinkAlarm), in the same cycle"
+         (dbLink.c:442-444 setLinkAlarm), in the same cycle"
     );
 }

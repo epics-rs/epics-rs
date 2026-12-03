@@ -127,7 +127,7 @@ fn record_type_entries() -> Vec<(String, usize)> {
 /// offered by two record types appears once, as it does in C.
 fn device_support_entries() -> Vec<(String, usize)> {
     let mut entries: Vec<(String, usize)> = Vec::new();
-    for record_type in RECORD_TYPES {
+    for record_type in crate::server::record::record_types() {
         for dtyp in merged_device_menu(record_type) {
             if !entries.iter().any(|(n, _)| n.as_str() == dtyp) {
                 entries.push((dtyp.to_string(), dtyp.as_ptr() as usize));
@@ -331,7 +331,7 @@ fn cmd_register_all_record_device_drivers() -> CommandDef {
         "registerAllRecordDeviceDrivers pdbbase — Register all records, \
          devices, from all DBD available.",
         |args: &[ArgValue], _ctx: &CommandContext| {
-            super::commands::check_pdbbase(&args[0])?;
+            super::commands::check_pdbbase(sval(args, 0))?;
             Ok(CommandOutcome::Continue)
         },
     )
@@ -486,6 +486,39 @@ mod tests {
         );
     }
 
+    /// A device support for a record type only a contributed `.dbd` declares
+    /// is registered like base's: C's `registerRecordDeviceDriver` adds every
+    /// `device()` line's dset, whatever crate declared the record type.
+    #[test]
+    fn a_contributed_type_s_device_support_is_found() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use crate::server::record::{
+            ContributedDbd, DbLinkType, DevSup, Dset, register_contributed_dbd, register_device_row,
+        };
+        static DBD: ContributedDbd = ContributedDbd {
+            record_types: &["registryContribType"],
+            record_declaration_order: |_| None,
+            record_fields: |_| None,
+            record_no_prompt: |_| None,
+            menus: &[],
+        };
+        static ROW: DevSup = DevSup {
+            name: "devRegistryContrib",
+            choice: "registryContribDev",
+            link_type: DbLinkType::Constant,
+            dset: Dset::new(5, &[], false),
+        };
+        register_contributed_dbd(&DBD);
+        register_device_row("registryContribType", &ROW);
+        let ctx = make_ctx();
+        assert_ne!(
+            run(&ctx, "registryDeviceSupportFind", &["registryContribDev"]).trim(),
+            "(nil)"
+        );
+    }
+
     /// Registry id `"driver support"`, both sides — the table
     /// `registryDriverSupportAdd` fills, which in this port is
     /// [`crate::server::driver_support`].
@@ -550,6 +583,9 @@ mod tests {
     /// header.
     #[test]
     fn registry_dump_names_every_id_and_totals_them() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ctx = make_ctx();
         let out = run(&ctx, "registryDump", &[]);
         for id in [

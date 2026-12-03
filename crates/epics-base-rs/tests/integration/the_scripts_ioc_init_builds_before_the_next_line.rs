@@ -50,6 +50,9 @@ fn st_cmd(name: &str, lines: &[&str]) -> String {
 
 #[epics_macros_rs::epics_test]
 async fn the_line_after_ioc_init_sees_a_running_ioc() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let seen = Arc::new(Mutex::new(Vec::new()));
     IocApplication::new()
         .port(0)
@@ -74,6 +77,9 @@ async fn the_line_after_ioc_init_sees_a_running_ioc() {
 /// because at script time the IOC was still `iocVoid`.
 #[epics_macros_rs::epics_test]
 async fn ioc_pause_and_ioc_run_in_a_script_report_the_real_state() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let seen = Arc::new(Mutex::new(Vec::new()));
     IocApplication::new()
         .port(0)
@@ -99,6 +105,9 @@ async fn ioc_pause_and_ioc_run_in_a_script_report_the_real_state() {
 /// turn would have built again under the old order — builds one time.
 #[epics_macros_rs::epics_test]
 async fn the_build_runs_once_however_many_times_the_script_asks() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let builds = Arc::new(Mutex::new(0usize));
     let counter = builds.clone();
     IocApplication::new()
@@ -125,6 +134,9 @@ async fn the_build_runs_once_however_many_times_the_script_asks() {
 /// guarded.
 #[epics_macros_rs::epics_test]
 async fn an_application_without_a_script_is_built_by_run() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let builds = Arc::new(Mutex::new(0usize));
     let counter = builds.clone();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -168,6 +180,9 @@ fn probe_pair(into: Arc<Mutex<Vec<(IocState, usize)>>>, hooks: Arc<Mutex<usize>>
 /// state `iocBuild_3` leaves behind (`:201-207`) — built, not running.
 #[epics_macros_rs::epics_test]
 async fn a_script_can_build_and_run_in_two_lines() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let seen = Arc::new(Mutex::new(Vec::new()));
     let hooks = Arc::new(Mutex::new(0usize));
     let counter = hooks.clone();
@@ -197,6 +212,9 @@ async fn a_script_can_build_and_run_in_two_lines() {
 /// performs it, which is why the hook fires exactly once.
 #[epics_macros_rs::epics_test]
 async fn ioc_run_before_anything_is_built_refuses_and_keeps_the_build() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let seen = Arc::new(Mutex::new(Vec::new()));
     let hooks = Arc::new(Mutex::new(0usize));
     let counter = hooks.clone();
@@ -230,6 +248,9 @@ async fn ioc_run_before_anything_is_built_refuses_and_keeps_the_build() {
 /// `initHookAfterIocRunning`, and no protocol runner to hand it to.
 #[epics_macros_rs::epics_test]
 async fn a_script_that_builds_without_running_stays_built() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let hooks = Arc::new(Mutex::new(0usize));
     let counter = hooks.clone();
     let served = Arc::new(Mutex::new(false));
@@ -254,6 +275,9 @@ async fn a_script_that_builds_without_running_stays_built() {
 /// does rather than building a second database on top of the first.
 #[epics_macros_rs::epics_test]
 async fn a_second_ioc_build_has_no_build_left_to_perform() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let hooks = Arc::new(Mutex::new(0usize));
     let counter = hooks.clone();
     let seen = Arc::new(Mutex::new(Vec::new()));

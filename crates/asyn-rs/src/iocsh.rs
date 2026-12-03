@@ -28,7 +28,8 @@ use std::time::Duration;
 
 use epics_base_rs::server::ioc_app::IocApplication;
 use epics_base_rs::server::iocsh::registry::{
-    ArgDesc, ArgType, ArgValue, CommandContext, CommandDef, CommandOutcome, CommandResult,
+    ArgDesc, ArgType, ArgValue, CommandContext, CommandDef, CommandOutcome, CommandResult, dval,
+    ival, sval,
 };
 
 use crate::drivers::ftdi::DrvAsynFtdiPort;
@@ -125,34 +126,12 @@ fn trace_for(mgr: &PortManager, port: Option<&str>) -> Result<Arc<TraceManager>,
     }
 }
 
-fn arg_int(args: &[ArgValue], i: usize) -> Option<i64> {
-    match args.get(i) {
-        Some(ArgValue::Int(v)) => Some(*v),
-        Some(ArgValue::Double(v)) => Some(*v as i64),
-        Some(ArgValue::String(s)) => s.to_str_lossy().parse::<i64>().ok(),
-        _ => None,
-    }
-}
-
-fn arg_f64(args: &[ArgValue], i: usize) -> Option<f64> {
-    match args.get(i) {
-        Some(ArgValue::Double(v)) => Some(*v),
-        Some(ArgValue::Int(v)) => Some(*v as f64),
-        Some(ArgValue::String(s)) => s.to_str_lossy().parse::<f64>().ok(),
-        _ => None,
-    }
-}
-
 /// A text argument. The port registry and the drivers key on `String`, so
-/// bytes that are not UTF-8 are refused here rather than renamed. No command
-/// reads a `Double` argument as text; C's `iocshArgString` is the token itself,
-/// so there is no C spelling to give one.
+/// bytes that are not UTF-8 are refused here rather than renamed.
 fn arg_str(args: &[ArgValue], i: usize) -> Result<Option<String>, String> {
-    Ok(match args.get(i) {
-        Some(ArgValue::String(s)) => Some(s.to_str()?.to_owned()),
-        Some(ArgValue::Int(v)) => Some(v.to_string()),
-        _ => None,
-    })
+    sval(args, i)
+        .map(|s| s.to_str().map(str::to_owned))
+        .transpose()
 }
 
 /// Rust port of EPICS `epicsStrnRawFromEscaped` (libcom `epicsString.c`):
@@ -355,7 +334,7 @@ fn asyn_set_eos(
     set_input: bool,
 ) -> CommandResult {
     let port = arg_str(args, 0)?;
-    let addr = arg_int(args, 1).unwrap_or(0) as i32;
+    let addr = ival(args, 1) as i32;
     // C `asynOctetSetInputEos` decodes the argument's bytes as they are.
     let Some(ArgValue::String(arg)) = args.get(2) else {
         ctx.println("Missing EOS argument");
@@ -402,7 +381,7 @@ fn asyn_show_eos(
     get_input: bool,
 ) -> CommandResult {
     let port = arg_str(args, 0)?;
-    let addr = arg_int(args, 1).unwrap_or(0) as i32;
+    let addr = ival(args, 1) as i32;
     let Some(handle) = shell_find_interface(mgr, ctx, port.as_deref(), InterfaceType::Octet) else {
         return Ok(CommandOutcome::Continue);
     };
@@ -502,9 +481,9 @@ fn octet_device(ctx: &CommandContext, entry: Option<&str>) -> Option<Arc<OctetDe
 fn octet_connect(mgr: &PortManager, ctx: &CommandContext, args: &[ArgValue]) -> CommandResult {
     let entry = arg_str(args, 0)?;
     let port = arg_str(args, 1)?;
-    let addr = arg_int(args, 2).unwrap_or(0) as i32;
-    let timeout = arg_int(args, 3).unwrap_or(0);
-    let buffer_len = arg_int(args, 4).unwrap_or(0);
+    let addr = ival(args, 2) as i32;
+    let timeout = ival(args, 3);
+    let buffer_len = ival(args, 4);
     let drv_info = arg_str(args, 5)?;
     // UPSTREAM DEFECT (asynShellCommands.c:351): C hashes epicsStrDup(NULL)
     // for a missing name; asynOctetDisconnect's refusal (:373-376) is used.
@@ -621,7 +600,7 @@ fn octet_device_commands(mgr: Arc<PortManager>) -> Vec<CommandDef> {
                 let Some(dev) = octet_device(ctx, arg_str(args, 0)?.as_deref()) else {
                     return Ok(CommandOutcome::Continue);
                 };
-                let buf_size = dev.read_len(arg_int(args, 1).unwrap_or(0));
+                let buf_size = dev.read_len(ival(args, 1));
                 let read = dev.octet_read(OctetReadOp::Read { buf_size });
                 let eom = read.eom();
                 match read.into_parts() {
@@ -684,7 +663,7 @@ fn octet_device_commands(mgr: Arc<PortManager>) -> Vec<CommandDef> {
                     return Ok(CommandOutcome::Continue);
                 };
                 let len = data.len();
-                let buf_size = dev.read_len(arg_int(args, 2).unwrap_or(0));
+                let buf_size = dev.read_len(ival(args, 2));
                 let read = dev.octet_read(OctetReadOp::WriteRead { data, buf_size });
                 let eom = read.eom();
                 match read.into_parts() {
@@ -752,8 +731,8 @@ fn shell_enable_target(
     args: &[ArgValue],
 ) -> Option<(crate::port_handle::PortHandle, i32, bool)> {
     let port = arg_str(args, 0).ok().flatten();
-    let addr = arg_int(args, 1).unwrap_or(0) as i32;
-    let yes = arg_int(args, 2).unwrap_or(0) != 0;
+    let addr = ival(args, 1) as i32;
+    let yes = ival(args, 2) != 0;
     match shell_connect_device(mgr, port.as_deref()) {
         Ok(handle) => Some((handle, addr, yes)),
         Err(msg) => {
@@ -855,7 +834,7 @@ pub fn build_asyn_commands(mgr: Arc<PortManager>) -> Vec<CommandDef> {
             ],
             "asynReport [level] [portName] - Report registered ports",
             move |args: &[ArgValue], _ctx: &CommandContext| {
-                let level = arg_int(args, 0).unwrap_or(0) as i32;
+                let level = ival(args, 0) as i32;
                 let port = arg_str(args, 1)?;
                 report_ports(&mgr_r, level, port.as_deref());
                 Ok(CommandOutcome::Continue)
@@ -889,7 +868,7 @@ pub fn build_asyn_commands(mgr: Arc<PortManager>) -> Vec<CommandDef> {
             "asynSetOption portName addr key value",
             move |args: &[ArgValue], ctx: &CommandContext| {
                 let port = arg_str(args, 0)?;
-                let addr = arg_int(args, 1).unwrap_or(0) as i32;
+                let addr = ival(args, 1) as i32;
                 let (Some(key), Some(value)) = (arg_str(args, 2)?, arg_str(args, 3)?) else {
                     ctx.println("Missing key/value argument");
                     return Ok(CommandOutcome::Continue);
@@ -1045,7 +1024,7 @@ pub fn build_asyn_commands(mgr: Arc<PortManager>) -> Vec<CommandDef> {
                 let port = arg_str(args, 0)?
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "portName required".to_string())?;
-                let addr = arg_int(args, 1).unwrap_or(0) as i32;
+                let addr = ival(args, 1) as i32;
                 match mgr_r.find_port_handle(&port) {
                     Ok(handle) => {
                         if let Err(e) = handle.push_echo_interpose_blocking(addr) {
@@ -1095,13 +1074,12 @@ pub fn build_asyn_commands(mgr: Arc<PortManager>) -> Vec<CommandDef> {
                 let port = arg_str(args, 0)?
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "portName required".to_string())?;
-                let addr = arg_int(args, 1).unwrap_or(0) as i32;
+                let addr = ival(args, 1) as i32;
                 // C takes the delay as a `double` seconds and stores it verbatim
                 // (`pvt->delay = delay`, asynInterposeDelay.c:210). iocsh can
                 // supply a negative or NaN one; `delay_from_secs` owns the
                 // conversion and collapses those to C's "no delay".
-                let delay =
-                    crate::interpose::delay::delay_from_secs(arg_f64(args, 2).unwrap_or(0.0));
+                let delay = crate::interpose::delay::delay_from_secs(dval(args, 2));
                 match mgr_r.find_port_handle(&port) {
                     Ok(handle) => {
                         if let Err(e) = handle.push_delay_interpose_blocking(addr, delay) {
@@ -1144,7 +1122,7 @@ pub fn build_asyn_commands(mgr: Arc<PortManager>) -> Vec<CommandDef> {
             "asynShowOption portName addr key - print one driver option",
             move |args: &[ArgValue], ctx: &CommandContext| {
                 let port = arg_str(args, 0)?;
-                let addr = arg_int(args, 1).unwrap_or(0) as i32;
+                let addr = ival(args, 1) as i32;
                 let Some(key) = arg_str(args, 2)? else {
                     // C: "Missing key argument" (:160-163).
                     ctx.println("Missing key argument");
@@ -1188,10 +1166,10 @@ pub fn build_asyn_commands(mgr: Arc<PortManager>) -> Vec<CommandDef> {
             "asynSetTraceIOTruncateSize portName addr size - bytes of each I/O to trace",
             move |args: &[ArgValue], ctx: &CommandContext| {
                 let port = arg_str(args, 0)?.filter(|s| !s.is_empty());
-                let addr = arg_int(args, 1).unwrap_or(-1) as i32;
+                let addr = ival(args, 1) as i32;
                 // C's `int size` reaches setTraceIOTruncateSize as a `size_t`,
                 // so a negative one sign-extends into a size it refuses.
-                let typed = arg_int(args, 2).unwrap_or(0) as i32;
+                let typed = ival(args, 2) as i32;
                 let size = typed as usize;
                 // UPSTREAM DEFECT (asynShellCommands.c:923): the same
                 // strlen(portName) as asynSetTraceFile; no port name is global.
@@ -1345,9 +1323,7 @@ pub fn build_asyn_commands(mgr: Arc<PortManager>) -> Vec<CommandDef> {
                 // timer only for a positive value (asynManager.c:1619-1626).
                 match shell_connect_device(&mgr_r, arg_str(args, 0)?.as_deref()) {
                     Ok(handle) => handle.set_queue_lock_port_timeout(
-                        epics_libcom_rs::runtime::time::duration_from_secs(
-                            arg_f64(args, 1).unwrap_or(0.0),
-                        ),
+                        epics_libcom_rs::runtime::time::duration_from_secs(dval(args, 1)),
                     ),
                     Err(msg) => ctx.println(&msg),
                 }
@@ -1403,9 +1379,7 @@ pub fn build_asyn_commands(mgr: Arc<PortManager>) -> Vec<CommandDef> {
             "asynWaitConnect portName timeout - block until the port is connected",
             move |args: &[ArgValue], _ctx: &CommandContext| {
                 let port = arg_str(args, 0)?;
-                let timeout = epics_libcom_rs::runtime::sync::event_wait_timeout(
-                    arg_f64(args, 1).unwrap_or(0.0),
-                );
+                let timeout = epics_libcom_rs::runtime::sync::event_wait_timeout(dval(args, 1));
                 let Ok(handle) = shell_connect_device(&mgr_r, port.as_deref()) else {
                     // An unbound user's asynPrint goes to the global trace;
                     // printf's "%s" of NULL is glibc's "(null)".
@@ -1472,7 +1446,7 @@ pub fn build_asyn_commands(mgr: Arc<PortManager>) -> Vec<CommandDef> {
             // process-global `pasynBase->autoConnectTimeout`; every port
             // registered after this line (:2137) and every IP connect
             // (drvAsynIPPort.c:546) reads the new value.
-            crate::runtime::config::set_auto_connect_timeout(arg_f64(args, 0).unwrap_or(0.0));
+            crate::runtime::config::set_auto_connect_timeout(dval(args, 0));
             Ok(CommandOutcome::Continue)
         },
     ));
@@ -1509,9 +1483,9 @@ pub fn build_asyn_commands(mgr: Arc<PortManager>) -> Vec<CommandDef> {
             move |args: &[ArgValue], ctx: &CommandContext| {
                 // An absent name is C's `strlen(NULL)` crash (:93), not copied.
                 let port = arg_str(args, 0)?.ok_or_else(|| "portName required".to_string())?;
-                let addr = arg_int(args, 1).unwrap_or(0) as i32;
-                let process_in = arg_int(args, 2).unwrap_or(0) != 0;
-                let process_out = arg_int(args, 3).unwrap_or(0) != 0;
+                let addr = ival(args, 1) as i32;
+                let process_in = ival(args, 2) != 0;
+                let process_out = ival(args, 3) != 0;
                 match mgr_r.find_port_handle(&port) {
                     Ok(handle) => {
                         if let Err(e) =
@@ -1553,12 +1527,12 @@ pub fn build_asyn_commands(mgr: Arc<PortManager>) -> Vec<CommandDef> {
                 let port = arg_str(args, 0)?
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "portName required".to_string())?;
-                let addr = arg_int(args, 1).unwrap_or(0) as i32;
+                let addr = ival(args, 1) as i32;
                 // C `asynInterposeFlushConfig` (asynInterposeFlush.c:78-79):
                 // the shell argument is an integer number of MILLIseconds, and
                 // a non-positive one is coerced to 1 ms — a zero-timeout flush
                 // would drain nothing.
-                let ms = arg_f64(args, 2).unwrap_or(0.0) as i64;
+                let ms = dval(args, 2) as i64;
                 let ms = if ms <= 0 { 1 } else { ms };
                 let timeout = Duration::from_millis(ms as u64);
                 match mgr_r.find_port_handle(&port) {
@@ -1596,7 +1570,7 @@ pub fn build_asyn_commands(mgr: Arc<PortManager>) -> Vec<CommandDef> {
             "asynSetTraceMask [portName] [addr] mask",
             move |args: &[ArgValue], ctx: &CommandContext| {
                 let port = arg_str(args, 0)?.filter(|s| !s.is_empty());
-                let addr = arg_int(args, 1).unwrap_or(-1) as i32;
+                let addr = ival(args, 1) as i32;
                 // A missing mask is C's NULL, which reads as 0.
                 let mask_str = arg_str(args, 2)?.unwrap_or_default();
                 let (m, rest) = TraceMask::from_c_mask_string(&mask_str);
@@ -1648,7 +1622,7 @@ pub fn build_asyn_commands(mgr: Arc<PortManager>) -> Vec<CommandDef> {
             "asynSetTraceIOMask [portName] [addr] mask",
             move |args: &[ArgValue], ctx: &CommandContext| {
                 let port = arg_str(args, 0)?.filter(|s| !s.is_empty());
-                let addr = arg_int(args, 1).unwrap_or(-1) as i32;
+                let addr = ival(args, 1) as i32;
                 // A missing mask is C's NULL, which reads as 0.
                 let mask_str = arg_str(args, 2)?.unwrap_or_default();
                 let (m, rest) = TraceIoMask::from_c_mask_string(&mask_str);
@@ -1708,7 +1682,7 @@ pub fn build_asyn_commands(mgr: Arc<PortManager>) -> Vec<CommandDef> {
             "asynSetTraceInfoMask [portName] [addr] mask",
             move |args: &[ArgValue], ctx: &CommandContext| {
                 let port = arg_str(args, 0)?.filter(|s| !s.is_empty());
-                let addr = arg_int(args, 1).unwrap_or(-1) as i32;
+                let addr = ival(args, 1) as i32;
                 // A missing mask is C's NULL, which reads as 0.
                 let mask_str = arg_str(args, 2)?.unwrap_or_default();
                 let (m, rest) = TraceInfoMask::from_c_mask_string(&mask_str);
@@ -1764,7 +1738,7 @@ pub fn build_asyn_commands(mgr: Arc<PortManager>) -> Vec<CommandDef> {
             "asynSetTraceFile [portName] [addr] [filename]",
             move |args: &[ArgValue], ctx: &CommandContext| {
                 let port = arg_str(args, 0)?.filter(|s| !s.is_empty());
-                let addr = arg_int(args, 1).unwrap_or(-1) as i32;
+                let addr = ival(args, 1) as i32;
                 // UPSTREAM DEFECT (asynShellCommands.c:867): C takes
                 // strlen(portName) after connectDevice fails, so a missing port
                 // name crashes; here it addresses the global trace as "" does.
@@ -1937,8 +1911,8 @@ pub fn drv_asyn_ip_port_configure_command(services: PortServices) -> CommandDef 
             let host = arg_str(args, 1)?
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "hostInfo required".to_string())?;
-            let no_auto_connect = arg_int(args, 3).unwrap_or(0) != 0;
-            let no_process_eos = arg_int(args, 4).unwrap_or(0) != 0;
+            let no_auto_connect = ival(args, 3) != 0;
+            let no_process_eos = ival(args, 4) != 0;
 
             let mut driver =
                 match build_configured_ip_port(&port, &host, no_auto_connect, no_process_eos) {
@@ -1956,7 +1930,7 @@ pub fn drv_asyn_ip_port_configure_command(services: PortServices) -> CommandDef 
                 Refusal::Line("drvAsynIPPortConfigure: Can't register myself."),
                 &port,
                 driver,
-                arg_int(args, 2).unwrap_or(0) as u32,
+                ival(args, 2) as u32,
                 0,
                 &services,
                 ctx,
@@ -2032,9 +2006,9 @@ pub fn drv_asyn_ip_server_port_configure_command(services: PortServices) -> Comm
             let server_info = arg_str(args, 1)?
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "serverInfo required".to_string())?;
-            let max_clients = arg_int(args, 2).unwrap_or(0);
-            let no_auto_connect = arg_int(args, 4).unwrap_or(0) != 0;
-            let no_process_eos = arg_int(args, 5).unwrap_or(0) != 0;
+            let max_clients = ival(args, 2);
+            let no_auto_connect = ival(args, 4) != 0;
+            let no_process_eos = ival(args, 5) != 0;
 
             let mut config = match IpServerConfig::parse(&server_info) {
                 Ok(c) => c,
@@ -2087,7 +2061,7 @@ pub fn drv_asyn_ip_server_port_configure_command(services: PortServices) -> Comm
             };
 
             // C hands the server's priority to every child (:711-713).
-            let priority = arg_int(args, 3).unwrap_or(0) as u32;
+            let priority = ival(args, 3) as u32;
             if publish_configured_port(
                 Refusal::Line("drvAsynIPServerPortConfigure: Can't register myself."),
                 &port,
@@ -2188,8 +2162,8 @@ pub fn drv_asyn_serial_port_configure_command(services: PortServices) -> Command
                 ctx.println("TTY name missing.");
                 return Ok(CommandOutcome::Continue);
             };
-            let no_auto_connect = arg_int(args, 3).unwrap_or(0) != 0;
-            let no_process_eos = arg_int(args, 4).unwrap_or(0) != 0;
+            let no_auto_connect = ival(args, 3) != 0;
+            let no_process_eos = ival(args, 4) != 0;
 
             let driver =
                 match DrvAsynSerialPort::configure(&port, &tty, no_auto_connect, no_process_eos) {
@@ -2204,7 +2178,7 @@ pub fn drv_asyn_serial_port_configure_command(services: PortServices) -> Command
                 Refusal::Line("drvAsynSerialPortConfigure: Can't register myself."),
                 &port,
                 driver,
-                arg_int(args, 2).unwrap_or(0) as u32,
+                ival(args, 2) as u32,
                 0,
                 &services,
                 ctx,
@@ -2262,7 +2236,7 @@ pub fn drv_asyn_prologix_port_configure_command(services: PortServices) -> Comma
             let host = arg_str(args, 1)?
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "host required".to_string())?;
-            let no_auto_connect = arg_int(args, 3).unwrap_or(0) != 0;
+            let no_auto_connect = ival(args, 3) != 0;
 
             let driver = match DrvAsynPrologixPort::new(&port, &host, no_auto_connect) {
                 Ok(d) => d,
@@ -2276,7 +2250,7 @@ pub fn drv_asyn_prologix_port_configure_command(services: PortServices) -> Comma
                 Refusal::Gpib,
                 &port,
                 driver,
-                arg_int(args, 2).unwrap_or(0) as u32,
+                ival(args, 2) as u32,
                 0,
                 &services,
                 ctx,
@@ -2421,22 +2395,22 @@ pub fn drv_asyn_ftdi_port_configure_command(services: PortServices) -> CommandDe
          [noAutoConnect] [noProcessEos] [mode] - create an FTDI octet port",
         move |args: &[ArgValue], ctx: &CommandContext| {
             // drvAsynFTDIPort.cpp:522-526, before any argument is checked.
-            let mode = arg_int(args, 8).unwrap_or(0) as i32;
+            let mode = ival(args, 8) as i32;
             ctx.println(&format!(
                 "drvAsynFTDIPortConfigure: latency={}",
-                arg_int(args, 4).unwrap_or(0) as i32
+                ival(args, 4) as i32
             ));
             ctx.println(&format!(
                 "drvAsynFTDIPortConfigure: priority={}",
-                arg_int(args, 5).unwrap_or(0) as u32
+                ival(args, 5) as u32
             ));
             ctx.println(&format!(
                 "drvAsynFTDIPortConfigure: noAutoconnect={}",
-                arg_int(args, 6).unwrap_or(0) as i32
+                ival(args, 6) as i32
             ));
             ctx.println(&format!(
                 "drvAsynFTDIPortConfigure: noProcessEos={}",
-                arg_int(args, 7).unwrap_or(0) as i32
+                ival(args, 7) as i32
             ));
             ctx.println(&format!(
                 "drvAsynFTDIPortConfigure: mode={}",
@@ -2451,13 +2425,13 @@ pub fn drv_asyn_ftdi_port_configure_command(services: PortServices) -> CommandDe
                 .ok_or_else(|| "portName required".to_string())?;
             let driver = match DrvAsynFtdiPort::configure(
                 &port,
-                arg_int(args, 1).unwrap_or(0) as i32,
-                arg_int(args, 2).unwrap_or(0) as i32,
-                arg_int(args, 3).unwrap_or(0) as i32,
-                arg_int(args, 4).unwrap_or(0) as i32,
-                arg_int(args, 5).unwrap_or(0) as u32,
-                arg_int(args, 6).unwrap_or(0) != 0,
-                arg_int(args, 7).unwrap_or(0) != 0,
+                ival(args, 1) as i32,
+                ival(args, 2) as i32,
+                ival(args, 3) as i32,
+                ival(args, 4) as i32,
+                ival(args, 5) as u32,
+                ival(args, 6) != 0,
+                ival(args, 7) != 0,
                 mode,
             ) {
                 Ok(d) => d,
@@ -2470,7 +2444,7 @@ pub fn drv_asyn_ftdi_port_configure_command(services: PortServices) -> CommandDe
                 Refusal::Line("drvAsynFTDIPortConfigure: Can't register myself."),
                 &port,
                 driver,
-                arg_int(args, 5).unwrap_or(0) as u32,
+                ival(args, 5) as u32,
                 FTDI_STACK_SIZE,
                 &services,
                 ctx,
@@ -2531,11 +2505,11 @@ pub fn vxi11_configure_command(services: PortServices) -> CommandDef {
             let driver = match DrvVxi11Port::configure(
                 &port,
                 &host,
-                arg_int(args, 2).unwrap_or(0) as i32,
+                ival(args, 2) as i32,
                 &arg_str(args, 3)?.unwrap_or_default(),
                 &arg_str(args, 4)?.unwrap_or_default(),
-                arg_int(args, 5).unwrap_or(0) as i32,
-                arg_int(args, 6).unwrap_or(0) != 0,
+                ival(args, 5) as i32,
+                ival(args, 6) != 0,
             ) {
                 Ok(d) => d,
                 Err(e) => {
@@ -2547,7 +2521,7 @@ pub fn vxi11_configure_command(services: PortServices) -> CommandDef {
                 Refusal::Gpib,
                 &port,
                 driver,
-                arg_int(args, 5).unwrap_or(0) as u32,
+                ival(args, 5) as u32,
                 0,
                 &services,
                 ctx,
@@ -2601,11 +2575,11 @@ pub fn usbtmc_configure_command(services: PortServices) -> CommandDef {
                 .ok_or_else(|| "portName required".to_string())?;
             let driver = match DrvAsynUsbtmcPort::configure(
                 &port,
-                arg_int(args, 1).unwrap_or(0) as i32,
-                arg_int(args, 2).unwrap_or(0) as i32,
+                ival(args, 1) as i32,
+                ival(args, 2) as i32,
                 &arg_str(args, 3)?.unwrap_or_default(),
-                arg_int(args, 4).unwrap_or(0) as i32,
-                arg_int(args, 5).unwrap_or(0) as i32,
+                ival(args, 4) as i32,
+                ival(args, 5) as i32,
             ) {
                 Ok(d) => d,
                 Err(e) => {
@@ -2614,8 +2588,8 @@ pub fn usbtmc_configure_command(services: PortServices) -> CommandDef {
                 }
             };
             // drvAsynUSBTMC.c:1243-1252.
-            let vendor_id = arg_int(args, 1).unwrap_or(0) as i32;
-            let product_id = arg_int(args, 2).unwrap_or(0) as i32;
+            let vendor_id = ival(args, 1) as i32;
+            let product_id = ival(args, 2) as i32;
             if arg_str(args, 3)?.unwrap_or_default().is_empty() {
                 ctx.println(&match (vendor_id, product_id) {
                     (0, 0) => "No device information specified.  Will connect to first USB TMC device found.".to_string(),
@@ -2628,7 +2602,7 @@ pub fn usbtmc_configure_command(services: PortServices) -> CommandDef {
                 Refusal::Line("registerPort failed"),
                 &port,
                 driver,
-                arg_int(args, 4).unwrap_or(0) as u32,
+                ival(args, 4) as u32,
                 0,
                 &services,
                 ctx,
@@ -3000,9 +2974,13 @@ mod tests {
     /// clamped it to 0 and wrote that.
     #[test]
     fn iocsh_set_trace_io_truncate_size_refuses_a_negative_size() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         let mgr = fresh_mgr_with_multi_device_port("trunc_neg_port", 8);
         let trace = mgr.trace_manager().clone();
         let out = shell_output(
+            &own,
             mgr,
             &[
                 "asynSetTraceIOTruncateSize trunc_neg_port -1 40",
@@ -3280,6 +3258,9 @@ mod tests {
     /// port (:569-572).
     #[test]
     fn wait_connect_reports_through_the_trace() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         let mgr = Arc::new(PortManager::new());
         let cfg = RuntimeConfig {
             auto_connect: false,
@@ -3309,6 +3290,7 @@ mod tests {
         port_trace.set_trace_mask(Some("wc2_never"), TraceMask::ERROR | TraceMask::FLOW);
         assert_eq!(
             shell_output(
+                &own,
                 mgr,
                 &[
                     r#"asynWaitConnect("wc2_nosuch", 0.05)"#,
@@ -3347,6 +3329,9 @@ mod tests {
     /// short for a slow device and was the reason C exposes the knob.
     #[test]
     fn iocsh_set_auto_connect_timeout_rewrites_the_registration_wait() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         assert_eq!(
             RuntimeConfig::default().auto_connect_timeout,
             Duration::from_millis(500),
@@ -3850,9 +3835,22 @@ mod tests {
         );
     }
 
+    /// The command table is the process's, as C's `iocshRegister` table is, so
+    /// binding the asyn commands there to a test's own manager rebinds them
+    /// under every other shell test. Only a test rerun in a process of its own
+    /// holds this.
+    struct OwnProcess(());
+
+    impl OwnProcess {
+        /// `None` in the parent, once the child passed. Call it first.
+        fn rerun() -> Option<Self> {
+            (!own_process::rerun_with_env::<&str>(&[])).then_some(Self(()))
+        }
+    }
+
     /// Run `lines` through a real iocsh carrying the asyn commands on `mgr`,
     /// returning what they printed to stdout.
-    fn shell_output(mgr: Arc<PortManager>, lines: &[&str]) -> String {
+    fn shell_output(_own: &OwnProcess, mgr: Arc<PortManager>, lines: &[&str]) -> String {
         let ctx = make_ctx();
         let shell =
             epics_base_rs::server::iocsh::IocShell::new(ctx.db().clone(), ctx.bridge().clone());
@@ -3885,6 +3883,9 @@ mod tests {
     /// findInterface (:74-89).
     #[test]
     fn option_shell_commands_print_cs_lines() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         struct OptPort {
             base: PortDriverBase,
         }
@@ -3949,6 +3950,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             shell_output(
+                &own,
                 mgr,
                 &[
                     r#"asynSetOption("opt_port", 0, "parity")"#,
@@ -3985,6 +3987,9 @@ mod tests {
     /// noProcessEos takes no terminator (mythen's `IP_M1K`).
     #[test]
     fn eos_shell_failures_print_cs_lines() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         struct NoEosPort {
             base: PortDriverBase,
         }
@@ -4012,6 +4017,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             shell_output(
+                &own,
                 mgr,
                 &[
                     r#"asynOctetSetOutputEos("eos_refusing", 0, "\r")"#,
@@ -4034,9 +4040,13 @@ mod tests {
     /// C's `eos[10]` are refused with C's lines.
     #[test]
     fn eos_argument_failures_print_cs_lines() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         let mgr = Arc::new(PortManager::new());
         assert_eq!(
             shell_output(
+                &own,
                 mgr,
                 &[
                     r#"asynOctetSetInputEos("eosarg_nosuch", 0)"#,
@@ -4058,6 +4068,9 @@ mod tests {
     /// output terminator (:366-391).
     #[test]
     fn get_eos_without_a_layer_prints_the_fail_stub() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         struct NoEosPort {
             base: PortDriverBase,
         }
@@ -4081,6 +4094,7 @@ mod tests {
         }
         assert_eq!(
             shell_output(
+                &own,
                 mgr,
                 &[
                     r#"asynOctetGetInputEos("geos_none", 0)"#,
@@ -4105,6 +4119,9 @@ mod tests {
     /// file (:866-881).
     #[test]
     fn trace_shell_commands_print_cs_lines() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         struct TrPort {
             base: PortDriverBase,
         }
@@ -4125,6 +4142,7 @@ mod tests {
         )
         .unwrap();
         let out = shell_output(
+            &own,
             mgr.clone(),
             &[
                 r#"asynSetTraceMask("tr_nosuch", -1, "ERROR")"#,
@@ -4178,6 +4196,9 @@ mod tests {
     /// :1291; asynManager.c:1331-1343) and the call's own the same way (:962).
     #[test]
     fn enable_shell_commands_print_cs_lines() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         struct EnPort {
             base: PortDriverBase,
         }
@@ -4197,6 +4218,7 @@ mod tests {
         mgr.shutdown_port("en_dead").unwrap();
         assert_eq!(
             shell_output(
+                &own,
                 mgr,
                 &[
                     r#"asynEnable("en_nosuch", 0, 1)"#,
@@ -4225,6 +4247,9 @@ mod tests {
     /// (asynShellCommands.c:1324-1342, asynManager.c:2268-2278).
     #[test]
     fn shutdown_port_shell_command_prints_cs_lines() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         struct SdPort {
             base: PortDriverBase,
         }
@@ -4250,6 +4275,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             shell_output(
+                &own,
                 mgr,
                 &[
                     r#"asynShutdownPort("sd_nosuch")"#,
@@ -4272,6 +4298,9 @@ mod tests {
     /// (asynShellCommands.c:1187-1201, :1210-1219).
     #[test]
     fn time_stamp_shell_commands_print_cs_lines() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         struct TsPort {
             base: PortDriverBase,
         }
@@ -4336,6 +4365,7 @@ mod tests {
         );
         assert_eq!(
             shell_output(
+                &own,
                 mgr,
                 &[
                     r#"asynShutdownPort("tss_gone")"#,
@@ -5320,6 +5350,68 @@ mod tests {
         );
     }
 
+    /// An omitted `addr` is C's `ival` 0 (asynShellCommands.c:703), so on a
+    /// multi-device port each trace setter writes device 0, not the port.
+    #[test]
+    fn an_omitted_trace_setter_addr_is_device_zero() {
+        let mgr = fresh_mgr_with_multi_device_port("trace_noaddr_port", 4);
+        let ctx = make_ctx();
+        let observed: Arc<Mutex<Vec<(AsynException, i32)>>> = Arc::new(Mutex::new(Vec::new()));
+        let obs = observed.clone();
+        mgr.exception_manager().add_callback(move |ev| {
+            obs.lock().unwrap().push((ev.exception, ev.addr));
+        });
+        let cmds = build_asyn_commands(mgr.clone());
+        let cases = [
+            (
+                "asynSetTraceMask",
+                AsynException::TraceMask,
+                ArgValue::String("0x9".into()),
+            ),
+            (
+                "asynSetTraceIOMask",
+                AsynException::TraceIoMask,
+                ArgValue::String("HEX".into()),
+            ),
+            (
+                "asynSetTraceInfoMask",
+                AsynException::TraceInfoMask,
+                ArgValue::String("SOURCE".into()),
+            ),
+            (
+                "asynSetTraceFile",
+                AsynException::TraceFile,
+                ArgValue::String("stderr".into()),
+            ),
+            (
+                "asynSetTraceIOTruncateSize",
+                AsynException::TraceIoTruncateSize,
+                ArgValue::Int(64),
+            ),
+        ];
+        for (name, exception, value) in cases {
+            observed.lock().unwrap().clear();
+            let cmd = cmds.iter().find(|c| c.name == name).unwrap();
+            cmd.handler
+                .call(
+                    &[
+                        ArgValue::String("trace_noaddr_port".into()),
+                        ArgValue::Missing,
+                        value,
+                    ],
+                    &ctx,
+                )
+                .unwrap();
+            let evs = observed.lock().unwrap();
+            let addrs: Vec<i32> = evs
+                .iter()
+                .filter(|(e, _)| *e == exception)
+                .map(|(_, a)| *a)
+                .collect();
+            assert_eq!(addrs, [0], "{name} without addr: {evs:?}");
+        }
+    }
+
     /// `drvAsynIPPortConfigure` creates an IP octet port and registers
     /// it in the asyn_record port registry so asynRecord device support
     /// can resolve it by name. `DrvAsynIPPort::new` only parses the
@@ -5798,14 +5890,18 @@ mod tests {
     /// gives. Read on the port thread from its own pthread attribute: the
     /// /proc/self/maps mapping holding its stack pointer is not its stack
     /// under glibc 2.43, whose MADV_GUARD_INSTALL guards leave adjacent thread
-    /// stacks one mapping. Needs a process of its own, as nextest gives it:
-    /// glibc serves a request from a cached stack up to 4x its size, such as
-    /// another test's freed 1 MiB one.
+    /// stacks one mapping. Runs in a process of its own: glibc serves a
+    /// request from a cached stack up to 4x its size, such as another test's
+    /// freed 1 MiB one.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn iocsh_ftdi_port_thread_runs_on_c_s_500000_byte_stack() {
         use crate::request::{CellBody, PortCalls, Unrun};
         use std::sync::mpsc;
+
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
 
         struct StackProbe(mpsc::SyncSender<(Option<String>, Option<usize>)>);
         impl CellBody for StackProbe {
@@ -6058,6 +6154,9 @@ mod tests {
     /// read's eomReason and escaped data, and each refusal's line.
     #[test]
     fn octet_device_shell_commands_print_cs_lines() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         use crate::interpose::EomReason;
         use std::collections::VecDeque;
 
@@ -6106,6 +6205,7 @@ mod tests {
         .unwrap();
 
         let out = shell_output(
+            &own,
             mgr,
             &[
                 "asynOctetWrite od_dev ab",
@@ -6141,6 +6241,9 @@ mod tests {
     /// read that delivered bytes before it timed out reports them in `ninp=`.
     #[test]
     fn a_failed_octet_read_reports_the_bytes_it_delivered() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         use crate::interpose::{EomReason, OctetReadResult};
         use crate::trace::TraceFile;
 
@@ -6185,6 +6288,7 @@ mod tests {
         trace.set_trace_file(Some(port), TraceFile::File(file.clone()));
         trace.set_device_trace_file(port, 0, TraceFile::File(file));
         shell_output(
+            &own,
             mgr,
             &[
                 &format!("asynOctetConnect cut_dev {port}"),

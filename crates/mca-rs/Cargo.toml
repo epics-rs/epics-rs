@@ -19,7 +19,10 @@ epics-seq-rs = { workspace = true, features = ["snc"] }
 [features]
 
 [dev-dependencies]
+record-seam-gate = { path = "../../tools/record-seam-gate" }
 # SIS38XX.template's Asyn record, whose TB1 SIS38XX_SNL.st monitors.
 asyn-rs = { workspace = true }
 epics-ca-rs = { workspace = true }
 tokio = { version = "1", features = ["full", "test-util"] }
+tempfile = "3"
+own-process = { path = "../own-process" }

@@ -895,8 +895,9 @@ mod tests {
     #[test]
     fn failed_mcast_join_reaches_the_errlog_with_cs_bytes() {
         let group = "224.0.2.3";
-        // SAFETY: nextest runs each test in its own process.
-        unsafe { std::env::set_var("EPICS_CAS_BEACON_ADDR_LIST", group) };
+        if own_process::rerun_with_env(&[("EPICS_CAS_BEACON_ADDR_LIST", group)]) {
+            return;
+        }
 
         let mut errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         let car = |lines: &[String]| -> Vec<String> {
@@ -953,8 +954,9 @@ mod tests {
     #[test]
     fn beacon_groups_are_read_as_c_a_to_ip_addr() {
         // 224.0.2.4 with a leading zero, and 224.0.2.7 as a raw number.
-        // SAFETY: nextest runs each test in its own process.
-        unsafe { std::env::set_var("EPICS_CAS_BEACON_ADDR_LIST", "0224.0.2.4 3758096903") };
+        if own_process::rerun_with_env(&[("EPICS_CAS_BEACON_ADDR_LIST", "0224.0.2.4 3758096903")]) {
+            return;
+        }
 
         let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         let sock = socket2::Socket::new(

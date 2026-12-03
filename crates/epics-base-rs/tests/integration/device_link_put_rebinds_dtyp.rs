@@ -108,6 +108,9 @@ record(ai, "DG") { field(INP, "DS NPP") }
 /// "DS NPP NMS", and a process reads DS with VAL 7, NO_ALARM.
 #[epics_macros_rs::epics_test]
 async fn a_device_link_put_to_a_registered_device_without_dsxt_is_refused() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::server::record::{DbLinkType, DevSup, Dset, register_device_menu};
     static ASYN_AI: &[DevSup] = &[DevSup {
         name: "asynAiInt32",

@@ -142,7 +142,7 @@ async fn a_restored_position_is_read_back_from_the_load_s_post() {
     let mut support = added.axis.attach();
     let mut rec = MotorRecord::new();
     rec.put_field("MRES", EpicsValue::Double(0.001)).unwrap();
-    rec.put_field("RSTM", EpicsValue::Short(RestoreMode::Always as i16))
+    rec.put_field("RSTM", EpicsValue::Short(RestoreMode::ALWAYS.0))
         .unwrap();
     rec.put_field("DVAL", EpicsValue::Double(5.0)).unwrap();
     support.init(&mut rec).unwrap();
@@ -204,7 +204,7 @@ async fn a_refused_position_load_is_read_back_unloaded() {
     let mut support = added.axis.attach();
     let mut rec = MotorRecord::new();
     rec.put_field("MRES", EpicsValue::Double(0.001)).unwrap();
-    rec.put_field("RSTM", EpicsValue::Short(RestoreMode::Always as i16))
+    rec.put_field("RSTM", EpicsValue::Short(RestoreMode::ALWAYS.0))
         .unwrap();
     rec.put_field("DVAL", EpicsValue::Double(5.0)).unwrap();
     support.init(&mut rec).unwrap();
@@ -234,7 +234,7 @@ async fn init_on_an_ended_poller_returns() {
     let mut support = added.axis.attach();
     let mut rec = MotorRecord::new();
     rec.put_field("MRES", EpicsValue::Double(0.001)).unwrap();
-    rec.put_field("RSTM", EpicsValue::Short(RestoreMode::Always as i16))
+    rec.put_field("RSTM", EpicsValue::Short(RestoreMode::ALWAYS.0))
         .unwrap();
     rec.put_field("DVAL", EpicsValue::Double(5.0)).unwrap();
     support.init(&mut rec).unwrap();

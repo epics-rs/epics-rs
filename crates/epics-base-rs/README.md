@@ -308,11 +308,10 @@ Test coverage: record processing, alarm evaluation, deadband filtering, link cha
 - epics-macros-rs — `#[derive(EpicsRecord)]`, `#[epics_main]`, `#[epics_test]`
 - epics-rtems-boot — the RTEMS entry point, on that target
 - chrono — timestamp formatting
-- bytes — buffer management
 - thiserror — error types
 - parking_lot, arc-swap — record and registry locking
 - serde_json — `.db`/JSON conversion and the status PVs
-- clap, hostname, async-trait, tracing
+- async-trait, tracing
 
 ## Requirements
 

@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 
-use asyn_rs::runtime::sync::Notify;
 use parking_lot::Mutex;
 
 use asyn_rs::error::{AsynError, AsynResult, AsynStatus};
@@ -18,6 +17,9 @@ use asyn_rs::request::ParamSetValue;
 use asyn_rs::trace::TraceMask;
 use asyn_rs::user::AsynUser;
 use epics_libcom_rs::cfmt::CFloat;
+use epics_libcom_rs::runtime::sync::EpicsEvent;
+use epics_libcom_rs::runtime::task::{StackSizeClass, ThreadPriority, spawn_dedicated_thread};
+use epics_libcom_rs::runtime::time::duration_from_secs;
 
 // --- Constants (matching original testAsynPortDriver) ---
 
@@ -51,7 +53,7 @@ impl Rng {
 
 pub struct ScopeSimulator {
     pub base: PortDriverBase,
-    pub notify: Arc<Notify>,
+    pub notify: Arc<EpicsEvent>,
     pub p_run: usize,
     pub p_max_points: usize,
     pub p_time_per_div: usize,
@@ -77,7 +79,10 @@ pub struct ScopeSimulator {
 }
 
 impl ScopeSimulator {
-    pub fn new(port_name: &str, notify: Arc<Notify>) -> Self {
+    /// C's constructor: `max_points` below 1 becomes 100
+    /// (testAsynPortDriver.cpp:62-63).
+    pub fn new(port_name: &str, max_points: i32, notify: Arc<EpicsEvent>) -> Self {
+        let max_points = if max_points < 1 { 100 } else { max_points };
         // testAsynPortDriver registers with ASYN_DESTRUCTIBLE alone: it never
         // blocks (testAsynPortDriver.cpp:54).
         let mut base = PortDriverBase::new(
@@ -147,8 +152,7 @@ impl ScopeSimulator {
             .unwrap();
 
         base.set_int32_param(p_run, 0, 0).unwrap();
-        base.set_int32_param(p_max_points, 0, DEFAULT_MAX_POINTS)
-            .unwrap();
+        base.set_int32_param(p_max_points, 0, max_points).unwrap();
         base.set_float64_param(p_update_time, 0, DEFAULT_UPDATE_TIME)
             .unwrap();
         base.set_float64_param(p_volt_offset, 0, 0.0).unwrap();
@@ -159,8 +163,8 @@ impl ScopeSimulator {
 
         // A driver array, not a param, so no callback ever posts it
         // (testAsynPortDriver.cpp:71, served by readFloat64Array :360).
-        let time_base = (0..DEFAULT_MAX_POINTS)
-            .map(|i| i as f64 / (DEFAULT_MAX_POINTS - 1) as f64 * NUM_DIVISIONS)
+        let time_base = (0..max_points)
+            .map(|i| i as f64 / (max_points - 1) as f64 * NUM_DIVISIONS)
             .collect();
 
         base.set_float64_param(p_min_value, 0, 0.0).unwrap();
@@ -168,7 +172,7 @@ impl ScopeSimulator {
         base.set_float64_param(p_mean_value, 0, 0.0).unwrap();
         // C's calloc'd pData_, served before the first run (:63, :356).
         base.params
-            .set_float64_array(p_waveform, 0, vec![0.0; DEFAULT_MAX_POINTS as usize])
+            .set_float64_array(p_waveform, 0, vec![0.0; max_points as usize])
             .unwrap();
 
         let mut driver = Self {
@@ -256,7 +260,7 @@ impl PortDriver for ScopeSimulator {
 
         if user.reason == self.p_run {
             if value != 0 {
-                self.notify.notify_one();
+                self.notify.signal();
             }
         } else if user.reason == self.p_vert_gain_select {
             self.set_vert_gain()?;
@@ -297,7 +301,7 @@ impl PortDriver for ScopeSimulator {
                     .set_float64_param(self.p_update_time, 0, MIN_UPDATE_TIME)?;
             }
             if self.base.get_int32_param(self.p_run, 0)? != 0 {
-                self.notify.notify_one();
+                self.notify.signal();
             }
         }
         self.base.call_param_callbacks(user.addr)?;
@@ -455,8 +459,15 @@ fn waveform_updates(idx: &ParamIndices, waveform: Vec<f64>) -> [ParamSetValue; 2
     ]
 }
 
-/// Background simulation task using the concrete ScopeSimulator type.
-pub async fn sim_task(port: Arc<Mutex<ScopeSimulator>>, notify: Arc<Notify>, idx: ParamIndices) {
+/// C simTask's `epicsEventWaitWithTimeout(eventId_, updateTime)`, except
+/// that a NaN UpdateTime waits for the next signal instead of spinning.
+fn wait_update_time(notify: &EpicsEvent, update_time: f64) {
+    notify.wait_timeout(duration_from_secs(update_time).as_secs_f64());
+}
+
+/// Background simulation loop using the concrete ScopeSimulator type; run
+/// it on its own thread.
+pub fn sim_task(port: Arc<Mutex<ScopeSimulator>>, notify: Arc<EpicsEvent>, idx: ParamIndices) {
     let mut rng = Rng::new(0xDEAD_BEEF_CAFE_1234);
 
     loop {
@@ -466,7 +477,7 @@ pub async fn sim_task(port: Arc<Mutex<ScopeSimulator>>, notify: Arc<Notify>, idx
         };
 
         if !config.run {
-            notify.notified().await;
+            notify.wait();
             continue;
         }
 
@@ -474,22 +485,15 @@ pub async fn sim_task(port: Arc<Mutex<ScopeSimulator>>, notify: Arc<Notify>, idx
 
         post_cycle(&mut port.lock().base, &idx, result);
 
-        let sleep_dur = std::time::Duration::from_secs_f64(config.update_time);
-        asyn_rs::runtime::select! {
-            _ = asyn_rs::runtime::task::sleep(sleep_dur) => {}
-            _ = notify.notified() => {}
-        }
+        wait_update_time(&notify, config.update_time);
     }
 }
 
-/// Background simulation task using the trait-object `dyn PortDriver`.
+/// Background simulation loop using the trait-object `dyn PortDriver`; run
+/// it on its own thread.
 /// Used by the standalone example which registers with PortManager.
 #[deprecated(note = "use sim_task_handle() with PortHandle instead")]
-pub async fn sim_task_dyn(
-    port: Arc<Mutex<dyn PortDriver>>,
-    notify: Arc<Notify>,
-    idx: ParamIndices,
-) {
+pub fn sim_task_dyn(port: Arc<Mutex<dyn PortDriver>>, notify: Arc<EpicsEvent>, idx: ParamIndices) {
     let mut rng = Rng::new(0xDEAD_BEEF_CAFE_1234);
 
     loop {
@@ -499,7 +503,7 @@ pub async fn sim_task_dyn(
         };
 
         if !config.run {
-            notify.notified().await;
+            notify.wait();
             continue;
         }
 
@@ -507,95 +511,55 @@ pub async fn sim_task_dyn(
 
         post_cycle(port.lock().base_mut(), &idx, result);
 
-        let sleep_dur = std::time::Duration::from_secs_f64(config.update_time);
-        asyn_rs::runtime::select! {
-            _ = asyn_rs::runtime::task::sleep(sleep_dur) => {}
-            _ = notify.notified() => {}
-        }
+        wait_update_time(&notify, config.update_time);
     }
 }
 
-/// Background simulation task using [`asyn_rs::port_handle::PortHandle`].
-///
-/// Reads config and writes results via the actor's async channel API.
-pub async fn sim_task_handle(
+/// Background simulation loop using [`asyn_rs::port_handle::PortHandle`],
+/// C simTask; [`start_sim_task`] runs it on its own thread.
+pub fn sim_task_handle(
     handle: asyn_rs::port_handle::PortHandle,
-    notify: Arc<Notify>,
+    notify: Arc<EpicsEvent>,
     idx: ParamIndices,
 ) {
     let mut rng = Rng::new(0xDEAD_BEEF_CAFE_1234);
 
     loop {
-        let config = read_config_handle(&handle, &idx).await;
+        // C simTask's lock() section (testAsynPortDriver.cpp:197-230), taken
+        // on this thread: each request handed to the port's actor and back
+        // cost two thread wakes, which lengthened every period.
+        let Ok((run, update_time)) = handle.lent_driver_blocking(|d| {
+            let base = d.base_mut();
+            let config = read_config(base, &idx);
+            if config.run {
+                let result = compute_waveform(&config, &mut rng);
+                post_cycle(base, &idx, result);
+            }
+            (config.run, config.update_time)
+        }) else {
+            return;
+        };
 
-        if !config.run {
-            notify.notified().await;
-            continue;
-        }
-
-        let result = compute_waveform(&config, &mut rng);
-
-        // C simTask stamps the port (updateTimeStamp, testAsynPortDriver.cpp
-        // :220), sets the statistics, calls callParamCallbacks and posts the
-        // waveform with doCallbacksFloat64Array (:224-230); it never goes
-        // through writeFloat64Array, which the asynPortDriver default refuses.
-        let _ = handle.update_time_stamp().await;
-        let _ = handle
-            .set_params_and_notify(
-                0,
-                vec![
-                    ParamSetValue::new(idx.p_min_value, 0, ParamValue::Float64(result.min_val)),
-                    ParamSetValue::new(idx.p_max_value, 0, ParamValue::Float64(result.max_val)),
-                    ParamSetValue::new(idx.p_mean_value, 0, ParamValue::Float64(result.mean_val)),
-                ],
-            )
-            .await;
-        let waveform = waveform_updates(&idx, result.waveform);
-        let _ = handle.set_params_and_notify(0, waveform.into()).await;
-
-        let sleep_dur = std::time::Duration::from_secs_f64(config.update_time);
-        asyn_rs::runtime::select! {
-            _ = asyn_rs::runtime::task::sleep(sleep_dur) => {}
-            _ = notify.notified() => {}
+        if run {
+            wait_update_time(&notify, update_time);
+        } else {
+            notify.wait();
         }
     }
 }
 
-async fn read_config_handle(
-    handle: &asyn_rs::port_handle::PortHandle,
-    idx: &ParamIndices,
-) -> SimConfig {
-    SimConfig {
-        run: handle.read_int32(idx.p_run, 0).await.unwrap_or(0) != 0,
-        max_points: handle
-            .read_int32(idx.p_max_points, 0)
-            .await
-            .unwrap_or(DEFAULT_MAX_POINTS),
-        time_per_div: handle
-            .read_float64(idx.p_time_per_div, 0)
-            .await
-            .unwrap_or(0.001),
-        volts_per_div: handle
-            .read_float64(idx.p_volts_per_div, 0)
-            .await
-            .unwrap_or(1.0),
-        volt_offset: handle
-            .read_float64(idx.p_volt_offset, 0)
-            .await
-            .unwrap_or(0.0),
-        trigger_delay: handle
-            .read_float64(idx.p_trigger_delay, 0)
-            .await
-            .unwrap_or(0.0),
-        noise_amplitude: handle
-            .read_float64(idx.p_noise_amplitude, 0)
-            .await
-            .unwrap_or(0.0),
-        update_time: handle
-            .read_float64(idx.p_update_time, 0)
-            .await
-            .unwrap_or(DEFAULT_UPDATE_TIME),
-    }
+/// C's `epicsThreadCreate` of simTask (testAsynPortDriver.cpp:118-128).
+pub fn start_sim_task(
+    handle: asyn_rs::port_handle::PortHandle,
+    notify: Arc<EpicsEvent>,
+    idx: ParamIndices,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    spawn_dedicated_thread(
+        "testAsynPortDriverTask".into(),
+        ThreadPriority::Medium,
+        StackSizeClass::Medium,
+        move || sim_task_handle(handle, notify, idx),
+    )
 }
 
 #[cfg(test)]
@@ -608,7 +572,7 @@ mod tests {
 
     /// A scope whose interrupts are open, its constructor posts made.
     fn open_scope(name: &str) -> ScopeSimulator {
-        let mut driver = ScopeSimulator::new(name, Arc::new(Notify::new()));
+        let mut driver = ScopeSimulator::new(name, DEFAULT_MAX_POINTS, Arc::new(EpicsEvent::new()));
         driver.base.own_interrupts(InterruptGate::opened());
         driver.base.call_param_callbacks(0).unwrap();
         driver
@@ -638,6 +602,20 @@ mod tests {
             min_val: 1.0,
             max_val: 2.0,
             mean_val: 1.5,
+        }
+    }
+
+    /// C sizes MaxPoints and both arrays from the constructor's maxPoints,
+    /// 100 when it is below 1 (testAsynPortDriver.cpp:62-71, :101).
+    #[test]
+    fn max_points_sizes_both_arrays() {
+        for (arg, n) in [(500, 500), (1000, 1000), (0, 100), (-3, 100)] {
+            let driver = ScopeSimulator::new("scopeMaxPtsArg", arg, Arc::new(EpicsEvent::new()));
+            let p = driver.base.get_int32_param(driver.p_max_points, 0);
+            assert_eq!(p.unwrap(), n, "maxPoints {arg}");
+            assert_eq!(driver.time_base.len(), n as usize, "maxPoints {arg}");
+            let trace = driver.base.params.get_float64_array(driver.p_waveform, 0);
+            assert_eq!(trace.unwrap().len(), n as usize, "maxPoints {arg}");
         }
     }
 
@@ -688,11 +666,7 @@ mod tests {
         .unwrap();
         let handle = runtime.port_handle().clone();
         let mut rx = handle.interrupts().subscribe_async(64, 1 << 16);
-        let task = asyn_rs::runtime::task::spawn(sim_task_handle(
-            handle.clone(),
-            Arc::new(Notify::new()),
-            idx,
-        ));
+        start_sim_task(handle.clone(), Arc::new(EpicsEvent::new()), idx).unwrap();
         let mut posts = Vec::new();
         for _ in 0..1000 {
             if posts.iter().any(|(r, _)| *r == idx.p_waveform) {
@@ -701,7 +675,6 @@ mod tests {
             asyn_rs::runtime::task::sleep(std::time::Duration::from_millis(5)).await;
             posts.extend(cycle_posts(&mut rx, &idx));
         }
-        task.abort();
         assert!(
             posts.iter().any(|(r, _)| *r == idx.p_waveform),
             "no Waveform post in 5 s: {posts:?}"
@@ -721,7 +694,11 @@ mod tests {
     /// testAsynPortDriver.cpp:52-53; asynPortDriver adds Common itself.
     #[test]
     fn port_carries_the_c_interface_and_interrupt_masks() {
-        let driver = ScopeSimulator::new("scopeMasks", Arc::new(Notify::new()));
+        let driver = ScopeSimulator::new(
+            "scopeMasks",
+            DEFAULT_MAX_POINTS,
+            Arc::new(EpicsEvent::new()),
+        );
         let interrupts = InterfaceMask::INT32
             | InterfaceMask::FLOAT64
             | InterfaceMask::FLOAT64_ARRAY

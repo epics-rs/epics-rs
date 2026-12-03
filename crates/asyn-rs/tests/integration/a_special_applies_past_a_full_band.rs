@@ -54,9 +54,9 @@ fn low_overflows() -> u64 {
 /// Hold the low band's one worker, then take its one ring slot with ad-hoc
 /// requests until one is refused.
 fn fill_low_band() -> FullBand {
-    let gate = Gate::default();
+    let band = FullBand(Gate::default());
     let (running_tx, running_rx) = std::sync::mpsc::channel();
-    let holder = gate.clone();
+    let holder = band.0.clone();
     drop(spawn_blocking_background(
         CallbackPriority::Low,
         move |_| {
@@ -67,13 +67,13 @@ fn fill_low_band() -> FullBand {
     running_rx.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
     let refused = low_overflows() + 1;
     for _ in 0..64 {
-        let filler = gate.clone();
+        let filler = band.0.clone();
         drop(spawn_blocking_background(
             CallbackPriority::Low,
             move |_| filler.wait(),
         ));
         if low_overflows() == refused {
-            return FullBand(gate);
+            return band;
         }
     }
     panic!("the low band never filled");
@@ -106,6 +106,11 @@ async fn until(what: &str, fact: impl Fn() -> bool) {
 /// queue on one port, whose thread runs `L`'s before `H`'s.
 #[epics_base_rs::epics_test]
 async fn a_special_result_lands_after_a_full_band_frees() {
+    // The pool's ring size and low worker count are the process's, and the
+    // full low band refuses every other test's low-band request.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // `callbackSetQueueSize` and `callbackParallelThreads` before `callbackInit`.
     set_queue_size(1);
     set_parallel_threads(1, Some(CallbackPriority::Low));

@@ -19,14 +19,17 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use super::ca_link::StateNotify;
 use super::{PvDatabase, PvDatabaseInner};
-use crate::error::CaError;
 use crate::error::eca::{ECA_EVDISALLOW, eca_message};
+use crate::error::{CaError, CaResult};
+use crate::runtime::sync::oneshot;
 use crate::runtime::task::{
-    BlockingBridge, NotBlockable, StackSizeClass, TaskHandle, ThreadPriority, block_on_sync,
-    current_thread_id, spawn_dedicated_thread, thread_by_id,
+    BlockingBridge, CallbackPriority, NotBlockable, Reactor, StackSizeClass, TaskHandle,
+    ThreadPriority, block_on_sync, current_thread_id, on_plain_thread, spawn_background,
+    spawn_dedicated_thread, thread_by_id,
 };
 use crate::server::event_queue::{CircuitEvent, DeliveryContext, EventReader, EventUser};
 use crate::server::pv::MonitorEvent;
+use crate::server::recgbl::EventMask;
 use crate::server::snapshot::Snapshot;
 use crate::types::{DbFieldType, EpicsValue};
 use context_channel::ContextChannel;
@@ -63,26 +66,125 @@ pub trait ClientChannel: Send + Sync {
     /// is in when it is first asked; `None` once the channel is gone.
     async fn next_connection(&self) -> Option<Connection>;
 
-    /// `ca_array_get_callback` of `count` elements of `dbr_type`.
-    async fn get(&self, dbr_type: u16, count: u32) -> Result<Snapshot, String>;
+    /// `ca_array_get_callback` of `count` elements of `dbr_type`, issued
+    /// when this returns. An answer made on the calling thread
+    /// (`iosSynch`, as an in-process channel reads it) lands in `slot`.
+    fn issue_get<'s>(&self, dbr_type: u16, count: u32, slot: &'s mut GetSlot) -> IssuedGet<'s>;
 
     /// `ca_add_masked_array_event` of `count` elements of `dbr_type`: each
     /// value reaches `callback` until the subscription drops, one callback
     /// at a time with the context's others of the channel's kind, in-process
-    /// or network; neither kind waits on the other.
+    /// or network; neither kind waits on the other. An `Err` is an event
+    /// whose status is not `ECA_NORMAL`, in its place among the values; a
+    /// network channel's disconnect is one, `ECA_DISCONN`, which libca's
+    /// `oldSubscription::exception` keeps from C's callback.
     async fn subscribe(
         &self,
         dbr_type: u16,
         count: u32,
         mask: u16,
-        callback: Box<dyn Fn(Snapshot) + Send + Sync>,
+        callback: Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>,
     ) -> Result<ClientSubscription, String>;
 
-    /// `ca_array_put` (`callback == false`, completion `None`) or
-    /// `ca_array_put_callback`: the put is issued when this returns, and its
-    /// completion is the returned future.
-    async fn put(&self, value: EpicsValue, callback: bool)
-    -> Result<Option<PutCompletion>, String>;
+    /// [`Self::subscribe`] whose callback also takes each read
+    /// [`OrderedSubscription::read`] makes, in its place among the events,
+    /// then that read's end. A channel that cannot place a read there makes
+    /// none: its subscription's `read` returns `false`.
+    async fn subscribe_ordered(
+        &self,
+        dbr_type: u16,
+        count: u32,
+        mask: u16,
+        callback: Box<dyn Fn(Ordered) + Send + Sync>,
+    ) -> Result<OrderedSubscription, String> {
+        let callback = Box::new(move |event| callback(Ordered::Event(event)));
+        let subscription = self.subscribe(dbr_type, count, mask, callback).await?;
+        Ok(OrderedSubscription::new(subscription, None))
+    }
+
+    /// `ca_array_put` (`callback == false`) or `ca_array_put_callback`: the
+    /// put is issued when this returns, and its completion is the returned
+    /// future, `None` for a plain put done. An in-process put runs on the
+    /// calling thread, as `dbContext` runs it; one that must wait there (a put
+    /// callback behind the channel's in flight) waits on a plain thread, and
+    /// on any other is queued on the caller's executor in the channel's
+    /// order, its completion then returned for a plain put too.
+    fn put(&self, value: EpicsValue, callback: bool) -> Result<Option<PutCompletion>, String>;
+}
+
+/// The caller's place for an answer [`ClientChannel::issue_get`] makes on
+/// the calling thread, kept out of [`IssuedGet`] so a pending get does not
+/// carry its size.
+#[derive(Default)]
+pub struct GetSlot(Option<Result<Snapshot, String>>);
+
+impl GetSlot {
+    /// The get answered with `got` on the calling thread.
+    pub fn ready(&mut self, got: Result<Snapshot, String>) -> IssuedGet<'_> {
+        IssuedGet::Ready(Answered(self.0.insert(got)))
+    }
+}
+
+/// An issued `ca_array_get_callback`.
+pub enum IssuedGet<'s> {
+    /// `iosSynch`: answered on the calling thread.
+    Ready(Answered<'s>),
+    /// The reply.
+    Pending(ClientFuture<Result<Snapshot, String>>),
+}
+
+/// A [`GetSlot`]'s answer; only [`GetSlot::ready`] makes one.
+pub struct Answered<'s>(&'s mut Result<Snapshot, String>);
+
+impl Answered<'_> {
+    pub fn take(self) -> Result<Snapshot, String> {
+        std::mem::replace(self.0, Err(String::new()))
+    }
+}
+
+impl dyn ClientChannel + '_ {
+    /// [`issue_get`](ClientChannel::issue_get) on the first poll, waited for.
+    #[inline]
+    pub fn get(&self, dbr_type: u16, count: u32) -> ClientGet<'_> {
+        ClientGet {
+            channel: self,
+            dbr_type,
+            count,
+            reply: None,
+        }
+    }
+}
+
+/// The future of `dyn ClientChannel`'s `get`.
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub struct ClientGet<'a> {
+    channel: &'a dyn ClientChannel,
+    dbr_type: u16,
+    count: u32,
+    /// Set once issued, when the answer is not synchronous.
+    reply: Option<ClientFuture<Result<Snapshot, String>>>,
+}
+
+impl Future for ClientGet<'_> {
+    type Output = Result<Snapshot, String>;
+
+    #[inline]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        // Forwarded, not awaited: an async wrapper would copy the answer
+        // once more on its way out.
+        let reply = match &mut this.reply {
+            Some(reply) => reply,
+            None => match this
+                .channel
+                .issue_get(this.dbr_type, this.count, &mut GetSlot::default())
+            {
+                IssuedGet::Ready(got) => return Poll::Ready(got.take()),
+                IssuedGet::Pending(reply) => this.reply.insert(reply),
+            },
+        };
+        reply.as_mut().poll(cx)
+    }
 }
 
 /// One `evid`: dropping it is `ca_clear_subscription`. Outside every
@@ -103,6 +205,46 @@ impl ClientSubscription {
     }
 }
 
+/// What an ordered subscription's callback takes, in the order its target
+/// saw it.
+pub enum Ordered {
+    /// A monitor event, as [`ClientChannel::subscribe`]'s callback takes it.
+    Event(CaResult<Snapshot>),
+    /// The value a read of the subscription read.
+    Read(Snapshot),
+    /// A read's end: after its value, or its failure instead.
+    ReadDone(Result<(), String>),
+}
+
+/// A [`ClientSubscription`] and the reads it places among its events.
+pub struct OrderedSubscription {
+    _subscription: ClientSubscription,
+    reads: Option<Box<dyn Fn(u32) + Send + Sync>>,
+}
+
+impl OrderedSubscription {
+    /// `reads` issues a read of `count` elements whose value and end reach
+    /// `subscription`'s callback in their place; `None` when none can.
+    pub fn new(
+        subscription: ClientSubscription,
+        reads: Option<Box<dyn Fn(u32) + Send + Sync>>,
+    ) -> Self {
+        Self {
+            _subscription: subscription,
+            reads,
+        }
+    }
+
+    /// Issue a read of `count` elements, answered through the callback;
+    /// `false` when this subscription makes no reads.
+    pub fn read(&self, count: u32) -> bool {
+        self.reads.as_ref().is_some_and(|read| {
+            read(count);
+            true
+        })
+    }
+}
+
 /// The network context's half of [`CaClientContext::create_channel`].
 #[async_trait::async_trait]
 pub trait CaClientService: Send + Sync {
@@ -111,7 +253,7 @@ pub trait CaClientService: Send + Sync {
     /// cannot start.
     async fn create_channel(
         &self,
-        name: &str,
+        name: &[u8],
         events: &InProcessEvents,
     ) -> Option<Arc<dyn ClientChannel>>;
 }
@@ -126,11 +268,24 @@ pub struct CaClientContext {
     events: InProcessEvents,
 }
 
+/// libca's default service (`caInstallDefaultService`,
+/// `dbContext.cpp:59-66`): the context of the database whose
+/// [`PvDatabase::ca_link_init`] ran last. C installs its one database once;
+/// here each database's `dbCaLinkInit` installs its own, the latest winning.
+static DEFAULT_SERVICE: std::sync::RwLock<Option<CaClientContext>> = std::sync::RwLock::new(None);
+
 impl PvDatabase {
     /// A new CA client context (`ca_context_create`) records of this
     /// database open channels on.
     pub fn ca_client(&self) -> CaClientContext {
         CaClientContext::from_weak(Arc::downgrade(&self.inner))
+    }
+
+    /// C `dbServiceIOInit`: this database serves every context
+    /// [`CaClientContext::create`] makes from now on, and its context is
+    /// [`CaClientContext::of_default_service`].
+    pub(super) fn install_default_ca_service(&self) {
+        *DEFAULT_SERVICE.write().unwrap_or_else(|e| e.into_inner()) = Some(self.ca_client());
     }
 }
 
@@ -140,6 +295,35 @@ impl CaClientContext {
             db,
             events: InProcessEvents::default(),
         }
+    }
+
+    /// `ca_context_create` inside an IOC, for code that holds no
+    /// [`PvDatabase`]: a new context on the database installed as libca's
+    /// default service. `None` before any database ran
+    /// [`PvDatabase::ca_link_init`], or once that one is gone, where C's
+    /// context has no `dbContext` and reaches only the network.
+    pub fn create() -> Option<Self> {
+        let db = DEFAULT_SERVICE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()?
+            .db
+            .clone();
+        (db.strong_count() > 0).then(|| Self::from_weak(db))
+    }
+
+    /// The one context, shared by every caller, of the database whose
+    /// `dbCaLinkInit` installed `dbContext` as the default service: what C
+    /// code outside any record creates once with `ca_context_create`, as
+    /// `PVAttribute`'s static `pCaInputContext` (`PVAttribute.cpp:47-51`).
+    /// `None` before any database's `dbCaLinkInit`, or once it is gone.
+    pub fn of_default_service() -> Option<Self> {
+        DEFAULT_SERVICE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|ctx| ctx.db.strong_count() > 0)
+            .cloned()
     }
 
     /// The event context this context's in-process subscriptions deliver
@@ -156,11 +340,17 @@ impl CaClientContext {
     /// context. `None` when neither exists — the database is gone, or the
     /// name is not served here and no network half is registered, a channel
     /// whose search nobody answers.
-    pub async fn create_channel(&self, name: &str) -> Option<Arc<dyn ClientChannel>> {
+    pub async fn create_channel(&self, name: impl AsRef<[u8]>) -> Option<Arc<dyn ClientChannel>> {
+        let name = name.as_ref();
         let db = self.db()?;
         if let Some(chan) = ContextChannel::create(&db, name, &self.events).await {
             return Some(Arc::new(LocalClientChannel {
-                chan,
+                local: Arc::new(LocalPuts {
+                    chan,
+                    queue: Default::default(),
+                    queued: AtomicBool::new(false),
+                }),
+                bridge: db.inner.link_puts.network().cloned(),
                 announced: std::sync::atomic::AtomicBool::new(false),
             }));
         }
@@ -174,7 +364,11 @@ impl CaClientContext {
     pub fn create_in_process(&self, name: &str) -> Option<InProcessChannel> {
         let db = self.db()?;
         let bridge = db.inner.link_puts.network()?.clone();
-        let chan = in_caller(&bridge, ContextChannel::create(&db, name, &self.events)).ok()??;
+        let chan = in_caller(
+            &bridge,
+            ContextChannel::create(&db, name.as_bytes(), &self.events),
+        )
+        .ok()??;
         Some(InProcessChannel { chan, bridge })
     }
 
@@ -182,7 +376,7 @@ impl CaClientContext {
     /// [`Self::create_in_process`] did not find.
     pub async fn create_network(&self, name: &str) -> Option<Arc<dyn ClientChannel>> {
         let service = self.db()?.inner.ca_links.client_service()?;
-        service.create_channel(name, &self.events).await
+        service.create_channel(name.as_bytes(), &self.events).await
     }
 
     /// Run `future` on the reactor the database's CA links run on. `None`
@@ -250,8 +444,37 @@ impl InProcessChannel {
         mask: u16,
         callback: impl Fn(Snapshot) + Send + Sync + 'static,
     ) -> Result<InProcessSubscription, String> {
+        let callback = move |event: CaResult<Snapshot>| {
+            if let Ok(snapshot) = event {
+                callback(snapshot)
+            }
+        };
         self.chan
-            .subscribe(dbr_type, count, mask, Box::new(callback))
+            .subscribe(dbr_type, count, mask, Call::Events(Box::new(callback)))
+    }
+
+    /// [`Self::subscribe`] whose callback also takes each
+    /// [`Self::read_in_order`] of the subscription.
+    pub fn subscribe_ordered(
+        &self,
+        dbr_type: u16,
+        count: u32,
+        mask: u16,
+        callback: impl Fn(Ordered) + Send + Sync + 'static,
+    ) -> Result<InProcessOrderedSubscription, String> {
+        self.chan
+            .subscribe(dbr_type, count, mask, Call::Ordered(Box::new(callback)))
+            .map(InProcessOrderedSubscription)
+    }
+
+    /// `dbChannelIO::read` queued on `sub`, a subscription of this channel,
+    /// among its events: its value reaches the callback as
+    /// [`Ordered::Read`] after every event posted before it and before any
+    /// posted after, then [`Ordered::ReadDone`]. A read merged into an
+    /// event still queued is delivered as that event. `Err` when nothing
+    /// was queued: the subscription is gone or the target cannot be read.
+    pub fn read_in_order(&self, sub: &InProcessOrderedSubscription) -> Result<(), String> {
+        self.chan.read_in_order(&sub.0)
     }
 
     /// `dbChannelIO::write`: `dbChannel_put`, done when this returns, run
@@ -307,7 +530,7 @@ impl InProcessEvents {
         Ok(())
     }
 
-    /// A network subscription of this context: each value `values` yields
+    /// A network subscription of this context: each event `values` yields
     /// (`None` once it ends) reaches `callback` on the context's
     /// `CAC-callback` thread, one at a time with its other network
     /// callbacks, as libca's receive thread calls them under the context's
@@ -317,15 +540,26 @@ impl InProcessEvents {
     /// that waits holds up the context's network delivery only.
     pub fn subscribe_network(
         &self,
-        values: Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<Snapshot>> + Send>,
-        callback: Box<dyn Fn(Snapshot) + Send + Sync>,
+        values: Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<CaResult<Snapshot>>> + Send>,
+        callback: Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>,
     ) -> Result<ClientSubscription, String> {
+        self.subscribe_route(NetworkRoute::Events(NetworkFlow::new(values, callback)))
+    }
+
+    /// [`Self::subscribe_network`] of a subscription whose `values` place
+    /// its reads among its events.
+    pub fn subscribe_network_ordered(
+        &self,
+        values: NetworkValues,
+        callback: Box<dyn Fn(Ordered) + Send + Sync>,
+    ) -> Result<ClientSubscription, String> {
+        self.subscribe_route(NetworkRoute::Ordered(NetworkFlow::new(values, callback)))
+    }
+
+    fn subscribe_route(&self, route: NetworkRoute) -> Result<ClientSubscription, String> {
         let events = &self.0.0;
         events.start_network()?;
-        let route = Arc::new(NetworkRoute {
-            values: parking_lot::Mutex::new(Some(values)),
-            callback: Callback::new(callback),
-        });
+        let route = Arc::new(route);
         events.network.routes.lock().push(Arc::downgrade(&route));
         // Its first poll is what registers the waker its values wake.
         events.network.thread.wake();
@@ -558,12 +792,23 @@ impl Events {
                 .poll_next_freeing(cx, &mut entry, taken)
                 .is_ready();
             // An ended producer's subscription ends when the client drops it.
-            if let Some(CircuitEvent::Event { context, event, .. }) = entry {
-                if let Some(route) = context.downcast_ref::<Route>() {
-                    self.running.wait(route.record);
-                    route.deliver(event);
+            match entry {
+                Some(CircuitEvent::Event { context, event, .. }) => {
+                    if let Some(route) = context.downcast_ref::<Route>() {
+                        self.running.wait(route.record);
+                        route.deliver(event);
+                    }
+                    taken.push(context);
                 }
-                taken.push(context);
+                Some(CircuitEvent::Reply {
+                    hold: Some(hold), ..
+                }) => {
+                    if let Ok(read) = hold.downcast::<ReadDone>() {
+                        read.0.read_done();
+                        taken.push(read.0);
+                    }
+                }
+                _ => {}
             }
             last.extend(taken.drain(..).filter_map(let_go));
             if !ready || !last.is_empty() {
@@ -631,9 +876,10 @@ struct Running {
 }
 
 impl Running {
-    /// `put` to `record`, each poll of it a run.
-    async fn run<F: Future>(&self, record: RecordKey, put: F) -> F::Output {
-        let mut put = std::pin::pin!(put);
+    /// The put `start` makes to `record`, each poll of it a run. Made here,
+    /// the put is stored once, not once as an argument and again as a local.
+    async fn run<F: Future>(&self, record: RecordKey, start: impl FnOnce() -> F) -> F::Output {
+        let mut put = std::pin::pin!(start());
         std::future::poll_fn(|cx| {
             let _run = Run::start(self, record);
             put.as_mut().poll(cx)
@@ -689,15 +935,15 @@ impl Drop for Run<'_> {
 /// one running, and none runs after. Inside a callback it waits for none,
 /// so a waiter holds no callback's lock and nothing waits on it; C's
 /// `db_cancel_event` skips the wait only on its own event task.
-struct Callback {
+struct Callback<C> {
     /// Held across each call, and taken by the cancel.
     running: parking_lot::ReentrantMutex<()>,
     canceled: AtomicBool,
-    call: Box<dyn Fn(Snapshot) + Send + Sync>,
+    call: C,
 }
 
-impl Callback {
-    fn new(call: Box<dyn Fn(Snapshot) + Send + Sync>) -> Self {
+impl<C> Callback<C> {
+    fn new(call: C) -> Self {
         Self {
             running: parking_lot::ReentrantMutex::new(()),
             canceled: AtomicBool::new(false),
@@ -709,11 +955,11 @@ impl Callback {
         self.canceled.load(Ordering::Acquire)
     }
 
-    fn call(&self, snapshot: Snapshot) {
+    fn call(&self, with: impl FnOnce(&C)) {
         let _running = self.running.lock();
         if !self.canceled() {
             let _in = InCallback::enter();
-            (self.call)(snapshot);
+            with(&self.call);
         }
     }
 
@@ -724,12 +970,22 @@ impl Callback {
     }
 }
 
+/// An in-process subscription's callback: of its events alone, or of the
+/// reads queued among them too.
+enum Call {
+    Events(Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>),
+    Ordered(Box<dyn Fn(Ordered) + Send + Sync>),
+}
+
 /// One subscription's way from an entry to its callback.
 struct Route {
     record: RecordKey,
     notify: StateNotify,
     count: u32,
-    callback: Callback,
+    /// Called with no `Err` event.
+    callback: Callback<Call>,
+    /// A read failed since the last read's end.
+    read_failed: AtomicBool,
 }
 
 impl Route {
@@ -737,25 +993,85 @@ impl Route {
         if self.callback.canceled() {
             return;
         }
+        let read = event.mask() == EventMask::READ;
         // `callStateNotify`'s `ECA_GETFAIL` reaches no callback here.
-        if let Some(snapshot) = self.notify.state_notify(event, self.count) {
-            self.callback.call(snapshot);
+        match self.notify.state_notify(event, self.count) {
+            Some(snapshot) if read => self.read(Ordered::Read(snapshot)),
+            Some(snapshot) => self.callback.call(|call| match call {
+                Call::Events(call) => call(Ok(snapshot)),
+                Call::Ordered(call) => call(Ordered::Event(Ok(snapshot))),
+            }),
+            None if read => self.read_failed.store(true, Ordering::Relaxed),
+            None => {}
         }
+    }
+
+    fn read_done(&self) {
+        let done = match self.read_failed.swap(false, Ordering::Relaxed) {
+            true => Err("dbChannel_get failed".to_string()),
+            false => Ok(()),
+        };
+        self.read(Ordered::ReadDone(done));
+    }
+
+    /// Only an [`InProcessOrderedSubscription`] is read.
+    fn read(&self, read: Ordered) {
+        self.callback.call(|call| {
+            if let Call::Ordered(call) = call {
+                call(read)
+            }
+        })
     }
 }
 
-/// A network subscription's values, as a stream's `poll_next`.
-type NetworkValues = Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<Snapshot>> + Send>;
+/// The hold of a read's reply: its subscription's route.
+struct ReadDone(Arc<Route>);
+
+/// A network subscription's events, as a stream's `poll_next`.
+pub type NetworkValues = Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<Ordered>> + Send>;
 
 /// One network subscription's way from its values to its callback.
-struct NetworkRoute {
-    /// `None` once they end or the subscription drops.
-    values: parking_lot::Mutex<Option<NetworkValues>>,
-    callback: Callback,
+enum NetworkRoute {
+    Events(NetworkFlow<CaResult<Snapshot>>),
+    Ordered(NetworkFlow<Ordered>),
 }
 
 impl NetworkRoute {
     /// Its next value to its callback, if one is there; whether one was.
+    fn deliver(&self, cx: &mut Context<'_>) -> bool {
+        match self {
+            Self::Events(flow) => flow.deliver(cx),
+            Self::Ordered(flow) => flow.deliver(cx),
+        }
+    }
+
+    /// Cancels its callback and ends its values.
+    fn end(&self) {
+        match self {
+            Self::Events(flow) => flow.end(),
+            Self::Ordered(flow) => flow.end(),
+        }
+    }
+}
+
+/// A network subscription's values, each a `T`, and its callback of them.
+struct NetworkFlow<T> {
+    /// `None` once they end or the subscription drops.
+    values: parking_lot::Mutex<Option<Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<T>> + Send>>>,
+    callback: Callback<Box<dyn Fn(T) + Send + Sync>>,
+}
+
+impl<T> NetworkFlow<T> {
+    fn new(
+        values: Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<T>> + Send>,
+        callback: Box<dyn Fn(T) + Send + Sync>,
+    ) -> Self {
+        Self {
+            values: parking_lot::Mutex::new(Some(values)),
+            callback: Callback::new(callback),
+        }
+    }
+
     fn deliver(&self, cx: &mut Context<'_>) -> bool {
         let next = {
             let mut values = self.values.lock();
@@ -768,11 +1084,17 @@ impl NetworkRoute {
             }
             next
         };
-        let Poll::Ready(Some(snapshot)) = next else {
+        let Poll::Ready(Some(event)) = next else {
             return false;
         };
-        self.callback.call(snapshot);
+        self.callback.call(|call| call(event));
         true
+    }
+
+    fn end(&self) {
+        self.callback.cancel();
+        let values = self.values.lock().take();
+        drop(values);
     }
 }
 
@@ -781,16 +1103,14 @@ struct NetworkSubscription(Arc<NetworkRoute>);
 
 impl Drop for NetworkSubscription {
     fn drop(&mut self) {
-        self.0.callback.cancel();
-        let values = self.0.values.lock().take();
-        drop(values);
+        self.0.end();
     }
 }
 
 /// A subscription on a context's [`InProcessEvents`]. Dropping it cancels
 /// the event (`db_cancel_event`) as dropping a [`ClientSubscription`] does.
 pub struct InProcessSubscription {
-    _reader: EventReader,
+    reader: EventReader,
     route: Arc<Route>,
 }
 
@@ -799,6 +1119,10 @@ impl Drop for InProcessSubscription {
         self.route.callback.cancel();
     }
 }
+
+/// An [`InProcessSubscription`] whose callback takes its reads
+/// ([`InProcessChannel::read_in_order`]) among its events.
+pub struct InProcessOrderedSubscription(InProcessSubscription);
 
 /// The context's way to its database's channels: no channel type reaches
 /// their put but through [`ContextChannel::run`].
@@ -819,10 +1143,10 @@ mod context_channel {
         /// database does not serve `name`.
         pub(super) async fn create(
             db: &PvDatabase,
-            name: &str,
+            name: &[u8],
             events: &InProcessEvents,
         ) -> Option<Self> {
-            let channel = LocalChannel::create(db, name.as_bytes()).await?;
+            let channel = LocalChannel::create(db, name).await?;
             Some(Self {
                 channel,
                 events: events.clone(),
@@ -854,7 +1178,7 @@ mod context_channel {
             dbr_type: u16,
             count: u32,
             mask: u16,
-            callback: Box<dyn Fn(Snapshot) + Send + Sync>,
+            callback: Call,
         ) -> Result<InProcessSubscription, String> {
             let events = &self.events.0.0;
             events.start()?;
@@ -865,28 +1189,42 @@ mod context_channel {
                 notify,
                 count,
                 callback: Callback::new(callback),
+                read_failed: AtomicBool::new(false),
             });
             let context: DeliveryContext = route.clone();
             let reader = self
                 .channel
                 .add_event(&db, &events.user, mask, &context, pre_chain)
                 .map_err(|e| format!("{e:?}"))?;
-            Ok(InProcessSubscription {
-                _reader: reader,
-                route,
-            })
+            Ok(InProcessSubscription { reader, route })
+        }
+
+        /// A read of the target queued on `sub` among its events, and its
+        /// end as a reply due once the read is taken.
+        pub(super) fn read_in_order(&self, sub: &InProcessSubscription) -> Result<(), String> {
+            let db = self.channel.db().ok_or("database gone")?;
+            if !self.channel.post_read(&db, sub.reader.id()) {
+                return Err("dbChannel_get failed".to_string());
+            }
+            let done = ReadDone(sub.route.clone());
+            self.events
+                .0
+                .0
+                .user
+                .post_reply(Vec::new(), Some(Box::new(done)));
+            Ok(())
         }
 
         /// `dbChannelIO::write`, run as a put of its context: a plain put is
-        /// done when this returns (`None`); a put callback returns its
+        /// done when the future ends (`None`); a put callback ends with its
         /// completion.
-        pub(super) async fn put(
+        pub(super) fn put(
             &self,
             value: EpicsValue,
             callback: bool,
-        ) -> Result<Option<PutCompletion>, String> {
+        ) -> impl Future<Output = Result<Option<PutCompletion>, String>> + '_ {
             let value = self.put_value(value);
-            self.run(self.channel.issue_put(value, callback)).await
+            self.run(move || self.channel.issue_put(value, callback))
         }
 
         /// `dbChannelIO::write` with a notify, run as a put of its context,
@@ -898,14 +1236,15 @@ mod context_channel {
             issued: impl FnOnce(PutCompletion) -> R,
         ) -> Result<R, CaError> {
             let value = self.put_value(value);
-            self.run(async { self.channel.put_callback(value).await.map(issued) })
+            self.run(|| async { self.channel.put_callback(value).await.map(issued) })
                 .await
         }
 
-        /// `put` as a put of the context, each poll of it a run.
-        async fn run<F: Future>(&self, put: F) -> F::Output {
+        /// The put `start` makes as a put of the context, each poll of it a
+        /// run.
+        fn run<F: Future>(&self, start: impl FnOnce() -> F) -> impl Future<Output = F::Output> {
             let record = RecordKey::of(&self.channel);
-            self.events.0.0.running.run(record, put).await
+            self.events.0.0.running.run(record, start)
         }
 
         /// `value` as the channel's native type and element count.
@@ -930,18 +1269,102 @@ mod context_channel {
 /// An in-process channel: connected from creation, never disconnected,
 /// full access (`dbChannelIO`).
 struct LocalClientChannel {
-    chan: ContextChannel,
+    local: Arc<LocalPuts>,
+    /// The database's reactor, `None` when it captured none.
+    bridge: Option<BlockingBridge>,
     announced: std::sync::atomic::AtomicBool,
+}
+
+struct LocalPuts {
+    chan: ContextChannel,
+    /// Puts from threads that cannot wait, in the channel's order: C's caller
+    /// blocks in `dbPutNotifyBlocker` (`dbPutNotifyBlocker.cpp:135-161`)
+    /// before its next put, so none is issued ahead of one queued before it.
+    queue: parking_lot::Mutex<PutQueue>,
+    /// Whether `queue` holds an unissued put; written only under its lock.
+    queued: AtomicBool,
+}
+
+#[derive(Default)]
+struct PutQueue {
+    unissued: usize,
+    /// Told when the last queued put and those before it are issued.
+    last: Option<oneshot::Receiver<()>>,
+}
+
+impl LocalPuts {
+    /// The next place in the channel's order.
+    fn take_turn(self: &Arc<Self>) -> Turn {
+        let (issued, last) = oneshot::channel();
+        let mut queue = self.queue.lock();
+        queue.unissued += 1;
+        let before = queue.last.replace(last);
+        self.queued.store(true, Ordering::Release);
+        Turn {
+            local: Arc::clone(self),
+            before,
+            _issued: issued,
+        }
+    }
+
+    /// Run `put` on the caller's executor, as base awaited it in the caller's
+    /// task: what a first poll bound (a timer) belongs to that executor.
+    fn queue(
+        put: impl Future<Output = Result<Option<PutCompletion>, String>> + Send + 'static,
+    ) -> PutCompletion {
+        match Reactor::current() {
+            Some(reactor) => Box::pin(queued_put(reactor.spawn(put))),
+            None => Box::pin(queued_put(spawn_background(CallbackPriority::Medium, put))),
+        }
+    }
+}
+
+/// A queued put's place in its channel's order. Dropping it tells the next
+/// one, so it is dropped once its put and those before it are issued.
+struct Turn {
+    local: Arc<LocalPuts>,
+    before: Option<oneshot::Receiver<()>>,
+    _issued: oneshot::Sender<()>,
+}
+
+impl Turn {
+    /// Until the puts queued before this one are issued.
+    async fn wait_before(&mut self) {
+        if let Some(before) = self.before.take() {
+            let _ = before.await;
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut queue = self.local.queue.lock();
+        queue.unissued -= 1;
+        if queue.unissued == 0 {
+            queue.last = None;
+            self.local.queued.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// A queued put's completion: the issue, then what it returned.
+async fn queued_put<E: std::fmt::Display>(
+    task: impl Future<Output = Result<Result<Option<PutCompletion>, String>, E>>,
+) -> Result<(), String> {
+    match task.await.map_err(|e| e.to_string())?? {
+        Some(done) => done.await,
+        None => Ok(()),
+    }
 }
 
 #[async_trait::async_trait]
 impl ClientChannel for LocalClientChannel {
     fn native_type(&self) -> Option<DbFieldType> {
-        Some(self.chan.native_type())
+        Some(self.local.chan.native_type())
     }
 
     fn element_count(&self) -> Option<u32> {
-        Some(self.chan.element_count())
+        Some(self.local.chan.element_count())
     }
 
     fn access(&self) -> (bool, bool) {
@@ -955,11 +1378,21 @@ impl ClientChannel for LocalClientChannel {
         {
             return Some(Connection::Connected);
         }
-        std::future::pending().await
+        // `dbChannelIO` never disconnects. The wait keeps its waker, so the
+        // exec backend, which drops a task no waker reaches, keeps the task
+        // and what it holds until it is aborted.
+        let mut held: Option<std::task::Waker> = None;
+        std::future::poll_fn(|cx| {
+            if !held.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                held = Some(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await
     }
 
-    async fn get(&self, dbr_type: u16, count: u32) -> Result<Snapshot, String> {
-        self.chan.get(dbr_type, count)
+    fn issue_get<'s>(&self, dbr_type: u16, count: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {
+        slot.ready(self.local.chan.get(dbr_type, count))
     }
 
     async fn subscribe(
@@ -967,19 +1400,40 @@ impl ClientChannel for LocalClientChannel {
         dbr_type: u16,
         count: u32,
         mask: u16,
-        callback: Box<dyn Fn(Snapshot) + Send + Sync>,
+        callback: Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>,
     ) -> Result<ClientSubscription, String> {
-        self.chan
-            .subscribe(dbr_type, count, mask, callback)
+        self.local
+            .chan
+            .subscribe(dbr_type, count, mask, Call::Events(callback))
             .map(ClientSubscription::new)
     }
 
-    async fn put(
-        &self,
-        value: EpicsValue,
-        callback: bool,
-    ) -> Result<Option<PutCompletion>, String> {
-        self.chan.put(value, callback).await
+    fn put(&self, value: EpicsValue, callback: bool) -> Result<Option<PutCompletion>, String> {
+        if on_plain_thread() {
+            let put = self.local.chan.put(value, callback);
+            return match &self.bridge {
+                Some(bridge) => bridge.block_on(put),
+                None => block_on_sync(put).map_err(|e| e.to_string())?,
+            };
+        }
+        if self.local.queued.load(Ordering::Acquire) {
+            let mut turn = self.local.take_turn();
+            return Ok(Some(LocalPuts::queue(async move {
+                turn.wait_before().await;
+                turn.local.chan.put(value, callback).await
+            })));
+        }
+        let local = Arc::clone(&self.local);
+        let mut put = Box::pin(async move { local.chan.put(value, callback).await });
+        if let Poll::Ready(issued) = put.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            return issued;
+        }
+        let mut turn = self.local.take_turn();
+        Ok(Some(LocalPuts::queue(async move {
+            let issued = put.await;
+            turn.wait_before().await;
+            issued
+        })))
     }
 }
 
@@ -1025,11 +1479,54 @@ mod tests {
     #[test]
     fn a_put_parked_between_polls_is_no_run() {
         let running = Arc::new(Running::default());
-        let mut put = std::pin::pin!(running.run(RECORD, std::future::pending::<()>()));
+        let mut put = std::pin::pin!(running.run(RECORD, std::future::pending::<()>));
         let polled = put.as_mut().poll(&mut Context::from_waker(Waker::noop()));
         assert!(polled.is_pending());
         waiting(&running)
             .recv_timeout(fact_budget::FACT_BUDGET)
             .unwrap();
+    }
+
+    /// The default service is the database whose `ca_link_init` ran last,
+    /// and none once that one is gone.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_opens_on_the_last_database_ca_link_init_installed() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        async fn opens(name: &str) -> bool {
+            let ctx = CaClientContext::create().expect("an installed service");
+            ctx.create_channel(name).await.is_some()
+        }
+        assert!(CaClientContext::create().is_none(), "nothing installed yet");
+        let a = PvDatabase::new();
+        a.add_pv("A:ONLY", EpicsValue::Double(1.0)).await.unwrap();
+        assert!(a.ca_link_init());
+        assert!(opens("A:ONLY").await);
+        let b = PvDatabase::new();
+        b.add_pv("B:ONLY", EpicsValue::Double(2.0)).await.unwrap();
+        assert!(b.ca_link_init());
+        assert!(opens("B:ONLY").await);
+        assert!(!opens("A:ONLY").await, "the first database still serves");
+        b.ca_link_shutdown();
+        drop(b);
+        assert!(
+            CaClientContext::create().is_none(),
+            "a gone database still serves"
+        );
+        drop(a);
+    }
+
+    /// A database whose `ca_link_init` refused (no reactor) is not installed.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_refused_ca_link_init_installs_nothing() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let db = PvDatabase::new();
+        assert!(!db.ca_link_init());
+        assert!(CaClientContext::create().is_none());
     }
 }

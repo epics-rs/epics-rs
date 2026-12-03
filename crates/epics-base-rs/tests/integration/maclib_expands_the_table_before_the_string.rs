@@ -34,6 +34,7 @@
 //! capture it is to point fd 2 somewhere else and put it back.
 
 #![cfg(unix)]
+#![allow(clippy::disallowed_methods, reason = "tests may catch_unwind")]
 
 use std::collections::HashMap;
 
@@ -42,14 +43,7 @@ use epics_base_rs::server::db_loader::{MacroExpandOptions, MacroTable, expand_ma
 /// Expand `src` against `macros` with fd 2 pointed at a file, and give
 /// back both the text and everything `macLib` wrote.
 fn expand_and_notices(src: &str, macros: &HashMap<String, String>) -> (String, String) {
-    let sink = tempfile::NamedTempFile::new().expect("capture file");
-    let saved = unsafe { libc::dup(2) };
-    assert!(saved >= 0, "dup(2) failed");
-    let fd = {
-        use std::os::fd::AsRawFd;
-        sink.as_file().as_raw_fd()
-    };
-    assert!(unsafe { libc::dup2(fd, 2) } >= 0, "dup2 onto fd 2 failed");
+    let capture = own_process::FdCapture::new(2);
 
     // A script line runs inside `iocshBody`, which may block (`iocsh.cpp:1122`).
     let was = epics_base_rs::runtime::task::thread_is_ok_to_block();
@@ -58,12 +52,9 @@ fn expand_and_notices(src: &str, macros: &HashMap<String, String>) -> (String, S
         std::panic::catch_unwind(|| expand_macros(src, macros, MacroExpandOptions::default()).text);
 
     epics_base_rs::runtime::task::set_thread_ok_to_block(was);
-    // Restore BEFORE anything can panic on the assertion, or the failure
-    // report has nowhere to go.
-    assert!(unsafe { libc::dup2(saved, 2) } >= 0, "restore fd 2 failed");
-    unsafe { libc::close(saved) };
+    let captured = capture.finish();
 
-    let notices = strip_ansi(&std::fs::read_to_string(sink.path()).expect("read the capture"));
+    let notices = strip_ansi(&captured);
     (expanded.expect("the expansion"), notices)
 }
 
@@ -104,8 +95,10 @@ fn macros(pairs: &[(&str, &str)]) -> HashMap<String, String> {
 /// ERROR: Can't set 'R1.DESC' to 'q[$(NOPE,undefined)-$(NOPE,undefined)]'  : Bad Field value
 /// ```
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn a_faulty_value_is_announced_once_per_table_not_once_per_reference() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (text, notices) = expand_and_notices("\"q[$(A)-$(A)]\"\n", &macros(&[("A", "$(NOPE)")]));
     assert_eq!(text, "\"q[$(NOPE,undefined)-$(NOPE,undefined)]\"\n");
     assert_eq!(
@@ -135,8 +128,10 @@ fn a_faulty_value_is_announced_once_per_table_not_once_per_reference() {
 /// ERROR: Can't set 'R1.DESC' to 'q[$(NOPE,undefined)|z|$(NOPE,undefined)]'  : Bad Field value
 /// ```
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn a_scope_pop_sends_the_next_reference_back_to_the_raw_value() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let src = "\"q[$(A)|$(Z,K=1)|$(A)]\"\n";
     let (text, notices) = expand_and_notices(src, &macros(&[("A", "$(NOPE)"), ("Z", "z")]));
     assert_eq!(text, "\"q[$(NOPE,undefined)|z|$(NOPE,undefined)]\"\n");
@@ -174,8 +169,10 @@ fn a_scope_pop_sends_the_next_reference_back_to_the_raw_value() {
 /// by name, which agrees here and is the only thing that keeps the stream
 /// reproducible at all.
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn a_scoped_redefinition_beats_the_value_the_table_pass_cached() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let src = "\"q[$(Z,A=one)|$(A)]\"\n";
     let (text, notices) = expand_and_notices(src, &macros(&[("A", "$(NOPE)"), ("Z", "$(A)")]));
     assert_eq!(text, "\"q[one|$(NOPE,undefined)]\"\n");
@@ -209,8 +206,10 @@ fn a_scoped_redefinition_beats_the_value_the_table_pass_cached() {
 /// ERROR: Can't set 'R1.DESC' to 'q[$(B,recursive)]'  : Bad Field value
 /// ```
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn a_cycle_leaves_behind_the_entry_the_table_pass_refused() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (text, notices) = expand_and_notices("\"q[$(A)]\"\n", &macros(&[("A", "$(A)")]));
     assert_eq!(text, "\"q[$(A,recursive)]\"\n");
     assert_eq!(
@@ -243,8 +242,10 @@ fn a_cycle_leaves_behind_the_entry_the_table_pass_refused() {
 ///
 /// Both loads refuse the same `q[$(NOPE,undefined)]`.
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn an_undefined_name_names_the_entry_it_was_reached_through() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (text, notices) = expand_and_notices("\"q[$(A)]\"\n", &macros(&[("A", "$(NOPE)")]));
     assert_eq!(text, "\"q[$(NOPE,undefined)]\"\n");
     assert_eq!(
@@ -290,8 +291,10 @@ fn an_undefined_name_names_the_entry_it_was_reached_through() {
 /// ERROR: Can't set 'R1.DESC' to 'q[$(P ]'  : Bad Field value
 /// ```
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn an_unterminated_reference_names_the_entry_it_was_reached_through() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (text, notices) = expand_and_notices("\"q$(A)\"\n", &macros(&[("A", "$(P ")]));
     assert_eq!(text, "\"q$(P \"\n");
     assert_eq!(notices, "macLib: unterminated macro reference in macro A\n");
@@ -316,16 +319,11 @@ fn an_unterminated_reference_names_the_entry_it_was_reached_through() {
 /// Measured on a two-line `.db` under one `dbLoadRecords`: the notice
 /// appears once, ahead of both `WARNING:` lines.
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn one_table_announces_a_faulty_value_once_however_many_strings_read_it() {
-    let sink = tempfile::NamedTempFile::new().expect("capture file");
-    let saved = unsafe { libc::dup(2) };
-    assert!(saved >= 0, "dup(2) failed");
-    let fd = {
-        use std::os::fd::AsRawFd;
-        sink.as_file().as_raw_fd()
-    };
-    assert!(unsafe { libc::dup2(fd, 2) } >= 0, "dup2 onto fd 2 failed");
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let capture = own_process::FdCapture::new(2);
 
     // A script line runs inside `iocshBody`, which may block (`iocsh.cpp:1122`).
     let was = epics_base_rs::runtime::task::thread_is_ok_to_block();
@@ -335,13 +333,12 @@ fn one_table_announces_a_faulty_value_once_however_many_strings_read_it() {
     let second = table.expand("\"r[$(A)]\"\n");
     epics_base_rs::runtime::task::set_thread_ok_to_block(was);
 
-    assert!(unsafe { libc::dup2(saved, 2) } >= 0, "restore fd 2 failed");
-    unsafe { libc::close(saved) };
+    let captured = capture.finish();
 
     assert_eq!(first.text, "\"q[$(NOPE,undefined)]\"\n");
     assert_eq!(second.text, "\"r[$(NOPE,undefined)]\"\n");
     assert!(first.errored() && second.errored(), "both must report it");
-    let notices = strip_ansi(&std::fs::read_to_string(sink.path()).expect("read the capture"));
+    let notices = strip_ansi(&captured);
     assert_eq!(
         notices,
         "macLib: macro NOPE is undefined (expanding macro A)\n"

@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use asyn_rs::error::{AsynError, AsynResult, AsynStatus};
 use asyn_rs::interfaces::motor::{AsynMotor, MotorStatus, PollFailure};
@@ -64,13 +63,10 @@ fn alarm(db: &PvDatabase, name: &str) -> (EpicsValue, EpicsValue) {
 }
 
 async fn idle(db: &PvDatabase, name: &str) {
-    for _ in 0..400 {
-        if !db.get_record(name).unwrap().read().is_processing() {
-            return;
-        }
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
-    }
-    panic!("{name} never completed");
+    assert!(
+        crate::common::wait_until(|| !db.get_record(name).unwrap().read().is_processing()).await,
+        "{name} never completed"
+    );
 }
 
 #[epics_base_rs::epics_test]

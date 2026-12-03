@@ -11,6 +11,8 @@
 //! state machine), `special` (field-write handling and the linear-scan
 //! parameter algebra) and `links` (the `recDynLink` callbacks).
 
+#[cfg(test)]
+mod delay_tests;
 mod links;
 mod scan;
 mod special;
@@ -25,8 +27,8 @@ use epics_base_rs::server::database::{AsyncDbHandle, RecordBand};
 use epics_base_rs::server::recgbl::simm::LinkFetch;
 use epics_base_rs::server::record::dbd_generated::DB_COMMON_FIELDS;
 use epics_base_rs::server::record::{
-    CycleHooks, DeclaredFields, EventMask, FieldDesc, FieldIx, FieldMetadataOverride, LinkReadAs,
-    OwnFrame, ProcessContext, ProcessOutcome, Record, ScanType, Special,
+    CycleHooks, EventMask, FieldDesc, FieldIx, FieldMetadataOverride, LinkReadAs, OwnFrame,
+    ProcessContext, ProcessOutcome, Record, ScanType, Special,
 };
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString, RecordName, WallTime};
 
@@ -647,9 +649,9 @@ pub struct SscanRecord {
     /// The record's TIME at the start of this pass (the scan's start stamp
     /// once a scan is running).
     pub(crate) time: WallTime,
-    /// Generation of the one delayed callback C's `dlyCallback` timer is:
-    /// a newer request or a cancel retires the older ones.
-    pub(crate) dly_gen: u64,
+    /// C `dlyCallback`'s one timer, made with the async context.
+    pub(crate) dly:
+        Option<std::sync::Arc<epics_base_rs::runtime::background::CallbackCell<DelayExpiry>>>,
     /// `psscan->udf = 0` from an acquisition (`sscanRecord.c:3549`, `:3813`),
     /// for the pass's `check_alarms`: C writes nothing else to UDF, so a
     /// client's UDF put stands until data is next taken.
@@ -754,7 +756,7 @@ impl Default for SscanRecord {
             link_events: None,
             band: RecordBand::default(),
             time: WallTime::now(),
-            dly_gen: 0,
+            dly: None,
             udf_clear: false,
             fire_fwd: false,
             stamp: false,
@@ -1263,28 +1265,23 @@ impl SscanRecord {
     }
 
     /// C `callbackRequestDelayed(&precPvt->dlyCallback, secs)`: one timer,
-    /// so a new request replaces the pending one.
+    /// so a new request restarts the pending one (timer.cpp:65-126). A
+    /// record no `iocBuild` ran on arms bands still in `cbInit`, or the
+    /// expiry would be refused.
     pub(crate) fn request_delay(&mut self, secs: f32) {
-        self.dly_gen += 1;
-        let generation = self.dly_gen;
-        let Some(h) = self.handle.clone() else {
+        let Some(cell) = self.dly.as_ref() else {
             return;
         };
-        let name = self.name.clone();
         let wait = epics_base_rs::runtime::time::duration_from_secs(f64::from(secs));
-        h.clone()
-            .spawn_callback_after(self.band.priority(), wait, async move {
-                with_sscan(&h, &name, |s, _| {
-                    if s.dly_gen == generation {
-                        s.delay_callback();
-                    }
-                });
-            });
+        epics_base_rs::runtime::task::background_arm();
+        epics_base_rs::runtime::task::start_cell_background(self.band.priority(), wait, cell);
     }
 
     /// C `epicsTimerCancel(precPvt->dlyCallback.timer)`.
     pub(crate) fn cancel_delay(&mut self) {
-        self.dly_gen += 1;
+        if let Some(cell) = &self.dly {
+            cell.cancel();
+        }
     }
 
     /// `psscan->scan = 0; POST(&psscan->scan)` (`sscanRecord.c:1571`): a
@@ -1293,6 +1290,28 @@ impl SscanRecord {
         self.scan_store = Some(ScanType::Passive);
         self.posts
             .push_back((FieldIx(SCAN_IX), EventMask::VALUE, EpicsValue::Enum(0)));
+    }
+}
+
+/// `dlyCallback`'s callback, `delayCallback`, unless a cancel came after
+/// the fire.
+pub(crate) struct DelayExpiry {
+    h: AsyncDbHandle,
+    name: String,
+}
+
+impl epics_base_rs::runtime::background::CallbackBody for DelayExpiry {
+    fn admits(&self) -> bool {
+        self.h.admits_callback_request()
+    }
+
+    fn run(&self) {
+        with_sscan(&self.h, &self.name, |s, _| {
+            let mine = s.dly.as_ref().filter(|c| std::ptr::eq(c.body(), self));
+            if mine.is_some_and(|c| c.take_due()) {
+                s.delay_callback();
+            }
+        });
     }
 }
 
@@ -1420,6 +1439,12 @@ impl Record for SscanRecord {
     fn set_async_context(&mut self, name: RecordName, db: AsyncDbHandle) {
         self.name = String::from_utf8_lossy(name.as_bytes()).into_owned();
         self.link_events = Some(links::LinkEvents::cell(db.clone(), self.name.clone()));
+        self.dly = Some(epics_base_rs::runtime::background::CallbackCell::new(
+            DelayExpiry {
+                h: db.clone(),
+                name: self.name.clone(),
+            },
+        ));
         self.handle = Some(db);
     }
 
@@ -1435,14 +1460,10 @@ impl Record for SscanRecord {
         self.posts.pop_front()
     }
 
-    /// Every post a pass makes is one of C's `db_post_events` calls.
-    fn process_posted_fields(&self) -> Option<DeclaredFields> {
-        Some(&const { epics_base_rs::server::record::declared_set(SSCAN_FIELDS, []) })
-    }
-
-    fn process_posts_value_monitor(&self) -> bool {
-        false
-    }
+    /// `sscanRecord.c` has no `monitor()`: every post a pass makes is one of
+    /// its hand `db_post_events` calls, taken by
+    /// [`Record::take_cycle_posted_value`].
+    fn monitor(&mut self, _: &mut epics_base_rs::server::record::Monitor<'_>) {}
 
     /// C calls `recGblFwdLink` only when a scan completes or is killed.
     fn should_fire_forward_link(&self) -> bool {

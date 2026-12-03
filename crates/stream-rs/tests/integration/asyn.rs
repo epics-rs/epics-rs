@@ -1,8 +1,10 @@
 //! The asyn bus against C StreamDevice: each `tests/oracle/asyn/<case>.log`
 //! is what C's AsynDriverInterface.cc printed (its debug lines, pointers
 //! masked as `0x*`) for records on port P (see `tests/oracle/asyn/run.sh`).
-//! The port thread's lines are taken with the process-wide capture, which
-//! is clean only with one test per process: run these under nextest.
+//! Each test runs in a process of its own: its ports take the oracle's
+//! names in the process's asyn registry, the asyn timer queue is the
+//! process's, and the port thread's lines are taken with the process-wide
+//! capture.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,15 +16,17 @@ use asyn_rs::interfaces::InterfaceMask;
 use asyn_rs::manager::{PortManager, claim_port_driver};
 use asyn_rs::port::{PortDriver, PortDriverBase, PortFlags};
 use asyn_rs::request::{OctetReadOp, RequestOp};
+use asyn_rs::trace::{TraceFile, TraceMask};
 use asyn_rs::user::AsynUser;
+use epics_libcom_rs::runtime::task::{
+    CallbackPriority, spawn_background, spawn_background_after, test_block_on,
+};
+use epics_libcom_rs::runtime::time::{duration_from_secs, thread_sleep_quantum};
 use stream_rs::bus::{self, Client, OwnedReadInput, ReadInput, StreamIoStatus};
 use stream_rs::error::{
     capture_process_stderr, capture_stderr, set_stream_debug, set_stream_msg_time_stamped,
     take_captured,
 };
-
-/// The debug switch and the captured stderr are process-wide.
-static SWITCHES: Mutex<()> = Mutex::new(());
 
 /// A record: what its bus calls back with goes to its [`Calls`].
 struct Rec {
@@ -188,7 +192,16 @@ fn rec_terminated(
     (client, calls)
 }
 
-const WAIT: Duration = Duration::from_secs(5);
+const WAIT: Duration = fact_budget::FACT_BUDGET;
+
+/// Wait until `fact` holds, failing with `what` once [`WAIT`] is spent.
+fn until(what: &str, fact: impl Fn() -> bool) {
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(WAIT);
+    while !fact() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
 
 struct Dev {
     base: PortDriverBase,
@@ -270,6 +283,8 @@ fn mask_pointers(line: &str) -> String {
     out
 }
 
+/// C's `<case>.log`. Its runs locked with StreamDevice's default
+/// LockTimeout, 5000 ms; the tests lock with [`WAIT`], printed the same way.
 fn oracle(case: &str) -> Vec<String> {
     let path = format!(
         "{}/tests/oracle/asyn/{case}.log",
@@ -278,7 +293,10 @@ fn oracle(case: &str) -> Vec<String> {
     std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("{path}: {e}"))
         .lines()
-        .map(str::to_string)
+        .map(|l| match l.strip_suffix(", 5000 msec)") {
+            Some(lock) => format!("{lock}, {} msec)", WAIT.as_millis()),
+            None => l.to_string(),
+        })
         .collect()
 }
 
@@ -340,7 +358,9 @@ fn attach(client: &Arc<dyn Client>, portname: &str) -> (Option<bus::BusInterface
 
 #[test]
 fn attaching_prints_what_c_prints() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("P", InterfaceMask::OCTET_TRANSPORT);
     let (client, _locks) = rec("rec");
@@ -368,7 +388,9 @@ fn attaching_prints_what_c_prints() {
 /// AsynDriverInterface.cc:445-446.
 #[test]
 fn a_port_without_octet_is_refused() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let _handle = port("NOOCTET", InterfaceMask::INT32);
     let (client, _locks) = rec("rec");
@@ -386,7 +408,9 @@ fn a_port_without_octet_is_refused() {
 /// interface; C's first attach runs before the protocol is parsed.
 #[test]
 fn a_port_without_eos_support_warns_at_connect() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("P", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -402,7 +426,9 @@ fn a_port_without_eos_support_warns_at_connect() {
 /// does not wait for another user that owns the device.
 #[test]
 fn connect_asks_the_eos_while_another_user_owns_the_device() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("P", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -411,7 +437,7 @@ fn connect_asks_the_eos_while_another_user_owns_the_device() {
     let (first, calls) = rec_terminated("first", None, None);
     let (held, _) = attach(&first, "P");
     let held = held.unwrap();
-    assert!(held.bus().lock_request(5000));
+    assert!(held.bus().lock_request(WAIT.as_millis() as u64));
     assert_eq!(
         calls.locks.recv_timeout(WAIT),
         Ok(StreamIoStatus::StreamIoSuccess)
@@ -423,7 +449,7 @@ fn connect_asks_the_eos_while_another_user_owns_the_device() {
         let (found, lines) = attach(&client, "P");
         let _ = done_tx.send((found.is_some(), lines));
     });
-    let attached = done.recv_timeout(Duration::from_secs(2));
+    let attached = done.recv_timeout(WAIT);
     assert!(held.bus().unlock());
     let (found, lines) = attached.expect("connectToBus waited for the device's owner");
     assert!(found);
@@ -440,7 +466,9 @@ fn connect_asks_the_eos_while_another_user_owns_the_device() {
 /// the unlock.
 #[test]
 fn a_lock_holds_the_device_until_unlock() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("LK", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -451,7 +479,7 @@ fn a_lock_holds_the_device_until_unlock() {
     let bus = bus.unwrap();
 
     let ((), lines) = all_threads(|| {
-        assert!(bus.bus().lock_request(5000));
+        assert!(bus.bus().lock_request(WAIT.as_millis() as u64));
         assert_eq!(
             locks.recv_timeout(WAIT),
             Ok(StreamIoStatus::StreamIoSuccess)
@@ -476,7 +504,9 @@ fn a_lock_holds_the_device_until_unlock() {
 /// AsynDriverInterface.cc:570-573 with asynManager.c:1739-1743's text.
 #[test]
 fn an_unlock_without_a_lock_is_refused() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("NL", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -499,7 +529,9 @@ fn an_unlock_without_a_lock_is_refused() {
 /// (asynManager.c:1549-1552) is reported once, its end once.
 #[test]
 fn a_refused_lock_is_reported_once_and_its_end_once() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("DC", InterfaceMask::OCTET_TRANSPORT);
     disconnect_for_good(&handle);
@@ -536,7 +568,9 @@ fn a_refused_lock_is_reported_once_and_its_end_once() {
 /// lockCallback(StreamIoTimeout); the holder's unlock then frees the device.
 #[test]
 fn a_lock_waiting_past_its_timeout_times_out() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("TO", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -549,7 +583,7 @@ fn a_lock_waiting_past_its_timeout_times_out() {
     let (holder, waiter) = (holder.unwrap(), waiter.unwrap());
 
     let ((), lines) = all_threads(|| {
-        assert!(holder.bus().lock_request(5000));
+        assert!(holder.bus().lock_request(WAIT.as_millis() as u64));
         assert_eq!(
             first_locks.recv_timeout(WAIT),
             Ok(StreamIoStatus::StreamIoSuccess)
@@ -563,7 +597,7 @@ fn a_lock_waiting_past_its_timeout_times_out() {
     });
     assert_eq!(lines, oracle("locktimeout"));
 
-    assert!(waiter.bus().lock_request(5000));
+    assert!(waiter.bus().lock_request(WAIT.as_millis() as u64));
     assert_eq!(
         second_locks.recv_timeout(WAIT),
         Ok(StreamIoStatus::StreamIoSuccess)
@@ -576,7 +610,9 @@ fn a_lock_waiting_past_its_timeout_times_out() {
 /// so the port's connect calls connectCallback.
 #[test]
 fn a_refused_lock_leaves_the_interface_idle_for_a_connect() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("P", InterfaceMask::OCTET_TRANSPORT);
     disconnect_for_good(&handle);
@@ -585,7 +621,7 @@ fn a_refused_lock_leaves_the_interface_idle_for_a_connect() {
     let bus = bus.unwrap();
 
     let ((), lines) = all_threads(|| {
-        assert!(!bus.bus().lock_request(5000));
+        assert!(!bus.bus().lock_request(WAIT.as_millis() as u64));
         handle
             .submit_blocking(RequestOp::Connect, AsynUser::new(0))
             .unwrap();
@@ -602,7 +638,9 @@ fn a_refused_lock_leaves_the_interface_idle_for_a_connect() {
 /// Lock until finish() and is not called back.
 #[test]
 fn a_connect_does_not_call_back_an_interface_with_io_in_progress() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("BY", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -613,7 +651,7 @@ fn a_connect_does_not_call_back_an_interface_with_io_in_progress() {
     let (busy_bus, _) = attach(&busy, "BY");
     let (_idle_bus, _) = attach(&idle, "BY");
     let busy_bus = busy_bus.unwrap();
-    assert!(busy_bus.bus().lock_request(5000));
+    assert!(busy_bus.bus().lock_request(WAIT.as_millis() as u64));
     assert_eq!(
         busy_locks.recv_timeout(WAIT),
         Ok(StreamIoStatus::StreamIoSuccess)
@@ -648,7 +686,9 @@ fn a_connect_does_not_call_back_an_interface_with_io_in_progress() {
 /// exceptionConnect can bring the port up.
 #[test]
 fn stream_reinit_takes_the_port_down_and_up_as_c_does() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("P", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -683,7 +723,9 @@ fn stream_reinit_takes_the_port_down_and_up_as_c_does() {
 /// stderr (AsynDriverInterface.cc:1504-1520).
 #[test]
 fn stream_reinit_failures_print_what_c_prints() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     let handle = port("P", InterfaceMask::OCTET_TRANSPORT);
     disconnect_for_good(&handle);
     let mut err = Vec::new();
@@ -707,7 +749,9 @@ fn stream_reinit_failures_print_what_c_prints() {
 /// refuses blockProcessCallback, and the lock ends in StreamIoFault.
 #[test]
 fn a_synchronous_port_faults_the_lock() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port_with("E", InterfaceMask::OCTET_TRANSPORT, false);
     handle
@@ -718,17 +762,22 @@ fn a_synchronous_port_faults_the_lock() {
     let bus = bus.unwrap();
 
     let ((), lines) = all_threads(|| {
-        assert!(bus.bus().lock_request(5000));
+        assert!(bus.bus().lock_request(WAIT.as_millis() as u64));
         assert_eq!(locks.recv_timeout(WAIT), Ok(StreamIoStatus::StreamIoFault));
     });
     assert_eq!(lines, oracle("syncrefused"));
 }
 
-/// The destructor's cancelRequest (AsynDriverInterface.cc:308) ends a lock
-/// still waiting for the device with neither handleRequest nor handleTimeout.
+/// The destructor's cancelRequest (AsynDriverInterface.cc:308) takes a lock
+/// still waiting for the device off the port's queue, with neither
+/// handleRequest nor handleTimeout. The handlers reach the interface only
+/// weakly, so the queue, not a callback, shows the cancel: without it the
+/// request stays queued until it runs to no effect.
 #[test]
 fn dropping_an_interface_cancels_its_waiting_lock() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("CN", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -739,18 +788,34 @@ fn dropping_an_interface_cancels_its_waiting_lock() {
     let (holder, _) = attach(&first, "CN");
     let (waiter, _) = attach(&second, "CN");
     let holder = holder.unwrap();
+    // asynReport's count of the requests the port holds
+    let queued = || {
+        let report = handle.report_blocking(1).unwrap();
+        let (_, n) = report.split_once("nQueued ").unwrap();
+        n.split_whitespace()
+            .next()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
 
     let ((), lines) = all_threads(|| {
-        assert!(holder.bus().lock_request(5000));
+        assert!(holder.bus().lock_request(WAIT.as_millis() as u64));
         assert_eq!(
             first_locks.recv_timeout(WAIT),
             Ok(StreamIoStatus::StreamIoSuccess)
         );
-        assert!(waiter.as_ref().unwrap().bus().lock_request(100));
+        assert!(
+            waiter
+                .as_ref()
+                .unwrap()
+                .bus()
+                .lock_request(WAIT.as_millis() as u64)
+        );
+        assert_eq!(queued(), 1);
         drop(waiter);
-        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(queued(), 0);
         assert!(holder.bus().unlock());
-        std::thread::sleep(Duration::from_millis(100));
     });
     assert_eq!(second_locks.try_recv().ok(), None, "{lines:?}");
     assert!(
@@ -766,7 +831,9 @@ fn dropping_an_interface_cancels_its_waiting_lock() {
 /// `RequestCell`'s drop); that defect is not copied.
 #[test]
 fn dropping_an_interface_that_holds_the_lock_frees_the_port() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("DH", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -775,7 +842,7 @@ fn dropping_an_interface_that_holds_the_lock_frees_the_port() {
     let (client, locks) = rec("rec");
     let (holder, _) = attach(&client, "DH");
     let holder = holder.unwrap();
-    assert!(holder.bus().lock_request(5000));
+    assert!(holder.bus().lock_request(WAIT.as_millis() as u64));
     assert_eq!(
         locks.recv_timeout(WAIT),
         Ok(StreamIoStatus::StreamIoSuccess)
@@ -799,7 +866,9 @@ fn dropping_an_interface_that_holds_the_lock_frees_the_port() {
 /// input nor its reconnecting, while one not released on the port does.
 #[test]
 fn a_released_interface_hears_the_port_no_more() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book, _kept, kept, _client) =
         intr_rec_on(script_with("RL", true, false), "RL", None);
@@ -807,7 +876,7 @@ fn a_released_interface_hears_the_port_no_more() {
     let (released, _) = attach(&gone_client, "RL");
     let released = released.unwrap();
     assert!(released.bus().supports_async_read());
-    released.bus().release();
+    drop(released.bus().release());
 
     handle
         .submit_blocking(RequestOp::Disconnect, AsynUser::new(0))
@@ -837,7 +906,18 @@ fn device_heard(
     greeting: &'static [u8],
     table: &'static [(&'static [u8], &'static [u8])],
 ) -> (String, Receiver<Vec<u8>>) {
+    let (addr, hears, _) = device_greeting(greeting, table);
+    (addr, hears)
+}
+
+/// [`device_heard`], and a message once each connection's greeting is
+/// written.
+fn device_greeting(
+    greeting: &'static [u8],
+    table: &'static [(&'static [u8], &'static [u8])],
+) -> (String, Receiver<Vec<u8>>, Receiver<()>) {
     let (heard, hears) = channel();
+    let (greeted, greets) = channel();
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -847,6 +927,7 @@ fn device_heard(
             if c.write_all(greeting).is_err() {
                 continue;
             }
+            let _ = greeted.send(());
             let mut got = Vec::new();
             let mut buf = [0u8; 1000];
             while let Ok(n @ 1..) = c.read(&mut buf) {
@@ -861,7 +942,7 @@ fn device_heard(
             }
         }
     });
-    (addr, hears)
+    (addr, hears, greets)
 }
 
 /// `drvAsynIPPortConfigure name host 0 0 0`; it connects on its own.
@@ -897,7 +978,7 @@ fn locked_terminated(
     let (client, calls) = rec_terminated("rec", in_terminator, out_terminator);
     let (bus, _) = attach(&client, name);
     let bus = bus.unwrap();
-    assert!(bus.bus().lock_request(5000));
+    assert!(bus.bus().lock_request(WAIT.as_millis() as u64));
     assert_eq!(
         calls.locks.recv_timeout(WAIT),
         Ok(StreamIoStatus::StreamIoSuccess)
@@ -923,7 +1004,9 @@ fn of(lines: &[String], functions: &[&str]) -> Vec<String> {
 /// input is polled for, then the output written with the write timeout.
 #[test]
 fn a_write_prints_what_c_prints() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let _handle = ip_port("WR", &device(b"", &[(b"X", b"1\r")]));
     let (bus, calls, _client) = locked("WR", None);
@@ -944,11 +1027,15 @@ fn a_write_prints_what_c_prints() {
 /// (AsynDriverInterface.cc:612-631).
 #[test]
 fn a_write_reads_away_early_input() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
-    let _handle = ip_port("WF", &device(b"early\r", &[(b"X", b"1\r")]));
+    let (host, _, greeted) = device_greeting(b"early\r", &[(b"X", b"1\r")]);
+    let _handle = ip_port("WF", &host);
     let (bus, calls, _client) = locked("WF", None);
-    std::thread::sleep(Duration::from_millis(100));
+    // the early input is out before the write
+    greeted.recv_timeout(WAIT).unwrap();
     let ((), lines) = all_threads(|| {
         assert!(bus.bus().write_request(b"X", 100));
         assert_eq!(
@@ -1185,7 +1272,9 @@ use asyn_rs::interpose::{EomReason, OctetReadResult};
 /// :525-539, :731-736).
 #[test]
 fn a_failed_write_is_tried_once_more() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, ended, book) = scripted_write(
         "WE",
@@ -1211,7 +1300,9 @@ fn a_failed_write_is_tried_once_more() {
 /// The second try's success is the write's.
 #[test]
 fn a_write_that_fails_once_succeeds() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (_, ended, book) = scripted_write("WO", b"X", &[Err((AsynErr, "gone"))], false);
     assert_eq!(ended, Ended::Write(StreamIoStatus::StreamIoSuccess));
@@ -1222,7 +1313,9 @@ fn a_write_that_fails_once_succeeds() {
 /// (:530-537), and the retry runs.
 #[test]
 fn a_write_that_drops_the_port_reconnects_it() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (_, ended, book) = scripted_write("WD", b"X", &[Err((AsynErr, "gone"))], true);
     assert_eq!(ended, Ended::Write(StreamIoStatus::StreamIoSuccess));
@@ -1233,7 +1326,9 @@ fn a_write_that_drops_the_port_reconnects_it() {
 /// and disconnectCallback (:723-729).
 #[test]
 fn a_write_to_a_lost_device_disconnects() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, ended, _) = scripted_write(
         "WL",
@@ -1248,7 +1343,9 @@ fn a_write_to_a_lost_device_disconnects() {
 /// :713-717 and :738-742: a timeout is not tried again.
 #[test]
 fn a_write_timeout_and_asyn_disconnected_end_the_write() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, ended, book) = scripted_write("WT", b"X", &[Err((Timeout, "slow"))], false);
     assert_eq!(ended, Ended::Write(StreamIoStatus::StreamIoTimeout));
@@ -1270,7 +1367,9 @@ fn a_write_timeout_and_asyn_disconnected_end_the_write() {
 /// both.
 #[test]
 fn a_short_write_writes_the_rest() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, ended, book) = scripted_write("WS", b"XY", &[Ok(1)], false);
     assert_eq!(ended, Ended::Write(StreamIoStatus::StreamIoSuccess));
@@ -1290,7 +1389,9 @@ fn a_short_write_writes_the_rest() {
 /// for the write and put back after (:647-689).
 #[test]
 fn a_write_with_a_protocol_terminator_suspends_asyns() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (host, heard) = device_heard(b"", &[]);
     let handle = ip_port("WEOS", &host);
@@ -1324,7 +1425,9 @@ fn a_write_with_a_protocol_terminator_suspends_asyns() {
 /// with StreamIoTimeout.
 #[test]
 fn a_write_left_queued_times_out() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("WQ", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -1422,7 +1525,9 @@ use StreamIoStatus::{
 /// of one byte, then the rest up to the terminator asyn cuts off.
 #[test]
 fn a_read_prints_what_c_prints() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, reads, _) = read_reply("RD", &[(b"X", b"1.5\r")], b"\r", 1, |_| {});
     assert_eq!(reads, [read(Success, b"1"), read(End, b".5")]);
@@ -1432,7 +1537,9 @@ fn a_read_prints_what_c_prints() {
 /// No reply within the reply timeout (:978-1001).
 #[test]
 fn a_read_without_a_reply_reports_none() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, reads, _) = read_reply("RN", &[(b"Q", b"")], b"\r", 1, |_| {});
     assert_eq!(reads, [read(NoReply, b"")]);
@@ -1443,7 +1550,9 @@ fn a_read_without_a_reply_reports_none() {
 /// what came (:1002-1017).
 #[test]
 fn a_read_cut_short_times_out_with_its_input() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, reads, _) = read_reply("RT", &[(b"X", b"12")], b"\r", 1, |_| {});
     assert_eq!(reads, [read(Success, b"1"), read(IoTimeout, b"2")]);
@@ -1454,7 +1563,9 @@ fn a_read_cut_short_times_out_with_its_input() {
 /// (:833-855), and what asyn cut is put back (:944-956).
 #[test]
 fn a_long_terminator_is_set_as_far_as_asyn_takes_it() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, reads, eos) = read_reply("RE", &[(b"X", b"1\r\n\r")], b"\r\n\r", 2, |_| {});
     assert_eq!(reads, [read(Success, b"1"), read(Success, b"\r\n\r")]);
@@ -1467,7 +1578,9 @@ fn a_long_terminator_is_set_as_far_as_asyn_takes_it() {
 /// the restore.
 #[test]
 fn a_replaced_input_eos_of_the_same_length_is_restored() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, reads, eos) = read_reply("RR", &[(b"X", b"1\r")], b"\r", 2, |handle| {
         handle
@@ -1493,7 +1606,9 @@ fn a_replaced_input_eos_of_the_same_length_is_restored() {
 /// (asynInterposeEos.c:201-204, AsynDriverInterface.cc:957-959).
 #[test]
 fn a_terminator_split_by_the_peek_is_taken_back() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, reads, _) = read_reply("RS", &[(b"X", b"\r\n")], b"\r\n", 2, |_| {});
     assert_eq!(
@@ -1508,7 +1623,9 @@ fn a_terminator_split_by_the_peek_is_taken_back() {
 /// (received -1) is the byte already delivered (:944-956).
 #[test]
 fn a_split_terminator_is_restored_from_the_buffer_start() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, reads, _) = read_reply("RP", &[(b"X", b"\n\r")], b"\r\n\r", 2, |_| {});
     assert_eq!(
@@ -1555,7 +1672,9 @@ fn scripted_read(
 /// A positive readMore is the size of the next read (:1082-1085).
 #[test]
 fn read_more_sizes_the_next_read() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (_, got, book) = scripted_read(
         "RM",
@@ -1578,7 +1697,9 @@ fn read_more_sizes_the_next_read() {
 /// as large as the grown buffer (:1023-1039).
 #[test]
 fn an_overflow_faults_the_read_and_grows_the_next() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (_handle, book) = script("RO");
     book.lock()
@@ -1601,7 +1722,9 @@ fn an_overflow_faults_the_read_and_grows_the_next() {
 /// The other ends of a read (:1040-1072).
 #[test]
 fn read_errors_end_the_read() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, got, _) = scripted_read("RX", &[Err((AsynErr, "boom", b"a"))], &[], false);
     assert_eq!(got, [read(Fault, b"a")]);
@@ -1638,7 +1761,9 @@ fn read_errors_end_the_read() {
 /// StreamIoFault.
 #[test]
 fn a_read_left_queued_faults() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("RQ", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -1660,15 +1785,18 @@ fn a_read_left_queued_faults() {
 /// interface goes (:285).
 #[test]
 fn an_async_read_polls_until_the_interface_goes() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (_handle, book) = script("RA");
     let (bus, calls, _client) = locked("RA", None);
     assert!(bus.bus().unlock());
+    let before = book.lock().unwrap().read_sizes.len();
     assert!(bus.bus().read_request(20, 100, 0, true));
-    std::thread::sleep(Duration::from_millis(500));
-    let polls = book.lock().unwrap().read_sizes.len();
-    assert!(polls >= 3, "{polls} polls");
+    until("fewer than 3 polls", || {
+        book.lock().unwrap().read_sizes.len() >= before + 3
+    });
     assert!(calls.reads.try_recv().is_err());
     drop(bus);
     let polls = book.lock().unwrap().read_sizes.len();
@@ -1682,7 +1810,9 @@ fn an_async_read_polls_until_the_interface_goes() {
 /// (:908-917).
 #[test]
 fn an_async_poll_ignores_its_data() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (_handle, book) = script("RP");
     let script_reads: [ScriptRead; 2] = [
@@ -1724,25 +1854,55 @@ fn an_async_poll_ignores_its_data() {
 }
 
 /// A request run cancels the poll timer (:1434): a write after an async
-/// poll is not followed by the timer's.
+/// poll is not followed by the timer's. The timer's expiry runs on the Low
+/// band, held until the write has run.
 #[test]
 fn a_request_cancels_the_poll_timer() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    const REPLY_MS: u64 = 200;
     stream_rs::asyn::register();
     let (_handle, book) = script("RW");
     let (bus, calls, _client) = locked("RW", None);
     assert!(bus.bus().unlock());
-    let ((), lines) = all_threads(|| {
-        assert!(bus.bus().read_request(200, 100, 0, true));
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(bus.bus().write_request(b"X", 100));
-        assert_eq!(
-            calls.writes.recv_timeout(WAIT),
-            Ok(StreamIoStatus::StreamIoSuccess)
-        );
-        std::thread::sleep(Duration::from_millis(400));
+    let (release, held) = channel::<()>();
+    let (busy, is_busy) = channel();
+    let hold = spawn_background(CallbackPriority::Low, async move {
+        busy.send(()).unwrap();
+        let _ = held.recv_timeout(WAIT);
     });
-    assert_eq!(errors(&lines), Vec::<&str>::new());
+    is_busy.recv_timeout(WAIT).unwrap();
+    set_stream_msg_time_stamped(0);
+    let capture = capture_process_stderr();
+    set_stream_debug(2);
+    let out = std::cell::RefCell::new(Vec::new());
+    assert!(bus.bus().read_request(REPLY_MS, 100, 0, true));
+    // readHandler arms the poll timer after this line, before the port
+    // thread can take the write.
+    until("no first poll", || {
+        out.borrow_mut().extend(capture.take());
+        bus_lines(&out.borrow())
+            .iter()
+            .any(|l| l.contains("no async input, retry in"))
+    });
+    assert!(bus.bus().write_request(b"X", 100));
+    assert_eq!(
+        calls.writes.recv_timeout(WAIT),
+        Ok(StreamIoStatus::StreamIoSuccess)
+    );
+    // Due after the poll timer, so the band's one worker runs it after.
+    let after = spawn_background_after(
+        CallbackPriority::Low,
+        Duration::from_millis(REPLY_MS) + duration_from_secs(thread_sleep_quantum()),
+        async {},
+    );
+    release.send(()).unwrap();
+    test_block_on(hold).unwrap();
+    test_block_on(after).unwrap();
+    set_stream_debug(0);
+    out.borrow_mut().extend(capture.take());
+    assert_eq!(errors(&bus_lines(&out.borrow())), Vec::<&str>::new());
     let polls = book
         .lock()
         .unwrap()
@@ -1757,7 +1917,9 @@ fn a_request_cancels_the_poll_timer() {
 /// disconnected device ends with what it got (:903).
 #[test]
 fn asyn_disconnected_in_a_read_ends_the_next_one() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (_handle, book) = script("RG");
     let script_reads: [ScriptRead; 2] = [
@@ -1834,7 +1996,9 @@ const INT32_PORT: InterfaceMask = InterfaceMask::OCTET_TRANSPORT.or(InterfaceMas
 /// event in the mask ends acceptEvent (:1217-1248).
 #[test]
 fn an_event_in_the_mask_is_accepted() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let Evented {
         supported,
@@ -1873,7 +2037,9 @@ fn an_event_in_the_mask_is_accepted() {
 /// :1245-1246); another reason or address is no event.
 #[test]
 fn an_early_event_is_kept_for_accept_event() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let Evented {
         bus,
@@ -1911,7 +2077,9 @@ fn an_early_event_is_kept_for_accept_event() {
 /// No event within the reply timeout (:1228, :1297-1301).
 #[test]
 fn an_event_not_coming_times_out() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let Evented {
         bus,
@@ -1933,7 +2101,9 @@ fn an_event_not_coming_times_out() {
 /// Without asynInt32, asynUInt32Digital (:365-379).
 #[test]
 fn events_come_on_uint32_digital_without_int32() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let Evented {
         supported,
@@ -1961,7 +2131,9 @@ fn events_come_on_uint32_digital_without_int32() {
 /// reason when it has the interface but not its interrupts.
 #[test]
 fn a_port_without_event_interrupts_refuses_events() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let Evented {
         supported,
@@ -1996,7 +2168,9 @@ fn a_port_without_event_interrupts_refuses_events() {
 /// `disconnect; connect 1000;`.
 #[test]
 fn connect_and_disconnect_print_what_c_prints() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let _handle = ip_port("CD", &device(b"", &[(b"X", b"1\r")]));
     let (bus, calls, _client) = locked("CD", None);
@@ -2028,7 +2202,9 @@ fn connect_and_disconnect_print_what_c_prints() {
 /// A device already disconnected is not disconnected again (:1396).
 #[test]
 fn disconnecting_a_disconnected_device_only_calls_back() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book) = script("DA");
     let (client, calls) = rec_calls("rec", None);
@@ -2051,7 +2227,9 @@ fn disconnecting_a_disconnected_device_only_calls_back() {
 /// (:1398-1404).
 #[test]
 fn a_refused_disconnect_faults() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (_handle, book) = script("DF");
     book.lock().unwrap().disconnect_fails = Some("no");
@@ -2078,7 +2256,9 @@ fn a_refused_disconnect_faults() {
 /// A connect the port cannot make faults (:1369-1372).
 #[test]
 fn a_failed_connect_faults() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book) = script("CF");
     disconnect_for_good(&handle);
@@ -2092,28 +2272,67 @@ fn a_failed_connect_faults() {
 
 /// A connect still queued when its timeout passes times out (:1480). The
 /// connect queue goes ahead of a block (asynManager.c:812), so what keeps
-/// it queued is the port thread busy with another user's read.
+/// it queued is the port thread busy with another user's read, which the
+/// device answers only once the connect has timed out.
 #[test]
 fn a_connect_left_queued_times_out() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
-    let _handle = ip_port("CQ", &device(b"", &[(b"Q", b"")]));
+    let (answer, answered) = channel::<()>();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut c, _) = listener.accept().unwrap();
+        if answered.recv_timeout(WAIT).is_ok() {
+            let _ = c.write_all(b"Z");
+        }
+        while let Ok(1..) = c.read(&mut [0u8; 100]) {}
+    });
+    let handle = ip_port("CQ", &addr);
     let (holder, holder_calls, _holder_client) = locked("CQ", None);
-    assert!(holder.bus().read_request(1000, 100, 0, false));
-    std::thread::sleep(Duration::from_millis(100));
+    // drvAsynIPPort's FLOW line "<host> read." opens its read
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("trace");
+    let file = std::fs::File::create(&trace).unwrap();
+    handle
+        .trace()
+        .set_trace_file(Some("CQ"), TraceFile::File(Arc::new(Mutex::new(file))));
+    handle
+        .trace()
+        .set_trace_mask(Some("CQ"), TraceMask::ERROR | TraceMask::FLOW);
+    assert!(
+        holder
+            .bus()
+            .read_request(WAIT.as_millis() as u64, 100, 0, false)
+    );
+    // the holder's read has the port thread
+    until("the holder's read did not start", || {
+        std::fs::read_to_string(&trace)
+            .unwrap()
+            .contains(" read.\n")
+    });
     let (client, calls) = rec_calls("second", None);
     let (bus, _) = attach(&client, "CQ");
     let bus = bus.unwrap();
     assert!(bus.bus().connect_request(50));
     assert_eq!(calls.connects.recv_timeout(WAIT), Ok(IoTimeout));
-    assert_eq!(reads_until_end(&holder_calls), [read(NoReply, b"")]);
+    answer.send(()).unwrap();
+    assert_eq!(
+        reads_until_end(&holder_calls),
+        [read(Success, b"Z"), read(IoTimeout, b"")]
+    );
 }
 
 /// finish leaves no request to act on: one still queued is ignored when
 /// it runs (:1413-1426, :1436-1439).
 #[test]
 fn finish_drops_a_request_left_queued() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (_handle, _book) = script("FQ");
     let (holder, _, _holder_client) = locked("FQ", None);
@@ -2208,7 +2427,9 @@ fn reads_then_timeout(calls: &Calls) -> (Vec<ReadCall>, ReadCall) {
 /// poll reads the device's greeting, which comes back to it as an interrupt.
 #[test]
 fn async_input_prints_what_c_prints() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let _handle = ip_port("IR", &device(b"1.5\r", &[]));
     let (client, calls) = rec_terminated("rec", Some(b"\r"), None);
@@ -2230,7 +2451,9 @@ fn async_input_prints_what_c_prints() {
 /// (AsynDriverInterface.cc:1110).
 #[test]
 fn input_before_interrupt_accept_is_dropped() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book, _bus, calls, _client) = intr_rec("IA", Some(b"\r"));
     calls.accept.store(false, Ordering::Relaxed);
@@ -2247,7 +2470,9 @@ fn input_before_interrupt_accept_is_dropped() {
 /// A read that ends with END ends the input (:1199-1202).
 #[test]
 fn an_end_read_ends_the_input() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book, _bus, calls, _client) = intr_rec("IE", Some(b"\r"));
     input(&handle, &book, b"12", EomReason::END);
@@ -2261,7 +2486,9 @@ fn an_end_read_ends_the_input() {
 /// has one (:1155-1170), and ends it when it has none (:1150-1154).
 #[test]
 fn a_cut_terminator_is_given_back_or_ends_the_input() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book, _bus, calls, _client) = intr_rec("IC", Some(b"\r\n"));
     handle
@@ -2287,7 +2514,9 @@ fn a_cut_terminator_is_given_back_or_ends_the_input() {
 /// ends it (:1172-1194).
 #[test]
 fn a_device_terminator_is_cut_off_without_a_protocol_one() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book, _bus, calls, _client) = intr_rec("IT", None);
     handle
@@ -2312,7 +2541,9 @@ fn a_device_terminator_is_cut_off_without_a_protocol_one() {
 /// (:1165-1177): the input goes on as it came.
 #[test]
 fn a_refused_eos_is_not_given_back() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book) = script_with("IN", true, false);
     let (client, calls) = rec_terminated("rec", Some(b"\r\n"), None);
@@ -2333,7 +2564,9 @@ fn a_refused_eos_is_not_given_back() {
 /// not end (:1180-1199).
 #[test]
 fn a_refused_eos_is_not_cut_off() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book) = script_with("IO", true, false);
     let (client, calls) = rec_terminated("rec", None, None);
@@ -2355,7 +2588,9 @@ fn a_refused_eos_is_not_cut_off() {
 /// more.
 #[test]
 fn a_refused_device_terminator_leaves_the_input_as_read() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book, _bus, calls, _client) =
         intr_rec_on(script_with("IR1", true, false), "IR1", Some(b"\r\n"));
@@ -2384,7 +2619,9 @@ fn a_refused_device_terminator_leaves_the_input_as_read() {
 /// (:1204-1209, :1302-1306).
 #[test]
 fn input_wanting_more_times_out() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book, _bus, calls, _client) = intr_rec("IM", Some(b"\r"));
     let ((), lines) = all_threads(|| {
@@ -2414,11 +2651,17 @@ fn input_wanting_more_times_out() {
 /// has ended the read, the poll timer queues no further polls.
 #[test]
 fn input_ends_the_polling() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book, bus, calls, _client) = intr_rec("IP", Some(b"\r"));
+    let before = book.lock().unwrap().read_sizes.len();
     assert!(bus.bus().read_request(50, 100, 0, true));
-    std::thread::sleep(Duration::from_millis(120));
+    // a timer poll after the first
+    until("no timer poll", || {
+        book.lock().unwrap().read_sizes.len() >= before + 2
+    });
     input(&handle, &book, b"1\r", EomReason::empty());
     assert_eq!(
         reads_now(&calls),
@@ -2432,7 +2675,9 @@ fn input_ends_the_polling() {
 /// Dropping the interface cancels its interrupt user (:299-307).
 #[test]
 fn a_dropped_interface_takes_no_input() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book, bus, calls, _client) = intr_rec("IX", Some(b"\r"));
     drop(bus);
@@ -2443,7 +2688,9 @@ fn a_dropped_interface_takes_no_input() {
 /// A port without octet interrupts refuses asynchronous input (:393-399).
 #[test]
 fn a_port_without_octet_interrupts_refuses_async_input() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port_interrupting(
         "IN",
@@ -2464,5 +2711,296 @@ fn a_port_without_octet_interrupts_refuses_async_input() {
         ["rec: asyn port IN 0 does not support asynchronous input: \
              asynManager:getInterruptPvt Driver does not support interrupts on interface \
              asynOctet"]
+    );
+}
+
+/// A record whose eventCallback marks its begin and end, dropping `bus`
+/// and waiting for `hold` in between. Its timer expiries and holds take
+/// one lock, as StreamCoreLock's take the core; a hold that finds the lock
+/// taken marks so before it waits.
+struct Expiring {
+    core: parking_lot::ReentrantMutex<()>,
+    marks: Mutex<Sender<&'static str>>,
+    hold: Mutex<Receiver<()>>,
+    bus: Mutex<Option<bus::BusInterface>>,
+}
+
+impl Expiring {
+    fn new(marks: Sender<&'static str>, hold: Receiver<()>) -> Self {
+        Self {
+            core: Default::default(),
+            marks: Mutex::new(marks),
+            hold: Mutex::new(hold),
+            bus: Mutex::new(None),
+        }
+    }
+}
+
+impl Client for Expiring {
+    fn timer_expired(&self, expire: &bus::Expiry) {
+        let _core = self.core.lock();
+        expire.run();
+    }
+    fn hold(&self, f: &mut dyn FnMut()) {
+        let _core = self.core.try_lock().unwrap_or_else(|| {
+            let _ = self.marks.lock().unwrap().send("held off");
+            self.core.lock()
+        });
+        f();
+    }
+    fn lock_callback(&self, _status: StreamIoStatus) {}
+    fn event_callback(&self, _status: StreamIoStatus) {
+        let _ = self.marks.lock().unwrap().send("begun");
+        let bus = self.bus.lock().unwrap().take();
+        drop(bus);
+        let _ = self
+            .hold
+            .lock()
+            .unwrap()
+            .recv_timeout(fact_budget::FACT_BUDGET);
+        let _ = self.marks.lock().unwrap().send("ended");
+    }
+    fn interrupt_accept(&self) -> bool {
+        true
+    }
+    fn get_in_terminator(&self) -> Option<Vec<u8>> {
+        None
+    }
+    fn get_out_terminator(&self) -> Option<Vec<u8>> {
+        None
+    }
+    fn name(&self) -> String {
+        "rec".into()
+    }
+}
+
+/// ~AsynDriverInterface's cancelTimer waits out an expire already running
+/// (timer.cpp:154-167), so no handler runs once it returns
+/// (AsynDriverInterface.cc:310): the drop's cancel, held as the expiry
+/// is, ends after the reply timeout's eventCallback.
+#[test]
+fn a_drop_waits_out_a_timer_expiry_in_progress() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    stream_rs::asyn::register();
+    let handle = port("EXW", InterfaceMask::OCTET_TRANSPORT);
+    handle
+        .submit_blocking(RequestOp::Connect, AsynUser::new(0))
+        .unwrap();
+    let (marks, marked) = channel();
+    let (release, hold) = channel();
+    let client: Arc<dyn Client> = Arc::new(Expiring::new(marks.clone(), hold));
+    let bus = attach(&client, "EXW").0.unwrap();
+    assert!(bus.bus().accept_event(4, 1));
+    assert_eq!(marked.recv_timeout(fact_budget::FACT_BUDGET), Ok("begun"));
+    let dropper = std::thread::spawn(move || {
+        drop(bus);
+        let _ = marks.send("dropped");
+    });
+    // Held off, the drop's cancel cannot return before the expiry does.
+    fact_budget::barrier::until(
+        "a drop while the expiry held",
+        |m| *m == "dropped",
+        |m| *m == "held off",
+        |remaining| marked.recv_timeout(remaining).ok(),
+    );
+    release.send(()).unwrap();
+    dropper.join().unwrap();
+    let rest: Vec<_> = marked.try_iter().collect();
+    assert_eq!(rest, ["ended", "dropped"]);
+}
+
+/// timer::cancel from the expire's own thread does not wait (timer.cpp:156):
+/// an eventCallback that drops the interface, holding what the expiry
+/// holds, returns.
+#[test]
+fn a_drop_from_inside_a_timer_expiry_returns() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    stream_rs::asyn::register();
+    let handle = port("EXI", InterfaceMask::OCTET_TRANSPORT);
+    handle
+        .submit_blocking(RequestOp::Connect, AsynUser::new(0))
+        .unwrap();
+    let (marks, marked) = channel();
+    let (release, hold) = channel();
+    release.send(()).unwrap();
+    let expiring = Arc::new(Expiring::new(marks, hold));
+    let client: Arc<dyn Client> = expiring.clone();
+    *expiring.bus.lock().unwrap() = attach(&client, "EXI").0;
+    let accepted = expiring
+        .bus
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|b| b.bus().accept_event(4, 1));
+    assert!(accepted);
+    assert_eq!(marked.recv_timeout(fact_budget::FACT_BUDGET), Ok("begun"));
+    assert_eq!(marked.recv_timeout(fact_budget::FACT_BUDGET), Ok("ended"));
+    assert!(expiring.bus.lock().unwrap().is_none());
+}
+
+/// ~AsynDriverInterface's cancelInterruptUser (AsynDriverInterface.cc:
+/// 287-292) waits out an intrCallbackInt32 in progress
+/// (asynManager.c:2616-2625), so no handler runs once it returns (:310):
+/// the drop ends after the event's eventCallback.
+#[test]
+fn b83_a_drop_waits_out_an_event_interrupt_in_progress() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    stream_rs::asyn::register();
+    let handle = port_interrupting(
+        "EVW",
+        INT32_PORT,
+        true,
+        InterfaceMask::OCTET | InterfaceMask::INT32,
+    );
+    handle
+        .submit_blocking(RequestOp::Connect, AsynUser::new(0))
+        .unwrap();
+    let (marks, marked) = channel();
+    let (release, hold) = channel();
+    let client: Arc<dyn Client> = Arc::new(Expiring::new(marks.clone(), hold));
+    let bus = attach(&client, "EVW").0.unwrap();
+    assert!(bus.bus().supports_event());
+    assert!(bus.bus().accept_event(4, 0));
+    let signaller = std::thread::spawn(move || signal(&handle, ParamValue::Int32(4)));
+    assert_eq!(marked.recv_timeout(fact_budget::FACT_BUDGET), Ok("begun"));
+    let dropper = std::thread::spawn(move || {
+        drop(bus);
+        let _ = marks.send("dropped");
+    });
+    // absence-window: only a drop that does not wait can mark within the
+    // hold; it waits in asyn-rs's SyncCallback, which no client mark reaches.
+    let early = marked.recv_timeout(Duration::from_millis(200));
+    release.send(()).unwrap();
+    dropper.join().unwrap();
+    signaller.join().unwrap();
+    let rest: Vec<_> = marked.try_iter().collect();
+    assert!(
+        early.is_err(),
+        "{early:?} while the event callback held, then {rest:?}"
+    );
+    assert_eq!(rest, ["ended", "dropped"]);
+}
+
+/// A client whose callbacks take the lock its releaser holds, as
+/// StreamCore's take the core lock `attach_bus` releases the bus under.
+struct CoreLocked {
+    core: Arc<parking_lot::ReentrantMutex<()>>,
+    marks: Mutex<Sender<&'static str>>,
+}
+
+impl CoreLocked {
+    fn take_core(&self) {
+        let _ = self.marks.lock().unwrap().send("begun");
+        let _core = self.core.lock();
+        let _ = self.marks.lock().unwrap().send("ended");
+    }
+}
+
+impl Client for CoreLocked {
+    fn lock_callback(&self, _status: StreamIoStatus) {}
+    fn event_callback(&self, _status: StreamIoStatus) {
+        self.take_core();
+    }
+    fn connect_callback(&self, _status: StreamIoStatus) {
+        self.take_core();
+    }
+    fn interrupt_accept(&self) -> bool {
+        true
+    }
+    fn get_in_terminator(&self) -> Option<Vec<u8>> {
+        None
+    }
+    fn get_out_terminator(&self) -> Option<Vec<u8>> {
+        None
+    }
+    fn name(&self) -> String {
+        "rec".into()
+    }
+}
+
+/// `release` under the lock a callback of the bus in progress waits for,
+/// as `attach_bus` releases under the core lock StreamCore's callbacks take:
+/// it returns, and what it hands back waits that callback out once the lock
+/// is let go. C deletes the bus holding no lock (StreamEpics.cc:193).
+fn release_under_the_lock_a_callback_waits_for(
+    portname: &'static str,
+    listen: fn(&bus::BusInterface),
+    start: impl FnOnce(&asyn_rs::port_handle::PortHandle) + Send + 'static,
+) {
+    stream_rs::asyn::register();
+    let handle = port_interrupting(
+        portname,
+        INT32_PORT,
+        true,
+        InterfaceMask::OCTET | InterfaceMask::INT32,
+    );
+    handle
+        .submit_blocking(RequestOp::Connect, AsynUser::new(0))
+        .unwrap();
+    let core = Arc::new(parking_lot::ReentrantMutex::new(()));
+    let (marks, marked) = channel();
+    let client: Arc<dyn Client> = Arc::new(CoreLocked {
+        core: core.clone(),
+        marks: Mutex::new(marks.clone()),
+    });
+    let bus = attach(&client, portname).0.unwrap();
+    listen(&bus);
+    let (go, went) = channel::<()>();
+    let _releaser = std::thread::spawn(move || {
+        let held = core.lock();
+        let _ = marks.send("locked");
+        went.recv().unwrap();
+        let released = bus.bus().release();
+        let _ = marks.send("released");
+        drop(held);
+        drop(released);
+        let _ = marks.send("dropped");
+    });
+    assert_eq!(marked.recv_timeout(fact_budget::FACT_BUDGET), Ok("locked"));
+    let starter = std::thread::spawn(move || start(&handle));
+    assert_eq!(marked.recv_timeout(fact_budget::FACT_BUDGET), Ok("begun"));
+    go.send(()).unwrap();
+    let rest: Vec<_> = (0..3)
+        .map_while(|_| marked.recv_timeout(fact_budget::FACT_BUDGET).ok())
+        .collect();
+    assert_eq!(rest, ["released", "ended", "dropped"]);
+    starter.join().unwrap();
+}
+
+#[test]
+fn a_release_under_the_lock_an_event_callback_waits_for_returns() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    release_under_the_lock_a_callback_waits_for(
+        "EVRL",
+        |bus| {
+            assert!(bus.bus().supports_event());
+            assert!(bus.bus().accept_event(4, 0));
+        },
+        |handle| signal(handle, ParamValue::Int32(4)),
+    );
+}
+
+#[test]
+fn a_release_under_the_lock_a_connect_callback_waits_for_returns() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    // No request is in progress, so the connect is announced to the client.
+    release_under_the_lock_a_callback_waits_for(
+        "CNRL",
+        |_| {},
+        |handle| {
+            for op in [RequestOp::Disconnect, RequestOp::Connect] {
+                handle.submit_blocking(op, AsynUser::new(0)).unwrap();
+            }
+        },
     );
 }

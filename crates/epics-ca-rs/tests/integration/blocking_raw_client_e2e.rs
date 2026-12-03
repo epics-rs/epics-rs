@@ -321,14 +321,8 @@ fn search_reply_cids(dg: &[u8]) -> Vec<u32> {
 #[test]
 fn blocking_server_answers_a_raw_udp_search() {
     let db = seed_db(&[("RAW:UDP", EpicsValue::Double(1.0))]);
-    let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            db,
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .expect("bind ephemeral loopback port"),
-    );
+    let server =
+        Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).expect("bind ephemeral loopback port"));
     let tcp_port = server.tcp_port();
 
     // Ephemeral responder port — never the real 5064.
@@ -467,14 +461,8 @@ fn blocking_server_answers_a_raw_udp_search() {
 #[test]
 fn a_udp_search_leads_to_a_working_tcp_circuit() {
     let db = seed_db(&[("RAW:BOTH", EpicsValue::Double(3.25))]);
-    let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            db,
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .expect("bind ephemeral loopback port"),
-    );
+    let server =
+        Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).expect("bind ephemeral loopback port"));
     let resp = bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind responder");
     let resp_addr = resp.local_addr().unwrap();
 
@@ -526,7 +514,7 @@ fn a_udp_search_leads_to_a_working_tcp_circuit() {
 
     drop(c);
     server.shutdown();
-    accept.join().unwrap();
+    accept.join().unwrap().unwrap();
     udp_thread.join().unwrap().expect("responder exits cleanly");
 }
 
@@ -577,11 +565,15 @@ fn a_dbr_enum_monitor_on_a_stringin_is_getfail_per_update() {
 }
 
 /// A misaligned frame is refused by the receive gate with `log_header`'s
-/// three lines before the disconnect (camessage.c:2452-2463, 282-307).
+/// three lines before the disconnect (camessage.c:2452-2463, 272-302).
 /// softIoc 8f5015b66 prints these for the same frame sent on its own after
 /// the handshake, which is why N is 0.
 #[test]
 fn a_misaligned_frame_prints_log_header_before_the_disconnect() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
     let db = seed_db(&[("RAW:MIS", EpicsValue::Double(0.0))]);
     let (server, addr, accept) = start_server(db);
@@ -623,6 +615,7 @@ fn a_misaligned_frame_prints_log_header_before_the_disconnect() {
 
 /// The `CAS: ` console lines naming `peer` that `send` provokes.
 fn cas_lines_for(peer: impl Fn() -> SocketAddr, send: impl FnOnce()) -> Vec<String> {
+    own_process::assert_alone("an errlog capture");
     let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
     send();
     let lines = errlog.finish();
@@ -638,6 +631,10 @@ fn cas_lines_for(peer: impl Fn() -> SocketAddr, send: impl FnOnce()) -> Vec<Stri
 /// (camessage.c:2491-2508). Lines are softIoc 8f5015b66's for this frame.
 #[test]
 fn a_frame_before_version_prints_log_header_and_keeps_the_circuit() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let db = seed_db(&[("RAW:OLD", EpicsValue::Double(0.0))]);
     let (server, addr, accept) = start_server(db);
     let mut c = Circuit::new(std::net::TcpStream::connect(addr).expect("connect"));
@@ -672,6 +669,10 @@ fn a_frame_before_version_prints_log_header_and_keeps_the_circuit() {
 /// with `EPICS_CA_AUTO_ARRAY_BYTES=NO`, the mode in which C has a ceiling.
 #[test]
 fn a_body_past_the_ceiling_prints_log_header_and_keeps_the_circuit() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let db = seed_db(&[("RAW:BIG", EpicsValue::Double(0.0))]);
     let (server, addr, accept) = start_server(db);
     let mut c = connect_and_handshake(addr);
@@ -712,6 +713,10 @@ fn a_body_past_the_ceiling_prints_log_header_and_keeps_the_circuit() {
 /// Lines are softIoc 8f5015b66's for this frame.
 #[test]
 fn a_bad_command_prints_log_header_before_the_disconnect() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let db = seed_db(&[("RAW:BAD", EpicsValue::Double(0.0))]);
     let (server, addr, accept) = start_server(db);
     let mut c = connect_and_handshake(addr);
@@ -742,11 +747,16 @@ fn a_bad_command_prints_log_header_before_the_disconnect() {
     accept.join().unwrap();
 }
 
-/// A scalar DBR_STRING put with no NUL is RSRV_ERROR (camessage.c:764), and
+/// A scalar DBR_STRING put with no NUL is RSRV_ERROR (camessage.c:764
+/// @8f5015b66), and
 /// RSRV ends every such circuit with `CAS: forcing disconnect from <peer>`
 /// (camsgtask.c:151), as softIoc 8f5015b66 prints for this put.
 #[test]
 fn a_string_put_without_a_nul_forces_the_disconnect() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
     let db = seed_db(&[("RAW:STR", EpicsValue::String("x".into()))]);
     let (server, addr, accept) = start_server(db.clone());

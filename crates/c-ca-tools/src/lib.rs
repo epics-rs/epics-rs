@@ -10,13 +10,13 @@
 )]
 
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Returns true when the named binary resolves on PATH.
 pub fn have_tool(name: &str) -> bool {
-    Command::new("which")
+    own_process::command("which")
         .arg(name)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -196,7 +196,7 @@ fn db_file(db_content: &str) -> std::path::PathBuf {
 /// arriving inside the budget — panics with the console, because none of them
 /// gets better on a different port.
 fn softioc_on(db_path: &Path, acf_path: Option<&Path>, port: u16) -> Option<ManagedIoc> {
-    let mut cmd = Command::new("softIoc");
+    let mut cmd = own_process::command("softIoc");
     cmd.arg("-S"); // No interactive shell — keeps softIoc happy without a TTY
     if let Some(acf) = acf_path {
         cmd.arg("-a").arg(acf);
@@ -300,7 +300,7 @@ pub fn spawn_softioc_on(db_content: &str, port: u16) -> ManagedIoc {
 /// Run a one-shot `caget` and return stdout (trimmed). Returns None on
 /// non-zero exit.
 pub fn run_caget(addr_list: &str, server_port: u16, pv: &str) -> Option<String> {
-    let out = Command::new("caget")
+    let out = own_process::command("caget")
         .arg("-w")
         .arg("3")
         .arg(pv)
@@ -318,7 +318,7 @@ pub fn run_caget(addr_list: &str, server_port: u16, pv: &str) -> Option<String> 
 
 /// Run a one-shot `caput` and return success/failure.
 pub fn run_caput(addr_list: &str, server_port: u16, pv: &str, value: &str) -> bool {
-    Command::new("caput")
+    own_process::command("caput")
         .arg("-w")
         .arg("3")
         .arg(pv)

@@ -171,14 +171,8 @@ fn the_blocking_loop_answers_a_queued_refusal_putfail() {
     .expect("no async runtime on this thread")
     .expect("add_record");
     load(&db);
-    let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            db.clone(),
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .expect("bind ephemeral port"),
-    );
+    let server =
+        Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).expect("bind ephemeral port"));
     let addr = server.local_addr().expect("local_addr");
     let srv = server.clone();
     let accept = thread::spawn(move || srv.serve());

@@ -65,21 +65,29 @@ use epics_pva_rs::client_native::context::PvaClient;
 use epics_pva_rs::nt::typed::TypedNT;
 use epics_pva_rs::pvdata::{PvField, ScalarValue};
 use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
-use serial_test::serial;
 
 /// The value the served PV holds, so a wrong-server answer is visible as a
 /// wrong number rather than as a pass.
 const VALUE: f64 = 25.0;
 
-/// The environment pvxs#200 reports, with this host's broadcast addresses
-/// and the kernel-picked ports. Returns the address list actually used so the
-/// test can print what it measured.
-///
-/// # Safety (edition 2024)
-///
-/// Process-env writes; under nextest, the repo's runner, each test runs in
-/// its own process, so no other thread reads or writes the environment
-/// concurrently.
+/// The environment pvxs#200 reports but its address lists, with the
+/// kernel-picked ports.
+const PVXS200_ENV: [(&str, &str); 5] = [
+    ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+    ("EPICS_PVA_BROADCAST_PORT", "0"),
+    ("EPICS_PVA_CONN_TMO", "30"),
+    ("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", "NO"),
+    // Not in the reporter's list: deviation 2. The server reads its TCP
+    // bind port from here, and `0` is the kernel's "pick one" — the
+    // number is then whatever the listener that actually came up holds,
+    // published by [`name_the_bound_ports`] before any client is
+    // built.
+    ("EPICS_PVA_SERVER_PORT", "0"),
+];
+
+/// Adds this host's broadcast addresses to [`PVXS200_ENV`] in the test's own
+/// process. Returns the address list actually used so the test can print what
+/// it measured.
 fn apply_pvxs200_env() -> String {
     // `broadcast_addrs()` is deliberately NOT used: it is C's SEARCH
     // destination set, which for a point-to-point interface is the PEER
@@ -124,37 +132,12 @@ fn apply_pvxs200_env() -> String {
          this host enumerates no broadcast-capable interface, so the run \
          cannot be made here"
     );
+    // SAFETY: no other thread of the child reads the environment.
     unsafe {
-        std::env::set_var("EPICS_PVA_ADDR_LIST", &addr_list);
-        std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_PVA_BROADCAST_PORT", "0");
-        std::env::set_var("EPICS_PVA_CONN_TMO", "30");
-        std::env::set_var("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_PVAS_BEACON_ADDR_LIST", &addr_list);
-        // Not in the reporter's list: deviation 2. The server reads its TCP
-        // bind port from here, and `0` is the kernel's "pick one" — the
-        // number is then whatever the listener that actually came up holds,
-        // published by [`name_the_bound_ports`] before any client is
-        // built.
-        std::env::set_var("EPICS_PVA_SERVER_PORT", "0");
+        own_process::set_in_own_process("EPICS_PVA_ADDR_LIST", &addr_list);
+        own_process::set_in_own_process("EPICS_PVAS_BEACON_ADDR_LIST", &addr_list);
     }
     addr_list
-}
-
-fn clear_pvxs200_env() {
-    unsafe {
-        for k in [
-            "EPICS_PVA_ADDR_LIST",
-            "EPICS_PVA_AUTO_ADDR_LIST",
-            "EPICS_PVA_BROADCAST_PORT",
-            "EPICS_PVA_CONN_TMO",
-            "EPICS_PVAS_AUTO_BEACON_ADDR_LIST",
-            "EPICS_PVAS_BEACON_ADDR_LIST",
-            "EPICS_PVA_SERVER_PORT",
-        ] {
-            std::env::remove_var(k);
-        }
-    }
 }
 
 /// Publish the TCP and search ports the server actually bound, so a client
@@ -167,11 +150,11 @@ fn clear_pvxs200_env() {
 fn name_the_bound_ports(server: &PvaServer) -> (u16, u16) {
     let port = server.tcp_addr().port();
     let udp = server.report().udp_port;
-    // SAFETY: same as `apply_pvxs200_env`, and no thread of this test reads
-    // the environment concurrently.
+    // SAFETY: no other thread of the child reads the environment: the server
+    // read it when it started.
     unsafe {
-        std::env::set_var("EPICS_PVA_SERVER_PORT", port.to_string());
-        std::env::set_var("EPICS_PVA_BROADCAST_PORT", udp.to_string());
+        own_process::set_in_own_process("EPICS_PVA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_PVA_BROADCAST_PORT", udp.to_string());
     }
     (port, udp)
 }
@@ -204,8 +187,10 @@ fn scalar_f64(v: &PvField) -> f64 {
 /// The reported case: client and server in ONE process, discovering each
 /// other through UDP SEARCH under pvxs#200's environment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn same_process_client_reaches_a_same_process_server_under_pvxs200_env() {
+    if own_process::rerun_with_env(&PVXS200_ENV) {
+        return;
+    }
     let addr_list = apply_pvxs200_env();
     let pv_name = "UI25:SAMEPROC";
     let server = serve(pv_name);
@@ -235,7 +220,6 @@ async fn same_process_client_reaches_a_same_process_server_under_pvxs200_env() {
         .expect("pvxs#200 reproduced: the same-process GET failed");
     assert_eq!(scalar_f64(&value), VALUE);
     drop(server);
-    clear_pvxs200_env();
 }
 
 /// The reporter's own control: the identical server, reached by a client
@@ -243,8 +227,10 @@ async fn same_process_client_reaches_a_same_process_server_under_pvxs200_env() {
 /// where the same-process one does not, so measuring only the first would
 /// leave a failure unattributable to same-process-ness.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
 async fn same_host_other_process_client_reaches_the_server_under_pvxs200_env() {
+    if own_process::rerun_with_env(&PVXS200_ENV) {
+        return;
+    }
     let addr_list = apply_pvxs200_env();
     let pv_name = "UI25:OTHERPROC";
     let server = serve(pv_name);
@@ -282,5 +268,4 @@ async fn same_host_other_process_client_reaches_the_server_under_pvxs200_env() {
          {VALUE}); stdout: {stdout}"
     );
     drop(server);
-    clear_pvxs200_env();
 }

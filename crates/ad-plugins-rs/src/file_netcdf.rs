@@ -572,10 +572,10 @@ impl NDPluginProcess for NetcdfFileProcessor {
         &self,
         reason: usize,
         _addr: i32,
-        _value: &str,
-        verdict: ad_core_rs::plugin::runtime::WriteVerdict<String>,
+        _value: &[u8],
+        verdict: ad_core_rs::plugin::runtime::WriteVerdict<Vec<u8>>,
         _params: &asyn_rs::port::PortDriverBase,
-    ) -> ad_core_rs::plugin::runtime::WriteOutcome<String> {
+    ) -> ad_core_rs::plugin::runtime::WriteOutcome<Vec<u8>> {
         self.ctrl.lock().write_octet(reason, verdict)
     }
     fn process_array(&self, array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
@@ -1410,7 +1410,7 @@ mod tests {
     fn stream_mode_appends_one_record_per_frame() {
         let root = tempfile::tempdir().expect("fixture root");
         let mut fb = NDPluginFileBase::new();
-        fb.file_path = format!("{}/", root.path().display());
+        fb.file_path = format!("{}/", root.path().display()).into();
         fb.file_name = "nc_stream_".into();
         fb.file_template = "%s%s%4.4d".into();
         fb.set_mode(NDFileMode::Stream);
@@ -1431,7 +1431,7 @@ mod tests {
             "no frame may be held"
         );
 
-        let path = PathBuf::from(fb.full_file_name());
+        let path = PathBuf::from(std::str::from_utf8(fb.full_file_name()).unwrap());
         fb.close_stream(&mut writer).unwrap();
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset(VAR_NAME).unwrap();

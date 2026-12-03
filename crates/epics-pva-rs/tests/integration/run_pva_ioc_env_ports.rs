@@ -33,6 +33,9 @@ fn ioc_child() {
 
 #[test]
 fn run_pva_ioc_serves_on_the_pvas_env_ports() {
+    if own_process::rerun_with_env(&[("EPICS_PVA_NAME_SERVERS", None::<&str>)]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("e2e.db");
     std::fs::write(&db, "record(ai, \"E2E:X\") { field(VAL, \"4.5\") }\n").unwrap();
@@ -65,17 +68,16 @@ fn serves_on_the_env_ports(db: &std::path::Path, tcp: u16) -> Option<()> {
     // this handle (its pid), never by name.
     let mut stdin = child.stdin.take().unwrap();
 
+    // SAFETY: no other thread of the child reads the environment; the client
+    // config reads these at build.
+    unsafe {
+        own_process::set_in_own_process("EPICS_PVA_ADDR_LIST", "127.0.0.1");
+        own_process::set_in_own_process("EPICS_PVA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_PVA_BROADCAST_PORT", udp.to_string());
+    }
     // RTEMS-EXEC-MODEL-ALLOW(1): the client side, which is tokio's on both
     // backends; checked to pass under EPICS_RS_BUILD_EXEC_BACKEND=thread.
     let rt = tokio::runtime::Runtime::new().unwrap();
-    // SAFETY: nextest runs this test alone in its process; the client
-    // config reads these at build.
-    unsafe {
-        std::env::set_var("EPICS_PVA_ADDR_LIST", "127.0.0.1");
-        std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_PVA_BROADCAST_PORT", udp.to_string());
-        std::env::remove_var("EPICS_PVA_NAME_SERVERS");
-    }
     let by_tcp = epics_pva_rs::client::PvaClient::builder()
         .timeout(Duration::from_secs(2))
         .server_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, tcp)))

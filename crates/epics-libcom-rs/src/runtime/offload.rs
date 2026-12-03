@@ -112,7 +112,8 @@ impl OffloadPool {
             if reply.is_closed() {
                 return release();
             }
-            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let out =
+                crate::runtime::background::facility::contain(std::panic::AssertUnwindSafe(f));
             release();
             let _ = reply.send(out);
         });
@@ -129,7 +130,7 @@ impl OffloadPool {
         F: FnOnce() + Send + 'static,
     {
         self.submit(Box::new(move |release| {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let _ = crate::runtime::background::facility::contain(std::panic::AssertUnwindSafe(f));
             release();
         }))
     }
@@ -190,7 +191,7 @@ impl<R> Future for Offloaded<R> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<R> {
         match Pin::new(&mut self.0).poll(cx) {
             Poll::Ready(Ok(Ok(value))) => Poll::Ready(value),
-            Poll::Ready(Ok(Err(panic))) => std::panic::resume_unwind(panic),
+            Poll::Ready(Ok(Err(panic))) => crate::runtime::background::facility::resume(panic),
             Poll::Ready(Err(_)) => unreachable!("an offload job always replies"),
             Poll::Pending => Poll::Pending,
         }

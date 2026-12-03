@@ -165,7 +165,7 @@ pub(crate) type ReadLeft = Option<Box<EpicsValue>>;
 
 /// An array convert into the reader's buffer `dest`, in place as
 /// `dbGetConvertRoutine` (`dbAccess.c:1007-1021`) and `dbCaGetLink`'s
-/// `aConvert` (`dbCa.c:519`) both run. Only a `DBF_STRING` source fails part
+/// `aConvert` (`dbCa.c:495`) both run. Only a `DBF_STRING` source fails part
 /// way: `getString<Type>` returns at the first element it cannot parse
 /// (`dbConvert.c:283-414`), and a string read as `DBR_ENUM` is
 /// `getStringUshort` (`dbConvert.c:1710-1712`).
@@ -208,7 +208,7 @@ fn array_into(dbr: DbFieldType, value: EpicsValue, dest: ReadDest<'_>) -> Conver
 }
 
 /// `dbCaGetLink`'s array read at a numeric or `DBR_ENUM` request
-/// (`dbCa.c:507-520`): `ntoget` elements through `aConvert`, whose status is
+/// (`dbCa.c:478-496`): `ntoget` elements through `aConvert`, whose status is
 /// ignored, so a channel the request cannot convert still reads. `dbGet`'s
 /// one-element scalar convert has no place here, so a string read as
 /// `DBR_ENUM` converts as an array does.
@@ -650,7 +650,7 @@ fn inherited(
 ///   `processTarget` carries to each target (dbDbLink.c:460-474).
 /// * `field` — the source's link FIELD name (`OUT`, `SIOL`, `OUTA`, …),
 ///   which C `setLinkAlarm` puts in the source's alarm message on a failed
-///   put (`dbLink.c:319-323`: `"field %s", dbLinkFieldName(plink)`).
+///   put (`dbLink.c:317-321`: `"field %s", dbLinkFieldName(plink)`).
 ///
 /// Bundled so the OUT-link write path threads one snapshot instead of
 /// four positional arguments. The FLNK process-trigger path keeps the
@@ -669,7 +669,7 @@ pub(crate) enum OutNotify<'a> {
     None,
     /// The chain the source record is in. A DB target joins it (dbNotify);
     /// an external link's put stays plain: C `dbPutLink` is `dbCaPutLink`
-    /// (`dbCa.c:627-631`), and pvxs `pvaPutValue` does not wait.
+    /// (`dbCa.c:598-602`), and pvxs `pvaPutValue` does not wait.
     Chain(&'a Arc<NotifyWaitSet>),
     /// C `dbCaPutLinkCallback` (`sseqRecord.c:720`): the writer asked for the
     /// external put's completion, which reports to the set too.
@@ -697,7 +697,7 @@ pub(crate) enum AsyncPutStatus {
     /// Nothing more to do this cycle: no value to put.
     Done,
     /// `putAsync` refused the put, alarmed; `dbPutLinkAsync` returns its
-    /// status (`dbLink.c:468-472`), which `write_ao` hands to `process()`.
+    /// status (`dbLink.c:466-470`), which `write_ao` hands to `process()`.
     Refused,
     /// `S_db_noLSET`: the write goes through `dbPutLink` as a plain one.
     NoLset,
@@ -1039,7 +1039,7 @@ fn forward_links(
 }
 
 /// `dbInitLink`'s warning for a CA forward link that will never forward
-/// (`dbLink.c:137-142`); the runtime `dbAddLink` sets the flag silently.
+/// (`dbLink.c:135-140`); the runtime `dbAddLink` sets the flag silently.
 fn warn_ca_forward_without_proc(name: &[u8], field: &str, ca: &crate::server::record::CaLink) {
     if !ca.fwd {
         let name = String::from_utf8_lossy(name);
@@ -1157,7 +1157,7 @@ impl MultiOutDispatch {
 }
 
 /// **The one answer to "is this link target a record in this IOC?"** — the
-/// locality question C's `dbInitLink` asks once (`dbLink.c:118-130`), together
+/// locality question C's `dbInitLink` asks once (`dbLink.c:118-128`), together
 /// with the handle that answer implies, taken in the SAME lookup.
 ///
 /// Asking `has_name_no_resolve` and then `get_record` hashes one name twice,
@@ -1190,17 +1190,44 @@ pub(super) enum LinkTarget {
     External,
 }
 
+/// The record a held read is made for, which a link out of its source can
+/// lead back to.
+pub(crate) type HeldReaderAt<'r, 'a> = (
+    &'r RecordCell,
+    &'r crate::server::record::record_instance::HeldReader<'a>,
+);
+
 /// The render a string read of `field` takes. Cold: only a `DBR_STRING`
 /// read of a non-string field asks for it, and inlined into the read path
 /// it cost every numeric link read.
 #[cold]
 #[inline(never)]
 fn link_source_render(
+    db: &PvDatabase,
     instance: &crate::server::record::RecordInstance,
     field: &str,
     v: &EpicsValue,
+    reader: Option<HeldReaderAt<'_, '_>>,
 ) -> crate::server::record::record_instance::SourceRender {
-    instance.source_render_of(field, v)
+    let mut resolved = std::collections::HashMap::new();
+    if let Some((link_field, Some(link))) =
+        crate::server::record::record_instance::FieldReader::Held(instance).link_backing(field)
+    {
+        // Resolved under the read's hold, as C's `dbGetPrecision` runs inside
+        // `dbGet` under the lock set (`dbDbLink.c:252-256`): the backing
+        // link's target is in that set. `Served` neither waits nor reads a
+        // record this thread holds for writing, which answers as an
+        // unresolved link, save the reader, read through its own view.
+        let own = reader.map(|(cell, reader)| (cell, reader.own()));
+        if let Some(meta) = db.link_metadata_through(
+            &link,
+            &mut HashSet::new(),
+            super::ReadPolicy::Served { own },
+        ) {
+            resolved.insert(link_field, meta);
+        }
+    }
+    instance.source_render_of(field, v, super::LinkBacking::resolved(&resolved))
 }
 
 impl PvDatabase {
@@ -1283,7 +1310,7 @@ impl PvDatabase {
     ) -> Option<(
         &'g crate::server::record::ParsedLink,
         &'g crate::server::record::record_instance::ResolvedTarget,
-        &'g mut dyn crate::server::record::Record,
+        crate::server::record::record_instance::HeldReader<'g>,
     )> {
         use crate::server::record::record_instance::LinkTargetResolver;
         instance.lend_inp_addr(self.name_revision(), |db| self.resolve_db_link(db))
@@ -1404,7 +1431,7 @@ impl PvDatabase {
     /// ([`ParsedLink::link_type_after_init`](crate::server::record::ParsedLink::link_type_after_init)),
     /// or a lnkCalc child DB link whose target this IOC does not serve, the
     /// child being its own `dbInitLink` that no relink pass sees
-    /// (`dbLink.c:118-130`).
+    /// (`dbLink.c:118-128`).
     fn reads_through_db_ca(&self, link: &crate::server::record::ParsedLink) -> bool {
         match link {
             crate::server::record::ParsedLink::Db(db) => {
@@ -1461,7 +1488,8 @@ impl PvDatabase {
     /// the filtered value and, for an inheriting link, the source's alarm.
     /// Both [`Self::read_link_value_and_alarm`]'s hit and
     /// [`Self::read_db_link_at`] are this, so the two cannot disagree.
-    /// `held` is the reader's set, which a target merged into it rides.
+    /// `held` is the reader's set, which a target merged into it rides, and
+    /// `reader` the record it holds for the read.
     /// `render` asks for the [`SourceRender`] a `DBR_STRING` conversion of the
     /// value needs, taken under this same hold.
     ///
@@ -1471,6 +1499,7 @@ impl PvDatabase {
     fn read_db_at(
         &self,
         held: Option<&crate::server::database::SetGuard>,
+        reader: Option<HeldReaderAt<'_, '_>>,
         db: &crate::server::record::DbLink,
         at: &crate::server::record::record_instance::ResolvedTarget,
         render_requested: bool,
@@ -1508,7 +1537,13 @@ impl PvDatabase {
                         && !target.string_view
                         && !matches!(v, EpicsValue::String(_) | EpicsValue::StringArray(_)) =>
                 {
-                    Some(link_source_render(&instance, &target.field, v))
+                    Some(link_source_render(
+                        self,
+                        &instance,
+                        &target.field,
+                        v,
+                        reader,
+                    ))
                 }
                 _ => None,
             };
@@ -2182,7 +2217,7 @@ impl PvDatabase {
             Some(Some(value)) => LinkFetch::Value(EpicsValue::Double(value)),
             // `nReq` is not NULL, so a CA child is `dbCaGetLink`'s counted
             // read: an element `getStringDouble` refuses, or none at all,
-            // leaves `arg[i]` with status 0 (`dbCa.c:507-524`).
+            // leaves `arg[i]` with status 0 (`dbCa.c:478-495`).
             Some(None) if self.reads_through_db_ca(link) => LinkFetch::NoData,
             _ => {
                 return (
@@ -2262,7 +2297,7 @@ impl PvDatabase {
         // is a `break` — so its alarm is not carried to the fold that
         // would drop it.
         if let (crate::server::record::ParsedLink::Db(db), Some(at)) = (link, at) {
-            return self.read_db_link_at(None, db, at, render);
+            return self.read_db_link_at(None, None, db, at, render);
         }
         let (value, alarm, render) = self.read_link_value_and_alarm(link, reader, render);
         let fetch = match value {
@@ -2310,12 +2345,13 @@ impl PvDatabase {
     pub(crate) fn read_db_link_at(
         &self,
         held: Option<&crate::server::database::SetGuard>,
+        reader: Option<HeldReaderAt<'_, '_>>,
         db: &crate::server::record::DbLink,
         at: &crate::server::record::record_instance::ResolvedTarget,
         render: bool,
     ) -> RenderedFetch {
         use crate::server::recgbl::simm::LinkFetch;
-        match self.read_db_at(held, db, at, render) {
+        match self.read_db_at(held, reader, db, at, render) {
             (Some(v), alarm, render) => (LinkFetch::Value(v), alarm, render),
             (None, ..) => (LinkFetch::Failed, None, None),
         }
@@ -2331,6 +2367,7 @@ impl PvDatabase {
     pub(crate) fn read_db_link_as_at(
         &self,
         held: &crate::server::database::SetGuard,
+        reader: Option<HeldReaderAt<'_, '_>>,
         link: &crate::server::record::ParsedLink,
         at: &crate::server::record::record_instance::ResolvedTarget,
         read_as: crate::server::record::LinkReadAs,
@@ -2344,7 +2381,7 @@ impl PvDatabase {
             return (value.map(EpicsValue::Double).ok_or(None), alarm);
         }
         let (Some(value), alarm, render) =
-            self.read_db_at(Some(held), db, at, read_as.renders_at_source())
+            self.read_db_at(Some(held), reader, db, at, read_as.renders_at_source())
         else {
             return (Err(None), None);
         };
@@ -2382,7 +2419,7 @@ impl PvDatabase {
                 });
             return (Some(value), alarm);
         }
-        let (Some(v), alarm, _) = self.read_db_at(Some(held), db, at, false) else {
+        let (Some(v), alarm, _) = self.read_db_at(Some(held), None, db, at, false) else {
             return (None, None);
         };
         let f = match at.route.and_then(super::char_view::LinkRoute::text) {
@@ -2502,7 +2539,7 @@ impl PvDatabase {
         if let crate::server::record::ParsedLink::Db(db) = link {
             match self.db_link_answer(db) {
                 crate::server::record::DbLinkAnswer::Local(at) => {
-                    return self.read_db_at(None, db, &at, render);
+                    return self.read_db_at(None, None, db, &at, render);
                 }
                 crate::server::record::DbLinkAnswer::Shadowed { pv, chain, .. } => {
                     return (Some(simple_pv_read(chain.as_deref(), &pv)), None, None);
@@ -2566,7 +2603,7 @@ impl PvDatabase {
         .is_some()
     }
 
-    /// C `dbCaGetLinkDBFtype` (`dbCa.c:665-675`) of an external link: the
+    /// C `dbCaGetLinkDBFtype` (`dbCa.c:666-675`) of an external link: the
     /// connected channel's type, `None` (C -1) while it is down.
     pub(crate) fn external_link_dbf_type(
         &self,
@@ -2617,7 +2654,7 @@ impl PvDatabase {
     }
 
     /// `dbPutFieldLink`'s `dbAddLink` → `openLink` (`dbAccess.c:1208`,
-    /// `dbLink.c:194-199`) for the link a put just stored in `field`, under
+    /// `dbLink.c:192-197`) for the link a put just stored in `field`, under
     /// the put's hold, after its `special()` pass 1 and before its posts.
     pub(crate) fn open_put_link(
         &self,
@@ -2692,10 +2729,10 @@ impl PvDatabase {
     }
 
     /// C `dbRemoveLink`'s `removeLink` of an external link
-    /// (`dbLink.c:202-213`), a CA link's `dbCaRemoveLink` included
-    /// (`dbCa.c:431-446`). The link reads as removed before its lset hears
+    /// (`dbLink.c:200-211`), a CA link's `dbCaRemoveLink` included
+    /// (`dbCa.c:403-417`). The link reads as removed before its lset hears
     /// of it, and the queue forgets it, so an open in flight leaves nothing
-    /// behind: `dbCaTask` serves `CA_CLEAR_CHANNEL` first (`dbCa.c:1200`).
+    /// behind: `dbCaTask` serves `CA_CLEAR_CHANNEL` first (`dbCa.c:1135`).
     fn remove_external_link(
         &self,
         holder: super::LinkHolder<'_>,
@@ -2778,7 +2815,7 @@ impl PvDatabase {
         Ok(())
     }
 
-    /// C `dbLinkOpen` (`dbLink.c:194-200`) of an init's or a put's `link`.
+    /// C `dbLinkOpen` (`dbLink.c:192-198`) of an init's or a put's `link`.
     fn open_link(
         &self,
         holder: super::LinkHolder<'_>,
@@ -2880,7 +2917,7 @@ impl PvDatabase {
         }
     }
 
-    /// C `dbGetLink`'s failure tail (`dbLink.c:335-339`): nothing for a link
+    /// C `dbGetLink`'s failure tail (`dbLink.c:333-337`): nothing for a link
     /// with no lset; otherwise the lset's own message, then `setLinkAlarm`,
     /// whose equal severity leaves that message in place (`recGbl.c:242`).
     #[cold]
@@ -2945,7 +2982,7 @@ impl PvDatabase {
     ) -> (Option<EpicsValue>, Option<SourceAlarm>) {
         match link {
             crate::server::record::ParsedLink::Db(db) => {
-                // C `dbInitLink` locality (`dbLink.c:118-130`): a target
+                // C `dbInitLink` locality (`dbLink.c:118-128`): a target
                 // record present in this IOC is a DB link read from the
                 // local database; a non-local target is a CA link, so its
                 // value and raw remote alarm come from the external
@@ -3149,7 +3186,7 @@ impl PvDatabase {
     }
 
     /// C `dbGetControlLimits` / `dbGetGraphicLimits` / `dbGetAlarmLimits` /
-    /// `dbGetPrecision` / `dbGetUnits` (`dbLink.c:344-393`) — the five
+    /// `dbGetPrecision` / `dbGetUnits` (`dbLink.c:342-391`) — the five
     /// metadata slots a record fetches THROUGH one of its links.
     ///
     /// The single owner of "what does this link say about display/control/
@@ -3177,7 +3214,7 @@ impl PvDatabase {
     /// * **Constant link** — `None`, always. `dbConst_lset`
     ///   (`dbConstLink.c:234-248`) leaves all five slots `NULL`, so the
     ///   `!plset->getGraphicLimits` test in `dbGetGraphicLimits`
-    ///   (`dbLink.c:358-359`) short-circuits to `S_db_noLSET` and NOTHING is
+    ///   (`dbLink.c:356-357`) short-circuits to `S_db_noLSET` and NOTHING is
     ///   written. This is the case for the oracle's `field(INPA,"5")`
     ///   records: C's answer is *not* a propagated limit and *not* a
     ///   DBF-type-range default — the record's buffer keeps the seed it held
@@ -3189,7 +3226,7 @@ impl PvDatabase {
     ///   ([`Self::external_link_metadata`]); C installs `dbCa`/`pvalink`'s
     ///   own lset for these, not `dbDb_lset`.
     /// * **Everything else** (unset link, hardware link) — `None`. C leaves
-    ///   `plink->lset` NULL for these, so `dbLink.c:358` returns
+    ///   `plink->lset` NULL for these, so `dbLink.c:356` returns
     ///   `S_db_noLSET`.
     ///
     /// `visited` is the caller's chain state and carries C's
@@ -3344,7 +3381,7 @@ impl PvDatabase {
     }
 
     /// The target-side half of [`Self::db_link_metadata`], with C
-    /// `dbInitLink`'s locality dispatch (`dbLink.c:118-130`): a target that
+    /// `dbInitLink`'s locality dispatch (`dbLink.c:118-128`): a target that
     /// is not in this IOC never gets `dbDb_lset` at all — it is made a CA
     /// link, so its metadata comes from the `dbCa` lset. Mirrors the same
     /// split [`Self::read_link_value_and_alarm`] makes for the value path.
@@ -3752,7 +3789,7 @@ impl PvDatabase {
     /// frame. What the rest of `dbDbPutValue` needs comes back owned.
     ///
     /// A target record not present in this IOC is a CA link (`dbInitLink`
-    /// locality, `dbLink.c:118-130`): its write goes to the external put
+    /// locality, `dbLink.c:118-128`): its write goes to the external put
     /// path (`dbCaPutLink`), which performs none of the inherit / PUTF /
     /// `processTarget` body, so it comes back with no target.
     pub(crate) fn write_db_link_value_in(
@@ -3839,7 +3876,7 @@ impl PvDatabase {
         src: super::field_io::PutSrc<'_>,
         out: &mut LinkWriteOut<'_>,
     ) -> DbLinkWrite {
-        // C `dbPutLinkLS` (`dbLink.c:527-538`): only a `DBF_CHAR`/`DBF_UCHAR`
+        // C `dbPutLinkLS` (`dbLink.c:525-536`): only a `DBF_CHAR`/`DBF_UCHAR`
         // field takes the characters; any other takes one `DBR_STRING`, lent
         // from the source's buffer up to its NUL.
         let ls_str = match src.long_string() {
@@ -3919,7 +3956,7 @@ impl PvDatabase {
         // C `dbDbPutValue` (`dbDbLink.c:382-383`) folds the source's PENDING
         // alarm into the destination after this put, whatever its status:
         // `psrce->nsta/nsev/namsg` read now, so an earlier link's
-        // `setLinkAlarm` (`dbLink.c:445`) in the same cycle is part of
+        // `setLinkAlarm` (`dbLink.c:443`) in the same cycle is part of
         // it. NMS (the common case) reads nothing.
         if switch != crate::server::record::MonitorSwitch::NoMaximize
             && let Some(rec) = &target
@@ -3992,7 +4029,7 @@ impl PvDatabase {
         let gate = super::FrameGate::of_instance(self, &rec);
         let frame = gate.frame(&rec);
         if field_put {
-            super::field_io::check_put_disabled(&frame.read(), &field)
+            self.check_put_field_entry(&rec, at.field(), &frame.read(), &field)
                 .map_err(|e| DbStatus::of_error(&e))?;
         }
         let to = super::field_io::PutTarget {
@@ -4134,7 +4171,7 @@ impl PvDatabase {
     }
 
     /// What an OUT put sends over an external link. A long string is C
-    /// `dbPutLinkLS`'s (`dbLink.c:527-538`), whose `dbGetLinkDBFtype` is the
+    /// `dbPutLinkLS`'s (`dbLink.c:525-536`), whose `dbGetLinkDBFtype` is the
     /// channel's native type, or -1 while it is down (`pcaGetCheck`,
     /// `dbCa.c:621-631`): then nothing is put and the status is 0. A
     /// `DBF_CHAR`/`DBF_UCHAR` channel takes the characters; any other one
@@ -4165,7 +4202,7 @@ impl PvDatabase {
     /// the input side dispatches a `ParsedLink::Ca`/`Pva` read through
     /// `lset.get_value`, this dispatches a record's OUT-link write
     /// through `lset.put_value`. Mirrors C `dbLink.c::dbPutLink`
-    /// (dbLink.c:434-448), which routes every link write — DB or CA —
+    /// (dbLink.c:432-446), which routes every link write — DB or CA —
     /// through `plink->lset->putValue` and raises a link alarm
     /// (`setLinkAlarm`) on failure.
     ///
@@ -4219,7 +4256,7 @@ impl PvDatabase {
 
         let (scheme, lref) = self.external_put_gate(external)?;
         // `dbCaPutLinkCallback` converts into `pputNative` on the record
-        // thread and returns that status (`dbCa.c:572-590`). Only a string
+        // thread and returns that status (`dbCa.c:560-579`). Only a string
         // can fail to convert, so only a string is converted here; the lset
         // converts any other value when it sends it.
         let value = if matches!(value, EpicsValue::String(_) | EpicsValue::StringArray(_)) {
@@ -4274,7 +4311,7 @@ impl PvDatabase {
             // network status — `dbCaPutLinkCallback` returns the conversion
             // status and reports wire failures only through the task
             // (`dbCa.c:1175-1179`), and `dbPutLink`'s `setLinkAlarm` gate
-            // therefore alarms on refusal to stage (`dbLink.c:434-448`).
+            // therefore alarms on refusal to stage (`dbLink.c:432-446`).
             Some(rx) => {
                 if let ExternalDone::Notify(waitset) = done {
                     let waitset = waitset.clone();
@@ -4319,11 +4356,11 @@ impl PvDatabase {
     }
 
     /// Fire a forward link whose target is an external PV, C `dbScanFwdLink`
-    /// → `plink->lset->scanForward` (`dbLink.c:475-480`). Returns the lset's
+    /// → `plink->lset->scanForward` (`dbLink.c:473-478`). Returns the lset's
     /// `Err` unchanged so the caller can raise LINK/INVALID on the owning
     /// record (pvxs `recGblSetSevrMsg(LINK_ALARM, INVALID_ALARM)`).
     ///
-    /// A CA link is dbCa's `scanForward` (`dbCa.c:643-648`): a plain
+    /// A CA link is dbCa's `scanForward` (`dbCa.c:614-619`): a plain
     /// `dbCaPutLink` of 1 when `pvlOptFWD` is set, nothing otherwise, and its
     /// status is dropped, so it never alarms. A `pva` link runs the handle
     /// its lset opened it with ([`Self::bind_external_forward`]).
@@ -4521,7 +4558,7 @@ impl PvDatabase {
                 // connects to.
                 DbLinkAnswer::Shadowed { .. } | DbLinkAnswer::Absent { .. } => None,
             },
-            // `dbCaGetNelements` (`dbCa.c:662-670`) reads `pca->nelements`;
+            // `dbCaGetNelements` (`dbCa.c:633-641`) reads `pca->nelements`;
             // pvxs `pvaGetElements` (`pvalink_lset.cpp:243-258`).
             ParsedLink::Ca(_) | ParsedLink::Pva(_) | ParsedLink::PvaJson(_) => {
                 self.external_link_shape(link.external()?)?.element_count
@@ -4640,7 +4677,7 @@ impl PvDatabase {
             // parsed the field under the OUT-link mask, whose NPP default
             // that is. An external CA or `{pva:…}` OUT link routes through
             // the link set's `putValue` (C `dbLink.c::dbPutLink`,
-            // dbLink.c:434-448).
+            // dbLink.c:432-446).
             // Device-support write-buffer switch: the resolved target's DBF
             // type / element count decides which of the record's buffers C
             // would actually put (`devsCalcoutSoft.c:66-144`,
@@ -4693,7 +4730,7 @@ impl PvDatabase {
     ///
     /// A `Constant`/`None` OUT link takes the put as a successful no-op
     /// (`dbConstPutValue`). A `Hw`/`Removed` one has no lset, so the put
-    /// fails `S_db_noLSET` without a `setLinkAlarm` (`dbLink.c:440-441`).
+    /// fails `S_db_noLSET` without a `setLinkAlarm` (`dbLink.c:438-439`).
     ///
     /// Returns C's `dbPutLink` status: a soft dset returns it from its
     /// `write_xxx`, and dfanout raises its own `LINK_ALARM`/`MAJOR` on top
@@ -4747,7 +4784,7 @@ impl PvDatabase {
             // C `lnkState_putValue` (`lnkState.c:153-203`) drives the named
             // bit; a DBR class it has no arm for is `S_db_badDbrtype`, which
             // `dbPutLink` turns into the link alarm and nothing printed
-            // (`dbLink.c:443-446`).
+            // (`dbLink.c:441-444`).
             crate::server::record::ParsedLink::State(st) => {
                 use crate::server::record::{StateLink, StatePut};
                 let owned;
@@ -4775,7 +4812,7 @@ impl PvDatabase {
             }
             // A constant link's `dbConstPutValue` answers 0
             // (`dbConstLink.c:228-232`). A hardware or removed link has no
-            // lset: `S_db_noLSET`, and no `setLinkAlarm` (`dbLink.c:440-441`).
+            // lset: `S_db_noLSET`, and no `setLinkAlarm` (`dbLink.c:438-439`).
             other => {
                 alarms = false;
                 match crate::server::recgbl::simm::has_no_lset(other) {
@@ -4790,13 +4827,13 @@ impl PvDatabase {
         status
     }
 
-    /// C `dbPutLinkAsync` (`dbLink.c:462-474`) of a `devXxxSoftCallback`
+    /// C `dbPutLinkAsync` (`dbLink.c:460-471`) of a `devXxxSoftCallback`
     /// write, under the record's guard. Only an external link has a
     /// `putAsync` — a CA or `{pva:…}` link, or a DB link whose target is not
     /// here — and it
     /// only stages the put, so no other record is locked. Any other link
     /// answers `S_db_noLSET` for the caller's `dbPutLink`. A refused
-    /// `putAsync` alarms as `dbPutLinkAsync` does (`:469-471`).
+    /// `putAsync` alarms as `dbPutLinkAsync` does (`:467-469`).
     #[cold]
     #[inline(never)]
     pub(crate) fn put_out_async(
@@ -5155,8 +5192,18 @@ impl PvDatabase {
         // fanout, dfanout and seq all read SELL at `DBR_USHORT`, so the read
         // delivers SELN's own type, converted as C's GET table converts it.
         if let Some(seln) = self.db_get_link_in(rec, "SELL", &parsed, visited).value() {
+            use crate::server::records::fanout::FanoutRecord;
             let mut instance = rec.write();
-            let _ = instance.record.put_field("SELN", seln);
+            if let EpicsValue::UShort(seln) = seln
+                && let Some(fanout) = instance
+                    .record
+                    .as_any_mut()
+                    .and_then(|r| r.downcast_mut::<FanoutRecord>())
+            {
+                fanout.read_sell(seln);
+            } else {
+                let _ = instance.record.put_field("SELN", seln);
+            }
         }
     }
 
@@ -5224,8 +5271,18 @@ impl PvDatabase {
                     Some((sel, MultiOut::Fanout, None))
                 }
                 "dfanout" => {
-                    let selm = Self::field_i16(&instance, "SELM");
-                    let seln = Self::field_u16(&instance, "SELN");
+                    use crate::server::records::dfanout::DfanoutRecord;
+                    // `prec->selm`, `prec->seln` (dfanoutRecord.c:307): the
+                    // members, not two name lookups per cycle. Another type
+                    // that names itself dfanout is still read by name.
+                    let any: &dyn std::any::Any = &*instance.record;
+                    let (selm, seln) = match any.downcast_ref::<DfanoutRecord>() {
+                        Some(dfanout) => (dfanout.selm, dfanout.seln),
+                        None => (
+                            Self::field_i16(&instance, "SELM"),
+                            Self::field_u16(&instance, "SELN"),
+                        ),
+                    };
                     // C `push_values` pushes `prec->val` — nothing else
                     // (`dfanoutRecord.c:311/323/332`: `dbPutLink(plink,
                     // DBR_DOUBLE, &prec->val, 1)`). IVOA is not re-decided
@@ -5367,7 +5424,7 @@ impl PvDatabase {
                             }
                         }
                         // An external link goes to its lset's `scanForward`
-                        // (`dbLink.c:475-481`), the FLNK's own owner.
+                        // (`dbLink.c:473-479`), the FLNK's own owner.
                         None => self
                             .scan_forward_external(rec, super::processing::ForwardLink::Row(idx)),
                     }
@@ -5402,7 +5459,7 @@ impl PvDatabase {
                         // `dbPutLink`'s `setLinkAlarm`) — an external
                         // CA or `{pva:…}` OUTn goes through the link set's
                         // `putValue` exactly as a DB link does
-                        // (dbLink.c:434-448). `link_failed` additionally
+                        // (dbLink.c:432-446). `link_failed` additionally
                         // carries dfanout's OWN LINK_ALARM/MAJOR
                         // (`dfanoutRecord.c:311-312`), which C raises on top of
                         // (and is subsumed by) the put's INVALID.
@@ -5602,7 +5659,7 @@ impl PvDatabase {
         // is NOT processed. `parse_output_link_v2` applies that NPP default
         // (the dfanout arm open-codes the same downgrade). LNKn may be a local
         // DB link or an external CA or `{pva:…}` link — C `dbPutLink` routes
-        // both through the link set's `putValue` (dbLink.c:434-448). Only a
+        // both through the link set's `putValue` (dbLink.c:432-446). Only a
         // real LNK does anything; a constant LNK is a no-op.
         if lnk_real {
             let (src_putf, src_notify) = {
@@ -5611,7 +5668,7 @@ impl PvDatabase {
             };
             // Through the put owner: a failed LNKn `dbPutLink` raises the seq
             // record's LINK_ALARM/INVALID from inside the put (C
-            // `dbLink.c:444-446`). seq's `process()` returns 0.
+            // `dbLink.c:442-444`). seq's `process()` returns 0.
             let _ = self.write_out_link_value(
                 rec,
                 Arc::clone(&grp.lnk),
@@ -5730,8 +5787,8 @@ impl PvDatabase {
     /// `S_db_notFound` when no such record exists in this IOC
     /// (`dbDbLink.c:94-96`). Execution therefore falls through to
     /// `dbCaAddLink` (`dbLink.c:128`) and the link becomes a CA link. (Line
-    /// numbers in this paragraph are the `R7.0.10` pin; this machine's
-    /// checkout `R7.0.10-146-g8f5015b66` replaces that call with
+    /// numbers in this paragraph are the `R7.0.10` pin; `ef4829829`
+    /// replaces that call with
     /// `dbCaAddLinkCallbackOpt` at `:130` for the unreleased iocInit
     /// connection-wait — see `PvDatabase::external_link_targets`.)
     /// A link that already carries `CA`/`CP`/`CPP` skips
@@ -5780,7 +5837,7 @@ impl PvDatabase {
     }
 
     /// [`Self::db_init_link_locality`]'s rule, `None` when the link stays as
-    /// parsed. Also C `dbAddLink` (`dbLink.c:146-191`) for a runtime put of
+    /// parsed. Also C `dbAddLink` (`dbLink.c:145-190`) for a runtime put of
     /// a link field ([`PreparedLink::relink`](crate::server::record::PreparedLink::relink)),
     /// which decides locality the same way and sets `pvlOptFWD` silently.
     pub(crate) fn relink(
@@ -5818,7 +5875,7 @@ impl PvDatabase {
 
     /// Why `dbDbInitLink`/`dbDbAddLink`'s `dbChannelCreate` refuses a local
     /// DB link's filter chain, sending it on to `dbCaAddLink`
-    /// (`dbDbLink.c:89-102`, `dbLink.c:118-130`).
+    /// (`dbDbLink.c:89-102`, `dbLink.c:118-128`).
     fn db_link_filter_refusal(
         db: &crate::server::record::DbLink,
     ) -> Option<crate::server::database::filters::ChannelCreateError> {
@@ -5828,7 +5885,7 @@ impl PvDatabase {
             .map(crate::server::database::filters::ChannelCreateError::Filter)
     }
 
-    /// C `dbAddLink` (`dbLink.c:146-191`) for a link put: [`Self::relink`],
+    /// C `dbAddLink` (`dbLink.c:145-190`) for a link put: [`Self::relink`],
     /// and a local forward that stays as parsed bound ([`Self::bind_forward`]).
     /// An external one gets its handle from the put's open
     /// ([`Self::open_put_link`]).
@@ -5848,7 +5905,7 @@ impl PvDatabase {
     /// a dispatch only runs it. The one writer of a
     /// [`ForwardSlot`](crate::server::record::ForwardSlot), called only for a
     /// link its lset just opened ([`Self::bind_opened`]): one it opens with no
-    /// lset is `Removed` and forwards nothing (`dbLink.c:479`).
+    /// lset is `Removed` and forwards nothing (`dbLink.c:477`).
     fn bind_external_forward(&self, parsed: &crate::server::record::ParsedLink) {
         use crate::server::record::ParsedLink;
         let (key, slot) = match parsed {
@@ -5903,7 +5960,7 @@ impl PvDatabase {
 
     /// C `dbInitLink` for `rec`'s forward links: a DB link naming a local
     /// record is bound to it, any other is the CA link `dbDbInitLink`'s
-    /// failure falls through to (`dbLink.c:118-130`). After it no forward is
+    /// failure falls through to (`dbLink.c:118-128`). After it no forward is
     /// left a DB link without a target. A record added after `iocInit` runs
     /// it for its own links only; a link already made CA stays CA and
     /// reaches a later record through CA, as C's would. An external link is
@@ -5974,7 +6031,7 @@ impl PvDatabase {
     /// be initialised. Only a genuine `Db` → `Ca` conversion is written back,
     /// so a stored link that legitimately differs from its raw text is left
     /// alone. A CA forward link that will never forward is warned here, in
-    /// field order, as `dbInitLink` does (`dbLink.c:137-142`); the runtime
+    /// field order, as `dbInitLink` does (`dbLink.c:135-140`); the runtime
     /// `dbAddLink` sets the flag silently.
     ///
     /// Returns the number of links converted.
@@ -6799,7 +6856,7 @@ mod nonlocal_db_link_write_tests {
         assert_eq!(inst.common.namsg, "Disconn");
     }
 
-    /// C `dbAddLink` opens a link put at runtime (`dbLink.c:146-191`): a
+    /// C `dbAddLink` opens a link put at runtime (`dbLink.c:145-190`): a
     /// `pva` FLNK written after the lset registered and after iocInit is
     /// bound by the put itself and dispatches on the next process.
     #[epics_macros_rs::epics_test]
@@ -6841,7 +6898,7 @@ mod nonlocal_db_link_write_tests {
 
     /// A forward whose slot no lset bound does nothing: with no `pva` lset
     /// registered nothing opens `{pva:"TARGET"}`, and C `dbScanFwdLink` skips a
-    /// link with no `lset` (`dbLink.c:475-481`) without an alarm.
+    /// link with no `lset` (`dbLink.c:473-479`) without an alarm.
     #[epics_macros_rs::epics_test]
     async fn unbound_external_forward_link_is_a_silent_no_op() {
         let db = PvDatabase::new();
@@ -7106,7 +7163,7 @@ mod nonlocal_db_link_read_tests {
 }
 
 /// C's link-side metadata fetch — `dbGetGraphicLimits` & siblings
-/// (`dbLink.c:344-393`) — one case per boundary the C code distinguishes,
+/// (`dbLink.c:342-391`) — one case per boundary the C code distinguishes,
 /// not one per narrative.
 #[cfg(test)]
 mod link_metadata_tests {
@@ -7122,7 +7179,7 @@ mod link_metadata_tests {
     /// `dbConst_lset` leaves all five metadata slots NULL
     /// (`dbConstLink.c:234-248`), so `dbGetGraphicLimits`'s
     /// `!plset->getGraphicLimits` test returns `S_db_noLSET` and writes
-    /// NOTHING (`dbLink.c:358-359`).
+    /// NOTHING (`dbLink.c:356-357`).
     ///
     /// This is the case that decides the oracle's `field(INPA,"5")` records:
     /// C's answer is neither a propagated limit nor a DBF-type-range default.
@@ -7852,8 +7909,14 @@ mod db_link_addr_tests {
             let at = db.db_link_addr(link).expect("a local target");
             for read_as in requests {
                 let held = db.lock_record(&link.target().record);
-                let (value, alarm) =
-                    db.read_db_link_as_at(held.set(), &parsed, &at, read_as, super::ReadDest::None);
+                let (value, alarm) = db.read_db_link_as_at(
+                    held.set(),
+                    None,
+                    &parsed,
+                    &at,
+                    read_as,
+                    super::ReadDest::None,
+                );
                 let value = value.ok();
                 let (fetch, general_alarm, _) = db.read_link_value_as_with_alarm(
                     None,
@@ -7937,8 +8000,14 @@ mod db_link_addr_tests {
             };
             let at = db.db_link_addr(link).expect("a local target");
             let held = db.lock_record(&link.target().record);
-            let (value, alarm) =
-                db.read_db_link_as_at(held.set(), &parsed, &at, read_as, super::ReadDest::None);
+            let (value, alarm) = db.read_db_link_as_at(
+                held.set(),
+                None,
+                &parsed,
+                &at,
+                read_as,
+                super::ReadDest::None,
+            );
             assert_eq!(value.ok(), expect, "{text} as {read_as:?}");
             assert_eq!(alarm.is_some(), expect.is_some(), "{text} as {read_as:?}");
         }
@@ -8039,7 +8108,7 @@ impl CpEdge {
 #[derive(Debug)]
 pub(crate) enum ExternalPutRefusal {
     /// The link is down or read-only: C `dbCaPutLinkCallback`'s silent `-1`
-    /// (`db/dbCa.c:558-560`). The record's LINK alarm is the whole report.
+    /// (`db/dbCa.c:529-532`). The record's LINK alarm is the whole report.
     NotConnected,
     /// No link set of this scheme can carry the write, a state C cannot
     /// reach. Copy-only, as every gate refusal: a scan cycle asks the gate.
@@ -8071,7 +8140,7 @@ impl std::fmt::Display for ExternalPutRefusal {
         match self {
             Self::NotConnected => f.write_str(
                 "not connected, or connected without write access \
-                 (db/dbCa.c:558-560 (dbCaPutLinkCallback))",
+                 (db/dbCa.c:529-532 (dbCaPutLinkCallback))",
             ),
             Self::NoLinkSet(scheme) => write!(f, "no '{scheme}' link set registered"),
             Self::NoReactor => f.write_str(

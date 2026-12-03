@@ -1,6 +1,6 @@
 //! Whole `CA_PROTO_ERROR` frames, pinned from softIoc R7.0.10.1 (8f5015b66)
 //! answering the same raw frames on [`DB`] with
-//! `EPICS_CA_MAX_ARRAY_BYTES=1000000`. `send_err` (`camessage.c:142-255`)
+//! `EPICS_CA_MAX_ARRAY_BYTES=1000000`. `send_err` (`camessage.c:139-245`)
 //! echoes the request header and appends the context string with its NUL,
 //! padded to 8; the error's `m_cid` is the channel's cid for a channel
 //! request that names a live channel and `0xffffffff` otherwise.
@@ -211,7 +211,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f).await.unwrap()
 }
 
-/// `bad_tcp_cmd_action` (`camessage.c:343-357`).
+/// `bad_tcp_cmd_action` (`camessage.c:337-352`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn an_illegal_command_names_the_damaged_request() {
@@ -235,7 +235,7 @@ async fn an_illegal_command_names_the_damaged_request() {
 }
 
 /// softIoc's one VERSION is the greeting `create_tcp_client` sends
-/// (`caservertask.c:1525`); `tcp_version_action` (`camessage.c:362`) answers
+/// (`caservertask.c:1525`); `tcp_version_action` (`camessage.c:357`) answers
 /// a VERSION with nothing, so after a VERSION and an ECHO, twice, these
 /// three headers are all softIoc sends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -264,7 +264,7 @@ async fn a_client_version_draws_no_reply() {
     );
 }
 
-/// `tcp_version_action` (`camessage.c:369-373`) takes an extended VERSION's
+/// `tcp_version_action` (`camessage.c:364-368`) takes an extended VERSION's
 /// version from its annex `m_count`, all 32 bits (`server.h:100`): softIoc
 /// keeps the circuit for an annex of 13, 0x10000 and 0x10003 and closes it
 /// for 3, whatever the 16-bit `m_count` says.
@@ -304,7 +304,7 @@ fn counted(cmmd: u16, dt: u16, count: u32, annex: bool, p1: u32, p2: u32, body: 
 }
 
 /// READ_SYNC, search-fail and CLEAR_CHANNEL echo the request's `msg.m_count`,
-/// which an extended request carries in its annex (`camessage.c:2464-2471`),
+/// which an extended request carries in its annex (`camessage.c:2410-2417`),
 /// through `cas_copy_in_header`, extended once it reaches 0xffff
 /// (`caserverio.c:302-316`). softIoc's frames for each request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -362,13 +362,18 @@ async fn a_header_echo_carries_the_request_s_count() {
 
 /// A count of 0xffff needs the extended form, which a pre-V49 client cannot
 /// take (`caserverio.c:266-269`). softIoc ends the circuit for READ_SYNC and
-/// CLEAR_CHANNEL (`camessage.c:2114-2116`, `:1969-1971`), and logs a search
-/// fail reply it cannot send and keeps the circuit (`:2135-2139`).
+/// CLEAR_CHANNEL (`camessage.c:2060-2062`, `:1915-1917`), and logs a search
+/// fail reply it cannot send and keeps the circuit (`:2081-2085`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_pre_v49_client_draws_no_0xffff_echo() {
     const LOST: &str =
         "../rsrv/camessage.c at 2138: should always get sufficient space for search fail reply?\n";
+
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let port = server().await;
     let (closed, search) = blocking(move || {
         // Each circuit opens a channel first, which also reads past the
@@ -424,15 +429,16 @@ async fn a_pre_v49_client_draws_no_0xffff_echo() {
 }
 
 /// The same refusal for an ECHO sends nothing and keeps the circuit
-/// (`camessage.c:416-424`); for the EVENT_CANCEL echo of a subscription's
-/// count it ends the circuit (`:2089-2095`). softIoc on a CA_V48 client.
+/// (`camessage.c:411-419`); for the EVENT_CANCEL echo of a subscription's
+/// count it ends the circuit (`:2035-2041`). softIoc on a CA_V48 client.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_pre_v49_0xffff_echo_is_dropped_and_its_cancel_closes() {
     const WC_DB: &str = "record(waveform,\"WC\"){ field(FTVL,\"CHAR\") field(NELM,\"70000\") }\n";
     const DBR_CHAR: u16 = 4;
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "1000000") };
+    if own_process::rerun_with_env(&[("EPICS_CA_MAX_ARRAY_BYTES", "1000000")]) {
+        return;
+    }
     let port = serve_db(CaServer::builder(), WC_DB).await;
     let (echo, cancel) = blocking(move || {
         let mut c = Client::connect(port, 8);
@@ -449,7 +455,7 @@ async fn a_pre_v49_0xffff_echo_is_dropped_and_its_cancel_closes() {
         add.extend(5u16.to_be_bytes());
         add.extend([0u8; 2]);
         c.send(&add);
-        // The first update draws the same refusal (`camessage.c:519-528`).
+        // The first update draws the same refusal (`camessage.c:515-524`).
         let update = c.error()[12..16].to_vec();
         let peer = c.sock.local_addr().unwrap();
         let mut rest = Vec::new();
@@ -468,7 +474,7 @@ async fn a_pre_v49_0xffff_echo_is_dropped_and_its_cancel_closes() {
     );
 }
 
-/// `logBadIdWithFileAndLineno` (`camessage.c:312-325`): `__FILE__` as the
+/// `logBadIdWithFileAndLineno` (`camessage.c:307-320`): `__FILE__` as the
 /// rsrv build spells it and the line of each `logBadId` call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
@@ -517,7 +523,7 @@ async fn a_bad_resource_id_names_the_logbadid_site() {
     assert_eq!(got, want);
 }
 
-/// `event_cancel_reply` (`camessage.c:2070-2074`): `RECORD_NAME`, not the
+/// `event_cancel_reply` (`camessage.c:2016-2020`): `RECORD_NAME`, not the
 /// channel name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
@@ -536,7 +542,7 @@ async fn cancelling_an_unknown_subscription_names_the_record() {
 
 /// softIoc takes a second EVENT_ADD with a sub_id already in use: both get
 /// their initial update and no error is sent. `event_add_action`
-/// (`camessage.c:1812-1906`) has no duplicate check.
+/// (`camessage.c:1762-1866`) has no duplicate check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_duplicate_sub_id_is_installed_as_softioc_does() {
@@ -563,7 +569,7 @@ async fn a_duplicate_sub_id_is_installed_as_softioc_does() {
     assert_eq!(replies, [reply.clone(), reply]);
 }
 
-/// `event_cancel_reply` (`camessage.c:2057-2063`) takes the first install of a
+/// `event_cancel_reply` (`camessage.c:2003-2009`) takes the first install of a
 /// duplicated sub_id. softIoc, after two EVENT_ADDs with sub 9 on `LO`: the
 /// first EVENT_CANCEL is confirmed, a write of 5 draws one update, the second
 /// is confirmed, and the third draws ECA_BADMONID.
@@ -612,15 +618,16 @@ async fn each_cancel_of_a_duplicate_sub_id_takes_one_install() {
     );
 }
 
-/// `read_reply` (`camessage.c:519-528`) for a subscription, and through it a
-/// READ_NOTIFY, and `read_action` (`camessage.c:632-638`) for a READ, on a
+/// `read_reply` (`camessage.c:515-524`) for a subscription, and through it a
+/// READ_NOTIFY, and `read_action` (`camessage.c:625-631`) for a READ, on a
 /// CA_V48 client: `cas_copy_in_header` refuses a payload past 0xffff with
 /// `ECA_16KARRAYCLIENT`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_16k_refusal_names_the_pv_and_the_sizes() {
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "1000000") };
+    if own_process::rerun_with_env(&[("EPICS_CA_MAX_ARRAY_BYTES", "1000000")]) {
+        return;
+    }
     let port = server().await;
     let got = blocking(move || {
         let requests: [fn(u32) -> Vec<u8>; 3] = [
@@ -659,14 +666,15 @@ async fn a_16k_refusal_names_the_pv_and_the_sizes() {
 }
 
 /// `read_reply` sizes an autosize request at the field's `no_elements` before
-/// `cas_copy_in_header` (`camessage.c:509-518`), so a CA_V48 client is refused
+/// `cas_copy_in_header` (`camessage.c:504-513`), so a CA_V48 client is refused
 /// for the whole array rather than sent an empty update or reply. softIoc
 /// answers an EVENT_ADD and a READ_NOTIFY of count 0 on `WF` with these.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_zero_count_subscription_is_refused_for_the_whole_array() {
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "1000000") };
+    if own_process::rerun_with_env(&[("EPICS_CA_MAX_ARRAY_BYTES", "1000000")]) {
+        return;
+    }
     let port = server().await;
     let got = blocking(move || {
         let requests: [fn(u32) -> Vec<u8>; 2] = [
@@ -703,15 +711,16 @@ async fn a_zero_count_subscription_is_refused_for_the_whole_array() {
 }
 
 /// `read_action` and `read_reply` refuse the header before they check access
-/// (`camessage.c:629-645`, `:516-535`). softIoc with an ACF granting nobody
+/// (`camessage.c:622-637`, `:511-530`). softIoc with an ACF granting nobody
 /// read answers these on `WF` to a CA_V48 client, not ECA_NORDACCESS.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_16k_refusal_precedes_the_access_check() {
     const ACF: &str =
         "UAG(nobody) { nosuchuser }\nASG(DEFAULT) {\n RULE(1, READ) { UAG(nobody) }\n}\n";
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "1000000") };
+    if own_process::rerun_with_env(&[("EPICS_CA_MAX_ARRAY_BYTES", "1000000")]) {
+        return;
+    }
     let acf = epics_base_rs::server::access_security::parse_acf(ACF).expect("acf");
     let port = serve(CaServer::builder().acf(acf)).await;
     let got = blocking(move || {
@@ -753,13 +762,14 @@ async fn a_16k_refusal_precedes_the_access_check() {
 }
 
 /// `send_err` stamps `pciu->cid`, the client's id, never the sid, on every
-/// refusal (`camessage.c:162-185`). softIoc with `LO` on cid 5 and `WF` on
+/// refusal (`camessage.c:155-169`). softIoc with `LO` on cid 5 and `WF` on
 /// cid 3 answers these four on `WF` with cid 3.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_16k_refusal_carries_the_client_cid() {
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "1000000") };
+    if own_process::rerun_with_env(&[("EPICS_CA_MAX_ARRAY_BYTES", "1000000")]) {
+        return;
+    }
     let port = server().await;
     let got = blocking(move || {
         let requests: [fn(u32) -> Vec<u8>; 4] = [
@@ -802,17 +812,18 @@ async fn a_16k_refusal_carries_the_client_cid() {
 }
 
 /// The receive gate's refusals go through `send_err` too, so a channel
-/// request naming a live channel carries its cid (`camessage.c:162-178`).
+/// request naming a live channel carries its cid (`camessage.c:155-169`).
 /// softIoc with `EPICS_CA_AUTO_ARRAY_BYTES=NO`, `LO` on cid 5: a declared
 /// body past the ceiling for each of the six channel commands, then a
 /// misaligned WRITE_NOTIFY, all answered with cid 5.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_gate_refusal_carries_the_client_cid() {
-    // SAFETY: before the server reads them, in a test of its own.
-    unsafe {
-        std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "1000000");
-        std::env::set_var("EPICS_CA_AUTO_ARRAY_BYTES", "NO");
+    if own_process::rerun_with_env(&[
+        ("EPICS_CA_MAX_ARRAY_BYTES", "1000000"),
+        ("EPICS_CA_AUTO_ARRAY_BYTES", "NO"),
+    ]) {
+        return;
     }
     let port = server().await;
     let commands = [
@@ -872,12 +883,13 @@ async fn a_gate_refusal_carries_the_client_cid() {
 }
 
 /// `EPICS_CAS_MAX_CHANNELS` refuses where `claim_ciu_action` refuses a
-/// channel it could not allocate (`camessage.c:1260-1268`): `RECORD_NAME`.
+/// channel it could not allocate (`camessage.c:1229-1237`): `RECORD_NAME`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn the_channel_limit_names_the_record() {
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CAS_MAX_CHANNELS", "1") };
+    if own_process::rerun_with_env(&[("EPICS_CAS_MAX_CHANNELS", "1")]) {
+        return;
+    }
     let port = server().await;
     let got = blocking(move || {
         let mut c = Client::connect(port, 13);
@@ -893,13 +905,14 @@ async fn the_channel_limit_names_the_record() {
 }
 
 /// `EPICS_CAS_MAX_SUBS_PER_CHAN` refuses where `event_add_action` refuses a
-/// subscription block it could not allocate (`camessage.c:1840-1851`):
+/// subscription block it could not allocate (`camessage.c:1790-1801`):
 /// `RECORD_NAME`, then `RSRV_ERROR`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn the_per_channel_subscription_cap_names_the_record() {
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CAS_MAX_SUBS_PER_CHAN", "1") };
+    if own_process::rerun_with_env(&[("EPICS_CAS_MAX_SUBS_PER_CHAN", "1")]) {
+        return;
+    }
     let port = server().await;
     let (sid, got) = blocking(move || {
         let mut c = Client::connect(port, 13);
@@ -919,14 +932,15 @@ async fn the_per_channel_subscription_cap_names_the_record() {
 }
 
 /// `EPICS_CAS_MAX_SUBSCRIBERS_PER_PV` (at least 8) refuses where
-/// `db_add_event` fails in `event_add_action` (`camessage.c:1868-1877`), on a
+/// `db_add_event` fails in `event_add_action` (`camessage.c:1814-1823`), on a
 /// record field and on a builder PV, which C has no counterpart for, then
 /// `RSRV_ERROR`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn the_per_pv_subscriber_cap_names_the_failed_install() {
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CAS_MAX_SUBSCRIBERS_PER_PV", "8") };
+    if own_process::rerun_with_env(&[("EPICS_CAS_MAX_SUBSCRIBERS_PER_PV", "8")]) {
+        return;
+    }
     let port = server().await;
     let got = blocking(move || {
         ["LO.DESC", "SP"].map(|pv| {
@@ -954,12 +968,16 @@ async fn the_per_pv_subscriber_cap_names_the_failed_install() {
 }
 
 /// `claim_ciu_action`, `search_reply_udp` and `search_reply_tcp`
-/// (`camessage.c:1235`, `:2210`, `:2297`) each `log_header` a name of
+/// (`camessage.c:1204`, `:2159`, `:2246`) each `log_header` a name of
 /// `m_postsize <= 1` and keep going. softIoc prints these for a UDP SEARCH,
 /// then a TCP SEARCH and a CREATE_CHAN, all with an empty payload.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn an_empty_pv_name_is_logged_at_each_refusal() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let server = CaServer::builder()
         .port(0)
         .db_string(DB, &Default::default())
@@ -1019,13 +1037,14 @@ async fn an_empty_pv_name_is_logged_at_each_refusal() {
 
 /// Every errlog line `f` produces, in order.
 fn errlog_lines(f: impl FnOnce()) -> Vec<String> {
+    own_process::assert_alone("an errlog capture");
     let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
     f();
     errlog.finish()
 }
 
 /// `putNotifyErrorReply` cannot frame a count of 0xffff for a pre-V49
-/// client, so it sends nothing and logs (`camessage.c:1525-1529`). softIoc
+/// client, so it sends nothing and logs (`camessage.c:1494-1498`). softIoc
 /// with `WR` in a read-only ASG prints this line and keeps the circuit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
@@ -1036,8 +1055,9 @@ async fn an_unframeable_put_notify_error_reply_is_logged_not_sent() {
     const ACF: &str =
         "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\nASG(RO) {\n RULE(1, READ)\n}\n";
     const LOST: &str = "../rsrv/camessage.c at 1528: should always get sufficient space for put notify error reply\n";
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "1000000") };
+    if own_process::rerun_with_env(&[("EPICS_CA_MAX_ARRAY_BYTES", "1000000")]) {
+        return;
+    }
     let acf = epics_base_rs::server::access_security::parse_acf(ACF).expect("acf");
     let port = serve_db(CaServer::builder().acf(acf), WN_DB).await;
     let (denied, denied_lines) = blocking(move || {
@@ -1061,6 +1081,10 @@ async fn an_unframeable_put_notify_error_reply_is_logged_not_sent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_failed_db_install_logs_the_header_and_closes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let port = server().await;
     let (got, lines, peer, sid) = blocking(move || {
         let mut c = Client::connect(port, 13);
@@ -1139,6 +1163,10 @@ fn refusal_lines(peer: std::net::SocketAddr, ctx: &str, req: &[u8], found: bool)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn each_handler_refusal_logs_the_request_header() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     type Case = (Option<&'static str>, fn(u32) -> Vec<u8>, &'static str);
     let cases: [Case; 11] = [
         (
@@ -1249,10 +1277,15 @@ async fn each_handler_refusal_logs_the_request_header() {
 
 /// A payload shorter than `dbr_size_n`, or a scalar string with no NUL, is
 /// `RSRV_ERROR` with no frame and no `log_header` on both opcodes
-/// (`camessage.c:761-771`, `:1692-1702`); softIoc prints only the disconnect.
+/// (`camessage.c:761-771`, `:1692-1702` @8f5015b66); softIoc prints only the
+/// disconnect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_short_put_payload_is_dropped_without_a_log_header() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     type Case = (&'static str, fn(u32) -> Vec<u8>);
     let cases: [Case; 4] = [
         ("WF", |sid| {
@@ -1310,7 +1343,7 @@ async fn a_short_put_payload_is_dropped_without_a_log_header() {
 
 /// A put-callback still busy after C's 60 s `blockSem` wait is cancelled and
 /// answered ECA_PUTCBINPROG for its own ioid, after `log_header` of its saved
-/// request (`camessage.c:1712-1745`). softIoc, `SQ.PROC` with DLY0 65, sends
+/// request (`camessage.c:1668-1701`). softIoc, `SQ.PROC` with DLY0 65, sends
 /// that frame 60 s after the first put and prints these lines, `cid` being
 /// its sid. Runs ~61 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1320,6 +1353,11 @@ async fn a_put_callback_past_the_wait_is_logged_and_answered_putcbinprog() {
         "record(seq,\"SQ\"){ field(DLY0,\"65\") field(DO0,\"1\") field(LNK0,\"SQOUT PP\") }
 record(ao,\"SQOUT\"){}
 ";
+
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let port = serve_db(CaServer::builder(), SQ_DB).await;
     let (first, elapsed, lines, peer, sid) = blocking(move || {
         let mut c = Client::connect(port, 13);
@@ -1373,7 +1411,7 @@ record(ao,\"SQOUT\"){}
 }
 
 /// `read_reply` answers a read-denied monitor's initial update with
-/// `no_read_access_event` (`camessage.c:516-535`, `:473-475`).
+/// `no_read_access_event` (`camessage.c:529-535`, `:468-470`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_read_denied_monitor_gets_nordaccess_not_the_value() {
@@ -1402,13 +1440,14 @@ async fn a_read_denied_monitor_gets_nordaccess_not_the_value() {
 
 /// `cas_copy_in_header` frames with the client's minor as it stands when the
 /// frame is built (`caserverio.c:266-270`), and a VERSION rewrites it
-/// (`camessage.c:369`): softIoc sends a CA_V413 subscriber an extended update,
+/// (`camessage.c:364`): softIoc sends a CA_V413 subscriber an extended update,
 /// and refuses the next post once a VERSION 8 has arrived.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_subscription_update_is_framed_at_the_minor_of_its_post() {
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "1000000") };
+    if own_process::rerun_with_env(&[("EPICS_CA_MAX_ARRAY_BYTES", "1000000")]) {
+        return;
+    }
     let port = server().await;
     let (initial, add, refused) = blocking(move || {
         let mut c = Client::connect(port, 13);
@@ -1435,7 +1474,7 @@ async fn a_subscription_update_is_framed_at_the_minor_of_its_post() {
 }
 
 /// `write_notify_reply` frames the completion at the minor of its completion
-/// (`camessage.c:1438-1449`): softIoc logs a put callback whose chain was
+/// (`camessage.c:1407-1418`): softIoc logs a put callback whose chain was
 /// still running when a VERSION 8 arrived, and sends nothing for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
@@ -1444,8 +1483,9 @@ async fn a_put_callback_completion_is_framed_at_the_minor_of_its_completion() {
         "record(waveform,\"WC\"){ field(FTVL,\"CHAR\") field(NELM,\"70000\") field(FLNK,\"CO\") }
 record(calcout,\"CO\"){ field(CALC,\"1\") field(ODLY,\"0.5\") }
 ";
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "1000000") };
+    if own_process::rerun_with_env(&[("EPICS_CA_MAX_ARRAY_BYTES", "1000000")]) {
+        return;
+    }
     let port = serve_db(CaServer::builder(), WN_DB).await;
     let (after, lines) = blocking(move || {
         let mut c = Client::connect(port, 13);

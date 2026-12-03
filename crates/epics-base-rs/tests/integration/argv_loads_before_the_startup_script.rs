@@ -20,6 +20,9 @@ fn token(p: &std::path::Path) -> String {
 /// The `-d` shape: a queued line runs, and it runs BEFORE the script.
 #[epics_macros_rs::epics_test]
 async fn a_queued_line_runs_before_the_startup_script() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let out = dir.path().join("order.txt");
     let script = dir.path().join("st.cmd");
@@ -48,6 +51,9 @@ async fn a_queued_line_runs_before_the_startup_script() {
 /// the script path does: the caller should not have to re-derive it.
 #[epics_macros_rs::epics_test]
 async fn a_failing_queued_line_stops_the_boot_before_the_script() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let ran = dir.path().join("ran.txt");
     let script = dir.path().join("st.cmd");
@@ -77,6 +83,9 @@ async fn a_failing_queued_line_stops_the_boot_before_the_script() {
 /// being resolved — or rejected — by macLib first.
 #[epics_macros_rs::epics_test]
 async fn a_queued_line_is_not_macro_expanded() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let failure = IocApplication::new()
         .startup_line("dbLoadRecords(\"/nonexistent/$(UNDEFINED_MACRO).db\")")
         .run_phased(|_config| async move { Ok(()) })
@@ -97,6 +106,9 @@ async fn a_queued_line_is_not_macro_expanded() {
 /// the protocol runner receives it, on the script route as on the builder's.
 #[epics_macros_rs::epics_test]
 async fn an_inline_pv_reaches_the_protocol_runner() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let outcome = IocApplication::new()
         .pv("ARGV:INLINE:PV", EpicsValue::Double(2.5))
         .run_outcome(|config| async move {

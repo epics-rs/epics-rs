@@ -85,7 +85,9 @@ use crate::proto::{
 };
 
 use super::beacon_throttle::{BeaconAction, BeaconTracker};
-use super::decode::{PeerRole, SegmentAssembler, decode_search_response, try_parse_frame_role};
+use super::decode::{
+    PeerRole, SearchResponse, SegmentAssembler, decode_search_response, try_parse_frame_role,
+};
 use super::server_conn::{
     accept_connection_validated, answer_connection_validation, heartbeat_timeout,
     read_handshake_init, wait_for_validated,
@@ -1437,8 +1439,9 @@ async fn run_engine(
     // Server-GUID blocklist (pvxs `ignoreServerGUIDs`). Only SEARCH_RESPONSE
     // frames (incl. discovery pongs) with a matching GUID are dropped;
     // BEACONs are not filtered (pvxs onBeacon has no ignore check).
-    // HashSet lookup keeps the steady-state cost negligible.
-    let mut ignore_guids: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+    // HashSet lookup keeps the steady-state cost negligible. The engine is its
+    // only writer; name-server circuits read it to judge their own replies.
+    let ignore_guids: IgnoreGuids = Arc::default();
     // After a `poke()` (fresh server identity discovered) we run one
     // 30-bucket revolution at fast 200 ms cadence so all pending
     // searches retry within 6 s instead of up to 30 s. Counter
@@ -1461,7 +1464,7 @@ async fn run_engine(
     // pvxs `split_addr_into` sort+unique (config.cpp:180-182). See
     // `dedup_name_servers`.
     let name_servers = dedup_name_servers(name_servers);
-    let (ns_response_tx, mut ns_response_rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>(64);
+    let (ns_response_tx, mut ns_response_rx) = mpsc::channel::<NsReply>(64);
     // pvxs `Connection` pokes the search ring when a name server validates
     // (clientconn.cpp:315-317); one slot, since pokes coalesce anyway.
     let (ns_ready_tx, mut ns_ready_rx) = mpsc::channel::<()>(1);
@@ -1494,6 +1497,7 @@ async fn run_engine(
                 user: ns_user.clone(),
                 host: ns_host.clone(),
                 tcp_timeout: ns_tcp_timeout,
+                ignore_guids: Arc::clone(&ignore_guids),
             },
         ));
     }
@@ -1715,7 +1719,7 @@ async fn run_engine(
                     // no side effect on beacon tracking, because beacons
                     // from ignored GUIDs are still reported through
                     // discover(). So we do NOT touch the BeaconTracker here.
-                    ignore_guids = guids.into_iter().collect();
+                    *ignore_guids.write() = guids.into_iter().collect();
                 }
                 Some(SearchCommand::DiscoverPing) => {
                     // Every reachable PVA server replies regardless of
@@ -1743,8 +1747,8 @@ async fn run_engine(
                     while pos < n {
                         let consumed = handle_search_response(
                             &search_buf[pos..n],
-                            &mut pending, &mut by_name, &beacons, &ignore_guids,
-                            &mut subscribers, &mut poke, peer, false,
+                            &mut pending, &mut by_name, &beacons, &ignore_guids.read(),
+                            &mut subscribers, &mut poke, peer,
                         );
                         if consumed == 0 {
                             break;
@@ -1769,8 +1773,8 @@ async fn run_engine(
                     while pos < n {
                         let consumed = handle_search_response(
                             &search_buf_v6[pos..n],
-                            &mut pending, &mut by_name, &beacons, &ignore_guids,
-                            &mut subscribers, &mut poke, peer, false,
+                            &mut pending, &mut by_name, &beacons, &ignore_guids.read(),
+                            &mut subscribers, &mut poke, peer,
                         );
                         if consumed == 0 {
                             break;
@@ -1852,14 +1856,13 @@ async fn run_engine(
             }
 
             ns_rsp = ns_response_rx.recv() => {
-                // SEARCH_RESPONSE received over a TCP name-server connection.
-                // pvxs src/client.cpp:984-995: procSearchReply with istcp=true.
-                // is_tcp=true so the discovery-pong path does not fire here.
-                if let Some((bytes, ns_addr)) = ns_rsp {
+                // pvxs `Connection::handle_SEARCH_RESPONSE` (src/client.cpp:1007-1018):
+                // procSearchReply with istcp=true, so no discovery pong fires here.
+                if let Some(NsReply { resp, version, from }) = ns_rsp {
                     let mut poke = false;
-                    handle_search_response(
-                        &bytes, &mut pending, &mut by_name, &beacons, &ignore_guids,
-                        &mut subscribers, &mut poke, ns_addr, true,
+                    apply_search_response(
+                        resp, version, &mut pending, &mut by_name, &beacons,
+                        &mut subscribers, &mut poke, from, true,
                     );
                 }
             }
@@ -2437,8 +2440,6 @@ fn emit_beacon_action(
 
 /// Returns bytes consumed from `bytes` so the caller can advance to
 /// the next chained message in the same datagram.
-/// `is_tcp`: true when the response arrived on a TCP name-server connection;
-/// enables pvxs procSearchReply port-0 rule (src/client.cpp:828-846).
 #[allow(clippy::too_many_arguments)]
 fn handle_search_response(
     bytes: &[u8],
@@ -2449,7 +2450,6 @@ fn handle_search_response(
     subscribers: &mut Vec<mpsc::UnboundedSender<Discovered>>,
     poke_request: &mut bool,
     peer: SocketAddr,
-    is_tcp: bool,
 ) -> usize {
     // Server-originated UDP — enforce direction bit (pvxs `conn.cpp:160`).
     let Ok(Some((frame, consumed))) = try_parse_frame_role(bytes, PeerRole::Client) else {
@@ -2457,15 +2457,48 @@ fn handle_search_response(
     };
     // A UDP SEARCH_RESPONSE must not be segmented — segment bits are a TCP
     // reassembly feature only, so pvxs drops a segmented UDP datagram
-    // before processing (src/client.cpp:973-982). The same handler also serves
-    // the TCP name-server stream (`is_tcp`), where segmentation is legal,
-    // so the rejection is UDP-only.
-    if !is_tcp && !frame.header.flags.unsegmented() {
+    // before processing (src/client.cpp:973-982).
+    if !frame.header.flags.unsegmented() {
         return consumed;
     }
-    let Ok(resp) = decode_search_response(&frame) else {
-        return consumed;
-    };
+    // An invalid datagram is dropped (src/client.cpp:998-1004), after the ids
+    // read before a cut channel-id list are used; a name-server circuit
+    // decodes its own and is reset instead (`ns_run_once`). An ignored
+    // server's reply is dropped whole (:879-887).
+    if let Ok(resp) = decode_search_response(&frame)
+        && !ignore_guids.contains(&resp.guid)
+    {
+        apply_search_response(
+            resp,
+            frame.header.version,
+            pending,
+            by_name,
+            beacons,
+            subscribers,
+            poke_request,
+            peer,
+            false,
+        );
+    }
+    consumed
+}
+
+/// pvxs `procSearchReply` (src/client.cpp:851-946) on a decoded reply from a
+/// server that is not ignored. `is_tcp`: the reply came over a name-server
+/// circuit, which takes the port-0 rule (:868) and never a discovery pong
+/// (:889).
+#[allow(clippy::too_many_arguments)]
+fn apply_search_response(
+    resp: SearchResponse,
+    peer_version: u8,
+    pending: &mut HashMap<u32, Pending>,
+    by_name: &mut HashMap<String, u32>,
+    beacons: &Arc<BeaconTracker>,
+    subscribers: &mut Vec<mpsc::UnboundedSender<Discovered>>,
+    poke_request: &mut bool,
+    peer: SocketAddr,
+    is_tcp: bool,
+) {
     // pvxs src/client.cpp:889 — when a UDP SEARCH_RESPONSE arrives with
     // found=false and no channel IDs it is a discovery pong: the server
     // acknowledged a DiscoverPing (MustReply SEARCH with zero channels).
@@ -2489,12 +2522,7 @@ fn handle_search_response(
     // other sequence is some other server's SEARCH_RESPONSE, not a reply to
     // our DiscoverPing, and must NOT be promoted to a fake beacon.
     if !resp.found {
-        if !subscribers.is_empty()
-            && !is_tcp
-            && resp.cids.is_empty()
-            && resp.seq == SEARCH_SEQ
-            && !ignore_guids.contains(&resp.guid)
-        {
+        if !subscribers.is_empty() && !is_tcp && resp.count == 0 && resp.seq == SEARCH_SEQ {
             let server = rewrite_loopback(resp.server_addr, peer);
             // pvxs converts the pong into a fake beacon and runs it through
             // onBeacon (src/client.cpp:889-899); the tracker classifies it and
@@ -2507,8 +2535,7 @@ fn handle_search_response(
             // non-zero counter reads as a Change in both directions. Mirrored
             // rather than corrected: the `Discovered` event stream a discoverer
             // sees is observable behaviour, and this is what pvxs produces.
-            let action =
-                beacons.observe(server, &resp.protocol, resp.guid, frame.header.version, 0);
+            let action = beacons.observe(server, &resp.protocol, resp.guid, peer_version, 0);
             let should_poke = emit_beacon_action(
                 action,
                 server,
@@ -2532,7 +2559,7 @@ fn handle_search_response(
                 *poke_request = true;
             }
         }
-        return consumed;
+        return;
     }
     // pvxs `src/client.cpp:872-904` drops any found SEARCH_RESPONSE whose
     // `proto != "tcp"`. The comparison is exact: pvxs's string decoder
@@ -2546,12 +2573,7 @@ fn handle_search_response(
     // offered. The discovery-pong (found=false) path above is the only
     // place an empty/other protocol is tolerated, matching pvxs.
     if resp.protocol != "tcp" {
-        return consumed;
-    }
-    // pvxs procSearchReply (src/client.cpp:857-863) drops responses whose
-    // server GUID is on the blocklist.
-    if ignore_guids.contains(&resp.guid) {
-        return consumed;
+        return;
     }
     for cid in resp.cids {
         let mut server = rewrite_loopback(resp.server_addr, peer);
@@ -2566,7 +2588,7 @@ fn handle_search_response(
             server,
             guid: resp.guid,
             proto: resp.protocol.clone(),
-            peer_version: frame.header.version,
+            peer_version,
         };
         let Some(entry) = pending.get_mut(&cid) else {
             continue;
@@ -2608,7 +2630,6 @@ fn handle_search_response(
             }
         }
     }
-    consumed
 }
 
 /// Returns bytes consumed from `bytes` so the caller can advance to
@@ -2882,12 +2903,17 @@ fn ns_forward_frames(handles: &[NsHandle], frames: &[Vec<u8>]) {
     }
 }
 
+/// pvxs `ignoreServerGUIDs`, shared so a name-server circuit can judge a
+/// reply the way `procSearchReply` does before the engine sees it.
+type IgnoreGuids = Arc<parking_lot::RwLock<HashSet<[u8; 12]>>>;
+
 /// Client identity and TCP timeout for one name-server connection,
 /// grouped so the long-lived connect/handshake task signatures stay readable.
 struct NsConnParams {
     user: epics_base_rs::types::PvString,
     host: epics_base_rs::types::PvString,
     tcp_timeout: Duration,
+    ignore_guids: IgnoreGuids,
 }
 
 /// Long-running task for one EPICS_PVA_NAME_SERVERS entry.
@@ -2908,7 +2934,7 @@ struct NsConnParams {
 async fn ns_task(
     ns_addr: SocketAddr,
     mut search_rx: mpsc::Receiver<Vec<u8>>,
-    response_tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
+    response_tx: mpsc::Sender<NsReply>,
     ready_tx: mpsc::Sender<()>,
     ready: Arc<AtomicBool>,
     queued_bytes: Arc<AtomicUsize>,
@@ -2986,12 +3012,21 @@ async fn ns_write_all<W: AsyncWriteExt + Unpin>(
     }
 }
 
+/// A SEARCH_RESPONSE a name-server circuit decoded, with the circuit's
+/// protocol version and peer.
+#[derive(Debug)]
+struct NsReply {
+    resp: SearchResponse,
+    version: u8,
+    from: SocketAddr,
+}
+
 /// One connection attempt to `ns_addr`: TCP connect → PVA handshake → forward
-/// SEARCH frames and route SEARCH_RESPONSE bytes back to the engine.
+/// SEARCH frames and route decoded SEARCH_RESPONSEs back to the engine.
 async fn ns_run_once(
     ns_addr: SocketAddr,
     search_rx: &mut mpsc::Receiver<Vec<u8>>,
-    response_tx: &mpsc::Sender<(Vec<u8>, SocketAddr)>,
+    response_tx: &mpsc::Sender<NsReply>,
     ready_tx: &mpsc::Sender<()>,
     ready: &AtomicBool,
     queued_bytes: &AtomicUsize,
@@ -3001,6 +3036,7 @@ async fn ns_run_once(
         user,
         host,
         tcp_timeout,
+        ignore_guids,
     } = params;
     let tcp_timeout = *tcp_timeout;
     // The same dial `ServerConn::connect` uses — one seam, two callers. A
@@ -3163,11 +3199,35 @@ async fn ns_run_once(
                         continue;
                     };
                     if frame.header.command == Command::SearchResponse.code() {
-                        let mut frame_bytes =
-                            Vec::with_capacity(PvaHeader::SIZE + frame.payload.len());
-                        frame.header.write_into(&mut frame_bytes);
-                        frame_bytes.extend_from_slice(&frame.payload);
-                        let _ = response_tx.try_send((frame_bytes, ns_addr));
+                        // pvxs `Connection::handle_SEARCH_RESPONSE` (src/client.cpp:1007-1018):
+                        // an ignored server's reply is dropped whole (:879-887),
+                        // and a cut channel-id list resets the circuit after the
+                        // ids before the cut are used.
+                        let fault = match decode_search_response(&frame) {
+                            Ok(resp) if ignore_guids.read().contains(&resp.guid) => None,
+                            Ok(resp) => {
+                                let cut_short = resp.ids_cut_short();
+                                let _ = response_tx.try_send(NsReply {
+                                    resp,
+                                    version: frame.header.version,
+                                    from: ns_addr,
+                                });
+                                cut_short.then(|| {
+                                    PvaError::Decode("channel id list cut short".into())
+                                })
+                            }
+                            Err(e) => Some(e),
+                        };
+                        if let Some(e) = fault {
+                            crate::pvxs_log::log(
+                                crate::pvxs_log::CLIENT_IO,
+                                crate::pvxs_log::Level::Crit,
+                                format_args!(
+                                    "Server {ns_addr} sends invalid SEARCH_RESPONSE.  Disconnecting..."
+                                ),
+                            );
+                            return Err(std::io::Error::other(e));
+                        }
                     } else if frame.header.command == Command::ConnectionValidation.code() {
                         // A name server is an ordinary circuit: pvxs answers
                         // a re-validation on it too (clientconn.cpp:215-288).
@@ -3202,7 +3262,6 @@ mod tests {
     use crate::decode::Frame;
     use crate::proto::HeaderFlags;
     use crate::proto::{ByteOrder, WriteExt, encode_string_into};
-    use serial_test::serial;
 
     // ---- name-server dedup (pvxs split_addr_into sort+unique) ----
     //
@@ -3300,46 +3359,6 @@ mod tests {
         assert!(last.unwrap() > prev, "granted poke must advance last_poke");
     }
 
-    /// RAII guard for the process-global `EPICS_PVA_*` env vars the
-    /// tests below set to pin search behaviour (suppress real broadcast
-    /// fan-out, fix the beacon port). It snapshots each key's prior
-    /// value on construction and restores it on drop — so a panicking
-    /// assertion can never leak a mutated var into a sibling test that
-    /// shares this process.
-    ///
-    /// `nextest` isolates each test in its own process, but `cargo test`
-    /// runs them as threads in one process — there the leak is real,
-    /// which is why every env-mutating test here also carries
-    /// `#[serial(epics_env)]` (the same cross-crate group key used by
-    /// the `auth::tls` and `epics-base-rs` net tests) so no two of them
-    /// mutate the shared environment concurrently. The earlier
-    /// `flavor = "current_thread"` "SAFETY" rationale was wrong: that
-    /// flavor only constrains the test's own async executor, not the
-    /// test harness's cross-test thread parallelism.
-    struct EnvVarGuard {
-        saved: Vec<(&'static str, Option<String>)>,
-    }
-
-    impl EnvVarGuard {
-        /// Snapshot then set each `(key, value)`; restored on drop.
-        fn set(vars: &[(&'static str, &str)]) -> Self {
-            let saved = vars
-                .iter()
-                .map(|(k, _)| (*k, std::env::var(k).ok()))
-                .collect();
-            // SAFETY: only constructed inside `#[serial(epics_env)]`
-            // tests, so no other thread reads or writes these keys
-            // concurrently — the reason `set_var` is `unsafe` in the
-            // 2024 edition.
-            unsafe {
-                for (k, v) in vars {
-                    std::env::set_var(k, v);
-                }
-            }
-            Self { saved }
-        }
-    }
-
     #[cfg(tokio_backend)]
     /// A UDP port no PVA speaker on this host or its LAN is sending to.
     ///
@@ -3365,18 +3384,21 @@ mod tests {
             .port()
     }
 
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            // SAFETY: same serialization guarantee as `set`.
-            unsafe {
-                for (k, prev) in &self.saved {
-                    match prev {
-                        Some(v) => std::env::set_var(k, v),
-                        None => std::env::remove_var(k),
-                    }
-                }
+    /// Step tokio's paused clock 1 ms at a time for the rest of the test.
+    ///
+    /// Under `start_paused` the engine's ticks land on exact virtual instants
+    /// however late the thread runs them, which is what a schedule test
+    /// needs. But auto-advance jumps to the next timer even while a datagram
+    /// waits in the sniffer's socket, so the arrival would be stamped at that
+    /// timer, not at its send; a 1 ms timer caps the jump at 1 ms.
+    #[cfg(tokio_backend)]
+    fn step_the_paused_clock() {
+        tokio::spawn(async {
+            let mut step = tokio::time::interval(Duration::from_millis(1));
+            loop {
+                step.tick().await;
             }
-        }
+        });
     }
 
     #[test]
@@ -3484,7 +3506,6 @@ mod tests {
             &mut subscribers,
             &mut poke,
             peer,
-            false, // UDP
         );
 
         assert!(consumed > 0, "frame must still be consumed/advanced");
@@ -3526,7 +3547,6 @@ mod tests {
             &mut subscribers,
             &mut poke,
             peer,
-            false, // UDP
         );
 
         assert!(consumed > 0, "frame must be consumed");
@@ -3583,7 +3603,6 @@ mod tests {
             &mut subscribers,
             &mut poke,
             peer,
-            false,
         );
 
         assert!(consumed > 0, "frame must still be consumed/advanced");
@@ -3743,7 +3762,6 @@ mod tests {
             &mut subs,
             &mut poke,
             peer,
-            false,
         );
         assert!(
             pending.contains_key(&1),
@@ -3772,7 +3790,6 @@ mod tests {
             &mut subs2,
             &mut poke2,
             peer,
-            false,
         );
         let server = SocketAddr::new(peer.ip(), 5075);
         assert!(
@@ -3813,6 +3830,52 @@ mod tests {
         assert!(
             matches!(rxb.try_recv(), Ok(Discovered::Online { guid, .. }) if guid == IG),
             "ignored-GUID BEACON must still emit Discovered::Online"
+        );
+    }
+
+    /// pvxs `procSearchReply` uses each channel id it reads before a cut id
+    /// list faults the reply (src/client.cpp:905-912).
+    #[test]
+    fn a_cut_udp_id_list_still_resolves_the_ids_before_the_cut() {
+        let (tx, mut rx) = oneshot::channel::<SearchHit>();
+        let mut pending: HashMap<u32, Pending> = HashMap::new();
+        pending.insert(
+            1,
+            Pending {
+                pv_name: "dut".into(),
+                responder: Responder::Single(tx),
+                n_search: 1,
+                bucket: Some(0),
+            },
+        );
+        let mut by_name: HashMap<String, u32> = std::iter::once(("dut".to_string(), 1)).collect();
+        // Ids 1 and 2 declared, the body ending halfway through id 2.
+        let mut frame = crate::server_native::search::build_search_response_proto(
+            [0x42; 12],
+            0,
+            5075,
+            &[1, 2],
+            ByteOrder::Little,
+            "tcp",
+        );
+        frame.truncate(frame.len() - 2);
+        let body_len = (frame.len() - PvaHeader::SIZE) as u32;
+        frame[4..8].copy_from_slice(&body_len.to_le_bytes());
+        let consumed = handle_search_response(
+            &frame,
+            &mut pending,
+            &mut by_name,
+            &BeaconTracker::new(),
+            &HashSet::new(),
+            &mut Vec::new(),
+            &mut false,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 5076),
+        );
+        assert_eq!(consumed, frame.len());
+        assert_eq!(
+            rx.try_recv().map(|hit| hit.server.port()),
+            Ok(5075),
+            "id 1 must resolve"
         );
     }
 
@@ -3870,7 +3933,6 @@ mod tests {
                 &mut subs,
                 &mut poke,
                 peer,
-                false, // UDP
             );
             assert!(consumed > 0, "segmented frame must still be advanced");
             assert!(
@@ -3905,7 +3967,6 @@ mod tests {
             &mut subs,
             &mut poke,
             peer,
-            false,
         );
         assert!(
             !pending.contains_key(&1),
@@ -3976,7 +4037,6 @@ mod tests {
             &mut subs,
             &mut poke,
             peer,
-            false, // UDP
         );
         let hit = rx
             .try_recv()
@@ -4055,7 +4115,6 @@ mod tests {
             &mut subs,
             &mut poke,
             peer,
-            false,
         );
         let hit = rx.try_recv().expect("tcp reply must resolve the channel");
         assert_eq!(
@@ -4085,6 +4144,8 @@ mod tests {
         const G_B: [u8; 12] = [0xB2u8; 12];
         let peer_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 5076);
         let peer_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 5076);
+        // Errlog is the process's: the name picks this test's line out.
+        const PV: &str = "dup_guid_diagnostic";
 
         let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         {
@@ -4100,7 +4161,7 @@ mod tests {
             pending.insert(
                 1,
                 Pending {
-                    pv_name: "dut".into(),
+                    pv_name: PV.into(),
                     responder: Responder::Multi {
                         responder: tx,
                         accumulated: vec![seed],
@@ -4110,8 +4171,7 @@ mod tests {
                     bucket: Some(0),
                 },
             );
-            let mut by_name: HashMap<String, u32> =
-                std::iter::once(("dut".to_string(), 1)).collect();
+            let mut by_name: HashMap<String, u32> = std::iter::once((PV.to_string(), 1)).collect();
             let beacons = BeaconTracker::new();
             let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
             let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
@@ -4134,17 +4194,19 @@ mod tests {
                 &mut subs,
                 &mut poke,
                 peer_b,
-                false,
             );
         }
         let heard: String = errlog
             .finish()
             .iter()
             .filter_map(|m| m.split_once(' ').map(|(_time, line)| line))
+            .filter(|line| line.contains(&format!(" Duplicate PV name {PV} ")))
             .collect();
         assert_eq!(
             heard,
-            "ERR pvxs.client.dup Duplicate PV name dut from 10.0.0.1:5075 and 10.0.0.2:5075\n"
+            format!(
+                "ERR pvxs.client.dup Duplicate PV name {PV} from 10.0.0.1:5075 and 10.0.0.2:5075\n"
+            )
         );
     }
 
@@ -4385,7 +4447,6 @@ mod tests {
                 &mut subs,
                 &mut poke,
                 peer,
-                false,
             );
             assert!(
                 pending.contains_key(&1),
@@ -4408,7 +4469,6 @@ mod tests {
             &mut subs,
             &mut poke,
             peer,
-            false,
         );
         assert!(
             !pending.contains_key(&1),
@@ -4733,7 +4793,6 @@ mod tests {
             &mut subs,
             &mut poke,
             peer,
-            false,
         );
         assert!(poke, "a New discovery-pong identity must signal a poke");
         let p = pending.get(&1).expect("pending search must survive a poke");
@@ -4757,15 +4816,15 @@ mod tests {
     // `SearchUdpSocket` on either backend, and this runs in the exec-backend
     // suite (counted by the file's census marker).
     #[tokio::test(flavor = "current_thread")]
-    #[serial(epics_env)]
     async fn find_all_returns_empty_when_no_responder() {
         // Suppress UDP fan-out — we don't want the engine bound to
-        // 5076 in CI / racing with a real PVA server. The guard
-        // restores the prior values on drop.
-        let _env = EnvVarGuard::set(&[
+        // 5076 in CI / racing with a real PVA server.
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
+        ]) {
+            return;
+        }
 
         let engine = SearchEngine::spawn(&crate::test_reactor(), Vec::new(), Vec::new())
             .await
@@ -4807,8 +4866,7 @@ mod tests {
     // leaves the exec-backend suite and the file's census marker does not
     // vouch for it.
     #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "current_thread")]
-    #[serial(epics_env)]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn reconnect_search_broadcasts_within_one_tick() {
         #[cfg(tokio_backend)]
         use epics_base_rs::net::AsyncUdpV4;
@@ -4816,10 +4874,14 @@ mod tests {
 
         // Suppress real broadcast targets so the only destination
         // is our sniffer below.
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
+        ]) {
+            return;
+        }
+
+        step_the_paused_clock();
 
         // Sniffer on loopback ephemeral. The engine will be told
         // about it via `extra_targets`.
@@ -4847,7 +4909,7 @@ mod tests {
         // extra ~2 s is jitter slack so the test isn't flaky on a
         // loaded CI runner.
         let pv = "TEST:RECONNECT:PV";
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let find_handle = tokio::spawn({
             let engine = engine.clone();
             let pv = pv.to_string();
@@ -4909,15 +4971,17 @@ mod tests {
     // `SearchUdpSocket` on either backend, and this runs in the exec-backend
     // suite (counted by the file's census marker).
     #[tokio::test(flavor = "current_thread")]
-    #[serial(epics_env)]
     async fn reconnect_find_does_not_complete_without_response() {
         // Suppress real broadcast so no actual SEARCH leaves the
         // process to potentially get answered by some other PVA
         // server on the LAN.
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
+        ]) {
+            return;
+        }
+
         let engine = SearchEngine::spawn(&crate::test_reactor(), Vec::new(), Vec::new())
             .await
             .expect("spawn engine");
@@ -4993,21 +5057,29 @@ mod tests {
     // leaves the exec-backend suite and the file's census marker does not
     // vouch for it.
     #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "current_thread")]
-    #[serial(epics_env)]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn hurry_up_kicks_pending_searches_at_fast_tick_cadence() {
         #[cfg(tokio_backend)]
         use epics_base_rs::net::AsyncUdpV4;
         use std::net::Ipv4Addr;
 
-        let beacon_port = quiet_beacon_port().to_string();
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", ""),
-            // See `quiet_beacon_port`: on 5076 a stranger's BEACON can spend
-            // this test's poke before `hurry_up()` asks for it.
-            ("EPICS_PVA_BROADCAST_PORT", &beacon_port),
-        ]);
+        ]) {
+            return;
+        }
+
+        step_the_paused_clock();
+        // See `quiet_beacon_port`: on 5076 a stranger's BEACON can spend
+        // this test's poke before `hurry_up()` asks for it.
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe {
+            own_process::set_in_own_process(
+                "EPICS_PVA_BROADCAST_PORT",
+                quiet_beacon_port().to_string(),
+            )
+        };
         let sniffer = AsyncUdpV4::bind_single(
             Ipv4Addr::LOCALHOST,
             0,
@@ -5053,7 +5125,7 @@ mod tests {
         // resets attempt — the kicked retry should fire on the
         // FAST tick, not the slow 1 s tick.
         engine.hurry_up().await;
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
 
         // Look for the SECOND SEARCH packet for the same PV.
         // Bound at 1 s — much shorter than the slow 1 s tick that
@@ -5102,21 +5174,29 @@ mod tests {
     // leaves the exec-backend suite and the file's census marker does not
     // vouch for it.
     #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "current_thread")]
-    #[serial(epics_env)]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn retry_escalation_pvxs_pattern() {
         #[cfg(tokio_backend)]
         use epics_base_rs::net::AsyncUdpV4;
         use std::net::Ipv4Addr;
 
-        let beacon_port = quiet_beacon_port().to_string();
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", ""),
-            // See `quiet_beacon_port`: on 5076 a stranger's BEACON can put the
-            // engine on the 200 ms cadence and collapse the gaps measured here.
-            ("EPICS_PVA_BROADCAST_PORT", &beacon_port),
-        ]);
+        ]) {
+            return;
+        }
+
+        step_the_paused_clock();
+        // See `quiet_beacon_port`: on 5076 a stranger's BEACON can put the
+        // engine on the 200 ms cadence and collapse the gaps measured here.
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe {
+            own_process::set_in_own_process(
+                "EPICS_PVA_BROADCAST_PORT",
+                quiet_beacon_port().to_string(),
+            )
+        };
         let sniffer = AsyncUdpV4::bind_single(
             Ipv4Addr::LOCALHOST,
             0,
@@ -5134,7 +5214,7 @@ mod tests {
             .expect("spawn");
 
         let pv = "ESCALATION:PVA";
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let _find_handle = tokio::spawn({
             let engine = engine.clone();
             let pv = pv.to_string();
@@ -5185,19 +5265,27 @@ mod tests {
     /// apart.
     // `tokio_backend` for the `AsyncUdpV4` sniffer, as above.
     #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "current_thread")]
-    #[serial(epics_env)]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn initial_search_retries_pvxs_pattern() {
         #[cfg(tokio_backend)]
         use epics_base_rs::net::AsyncUdpV4;
         use std::net::Ipv4Addr;
 
-        let beacon_port = quiet_beacon_port().to_string();
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", ""),
-            ("EPICS_PVA_BROADCAST_PORT", &beacon_port),
-        ]);
+        ]) {
+            return;
+        }
+
+        step_the_paused_clock();
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe {
+            own_process::set_in_own_process(
+                "EPICS_PVA_BROADCAST_PORT",
+                quiet_beacon_port().to_string(),
+            )
+        };
         let sniffer = AsyncUdpV4::bind_single(
             Ipv4Addr::LOCALHOST,
             0,
@@ -5215,7 +5303,7 @@ mod tests {
             .expect("spawn");
 
         let pv = "INITIAL:ESCALATION:PVA";
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let _find_handle = tokio::spawn({
             let engine = engine.clone();
             let pv = pv.to_string();
@@ -5266,19 +5354,27 @@ mod tests {
     /// 30 × 200 ms = 6 s after the poke.
     // `tokio_backend` for the `AsyncUdpV4` sniffer, as above.
     #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "current_thread")]
-    #[serial(epics_env)]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn poked_search_comes_round_one_revolution_after_the_poke() {
         #[cfg(tokio_backend)]
         use epics_base_rs::net::AsyncUdpV4;
         use std::net::Ipv4Addr;
 
-        let beacon_port = quiet_beacon_port().to_string();
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", ""),
-            ("EPICS_PVA_BROADCAST_PORT", &beacon_port),
-        ]);
+        ]) {
+            return;
+        }
+
+        step_the_paused_clock();
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe {
+            own_process::set_in_own_process(
+                "EPICS_PVA_BROADCAST_PORT",
+                quiet_beacon_port().to_string(),
+            )
+        };
         let sniffer = AsyncUdpV4::bind_single(
             Ipv4Addr::LOCALHOST,
             0,
@@ -5308,7 +5404,7 @@ mod tests {
                 loop {
                     let (n, _) = sniffer.recv_from(&mut buf).await.expect("recv");
                     if buf[..n].windows(pv.len()).any(|w| w == pv.as_bytes()) {
-                        return std::time::Instant::now();
+                        return tokio::time::Instant::now();
                     }
                 }
             })
@@ -5321,7 +5417,7 @@ mod tests {
         // The initial flush left the search in the current bucket, which the
         // granted poke's immediate tick sends and requeues in place.
         engine.hurry_up().await;
-        let poked_at = std::time::Instant::now();
+        let poked_at = tokio::time::Instant::now();
         let second = next_search(Duration::from_secs(1))
             .await
             .expect("the poked tick must send the search");
@@ -5352,7 +5448,6 @@ mod tests {
     // is covered at the primitive instead, by `search_udp`'s own tests.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial(epics_env)]
     async fn client_search_resolves_over_ipv6() {
         use crate::nt::typed::TypedNT;
         use crate::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
@@ -5360,10 +5455,12 @@ mod tests {
 
         // Suppress NIC broadcast so accidental v4 traffic to a sibling
         // pva-rs server on this host can't resolve the PV name.
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
+        ]) {
+            return;
+        }
 
         let pv = SharedPV::new();
         pv.open(f64::descriptor(), f64::to_pv_field(&2.5)).unwrap();
@@ -5443,16 +5540,17 @@ mod tests {
     // is covered at the primitive instead, by `search_udp`'s own tests.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial(epics_env)]
     async fn v6_search_advertises_v6_socket_port() {
         use std::net::{Ipv6Addr, SocketAddrV6};
 
         // No auto broadcast / no addr-list: the engine sends only to our
         // explicit v6 sniffer target.
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
+        ]) {
+            return;
+        }
 
         // v6 sniffer the engine will broadcast its discover SEARCH to.
         let sniffer = tokio::net::UdpSocket::bind("[::1]:0")
@@ -5520,7 +5618,6 @@ mod tests {
     /// without it the recv arm in `run_engine` never fires for v6 beacons.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial(epics_env)]
     async fn v6_beacon_socket_binds_the_broadcast_port() {
         // Use a unique broadcast port for this test so we don't fight
         // a parallel test or a local pva-rs IOC for the well-known
@@ -5549,21 +5646,23 @@ mod tests {
     // is covered at the primitive instead, by `search_udp`'s own tests.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial(epics_env)]
     async fn v6_beacon_arriving_at_engine_is_observed_by_tracker() {
         use crate::proto::{ByteOrder, Command, PvaHeader, WriteExt};
+
+        // Suppress v4 search destinations so the engine's broadcast
+        // loop has nothing useful to fire.
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+            ("EPICS_PVA_ADDR_LIST", ""),
+        ]) {
+            return;
+        }
 
         // The engine's v6 beacon socket and our sender both target this
         // port.
         let (holder, port) = hold_v6_beacon_port();
-        let port_str = port.to_string();
-        // Suppress v4 search destinations so the engine's broadcast
-        // loop has nothing useful to fire.
-        let _env = EnvVarGuard::set(&[
-            ("EPICS_PVA_BROADCAST_PORT", &port_str),
-            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
-            ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe { own_process::set_in_own_process("EPICS_PVA_BROADCAST_PORT", port.to_string()) };
 
         let engine = SearchEngine::spawn(&crate::test_reactor(), Vec::new(), Vec::new())
             .await
@@ -5844,20 +5943,21 @@ mod tests {
     // backend (stage 3).
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial(epics_env)]
     async fn ns_circuit_echoes_like_an_ordinary_connection() {
         use tokio::net::TcpListener;
+
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+            ("EPICS_PVA_ADDR_LIST", ""),
+            ("EPICS_PVA_CONN_TMO", "2"),
+        ]) {
+            return;
+        }
 
         let ns_listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("mock NS listener bind");
         let ns_addr = ns_listener.local_addr().unwrap();
-
-        let _env = EnvVarGuard::set(&[
-            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
-            ("EPICS_PVA_ADDR_LIST", ""),
-            ("EPICS_PVA_CONN_TMO", "2"),
-        ]);
 
         let (echo_tx, echo_rx) = oneshot::channel();
         let ns_handle =
@@ -5915,7 +6015,7 @@ mod tests {
         let _ns_handle = spawn_mock_name_server(ns_listener, ns_addr);
 
         let (search_tx, search_rx) = mpsc::channel::<Vec<u8>>(64);
-        let (response_tx, mut response_rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>(64);
+        let (response_tx, mut response_rx) = mpsc::channel::<NsReply>(64);
         let (ready_tx, _ready_rx) = mpsc::channel::<()>(1);
         let ready = Arc::new(AtomicBool::new(false));
         let task = tokio::spawn(ns_task(
@@ -5929,6 +6029,7 @@ mod tests {
                 user: Default::default(),
                 host: Default::default(),
                 tcp_timeout: Duration::from_secs(5),
+                ignore_guids: Default::default(),
             },
         ));
 
@@ -5948,11 +6049,10 @@ mod tests {
         // The task must shut down for good, promptly (well under the 10 s
         // reconnect interval a mis-classified shutdown would sleep through).
         let end = tokio::time::timeout(Duration::from_secs(5), response_rx.recv()).await;
-        assert_eq!(
-            end,
-            Ok(None),
+        assert!(
+            matches!(end, Ok(None)),
             "ns_task must drop its response sender by returning; anything else \
-             means it is still looping after the engine dropped the channel"
+             means it is still looping after the engine dropped the channel: {end:?}"
         );
         tokio::time::timeout(Duration::from_secs(2), task)
             .await
@@ -5966,19 +6066,21 @@ mod tests {
     /// more later.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial(epics_env)]
     async fn a_search_skipped_before_the_name_server_validates_is_sent_when_it_does() {
         use tokio::net::TcpListener;
         const HOLD: Duration = Duration::from_millis(1100);
+
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+            ("EPICS_PVA_ADDR_LIST", ""),
+        ]) {
+            return;
+        }
 
         let ns_listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("mock NS listener bind");
         let ns_addr = ns_listener.local_addr().unwrap();
-        let _env = EnvVarGuard::set(&[
-            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
-            ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
         let ns_handle = spawn_mock_name_server_watch(ns_listener, ns_addr, None, HOLD);
         let engine = SearchEngine::spawn_name_servers_only(
             &crate::test_reactor(),
@@ -6020,20 +6122,21 @@ mod tests {
     // vouch for it.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial(epics_env)]
     async fn pva_r4_tcp_nameserver_persistent_peer() {
         use tokio::net::TcpListener;
+
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+            ("EPICS_PVA_ADDR_LIST", ""),
+        ]) {
+            return;
+        }
 
         // Bind mock NS before spawning engine so the port is known.
         let ns_listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("mock NS listener bind");
         let ns_addr = ns_listener.local_addr().unwrap();
-
-        let _env = EnvVarGuard::set(&[
-            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
-            ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
 
         let ns_handle = spawn_mock_name_server(ns_listener, ns_addr);
 
@@ -6091,20 +6194,21 @@ mod tests {
     // vouch for it.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial(epics_env)]
     async fn stage1_name_servers_only_resolves_without_binding_udp() {
         use tokio::net::TcpListener;
+
+        // The stage-1 configuration: no UDP SEARCH destinations whatsoever.
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+            ("EPICS_PVA_ADDR_LIST", ""),
+        ]) {
+            return;
+        }
 
         let ns_listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("mock NS listener bind");
         let ns_addr = ns_listener.local_addr().unwrap();
-
-        // The stage-1 configuration: no UDP SEARCH destinations whatsoever.
-        let _env = EnvVarGuard::set(&[
-            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
-            ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
 
         // Runtime observation, and the reason this is not a tautology: the
         // UDP transport built from the very same environment DOES bind
@@ -6169,20 +6273,21 @@ mod tests {
     // `SearchUdpSocket` on either backend, and this runs in the exec-backend
     // suite (counted by the file's census marker).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial(epics_env)]
     async fn pva_rs_51_tcp_nameserver_selects_ca_with_credentials() {
         use std::io::Cursor as IoCursor;
         use tokio::net::TcpListener;
+
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+            ("EPICS_PVA_ADDR_LIST", ""),
+        ]) {
+            return;
+        }
 
         let ns_listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("mock NS listener bind");
         let ns_addr = ns_listener.local_addr().unwrap();
-
-        let _env = EnvVarGuard::set(&[
-            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
-            ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
 
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
 
@@ -6307,6 +6412,7 @@ mod tests {
             user: "op".into(),
             host: "box".into(),
             tcp_timeout: Duration::from_secs(30),
+            ignore_guids: Default::default(),
         };
         let client = ns_run_once(
             ns_addr,
@@ -6355,7 +6461,19 @@ mod tests {
     /// side finishes first.
     async fn drive_ns_circuit<F, Fut, T>(script: F) -> Result<T, std::io::Result<()>>
     where
-        F: FnOnce(tokio::net::TcpStream, mpsc::Receiver<(Vec<u8>, SocketAddr)>) -> Fut,
+        F: FnOnce(tokio::net::TcpStream, mpsc::Receiver<NsReply>) -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        drive_ns_circuit_ignoring(&[], script).await
+    }
+
+    /// [`drive_ns_circuit`] with the servers `ignored` on the ignore list.
+    async fn drive_ns_circuit_ignoring<F, Fut, T>(
+        ignored: &[[u8; 12]],
+        script: F,
+    ) -> Result<T, std::io::Result<()>>
+    where
+        F: FnOnce(tokio::net::TcpStream, mpsc::Receiver<NsReply>) -> Fut,
         Fut: std::future::Future<Output = T>,
     {
         use crate::client_native::server_conn::tests::{
@@ -6371,6 +6489,7 @@ mod tests {
             user: "op".into(),
             host: "box".into(),
             tcp_timeout: Duration::from_secs(30),
+            ignore_guids: Arc::new(parking_lot::RwLock::new(ignored.iter().copied().collect())),
         };
         let client = ns_run_once(
             ns_addr,
@@ -6398,14 +6517,14 @@ mod tests {
             ready_rx.recv().await.unwrap();
             script(sock, response_rx).await
         };
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
             tokio::select! {
                 r = server => Ok(r),
                 r = client => Err(r),
             }
         })
         .await
-        .expect("neither the name server script nor the circuit finished in 5 s")
+        .expect("neither the name server script nor the circuit finished")
     }
 
     /// `frame` (one whole LE application frame) re-cut into a FIRST and a
@@ -6477,23 +6596,20 @@ mod tests {
 
     /// Segments are reassembled before dispatch (conn.cpp:228-244): a
     /// re-validation is answered, and a SEARCH_RESPONSE reaches the engine
-    /// as one unsegmented frame.
+    /// as one decoded reply.
     // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
     // suite (hand-built test runtime, mock TCP name server).
     #[tokio::test]
     async fn a_name_server_reassembles_segmented_messages() {
         use crate::client_native::server_conn::tests::validation_request;
-        // The circuit forwards the response bytes opaquely.
-        let body: Vec<u8> = (0u8..20).collect();
-        let mut response = Vec::new();
-        PvaHeader::application(
-            true,
+        let response = crate::server_native::search::build_search_response_proto(
+            [0x42; 12],
+            7,
+            5075,
+            &[1, 2],
             ByteOrder::Little,
-            Command::SearchResponse.code(),
-            body.len() as u32,
-        )
-        .write_into(&mut response);
-        response.extend_from_slice(&body);
+            "tcp",
+        );
         let sent = response.clone();
         let (auth, forwarded) = drive_ns_circuit(|mut sock, mut response_rx| async move {
             sock.write_all(&ns_segmented(&validation_request(&["ca"]), 3))
@@ -6504,12 +6620,16 @@ mod tests {
                 .unwrap()
                 .unwrap();
             sock.write_all(&ns_segmented(&sent, 5)).await.unwrap();
-            (auth, response_rx.recv().await.unwrap().0)
+            (auth, response_rx.recv().await.unwrap())
         })
         .await
         .expect("the name-server circuit ended");
         assert_eq!(auth, "ca");
-        assert_eq!(forwarded, response);
+        let NsReply { resp, version, .. } = forwarded;
+        assert_eq!(
+            (resp.guid, resp.seq, resp.found, resp.cids, version),
+            ([0x42; 12], 7, true, vec![1, 2], response[1])
+        );
     }
 
     /// Every fault pvxs answers with a forced disconnect (conn.cpp:157-165,
@@ -6540,6 +6660,95 @@ mod tests {
             .await;
             assert!(matches!(end, Err(Err(_))), "{case}: {end:?}");
         }
+    }
+
+    /// pvxs disconnects a name server whose SEARCH_RESPONSE does not decode
+    /// (client.cpp:1007-1018).
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP name server).
+    #[tokio::test]
+    async fn a_name_server_search_response_that_does_not_decode_closes_the_circuit() {
+        // GUID and sequence only: the server address is cut short.
+        let body = [0u8; 16];
+        let mut response = Vec::new();
+        PvaHeader::application(
+            true,
+            ByteOrder::Little,
+            Command::SearchResponse.code(),
+            body.len() as u32,
+        )
+        .write_into(&mut response);
+        response.extend_from_slice(&body);
+        let end = drive_ns_circuit(|mut sock, _response_rx| async move {
+            sock.write_all(&response).await.unwrap();
+            std::future::pending::<()>().await
+        })
+        .await;
+        assert!(matches!(end, Err(Err(_))), "{end:?}");
+    }
+
+    /// pvxs reads a SEARCH_RESPONSE's channel ids only from a found "tcp"
+    /// reply of a server it does not ignore (src/client.cpp:879-912), so only
+    /// there is a cut id list a fault: the ids before the cut are used, then
+    /// the circuit is reset (:1011-1017).
+    // RTEMS-EXEC-MODEL-ALLOW(1): mock TCP name server on a hand-built test
+    // runtime, as the tests above.
+    #[tokio::test]
+    async fn a_name_server_cut_id_list_is_a_fault_only_where_pvxs_reads_ids() {
+        use crate::client_native::server_conn::tests::validation_request;
+        const IGNORED: [u8; 12] = [0x99; 12];
+        // Ids 1 and 2 declared, the body ending halfway through id 2.
+        let cut = |guid: [u8; 12], found: bool, proto: &str| {
+            let mut frame = crate::server_native::search::build_search_response_proto(
+                guid,
+                7,
+                5075,
+                &[1, 2],
+                ByteOrder::Little,
+                proto,
+            );
+            // found, count, id 1, id 2
+            let found_at = frame.len() - (1 + 2 + 4 + 4);
+            frame[found_at] = u8::from(found);
+            frame.truncate(frame.len() - 2);
+            let body_len = (frame.len() - PvaHeader::SIZE) as u32;
+            frame[4..8].copy_from_slice(&body_len.to_le_bytes());
+            frame
+        };
+        for (case, reply) in [
+            ("not found", cut([0x42; 12], false, "tcp")),
+            ("not tcp", cut([0x42; 12], true, "tls")),
+            ("ignored server", cut(IGNORED, true, "tcp")),
+        ] {
+            let end =
+                drive_ns_circuit_ignoring(&[IGNORED], |mut sock, mut response_rx| async move {
+                    sock.write_all(&reply).await.unwrap();
+                    // Answered only if the circuit reads on past the reply.
+                    sock.write_all(&validation_request(&["ca"])).await.unwrap();
+                    ns_next_validation_reply(&mut sock).await;
+                    response_rx
+                        .try_recv()
+                        .map(|r| r.resp.cids)
+                        .unwrap_or_default()
+                })
+                .await;
+            assert!(
+                matches!(&end, Ok(cids) if cids.is_empty()),
+                "{case}: {end:?}"
+            );
+        }
+
+        let (rx_out, rx_in) = std::sync::mpsc::channel();
+        let reply = cut([0x42; 12], true, "tcp");
+        let end = drive_ns_circuit_ignoring(&[IGNORED], |mut sock, response_rx| async move {
+            rx_out.send(response_rx).unwrap();
+            sock.write_all(&reply).await.unwrap();
+            std::future::pending::<()>().await
+        })
+        .await;
+        assert!(matches!(end, Err(Err(_))), "found tcp: {end:?}");
+        let forwarded = rx_in.recv().unwrap().try_recv().map(|r| r.resp.cids);
+        assert_eq!(forwarded.ok(), Some(vec![1]), "id 1 must reach the engine");
     }
 
     // ---- search_targets: AUTO_ADDR_LIST gating (pvxs expandAddrList) ----
@@ -6719,8 +6928,14 @@ mod tests {
     /// Each `fromEnv` owner logs an invalid port once, at pvxs's level and
     /// logger: WARN on `pvxs.client.setup`, ERR on `pvxs.server.setup`.
     #[test]
-    #[serial(epics_env)]
     fn invalid_ports_log_once_per_from_env() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_BROADCAST_PORT", "0"),
+            ("EPICS_PVA_SERVER_PORT", "[::1"),
+        ]) {
+            return;
+        }
+
         let logged = |f: &dyn Fn()| {
             let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
             f();
@@ -6730,10 +6945,6 @@ mod tests {
                 .filter_map(|m| m.split_once(' ').map(|(_time, line)| line))
                 .collect::<String>()
         };
-        let _env = EnvVarGuard::set(&[
-            ("EPICS_PVA_BROADCAST_PORT", "0"),
-            ("EPICS_PVA_SERVER_PORT", "[::1"),
-        ]);
         let client = logged(&|| {
             let cfg = ClientSearchConfig::from_env();
             assert_eq!((cfg.broadcast_port, cfg.server_port), (5076, 5075));
@@ -6760,13 +6971,15 @@ mod tests {
     /// A client builder reads the environment once, in pvxs `_fromDefs` order
     /// (`config.cpp:552-599`): ports, lists, the bool, then `CONN_TMO`.
     #[test]
-    #[serial(epics_env)]
     fn a_builder_logs_the_client_env_once_in_from_defs_order() {
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_BROADCAST_PORT", "0x"),
             ("EPICS_PVA_AUTO_ADDR_LIST", "maybe"),
             ("EPICS_PVA_CONN_TMO", "abc"),
-        ]);
+        ]) {
+            return;
+        }
+
         let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         let client = crate::client_native::context::PvaClient::builder().build();
         let heard: String = errlog
@@ -6789,15 +7002,17 @@ mod tests {
     /// starts from (pvxs `Config::fromEnv`, `config.cpp`). The address list
     /// is parsed against the configured broadcast port, not 5076.
     #[test]
-    #[serial(epics_env)]
     fn client_search_config_from_env_reads_pva_vars() {
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_BROADCAST_PORT", "5099"),
             ("EPICS_PVA_SERVER_PORT", "5098"),
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", "10.0.0.7 192.168.1.9:5080"),
             ("EPICS_PVA_INTF_ADDR_LIST", "127.0.0.1"),
-        ]);
+        ]) {
+            return;
+        }
+
         let cfg = ClientSearchConfig::from_env();
         assert_eq!(
             cfg.interfaces,
@@ -7213,6 +7428,10 @@ mod tests {
     /// background timer counts the arms.
     #[test]
     fn a_pass_that_moves_no_deadline_arms_no_timer() {
+        // The arm count is the process's background timer's.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (cmd_tx, engine) = idle_engine(|| {});
         let round_trip = || {
             let (responder, rx) = oneshot::channel();

@@ -1,5 +1,5 @@
 //! The `dbCaLink` worker is started by a build's `dbCaLinkInit`
-//! (`iocInit.c:216`, `dbCa.c:339-355`) on every build path, and never by
+//! (`iocInit.c:216`, `dbCa.c:326-342`) on every build path, and never by
 //! record processing: a put staged before it runs waits in the queue, as a
 //! put on C's `workList` waits for `dbCaTask`.
 
@@ -50,6 +50,9 @@ fn worker_up() -> bool {
 /// before any record can stage a put.
 #[epics_macros_rs::epics_test]
 async fn a_fixture_build_starts_the_worker() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     assert!(!worker_up());
     let (_db, _) = IocBuilder::new()
         .db_string(r#"record(ao,"O"){}"#, &HashMap::new())
@@ -65,6 +68,9 @@ async fn a_fixture_build_starts_the_worker() {
 /// then services them.
 #[epics_macros_rs::epics_test]
 async fn an_external_put_starts_no_worker() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let puts = Arc::new(Mutex::new(Vec::new()));
     let db = PvDatabase::new();
     db.register_link_set("ca", Arc::new(Lset(Arc::clone(&puts))))

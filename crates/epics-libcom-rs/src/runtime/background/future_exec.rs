@@ -37,8 +37,8 @@
 //!
 //! | State | Meaning | Who leaves it |
 //! |---|---|---|
-//! | `IDLE` | not queued, not running — waiting for a wake | a waker, or an abort |
-//! | `SCHEDULED` | sitting on a band ring | the worker that pops it |
+//! | `IDLE` | not queued, not running — waiting for a wake | a waker, an abort, or the band's shutdown |
+//! | `SCHEDULED` | sitting on a band ring | the worker that pops it, its entry dropped un-run, or the band's shutdown |
 //! | `RUNNING` | being polled right now | the polling worker |
 //! | `RUNNING_NOTIFIED` | being polled, and a wake landed mid-poll | the polling worker (re-enqueues) |
 //! | `DONE` | terminal | nobody |
@@ -73,12 +73,16 @@
 //!
 //! ## Every handle resolves
 //!
-//! `Shared::finalize` is the single owner of "this task has an outcome", and
-//! it is idempotent. Three paths reach it, covering every way a task can stop
-//! existing: the poll produced `Ready`/cancel/panic; the queued entry was
-//! dropped without ever running (the band shut down under it);
-//! or the task became unreachable — no queue entry and no live waker — and its
-//! `Drop` ran. A [`JoinFuture`] therefore never strands.
+//! A task is always held by what will run or end it, as tokio's owned task
+//! list holds every task: its run-queue entry while `SCHEDULED`, its worker
+//! while `RUNNING`, and from its first park its band's `OwnedTasks`. A task
+//! parked with no waker anywhere is therefore kept until it completes, its
+//! handle aborts it, or the band shuts down. `Task::finish` is the only way
+//! out, run once by whoever claims `DONE`: the poll that produced
+//! `Ready`/cancel/panic or whose park the shut-down band refused, the queued
+//! entry dropped without ever running, or the band's shutdown
+//! (`OwnedTasks::close`). It takes the task off the list and publishes the
+//! outcome. A [`JoinFuture`] therefore never strands.
 //!
 //! ## Panic isolation
 //!
@@ -87,19 +91,20 @@
 //! and loops, with no exception machinery (C has none). A Rust callback *can*
 //! unwind, and an unwind out of the worker closure would tear down the band's
 //! worker thread — breaking that drain-loop invariant. So each poll is run
-//! under [`catch_unwind`]: a panicking task is reported as a panicked
+//! under [`contain`]: a panicking task is reported as a panicked
 //! [`JoinError`] and the worker keeps draining, preserving the C loop's
 //! "one callback never stops the worker" property.
 
 use std::future::Future;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
 use super::callback_executor::{Callback, CallbackHandle, CallbackPriority, Run, TaskEntry};
 use super::delayed_timer::TimerHandle;
+use super::facility::contain;
 use crate::runtime::offload::{OffloadJob, OffloadPool};
 
 /// Default band for a general spawned tail. C routes general deferred work
@@ -120,6 +125,9 @@ const RUNNING: u8 = 2;
 const RUNNING_NOTIFIED: u8 = 3;
 /// Terminal: the outcome has been (or is being) published.
 const DONE: u8 = 4;
+
+/// `Task::list_key` of a task that has never parked.
+const UNLISTED: usize = usize::MAX;
 
 /// Why awaiting a [`JoinFuture`] yielded an error instead of the task output —
 /// the seam-owned mirror of `tokio::task::JoinError`.
@@ -179,6 +187,71 @@ impl std::error::Error for JoinError {}
 trait Schedulable: Send + Sync {
     /// Push the task onto its band ring if it is not already queued or running.
     fn schedule(self: Arc<Self>);
+    /// The band is shutting down: cancel the task, now if it is idle or
+    /// queued, else at the end of the poll in flight.
+    fn shut_down(self: Arc<Self>);
+}
+
+/// The parked tasks of one band — tokio's `OwnedTasks`, for the one state in
+/// which nothing else holds a task. A task is listed at its first park and
+/// stays listed until `Task::finish`; [`close`](Self::close) cancels the tasks
+/// listed when the band shuts down and refuses every later park.
+pub(super) struct OwnedTasks {
+    /// `None` once closed.
+    list: Mutex<Option<Slab>>,
+}
+
+/// A key is used only by its own task's `finish`, once, and a closed list is
+/// discarded whole, so a reused slot can never be reached by a stale key.
+#[derive(Default)]
+struct Slab {
+    tasks: Vec<Option<Arc<dyn Schedulable>>>,
+    free: Vec<usize>,
+}
+
+impl OwnedTasks {
+    pub(super) fn new() -> Self {
+        OwnedTasks {
+            list: Mutex::new(Some(Slab::default())),
+        }
+    }
+
+    /// List `task` and return its key; `None` once the band has shut down.
+    fn bind(&self, task: Arc<dyn Schedulable>) -> Option<usize> {
+        let mut list = self.list.lock().unwrap();
+        let slab = list.as_mut()?;
+        Some(match slab.free.pop() {
+            Some(key) => {
+                slab.tasks[key] = Some(task);
+                key
+            }
+            None => {
+                slab.tasks.push(Some(task));
+                slab.tasks.len() - 1
+            }
+        })
+    }
+
+    fn release(&self, key: usize) {
+        let task = match self.list.lock().unwrap().as_mut() {
+            Some(slab) => {
+                slab.free.push(key);
+                slab.tasks[key].take()
+            }
+            None => None,
+        };
+        drop(task);
+    }
+
+    /// Refuse every later park and cancel every task listed. Called by the
+    /// band's shutdown after it stops taking entries, so a task whose poll is in
+    /// flight is cancelled when that poll's re-enqueue is refused.
+    pub(super) fn close(&self) {
+        let list = self.list.lock().unwrap().take();
+        for task in list.into_iter().flat_map(|slab| slab.tasks).flatten() {
+            task.shut_down();
+        }
+    }
 }
 
 /// Non-generic control block shared by a [`JoinFuture`] and every
@@ -190,38 +263,29 @@ struct Control {
     /// Set once the task has produced its result (completed, cancelled, or
     /// panicked). Backs `is_finished`.
     finished: AtomicBool,
-    /// The task, for waking it so it can observe an abort.
-    ///
-    /// **`Weak` on purpose.** A strong reference here would close the cycle
-    /// task → shared → control → task and leak every task that ends without
-    /// running. `Weak` costs nothing: the task is alive exactly while it can
-    /// still run (a queue entry or a registered waker holds it), and if it is
-    /// *not* alive its `Drop` has already resolved the handle as cancelled — so
-    /// an abort that finds a dead `Weak` still leaves the joiner with
-    /// `is_cancelled()`.
-    task: Mutex<Option<Weak<dyn Schedulable>>>,
+    /// The task, for waking it so it can observe an abort. `None` for a
+    /// blocking closure, which has nothing to wake. `Weak`, or the task would
+    /// own itself through `shared`; whatever holds the task until it ends keeps
+    /// this upgradable, and the schedule of an ended task is a no-op.
+    task: Option<Weak<dyn Schedulable>>,
 }
 
 impl Control {
-    fn new() -> Arc<Self> {
+    fn new(task: Option<Weak<dyn Schedulable>>) -> Arc<Self> {
         Arc::new(Control {
             abort: AtomicBool::new(false),
             finished: AtomicBool::new(false),
-            task: Mutex::new(None),
+            task,
         })
     }
 }
 
 /// Request cancellation on a control block: latch the abort flag, then schedule
 /// the task so it is polled once more and observes the flag at the top of that
-/// poll. A no-op once the task has finished (a `DONE` task ignores schedules)
-/// or once it is gone (its `Drop` already finalized it as cancelled).
+/// poll. A no-op once the task has finished (a `DONE` task ignores schedules).
 fn request_abort(control: &Control) {
     control.abort.store(true, Ordering::Release);
-    // Clone out from under the lock: `schedule` reaches into the callback pool,
-    // and no pool operation may run while a control lock is held.
-    let task = control.task.lock().unwrap().clone();
-    if let Some(task) = task.and_then(|w| w.upgrade()) {
+    if let Some(task) = control.task.as_ref().and_then(Weak::upgrade) {
         task.schedule();
     }
 }
@@ -245,9 +309,9 @@ struct Shared<T> {
 }
 
 impl<T> Shared<T> {
-    fn new() -> Arc<Self> {
+    fn new(task: Option<Weak<dyn Schedulable>>) -> Arc<Self> {
         Arc::new(Shared {
-            control: Control::new(),
+            control: Control::new(task),
             slot: Mutex::new(Slot {
                 result: None,
                 finalized: false,
@@ -294,6 +358,10 @@ struct Task<T> {
     /// Where to push ourselves on wake.
     callbacks: CallbackHandle,
     priority: CallbackPriority,
+    /// The task's key in its band's [`OwnedTasks`] from its first park on,
+    /// `UNLISTED` before. Written by the poller and read by the `DONE`
+    /// claimant, both ordered by `state`.
+    list_key: AtomicUsize,
     /// Test-only: how many times this task has been pushed onto a band ring.
     /// Backs the "a synchronously-completing future never round-trips the
     /// queue" boundary test. Not compiled into a production build.
@@ -305,6 +373,11 @@ impl<T: Send + 'static> Task<T> {
     /// Push this task onto its band ring. The caller must have just claimed the
     /// `SCHEDULED` state, so exactly one ring entry exists per task at a time.
     fn enqueue(self: &Arc<Self>) {
+        self.callbacks.schedule_task(self.priority, self.entry());
+    }
+
+    /// The task's one run-queue entry for the `SCHEDULED` its caller claimed.
+    fn entry(self: &Arc<Self>) -> TaskEntry {
         #[cfg(test)]
         self.enqueues.fetch_add(1, Ordering::Relaxed);
 
@@ -313,8 +386,38 @@ impl<T: Send + 'static> Task<T> {
         // band does with it once shut down — it cancels the task
         // (`cancel_unrun`). It holds no ring slot, so a full ring cannot turn
         // a wake into the silent end of a long-lived task.
-        let entry = TaskEntry::new(Arc::clone(self) as Arc<dyn Run>);
-        self.callbacks.schedule_task(self.priority, entry);
+        TaskEntry::new(Arc::clone(self) as Arc<dyn Run>)
+    }
+
+    /// End the task, for the caller that claimed `DONE` and dropped its
+    /// future: take it off its band's list, then publish `result`.
+    fn finish(&self, result: Result<T, JoinError>) {
+        let key = self.list_key.load(Ordering::Relaxed);
+        if key != UNLISTED {
+            self.callbacks.owned_tasks(self.priority).release(key);
+        }
+        self.shared.finalize(result);
+    }
+
+    /// [`Self::finish`] as cancelled, for a claimant other than the poller,
+    /// which finds the future still stored.
+    fn cancel(&self) {
+        drop(self.future.lock().unwrap().take());
+        self.finish(Err(JoinError::cancelled()));
+    }
+
+    /// List the task the first time it is about to park, when nothing else
+    /// will hold it; `false` when its band has shut down.
+    fn bind(self: &Arc<Self>) -> bool {
+        if self.list_key.load(Ordering::Relaxed) != UNLISTED {
+            return true;
+        }
+        let owner = self.callbacks.owned_tasks(self.priority);
+        let Some(key) = owner.bind(Arc::clone(self) as Arc<dyn Schedulable>) else {
+            return false;
+        };
+        self.list_key.store(key, Ordering::Relaxed);
+        true
     }
 
     /// Poll the task once on the calling worker, then either publish its
@@ -333,6 +436,7 @@ impl<T: Send + 'static> Task<T> {
         let Some(mut fut) = self.future.lock().unwrap().take() else {
             // Already consumed by a terminal path.
             self.state.store(DONE, Ordering::Release);
+            self.finish(Err(JoinError::cancelled()));
             return;
         };
 
@@ -343,7 +447,7 @@ impl<T: Send + 'static> Task<T> {
         if self.shared.control.abort.load(Ordering::Acquire) {
             drop(fut);
             self.state.store(DONE, Ordering::Release);
-            self.shared.finalize(Err(JoinError::cancelled()));
+            self.finish(Err(JoinError::cancelled()));
             return;
         }
 
@@ -351,7 +455,7 @@ impl<T: Send + 'static> Task<T> {
         let waker = Waker::from(Arc::clone(&self));
         // callback.c:210-235 drain-loop invariant: a panicking future must not
         // tear down the band worker.
-        let polled = catch_unwind(AssertUnwindSafe(|| {
+        let polled = contain(AssertUnwindSafe(|| {
             let mut cx = Context::from_waker(&waker);
             fut.as_mut().poll(&mut cx)
         }));
@@ -360,14 +464,23 @@ impl<T: Send + 'static> Task<T> {
             Ok(Poll::Ready(value)) => {
                 drop(fut);
                 self.state.store(DONE, Ordering::Release);
-                self.shared.finalize(Ok(value));
+                self.finish(Ok(value));
             }
             Err(_panic) => {
                 drop(fut);
                 self.state.store(DONE, Ordering::Release);
-                self.shared.finalize(Err(JoinError::panicked()));
+                self.finish(Err(JoinError::panicked()));
             }
             Ok(Poll::Pending) => {
+                // A task a wake has already deferred to this poll re-queues
+                // instead of parking.
+                if self.state.load(Ordering::Acquire) == RUNNING && !self.bind() {
+                    // Its band has shut down and refuses the park.
+                    drop(fut);
+                    self.state.store(DONE, Ordering::Release);
+                    self.finish(Err(JoinError::cancelled()));
+                    return;
+                }
                 // Put the future back BEFORE announcing we are schedulable
                 // again, or the worker that picks us up next could find an
                 // empty slot.
@@ -437,6 +550,36 @@ impl<T: Send + 'static> Schedulable for Task<T> {
             }
         }
     }
+
+    fn shut_down(self: Arc<Self>) {
+        loop {
+            match self.state.load(Ordering::Acquire) {
+                s @ (IDLE | SCHEDULED) => {
+                    if self
+                        .state
+                        .compare_exchange(s, DONE, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        self.cancel();
+                        return;
+                    }
+                }
+                // A poll is in flight. The write defers to it, as a wake's
+                // does, and makes its re-enqueue see the band shut down, so
+                // that refused entry cancels the task.
+                s @ (RUNNING | RUNNING_NOTIFIED) => {
+                    if self
+                        .state
+                        .compare_exchange(s, RUNNING_NOTIFIED, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
 }
 
 impl<T: Send + 'static> Wake for Task<T> {
@@ -449,27 +592,20 @@ impl<T: Send + 'static> Wake for Task<T> {
     }
 }
 
-impl<T> Drop for Task<T> {
-    /// The task became unreachable — no ring entry, no live waker — so nothing
-    /// will ever poll it again. Resolve the joiner rather than strand it.
-    /// A no-op on the normal paths, where `finalize` has already run.
-    fn drop(&mut self) {
-        self.shared.finalize(Err(JoinError::cancelled()));
-    }
-}
-
 impl<T: Send + 'static> Run for Task<T> {
     fn run(self: Arc<Self>) {
         self.poll_once();
     }
 
     fn cancel_unrun(&self) {
-        self.state.store(DONE, Ordering::Release);
-        // Drop the future here rather than leaving it to the task's own
-        // `Drop`, which may not run promptly if a waker still holds a
-        // reference. Its destructors are part of the cancel.
-        let _ = self.future.lock().unwrap().take();
-        self.shared.finalize(Err(JoinError::cancelled()));
+        // A band's shutdown may have ended the task first.
+        if self
+            .state
+            .compare_exchange(SCHEDULED, DONE, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.cancel();
+        }
     }
 }
 
@@ -529,9 +665,9 @@ pub struct AbortHandle {
 
 // `tokio::task::AbortHandle` is `Debug`, and call sites rely on it: pva's
 // `server_native::tcp::AbortOnDrop` is a `#[derive(Debug)]` newtype over
-// whichever handle the seam selected. `Control` holds a `Mutex<Option<Weak<dyn
-// Schedulable>>>` that cannot be derived, so the mirror is written out — the
-// two flags are the whole observable state of the handle.
+// whichever handle the seam selected. `Control` also holds the task's `Weak`,
+// which shows nothing, so the mirror is written out — the two flags are the
+// whole observable state of the handle.
 impl std::fmt::Debug for AbortHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AbortHandle")
@@ -599,11 +735,12 @@ where
     A: FnOnce() -> bool + Send + 'static,
 {
     let (join, task) = new_task(callbacks, priority, fut);
+    // A refused or panicking `admit`, or a timer that drops `fire` unfired,
+    // drops the entry un-run, which cancels the task.
+    let entry = task.entry();
     let fire = move || {
         if admit() {
-            task.enqueue();
-        } else {
-            task.cancel_unrun();
+            task.callbacks.schedule_task(task.priority, entry);
         }
     };
     if delay.is_zero() {
@@ -617,9 +754,8 @@ where
 }
 
 /// [`spawn_future`], also handing back the task itself so a test can inspect
-/// its scheduling. Dropping the extra `Arc` is harmless: the ring entry holds
-/// its own reference (and if the enqueue was rejected, dropping the last
-/// reference is exactly what resolves the handle).
+/// its scheduling. Dropping the extra `Arc` is harmless: its entry, its worker
+/// or its band's [`OwnedTasks`] holds the task until it ends.
 fn spawn_task<F>(
     callbacks: &CallbackHandle,
     priority: CallbackPriority,
@@ -647,18 +783,18 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let shared = Shared::new();
-    let task = Arc::new(Task {
+    let task = Arc::new_cyclic(|task: &Weak<Task<F::Output>>| Task {
         // Claimed immediately: the spawn itself is the first schedule.
         state: AtomicU8::new(SCHEDULED),
         future: Mutex::new(Some(Box::pin(fut))),
-        shared: Arc::clone(&shared),
+        shared: Shared::new(Some(task.clone() as Weak<dyn Schedulable>)),
         callbacks: callbacks.clone(),
         priority,
+        list_key: AtomicUsize::new(UNLISTED),
         #[cfg(test)]
         enqueues: std::sync::atomic::AtomicUsize::new(0),
     });
-    *shared.control.task.lock().unwrap() = Some(Arc::downgrade(&task) as Weak<dyn Schedulable>);
+    let shared = Arc::clone(&task.shared);
     (JoinFuture { shared }, task)
 }
 
@@ -699,7 +835,7 @@ where
     F: FnOnce(OnBand) -> R + Send + 'static,
     R: Send + 'static,
 {
-    let shared = Shared::new();
+    let shared = Shared::new(None);
     let task_shared = Arc::clone(&shared);
     // Same "the pool may drop a callback instead of calling it" hazard as a
     // spawned future's ring entry: resolve the handle either way.
@@ -713,7 +849,7 @@ where
             task_shared.finalize(Err(JoinError::cancelled()));
             return;
         }
-        let outcome = catch_unwind(AssertUnwindSafe(|| f(OnBand(std::marker::PhantomData))));
+        let outcome = contain(AssertUnwindSafe(|| f(OnBand(std::marker::PhantomData))));
         let result = match outcome {
             Ok(value) => Ok(value),
             Err(_panic) => Err(JoinError::panicked()),
@@ -740,7 +876,7 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    let shared = Shared::new();
+    let shared = Shared::new(None);
     let task_shared = Arc::clone(&shared);
     let mut guard = FinalizeOnDrop {
         shared: Some(Arc::clone(&shared)),
@@ -750,7 +886,7 @@ where
         let result = if task_shared.control.abort.load(Ordering::Acquire) {
             Err(JoinError::cancelled())
         } else {
-            catch_unwind(AssertUnwindSafe(f)).map_err(|_panic| JoinError::panicked())
+            contain(AssertUnwindSafe(f)).map_err(|_panic| JoinError::panicked())
         };
         release();
         task_shared.finalize(result);
@@ -810,6 +946,16 @@ mod tests {
     fn jf_reborrow<T>(jf: &JoinFuture<T>) -> JoinFuture<T> {
         JoinFuture {
             shared: Arc::clone(&jf.shared),
+        }
+    }
+
+    /// Wait for `task` to park between polls: a task starts SCHEDULED, so
+    /// IDLE means it has polled and is waiting for a wake.
+    fn parked<T>(task: &Task<T>) {
+        let by = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while task.state.load(Ordering::Acquire) != IDLE {
+            assert!(std::time::Instant::now() < by, "the task never parked");
+            std::thread::yield_now();
         }
     }
 
@@ -934,11 +1080,11 @@ mod tests {
         // no tokio runtime present.
         let pool = CallbackPool::new();
         let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
-        let jf = spawn_future(&pool.handle(), DEFAULT_SPAWN_PRIORITY, async move {
+        let (jf, task) = spawn_task(&pool.handle(), DEFAULT_SPAWN_PRIORITY, async move {
             rx.await.unwrap()
         });
-        // Send from the test thread after the task has already yielded.
-        std::thread::sleep(Duration::from_millis(20));
+        // Send from the test thread once the task has polled rx and parked.
+        parked(&task);
         tx.send(7).unwrap();
         assert_eq!(join(jf).unwrap(), 7);
     }
@@ -1216,14 +1362,10 @@ mod tests {
         // it, so this is what proves `request_abort` schedules.
         let pool = CallbackPool::new();
         let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let (ran_tx, ran_rx) = mpsc::channel();
-        let jf = spawn_future(&pool.handle(), CallbackPriority::Medium, async move {
-            ran_tx.send(()).unwrap();
+        let (jf, task) = spawn_task(&pool.handle(), CallbackPriority::Medium, async move {
             let _ = rx.await;
         });
-        // The task has run at least once and yielded.
-        ran_rx.recv_timeout(T).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        parked(&task);
 
         jf.abort();
         let err = join(jf_reborrow(&jf)).unwrap_err();
@@ -1300,14 +1442,32 @@ mod tests {
     }
 
     #[test]
+    fn abort_during_a_poll_that_parks_with_no_waker_cancels() {
+        // Boundary: the abort lands before the task's first park, when no list
+        // holds it yet, and that park leaves no waker anywhere.
+        let pool = CallbackPool::new();
+        let (in_poll_tx, in_poll_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let jf = spawn_future(&pool.handle(), CallbackPriority::Medium, async move {
+            in_poll_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            std::future::pending::<()>().await;
+        });
+        in_poll_rx.recv_timeout(T).unwrap();
+        jf.abort();
+        go_tx.send(()).unwrap();
+        assert!(join(jf).unwrap_err().is_cancelled());
+    }
+
+    #[test]
     fn abort_handle_cancels_the_task() {
         let pool = CallbackPool::new();
         let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let jf = spawn_future(&pool.handle(), CallbackPriority::Medium, async move {
+        let (jf, task) = spawn_task(&pool.handle(), CallbackPriority::Medium, async move {
             let _ = rx.await;
         });
         let ah = jf.abort_handle();
-        std::thread::sleep(Duration::from_millis(20));
+        parked(&task);
         assert!(!ah.is_finished());
         ah.abort();
         assert!(join(jf).unwrap_err().is_cancelled());
@@ -1501,6 +1661,101 @@ mod tests {
         let handle = pool.handle();
         pool.shutdown();
         let jf = spawn_future(&handle, CallbackPriority::Medium, async { 1u32 });
+        assert!(join(jf).unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn a_task_parked_with_no_waker_lives_until_its_band_shuts_down() {
+        // The marker runs after the poll that parked the task: one worker
+        // serves the band in order.
+        assert_eq!(DEFAULT_THREADS_PER_PRIORITY, 1);
+        let mut pool = CallbackPool::new();
+        let (alive_tx, alive_rx) = tokio::sync::oneshot::channel::<()>();
+        let (polled_tx, polled_rx) = mpsc::channel::<()>();
+        let jf = spawn_future(&pool.handle(), CallbackPriority::Medium, async move {
+            let _alive = alive_tx;
+            polled_tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        polled_rx.recv_timeout(T).unwrap();
+        let (marker_tx, marker_rx) = mpsc::channel();
+        pool.request(
+            CallbackPriority::Medium,
+            Box::new(move || marker_tx.send(()).unwrap()),
+        )
+        .unwrap();
+        #[derive(Debug)]
+        enum Seen {
+            Finished,
+            Marker,
+        }
+        fact_budget::barrier::until(
+            "the parked task ended with its band up",
+            |s| matches!(s, Seen::Finished),
+            |s| matches!(s, Seen::Marker),
+            |remaining| {
+                marker_rx.recv_timeout(remaining).ok()?;
+                Some(if jf.is_finished() {
+                    Seen::Finished
+                } else {
+                    Seen::Marker
+                })
+            },
+        );
+
+        pool.shutdown();
+        assert!(join(jf).unwrap_err().is_cancelled());
+        assert!(
+            alive_rx.blocking_recv().is_err(),
+            "the cancelled task's future was not dropped"
+        );
+    }
+
+    #[test]
+    fn a_first_park_after_its_band_shut_down_cancels_the_task() {
+        // Boundary: the band shuts down while the task's first poll is in
+        // flight, so the task is not listed when the list closes.
+        assert_eq!(DEFAULT_THREADS_PER_PRIORITY, 1);
+        let mut pool = CallbackPool::new();
+        let handle = pool.handle();
+        let (alive_tx, alive_rx) = tokio::sync::oneshot::channel::<()>();
+        let (in_poll_tx, in_poll_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let jf = spawn_future(&handle, CallbackPriority::Medium, async move {
+            let _alive = alive_tx;
+            in_poll_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            std::future::pending::<()>().await;
+        });
+        in_poll_rx.recv_timeout(T).unwrap();
+        let shutdown = std::thread::spawn(move || pool.shutdown());
+        // Only a shut-down band resolves a spawn before its worker is free.
+        while !spawn_future(&handle, CallbackPriority::Medium, async {}).is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        go_tx.send(()).unwrap();
+        assert!(join(jf).unwrap_err().is_cancelled());
+        assert!(
+            alive_rx.blocking_recv().is_err(),
+            "the cancelled task's future was not dropped"
+        );
+        shutdown.join().unwrap();
+    }
+
+    #[test]
+    fn a_delayed_spawn_onto_a_shut_down_timer_resolves_cancelled() {
+        let pool = CallbackPool::new();
+        let timer = DelayedTimer::new(pool.handle());
+        let th = timer.handle();
+        drop(timer);
+        let jf = spawn_future_after(
+            &pool.handle(),
+            &th,
+            CallbackPriority::Medium,
+            Duration::from_secs(1),
+            || true,
+            async { 1u32 },
+        );
         assert!(join(jf).unwrap_err().is_cancelled());
     }
 

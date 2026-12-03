@@ -687,7 +687,7 @@ impl DeviceSupport for Unbound {
                 .as_any_mut()
                 .and_then(|a| a.downcast_mut::<crate::record::MotorRecord>())
         {
-            motor.timing.ntm = false;
+            motor.timing.ntm = 0;
         }
         let name = &self.record;
         match &self.failure {

@@ -81,7 +81,7 @@
 //! would wait behind every request still in the batch, however long one of
 //! them processes. C's event task flushes the client's send buffer itself
 //! once it runs out of labor (`rsrv_extra_labor` and `read_reply`'s
-//! `eventsRemaining`, `camessage.c:525-594,1502-1508`), so a completed
+//! `eventsRemaining`, `camessage.c:520-589,1471-1477`), so a completed
 //! put-callback goes out while the receive task is still busy.
 
 use crate::protocol::CaHeader;

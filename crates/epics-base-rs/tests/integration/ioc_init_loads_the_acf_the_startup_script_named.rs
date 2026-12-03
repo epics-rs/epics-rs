@@ -15,6 +15,9 @@ use epics_base_rs::server::ioc_app::{IocApplication, RunOutcome};
 
 #[epics_macros_rs::epics_test]
 async fn a_startup_script_s_own_acf_is_live_by_the_time_the_server_starts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut acf = tempfile::Builder::new().suffix(".acf").tempfile().unwrap();
     writeln!(
         acf,
@@ -28,7 +31,7 @@ async fn a_startup_script_s_own_acf_is_live_by_the_time_the_server_starts() {
         .startup_line(&format!("asSetFilename(\"{path}\")"))
         .run_outcome(|config| async move {
             assert!(
-                config.acf.load().is_some(),
+                config.db.acf().load_full().is_some(),
                 "iocInit did not read the ACF the startup phase named"
             );
             Ok(())
@@ -38,15 +41,21 @@ async fn a_startup_script_s_own_acf_is_live_by_the_time_the_server_starts() {
     assert_eq!(outcome, RunOutcome::Served);
 }
 
-/// C `asDbLib.c:127`: a first `asInit` with no `asSetFilename` returns 0
+/// C `asDbLib.c:128`: a first `asInit` with no `asSetFilename` returns 0
 /// without a word, so an IOC that never mentions access security still
 /// builds. The boundary that keeps the call above from failing every boot.
 #[epics_macros_rs::epics_test]
 async fn an_ioc_that_names_no_acf_still_builds() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let outcome = IocApplication::new()
         .port(0)
         .run_outcome(|config| async move {
-            assert!(config.acf.load().is_none(), "no ACF was ever named");
+            assert!(
+                config.db.acf().load_full().is_none(),
+                "no ACF was ever named"
+            );
             Ok(())
         })
         .await

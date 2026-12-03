@@ -1,6 +1,6 @@
 //! A `ts` value mode claims the type and count its `channelRegisterPost`
-//! probe ends at (`ts.c:343-362`, `camessage.c:1202`), and an autosize
-//! request reads the field's own count (`camessage.c:512-514`). softIoc
+//! probe ends at (`ts.c:343-362`, `camessage.c:1171`), and an autosize
+//! request reads the field's own count (`camessage.c:507-509`). softIoc
 //! R7.0.10 on `record(ai, "T") { field(VAL, "1") field(PINI, "YES") }`:
 //!
 //! ```text
@@ -80,6 +80,9 @@ async fn probe(client: &CaClient, name: &str) -> (DbFieldType, u32, EpicsValue, 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ts_value_mode_claims_its_probe_type_and_count() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .db_string(DB, &Default::default())
@@ -89,12 +92,11 @@ async fn a_ts_value_mode_claims_its_probe_type_and_count() {
         .expect("build CA server");
     let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process; set before `CaClient::new()`.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
     let client = CaClient::new().await.expect("client");
 

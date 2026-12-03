@@ -13,7 +13,7 @@
 //! (`devAoSoftCallback.c:41-54`). A CA/pva link's `putAsync` takes the put and
 //! the record stays PACT until `dbCaCallbackProcess` completes it; a link
 //! without one puts synchronously; a refused `putAsync` raises the link alarm
-//! (`dbLink.c:459-473`) and leaves PACT clear. The output used to be applied
+//! (`dbLink.c:457-471`) and leaves PACT clear. The output used to be applied
 //! synchronously on every link.
 
 use std::sync::{Arc, Mutex};
@@ -203,7 +203,7 @@ async fn a_db_link_puts_synchronously() {
     assert!(r.writes.lock().unwrap().is_empty());
 }
 
-/// A refused `putAsync` (`dbCa.c:558-561`, link down) returns its status:
+/// A refused `putAsync` (`dbCa.c:529-532`, link down) returns its status:
 /// `dbPutLinkAsync` raises LINK/INVALID and `write_ao` leaves PACT clear.
 #[epics_macros_rs::epics_test]
 async fn a_refused_put_raises_the_link_alarm_and_stays_idle() {

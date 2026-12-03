@@ -10,7 +10,6 @@
 #![cfg(unix)]
 
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use epics_base_rs::server::database::PvDatabase;
@@ -61,35 +60,7 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// fd 2 redirected into a file until [`Stderr::finish`].
-struct Stderr {
-    sink: tempfile::NamedTempFile,
-    saved: i32,
-}
-
-impl Stderr {
-    fn capture() -> Self {
-        let sink = tempfile::NamedTempFile::new().expect("stderr capture");
-        // SAFETY: fd 2 is process-global, which is why these tests are `serial`.
-        let saved = unsafe {
-            let saved = libc::dup(2);
-            libc::dup2(sink.as_file().as_raw_fd(), 2);
-            saved
-        };
-        Self { sink, saved }
-    }
-
-    fn finish(self) -> String {
-        // SAFETY: restoring the descriptor `capture` replaced.
-        unsafe {
-            libc::dup2(self.saved, 2);
-            libc::close(self.saved);
-        }
-        strip_ansi(&std::fs::read_to_string(self.sink.path()).expect("stderr capture"))
-    }
-}
-
-/// The two files, on `EPICS_DB_INCLUDE_PATH` until the guard drops.
+/// The two files, on `EPICS_DB_INCLUDE_PATH`.
 struct Files(tempfile::TempDir);
 
 impl Files {
@@ -97,8 +68,8 @@ impl Files {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("f1.db"), F1).expect("write f1.db");
         std::fs::write(dir.path().join("f3.db"), F3).expect("write f3.db");
-        // SAFETY: the process-global env is why these tests are `serial`.
-        unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path()) };
+        // SAFETY: nothing else in this test's process reads the env meanwhile.
+        unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
         Self(dir)
     }
 
@@ -107,20 +78,15 @@ impl Files {
     }
 }
 
-impl Drop for Files {
-    fn drop(&mut self) {
-        // SAFETY: as in `on_path`.
-        unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
-    }
-}
-
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn dbloadrecords_keeps_the_records_above_a_syntax_error() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let files = Files::on_path();
     let db = Arc::new(PvDatabase::new());
     let shell_db = Arc::clone(&db);
-    let err = Stderr::capture();
+    let err = own_process::FdCapture::new(2);
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     std::thread::spawn(move || {
         let shell = IocShell::new(shell_db, bridge);
@@ -129,7 +95,7 @@ async fn dbloadrecords_keeps_the_records_above_a_syntax_error() {
     })
     .join()
     .expect("the shell thread");
-    assert_eq!(err.finish(), want(&files.path()));
+    assert_eq!(strip_ansi(&err.finish()), want(&files.path()));
     for name in ["F1A", "F1B", "F3A", "F3B"] {
         assert!(db.get_record(name).is_some(), "{name} is loaded");
     }
@@ -145,17 +111,19 @@ async fn dbloadrecords_keeps_the_records_above_a_syntax_error() {
 /// it for the errlog thread (errlog.c:186) and it races the parser's own
 /// stderr, so it is left out.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn the_builder_reports_the_abort_when_it_installs_the_load() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let files = Files::on_path();
-    let read = Stderr::capture();
+    let read = own_process::FdCapture::new(2);
     let builder = IocBuilder::new()
         .db_file("f1.db", &HashMap::new())
         .and_then(|b| b.db_file("f3.db", &HashMap::new()));
-    assert_eq!(read.finish(), "", "db_file only reads");
-    let installed = Stderr::capture();
+    assert_eq!(strip_ansi(&read.finish()), "", "db_file only reads");
+    let installed = own_process::FdCapture::new(2);
     let built = builder.expect("both files are found").build().await;
-    let err = installed.finish();
+    let err = strip_ansi(&installed.finish());
     let Err(failed) = built else {
         panic!("f3.db fails the build");
     };

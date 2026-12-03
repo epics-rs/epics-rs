@@ -3,7 +3,7 @@
 //!
 //! C motor `monitor()` runs on the put pass too (`motorRecord.cc:1507`) and
 //! posts RBV only when `MARKED(M_RBV)` — i.e. when `process_motor_info` saw the
-//! readback move (`:3715-3719`) — throttled by MDEL/ADEL, moving `mlst`/`alst`
+//! readback move (`:3716-3719`) — throttled by MDEL/ADEL, moving `mlst`/`alst`
 //! to RBV (`:3468-3507`). The port's move-start notify instead change-detected
 //! RBV against the framework's `last_posted` cache, which the deadband post
 //! never advances (MLST is where that field's published value lives), and wrote

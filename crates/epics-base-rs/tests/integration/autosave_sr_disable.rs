@@ -64,7 +64,7 @@ async fn put(db: &PvDatabase, name: &str, v: i32) {
 
 async fn saved_a(path: &std::path::Path) -> Option<String> {
     let contents = read_save_file(path).await.ok()??;
-    Some(contents.entries[0].value.clone())
+    Some(contents.entries[0].value.to_string())
 }
 
 #[epics_macros_rs::epics_test]

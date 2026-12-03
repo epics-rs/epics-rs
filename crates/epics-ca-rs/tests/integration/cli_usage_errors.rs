@@ -21,8 +21,6 @@
 //! already on stderr when the diagnostic prints, and an option after it is
 //! never scanned at all (R14-18).
 
-use std::process::Command;
-
 /// `(binary, tool-name-as-C-spells-it)`.
 const TOOLS: [(&str, &str); 4] = [
     (env!("CARGO_BIN_EXE_caget-rs"), "caget"),
@@ -32,7 +30,7 @@ const TOOLS: [(&str, &str); 4] = [
 ];
 
 fn run(bin: &str, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(bin)
+    let out = own_process::command(bin)
         .args(args)
         .output()
         .expect("spawn the CA tool");

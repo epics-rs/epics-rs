@@ -102,8 +102,43 @@ impl OwnedReadInput {
     }
 }
 
+/// The expiry of a bus's own timer, which its [`Client`] runs as an entry
+/// ([`Client::timer_expired`]).
+#[derive(Clone)]
+pub struct Expiry(Arc<dyn Fn() + Send + Sync>);
+
+impl Expiry {
+    pub fn new(expire: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(expire))
+    }
+
+    pub fn run(&self) {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for Expiry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Expiry")
+    }
+}
+
 /// `StreamBusInterface::Client`
 pub trait Client: Send + Sync {
+    /// The bus's timer expired: `expire`, run behind the gate the other
+    /// callbacks pass, holding what [`Self::hold`] holds. The default runs
+    /// it at once.
+    fn timer_expired(&self, expire: &Expiry) {
+        expire.run()
+    }
+    /// `f`, holding what every entry holds. A bus cancels its timer in it,
+    /// so the expiry [`Self::timer_expired`] runs has ended or finds the
+    /// cancel, as C's cancel waits it out (timer.cpp:154-167) without
+    /// C's deadlock on a cancel made holding the client. The default runs
+    /// it at once.
+    fn hold(&self, f: &mut dyn FnMut()) {
+        f()
+    }
     fn lock_callback(&self, status: StreamIoStatus);
     fn write_callback(&self, _status: StreamIoStatus) {}
     fn read_callback(&self, _status: StreamIoStatus, _input: ReadInput<'_>) -> isize {
@@ -157,8 +192,12 @@ pub trait StreamBusInterface: Send + Sync {
     }
     /// `release`: the client is done with the bus, which calls it back no
     /// more. C deletes the object; here the [`BusInterface`] may be
-    /// dropped later, once the client has let its record go.
-    fn release(&self) {}
+    /// dropped later, once the client has let its record go, with the
+    /// waits for its callbacks in progress this hands back. Called, as
+    /// `finish` is, holding what [`Client::hold`] holds.
+    fn release(&self) -> Released {
+        Released::default()
+    }
     fn connect_request(&self, _connecttimeout_ms: u64) -> bool {
         false
     }
@@ -169,6 +208,21 @@ pub trait StreamBusInterface: Send + Sync {
     fn print_status(&self, _buffer: &mut StreamBuffer) {}
     fn lock_request(&self, timeout_ms: u64) -> bool;
     fn unlock(&self) -> bool;
+}
+
+/// What a released bus leaves for its client to drop once it holds neither
+/// its record nor its core: drops that wait for a callback of the bus in
+/// progress, which may be waiting for either. C's release deletes the bus
+/// holding neither (StreamEpics.cc:193).
+#[derive(Default)]
+#[must_use = "dropping it waits for the bus's callbacks in progress"]
+pub struct Released(Vec<Box<dyn Send>>);
+
+impl Released {
+    /// Drop `value` with the rest, after what was kept before it.
+    pub fn keep(&mut self, value: impl Send + 'static) {
+        self.0.push(Box::new(value));
+    }
 }
 
 /// A bus attached to a client by [`find`], with the name C sets on it:
@@ -264,8 +318,8 @@ pub trait ClientBus {
     fn bus_supports_event(&self) -> bool;
     fn bus_supports_async_read(&self) -> bool;
     fn bus_accept_event(&self, mask: u64, replytimeout_ms: u64) -> bool;
-    /// `busRelease`: release and drop the bus.
-    fn bus_release(&mut self);
+    /// `busRelease`: release the bus, handing it back to drop.
+    fn bus_release(&mut self) -> Released;
     fn bus_lock_request(&self, timeout_ms: u64) -> bool;
     fn bus_unlock(&self) -> bool;
     fn bus_write_request(&self, output: &[u8], timeout_ms: u64) -> bool;
@@ -293,10 +347,13 @@ impl ClientBus for Option<Arc<BusInterface>> {
         self.as_ref()
             .is_some_and(|b| b.bus.accept_event(mask, replytimeout_ms))
     }
-    fn bus_release(&mut self) {
-        if let Some(b) = self.take() {
-            b.bus.release();
-        }
+    fn bus_release(&mut self) -> Released {
+        let Some(b) = self.take() else {
+            return Released::default();
+        };
+        let mut released = b.bus.release();
+        released.keep(b);
+        released
     }
     fn bus_lock_request(&self, timeout_ms: u64) -> bool {
         self.as_ref()
@@ -420,7 +477,7 @@ mod tests {
         // The base class supports none of the optional requests.
         assert!(!bus.bus_write_request(b"x", 100));
         assert!(!bus.bus_supports_event());
-        bus.bus_release();
+        drop(bus.bus_release());
         assert!(!bus.bus_lock_request(100));
     }
 

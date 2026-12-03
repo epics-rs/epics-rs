@@ -85,6 +85,14 @@ pub enum CaError {
     #[error("put disabled (DISP=1) for field {0}")]
     PutDisabled(String),
 
+    /// A record's `special(after=0)` refusing a put with a status no other
+    /// variant names, e.g. `transformRecord.c:651-660` returning `1` for a
+    /// value field whose input link is not CONSTANT. The value is not
+    /// stored, and the status is what `dbPut` returns: pvxs's `doDbPut`
+    /// throws its `errSymLookup` text, rsrv folds it to `ECA_PUTFAIL`.
+    #[error("{field}: {status}")]
+    SpecialRefused { field: String, status: DbStatus },
+
     #[error("link error: {0}")]
     LinkError(String),
 
@@ -188,6 +196,21 @@ impl CaError {
             e => Err(e),
         }
     }
+
+    /// What pvxs's `doDbPut` tells a PVA client about a refused database put:
+    /// `errSymLookup(status)` (`iocsource.cpp:451-463`). A
+    /// [`Self::ReadOnlyField`] reads as `S_db_noMod`, the status `dbPut`
+    /// refuses a no-modify field with; an error with no C status keeps its
+    /// own text. [`Self::PutDisabled`] is pvxs's `doPreProcessing` DISP
+    /// refusal (`iocsource.cpp:367-368`), which pvxs raises before the put.
+    pub fn db_put_message(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::ReadOnlyField(_) => DbStatus::NO_MOD.text(),
+            Self::SpecialRefused { status, .. } => status.text(),
+            Self::PutDisabled(_) => "Unable to put value: Field Disabled: S_db_putDisabled".into(),
+            other => other.to_string().into(),
+        }
+    }
 }
 
 /// A non-zero C `long` status a record's `process()` returned. A `Copy` word,
@@ -206,6 +229,8 @@ impl DbStatus {
     pub const NO_LSET: Self = Self::of((511 << 16) | 21);
     /// `S_db_badDbrtype`.
     pub const BAD_DBRTYPE: Self = Self::of((511 << 16) | 3);
+    /// `S_db_noMod`: `dbPut` refusing a no-modify field.
+    pub const NO_MOD: Self = Self::of((511 << 16) | 5);
     /// `S_dev_missingSup`: a `process()` whose dset routine is absent.
     pub const MISSING_SUP: Self = Self::of((514 << 16) | 5);
     /// pcas `S_casApp_canceledAsyncIO` (`casdef.h:95`), which no `errSymTbl`
@@ -218,7 +243,7 @@ impl DbStatus {
     /// pcas `S_cas_noWrite` (`casdef.h:67`), unnamed too.
     pub const CAS_NO_WRITE: Self = Self::of((521 << 16) | 20);
 
-    const fn of(status: i32) -> Self {
+    pub(crate) const fn of(status: i32) -> Self {
         match Self::new(status) {
             Some(s) => s,
             None => panic!("a status constant is non-zero"),
@@ -229,7 +254,7 @@ impl DbStatus {
     /// failure that never had one.
     pub fn of_error(e: &CaError) -> Self {
         match e {
-            CaError::ProcessStatus(s) => *s,
+            CaError::ProcessStatus(s) | CaError::SpecialRefused { status: s, .. } => *s,
             _ => Self::FAILED,
         }
     }
@@ -964,5 +989,28 @@ mod db_status_tests {
             assert_eq!(text(12), "Not enough space");
             assert_eq!(text(18), "Improper link");
         }
+    }
+
+    /// pvxs puts `errSymLookup(S_db_noMod)` on the wire for a no-modify
+    /// field; an error with no C status is not given one.
+    #[test]
+    fn db_put_message_is_the_status_text() {
+        use super::CaError;
+        assert_eq!(
+            CaError::ReadOnlyField("AFVL".into()).db_put_message(),
+            "Attempt to modify noMod field"
+        );
+        let refused = CaError::SpecialRefused {
+            field: "A".into(),
+            status: DbStatus::new(1).unwrap(),
+        };
+        assert_eq!(refused.db_put_message(), "Operation not permitted");
+        assert_eq!(DbStatus::of_error(&refused).get(), 1);
+        assert_eq!(
+            CaError::PutDisabled("VAL".into()).db_put_message(),
+            "Unable to put value: Field Disabled: S_db_putDisabled"
+        );
+        let other = CaError::InvalidValue("x".into());
+        assert_eq!(other.db_put_message(), other.to_string());
     }
 }

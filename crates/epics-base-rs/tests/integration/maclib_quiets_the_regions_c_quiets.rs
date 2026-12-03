@@ -69,14 +69,7 @@ const REGIONS_DB: &str = "record(ai, \"T1\") {}\n\
 
 /// Run one iocsh line with fd 2 pointed at a file, and give back what it wrote.
 fn stderr_of(line: &str, db: Arc<PvDatabase>) -> String {
-    let sink = tempfile::NamedTempFile::new().expect("capture file");
-    let saved = unsafe { libc::dup(2) };
-    assert!(saved >= 0, "dup(2) failed");
-    let fd = {
-        use std::os::fd::AsRawFd;
-        sink.as_file().as_raw_fd()
-    };
-    assert!(unsafe { libc::dup2(fd, 2) } >= 0, "dup2 onto fd 2 failed");
+    let capture = own_process::FdCapture::new(2);
 
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let owned = line.to_string();
@@ -87,13 +80,10 @@ fn stderr_of(line: &str, db: Arc<PvDatabase>) -> String {
     })
     .join();
 
-    // Restore BEFORE anything can panic on the assertion, or the failure
-    // report has nowhere to go.
-    assert!(unsafe { libc::dup2(saved, 2) } >= 0, "restore fd 2 failed");
-    unsafe { libc::close(saved) };
+    let captured = capture.finish();
     ran.expect("the shell thread").ok();
 
-    strip_ansi(&std::fs::read_to_string(sink.path()).expect("read the capture"))
+    strip_ansi(&captured)
 }
 
 /// C's SGR sequences, dropped — `errlog` strips its own the same way when the
@@ -115,17 +105,20 @@ fn strip_ansi(s: &str) -> String {
 /// C's whole answer for the five lines, byte for byte. Two of them say nothing
 /// at all, and that silence is the assertion.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn only_the_regions_c_quiets_are_quiet() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("regions.db"), REGIONS_DB).expect("write the .db");
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     let got = stderr_of(
         "dbLoadRecords(\"regions.db\",\"P=pval\")",
         Arc::new(PvDatabase::new()),
     );
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = "\
 macLib: macro UNDEF is undefined (expanding string #c$(K,K=$(UNDEF))d

@@ -1,4 +1,4 @@
-//! C `dbCaSync` (`dbCa.c:283`) waits for the work queued to local links
+//! C `dbCaSync` (`dbCa.c:272`) waits for the work queued to local links
 //! before the call, not for the links to go idle: a CP cycle posting
 //! forever must not hold it.
 
@@ -21,6 +21,9 @@ fn val(db: &epics_base_rs::server::database::PvDatabase, name: &str) -> f64 {
 
 #[epics_macros_rs::epics_test]
 async fn ca_sync_returns_with_a_cp_cycle_running() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()

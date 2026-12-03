@@ -18,9 +18,8 @@ use super::common_fields::{BkptFlag, CommonFields};
 use super::link::{ParsedLink, parse_link_v2};
 use super::menu_choices::MenuBound;
 use super::record_trait::{
-    AuxPostMask, CommonFieldPutResult, DeclaredFields, EnumSlots, FieldDeclaration, FieldDesc,
-    InputLinkRequest, LinkReadAs, PostName, PostStage, PostedValue, ProcessSnapshot, Record,
-    RecordProcessResult, Subroutine,
+    CommonFieldPutResult, EnumSlots, FieldDeclaration, FieldDesc, InputLinkRequest, LinkReadAs,
+    PostName, PostStage, PostedValue, ProcessSnapshot, Record, Subroutine,
 };
 use super::scan::{ScanType, SimModeScan};
 
@@ -128,7 +127,7 @@ fn link_target_head(text: &[u8]) -> &[u8] {
 }
 
 /// [`render_link_field`] for a link `dbRemoveLink` removed, of type `ty`:
-/// the remove clears `pvlMask` (`dbDbLink.c:138`, `dbCa.c:440`), so a
+/// the remove clears `pvlMask` (`dbDbLink.c:138`, `dbCa.c:411`), so a
 /// `PV_LINK` prints its target with ` NPP NMS`, or bare in a forward link
 /// (`dbStaticLib.c:1935-1952`, `:2034-2044`); any other type keeps its text.
 fn render_removed_link(
@@ -1090,8 +1089,7 @@ impl ProcessPlan {
         output_stage: false,
         fetches_dol_closed_loop: false,
         soft_channel_skips_convert: true,
-        skips_timestamp_when_undefined: false,
-        skips_forward_convert_when_undefined: false,
+        has_goto_continue: false,
         posts_output_event: false,
         reads_links_at_output: false,
         stamp_point: crate::server::record::StampPoint::BeforeAlarms,
@@ -1132,8 +1130,7 @@ impl ProcessPlan {
             output_stage,
             fetches_dol_closed_loop,
             soft_channel_skips_convert,
-            skips_timestamp_when_undefined,
-            skips_forward_convert_when_undefined,
+            has_goto_continue,
             posts_output_event,
             reads_links_at_output,
             stamp_point,
@@ -1168,8 +1165,7 @@ impl ProcessPlan {
             && output_stage == p.output_stage
             && fetches_dol_closed_loop == p.fetches_dol_closed_loop
             && soft_channel_skips_convert == p.soft_channel_skips_convert
-            && skips_timestamp_when_undefined == p.skips_timestamp_when_undefined
-            && skips_forward_convert_when_undefined == p.skips_forward_convert_when_undefined
+            && has_goto_continue == p.has_goto_continue
             && posts_output_event == p.posts_output_event
             && reads_links_at_output == p.reads_links_at_output
             && stamp_point == p.stamp_point
@@ -1233,8 +1229,7 @@ impl ProcessPlan {
             output_stage,
             fetches_dol_closed_loop: record.fetches_dol_closed_loop(),
             soft_channel_skips_convert: record.soft_channel_skips_convert(),
-            skips_timestamp_when_undefined: record.skips_timestamp_when_undefined(),
-            skips_forward_convert_when_undefined: record.skips_forward_convert_when_undefined(),
+            has_goto_continue: record.has_goto_continue(),
             posts_output_event: field_desc_of(record, "OEVT").is_some(),
             reads_links_at_output: record.declares_output_time_input_links(),
             stamp_point: record.stamp_point(),
@@ -1426,7 +1421,7 @@ mod link_cache {
             &self.parse
         }
 
-        /// C `dbLinkIsConstant` (`dbLink.c:215-225`).
+        /// C `dbLinkIsConstant` (`dbLink.c:213-223`).
         pub fn is_constant(&self) -> bool {
             self.facts.constant
         }
@@ -1767,7 +1762,7 @@ mod link_cache {
     /// C `dbRemoveLink` on `old`: the shared [`ParsedLink::Removed`] of the
     /// type `plink->type` keeps, or `None` for a link with no lset — a
     /// hardware link or one already removed — which it leaves as it is
-    /// (`dbLink.c:202-213`).
+    /// (`dbLink.c:200-211`).
     pub(super) fn removed(old: &ParsedLink) -> Option<Arc<ParsedLink>> {
         if has_no_lset(old) {
             return None;
@@ -2179,6 +2174,11 @@ pub(crate) enum CyclePlan {
     /// the general stage otherwise. Any other request is General: the arm's
     /// slot carries an `f64`, so the arm itself is the request.
     DbSoftIn,
+    /// [`Self::ConstSoftIn`] of a type that is its own
+    /// [`Record::process_owner`], under a plain `Soft Channel` dset whose TSE
+    /// does not stamp from TSEL and with no cycle hook:
+    /// [`RecordInstance::run_owned_process`] runs the cycle.
+    OwnedSoftIn,
 }
 
 /// Instance answers a cycle would otherwise test on every process, resolved
@@ -2313,8 +2313,7 @@ pub(crate) struct ProcessPlan {
     /// they are read once here. See the `Record` method of the same name.
     pub(crate) fetches_dol_closed_loop: bool,
     pub(crate) soft_channel_skips_convert: bool,
-    pub(crate) skips_timestamp_when_undefined: bool,
-    pub(crate) skips_forward_convert_when_undefined: bool,
+    pub(crate) has_goto_continue: bool,
     /// The type has an `OEVT` field, the only place
     /// [`Record::output_event`] answers from.
     pub(crate) posts_output_event: bool,
@@ -2651,6 +2650,8 @@ fn runtime_types_of(inst: &RecordInstance) -> Vec<Option<DbFieldType>> {
 pub(crate) struct RecordDesc {
     pub(crate) record_type: &'static str,
     pub(crate) fields: &'static [FieldDesc],
+    /// C's `papFldDes` names for the type, from the loaded `.dbd` tables.
+    declaration_order: &'static [&'static str],
     /// [`FieldDeclaration::noaccess_names`].
     noaccess: &'static [&'static str],
     /// [`Record::primary_field`] and [`Record::process_passive_fields`].
@@ -2674,6 +2675,14 @@ pub(crate) struct RecordDesc {
 }
 
 impl RecordDesc {
+    /// Whether the type's `.dbd` declares `field` — C `dbFindField` on the
+    /// type's declared list, which `pvNameLookup` (`dbChannel.c:311-329`) asks
+    /// before it falls through to the attribute table.
+    #[inline]
+    pub(crate) fn declares(&self, field: &str) -> bool {
+        self.declaration_order.contains(&field)
+    }
+
     /// Whether `field` is in [`Record::process_passive_fields`].
     #[inline]
     pub(crate) fn is_pp(&self, field: &str) -> bool {
@@ -2743,6 +2752,8 @@ impl RecordDesc {
         RecordDesc {
             record_type: record.record_type(),
             fields: record.field_list(),
+            declaration_order: super::record_declaration_order(record.record_type())
+                .unwrap_or_default(),
             noaccess: record.noaccess_names(),
             primary_field: record.primary_field(),
             pp_fields: record.process_passive_fields(),
@@ -2785,8 +2796,8 @@ impl FieldAddr {
         // same index, the slot; only a miss falls to `dbCommon`.
         let named = |f: &FieldDesc| f.name.eq_ignore_ascii_case(field);
         let fields = rec.rdes().fields;
-        let declared = declares_field(rec.rdes().record_type, field);
-        // `named` ignores case and `declares_field` does not (C
+        let declared = rec.rdes().declares(field);
+        // `named` ignores case and `declares` does not (C
         // `dbFindFieldPart`'s `strncmp`), so a mis-cased name has no slot.
         let at = fields.iter().position(named);
         let addr = FieldAddr {
@@ -3177,388 +3188,14 @@ impl PutAddr {
     }
 }
 
-/// The one owner of the published log and of every entry's walk answers:
-/// [`PostedLog`] files entries by [`PostKey`], and [`PostedSet`] alone writes
-/// an entry's `posted` bit and its list [`Roles`]. Readers settle first
-/// through [`RecordInstance::settle_posted`] and
-/// [`RecordInstance::settle_roles`]; a proof value carried into the walk's
-/// per-entry read cost ao's monitor_cycle 5 instructions per cycle.
-mod posted {
-    use super::*;
-    use crate::server::record::{DeclaredFields, PostTable, ValuePostGate};
-
-    /// What a published value is filed under: a declared field's [`FieldIx`],
-    /// or a spelling no declaration matches exactly. A declared field posted
-    /// under its own name is always `Ix`, so the log, the skip list and the
-    /// walk never read its name.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum PostKey<'a> {
-        Ix(FieldIx),
-        Named(&'a str),
-    }
-
-    const FORCED: u8 = 1;
-    const FANOUT: u8 = 2;
-    const SWEPT: u8 = 4;
-
-    /// One field's answers to the walk's per-field questions: the plan's,
-    /// settled when the entry is made, and the record's lists', settled when
-    /// one turns over. The walk tests bits.
-    #[derive(Debug, Clone, Copy, Default)]
-    pub(super) struct Roles {
-        /// The field's [`Record::fields_posted_with_value_mask`] gate.
-        pub(super) gate: Option<ValuePostGate>,
-        /// The field's [`AuxPostMask`] class.
-        aux: u8,
-        lists: u8,
-        /// The entries of the settled mark table that name the field.
-        pub(super) marks: u128,
-    }
-
-    impl Roles {
-        /// A field's roles, `fixed` from the type's lists and the rest by its
-        /// declaration `member` under `lists`. Runs only when an entry is made
-        /// or a list turns over.
-        pub(super) fn of(member: Option<FieldIx>, fixed: FixedRoles, lists: &Lists) -> Self {
-            let mut roles = Self {
-                gate: fixed.gate,
-                aux: fixed.aux,
-                ..Self::default()
-            };
-            roles.settle(member, lists);
-            roles
-        }
-
-        fn settle(&mut self, member: Option<FieldIx>, lists: &Lists) {
-            let has = |list: DeclaredFields, bit| if holds(list, member) { bit } else { 0 };
-            self.lists =
-                has(lists.forced, FORCED) | has(lists.fanout, FANOUT) | has(lists.swept, SWEPT);
-            self.marks = member.map_or(0, |member| {
-                lists
-                    .marks
-                    .iter()
-                    .take(u128::BITS as usize)
-                    .enumerate()
-                    .filter(|(_, (mark, _))| *mark == member)
-                    .fold(0, |bits, (i, _)| bits | 1 << i)
-            });
-        }
-
-        /// [`Record::force_posted_fields`] holds the field.
-        pub(super) fn forced(&self) -> bool {
-            self.lists & FORCED != 0
-        }
-
-        /// [`Record::alarm_cycle_monitored_fields`] holds the field.
-        pub(super) fn fanout(&self) -> bool {
-            self.lists & FANOUT != 0
-        }
-
-        /// [`Record::log_swept_fields`] holds the field.
-        pub(super) fn swept(&self) -> bool {
-            self.lists & SWEPT != 0
-        }
-
-        /// [`AuxPostMask::mask_of_class`] of the field's class.
-        pub(super) fn aux_mask(
-            &self,
-            alarm_bits: EventMask,
-            deadband_mask: EventMask,
-        ) -> EventMask {
-            AuxPostMask::mask_of_class(self.aux, alarm_bits, deadband_mask)
-        }
-    }
-
-    /// The record's lists every entry's [`Roles`] were settled against, by
-    /// identity: a static list is settled once.
-    #[derive(Debug, Clone, Copy)]
-    pub(super) struct Lists {
-        pub(super) forced: DeclaredFields,
-        pub(super) fanout: DeclaredFields,
-        pub(super) swept: DeclaredFields,
-        pub(super) marks: PostTable,
-    }
-
-    impl Lists {
-        const NONE: Self = Self {
-            forced: &[],
-            fanout: &[],
-            swept: &[],
-            marks: &[],
-        };
-
-        #[inline(always)]
-        fn same(&self, other: &Self) -> bool {
-            std::ptr::eq(self.forced, other.forced)
-                && std::ptr::eq(self.fanout, other.fanout)
-                && std::ptr::eq(self.swept, other.swept)
-                && std::ptr::eq(self.marks, other.marks)
-        }
-    }
-
-    /// A published-log entry: the value last published to the field, and the
-    /// field's declaration, settled when the field was first published so the
-    /// monitor walk reads it without a name scan. `upper`: the field's name
-    /// is already upper-case, as [`RecordInstance::resolve_field_upper_at`]
-    /// needs. `prev_bit`: the field's bit in [`Record::prev_compared_inputs`],
-    /// settled with the entry so the walk never searches that list.
-    #[derive(Debug)]
-    pub(super) struct Published {
-        pub(super) value: PostedValue,
-        pub(super) desc: Option<&'static FieldDesc>,
-        pub(super) upper: bool,
-        pub(super) prev_bit: Option<u8>,
-        roles: Roles,
-        posted: bool,
-    }
-
-    impl Published {
-        /// The field's membership in the list of the last settle.
-        #[inline(always)]
-        pub(super) fn posted(&self) -> bool {
-            self.posted
-        }
-
-        #[inline(always)]
-        pub(super) fn roles(&self) -> &Roles {
-            &self.roles
-        }
-    }
-
-    /// The published values the walk change-detects against: declared fields
-    /// in [`FieldIx`] order, C's `papFldDes` order, which is the order the
-    /// walk visits — and posts — them in.
-    #[derive(Debug, Default)]
-    pub(super) struct PostedLog {
-        declared: Vec<(FieldIx, Published)>,
-        named: Vec<(Box<str>, Published)>,
-    }
-
-    impl PostedLog {
-        pub(super) fn is_empty(&self) -> bool {
-            self.declared.is_empty() && self.named.is_empty()
-        }
-
-        pub(super) fn get(&self, key: PostKey<'_>) -> Option<&Published> {
-            match key {
-                PostKey::Ix(ix) => self
-                    .declared
-                    .binary_search_by_key(&ix.0, |(at, _)| at.0)
-                    .ok()
-                    .map(|i| &self.declared[i].1),
-                PostKey::Named(name) => self
-                    .named
-                    .iter()
-                    .find(|(at, _)| name_bytes_eq(at, name))
-                    .map(|(_, p)| p),
-            }
-        }
-
-        pub(super) fn get_mut(&mut self, key: PostKey<'_>) -> Option<&mut Published> {
-            match key {
-                PostKey::Ix(ix) => self
-                    .declared
-                    .binary_search_by_key(&ix.0, |(at, _)| at.0)
-                    .ok()
-                    .map(|i| &mut self.declared[i].1),
-                PostKey::Named(name) => self
-                    .named
-                    .iter_mut()
-                    .find(|(at, _)| name_bytes_eq(at, name))
-                    .map(|(_, p)| p),
-            }
-        }
-
-        pub(super) fn contains(&self, key: PostKey<'_>) -> bool {
-            self.get(key).is_some()
-        }
-
-        pub(super) fn insert(&mut self, key: PostKey<'_>, published: Published) {
-            match key {
-                PostKey::Ix(ix) => {
-                    let at = self.declared.partition_point(|(i, _)| i.0 < ix.0);
-                    self.declared.insert(at, (ix, published));
-                }
-                PostKey::Named(name) => self.named.push((name.into(), published)),
-            }
-        }
-
-        /// Every entry with its field's name, its key and, for a declared
-        /// field, its declaration; declared fields first, in [`FieldIx`] order.
-        pub(super) fn entries(
-            &self,
-        ) -> impl Iterator<Item = (&str, PostKey<'_>, Option<&'static FieldDesc>, &Published)>
-        {
-            self.declared
-                .iter()
-                .map(|(ix, p)| (p.desc.map_or("", |d| d.name), PostKey::Ix(*ix), p.desc, p))
-                .chain(
-                    self.named
-                        .iter()
-                        .map(|(name, p)| (&**name, PostKey::Named(name), None, p)),
-                )
-        }
-
-        /// Every entry with the index a declared-field set holds it by.
-        fn iter_mut(&mut self) -> impl Iterator<Item = (Option<FieldIx>, &mut Published)> {
-            self.declared
-                .iter_mut()
-                .map(|(ix, p)| (Some(*ix), p))
-                .chain(self.named.iter_mut().map(|(_, p)| (None, p)))
-        }
-    }
-
-    /// Published values of the fields the walk always skips
-    /// ([`walk_skip_term`]), filed as [`PostedLog`] files its own.
-    #[derive(Debug, Default)]
-    pub(super) struct SkippedLog {
-        declared: Vec<(FieldIx, PostedValue)>,
-        named: Vec<(Box<str>, PostedValue)>,
-    }
-
-    impl SkippedLog {
-        #[cfg(test)]
-        pub(super) fn is_empty(&self) -> bool {
-            self.len() == 0
-        }
-
-        #[cfg(test)]
-        pub(super) fn len(&self) -> usize {
-            self.declared.len() + self.named.len()
-        }
-
-        pub(super) fn get(&self, key: PostKey<'_>) -> Option<&PostedValue> {
-            match key {
-                PostKey::Ix(ix) => self
-                    .declared
-                    .iter()
-                    .find(|(at, _)| *at == ix)
-                    .map(|(_, v)| v),
-                PostKey::Named(name) => self
-                    .named
-                    .iter()
-                    .find(|(at, _)| name_bytes_eq(at, name))
-                    .map(|(_, v)| v),
-            }
-        }
-
-        pub(super) fn set(&mut self, key: PostKey<'_>, value: PostedValue) {
-            match key {
-                PostKey::Ix(ix) => match self.declared.iter_mut().find(|(at, _)| *at == ix) {
-                    Some(slot) => slot.1 = value,
-                    None => self.declared.push((ix, value)),
-                },
-                PostKey::Named(name) => {
-                    match self
-                        .named
-                        .iter_mut()
-                        .find(|(at, _)| name_bytes_eq(at, name))
-                    {
-                        Some(slot) => slot.1 = value,
-                        None => self.named.push((name.into(), value)),
-                    }
-                }
-            }
-        }
-    }
-
-    /// The [`Record::process_posted_fields`] answer every entry's `posted` was
-    /// settled against, and the [`Lists`] every entry's roles were settled
-    /// against.
-    #[derive(Debug)]
-    pub(super) struct PostedSet {
-        list: Option<DeclaredFields>,
-        lists: Lists,
-    }
-
-    impl PostedSet {
-        pub(super) const fn new() -> Self {
-            Self {
-                list: None,
-                lists: Lists::NONE,
-            }
-        }
-
-        /// A new entry, its membership and roles taken from the lists every
-        /// other entry was settled against, so the next settle moves it with
-        /// them.
-        pub(super) fn publish(
-            &self,
-            field: &str,
-            value: PostedValue,
-            desc: Option<&'static FieldDesc>,
-            member: Option<FieldIx>,
-            fixed: FixedRoles,
-        ) -> Published {
-            Published {
-                value,
-                desc,
-                upper: !field.bytes().any(|b| b.is_ascii_lowercase()),
-                prev_bit: fixed.prev_bit,
-                roles: Roles::of(member, fixed, &self.lists),
-                posted: self.contains(member),
-            }
-        }
-
-        /// A monitor's roles, settled as an entry's.
-        pub(super) fn roles_of(&self, member: Option<FieldIx>, fixed: FixedRoles) -> Roles {
-            Roles::of(member, fixed, &self.lists)
-        }
-
-        /// Whether every entry is already settled against `list`, the
-        /// record's answer now.
-        #[inline(always)]
-        pub(super) fn is_settled(&self, list: Option<DeclaredFields>) -> bool {
-            match (list, self.list) {
-                (Some(list), Some(posted)) => std::ptr::eq(list, posted),
-                (list, posted) => list.is_none() && posted.is_none(),
-            }
-        }
-
-        /// Settle `log` against `list`.
-        pub(super) fn resettle(&mut self, list: Option<DeclaredFields>, log: &mut PostedLog) {
-            self.list = list;
-            for (member, published) in log.iter_mut() {
-                published.posted = self.contains(member);
-            }
-        }
-
-        /// Whether every entry's roles are settled against `lists`.
-        #[inline(always)]
-        pub(super) fn lists_settled(&self, lists: &Lists) -> bool {
-            self.lists.same(lists)
-        }
-
-        /// The lists the roles were last settled against.
-        #[inline(always)]
-        pub(super) fn lists(&self) -> Lists {
-            self.lists
-        }
-
-        /// Settle the roles of `log` and of `monitors` against `lists`.
-        pub(super) fn resettle_lists<'m>(
-            &mut self,
-            lists: Lists,
-            log: &mut PostedLog,
-            monitors: impl Iterator<Item = (Option<FieldIx>, &'m mut Roles)>,
-        ) {
-            self.lists = lists;
-            for (member, published) in log.iter_mut() {
-                published.roles.settle(member, &lists);
-            }
-            for (member, roles) in monitors {
-                roles.settle(member, &lists);
-            }
-        }
-
-        /// The membership of the field declared `member` in the list of the
-        /// last settle.
-        pub(super) fn contains(&self, member: Option<FieldIx>) -> bool {
-            self.list.is_some_and(|list| holds(list, member))
-        }
-    }
+/// What a post finds its monitors by: a declared field's [`FieldIx`], or a
+/// spelling no declaration matches exactly. A declared field posted under its
+/// own name is always `Ix`, so the match never reads its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostKey<'a> {
+    Ix(FieldIx),
+    Named(&'a str),
 }
-use posted::{Lists, PostKey, PostedLog, PostedSet, Roles, SkippedLog};
 
 /// `field` spelled as the record's tables spell it, upper-case: borrowed
 /// unless the name has a lower-case letter, so a declared name or an
@@ -3570,14 +3207,6 @@ pub(crate) fn upper_field(field: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(field)
     }
-}
-
-/// Whether `record_type`'s `.dbd` declares `field` — C `dbFindField` on the
-/// type's declared list, which `pvNameLookup` (`dbChannel.c:311-329`) asks
-/// before it falls through to the attribute table.
-pub(crate) fn declares_field(record_type: &str, field: &str) -> bool {
-    super::dbd_generated::record_declaration_order(record_type)
-        .is_some_and(|names| names.contains(&field))
 }
 
 /// The record's data, guarded by its lock set. `Sync` on exactly the bound
@@ -4089,7 +3718,7 @@ impl RecordCell {
         if rdes.fields.is_empty() {
             return crate::server::database::filters::parser::spells_a_field(field);
         }
-        declares_field(rdes.record_type, field)
+        rdes.declares(field)
             || rdes
                 .fields
                 .iter()
@@ -5012,43 +4641,6 @@ impl FieldIx {
     }
 }
 
-/// A set of a type's declared fields by [`FieldIx`], built with the plan so a
-/// cycle tests a bit where it would search a name list. Interned by content,
-/// so the records of a type share one copy and a cycle's test reads a line
-/// every record keeps warm, not one of its own.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct FieldBits(&'static [u64]);
-
-impl FieldBits {
-    fn of(record: &dyn Record, mut has: impl FnMut(&'static FieldDesc) -> bool) -> Self {
-        static INTERNED: std::sync::Mutex<std::collections::BTreeSet<&'static [u64]>> =
-            std::sync::Mutex::new(std::collections::BTreeSet::new());
-        let common = super::dbd_generated::DB_COMMON_FIELDS;
-        let own = record.field_list();
-        let mut words = vec![0u64; (common.len() + own.len()).div_ceil(64)];
-        for (i, desc) in common.iter().chain(own).enumerate() {
-            if has(desc) {
-                words[i / 64] |= 1 << (i % 64);
-            }
-        }
-        let mut interned = INTERNED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&bits) = interned.get(words.as_slice()) {
-            return Self(bits);
-        }
-        let bits: &'static [u64] = Box::leak(words.into_boxed_slice());
-        interned.insert(bits);
-        Self(bits)
-    }
-
-    #[inline(always)]
-    fn has(&self, ix: FieldIx) -> bool {
-        let i = usize::from(ix.0);
-        self.0
-            .get(i / 64)
-            .is_some_and(|word| word >> (i % 64) & 1 != 0)
-    }
-}
-
 /// The name a subscriber attached under: the field's own [`FieldDesc`] when
 /// the spelling is the declared one, the attached spelling otherwise.
 #[derive(Debug, Clone)]
@@ -5066,32 +4658,7 @@ pub struct FieldSubscriber {
     /// so a post projects its log without a name lookup.
     declared: Option<DbFieldType>,
     long_string: bool,
-    /// What the monitor walk does with this monitor's field, and the field's
-    /// membership in the last settled [`Record::process_posted_fields`] —
-    /// settled by [`RecordInstance::settle_sub_walk`], so the walk names no
-    /// field by its bytes.
-    walk: SubWalk,
-    posted: bool,
-    /// The field's place in [`MonitorPlan::claimed`], `u16::MAX` outside it.
-    claimed_rank: u16,
-    /// The walk's per-field answers for this monitor's field, settled as a
-    /// published entry's are.
-    roles: Roles,
     sub: Subscriber,
-}
-
-/// How [`RecordInstance::collect_subscriber_posts`] reaches a monitor's field
-/// through the monitor rather than through `last_posted`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SubWalk {
-    /// Not through the monitor: the field is published (walked from
-    /// `last_posted`), always skipped ([`walk_skip_term`]), or an earlier
-    /// monitor watches it.
-    Skip,
-    /// [`MonitorPlan::claimed`]: never published, posted only when owed.
-    Claimed,
-    /// Not yet published.
-    Unpublished,
 }
 
 impl FieldSubscriber {
@@ -5108,30 +4675,32 @@ impl FieldSubscriber {
         }
     }
 
-    /// The index a declared-field set holds this monitor's field by; a
-    /// spelling no declaration matches is in none.
-    fn member(&self) -> Option<FieldIx> {
-        match &self.name {
-            SubName::Declared(_) => Some(self.ix),
-            SubName::Named(_) => None,
-        }
-    }
-
-    /// The field's published-log key.
-    fn key(&self) -> PostKey<'_> {
-        match &self.name {
-            SubName::Declared(_) => PostKey::Ix(self.ix),
-            SubName::Named(name) => PostKey::Named(name),
-        }
-    }
-
     /// The one rule a post finds its monitors by. Two declared fields are one
     /// pointer or two fields; only an undeclared side reads bytes.
     #[inline(always)]
-    fn watches(&self, post: &PostName) -> bool {
+    pub(crate) fn watches(&self, post: &PostName) -> bool {
         match (&self.name, post) {
             (SubName::Declared(own), PostName::Declared(posted)) => std::ptr::eq(*own, *posted),
             _ => self.watches_str(post),
+        }
+    }
+
+    /// The positions in `run`, at most 64 fields of one table, whose
+    /// [`PostName::Declared`] post [`Self::watches`] accepts.
+    pub(crate) fn watched_in(&self, run: &'static [FieldDesc]) -> u64 {
+        match &self.name {
+            SubName::Declared(own) => {
+                let at: *const FieldDesc = *own;
+                if run.as_ptr_range().contains(&at) {
+                    1 << ((at as usize - run.as_ptr() as usize) / std::mem::size_of::<FieldDesc>())
+                } else {
+                    0
+                }
+            }
+            SubName::Named(_) => (0..)
+                .zip(run)
+                .filter(|(_, desc)| self.watches_str(desc.name))
+                .fold(0, |w, (i, _)| w | 1 << i),
         }
     }
 
@@ -5185,21 +4754,10 @@ fn name_bytes_eq(a: &str, b: &str) -> bool {
     a == b
 }
 
-/// Whether `list` holds the field at `member`.
-fn holds(list: DeclaredFields, member: Option<FieldIx>) -> bool {
-    member.is_some_and(|member| list.contains(&member))
-}
-
-/// Whether a declared name list holds `field`, by bytes.
-fn names_contain(list: &[&str], field: &str) -> bool {
-    list.iter().any(|name| name_bytes_eq(name, field))
-}
-
 #[cfg(test)]
 thread_local! {
     /// How many times a post read field-name bytes or resolved a field by
-    /// name ([`name_bytes_eq`], [`RecordInstance::walk_skips`],
-    /// [`RecordInstance::post_key`]).
+    /// name ([`name_bytes_eq`], [`RecordInstance::post_key`]).
     static NAME_BYTE_COMPARES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many snapshots reached the delivery loop.
     static DELIVERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -5207,19 +4765,6 @@ thread_local! {
     static HEADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many times the subscriber set was tested ([`RecordInstance::unwatched`]).
     static SUBSCRIBER_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// How many cycles entered [`RecordInstance::collect_subscriber_posts`]' walk.
-    static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// How many times the record's secondary block was taken.
-    static SECONDARY_TAKES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// How many fired secondaries [`RecordInstance::post_forced_secondaries`]
-    /// went on to look up.
-    static FORCED_SECONDARY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// How many field values were read by name
-    /// ([`RecordInstance::resolve_field_stored_at`]).
-    static NAME_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// The fields whose post reached [`RecordInstance::record_value_post_as`]
-    /// only to store nothing.
-    static STORELESS_POSTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The `dbCommon` declarations the acknowledge put path posts, so it reads
@@ -5437,14 +4982,6 @@ pub struct RecordInstance {
     /// Bumped each process cycle. Spawned timers check this to avoid
     /// stale re-processes from accumulated timers.
     pub reprocess_generation: Arc<std::sync::atomic::AtomicU64>,
-    /// Generation counter for the monitor watchdog
-    /// ([`Record::watchdog_interval`] / [`Record::watchdog_fire`]), bumped by
-    /// each `PvDatabase::arm_watchdog` so a re-arm supersedes the tick already
-    /// in flight — C `callbackRequestDelayed` replacing an outstanding delayed
-    /// callback. Deliberately NOT `reprocess_generation`: C's histogram wdog is
-    /// its own `epicsCallback`, independent of the record's SDLY/async
-    /// re-entry, so an SDLY defer must not cancel the watchdog nor vice versa.
-    pub watchdog_generation: Arc<std::sync::atomic::AtomicU64>,
     /// The fields no process cycle reads; see [`RecordCold`].
     cold: Box<RecordCold>,
     /// Test knob: run every cycle as [`CyclePlan::General`], the reference a
@@ -5540,57 +5077,16 @@ pub struct RecordInstance {
     /// a release site is what skipped that tail on the ODLY/SDLY paths; it is
     /// no longer expressible.
     pact: AtomicBool,
-    /// Set by `check_deadband_ext` for waveform/aai/aao when their
-    /// content hash changed this cycle (C `monitor()` On Change mode,
-    /// waveformRecord.c:310-319). The snapshot builders read it to post
-    /// `HASH` with a literal `DBE_VALUE` event, independent of the VAL
-    /// post mask. False for every record without the MPST/APST/HASH
-    /// mechanism.
-    pub(crate) array_hash_changed: bool,
     pub parsed_sdis: LinkCache,
     // Link parse cache
     pub parsed_inp: LinkCache,
     pub parsed_out: OutLinkCache,
     pub(crate) parsed_tsel: LinkCache,
     pub parsed_flnk: LinkCache,
-    /// See [`MonitorHot`]. Last of the unmonitored run: past it, only a
+    /// A monitor is attached: `!subscribers.is_empty()`, kept beside the
+    /// fields an unmonitored cycle reads. Last of that run: past it, only a
     /// watched cycle reads on.
-    monitor_hot: MonitorHot,
-    /// The value of each subscribed field as ALREADY PUBLISHED to that
-    /// field's `DBE_VALUE`/`DBE_LOG` subscribers. The generic
-    /// change-detection loop in every snapshot builder posts a field only
-    /// when its current value differs from this — so this map is what
-    /// C's per-record `*_lst` / MARK state is to `monitor()`.
-    ///
-    /// # Invariant (CONTRACT)
-    ///
-    /// A field's value MUST NOT be published twice by the framework.
-    /// Concretely: every value-class post (a `db_post_events` carrying
-    /// `DBE_VALUE` and/or `DBE_LOG`) MUST advance this map for the field it
-    /// posts, whether or not that field has a subscriber (C's `monitor()`
-    /// state advances on a post to an empty `mlis`, and a later subscriber
-    /// inherits it); an alarm-only / property-only post MUST NOT (those classes do
-    /// not deliver the value to a `DBE_VALUE`/`DBE_LOG` subscriber, so the
-    /// change is still owed to them).
-    ///
-    /// In C, `dbPut` (dbAccess.c:1407-1414) is the record's ONLY post for a
-    /// put: `db_post_events(precord, pfieldsave, DBE_VALUE|DBE_LOG)`. No
-    /// record's `monitor()` re-posts that field — it posts a closed set and
-    /// compares against its own `*_lst` fields. A framework that posts on the
-    /// put and then change-detects the same field on the next process cycle
-    /// sends an event C never sends.
-    ///
-    /// # Owner
-    ///
-    /// [`RecordInstance::record_value_post`] is the SINGLE writer. The field
-    /// is private so no path outside this module can advance (or fail to
-    /// advance) it: the snapshot builders read it through
-    /// [`RecordInstance::posted_value`] and every poster —
-    /// [`RecordInstance::notify_field_with_origin`] included — advances it
-    /// through the owner.
-    last_posted: PostedLog,
-    /// Owner of every `last_posted` entry's `posted`; see [`PostedSet`].
-    posted: PostedSet,
+    watched: bool,
     /// What this record's TYPE answers to `monitor()`'s type-static
     /// questions, settled once at construction. See [`MonitorPlan`].
     monitor_plan: MonitorPlan,
@@ -5627,18 +5123,6 @@ pub(crate) struct RecordCold {
     /// a [`Dpvt`](crate::server::device_support::Dpvt) variant: a boxed `dyn`
     /// there makes every soft-input read's `Dpvt` overwrite an outlined drop.
     subroutine_pvt: Option<Box<dyn std::any::Any + Send + Sync>>,
-    /// Published values for the fields [`RecordInstance::collect_subscriber_posts`]'s
-    /// change-detection walk SKIPS whatever happens — the deadband field, the
-    /// `recGblResetAlarms` set, `UDF`, and the record's event-posted fields.
-    /// They are not walk input, so they must not be in `last_posted`: the
-    /// walk's gate asks `last_posted.is_empty()`, and the first alarm
-    /// transition put SEVR/STAT/AMSG/ACKS there, so every later cycle of every
-    /// record ran the whole walk — six vtable calls and one hash probe plus a
-    /// name compare per field — to iterate exactly the four fields it then
-    /// discarded. Same owner and same read accessor as `last_posted`; the two
-    /// differ only in whether the walk can act on the field, which is what the
-    /// gate asks. Linear, because the set is the static skip list.
-    skipped_posted: SkippedLog,
     /// The live store for a field the record's `.dbd` DECLARES but the record
     /// struct has no `put_field` arm / no storage for — the WRITE analog of the
     /// read-side [`RecordInstance::declared_default`] fallback.
@@ -5698,8 +5182,9 @@ pub(crate) struct RecordCold {
     /// cycle's [`crate::server::record::ProcessAction::PutAfterEpilogue`], so
     /// no other cycle pays for it.
     alarm_reset: crate::server::recgbl::EventMask,
-    /// The timers [`crate::server::record::ProcessAction::DelayedCallbackAfter`]
-    /// arms, apart from `reprocess_generation`.
+    /// The record's delayed `CALLBACK`s: each
+    /// [`crate::server::record::ProcessAction::DelayedCallbackAfter`] one, the
+    /// re-entry and the monitor watchdog.
     delayed_callbacks: crate::server::database::DelayedCallbackTimers,
 }
 
@@ -5753,115 +5238,10 @@ const S_DB_BAD_SUB: i64 = (511 << 16) | 35;
 /// returns a `long`), and a failed cycle either way.
 const SUBROUTINE_STATUS_ERROR: i64 = -3;
 
-/// A field's answers from the type's fixed name lists: its
-/// [`Record::fields_posted_with_value_mask`] gate, its [`AuxPostMask`] class
-/// and its [`Record::prev_compared_inputs`] bit.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct FixedRoles {
-    gate: Option<crate::server::record::ValuePostGate>,
-    aux: u8,
-    prev_bit: Option<u8>,
-}
-
-impl FixedRoles {
-    /// By name: once per declared field when the plan is built, and on every
-    /// lookup of a field no table declares.
-    fn by_name(
-        name: &str,
-        value_masked: &[(&'static str, crate::server::record::ValuePostGate)],
-        aux: &AuxPostMask,
-        prev_compared: &[&'static str],
-    ) -> Self {
-        Self {
-            gate: value_masked
-                .iter()
-                .find(|(field, _)| name_bytes_eq(field, name))
-                .map(|(_, gate)| *gate),
-            aux: aux
-                .lists()
-                .iter()
-                .position(|list| names_contain(list, name))
-                .map_or(0, |i| i as u8 + 1),
-            prev_bit: prev_compared
-                .iter()
-                .position(|field| name_bytes_eq(field, name))
-                .map(|bit| bit as u8),
-        }
-    }
-}
-
-/// What a record TYPE answers to the type-static questions C `monitor()`
-/// asks about it — the deadband field and its mask narrowings, the value
-/// gate, and whether the record posts its value at all. Every answer is a
-/// property of the type, so it is read once at construction rather than
-/// through the `dyn Record` vtable on every cycle. The per-cycle questions
-/// (`monitor_value_changed`, `process_posted_fields`, the `take_*` one-shot
-/// masks) stay dynamic.
+/// What a record TYPE answers once, read at construction rather than through
+/// the `dyn Record` vtable on every cycle.
 #[derive(Clone)]
 pub(crate) struct MonitorPlan {
-    /// [`Record::process_posts_value_monitor`].
-    pub(crate) posts_value_monitor: bool,
-    /// [`Record::alarm_alone_posts_value`].
-    pub(crate) alarm_alone_posts_value: bool,
-    /// [`Record::uses_monitor_deadband`] and [`Record::has_array_monitor_post`].
-    pub(crate) value_gate: crate::server::record::MonitorValueGate,
-    /// [`Record::monitor_deadband_field`].
-    pub(crate) deadband_field: &'static str,
-    /// `deadband_field`'s declaration, so the post reads a non-VAL deadband
-    /// field without a name scan.
-    pub(crate) deadband_desc: Option<&'static FieldDesc>,
-    /// `deadband_field`'s declaration when it is spelled as declared, for its
-    /// [`PostName`].
-    deadband_declared: Option<&'static FieldDesc>,
-    /// `deadband_declared`'s [`FieldIx`].
-    deadband_ix: FieldIx,
-    /// `deadband_field` is `VAL`, read through [`Record::val`].
-    deadband_is_val: bool,
-    /// The deadband field's log is a reference ([`posts_by_ref`]): its post
-    /// carries no value and never reads the field.
-    pub(crate) deadband_ref: bool,
-    /// The deadband field is in [`Record::value_only_change_fields`] or
-    /// [`Record::fields_posted_with_monitor_mask`]: C posts it without
-    /// `DBE_LOG`.
-    pub(crate) log_suppressed: bool,
-    /// [`Record::fields_posted_with_value_mask`].
-    pub(crate) value_masked: &'static [(&'static str, crate::server::record::ValuePostGate)],
-    /// Bit `i`: `value_masked[i]`'s log is a reference ([`posts_by_ref`]).
-    pub(crate) value_masked_ref: u64,
-    /// Bit `i`: `value_masked[i]` keeps no published copy
-    /// ([`Self::stores_nothing`]), so its post with no subscriber is nothing.
-    value_masked_silent: u64,
-    /// `value_masked[i]`'s [`FieldDesc::name`], for its post's [`PostName`];
-    /// `None` past the fourth or for a field spelled other than declared.
-    value_masked_declared: [Option<&'static FieldDesc>; 4],
-    /// `value_masked` holds a field its block posts on a cycle VAL's own mask
-    /// is shut, so [`Record::take_secondary_value_changes`] runs every cycle;
-    /// otherwise only on a cycle VAL posts.
-    ///
-    /// [`ValuePostGate::OnChangeForced`]: crate::server::record::ValuePostGate::OnChangeForced
-    pub(crate) forced_secondary: bool,
-    /// The change-detected aux fields' mask resolver.
-    pub(crate) aux_post: AuxPostMask,
-    /// [`Record::prev_compared_inputs`]' names.
-    prev_compared: &'static [&'static str],
-    /// The [`FixedRoles`] of every declared field a fixed list names, so a
-    /// declared field's are found by index.
-    fixed: Box<[(FieldIx, FixedRoles)]>,
-    /// [`Record::fields_posted_only_when_marked`]: the fields whose post
-    /// decisions the type owns, so the framework keeps no published copy of
-    /// them ([`RecordInstance::record_value_post`]).
-    pub(crate) claimed: &'static [&'static str],
-    /// `claimed`'s declared fields.
-    claimed_bits: FieldBits,
-    /// [`Record::answers_own_posts`].
-    answers_own_posts: bool,
-    /// [`Record::process_posted_fields`] answers `Some`, which is fixed per
-    /// type, so a type with an open set is not asked every cycle.
-    posts_closed: bool,
-    /// The declared fields [`walk_skip_term`] answers for.
-    walk_skip_bits: FieldBits,
-    /// The `HASH` field's declaration, for the array types' hash post.
-    hash_desc: Option<&'static FieldDesc>,
     /// The `VAL` field's declaration, C's `indvalFlddes`.
     val_desc: Option<&'static FieldDesc>,
     /// [`FieldDeclaration::field_list`], which [`FieldIx`] indexes past `dbCommon`.
@@ -5877,99 +5257,8 @@ pub(crate) struct MonitorPlan {
     subroutine_kind: Option<SubroutineKind>,
 }
 
-/// What a cycle's monitor state half asks before it knows anyone listens: the
-/// [`MonitorPlan`] answers it reads, whether a monitor is attached and whether
-/// a field was ever published. One word on the tail line the cycle already
-/// holds, so a record nobody watches reads none of the plan's lines, the
-/// subscriber list's or `last_posted`'s — C's `monitor()` reads its record
-/// and nothing else.
-///
-/// The plan bits are copied once from the plan, which never changes. The two
-/// others have one writer each: [`RecordInstance::set_subscribers_watched`],
-/// after every change to the list, and [`RecordInstance::record_value_post_as`],
-/// the only insert into `last_posted`, which never shrinks.
-#[derive(Clone, Copy)]
-struct MonitorHot {
-    bits: u16,
-    /// [`MonitorPlan::deadband_member`]'s index, read under [`Self::DEADBAND_DECLARED`].
-    deadband_ix: FieldIx,
-    /// [`MonitorPlan::value_gate`], kept whole: it is handed on as two bools.
-    gate: crate::server::record::MonitorValueGate,
-}
-
-impl MonitorHot {
-    /// [`MonitorPlan::posts_value_monitor`].
-    const POSTS_VALUE: u16 = 1 << 0;
-    /// [`MonitorPlan::log_suppressed`].
-    const LOG_SUPPRESSED: u16 = 1 << 3;
-    /// [`MonitorPlan::alarm_alone_posts_value`].
-    const ALARM_ALONE: u16 = 1 << 4;
-    /// [`MonitorPlan::hooks`] has [`CycleHooks::CYCLE_POSTED`](crate::server::record::CycleHooks::CYCLE_POSTED).
-    const CYCLE_POSTED: u16 = 1 << 5;
-    /// [`MonitorPlan::forced_secondary`].
-    const FORCED_SECONDARY: u16 = 1 << 6;
-    /// [`MonitorPlan::value_masked`] is not empty.
-    const VALUE_MASKED: u16 = 1 << 7;
-    /// [`MonitorPlan::answers_own_posts`].
-    const ANSWERS_OWN: u16 = 1 << 8;
-    /// [`MonitorPlan::deadband_member`] is `Some`.
-    const DEADBAND_DECLARED: u16 = 1 << 9;
-    /// A monitor is attached.
-    const WATCHED: u16 = 1 << 10;
-    /// `last_posted` holds an entry.
-    const PUBLISHED: u16 = 1 << 11;
-    /// Any set, the cycle may owe a mark TAKE or the walk a field to reach.
-    const WALK_OWED: u16 = Self::CYCLE_POSTED | Self::WATCHED | Self::PUBLISHED;
-
-    fn of(plan: &MonitorPlan) -> Self {
-        let bit = |on: bool, bit: u16| if on { bit } else { 0 };
-        let deadband = plan.deadband_member();
-        Self {
-            bits: bit(plan.posts_value_monitor, Self::POSTS_VALUE)
-                | bit(plan.log_suppressed, Self::LOG_SUPPRESSED)
-                | bit(plan.alarm_alone_posts_value, Self::ALARM_ALONE)
-                | bit(
-                    plan.hooks
-                        .has(crate::server::record::CycleHooks::CYCLE_POSTED),
-                    Self::CYCLE_POSTED,
-                )
-                | bit(plan.forced_secondary, Self::FORCED_SECONDARY)
-                | bit(!plan.value_masked.is_empty(), Self::VALUE_MASKED)
-                | bit(plan.answers_own_posts, Self::ANSWERS_OWN)
-                | bit(deadband.is_some(), Self::DEADBAND_DECLARED),
-            deadband_ix: deadband.unwrap_or(FieldIx::UNDECLARED),
-            gate: plan.value_gate,
-        }
-    }
-
-    #[inline(always)]
-    fn has(self, bit: u16) -> bool {
-        self.bits & bit != 0
-    }
-
-    #[inline(always)]
-    fn set(&mut self, bit: u16, on: bool) {
-        if on {
-            self.bits |= bit;
-        } else {
-            self.bits &= !bit;
-        }
-    }
-
-    #[inline(always)]
-    fn value_gate(self) -> crate::server::record::MonitorValueGate {
-        self.gate
-    }
-
-    #[inline(always)]
-    fn deadband_member(self) -> Option<FieldIx> {
-        self.has(Self::DEADBAND_DECLARED)
-            .then_some(self.deadband_ix)
-    }
-}
-
 impl MonitorPlan {
-    /// The key a declared field posted under its declared name is filed by.
+    /// The key a declared field posted under its declared name is found by.
     fn key_of(&self, desc: &'static FieldDesc) -> PostKey<'static> {
         match FieldIx::in_table(self.fields, Some(desc)) {
             FieldIx::UNDECLARED => PostKey::Named(desc.name),
@@ -6007,172 +5296,15 @@ impl MonitorPlan {
         crate::server::record::field_at(self.fields, ix)
     }
 
-    /// The deadband field's index when it is spelled as declared.
-    fn deadband_member(&self) -> Option<FieldIx> {
-        self.deadband_declared.map(|_| self.deadband_ix)
-    }
-
-    /// The [`FixedRoles`] of the field filed under `key`.
-    fn fixed_roles(&self, key: PostKey<'_>) -> FixedRoles {
-        match key {
-            PostKey::Ix(ix) => self
-                .fixed
-                .iter()
-                .find(|(at, _)| *at == ix)
-                .map_or_else(FixedRoles::default, |(_, roles)| *roles),
-            PostKey::Named(name) => {
-                FixedRoles::by_name(name, self.value_masked, &self.aux_post, self.prev_compared)
-            }
-        }
-    }
-
-    /// Whether a post filed under `key` stores nothing: the deadband field,
-    /// whose published value is MLST/ALST, or a field the type claims.
-    fn stores_nothing(&self, key: PostKey<'_>) -> bool {
-        match key {
-            PostKey::Ix(ix) => ix == self.deadband_ix || self.claimed_bits.has(ix),
-            PostKey::Named(name) => {
-                name_bytes_eq(name, self.deadband_field) || names_contain(self.claimed, name)
-            }
-        }
-    }
-
     pub(crate) fn of(record: &dyn Record) -> Self {
-        let deadband_field = record.monitor_deadband_field();
-        let deadband_desc = field_desc_of(record, deadband_field);
-        let deadband_declared = declared_desc(deadband_desc, deadband_field);
-        let value_masked = record.fields_posted_with_value_mask();
-        let claimed = record.fields_posted_only_when_marked();
-        let event_posted = record.event_posted_fields();
-        let aux_post = AuxPostMask::of(record);
-        let prev_compared = record.prev_compared_inputs().0;
-        let mut fixed: Vec<(FieldIx, FixedRoles)> = Vec::new();
-        let named = value_masked.iter().map(|(name, _)| *name);
-        let named = named.chain(aux_post.lists().into_iter().flatten().copied());
-        for name in named.chain(prev_compared.iter().copied()) {
-            let ix = FieldIx::of(record, declared_desc(field_desc_of(record, name), name));
-            if ix != FieldIx::UNDECLARED && fixed.iter().all(|(at, _)| *at != ix) {
-                let roles = FixedRoles::by_name(name, value_masked, &aux_post, prev_compared);
-                fixed.push((ix, roles));
-            }
-        }
-        let reads = FieldRead::table(record);
-        let mut plan = Self {
-            posts_value_monitor: record.process_posts_value_monitor(),
-            alarm_alone_posts_value: record.alarm_alone_posts_value(),
-            value_gate: crate::server::record::MonitorValueGate {
-                uses_deadband: record.uses_monitor_deadband(),
-                array_monitor_post: record.has_array_monitor_post(),
-            },
-            deadband_field,
-            deadband_desc,
-            deadband_declared,
-            deadband_ix: FieldIx::of(record, deadband_declared),
-            deadband_is_val: deadband_field == "VAL",
-            deadband_ref: posts_by_ref(deadband_desc, || {
-                if deadband_field == "VAL" {
-                    record.val()
-                } else {
-                    record.get_field(deadband_field)
-                }
-            }),
-            log_suppressed: record.value_only_change_fields().contains(&deadband_field)
-                || record
-                    .fields_posted_with_monitor_mask()
-                    .contains(&deadband_field),
-            value_masked,
-            value_masked_silent: 0,
-            value_masked_ref: value_masked
-                .iter()
-                .enumerate()
-                .filter(|(_, (name, _))| {
-                    posts_by_ref(field_desc_of(record, name), || record.get_field(name))
-                })
-                .fold(0, |bits, (i, _)| bits | 1 << i),
-            value_masked_declared: std::array::from_fn(|i| {
-                value_masked
-                    .get(i)
-                    .and_then(|(name, _)| declared_desc(field_desc_of(record, name), name))
-            }),
-            forced_secondary: record
-                .fields_posted_with_value_mask()
-                .iter()
-                .any(|(_, gate)| {
-                    matches!(
-                        gate,
-                        crate::server::record::ValuePostGate::OnChangeForced
-                            | crate::server::record::ValuePostGate::Guarded
-                    )
-                }),
-            aux_post,
-            prev_compared,
-            fixed: fixed.into(),
-            claimed,
-            claimed_bits: FieldBits::of(record, |desc| claimed.contains(&desc.name)),
-            answers_own_posts: record.answers_own_posts(),
-            posts_closed: record.process_posted_fields().is_some(),
-            walk_skip_bits: FieldBits::of(record, |desc| {
-                walk_skip_term(desc.name, deadband_field, event_posted)
-            }),
-            hash_desc: declared_desc(field_desc_of(record, "HASH"), "HASH"),
+        Self {
             val_desc: declared_desc(field_desc_of(record, "VAL"), "VAL"),
             fields: record.field_list(),
-            reads,
+            reads: FieldRead::table(record),
             hooks: record.cycle_hooks(),
             meta: MetaFields::of(record),
             subroutine_kind: SubroutineKind::of(record.record_type()),
-        };
-        plan.value_masked_silent = value_masked
-            .iter()
-            .enumerate()
-            .filter(|(_, (name, _))| {
-                plan.stores_nothing(match declared_desc(field_desc_of(record, name), name) {
-                    Some(desc) => plan.key_of(desc),
-                    None => PostKey::Named(name),
-                })
-            })
-            .fold(0, |bits, (i, _)| bits | 1 << i);
-        debug_assert!(
-            !plan.answers_own_posts || plan.own_posts_hold(record),
-            "{} answers its own posts but its post sets say otherwise",
-            record.record_type()
-        );
-        plan
-    }
-
-    /// `take`'s fired bits are ones their [`ValuePostGate`] lets in.
-    ///
-    /// [`ValuePostGate`]: crate::server::record::ValuePostGate
-    fn secondary_fits(
-        &self,
-        take: crate::server::record::SecondaryTake,
-        value_mask: EventMask,
-    ) -> bool {
-        use crate::server::record::ValuePostGate;
-        let guard = value_mask | take.widen();
-        (0..u64::BITS as usize)
-            .filter(|i| take.fired() & (1 << i) != 0)
-            .all(|i| match self.value_masked.get(i) {
-                Some((_, ValuePostGate::OnChange)) => !value_mask.is_empty(),
-                Some((_, ValuePostGate::OnChangeForced | ValuePostGate::Guarded)) => {
-                    !guard.is_empty()
-                }
-                _ => false,
-            })
-    }
-
-    /// [`Record::answers_own_posts`]' claim, held against the record's sets.
-    fn own_posts_hold(&self, record: &dyn Record) -> bool {
-        record.process_posted_fields().is_some_and(|set| {
-            set.iter()
-                .all(|&ix| self.walk_skip_bits.has(ix) || self.claimed_bits.has(ix))
-        }) && self
-            .value_masked
-            .iter()
-            .all(|(_, gate)| !matches!(gate, crate::server::record::ValuePostGate::WithValue))
-            && record.force_posted_fields().is_empty()
-            && record.alarm_cycle_monitored_fields().is_empty()
-            && record.log_swept_fields().is_empty()
+        }
     }
 }
 
@@ -6393,7 +5525,14 @@ pub(crate) trait FieldMetaSource {
     /// field is `DBF_STRING` to C's `cvt_dbaddr`, not an array. The label goes
     /// through [`Self::enum_string_form`], the owner the CA/PVA encoders
     /// use, so a link read and a `caget -t` of one field cannot disagree.
-    fn source_render_of(&self, field: &str, value: &EpicsValue) -> SourceRender {
+    /// `backing` is what the link behind `field` resolved to for this read, as
+    /// [`Self::route_field_metadata`] takes it.
+    fn source_render_of(
+        &self,
+        field: &str,
+        value: &EpicsValue,
+        backing: LinkBacking<'_>,
+    ) -> SourceRender {
         // Only an array value reads the flag, so a scalar pays no lookup.
         let long_string = value.is_array() && self.rec().field_is_long_string(field);
         let mut render = SourceRender {
@@ -6408,7 +5547,7 @@ pub(crate) trait FieldMetaSource {
         };
         match head.as_ref().unwrap_or(value) {
             EpicsValue::Double(_) | EpicsValue::Float(_) => {
-                render.precision = Some(self.dbr_string_precision(field, value));
+                render.precision = Some(self.dbr_string_precision(field, value, backing));
             }
             // A `DBF_ENUM` index, and a `DBF_MENU` index (stored as a short),
             // render through the field's string source. A short field that is
@@ -6450,21 +5589,80 @@ pub(crate) trait FieldMetaSource {
         self.enum_string_form(field).map(|form| form.render(idx))
     }
 
-    /// C `getDoubleString`'s precision for `field` holding `value`: seeded 6
-    /// and overwritten by the rset's `get_precision` — the answer the
-    /// DBR_STRING encoder reads off [`Snapshot::precision`].
-    ///
-    /// [`Snapshot::precision`]: crate::server::snapshot::Snapshot::precision
-    fn dbr_string_precision(&self, field: &str, value: &EpicsValue) -> u16 {
-        let meta = self.meta();
-        let support = meta.slots.narrowed_to_field(value.db_field_type(), false);
-        if !support.precision {
-            return 6;
+    /// C `getDoubleString`'s precision for `field` holding `value`, from the
+    /// same [`Self::rset_precision`] a served snapshot carries — the link arm
+    /// included, `dbGetPrecision` on the backing link (`dbLink.c:375-383`,
+    /// `dbDbLink.c:316-329`) answering from `backing`.
+    fn dbr_string_precision(
+        &self,
+        field: &str,
+        value: &EpicsValue,
+        backing: LinkBacking<'_>,
+    ) -> u16 {
+        let support = self
+            .meta()
+            .slots
+            .narrowed_to_field(value.db_field_type(), false);
+        let written = support.precision.then(|| {
+            let literal = self
+                .rec()
+                .field_metadata_override(field)
+                .and_then(|ov| ov.precision);
+            let link_backed = self.rec().link_backed_metadata_field(&upper_field(field));
+            let link_precision = link_backed
+                .as_ref()
+                .and_then(|lf| backing.metadata(lf))
+                .and_then(|m| m.precision);
+            self.rset_precision(field, literal, link_backed.is_some(), link_precision)
+        });
+        crate::types::codec::dbr_string_precision(written.flatten())
+    }
+
+    /// What C `get_precision` writes for `field`, or `None` where it writes
+    /// nothing and the caller's seed stands — 0 for the `DBR_PRECISION` leaf
+    /// (`dbAccess.c:388`), 6 for a `DBR_STRING` conversion
+    /// (`dbConvert.c:778`). `literal` is the field's
+    /// [`Record::field_metadata_override`] precision, `link_precision`
+    /// `dbGetPrecision` on the backing link when it answered.
+    fn rset_precision(
+        &self,
+        field: &str,
+        literal: Option<i16>,
+        link_backed: bool,
+        link_precision: Option<i16>,
+    ) -> Option<i16> {
+        if literal.is_some() {
+            return literal;
         }
-        self.rec()
-            .field_metadata_override(field)
-            .and_then(|ov| ov.precision)
-            .unwrap_or_else(|| self.metadata_limit(meta.prec) as i16) as u16
+        let rtype = self.rec().record_type();
+        let f: &str = &upper_field(field);
+        if RecordInstance::precision_seed_stands(rtype, f) {
+            return None;
+        }
+        // All five link-routing types seed `*pprecision = prec->prec` and
+        // overwrite it only when `dbGetPrecision` on the backing link SUCCEEDS
+        // (`calcRecord.c:184-203`, `aSubRecord.c:323-348`).
+        let mut precision = match link_precision {
+            Some(p) if link_backed => p,
+            _ => self.metadata_limit(self.meta().prec) as i16,
+        };
+        // C `get_precision`'s SHARED TAIL — `recGblGetPrec`
+        // (`recGbl.c:119-144`), which for a float or double field clamps a
+        // PREC outside `0..=15` to 15. `dbAccess.c:388-389` never asks for
+        // any other type, which keeps the tail's integer arm unobservable.
+        let field_type = self.static_field_type(field);
+        if matches!(
+            field_type,
+            Some(crate::types::DbFieldType::Float | crate::types::DbFieldType::Double)
+        ) && !RecordInstance::precision_explicit_field(
+            rtype,
+            f,
+            link_backed,
+            link_precision.is_some(),
+        ) {
+            precision = crate::server::recgbl::rec_gbl_get_prec(field_type, precision);
+        }
+        Some(precision)
     }
 
     /// The record's VAL metadata into `snap`, read from its fields as they
@@ -6677,16 +5875,23 @@ pub(crate) trait FieldMetaSource {
         snap: &mut super::super::snapshot::Snapshot,
     ) {
         let explicit_alarm = self.build_metadata(snap);
+        let ov = self.rec().field_metadata_override(field);
 
         // That is the record's VAL metadata. C routes PER FIELD, so
         // a non-VAL-class field does NOT get VAL's limits — see
         // [`Self::route_field_metadata`], which owns that decision.
-        self.route_field_metadata(field, backing, explicit_alarm, snap);
+        self.route_field_metadata(
+            field,
+            backing,
+            explicit_alarm,
+            ov.as_ref().and_then(|ov| ov.precision),
+            snap,
+        );
 
-        // Per-field RSET metadata (C get_units/get_precision/
+        // Per-field RSET metadata (C get_units/
         // get_graphic_double/get_control_double/get_alarm_double key on
         // dbGetFieldIndex) patches the record-level metadata for this field.
-        self.apply_field_metadata_override(field, snap);
+        self.apply_field_metadata_override(field, ov, snap);
 
         // DBF_MENU field (a shared menu such as `SCAN`/`OMSL`/`HHSV`/... or
         // a record-specific menu such as `sel.SELM`): carry the menu index
@@ -6751,6 +5956,7 @@ pub(crate) trait FieldMetaSource {
         field: &str,
         backing: LinkBacking<'_>,
         explicit_alarm: (f64, f64, f64, f64),
+        literal_precision: Option<i16>,
         snap: &mut super::super::snapshot::Snapshot,
     ) {
         // The rset slots this record type actually supplies. A NULL slot makes
@@ -6797,48 +6003,17 @@ pub(crate) trait FieldMetaSource {
             }
         }
 
-        // C `get_precision`'s link arm, which the port had no arm for at all.
-        // All five link-routing types seed `*pprecision = prec->prec` — the
-        // record's own PREC, already in the record-level metadata — and overwrite it
-        // only when `dbGetPrecision` on the backing link SUCCEEDS
-        // (`calcRecord.c:184-203`, `aSubRecord.c:323-348`). So an unresolved or
-        // constant link means "leave it alone", which is the `None`
-        // arm here.
+        // C `get_precision`, link arm and literal arms included — see
+        // [`Self::rset_precision`].
         if slots.precision {
-            let link_precision = link_meta.and_then(|m| m.precision);
-            if link_backed.is_some()
-                && let Some(precision) = link_precision
-            {
-                snap.display.get_or_insert_with(Default::default).precision = precision;
-            }
-            // C `get_precision`'s SHARED TAIL — `recGblGetPrec`
-            // (`recGbl.c:119-144`), which every one of these bodies hands the
-            // fields it did not name. For a field that can carry a precision
-            // (`dbAccess.c:388-389` gates `DBR_PRECISION` on
-            // `DBF_FLOAT`/`DBF_DOUBLE`) the tail does one thing: clamp a PREC
-            // outside `0..=15` to 15. Applied here rather than per record so
-            // "does this field take the tail" has one owner —
-            // [`RecordInstance::precision_explicit_field`] — instead of thirty
-            // `field_metadata_override`s that each have to remember it.
-            //
-            // Gated on the field being float or double so the tail runs
-            // exactly where C's does: `dbAccess.c:388-389` refuses to call
-            // `get_precision` at all for any other type, which is what keeps
-            // `recGblGetPrec`'s integer arm (`*precision = 0`) unobservable —
-            // it must stay unobservable here too.
-            let field_type = self.static_field_type(field);
-            if matches!(
-                field_type,
-                Some(crate::types::DbFieldType::Float | crate::types::DbFieldType::Double)
-            ) && !RecordInstance::precision_explicit_field(
-                rtype,
-                f,
+            let written = self.rset_precision(
+                field,
+                literal_precision,
                 link_backed.is_some(),
-                link_precision.is_some(),
-            ) {
-                let d = snap.display.get_or_insert_with(Default::default);
-                d.precision = crate::server::recgbl::rec_gbl_get_prec(field_type, d.precision);
-            }
+                link_meta.and_then(|m| m.precision),
+            );
+            snap.display.get_or_insert_with(Default::default).precision = written.unwrap_or(0);
+            snap.precision_seeded = written.is_none();
         }
 
         // C `get_control_double`'s last arm. No base record routes control
@@ -6949,6 +6124,7 @@ pub(crate) trait FieldMetaSource {
     fn apply_field_metadata_override(
         &self,
         field: &str,
+        ov: Option<super::FieldMetadataOverride>,
         snap: &mut super::super::snapshot::Snapshot,
     ) {
         if let Some(display) = snap.display.as_mut()
@@ -6956,20 +6132,13 @@ pub(crate) trait FieldMetaSource {
         {
             display.form = 0;
         }
-        let Some(ov) = self.rec().field_metadata_override(field) else {
+        let Some(ov) = ov else {
             return;
         };
-        if ov.units.is_some()
-            || ov.precision.is_some()
-            || ov.disp_limits.is_some()
-            || ov.alarm_limits.is_some()
-        {
+        if ov.units.is_some() || ov.disp_limits.is_some() || ov.alarm_limits.is_some() {
             let d = snap.display.get_or_insert_with(Default::default);
             if let Some(units) = ov.units {
                 d.units = units;
-            }
-            if let Some(precision) = ov.precision {
-                d.precision = precision;
             }
             if let Some((upper, lower)) = ov.disp_limits {
                 d.upper_disp_limit = upper;
@@ -7434,7 +6603,7 @@ impl crate::server::record::OwnRecord<'_> {
         Some(reader_sees(
             record,
             self.common(),
-            self.link_slots(),
+            self.record_links().slots(),
             self.dpvt(),
             desc,
             value,
@@ -7546,15 +6715,17 @@ impl FieldMetaSource for OwnView<'_> {
 /// C `dbGet` of `field` (canonical) of the record `own`, from inside that
 /// record's own processing: the value and the field's metadata from its code
 /// and what its holder lent it, which need no lock. The info tags, behind the
-/// lock set, read as absent. A link-backed field gets its C seeds: resolving
-/// its link would read through the lock set this record holds. `meta` is the
-/// record's [`RecordDesc::meta`]; `string_view` is
+/// lock set, read as absent. `meta` is the record's [`RecordDesc::meta`];
+/// `string_view` and `backing` are
 /// [`RecordInstance::channel_snapshot_for_field`]'s.
-pub(crate) fn own_field_snapshot(
+// Out of line: inlined, it kept `read_link_backed`'s closure from inlining.
+#[inline(never)]
+fn own_field_snapshot(
     own: crate::server::record::OwnRecord<'_>,
     meta: &'static MetaFields,
     field: &str,
     string_view: bool,
+    backing: LinkBacking<'_>,
 ) -> Option<super::super::snapshot::Snapshot> {
     let view = OwnView { own, meta };
     let record = own.record();
@@ -7570,21 +6741,158 @@ pub(crate) fn own_field_snapshot(
         }
     };
     let mut snap = common_snapshot(own.common(), value);
-    view.finish_metadata(field, LinkBacking::none(), &mut snap);
+    view.finish_metadata(field, backing, &mut snap);
     Some(snap)
 }
 
-/// [`RecordInstance::field_as_dbr_string`] of the record the caller is
-/// inside.
-pub(crate) fn own_field_as_dbr_string(
+/// [`FieldReader::source_render_of`] of the record `own`, out of line for the
+/// same reason as [`own_field_snapshot`].
+#[inline(never)]
+fn own_source_render_of(
     own: crate::server::record::OwnRecord<'_>,
     meta: &'static MetaFields,
     field: &str,
-) -> Option<PvString> {
-    let value = own.resolve_field(field)?;
-    OwnView { own, meta }
-        .source_render_of(field, &value)
-        .dbr_string(value)
+    value: &EpicsValue,
+    backing: LinkBacking<'_>,
+) -> SourceRender {
+    OwnView { own, meta }.source_render_of(field, value, backing)
+}
+
+/// A record's own link fields as its instance keeps them: the slots of the
+/// links its type declares, then the caches of the `dbCommon` links it does
+/// not slot. The record read under its lock and the record read from inside
+/// itself both answer from this view, so they name the same links.
+#[derive(Clone, Copy)]
+pub(crate) struct RecordLinks<'a> {
+    slots: &'a LinkSlots,
+    inp: &'a LinkCache,
+    out: &'a OutLinkCache,
+    tsel: &'a LinkCache,
+    sdis: &'a LinkCache,
+    flnk: &'a LinkCache,
+}
+
+/// [`RecordLinks`] of an instance, borrowing only its link fields, so a
+/// split that lends the record mutably can lend them beside it.
+macro_rules! record_links {
+    ($inst:expr) => {
+        RecordLinks {
+            slots: &$inst.link_slots,
+            inp: &$inst.parsed_inp,
+            out: &$inst.parsed_out,
+            tsel: &$inst.parsed_tsel,
+            sdis: &$inst.parsed_sdis,
+            flnk: &$inst.parsed_flnk,
+        }
+    };
+}
+
+impl<'a> RecordLinks<'a> {
+    pub(crate) fn slots(self) -> &'a LinkSlots {
+        self.slots
+    }
+
+    /// The link stored in `field`; `None` for a field that is not one of
+    /// the record's links.
+    pub(crate) fn stored(self, field: &str) -> Option<&'a Arc<ParsedLink>> {
+        if let Some(link) = self.slots.parse_of(field) {
+            return Some(link);
+        }
+        match field {
+            "INP" => Some(self.inp.shared()),
+            "OUT" => Some(self.out.shared()),
+            "TSEL" => Some(self.tsel.shared()),
+            "SDIS" => Some(self.sdis.shared()),
+            "FLNK" => Some(self.flnk.shared()),
+            _ => None,
+        }
+    }
+}
+
+/// A record its cycle holds for writing, split from its link caches
+/// ([`RecordInstance::split_reader`]) so that a read through one of them
+/// can reach the record back: C's `dbScanLock` re-enters the lock set the
+/// cycle holds (`dbDbLink.c:253`), and here the only way in is the record's
+/// own view ([`Self::own`]).
+pub(crate) struct HeldReader<'a> {
+    pub(crate) record: &'a mut dyn Record,
+    pub(crate) common: &'a mut CommonFields,
+    pub(crate) links: RecordLinks<'a>,
+    name: &'a crate::types::RecordName,
+    pact: &'a AtomicBool,
+    cold: &'a RecordCold,
+    dpvt: &'a crate::server::device_support::Dpvt,
+}
+
+impl HeldReader<'_> {
+    pub(crate) fn own(&self) -> crate::server::record::OwnRecord<'_> {
+        crate::server::record::OwnFrame::new(
+            self.name.as_bytes(),
+            self.common,
+            self.pact,
+            self.cold,
+            self.links,
+            self.dpvt,
+        )
+        .of(&*self.record)
+    }
+}
+
+/// The record a `dbGet` of one of its fields reads: under its lock set, or
+/// the record the caller is inside, through what its holder lent.
+#[derive(Clone, Copy)]
+pub(crate) enum FieldReader<'a> {
+    Held(&'a RecordInstance),
+    /// The record's [`RecordDesc::meta`] beside it.
+    Own(crate::server::record::OwnRecord<'a>, &'static MetaFields),
+}
+
+impl FieldReader<'_> {
+    /// The link field `field`'s metadata comes from (C `get_linkNumber`),
+    /// with the link it stores; `None` when no link backs `field`.
+    #[inline(always)]
+    pub(crate) fn link_backing(self, field: &str) -> Option<(String, Option<Arc<ParsedLink>>)> {
+        let (record, cold) = match self {
+            Self::Held(inst) => (&*inst.record, &*inst.cold),
+            Self::Own(own, _) => (own.record(), own.cold()),
+        };
+        if cold.link_backed_metadata_links.is_empty() {
+            return None;
+        }
+        let link_field = record.link_backed_metadata_field(&upper_field(field))?;
+        let links = match self {
+            Self::Held(inst) => inst.record_links(),
+            Self::Own(own, _) => own.record_links(),
+        };
+        let link = links.stored(&link_field).cloned();
+        Some((link_field, link))
+    }
+
+    /// [`RecordInstance::channel_snapshot_for_field`].
+    pub(crate) fn snapshot(
+        self,
+        field: &str,
+        string_view: bool,
+        backing: LinkBacking<'_>,
+    ) -> Option<super::super::snapshot::Snapshot> {
+        match self {
+            Self::Held(inst) => inst.channel_snapshot_for_field(field, string_view, backing),
+            Self::Own(own, meta) => own_field_snapshot(own, meta, field, string_view, backing),
+        }
+    }
+
+    /// [`FieldMetaSource::source_render_of`].
+    pub(crate) fn source_render_of(
+        self,
+        field: &str,
+        value: &EpicsValue,
+        backing: LinkBacking<'_>,
+    ) -> SourceRender {
+        match self {
+            Self::Held(inst) => inst.source_render_of(field, value, backing),
+            Self::Own(own, meta) => own_source_render_of(own, meta, field, value, backing),
+        }
+    }
 }
 
 /// [`field_desc_of`] against a type's table — C `dbFindFieldPart`: the
@@ -7776,37 +7084,6 @@ pub(crate) fn value_as_dbr_string(value: &EpicsValue) -> Option<PvString> {
     }
 }
 
-/// The previous-value trackers a C `monitor()` compares against and never
-/// posts: `oraw`/`orbv` (the last RVAL/RBV) on the raw-value records, and
-/// `mlst`/`alst`/`lalm` (the last VAL the deadbands compare to) on every type,
-/// mbboDirect's `obit` (the last bits posted), the output records' `pval`
-/// (the last VAL the OOPT test or DOL fetch compares to), and `afvl`, the
-/// alarm filter's accumulator `checkAlarms` stores (aiRecord.c:401).
-/// A `caput` to one still posts, through the put path.
-const MONITOR_TRACKER_FIELDS: [&str; 8] = [
-    "ORAW", "ORBV", "MLST", "ALST", "LALM", "OBIT", "PVAL", "AFVL",
-];
-
-/// The fields `collect_subscriber_posts`'s walk discards before it
-/// change-detects them, on every cycle of the record's life. Both the walk and
-/// [`RecordInstance::walk_skips`] (which keeps these fields out of
-/// `last_posted`) ask here, so the gate and the walk cannot disagree.
-///
-/// The deadband field is posted by the caller with its own C mask. No C
-/// `monitor()` posts a `dbCommon` field: SEVR/STAT/AMSG/ACKS come from
-/// recGbl.c:202-222 alone, and LCNT, UDF and the rest from nowhere outside
-/// the dbAccess.c put paths. Nor does it post a [`MONITOR_TRACKER_FIELDS`]
-/// entry. [`Record::event_posted_fields`] post from their own event path. A
-/// `caput` to any of them still posts, through the put path.
-fn walk_skip_term(field: &str, deadband_field: &str, event_posted: &[&str]) -> bool {
-    field == deadband_field
-        || MONITOR_TRACKER_FIELDS.contains(&field)
-        || event_posted.contains(&field)
-        || super::dbd_generated::DB_COMMON_FIELDS
-            .iter()
-            .any(|d| d.name == field)
-}
-
 impl RecordInstance {
     /// Name what the next cycle reads past the cell into `hints`: the OUT
     /// link's parse and `DbLink`, and the first two monitors' queue slots.
@@ -7900,8 +7177,8 @@ impl RecordInstance {
 
     /// The link fields whose target metadata this record's rset serves — the
     /// work list [`PvDatabase::resolve_link_backed_metadata`] resolves for a
-    /// batch post, and the set `Self::link_backed_metadata_field_of` answers
-    /// one field out of.
+    /// batch post, and the set `FieldReader::link_backing` answers one
+    /// field out of.
     ///
     /// [`PvDatabase::resolve_link_backed_metadata`]: crate::server::database::PvDatabase
     pub fn link_backed_metadata_links(&self) -> &[String] {
@@ -7975,10 +7252,31 @@ impl RecordInstance {
             &self.common,
             &self.pact,
             &self.cold,
-            &self.link_slots,
+            record_links!(self),
             &self.dpvt,
         );
         (&mut *self.record, own)
+    }
+
+    /// The record's `INP` and input-link caches beside the record a read
+    /// through them is made for.
+    pub(crate) fn split_reader(
+        &mut self,
+    ) -> (
+        &LinkCache,
+        &mut Vec<Option<ParsedInputLink>>,
+        HeldReader<'_>,
+    ) {
+        let reader = HeldReader {
+            record: &mut *self.record,
+            common: &mut self.common,
+            links: record_links!(self),
+            name: &self.name,
+            pact: &self.pact,
+            cold: &self.cold,
+            dpvt: &self.dpvt,
+        };
+        (&self.parsed_inp, &mut self.parsed_inputs, reader)
     }
 
     /// The one [`Record::special`] call: [`Record::special_own`] for a type
@@ -8076,13 +7374,11 @@ impl RecordInstance {
 
     /// C `monitor()` and the `recGblResetAlarms` it opens with, for every
     /// path that ends a process cycle. The single owner of the cycle's
-    /// monitor STATE — alarm commit, MLST/ALST, the previous-value store, the
-    /// record's one-shot post masks — and of the posts it hands the
-    /// publisher. The state half runs whether or not anyone subscribes;
-    /// the per-field payload is built by [`Self::collect_subscriber_posts`]
-    /// only for subscribed fields, decided under the guard the caller
-    /// delivers with, so no post is decided on one lock and delivered on
-    /// another.
+    /// monitor STATE — alarm commit and the record's own `monitor()` — and of
+    /// the posts it hands the publisher. `monitor()` runs whether or not
+    /// anyone subscribes; the value of a subscribed post is read under the
+    /// guard the caller delivers with, so no post is decided on one lock and
+    /// delivered on another.
     ///
     /// The posts land in the caller's `snapshot`, which is the size of a post:
     /// returned by value it was copied into the caller's slot on every cycle,
@@ -8112,34 +7408,144 @@ impl RecordInstance {
         } else {
             EventMask::NONE
         };
-        let (include_val, include_archive, marked) = self.value_include_classes();
-        // The deadband-tracked field posts with the classes that actually
-        // fired: MDEL crossing → DBE_VALUE, ADEL crossing → DBE_LOG, alarm
-        // movement → DBE_ALARM — and nothing else (C `monitor()` per-field
-        // masks: motorRecord.cc:3476-3507 RBV, aiRecord.c VAL). A record
-        // like motor deadbands its readback; its VAL then routes through
-        // the change-detected loop in `collect_subscriber_posts`.
-        let deadband_mask = self.deadband_post(snapshot, alarm_bits, include_val, include_archive);
-        self.collect_subscriber_posts(snapshot, deadband_mask, alarm_bits, include_val, marked);
-        // C waveform/aai/aao `monitor()` posts HASH with a literal
-        // `DBE_VALUE` only on a content-hash change (waveformRecord.c:
-        // 317-319), independent of the VAL post mask. `array_hash_changed`
-        // was set by `check_deadband_ext` this cycle.
-        if self.array_hash_changed {
-            let hash = self.monitor_plan.hash_desc;
-            if let Some(h) = hash.and_then(|desc| self.read_declared(desc)) {
-                snapshot.push((
-                    post_name(hash, "HASH"),
-                    PostedValue::Val(h),
-                    EventMask::VALUE,
-                ));
-            }
+        let first = snapshot.len();
+        {
+            let Self {
+                record,
+                common,
+                subscribers,
+                monitor_plan,
+                ..
+            } = self;
+            let mut m = crate::server::record::Monitor::new(
+                alarm_bits,
+                common,
+                monitor_plan.fields,
+                monitor_plan.val_desc,
+                subscribers,
+                snapshot,
+            );
+            record.monitor(&mut m);
+        }
+        if first < snapshot.len() {
+            self.read_monitor_posts(snapshot, first);
         }
         // NO `.UDF` post. C `monitor()` never posts UDF, and neither does
         // `recGblResetAlarms` (recGbl.c:202-222 posts SEVR/STAT/AMSG/ACKS
         // only). UDF reaches a `.UDF` subscriber only through the generic
         // put path (C `dbPut` posts the field it wrote, dbAccess.c:1411-1413).
         crate::server::database::alarm_field_posts(&self.common, &alarm_result)
+    }
+
+    /// One [`CyclePlan::OwnedSoftIn`] cycle from `readValue` to
+    /// `recGblFwdLink`: `entered` with the record's name, its
+    /// [`ProcessOwner::process_in`](crate::server::record::ProcessOwner::process_in),
+    /// then the posts its `monitor()` named and the FLNK it fired. `None`,
+    /// with nothing run, when [`Record::process_owner`] answers `None`.
+    #[inline(always)]
+    pub(crate) fn run_owned_process(
+        &mut self,
+        snapshot: &mut ProcessSnapshot,
+        entered: impl FnOnce(&crate::types::RecordName),
+    ) -> Option<(
+        crate::error::DbResult,
+        Option<FwdLink>,
+        crate::server::database::AlarmPosts,
+    )> {
+        let (status, reset, fires_fwd) = {
+            let Self {
+                name,
+                record,
+                common,
+                udf_alarm,
+                subscribers,
+                monitor_plan,
+                ..
+            } = self;
+            let owner = record.process_owner()?;
+            entered(name);
+            let mut cx = crate::server::record::Cycle::new(
+                name.as_bytes(),
+                common,
+                *udf_alarm,
+                monitor_plan.fields,
+                monitor_plan.val_desc,
+                subscribers,
+                snapshot,
+            );
+            let status = owner.process_in(&mut cx);
+            (status, cx.reset, cx.fires_fwd)
+        };
+        if !snapshot.is_empty() {
+            self.read_monitor_posts(snapshot, 0);
+        }
+        let reset = reset
+            .unwrap_or_else(|| crate::server::recgbl::AlarmResetResult::unchanged(&self.common));
+        let posts = crate::server::database::alarm_field_posts(&self.common, &reset);
+        let call = if fires_fwd { self.fwd_link() } else { None };
+        Some((status, call, posts))
+    }
+
+    /// The value of each watched post `monitor()` named, from `first` on:
+    /// none for a reference-log field, which is read at delivery.
+    #[inline(never)]
+    fn read_monitor_posts(&self, snapshot: &mut ProcessSnapshot, first: usize) {
+        use crate::server::event_queue::LogKind;
+        snapshot.resolve_from(first, |name| match name {
+            PostName::Declared(desc) if posts_by_ref(Some(desc), || None) => Some(PostedValue::Ref),
+            PostName::Declared(desc)
+                if self
+                    .monitor_plan
+                    .val_desc
+                    .is_some_and(|val| std::ptr::eq(val, *desc)) =>
+            {
+                self.record.val().map(PostedValue::Val)
+            }
+            PostName::Declared(desc) => self.read_declared(desc).map(PostedValue::Val),
+            // `Monitor::post_val` of a type with no field table.
+            PostName::Named(field) if field == "VAL" => self.record.val().map(PostedValue::Val),
+            PostName::Named(field) => self.resolve_field(field).map(|v| {
+                if LogKind::of_value(&v) == LogKind::Ref {
+                    PostedValue::Ref
+                } else {
+                    PostedValue::Val(v)
+                }
+            }),
+        });
+    }
+
+    /// The key `field` is posted under, by its name: the one name lookup of
+    /// a name-addressed post.
+    fn post_key<'a>(&self, field: &'a str) -> PostKey<'a> {
+        #[cfg(test)]
+        NAME_BYTE_COMPARES.with(|n| n.set(n.get() + 1));
+        match declared_desc(self.field_desc(field), field) {
+            Some(desc) => self.monitor_plan.key_of(desc),
+            None => PostKey::Named(field),
+        }
+    }
+
+    /// What a post of a field carries: nothing for a reference-log field,
+    /// which is never read for it, else `read`.
+    fn post_payload(
+        &self,
+        desc: impl FnOnce(&Self) -> Option<&'static FieldDesc>,
+        read: impl FnOnce(&Self) -> Option<EpicsValue>,
+    ) -> Option<PostedValue> {
+        match desc(self) {
+            desc @ Some(_) if posts_by_ref(desc, || None) => Some(PostedValue::Ref),
+            Some(_) => read(self).map(PostedValue::Val),
+            // A type with no field table declares a field by its value.
+            None => read(self).map(|v| {
+                if crate::server::event_queue::LogKind::of_value(&v)
+                    == crate::server::event_queue::LogKind::Ref
+                {
+                    PostedValue::Ref
+                } else {
+                    PostedValue::Val(v)
+                }
+            }),
+        }
     }
 
     /// The plan this cycle runs under, re-resolved when anything it was
@@ -8171,7 +7577,7 @@ impl RecordInstance {
         let arm = match self.cycle_plan.1 {
             // What the stamp does not own: the device slot is set by init,
             // and a continuation re-enters with PACT held.
-            CyclePlan::ConstSoftIn | CyclePlan::DbSoftIn
+            CyclePlan::ConstSoftIn | CyclePlan::DbSoftIn | CyclePlan::OwnedSoftIn
                 if is_continuation || self.device.is_some() =>
             {
                 CyclePlan::General
@@ -8239,7 +7645,16 @@ impl RecordInstance {
         let arm = if !plain || self.inp_is_pn_link() {
             CyclePlan::General
         } else if !self.dset_reads_inp() {
-            CyclePlan::ConstSoftIn
+            if self.record.process_owner().is_some()
+                && self.parsed_inp.is_constant()
+                && self.common.dtyp.soft() == Some(crate::server::device_support::SoftDtyp::Plain)
+                && self.common.stamp_mode() != crate::server::record::StampMode::FromTsel
+                && self.monitor_plan.hooks == crate::server::record::CycleHooks::NONE
+            {
+                CyclePlan::OwnedSoftIn
+            } else {
+                CyclePlan::ConstSoftIn
+            }
         } else if reads_double() {
             CyclePlan::DbSoftIn
         } else {
@@ -8667,25 +8082,11 @@ impl RecordInstance {
     /// [`Self::stored_link`] as the shared parse, which an output write
     /// keeps past a swap of the field.
     pub(crate) fn stored_link_shared(&self, field: &str) -> Option<&Arc<ParsedLink>> {
-        if let Some(link) = self.declared_record_link(field) {
-            return Some(link);
-        }
-        match field {
-            "INP" => Some(self.parsed_inp.shared()),
-            "OUT" => Some(self.parsed_out.shared()),
-            "TSEL" => Some(self.parsed_tsel.shared()),
-            "SDIS" => Some(self.parsed_sdis.shared()),
-            "FLNK" => Some(self.parsed_flnk.shared()),
-            _ => None,
-        }
+        self.record_links().stored(field)
     }
 
-    /// [`Self::record_link`] for a field the type may not declare: `None`
-    /// when it is not one of this type's links.
-    pub(crate) fn declared_record_link(&self, field: &str) -> Option<&Arc<ParsedLink>> {
-        self.link_slots
-            .position(field)
-            .map(|i| self.link_slots.at(i))
+    pub(crate) fn record_links(&self) -> RecordLinks<'_> {
+        record_links!(self)
     }
 
     /// Link `i` of the type's output row (fanout/seq `LNKn`, dfanout `OUTn`),
@@ -8802,7 +8203,6 @@ impl RecordInstance {
             message: record.udf_alarm_message(),
         });
         let monitor_plan = MonitorPlan::of(record.as_ref());
-        let monitor_hot = MonitorHot::of(&monitor_plan);
         let analog_alarm = match rtype {
             // C parity: every record type whose dbd carries
             // HIHI/HIGH/LOW/LOLO/HHSV/HSV/LSV/LLSV gets an analog-alarm
@@ -8879,16 +8279,12 @@ impl RecordInstance {
             pact: AtomicBool::new(false),
             notify: None,
             notify_restart_list: std::collections::VecDeque::new(),
-            last_posted: PostedLog::default(),
-            posted: PostedSet::new(),
             udf_alarm,
             monitor_plan,
-            array_hash_changed: false,
-            monitor_hot,
+            watched: false,
             simpvt: false,
             suppress_subroutine_run: false,
             reprocess_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            watchdog_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             plan_rev: 1,
             cycle_plan: (0, CyclePlan::General, CycleFacts::default()),
             #[cfg(test)]
@@ -8902,7 +8298,6 @@ impl RecordInstance {
                 db: Default::default(),
                 io_intr_pump: None,
                 subroutine_pvt: None,
-                skipped_posted: SkippedLog::default(),
                 declared_overrides: HashMap::new(),
                 output_time_links: Vec::new(),
                 link_backed_metadata_links,
@@ -9333,197 +8728,6 @@ impl RecordInstance {
         self.cold.info.get(key).map(|s| s.as_str())
     }
 
-    /// The value of `field` already published to its `DBE_VALUE`/`DBE_LOG`
-    /// subscribers, or `None` when the framework has never published one.
-    /// A reference-log field's entry holds no value: C keeps no published
-    /// copy of it. The read side of the `last_posted` contract — see the
-    /// field's docs.
-    pub(crate) fn posted_value(&self, field: &str) -> Option<&PostedValue> {
-        self.posted_value_at(self.post_key(field))
-    }
-
-    /// [`Self::posted_value`] of the field filed under `key`.
-    fn posted_value_at(&self, key: PostKey<'_>) -> Option<&PostedValue> {
-        match self.last_posted.get(key) {
-            Some(published) => Some(&published.value),
-            None => self.cold.skipped_posted.get(key),
-        }
-    }
-
-    /// The published-log key of `field`, by its name: the one name lookup of
-    /// a name-addressed post.
-    fn post_key<'a>(&self, field: &'a str) -> PostKey<'a> {
-        #[cfg(test)]
-        NAME_BYTE_COMPARES.with(|n| n.set(n.get() + 1));
-        match declared_desc(self.field_desc(field), field) {
-            Some(desc) => self.monitor_plan.key_of(desc),
-            None => PostKey::Named(field),
-        }
-    }
-
-    /// What a post of the field filed under `key` carries: nothing for a
-    /// reference-log field, which is never read for it, else `read`. The kind
-    /// is the published entry's, settled when the field was first published,
-    /// and only a field never published asks its declaration (`desc`).
-    fn post_payload_at(
-        &self,
-        key: PostKey<'_>,
-        desc: impl FnOnce(&Self) -> Option<&'static FieldDesc>,
-        read: impl FnOnce(&Self) -> Option<EpicsValue>,
-    ) -> Option<PostedValue> {
-        match self.posted_value_at(key) {
-            Some(PostedValue::Ref) => Some(PostedValue::Ref),
-            Some(PostedValue::Val(_)) => read(self).map(PostedValue::Val),
-            None => match desc(self) {
-                desc @ Some(_) if posts_by_ref(desc, || None) => Some(PostedValue::Ref),
-                Some(_) => read(self).map(PostedValue::Val),
-                // A type with no field table declares a field by its value.
-                None => read(self).map(|v| {
-                    if crate::server::event_queue::LogKind::of_value(&v)
-                        == crate::server::event_queue::LogKind::Ref
-                    {
-                        PostedValue::Ref
-                    } else {
-                        PostedValue::Val(v)
-                    }
-                }),
-            },
-        }
-    }
-
-    /// [`Self::post_payload_at`] for a subscribed field the walk reaches before
-    /// its first post, kept out of the walk's per-entry code.
-    #[cold]
-    #[inline(never)]
-    fn first_post_payload(&self, key: PostKey<'_>, field: &str) -> Option<PostedValue> {
-        self.post_payload_at(key, |i| i.field_desc(field), |i| i.resolve_field(field))
-    }
-
-    /// Whether `collect_subscriber_posts`'s walk discards `field` before it
-    /// change-detects it, for every cycle of this record's life
-    /// ([`walk_skip_term`]). The terms answer from `&'static` record metadata
-    /// alone, so the answer cannot change under a field once it has been
-    /// stored. `Record::process_posted_fields` is not here: it is an allow
-    /// list whose membership turns over as the record publishes, so it stays a
-    /// per-cycle term in the walk.
-    fn walk_skips(&self, field: &str) -> bool {
-        #[cfg(test)]
-        NAME_BYTE_COMPARES.with(|n| n.set(n.get() + 1));
-        walk_skip_term(
-            field,
-            self.record.monitor_deadband_field(),
-            self.record.event_posted_fields(),
-        )
-    }
-
-    /// SINGLE OWNER of `last_posted`: record that `value` has been published
-    /// to `field`'s `DBE_VALUE`/`DBE_LOG` subscribers, so no later cycle
-    /// change-detects and re-publishes it.
-    ///
-    /// Every value-class post — the snapshot builders' change-detected posts,
-    /// the intermediate async-notify posts, and the put-time
-    /// [`Self::notify_field_with_origin`] post that C makes from `dbPut`
-    /// (dbAccess.c:1414) — routes through here. Alarm-only / property-only
-    /// posts MUST NOT call it: they deliver nothing to a value-class
-    /// subscriber, so the value is still owed.
-    ///
-    /// The deadband field is the exception: its published value is MLST/ALST,
-    /// which [`Self::deadband_post`] owns, so a post of it stores nothing. So
-    /// is a field the type claims ([`MonitorPlan::claimed`]): its `monitor()`
-    /// decides from the record's own previous copies, as C's does.
-    pub(crate) fn record_value_post(&mut self, field: &str, value: PostedValue) {
-        self.record_value_post_as(self.post_key(field), field, value);
-    }
-
-    /// The record's [`Record::process_posted_fields`], with every
-    /// `last_posted` entry's `posted` settled against it.
-    #[inline]
-    fn settle_posted(&mut self) -> Option<DeclaredFields> {
-        let list = match self.monitor_plan.posts_closed {
-            true => self.record.process_posted_fields(),
-            false => None,
-        };
-        debug_assert_eq!(
-            list.is_some(),
-            self.record.process_posted_fields().is_some(),
-            "{} opened or closed its process post set after the plan was built",
-            self.record.record_type()
-        );
-        if !self.posted.is_settled(list) {
-            self.resettle_posted(list);
-        }
-        list
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn resettle_posted(&mut self, list: Option<DeclaredFields>) {
-        debug_assert!(
-            !self.monitor_plan.answers_own_posts || self.monitor_plan.own_posts_hold(&*self.record),
-            "a turned-over post set broke answers_own_posts"
-        );
-        self.posted.resettle(list, &mut self.last_posted);
-        self.settle_sub_walk();
-    }
-
-    /// Every entry's and monitor's list [`Roles`] settled against `lists`.
-    #[inline(always)]
-    fn settle_roles(&mut self, lists: Lists) {
-        if !self.posted.lists_settled(&lists) {
-            self.resettle_roles(lists);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn resettle_roles(&mut self, lists: Lists) {
-        let monitors = self
-            .subscribers
-            .iter_mut()
-            .map(|sub| (sub.member(), &mut sub.roles));
-        self.posted
-            .resettle_lists(lists, &mut self.last_posted, monitors);
-    }
-
-    /// [`Self::record_value_post`] of `field`, filed under `key`. A declared
-    /// field is answered from the plan's bits and found by index, so a post
-    /// reads no name; only its first publish asks the record about it.
-    fn record_value_post_as(&mut self, key: PostKey<'_>, field: &str, value: PostedValue) {
-        if self.monitor_plan.stores_nothing(key) {
-            #[cfg(test)]
-            STORELESS_POSTS.with(|p| p.borrow_mut().push(field.to_string()));
-            return;
-        }
-        if let Some(slot) = self.last_posted.get_mut(key) {
-            slot.value = value;
-            return;
-        }
-        let walk_skip = match key {
-            PostKey::Ix(ix) => self.monitor_plan.walk_skip_bits.has(ix),
-            PostKey::Named(name) => self.walk_skips(name),
-        };
-        if walk_skip {
-            self.cold.skipped_posted.set(key, value);
-            return;
-        }
-        let (desc, member) = match key {
-            PostKey::Ix(ix) => (self.monitor_plan.desc_at(ix), Some(ix)),
-            PostKey::Named(_) => (self.field_desc(field), None),
-        };
-        let published = self.posted.publish(
-            field,
-            value,
-            desc,
-            member,
-            self.monitor_plan.fixed_roles(key),
-        );
-        self.last_posted.insert(key, published);
-        self.monitor_hot.set(MonitorHot::PUBLISHED, true);
-        if !self.unwatched() {
-            self.settle_sub_walk();
-        }
-    }
-
     /// **The** `DBE_PROPERTY` gate: C `dbAccess.c:1330`
     /// `paddr->pfldDes->prop`, read from the field's own declaration.
     ///
@@ -9619,7 +8823,7 @@ impl RecordInstance {
     /// C declares it once, in the `.dbd`, and reads it in two unrelated places:
     ///
     /// * `dbPut` (`dbAccess.c:123-126`, via `dbPutSpecial(paddr, 0)`) refuses
-    ///   the write — the port's `check_no_mod` gate;
+    ///   the write — the port's `check_no_mod_in_db_put` gate;
     /// * `rsrvCheckPut` (`rsrv/camessage.c:2540-2551`) — `if
     ///   (dbChannelSpecial(pciu->dbch) == SPC_NOMOD) return 0;` — which feeds
     ///   the CA `ACCESS_RIGHTS` write bit (`camessage.c:1154-1156`) as well as
@@ -10153,10 +9357,7 @@ impl RecordInstance {
     #[inline(always)]
     fn count_name_read() {
         #[cfg(test)]
-        {
-            NAME_READS.with(|n| n.set(n.get() + 1));
-            NAME_BYTE_COMPARES.with(|n| n.set(n.get() + 1));
-        }
+        NAME_BYTE_COMPARES.with(|n| n.set(n.get() + 1));
     }
 
     /// C `dbGet`'s link arm applied to one resolved field: a link field reads
@@ -10415,7 +9616,8 @@ impl RecordInstance {
     /// never disagree about its string.
     pub(crate) fn field_as_dbr_string(&self, field: &str) -> Option<PvString> {
         let value = self.resolve_field(field)?;
-        self.source_render_of(field, &value).dbr_string(value)
+        self.source_render_of(field, &value, LinkBacking::none())
+            .dbr_string(value)
     }
 
     /// The field's declaration — its `dbFldDes`, in C's terms.
@@ -10540,7 +9742,7 @@ impl RecordInstance {
     /// rather than a seeded snapshot is what makes a caller that reached for
     /// the wrong door serve nothing instead of something stale.
     pub fn snapshot_for_field(&self, field: &str) -> Option<super::super::snapshot::Snapshot> {
-        if self.link_backed_metadata_field_of(field).is_some() {
+        if FieldReader::Held(self).link_backing(field).is_some() {
             return None;
         }
         self.snapshot_for_field_with(field, LinkBacking::none())
@@ -10558,13 +9760,6 @@ impl RecordInstance {
         // the same one the monitor path posts.
         let value = self.client_field_value(field)?;
         Some(self.finish_field_snapshot(field, value, backing))
-    }
-
-    /// Which of this record's own link fields, if any, supplies `field`'s
-    /// metadata — C's `get_linkNumber` question, asked before any lock is
-    /// dropped so `PvDatabase` knows whether it has to resolve at all.
-    pub(crate) fn link_backed_metadata_field_of(&self, field: &str) -> Option<String> {
-        self.record.link_backed_metadata_field(&upper_field(field))
     }
 
     /// The value a channel bound to `field` serves, through the `$` view
@@ -12167,13 +11362,9 @@ impl RecordInstance {
     /// framework (`RecordInstance::subroutine`), not on the record, so the
     /// record's own `process()` is a no-op for these two types and the
     /// framework must drive the call. This is the SINGLE owner of that call
-    /// for every dispatch path: the main engine
-    /// (`process_record_with_links_inner`, the SCAN / event / CA-put-to-PP /
-    /// FLNK path) and the by-name `process_local` (`db.process_record`,
-    /// QSRV group / foreign-call path) both route through here, so a
-    /// `sub`/`aSub` runs identically regardless of how it is processed.
-    /// Previously only `process_local` invoked the subroutine, so on the
-    /// main engine path `VAL`/`VALA..VALU`/`OUTA..OUTU` never updated.
+    /// for every dispatch path through the engine
+    /// (`process_record_with_links_inner`: SCAN, event, CA put to a PP field,
+    /// FLNK, and `db.process_record`).
     /// The cycle's status is delivered to the record on EVERY exit path — see
     /// [`Record::set_subroutine_status`], which aSub's OUT-link gate reads. The
     /// delivery is factored out of the body below so a future early return
@@ -12326,530 +11517,24 @@ impl RecordInstance {
         Ok(status)
     }
 
-    /// The single owner of a process cycle's SUBSCRIBER posts — C `monitor()`'s
-    /// "post every subscribed field this cycle touched" loop.
-    ///
-    /// Every processing path (`process_record_with_links_inner`, the deferred
-    /// async-completion path, the simulation path, and [`Self::process_local`])
-    /// calls this; none of them may reimplement the rules, because a rule that
-    /// holds on one path and not another is a monitor that fires on a scan cycle
-    /// but not on an async completion. The per-field mask resolvers
-    /// ([`AuxPostMask`], [`MonitorValueGate`](crate::server::record::MonitorValueGate)) were already
-    /// single-owned for the same reason — this is the loop around them.
-    ///
-    /// It also UPDATES `last_posted` for every post the cycle makes — including
-    /// a post to a field nobody subscribes to, which it does not return — and
-    /// it TAKES the
-    /// record's per-cycle post mask ([`Record::take_cycle_posted_fields`]), so
-    /// it must run exactly once per cycle.
-    ///
-    /// The rules, in order:
-    ///
-    /// * The deadband field (default VAL) is emitted by the caller with its own
-    ///   C mask and is skipped here, as are every `dbCommon` field and the
-    ///   [`MONITOR_TRACKER_FIELDS`] ([`walk_skip_term`]).
-    /// * [`Record::event_posted_fields`] post from their own event path
-    ///   (waveform HASH) — never from change detection.
-    /// * [`Record::process_posted_fields`], when declared, is the closed set of
-    ///   fields a process cycle may post at all.
-    /// * A secondary value field ([`Record::fields_posted_with_value_mask`])
-    ///   carries VAL's monitor mask, gated per its [`ValuePostGate`](super::ValuePostGate).
-    /// * A CHANGED field carries [`AuxPostMask::mask_of_class`] of its class — unless it is a
-    ///   [`Record::fields_posted_only_when_marked`] field, which C never
-    ///   change-detects (aCalcout AA..LL) and which therefore posts from its
-    ///   mark alone.
-    /// * An UNCHANGED field posts only if the record marked it this cycle:
-    ///   statically ([`Record::force_posted_fields`]), per-cycle
-    ///   ([`Record::take_cycle_posted_fields`]), on the alarm transition
-    ///   ([`Record::alarm_cycle_monitored_fields`]), or in the DBE_LOG sweep
-    ///   ([`Record::log_swept_fields`]).
-    pub(crate) fn collect_subscriber_posts(
-        &mut self,
-        snapshot: &mut ProcessSnapshot,
-        deadband_mask: EventMask,
-        alarm_bits: EventMask,
-        include_val: bool,
-        marked: bool,
-    ) {
-        use crate::server::record::{CycleMarks, CyclePostMask, SecondaryTake, ValuePostGate};
-
-        let hot = self.monitor_hot;
-        let cycle_posted = hot.has(MonitorHot::CYCLE_POSTED);
-        // C's secondary block, TAKEn once per cycle ahead of the mark TAKE. It
-        // decides each field from the record's own old copy and advances it (C
-        // aoRecord.c:535-549), whether or not anyone is subscribed, before the
-        // walk reads the record; the posts land after the walk, in the order C
-        // emits them. With VAL's mask shut only a forced block can open.
-        let secondary = if hot.has(MonitorHot::FORCED_SECONDARY)
-            || !deadband_mask.is_empty() && hot.has(MonitorHot::VALUE_MASKED)
-        {
-            self.take_secondary(deadband_mask)
-        } else {
-            SecondaryTake::NONE
-        };
-        // One mask for the cycle nobody watches: no block fired, no mark to
-        // TAKE, no field for the walk. An own-posts type falls through to the
-        // exact test below.
-        if secondary.is_none() && !marked && !hot.has(MonitorHot::WALK_OWED) {
-            return;
-        }
-        // TAKE — this also clears the state it answers from (C's
-        // `pcalc->newm = 0`), which is why it may run only once per cycle.
-        let cycle_marks = if marked || cycle_posted {
-            let marks = self.record.take_cycle_posted_fields();
-            debug_assert!(
-                !self.record.cycle_posts_remain(),
-                "the monitor walk takes once"
-            );
-            marks
-        } else {
-            CycleMarks::NONE
-        };
-        let secondary_fired = secondary.fired();
-        let any_marks = !cycle_marks.is_empty();
-        let value_masked = self.monitor_plan.value_masked;
-        // The walk has no field to reach — nothing subscribed and none it can
-        // act on ever published, or a type answering its own posts with no mark
-        // — and no forced post fired, so there is nothing to advance. The published values of the fields
-        // the walk always skips live in `skipped_posted`, so this is exact:
-        // while they shared `last_posted` an alarm transition left it
-        // permanently non-empty and the walk ran forever for nothing. The record's declared post sets are the walk's
-        // inputs alone, so asking for them, six more trips through the
-        // vtable, is asked only here. Everything a cycle owes whether or not
-        // anyone is watching — the TAKEs above and the record's own old-copy
-        // advance — has already run.
-        if secondary_fired == 0
-            && self.walk_unreached()
-            && !(hot.has(MonitorHot::ANSWERS_OWN) && any_marks)
-        {
-            return;
-        }
-        #[cfg(test)]
-        WALKS.with(|n| n.set(n.get() + 1));
-        // Every post this walk adds sits at or past this index, so the
-        // published-state advance at the tail covers exactly those.
-        let first_post = snapshot.len();
-
-        // C's default for a change-detected auxiliary post:
-        // `monitor_mask | DBE_VALUE | DBE_LOG` (calcRecord.c:420, subRecord.c:400;
-        // motor `DBE_VAL_LOG` for marked fields, motorRecord.cc:3522-3645).
-        let aux_mask = alarm_bits | EventMask::VALUE | EventMask::LOG;
-        // Each field's answers to the lists below are settled bits
-        // ([`Roles`]); a list is asked here only so a turned-over one
-        // resettles them. The alarm fan-out list is read only on an alarm
-        // cycle, and the mark table only on a marked one.
-        let settled = self.posted.lists();
-        let fanout_open = !alarm_bits.is_empty();
-        let alarm_fanout = if fanout_open {
-            self.record.alarm_cycle_monitored_fields()
-        } else {
-            settled.fanout
-        };
-        let alarm_fanout_mask =
-            if fanout_open && !alarm_fanout.is_empty() && self.record.alarm_cycle_posts_value_log()
-            {
-                aux_mask
-            } else {
-                alarm_bits
-            };
-        let sets = self.has_hook(crate::server::record::CycleHooks::MONITOR_SETS);
-        self.settle_roles(Lists {
-            forced: if sets {
-                self.record.force_posted_fields()
-            } else {
-                &[]
-            },
-            fanout: alarm_fanout,
-            swept: if sets {
-                self.record.log_swept_fields()
-            } else {
-                &[]
-            },
-            marks: if any_marks {
-                cycle_marks.table()
-            } else {
-                settled.marks
-            },
-        });
-        let process_posted = self.settle_posted();
-        let prev_changed = if sets {
-            self.record.prev_compared_inputs().1
-        } else {
-            0
-        };
-
-        // The walk covers every field whose published value is tracked — each
-        // subscribed field, and each field a post has already published — not
-        // only the fields someone watches now. C `monitor()` decides from the
-        // record's own state and `db_post_events` with no subscriber leaves
-        // that state advanced, so what the record has published must not
-        // depend on who is watching: a move finished with no `.DMOV` monitor
-        // left `last_posted` at the move-start 0 while the field read 1, and
-        // the next subscriber's move-start 0 compared equal and was dropped.
-        // A field with no entry has never been published; `add_subscriber`
-        // seeds it from the value the subscriber is handed.
-        // Published fields first, read from the entry the iterator hands over;
-        // only a subscribed field never published costs a probe.
-        // A field two monitors watch is walked once, at its first monitor.
-        let tracked = self
-            .last_posted
-            .entries()
-            .map(|(field, key, declared, published)| {
-                let posted = published.posted();
-                (
-                    field,
-                    key,
-                    Some(published),
-                    declared,
-                    false,
-                    posted,
-                    published.roles(),
-                )
-            })
-            .chain(
-                self.subscribers
-                    .iter()
-                    .filter(|sub| sub.walk != SubWalk::Skip)
-                    .map(|sub| {
-                        let declared = match sub.name {
-                            SubName::Declared(desc) => Some(desc),
-                            SubName::Named(_) => None,
-                        };
-                        let claimed = sub.walk == SubWalk::Claimed;
-                        (
-                            sub.field(),
-                            sub.key(),
-                            None,
-                            declared,
-                            claimed,
-                            sub.posted,
-                            &sub.roles,
-                        )
-                    }),
-            );
-        for (field, key, published, declared, claimed, posted, roles) in tracked {
-            // `walk_skip_term` can only fire on a field never published, and
-            // `settle_sub_walk` leaves such a monitor out of the walk.
-            if process_posted.is_some() && !posted {
-                continue;
-            }
-            // A claimed field is never published, so nothing compares it: only
-            // a post the type or a declared set owes it reads it.
-            let fanout = fanout_open && roles.fanout();
-            if claimed
-                && !matches!(roles.gate, Some(ValuePostGate::WithValue))
-                && !roles.forced()
-                && !cycle_marks.any_among(roles.marks)
-                && !fanout
-                && !roles.swept()
-            {
-                continue;
-            }
-            // A reference-log field is never read for its post: `val` is
-            // `None` for it, and the post is made from `posted` alone. `prev`
-            // is the published value a read one compares against.
-            let (val, prev) = match published {
-                Some(p) => match &p.value {
-                    PostedValue::Ref => (None, None),
-                    PostedValue::Val(prev) => {
-                        let val = if p.upper {
-                            self.resolve_field_upper_at(field, p.desc)
-                        } else {
-                            self.resolve_field(field)
-                        };
-                        if val.is_none() {
-                            continue;
-                        }
-                        (val, Some(prev))
-                    }
-                },
-                None => match self.first_post_payload(key, field) {
-                    Some(PostedValue::Val(val)) => (Some(val), None),
-                    Some(PostedValue::Ref) => (None, None),
-                    None => continue,
-                },
-            };
-            // Only a field never published, or one keyed off its declared
-            // spelling, copies its name into a post.
-            let name = || match declared {
-                Some(desc) => PostName::Declared(desc),
-                None => PostName::Named(Cow::Owned(field.to_owned())),
-            };
-            // C keeps no published copy of a reference-log field to compare
-            // against; only its record's own old copy (`prev_bit`) or a mark
-            // posts it.
-            let changed = !claimed && {
-                // A subscribed field is published when it is added, so the name
-                // search runs only for one never posted since.
-                let prev_bit = match published {
-                    Some(p) => p.prev_bit,
-                    None => self.monitor_plan.fixed_roles(key).prev_bit,
-                };
-                match (prev_bit, &val) {
-                    (Some(bit), _) => prev_changed & (1 << bit) != 0,
-                    (None, None) => false,
-                    (None, Some(val)) => match prev {
-                        Some(prev) => prev != val,
-                        None => self
-                            .posted_value_at(key)
-                            .is_none_or(|prev| prev.as_value() != Some(val)),
-                    },
-                }
-            };
-            if let Some(gate) = roles.gate {
-                // C posts this secondary value field with VAL's own monitor_mask,
-                // from inside the guard that decides whether VAL posts at all —
-                // never a forced DBE_VALUE|DBE_LOG. `ValuePostGate` says whether C
-                // also re-tests the field's own value inside that guard (ai RVAL,
-                // aiRecord.c:462) or posts it whenever the guard fires (timestamp
-                // RVAL, timestampRecord.c:160).
-                let post = match gate {
-                    ValuePostGate::WithValue => include_val,
-                    // Decided once per cycle in `secondary_fired` above,
-                    // against the record's own old copy — never here, where
-                    // the answer would depend on this loop's `last_posted`
-                    // cache and on the field having a subscriber.
-                    ValuePostGate::OnChange
-                    | ValuePostGate::OnChangeForced
-                    | ValuePostGate::Guarded => false,
-                };
-                if post {
-                    snapshot.push((name(), PostedValue::of_read(&val), deadband_mask));
-                }
-            } else if changed {
-                snapshot.push((
-                    name(),
-                    PostedValue::of_read(&val),
-                    roles.aux_mask(alarm_bits, deadband_mask),
-                ));
-            } else if roles.forced() {
-                // C `monitor()` posts a statically re-marked field with
-                // `monitor_mask | DBE_VAL_LOG` even when unchanged.
-                snapshot.push((name(), PostedValue::of_read(&val), aux_mask));
-            } else if cycle_marks.any_among(roles.marks) {
-                // One event per MARK, each with the mask of the C call site that
-                // made it (`CyclePostMask`) — a field marked twice (aCalcout's
-                // AMASK `afterCalc` post AND its NEWM `monitor()` post) is posted
-                // twice, exactly as C posts it from both loops.
-                for cycle_mask in cycle_marks.masks_among(roles.marks) {
-                    let mask = match cycle_mask {
-                        CyclePostMask::Value => EventMask::VALUE,
-                        CyclePostMask::ValueLog => EventMask::VALUE | EventMask::LOG,
-                        CyclePostMask::MonitorValueLog
-                        | CyclePostMask::ResetValueLog
-                        | CyclePostMask::ResetValueLogOnAlarm => aux_mask,
-                        CyclePostMask::ResetAlarm if alarm_bits.is_empty() => continue,
-                        CyclePostMask::ResetAlarm => alarm_bits,
-                        CyclePostMask::MonitorValue => deadband_mask | EventMask::VALUE,
-                        CyclePostMask::MonitorLog => deadband_mask | EventMask::LOG,
-                    };
-                    snapshot.push((name(), PostedValue::of_read(&val), mask));
-                }
-            } else if fanout {
-                // C motor `monitor()` (motorRecord.cc:3456-3646) posts every listed
-                // field once `monitor_mask != 0`, so a DBE_ALARM-only subscriber
-                // observes the alarm moment on any of them.
-                snapshot.push((name(), PostedValue::of_read(&val), alarm_fanout_mask));
-            }
-            // C `scalerRecord.c::monitor():757-773` posts EVERY S1..Snch with a
-            // literal DBE_LOG on every cycle it runs (it runs when `ss == IDLE`,
-            // scalerRecord.c:510). That sweep is INDEPENDENT of the change post,
-            // not an alternative to it: on the count-completion cycle `ss` is
-            // IDLE and `updateCounts()` has ALREADY posted each changed Sn with
-            // DBE_VALUE (:582), so C emits two events for that field in that one
-            // cycle — DBE_VALUE, then DBE_LOG. Making this an `else if` on
-            // `changed` dropped the DBE_LOG half exactly when it matters: a
-            // DBE_LOG-only archiver would never receive the final counts.
-            //
-            // The sweep carries the ALARM-transition bits too. DEVIATION from C,
-            // deliberate — CBUG-B19. C's `monitor()` opens with
-            // `monitor_mask = recGblResetAlarms(pscal); monitor_mask |=
-            // (DBE_VALUE|DBE_LOG);` and then posts with a LITERAL `DBE_LOG`
-            // (scalerRecord.c:764-771) — `monitor_mask` is assigned, OR-ed, and
-            // never read. Those two lines are dead, and their only plausible use
-            // was as the third `db_post_events` argument.
-            // `recGblResetAlarms` returns the alarm-transition mask that every
-            // other record ORs into its value posts, so discarding it drops the
-            // alarm bit: a client subscribed to `Sn` with DBE_ALARM receives
-            // NOTHING on an alarm-severity transition of the record.
-            //
-            // The DBE_VALUE half of C's dead `|=` is deliberately NOT
-            // resurrected: this sweep is unconditional, so adding VALUE would
-            // fire a value event at every VALUE subscriber on every idle scan,
-            // changed or not — that would be a new defect, not a fix. The value
-            // path is separately served by the change post (C's `updateCounts()`
-            // DBE_VALUE at `:582`).
-            if roles.swept() {
-                snapshot.push((
-                    name(),
-                    PostedValue::of_read(&val),
-                    EventMask::LOG | alarm_bits,
-                ));
-            }
-        }
-        if secondary_fired != 0 {
-            self.post_forced_secondaries(
-                snapshot,
-                value_masked,
-                secondary_fired,
-                deadband_mask | secondary.widen(),
-                deadband_mask,
-            );
-        }
-        // Every post the cycle made is published whether or not anyone
-        // watches the field: advance the published values first, then hand on
-        // only the posts a subscriber receives. C's `db_post_events` with no
-        // subscriber delivers nothing, and still leaves the record's state
-        // advanced. `snapshot` is the caller's, not a field of `self`, so the
-        // walk's pushes and this advance do not contend for the record.
-        for (field, val, _) in snapshot.iter().skip(first_post) {
-            let key = match field {
-                PostName::Declared(desc) => self.monitor_plan.key_of(desc),
-                PostName::Named(name) => self.post_key(name),
-            };
-            self.record_value_post_as(key, field, val.clone());
-        }
-        snapshot.retain_from(first_post, |(field, _, _)| {
-            self.subscribers.iter().any(|sub| sub.watches(field))
-        });
-    }
-
-    /// [`Record::take_secondary_value_changes`], once per cycle.
-    #[inline(always)]
-    fn take_secondary(&mut self, deadband_mask: EventMask) -> crate::server::record::SecondaryTake {
-        #[cfg(test)]
-        SECONDARY_TAKES.with(|n| n.set(n.get() + 1));
-        let secondary = self.record.take_secondary_value_changes(deadband_mask);
-        debug_assert!(
-            self.monitor_plan.secondary_fits(secondary, deadband_mask),
-            "{} fired a secondary its gate keeps shut",
-            self.record.record_type()
-        );
-        secondary
-    }
-
-    /// The secondary posts `collect_subscriber_posts` decided fired. A guarded
-    /// secondary post lands whether or not the field has a subscriber, as C
-    /// calls `db_post_events` (aoRecord.c:536-549); one nobody watches only
-    /// advances its published value, since pushed it would spill the snapshot
-    /// to the heap for a post `retain` drops. Out of line: inlined, it cost
-    /// every unmonitored ai/calc cycle 6-9 instructions it never runs.
-    #[inline(never)]
-    fn post_forced_secondaries(
-        &mut self,
-        snapshot: &mut ProcessSnapshot,
-        value_masked: &'static [(&'static str, crate::server::record::ValuePostGate)],
-        fired: u64,
-        guard: EventMask,
-        deadband_mask: EventMask,
-    ) {
-        use crate::server::record::ValuePostGate;
-        let silent = self.monitor_plan.value_masked_silent;
-        let fired = if self.unwatched() {
-            fired & !silent
-        } else {
-            fired
-        };
-        for (index, (name, gate)) in value_masked.iter().enumerate() {
-            if fired & (1 << index) == 0 {
-                continue;
-            }
-            #[cfg(test)]
-            FORCED_SECONDARY_VISITS.with(|n| n.set(n.get() + 1));
-            let mask = match gate {
-                ValuePostGate::OnChangeForced => guard | EventMask::VALUE | EventMask::LOG,
-                ValuePostGate::Guarded => guard,
-                _ => deadband_mask,
-            };
-            let declared = self
-                .monitor_plan
-                .value_masked_declared
-                .get(index)
-                .copied()
-                .flatten();
-            let posted = post_name(declared, name);
-            let subscribed = self.subscribers.iter().any(|sub| sub.watches(&posted));
-            // A claimed field keeps no published copy, so an unwatched post
-            // of one is nothing at all.
-            if !subscribed && silent & (1 << index) != 0 {
-                continue;
-            }
-            let val = if self.monitor_plan.value_masked_ref & (1 << index) != 0 {
-                PostedValue::Ref
-            } else {
-                let val = match declared {
-                    Some(desc) => self.read_declared(desc),
-                    None => self.resolve_field(name),
-                };
-                let Some(val) = val else {
-                    continue;
-                };
-                PostedValue::Val(val)
-            };
-            if subscribed {
-                snapshot.push((posted, val, mask));
-            } else {
-                let key = match declared {
-                    Some(desc) => self.monitor_plan.key_of(desc),
-                    None => self.post_key(name),
-                };
-                self.record_value_post_as(key, name, val);
-            }
-        }
-    }
-
-    /// The posts an `AsyncPendingNotify` pass publishes — the single owner both
-    /// dispatch paths call (`processing.rs`'s engine and [`Self::process_local`]),
-    /// so a mid-async post cannot obey one rule on one path and another rule on
-    /// the other.
-    ///
-    /// Each post carries `DBE_VALUE|DBE_LOG`: C motor's mid-move
-    /// `db_post_events` calls use `DBE_VAL_LOG` (motorRecord.cc:2606 DMOV, and
-    /// every other `do_work` post), and no alarm transition ran on this pending
-    /// pass.
-    ///
-    /// The deadband field is NOT change-detected against `last_posted` here.
-    /// Whether it posts, with which mask, and where MLST/ALST land belong to
-    /// [`Self::value_include_classes`] and [`Self::deadband_post`] on this pass
-    /// as on every other — C motor `monitor()` runs on the move-start pass too
-    /// (motorRecord.cc:1507) and posts RBV only on an MDEL/ADEL crossing,
-    /// moving `mlst` to RBV (motorRecord.cc:3468-3507). `deadband_post`
-    /// deliberately does not advance `last_posted`: MLST/ALST are where that
-    /// field's published value lives, so change-detecting it here compared
-    /// against a cache nothing maintains and re-posted the PREVIOUS readback at
-    /// every move start.
+    /// The posts an `AsyncPendingNotify` pass publishes: each listed field
+    /// with `DBE_VALUE|DBE_LOG`, whatever it compares to. C motor's mid-move
+    /// `db_post_events` calls compare nothing and use `DBE_VAL_LOG`
+    /// (motorRecord.cc:2606 DMOV), and no alarm transition ran on this
+    /// pending pass.
     pub(crate) fn collect_notify_posts(&mut self, fields: Vec<FieldIx>) -> ProcessSnapshot {
-        let deadband = self.monitor_plan.deadband_member();
         let mut posts = ProcessSnapshot::new();
         for ix in fields {
-            let Some(desc) = self.monitor_plan.desc_at(ix) else {
-                continue;
-            };
-            if Some(ix) == deadband {
-                // The record's own value, not the notify's copy of it: C posts
-                // the field itself (`db_post_events(pmr, &pmr->rbv, ...)`).
-                let (include_val, include_archive, _) = self.value_include_classes();
-                // No alarm bits: `recGblResetAlarms` has not run on this pending
-                // pass, so the post carries only the classes MDEL/ADEL fired.
-                self.deadband_post(&mut posts, EventMask::NONE, include_val, include_archive);
-                continue;
-            }
-            // A reference-log field has no published copy to compare the
-            // record's value against, so the record's notify posts it.
-            let key = PostKey::Ix(ix);
-            let Some(posted) =
-                self.post_payload_at(key, |_| Some(desc), |i| i.record.get_field(desc.name))
-            else {
-                continue;
-            };
-            if posted == PostedValue::Ref || self.posted_value_at(key) != Some(&posted) {
-                self.record_value_post_as(key, desc.name, posted.clone());
+            if let Some(desc) = self.monitor_plan.desc_at(ix) {
                 posts.push((
                     PostName::Declared(desc),
-                    posted,
+                    PostedValue::Ref,
                     EventMask::VALUE | EventMask::LOG,
                 ));
             }
+        }
+        if !posts.is_empty() {
+            self.read_monitor_posts(&mut posts, 0);
         }
         posts
     }
@@ -12896,8 +11581,7 @@ impl RecordInstance {
         let mut posts = ProcessSnapshot::new();
         crate::server::database::alarm_field_posts(&self.common, &alarm_result).for_each(
             |desc, mask| {
-                if let Some(value) = self.post_payload_at(
-                    self.monitor_plan.key_of(desc),
+                if let Some(value) = self.post_payload(
                     |_| Some(desc),
                     |i| i.resolve_field_upper_at(desc.name, Some(desc)),
                 ) {
@@ -12906,12 +11590,7 @@ impl RecordInstance {
             },
         );
         let declared = self.monitor_plan.val_desc;
-        let key = match declared {
-            Some(desc) => self.monitor_plan.key_of(desc),
-            None => self.post_key("VAL"),
-        };
-        if let Some(val) = self.post_payload_at(
-            key,
+        if let Some(val) = self.post_payload(
             |i| declared.or_else(|| i.field_desc("VAL")),
             |i| i.record.val(),
         ) {
@@ -12922,377 +11601,6 @@ impl RecordInstance {
             ));
         }
         Some(posts)
-    }
-
-    /// Basic process: process record, evaluate alarms, timestamp, build snapshot.
-    /// This does NOT handle links — see process_with_context in database.rs.
-    ///
-    /// Returns the value/log snapshot plus a list of alarm-field posts
-    /// (`SEVR`/`STAT`/`AMSG`/`ACKS`) with their individual C event masks.
-    /// `SEVR` is posted `DBE_VALUE` only; `STAT`/`AMSG` carry `DBE_ALARM`
-    /// (sevr/amsg change) and/or `DBE_VALUE` (stat change). The caller
-    /// must fire these via `notify_field` so a `DBE_VALUE`-only `.SEVR`
-    /// subscriber is not missed on an alarm-only change and a
-    /// `DBE_ALARM`-only subscriber is not wrongly notified — C parity
-    /// with `recGblResetAlarms` (recGbl.c:202-222), matching the
-    /// `processing.rs` link path.
-    pub fn process_local(
-        &mut self,
-    ) -> CaResult<(
-        ProcessSnapshot,
-        Vec<(&'static str, crate::server::recgbl::EventMask)>,
-    )> {
-        if self.pact.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            let posts = self.max_lock_refusal().unwrap_or_default();
-            return Ok((posts, Vec::new()));
-        }
-        self.common.lcnt = 0;
-        // RAII guard that resets `self.pact` to false on drop — both for the
-        // normal exit path and for any `?` early return. The guard holds a raw
-        // pointer rather than a reference because we still need `self` mutably
-        // while the guard is alive (the record body below mutates other `self`
-        // fields).
-        //
-        // This is the one PACT release that does not go through `leave_pact`,
-        // and it provably owes no restart: `process_local` holds `&mut self` for
-        // the whole PACT window, and a put-notify is queued only through
-        // `queue_notify_put`, which needs that same `&mut`. So nothing can join
-        // the restart list inside the window, and the `swap(true)` above proved
-        // the record was idle on entry.
-        debug_assert!(
-            self.notify_restart_list.is_empty(),
-            "a queued put-notify implies the record was owned, which the swap \
-             above proved it was not"
-        );
-        struct ProcessGuard(*const AtomicBool);
-        // SAFETY: AtomicBool is Sync; raw pointers don't auto-derive
-        // Send. We hand-roll Send because the ptr targets a field of
-        // `self`, which the caller already proves can be borrowed
-        // through this code path. The pointer is only ever read for an
-        // atomic store, never written, dereferenced for raw access, or
-        // escaped from this scope.
-        unsafe impl Send for ProcessGuard {}
-        impl Drop for ProcessGuard {
-            fn drop(&mut self) {
-                // SAFETY: `self.0` was constructed from
-                // `&self.pact as *const AtomicBool` below, where
-                // `self` is the live RecordInstance whose lifetime
-                // strictly outlives `_guard`. RecordInstance is
-                // !Unpin-equivalent in practice (we never move it
-                // while held in the database's `Arc<RwLock<_>>`), so
-                // the pointer remains valid until Drop runs.
-                unsafe { &*self.0 }.store(false, std::sync::atomic::Ordering::Release);
-            }
-        }
-        let _guard = ProcessGuard(&self.pact as *const AtomicBool);
-
-        // Call subroutine if registered (for sub/aSub records). Single owner
-        // shared with the main engine path — see `run_registered_subroutine`.
-        // `process_local`'s callers never read a status.
-        let _ = self.run_registered_subroutine()?;
-        // Soft-Channel input records must skip the RVAL->VAL convert
-        // (C `devAiSoft.c` `read_ai` returns 2 = "don't convert" for
-        // every Soft-Channel input record, incl. one with a constant /
-        // unset INP). Without this, `process_local` on a soft input
-        // with a preset VAL — e.g. NaN — would run `convert()` and
-        // clobber it, after which the UDF check below would see a
-        // defined value and wrongly clear UDF. The
-        // `processing.rs` link path already does this; `process_local`
-        // is the separate foreign-call path (`db.process_record`) and
-        // needs the same skip. `SoftDtyp::Raw` is excluded below and still
-        // runs convert.
-        //
-        // Gated on `soft_channel_skips_convert()` — identical to the
-        // `processing.rs` link path — so this only suppresses the
-        // `RVAL → VAL` convert step. `set_device_did_compute` is an
-        // overloaded hook: `ai/bi/mbbi/mbbi_direct` read it as
-        // "skip convert" (override true), but `epid` reads it as
-        // "skip the whole built-in PID compute" (keeps default false).
-        // Without this gate, a Soft-Channel `epid` driven through
-        // `process_local` (`db.process_record`, e.g. QSRV group proc
-        // members) would skip `do_pid()` entirely — the regression
-        // d1032fe5 fixed on the `processing.rs` path only.
-        if self.soft_input_skips_convert() {
-            self.record.set_device_did_compute(true);
-        }
-        // `process_and_drain` pushes framework-owned common state (UDF/PHAS/TSE/TSEL) so the
-        // record's process() can see it — same as the processing.rs link
-        // path. `process_local` is the foreign-call path
-        // (`db.process_record`); without this a record driven through it
-        // (e.g. QSRV group-process members) would not see UDF/TSE.
-        let outcome = self.process_and_drain()?;
-        let process_result = outcome.result;
-        // Note: process_local() does not execute ProcessActions — those are
-        // handled by the full process_record_with_links() path in processing.rs
-        // — save the `PutAfterEpilogue`s, applied after `monitor()` below.
-        //
-        // It must still apply the `PutInLinkStage` stores and `Trace`s. There
-        // are no link writes here for them to be ordered against, so they
-        // apply now; what
-        // is NOT optional is applying them at all — a record that hands its
-        // completion-flag clear to the framework (sseq's `busy`) would
-        // otherwise stay busy forever on this path.
-        let after_epilogue = outcome.actions;
-        for action in &after_epilogue {
-            match *action {
-                crate::server::record::ProcessAction::PutInLinkStage { field, value, post } => {
-                    self.put_in_link_stage(field, value, post);
-                }
-                crate::server::record::ProcessAction::Trace { prefix, suffix } => {
-                    let name = String::from_utf8_lossy(self.name.as_bytes());
-                    println!("{prefix}{name}{suffix}");
-                }
-                _ => {}
-            }
-        }
-
-        // If the record reports it modified a metadata-class field during
-        // process(), post DBE_PROPERTY. Default impl returns false, so
-        // most records pay zero cost here.
-        if self.record.took_metadata_change() {
-            // mirror C db_post_events(precord, NULL, DBE_PROPERTY) after record processing.
-            self.post_record_wide(
-                &mut PostBurst::new(),
-                crate::server::recgbl::EventMask::PROPERTY,
-            );
-        }
-
-        if process_result == RecordProcessResult::AsyncPending {
-            // Async: PACT stays set, no further processing this cycle
-            // Don't clear processing flag (guard won't run — we leak it intentionally)
-            std::mem::forget(_guard);
-            return Ok((ProcessSnapshot::new(), Vec::new()));
-        }
-        if let RecordProcessResult::AsyncPendingNotify(fields) = process_result {
-            // Intermediate notification (e.g. DMOV=0 at move start).
-            // Unlike AsyncPending, we DO release the processing flag so
-            // subsequent I/O Intr cycles can continue processing normally.
-            self.common.time = crate::runtime::general_time::get_current();
-            // The pass's posts, through the owner this path shares with the
-            // engine (`Self::collect_notify_posts`).
-            let changed_fields = self.collect_notify_posts(fields);
-            // _guard drops here, clearing the processing flag
-            return Ok((changed_fields, Vec::new()));
-        }
-        if let RecordProcessResult::CompleteNoEmit { raise } = process_result {
-            // The record accumulated this cycle without emitting (compress
-            // `status == 1`). C `compressRecord.c:365` runs the completion
-            // epilogue (udf clear, timestamp, monitor, FLNK) only on an emit
-            // cycle (`if (status != 1)`), so a non-emitting cycle must publish
-            // nothing — skip the epilogue and return an empty snapshot, exactly
-            // as the production engine path does in `processing.rs`. This keeps
-            // the emit-gate uniform across both process-dispatch paths so the
-            // invariant holds by construction, not by "process_local never
-            // produces it". CompleteNoEmit is synchronous (PACT already
-            // cleared); the `_guard` drops here, clearing the processing flag.
-            if let Some((stat, sevr)) = raise {
-                crate::server::recgbl::rec_gbl_set_sevr(&mut self.common, stat, sevr);
-            }
-            return Ok((ProcessSnapshot::new(), Vec::new()));
-        }
-
-        // `CompleteDeferOutput` (swait ODLY delay-start) is NOT special-cased
-        // here: it deliberately shares the Complete value-side snapshot builder
-        // below. C `swaitRecord.c::process` posts the value side (`monitor()`,
-        // line 475) on the delaying cycle, so building the snapshot now is the
-        // correct, parity-matching behavior — unlike `CompleteNoEmit` above,
-        // whose fall-through would wrongly emit. The variant's *other* halves —
-        // holding PACT across the delay and deferring OUT/OEVT/FLNK to the
-        // `ReprocessAfter` continuation — are the engine path's responsibility
-        // (`processing.rs::process_record_with_links_inner`); `process_local` is
-        // a body-only test helper that dispatches no FLNK/output and no
-        // `ProcessAction`, and no test drives a swait ODLY record through it. So
-        // the invariant still holds by construction across both dispatch paths:
-        // both publish the value side here, both leave the output side to the
-        // engine.
-
-        // UDF update before alarm evaluation — C parity (see
-        // `processing.rs`). A NaN / undefined value keeps UDF true so
-        // `recGblCheckUDF` raises UDF_ALARM this cycle instead of the
-        // record reporting a stale/garbage value with no alarm.
-        if self.record.clears_udf() {
-            self.common.udf = self.record.value_is_undefined() as u8;
-        }
-        // Stamped before the alarm hooks, as `process_cycle` does (C
-        // aiRecord.c:156/164).
-        let _begun = self.common.begin_stamp();
-        self.common.time = crate::runtime::general_time::get_current();
-
-        // Per-record alarm hook (C `checkAlarms()`).
-        self.record.check_alarms(&mut self.common);
-
-        // Evaluate alarms (accumulates into nsta/nsev)
-        self.evaluate_alarms();
-        // UDF already updated above — do not clear unconditionally.
-
-        let mut snapshot = ProcessSnapshot::new();
-        let alarm_posts = self.monitor_cycle(&mut snapshot);
-        // The engine's tail runs these after `recGblFwdLink`; this path has no
-        // forward link, so `monitor()` is the last site they follow.
-        for action in after_epilogue {
-            if let crate::server::record::ProcessAction::PutAfterEpilogue { field, value } = action
-            {
-                self.put_after_epilogue(field, value, alarm_posts.reset_mask());
-            }
-        }
-
-        Ok((snapshot, alarm_posts.to_vec()))
-    }
-
-    /// Check MDEL/ADEL deadbands for VAL monitor/archive filtering.
-    /// Returns `(monitor_trigger, archive_trigger)`.
-    ///
-    /// Updates `MLST`/`ALST` (record-owned) and the `CommonFields`
-    /// `mlst/alst` shadow when a trigger fires. Records without
-    /// MDEL/ADEL (e.g. motor) default to deadband=0 (any actual
-    /// change triggers).
-    ///
-    /// Delegates the comparison to the free function [`check_deadband`]
-    /// below, which ports C `recGblCheckDeadband` (recGbl.c:345-370).
-    /// `None` there is "this record type carries no MLST/ALST cell and
-    /// nothing has been posted yet", the only state C does not have.
-    /// The single owner of the deadband field's monitor post — C `monitor()`'s
-    /// `db_post_events(&prec->val, monitor_mask)`, the one post every record
-    /// makes for the value it deadbands.
-    ///
-    /// [`Self::check_deadband_ext`] decides WHETHER the MDEL/ADEL classes fired;
-    /// this decides what the resulting post looks like, and it is the only place
-    /// that assembles that mask. The three `processing.rs` snapshot builders and
-    /// the `notify_monitors` path all route through here, so a record's mask rule
-    /// cannot hold on one processing path and not another.
-    ///
-    /// Two record hooks strip C's `DBE_LOG` from the post:
-    ///
-    /// * [`Record::value_only_change_fields`] — C posts a literal `DBE_VALUE`
-    ///   (scaler VAL, scalerRecord.c:478).
-    /// * [`Record::fields_posted_with_monitor_mask`] — C posts
-    ///   `monitor_mask | DBE_VALUE` (event VAL, eventRecord.c:163). `monitor_mask`
-    ///   there is `recGblResetAlarms`'s return, i.e. the alarm bits alone, so the
-    ///   post carries `DBE_VALUE` (+ `DBE_ALARM` when the alarm moved) and never
-    ///   the archive `DBE_LOG` — an event's VAL reaches a `DBE_LOG` archiver on
-    ///   no cycle at all.
-    ///
-    /// C `monitor()`'s VALUE / LOG gate for the primary-value post —
-    /// `(include_val, include_archive)`, the single owner every processing path
-    /// feeds into [`Self::deadband_post`] and [`Self::collect_subscriber_posts`].
-    /// Keeping it in one place is what stops the rule from holding on the
-    /// synchronous path but not the async-continuation / put-notify paths.
-    ///
-    /// The third answer is [`MonitorValueClasses::marked`](crate::server::record::MonitorValueClasses::marked).
-    #[inline(always)]
-    pub(crate) fn value_include_classes(&mut self) -> (bool, bool, bool) {
-        // fanout/seq "trigger" records post VAL only with the alarm events
-        // `recGblResetAlarms` returns, never DBE_VALUE/DBE_LOG — see
-        // `Record::process_posts_value_monitor`. The alarm bits still reach VAL
-        // via `deadband_post`'s `alarm_bits`, so an alarm transition still posts
-        // it; only the value/archive classes are suppressed.
-        if !self.monitor_hot.has(MonitorHot::POSTS_VALUE) {
-            return (false, false, false);
-        }
-        // lsi/lso and the binary records gate on their own change test (C
-        // `lsiRecord.c`/`lsoRecord.c` monitor: `len != olen || memcmp(oval,
-        // val, len)`), OR-ing in the MPST/APST `menuPost` "Always" override;
-        // a type with neither a change test nor a deadband posts always.
-        let mut last_posted = [self.common.mlst, self.common.alst];
-        let classes = self
-            .record
-            .monitor_value_classes(self.monitor_hot.value_gate(), &mut last_posted);
-        [self.common.mlst, self.common.alst] = last_posted;
-        self.array_hash_changed = classes.hash_changed;
-        (classes.value, classes.archive, classes.marked)
-    }
-
-    /// C `monitor()`'s post of the deadband field, into `snapshot`. Returns
-    /// C's `monitor_mask`, which the [`Record::fields_posted_with_value_mask`]
-    /// secondaries ride: C posts them inside the same `if (monitor_mask)`.
-    #[inline(always)]
-    pub(crate) fn deadband_post(
-        &mut self,
-        snapshot: &mut ProcessSnapshot,
-        alarm_bits: EventMask,
-        include_val: bool,
-        include_archive: bool,
-    ) -> EventMask {
-        let hot = self.monitor_hot;
-        let mut mask = alarm_bits;
-        if include_val {
-            mask |= EventMask::VALUE;
-        }
-        if include_archive && !hot.has(MonitorHot::LOG_SUPPRESSED) {
-            mask |= EventMask::LOG;
-        }
-
-        // The closed set applies to THIS post too. `process_posted_fields` is
-        // "the CLOSED set of fields a process cycle of this record may post" —
-        // and the deadband post is a post. A record whose C `monitor()` never
-        // names the deadband field must not have one invented for it: transform
-        // `monitor()` (transformRecord.c:786-809) walks A..P and posts no VAL
-        // at all — VAL is an inert dummy (`:422`) — so an alarm cycle, whose
-        // `alarm_bits` alone make `mask` non-empty, was firing a `.VAL` monitor
-        // C never sends. Gating here rather than at each builder keeps the
-        // single owner of the deadband post the single enforcer of the set.
-        if mask.is_empty()
-            || !(hot.has(MonitorHot::ALARM_ALONE) || include_val || include_archive)
-            || !self.deadband_posted()
-        {
-            return mask;
-        }
-        if self.unwatched() {
-            // `notify_from_snapshot`'s gate, taken before the read: the post
-            // has no one to deliver to, and the value is a copy (an
-            // allocation for compress, waveform and the string records).
-            snapshot.push_unwatched(mask);
-            return mask;
-        }
-        let MonitorPlan {
-            deadband_field: field,
-            deadband_is_val,
-            ..
-        } = self.monitor_plan;
-        // A reference-log field's post carries no value: it is read at
-        // delivery, as C's `dbfl_type_ref` log is.
-        let value = if self.monitor_plan.deadband_ref {
-            Some(PostedValue::Ref)
-        } else if deadband_is_val {
-            self.record.val().map(PostedValue::Val)
-        } else {
-            self.resolve_field_upper_at(field, self.monitor_plan.deadband_desc)
-                .map(PostedValue::Val)
-        };
-        if let Some(value) = value {
-            snapshot.push((
-                post_name(self.monitor_plan.deadband_declared, field),
-                value,
-                mask,
-            ));
-        }
-        mask
-    }
-
-    /// Whether the deadband field is in the record's
-    /// [`Record::process_posted_fields`] now, asked of the record's own list
-    /// and the plan's index in [`MonitorHot`].
-    #[inline(always)]
-    fn deadband_posted(&self) -> bool {
-        let member = self.monitor_hot.deadband_member();
-        self.record
-            .process_posted_fields()
-            .is_none_or(|list| holds(list, member))
-    }
-
-    #[inline(always)]
-    pub fn check_deadband_ext(&mut self) -> (bool, bool) {
-        // The deadband is evaluated against `monitor_deadband_value()`, not
-        // `val()` directly: the motor record deadbands RBV, its readback.
-        let mut last_posted = [self.common.mlst, self.common.alst];
-        let classes = crate::server::record::monitor_deadband_classes(
-            &mut *self.record,
-            self.monitor_plan.value_gate.array_monitor_post,
-            &mut last_posted,
-        );
-        [self.common.mlst, self.common.alst] = last_posted;
-        self.array_hash_changed = classes.hash_changed;
-        (classes.value, classes.archive)
     }
 
     /// The record's half of every field log a post or a filtered read makes
@@ -13544,7 +11852,7 @@ impl RecordInstance {
     ///
     /// The literal arms (`bo.HIGH`, `seq.DLYn`, `calcout.ODLY`,
     /// `histogram.SDEL`, `motor.VERS`, …) need no entry: they are
-    /// [`Record::field_metadata_override`]s, which run after this and win, and
+    /// [`Record::field_metadata_override`]s, which win before this is asked, and
     /// every literal C uses is already inside `0..=15`.
     ///
     /// `link_supplied` is `dbGetPrecision`'s status on the backing link, and
@@ -13621,11 +11929,8 @@ impl RecordInstance {
             "epid" => f == "CVAL",
             // The five cases that answer `prec->prec`
             // (`histogramRecord.c:424-430`). `SDEL` is the sixth case and a
-            // literal, so the override covers it. Note that histogram's tail
-            // gets an UNSEEDED `precision` — the record never assigns
-            // `prec->prec` before the switch — so C answers `dbAccess.c:387`'s
-            // zeroed buffer there, not a clamped PREC; `SDLY` is histogram's
-            // only such field and carries its own `Some(0)` override.
+            // literal, so the override covers it; the tail gets the caller's
+            // seed, see [`Self::precision_seed_stands`].
             "histogram" => matches!(f, "ULIM" | "LLIM" | "SGNL" | "SVAL" | "WDTH"),
             // `BPTR` returns, and the four calibration fields answer a literal
             // 6 (`mcaRecord.c:898-905`).
@@ -13645,6 +11950,25 @@ impl RecordInstance {
         }
     }
 
+    /// Whether C's `get_precision` writes nothing for `field` (upper-case), so
+    /// the caller's seed stands. These bodies assign no `prec->prec` up front
+    /// and hand each field they do not name to `recGblGetPrec`, which leaves a
+    /// float field's seed in place (`recGbl.c:135-139`). The named fields
+    /// other than histogram's PREC cases are literals, answered first by
+    /// [`Record::field_metadata_override`].
+    fn precision_seed_stands(rtype: &str, field: &str) -> bool {
+        match rtype {
+            // `HIGH` only (`boRecord.c:301-308`, `busyRecord.c:277-284`).
+            "bo" | "busy" => true,
+            // `VAL` only, as `nobt` (`mbbiDirectRecord.c:199-207`,
+            // `mbboDirectRecord.c:297-305`).
+            "mbbiDirect" | "mbboDirect" => field != "VAL",
+            // Five PREC cases and the `SDEL` literal (`histogramRecord.c:420-439`).
+            "histogram" => !matches!(field, "ULIM" | "LLIM" | "SGNL" | "SVAL" | "WDTH"),
+            _ => false,
+        }
+    }
+
     /// Notify subscribers from a snapshot (call outside lock).
     /// Each entry carries its own posting mask: only subscribers whose
     /// mask intersects that field's mask are notified, and the delivered
@@ -13655,7 +11979,7 @@ impl RecordInstance {
     pub fn notify_from_snapshot(&self, snapshot: &ProcessSnapshot) {
         // Nothing is subscribed to any field, so no post below can land; the
         // per-field lookup is a hash of the field name per post per cycle to
-        // find that out. Same gate as `collect_subscriber_posts`, kept in the
+        // find that out. Kept in the
         // inlined half so the unmonitored cycle pays the test and not the
         // delivery loop's frame. A cycle that posts nothing likewise skips the
         // frame, whose log head and burst it would set up for no entry.
@@ -13681,82 +12005,29 @@ impl RecordInstance {
         live
     }
 
-    /// The one way a monitor leaves the list: a removal re-settles the walk,
-    /// since the field's next monitor may now be its first.
+    /// The one way a monitor leaves the list.
     fn retain_subscribers(&mut self, mut keep: impl FnMut(&FieldSubscriber) -> bool) {
         let before = self.subscribers.len();
         self.subscribers.retain(|sub| keep(sub));
         if self.subscribers.len() != before {
             self.set_subscribers_watched();
-            self.settle_sub_walk();
         }
     }
 
-    /// Settle every monitor's [`SubWalk`] and `posted`. Run when the list
-    /// changes, when a field is first published and when the
-    /// [`Record::process_posted_fields`] answer turns over — never per cycle.
-    #[cold]
-    #[inline(never)]
-    fn settle_sub_walk(&mut self) {
-        let plan = &self.monitor_plan;
-        for at in 0..self.subscribers.len() {
-            let sub = &self.subscribers[at];
-            let key = sub.key();
-            let (walk_skip, claimed) = match key {
-                PostKey::Ix(ix) => (plan.walk_skip_bits.has(ix), plan.claimed_bits.has(ix)),
-                PostKey::Named(name) => (
-                    walk_skip_term(name, plan.deadband_field, self.record.event_posted_fields()),
-                    names_contain(plan.claimed, name),
-                ),
-            };
-            let walk = if self.subscribers[..at]
-                .iter()
-                .any(|first| first.watches_as(sub))
-                || walk_skip
-            {
-                SubWalk::Skip
-            } else if claimed {
-                SubWalk::Claimed
-            } else if self.last_posted.contains(key) {
-                SubWalk::Skip
-            } else {
-                SubWalk::Unpublished
-            };
-            let posted = self.posted.contains(sub.member());
-            let sub = &mut self.subscribers[at];
-            sub.walk = walk;
-            sub.posted = posted;
-        }
-    }
-
-    /// Whether the cycle walk has no field to reach unless a mark or a fired
-    /// secondary gives it one. A type that answers its own posts never has,
-    /// so who is subscribed is not asked for it; any other reaches its
-    /// subscribed and published fields.
-    #[inline(always)]
-    fn walk_unreached(&self) -> bool {
-        let hot = self.monitor_hot;
-        debug_assert_eq!(hot.has(MonitorHot::PUBLISHED), !self.last_posted.is_empty());
-        hot.has(MonitorHot::ANSWERS_OWN) || self.unwatched() && !hot.has(MonitorHot::PUBLISHED)
-    }
-
-    /// No monitor is attached, read from [`MonitorHot`] rather than the list.
+    /// No monitor is attached, read from [`Self::watched`] rather than the
+    /// list.
     #[inline(always)]
     fn unwatched(&self) -> bool {
         #[cfg(test)]
         SUBSCRIBER_TESTS.with(|n| n.set(n.get() + 1));
-        debug_assert_eq!(
-            self.monitor_hot.has(MonitorHot::WATCHED),
-            !self.subscribers.is_empty()
-        );
-        !self.monitor_hot.has(MonitorHot::WATCHED)
+        debug_assert_eq!(self.watched, !self.subscribers.is_empty());
+        !self.watched
     }
 
-    /// The one writer of [`MonitorHot::WATCHED`], run after every change to
-    /// the list.
+    /// The one writer of [`Self::watched`], run after every change to the
+    /// list.
     fn set_subscribers_watched(&mut self) {
-        self.monitor_hot
-            .set(MonitorHot::WATCHED, !self.subscribers.is_empty());
+        self.watched = !self.subscribers.is_empty();
     }
 
     #[inline(never)]
@@ -13918,12 +12189,7 @@ impl RecordInstance {
 
     /// Notify subscribers with an origin tag for self-write filtering.
     ///
-    /// This is C `db_post_events(precord, pfield, mask)` for one field, and —
-    /// per the `last_posted` contract — the poster that advances the
-    /// already-published value when `mask` carries a value class. Taking
-    /// `&mut self` is what makes that unbypassable: there is no way to publish
-    /// a field's value through the framework without the change detector
-    /// learning that it was published.
+    /// This is C `db_post_events(precord, pfield, mask)` for one field.
     pub fn notify_field_with_origin(
         &mut self,
         field: &str,
@@ -14053,20 +12319,10 @@ impl RecordInstance {
         } else {
             ambient_write_origin()
         };
-        // A value-class post publishes the field to its DBE_VALUE/DBE_LOG
-        // subscribers, exactly as C's `dbPut` does for the put field
-        // (dbAccess.c:1414) — record it so the next process cycle's
-        // change-detection loop does not publish the same value a second
-        // time. An alarm-only / property-only post publishes no value, so it
-        // leaves the map alone.
-        let publishes_value = mask.intersects(
-            crate::server::recgbl::EventMask::VALUE | crate::server::recgbl::EventMask::LOG,
-        );
         // Rows whose consumer went away without unsubscribing are reaped
         // from the field being posted, not by a sweep of every field per put.
         // With none left this is C `db_post_events` at `mlis.count == 0`: no
-        // read, no allocation, and no published state moves; the monitor walk
-        // advances that for an unsubscribed field.
+        // read and no allocation.
         if self.unwatched() {
             return;
         }
@@ -14078,51 +12334,42 @@ impl RecordInstance {
             return;
         }
         // A reference-log field is not read: its post carries no value.
-        let Some(value) = self.post_payload_at(key, desc, read) else {
+        let Some(value) = self.post_payload(desc, read) else {
             return;
         };
-        {
-            let mut head = None;
-            let mut logged = None;
-            let mut own;
-            let burst = match burst {
-                Some(burst) => burst,
-                None => {
-                    own = PostBurst::new();
-                    &mut own
-                }
-            };
-            for entry in self.subscribers.iter().filter(|sub| sub.watches_key(key)) {
-                let sub = &entry.sub;
-                // Paused subscriber (`db_event_disable`): suppress at
-                // the source — no delivery, no coalesce.
-                if !sub.is_active() {
-                    continue;
-                }
-                // Same single owner as the snapshot path: gate and
-                // narrow are one operation (C `dbEvent.c:896-900`).
-                if let Some(mask) = sub.delivered_mask(mask) {
-                    // Server-side filter chain (3.15.7). Empty
-                    // chain (the default for every subscriber
-                    // until a `.{filter:opts}` PV-name suffix
-                    // parser wires one in) is the identity, so
-                    // existing subscribers see no behaviour
-                    // change. A filter returning `None` silences
-                    // this event for this subscriber only.
-                    let logged: &Option<Cow<'_, EpicsValue>> = logged
-                        .get_or_insert_with(|| value.as_value().map(|v| entry.declared_view(v)));
-                    // Same single post owner as the snapshot path.
-                    let head = head.get_or_insert_with(|| self.log_head());
-                    sub.post(burst, head, logged.as_deref(), origin, mask);
-                }
+        let mut head = None;
+        let mut logged = None;
+        let mut own;
+        let burst = match burst {
+            Some(burst) => burst,
+            None => {
+                own = PostBurst::new();
+                &mut own
             }
-        }
-        // The value is now published: hand it to the `last_posted` owner so
-        // the change detector does not publish it again. Delivery to any
-        // individual subscriber may have been filtered out; the post, not the
-        // delivery, is what counts.
-        if publishes_value {
-            self.record_value_post_as(key, field, value);
+        };
+        for entry in self.subscribers.iter().filter(|sub| sub.watches_key(key)) {
+            let sub = &entry.sub;
+            // Paused subscriber (`db_event_disable`): suppress at
+            // the source — no delivery, no coalesce.
+            if !sub.is_active() {
+                continue;
+            }
+            // Same single owner as the snapshot path: gate and
+            // narrow are one operation (C `dbEvent.c:896-900`).
+            if let Some(mask) = sub.delivered_mask(mask) {
+                // Server-side filter chain (3.15.7). Empty
+                // chain (the default for every subscriber
+                // until a `.{filter:opts}` PV-name suffix
+                // parser wires one in) is the identity, so
+                // existing subscribers see no behaviour
+                // change. A filter returning `None` silences
+                // this event for this subscriber only.
+                let logged: &Option<Cow<'_, EpicsValue>> =
+                    logged.get_or_insert_with(|| value.as_value().map(|v| entry.declared_view(v)));
+                // Same single post owner as the snapshot path.
+                let head = head.get_or_insert_with(|| self.log_head());
+                sub.post(burst, head, logged.as_deref(), origin, mask);
+            }
         }
     }
 
@@ -14165,7 +12412,7 @@ impl RecordInstance {
         mask: u16,
         context: &crate::server::event_queue::DeliveryContext,
     ) -> Result<EventReader, SubscribeRefused> {
-        let cap = crate::server::pv::max_subscribers_per_pv();
+        let cap = user.subscriber_cap();
         // A destroyed record takes no new monitor, so `destroyed => no
         // subscribers` survives a CREATE_CHAN + EVENT_ADD that races the
         // removal. Both are `&mut self`, so there is no window between them.
@@ -14196,50 +12443,11 @@ impl RecordInstance {
             ix,
             declared: self.declared_field_type(field),
             long_string: self.record.field_is_long_string(field),
-            walk: SubWalk::Skip,
-            posted: false,
-            claimed_rank: self
-                .monitor_plan
-                .claimed
-                .iter()
-                .position(|name| *name == field)
-                .map_or(u16::MAX, |at| at as u16),
-            roles: self.posted.roles_of(
-                declared.map(|_| ix),
-                self.monitor_plan.fixed_roles(self.post_key(field)),
-            ),
             sub: subscriber,
         };
-        // C `ellAdd`: attach order is post order — except that a claimed
-        // field goes before the claimed fields the type's `monitor()` posts
-        // after it, since that order, not the list's, is C's post order.
-        let at = match entry.claimed_rank {
-            u16::MAX => self.subscribers.len(),
-            rank => self
-                .subscribers
-                .iter()
-                .position(|sub| sub.claimed_rank != u16::MAX && sub.claimed_rank > rank)
-                .unwrap_or(self.subscribers.len()),
-        };
-        self.subscribers.insert(at, entry);
+        // C `ellAdd`: attach order is a field's post order.
+        self.subscribers.push(entry);
         self.set_subscribers_watched();
-        // A field with no `last_posted` entry has never been published: seed it
-        // with the value the client is handed in the EVENT_ADD response, so the
-        // first process cycle does not treat it as changed. An existing entry
-        // is left alone — every post advances it whether or not anyone was
-        // subscribed, so it is what was last published, and a change since
-        // then is still owed to the field's other subscribers.
-        if self.posted_value(field).is_none() {
-            let seed = if kind == crate::server::event_queue::LogKind::Ref {
-                Some(PostedValue::Ref)
-            } else {
-                self.resolve_field(field).map(PostedValue::Val)
-            };
-            if let Some(seed) = seed {
-                self.record_value_post(field, seed);
-            }
-        }
-        self.settle_sub_walk();
         Ok(reader)
     }
 
@@ -14285,6 +12493,20 @@ impl RecordInstance {
         {
             entry.sub.post_single(snapshot);
         }
+    }
+
+    /// [`Subscriber::post_read`](crate::server::pv::Subscriber::post_read)
+    /// for the `field` subscriber holding slot `id`.
+    pub(crate) fn post_read(
+        &self,
+        field: &str,
+        id: crate::server::event_queue::AttachId,
+        snapshot: &crate::server::snapshot::Snapshot,
+    ) -> bool {
+        self.subscribers
+            .iter()
+            .find(|sub| sub.sub.id() == id && sub.watches_str(field))
+            .is_some_and(|entry| entry.sub.post_read(snapshot))
     }
 
     /// Remove the subscriber holding slot `id` (its reader's
@@ -14569,7 +12791,6 @@ mod record_cell_layout_tests {
             dpvt,
             subroutine,
             reprocess_generation,
-            watchdog_generation,
             cold,
             plan_forced_general,
             ran_arm,
@@ -14591,15 +12812,12 @@ mod record_cell_layout_tests {
             dol_mode,
             destroyed,
             pact,
-            array_hash_changed,
             parsed_sdis,
             parsed_inp,
             parsed_out,
             parsed_tsel,
             parsed_flnk,
-            monitor_hot,
-            last_posted,
-            posted,
+            watched,
             monitor_plan,
         });
         packed_in_order(instance);
@@ -14774,6 +12992,9 @@ mod device_menu_marking_tests {
     /// the menu was known.
     #[test]
     fn a_registered_device_menu_merges_after_the_base_declared_choices() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         // The list asyn's generated `dbd_generated::DEVICE_MENU_MBBO` carries.
         static ASYN_MBBO: &[crate::server::record::DevSup] =
             &[test_row("asynInt32"), test_row("asynUInt32Digital")];
@@ -14812,6 +13033,9 @@ mod device_menu_marking_tests {
     /// process.
     #[test]
     fn calc_stays_none_after_asyn_menus_are_registered() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         static ASYN_MBBO: &[crate::server::record::DevSup] =
             &[test_row("asynInt32"), test_row("asynUInt32Digital")];
         super::super::register_device_menu("mbbo", ASYN_MBBO);
@@ -14869,6 +13093,7 @@ mod property_support_owner_tests {
 #[cfg(test)]
 mod metadata_tests {
     use super::*;
+    use crate::server::record::cycle_posts::Engine;
     use crate::server::records::ai::AiRecord;
 
     /// Helper: build an AiRecord wrapped in a RecordInstance with EGU/PREC/HOPR/LOPR set.
@@ -15343,6 +13568,41 @@ mod metadata_tests {
         }
     }
 
+    /// `boRecord.c:301-308` and `histogramRecord.c:420-439` write no precision
+    /// for `SDLY`, so `getDoubleString` keeps its seed 6 (`dbConvert.c:778`)
+    /// while the `DBR_PRECISION` leaf keeps its seed 0 (`dbAccess.c:388`).
+    #[test]
+    fn dbr_string_of_a_field_get_precision_leaves_alone_renders_at_6() {
+        use crate::server::records::{bo::BoRecord, histogram::HistogramRecord};
+        let records: [Box<dyn Record>; 2] = [
+            Box::new(BoRecord::default()),
+            Box::new(HistogramRecord::default()),
+        ];
+        for rec in records {
+            let rtype = rec.record_type();
+            let mut inst = RecordInstance::new_boxed("R", rec);
+            for (put, want) in [(None, "-1.000000"), (Some(1.5), "1.500000")] {
+                if let Some(v) = put {
+                    inst.record
+                        .put_field("SDLY", EpicsValue::Double(v))
+                        .unwrap();
+                }
+                let snap = inst.snapshot_for_field("SDLY").unwrap();
+                assert_eq!(snap.precision(), Some(0), "{rtype}.SDLY DBR_PRECISION");
+                assert_eq!(
+                    crate::types::codec::snapshot_value_as(&snap, DbFieldType::String).unwrap(),
+                    EpicsValue::String(want.into()),
+                    "{rtype}.SDLY served as DBR_STRING"
+                );
+                assert_eq!(
+                    inst.field_as_dbr_string("SDLY"),
+                    Some(want.into()),
+                    "{rtype}.SDLY read as DBR_STRING over a DB link"
+                );
+            }
+        }
+    }
+
     #[test]
     fn field_metadata_override_applies_on_get_and_monitor_paths() {
         let inst = RecordInstance::new("PFM", PerFieldMetaRecord);
@@ -15373,142 +13633,6 @@ mod metadata_tests {
         assert_eq!((c.upper_ctrl_limit, c.lower_ctrl_limit), (4.0, 1.0));
     }
 
-    /// Stub modelling the motor monitor() shape (C motorRecord.cc:
-    /// 3468-3507): VAL is a setpoint, the MDEL/ADEL deadband tracks
-    /// the RBV readback, which advances on every process.
-    static READBACK_DEADBAND_FIELDS: &[crate::server::record::FieldDesc] = &[
-        crate::server::record::FieldDesc::new("VAL", crate::types::DbFieldType::Double, false),
-        crate::server::record::FieldDesc::new("RBV", crate::types::DbFieldType::Double, false),
-        crate::server::record::FieldDesc::new("MDEL", crate::types::DbFieldType::Double, false),
-        crate::server::record::FieldDesc::new("ADEL", crate::types::DbFieldType::Double, false),
-    ];
-
-    struct ReadbackDeadbandRecord {
-        val: f64,
-        rbv: f64,
-        deadband: f64,
-    }
-
-    impl Record for ReadbackDeadbandRecord {
-        /// `RBV` is a motor field, not an `ai` one, and only a record type
-        /// that declares a field can serve it.
-        fn record_type(&self) -> &'static str {
-            "readback_deadband"
-        }
-        fn process(&mut self) -> CaResult<crate::server::record::ProcessOutcome> {
-            self.rbv += 30.0;
-            Ok(crate::server::record::ProcessOutcome::complete())
-        }
-        fn get_field(&self, name: &str) -> Option<EpicsValue> {
-            match name {
-                "VAL" => Some(EpicsValue::Double(self.val)),
-                "RBV" => Some(EpicsValue::Double(self.rbv)),
-                "MDEL" | "ADEL" => Some(EpicsValue::Double(self.deadband)),
-                _ => None,
-            }
-        }
-        fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-            match (name, value) {
-                ("VAL", EpicsValue::Double(v)) => {
-                    self.val = v;
-                    Ok(())
-                }
-                ("MDEL", EpicsValue::Double(v)) => {
-                    self.deadband = v;
-                    Ok(())
-                }
-                _ => Err(CaError::FieldNotFound(name.to_string())),
-            }
-        }
-        fn declared_fields(&self) -> &'static [crate::server::record::FieldDesc] {
-            READBACK_DEADBAND_FIELDS
-        }
-        fn monitor_deadband_value(&self) -> Option<crate::server::record::AlarmLimit> {
-            Some(crate::server::record::AlarmLimit::Double(self.rbv))
-        }
-        fn monitor_deadband_field(&self) -> &'static str {
-            "RBV"
-        }
-    }
-
-    /// C motor monitor() parity: MDEL/ADEL throttle the deadband
-    /// field's (RBV) delivery; VAL posts only when the setpoint
-    /// actually changed — not on every readback poll.
-    #[test]
-    fn deadband_field_routes_readback_and_val_posts_only_on_change() {
-        use crate::server::recgbl::EventMask;
-        let mut inst = RecordInstance::new(
-            "RDB",
-            ReadbackDeadbandRecord {
-                val: 5.0,
-                rbv: 0.0,
-                deadband: 10.0,
-            },
-        );
-        let _val_rx = inst
-            .add_subscriber(
-                "VAL",
-                1,
-                crate::types::DbFieldType::Double,
-                EventMask::VALUE.bits(),
-            )
-            .expect("VAL subscriber");
-        let _rbv_rx = inst
-            .add_subscriber(
-                "RBV",
-                2,
-                crate::types::DbFieldType::Double,
-                EventMask::VALUE.bits(),
-            )
-            .expect("RBV subscriber");
-        let names =
-            |snap: &ProcessSnapshot| snap.iter().map(|(n, _, _)| n.clone()).collect::<Vec<_>>();
-
-        // Cycle 1 (first publish): RBV fires via the deadband trigger
-        // (MLST starts at the NaN never-posted sentinel). VAL must NOT
-        // post: `add_subscriber` seeded `last_posted` with the current
-        // value (the initial value already went out with EVENT_ADD), and
-        // C monitor() posts VAL only when MARKED(M_VAL) — nothing marked
-        // it.
-        let (snap, _) = inst.process_local().unwrap();
-        let n = names(&snap);
-        assert!(n.iter().any(|f| f == "RBV"), "{n:?}");
-        assert!(
-            !n.iter().any(|f| f == "VAL"),
-            "VAL unchanged since subscribe must not post: {n:?}"
-        );
-
-        // Cycle 2: RBV moved past MDEL, VAL unchanged → RBV posted,
-        // VAL not re-posted.
-        let (snap, _) = inst.process_local().unwrap();
-        let n = names(&snap);
-        assert!(n.iter().any(|f| f == "RBV"), "RBV crossed MDEL: {n:?}");
-        assert!(
-            !n.iter().any(|f| f == "VAL"),
-            "unchanged VAL must not post: {n:?}"
-        );
-
-        // Cycle 3: widen the deadband — RBV moves within it → throttled.
-        let _ = inst.record.put_field("MDEL", EpicsValue::Double(1000.0));
-        let (snap, _) = inst.process_local().unwrap();
-        let n = names(&snap);
-        assert!(
-            !n.iter().any(|f| f == "RBV"),
-            "MDEL must throttle RBV: {n:?}"
-        );
-
-        // Cycle 4: setpoint moves while RBV stays inside the deadband →
-        // VAL posts via change detection, RBV stays throttled.
-        let _ = inst.record.put_field("VAL", EpicsValue::Double(42.0));
-        let (snap, _) = inst.process_local().unwrap();
-        let n = names(&snap);
-        assert!(n.iter().any(|f| f == "VAL"), "changed VAL must post: {n:?}");
-        assert!(
-            !n.iter().any(|f| f == "RBV"),
-            "MDEL must throttle RBV: {n:?}"
-        );
-    }
-
     /// A subroutine-less aSub (empty SNAM — the record the PVA monitor
     /// oracle drives as `ORACLE:MONSCAN:ASUB`) mirrors C `do_sub`
     /// (aSubRecord.c:459-465): an empty SNAM returns 0 BEFORE the bad-sub
@@ -15522,474 +13646,61 @@ mod metadata_tests {
     /// last client put and the deadband gate re-posted it on every scan (the
     /// oracle's 7 updates where C posts 4). This pins both halves: `process`
     /// resets VAL to 0, and a scan of the reset value posts nothing.
-    #[test]
-    fn subroutineless_asub_process_resets_val_and_stops_scan_overposting() {
-        use crate::server::recgbl::EventMask;
+    #[epics_macros_rs::epics_test]
+    async fn subroutineless_asub_process_resets_val_and_stops_scan_overposting() {
         use crate::server::records::asub_record::ASubRecord;
 
-        let mut inst = RecordInstance::new("ASUB", ASubRecord::default());
+        let mut e = Engine::new("ASUB", ASubRecord::default(), &["VAL"]).await;
         // The default record: no subroutine bound, SNAM empty.
-        assert!(inst.subroutine.is_none());
-        let _val_rx = inst
-            .add_subscriber(
-                "VAL",
-                1,
-                crate::types::DbFieldType::Long,
-                EventMask::VALUE.bits(),
-            )
-            .expect("VAL subscriber");
-        let posts_val = |snap: &ProcessSnapshot| snap.iter().any(|(n, _, _)| n == "VAL");
+        assert!(e.inst().subroutine.is_none());
 
         // A settling scan of the unchanged record: C `do_sub` returns 0 and
         // `process` leaves VAL at 0 (already 0), settling the monitor gate.
-        let _ = inst.process_local().unwrap();
-        assert_eq!(inst.record.get_field("VAL"), Some(EpicsValue::Long(0)));
+        e.process().await;
+        assert_eq!(e.inst().record.get_field("VAL"), Some(EpicsValue::Long(0)));
         // VAL is the status; with no OUTx wired there is no pair to drive.
-        assert!(inst.record.multi_output_links().is_empty());
+        assert!(e.inst().record.multi_output_links().is_empty());
 
         // A client caput lands on VAL (DBF_LONG, not process-passive: it posts
         // but does not itself process, leaving VAL non-zero — exactly how the
         // oracle drives the scanned reproducer between scans).
-        inst.record.put_field("VAL", EpicsValue::Long(7)).unwrap();
+        e.inst()
+            .record
+            .put_field("VAL", EpicsValue::Long(7))
+            .unwrap();
 
         // The periodic scan processes. C forces VAL back to 0 and posts
         // nothing (val == oval == 0). Before the fix VAL stayed 7 and the scan
         // re-posted it.
-        let (snap, _) = inst.process_local().unwrap();
+        let p = e.process().await;
         assert_eq!(
-            inst.record.get_field("VAL"),
+            e.inst().record.get_field("VAL"),
             Some(EpicsValue::Long(0)),
             "a scan must reset VAL to the do_sub status (0)"
         );
         assert!(
-            !posts_val(&snap),
+            !p.posted("VAL"),
             "a scan that resets VAL to 0 must not re-post it"
         );
 
         // A second driven put + scan: the monitor marker stays at 0, so no
         // scan ever re-posts the reset value.
-        inst.record.put_field("VAL", EpicsValue::Long(7)).unwrap();
-        let (snap, _) = inst.process_local().unwrap();
-        assert_eq!(inst.record.get_field("VAL"), Some(EpicsValue::Long(0)));
+        e.inst()
+            .record
+            .put_field("VAL", EpicsValue::Long(7))
+            .unwrap();
+        let p = e.process().await;
+        assert_eq!(e.inst().record.get_field("VAL"), Some(EpicsValue::Long(0)));
         assert!(
-            !posts_val(&snap),
+            !p.posted("VAL"),
             "repeated scans must not re-post the reset VAL"
         );
     }
 
-    /// Record that names DIFF in `force_posted_fields` (the motor's C
-    /// `process_motor_info` unconditional `MARK(M_DIFF)`) while keeping
-    /// every value constant — a settled axis parked at a fixed non-zero
-    /// following error. VAL is a control: not force-listed, so it must
-    /// fall back to change-detection.
-    static FORCE_POST_FIELDS: &[crate::server::record::FieldDesc] = &[
-        crate::server::record::FieldDesc::new("DIFF", crate::types::DbFieldType::Double, false),
-        crate::server::record::FieldDesc::new("VAL", crate::types::DbFieldType::Double, false),
-    ];
-
-    struct ForcePostRecord {
-        diff: f64,
-        val: f64,
-    }
-
-    impl Record for ForcePostRecord {
-        fn record_type(&self) -> &'static str {
-            "force_post"
-        }
-        fn process(&mut self) -> CaResult<crate::server::record::ProcessOutcome> {
-            // Values never change — the readback already matches; only the
-            // unconditional MARK should keep DIFF flowing.
-            Ok(crate::server::record::ProcessOutcome::complete())
-        }
-        fn get_field(&self, name: &str) -> Option<EpicsValue> {
-            match name {
-                "DIFF" => Some(EpicsValue::Double(self.diff)),
-                "VAL" => Some(EpicsValue::Double(self.val)),
-                _ => None,
-            }
-        }
-        fn put_field(&mut self, name: &str, _value: EpicsValue) -> CaResult<()> {
-            Err(CaError::FieldNotFound(name.to_string()))
-        }
-        fn declared_fields(&self) -> &'static [crate::server::record::FieldDesc] {
-            FORCE_POST_FIELDS
-        }
-        fn force_posted_fields(&self) -> crate::server::record::DeclaredFields {
-            &const { crate::server::record::declared_set(FORCE_POST_FIELDS, ["DIFF"]) }
-        }
-    }
-
-    /// C motorRecord parity: `process_motor_info` MARKs M_DIFF/M_RDIF every
-    /// CALLBACK_DATA pass and `monitor()` posts them with `DBE_VAL_LOG`
-    /// regardless of change, so a force-posted field re-posts on an
-    /// otherwise-idle cycle while an unchanged non-force field does not.
-    #[test]
-    fn force_posted_field_reposts_unchanged_value_each_cycle() {
-        use crate::server::recgbl::EventMask;
-        let mut inst = RecordInstance::new(
-            "FP",
-            ForcePostRecord {
-                diff: 2.5,
-                val: 1.0,
-            },
-        );
-        let _diff_rx = inst
-            .add_subscriber(
-                "DIFF",
-                1,
-                crate::types::DbFieldType::Double,
-                EventMask::VALUE.bits(),
-            )
-            .expect("DIFF subscriber");
-        let _val_rx = inst
-            .add_subscriber(
-                "VAL",
-                2,
-                crate::types::DbFieldType::Double,
-                EventMask::VALUE.bits(),
-            )
-            .expect("VAL subscriber");
-        let names =
-            |snap: &ProcessSnapshot| snap.iter().map(|(n, _, _)| n.clone()).collect::<Vec<_>>();
-
-        // Cycle 1 (first publish): both DIFF and VAL post — last_posted is
-        // empty so change-detection treats every subscribed field as new.
-        let (snap1, _) = inst.process_local().unwrap();
-        assert!(
-            names(&snap1).iter().any(|f| f == "DIFF"),
-            "DIFF posts on first publish: {:?}",
-            names(&snap1)
-        );
-
-        // Cycle 2: nothing changed. VAL (not force-listed) must NOT re-post;
-        // DIFF (force-listed) MUST re-post — the C unconditional MARK +
-        // DBE_VAL_LOG. This is the divergence MOT-1 closes.
-        let (snap2, _) = inst.process_local().unwrap();
-        assert!(
-            names(&snap2).iter().any(|f| f == "DIFF"),
-            "force-posted DIFF must re-post when unchanged: {:?}",
-            names(&snap2)
-        );
-        assert!(
-            !names(&snap2).iter().any(|f| f == "VAL"),
-            "an unchanged non-force field must not re-post: {:?}",
-            names(&snap2)
-        );
-        // The forced re-post carries DBE_VALUE|DBE_LOG (no alarm bits this
-        // cycle), matching C `monitor_mask | DBE_VAL_LOG` with monitor_mask=0.
-        let diff_mask = snap2
-            .iter()
-            .find(|(n, _, _)| n == "DIFF")
-            .map(|(_, _, m)| *m)
-            .expect("DIFF post present");
-        assert_eq!(
-            diff_mask.bits(),
-            (EventMask::VALUE | EventMask::LOG).bits(),
-            "forced re-post mask is DBE_VAL_LOG"
-        );
-    }
-
-    /// Record that names S1 in `log_swept_fields` (the scaler's idle
-    /// `monitor()` DBE_LOG sweep) while keeping every value constant. S2
-    /// is a control: subscribed but NOT swept, so an unchanged S2 must
-    /// not re-post. Neither field is the primary `VAL`, so the default
-    /// deadband field resolves to nothing and does not confound the test.
-    static LOG_SWEEP_FIELDS: &[crate::server::record::FieldDesc] = &[
-        crate::server::record::FieldDesc::new("S1", crate::types::DbFieldType::Long, false),
-        crate::server::record::FieldDesc::new("S2", crate::types::DbFieldType::Long, false),
-    ];
-
-    struct LogSweepRecord {
-        s1: i32,
-        s2: i32,
-    }
-
-    impl Record for LogSweepRecord {
-        fn record_type(&self) -> &'static str {
-            "scaler"
-        }
-        fn process(&mut self) -> CaResult<crate::server::record::ProcessOutcome> {
-            // Counts never change — only the unconditional idle LOG sweep
-            // should keep S1 flowing to a DBE_LOG (archiver) subscriber.
-            Ok(crate::server::record::ProcessOutcome::complete())
-        }
-        fn get_field(&self, name: &str) -> Option<EpicsValue> {
-            match name {
-                "S1" => Some(EpicsValue::Long(self.s1)),
-                "S2" => Some(EpicsValue::Long(self.s2)),
-                _ => None,
-            }
-        }
-        fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-            match (name, value) {
-                ("S1", EpicsValue::Long(v)) => {
-                    self.s1 = v;
-                    Ok(())
-                }
-                ("S2", EpicsValue::Long(v)) => {
-                    self.s2 = v;
-                    Ok(())
-                }
-                _ => Err(CaError::FieldNotFound(name.to_string())),
-            }
-        }
-        fn declared_fields(&self) -> &'static [crate::server::record::FieldDesc] {
-            LOG_SWEEP_FIELDS
-        }
-        fn log_swept_fields(&self) -> crate::server::record::DeclaredFields {
-            &const { crate::server::record::declared_set(LOG_SWEEP_FIELDS, ["S1"]) }
-        }
-    }
-
-    /// C `scalerRecord.c::monitor():757-773` sweeps each active channel with a
-    /// literal `DBE_LOG` on every cycle it runs, unconditionally — the sweep is
-    /// INDEPENDENT of the change post, not an alternative to it (R12-62). So an
-    /// UNCHANGED swept field posts `DBE_LOG` only, and a CHANGED swept field
-    /// posts TWICE on that one cycle: once by change-detection, and once by the
-    /// sweep with `DBE_LOG`. (In C's scaler those two are `updateCounts()`'s
-    /// `DBE_VALUE` at `:582` and `monitor()`'s `DBE_LOG` at `:771`.) A
-    /// non-swept field never re-posts when unchanged. `add_subscriber` seeds
-    /// `last_posted` with the current value (the initial value goes out via
-    /// EVENT_ADD), so a freshly subscribed unchanged field already takes the
-    /// sweep path on cycle 1.
-    #[test]
-    fn log_swept_field_reposts_unchanged_with_log_mask_only() {
-        use crate::server::recgbl::EventMask;
-        let mut inst = RecordInstance::new("SW", LogSweepRecord { s1: 7, s2: 9 });
-        let _s1_rx = inst
-            .add_subscriber(
-                "S1",
-                1,
-                crate::types::DbFieldType::Long,
-                EventMask::LOG.bits(),
-            )
-            .expect("S1 subscriber");
-        let _s2_rx = inst
-            .add_subscriber(
-                "S2",
-                2,
-                crate::types::DbFieldType::Long,
-                EventMask::VALUE.bits(),
-            )
-            .expect("S2 subscriber");
-        let names =
-            |snap: &ProcessSnapshot| snap.iter().map(|(n, _, _)| n.clone()).collect::<Vec<_>>();
-        let count_of =
-            |snap: &ProcessSnapshot, f: &str| snap.iter().filter(|(n, _, _)| n == f).count();
-        let mask_of = |snap: &ProcessSnapshot, f: &str| {
-            snap.iter().find(|(n, _, _)| n == f).map(|(_, _, m)| *m)
-        };
-
-        // Cycle 1: nothing changed since subscribe. S1 (swept) re-posts
-        // with DBE_LOG ONLY; S2 (not swept) must NOT re-post.
-        let (snap1, _) = inst.process_local().unwrap();
-        assert!(
-            names(&snap1).iter().any(|f| f == "S1"),
-            "log-swept S1 must re-post when unchanged: {:?}",
-            names(&snap1)
-        );
-        assert!(
-            !names(&snap1).iter().any(|f| f == "S2"),
-            "unchanged non-swept S2 must not re-post: {:?}",
-            names(&snap1)
-        );
-        // DBE_LOG, plus the DBE_ALARM of this cycle's transition: a record
-        // starts UDF/INVALID and its first process clears that, so cycle 1 IS an
-        // alarm transition (CBUG-B19 — C's sweep drops the alarm bit; this
-        // assertion used to require a bare DBE_LOG). No DBE_VALUE either way:
-        // the counts have not moved.
-        assert_eq!(
-            mask_of(&snap1, "S1").unwrap().bits(),
-            (EventMask::LOG | EventMask::ALARM).bits(),
-            "idle sweep posts DBE_LOG + the alarm transition, never DBE_VALUE"
-        );
-
-        // Cycle 2: S1's count changed. Change-detection delivers it, and the
-        // sweep delivers it AGAIN with DBE_LOG — the two C `db_post_events`
-        // calls of the count-completion cycle.
-        inst.record.put_field("S1", EpicsValue::Long(8)).unwrap();
-        let (snap2, _) = inst.process_local().unwrap();
-        assert_eq!(
-            count_of(&snap2, "S1"),
-            2,
-            "a changed swept field posts twice — change post + independent \
-             DBE_LOG sweep: {:?}",
-            snap2.iter().collect::<Vec<_>>()
-        );
-        let s1_masks: Vec<u16> = snap2
-            .iter()
-            .filter(|(n, _, _)| n == "S1")
-            .map(|(_, _, m)| m.bits())
-            .collect();
-        assert_eq!(
-            s1_masks,
-            vec![
-                (EventMask::VALUE | EventMask::LOG).bits(),
-                EventMask::LOG.bits()
-            ],
-            "change post first (VALUE|LOG here — this stub is not a \
-             value_only_change_fields record), then the sweep's literal DBE_LOG"
-        );
-
-        // Cycle 3: unchanged again — back to the DBE_LOG-only sweep.
-        let (snap3, _) = inst.process_local().unwrap();
-        assert_eq!(
-            mask_of(&snap3, "S1").unwrap().bits(),
-            EventMask::LOG.bits(),
-            "unchanged-again S1 returns to the DBE_LOG-only sweep"
-        );
-    }
-
-    /// A log-swept record that can raise an alarm on demand — the scaler's
-    /// `do_alarm()` (scalerRecord.c:745-755) in miniature.
-    static ALARMING_LOG_SWEEP_FIELDS: &[crate::server::record::FieldDesc] =
-        &[crate::server::record::FieldDesc::new(
-            "S1",
-            crate::types::DbFieldType::Long,
-            false,
-        )];
-
-    struct AlarmingLogSweepRecord {
-        s1: i32,
-        alarm: bool,
-    }
-
-    impl Record for AlarmingLogSweepRecord {
-        fn record_type(&self) -> &'static str {
-            "scaler"
-        }
-        fn process(&mut self) -> CaResult<crate::server::record::ProcessOutcome> {
-            Ok(crate::server::record::ProcessOutcome::complete())
-        }
-        /// This fixture drives its alarm purely through `check_alarms`
-        /// (`self.alarm`), so it must NOT also raise the central UDF alarm —
-        /// otherwise the born `udf = 1` pins severity at INVALID every cycle
-        /// and there is never a real NO_ALARM → INVALID transition to test.
-        /// (Before `rec_gbl_check_udf` stopped fabricating a UDF message, the
-        /// ALARM bit this test asserts came from that fabricated amsg
-        /// flipping to "" — an artifact, not the severity transition the
-        /// test name and comments describe.) With no UDF alarm, cycle 1
-        /// genuinely clears the born UDF/INVALID to NO_ALARM, and the
-        /// `self.alarm` cycle is a true severity transition.
-        fn raises_udf_alarm(&self) -> bool {
-            false
-        }
-        fn check_alarms(&mut self, common: &mut crate::server::record::CommonFields) {
-            if self.alarm {
-                crate::server::recgbl::rec_gbl_set_sevr(
-                    common,
-                    crate::server::recgbl::alarm_status::UDF_ALARM,
-                    crate::server::record::AlarmSeverity::Invalid,
-                );
-            }
-        }
-        fn get_field(&self, name: &str) -> Option<EpicsValue> {
-            match name {
-                "S1" => Some(EpicsValue::Long(self.s1)),
-                _ => None,
-            }
-        }
-        fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-            match (name, value) {
-                ("S1", EpicsValue::Long(v)) => {
-                    self.s1 = v;
-                    Ok(())
-                }
-                _ => Err(CaError::FieldNotFound(name.to_string())),
-            }
-        }
-        fn declared_fields(&self) -> &'static [crate::server::record::FieldDesc] {
-            ALARMING_LOG_SWEEP_FIELDS
-        }
-        fn log_swept_fields(&self) -> crate::server::record::DeclaredFields {
-            &const { crate::server::record::declared_set(ALARMING_LOG_SWEEP_FIELDS, ["S1"]) }
-        }
-        fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
-            Some(self)
-        }
-    }
-
-    /// CBUG-B19 — the sweep post carries the alarm-transition bits.
-    ///
-    /// DEVIATION from C, deliberate. C's scaler `monitor()` computes
-    /// `monitor_mask = recGblResetAlarms(pscal)` (scalerRecord.c:764), ORs
-    /// `DBE_VALUE|DBE_LOG` into it (`:766`), and then posts every `Sn` with a
-    /// LITERAL `DBE_LOG` (`:771`) — `monitor_mask` is assigned, OR-ed, and never
-    /// read. The alarm bit that `recGblResetAlarms` returns is exactly what every
-    /// other record ORs into its value posts, so C drops it: a client subscribed
-    /// to `Sn` with DBE_ALARM receives NOTHING on a severity transition.
-    ///
-    /// The DBE_VALUE half of C's dead `|=` is deliberately not resurrected — the
-    /// sweep is unconditional, so a VALUE bit here would fire a value event on
-    /// every idle scan whether or not the counts moved. The first assertion pins
-    /// that.
-    #[test]
-    fn b19_log_swept_field_carries_the_alarm_transition_bits() {
-        use crate::server::recgbl::EventMask;
-        let mut inst = RecordInstance::new(
-            "SW",
-            AlarmingLogSweepRecord {
-                s1: 7,
-                alarm: false,
-            },
-        );
-        let _s1_rx = inst
-            .add_subscriber(
-                "S1",
-                1,
-                crate::types::DbFieldType::Long,
-                (EventMask::LOG | EventMask::ALARM).bits(),
-            )
-            .expect("S1 subscriber");
-        let mask_of = |snap: &ProcessSnapshot, f: &str| {
-            snap.iter().find(|(n, _, _)| n == f).map(|(_, _, m)| *m)
-        };
-
-        // Cycle 1 clears the record's initial UDF/INVALID alarm, which is itself
-        // a transition; cycle 2 is the quiet baseline. The sweep is then DBE_LOG
-        // alone — in particular NOT DBE_VALUE, since the counts have not moved.
-        let _ = inst.process_local().unwrap();
-        let (snap1, _) = inst.process_local().unwrap();
-        assert_eq!(
-            mask_of(&snap1, "S1").unwrap().bits(),
-            EventMask::LOG.bits(),
-            "no alarm transition → the sweep is DBE_LOG only"
-        );
-
-        // The alarm fires: severity moves NO_ALARM → INVALID, so this cycle's
-        // posts carry DBE_ALARM. C posts DBE_LOG here and the alarm subscriber
-        // learns nothing.
-        if let Some(r) = inst
-            .record
-            .as_any_mut()
-            .and_then(|a| a.downcast_mut::<AlarmingLogSweepRecord>())
-        {
-            r.alarm = true;
-        }
-        let (snap2, _) = inst.process_local().unwrap();
-        assert_eq!(
-            mask_of(&snap2, "S1").unwrap().bits(),
-            (EventMask::LOG | EventMask::ALARM).bits(),
-            "the severity transition must reach the swept field (C drops it)"
-        );
-
-        // Severity stays INVALID: no transition, so no alarm bit — the sweep is
-        // DBE_LOG again.
-        let (snap3, _) = inst.process_local().unwrap();
-        assert_eq!(
-            mask_of(&snap3, "S1").unwrap().bits(),
-            EventMask::LOG.bits(),
-            "a steady severity is not a transition"
-        );
-    }
-
-    /// Stub record that simulates a record whose process() mutates an
-    /// internal metadata field and reports it through
-    /// `Record::took_metadata_change()`.
+    /// Stub record whose process() mutates a metadata field.
     struct MutatingMetaRecord {
         val: f64,
         egu: String,
-        took_change: bool,
     }
 
     impl Record for MutatingMetaRecord {
@@ -15999,7 +13710,6 @@ mod metadata_tests {
         fn process(&mut self) -> CaResult<crate::server::record::ProcessOutcome> {
             // Simulate dynamic metadata change inside processing
             self.egu = "kV".into();
-            self.took_change = true;
             Ok(crate::server::record::ProcessOutcome::complete())
         }
         fn get_field(&self, name: &str) -> Option<EpicsValue> {
@@ -16028,31 +13738,27 @@ mod metadata_tests {
         fn declared_fields(&self) -> &'static [crate::server::record::FieldDesc] {
             &[]
         }
-        fn took_metadata_change(&mut self) -> bool {
-            let was = self.took_change;
-            self.took_change = false; // reset after reporting
-            was
-        }
     }
 
-    #[test]
-    fn process_local_serves_metadata_its_process_wrote() {
-        let mut inst = RecordInstance::new(
+    #[epics_macros_rs::epics_test]
+    async fn a_process_serves_metadata_it_wrote() {
+        let mut e = Engine::new(
             "MUT",
             MutatingMetaRecord {
                 val: 1.0,
                 egu: "V".to_string(),
-                took_change: false,
             },
-        );
+            &[],
+        )
+        .await;
 
-        let snap1 = inst.snapshot_for_field("VAL").unwrap();
+        let snap1 = e.inst().snapshot_for_field("VAL").unwrap();
         assert_eq!(snap1.display.unwrap().units, "V");
 
         // The stub record writes EGU inside process().
-        let _ = inst.process_local();
+        e.process().await;
 
-        let snap2 = inst.snapshot_for_field("VAL").unwrap();
+        let snap2 = e.inst().snapshot_for_field("VAL").unwrap();
         assert_eq!(snap2.display.unwrap().units, "kV");
     }
 
@@ -16192,37 +13898,6 @@ mod metadata_tests {
         );
     }
 
-    /// Boundary 4 (took_metadata_change path): PROPERTY subscriber receives
-    /// event after process_local() when the record reports a metadata change.
-    #[test]
-    fn r47_process_local_property_event_on_took_metadata_change() {
-        use crate::server::recgbl::EventMask;
-        let mut inst = RecordInstance::new(
-            "MUT2",
-            MutatingMetaRecord {
-                val: 1.0,
-                egu: "V".to_string(),
-                took_change: false,
-            },
-        );
-        let mut rx = inst
-            .add_subscriber(
-                "VAL",
-                1,
-                crate::types::DbFieldType::Double,
-                EventMask::PROPERTY.bits(),
-            )
-            .expect("subscriber added");
-
-        // process() sets took_change = true and updates egu to "kV"
-        let _ = inst.process_local();
-
-        assert!(
-            rx.try_recv().is_ok(),
-            "PROPERTY subscriber must receive event after process_local reports took_metadata_change"
-        );
-    }
-
     fn put_siol(inst: &mut RecordInstance, text: &str) {
         inst.put_merged_field("SIOL", EpicsValue::String(text.into()))
             .expect("SIOL put");
@@ -16268,6 +13943,63 @@ mod metadata_tests {
             crate::server::record::LinkProcessPolicy::NoProcess
         );
     }
+
+    /// A type whose `VAL` metadata comes from `INP`, a link it does not slot.
+    struct InpMetaRecord;
+
+    static INP_META_FIELDS: &[crate::server::record::FieldDesc] =
+        &[crate::server::record::FieldDesc::new(
+            "VAL",
+            crate::types::DbFieldType::Double,
+            false,
+        )];
+
+    impl Record for InpMetaRecord {
+        fn record_type(&self) -> &'static str {
+            "inp_meta"
+        }
+        fn get_field(&self, name: &str) -> Option<EpicsValue> {
+            (name == "VAL").then_some(EpicsValue::Double(0.0))
+        }
+        fn put_field(&mut self, name: &str, _value: EpicsValue) -> CaResult<()> {
+            Err(CaError::FieldNotFound(name.to_string()))
+        }
+        fn declared_fields(&self) -> &'static [crate::server::record::FieldDesc] {
+            INP_META_FIELDS
+        }
+        fn link_backed_metadata_field(&self, field: &str) -> Option<String> {
+            (field == "VAL").then(|| "INP".into())
+        }
+    }
+
+    /// The record read under its lock and the record read from inside itself
+    /// name the same link behind a field's metadata, whether the type slots
+    /// that link (calc's `INPA`) or the instance caches it (`INP`).
+    #[test]
+    fn both_read_paths_name_the_same_metadata_link() {
+        use crate::server::record::{LinkFieldType, parse_link_field};
+        let src = || parse_link_field("SRC.VAL", LinkFieldType::In);
+        let mut inp_meta = RecordInstance::new_boxed("IM", Box::new(InpMetaRecord));
+        assert!(inp_meta.set_link_cache("INP", src()));
+        let mut calc =
+            RecordInstance::new("C", crate::server::records::calc::CalcRecord::default());
+        assert!(calc.set_link_cache("INPA", src()));
+        for (mut inst, field, link_field) in [(inp_meta, "VAL", "INP"), (calc, "A", "INPA")] {
+            let stored = Arc::clone(inst.stored_link_shared(link_field).unwrap());
+            let held = FieldReader::Held(&inst).link_backing(field);
+            let (record, own) = inst.split_own();
+            let record = &*record;
+            let own = FieldReader::Own(own.of(record), MetaFields::of(record)).link_backing(field);
+            for (path, answer) in [("held", held), ("own", own)] {
+                let (name, link) = answer.unwrap_or_else(|| panic!("{path}: {field}"));
+                assert_eq!(name, link_field, "{path}");
+                assert!(
+                    link.is_some_and(|l| Arc::ptr_eq(&l, &stored)),
+                    "{path}: {field} names {link_field} but not its stored link"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -16280,10 +14012,9 @@ mod aftc_filter_tests {
     //! Codeathon (epics-base `824d37811`), C `aiRecord.c:355-401`.
 
     use crate::server::records::alarm_filter::aftc_filter;
-    use std::time::Duration;
 
     fn at(secs: f64) -> crate::types::WallTime {
-        crate::types::WallTime::UNIX_EPOCH + Duration::from_secs_f64(secs)
+        crate::types::WallTime::UNIX_EPOCH + crate::runtime::time::duration_from_secs(secs)
     }
 
     #[test]
@@ -16496,21 +14227,27 @@ mod check_deadband_tests {
     /// MLST/ALST (ai) or change-tests against OVAL at 0 (aSub).
     #[test]
     fn first_cycle_val_equal_to_the_seed_does_not_post() {
-        use super::RecordInstance;
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::Record;
+        use crate::server::record::monitor::monitor_posts;
         use crate::server::records::ai::AiRecord;
         use crate::server::records::asub_record::ASubRecord;
+        let val_posts = |rec: &mut dyn Record| -> Vec<EventMask> {
+            monitor_posts(rec, EventMask::NONE)
+                .into_iter()
+                .filter(|(field, _)| field == "VAL")
+                .map(|(_, mask)| mask)
+                .collect()
+        };
 
-        let mut asub = RecordInstance::new("A", ASubRecord::default());
-        assert_eq!(asub.value_include_classes(), (false, false, false));
+        assert!(val_posts(&mut ASubRecord::default()).is_empty());
         let mut moved = ASubRecord::default();
         moved.val = 2;
-        let mut asub = RecordInstance::new("A", moved);
-        assert_eq!(asub.value_include_classes(), (true, true, false));
+        assert_eq!(val_posts(&mut moved), [EventMask::VALUE | EventMask::LOG]);
 
         let mut seeded = AiRecord::default();
         (seeded.val, seeded.mlst, seeded.alst) = (5.0, 5.0, 5.0);
-        let mut ai = RecordInstance::new("B", seeded);
-        assert_eq!(ai.check_deadband_ext(), (false, false));
+        assert!(val_posts(&mut seeded).is_empty());
     }
 
     /// C's compare is strict: a change of exactly the deadband does not post,
@@ -17154,329 +14891,90 @@ mod unanswerable_notify_tests {
 }
 
 #[cfg(test)]
-mod claimed_field_tests {
-    use super::*;
+mod secondary_post_tests {
     use crate::server::recgbl::EventMask;
-    use crate::server::record::{CycleMarks, CyclePostMask};
-    use crate::types::DbFieldType;
+    use crate::server::record::monitor::monitor_posts;
+    use crate::server::records::{ai::AiRecord, ao::AoRecord, bo::BoRecord};
 
-    static FIELDS: &[crate::server::record::FieldDesc] = &[
-        crate::server::record::FieldDesc::new("VAL", DbFieldType::Double, false),
-        crate::server::record::FieldDesc::new("SENT", DbFieldType::Double, false),
-    ];
-    static SENT_POST: [(crate::server::record::FieldIx, CyclePostMask); 1] =
-        crate::server::record::declared_post_table(
-            FIELDS,
-            [("SENT", CyclePostMask::MonitorValueLog)],
-        );
+    const VL: EventMask = EventMask::from_bits(EventMask::VALUE.bits() | EventMask::LOG.bits());
 
-    /// Throttle's shape: `process()` marks SENT and leaves VAL unmoved.
-    #[derive(Default)]
-    struct MarksSent {
-        marked: bool,
+    fn posts(names: &[(&str, EventMask)]) -> Vec<(String, EventMask)> {
+        names.iter().map(|(f, m)| (f.to_string(), *m)).collect()
     }
 
-    impl Record for MarksSent {
-        fn record_type(&self) -> &'static str {
-            "marks_sent"
-        }
-        fn process(&mut self) -> CaResult<crate::server::record::ProcessOutcome> {
-            self.marked = true;
-            Ok(crate::server::record::ProcessOutcome::complete())
-        }
-        fn get_field(&self, name: &str) -> Option<EpicsValue> {
-            match name {
-                "VAL" | "SENT" => Some(EpicsValue::Double(1.0)),
-                _ => None,
-            }
-        }
-        fn put_field(&mut self, name: &str, _value: EpicsValue) -> CaResult<()> {
-            Err(CaError::FieldNotFound(name.to_string()))
-        }
-        fn declared_fields(&self) -> &'static [crate::server::record::FieldDesc] {
-            FIELDS
-        }
-        fn monitor_value_changed(&mut self) -> Option<bool> {
-            Some(false)
-        }
-        fn cycle_hooks(&self) -> crate::server::record::CycleHooks {
-            crate::server::record::CycleHooks::ALL
-        }
-        fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-            &["SENT"]
-        }
-        fn take_cycle_posted_fields(&mut self) -> CycleMarks {
-            CycleMarks::of(&SENT_POST, u128::from(std::mem::take(&mut self.marked)))
-        }
-    }
-
-    /// A claimed field keeps no published copy (I2): attach, the marked
-    /// cycles and a direct publish all leave `last_posted` empty, and the
-    /// subscriber still gets one post per mark, as from C's `monitor()`.
+    /// aoRecord.c:535-548: a moved output (`omod`) opens the block on a shut
+    /// VAL mask; RVAL posts once on `oraw != rval`, ORAW advances, and the
+    /// next idle cycle posts nothing.
     #[test]
-    fn a_claimed_field_is_never_published() {
-        let mut inst = RecordInstance::new("R", MarksSent::default());
-        inst.process_local().unwrap();
-        assert!(inst.last_posted.is_empty(), "an unwatched marked cycle");
-        let all = (EventMask::VALUE | EventMask::LOG).bits();
-        let _sent = inst.add_subscriber("SENT", 2, DbFieldType::Double, all);
-        for _ in 0..2 {
-            let (snap, _) = inst.process_local().unwrap();
-            assert_eq!(snap.iter().filter(|(f, _, _)| f == "SENT").count(), 1);
-        }
-        inst.record_value_post("SENT", PostedValue::Val(EpicsValue::Double(2.0)));
-        assert!(inst.last_posted.is_empty(), "{:?}", inst.last_posted);
-    }
-}
-
-#[cfg(test)]
-mod forced_secondary_post_tests {
-    use super::*;
-    use crate::server::recgbl::EventMask;
-    use crate::server::records::ao::AoRecord;
-    use crate::types::DbFieldType;
-
-    /// An ao whose output moved this cycle (`omod`) with `oraw != rval`,
-    /// the state C's `aoRecord.c:541` posts RVAL from.
-    fn ao_with_moved_rval(rval: i32) -> RecordInstance {
+    fn ao_moved_output_posts_oval_and_rval_once() {
         let mut rec = AoRecord::default();
-        rec.rval = rval;
+        rec.rval = 7;
         rec.omod = 1;
-        RecordInstance::new("AO:FORCED", rec)
-    }
-
-    /// One guarded monitor cycle; the fields it posted, in order.
-    fn guarded_cycle(inst: &mut RecordInstance) -> Vec<String> {
-        let mut snapshot = ProcessSnapshot::new();
-        inst.collect_subscriber_posts(
-            &mut snapshot,
-            EventMask::VALUE,
-            EventMask::NONE,
-            true,
-            false,
-        );
-        snapshot
-            .iter()
-            .map(|(field, _, _)| field.to_string())
-            .collect()
-    }
-
-    /// Boundary `oraw != rval` with a subscriber: RVAL posts once and the
-    /// old copy advances; boundary `oraw == rval` on the next guarded
-    /// cycle: nothing.
-    #[test]
-    fn a_changed_rval_posts_once_then_not_again() {
-        let mut inst = ao_with_moved_rval(7);
-        let _rx = inst
-            .add_subscriber("RVAL", 1, DbFieldType::Long, EventMask::VALUE.bits())
-            .expect("RVAL subscriber");
-        let posted = guarded_cycle(&mut inst);
         assert_eq!(
-            posted.iter().filter(|f| *f == "RVAL").count(),
-            1,
-            "{posted:?}"
+            monitor_posts(&mut rec, EventMask::NONE),
+            posts(&[("OVAL", VL), ("RVAL", VL)])
         );
-        assert_eq!(inst.record.get_field("ORAW"), Some(EpicsValue::Long(7)));
-        let posted = guarded_cycle(&mut inst);
-        assert!(!posted.iter().any(|f| f == "RVAL"), "{posted:?}");
+        assert_eq!((rec.oraw, rec.omod), (7, 0));
+        assert!(monitor_posts(&mut rec, EventMask::NONE).is_empty());
     }
 
-    /// Every type's forced secondaries are read through their slots: posting
-    /// each one to a subscriber reads no value by name.
+    /// aoRecord.c:536-548: RBV rides the open block with the cycle's mask
+    /// plus VALUE|LOG, and only on `orbv != rbv`.
     #[test]
-    fn forced_secondaries_read_no_value_by_name() {
-        use crate::server::records::{
-            ai::AiRecord, bi::BiRecord, bo::BoRecord, busy::BusyRecord, calcout::CalcoutRecord,
-            mbbi::MbbiRecord, mbbi_direct::MbbiDirectRecord, mbbo::MbboRecord,
-            mbbo_direct::MbboDirectRecord,
-        };
-        let records: [Box<dyn Record>; 10] = [
-            Box::new(AiRecord::default()),
-            Box::new(AoRecord::default()),
-            Box::new(BiRecord::default()),
-            Box::new(BoRecord::default()),
-            Box::new(BusyRecord::default()),
-            Box::new(CalcoutRecord::default()),
-            Box::new(MbbiRecord::default()),
-            Box::new(MbbiDirectRecord::default()),
-            Box::new(MbboRecord::default()),
-            Box::new(MbboDirectRecord::default()),
-        ];
-        for rec in records {
-            let rtype = rec.record_type();
-            let mut inst = RecordInstance::new_boxed(format!("{rtype}:SLOT"), rec);
-            let value_masked = inst.record.fields_posted_with_value_mask();
-            let _rx: Vec<_> = value_masked
-                .iter()
-                .map(|(field, _)| {
-                    let ty = inst.field_desc(field).unwrap().dbf_type;
-                    inst.add_subscriber(field, 1, ty, EventMask::VALUE.bits())
-                        .unwrap()
-                })
-                .collect();
-            let mut snapshot = ProcessSnapshot::new();
-            NAME_READS.with(|n| n.set(0));
-            inst.post_forced_secondaries(
-                &mut snapshot,
-                value_masked,
-                (1 << value_masked.len()) - 1,
-                EventMask::VALUE,
-                EventMask::VALUE,
-            );
-            assert_eq!(NAME_READS.with(|n| n.get()), 0, "{rtype}");
-            assert_eq!(snapshot.len(), value_masked.len(), "{rtype}");
-        }
+    fn ao_rbv_posts_inside_the_open_block_only() {
+        let mut rec = AoRecord::default();
+        rec.rbv = 3;
+        assert!(monitor_posts(&mut rec, EventMask::NONE).is_empty());
+        assert_eq!(rec.orbv, 0);
+        let alarm = EventMask::ALARM;
+        assert_eq!(
+            monitor_posts(&mut rec, alarm),
+            posts(&[("VAL", alarm), ("OVAL", alarm), ("RBV", alarm | VL)])
+        );
+        assert_eq!(rec.orbv, 3);
+        assert_eq!(
+            monitor_posts(&mut rec, alarm),
+            posts(&[("VAL", alarm), ("OVAL", alarm)])
+        );
     }
 
-    /// The secondary block is taken once per cycle, whatever it fires: a type
-    /// whose block can open on a shut VAL mask (bo, ao) every cycle, idle or
-    /// not; one whose block sits inside VAL's guard (ai) only on a cycle VAL
-    /// posts. Each boundary's old copy lands where C's block leaves it.
+    /// aiRecord.c:459-465: RVAL sits inside VAL's guard. A shut guard leaves
+    /// ORAW stale; an open one posts RVAL with VAL's mask and advances ORAW.
     #[test]
-    fn the_secondary_block_is_taken_once_per_cycle() {
-        use crate::server::records::{ai::AiRecord, bo::BoRecord};
-        let cycle = |inst: &mut RecordInstance, mask: EventMask| {
-            SECONDARY_TAKES.with(|n| n.set(0));
-            inst.collect_subscriber_posts(
-                &mut ProcessSnapshot::new(),
-                mask,
-                EventMask::NONE,
-                true,
-                false,
-            );
-            SECONDARY_TAKES.with(|n| n.get())
-        };
-        let mut bo = RecordInstance::new("BO:TAKE", BoRecord::default());
-        assert_eq!(cycle(&mut bo, EventMask::NONE), 1, "bo idle");
-        assert_eq!(cycle(&mut bo, EventMask::VALUE), 1, "bo VAL posts");
-        let mut moved = BoRecord::default();
-        moved.rval = 1;
-        moved.rbv = 1;
-        let mut bo = RecordInstance::new("BO:MOVED", moved);
-        assert_eq!(cycle(&mut bo, EventMask::NONE), 1, "bo RVAL and RBV moved");
-        assert_eq!(bo.record.get_field("ORAW"), Some(EpicsValue::ULong(1)));
-        assert_eq!(bo.record.get_field("ORBV"), Some(EpicsValue::ULong(1)));
-
-        let mut ai = RecordInstance::new("AI:TAKE", AiRecord::default());
-        ai.record.put_field("RVAL", EpicsValue::Long(5)).unwrap();
-        assert_eq!(cycle(&mut ai, EventMask::NONE), 0, "ai VAL shut");
-        assert_eq!(ai.record.get_field("ORAW"), Some(EpicsValue::Long(0)));
-        assert_eq!(cycle(&mut ai, EventMask::VALUE), 1, "ai VAL posts");
-        assert_eq!(ai.record.get_field("ORAW"), Some(EpicsValue::Long(5)));
-
-        let mut ao = RecordInstance::new("AO:TAKE", AoRecord::default());
-        assert_eq!(cycle(&mut ao, EventMask::NONE), 1, "ao idle");
-        let mut ao = ao_with_moved_rval(7);
-        assert_eq!(cycle(&mut ao, EventMask::NONE), 1, "ao omod");
-        assert_eq!(ao.record.get_field("ORAW"), Some(EpicsValue::Long(7)));
-    }
-
-    /// Boundary no subscriber: the old copy still advances, and nothing is
-    /// posted — the bookkeeping must not depend on who is watching.
-    #[test]
-    fn a_changed_rval_advances_oraw_with_no_subscriber() {
-        let mut inst = ao_with_moved_rval(7);
-        assert!(guarded_cycle(&mut inst).is_empty());
-        assert_eq!(inst.record.get_field("ORAW"), Some(EpicsValue::Long(7)));
-    }
-
-    /// Boundary unwatched vs watched: with no subscriber the fired OVAL and
-    /// RVAL, which keep no published copy, are not looked up while ORAW still
-    /// advances; one subscriber brings the lookups and its post back.
-    #[test]
-    fn an_unwatched_ao_skips_the_forced_secondary_lookups() {
-        let passes = |inst: &mut RecordInstance| {
-            FORCED_SECONDARY_VISITS.with(|n| n.set(0));
-            let posted = guarded_cycle(inst);
-            (FORCED_SECONDARY_VISITS.with(|n| n.get()), posted)
-        };
-        let mut inst = ao_with_moved_rval(7);
-        assert_eq!(passes(&mut inst), (0, Vec::<String>::new()));
-        assert_eq!(inst.record.get_field("ORAW"), Some(EpicsValue::Long(7)));
-
-        let mut inst = ao_with_moved_rval(7);
-        let _rx = inst
-            .add_subscriber("RVAL", 1, DbFieldType::Long, EventMask::VALUE.bits())
-            .expect("subscriber");
-        let (visits, posted) = passes(&mut inst);
-        assert!(visits > 0);
-        assert_eq!(posted, vec![String::from("RVAL")]);
-    }
-
-    /// Boundary watched record, unwatched silent field: with RVAL alone
-    /// watched, the fired OVAL, which keeps no published copy, is neither
-    /// read nor handed to the published log.
-    #[test]
-    fn a_watched_ao_skips_its_unwatched_silent_secondary() {
-        let mut inst = ao_with_moved_rval(7);
-        let _rx = inst
-            .add_subscriber("RVAL", 1, DbFieldType::Long, EventMask::VALUE.bits())
-            .expect("subscriber");
-        STORELESS_POSTS.with(|p| p.borrow_mut().clear());
-        assert_eq!(guarded_cycle(&mut inst), ["RVAL"]);
-        let storeless = STORELESS_POSTS.with(|p| p.take());
-        assert!(!storeless.iter().any(|f| f == "OVAL"), "{storeless:?}");
-        assert_eq!(inst.record.get_field("ORAW"), Some(EpicsValue::Long(7)));
-    }
-
-    /// I2 for ao: watched OVAL, RVAL and RBV post from the record's own
-    /// copies and leave no published copy behind, RBV only on `orbv != rbv`.
-    #[test]
-    fn ao_keeps_no_published_copy_of_its_posts() {
-        let mut rbv_moved = AoRecord::default();
-        rbv_moved.rbv = 3;
-        let instances = [
-            (ao_with_moved_rval(7), ["OVAL", "RVAL"]),
-            (RecordInstance::new("AO:RBV", rbv_moved), ["OVAL", "RBV"]),
-        ];
-        for (mut inst, first) in instances {
-            for (sid, field) in ["OVAL", "RVAL", "RBV"].into_iter().enumerate() {
-                let _rx = inst
-                    .add_subscriber(
-                        field,
-                        sid as u32,
-                        DbFieldType::Double,
-                        EventMask::VALUE.bits(),
-                    )
-                    .expect("subscriber");
-            }
-            assert_eq!(guarded_cycle(&mut inst), first);
-            assert_eq!(guarded_cycle(&mut inst), ["OVAL"]);
-            assert!(inst.last_posted.is_empty(), "{:?}", inst.last_posted);
-        }
-    }
-
-    /// ai RVAL rides VAL's own guard (aiRecord.c:459-465): a shut guard
-    /// leaves ORAW stale, an open one posts RVAL with VAL's mask and advances
-    /// ORAW, subscriber or not.
-    #[test]
-    fn ai_oraw_advances_only_inside_vals_guard() {
-        use crate::server::records::ai::AiRecord;
+    fn ai_rval_posts_only_inside_vals_guard() {
         let mut rec = AiRecord::default();
         rec.rval = 7;
-        let mut inst = RecordInstance::new("AI:RVAL", rec);
-        let cycle = |inst: &mut RecordInstance, mask| {
-            let mut snapshot = ProcessSnapshot::new();
-            inst.collect_subscriber_posts(&mut snapshot, mask, EventMask::NONE, true, false);
-            snapshot
-                .iter()
-                .map(|(field, _, mask)| (field.to_string(), *mask))
-                .collect::<Vec<_>>()
-        };
+        assert!(monitor_posts(&mut rec, EventMask::NONE).is_empty());
+        assert_eq!(rec.oraw, 0);
+        rec.alst = 1.0;
+        let log = EventMask::LOG;
+        assert_eq!(
+            monitor_posts(&mut rec, EventMask::NONE),
+            posts(&[("VAL", log), ("RVAL", log)])
+        );
+        assert_eq!(rec.oraw, 7);
+        rec.val = 5.0;
+        rec.rval = 9;
+        assert_eq!(
+            monitor_posts(&mut rec, EventMask::NONE),
+            posts(&[("VAL", VL), ("RVAL", VL)])
+        );
+        assert_eq!(rec.oraw, 9);
+    }
 
-        assert!(cycle(&mut inst, EventMask::NONE).is_empty());
-        assert_eq!(inst.record.get_field("ORAW"), Some(EpicsValue::Long(0)));
-
-        assert!(cycle(&mut inst, EventMask::LOG).is_empty());
-        assert_eq!(inst.record.get_field("ORAW"), Some(EpicsValue::Long(7)));
-
-        inst.record.put_field("RVAL", EpicsValue::Long(9)).unwrap();
-        let _rx = inst
-            .add_subscriber("RVAL", 1, DbFieldType::Long, EventMask::VALUE.bits())
-            .expect("RVAL subscriber");
-        let posted = cycle(&mut inst, EventMask::VALUE);
-        assert_eq!(posted, [("RVAL".to_string(), EventMask::VALUE)]);
-        assert_eq!(inst.record.get_field("ORAW"), Some(EpicsValue::Long(9)));
+    /// boRecord.c:411-420: RVAL and RBV post on their own change whatever
+    /// VAL's mask, and their old copies advance.
+    #[test]
+    fn bo_raw_and_readback_post_on_a_shut_val_mask() {
+        let mut rec = BoRecord::default();
+        rec.rval = 1;
+        rec.rbv = 1;
+        assert_eq!(
+            monitor_posts(&mut rec, EventMask::NONE),
+            posts(&[("RVAL", VL), ("RBV", VL)])
+        );
+        assert_eq!((rec.oraw, rec.orbv), (1, 1));
+        assert!(monitor_posts(&mut rec, EventMask::NONE).is_empty());
     }
 }
 
@@ -17627,7 +15125,7 @@ mod mlis_tests {
         assert_eq!(drained(&mut next), [EventMask::VALUE.bits()]);
     }
 
-    /// [`MonitorHot::WATCHED`] follows the list through each change: the first
+    /// [`RecordInstance::watched`] follows the list through each change: the first
     /// attach, a detach that leaves one, the last detach of a spilled list, a
     /// re-attach and destroy. `unwatched` asserts it against the list.
     #[test]
@@ -17692,54 +15190,9 @@ mod mlis_tests {
         assert_eq!(drained(&mut reader), [EventMask::VALUE.bits()]);
     }
 
-    /// A declared field's fixed-list answers — value-mask gate, aux class,
-    /// previous-copy bit — come by index and equal what its name finds.
-    #[test]
-    fn a_declared_fields_fixed_roles_read_no_name_bytes() {
-        use crate::server::records::{
-            calcout::CalcoutRecord, event::EventRecord, transform::TransformRecord,
-        };
-        let records: [Box<dyn Record>; 4] = [
-            Box::new(AoRecord::default()),
-            Box::new(CalcoutRecord::default()),
-            Box::new(EventRecord::default()),
-            Box::new(TransformRecord::default()),
-        ];
-        for record in records {
-            let plan = MonitorPlan::of(record.as_ref());
-            let declared = super::super::dbd_generated::DB_COMMON_FIELDS
-                .iter()
-                .chain(record.field_list());
-            let mut found = 0;
-            for (i, desc) in declared.enumerate() {
-                NAME_BYTE_COMPARES.with(|n| n.set(0));
-                let by_ix = plan.fixed_roles(PostKey::Ix(FieldIx(i as u16)));
-                assert_eq!(NAME_BYTE_COMPARES.with(|n| n.get()), 0, "{}", desc.name);
-                assert_eq!(
-                    by_ix,
-                    plan.fixed_roles(PostKey::Named(desc.name)),
-                    "{}",
-                    desc.name
-                );
-                found += usize::from(by_ix != FixedRoles::default());
-            }
-            assert!(found > 0, "{}", record.record_type());
-        }
-    }
-
-    #[test]
-    fn records_of_one_type_share_their_field_bits() {
-        use crate::server::records::calcout::CalcoutRecord;
-        let (a, b) = (AoRecord::default(), AoRecord::default());
-        let (a, b) = (MonitorPlan::of(&a), MonitorPlan::of(&b));
-        assert!(std::ptr::eq(a.claimed_bits.0, b.claimed_bits.0));
-        assert!(std::ptr::eq(a.walk_skip_bits.0, b.walk_skip_bits.0));
-        let calcout = MonitorPlan::of(&CalcoutRecord::default());
-        assert_ne!(a.walk_skip_bits.0, calcout.walk_skip_bits.0);
-    }
-
     /// A pending pass's notify posts the record's own value of each field it
-    /// names, found by index, and only a changed one.
+    /// names, found by index, on every pass: C's mid-move posts compare
+    /// nothing.
     #[test]
     fn an_async_notify_posts_by_index_and_reads_no_name_bytes() {
         use crate::server::record::{dbd_generated::CALCOUT_FIELDS, declared_field_ix};
@@ -17757,78 +15210,15 @@ mod mlis_tests {
             .map(|ev| ev.value().as_value().cloned())
             .collect();
         assert_eq!(values, [Some(EpicsValue::Double(3.0))]);
-        assert_eq!(inst.collect_notify_posts(vec![A]).len(), 0, "unchanged");
+        assert_eq!(inst.collect_notify_posts(vec![A]).len(), 1, "unchanged");
     }
 
-    /// The per-instance sets — forced, alarm fan-out, the marks and the closed
-    /// process set — settle every published entry and monitor by index.
-    #[test]
-    fn a_declared_set_settle_reads_no_name_bytes() {
-        use crate::server::records::{asub_record::ASubRecord, calcout::CalcoutRecord};
-        let mut calcout = RecordInstance::new("CO:SET", CalcoutRecord::default());
-        let mut asub = RecordInstance::new("AS:SET", ASubRecord::default());
-        asub.record
-            .put_field("EFLG", EpicsValue::Short(2))
-            .expect("EFLG ALWAYS");
-        for (inst, fields) in [
-            (&mut calcout, &["VAL", "A", "L", "DLYA", "DESC"][..]),
-            (&mut asub, &["VAL", "VALA", "NEVU", "A"][..]),
-        ] {
-            let _readers: Vec<_> = fields
-                .iter()
-                .map(|field| attach(inst, field, EventMask::VALUE))
-                .collect();
-            for field in fields {
-                inst.record_value_post(field, PostedValue::Val(EpicsValue::Double(0.0)));
-            }
-            let lists = Lists {
-                forced: inst.record.force_posted_fields(),
-                fanout: inst.record.alarm_cycle_monitored_fields(),
-                swept: inst.record.log_swept_fields(),
-                marks: inst.record.take_process_posted_fields().table(),
-            };
-            let closed = inst.record.process_posted_fields();
-            NAME_BYTE_COMPARES.with(|n| n.set(0));
-            inst.resettle_roles(lists);
-            inst.resettle_posted(closed);
-            assert_eq!(NAME_BYTE_COMPARES.with(|n| n.get()), 0, "{}", inst.name);
-            // Each monitor carries the roles and membership its entry does.
-            let entry = |inst: &RecordInstance, field: &str| {
-                let sub = inst
-                    .subscribers
-                    .iter()
-                    .find(|sub| sub.field() == field)
-                    .expect("attached");
-                let roles = &sub.roles;
-                (roles.forced(), roles.fanout(), roles.marks != 0, sub.posted)
-            };
-            let want: &[(&str, (bool, bool, bool, bool))] = if fields.contains(&"DLYA") {
-                &[
-                    ("VAL", (false, false, false, true)),
-                    ("A", (false, true, false, true)),
-                    ("L", (false, true, false, true)),
-                    ("DLYA", (false, false, true, false)),
-                    ("DESC", (false, false, false, false)),
-                ]
-            } else {
-                &[
-                    ("VAL", (false, false, false, true)),
-                    ("VALA", (true, false, false, true)),
-                    ("NEVU", (true, false, false, true)),
-                    ("A", (false, false, false, false)),
-                ]
-            };
-            for &(field, roles) in want {
-                assert_eq!(entry(inst, field), roles, "{} {field}", inst.name);
-            }
-        }
-    }
-
-    /// A cycle's declared-field posts — the deadband VAL, the forced OVAL and
-    /// RVAL — find their monitors, and pass the others, by pointer alone.
+    /// A cycle's declared-field posts — ao's VAL, OVAL and RVAL — find their
+    /// monitors, and pass the others, by pointer alone.
     #[test]
     fn a_declared_field_post_compares_no_name_bytes() {
         let mut rec = AoRecord::default();
+        rec.val = 1.0;
         rec.rval = 7;
         rec.omod = 1;
         let mut inst = RecordInstance::new("AO:PTR", rec);
@@ -17838,14 +15228,7 @@ mod mlis_tests {
             .collect();
         NAME_BYTE_COMPARES.with(|n| n.set(0));
         let mut snapshot = ProcessSnapshot::new();
-        inst.deadband_post(&mut snapshot, EventMask::NONE, true, false);
-        inst.collect_subscriber_posts(
-            &mut snapshot,
-            EventMask::VALUE,
-            EventMask::NONE,
-            true,
-            false,
-        );
+        inst.monitor_cycle(&mut snapshot);
         inst.notify_from_snapshot(&snapshot);
         assert_eq!(NAME_BYTE_COMPARES.with(|n| n.get()), 0);
         for reader in &mut readers {
@@ -17854,10 +15237,9 @@ mod mlis_tests {
     }
 
     /// A cycle that posts nothing does the same work whoever is subscribed: an
-    /// idle bo or stringout never tests its subscriber set or enters the walk,
-    /// with no monitor, one on the deadband VAL, one on a claimed field (RVAL)
-    /// or one on a field the cycle never posts (DESC). A cycle that moves RVAL,
-    /// a posted field, walks and delivers.
+    /// idle bo or stringout never tests its subscriber set or delivers, with no
+    /// monitor, one on the deadband VAL, one on RVAL or one on a field the
+    /// cycle never posts (DESC). A cycle that moves RVAL delivers.
     #[epics_macros_rs::epics_test]
     async fn an_idle_cycle_does_the_same_work_whoever_is_subscribed() {
         let (db, _) = crate::server::ioc_builder::IocBuilder::new()
@@ -17886,7 +15268,6 @@ mod mlis_tests {
         let counted = || {
             (
                 SUBSCRIBER_TESTS.with(|n| n.replace(0)),
-                WALKS.with(|n| n.replace(0)),
                 DELIVERIES.with(|n| n.replace(0)),
             )
         };
@@ -17894,7 +15275,7 @@ mod mlis_tests {
         cycles().await;
         counted();
         cycles().await;
-        assert_eq!(counted(), (0, 0, 0), "unwatched");
+        assert_eq!(counted(), (0, 0), "unwatched");
         let mut readers = Vec::new();
         for (name, field) in [
             ("BO:IDLE", "VAL"),
@@ -17912,15 +15293,12 @@ mod mlis_tests {
         }
         counted();
         cycles().await;
-        assert_eq!(counted(), (0, 0, 0), "watched");
+        assert_eq!(counted(), (0, 0), "watched");
         db.put_record_field_from_ca_no_notify("BO:IDLE", "VAL", EpicsValue::Double(1.0))
             .await
             .unwrap();
-        let (_, walks, deliveries) = counted();
-        assert!(
-            walks > 0 && deliveries > 0,
-            "RVAL moved: {walks} walks, {deliveries} deliveries"
-        );
+        let (_, deliveries) = counted();
+        assert!(deliveries > 0, "RVAL moved: {deliveries} deliveries");
         assert!(!drained(&mut readers[1]).is_empty());
     }
 
@@ -18143,410 +15521,6 @@ mod mlis_tests {
         for reader in &mut readers {
             assert!(!drained(reader).is_empty());
         }
-    }
-}
-
-#[cfg(test)]
-mod skipped_posted_tests {
-    use super::*;
-    use crate::server::recgbl::EventMask;
-    use crate::server::records::calc::CalcRecord;
-    use crate::types::DbFieldType;
-
-    fn calc() -> RecordInstance {
-        RecordInstance::new("CALC:SKIP", CalcRecord::default())
-    }
-
-    /// Boundary: a field the walk always skips. Its published value must not
-    /// land in `last_posted`, or the walk's gate never fires again — the first
-    /// alarm transition posts SEVR/STAT/AMSG/ACKS, so that one entry cost
-    /// every later cycle of every record the whole walk.
-    #[test]
-    fn a_skipped_field_post_leaves_the_gate_armed() {
-        for field in ["SEVR", "STAT", "AMSG", "ACKS", "UDF"] {
-            let mut inst = calc();
-            inst.record_value_post(field, PostedValue::Val(EpicsValue::Long(1)));
-            assert!(
-                inst.last_posted.is_empty(),
-                "{field} reached the walk's input"
-            );
-            assert_eq!(
-                inst.posted_value(field),
-                Some(&PostedValue::Val(EpicsValue::Long(1)))
-            );
-        }
-    }
-
-    /// Boundary: the deadband field. Its published value is MLST/ALST, so a
-    /// post of it — a `dbPut` to VAL with nobody watching — stores nothing.
-    #[test]
-    fn a_deadband_field_post_stores_nothing() {
-        let mut inst = calc();
-        inst.record_value_post("VAL", PostedValue::Val(EpicsValue::Double(1.0)));
-        inst.notify_field("VAL", EventMask::VALUE | EventMask::LOG);
-        assert!(inst.last_posted.is_empty() && inst.cold.skipped_posted.is_empty());
-        assert_eq!(inst.posted_value("VAL"), None);
-    }
-
-    /// A monitor on a tracker field seeds its published value through the
-    /// owner; that seed must not land in `last_posted`, or the walk runs every
-    /// cycle after the monitor goes away. (A `caput` is refused: SPC_NOMOD.)
-    #[epics_macros_rs::epics_test]
-    async fn a_tracker_field_monitor_leaves_the_gate_armed() {
-        use crate::server::database::ProcStack;
-        use crate::server::ioc_builder::IocBuilder;
-        let (db, _) = IocBuilder::new()
-            .db_string(
-                r#"record(calc, "C") { field(CALC, "A+1") }
-                   record(ao, "O") { field(VAL, "1") }"#,
-                &std::collections::HashMap::new(),
-            )
-            .expect("db")
-            .build()
-            .await
-            .expect("ioc");
-        for (rec, field) in [
-            ("C", "MLST"),
-            ("C", "ALST"),
-            ("C", "LALM"),
-            ("O", "MLST"),
-            ("O", "ALST"),
-            ("O", "LALM"),
-            ("O", "ORAW"),
-            ("O", "ORBV"),
-        ] {
-            {
-                let inst = db.get_record(rec).unwrap();
-                let mut inst = inst.write();
-                let rx = inst
-                    .add_subscriber(field, 1, DbFieldType::Double, EventMask::VALUE.bits())
-                    .expect("subscriber");
-                inst.remove_subscriber(rx.id());
-            }
-            db.process_record_with_links(rec, &mut ProcStack::new())
-                .await
-                .unwrap();
-            let inst = db.get_record(rec).unwrap();
-            let inst = inst.read();
-            // ao's own cycle posts RVAL, so only calc's gate stays armed.
-            assert!(
-                !inst.last_posted.contains(inst.post_key(field))
-                    && (rec != "C" || inst.last_posted.is_empty()),
-                "{rec}.{field} reached the walk's input: {:?}",
-                inst.last_posted
-            );
-            assert!(inst.posted_value(field).is_some(), "{rec}.{field}");
-        }
-    }
-
-    /// A marked claimed array (acalcout's AA, stored by its CALC every
-    /// cycle) with no monitor stops at `post_put_field`'s `reap_closed` and
-    /// leaves no `last_posted` entry, so no later walk reads it; with one
-    /// monitor each cycle posts it once.
-    #[epics_macros_rs::epics_test]
-    async fn a_marked_claimed_array_is_read_only_for_its_monitor() {
-        use crate::server::database::ProcStack;
-        use crate::server::ioc_builder::IocBuilder;
-        use crate::server::records::acalcout::AcalcoutRecord;
-        let (db, _) = IocBuilder::new()
-            .register_record_type("acalcout", || Box::new(AcalcoutRecord::new()))
-            .db_string(
-                r#"record(acalcout, "AC") { field(NELM, "4") field(CALC, "AA:=IX;0") }"#,
-                &std::collections::HashMap::new(),
-            )
-            .expect("db")
-            .build()
-            .await
-            .expect("ioc");
-        db.ioc_init().await;
-        let cell = db.get_record("AC").unwrap();
-        for _ in 0..2 {
-            db.process_record_with_links("AC", &mut ProcStack::new())
-                .await
-                .unwrap();
-            let inst = cell.read();
-            assert!(
-                !inst.last_posted.contains(inst.post_key("AA")),
-                "AA reached the walk with no monitor: {:?}",
-                inst.last_posted
-            );
-        }
-        let mut rx = cell
-            .write()
-            .add_subscriber("AA", 1, DbFieldType::Double, EventMask::VALUE.bits())
-            .expect("subscriber");
-        for _ in 0..2 {
-            db.process_record_with_links("AC", &mut ProcStack::new())
-                .await
-                .unwrap();
-            assert!(rx.try_recv().is_ok(), "the marked AA posted to its monitor");
-            assert!(rx.try_recv().is_err(), "AA posted more than once a cycle");
-        }
-    }
-
-    /// The opposite boundary: a field the walk CAN act on must disarm the
-    /// gate, or the walk would stop change-detecting it.
-    #[test]
-    fn a_walkable_field_post_disarms_the_gate() {
-        let mut inst = calc();
-        inst.record_value_post("PREC", PostedValue::Val(EpicsValue::Long(3)));
-        assert!(!inst.last_posted.is_empty());
-        assert_eq!(
-            inst.posted_value("PREC"),
-            Some(&PostedValue::Val(EpicsValue::Long(3)))
-        );
-    }
-
-    /// The skipped store is still a map: a second post advances the value in
-    /// place rather than shadowing it with a second entry.
-    #[test]
-    fn a_second_skipped_post_advances_in_place() {
-        let mut inst = calc();
-        inst.record_value_post("SEVR", PostedValue::Val(EpicsValue::Long(1)));
-        inst.record_value_post("SEVR", PostedValue::Val(EpicsValue::Long(2)));
-        assert_eq!(inst.cold.skipped_posted.len(), 1);
-        assert_eq!(
-            inst.posted_value("SEVR"),
-            Some(&PostedValue::Val(EpicsValue::Long(2)))
-        );
-    }
-
-    /// `add_subscriber` seeds the published value through the owner, so
-    /// subscribing to a skipped field does not re-arm the walk either.
-    #[test]
-    fn subscribing_to_a_skipped_field_seeds_through_the_owner() {
-        let mut inst = calc();
-        let _rx = inst
-            .add_subscriber("SEVR", 1, DbFieldType::Short, EventMask::VALUE.bits())
-            .expect("SEVR subscriber");
-        assert!(inst.last_posted.is_empty());
-        assert!(inst.posted_value("SEVR").is_some());
-    }
-}
-
-#[cfg(test)]
-mod walk_post_name_tests {
-    use super::*;
-    use crate::server::recgbl::EventMask;
-    use crate::types::DbFieldType;
-    use epics_macros_rs::EpicsRecord;
-
-    /// Borrows ai's field declarations and claims no `monitor()` post, so
-    /// the walk change-detects HOPR. These tests go with the walk (M1).
-    #[derive(Default, EpicsRecord)]
-    #[record(type = "ai", crate_path = "crate")]
-    struct WalkProbe {
-        #[field(type = "Double")]
-        val: f64,
-        #[field(type = "Double")]
-        hopr: f64,
-    }
-
-    /// The walk's posts for one cycle with `key` subscribed and HOPR, a
-    /// change-detected field, moved since.
-    fn hopr_posts(key: &str) -> Vec<PostName> {
-        let mut inst = RecordInstance::new("AI:NAME", WalkProbe::default());
-        let _rx = inst
-            .add_subscriber(key, 1, DbFieldType::Double, EventMask::VALUE.bits())
-            .expect("subscriber");
-        inst.record
-            .put_field("HOPR", EpicsValue::Double(7.0))
-            .unwrap();
-        let mut snapshot = ProcessSnapshot::new();
-        inst.collect_subscriber_posts(
-            &mut snapshot,
-            EventMask::VALUE,
-            EventMask::NONE,
-            true,
-            false,
-        );
-        snapshot.iter().map(|(field, _, _)| field.clone()).collect()
-    }
-
-    /// A field keyed by its declared spelling posts that `&'static` name, so
-    /// the post copies nothing under the record lock.
-    #[test]
-    fn a_declared_field_posts_its_static_name() {
-        assert!(matches!(
-            hopr_posts("HOPR")[..],
-            [PostName::Declared(FieldDesc { name: "HOPR", .. })]
-        ));
-    }
-
-    /// Any other spelling posts as keyed: delivery looks the subscriber up
-    /// by that key.
-    #[test]
-    fn another_spelling_posts_as_keyed() {
-        let posts = hopr_posts("hopr");
-        assert!(
-            matches!(&posts[..], [PostName::Named(Cow::Owned(name))] if name == "hopr"),
-            "{posts:?}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod posted_settle_tests {
-    use super::*;
-    use crate::server::recgbl::EventMask;
-    use crate::server::records::asub_record::ASubRecord;
-    use crate::types::DbFieldType;
-
-    fn walk(inst: &mut RecordInstance) {
-        let mut snapshot = ProcessSnapshot::new();
-        inst.collect_subscriber_posts(
-            &mut snapshot,
-            EventMask::NONE,
-            EventMask::NONE,
-            false,
-            false,
-        );
-    }
-
-    fn posted(inst: &mut RecordInstance, field: &str) -> bool {
-        inst.settle_posted();
-        let key = inst.post_key(field);
-        inst.last_posted.get(key).unwrap().posted()
-    }
-
-    static TOGGLES_FIELDS: &[crate::server::record::FieldDesc] = &[
-        crate::server::record::FieldDesc::new("VAL", DbFieldType::Double, false),
-        crate::server::record::FieldDesc::new("X", DbFieldType::Double, false),
-    ];
-
-    /// A closed list that answers by state, as scaler's channel count or
-    /// aSub's EFLG does, over a field the type does not claim.
-    struct Toggles {
-        closed: bool,
-    }
-
-    impl Record for Toggles {
-        fn record_type(&self) -> &'static str {
-            "toggles"
-        }
-        fn process(&mut self) -> CaResult<crate::server::record::ProcessOutcome> {
-            Ok(crate::server::record::ProcessOutcome::complete())
-        }
-        fn get_field(&self, name: &str) -> Option<EpicsValue> {
-            matches!(name, "VAL" | "X").then_some(EpicsValue::Double(0.0))
-        }
-        fn put_field(&mut self, name: &str, _value: EpicsValue) -> CaResult<()> {
-            Err(CaError::FieldNotFound(name.to_string()))
-        }
-        fn declared_fields(&self) -> &'static [crate::server::record::FieldDesc] {
-            TOGGLES_FIELDS
-        }
-        fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-            Some(if self.closed {
-                &const { crate::server::record::declared_set(TOGGLES_FIELDS, ["VAL"]) }
-            } else {
-                &const { crate::server::record::declared_set(TOGGLES_FIELDS, ["VAL", "X"]) }
-            })
-        }
-    }
-
-    fn toggles(closed: bool) -> RecordInstance {
-        let mut inst = RecordInstance::new("T", Toggles { closed });
-        let _rx = inst
-            .add_subscriber("X", 1, DbFieldType::Double, EventMask::VALUE.bits())
-            .expect("X subscriber");
-        inst
-    }
-
-    /// A state change moves the closed list both ways; each walk after it
-    /// re-settles every entry against the list it now answers, the field it
-    /// closes out included.
-    #[test]
-    fn a_moved_list_resettles_every_published_membership() {
-        let mut inst = toggles(false);
-        for closed in [true, false, true] {
-            inst.record = Box::new(Toggles { closed });
-            walk(&mut inst);
-            assert_eq!(posted(&mut inst, "X"), !closed, "closed {closed}");
-        }
-    }
-
-    /// The deadband post reads its field's membership from the record's list
-    /// now: transform's closed list leaves VAL out, aSub's keeps it.
-    #[test]
-    fn the_deadband_post_reads_the_listed_membership() {
-        use crate::server::records::transform::TransformRecord;
-        let mut transform = RecordInstance::new("T", TransformRecord::default());
-        let mut asub = RecordInstance::new("AS", ASubRecord::default());
-        for (inst, member) in [(&mut transform, false), (&mut asub, true)] {
-            let _rx = inst
-                .add_subscriber("VAL", 1, DbFieldType::Double, EventMask::ALARM.bits())
-                .expect("VAL subscriber");
-            let mut snapshot = ProcessSnapshot::new();
-            inst.deadband_post(&mut snapshot, EventMask::ALARM, true, true);
-            assert_eq!(inst.deadband_posted(), member, "{}", inst.name);
-            assert_eq!(snapshot.len(), usize::from(member), "{}", inst.name);
-        }
-    }
-
-    /// A list that drops and readmits the deadband field, as aSub's EFLG does.
-    struct DropsVal {
-        closed: bool,
-    }
-
-    impl Record for DropsVal {
-        fn record_type(&self) -> &'static str {
-            "dropsval"
-        }
-        fn process(&mut self) -> CaResult<crate::server::record::ProcessOutcome> {
-            Ok(crate::server::record::ProcessOutcome::complete())
-        }
-        fn get_field(&self, name: &str) -> Option<EpicsValue> {
-            matches!(name, "VAL" | "X").then_some(EpicsValue::Double(0.0))
-        }
-        fn put_field(&mut self, name: &str, _value: EpicsValue) -> CaResult<()> {
-            Err(CaError::FieldNotFound(name.to_string()))
-        }
-        fn declared_fields(&self) -> &'static [crate::server::record::FieldDesc] {
-            TOGGLES_FIELDS
-        }
-        fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-            Some(if self.closed {
-                &const { crate::server::record::declared_set(TOGGLES_FIELDS, ["X"]) }
-            } else {
-                &const { crate::server::record::declared_set(TOGGLES_FIELDS, ["VAL", "X"]) }
-            })
-        }
-    }
-
-    /// With no monitor and nothing published, the deadband post's CP mask
-    /// follows the list the record answers each cycle, though no walk runs to
-    /// settle `posted` against it.
-    #[test]
-    fn an_unwatched_deadband_post_follows_a_turned_over_list() {
-        let mut inst = RecordInstance::new("D".to_string(), DropsVal { closed: false });
-        for closed in [false, true, false, true] {
-            inst.record = Box::new(DropsVal { closed });
-            let mut snapshot = ProcessSnapshot::new();
-            let mask = inst.deadband_post(&mut snapshot, EventMask::ALARM, true, false);
-            assert!(inst.unwatched() && inst.walk_unreached());
-            assert_eq!(mask, EventMask::ALARM | EventMask::VALUE);
-            let published = if closed { EventMask::NONE } else { mask };
-            assert_eq!(snapshot.published_mask(), published, "closed {closed}");
-        }
-    }
-
-    /// The first publish of a field with no monitor sets
-    /// [`MonitorHot::PUBLISHED`], and the walk then has a field to reach;
-    /// `walk_unreached` asserts the bit against `last_posted`.
-    #[test]
-    fn a_first_unwatched_publish_opens_the_walk() {
-        let mut inst = RecordInstance::new("T".to_string(), Toggles { closed: false });
-        assert!(inst.walk_unreached());
-        inst.record_value_post("X", PostedValue::Val(EpicsValue::Double(1.0)));
-        assert!(inst.unwatched() && !inst.walk_unreached());
-    }
-
-    /// A field first published while the instance still holds the old list
-    /// reads the current membership: the read settles first.
-    #[test]
-    fn a_field_published_before_the_first_settle_reads_settled() {
-        assert!(posted(&mut toggles(false), "X"));
     }
 }
 

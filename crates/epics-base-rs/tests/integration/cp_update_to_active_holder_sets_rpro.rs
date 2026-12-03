@@ -1,4 +1,4 @@
-//! A CA CP update processes its holder through `db_process` (dbCa.c:1320,
+//! A CA CP update processes its holder through `db_process` (dbCa.c:1255,
 //! db_access.c:1046-1057): an active holder takes RPRO and is processed
 //! again when its cycle ends, without dbProcess's LCNT count.
 
@@ -20,6 +20,9 @@ fn get(db: &PvDatabase, name: &str) -> f64 {
 
 #[epics_macros_rs::epics_test]
 async fn cp_update_to_active_holder_sets_rpro() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()

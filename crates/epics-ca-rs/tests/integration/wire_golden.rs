@@ -202,7 +202,7 @@ fn extended_header_for_large_payload() {
 
 #[test]
 fn proto_error_field_assignment_matches_c() {
-    // C `vsend_err` (`rsrv/camessage.c:149-233`) writes CA_PROTO_ERROR
+    // C `vsend_err` (`rsrv/camessage.c:139-223`) writes CA_PROTO_ERROR
     // as:
     //   m_cmmd      = CA_PROTO_ERROR
     //   m_postsize  = 24 (extended form when payload >= 0xFFFF — for

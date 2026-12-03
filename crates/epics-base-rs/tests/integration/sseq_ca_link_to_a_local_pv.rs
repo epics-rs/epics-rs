@@ -95,12 +95,18 @@ async fn kick(db: &PvDatabase, rec: &str) {
 
 #[epics_base_rs::epics_test]
 async fn a_ca_lnk_put_naming_a_local_pv_reads_local_at_once() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = build().await;
     assert_eq!(status_right_after(&db, "SA", "LNK1", "L CA"), LOC);
 }
 
 #[epics_base_rs::epics_test]
 async fn a_ca_dol_put_naming_a_local_pv_reads_local_at_once() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = build().await;
     assert_eq!(status_right_after(&db, "SA", "DOL1", "L CA"), LOC);
 }
@@ -109,6 +115,9 @@ async fn a_ca_dol_put_naming_a_local_pv_reads_local_at_once() {
 /// `CA`, and leaves the `Local PV` `special()` posted.
 #[epics_base_rs::epics_test]
 async fn the_pass_keeps_a_ca_link_to_a_local_pv_local_and_rescinds_werr() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = build().await;
     put_link(&db, "SA", "LNK1", "L").await;
     settled(&db, "SA.WERR1", 1).await;
@@ -136,6 +145,9 @@ async fn waits_on_t(db: &PvDatabase, rec: &str) {
 /// waits on it through `Local PV`.
 #[epics_base_rs::epics_test]
 async fn a_ca_link_put_to_a_local_pv_waits_on_its_put_callback() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = build().await;
     put_link(&db, "SA", "LNK1", "T.PROC").await;
     settled(&db, "SA.WERR1", 1).await;
@@ -151,6 +163,9 @@ async fn a_ca_link_put_to_a_local_pv_waits_on_its_put_callback() {
 /// waits the same.
 #[epics_base_rs::epics_test]
 async fn a_ca_link_to_a_local_pv_from_init_waits_on_its_put_callback() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = build().await;
     settled(&db, "SW.LNK1V", EXT_OK).await;
     waits_on_t(&db, "SW").await;
@@ -160,6 +175,9 @@ async fn a_ca_link_to_a_local_pv_from_init_waits_on_its_put_callback() {
 /// it, and the pass raises `WERR1`.
 #[epics_base_rs::epics_test]
 async fn a_plain_link_put_to_a_local_pv_does_not_wait() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = build().await;
     put_link(&db, "SA", "LNK1", "T.PROC").await;
     settled(&db, "SA.WERR1", 1).await;
@@ -173,6 +191,9 @@ async fn a_plain_link_put_to_a_local_pv_does_not_wait() {
 /// `init_record` reads the same link external; its pass finds it connected.
 #[epics_base_rs::epics_test]
 async fn init_reads_a_ca_link_to_a_local_pv_external() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = build().await;
     settled(&db, "SI.LNK1V", EXT_OK).await;
     assert_eq!(read(&db, "SI.DOL1V"), EXT_OK);

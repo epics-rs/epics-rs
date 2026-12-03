@@ -461,19 +461,15 @@ mod tests {
     /// path keeps the fallback for documented parity with
     /// `epics-base/modules/ca/src/client/repeater.cpp:533-535`.
     #[test]
-    #[serial_test::serial]
     fn from_env_does_not_fall_back_to_ca_addr_list() {
-        let saved_beacon = std::env::var("EPICS_CAS_BEACON_ADDR_LIST").ok();
-        let saved_ca = std::env::var("EPICS_CA_ADDR_LIST").ok();
-        let saved_auto = std::env::var("EPICS_CAS_AUTO_BEACON_ADDR_LIST").ok();
-        // SAFETY: gated by `serial_test::serial`; mutations confined
-        // to this test, restored before return.
-        unsafe {
-            std::env::remove_var("EPICS_CAS_BEACON_ADDR_LIST");
-            std::env::set_var("EPICS_CA_ADDR_LIST", "203.0.113.42:5070");
+        if own_process::rerun_with_env(&[
+            ("EPICS_CAS_BEACON_ADDR_LIST", None),
+            ("EPICS_CA_ADDR_LIST", Some("203.0.113.42:5070")),
             // Disable auto-discovery so the result is deterministic
             // (no host broadcast addrs creeping in).
-            std::env::set_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO");
+            ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", Some("NO")),
+        ]) {
+            return;
         }
 
         let cfg = resolve_from_env().expect("resolve_from_env in test");
@@ -486,36 +482,18 @@ mod tests {
             "EPICS_CA_ADDR_LIST entry leaked into beacon_addrs: {:?}",
             cfg.beacon_addrs
         );
-
-        // SAFETY: same scoping as above.
-        unsafe {
-            match saved_beacon {
-                Some(v) => std::env::set_var("EPICS_CAS_BEACON_ADDR_LIST", v),
-                None => std::env::remove_var("EPICS_CAS_BEACON_ADDR_LIST"),
-            }
-            match saved_ca {
-                Some(v) => std::env::set_var("EPICS_CA_ADDR_LIST", v),
-                None => std::env::remove_var("EPICS_CA_ADDR_LIST"),
-            }
-            match saved_auto {
-                Some(v) => std::env::set_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST", v),
-                None => std::env::remove_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST"),
-            }
-        }
     }
 
     /// When `EPICS_CAS_BEACON_ADDR_LIST` is set, its entries appear.
     /// Companion assertion to confirm the env-reading branch still
     /// works after removing the fallback.
     #[test]
-    #[serial_test::serial]
     fn from_env_uses_beacon_addr_list_when_set() {
-        let saved_beacon = std::env::var("EPICS_CAS_BEACON_ADDR_LIST").ok();
-        let saved_auto = std::env::var("EPICS_CAS_AUTO_BEACON_ADDR_LIST").ok();
-        // SAFETY: serial_test::serial.
-        unsafe {
-            std::env::set_var("EPICS_CAS_BEACON_ADDR_LIST", "198.51.100.7:5099");
-            std::env::set_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO");
+        if own_process::rerun_with_env(&[
+            ("EPICS_CAS_BEACON_ADDR_LIST", "198.51.100.7:5099"),
+            ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),
+        ]) {
+            return;
         }
 
         let cfg = resolve_from_env().expect("resolve_from_env in test");
@@ -528,108 +506,54 @@ mod tests {
             "EPICS_CAS_BEACON_ADDR_LIST entry missing from beacon_addrs: {:?}",
             cfg.beacon_addrs
         );
-
-        // SAFETY: same scoping as above.
-        unsafe {
-            match saved_beacon {
-                Some(v) => std::env::set_var("EPICS_CAS_BEACON_ADDR_LIST", v),
-                None => std::env::remove_var("EPICS_CAS_BEACON_ADDR_LIST"),
-            }
-            match saved_auto {
-                Some(v) => std::env::set_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST", v),
-                None => std::env::remove_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST"),
-            }
-        }
     }
 
     /// C `online_notify.c:59-65` parity for `EPICS_CAS_BEACON_PERIOD`:
     /// any value `<= 0.0`, non-finite or unparsable falls back to the 15s
-    /// default — there is no 100ms floor. Verify that explicit 0,
-    /// negatives, `nan`, `inf` and parse failures all keep the default;
-    /// tiny positives are accepted verbatim.
+    /// default — there is no 100ms floor. One test per value, each reading
+    /// `raw` in a process of its own.
+    fn beacon_period_is(raw: &str, want: Duration) {
+        if own_process::rerun_with_env(&[
+            ("EPICS_CA_BEACON_PERIOD", None),
+            ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", Some("NO")),
+            ("EPICS_CAS_BEACON_PERIOD", Some(raw)),
+        ]) {
+            return;
+        }
+        let cfg = resolve_from_env().expect("resolve_from_env in test");
+        assert_eq!(cfg.beacon_period, want, "EPICS_CAS_BEACON_PERIOD={raw:?}");
+    }
+
     #[test]
-    #[serial_test::serial]
-    fn from_env_beacon_period_matches_c_default_on_nonpositive() {
-        let saved = std::env::var("EPICS_CAS_BEACON_PERIOD").ok();
-        let saved_legacy = std::env::var("EPICS_CA_BEACON_PERIOD").ok();
-        let saved_auto = std::env::var("EPICS_CAS_AUTO_BEACON_ADDR_LIST").ok();
-        // SAFETY: serial_test::serial.
-        unsafe {
-            std::env::remove_var("EPICS_CA_BEACON_PERIOD");
-            std::env::set_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO");
-            std::env::set_var("EPICS_CAS_BEACON_PERIOD", "0");
-        }
-        let cfg = resolve_from_env().expect("resolve_from_env in test");
-        assert_eq!(
-            cfg.beacon_period,
-            Duration::from_secs(15),
-            "explicit 0 must fall back to 15s default (C parity)"
-        );
+    fn a_zero_beacon_period_keeps_the_default() {
+        beacon_period_is("0", Duration::from_secs(15));
+    }
 
-        // SAFETY: serial_test::serial.
-        unsafe {
-            std::env::set_var("EPICS_CAS_BEACON_PERIOD", "-5");
-        }
-        let cfg = resolve_from_env().expect("resolve_from_env in test");
-        assert_eq!(
-            cfg.beacon_period,
-            Duration::from_secs(15),
-            "negative must fall back to 15s default (C parity)"
-        );
+    #[test]
+    fn a_negative_beacon_period_keeps_the_default() {
+        beacon_period_is("-5", Duration::from_secs(15));
+    }
 
-        // SAFETY: serial_test::serial.
-        unsafe {
-            std::env::set_var("EPICS_CAS_BEACON_PERIOD", "garbage");
-        }
-        let cfg = resolve_from_env().expect("resolve_from_env in test");
-        assert_eq!(
-            cfg.beacon_period,
-            Duration::from_secs(15),
-            "parse failure must keep default"
-        );
+    #[test]
+    fn an_unparsable_beacon_period_keeps_the_default() {
+        beacon_period_is("garbage", Duration::from_secs(15));
+    }
 
-        // C's `!finite(maxPeriod)` (`online_notify.c:59`): `nan` and `inf`
-        // parse but are not a period.
-        for value in ["nan", "inf"] {
-            // SAFETY: serial_test::serial.
-            unsafe {
-                std::env::set_var("EPICS_CAS_BEACON_PERIOD", value);
-            }
-            let cfg = resolve_from_env().expect("resolve_from_env in test");
-            assert_eq!(
-                cfg.beacon_period,
-                Duration::from_secs(15),
-                "{value} must fall back to the 15s default"
-            );
-        }
+    /// C's `!finite(maxPeriod)` (`online_notify.c:59`): `nan` and `inf`
+    /// parse but are not a period.
+    #[test]
+    fn a_nan_beacon_period_keeps_the_default() {
+        beacon_period_is("nan", Duration::from_secs(15));
+    }
 
-        // Tiny positive: accepted verbatim (no 0.1 floor).
-        // SAFETY: serial_test::serial.
-        unsafe {
-            std::env::set_var("EPICS_CAS_BEACON_PERIOD", "0.05");
-        }
-        let cfg = resolve_from_env().expect("resolve_from_env in test");
-        assert_eq!(
-            cfg.beacon_period,
-            Duration::from_secs_f64(0.05),
-            "tiny positive must be honoured verbatim — no synthetic floor"
-        );
+    #[test]
+    fn an_infinite_beacon_period_keeps_the_default() {
+        beacon_period_is("inf", Duration::from_secs(15));
+    }
 
-        // SAFETY: serial_test::serial.
-        unsafe {
-            match saved {
-                Some(v) => std::env::set_var("EPICS_CAS_BEACON_PERIOD", v),
-                None => std::env::remove_var("EPICS_CAS_BEACON_PERIOD"),
-            }
-            match saved_legacy {
-                Some(v) => std::env::set_var("EPICS_CA_BEACON_PERIOD", v),
-                None => std::env::remove_var("EPICS_CA_BEACON_PERIOD"),
-            }
-            match saved_auto {
-                Some(v) => std::env::set_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST", v),
-                None => std::env::remove_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST"),
-            }
-        }
+    #[test]
+    fn a_tiny_positive_beacon_period_is_honoured_verbatim() {
+        beacon_period_is("0.05", Duration::from_millis(50));
     }
 
     /// C `caservertask.c:281-287, 415-427` parity for AUTO_BEACON=NO:
@@ -640,14 +564,12 @@ mod tests {
     /// list was empty regardless of AUTO=NO — re-enabling broadcasts
     /// the operator intentionally disabled.
     #[test]
-    #[serial_test::serial]
     fn from_env_auto_beacon_no_with_empty_list_yields_empty() {
-        let saved_beacon = std::env::var("EPICS_CAS_BEACON_ADDR_LIST").ok();
-        let saved_auto = std::env::var("EPICS_CAS_AUTO_BEACON_ADDR_LIST").ok();
-        // SAFETY: serial_test::serial.
-        unsafe {
-            std::env::remove_var("EPICS_CAS_BEACON_ADDR_LIST");
-            std::env::set_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO");
+        if own_process::rerun_with_env(&[
+            ("EPICS_CAS_BEACON_ADDR_LIST", None),
+            ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", Some("NO")),
+        ]) {
+            return;
         }
 
         let cfg = resolve_from_env().expect("resolve_from_env in test");
@@ -656,61 +578,39 @@ mod tests {
             "AUTO=NO with empty explicit list must yield empty beacon_addrs (C parity), got {:?}",
             cfg.beacon_addrs
         );
-
-        // SAFETY: same scoping as above.
-        unsafe {
-            match saved_beacon {
-                Some(v) => std::env::set_var("EPICS_CAS_BEACON_ADDR_LIST", v),
-                None => std::env::remove_var("EPICS_CAS_BEACON_ADDR_LIST"),
-            }
-            match saved_auto {
-                Some(v) => std::env::set_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST", v),
-                None => std::env::remove_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST"),
-            }
-        }
     }
 
     /// The beacon list C builds from a specific interface list with
-    /// auto-discovery on, and nothing more: a 127.0.0.1 entry beacons to
-    /// itself (`osdNetIfAddrs.c:42-54`), an address that is no interface adds
-    /// nothing, and an empty result stays empty (`caservertask.c:441-442`).
-    /// The port used to add 255.255.255.255 to an empty list.
-    #[test]
-    #[serial_test::serial]
-    fn a_specific_interface_list_beacons_as_c_and_never_to_the_limited_broadcast() {
-        let names = [
-            "EPICS_CAS_INTF_ADDR_LIST",
-            "EPICS_CAS_BEACON_ADDR_LIST",
-            "EPICS_CAS_AUTO_BEACON_ADDR_LIST",
-        ];
-        let saved: Vec<_> = names.iter().map(|n| std::env::var(n).ok()).collect();
-        let beacons = |intf: &str| {
-            // SAFETY: serial_test::serial.
-            unsafe {
-                std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", intf);
-                std::env::remove_var("EPICS_CAS_BEACON_ADDR_LIST");
-                std::env::remove_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST");
-            }
-            resolve_from_env()
-                .expect("resolve_from_env in test")
-                .beacon_addrs
-                .iter()
-                .map(|a| a.ip())
-                .collect::<Vec<_>>()
-        };
-
-        assert_eq!(beacons("127.0.0.1"), [Ipv4Addr::LOCALHOST]);
-        // TEST-NET-1: never an interface of this host.
-        assert_eq!(beacons("192.0.2.1"), Vec::<std::net::IpAddr>::new());
-
-        // SAFETY: same scoping as above.
-        unsafe {
-            for (n, v) in names.iter().zip(saved) {
-                match v {
-                    Some(v) => std::env::set_var(n, v),
-                    None => std::env::remove_var(n),
-                }
-            }
+    /// auto-discovery on, and nothing more, read in a process of its own.
+    fn intf_beacons_are(intf: &str, want: &[std::net::IpAddr]) {
+        if own_process::rerun_with_env(&[
+            ("EPICS_CAS_INTF_ADDR_LIST", Some(intf)),
+            ("EPICS_CAS_BEACON_ADDR_LIST", None),
+            ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", None),
+        ]) {
+            return;
         }
+        let beacons: Vec<_> = resolve_from_env()
+            .expect("resolve_from_env in test")
+            .beacon_addrs
+            .iter()
+            .map(|a| a.ip())
+            .collect();
+        assert_eq!(beacons, want, "EPICS_CAS_INTF_ADDR_LIST={intf:?}");
+    }
+
+    /// A 127.0.0.1 entry beacons to itself (`osdNetIfAddrs.c:42-54`).
+    #[test]
+    fn a_loopback_interface_list_beacons_to_itself() {
+        intf_beacons_are("127.0.0.1", &[Ipv4Addr::LOCALHOST.into()]);
+    }
+
+    /// An address that is no interface adds nothing, and an empty result
+    /// stays empty (`caservertask.c:441-442`). The port used to add
+    /// 255.255.255.255 to an empty list.
+    #[test]
+    fn an_interface_list_of_no_interface_never_beacons_to_the_limited_broadcast() {
+        // TEST-NET-1: never an interface of this host.
+        intf_beacons_are("192.0.2.1", &[]);
     }
 }

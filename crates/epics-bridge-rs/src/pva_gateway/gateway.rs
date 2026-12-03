@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use epics_base_rs::runtime::task::Period;
+use epics_base_rs::runtime::time::duration_from_secs;
 use epics_base_rs::server::access_security::{AccessSecurityConfig, parse_acf};
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::config::env as pva_env;
@@ -170,7 +171,7 @@ impl PvaGatewayConfig {
             // A value that rounds to a zero `Duration` has no `Period`, so
             // it counts as 0 and the default stands.
             if let Some(period) = pva_env::parse_timeout_env("EPICS_PVA_GW_CLEANUP_INTERVAL", &s)
-                .map(Duration::from_secs_f64)
+                .map(duration_from_secs)
                 .and_then(Period::new)
             {
                 self.cleanup_interval = period;
@@ -178,7 +179,7 @@ impl PvaGatewayConfig {
         }
         if let Ok(s) = std::env::var("EPICS_PVA_GW_CONNECT_TMO") {
             if let Some(secs) = pva_env::parse_timeout_env("EPICS_PVA_GW_CONNECT_TMO", &s) {
-                self.connect_timeout = Duration::from_secs_f64(secs);
+                self.connect_timeout = duration_from_secs(secs);
             }
         }
         if let Ok(s) = std::env::var("EPICS_PVA_GW_MAX_CACHE_ENTRIES") {
@@ -484,58 +485,49 @@ mod tests {
     /// and the default stands; a whitespace-padded value is accepted, as
     /// pvxs's `stod`/`parseTo` do.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn gw_timeout_env_out_of_range_keeps_default() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let names = ["EPICS_PVA_GW_CLEANUP_INTERVAL", "EPICS_PVA_GW_CONNECT_TMO"];
-        let prev: Vec<_> = names.iter().map(|n| std::env::var(n).ok()).collect();
+        // SAFETY: the one test of its process; no other thread exists.
         unsafe {
             for n in names {
-                std::env::set_var(n, "1e300");
+                own_process::set_in_own_process(n, "1e300");
             }
         }
         let cfg = PvaGatewayConfig::default().with_env();
         assert_eq!(cfg.cleanup_interval, DEFAULT_CLEANUP_INTERVAL);
         assert_eq!(cfg.connect_timeout, Duration::from_secs(5));
+        // SAFETY: as above.
         unsafe {
             for n in names {
-                std::env::set_var(n, " 7 ");
+                own_process::set_in_own_process(n, " 7 ");
             }
         }
         let cfg = PvaGatewayConfig::default().with_env();
         assert_eq!(cfg.cleanup_interval.get(), Duration::from_secs(7));
         assert_eq!(cfg.connect_timeout, Duration::from_secs(7));
-        unsafe {
-            for (n, p) in names.iter().zip(prev) {
-                match p {
-                    Some(v) => std::env::set_var(n, v),
-                    None => std::env::remove_var(n),
-                }
-            }
-        }
     }
 
     /// `EPICS_PVA_GW_CLEANUP_INTERVAL` feeds `runtime::task::interval`,
     /// which panics on a zero period. A value that rounds to a zero
     /// `Duration` counts as 0, and the default stands as it does for 0.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn gw_cleanup_interval_env_that_rounds_to_zero_keeps_default() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         const N: &str = "EPICS_PVA_GW_CLEANUP_INTERVAL";
-        let prev = std::env::var(N).ok();
         for (raw, want) in [
             ("0", DEFAULT_CLEANUP_INTERVAL.get()),
             ("1e-10", DEFAULT_CLEANUP_INTERVAL.get()),
             ("1e-9", Duration::from_nanos(1)),
         ] {
-            unsafe { std::env::set_var(N, raw) };
+            // SAFETY: the one test of its process; no other thread exists.
+            unsafe { own_process::set_in_own_process(N, raw) };
             let cfg = PvaGatewayConfig::default().with_env();
             assert_eq!(cfg.cleanup_interval.get(), want, "{raw}");
-        }
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var(N, v),
-                None => std::env::remove_var(N),
-            }
         }
     }
 

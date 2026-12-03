@@ -37,16 +37,9 @@ async fn reload_acf_swaps_in_new_rules() {
 
     // No source path → reload_acf_from must work but reload_acf would
     // fail on a server constructed without acf_file.
-    let bare = CaServer::from_parts(
-        server.database().clone(),
-        0,
-        None,
-        epics_base_rs::server::access_security::new_acf_cell(None),
-        None,
-        None,
-    )
-    .await
-    .expect("build bare server");
+    let bare = CaServer::from_parts(server.database().clone(), 0, None, None, None)
+        .await
+        .expect("build bare server");
     assert!(bare.reload_acf().await.is_err());
     assert!(
         bare.reload_acf_from(acf_path.to_str().unwrap())
@@ -85,8 +78,8 @@ async fn reload_acf_from_returns_with_the_first_readings_in_place() {
         r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#,
     )
     .unwrap();
-    let acf = epics_base_rs::server::access_security::new_acf_cell_watching(None, &db);
-    let server = CaServer::from_parts(db.clone(), 0, None, acf.clone(), None, None)
+    epics_base_rs::server::access_security::serve_acf(&db, None);
+    let server = CaServer::from_parts(db.clone(), 0, None, None, None)
         .await
         .expect("build");
     // Hold `rv`'s lock across the reload: the first reading is in place at
@@ -104,7 +97,7 @@ async fn reload_acf_from_returns_with_the_first_readings_in_place() {
         .await
         .unwrap();
     assert_eq!(
-        acf.load_full().unwrap().asg[b"DEFAULT".as_slice()].inp_bad(),
+        db.acf().load_full().unwrap().asg[b"DEFAULT".as_slice()].inp_bad(),
         0
     );
     holder.join().unwrap();

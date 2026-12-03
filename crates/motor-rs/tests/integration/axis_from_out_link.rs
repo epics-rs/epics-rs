@@ -29,6 +29,8 @@ use motor_rs::devices::{
 use motor_rs::trace::TraceUser;
 use tokio::sync::mpsc;
 
+use crate::common::own::OwnProcess;
+
 static MODEL1: DevSup = model1_device("devTestModel1", "TestModel1");
 static SIM: DevSup = motor_interface_device("devTestSim", "TestSim");
 
@@ -139,14 +141,13 @@ impl Capture {
     /// The lines once one ends with `want`; the io_intr pass that prints it
     /// runs after the boot returns.
     async fn until(&self, want: &str) -> Vec<String> {
-        for _ in 0..200 {
-            let lines = self.lines();
-            if lines.iter().any(|l| l.ends_with(want)) {
-                return lines;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        self.lines()
+        let mut lines = Vec::new();
+        crate::common::wait_until(|| {
+            lines = self.lines();
+            lines.iter().any(|l| l.ends_with(want))
+        })
+        .await;
+        lines
     }
 }
 
@@ -186,9 +187,10 @@ fn field(db: &PvDatabase, pv: &str) -> EpicsValue {
 
 /// The errlog lines `body` produces.
 async fn errlog_of<F: std::future::Future<Output = Arc<PvDatabase>>>(
+    own: &OwnProcess,
     body: F,
 ) -> (Arc<PvDatabase>, Vec<String>) {
-    let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+    let errlog = own.errlog();
     let db = body.await;
     let lines = errlog
         .finish()
@@ -239,13 +241,19 @@ record(motor, "B:m") { field(DTYP, "TestModel1") field(OUT, "#C1 S2 @") field(MR
 /// signal; it has no in-use check, so two records open one axis.
 #[tokio::test]
 async fn a_motor_interface_out_reaches_the_axis_of_the_driver_its_parm_names() {
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
     axis(sim(4, 1), 50.0);
-    let (db, lines) = errlog_of(boot(
-        r##"
+    let (db, lines) = errlog_of(
+        &own,
+        boot(
+            r##"
 record(motor, "H:m0") { field(DTYP, "TestSim") field(OUT, "#C4 S1 @testSim") field(MRES, "1") }
 record(motor, "H:m1") { field(DTYP, "TestSim") field(OUT, "#C4 S1 @testSim") field(MRES, "1") }
 "##,
-    ))
+        ),
+    )
     .await;
     assert!(!lines.iter().any(|l| l.contains("PV: H:m")), "{lines:?}");
     for pv in ["H:m0", "H:m1"] {
@@ -259,6 +267,9 @@ record(motor, "H:m1") { field(DTYP, "TestSim") field(OUT, "#C4 S1 @testSim") fie
 /// and an axis the driver lacks fails init.
 #[tokio::test]
 async fn a_motor_interface_record_opens_its_axis_at_init() {
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
     let opens = Arc::new(Mutex::new(Vec::new()));
     let log = opens.clone();
     register_motor_interface_driver("testOpen", move |card, signal| {
@@ -279,13 +290,16 @@ async fn a_motor_interface_record_opens_its_axis_at_init() {
         });
         register_axis(unpolled(user, subscribers)).is_ok()
     });
-    let (db, lines) = errlog_of(boot(
-        r##"
+    let (db, lines) = errlog_of(
+        &own,
+        boot(
+            r##"
 record(motor, "O:m0") { field(DTYP, "TestSim") field(OUT, "#C6 S0 @testOpen") field(MRES, "1") }
 record(motor, "O:m1") { field(DTYP, "TestSim") field(OUT, "#C6 S0 @testOpen") field(MRES, "1") }
 record(motor, "O:m2") { field(DTYP, "TestSim") field(OUT, "#C6 S4 @testOpen") }
 "##,
-    ))
+        ),
+    )
     .await;
     assert_eq!(*opens.lock().unwrap(), [(6, 0), (6, 4)]);
     for pv in ["O:m0", "O:m1"] {
@@ -301,14 +315,20 @@ record(motor, "O:m2") { field(DTYP, "TestSim") field(OUT, "#C6 S4 @testOpen") }
 /// leaves I:m2 an empty VME_IO link, whose parm names no driver table.
 #[tokio::test]
 async fn a_motor_interface_record_reports_each_devmotorsim_refusal() {
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
     axis(sim(5, 0), 0.0);
-    let (db, lines) = errlog_of(boot(
-        r##"
+    let (db, lines) = errlog_of(
+        &own,
+        boot(
+            r##"
 record(motor, "I:m0") { field(DTYP, "TestSim") field(OUT, "#C5 S0 @noSuchDriver") }
 record(motor, "I:m1") { field(DTYP, "TestSim") field(OUT, "#C5 S3 @testSim") }
 record(motor, "I:m2") { field(DTYP, "TestSim") field(OUT, "@asyn(X,0)") }
 "##,
-    ))
+        ),
+    )
     .await;
     for (pv, why) in [
         (
@@ -333,14 +353,13 @@ record(motor, "I:m2") { field(DTYP, "TestSim") field(OUT, "@asyn(X,0)") }
 /// The text an unconnected asynUser prints on the global trace while `fut`
 /// runs, each line without its timestamp.
 async fn global_trace_of<T>(
+    own: &OwnProcess,
     tag: &str,
     fut: impl std::future::Future<Output = T>,
 ) -> (T, Vec<String>) {
     let path = std::env::temp_dir().join(format!("motor-{tag}-{}", std::process::id()));
     let file = std::fs::File::create(&path).unwrap();
-    PortManager::global()
-        .trace_manager()
-        .set_trace_file(None, TraceFile::File(Arc::new(Mutex::new(file))));
+    own.set_global_trace_file(TraceFile::File(Arc::new(Mutex::new(file))));
     let out = fut.await;
     let text = std::fs::read_to_string(&path).unwrap();
     let _ = std::fs::remove_file(&path);
@@ -363,7 +382,11 @@ fn unqueued(name: &str) -> String {
 /// unconnected user's (global) trace, and is left with PACT set.
 #[tokio::test]
 async fn an_asyn_record_whose_port_was_never_created_loads_and_dies_at_init() {
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
     let (db, trace) = global_trace_of(
+        &own,
         "noport",
         boot(
             r##"
@@ -387,13 +410,20 @@ record(motor, "C:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(NEVER_CREATED,
 /// the errlog with its `errorMessage`.
 #[tokio::test]
 async fn an_asyn_record_with_a_bad_link_says_so_and_dies_at_init() {
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
     let ((db, lines), trace) = global_trace_of(
+        &own,
         "badlink",
-        errlog_of(boot(
-            r##"
+        errlog_of(
+            &own,
+            boot(
+                r##"
 record(motor, "D:m") { field(DTYP, "asynMotor") field(OUT, "@NEVER_CREATED") }
 "##,
-        )),
+            ),
+        ),
     )
     .await;
     assert!(
@@ -410,11 +440,17 @@ record(motor, "D:m") { field(DTYP, "asynMotor") field(OUT, "@NEVER_CREATED") }
 /// readback, and CARD -1. The record is not left active.
 #[tokio::test]
 async fn a_model1_record_whose_card_was_never_configured_fails_init() {
-    let (db, lines) = errlog_of(boot(
-        r##"
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
+    let (db, lines) = errlog_of(
+        &own,
+        boot(
+            r##"
 record(motor, "E:m") { field(DTYP, "TestModel1") field(OUT, "#C7 S0 @") }
 "##,
-    ))
+        ),
+    )
     .await;
     assert!(
         lines.iter().any(|l| l
@@ -470,7 +506,7 @@ record(calc, "NC:flnk") { field(CALC, "VAL+1") }
 
 /// A command whose `build_trans` result C checks is never sent with no
 /// card, so no `motor_end_trans_com` posts DMOV: a dial limit
-/// (motorRecord.cc:4236-4325) or a status refresh (STUP, :1817-1831).
+/// (motorRecord.cc:4236-4328) or a status refresh (STUP, :1817-1831).
 #[tokio::test]
 async fn a_card_that_does_not_exist_builds_no_limit_or_status_refresh() {
     let db = boot(
@@ -498,7 +534,7 @@ record(motor, "NG:m") { field(DTYP, "TestModel1") field(OUT, "#C11 S0 @")
 /// `motor_end_trans_com` posts DMOV once per SEND_MSG with no card
 /// (motordevCom.cc:497-508), and load_pos sends two (motorRecord.cc:
 /// 3810-3816). A SET-mode DVAL put posts special's blink, then both; a
-/// USE-mode MRES put (do_work 1936-1990, no SET_ENC_RATIO without
+/// USE-mode MRES put (do_work 1937-1991, no SET_ENC_RATIO without
 /// EA_PRESENT) posts both, then monitor()'s M_DMOV mark from load_pos.
 #[tokio::test]
 async fn a_load_pos_on_a_card_that_does_not_exist_posts_dmov_per_transaction() {
@@ -574,7 +610,7 @@ fn drain(rx: &mut EventReader) -> Vec<EpicsValue> {
         .collect()
 }
 
-/// motorRecord.cc:646-651: a failed dset init returns before init_record's
+/// motorRecord.cc:647-651: a failed dset init returns before init_record's
 /// second half, so ERES is not seeded (692-696). dbLoadRecords' field()
 /// writes are raw: no special() derives HLM from DHLM or marks either.
 /// LVIO keeps its dbd initial 1 (motorRecord.dbd:654).
@@ -684,6 +720,9 @@ record(motor, "H:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(MLSTA,0)") fie
 /// record on a signal already in use.
 #[tokio::test]
 async fn a_model1_signal_must_exist_and_serve_one_record() {
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
     axis(
         TraceUser::Model1 {
             device: MODEL1.choice,
@@ -692,13 +731,16 @@ async fn a_model1_signal_must_exist_and_serve_one_record() {
         },
         0.0,
     );
-    let (db, lines) = errlog_of(boot(
-        r##"
+    let (db, lines) = errlog_of(
+        &own,
+        boot(
+            r##"
 record(motor, "F:m0") { field(DTYP, "TestModel1") field(OUT, "#C3 S0 @") }
 record(motor, "F:m1") { field(DTYP, "TestModel1") field(OUT, "#C3 S0 @") }
 record(motor, "F:m2") { field(DTYP, "TestModel1") field(OUT, "#C3 S4 @") }
 "##,
-    ))
+        ),
+    )
     .await;
     let refused = |pv: &str, why: &str| {
         lines.iter().any(|l| {
@@ -719,11 +761,17 @@ record(motor, "F:m2") { field(DTYP, "TestModel1") field(OUT, "#C3 S4 @") }
 /// and leaves `#C0 S0 @`, so init_record finds card 0, which does not exist.
 #[tokio::test]
 async fn a_model1_record_with_an_inst_io_out_is_an_illegal_bus() {
-    let (db, lines) = errlog_of(boot(
-        r##"
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
+    let (db, lines) = errlog_of(
+        &own,
+        boot(
+            r##"
 record(motor, "G:m") { field(DTYP, "TestModel1") field(OUT, "@asyn(X,0)") }
 "##,
-    ))
+        ),
+    )
     .await;
     assert_eq!(
         lines,
@@ -771,14 +819,12 @@ record(motor, "H:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(HOLE,1)") fiel
     db.put_record_field_from_ca("H:m", "DHLM", EpicsValue::Double(30.0))
         .await
         .unwrap();
-    let mut lines = trace.lines();
-    for _ in 0..200 {
-        if lines.iter().filter(|l| l.ends_with(refused)).count() > before {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut lines = Vec::new();
+    crate::common::wait_until(|| {
         lines = trace.lines();
-    }
+        lines.iter().filter(|l| l.ends_with(refused)).count() > before
+    })
+    .await;
     assert!(
         lines.iter().filter(|l| l.ends_with(refused)).count() > before,
         "{lines:?}"
@@ -950,23 +996,16 @@ record(motor, "K:b") { field(DTYP, "asynMotor") field(OUT, "@asyn(TWIN,0)") fiel
         .unwrap();
     assert_eq!(field(&db, "K:b.PACT"), EpicsValue::Char(0));
     let settled = |pv: &str| matches!(field(&db, pv), EpicsValue::Short(1));
-    for _ in 0..300 {
-        if settled("K:a.DMOV") && settled("K:b.DMOV") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    assert!(
+        crate::common::wait_until(|| settled("K:a.DMOV") && settled("K:b.DMOV")).await,
+        "the records never settled"
+    );
 
     db.put_record_field_from_ca("K:a", "VAL", EpicsValue::Double(0.5))
         .await
         .unwrap();
     let at = |pv: &str| matches!(field(&db, pv), EpicsValue::Double(v) if (v - 0.5).abs() < 1e-6);
-    for _ in 0..500 {
-        if at("K:a.DRBV") && at("K:b.DRBV") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    crate::common::wait_until(|| at("K:a.DRBV") && at("K:b.DRBV")).await;
     assert!(at("K:a.DRBV"), "{:?}", field(&db, "K:a.DRBV"));
     assert!(at("K:b.DRBV"), "{:?}", field(&db, "K:b.DRBV"));
     let _ = poll_cmd_tx
@@ -993,12 +1032,9 @@ record(calc, "N:n") { field(CALC, "A+1") field(INPA, "N:n NPP") }
     .await;
     db.scan_control().run();
     // The init writes' callbacks print after the boot returns.
-    for _ in 0..1000 {
-        if trace.text().matches("asynCallback").count() >= 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    crate::common::wait_until(|| trace.text().matches("asynCallback").count() >= 2).await;
+    // absence-window: a print a process of the record would add lands in
+    // these 200 ms.
     tokio::time::sleep(Duration::from_millis(200)).await;
     // init_record's line has no newline in C, so the next print runs on.
     assert_eq!(
@@ -1021,8 +1057,8 @@ record(calc, "N:n") { field(CALC, "A+1") field(INPA, "N:n NPP") }
 #[tokio::test]
 async fn a_move_completes_while_the_ioc_is_paused() {
     register_controller_port(&open_owner(), "PAUSED", 1, ()).unwrap();
-    let motor: Arc<Mutex<dyn asyn_rs::interfaces::motor::AsynMotor>> =
-        Arc::new(Mutex::new(motor_rs::sim_motor::SimMotor::new()));
+    let (held, land) = crate::common::held_move::HeldMove::new();
+    let motor: Arc<Mutex<dyn asyn_rs::interfaces::motor::AsynMotor>> = Arc::new(Mutex::new(held));
     let AxisSetup {
         axis,
         poll_loop,
@@ -1045,14 +1081,12 @@ record(calc, "P:n") { field(CALC, "A+1") field(INPA, "P:n NPP") }
         .await
         .unwrap();
     db.scan_control().pause();
+    land.store(true, std::sync::atomic::Ordering::SeqCst);
     let done = || matches!(field(&db, "P:m.DMOV"), EpicsValue::Short(1));
-    for _ in 0..300 {
-        if done() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(done(), "the move finished on the paused IOC");
+    assert!(
+        crate::common::wait_until(done).await,
+        "the move finished on the paused IOC"
+    );
     assert_eq!(field(&db, "P:m.DRBV"), EpicsValue::Double(0.2));
     assert_eq!(field(&db, "P:n"), EpicsValue::Double(1.0), "one FLNK");
     let _ = poll_cmd_tx
@@ -1095,16 +1129,15 @@ record(motor, "SR:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(STOPRD,0)") f
         .await
         .unwrap();
     // The stop's MOTOR_ACCEL read prints on the poller thread.
-    for _ in 0..1000 {
-        let text = std::fs::read_to_string(&path).unwrap();
-        if text
+    crate::common::wait_until(|| {
+        std::fs::read_to_string(&path)
+            .unwrap()
             .lines()
             .any(|l| l.contains("getDoubleParam") && l.contains("MOTOR_ACCEL"))
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    })
+    .await;
+    // absence-window: a read the stop should not make, printed after its
+    // ACCEL read, would land in these 200 ms.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let text = std::fs::read_to_string(&path).unwrap();
     let _ = std::fs::remove_file(&path);
@@ -1167,16 +1200,15 @@ record(motor, "PR:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(PARAMRD,0)") 
         .await
         .unwrap();
     // The stop's MOTOR_ACCEL read prints on the poller thread.
-    for _ in 0..1000 {
-        let text = std::fs::read_to_string(&path).unwrap();
-        if text
+    crate::common::wait_until(|| {
+        std::fs::read_to_string(&path)
+            .unwrap()
             .lines()
             .any(|l| l.contains("getDoubleParam") && l.contains("MOTOR_ACCEL"))
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    })
+    .await;
+    // absence-window: a read the stop should not make, printed after its
+    // ACCEL read, would land in these 200 ms.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let text = std::fs::read_to_string(&path).unwrap();
     let _ = std::fs::remove_file(&path);
@@ -1225,14 +1257,7 @@ record(motor, "E:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(EARLY,0)") fie
     )
     .await;
     let done = || matches!(field(&db, "E:m.DMOV"), EpicsValue::Short(1));
-    let wait = || async {
-        for _ in 0..300 {
-            if done() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
+    let wait = || crate::common::wait_until(done);
     db.put_record_field_from_ca("E:m", "VAL", EpicsValue::Double(0.2))
         .await
         .unwrap();
@@ -1294,6 +1319,8 @@ record(motor, "C:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(COMM,0)") fiel
     db.put_record_field_from_ca("C:m", "VAL", EpicsValue::Double(1.0))
         .await
         .unwrap();
+    // absence-window: a put's commands are queued in its pass; 200 ms more
+    // covers a dispatch after it.
     let sent = tokio::time::timeout(Duration::from_millis(200), cmd_rx.recv()).await;
     assert!(sent.is_err(), "nothing reaches the driver in COMM_ALARM");
 }
@@ -1341,7 +1368,7 @@ record(motor, "C1:m") { field(DTYP, "TestModel1") field(OUT, "#C9 S0 @") field(M
     db.put_record_field_from_ca("C1:m", "VAL", EpicsValue::Double(1.0))
         .await
         .unwrap();
-    let sent = tokio::time::timeout(Duration::from_millis(200), cmd_rx.recv())
+    let sent = tokio::time::timeout(fact_budget::FACT_BUDGET, cmd_rx.recv())
         .await
         .expect("the move reaches the driver")
         .unwrap();
@@ -1351,7 +1378,7 @@ record(motor, "C1:m") { field(DTYP, "TestModel1") field(OUT, "#C9 S0 @") field(M
     assert!(sent.commands.iter().any(|c| c.is_move()), "{sent:?}");
 }
 
-/// motorRecord.cc:1503-1507: process_exit runs alarm_sub and monitor()'s
+/// motorRecord.cc:1504-1507: process_exit runs alarm_sub and monitor()'s
 /// recGblResetAlarms on the move-start pass too, not only once DMOV is back.
 /// alarm_sub clears the MSTA comm bit it raises on, so a move start as the
 /// first pass commits COMM_ALARM and one after a raising pass resets it.

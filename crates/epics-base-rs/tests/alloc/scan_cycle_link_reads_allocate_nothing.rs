@@ -136,6 +136,9 @@ async fn assert_scan_allocates_nothing(
 /// A post carries no metadata, so the cycle walks no INPA target for it.
 #[epics_macros_rs::epics_test]
 async fn a_calc_cycle_reading_inpa_allocates_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = assert_scan_allocates_nothing(calcs(), 1).await;
     let c0 = db.get_pv("C0").expect("C0").to_f64().expect("double");
     assert!(c0 > 10.0, "C0 read TICK through INPA: {c0}");
@@ -144,6 +147,9 @@ async fn a_calc_cycle_reading_inpa_allocates_nothing() {
 /// The SELM selection is held in place, not collected per cycle.
 #[epics_macros_rs::epics_test]
 async fn a_dfanout_cycle_driving_its_outputs_allocates_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = assert_scan_allocates_nothing(dfanouts(), 1).await;
     let sink = db.get_pv("SINK").expect("SINK").to_f64().expect("double");
     assert!(sink > 10.0, "D0 drove TICK into SINK: {sink}");
@@ -153,5 +159,8 @@ async fn a_dfanout_cycle_driving_its_outputs_allocates_nothing() {
 /// at attach: a post to them allocates nothing.
 #[epics_macros_rs::epics_test]
 async fn three_monitors_per_record_allocate_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     assert_scan_allocates_nothing(calcs(), 3).await;
 }

@@ -29,7 +29,7 @@ async fn a_get_with_an_unbounded_timeout_returns_the_value() {
     let client = PvaClient::builder()
         .server_addr(server.tcp_addr())
         // not-a-wait: the past-the-clock operation budget under test.
-        .timeout(Duration::from_secs_f64(1e19))
+        .timeout(Duration::from_secs(10_000_000_000_000_000_000))
         .build();
 
     let got = tokio::time::timeout(fact_budget::FACT_BUDGET, client.pvget("test:unbounded"))
@@ -46,19 +46,24 @@ async fn a_get_with_an_unbounded_timeout_returns_the_value() {
 /// clock's range returns once the link connects.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_wait_with_an_unbounded_timeout_sees_the_link_connect() {
+    if own_process::rerun_with_env(&[
+        ("EPICS_PVA_ADDR_LIST", ""),
+        ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+    ]) {
+        return;
+    }
     let pv = SharedPV::new();
     pv.open(f64::descriptor(), f64::to_pv_field(&7.25)).unwrap();
     let source = SharedSource::new();
     source.add("test:link", pv);
     let server = PvaServer::isolated(Arc::new(source)).expect("isolated test server must start");
-    // SAFETY: nextest runs this test alone in its process. The link
-    // registry's client, built by the resolver, finds the server by name
-    // server only.
+    // The link registry's client, built by the resolver, finds the server
+    // by name server only.
+    // SAFETY: no other thread of the child reads the environment: the server
+    // read it when it bound.
     unsafe {
-        std::env::set_var("EPICS_PVA_NAME_SERVERS", server.tcp_addr().to_string());
-        std::env::set_var("EPICS_PVA_ADDR_LIST", "");
-        std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "NO");
-    }
+        own_process::set_in_own_process("EPICS_PVA_NAME_SERVERS", server.tcp_addr().to_string())
+    };
     let resolver = PvaLinkResolver::new(Reactor::current().expect("inside the runtime"));
 
     let connected = tokio::time::timeout(

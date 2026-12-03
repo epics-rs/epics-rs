@@ -25,7 +25,7 @@ fn build(fields: &[&str], order: ByteOrder) -> Vec<u8> {
     // `build_nested` so the server's `request_to_mask` resolves them
     // field-by-field. A flat member literally named `"value.index"`
     // matches no top-level field, and a strict server rejects
-    // that as an empty mask ("pvRequest selected no existing fields")
+    // that as an empty mask ("pvRequest must select at least one field")
     // instead of falling back to all-fields.
     let owned: Vec<String> = fields.iter().map(|s| s.to_string()).collect();
     let inner = FieldDesc::Structure {
@@ -351,7 +351,7 @@ fn mask_from_selector_fields(
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RequestMaskError {
     /// The pvRequest selected no existing fields.
-    #[error("pvRequest selected no existing fields")]
+    #[error("pvRequest must select at least one field")]
     EmptyMask,
 }
 
@@ -1696,8 +1696,8 @@ mod tests {
         // nested `field { value { index {} } }`, not a flat member
         // literally named "value.index". A flat name matches no
         // top-level field and a strict server rejects the
-        // PUT INIT with EmptyMask ("pvRequest selected no existing
-        // fields") — this broke NTEnum int puts.
+        // PUT INIT with EmptyMask ("pvRequest must select at least one
+        // field") — this broke NTEnum int puts.
         use crate::pvdata::ScalarType;
         use std::io::Cursor;
 

@@ -162,7 +162,7 @@ fn local_cp_and_cpp_links_are_ca_links_as_in_softioc() {
     std::fs::write(&db, DB).expect("write the db");
 
     let mut c = named_port::on_a_named_port(|port| {
-        let mut cmd = std::process::Command::new("softIoc");
+        let mut cmd = own_process::command("softIoc");
         cmd.env("EPICS_CAS_SERVER_PORT", port.to_string());
         let ioc = Ioc::spawn(cmd, &db);
         let settled = ioc.err.wait_for(fact_budget::FACT_BUDGET, |t| {
@@ -174,7 +174,7 @@ fn local_cp_and_cpp_links_are_ca_links_as_in_softioc() {
             _ => None,
         }
     });
-    let mut rs_cmd = std::process::Command::new(env!("CARGO_BIN_EXE_softioc-rs"));
+    let mut rs_cmd = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"));
     rs_cmd.args(["--port", "0"]);
     let mut rs = Ioc::spawn(rs_cmd, &db);
 

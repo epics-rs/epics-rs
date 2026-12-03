@@ -1487,11 +1487,7 @@ mod tests {
         let config = GatewayConfig {
             pvlist_content: Some("".to_string()),
             // Ephemeral bind: decouple from the ambient
-            // EPICS_CA_SERVER_PORT/EPICS_CAS_SERVER_PORT env vars, which
-            // other tests in this binary (e.g. upstream.rs's
-            // `#[serial(epics_env)]` group) mutate process-wide and can
-            // point at a port a concurrently-running test already owns
-            // exclusively.
+            // EPICS_CA_SERVER_PORT/EPICS_CAS_SERVER_PORT env vars.
             server_port: Some(0),
             ..Default::default()
         };

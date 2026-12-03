@@ -48,10 +48,11 @@ mod deferred_tail_owner_tests {
     //! background executor on every backend. That is a property no reviewer can
     //! keep re-checking by eye across eleven files, and it already regressed
     //! once by being restated per call site instead of enforced — hence this
-    //! census. It also names the delay counterparts, because a tail on the
-    //! background executor that awaits `runtime::task::sleep` has moved the
-    //! panic rather than removed it: the hosted `sleep` is `tokio::time`, which
-    //! needs the same runtime the tail no longer has.
+    //! census. It also names the delay counterparts. The hosted
+    //! `runtime::task::sleep` waits on tokio's timer when the thread that first
+    //! polls it has a runtime and on the delayed-callback timer
+    //! `sleep_background` uses when it has none, so the timer a tail gets
+    //! depends on that thread; `sleep_background` is the one timer on all.
     //!
     //! The rule itself lives in `record-seam-gate`, not here: `include_str!`
     //! may not escape a published crate's package directory, so a census

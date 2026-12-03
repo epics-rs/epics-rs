@@ -430,6 +430,16 @@ impl PvaCodec {
         p.put_u32(ioid, order);
         self.frame(false, CMD_DESTROY_REQUEST, p)
     }
+
+    /// CMD_DESTROY_CHANNEL: `sid:u32 + cid:u32` (pvxs `Channel::disconnect`,
+    /// `client.cpp:176-186`).
+    pub fn build_destroy_channel(&self, sid: u32, cid: u32) -> Vec<u8> {
+        let order = self.order();
+        let mut p = Vec::with_capacity(8);
+        p.put_u32(sid, order);
+        p.put_u32(cid, order);
+        self.frame(false, Command::DestroyChannel.code(), p)
+    }
 }
 
 #[cfg(test)]

@@ -88,7 +88,7 @@ async fn non_pp_put_stores_without_processing() {
 async fn sync_zero_release_processes_with_implicit_get_info() {
     // SYNC is pp(TRUE): a SYNC=0 release runs the process pass even
     // though the motor put handler latches nothing for it. The pass
-    // falls to the do_work chain end (C 2540-2557) — implicit GET_INFO,
+    // falls to the do_work chain end (C 2540-2560) — implicit GET_INFO,
     // STUP -> BUSY.
     let state = motor_rs::device_state::new_shared_state();
     let db = PvDatabase::new();

@@ -95,11 +95,20 @@ impl ExceptionManager {
     /// `exceptionCallbackRemove` waits out `exceptionActive`
     /// (asynManager.c:1456-1461); an announcing thread removes at once.
     pub fn remove_callback(&self, id: ExceptionCallbackId) {
+        self.wait_announced();
+        self.take_off(id);
+    }
+
+    /// Returns once no other thread announces on this list.
+    fn wait_announced(&self) {
         let me = thread::current().id();
         let mut active = self.active.lock();
         while !active.is_empty() && !active.contains(&me) {
             self.idle.wait(&mut active);
         }
+    }
+
+    fn take_off(&self, id: ExceptionCallbackId) {
         Arc::make_mut(&mut self.callbacks.lock()).retain(|e| e.id != id);
     }
 
@@ -154,18 +163,44 @@ impl Drop for Announcing<'_> {
 #[must_use = "dropping the guard removes the callback"]
 pub struct ExceptionCallbackGuard {
     list: Arc<ExceptionManager>,
-    id: ExceptionCallbackId,
+    /// `None` once [`Self::end`] took the callback off.
+    id: Option<ExceptionCallbackId>,
 }
 
 impl ExceptionCallbackGuard {
     pub(crate) fn new(list: Arc<ExceptionManager>, id: ExceptionCallbackId) -> Self {
-        Self { list, id }
+        Self { list, id: Some(id) }
+    }
+
+    /// Takes the callback off the list as dropping the guard does, but hands
+    /// the wait back: for a holder that removes it under a lock the callback
+    /// takes, which drops the [`ExceptionCallbackEnding`] once it has let that
+    /// lock go. An announcement in progress may still call it until then.
+    pub fn end(mut self) -> ExceptionCallbackEnding {
+        if let Some(id) = self.id.take() {
+            self.list.take_off(id);
+        }
+        ExceptionCallbackEnding(self.list.clone())
     }
 }
 
 impl Drop for ExceptionCallbackGuard {
     fn drop(&mut self) {
-        self.list.remove_callback(self.id);
+        if let Some(id) = self.id {
+            self.list.remove_callback(id);
+        }
+    }
+}
+
+/// The announcements in progress on the list of a callback
+/// [`ExceptionCallbackGuard::end`] took off: dropping it returns once none
+/// is on another thread.
+#[must_use = "dropping it waits out the announcements in progress"]
+pub struct ExceptionCallbackEnding(Arc<ExceptionManager>);
+
+impl Drop for ExceptionCallbackEnding {
+    fn drop(&mut self) {
+        self.0.wait_announced();
     }
 }
 

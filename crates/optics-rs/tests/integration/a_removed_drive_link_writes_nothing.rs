@@ -1,7 +1,7 @@
 //! A refused `M0XL` put removes the link before `SPC_NOMOD` refuses it
 //! (`dbAccess.c:1149`, `:1167-1174`): the table keeps driving the axis, but
 //! `dbPutLink` on a link with no lset is `S_db_noLSET` with no alarm
-//! (`dbLink.c:440-441`), so the motor is not written, and the field reads
+//! (`dbLink.c:438-439`), so the motor is not written, and the field reads
 //! back with the cleared `pvlMask` (`dbDbLink.c:138`).
 //!
 //! oracleTableIoc (base 8f5015b66, optics `tableRecord.c`) on this database:

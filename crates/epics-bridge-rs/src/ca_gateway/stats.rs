@@ -880,8 +880,10 @@ mod tests {
     // An in-process async `CaServer` needs the tokio reactor.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial_test::serial(epics_env)]
     async fn a_caput_to_a_stat_pv_fails_and_leaves_its_value() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use epics_base_rs::error::CaError;
         use epics_ca_rs::client::CaClient;
         use epics_ca_rs::protocol::ECA_PUTFAIL;
@@ -892,24 +894,16 @@ mod tests {
         let db = Arc::new(PvDatabase::new());
         Stats::new("gw:".into()).publish_initial(&db).await;
         let server = Arc::new(
-            CaServer::from_parts(
-                db.clone(),
-                0,
-                None,
-                epics_base_rs::server::access_security::new_acf_cell(None),
-                None,
-                None,
-            )
-            .await
-            .expect("CA server"),
+            CaServer::from_parts(db.clone(), 0, None, None, None)
+                .await
+                .expect("CA server"),
         );
-        // SAFETY: serialized on `epics_env`; no other thread reads or writes
-        // these vars meanwhile.
+        // SAFETY: the one test of its process, before the client it pins.
         unsafe {
             let port = server.udp_port();
-            std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-            std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-            std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+            own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
         }
         let serving = tokio::spawn({
             let server = server.clone();

@@ -26,6 +26,7 @@ use ad_core_rs::plugin::file_controller::{
     FileControl, FilePluginController, SettingsStore, WriterSettings,
 };
 use ad_core_rs::plugin::runtime::{NDPluginProcess, PluginAttributes, PluginPool, ProcessResult};
+use ad_core_rs::xml::{self, Content, Front, Token};
 use epics_libcom_rs::runtime::scanf::{ScanNum, sscanf};
 use parking_lot::Mutex;
 
@@ -63,6 +64,8 @@ fn nd_buffer_to_le_bytes(buf: &NDDataBuffer) -> Vec<u8> {
 #[derive(Debug, Clone)]
 pub struct XmlElement {
     pub name: String,
+    /// The written attributes, then the DTD defaults: the first named `k`
+    /// is what `xmlGetProp(k)` returns.
     pub attrs: Vec<(String, String)>,
     pub children: Vec<XmlElement>,
     /// Concatenated direct text content (trimmed).
@@ -88,176 +91,55 @@ impl std::fmt::Display for NexusTemplateError {
     }
 }
 
-/// Parse a NeXus XML template into a single root `XmlElement` tree.
-///
-/// Hand-written recursive parser — handles elements, attributes (single or
-/// double quoted), self-closing tags, text content, comments, and the
-/// `<?xml?>` prolog. No external XML crate is pulled in.
-pub fn parse_nexus_template(text: &str) -> Result<XmlElement, NexusTemplateError> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut pos = 0;
-    skip_prolog_and_ws(&chars, &mut pos);
-    let root = parse_element(&chars, &mut pos)?;
-    Ok(root)
-}
-
-fn skip_prolog_and_ws(chars: &[char], pos: &mut usize) {
-    loop {
-        while *pos < chars.len() && chars[*pos].is_whitespace() {
-            *pos += 1;
-        }
-        if chars[*pos..].starts_with(&['<', '?']) {
-            // <?xml ... ?>
-            while *pos < chars.len() && !(chars[*pos] == '?' && chars.get(*pos + 1) == Some(&'>')) {
-                *pos += 1;
+/// Parse a NeXus XML template into its root element's tree, from the bytes
+/// C `loadTemplateFile` hands `xmlReadFile(..., 0)` (NDFileNexus.cpp:829).
+pub fn parse_nexus_template(xml: impl AsRef<[u8]>) -> Result<XmlElement, NexusTemplateError> {
+    let doc =
+        xml::parse_with_text(xml.as_ref(), Front::Tree).map_err(|e| NexusTemplateError(e.0))?;
+    let mut open: Vec<XmlElement> = Vec::new();
+    for item in doc.content() {
+        let done = match item {
+            Content::Tag(Token::Open(e)) => {
+                let el = XmlElement {
+                    name: e.name().to_string(),
+                    attrs: e
+                        .attrs_and_defaults()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                    children: Vec::new(),
+                    text: String::new(),
+                };
+                if !e.self_closing() {
+                    open.push(el);
+                    continue;
+                }
+                el
             }
-            *pos += 2;
-        } else if chars[*pos..].starts_with(&['<', '!', '-', '-']) {
-            skip_comment(chars, pos);
-        } else {
-            break;
-        }
-    }
-}
-
-fn skip_comment(chars: &[char], pos: &mut usize) {
-    // assumes pos at "<!--"
-    *pos += 4;
-    while *pos < chars.len()
-        && !(chars[*pos] == '-'
-            && chars.get(*pos + 1) == Some(&'-')
-            && chars.get(*pos + 2) == Some(&'>'))
-    {
-        *pos += 1;
-    }
-    *pos += 3;
-}
-
-fn parse_element(chars: &[char], pos: &mut usize) -> Result<XmlElement, NexusTemplateError> {
-    if *pos >= chars.len() || chars[*pos] != '<' {
-        return Err(NexusTemplateError("expected element start '<'".into()));
-    }
-    *pos += 1;
-    // Element name.
-    let name = read_name(chars, pos);
-    if name.is_empty() {
-        return Err(NexusTemplateError("empty element name".into()));
-    }
-    // Attributes.
-    let mut attrs = Vec::new();
-    loop {
-        skip_ws(chars, pos);
-        if *pos >= chars.len() {
-            return Err(NexusTemplateError("unterminated tag".into()));
-        }
-        if chars[*pos] == '/' && chars.get(*pos + 1) == Some(&'>') {
-            *pos += 2;
-            return Ok(XmlElement {
-                name,
-                attrs,
-                children: Vec::new(),
-                text: String::new(),
-            });
-        }
-        if chars[*pos] == '>' {
-            *pos += 1;
-            break;
-        }
-        let attr_name = read_name(chars, pos);
-        if attr_name.is_empty() {
-            return Err(NexusTemplateError(format!(
-                "malformed attribute in tag '{}'",
-                name
-            )));
-        }
-        skip_ws(chars, pos);
-        if *pos >= chars.len() || chars[*pos] != '=' {
-            return Err(NexusTemplateError(format!(
-                "attribute '{}' missing '='",
-                attr_name
-            )));
-        }
-        *pos += 1;
-        skip_ws(chars, pos);
-        let value = read_quoted(chars, pos)?;
-        attrs.push((attr_name, value));
-    }
-    // Children + text until the matching close tag.
-    let mut children = Vec::new();
-    let mut text = String::new();
-    loop {
-        if *pos >= chars.len() {
-            return Err(NexusTemplateError(format!("unclosed element '{}'", name)));
-        }
-        if chars[*pos..].starts_with(&['<', '!', '-', '-']) {
-            skip_comment(chars, pos);
-            continue;
-        }
-        if chars[*pos] == '<' && chars.get(*pos + 1) == Some(&'/') {
-            // Close tag.
-            *pos += 2;
-            let close_name = read_name(chars, pos);
-            skip_ws(chars, pos);
-            if *pos < chars.len() && chars[*pos] == '>' {
-                *pos += 1;
+            // Trimmed as it is built: leading whitespace is never pushed,
+            // so a container's indentation allocates nothing.
+            Content::Text(text) => {
+                if let Some(el) = open.last_mut() {
+                    let text = if el.text.is_empty() {
+                        text.trim_start()
+                    } else {
+                        text
+                    };
+                    el.text.push_str(text);
+                }
+                continue;
             }
-            if close_name != name {
-                return Err(NexusTemplateError(format!(
-                    "mismatched close tag: expected '{}', got '{}'",
-                    name, close_name
-                )));
+            Content::Tag(Token::Close(_)) => {
+                let mut el = open.pop().expect("a close tag ends an open element");
+                el.text.truncate(el.text.trim_end().len());
+                el
             }
-            break;
-        }
-        if chars[*pos] == '<' {
-            children.push(parse_element(chars, pos)?);
-        } else {
-            text.push(chars[*pos]);
-            *pos += 1;
+        };
+        match open.last_mut() {
+            Some(parent) => parent.children.push(done),
+            None => return Ok(done),
         }
     }
-    Ok(XmlElement {
-        name,
-        attrs,
-        children,
-        text: text.trim().to_string(),
-    })
-}
-
-fn skip_ws(chars: &[char], pos: &mut usize) {
-    while *pos < chars.len() && chars[*pos].is_whitespace() {
-        *pos += 1;
-    }
-}
-
-fn read_name(chars: &[char], pos: &mut usize) -> String {
-    skip_ws(chars, pos);
-    let start = *pos;
-    while *pos < chars.len()
-        && !chars[*pos].is_whitespace()
-        && !matches!(chars[*pos], '=' | '>' | '/' | '<')
-    {
-        *pos += 1;
-    }
-    chars[start..*pos].iter().collect()
-}
-
-fn read_quoted(chars: &[char], pos: &mut usize) -> Result<String, NexusTemplateError> {
-    if *pos >= chars.len() || (chars[*pos] != '"' && chars[*pos] != '\'') {
-        return Err(NexusTemplateError("expected quoted attribute value".into()));
-    }
-    let quote = chars[*pos];
-    *pos += 1;
-    let start = *pos;
-    while *pos < chars.len() && chars[*pos] != quote {
-        *pos += 1;
-    }
-    if *pos >= chars.len() {
-        return Err(NexusTemplateError("unterminated attribute value".into()));
-    }
-    let value: String = chars[start..*pos].iter().collect();
-    *pos += 1;
-    Ok(value)
+    Err(NexusTemplateError("no root element".into()))
 }
 
 /// The set of NeXus base-class names recognised as group nodes
@@ -376,7 +258,7 @@ impl NexusWriter {
     /// stays. Returns whether the template parsed successfully (C++
     /// `NDFileNexusTemplateValid`).
     pub fn load_template(&mut self, xml: &str) -> bool {
-        store_template(&self.template.store(), xml)
+        store_template(&self.template.store(), xml.as_bytes())
     }
 
     /// Clear any loaded template (revert to the built-in hierarchy).
@@ -1004,7 +886,7 @@ impl NDFileWriter for NexusWriter {
 /// Parse `xml` into `store`; whether it parsed. One that does not leaves the
 /// last good template, as C sets `rootNode` only on a load that succeeds
 /// (NDFileNexus.cpp:829-847).
-fn store_template(store: &SettingsStore<Option<XmlElement>>, xml: &str) -> bool {
+fn store_template(store: &SettingsStore<Option<XmlElement>>, xml: &[u8]) -> bool {
     match parse_nexus_template(xml) {
         Ok(root) => {
             store.update(|t| *t = Some(root));
@@ -1040,7 +922,7 @@ impl NexusFileProcessor {
     /// NDFileNexus::loadTemplateFile); a file that cannot be read or parsed
     /// leaves the last good template in use.
     fn load_template(&self, full: &str) -> bool {
-        std::fs::read_to_string(full).is_ok_and(|xml| store_template(&self.template, &xml))
+        crate::xml_file::read_external(full).is_ok_and(|xml| store_template(&self.template, &xml))
     }
 }
 
@@ -1087,10 +969,11 @@ impl NDPluginProcess for NexusFileProcessor {
         &self,
         reason: usize,
         _addr: i32,
-        value: &str,
-        verdict: ad_core_rs::plugin::runtime::WriteVerdict<String>,
+        raw: &[u8],
+        verdict: ad_core_rs::plugin::runtime::WriteVerdict<Vec<u8>>,
         params: &asyn_rs::port::PortDriverBase,
-    ) -> ad_core_rs::plugin::runtime::WriteOutcome<String> {
+    ) -> ad_core_rs::plugin::runtime::WriteOutcome<Vec<u8>> {
+        let value = String::from_utf8_lossy(raw);
         use ad_core_rs::plugin::runtime::WriteVerdict;
         let verdict = match verdict {
             WriteVerdict::Refuse { keep, .. } => WriteVerdict::Refuse {
@@ -1104,7 +987,7 @@ impl NDPluginProcess for NexusFileProcessor {
         let out = ad_core_rs::plugin::runtime::WriteOutcome::from(verdict);
         let stored = |idx: Option<usize>| {
             if Some(reason) == idx {
-                return out.verdict.kept();
+                return String::from_utf8_lossy(&out.verdict.kept()).into_owned();
             }
             idx.and_then(|i| params.get_string_param(i, 0).ok())
                 .map(|b| String::from_utf8_lossy(b).into_owned())
@@ -1176,6 +1059,9 @@ impl NDPluginProcess for NexusFileProcessor {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod b39_gzip_template;
 
 #[cfg(test)]
 mod tests {
@@ -1386,6 +1272,17 @@ mod tests {
         assert_eq!(entry.children[1].text, "My Experiment");
         let data = &entry.children[0].children[0];
         assert_eq!(data.attr("type"), Some("pArray"));
+    }
+
+    #[test]
+    fn a_template_attr_falls_back_to_the_dtd_default_as_xmlgetprop() {
+        // libxml2 2.9.4 xmlGetProp returns the default as declared, its
+        // references unexpanded.
+        let xml = r#"<!DOCTYPE NXroot [<!ATTLIST data type CDATA "CONST" source CDATA "&amp;s">]><NXroot><NXentry name="entry"><data/></NXentry></NXroot>"#;
+        let root = parse_nexus_template(xml).unwrap();
+        let data = &root.children[0].children[0];
+        assert_eq!(data.attr("type"), Some("CONST"));
+        assert_eq!(data.attr("source"), Some("&#38;s"));
     }
 
     #[test]
@@ -1712,6 +1609,62 @@ mod tests {
     }
 
     #[test]
+    fn a_template_libxml_refuses_does_not_load() {
+        // xmlReadFile returns NULL on "Extra content at the end of the
+        // document" (NDFileNexus.cpp:829-831).
+        let mut writer = NexusWriter::new();
+        assert!(!writer.load_template("<NXroot/><NXroot/>"));
+        assert!(!writer.has_template());
+    }
+
+    #[test]
+    fn a_template_reads_through_cdata_and_references() {
+        let xml = r#"<NXroot><t type="CONST" v="&lt;&#65;"> <![CDATA[a<b]]> &amp; c </t><u>&#x26;</u></NXroot>"#;
+        let root = parse_nexus_template(xml).unwrap();
+        let [t, u] = &root.children[..] else {
+            panic!("{root:?}");
+        };
+        assert_eq!(t.attr("v"), Some("<A"));
+        assert_eq!(t.text, "a<b & c");
+        assert_eq!(u.text, "&");
+    }
+
+    #[test]
+    fn a_template_file_loads_in_any_encoding_libxml_reads() {
+        let xml = r#"<NXroot><NXentry name="e"/></NXroot>"#;
+        let utf16 = [0xfeff_u16]
+            .into_iter()
+            .chain(xml.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<u8>>();
+        let path = temp_path("utf16_template");
+        std::fs::write(&path, utf16).unwrap();
+        let proc = NexusFileProcessor::new();
+        let loaded = proc.load_template(path.to_str().unwrap());
+        std::fs::remove_file(&path).ok();
+        assert!(loaded);
+        assert!(proc.template.get(Option::is_some));
+    }
+
+    /// C loads the template with `xmlReadFile`, which canonicalises a name
+    /// that is not there before it opens it.
+    #[test]
+    fn a_template_name_opens_as_xml_read_file_opens_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let xml = r#"<NXroot><NXentry name="e"/></NXroot>"#;
+        for name in ["my%20b.xml", "c%zzA.xml", "my aA.xml"] {
+            std::fs::write(dir.path().join(name), xml).unwrap();
+        }
+        let root = if cfg!(windows) { "/" } else { "" };
+        let d = format!("file://{root}{}/", dir.path().display()).replace('\\', "/");
+        let proc = NexusFileProcessor::new();
+        for name in ["c%zz%41.xml", "my a%41.xml"] {
+            assert!(!proc.load_template(&format!("{d}{name}")), "{name}");
+        }
+        assert!(proc.load_template(&format!("{d}my b.xml")));
+    }
+
+    #[test]
     fn a_template_write_stores_it_without_waiting_on_a_file_write() {
         use ad_core_rs::plugin::runtime::SideParam;
         use asyn_rs::port::InterfaceMask;
@@ -1752,8 +1705,8 @@ mod tests {
             out = Some(proc.validate_octet(
                 file_idx,
                 0,
-                &path,
-                ad_core_rs::plugin::runtime::WriteVerdict::Accept(path.clone()),
+                path.as_bytes(),
+                ad_core_rs::plugin::runtime::WriteVerdict::Accept(path.clone().into_bytes()),
                 &base,
             ));
         }));
@@ -1775,8 +1728,8 @@ mod tests {
             proc.validate_octet(
                 file_idx,
                 0,
-                v,
-                ad_core_rs::plugin::runtime::WriteVerdict::Accept(v.to_owned()),
+                v.as_bytes(),
+                ad_core_rs::plugin::runtime::WriteVerdict::Accept(v.into()),
                 &base,
             )
         };

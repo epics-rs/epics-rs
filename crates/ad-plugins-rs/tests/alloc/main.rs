@@ -7,3 +7,4 @@
 static GLOBAL: alloc_count::Counting = alloc_count::Counting;
 
 mod fft_steady_frame_allocations;
+mod hdf5_steady_frame_allocations;

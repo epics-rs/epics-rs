@@ -27,7 +27,7 @@
 #![cfg(tokio_backend)]
 
 use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use c_ca_tools::{LineCollector, Reaped};
@@ -40,7 +40,7 @@ use c_ca_tools::{LineCollector, Reaped};
 /// nothing probes a port and hands the number on.
 fn start_ioc() -> (Reaped, u16) {
     let mut ioc = Reaped(
-        Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+        own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
             .args(["-S", "--port", "0", "--pv", "TST:AI:double:1.0"])
             .env("EPICS_CAS_BEACON_ADDR_LIST", "127.0.0.1:1")
             .stdout(Stdio::null())
@@ -89,7 +89,7 @@ fn run_disconnect_scenario(resolver_grace: Duration) -> (String, String) {
     let (mut ioc, port) = start_ioc();
 
     let mut mon = Reaped(
-        Command::new(env!("CARGO_BIN_EXE_camonitor-rs"))
+        own_process::command(env!("CARGO_BIN_EXE_camonitor-rs"))
             .arg("-w")
             .arg(fact_budget::FACT_BUDGET.as_secs().to_string())
             .arg("TST:AI")

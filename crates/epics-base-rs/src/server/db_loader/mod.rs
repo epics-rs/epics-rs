@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use crate::error::{CaError, CaResult, JsonLexFault};
@@ -72,41 +72,15 @@ pub fn register_record_type(name: &str, factory: RecordFactory) {
 /// in, so registering it changes nothing.
 pub(crate) fn snapshot_declared_fields(name: &str, factory: &RecordFactory) {
     use crate::server::record::FieldDeclaration;
-    let fields = factory().field_list();
-    if !fields.is_empty() {
-        declared_types()
-            .lock()
-            .expect("declared record type set mutex poisoned")
-            .insert(name.to_string());
-    }
-    crate::server::record::register_declared_fields(name, fields);
+    crate::server::record::register_declared_fields(name, factory().field_list());
 }
 
-/// Every record type whose field declarations this process can reach BY NAME
-/// through the by-name registry, as opposed to through `dbd_generated`.
-///
-/// [`record_type_field_exists`] needs to tell "this type declares no such
-/// field" apart from "this process cannot see this type's declarations at
-/// all", and the by-name registry cannot: `declared_field` answers a `dbCommon`
-/// match for a type nobody ever registered. This set is that missing bit, and
-/// [`snapshot_declared_fields`] is the one funnel every registration path —
-/// [`register_record_type`], `IocBuilder` and `IocApplication` — already goes
-/// through, so recording it there keeps a single owner.
-static DECLARED_TYPES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-
-fn declared_types() -> &'static Mutex<HashSet<String>> {
-    DECLARED_TYPES.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-/// Whether this process can see `record_type`'s declarations — C's
-/// `dbFindRecordType` succeeding: the generated table's types and every type a
-/// registration published to [`declared_types`].
+/// C's `dbFindRecordType` succeeding: `pdbbase->recordTypeList` is filled by
+/// `.dbd` load alone, base's or a contributed one, and a factory for a type no
+/// `.dbd` declared is refused by `registerRecordTypes`
+/// (`registryCommon.c:43-45`), so a registration never declares a type.
 pub(crate) fn record_type_visible(record_type: &str) -> bool {
-    crate::server::record::dbd_generated::record_fields(record_type).is_some()
-        || declared_types()
-            .lock()
-            .expect("declared record type set mutex poisoned")
-            .contains(record_type)
+    crate::server::record::record_declaration_order(record_type).is_some()
 }
 
 /// C `dbFindField` (`dbStaticLib.c:1847-1859` @`R7.0.10`), asked with a record
@@ -119,13 +93,12 @@ pub(crate) fn record_type_visible(record_type: &str) -> bool {
 /// (`dbLexRoutines.c:1159-1165`) — so a type the port cannot resolve has no C
 /// behaviour to match here, and [`create_record`] is what rejects it later.
 ///
-/// Three populations answer `true`, and they are C's three:
+/// Two populations answer `true`, and they are C's two:
 ///
-/// - the field table, which for a vendored type already folds in `dbCommon`;
-/// - the `DBF_NOACCESS` names the generator drops from that table but keeps in
-///   `record_noaccess_fields` / `DB_COMMON_NOACCESS` — C keeps them in
-///   `papFldDes`, so `dbFindField` FINDS them and it is `dbPutString` that
-///   then refuses the write ([`is_declared_no_access`] is that half);
+/// - `papFldDes`, the declaration-order table: `dbCommon` spliced in and the
+///   `DBF_NOACCESS` internals kept, so `dbFindField` FINDS those and it is
+///   `dbPutString` that then refuses the write ([`is_declared_no_access`] is
+///   that half);
 /// - `RTYP` and `VERS`, which are not fields at all. `dbFindField` falls back
 ///   to `dbGetRecordAttribute` (`dbStaticLib.c:1852-1853`) and `dbReadCOM`
 ///   installs exactly those two on every record type
@@ -133,25 +106,10 @@ pub(crate) fn record_type_visible(record_type: &str) -> bool {
 ///
 /// The comparison is case-SENSITIVE: `dbFindFieldPart` binary-searches
 /// `papsortFldName` with `strncmp` (`dbStaticLib.c:1822-1824`), so
-/// `field(calc,"1")` on a calc record is NOT the `CALC` field. Asking
-/// `declared_field` (which matches case-insensitively) and then comparing the
-/// declaration's own spelling is what makes that exact.
+/// `field(calc,"1")` on a calc record is NOT the `CALC` field.
 fn record_type_field_exists(record_type: &str, field: &str) -> Option<bool> {
-    use crate::server::record::dbd_generated;
-
-    if !record_type_visible(record_type) {
-        return None;
-    }
-    if crate::server::record::declared_field(record_type, field).is_some_and(|d| d.name == field) {
-        return Some(true);
-    }
-    let listed = |names: &[&str]| names.contains(&field);
-    if dbd_generated::record_noaccess_fields(record_type).is_some_and(listed)
-        || listed(dbd_generated::DB_COMMON_NOACCESS)
-    {
-        return Some(true);
-    }
-    Some(matches!(field, "RTYP" | "VERS"))
+    let declared = crate::server::record::record_declaration_order(record_type)?;
+    Some(declared.contains(&field) || matches!(field, "RTYP" | "VERS"))
 }
 
 /// C's `dbFieldConfusionMap` (`dbLexRoutines.c:1220-1228` @`R7.0.10`): pairs of
@@ -555,9 +513,15 @@ pub(crate) fn menu_value_refusal(
     record_type: &str,
     record_name: &str,
     field: &str,
-    value: &str,
+    value: impl AsRef<[u8]>,
 ) -> Option<MenuRefusal> {
     use crate::server::record::declared_field;
+
+    // The bytes C copies, which the strLen test measures; the other tests
+    // read ASCII, which a lossy decode keeps.
+    let bytes = value.as_ref();
+    let text = String::from_utf8_lossy(bytes);
+    let value = &*text;
 
     // `None` for a field the generated table leaves out, which is how most
     // `DBF_NOACCESS` declarations (`ai.PBRK`) are carried.
@@ -614,7 +578,7 @@ pub(crate) fn menu_value_refusal(
     // `postfix()` (`dbStaticLib.c:2589`): the field keeps what it held.
     if desc.declared_dbf == DbfCode::String
         && desc.size > 0
-        && value.len() >= usize::from(desc.size)
+        && bytes.len() >= usize::from(desc.size)
     {
         return Some(MenuRefusal {
             notice: None,
@@ -1105,10 +1069,17 @@ pub struct DbFieldDef {
 impl DbFieldDef {
     /// A field with no source behind it — a record built programmatically
     /// or by a test, where C has no line either.
+    ///
+    /// The value ends at its first NUL: `dbPutString` takes a C string, so
+    /// its strLen test and its copy both stop there (`dbStaticLib.c:2589-2592`).
     pub fn new(name: impl Into<String>, value: impl Into<PvString>) -> Self {
+        let mut value = value.into().into_bytes();
+        if let Some(nul) = memchr::memchr(0, &value) {
+            value.truncate(nul);
+        }
         Self {
             name: name.into(),
-            value: value.into(),
+            value: PvString::from_bytes(value),
             line: 0,
         }
     }
@@ -2588,9 +2559,8 @@ fn parse_db_items(chars: &mut Feed, items: &mut DbItems) -> CaResult<()> {
                 // the record it lands on — see [`field_name_refusal`].
                 let field_line = line as u32;
                 def.fields.push(DbFieldDef {
-                    name: field_name,
-                    value: field_value,
                     line: field_line,
+                    ..DbFieldDef::new(field_name, field_value)
                 });
             }
         }
@@ -3600,9 +3570,10 @@ fn create_record_raw(record_type: &str) -> CaResult<Box<dyn Record>> {
 
 /// The error a record type reaches when no arm above claims it.
 ///
-/// Two populations land here and they are not the same mistake. A type
-/// `epics-base-rs` vendors a `.dbd` for — so `record_fields` knows its shape —
-/// but does not construct is **module-owned**: `dbd/stdRecords.dbd`, vendored
+/// Two populations land here and they are not the same mistake. A type a
+/// `.dbd` declares — base's vendored ones or a contributed one, so
+/// `record_fields` knows its shape — but base does not construct is
+/// **module-owned**: `dbd/stdRecords.dbd`, vendored
 /// byte-identical from C, is the manifest of what an EPICS Base IOC links, and
 /// `aCalcout`/`asyn`/`busy`/`sCalcout`/`sseq`/`swait`/`transform` are not in
 /// it. They belong to calc, asyn and busy, and base's default registry no
@@ -3610,7 +3581,7 @@ fn create_record_raw(record_type: &str) -> CaResult<Box<dyn Record>> {
 /// [`register_record_type`] (or `IocBuilder`/`IocApplication`'s method of the
 /// same name). Anything else is simply not a record type the port knows.
 fn unregistered_record_type(record_type: &str) -> CaError {
-    let message = if crate::server::record::dbd_generated::record_fields(record_type).is_some() {
+    let message = if crate::server::record::record_fields(record_type).is_some() {
         format!(
             "record type '{record_type}' is not an EPICS Base record type \
              (it is not in stdRecords.dbd) and is not registered; register it \
@@ -3736,19 +3707,25 @@ pub(crate) fn check_link_types(
 /// `cvt_dbaddr.types` so they can be SERVED; rows whose `extra(...)` names a
 /// plain scalar (`BKPT`, `TIME`) are carried for their width and stay
 /// unservable. Everything else is dropped from the table and survives only as a
-/// name, in `record_noaccess_fields` / `DB_COMMON_NOACCESS`. The union of table
-/// and names is the declaration, so both are asked.
+/// name in the declaration order, base's or a contributed `.dbd`'s, so a
+/// declared name with no row is one.
 fn is_declared_no_access(
     record_type: &str,
     field: &str,
     spec: Option<&'static crate::server::record::FieldDesc>,
 ) -> bool {
-    if spec.is_some_and(|f| f.no_access()) {
-        return true;
+    use crate::server::record::dbd_generated::{DB_COMMON_FIELDS, DB_COMMON_NOACCESS};
+    use crate::server::record::{FieldDesc, record_declaration_order, record_fields};
+
+    if let Some(desc) = spec {
+        return desc.no_access();
     }
     let named = |list: &[&str]| list.iter().any(|f| f.eq_ignore_ascii_case(field));
-    crate::server::record::dbd_generated::record_noaccess_fields(record_type).is_some_and(named)
-        || named(crate::server::record::dbd_generated::DB_COMMON_NOACCESS)
+    let has_row = |rows: &[FieldDesc]| rows.iter().any(|d| d.name.eq_ignore_ascii_case(field));
+    named(DB_COMMON_NOACCESS)
+        || record_declaration_order(record_type).is_some_and(named)
+            && !record_fields(record_type).is_some_and(has_row)
+            && !has_row(DB_COMMON_FIELDS)
 }
 
 /// The value C's `.db` loader stores for `value` on a numeric `field`, or
@@ -3894,7 +3871,7 @@ pub(crate) fn apply_fields_one_at_a_time<T: LoadTarget + ?Sized>(
             &record_type,
             record_name,
             &f.name.to_uppercase(),
-            &f.value.as_str_lossy(),
+            f.value.as_bytes(),
         ) {
             refused(
                 f,
@@ -4946,34 +4923,6 @@ record(ai, "T") { field(LINR, "typeJdegC") }
         let mut other = vec![DbFieldDef::new("LINR", PvString::from("alpha"))];
         resolve_linr_breaktable_names("bo", &mut other, &reg);
         assert_eq!(other[0].value, "alpha");
-    }
-
-    #[test]
-    fn test_sub_record_register_and_call() {
-        use crate::server::record::{Record, RecordInstance, Subroutine, SubroutineFn};
-        use crate::server::records::sub_record::SubRecord;
-        use std::sync::Arc;
-
-        let mut rec = SubRecord::default();
-        rec.put_field("SNAM", EpicsValue::String("double_val".into()))
-            .unwrap();
-        rec.put_field("VAL", EpicsValue::Double(5.0)).unwrap();
-
-        let mut instance = RecordInstance::new("TEST_SUB", rec);
-        let sub_fn: SubroutineFn = Box::new(|record: &mut dyn Record| {
-            if let Some(EpicsValue::Double(v)) = record.get_field("VAL") {
-                record.put_field("VAL", EpicsValue::Double(v * 2.0))?;
-            }
-            Ok(0)
-        });
-        instance.subroutine = Some(Arc::new(Subroutine::Plain(sub_fn)));
-
-        instance.process_local().unwrap();
-
-        match instance.record.get_field("VAL") {
-            Some(EpicsValue::Double(v)) => assert!((v - 10.0).abs() < 1e-10),
-            other => panic!("expected Double(10.0), got {:?}", other),
-        }
     }
 
     #[test]
@@ -6114,6 +6063,9 @@ record(ai, "REC") {
     /// than a C IOC for the same `.dbd`.
     #[test]
     fn a_menu_declaration_keeps_its_choices_in_declaration_order() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let src = r#"
 menu(menuScan) {
 	choice(menuScanPassive,"Passive")
@@ -6634,6 +6586,9 @@ mod menu_refusal_tests {
     /// none).
     #[test]
     fn a_dtyp_is_judged_by_the_device_menu() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let no_such = |rt: &str, rec: &str, value: &str| {
             Some(format!(
                 "{ERL_ERROR}: Can't set '{rec}.DTYP' to '{value}' no such device support \

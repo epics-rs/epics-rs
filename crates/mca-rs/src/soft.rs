@@ -19,9 +19,20 @@ use epics_base_rs::server::database::DeviceDoneSource;
 use epics_base_rs::server::device_support::{
     DeviceInitOutcome, DeviceReadOutcome, DeviceSupport, ReadStart,
 };
-use epics_base_rs::server::record::Record;
+use epics_base_rs::server::record::{DbLinkType, DevSup, Dset, Record};
 
 use crate::record::{McaCommand, McaDset, McaRecord, McaStatus, Nack};
+
+/// The row every registration of [`SoftMca`] passes. The device menu keeps
+/// the first row registered for a choice and finds a device object by its
+/// row's address, so a second copy of this line would leave `SoftMca`
+/// serving nothing.
+pub static DEV_MCA_SOFT: DevSup = DevSup {
+    name: "devMCA_soft",
+    choice: "Soft Channel",
+    link_type: DbLinkType::Constant,
+    dset: Dset::new(6, &[2, 4, 5], false),
+};
 
 /// `device(mca, CONSTANT, devMCA_soft, "Soft Channel")`.
 #[derive(Debug, Default)]

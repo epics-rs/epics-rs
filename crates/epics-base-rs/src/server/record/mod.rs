@@ -3,6 +3,7 @@ pub mod bpt_generated;
 mod common_fields;
 mod constant_link;
 mod contributed_dbd;
+mod cycle;
 pub mod dbd_generated;
 mod declared_field_registry;
 mod device_menu_registry;
@@ -10,9 +11,13 @@ mod dsets;
 mod link;
 mod menu_choices;
 pub mod menu_scan;
+pub(crate) mod monitor;
 mod pini;
 mod prefetch;
+pub mod store;
 pub(crate) use prefetch::{Hint, prefetch_span, prefetch_val};
+#[cfg(test)]
+pub(crate) mod cycle_posts;
 mod process_passive;
 pub(crate) mod record_instance;
 mod record_trait;
@@ -32,6 +37,7 @@ pub use contributed_dbd::{ContributedDbd, register_contributed_dbd};
 pub(crate) use contributed_dbd::{
     menus, record_declaration_order, record_fields, record_no_prompt, record_types,
 };
+pub use cycle::{Cycle, ProcessOwner};
 pub use declared_field_registry::{
     declared_field, declared_field_table, declared_fields, register_declared_fields,
 };
@@ -44,6 +50,7 @@ pub(crate) use device_menu_registry::{
     has_contributed_device_menu, has_device_object, has_no_device_support, init_dev_sup,
     load_dbd_device, merged_device_menu, served_choice,
 };
+pub use epics_macros_rs::{RecordFields, record_impl};
 pub use link::{
     CaLink, CalcArg, CalcLink, CalcVal, ConstLoadError, ConstantLink, DbLink, DbLinkType,
     ExternalForward, ExternalRef, ForwardSlot, HwLink, HwLinkKind, JlinkValue, JsonLinkParse,
@@ -68,6 +75,7 @@ pub use menu_choices::{
 };
 pub(crate) use menu_choices::{cvt_st_e, cvt_st_e_input};
 pub use menu_scan::{MenuScan, SCAN_1ST_PERIODIC, menu_scan};
+pub use monitor::Monitor;
 pub use pini::PiniMode;
 pub use record_instance::{
     AlarmAck, AmbientWriteOriginScope, DeferredNotify, DeferredNotifyPut, FieldIx, NotifyWaitSet,
@@ -81,19 +89,18 @@ pub(crate) use record_instance::{
 pub use record_trait::{
     AfterGate, AnalogAlarmInput, ArrayMonitorPost, Asl, Base, CommonFieldPutResult,
     ConstantInitLink, ContextSubroutineFn, CycleCell, CycleHooks, CycleList, CycleMarks,
-    CyclePostMask, CycleRead, CycleValue, DeadbandCells, DeclaredFields, DeclaredStore,
-    DelayedCallback, DelayedCallbackOutcome, DolStatus, EPICS_TIME_EVENT_DEVICE_TIME, EnumSlots,
-    FORCE_GENERAL, FieldDeclaration, FieldDesc, FieldMetadataOverride, FieldSlot, InputFetchPolicy,
-    InputLinkRequest, LinkRead, LinkReadAs, MonitorDeadbandCells, MonitorValueClasses,
-    MonitorValueGate, OutTarget, OutView, OwnFrame, OwnRecord, Pact, PostName, PostStage,
-    PostTable, PostedValue, ProcessAction, ProcessActions, ProcessContext, ProcessOutcome,
-    ProcessSnapshot, ProcessStatusRule, RawSoftEntry, Record, RecordProcessResult,
-    ResolvedInputLinks, ReturnPact, SecondaryTake, SeedGuard, SharedAfterWork, SimmCells, SlotMut,
-    SlotRef, SoftStatus, Special, StampPoint, Subroutine, SubroutineFn, ValuePostGate, ValueView,
+    CyclePostMask, CycleRead, CycleValue, DeclaredFields, DeclaredStore, DelayedCallback,
+    DelayedCallbackOutcome, DolStatus, EPICS_TIME_EVENT_DEVICE_TIME, EnumSlots, FORCE_GENERAL,
+    FieldDeclaration, FieldDesc, FieldMetadataOverride, FieldSlot, InputFetchPolicy,
+    InputLinkRequest, LinkRead, LinkReadAs, OutTarget, OutView, OwnFrame, OwnRecord, Pact,
+    PostName, PostStage, PostTable, PostedValue, ProcessAction, ProcessActions, ProcessContext,
+    ProcessOutcome, ProcessSnapshot, ProcessStatusRule, RawReadback, RawSoftEntry, Record,
+    RecordProcessResult, ResolvedInputLinks, ReturnPact, SeedGuard, SharedAfterWork, SimmCells,
+    SlotMut, SlotRef, SoftStatus, Special, StampPoint, Subroutine, SubroutineFn, ValueView,
     arg_letter_offset, arg_link_field, calc_class_link_backed_metadata_field, coerce_put_value,
     covers_every_slot, dbput_coerce_value, declared_field_ix, declared_post_table, declared_set,
-    field_at, input_link_slots_of, link_value_in_field_shape, monitor_deadband_classes,
-    put_field_internal_default, put_value_in_field_shape, seed_input_links, uniform_post_table,
+    field_at, input_link_slots_of, link_value_in_field_shape, put_field_internal_default,
+    put_value_in_field_shape, seed_input_links, uniform_post_table,
 };
 pub(crate) use record_trait::{InitGetFailure, InitRead};
 pub(crate) use record_trait::{
@@ -102,3 +109,4 @@ pub(crate) use record_trait::{
 };
 pub use scan::{ScanList, ScanType, SimModeScan};
 pub use sparse_text::{AlarmText, SparseText};
+pub use store::RecordFields;

@@ -22,17 +22,13 @@ use epics_macros_rs::EpicsRecord;
 #[derive(EpicsRecord)]
 #[record(type = "bi", crate_path = "epics_base_rs")]
 pub struct BiRecord {
-    #[field(type = "Enum")]
     pub val: u16,
-
-    #[field(type = "String")]
     pub znam: String,
-
-    #[field(type = "String")]
     pub onam: String,
-
-    #[field(type = "Short", read_only)]
     pub zsv: i16,
+
+    #[field(read_only)]
+    pub mlst: u16,
 }
 ```
 
@@ -51,42 +47,44 @@ pub struct BiRecord {
 | `link_read_as(LINK = Variant, ...)` | No | each named link's `LinkReadAs` (C `dbGetLink`'s `dbrType`), emitted as `input_link_request`; `Native` for the rest |
 | `soft_input_read_as = Variant` | No | one `LinkReadAs` for INP under every soft DTYP, emitted as `soft_input_request` |
 | `take_cycle_posted_fields = some_fn` | No | a `fn(&mut Self) -> CycleMarks` for what the record's C `monitor()` posts, taken every cycle |
-| `fields_posted_only_when_marked = SOME_CONST` | No | the `&'static [&'static str]` posted only when that function marks them |
-| `process_posted_fields = SOME_STATIC` | No | the closed `[FieldIx; N]` set C `process()` + `monitor()` post (e.g. a `declared_set`) |
 | `process_status = SOME_CONST` | No | the record's `ProcessStatusRule`, emitted as `process_status_rule` |
 | `spill(FIELD, ...)` | No | the declared fields the struct keeps no member for, stored by the framework; with it, a declared field neither a `#[field]` nor named here does not compile (`spill()` when there are none) |
-| `no_value_monitor` | No | the process cycle posts no VAL monitor (`fanout`, `seq`) |
+| `monitor = some_fn` | No | a `fn(&mut Self, &mut Monitor<'_>)` for the record's C `monitor()`; without it VAL is deadbanded against MDEL/ADEL |
 | `dset_owns_udf_on_computed` | No | the dset, not the framework, rederives UDF on a computed read |
 | `seeds_trackers` | No | seed MLST/ALST/LALM from VAL after a dset init that did not fail (`longin`, `int64in`) |
 
-Each of the four function-valued attributes takes a free function rather than
+Each of the five function-valued attributes takes a free function rather than
 an inherent method, so the derive never has to assume a method exists.
 
 ### Field: `#[field(...)]`
 
 | Attribute | Required | Description |
 |-----------|----------|-------------|
-| `type = "..."` | Yes | DBR field type (see table below) |
 | `read_only` | No | a `SPC_NOMOD` member: `put_field` stores it and only `slot_ref` maps it; the database's NOMOD gate refuses a client put |
-| `menu_choices = SOME_CONST` | No | the choice strings of a `DBR_ENUM` menu field, emitted as `menu_field_choices` |
-| `link` | No | a `DBF_INLINK`/`OUTLINK`/`FWDLINK` field; requires `type = "PvStr"`; lent through `link_text_ref` |
 
-## Supported Field Types
+## Member Types
 
-| DBR Type | Rust Type | EpicsValue Variant |
-|----------|-----------|-------------------|
-| `"Double"` | `f64` | `EpicsValue::Double` |
-| `"Float"` | `f32` | `EpicsValue::Float` |
-| `"Long"` | `i32` | `EpicsValue::Long` |
-| `"Short"` | `i16` | `EpicsValue::Short` |
-| `"Char"` | `u8` | `EpicsValue::Char` |
-| `"Int64"` | `i64` | `EpicsValue::Int64` |
-| `"UShort"` | `u16` | `EpicsValue::UShort` |
-| `"Enum"` | `u16` | `EpicsValue::Enum` |
-| `"String"` | `String` | `EpicsValue::String` |
-| `"PvStr"` | `PvString` | `EpicsValue::String`, without the `String` round trip |
+Every member that is not `#[state]` is the `.dbd` field of its upper-cased
+name, and that field's `DBF_*` decides how it is held
+(`server::record::store`):
 
-`Enum` and `UShort` fields also accept `Long` and `Short` values on put (cast to u16).
+| `.dbd` type | Rust type | EpicsValue Variant |
+|-------------|-----------|-------------------|
+| `DBF_DOUBLE` | `f64` | `EpicsValue::Double` |
+| `DBF_FLOAT` | `f32` | `EpicsValue::Float` |
+| `DBF_LONG` | `i32` | `EpicsValue::Long` |
+| `DBF_INT64` | `i64` | `EpicsValue::Int64` |
+| `DBF_SHORT` | `i16` | `EpicsValue::Short` |
+| `DBF_CHAR` | `u8` | `EpicsValue::Char` |
+| `DBF_USHORT` | `u16` | `EpicsValue::UShort` |
+| `DBF_ENUM` | `u16` | `EpicsValue::Enum` |
+| `DBF_MENU` | `i16` | `EpicsValue::Short`, served as `DBR_ENUM` with the `.dbd`'s `menu()` choices |
+| `DBF_STRING` | `PvString`, or `String` (stored lossily) | `EpicsValue::String` |
+| `DBF_INLINK`/`OUTLINK`/`FWDLINK` | `PvString` | `EpicsValue::String`; the text is lent through `link_text_ref` |
+
+`DBF_ENUM` and `DBF_USHORT` members also accept `Long` and `Short` values on
+put (cast to u16). Any other pairing, or a member the `.dbd` does not declare,
+does not compile.
 
 ## Generated Code
 
@@ -95,19 +93,16 @@ The macro generates a `Record` trait implementation with:
 - **`record_type()`** — returns the type string from `#[record(type = "...")]`
 - **`get_field(name)`** — match-based getter converting struct fields to `EpicsValue`
 - **`put_field(name, value)`** — match-based setter with type checking, calling `validate_put()` and `on_put()` hooks
-- one method per optional `#[record(...)]` attribute above,
-  `menu_field_choices` for the fields that named choices, and `link_text_ref`
-  for the `link` fields
-- `slot_ref`/`slot_mut` for every `Double`, `Float`, `Long`, `Int64`, `Enum`,
-  `UShort` or `PvStr` member that is not a menu or link field, at
-  `dbd_generated::slots::<type>::<FIELD>`; `simm_cells`, `seq_group_cells` and
-  `cycle_cell`/`put_cycle_cell` when the struct carries those members
+- one method per optional `#[record(...)]` attribute above, and
+  `link_text_ref` for the link members
+- `slot_ref`/`slot_mut` for every `DBF_DOUBLE`, `FLOAT`, `LONG`, `INT64`,
+  `ENUM` or `USHORT` member and every `PvString` `DBF_STRING` one, at
+  `dbd_generated::slots::<type>::<FIELD>`; `declared_store` with `spill()`;
+  `simm_cells`, `seq_group_cells` and `cycle_cell`/`put_cycle_cell` when the
+  struct carries those members
 
-A struct with such a member therefore needs a record type whose `.dbd`
-`epics-base-rs` vendors, and a member that `.dbd` does not declare does not
-compile; a record type defined elsewhere implements `Record` by hand. A member
-named after a scan-cycle cell (`MDEL`, `ADEL`, `MLST`, `ALST`, `HYST`, `LALM`,
-`AFTC`, `AFVL`, a numeric `VAL`/`OVAL`) must be numeric.
+A derived struct therefore needs a record type whose `.dbd` `epics-base-rs`
+vendors; a record type defined elsewhere implements `Record` by hand.
 
 The field *declaration* is not generated. A record type's fields, their DBF
 types, menus and `special(SPC_NOMOD)` come from its `.dbd`: for a base record

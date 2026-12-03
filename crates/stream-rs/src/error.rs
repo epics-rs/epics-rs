@@ -101,7 +101,7 @@ static PROCESS_CAPTURE_OWNER: Mutex<()> = Mutex::new(());
 /// The stderr output of all threads, the bus's and the timers' included,
 /// for a test to compare; [`capture_process_stderr`] makes it. Any
 /// thread of the process writes into it, a test's that holds none
-/// included, so it is made only under nextest's process-per-test mode.
+/// included, so it is made only in a test's process of its own.
 pub struct ProcessCapture {
     _owner: parking_lot::MutexGuard<'static, ()>,
 }
@@ -111,13 +111,13 @@ pub struct ProcessCapture {
 ///
 /// # Panics
 ///
-/// Outside `NEXTEST_EXECUTION_MODE=process-per-test`, where another
-/// test's threads would write into the capture.
+/// Outside the process `own_process::rerun_with_env` starts for one test
+/// (`OWN_PROCESS_TEST` set), where another test's threads would write
+/// into the capture.
 pub fn capture_process_stderr() -> ProcessCapture {
-    assert_eq!(
-        std::env::var("NEXTEST_EXECUTION_MODE").as_deref(),
-        Ok("process-per-test"),
-        "capture_process_stderr needs a process per test: run under cargo nextest"
+    assert!(
+        std::env::var_os("OWN_PROCESS_TEST").is_some(),
+        "capture_process_stderr needs a process of its own: call own_process::rerun_with_env first"
     );
     let owner = PROCESS_CAPTURE_OWNER.lock();
     *PROCESS_CAPTURE.lock() = Some(Vec::new());
@@ -414,6 +414,9 @@ mod tests {
 
     #[test]
     fn a_process_capture_takes_a_spawned_threads_lines() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let _switches = TEST_SWITCHES.lock();
         set_stream_debug_colored(false);
         set_stream_msg_time_stamped(0);

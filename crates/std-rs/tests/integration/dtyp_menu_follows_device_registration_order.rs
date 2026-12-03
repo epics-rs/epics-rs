@@ -19,7 +19,13 @@ const AI: &str = include_str!("../oracle/oracleIoc_dbDumpDevice_ai.txt");
 const STRINGIN: &str = include_str!("../oracle/oracleIoc_dbDumpDevice_stringin.txt");
 
 /// The pin IOC's order: std's record types, then asyn's devices, then std's.
-fn pin_ioc_builder() -> IocBuilder {
+/// The menus are the process's, appended to by every test of it: `None` in
+/// the parent, whose test returns, and the builder in the process of its own
+/// the test runs again in.
+fn pin_ioc_builder() -> Option<IocBuilder> {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return None;
+    }
     let mut builder = IocBuilder::new();
     for (name, factory) in std_rs::std_record_factories() {
         builder = builder.register_record_type(name, move || factory());
@@ -28,7 +34,7 @@ fn pin_ioc_builder() -> IocBuilder {
     for (record_type, devsup, factory) in std_rs::std_device_supports() {
         builder = builder.register_device_support(record_type, devsup, factory);
     }
-    builder
+    Some(builder)
 }
 
 // RTEMS-EXEC-MODEL-ALLOW(2): checked, not waived — both ran and passed on the
@@ -56,15 +62,20 @@ fn dump(record_type: &str) -> String {
 
 #[test]
 fn device_dump_lists_std_after_asyn_as_oracle_ioc_dbd() {
-    let _builder = pin_ioc_builder();
+    let Some(_builder) = pin_ioc_builder() else {
+        return;
+    };
     assert_eq!(masked(&dump("ai")), masked(AI));
     assert_eq!(masked(&dump("stringin")), masked(STRINGIN));
 }
 
 #[tokio::test]
 async fn dtyp_index_of_each_choice_is_its_oracle_ioc_position() {
+    let Some(builder) = pin_ioc_builder() else {
+        return;
+    };
     let db_content = "record(ai, \"AI\") {}\nrecord(stringin, \"SI\") {}\n";
-    let (db, _) = pin_ioc_builder()
+    let (db, _) = builder
         .db_string(db_content, &HashMap::new())
         .unwrap()
         .build()

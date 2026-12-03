@@ -226,10 +226,6 @@ static ERRLOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// so the first case prints them, for each case.
 static DRV_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// One case at a time: the bus, the output and the debug level are the
-/// process's.
-static RUN: Mutex<()> = Mutex::new(());
-
 /// dbgf's value: a long in decimal and hex, a double `%.12g`, a string in
 /// quotes; an array as run-epics.sh keeps it, "[NORD] a b".
 fn dbgf(v: Option<EpicsValue>) -> String {
@@ -550,12 +546,12 @@ fn fixed_lines(name: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 
-/// Wait until `out` holds `n` kept lines, or the time is up.
+/// Wait until `out` holds `n` kept lines, or the fact budget is spent.
 fn wait_lines(n: usize) -> Vec<String> {
     let start = Instant::now();
     loop {
         let lines = kept(&out());
-        if lines.len() >= n || start.elapsed() > Duration::from_secs(5) {
+        if lines.len() >= n || start.elapsed() > fact_budget::FACT_BUDGET {
             return lines;
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -576,9 +572,8 @@ async fn run_case(name: &str) {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         common::setup();
-        // SAFETY: under nextest, the repo's runner, each test runs in its own
-        // process, and this is set before any of its threads reads it.
-        unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", oracle_dir()) };
+        // SAFETY: set before any of the case's threads reads it.
+        unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", oracle_dir()) };
         // C's stderr is the rig's file, not a terminal
         stream_rs::error::set_stream_debug_colored(false);
         STDERR.get_or_init(|| Box::leak(Box::new(stream_rs::error::capture_process_stderr())));
@@ -829,7 +824,9 @@ async fn shell(db: &Arc<PvDatabase>, line: &str) -> Vec<u8> {
         }
         shell.execute_line(line).unwrap()
     });
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while !thread.is_finished() {
+        assert!(Instant::now() < deadline, "the command never returned");
         epics_base_rs::runtime::task::sleep(Duration::from_millis(10)).await;
     }
     thread.join().unwrap();
@@ -885,7 +882,9 @@ macro_rules! cases {
     ($($name:ident),* $(,)?) => {$(
         #[test]
         fn $name() {
-            let _run = RUN.lock();
+            if common::ran_in_own_process() {
+                return;
+            }
             epics_base_rs::runtime::task::test_block_on(run_case(stringify!($name)));
         }
     )*};
@@ -1020,7 +1019,6 @@ cases!(
 /// (oracle/epics/help.out): C registers them with no usage text.
 #[test]
 fn help_matches_c() {
-    let _run = RUN.lock();
     epics_base_rs::runtime::task::test_block_on(async {
         let db = Arc::new(PvDatabase::new());
         let got = shell(&db, "help streamReload streamReportRecord streamSetLogfile").await;
@@ -1061,7 +1059,6 @@ fn set_logfile() {
         assert!(err.lines().any(|line| line == want), "{err}");
         return;
     };
-    let _run = RUN.lock();
     epics_base_rs::runtime::task::test_block_on(async {
         let db = Arc::new(PvDatabase::new());
         let dir = PathBuf::from(dir);

@@ -11,7 +11,7 @@
 #![cfg(tokio_backend)]
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const DB: &str = r#"
 record(calc, "SC:PER") { field(SCAN, ".1 second") field(CALC, "VAL+1") }
@@ -32,7 +32,7 @@ fn db_file(dir: &tempfile::TempDir) -> String {
 /// Every `dbgf` value `softioc-rs` printed, in order, given `args` and
 /// `stdin`.
 fn values(args: &[&str], stdin: &str) -> Vec<f64> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let mut child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .args(args)
         .env("EPICS_CA_SERVER_PORT", "0")
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")

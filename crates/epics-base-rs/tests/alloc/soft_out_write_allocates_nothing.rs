@@ -43,6 +43,9 @@ async fn out_writes_allocate_nothing(db_text: &str, counter: &str) {
 
 #[epics_macros_rs::epics_test]
 async fn ao_out_write_allocates_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     out_writes_allocate_nothing(
         r#"
 record(calc, "TICK") { field(SCAN, ".1 second") field(CALC, "VAL+1") }
@@ -56,6 +59,9 @@ record(ao, "DST") {}
 
 #[epics_macros_rs::epics_test]
 async fn stringout_out_write_allocates_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     out_writes_allocate_nothing(
         r#"
 record(calc, "TICK") { field(SCAN, ".1 second") field(CALC, "VAL+1") }

@@ -19,7 +19,6 @@ use epics_bridge_rs::pvalink::install_pvalink_resolver;
 use epics_pva_rs::server::PvDatabaseSource;
 use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
 use fact_budget::FACT_BUDGET;
-use serial_test::serial;
 
 const TARGETS: &str = r#"
 record(calc, "T:A") { field(CALC, "VAL+1") }
@@ -87,8 +86,13 @@ async fn connect(local: &PvDatabase, remote: &PvDatabase, rec: &str, target: &st
 }
 
 #[test]
-#[serial(epics_env)]
 fn a_connected_pva_forward_allocates_nothing_on_the_processing_thread() {
+    if own_process::rerun_with_env(&[
+        ("EPICS_PVA_ADDR_LIST", Some("")),
+        ("EPICS_PVA_AUTO_ADDR_LIST", Some("NO")),
+    ]) {
+        return;
+    }
     // The target IOC runs on its own runtime, off the counted thread.
     let server_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -104,13 +108,10 @@ fn a_connected_pva_forward_allocates_nothing_on_the_processing_thread() {
         .expect("target PVA server starts");
         (remote, server)
     });
-    // SAFETY: every test of this binary that sets the PVA env is
-    // `#[serial(epics_env)]`; before the PVA client exists, and the server's
-    // threads read the environment only through `std::env`.
+    // SAFETY: the one test of its process, before the PVA client exists; the
+    // server's threads read the environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_PVA_NAME_SERVERS", server.tcp_addr().to_string());
-        std::env::set_var("EPICS_PVA_ADDR_LIST", "");
-        std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_PVA_NAME_SERVERS", server.tcp_addr().to_string());
     }
 
     let rt = tokio::runtime::Builder::new_current_thread()

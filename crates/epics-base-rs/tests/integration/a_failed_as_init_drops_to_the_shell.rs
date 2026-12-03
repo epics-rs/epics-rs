@@ -28,6 +28,9 @@ use epics_base_rs::server::ioc_app::{IocApplication, IocInitDecision, RunOutcome
 /// returns, which is not a thing a test can outlive.
 #[epics_macros_rs::epics_test]
 async fn a_failed_as_init_reaches_the_shell_and_serves_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let served = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&served);
     // Nothing is served by a build that never started either; this hook
@@ -41,7 +44,7 @@ async fn a_failed_as_init_reaches_the_shell_and_serves_nothing() {
         // `iocBuild_2`'s `asInit()` is what fails on it.
         .startup_line(r#"asSetFilename("/no/such/directory/nope.acf")"#)
         .before_ioc_init(|| IocInitDecision::run(true))
-        .register_after_init_database(move |_db, _acf| async move {
+        .register_after_init_database(move |_db| async move {
             built_flag.store(true, Ordering::SeqCst);
         })
         .run(move |_config| async move {
@@ -66,6 +69,9 @@ async fn a_failed_as_init_reaches_the_shell_and_serves_nothing() {
 /// still builds and still hands off to the protocol runner.
 #[epics_macros_rs::epics_test]
 async fn a_succeeding_as_init_still_hands_off() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let served = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&served);
 
@@ -88,6 +94,9 @@ async fn a_succeeding_as_init_still_hands_off() {
 /// build's closed signal, and the tail must not wait on it a second time.
 #[epics_macros_rs::epics_test]
 async fn a_script_s_failed_ioc_init_reaches_the_shell() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("st.cmd");
     std::fs::write(
@@ -103,7 +112,7 @@ async fn a_script_s_failed_ioc_init_reaches_the_shell() {
         .port(0)
         .startup_script(script.to_str().unwrap())
         .before_ioc_init(|| IocInitDecision::skip(true))
-        .register_after_init_database(move |_db, _acf| async move {
+        .register_after_init_database(move |_db| async move {
             flag.store(true, Ordering::SeqCst);
         })
         .run_outcome(|_config| async { Ok(()) })

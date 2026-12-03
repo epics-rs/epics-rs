@@ -9,6 +9,7 @@ use asyn_rs::runtime::config::RuntimeConfig;
 use asyn_rs::runtime::port::{PortRuntimeHandle, create_port_runtime};
 use asyn_rs::user::AsynUser;
 
+use ad_core_rs::driver::acquire_task::AcquireTask;
 use ad_core_rs::driver::{ADDriver, ADDriverBase, ImageMode};
 use ad_core_rs::ndarray_pool::DriverPool;
 use ad_core_rs::params::ADBaseParams;
@@ -19,14 +20,12 @@ use ad_core_rs::runtime as rt;
 use crate::physics::MovingDotImageConfig;
 
 use super::params::MovingDotParams;
-use super::task::{AcqCommand, AcquisitionContext, start_acquisition_task};
-use super::types::DirtyFlags;
+use super::task::{AcqCommand, start_acquisition_task};
 
 /// MovingDot area detector driver.
 pub struct MovingDotDetector {
     pub ad: ADDriverBase,
     pub dot_params: MovingDotParams,
-    dirty: Arc<parking_lot::Mutex<DirtyFlags>>,
     acq_tx: rt::CommandSender<AcqCommand>,
 }
 
@@ -37,7 +36,6 @@ impl MovingDotDetector {
         max_size_y: i32,
         max_memory: usize,
         acq_tx: rt::CommandSender<AcqCommand>,
-        dirty: Arc<parking_lot::Mutex<DirtyFlags>>,
     ) -> AsynResult<Self> {
         // maxAddr 1, ASYN_CANBLOCK=0: simDetector.cpp:1031-1036.
         let mut ad = ADDriverBase::new(
@@ -75,12 +73,9 @@ impl MovingDotDetector {
         base.set_float64_param(dot_params.beam_current, 0, 500.0)?;
         base.set_int32_param(dot_params.shutter_open, 0, 1)?;
 
-        dirty.lock().set();
-
         Ok(Self {
             ad,
             dot_params,
-            dirty,
             acq_tx,
         })
     }
@@ -106,9 +101,19 @@ impl PortDriver for MovingDotDetector {
                 .get_int32_param(acquire_idx, 0)
                 .unwrap_or(0);
             if value != 0 && acquiring == 0 {
+                self.ad.port_base.set_string_param(
+                    self.ad.params.status_message,
+                    0,
+                    "Acquiring data",
+                )?;
                 self.ad.port_base.set_int32_param(acquire_idx, 0, value)?;
                 let _ = self.acq_tx.try_send(AcqCommand::Start);
             } else if value == 0 && acquiring != 0 {
+                self.ad.port_base.set_string_param(
+                    self.ad.params.status_message,
+                    0,
+                    "Acquisition stopped",
+                )?;
                 self.ad.port_base.set_int32_param(acquire_idx, 0, value)?;
                 let _ = self.acq_tx.try_send(AcqCommand::Stop);
             } else {
@@ -118,9 +123,6 @@ impl PortDriver for MovingDotDetector {
             self.ad
                 .port_base
                 .set_int32_param(reason, user.addr, value)?;
-            if reason == self.dot_params.shutter_open {
-                self.dirty.lock().set();
-            }
             // motor_x_pos is the driver's first parameter; ADDriver::writeInt32
             // owns the ones below it (ADDriver.cpp:84-116).
             if reason < self.dot_params.motor_x_pos {
@@ -143,13 +145,6 @@ impl PortDriver for MovingDotDetector {
         let is_cp_linked = reason == self.dot_params.motor_x_pos
             || reason == self.dot_params.motor_y_pos
             || reason == self.dot_params.beam_current;
-
-        if is_cp_linked
-            || reason == self.ad.params.acquire_time
-            || reason == self.ad.params.acquire_period
-        {
-            self.dirty.lock().set();
-        }
 
         if !is_cp_linked {
             self.ad.port_base.call_param_callback(0, reason)?;
@@ -227,10 +222,7 @@ pub fn create_moving_dot_with_config(
 ) -> AsynResult<MovingDotRuntime> {
     let port_name = claim.name();
     let (acq_tx, acq_rx) = rt::command_channel(16);
-    let dirty = Arc::new(parking_lot::Mutex::new(DirtyFlags::default()));
-    dirty.lock().set();
-
-    let det = MovingDotDetector::new(port_name, size_x, size_y, max_memory, acq_tx, dirty.clone())?;
+    let det = MovingDotDetector::new(port_name, size_x, size_y, max_memory, acq_tx)?;
 
     let ad_params = det.ad.params;
     let dot_params = det.dot_params;
@@ -240,15 +232,16 @@ pub fn create_moving_dot_with_config(
 
     let shared_output = Arc::new(parking_lot::Mutex::new(array_output));
 
-    let task_handle = start_acquisition_task(AcquisitionContext {
-        acq_rx,
-        port_handle: runtime_handle.port_handle().clone(),
-        publisher: ArrayPublisher::new(shared_output.clone()),
-        dirty,
-        ad: ad_params,
+    let task_handle = start_acquisition_task(
+        AcquireTask {
+            acq_rx,
+            port_handle: runtime_handle.port_handle().clone(),
+            publisher: ArrayPublisher::new(shared_output.clone()),
+            ad: ad_params,
+            pool: pool.clone(),
+        },
         image_config,
-        pool: pool.clone(),
-    });
+    );
 
     Ok(MovingDotRuntime {
         runtime_handle,
@@ -265,14 +258,52 @@ mod tests {
     use super::*;
     use ad_core_rs::plugin::channel::NDArrayOutput;
 
+    /// simDetector's writeInt32 posts "Acquisition stopped" on a stop while
+    /// acquiring (simDetector.cpp:906-913).
+    #[test]
+    fn a_stop_while_acquiring_posts_acquisition_stopped() {
+        let (acq_tx, mut acq_rx) = rt::command_channel(1);
+        let mut det = MovingDotDetector::new("OPHYD_STOPPED", 8, 8, 1_000_000, acq_tx).unwrap();
+        let p = det.ad.params;
+        det.write_int32(&mut AsynUser::new(p.acquire), 1).unwrap();
+        assert!(matches!(acq_rx.try_recv(), Ok(AcqCommand::Start)));
+        det.write_int32(&mut AsynUser::new(p.acquire), 0).unwrap();
+        assert!(matches!(acq_rx.try_recv(), Ok(AcqCommand::Stop)));
+        assert_eq!(
+            det.ad
+                .port_base
+                .get_string_param(p.status_message, 0)
+                .unwrap(),
+            b"Acquisition stopped"
+        );
+    }
+
+    /// simDetector's writeInt32 sets only the message on a start
+    /// (simDetector.cpp:903-905); AcquireBusy follows the Acquire store and
+    /// simTask posts the Acquire status.
+    #[test]
+    fn a_start_leaves_the_status_to_the_task() {
+        let (acq_tx, mut acq_rx) = rt::command_channel(1);
+        let mut det = MovingDotDetector::new("OPHYD_STARTED", 8, 8, 1_000_000, acq_tx).unwrap();
+        let p = det.ad.params;
+        let status = det.ad.port_base.get_int32_param(p.status, 0).unwrap();
+        det.write_int32(&mut AsynUser::new(p.acquire), 1).unwrap();
+        assert!(matches!(acq_rx.try_recv(), Ok(AcqCommand::Start)));
+        let base = &det.ad.port_base;
+        assert_eq!(base.get_int32_param(p.status, 0).unwrap(), status);
+        assert_eq!(base.get_int32_param(p.acquire_busy, 0).unwrap(), 1);
+        assert_eq!(
+            base.get_string_param(p.status_message, 0).unwrap(),
+            b"Acquiring data"
+        );
+    }
+
     /// A base-class parameter reaches ADDriver::writeInt32, whose pool branch
     /// clears the PreAllocBuffers busy command (asynNDArrayDriver.cpp:686-688).
     #[test]
     fn test_write_int32_hands_a_base_param_to_ad_driver() {
         let (acq_tx, _acq_rx) = rt::command_channel(1);
-        let dirty = Arc::new(parking_lot::Mutex::new(DirtyFlags::default()));
-        let mut det =
-            MovingDotDetector::new("DOT_PREALLOC", 8, 8, 1_000_000, acq_tx, dirty).unwrap();
+        let mut det = MovingDotDetector::new("DOT_PREALLOC", 8, 8, 1_000_000, acq_tx).unwrap();
         let pre_alloc = det.ad.params.base.pool_pre_alloc;
         det.write_int32(&mut AsynUser::new(pre_alloc), 1).unwrap();
         assert_eq!(det.ad.port_base.get_int32_param(pre_alloc, 0).unwrap(), 0);

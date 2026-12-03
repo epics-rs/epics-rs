@@ -25,6 +25,9 @@ use epics_base_rs::types::EpicsValue;
 
 #[epics_macros_rs::epics_test]
 async fn a_refused_string_put_prints_its_converters_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = IocBuilder::new()
         .db_string(
             r#"

@@ -105,7 +105,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "const INP, alarm limits, runtime INP put",
-        arms: "PPPPPP",
+        arms: "OOOOOO",
         db: with_fixtures!(
             r#"record(ai, "T") { field(INP, "3.5") field(DTYP, "Soft Channel") field(FLNK, "F")
                 field(HIHI, "5") field(HHSV, "MAJOR") field(HIGH, "4") field(HSV, "MINOR")
@@ -123,7 +123,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "DB link INP, source changes between cycles",
-        arms: "DDDDP",
+        arms: "DDDDO",
         db: with_fixtures!(
             r#"record(ai, "S") { field(VAL, "1") }
                record(ai, "T") { field(INP, "S") field(DTYP, "Soft Channel") field(FLNK, "F")
@@ -140,7 +140,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "SIMM enabled and disabled across cycles",
-        arms: "PGGPGG",
+        arms: "OGGOGG",
         db: with_fixtures!(
             r#"record(ai, "SS") { field(VAL, "42") }
                record(ai, "T") { field(INP, "7") field(DTYP, "Soft Channel") field(SIOL, "SS")
@@ -158,7 +158,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "SIML and SDIS link text edited at runtime",
-        arms: "PGGPGGP",
+        arms: "OGGOGGO",
         db: with_fixtures!(
             r#"record(ai, "SM") { field(VAL, "1") }
                record(ai, "SS") { field(VAL, "42") }
@@ -228,7 +228,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "DTYP and FLNK edited at runtime",
-        arms: "PPPPPPPPP",
+        arms: "OOOOOOOOO",
         db: with_fixtures!(
             r#"record(ai, "T") { field(INP, "2") field(DTYP, "Soft Channel") field(FLNK, "F") }"#
         ),
@@ -247,7 +247,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "constant SDIS, DISA put by a client",
-        arms: "PPPPP",
+        arms: "OOOOO",
         db: with_fixtures!(
             r#"record(ai, "T") { field(INP, "5") field(SDIS, "1") field(DTYP, "Soft Channel")
                 field(FLNK, "F") field(DISS, "MAJOR") }"#
@@ -257,7 +257,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "SSCN set, SIMM toggled",
-        arms: "PGGGGPP",
+        arms: "OGGGGOO",
         db: with_fixtures!(
             r#"record(ai, "SS") { field(VAL, "42") }
                record(ai, "T") { field(INP, "7") field(DTYP, "Soft Channel") field(SIOL, "SS")
@@ -284,7 +284,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "SDLY continuation",
-        arms: "PGGPP",
+        arms: "OGGOO",
         db: with_fixtures!(
             r#"record(ai, "SS") { field(VAL, "42") }
                record(ai, "T") { field(INP, "7") field(DTYP, "Soft Channel") field(SIOL, "SS")
@@ -296,7 +296,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "TPRO set",
-        arms: "PPP",
+        arms: "OOO",
         db: with_fixtures!(
             r#"record(ai, "T") { field(INP, "7") field(DTYP, "Soft Channel") field(TPRO, "1")
                 field(FLNK, "F") }"#
@@ -306,7 +306,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "OUT link writes T.SIML",
-        arms: "PPPPP",
+        arms: "OOOOO",
         db: with_fixtures!(
             r#"record(ai, "SM") { field(VAL, "1") }
                record(ai, "SS") { field(VAL, "42") }
@@ -325,7 +325,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "SIML stored by post_fields and post_property",
-        arms: "PGGGG",
+        arms: "OGGGG",
         db: with_fixtures!(
             r#"record(ai, "SM") { field(VAL, "1") }
                record(ai, "SS") { field(VAL, "42") }
@@ -343,7 +343,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "SIOL text and INP const-to-link at runtime",
-        arms: "PDGGDPP",
+        arms: "ODGGDOO",
         db: with_fixtures!(
             r#"record(ai, "SS") { field(VAL, "42") }
                record(ai, "S2") { field(VAL, "43") }
@@ -858,6 +858,7 @@ async fn observe(sc: &Scenario, general: bool) -> (Vec<String>, String) {
             CyclePlan::General => 'G',
             CyclePlan::ConstSoftIn => 'P',
             CyclePlan::DbSoftIn => 'D',
+            CyclePlan::OwnedSoftIn => 'O',
         });
         for n in ["T", "F", "C", "SS"] {
             if n == "SS" && db.get_record(n).is_none() {
@@ -1174,4 +1175,40 @@ async fn a_stale_out_target_with_no_local_answer_is_dropped() {
     assert_eq!(calc_state(&db, "D"), (0.0, 0.0, Invalid));
     let t = db.get_record("T").unwrap();
     assert!(t.read().parsed_out.out_target().is_none());
+}
+
+/// The owned arm's disabled exit leaves a pending alarm alone once STAT is
+/// DISABLE_ALARM (`dbAccess.c:579-580`), as the engine arm's does.
+#[epics_macros_rs::epics_test]
+async fn the_owned_disabled_exit_keeps_a_pending_alarm() {
+    use crate::server::recgbl::alarm_status::{DISABLE_ALARM, LINK_ALARM};
+    use crate::server::record::AlarmSeverity::{Invalid, Major};
+    let (db, _) = IocBuilder::new()
+        .db_string(
+            r#"record(ai, "T") { field(INP, "5") field(DTYP, "Soft Channel")
+                field(DISV, "1") field(DISS, "MAJOR") }"#,
+            &HashMap::new(),
+        )
+        .expect("db")
+        .build()
+        .await
+        .expect("ioc");
+    db.put_pv("T.DISA", EpicsValue::Short(1)).await.unwrap();
+    let t = db.get_record("T").unwrap();
+    db.process_record_with_links("T", &mut super::ProcStack::new())
+        .await
+        .unwrap();
+    {
+        let mut inst = t.write();
+        assert_eq!((inst.common.stat, inst.common.sevr), (DISABLE_ALARM, Major));
+        inst.common.nsta = LINK_ALARM;
+        inst.common.nsev = Invalid;
+    }
+    db.process_record_with_links("T", &mut super::ProcStack::new())
+        .await
+        .unwrap();
+    let inst = t.read();
+    assert_eq!(inst.ran_arm(), CyclePlan::OwnedSoftIn);
+    assert_eq!((inst.common.stat, inst.common.sevr), (DISABLE_ALARM, Major));
+    assert_eq!((inst.common.nsta, inst.common.nsev), (LINK_ALARM, Invalid));
 }

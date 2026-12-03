@@ -23,8 +23,8 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{LazyLock, Once};
 use std::time::Duration;
 
 use crate::allowlist::{Allowlist, MatchContext};
@@ -153,7 +153,11 @@ impl Runner {
                 let f = &fr.field.name;
                 let repro = Reproducer {
                     db: db_text.clone(),
-                    ops: vec![format!("caget {rec}.{f}"), format!("cainfo {rec}.{f}")],
+                    ops: vec![
+                        format!("caget {rec}.{f}"),
+                        format!("caget -d DBR_STRING {rec}.{f}"),
+                        format!("cainfo {rec}.{f}"),
+                    ],
                 };
                 adjudicate(
                     CaseRef {
@@ -267,6 +271,7 @@ impl Runner {
                     ops: vec![
                         format!("caput {rec}.{f} '{}'", bc.value),
                         format!("caget {rec}.{f} {rec}.STAT {rec}.SEVR"),
+                        format!("caget -d DBR_STRING {rec}.{f}"),
                     ],
                 };
                 adjudicate(
@@ -478,6 +483,7 @@ impl Runner {
                 ops.push(format!(
                     "caget -t -# {ARRAY_NELM} {rec}    # returned count + payload"
                 ));
+                ops.push(format!("caget -d DBR_STRING -# {ARRAY_NELM} {rec}"));
                 ops.extend(length_field.map(|f| format!("caget {rec}.{f}")));
                 let repro = Reproducer {
                     db: crate::record_stmt_fields(record_type, &rec, fields),
@@ -546,13 +552,13 @@ fn probe_bisect<T: Send>(
 
 /// Read the type/shape/value surface for a list of PVs.
 ///
-/// The three tool probes are independent reads of the same already-settled
+/// The four tool probes are independent reads of the same already-settled
 /// state, so they run concurrently; within each, [`probe_bisect`] isolates the
 /// PVs that will not connect without paying a spawn per good PV.
 fn read_observations(t: &CaTools, pvs: &[String]) -> Vec<Observation> {
     let mut obs: Vec<Observation> = vec![Observation::default(); pvs.len()];
 
-    let (strings, numerics, infos) = std::thread::scope(|s| {
+    let (strings, numerics, dbr_strings, infos) = std::thread::scope(|s| {
         let hs = s.spawn(|| {
             probe_bisect(pvs, &|p: &[String]| t.caget_batch(p, false), &|pv: &str| {
                 t.caget_string(pv)
@@ -563,6 +569,13 @@ fn read_observations(t: &CaTools, pvs: &[String]) -> Vec<Observation> {
                 t.caget_numeric(pv)
             })
         });
+        let hd = s.spawn(|| {
+            probe_bisect(
+                pvs,
+                &|p: &[String]| t.caget_dbr_string_batch(p, None),
+                &|pv: &str| t.caget_dbr_string(pv, None),
+            )
+        });
         let hi = s.spawn(|| {
             probe_bisect(pvs, &|p: &[String]| t.cainfo_batch(p), &|pv: &str| {
                 t.cainfo(pv)
@@ -571,6 +584,7 @@ fn read_observations(t: &CaTools, pvs: &[String]) -> Vec<Observation> {
         (
             hs.join().expect("caget-string lane panicked"),
             hn.join().expect("caget-numeric lane panicked"),
+            hd.join().expect("caget-dbr-string lane panicked"),
             hi.join().expect("cainfo lane panicked"),
         )
     });
@@ -584,6 +598,12 @@ fn read_observations(t: &CaTools, pvs: &[String]) -> Vec<Observation> {
     for (o, r) in obs.iter_mut().zip(numerics) {
         match r {
             Ok(v) => o.value_numeric = Some(v),
+            Err(e) => o.errors.push(e),
+        }
+    }
+    for (o, r) in obs.iter_mut().zip(dbr_strings) {
+        match r {
+            Ok(v) => o.value_dbr_string = Some(v),
             Err(e) => o.errors.push(e),
         }
     }
@@ -792,6 +812,7 @@ pub fn drive_array(
                     None
                 }
             };
+            let value_dbr_string = keep(t.caget_dbr_string(&rec, Some(ARRAY_NELM)), &mut errors);
             let info = match t.cainfo(&rec) {
                 Ok(ci) => Some(ci),
                 Err(e) => {
@@ -807,6 +828,7 @@ pub fn drive_array(
                 // a field that does not exist errored every one of its cases.
                 value_numeric: length_field
                     .and_then(|f| keep(t.caget_numeric(&format!("{rec}.{f}")), &mut errors)),
+                value_dbr_string,
                 stat: keep(t.caget_string(&format!("{rec}.STAT")), &mut errors),
                 sevr: keep(t.caget_string(&format!("{rec}.SEVR")), &mut errors),
                 put,
@@ -1139,7 +1161,7 @@ pub fn select_types(surface: &Surface, only: &Option<Vec<String>>) -> Vec<String
 /// # Invariant
 ///
 /// **A directory under `<tmp>/epics-oracle/` exists only while a live process
-/// owns it.** [`workdir`] is the only mint, [`Workdir::drop`] the only removal
+/// owns it.** `Mint::mint` is the only mint, [`Workdir::drop`] the only removal
 /// on the ordinary path, and `reap_own_residue` the only removal of what a
 /// crash left behind. Nothing else creates or deletes under that root.
 ///
@@ -1195,11 +1217,12 @@ impl Drop for Workdir {
 
 /// Remove every `<pid>-<n>` leaf under `parent` that carries THIS process's id.
 ///
-/// Called once per process, before that process mints its first workdir, and
-/// that ordering is the whole proof: a leaf named for this pid that exists
-/// before this process has minted anything cannot have a live owner — no other
-/// living process has this pid, and this one has not used it yet. So it is
-/// residue from a run that died before its [`Workdir`] could drop.
+/// Called once per `Mint`, before it mints its first leaf, and that ordering is
+/// the whole proof: a leaf named for this pid that exists under the mint's
+/// parent before the mint has minted anything cannot have a live owner — no
+/// other living process has this pid, and in this one only that mint names
+/// leaves there. So it is residue from a run that died before its [`Workdir`]
+/// could drop.
 ///
 /// It is also the only place the invariant can be restored after a crash, and
 /// the reason pid reuse is not simply an error: the process that would have
@@ -1239,8 +1262,8 @@ fn reap_own_residue(parent: &Path) {
 /// `base` overrides all of it, and then the caller owns both the exclusivity
 /// and the lifetime.
 pub fn workdir(base: Option<&Path>) -> Result<Workdir, String> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    static REAP: Once = Once::new();
+    static PROCESS: LazyLock<Mint> =
+        LazyLock::new(|| Mint::new(std::env::temp_dir().join("epics-oracle")));
     match base {
         // The caller owns exclusivity here, so an existing directory is theirs
         // — and so is deciding when it goes away.
@@ -1251,26 +1274,47 @@ pub fn workdir(base: Option<&Path>) -> Result<Workdir, String> {
                 minted: false,
             })
         }
-        None => {
-            let parent = std::env::temp_dir().join("epics-oracle");
-            std::fs::create_dir_all(&parent)
-                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-            REAP.call_once(|| reap_own_residue(&parent));
-            let dir = parent.join(format!(
-                "{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            // `create_dir`, not `create_dir_all`: after the reap above, a
-            // directory already standing on this path cannot be residue, so it
-            // is a writer racing us for the name, and adopting it would be the
-            // silent truncation this function exists to prevent.
-            std::fs::create_dir(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-            Ok(Workdir {
-                path: dir,
-                minted: true,
-            })
+        None => PROCESS.mint(),
+    }
+}
+
+/// One `<pid>-<n>` sequence under one parent.
+///
+/// At most one `Mint` per parent per process: a second one would reap the
+/// first one's live leaves as residue.
+struct Mint {
+    parent: PathBuf,
+    next: AtomicUsize,
+    reap: Once,
+}
+
+impl Mint {
+    fn new(parent: PathBuf) -> Self {
+        Self {
+            parent,
+            next: AtomicUsize::new(0),
+            reap: Once::new(),
         }
+    }
+
+    fn mint(&self) -> Result<Workdir, String> {
+        std::fs::create_dir_all(&self.parent)
+            .map_err(|e| format!("mkdir {}: {e}", self.parent.display()))?;
+        self.reap.call_once(|| reap_own_residue(&self.parent));
+        let dir = self.parent.join(format!(
+            "{}-{}",
+            std::process::id(),
+            self.next.fetch_add(1, Ordering::Relaxed)
+        ));
+        // `create_dir`, not `create_dir_all`: after the reap above, a
+        // directory already standing on this path cannot be residue, so it
+        // is a writer racing us for the name, and adopting it would be the
+        // silent truncation this function exists to prevent.
+        std::fs::create_dir(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        Ok(Workdir {
+            path: dir,
+            minted: true,
+        })
     }
 }
 
@@ -1792,11 +1836,147 @@ recordtype(ai) {
             "the .dbd forbids writing sel.VAL, so there is nothing to stimulate"
         );
     }
+
+    /// Stand-in C CA tools in their own directory. `caget` prints what the real
+    /// one prints for a double read (`-t` terse, or the `-d DBR_STRING` block)
+    /// and then runs `caget_stderr`; `cainfo` describes a connected double;
+    /// `caput` completes.
+    #[cfg(unix)]
+    fn fake_ca_tools(caget_stderr: &str) -> Workdir {
+        use std::os::unix::fs::PermissionsExt;
+        let caget = format!(
+            r#"#!/bin/sh
+d=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -d) d=1; shift 2 ;;
+    -w|-#) shift 2 ;;
+    -*) shift ;;
+    *) if [ -n "$d" ]; then
+         printf '%s\n    Native data type: DBF_DOUBLE\n    Request type:     DBR_STRING\n    Element count:    1\n    Value:            0\n' "$1"
+       else
+         echo 0
+       fi
+       shift ;;
+  esac
+done
+{caget_stderr}
+exit 0
+"#
+        );
+        let cainfo = r#"#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -w) shift 2 ;;
+    *) printf '%s\n    State:            connected\n    Host:             127.0.0.1:5064\n    Access:           read, write\n    Native data type: DBF_DOUBLE\n    Request type:     DBR_DOUBLE\n    Element count:    1\n' "$1"
+       shift ;;
+  esac
+done
+"#;
+        let dir = workdir(None).expect("workdir");
+        for (name, body) in [
+            ("caget", caget.as_str()),
+            ("cainfo", cainfo),
+            ("caput", "#!/bin/sh\nexit 0\n"),
+        ] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).expect("write fake tool");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        dir
+    }
+
+    /// `caget` exits 0 after a `ca_pend_io` timeout and prints the zero-filled
+    /// buffer as the value; only stderr says the read never happened. Every
+    /// caget lane of the read and array phases must then hold no value and the
+    /// case must score ERROR, while the same output without the stderr line
+    /// stays a reading.
+    #[cfg(unix)]
+    #[test]
+    fn a_caget_that_timed_out_with_exit_0_scores_error_not_a_value() {
+        let clean = fake_ca_tools("");
+        let timed_out =
+            fake_ca_tools("echo 'Read operation timed out: some PV data was not read.' >&2");
+        let tools = |dir: &Workdir, side: Side| {
+            let c = CTools {
+                bin: dir.path().to_path_buf(),
+                ioc_bin: PathBuf::new(),
+            };
+            CaTools::new(&c, 0, side)
+        };
+        let c = tools(&clean, Side::C);
+        let pvs = vec!["ORACLE:T.VAL".to_string()];
+        let plan = vec![ArrayCase {
+            prime: Vec::new(),
+            values: vec!["0".to_string()],
+            class: "array-single-element",
+        }];
+        let rec_of = |_: usize| "ORACLE:T".to_string();
+        let case = |phase: CasePhase, class: Option<&'static str>| CaseRef {
+            record_type: "ai",
+            phase,
+            field: "VAL",
+            dbf: DbfType::Double,
+            class,
+        };
+        let read = |r: &CaTools| {
+            let obs = read_observations(r, &pvs).remove(0);
+            let verdict = adjudicate(
+                case(CasePhase::Read, None),
+                repro(),
+                &read_observations(&c, &pvs)[0],
+                &obs,
+                &mut shipped(),
+            );
+            (obs, verdict)
+        };
+        let array = |r: &CaTools| {
+            let obs = drive_array(r, &plan, &rec_of, None).remove(0);
+            let verdict = adjudicate(
+                case(CasePhase::Array, Some("array-single-element")),
+                repro(),
+                &drive_array(&c, &plan, &rec_of, None)[0],
+                &obs,
+                &mut shipped(),
+            );
+            (obs, verdict)
+        };
+
+        let r = tools(&clean, Side::Rust);
+        let (obs, verdict) = read(&r);
+        assert_eq!(verdict.verdict, Verdict::Agreed, "{:?}", verdict.errors);
+        assert_eq!(obs.value_string.as_deref(), Some("0"));
+        assert_eq!(array(&r).1.verdict, Verdict::Agreed);
+
+        let r = tools(&timed_out, Side::Rust);
+        let (obs, verdict) = read(&r);
+        assert_eq!(
+            (obs.value_string, obs.value_numeric, obs.value_dbr_string),
+            (None, None, None),
+            "a timed-out read is not a value"
+        );
+        assert_eq!(verdict.verdict, Verdict::Errored);
+        let (obs, verdict) = array(&r);
+        assert_eq!(
+            (obs.value_string, obs.value_dbr_string),
+            (None, None),
+            "a timed-out array read is not a value"
+        );
+        assert_eq!(verdict.verdict, Verdict::Errored);
+        assert!(
+            verdict
+                .errors
+                .iter()
+                .all(|e| e.tool == "caget" && e.message.contains("Read operation timed out")),
+            "{:?}",
+            verdict.errors
+        );
+    }
 }
 
 #[cfg(test)]
 mod workdir_tests {
-    use super::{reap_own_residue, workdir};
+    use super::{Mint, workdir};
 
     /// Two writers must not be able to name one file.
     ///
@@ -1866,11 +2046,8 @@ mod workdir_tests {
     /// pid that predates this process's first mint has no live owner by
     /// construction.
     ///
-    /// Asserted on the reaper directly rather than through `workdir`, because
-    /// the reap runs once per process before the first mint and a test cannot
-    /// place itself before that point in a shared binary. The other pid's leaf
-    /// is here to pin the trailing dash: reaping by a bare numeric prefix would
-    /// make pid 1234 delete 12345's live directory.
+    /// The other pid's leaf is here to pin the trailing dash: reaping by a bare
+    /// numeric prefix would make pid 1234 delete 12345's live directory.
     #[test]
     fn the_reaper_takes_this_process_s_residue_and_nothing_else() {
         let root = workdir(None).expect("a root to work in");
@@ -1881,7 +2058,9 @@ mod workdir_tests {
             std::fs::write(d.join("ai.db"), "record(ai, \"DEAD\") {}\n").expect("leaf db");
         }
 
-        reap_own_residue(&root);
+        let _first = Mint::new(root.to_path_buf())
+            .mint()
+            .expect("a first mint over residue");
 
         assert!(
             !mine.exists(),
@@ -1897,25 +2076,26 @@ mod workdir_tests {
 
     /// After the reap, an occupied path is a racer and not a ghost, so the
     /// exclusive create still has to refuse it — adopting it is the truncation
-    /// the whole function exists to prevent. Deterministic under nextest, which
-    /// gives each test its own process and so its own counter.
+    /// the whole function exists to prevent. The mint is this test's own, so no
+    /// other test can advance its counter past the planted path.
     #[test]
     fn a_racer_on_the_next_path_is_refused_not_adopted() {
+        let root = workdir(None).expect("a root to work in");
+        let mint = Mint::new(root.to_path_buf());
         // Learn where the counter is, then stand a directory on the very next
-        // path this process will ask for.
-        let first = workdir(None).expect("workdir");
-        let parent = first.parent().expect("a parent").to_path_buf();
+        // path this mint will ask for.
+        let first = mint.mint().expect("workdir");
         let n: usize = first
             .file_name()
             .and_then(|f| f.to_str())
             .and_then(|f| f.rsplit('-').next())
             .and_then(|f| f.parse().ok())
             .expect("a counted leaf");
-        let taken = parent.join(format!("{}-{}", std::process::id(), n + 1));
+        let taken = root.join(format!("{}-{}", std::process::id(), n + 1));
         std::fs::create_dir(&taken).expect("stand up the racer's workdir");
         std::fs::write(taken.join("ai.db"), "record(ai, \"RACER\") {}\n").expect("racer db");
 
-        let got = workdir(None);
+        let got = mint.mint();
         assert!(
             got.is_err(),
             "an occupied workdir was adopted, not refused: {got:?}"
@@ -1927,7 +2107,6 @@ mod workdir_tests {
                 .contains("RACER"),
             "the refused call still wrote into the occupied directory"
         );
-        std::fs::remove_dir_all(&taken).expect("clean up the racer's workdir");
     }
 
     /// The cross-process half: the path carries this process's id, so no other

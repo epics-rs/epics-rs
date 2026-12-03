@@ -1,7 +1,7 @@
 //! A put through a remote CA link converts on the record thread into the
 //! channel's native type, C `dbCaPutLinkCallback` (`dbCa.c:572-590`): a
 //! string that is not a number is the status `dbPutLink` turns into
-//! LINK/INVALID (`dbLink.c:443-446`), and the server gets no write.
+//! LINK/INVALID (`dbLink.c:441-444`), and the server gets no write.
 
 #![cfg(feature = "client-core")]
 #![cfg(tokio_backend)]
@@ -14,15 +14,16 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::calink::install_calink_resolver;
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
 fn num(db: &PvDatabase, pv: &str) -> f64 {
     db.get_pv(pv).unwrap().to_f64().unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_string_that_is_not_a_number_alarms_and_sends_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .pv("RMT", EpicsValue::Double(7.0))
@@ -32,11 +33,11 @@ async fn a_string_that_is_not_a_number_alarms_and_sends_nothing() {
     let port = server.udp_port();
     let sdb = server.database().clone();
     let _server = tokio::spawn(async move { server.run().await });
-    // SAFETY: `#[serial(epics_env)]` keeps every env-touching test apart.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 
     let (db, _h) = IocBuilder::new()

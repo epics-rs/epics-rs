@@ -97,6 +97,9 @@ fn finished(rx: &mpsc::Receiver<(&'static str, Answer)>, n: usize) -> Vec<(&'sta
 
 #[epics_macros_rs::epics_test]
 async fn two_entries_put_each_others_link_field() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     assert_eq!(set(&db, "AX"), set(&db, "T3"));
     assert_eq!(set(&db, "BY"), set(&db, "T4"));
@@ -123,6 +126,9 @@ async fn two_entries_put_each_others_link_field() {
 /// nothing; in the other order `dbScanLockMany` deadlocks in C too.
 #[epics_macros_rs::epics_test]
 async fn an_entry_against_a_holder_of_the_new_target() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     assert!(set(&db, "AX") < set(&db, "BY"));
     let h = db.async_handle();
@@ -144,6 +150,9 @@ async fn an_entry_against_a_holder_of_the_new_target() {
 
 #[epics_macros_rs::epics_test]
 async fn the_relink_lands_when_the_hold_ends() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let h = db.async_handle();
     let flnk = h.name_to_dbaddr("T3.FLNK", None).unwrap();
@@ -156,6 +165,9 @@ async fn the_relink_lands_when_the_hold_ends() {
 /// DISP, the request type and `dbParseLink` answer the put in the hold.
 #[epics_macros_rs::epics_test]
 async fn only_the_refusals_before_the_lock_answer() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let h = db.async_handle();
     let addr = |pv| h.name_to_dbaddr(pv, None).unwrap();
@@ -192,6 +204,9 @@ async fn only_the_refusals_before_the_lock_answer() {
 /// StreamEpics.cc's `matchValue` reports (`:1469`).
 #[epics_macros_rs::epics_test]
 async fn a_refusal_under_the_lock_is_the_link_put_s_status() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let h = db.async_handle();
     let out = h.name_to_dbaddr("T3.OUT", None).unwrap();

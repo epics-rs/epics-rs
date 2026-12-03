@@ -44,6 +44,10 @@
 //! Citations into non-EPICS sources (libc, RTEMS, `rtems-libbsd`, vendored
 //! third-party) are outside this table and carry no pin.
 
+#![cfg_attr(
+    test,
+    allow(clippy::disallowed_methods, reason = "tests may catch_unwind")
+)]
 #![allow(
     clippy::approx_constant,
     clippy::collapsible_if,
@@ -90,6 +94,8 @@ pub mod transform;
 
 #[cfg(test)]
 mod test_util;
+
+mod xml_file;
 
 #[cfg(feature = "pva")]
 pub mod pva;

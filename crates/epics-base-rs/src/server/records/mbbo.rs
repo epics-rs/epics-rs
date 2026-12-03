@@ -1,26 +1,40 @@
 use crate::error::{CaError, CaResult};
 use crate::server::record::{CycleCell, CycleRead, CycleValue, OutView};
 use crate::server::record::{MENU_SIMM, ProcessOutcome, Record};
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::{EpicsValue, PvString};
 
 /// Multi-bit binary output record — manual Record impl for raw↔index conversion.
+#[derive(RecordFields)]
+#[record(type = "mbbo")]
 pub struct MbboRecord {
+    #[field(hand, get = Self::get_val, put = Self::put_val)]
     pub val: u16,
     // RVAL/ORAW/RBV/ORBV/MASK are DBF_ULONG (mbboRecord.dbd.pod:620-638) —
     // u32 storage so high-bit (>= 2^31) raw/mask values round-trip without
     // sign loss; served as EpicsValue::ULong.
+    #[field(accept(Long))]
     pub rval: u32,
+    #[field(accept(Long))]
     pub oraw: u32,
+    #[field(accept(Long))]
     pub rbv: u32,
+    #[field(accept(Long))]
     pub orbv: u32,
+    #[field(accept(Long))]
     pub mask: u32,
     // SHFT/NOBT are DBF_USHORT (mbboRecord.dbd.pod:658,211).
+    #[field(accept(Enum))]
     pub shft: u16,
+    #[field(accept(Enum))]
     pub nobt: u16,
     // MLST/LALM/IVOV are DBF_USHORT (mbboRecord.dbd.pod:643,648,717).
+    #[field(accept(Enum))]
     pub mlst: u16,
+    #[field(accept(Enum))]
     pub lalm: u16,
     pub ivoa: i16,
+    #[field(accept(Enum))]
     pub ivov: u16,
     pub zrsv: i16,
     pub onsv: i16,
@@ -43,21 +57,37 @@ pub struct MbboRecord {
     pub omsl: i16,
     pub dol: PvString,
     // State raw values ZRVL..FFVL are DBF_ULONG (mbboRecord.dbd.pod:222-342).
+    #[field(accept(Long))]
     pub zrvl: u32,
+    #[field(accept(Long))]
     pub onvl: u32,
+    #[field(accept(Long))]
     pub twvl: u32,
+    #[field(accept(Long))]
     pub thvl: u32,
+    #[field(accept(Long))]
     pub frvl: u32,
+    #[field(accept(Long))]
     pub fvvl: u32,
+    #[field(accept(Long))]
     pub sxvl: u32,
+    #[field(accept(Long))]
     pub svvl: u32,
+    #[field(accept(Long))]
     pub eivl: u32,
+    #[field(accept(Long))]
     pub nivl: u32,
+    #[field(accept(Long))]
     pub tevl: u32,
+    #[field(accept(Long))]
     pub elvl: u32,
+    #[field(accept(Long))]
     pub tvvl: u32,
+    #[field(accept(Long))]
     pub ttvl: u32,
+    #[field(accept(Long))]
     pub ftvl: u32,
+    #[field(accept(Long))]
     pub ffvl: u32,
     pub zrst: PvString,
     pub onst: PvString,
@@ -83,15 +113,21 @@ pub struct MbboRecord {
     /// `process()`'s `convert()` met an illegal state, so this cycle's
     /// `check_alarms()` raises C's `SOFT_ALARM/INVALID`: `process()` has
     /// no `CommonFields`.
+    #[state]
     soft_alarm: bool,
-    /// Set by `set_device_did_compute(true)` when a device readback has
-    /// already produced both RVAL and VAL (`apply_raw_readback`). One-shot:
-    /// `process()` then skips the forward `VAL -> RVAL` `convert()` that
-    /// would recompute RVAL from VAL and discard the readback — C
-    /// `processMbbo` sets `rval`/`val` from the callback and returns without
-    /// re-converting (devAsynInt32.c:1310-1330 / devAsynUInt32Digital.c:945-962).
+    /// Set by `set_device_did_compute(true)` when a device without the
+    /// callback-readback contract read RVAL/VAL ahead of `process()` on a
+    /// driver callback, and on a cycle that takes C's `goto CONTINUE`
+    /// ([`Record::has_goto_continue`]); `process()` then skips its forward
+    /// `convert()`. One-shot. An `asyn:READBACK` cycle does not set it: the
+    /// convert runs and the readback overwrites RVAL/VAL after it, in the OUT
+    /// stage, as C's `processMbbo` branch (devAsynInt32.c:1310-1330 /
+    /// devAsynUInt32Digital.c:945-962) runs in `writeValue` after
+    /// mbboRecord.c:217's convert.
+    #[state]
     skip_convert: bool,
     /// `special()` re-labelled the state VAL sits on; the put drains it.
+    #[state]
     label_post: bool,
     /// C's DBF_SHORT `sdef`: a `.db` value until `init_common`
     /// writes it, and C tests it as nonzero.
@@ -275,127 +311,71 @@ impl MbboRecord {
     }
 }
 
-/// Helper macro: maps EPICS field name strings to struct fields.
-macro_rules! mbb_get_field {
-    // `String`-tagged fields (the DOL/OUT/SIML/SIOL link grammar) store a
-    // Rust `String`; `EpicsValue::String` wraps `PvString`, so convert
-    // with `.into()`.
-    (@get $self:expr, $field:ident, String) => {
-        Some(EpicsValue::String($self.$field.clone().into()))
-    };
-    // `PvStr`-tagged fields are genuine DBF_STRING state-name data
-    // (`field(ZRST..FFST,DBF_STRING) size(26)` in `mbboRecord.dbd`),
-    // stored byte-for-byte in a `PvString`, so the bytes pass through
-    // verbatim — a non-UTF-8 state string round-trips unchanged.
-    (@get $self:expr, $field:ident, PvStr) => {
-        Some(EpicsValue::String($self.$field.clone()))
-    };
-    (@get $self:expr, $field:ident, $variant:ident) => {
-        Some(EpicsValue::$variant($self.$field.clone()))
-    };
-    ($self:expr, $name:expr, $( $str:literal => $field:ident : $variant:ident ),* $(,)?) => {
-        match $name {
-            // C `mbboRecord.c:300-313` `cvt_dbaddr`: VAL is `special(SPC_DBADDR)`
-            // and the record RE-TYPES it from its own state. With no state table
-            // defined (`!prec->sdef` — every ZRVL..FFVL zero and every ZRST..FFST
-            // empty) there are no labels to hand a client, so C degenerates VAL to
-            // `DBF_USHORT`; CA has no unsigned-16 wire type, so it goes out
-            // `DBF_LONG`. Measured on the C softIoc: bare `record(mbbo,"P:BARE")`
-            // -> `cainfo` says DBF_LONG; the same record with ZRST/ONST -> DBF_ENUM.
-            // This is why VAL carries `runtime_typed` — the declaration cannot
-            // answer it, only the record can.
-            "VAL" if !$self.sdef() => Some(EpicsValue::UShort($self.val)),
-            "VAL" => Some(EpicsValue::Enum($self.val)),
-            // `field(SDEF,DBF_SHORT) { special(SPC_NOMOD) }`
-            // (mbboRecord.dbd.pod) — readable over CA, never writable. The
-            // VAL arms above branch on the same stored `sdef`, so the
-            // reported flag and the served wire type cannot disagree.
-            "SDEF" => Some(EpicsValue::Short($self.sdef)),
-            $( $str => mbb_get_field!(@get $self, $field, $variant), )*
-            _ => None,
+impl MbboRecord {
+    // C `mbboRecord.c:300-313` `cvt_dbaddr`: VAL is `special(SPC_DBADDR)` and
+    // the record RE-TYPES it from its own state. With no state table defined
+    // (`!prec->sdef` — every ZRVL..FFVL zero and every ZRST..FFST empty) there
+    // are no labels to hand a client, so C degenerates VAL to `DBF_USHORT`; CA
+    // has no unsigned-16 wire type, so it goes out `DBF_LONG`. Measured on the
+    // C softIoc: bare `record(mbbo,"P:BARE")` -> `cainfo` says DBF_LONG; the
+    // same record with ZRST/ONST -> DBF_ENUM. This is why VAL carries
+    // `runtime_typed` — the declaration cannot answer it, only the record can.
+    #[inline(always)]
+    fn get_val(&self) -> Option<EpicsValue> {
+        if !self.sdef() {
+            Some(EpicsValue::UShort(self.val))
+        } else {
+            Some(EpicsValue::Enum(self.val))
         }
-    };
-}
+    }
 
-macro_rules! mbb_put_field {
-    // `String`-tagged fields (the DOL/OUT/SIML/SIOL link grammar) store a
-    // Rust `String`; the extracted payload is a `PvString`, so convert
-    // with `.as_str_lossy().into_owned()`.
-    (@put $self:expr, $field:ident, String, $value:expr, $name:expr) => {
-        if let EpicsValue::String(v) = $value {
-            $self.$field = v;
-        } else {
-            return Err(CaError::TypeMismatch($name.into()));
-        }
-    };
-    // `PvStr`-tagged fields are genuine DBF_STRING state-name data stored
-    // in a `PvString`; copy the wire bytes in verbatim, into the buffer the
-    // field has, so a non-UTF-8 state string is preserved.
-    (@put $self:expr, $field:ident, PvStr, $value:expr, $name:expr) => {
-        if let EpicsValue::String(v) = $value {
-            $self.$field.set_bytes(v.as_bytes());
-        } else {
-            return Err(CaError::TypeMismatch($name.into()));
-        }
-    };
-    // DBF_ULONG fields (RVAL/ORAW/RBV/ORBV/MASK/ZRVL..FFVL): accept the
-    // native unsigned carrier and tolerate the legacy signed `Long` that
-    // device support / autosave presented before these were retyped to
-    // their true unsigned dbd type (mbboRecord.dbd.pod). The reinterpret
-    // preserves the bit pattern, so a high-bit value round-trips.
-    (@put $self:expr, $field:ident, ULong, $value:expr, $name:expr) => {
-        $self.$field = match $value {
-            EpicsValue::ULong(v) => v,
-            EpicsValue::Long(v) => v as u32,
-            _ => return Err(CaError::TypeMismatch($name.into())),
-        };
-    };
-    // DBF_USHORT fields (NOBT/SHFT/MLST/LALM/IVOV): accept the native
-    // unsigned carrier and tolerate the legacy `Enum`/`Short` carriers.
-    (@put $self:expr, $field:ident, UShort, $value:expr, $name:expr) => {
-        $self.$field = match $value {
-            EpicsValue::UShort(v) => v,
-            EpicsValue::Enum(v) => v,
-            EpicsValue::Short(v) => v as u16,
-            _ => return Err(CaError::TypeMismatch($name.into())),
-        };
-    };
-    (@put $self:expr, $field:ident, $variant:ident, $value:expr, $name:expr) => {
-        if let EpicsValue::$variant(v) = $value {
-            $self.$field = v;
-        } else {
-            return Err(CaError::TypeMismatch($name.into()));
-        }
-    };
-    ($self:expr, $name:expr, $value:expr, $( $str:literal => $field:ident : $variant:ident ),* $(,)?) => {
-        match $name {
-            "VAL" => {
-                match $value {
-                    EpicsValue::Enum(v) => { $self.val = v; }
-                    // The put twin of the `cvt_dbaddr` degeneration above: a
-                    // stateless mbbo is SERVED `DBF_USHORT`, so the write path
-                    // coerces an inbound put to `UShort` before it lands here.
-                    EpicsValue::UShort(v) => { $self.val = v; }
-                    EpicsValue::Long(v) => { $self.val = v as u16; }
-                    EpicsValue::Short(v) => { $self.val = v as u16; }
-                    // C rset `put_enum_str` (mbboRecord.c:354-371) — the one
-                    // string→state converter (`Record::enum_str_state`).
-                    EpicsValue::String(ref s) => {
-                        let resolved = crate::server::record::resolve_enum_state_string("VAL", &*$self,
-                            s,
-                        )?;
-                        if let EpicsValue::Enum(v) = resolved { $self.val = v; }
-                    }
-                    _ => return Err(CaError::TypeMismatch("VAL".into())),
+    #[inline(always)]
+    fn put_val(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::Enum(v) => {
+                self.val = v;
+            }
+            // The put twin of the `cvt_dbaddr` degeneration above: a stateless
+            // mbbo is SERVED `DBF_USHORT`, so the write path coerces an inbound
+            // put to `UShort` before it lands here.
+            EpicsValue::UShort(v) => {
+                self.val = v;
+            }
+            EpicsValue::Long(v) => {
+                self.val = v as u16;
+            }
+            EpicsValue::Short(v) => {
+                self.val = v as u16;
+            }
+            // C rset `put_enum_str` (mbboRecord.c:354-371) — the one
+            // string→state converter (`Record::enum_str_state`).
+            EpicsValue::String(ref s) => {
+                let resolved = crate::server::record::resolve_enum_state_string("VAL", &*self, s)?;
+                if let EpicsValue::Enum(v) = resolved {
+                    self.val = v;
                 }
             }
-            $( $str => { mbb_put_field!(@put $self, $field, $variant, $value, $str); } )*
-            _ => return Err(CaError::FieldNotFound($name.to_string())),
+            _ => return Err(CaError::TypeMismatch("VAL".into())),
         }
-    };
+        Ok(())
+    }
 }
 
+#[record_impl]
 impl Record for MbboRecord {
+    // VAL is served as the state table types it, so its cell is too.
+    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
+        match cell {
+            CycleCell::Val => CycleRead::Value(if self.sdef() {
+                CycleValue::Enum(self.val)
+            } else {
+                CycleValue::UShort(self.val)
+            }),
+            CycleCell::Lalm => CycleRead::Value(CycleValue::UShort(self.lalm)),
+            _ => CycleRead::Absent,
+        }
+    }
+
     // The menus are stored as `i16` and served as ENUM, so they stay General.
     crate::slot_map!(crate::server::record::dbd_generated::slots::mbbo;
         fields:
@@ -463,6 +443,27 @@ impl Record for MbboRecord {
 
     fn cycle_hooks(&self) -> crate::server::record::CycleHooks {
         crate::server::record::CycleHooks::WRITE_POSTED
+    }
+
+    /// C `mbboRecord.c:396-416`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::dbd_generated::slots::mbbo;
+        let mut mask = m.alarm_mask();
+        if self.mlst != self.val {
+            mask |= EventMask::VALUE | EventMask::LOG;
+            self.mlst = self.val;
+        }
+        m.post(mbbo::VAL, mask);
+        let mask = mask | EventMask::VALUE | EventMask::LOG;
+        if self.oraw != self.rval {
+            m.post(mbbo::RVAL, mask);
+            self.oraw = self.rval;
+        }
+        if self.orbv != self.rbv {
+            m.post(mbbo::RBV, mask);
+            self.orbv = self.rbv;
+        }
     }
 
     fn record_type(&self) -> &'static str {
@@ -547,21 +548,6 @@ impl Record for MbboRecord {
             &VAL_POST,
             u128::from(std::mem::take(&mut self.label_post)),
         )
-    }
-
-    /// C `mbboRecord.c:199-215`: `process()` clears `udf` to FALSE only when a
-    /// value SOURCE ran this cycle — a successful closed-loop DOL fetch. With no
-    /// DOL (or a constant one), the `else if (prec->udf)` arm raises UDF_ALARM at
-    /// UDFS and `goto CONTINUE`s, leaving `udf` untouched. `udf` is NEVER
-    /// re-derived from the stored VAL every cycle, so the framework's blanket
-    /// per-cycle clear (`processing.rs`) is wrong for mbbo: a bare
-    /// `record(mbbo,"M"){}` with a client put to any PP field (e.g. COSV) must
-    /// stay UDF=1/INVALID, not silently clear to NO_ALARM. The two real definers
-    /// are covered elsewhere — a direct VAL put clears `udf` in `dbPut`
-    /// (`field_io.rs`), and a closed-loop DOL fetch clears it at the DOL-apply
-    /// site (`processing.rs`, C `:213`). So mbbo opts out of the per-cycle clear.
-    fn clears_udf(&self) -> bool {
-        false
     }
 
     /// `devXxxSoftRaw::init_record`'s mask (see `raw_soft_dset_mask`).
@@ -657,21 +643,6 @@ impl Record for MbboRecord {
         Ok(())
     }
 
-    fn uses_monitor_deadband(&self) -> bool {
-        false
-    }
-
-    /// C `mbboRecord.c:400-403` `monitor()`: `if (prec->mlst != prec->val) { events |=
-    /// DBE_VALUE | DBE_LOG; prec->mlst = prec->val; }` — compared and
-    /// committed HERE, at C's position, never captured during `process()`.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.mlst != self.val;
-        if changed {
-            self.mlst = self.val;
-        }
-        Some(changed)
-    }
-
     fn init_record(&mut self, pass: u8) -> CaResult<()> {
         if pass == 0 {
             self.init_common();
@@ -742,151 +713,22 @@ impl Record for MbboRecord {
         self.lalm = self.val;
     }
 
-    /// C `mbboRecord.c::process` (line 217) calls `convert(prec)`
-    /// UNCONDITIONALLY on every non-pact process — the VAL→RVAL output
-    /// translation. It is never gated on whether VAL was just written
-    /// (CA put, DOL fetch, or device support). A CA put to `mbbo.VAL`
-    /// must therefore recompute `RVAL`. `mbbo` is an
-    /// output record, so it does NOT override `set_device_did_compute`
-    /// or `soft_channel_skips_convert` — the soft-channel convert-skip
-    /// applies only to INPUT records (ai/bi/mbbi), where VAL is the
-    /// engineering value.
+    /// C `mbboRecord.c::process` (line 217) calls `convert(prec)`, the
+    /// VAL→RVAL output translation, on every non-pact process that reaches
+    /// it, whatever wrote VAL, so a CA put to `mbbo.VAL` must recompute
+    /// `RVAL`. `set_device_did_compute` skips it after a device read VAL
+    /// ahead of process() on a driver callback, and on a cycle that takes
+    /// `goto CONTINUE` ([`Record::has_goto_continue`]). `mbbo` is an output
+    /// record, so it does not override `soft_channel_skips_convert` — the
+    /// soft-channel convert-skip applies only to INPUT records (ai/bi/mbbi),
+    /// where VAL is the engineering value.
     fn process(&mut self) -> CaResult<ProcessOutcome> {
-        // A device readback (`apply_raw_readback`) has already set both RVAL
-        // and VAL from the hardware; skip the forward VAL -> RVAL convert that
-        // would recompute RVAL from VAL and discard it. One-shot (C
-        // `processMbbo` readback returns without re-converting; a normal
-        // process always converts).
+        // `skip_convert`: a device read VAL ahead of process(), or the cycle
+        // took C's `goto CONTINUE`. An asyn:READBACK cycle converts here; its
+        // readback overwrites RVAL/VAL later, in the OUT stage.
         self.soft_alarm = !self.skip_convert && self.convert();
         self.skip_convert = false;
         Ok(ProcessOutcome::complete())
-    }
-
-    /// C `mbboRecord.c:407-415` posts RVAL and RBV with `events |
-    /// DBE_VALUE | DBE_LOG` outside the `if (events)` that gates VAL.
-    fn fields_posted_with_value_mask(
-        &self,
-    ) -> &'static [(&'static str, crate::server::record::ValuePostGate)] {
-        use crate::server::record::ValuePostGate::OnChangeForced;
-        &[("RVAL", OnChangeForced), ("RBV", OnChangeForced)]
-    }
-
-    /// `monitor()` decides RVAL and RBV from the record's own `oraw` and
-    /// `orbv`, so the framework keeps no published copy of them.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["RVAL", "RBV"]
-    }
-
-    /// `monitor()` posts VAL, RVAL and RBV alone (`mbboRecord.c:394-416`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::MBBO_FIELDS,
-                    ["VAL", "RVAL", "RBV"],
-                )
-            },
-        )
-    }
-
-    /// C `if (prec->oraw != prec->rval) { ...; prec->oraw = prec->rval; }`
-    /// (`mbboRecord.c:408-415`) and its RBV twin, minus the post. Outside
-    /// init, `monitor()` is the only writer of `oraw`/`orbv`.
-    fn take_secondary_value_changes(
-        &mut self,
-        _value_mask: crate::server::recgbl::EventMask,
-    ) -> crate::server::record::SecondaryTake {
-        if self.oraw == self.rval && self.orbv == self.rbv {
-            return crate::server::record::SecondaryTake::NONE;
-        }
-        let rval = crate::server::record::SecondaryTake::advance(&mut self.oraw, self.rval);
-        let rbv = crate::server::record::SecondaryTake::advance(&mut self.orbv, self.rbv);
-        crate::server::record::SecondaryTake::unguarded(u64::from(rval) | u64::from(rbv) << 1)
-    }
-
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "DOL" => Some(self.dol.as_bytes()),
-            "SIML" => Some(self.siml.as_bytes()),
-            "SIOL" => Some(self.siol.as_bytes()),
-            _ => None,
-        }
-    }
-
-    fn simm_cells(&self) -> Option<crate::server::record::SimmCells> {
-        Some(crate::server::record::SimmCells {
-            simm: self.simm,
-            sims: self.sims,
-            sdly: self.sdly,
-        })
-    }
-
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(if self.sdef() {
-                CycleValue::Enum(self.val)
-            } else {
-                CycleValue::UShort(self.val)
-            }),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::UShort(self.mlst)),
-            CycleCell::Lalm => CycleRead::Value(CycleValue::UShort(self.lalm)),
-            _ => CycleRead::Absent,
-        }
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        mbb_get_field!(self, name,
-            "RVAL" => rval: ULong, "ORAW" => oraw: ULong,
-            "RBV" => rbv: ULong, "ORBV" => orbv: ULong,
-            "MASK" => mask: ULong, "SHFT" => shft: UShort,
-            "MLST" => mlst: UShort, "LALM" => lalm: UShort,
-            "IVOA" => ivoa: Short, "IVOV" => ivov: UShort,
-            "NOBT" => nobt: UShort,
-            "ZRSV" => zrsv: Short, "ONSV" => onsv: Short, "TWSV" => twsv: Short, "THSV" => thsv: Short,
-            "FRSV" => frsv: Short, "FVSV" => fvsv: Short, "SXSV" => sxsv: Short, "SVSV" => svsv: Short,
-            "EISV" => eisv: Short, "NISV" => nisv: Short, "TESV" => tesv: Short, "ELSV" => elsv: Short,
-            "TVSV" => tvsv: Short, "TTSV" => ttsv: Short, "FTSV" => ftsv: Short, "FFSV" => ffsv: Short,
-            "UNSV" => unsv: Short, "COSV" => cosv: Short,
-            "OMSL" => omsl: Short, "DOL" => dol: String,
-            "SIMM" => simm: Short, "SIML" => siml: String, "SIOL" => siol: String, "SIMS" => sims: Short,
-            "SDLY" => sdly: Double,
-            "ZRVL" => zrvl: ULong, "ONVL" => onvl: ULong, "TWVL" => twvl: ULong, "THVL" => thvl: ULong,
-            "FRVL" => frvl: ULong, "FVVL" => fvvl: ULong, "SXVL" => sxvl: ULong, "SVVL" => svvl: ULong,
-            "EIVL" => eivl: ULong, "NIVL" => nivl: ULong, "TEVL" => tevl: ULong, "ELVL" => elvl: ULong,
-            "TVVL" => tvvl: ULong, "TTVL" => ttvl: ULong, "FTVL" => ftvl: ULong, "FFVL" => ffvl: ULong,
-            "ZRST" => zrst: PvStr, "ONST" => onst: PvStr, "TWST" => twst: PvStr, "THST" => thst: PvStr,
-            "FRST" => frst: PvStr, "FVST" => fvst: PvStr, "SXST" => sxst: PvStr, "SVST" => svst: PvStr,
-            "EIST" => eist: PvStr, "NIST" => nist: PvStr, "TEST" => test: PvStr, "ELST" => elst: PvStr,
-            "TVST" => tvst: PvStr, "TTST" => ttst: PvStr, "FTST" => ftst: PvStr, "FFST" => ffst: PvStr,
-        )
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        mbb_put_field!(self, name, value,
-            "RVAL" => rval: ULong, "ORAW" => oraw: ULong,
-            "RBV" => rbv: ULong, "ORBV" => orbv: ULong,
-            "MASK" => mask: ULong, "SHFT" => shft: UShort,
-            "MLST" => mlst: UShort, "LALM" => lalm: UShort,
-            "IVOA" => ivoa: Short, "IVOV" => ivov: UShort,
-            "NOBT" => nobt: UShort,
-            "ZRSV" => zrsv: Short, "ONSV" => onsv: Short, "TWSV" => twsv: Short, "THSV" => thsv: Short,
-            "FRSV" => frsv: Short, "FVSV" => fvsv: Short, "SXSV" => sxsv: Short, "SVSV" => svsv: Short,
-            "EISV" => eisv: Short, "NISV" => nisv: Short, "TESV" => tesv: Short, "ELSV" => elsv: Short,
-            "TVSV" => tvsv: Short, "TTSV" => ttsv: Short, "FTSV" => ftsv: Short, "FFSV" => ffsv: Short,
-            "UNSV" => unsv: Short, "COSV" => cosv: Short,
-            "OMSL" => omsl: Short, "DOL" => dol: String,
-            "SIMM" => simm: Short, "SIML" => siml: String, "SIOL" => siol: String, "SIMS" => sims: Short,
-            "SDLY" => sdly: Double,
-            "ZRVL" => zrvl: ULong, "ONVL" => onvl: ULong, "TWVL" => twvl: ULong, "THVL" => thvl: ULong,
-            "FRVL" => frvl: ULong, "FVVL" => fvvl: ULong, "SXVL" => sxvl: ULong, "SVVL" => svvl: ULong,
-            "EIVL" => eivl: ULong, "NIVL" => nivl: ULong, "TEVL" => tevl: ULong, "ELVL" => elvl: ULong,
-            "TVVL" => tvvl: ULong, "TTVL" => ttvl: ULong, "FTVL" => ftvl: ULong, "FFVL" => ffvl: ULong,
-            "ZRST" => zrst: PvStr, "ONST" => onst: PvStr, "TWST" => twst: PvStr, "THST" => thst: PvStr,
-            "FRST" => frst: PvStr, "FVST" => fvst: PvStr, "SXST" => sxst: PvStr, "SVST" => svst: PvStr,
-            "EIST" => eist: PvStr, "NIST" => nist: PvStr, "TEST" => test: PvStr, "ELST" => elst: PvStr,
-            "TVST" => tvst: PvStr, "TTST" => ttst: PvStr, "FTST" => ftst: PvStr, "FFST" => ffst: PvStr,
-        );
-        Ok(())
     }
 
     fn can_device_write(&self) -> bool {
@@ -897,35 +739,8 @@ impl Record for MbboRecord {
         self.skip_convert = did;
     }
 
-    /// C `mbboRecord.c:204-206` — a failed closed-loop DOL read takes
-    /// `goto CONTINUE`, jumping past `prec->udf = FALSE`, `convert(prec)` and
-    /// the pre-output `recGblGetTimeStampSimm`. Suppressing the convert is what
-    /// keeps a `caput REC.RVAL` from being recomputed out of a VAL the dead link
-    /// never refreshed; the timestamp half is gated by
-    /// [`Record::skips_timestamp_when_undefined`], which the framework consults
-    /// on the same jump.
-    fn closed_loop_dol_read_failed(&mut self) {
-        self.skip_convert = true;
-    }
-
-    /// C `mbboRecord.c:210-213` — `else if (prec->udf) goto CONTINUE` skips the
-    /// forward `convert()` when the record is undefined and no value was sourced
-    /// this cycle. So a `caput REC.RVAL <v>` on a bare `record(mbbo,"M"){}`
-    /// (UDF=1, no VAL put, no closed-loop DOL) stores `<v>` and reads it back —
-    /// `convert` never recomputes `RVAL` from `VAL(=0)`. Opts mbbo into the
-    /// framework's undefined-skip so `process()`'s convert is suppressed for
-    /// exactly that cycle. Verified against the compiled softIoc.
-    fn skips_forward_convert_when_undefined(&self) -> bool {
-        true
-    }
-
-    /// C `mbboRecord.c:210-221` — the `else if (prec->udf) goto CONTINUE` that
-    /// skips the forward convert ALSO skips the pre-output
-    /// `recGblGetTimeStampSimm` (mbboRecord.c:221). The only post-`CONTINUE:`
-    /// stamp is `if (pact)`-guarded (mbboRecord.c:256-258), so a soft (sync)
-    /// UDF mbbo never stamps TIME — it stays at the EPICS epoch until a VAL put
-    /// clears UDF. Opts mbbo into the framework's undefined timestamp-skip.
-    fn skips_timestamp_when_undefined(&self) -> bool {
+    /// mbboRecord.c:204-212: the jump leaves RVAL as the record holds it.
+    fn has_goto_continue(&self) -> bool {
         true
     }
 
@@ -933,10 +748,10 @@ impl Record for MbboRecord {
     /// the raw and resolve VAL through the state table, mirroring C
     /// `processMbbo`/`initMbbo` (devAsynInt32.c:1311-1330,1296 /
     /// devAsynUInt32Digital.c:945-963,930). `RVAL` is the unshifted value the
-    /// dset stores; VAL is the state index of the shifted raw. Returns
-    /// `true` so the store reports `computed` and the framework skips the
-    /// forward convert (via `set_device_did_compute`).
-    fn apply_raw_readback(&mut self, raw: i32) -> bool {
+    /// dset stores; VAL is the state index of the shifted raw. `Applied`
+    /// makes the store treat VAL as final; a process-time readback runs in the
+    /// OUT stage, after the forward convert, and overwrites what it computed.
+    fn apply_raw_readback(&mut self, raw: i32) -> crate::server::record::RawReadback {
         self.rval = raw as u32;
         let shifted = if self.shft > 0 {
             self.rval.checked_shr(self.shft as u32).unwrap_or(0)
@@ -944,7 +759,7 @@ impl Record for MbboRecord {
             self.rval
         };
         self.val = self.raw_to_val(shifted);
-        true
+        crate::server::record::RawReadback::Applied
     }
 
     /// C `mbboRecord.c::checkAlarms` + the `SOFT_ALARM` raised by

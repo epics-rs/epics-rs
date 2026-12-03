@@ -1,6 +1,7 @@
 use super::lsi::LongStringVal;
 use crate::error::{CaError, CaResult};
 use crate::server::record::{FieldDeclaration, MENU_POST, MENU_YES_NO, ProcessOutcome, Record};
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::{EpicsValue, PvString};
 
 /// EPICS `MAX_STRING_SIZE` — DBR_STRING buffers are 40 bytes.
@@ -14,30 +15,47 @@ const MENU_POST_ALWAYS: i16 = 1;
 
 // Long string output record (EPICS 7).
 // Native CA type is DBR_CHAR array; SIZV (default 256) sets the max byte count.
+#[derive(RecordFields)]
+#[record(type = "lso", get_else = Self::get_other_field)]
 pub struct LsoRecord {
+    #[field(hand, get = Self::val, put = Self::put_val)]
     pub val: LongStringVal,
+    #[field(hand, get = Self::get_oval)]
     pub oval: LongStringVal,
+    #[field(put = Self::put_sizv)]
     pub sizv: u16,
+    #[field(put = Self::put_ivoa)]
     pub ivoa: i16,
+    #[field(put = Self::put_ivov)]
     pub ivov: PvString,
+    #[field(put = Self::put_omsl)]
     pub omsl: i16,
+    #[field(put = Self::put_dol)]
     pub dol: PvString,
+    #[field(put = Self::put_simm)]
     pub simm: i16,
+    #[field(put = Self::put_siml)]
     pub siml: PvString,
+    #[field(put = Self::put_siol)]
     pub siol: PvString,
+    #[field(put = Self::put_sims)]
     pub sims: i16,
+    #[field(put = Self::put_sdly)]
     pub sdly: f64,
     /// `menuPost` Post Value Monitors: `menuPost_OnChange` (0, default)
     /// posts DBE_VALUE only on a real change; `menuPost_Always` (1) posts
     /// DBE_VALUE every write (C `lsoRecord.dbd.pod` MPST, monitor:
     /// `if (mpst == menuPost_Always) events |= DBE_VALUE;`).
+    #[field(put = Self::put_mpst)]
     pub mpst: i16,
     /// `menuPost` Post Archive Monitors: same as [`Self::mpst`] for the
     /// DBE_LOG (archive) mask (C `lsoRecord.dbd.pod` APST, monitor:
     /// `if (apst == menuPost_Always) events |= DBE_LOG;`).
+    #[field(put = Self::put_apst)]
     pub apst: i16,
     /// LEN owed by `special()` on a VAL put, or by `monitor()`'s
     /// `len != olen` on the cycle it ran; `take_cycle_posted_fields` takes it.
+    #[state]
     len_marked: bool,
 }
 
@@ -84,6 +102,161 @@ impl LsoRecord {
     }
 }
 
+impl LsoRecord {
+    #[inline(always)]
+    fn put_sizv(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        // SIZV is DBF_USHORT (lsoRecord.dbd.pod:128): a client put
+        // arrives as UShort, internal callers may still pass Short.
+        self.sizv = match value {
+            EpicsValue::UShort(v) => v,
+            EpicsValue::Short(v) => v as u16,
+            _ => return Err(CaError::TypeMismatch("SIZV".into())),
+        };
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_ivoa(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.ivoa = v;
+        } else {
+            return Err(CaError::TypeMismatch("IVOA".into()));
+        }
+        Ok(())
+    }
+
+    // C `putStringString` (`dbConvert.c:923-926`) copies at most
+    // `field_size` bytes into a DBF_STRING and NUL-terminates the last
+    // one, so IVOV's 40-byte field holds 39 bytes of text however it is
+    // written.
+    #[inline(always)]
+    fn put_ivov(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        let bytes = match &value {
+            EpicsValue::String(s) => s.as_bytes(),
+            EpicsValue::CharArray(bytes) => {
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                &bytes[..end]
+            }
+            _ => return Err(CaError::TypeMismatch("IVOV".into())),
+        };
+        self.ivov
+            .set_bytes(&bytes[..bytes.len().min(MAX_STRING_SIZE - 1)]);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_omsl(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.omsl = v;
+        } else {
+            return Err(CaError::TypeMismatch("OMSL".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_dol(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::String(v) = value {
+            self.dol = v;
+        } else {
+            return Err(CaError::TypeMismatch("DOL".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_simm(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.simm = v;
+        } else {
+            return Err(CaError::TypeMismatch("SIMM".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_siml(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::String(v) = value {
+            self.siml = v;
+        } else {
+            return Err(CaError::TypeMismatch("SIML".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_siol(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::String(v) = value {
+            self.siol = v;
+        } else {
+            return Err(CaError::TypeMismatch("SIOL".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_sims(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.sims = v;
+        } else {
+            return Err(CaError::TypeMismatch("SIMS".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_sdly(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Double(v) = value {
+            self.sdly = v;
+        } else {
+            return Err(CaError::TypeMismatch("SDLY".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_mpst(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.mpst = v;
+        } else {
+            return Err(CaError::TypeMismatch("MPST".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_apst(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.apst = v;
+        } else {
+            return Err(CaError::TypeMismatch("APST".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn get_oval(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::CharArray(self.oval.elements().clone()))
+    }
+
+    #[inline(always)]
+    fn put_val(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        let capacity = self.capacity();
+        self.val.put(value, capacity)
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn get_other_field(&self, name: &str) -> Option<EpicsValue> {
+        match name {
+            "LEN" => Some(EpicsValue::ULong(self.val.len())),
+            "OLEN" => Some(EpicsValue::ULong(self.oval.len())),
+            _ => None,
+        }
+    }
+}
+
+#[record_impl]
 impl Record for LsoRecord {
     // LEN/OLEN are VAL's and OVAL's lengths, not members.
     crate::slot_map!(crate::server::record::dbd_generated::slots::lso;
@@ -100,6 +273,26 @@ impl Record for LsoRecord {
 
     fn cycle_hooks(&self) -> crate::server::record::CycleHooks {
         crate::server::record::CycleHooks::WRITE_POSTED
+    }
+
+    /// C `lsoRecord.c:244-266`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::dbd_generated::slots::lso;
+        let mut mask = m.alarm_mask();
+        if self.oval != self.val {
+            mask |= EventMask::VALUE | EventMask::LOG;
+            if self.oval.copy_from(&self.val) {
+                m.post(lso::LEN, EventMask::VALUE | EventMask::LOG);
+            }
+        }
+        if self.mpst == MENU_POST_ALWAYS {
+            mask |= EventMask::VALUE;
+        }
+        if self.apst == MENU_POST_ALWAYS {
+            mask |= EventMask::LOG;
+        }
+        m.post(lso::VAL, mask);
     }
 
     fn record_type(&self) -> &'static str {
@@ -123,7 +316,7 @@ impl Record for LsoRecord {
     }
 
     /// C reads the closed-loop DOL through `dbGetLinkLS` (`lsoRecord.c:114`,
-    /// `dbLink.c:497-505`), whose switch is on the SOURCE class: a
+    /// `dbLink.c:495-503`), whose switch is on the SOURCE class: a
     /// `DBF_CHAR`/`DBF_UCHAR` source is read as the bytes it spells (capped
     /// at SIZV), anything else as `DBR_STRING` — so an ENUM/MENU source
     /// delivers its state label (epics-base#183).
@@ -220,48 +413,6 @@ impl Record for LsoRecord {
         ))
     }
 
-    fn uses_monitor_deadband(&self) -> bool {
-        false
-    }
-
-    /// C `lsoRecord.c:248-252` `monitor()`: `if (prec->len != prec->olen ||
-    /// memcmp(prec->oval, prec->val, prec->len)) { events |= DBE_VALUE |
-    /// DBE_LOG; memcpy(prec->oval, prec->val, prec->len); }` — compared and
-    /// committed HERE, at C's position. (`olen` follows from the separate
-    /// `if (prec->len != prec->olen)` two lines down, which also posts LEN.)
-    ///
-    /// For `lso` this is what makes the IVOA = Set_output_to_IVOV write post
-    /// on its OWN cycle: the framework's IVOA owner runs after
-    /// `process()` returns, so a flag captured in `process()` would be the
-    /// verdict on the PRE-arm value.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.oval != self.val;
-        if changed {
-            // Unchanged bytes have an unchanged length, and the take that
-            // `marked` guarantees has already cleared the mark.
-            self.len_marked = self.oval.copy_from(&self.val);
-        }
-        Some(changed)
-    }
-
-    /// C `lsoRecord.c:254-256`: `if (len != olen) { olen = len; db_post_events(&len,
-    /// DBE_VALUE | DBE_LOG); }`, marked by `monitor_value_changed` as it
-    /// commits OVAL, whose length is OLEN.
-    fn monitor_value_classes(
-        &mut self,
-        _gate: crate::server::record::MonitorValueGate,
-        _last_posted: &mut [f64; 2],
-    ) -> crate::server::record::MonitorValueClasses {
-        let changed = self.monitor_value_changed() == Some(true);
-        let (val_always, archive_always) = self.monitor_always_post();
-        crate::server::record::MonitorValueClasses {
-            value: changed || val_always,
-            archive: changed || archive_always,
-            hash_changed: false,
-            marked: self.len_marked,
-        }
-    }
-
     /// C `special()` sets `len` and posts it on every VAL put (lsoRecord.c:239),
     /// changed or not; `monitor()` posts it again only when `len != olen`.
     fn special(
@@ -287,25 +438,6 @@ impl Record for LsoRecord {
             LEN_POST_NAMED,
         );
         CycleMarks::of(&LEN_POST, std::mem::take(&mut self.len_marked) as u128)
-    }
-
-    /// LEN posts from `special()` and from `monitor()`'s `olen` compare, never
-    /// against what a subscriber was last sent.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["LEN"]
-    }
-
-    /// C `monitor()` posts VAL and LEN alone (lsoRecord.c:246-265); the
-    /// OVAL/OLEN copy it makes is never posted.
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::LSO_FIELDS,
-                    ["VAL", "LEN"],
-                )
-            },
-        )
     }
 
     /// `lsoRecord.c:154`, after `writeValue` and its SIML read.
@@ -337,12 +469,6 @@ impl Record for LsoRecord {
     /// (`stringoutRecord.c:147`), so this is not a long-string or an output rule.
     fn udf_alarm_severity(&self) -> Option<crate::server::record::AlarmSeverity> {
         Some(crate::server::record::AlarmSeverity::Invalid)
-    }
-
-    fn monitor_always_post(&self) -> (bool, bool) {
-        // C `lsoRecord.c` monitor: `if (mpst == menuPost_Always) events |=
-        // DBE_VALUE; if (apst == menuPost_Always) events |= DBE_LOG;`.
-        (self.mpst == MENU_POST_ALWAYS, self.apst == MENU_POST_ALWAYS)
     }
 
     /// C `lsoRecord.c:82` — `dbLoadLinkLS(&prec->dol, prec->val, prec->sizv,
@@ -385,51 +511,6 @@ impl Record for LsoRecord {
         Some(crate::server::record::ValueView::Char(self.val.elements()))
     }
 
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "DOL" => Some(self.dol.as_bytes()),
-            "SIML" => Some(self.siml.as_bytes()),
-            "SIOL" => Some(self.siol.as_bytes()),
-            _ => None,
-        }
-    }
-
-    fn simm_cells(&self) -> Option<crate::server::record::SimmCells> {
-        Some(crate::server::record::SimmCells {
-            simm: self.simm,
-            sims: self.sims,
-            sdly: self.sdly,
-        })
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => self.val(),
-            "OVAL" => Some(EpicsValue::CharArray(self.oval.elements().clone())),
-            "SIZV" => Some(EpicsValue::UShort(self.sizv)),
-            "LEN" => Some(EpicsValue::ULong(self.val.len())),
-            "OLEN" => Some(EpicsValue::ULong(self.oval.len())),
-            "IVOA" => Some(EpicsValue::Short(self.ivoa)),
-            // `DBF_STRING size(40)` (`lsoRecord.dbd.pod:155-160`), the same
-            // plain 40-byte field `stringout` has — not a long string. VAL and
-            // OVAL above are the SIZV-sized buffers `lsoRecord.c:63` allocates;
-            // IVOV is `char ivov[40]` and must report the type it is declared,
-            // because `apply_fields` parses a `.db` value as the type the
-            // record stores.
-            "IVOV" => Some(EpicsValue::String(self.ivov.clone())),
-            "OMSL" => Some(EpicsValue::Short(self.omsl)),
-            "DOL" => Some(EpicsValue::String(self.dol.clone().into())),
-            "SIMM" => Some(EpicsValue::Short(self.simm)),
-            "SIML" => Some(EpicsValue::String(self.siml.clone().into())),
-            "SIOL" => Some(EpicsValue::String(self.siol.clone().into())),
-            "SIMS" => Some(EpicsValue::Short(self.sims)),
-            "SDLY" => Some(EpicsValue::Double(self.sdly)),
-            "MPST" => Some(EpicsValue::Short(self.mpst)),
-            "APST" => Some(EpicsValue::Short(self.apst)),
-            _ => None,
-        }
-    }
-
     /// C `lsoRecord.c:51-58`: SIZV clamps to [16, 0x7fff] and sizes VAL.
     fn init_record(&mut self, pass: u8) -> CaResult<()> {
         if pass == 0 {
@@ -448,112 +529,6 @@ impl Record for LsoRecord {
             ("LEN", EpicsValue::ULong(n)) => self.val.set_len(n),
             ("OLEN", EpicsValue::ULong(n)) => self.oval.set_len(n),
             (name, value) => return self.put_field(name, value),
-        }
-        Ok(())
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => {
-                let capacity = self.capacity();
-                self.val.put(value, capacity)?;
-            }
-            "SIZV" => {
-                // SIZV is DBF_USHORT (lsoRecord.dbd.pod:128): a client put
-                // arrives as UShort, internal callers may still pass Short.
-                self.sizv = match value {
-                    EpicsValue::UShort(v) => v,
-                    EpicsValue::Short(v) => v as u16,
-                    _ => return Err(CaError::TypeMismatch("SIZV".into())),
-                };
-            }
-            "IVOA" => {
-                if let EpicsValue::Short(v) = value {
-                    self.ivoa = v;
-                } else {
-                    return Err(CaError::TypeMismatch("IVOA".into()));
-                }
-            }
-            // C `putStringString` (`dbConvert.c:923-926`) copies at most
-            // `field_size` bytes into a DBF_STRING and NUL-terminates the last
-            // one, so IVOV's 40-byte field holds 39 bytes of text however it is
-            // written.
-            "IVOV" => {
-                let bytes = match &value {
-                    EpicsValue::String(s) => s.as_bytes(),
-                    EpicsValue::CharArray(bytes) => {
-                        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-                        &bytes[..end]
-                    }
-                    _ => return Err(CaError::TypeMismatch("IVOV".into())),
-                };
-                self.ivov
-                    .set_bytes(&bytes[..bytes.len().min(MAX_STRING_SIZE - 1)]);
-            }
-            "OMSL" => {
-                if let EpicsValue::Short(v) = value {
-                    self.omsl = v;
-                } else {
-                    return Err(CaError::TypeMismatch("OMSL".into()));
-                }
-            }
-            "DOL" => {
-                if let EpicsValue::String(v) = value {
-                    self.dol = v;
-                } else {
-                    return Err(CaError::TypeMismatch("DOL".into()));
-                }
-            }
-            "SIMM" => {
-                if let EpicsValue::Short(v) = value {
-                    self.simm = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIMM".into()));
-                }
-            }
-            "SIML" => {
-                if let EpicsValue::String(v) = value {
-                    self.siml = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIML".into()));
-                }
-            }
-            "SIOL" => {
-                if let EpicsValue::String(v) = value {
-                    self.siol = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIOL".into()));
-                }
-            }
-            "SIMS" => {
-                if let EpicsValue::Short(v) = value {
-                    self.sims = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIMS".into()));
-                }
-            }
-            "SDLY" => {
-                if let EpicsValue::Double(v) = value {
-                    self.sdly = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SDLY".into()));
-                }
-            }
-            "MPST" => {
-                if let EpicsValue::Short(v) = value {
-                    self.mpst = v;
-                } else {
-                    return Err(CaError::TypeMismatch("MPST".into()));
-                }
-            }
-            "APST" => {
-                if let EpicsValue::Short(v) = value {
-                    self.apst = v;
-                } else {
-                    return Err(CaError::TypeMismatch("APST".into()));
-                }
-            }
-            _ => return Err(CaError::FieldNotFound(name.to_string())),
         }
         Ok(())
     }

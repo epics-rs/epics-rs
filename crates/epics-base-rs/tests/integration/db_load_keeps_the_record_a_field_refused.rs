@@ -48,22 +48,14 @@ fn strip_ansi(s: &str) -> String {
 /// database, and give back that database, the load's stderr, and the
 /// directory C would have echoed in its ` in path "…"` clause.
 fn load(name: &str, body: &str) -> (Arc<PvDatabase>, String, String) {
-    use std::os::fd::AsRawFd;
-
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join(name), body).expect("write the .db");
     let found_under = dir.path().display().to_string();
     let db = Arc::new(PvDatabase::new());
 
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: the process-global env and fd 2 are why this test is `serial`;
-    // nothing else holds either while they are swapped.
-    let saved_err = unsafe {
-        std::env::set_var("EPICS_DB_INCLUDE_PATH", &found_under);
-        let saved = libc::dup(2);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
+    let err_sink = own_process::FdCapture::new(2);
 
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let line = format!("dbLoadRecords(\"{name}\")");
@@ -75,21 +67,10 @@ fn load(name: &str, body: &str) -> (Arc<PvDatabase>, String, String) {
     })
     .join();
 
-    // Restore BEFORE anything can panic, or the failure report has nowhere
-    // to go.
-    // SAFETY: restoring the descriptor this call replaced.
-    unsafe {
-        libc::dup2(saved_err, 2);
-        libc::close(saved_err);
-        std::env::remove_var("EPICS_DB_INCLUDE_PATH");
-    }
+    let stderr = err_sink.finish();
     ran.expect("the shell thread").ok();
 
-    (
-        db,
-        strip_ansi(&std::fs::read_to_string(err_sink.path()).expect("stderr capture")),
-        found_under,
-    )
+    (db, strip_ansi(&stderr), found_under)
 }
 
 /// The names `dbl` would list, in load order.
@@ -108,8 +89,10 @@ async fn listed(db: &PvDatabase) -> Vec<String> {
 /// `RSET` is refused, `EGU` behind it in the same block is not, and `N2` after
 /// it in the file is not — which is the whole of what C keeps here.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_refused_noaccess_field_loses_the_field_and_keeps_the_record() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, err, dir) = load(
         "noacc.db",
         "record(ai, \"N1\") {\n    field(RSET, \"1\")\n    field(EGU, \"volts\")\n}\n\
@@ -161,8 +144,10 @@ async fn a_refused_noaccess_field_loses_the_field_and_keeps_the_record() {
 /// link type, which C reports as `dbJLinkInit: Link type 'bogus' not found`
 /// and then refuses through the same `dbRecordField` failure path.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_refused_json_link_loses_the_field_and_keeps_the_record() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, err, _) = load(
         "json.db",
         "record(ai, \"J1\") {\n    field(INP, \"{\\\"bogus\\\":}\")\n    field(EGU, \"amps\")\n}\n",

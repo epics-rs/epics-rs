@@ -13,7 +13,10 @@ use epics_base_rs::server::database::{LinkPutOp, LinkRef, LinkSet, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::recgbl::alarm_status;
 use epics_base_rs::server::records::ao::AoRecord;
+use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
+
+use crate::common::serve;
 
 /// A link set whose reads fail, and whose puts land only if `put_ok`.
 struct Dead {
@@ -47,7 +50,12 @@ fn get(db: &PvDatabase, pv: &str) -> f64 {
 
 /// `PID` holds VAL 100 from a constant STPL, reads `SRC` (1.0) unless `inp`
 /// names another link, and has feedback on; `fields` adds the rest.
-async fn process_once(dtyp: &str, inp: &str, fields: &str, lset: Dead) -> Arc<PvDatabase> {
+async fn process_once(
+    dtyp: &str,
+    inp: &str,
+    fields: &str,
+    lset: Dead,
+) -> (Arc<PvDatabase>, ScanOwner) {
     std_rs::register_std_dbd();
     let db = format!(
         r#"
@@ -62,30 +70,28 @@ record(epid, "PID") {{
     );
     let lset = Arc::new(lset);
     let (ca, pva) = (lset.clone(), lset);
-    let ioc = IocBuilder::new()
-        .register_record_type("epid", || Box::new(std_rs::EpidRecord::default()))
-        .register_record_type("ao", || Box::new(AoRecord::default()))
-        .register_link_type("ca", move |db| async move {
-            db.register_link_set("ca", ca).await;
-            Vec::new()
-        })
-        .register_link_type("pva", move |db| async move {
-            db.register_link_set("pva", pva).await;
-            Vec::new()
-        })
-        .db_string(&db, &HashMap::new())
-        .unwrap()
-        .build_ioc()
-        .await
-        .unwrap();
-    let db = ioc.database().clone();
-    assert!(ioc.run().await);
+    let (db, scan) = serve(
+        IocBuilder::new()
+            .register_record_type("epid", || Box::new(std_rs::EpidRecord::default()))
+            .register_record_type("ao", || Box::new(AoRecord::default()))
+            .register_link_type("ca", move |db| async move {
+                db.register_link_set("ca", ca).await;
+                Vec::new()
+            })
+            .register_link_type("pva", move |db| async move {
+                db.register_link_set("pva", pva).await;
+                Vec::new()
+            })
+            .db_string(&db, &HashMap::new())
+            .unwrap(),
+    )
+    .await;
     db.put_record_field_from_ca("PID", "PROC", EpicsValue::Short(1))
         .await
         .unwrap();
     // Long enough for a CA trigger's re-entry to have run.
     epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
-    db
+    (db, scan)
 }
 
 fn assert_link_invalid(db: &PvDatabase) {
@@ -112,7 +118,7 @@ const DOWN: Dead = Dead {
 /// link returns -1, so the epid neither waits nor runs the PID.
 #[epics_base_rs::epics_test]
 async fn a_disconnected_ca_trig_is_link_invalid_and_skips_the_pid() {
-    let db = process_once(
+    let (db, _scan) = process_once(
         "Async Soft Channel",
         "SRC",
         r#"field(TRIG, "R:T CA") field(TVAL, "42") field(OUTL, "OUT")"#,
@@ -128,7 +134,7 @@ async fn a_disconnected_ca_trig_is_link_invalid_and_skips_the_pid() {
 /// connected (`pvalink_lset.cpp:617`) and returns the same way.
 #[epics_base_rs::epics_test]
 async fn a_failed_non_ca_trig_put_is_link_invalid_and_skips_the_pid() {
-    let db = process_once(
+    let (db, _scan) = process_once(
         "Async Soft Channel",
         "SRC",
         r#"field(TRIG, "{pva:\"R:T\"}") field(TVAL, "42") field(OUTL, "OUT")"#,
@@ -142,7 +148,7 @@ async fn a_failed_non_ca_trig_put_is_link_invalid_and_skips_the_pid() {
 /// `devEpidSoft.c:113-116`.
 #[epics_base_rs::epics_test]
 async fn a_failed_inp_read_is_link_invalid_and_skips_the_pid() {
-    let db = process_once("Soft Channel", "R:I CA", r#"field(OUTL, "OUT")"#, DOWN).await;
+    let (db, _scan) = process_once("Soft Channel", "R:I CA", r#"field(OUTL, "OUT")"#, DOWN).await;
     assert_link_invalid(&db);
     assert_no_pid(&db);
 }
@@ -151,7 +157,7 @@ async fn a_failed_inp_read_is_link_invalid_and_skips_the_pid() {
 /// PID runs on, and its OVAL is put to OUTL (`:220-224`), which lands.
 #[epics_base_rs::epics_test]
 async fn a_failed_outl_read_on_the_feedback_edge_is_link_invalid() {
-    let db = process_once(
+    let (db, _scan) = process_once(
         "Soft Channel",
         "SRC",
         r#"field(OUTL, "{pva:\"R:O\"}")"#,
@@ -172,7 +178,7 @@ async fn a_failed_outl_read_on_the_feedback_edge_is_link_invalid() {
 /// not read, and the failed put alone raises LINK/INVALID after the PID ran.
 #[epics_base_rs::epics_test]
 async fn a_failed_outl_put_is_link_invalid_after_the_pid() {
-    let db = process_once("Soft Channel", "SRC", r#"field(OUTL, "R:O CA")"#, DOWN).await;
+    let (db, _scan) = process_once("Soft Channel", "SRC", r#"field(OUTL, "R:O CA")"#, DOWN).await;
     db.put_record_field_from_ca("PID", "PROC", EpicsValue::Short(1))
         .await
         .unwrap();

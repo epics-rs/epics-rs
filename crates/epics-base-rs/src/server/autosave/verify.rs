@@ -2,6 +2,7 @@
 //! live ones, on stdout as the save task prints them, and optionally the live
 //! values written out as a restore file.
 
+use std::io::Write;
 use std::path::Path;
 
 use crate::calc::engine::string::{escaped_from_raw, raw_from_escaped};
@@ -165,6 +166,16 @@ fn left(s: &str, width: usize) -> String {
     format!("{s:<width$}")
 }
 
+/// C `printf("%s%-*s%s", head, width, pv, tail)`: the name and the tail as
+/// the bytes they are.
+fn row(head: &str, pv: &[u8], width: usize, tail: &[u8]) {
+    let mut line = head.as_bytes().to_vec();
+    line.extend_from_slice(pv);
+    line.resize(line.len().max(head.len() + width), b' ');
+    line.extend_from_slice(tail);
+    let _ = std::io::stdout().write_all(&line);
+}
+
 /// What `ca_array_get` of `element_count` elements returns: the value's
 /// elements, the rest of the count zero (`read_array` clears the file's
 /// side the same way, :583-590).
@@ -222,7 +233,7 @@ fn char_string(value: &EpicsValue) -> Vec<u8> {
 
 /// `ca_create_channel` then `ca_pend_io(PEND_TIME)` (verify.c:143-145): the
 /// channel when it connected in time.
-async fn connect(db: &PvDatabase, pv: &str) -> Option<std::sync::Arc<dyn ClientChannel>> {
+async fn connect(db: &PvDatabase, pv: &[u8]) -> Option<std::sync::Arc<dyn ClientChannel>> {
     let chid = db.ca_client().create_channel(pv).await?;
     let connected = async {
         while let Some(c) = chid.next_connection().await {
@@ -238,13 +249,22 @@ async fn connect(db: &PvDatabase, pv: &str) -> Option<std::sync::Arc<dyn ClientC
     }
 }
 
-fn array_line(pv: &str, elements: impl Iterator<Item = String>) -> String {
-    let mut line = format!("{pv} @array@ {{ ");
+fn scalar_line(fr: &mut Vec<u8>, pv: &[u8], value: &[u8]) {
+    fr.extend_from_slice(pv);
+    fr.push(b' ');
+    fr.extend_from_slice(value);
+    fr.push(b'\n');
+}
+
+fn array_line(fr: &mut Vec<u8>, pv: &[u8], elements: impl Iterator<Item = impl AsRef<[u8]>>) {
+    fr.extend_from_slice(pv);
+    fr.extend_from_slice(b" @array@ { ");
     for e in elements {
-        line.push_str(&format!("\"{e}\" "));
+        fr.push(ELEMENT);
+        fr.extend_from_slice(e.as_ref());
+        fr.extend_from_slice(b"\" ");
     }
-    line.push_str("}\n");
-    line
+    fr.extend_from_slice(b"}\n");
 }
 
 /// C `do_asVerify(fileName, verbose, debug, write_restore_file,
@@ -271,7 +291,7 @@ pub async fn do_as_verify(
         name.push("B");
         std::path::PathBuf::from(name)
     });
-    let mut fr = String::new();
+    let mut fr = Vec::new();
     if let Some(path) = &trial {
         if crate::runtime::fs::write(path, Vec::new()).await.is_err() {
             println!(
@@ -280,9 +300,10 @@ pub async fn do_as_verify(
             );
             trial = None;
         } else {
-            fr.push_str(&format!(
-                "# {ASVERSION}\tAutomatically generated - DO NOT MODIFY - datetime\n"
-            ));
+            fr.extend_from_slice(
+                format!("# {ASVERSION}\tAutomatically generated - DO NOT MODIFY - datetime\n")
+                    .as_bytes(),
+            );
         }
     }
 
@@ -294,8 +315,8 @@ pub async fn do_as_verify(
             println!("asVerify: Can't find <END> marker.  File may be bad.");
         }
         if trial.is_some() {
-            fr.push_str(
-                "# # # Could not find end marker in original .sav file.  File may be bad.\n",
+            fr.extend_from_slice(
+                b"# # # Could not find end marker in original .sav file.  File may be bad.\n",
             );
         }
     }
@@ -318,7 +339,7 @@ pub async fn do_as_verify(
                 num_not_connected += 1;
             }
             if trial.is_some() {
-                fr.push_str(&String::from_utf8_lossy(bp));
+                fr.extend_from_slice(bp);
             }
             continue;
         }
@@ -335,7 +356,7 @@ pub async fn do_as_verify(
             // again, with an empty saved value.
             continue;
         }
-        let name_bytes = &bp[start..start + name_len];
+        let pv = &bp[start..start + name_len];
         let rest = bp.get(start + name_len + 1..).unwrap_or_default();
         let value_end = rest
             .iter()
@@ -344,30 +365,27 @@ pub async fn do_as_verify(
         let mut value: Vec<u8> = rest[..value_end].to_vec();
         if name_len >= PVNAME_STRINGSZ {
             if trial.is_some() {
-                fr.push_str("#? ");
-                fr.push_str(&String::from_utf8_lossy(bp));
+                fr.extend_from_slice(b"#? ");
+                fr.extend_from_slice(bp);
             }
             continue;
         }
-        if !name_bytes[0].is_ascii_alphanumeric() {
+        if !pv[0].is_ascii_alphanumeric() {
             continue;
         }
-        let pv = String::from_utf8_lossy(name_bytes).into_owned();
 
-        let Some(chid) = connect(db, &pv).await else {
-            println!(
-                "asVerify: *** '{pv}' not connected.  Saved value='{}'",
-                String::from_utf8_lossy(&value)
-            );
+        let Some(chid) = connect(db, pv).await else {
+            let tail = [&b"' not connected.  Saved value='"[..], &value, b"'\n"].concat();
+            row("asVerify: *** '", pv, 0, &tail);
             num_not_connected += 1;
             if trial.is_some() {
-                fr.push_str(&format!("#'{pv}' not connected\n"));
+                fr.extend_from_slice(&[b"#'", pv, b"' not connected\n"].concat());
             }
             continue;
         };
         num_pvs += 1;
         let native = chid.native_type().expect("a connected channel has a type");
-        let is_long_string = native == DbFieldType::Char && pv.ends_with('$');
+        let is_long_string = native == DbFieldType::Char && pv.ends_with(b"$");
         let element_count = chid
             .element_count()
             .expect("a connected channel has a count")
@@ -394,25 +412,26 @@ pub async fn do_as_verify(
         let live = match got.await {
             Ok(Ok(snapshot)) => snapshot.value,
             _ => {
-                println!("{cant_get}Can't get value from '{pv}'.");
+                row(&format!("{cant_get}Can't get value from '"), pv, 0, b"'.\n");
                 EpicsValue::CharArray(Vec::new().into())
             }
         };
         let prefix = |different: bool| if different { "*** " } else { "    " };
         let mismatch = |asverify: &str| {
-            println!(
-                "{asverify}*** {pv:<25} is {} in file, but {} in ioc.",
-                if is_scalar_in_file { "scalar" } else { "array" },
-                if is_scalar { "scalar" } else { "array" }
+            let side = |scalar| if scalar { "scalar" } else { "array" };
+            let tail = format!(
+                " is {} in file, but {} in ioc.\n",
+                side(is_scalar_in_file),
+                side(is_scalar)
             );
+            row(&format!("{asverify}*** "), pv, 25, tail.as_bytes());
         };
-        let array_diffs = |different: usize| {
-            format!(
-                "{}{} (array) {different} diff{}",
-                prefix(different > 0),
-                left(&pv, 25),
+        let array_diffs = |different: usize, more: &str| {
+            let tail = format!(
+                " (array) {different} diff{}{more}\n",
                 if different == 1 { ' ' } else { 's' }
-            )
+            );
+            row(prefix(different > 0), pv, 25, tail.as_bytes());
         };
 
         match native {
@@ -446,17 +465,16 @@ pub async fn do_as_verify(
                     if different > 0 || verbose > 0 {
                         header();
                         if is_scalar {
-                            println!(
-                                "{}{} {} {}",
-                                prefix(different > 0),
-                                left(&pv, 25),
+                            let tail = format!(
+                                " {} {}\n",
                                 left(&CFloat(narrow(atof(&value))).to_string(), 25),
                                 CFloat(live[0])
                             );
+                            row(prefix(different > 0), pv, 25, tail.as_bytes());
                         } else if different > 0 {
-                            println!("{}, maxDiff={}", array_diffs(different), CFloat(max_diff));
+                            array_diffs(different, &format!(", maxDiff={}", CFloat(max_diff)));
                         } else {
-                            println!("{}", array_diffs(different));
+                            array_diffs(different, "");
                         }
                     }
                 } else {
@@ -466,9 +484,9 @@ pub async fn do_as_verify(
                     let p = if float { 7 } else { 14 };
                     let g = |v: f64| format!("{:.p$}", CFloat(v).g());
                     if is_scalar {
-                        fr.push_str(&format!("{pv} {}\n", g(live[0])));
+                        scalar_line(&mut fr, pv, g(live[0]).as_bytes());
                     } else {
-                        fr.push_str(&array_line(&pv, live.iter().map(|&v| g(v))));
+                        array_line(&mut fr, pv, live.iter().map(|&v| g(v)));
                     }
                 }
             }
@@ -493,15 +511,11 @@ pub async fn do_as_verify(
                     if different > 0 || verbose > 0 {
                         header();
                         if is_scalar {
-                            println!(
-                                "{}{} {} {}",
-                                prefix(different > 0),
-                                left(&pv, 25),
-                                left(&atoi(&value).to_string(), 25),
-                                live[0]
-                            );
+                            let tail =
+                                format!(" {} {}\n", left(&atoi(&value).to_string(), 25), live[0]);
+                            row(prefix(different > 0), pv, 25, tail.as_bytes());
                         } else {
-                            println!("{}", array_diffs(different));
+                            array_diffs(different, "");
                         }
                     }
                 } else {
@@ -509,9 +523,9 @@ pub async fn do_as_verify(
                 }
                 if trial.is_some() {
                     if is_scalar {
-                        fr.push_str(&format!("{pv} {}\n", live[0]));
+                        scalar_line(&mut fr, pv, live[0].to_string().as_bytes());
                     } else {
-                        fr.push_str(&array_line(&pv, live.iter().map(|v| v.to_string())));
+                        array_line(&mut fr, pv, live.iter().map(|v| v.to_string()));
                     }
                 }
             }
@@ -558,51 +572,55 @@ pub async fn do_as_verify(
                         if is_scalar || whole {
                             let shown = if whole { &live_whole } else { &live[0] };
                             let nspace = 24usize.saturating_sub(saved.len()).max(1);
-                            println!(
-                                "{}{} '{}'{}'{}'",
-                                prefix(different > 0),
-                                left(&pv, 24),
-                                String::from_utf8_lossy(&saved),
-                                " ".repeat(nspace),
-                                String::from_utf8_lossy(shown)
-                            );
+                            let tail = [
+                                &b" '"[..],
+                                &saved,
+                                b"'",
+                                &b" ".repeat(nspace),
+                                b"'",
+                                shown,
+                                b"'\n",
+                            ]
+                            .concat();
+                            row(prefix(different > 0), pv, 24, &tail);
                         } else {
-                            println!("{}", array_diffs(different));
+                            array_diffs(different, "");
                         }
                     }
                 }
                 if trial.is_some() {
                     if whole {
                         let cut = &live_whole[..live_whole.len().min(BUF_SIZE - 1)];
-                        fr.push_str(&format!("{pv} {}\n", escaped_from_raw(cut)));
+                        scalar_line(&mut fr, pv, escaped_from_raw(cut).as_bytes());
                     } else if is_scalar {
-                        fr.push_str(&format!("{pv} {}\n", escaped_from_raw(&live[0])));
+                        scalar_line(&mut fr, pv, escaped_from_raw(&live[0]).as_bytes());
                     } else {
                         // :403-422: `"` and `\` escaped, newline and return as
                         // `\n` and `\r`, an escape counting against the 39.
-                        fr.push_str(&array_line(
-                            &pv,
+                        array_line(
+                            &mut fr,
+                            pv,
                             live.iter().map(|s| {
-                                let mut e = String::new();
+                                let mut e = Vec::new();
                                 let mut j = 0;
                                 for &c in s {
                                     if j >= MAX_STRING_SIZE - 1 {
                                         break;
                                     }
                                     if c == ELEMENT || c == ESCAPE {
-                                        e.push(ESCAPE as char);
+                                        e.push(ESCAPE);
                                         j += 1;
                                     }
                                     match c {
-                                        b'\n' => e.push_str("\\n"),
-                                        b'\r' => e.push_str("\\r"),
-                                        c => e.push(c as char),
+                                        b'\n' => e.extend_from_slice(b"\\n"),
+                                        b'\r' => e.extend_from_slice(b"\\r"),
+                                        c => e.push(c),
                                     }
                                     j += 1;
                                 }
                                 e
                             }),
-                        ));
+                        );
                     }
                 }
             }
@@ -610,10 +628,8 @@ pub async fn do_as_verify(
     }
 
     if let (Some(path), Some(restore)) = (&trial, restore_file) {
-        fr.push_str("<END>\n");
-        let wrote = crate::runtime::fs::write(path, fr.into_bytes())
-            .await
-            .is_ok();
+        fr.extend_from_slice(b"<END>\n");
+        let wrote = crate::runtime::fs::write(path, fr).await.is_ok();
         if wrote && num_not_connected < num_pvs / 2 {
             let _ = crate::runtime::fs::copy(path, restore).await;
         }

@@ -36,6 +36,9 @@ async fn ioc(db_text: &str) -> Arc<PvDatabase> {
 /// a JSON constant refuses, a PV name passes, an unset INP refuses.
 #[epics_macros_rs::epics_test]
 async fn only_a_pv_link_passes_add_record() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = ioc(
         "record(ai, \"T:CONST\") { field(DTYP,\"Async Soft Channel\") field(INP,{const:9}) }\n\
@@ -70,6 +73,9 @@ async fn only_a_pv_link_passes_add_record() {
 /// refused at load (`lnkConst.c:50-53`).
 #[epics_macros_rs::epics_test]
 async fn nothing_else_is_checked() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let _db = ioc(
         "record(ao, \"T:AO\") { field(DTYP,\"Async Soft Channel\") field(OUT,\"1\") }\n\

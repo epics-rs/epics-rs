@@ -37,6 +37,9 @@ fn sdis(db: &PvDatabase) -> String {
 
 #[epics_macros_rs::epics_test]
 async fn a_put_of_an_unknown_json_link_type_prints_the_line_after_the_gate() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = IocBuilder::new()
         .db_string(
             "record(calc, \"X\") { field(SDIS, \"D\") }\nrecord(ai, \"D\") {}\n",
@@ -98,6 +101,9 @@ async fn a_put_of_an_unknown_json_link_type_prints_the_line_after_the_gate() {
 
 #[epics_macros_rs::epics_test]
 async fn a_db_load_of_an_unknown_json_link_type_prints_the_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut heard = listen();
     let builder = IocBuilder::new()
         .db_string(

@@ -437,7 +437,7 @@ mod exec_model {
     }
 
     /// A bare remote link here is a CA link, as in softIocPVX, whose dbCa
-    /// reads the source and writes the sink over CA (`dbLink.c:118-130`). With
+    /// reads the source and writes the sink over CA (`dbLink.c:118-128`). With
     /// no `ca` network half the holder stayed LINK/INVALID for good.
     #[test]
     #[ignore = "spawns the EPICS base softIoc from $EPICS_BASE; runs in --profile interop"]

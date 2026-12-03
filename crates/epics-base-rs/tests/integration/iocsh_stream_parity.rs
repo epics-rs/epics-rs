@@ -19,10 +19,7 @@
 //! is no fd 2 on Windows, and `libc` is a `cfg(unix)` dependency of this crate.
 
 #![cfg(unix)]
-#![allow(clippy::disallowed_methods, reason = "tests may take stderr()")]
 
-use std::io::Write;
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use epics_base_rs::server::database::PvDatabase;
@@ -46,17 +43,8 @@ fn strip_ansi(s: &str) -> String {
 /// files, because the echo C compares against is written with `printf`
 /// and never passes through the command context.
 fn run(script: &str) -> (String, String) {
-    let out_file = tempfile::NamedTempFile::new().expect("stdout capture");
-    let err_file = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: the shell writes through fds 1 and 2 for the length of one
-    // script and this test is `serial`, so no other thread is holding
-    // either while they are swapped.
-    let (saved_out, saved_err) = unsafe {
-        let saved = (libc::dup(1), libc::dup(2));
-        libc::dup2(out_file.as_file().as_raw_fd(), 1);
-        libc::dup2(err_file.as_file().as_raw_fd(), 2);
-        saved
-    };
+    let out_file = own_process::FdCapture::new(1);
+    let err_file = own_process::FdCapture::new(2);
 
     let db = Arc::new(PvDatabase::new());
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
@@ -65,21 +53,10 @@ fn run(script: &str) -> (String, String) {
     // startup script does.
     let ran = std::thread::spawn(move || IocShell::new(db, bridge).execute_script(&path)).join();
 
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    // SAFETY: restoring the two descriptors this call replaced.
-    unsafe {
-        libc::dup2(saved_out, 1);
-        libc::dup2(saved_err, 2);
-        libc::close(saved_out);
-        libc::close(saved_err);
-    }
+    let (out, err) = (out_file.finish(), err_file.finish());
     assert!(ran.is_ok(), "the shell panicked running {script}");
 
-    (
-        strip_ansi(&std::fs::read_to_string(out_file.path()).expect("stdout capture")),
-        strip_ansi(&std::fs::read_to_string(err_file.path()).expect("stderr capture")),
-    )
+    (strip_ansi(&out), strip_ansi(&err))
 }
 
 /// `(script name, contents, C's stdout, C's stderr)`.
@@ -318,8 +295,10 @@ const CASES: &[Case] = &[
 ];
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(iocsh_stream_parity)]
 async fn our_streams_match_the_bytes_c_wrote() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("script root");
     let saved_cwd = std::env::current_dir().expect("cwd");
     // A `<` inside a script resolves against the process cwd, as C's
@@ -596,8 +575,10 @@ const REDIRECT_CASES: &[RedirectCase] = &[
 ];
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(iocsh_stream_parity)]
 async fn redirect_targets_hold_the_bytes_c_wrote() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("script root");
     let saved_cwd = std::env::current_dir().expect("cwd");
     std::env::set_current_dir(dir.path()).expect("cwd");

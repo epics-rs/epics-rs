@@ -9,12 +9,12 @@
 //!   `dbCaPutLinkCallback` with a NULL callback. That copies the value into
 //!   the per-link `pputNative` cell, sets `link_action`, `addAction`s the link
 //!   onto `workList`, signals `workListEvent` and RETURNS (`dbCa.c:567-595`).
-//!   `ca_array_put` runs later, on the `dbCaTask` (`dbCa.c:1228-1231`); its
-//!   failure reaches the operator through `errlogPrintf` (`dbCa.c:1240-1244`),
+//!   `ca_array_put` runs later, on the `dbCaTask` (`dbCa.c:1163-1166`); its
+//!   failure reaches the operator through `errlogPrintf` (`dbCa.c:1175-1179`),
 //!   never through the caller's status.
 //! * completion — `dbCaPutLinkCallback` / `dbCaPutAsync` (`dbCa.c:508-513`)
 //!   stage identically but carry `putCallback`; the task issues
-//!   `ca_array_put_callback` (`dbCa.c:1233-1236`) and `putComplete`
+//!   `ca_array_put_callback` (`dbCa.c:1168-1171`) and `putComplete`
 //!   (`dbCa.c:994-1012`) later reports to the writer. Only a writer that
 //!   asks for it gets it: a put-notify chain's `dbPutLink` is the plain one.
 //!
@@ -408,7 +408,7 @@ async fn async_put_completion_is_reported_to_its_writer() {
     assert!(
         notify_rx.try_recv().is_err(),
         "the writer's wait-set is still outstanding until putComplete \
-         (dbCa.c:1056-1074), which is what the external put joined it for"
+         (dbCa.c:994-1012), which is what the external put joined it for"
     );
 
     release.add_permits(1);
@@ -430,7 +430,7 @@ async fn async_put_completion_is_reported_to_its_writer() {
 /// C's `putComplete` reads `pca->putCallback` and calls it, discarding
 /// `arg.status` entirely (`dbCa.c:994-1012`) — the callback runs whether the
 /// remote accepted the put or not. The wire status reaches the operator on the
-/// task instead (`errlogPrintf`, `dbCa.c:1238-1244`, below the
+/// task instead (`errlogPrintf`, `dbCa.c:1175-1179`, below the
 /// `CA_PUT`/`CA_PUT_CALLBACK` fork so it covers both flavours). The record's
 /// own alarm comes from the STAGING gate (`dbCa.c:529-532` →
 /// `dbLink.c:432-446` `setLinkAlarm`), which this write passed.

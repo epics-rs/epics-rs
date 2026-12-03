@@ -28,6 +28,9 @@ use epics_base_rs::types::EpicsValue;
 
 #[epics_macros_rs::epics_test]
 async fn a_discarded_cp_prints_cs_warning_at_each_parse() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let errlog = ErrlogCapture::start();
     let (db, _) = IocBuilder::new()
         .db_string(
@@ -81,6 +84,9 @@ record(ao, "B") { field(OUT, "Z") }
 /// load and again at `iocInit`, and A1 and A6 never.
 #[epics_macros_rs::epics_test]
 async fn only_a_pv_link_reaches_the_modifier_scan() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let errlog = ErrlogCapture::start();
     let (db, _) = IocBuilder::new()
         .db_string(

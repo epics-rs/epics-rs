@@ -69,6 +69,9 @@ fn only_val_and_bg_advertise_nmax_as_their_native_count() {
 #[cfg(tokio_backend)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_connecting_before_acquisition_sees_the_full_nmax_capacity() {
+    if own_process::rerun_with_env(&[("EPICS_CA_AUTO_ADDR_LIST", "NO")]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .record("MCA:CAP:TEST", mca_with_nmax(8))
@@ -76,13 +79,14 @@ async fn a_client_connecting_before_acquisition_sees_the_full_nmax_capacity() {
         .await
         .expect("build CA server");
     let port = server.udp_port();
+    // SAFETY: before the server runs and the client is created, the only
+    // readers of these variables.
+    unsafe {
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
+    }
     let _h = tokio::spawn(async move { server.run().await });
 
-    unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
-    }
     let client = CaClient::new().await.expect("client");
     let ch = client.create_channel("MCA:CAP:TEST");
     ch.wait_connected(Duration::from_secs(3))

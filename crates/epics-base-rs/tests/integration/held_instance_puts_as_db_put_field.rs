@@ -48,6 +48,9 @@ async fn ioc() -> std::sync::Arc<PvDatabase> {
 
 #[epics_macros_rs::epics_test]
 async fn put_field_processes_the_target_and_its_flnk() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let h = db.async_handle();
     let t_val = h.name_to_dbaddr("T.VAL", None).unwrap();
@@ -68,6 +71,9 @@ async fn put_field_processes_the_target_and_its_flnk() {
 
 #[epics_macros_rs::epics_test]
 async fn put_field_processes_only_where_db_put_field_does() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let h = db.async_handle();
     // DESC is not process-passive.
@@ -99,6 +105,9 @@ async fn put_field_processes_only_where_db_put_field_does() {
 
 #[epics_macros_rs::epics_test]
 async fn put_field_refuses_a_disp_record_and_db_put_does_not() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let h = db.async_handle();
     let d_val = h.name_to_dbaddr("D.VAL", None).unwrap();
@@ -116,6 +125,9 @@ async fn put_field_refuses_a_disp_record_and_db_put_does_not() {
 
 #[epics_macros_rs::epics_test]
 async fn a_failed_put_answers_err() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let h = db.async_handle();
     let t_val = h.name_to_dbaddr("T.VAL", None).unwrap();
@@ -130,6 +142,9 @@ async fn a_failed_put_answers_err() {
 
 #[epics_macros_rs::epics_test]
 async fn an_active_target_takes_rpro_without_lcnt() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let h = db.async_handle();
     let idle = async {
@@ -155,6 +170,9 @@ async fn an_active_target_takes_rpro_without_lcnt() {
 
 #[epics_macros_rs::epics_test]
 async fn the_held_record_s_own_dbcommon_field() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let h = db.async_handle();
     let desc = h.name_to_dbaddr("H.DESC", None).unwrap();

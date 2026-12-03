@@ -1,5 +1,6 @@
-//! The `tests/*.rs` of `motor-rs` that need no process of their own, built as
-//! one binary: test `t` of the former binary `X` is `X::t` here, and
+//! The `tests/*.rs` of `motor-rs`, built as one binary; a test that reads
+//! state the process has one of reruns itself in a process of its own. Test
+//! `t` of the former binary `X` is `X::t` here, and
 //! `binary(integration) & test(/^X::/)` selects what `X` ran. Helpers several
 //! modules share are declared once below.
 
@@ -51,7 +52,9 @@ mod one_declaration_per_record_type;
 mod poll_params;
 mod poll_period;
 mod port_sets;
+mod put_during_the_retry_leg;
 mod rbv_deadband_at_move_start;
+mod record_seam_gate;
 mod rlnk_status_is_the_process_status;
 mod sim_motor_create;
 mod stored_accel;

@@ -41,10 +41,7 @@
 //! Unix only: what is asserted is the process console.
 
 #![cfg(unix)]
-#![allow(clippy::disallowed_methods, reason = "tests may take stderr()")]
 
-use std::io::Write;
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use epics_base_rs::server::database::PvDatabase;
@@ -70,36 +67,18 @@ fn run(script_body: &str) -> (String, String) {
     let script = dir.path().join("t.cmd");
     std::fs::write(&script, script_body).expect("write the script");
 
-    let out_sink = tempfile::NamedTempFile::new().expect("stdout capture");
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: the shell writes through fds 1 and 2 for the length of one
-    // script and this test owns the process, so nothing else holds either.
-    let saved = unsafe {
-        let saved = (libc::dup(1), libc::dup(2));
-        libc::dup2(out_sink.as_file().as_raw_fd(), 1);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    let out_sink = own_process::FdCapture::new(1);
+    let err_sink = own_process::FdCapture::new(2);
 
     let db = Arc::new(PvDatabase::new());
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let path = script.display().to_string();
     let ran = std::thread::spawn(move || IocShell::new(db, bridge).execute_script(&path)).join();
 
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    // SAFETY: restoring the two descriptors this call replaced.
-    unsafe {
-        libc::dup2(saved.0, 1);
-        libc::dup2(saved.1, 2);
-        libc::close(saved.0);
-        libc::close(saved.1);
-    }
+    let stdout = out_sink.finish();
+    let stderr = err_sink.finish();
     assert!(ran.is_ok(), "the shell panicked");
-    (
-        strip_ansi(&std::fs::read_to_string(out_sink.path()).expect("stdout capture")),
-        strip_ansi(&std::fs::read_to_string(err_sink.path()).expect("stderr capture")),
-    )
+    (strip_ansi(&stdout), strip_ansi(&stderr))
 }
 
 /// The banner is C's five lines: the rule, the release line, the two `Rev.`
@@ -118,6 +97,9 @@ fn assert_banner(lines: &[&str], out: &str) {
 /// run reaches `iocBuilt`, so `iocRun` reports the completion, not a warning.
 #[epics_macros_rs::epics_test]
 async fn build_then_run_completes_instead_of_warning() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (out, err) = run("iocBuild\niocRun\n");
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.first(), Some(&"iocBuild"), "stdout was {out:?}");
@@ -133,6 +115,9 @@ async fn build_then_run_completes_instead_of_warning() {
 /// name `iocBuild` whichever command called it.
 #[epics_macros_rs::epics_test]
 async fn a_second_build_is_refused() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_out, err) = run("iocBuild\niocBuild\n");
     assert_eq!(
         err,
@@ -145,6 +130,9 @@ async fn a_second_build_is_refused() {
 /// prefix looks surprising and is nonetheless what C prints.
 #[epics_macros_rs::epics_test]
 async fn a_second_init_is_refused_under_the_build_name() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_out, err) = run("iocInit\niocInit\n");
     assert_eq!(
         err,
@@ -157,6 +145,9 @@ async fn a_second_init_is_refused_under_the_build_name() {
 /// state cell; before the fix both answered a warning.
 #[epics_macros_rs::epics_test]
 async fn init_pause_run_is_the_full_c_sequence() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_out, err) = run("iocInit\niocPause\niocRun\n");
     assert_eq!(
         err,
@@ -173,6 +164,9 @@ async fn init_pause_run_is_the_full_c_sequence() {
 /// (`epics-ca-rs`'s `ca_server.rs`), both now routed here.
 #[epics_macros_rs::epics_test]
 async fn eltc_zero_silences_everything_the_build_says() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (out, err) = run("eltc 0\niocInit\n");
     assert_eq!(err, "", "eltc 0 leaves C's console empty");
     // An empty console is also what an iocInit that never built leaves; the
@@ -190,6 +184,9 @@ async fn eltc_zero_silences_everything_the_build_says() {
 /// above is about where the build prints and not about a mute shell.
 #[epics_macros_rs::epics_test]
 async fn core_release_still_prints_its_banner_on_stdout() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (out, _err) = run("coreRelease\n");
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.first(), Some(&"coreRelease"), "stdout was {out:?}");

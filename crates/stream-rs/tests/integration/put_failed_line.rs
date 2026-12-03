@@ -30,8 +30,8 @@ fn prints(record: &str, query: &'static str, reply: &'static str, line: &str) {
     test_block_on(async {
         let db = ioc(DB).await;
         let capture = capture_process_stderr();
-        assert_eq!(process(&db, record, 1).await, [query]);
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(2));
+        assert_eq!(process(&db, record).await, [query]);
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         let mut printed = String::new();
         while !printed.contains(line) && Instant::now() < deadline {
             printed.push_str(&String::from_utf8_lossy(&capture.take()));
@@ -44,6 +44,9 @@ fn prints(record: &str, query: &'static str, reply: &'static str, line: &str) {
 /// Three elements, the last of three bytes: the first is cut to them.
 #[test]
 fn a_string_array_prints_its_first_element_to_the_last_scans_count() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     prints(
         "a1",
         "F1",
@@ -55,6 +58,9 @@ fn a_string_array_prints_its_first_element_to_the_last_scans_count() {
 /// The last element scanned no input.
 #[test]
 fn a_last_element_of_no_input_prints_nothing() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     prints(
         "a2",
         "F2",
@@ -67,6 +73,9 @@ fn a_last_element_of_no_input_prints_nothing() {
 /// loop answered -1, which as a precision prints the whole first element.
 #[test]
 fn a_failed_scan_after_the_first_prints_the_whole_first_element() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     prints(
         "a3",
         "F3",
@@ -79,6 +88,9 @@ fn a_failed_scan_after_the_first_prints_the_whole_first_element() {
 /// put, the NUL among them.
 #[test]
 fn a_char_array_prints_to_its_scans_count() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     prints(
         "a4",
         "F4",
@@ -90,6 +102,9 @@ fn a_char_array_prints_to_its_scans_count() {
 /// The link put refused under the lock, its line printed after the hold.
 #[test]
 fn an_owed_link_put_prints_to_its_scans_count() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     prints(
         "a5",
         "F5",

@@ -60,28 +60,26 @@ fn value(s: &Snapshot) -> f64 {
 
 #[test]
 fn a_network_monitor_callback_may_wait_for_room() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     background_init();
     let upstream = build_db(UPSTREAM_DB);
     let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            upstream,
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .expect("bind on an ephemeral loopback port"),
+        BlockingCaServer::bind("127.0.0.1:0", upstream)
+            .expect("bind on an ephemeral loopback port"),
     );
     let addr = server.local_addr().expect("local_addr");
     let srv = server.clone();
     let accept = thread::spawn(move || srv.serve());
-    // SAFETY: the only test in this file, so nothing else touches the
-    // environment; the client reads it when the resolver first builds it.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var(
+        own_process::set_in_own_process(
             "EPICS_CA_NAME_SERVERS",
             format!("127.0.0.1:{}", addr.port()),
         );
-        std::env::set_var("EPICS_CA_ADDR_LIST", "");
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
     }
     let downstream = build_db("record(ao, \"NETBLK:LOCAL\") {}\n");
     block_on_sync(install_calink_resolver(
@@ -98,7 +96,8 @@ fn a_network_monitor_callback_may_wait_for_room() {
         DBR_DOUBLE,
         1,
         MASK,
-        Box::new(move |s| {
+        Box::new(move |event: epics_base_rs::error::CaResult<Snapshot>| {
+            let Ok(s) = event else { return };
             if let Err(mpsc::error::TrySendError::Full(v)) = tx.try_send(value(&s)) {
                 let _ = block_on_sync(tx.send(v));
             }
@@ -115,8 +114,10 @@ fn a_network_monitor_callback_may_wait_for_room() {
         DBR_DOUBLE,
         1,
         MASK,
-        Box::new(move |s| {
-            let _ = pace_tx.send(value(&s));
+        Box::new(move |event: epics_base_rs::error::CaResult<Snapshot>| {
+            if let Ok(s) = event {
+                let _ = pace_tx.send(value(&s));
+            }
         }),
     ))
     .expect("a plain test thread may block")
@@ -133,9 +134,7 @@ fn a_network_monitor_callback_may_wait_for_room() {
 
     // Nothing drains the consumer while the puts go out.
     for k in 1..=PUTS {
-        block_on_sync(ch.put(EpicsValue::Double(k as f64), false))
-            .expect("a plain test thread may block")
-            .expect("put");
+        ch.put(EpicsValue::Double(k as f64), false).expect("put");
         seen(k as f64);
     }
 
@@ -155,5 +154,8 @@ fn a_network_monitor_callback_may_wait_for_room() {
 
     drop(waiting);
     server.shutdown();
-    accept.join().expect("the accept thread exits on shutdown");
+    accept
+        .join()
+        .expect("the accept thread exits on shutdown")
+        .expect("the accept loop serves");
 }

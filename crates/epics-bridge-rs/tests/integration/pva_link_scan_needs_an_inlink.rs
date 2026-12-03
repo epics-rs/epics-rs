@@ -51,6 +51,12 @@ async fn wait_for(db: &PvDatabase, name: &str, want: f64) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_an_input_pvalink_scans_on_update() {
+    if own_process::rerun_with_env(&[
+        ("EPICS_PVA_ADDR_LIST", Some("")),
+        ("EPICS_PVA_AUTO_ADDR_LIST", Some("NO")),
+    ]) {
+        return;
+    }
     let (remote, _) = IocBuilder::new()
         .db_string(
             r#"
@@ -73,9 +79,7 @@ async fn only_an_input_pvalink_scans_on_update() {
     // SAFETY: before the PVA client exists; the server's threads read the
     // environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_PVA_NAME_SERVERS", server.tcp_addr().to_string());
-        std::env::set_var("EPICS_PVA_ADDR_LIST", "");
-        std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_PVA_NAME_SERVERS", server.tcp_addr().to_string());
     }
 
     let (db, _) = IocBuilder::new()

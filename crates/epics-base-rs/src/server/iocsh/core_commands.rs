@@ -300,7 +300,7 @@ fn cmd_errlog_init() -> CommandDef {
             "  bufSize - size of circular buffer (default = 2560 bytes)",
         ),
         |args: &[ArgValue], _ctx: &CommandContext| {
-            let bufsize = int_arg(args.first()).max(0) as usize;
+            let bufsize = ival(args, 0).max(0) as usize;
             crate::runtime::log::errlog_init(bufsize);
             Ok(CommandOutcome::Continue)
         },
@@ -327,8 +327,8 @@ fn cmd_errlog_init2() -> CommandDef {
             "  maxMsgSize - maximum size of error message (default =  512 bytes)",
         ),
         |args: &[ArgValue], _ctx: &CommandContext| {
-            let bufsize = int_arg(args.first()).max(0) as usize;
-            let max_msg = int_arg(args.get(1)).max(0) as usize;
+            let bufsize = ival(args, 0).max(0) as usize;
+            let max_msg = ival(args, 1).max(0) as usize;
             crate::runtime::log::errlog_init2(bufsize, max_msg);
             Ok(CommandOutcome::Continue)
         },
@@ -355,7 +355,7 @@ fn cmd_errlog_show() -> CommandDef {
             "      2 - Show the contents of the buffer",
         ),
         |args: &[ArgValue], ctx: &CommandContext| {
-            let level = int_arg(args.first()).max(0) as u32;
+            let level = ival(args, 0).max(0) as u32;
             for line in crate::runtime::log::errlog_show(level) {
                 ctx.println(&line);
             }
@@ -438,7 +438,7 @@ fn cmd_ioc_log_show() -> CommandDef {
         }],
         "Determine if a IOC Log Prefix has been set",
         |args: &[ArgValue], ctx: &CommandContext| {
-            let level = int_arg(args.first()).max(0) as u32;
+            let level = ival(args, 0).max(0) as u32;
             let text = crate::runtime::log_client::ioc_log_show(level);
             if let Some(text) = text.strip_suffix(b"\n") {
                 ctx.console_println_bytes(text);
@@ -463,19 +463,10 @@ fn cmd_set_ioc_log_disable() -> CommandDef {
             "  1 - disable logging",
         ),
         |args: &[ArgValue], _ctx: &CommandContext| {
-            crate::runtime::log_client::set_ioc_log_disable(int_arg(args.first()) != 0);
+            crate::runtime::log_client::set_ioc_log_disable(ival(args, 0) != 0);
             Ok(CommandOutcome::Continue)
         },
     )
-}
-
-/// The integer an `ArgType::Int` slot carries, or 0 — C's `args[n].ival` is
-/// zero for a missing or unparsable argument.
-fn int_arg(arg: Option<&ArgValue>) -> i64 {
-    match arg {
-        Some(ArgValue::Int(v)) => *v,
-        _ => 0,
-    }
 }
 
 fn cmd_comment() -> CommandDef {
@@ -1263,6 +1254,9 @@ mod tests {
     /// comparison.
     #[test]
     fn the_task_table_appears_exactly_when_cs_level_is_true() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ctx = make_ctx();
         let watched = crate::runtime::taskwd::taskwd_insert(
             "cbTaskwdCmd",
@@ -1431,6 +1425,9 @@ mod tests {
     /// the argument list is empty, whether or not a level was consumed.
     #[test]
     fn epics_thread_show_without_a_thread_is_show_all() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ctx = make_ctx();
         let (finish, join) = parked_ioc_thread("cbShowBare");
 
@@ -1754,6 +1751,9 @@ mod tests {
     /// `ellCount(&mutexList) 21` / `PI is enabled` / 21 `epicsMutexId` rows.
     #[test]
     fn epics_mutex_show_all_prints_the_count_the_protocol_and_the_rows() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ctx = make_ctx();
         let gate: crate::runtime::sync::PriorityInheritanceMutex<()> =
             crate::runtime::sync::PriorityInheritanceMutex::new(
@@ -1784,6 +1784,9 @@ mod tests {
     /// C's `unsigned int` conversion means a negative argument selects it too.
     #[test]
     fn a_level_above_zero_adds_the_osd_line_under_every_row() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ctx = make_ctx();
         let gate: crate::runtime::sync::PriorityInheritanceMutex<()> =
             crate::runtime::sync::PriorityInheritanceMutex::new(
@@ -1816,6 +1819,9 @@ mod tests {
     /// lines and nothing else, which is the state this asserts first.
     #[test]
     fn only_locked_filters_the_rows_but_not_the_count() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ctx = make_ctx();
         let gate: crate::runtime::sync::PriorityInheritanceMutex<()> =
             crate::runtime::sync::PriorityInheritanceMutex::new(
@@ -1895,6 +1901,9 @@ mod tests {
     /// ```
     #[test]
     fn errlog_show_reports_the_three_level_bands() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ctx = make_ctx();
         let mut reg = CommandRegistry::new();
         register(&mut reg);
@@ -1946,6 +1955,9 @@ mod tests {
     /// a listener has already seen the line when the command comes back.
     #[test]
     fn errlog_from_the_shell_reaches_a_listener_with_a_trailing_newline() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ctx = make_ctx();
         let mut reg = CommandRegistry::new();
         register(&mut reg);
@@ -2043,14 +2055,11 @@ mod tests {
     /// `epicsStrnGlobMatch` pattern over the NAME half, and an entry
     /// that matches nothing prints nothing at all.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn epics_env_show_glob_matches_and_is_silent_on_no_match() {
-        let ctx = make_ctx();
-        // SAFETY: single-threaded under the `epics_env` serial group.
-        unsafe {
-            std::env::set_var("EPICS_RS_SHOW_ONE", "1");
-            std::env::set_var("EPICS_RS_SHOW_TWO", "2");
+        if own_process::rerun_with_env(&[("EPICS_RS_SHOW_ONE", "1"), ("EPICS_RS_SHOW_TWO", "2")]) {
+            return;
         }
+        let ctx = make_ctx();
 
         let globbed = String::from_utf8(run_env_show(&ctx, &["EPICS_RS_SHOW_*"])).unwrap();
         let mut lines: Vec<&str> = globbed.lines().collect();
@@ -2063,25 +2072,21 @@ mod tests {
         );
         // No match, no output — C invents no "is not set" line.
         assert!(run_env_show(&ctx, &["EPICS_RS_NO_SUCH_VAR"]).is_empty());
-
-        // SAFETY: same serial group.
-        unsafe {
-            std::env::remove_var("EPICS_RS_SHOW_ONE");
-            std::env::remove_var("EPICS_RS_SHOW_TWO");
-        }
     }
 
     /// An entry that is not UTF-8 is listed and matched by its bytes, as C
     /// prints `environ`; `std::env::vars` would panic on it.
     #[test]
     #[cfg(unix)]
-    #[serial_test::serial(epics_env)]
     fn epics_env_show_lists_an_entry_that_is_not_utf8() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use std::os::unix::ffi::OsStrExt;
         let ctx = make_ctx();
-        // SAFETY: single-threaded under the `epics_env` serial group.
+        // SAFETY: nothing else in this test's process reads the env meanwhile.
         unsafe {
-            std::env::set_var(
+            own_process::set_in_own_process(
                 "EPICS_RS_SHOW_BYTES",
                 std::ffi::OsStr::from_bytes(b"a\xffb"),
             )
@@ -2091,8 +2096,6 @@ mod tests {
             b"EPICS_RS_SHOW_BYTES=a\xffb\n"
         );
         assert!(!run_env_show(&ctx, &[]).is_empty());
-        // SAFETY: same serial group.
-        unsafe { std::env::remove_var("EPICS_RS_SHOW_BYTES") };
     }
 
     /// C `date` takes a format (`libComRegister.c:74`,
@@ -2173,16 +2176,16 @@ mod tests {
     /// `updatePWD()` at registration, so `$(PWD)` is already right on a
     /// shell that has not run a `cd` yet.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn cd_updates_pwd_and_prints_nothing() {
+        if own_process::rerun_with_env(&[("PWD", None::<&str>)]) {
+            return;
+        }
         use std::path::PathBuf;
 
         let start = std::env::current_dir().unwrap();
         let ctx = make_ctx();
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().canonicalize().unwrap();
-        // SAFETY: single-threaded under the `epics_env` serial group.
-        unsafe { std::env::remove_var("PWD") };
 
         let mut reg = CommandRegistry::new();
         register(&mut reg);
@@ -2294,10 +2297,12 @@ mod tests {
 
     #[test]
     fn epics_env_unset_removes_var() {
+        if own_process::rerun_with_env(&[("_CORECMD_TEST", "x")]) {
+            return;
+        }
         let ctx = make_ctx();
         let mut reg = CommandRegistry::new();
         register(&mut reg);
-        unsafe { std::env::set_var("_CORECMD_TEST", "x") };
         let cmd = reg.get("epicsEnvUnset").unwrap();
         let args = parse_args(&["_CORECMD_TEST".into()], &cmd.args).unwrap();
         cmd.handler.call(&args, &ctx).unwrap();

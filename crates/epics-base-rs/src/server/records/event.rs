@@ -1,6 +1,6 @@
 use crate::error::{CaError, CaResult};
-use crate::server::record::{CycleCell, CycleRead};
 use crate::server::record::{MENU_YES_NO, Record};
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::{EpicsValue, PvString};
 use std::sync::Arc;
 
@@ -21,15 +21,19 @@ const MAX_STRING_SIZE: usize = 40;
 /// record stays a pure state machine with no direct DB access.
 ///
 /// Manually implements [`Record`] rather than using `#[derive(EpicsRecord)]`
-/// so it can declare [`Record::fields_posted_with_monitor_mask`] — the derive
+/// so it can declare its own [`Record::monitor`] — the derive
 /// emits only the four mandatory methods (the same reason `longout` is hand
 /// written).
+#[derive(RecordFields)]
+#[record(type = "event")]
 pub struct EventRecord {
     /// Event name to post. DBF_STRING in C (was a numeric subscript
     /// pre-EPICS-7; a numeric string still works for back-compat). Bytes, as
     /// C's `char[40]` is. Written only by [`Self::set_val_text`].
+    #[field(put = Self::put_val)]
     val: PvString,
     /// C `epvt`: [`EventHandle::of`] VAL, settled with every VAL write.
+    #[state]
     epvt: Option<EventHandle>,
     /// SIMM is `DBF_MENU menu(menuYesNo)` (eventRecord.dbd.pod:152-156):
     /// the two-choice NO/YES simulation menu, served as DBR_ENUM.
@@ -115,36 +119,17 @@ fn put_pv_string(slot: &mut PvString, value: EpicsValue, field: &str) -> CaResul
     }
 }
 
-fn put_string(slot: &mut PvString, value: EpicsValue, field: &str) -> CaResult<()> {
-    match value {
-        EpicsValue::String(v) => {
-            *slot = v;
-            Ok(())
-        }
-        _ => Err(CaError::TypeMismatch(field.to_string())),
+impl EventRecord {
+    #[inline(always)]
+    fn put_val(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        let mut val = PvString::new();
+        put_pv_string(&mut val, value, name)?;
+        self.set_val_text(val);
+        Ok(())
     }
 }
 
-fn put_short(slot: &mut i16, value: EpicsValue, field: &str) -> CaResult<()> {
-    match value {
-        EpicsValue::Short(v) => {
-            *slot = v;
-            Ok(())
-        }
-        _ => Err(CaError::TypeMismatch(field.to_string())),
-    }
-}
-
-fn put_double(slot: &mut f64, value: EpicsValue, field: &str) -> CaResult<()> {
-    match value {
-        EpicsValue::Double(v) => {
-            *slot = v;
-            Ok(())
-        }
-        _ => Err(CaError::TypeMismatch(field.to_string())),
-    }
-}
-
+#[record_impl]
 impl Record for EventRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::event;
         fields:;
@@ -159,20 +144,13 @@ impl Record for EventRecord {
         crate::server::record::CycleHooks::NONE
     }
 
-    /// `monitor()` posts VAL alone (`eventRecord.c:157-165`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::EVENT_FIELDS,
-                    ["VAL"],
-                )
-            },
-        )
-    }
-
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `eventRecord.c:157-165`: VAL every cycle, never with `DBE_LOG`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        let mask = m.alarm_mask() | crate::server::recgbl::EventMask::VALUE;
+        m.post(
+            crate::server::record::dbd_generated::slots::event::VAL,
+            mask,
+        );
     }
 
     fn record_type(&self) -> &'static str {
@@ -222,35 +200,6 @@ impl Record for EventRecord {
         false
     }
 
-    /// C `eventRecord.c::monitor` (157-165) is the whole of the record's
-    /// posting:
-    ///
-    /// ```c
-    /// monitor_mask = recGblResetAlarms(prec);
-    /// db_post_events(prec,&prec->val,monitor_mask|DBE_VALUE);
-    /// ```
-    ///
-    /// `monitor_mask` is `recGblResetAlarms`'s return — the alarm bits alone —
-    /// so VAL's post carries `DBE_VALUE` (plus `DBE_ALARM` on a cycle whose
-    /// alarm moved) and NEVER `DBE_LOG`. event has no MDEL/ADEL, and the post
-    /// is not guarded by `if (monitor_mask)`, so it fires on every process
-    /// whether or not the event name changed.
-    ///
-    /// The port's generic path gave VAL the framework default
-    /// `DBE_VALUE | DBE_LOG`, so a `DBE_LOG`-only archiver was sent the event
-    /// name on every process — updates C sends it on no cycle at all. Naming
-    /// VAL here routes it through the LOG-stripping arm of
-    /// `RecordInstance::deadband_post`, the single owner of that mask.
-    fn fields_posted_with_monitor_mask(&self) -> &'static [&'static str] {
-        &["VAL"]
-    }
-
-    /// event has no MDEL: the deadband parsed a numeric name ("1") and posted
-    /// VAL only when it moved, where C's post above is unconditional.
-    fn uses_monitor_deadband(&self) -> bool {
-        false
-    }
-
     /// The default's answer for a string VAL, without cloning it every cycle:
     /// no event name is undefined (`devEventSoft.c:84` sets `udf = FALSE`).
     fn value_is_undefined(&self) -> bool {
@@ -262,29 +211,6 @@ impl Record for EventRecord {
         match field {
             "SIMM" => Some(MENU_YES_NO),
             _ => None,
-        }
-    }
-
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "SIML" => Some(self.siml.as_bytes()),
-            "SIOL" => Some(self.siol.as_bytes()),
-            _ => None,
-        }
-    }
-
-    fn simm_cells(&self) -> Option<crate::server::record::SimmCells> {
-        Some(crate::server::record::SimmCells {
-            simm: self.simm,
-            sims: self.sims,
-            sdly: self.sdly,
-        })
-    }
-
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::ByName,
-            _ => CycleRead::Absent,
         }
     }
 
@@ -328,41 +254,6 @@ impl Record for EventRecord {
             Some(other) => self.set_val(other),
             None => Ok(()),
         }
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::String(self.val.clone())),
-            "SIMM" => Some(EpicsValue::Short(self.simm)),
-            "SIML" => Some(EpicsValue::String(self.siml.clone().into())),
-            "SIOL" => Some(EpicsValue::String(self.siol.clone().into())),
-            "SVAL" => Some(EpicsValue::String(self.sval.clone())),
-            "SIMS" => Some(EpicsValue::Short(self.sims)),
-            "SDLY" => Some(EpicsValue::Double(self.sdly)),
-            _ => None,
-        }
-    }
-
-    /// Same per-variant strictness the derive emits: a put of the wrong
-    /// `EpicsValue` variant is a `TypeMismatch`, not a silent no-op.
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        self.validate_put(name, &value)?;
-        match name {
-            "VAL" => {
-                let mut val = PvString::new();
-                put_pv_string(&mut val, value, name)?;
-                self.set_val_text(val);
-            }
-            "SIML" => put_string(&mut self.siml, value, name)?,
-            "SIOL" => put_string(&mut self.siol, value, name)?,
-            "SIMM" => put_short(&mut self.simm, value, name)?,
-            "SIMS" => put_short(&mut self.sims, value, name)?,
-            "SDLY" => put_double(&mut self.sdly, value, name)?,
-            "SVAL" => put_pv_string(&mut self.sval, value, name)?,
-            _ => return Err(CaError::FieldNotFound(name.to_string())),
-        }
-        self.on_put(name);
-        Ok(())
     }
 }
 

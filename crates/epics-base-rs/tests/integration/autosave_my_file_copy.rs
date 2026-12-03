@@ -6,54 +6,22 @@
 //! ```
 
 use std::collections::HashMap;
-use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use epics_base_rs::runtime::log::ErrlogCapture;
 use epics_base_rs::server::autosave::backup::BackupConfig;
 use epics_base_rs::server::autosave::manager::AutosaveBuilder;
 use epics_base_rs::server::autosave::save_set::{SaveSetConfig, SaveStrategy};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::records::ao::AoRecord;
-use tracing::subscriber::DefaultGuard;
-use tracing_subscriber::fmt::MakeWriter;
-
-#[derive(Clone, Default)]
-struct CaptureBuf(Arc<Mutex<Vec<u8>>>);
-
-impl Write for CaptureBuf {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for CaptureBuf {
-    type Writer = CaptureBuf;
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
-/// Thread-local capture of the errlog sink; `#[epics_test]` runs the body
-/// on one current-thread runtime.
-fn capture_errlog() -> (DefaultGuard, CaptureBuf) {
-    let buf = CaptureBuf::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(buf.clone())
-        .with_max_level(tracing::Level::INFO)
-        .with_target(false)
-        .without_time()
-        .finish();
-    (tracing::subscriber::set_default(subscriber), buf)
-}
 
 /// The `.savB` copy after a good save, onto a destination that cannot be
 /// opened.
 #[epics_macros_rs::epics_test]
 async fn an_unopenable_destination_is_named_as_c() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let good = "# autosave-rs V1.0\nTEMP 1.0\n<END>\n";
     std::fs::write(dir.path().join("set.sav"), good).unwrap();
@@ -84,9 +52,9 @@ async fn an_unopenable_destination_is_named_as_c() {
         .build()
         .await;
 
-    let (_guard, log) = capture_errlog();
+    let capture = ErrlogCapture::start();
     assert!(mgr.manual_save("set", &db).await.is_err());
-    let text = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    let text = capture.finish().concat();
     let want = format!(
         "../dbrestore.c:myFileCopy Can't open file '{}'",
         dir.path().join("set.savB").display()

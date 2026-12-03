@@ -139,23 +139,38 @@ impl CaTools {
         ])
     }
 
-    /// Run a tool to completion, returning stdout on success.
+    /// `cainfo`, stdout only: it prints the channel's own type, count and
+    /// access, and issues no data read that could time out behind an exit 0.
+    fn run_cainfo(&self, args: &[String]) -> Result<String, ToolError> {
+        self.run_with_stderr("cainfo", args)
+            .map(|(stdout, _)| stdout)
+    }
+
+    /// Every `caget` read. `caget` exits 0 after a read that never happened:
+    /// on a `ca_pend_io` timeout `caget.c:236` prints "Read operation timed
+    /// out" and then prints the zero-filled buffer as the value. So a run that
+    /// wrote anything to stderr is not a reading.
+    fn run_caget(&self, args: &[String]) -> Result<String, ToolError> {
+        let (stdout, stderr) = self.run_with_stderr("caget", args)?;
+        if !stderr.is_empty() {
+            return Err(self.err("caget", stderr));
+        }
+        Ok(stdout)
+    }
+
+    /// Run a tool to completion, returning (stdout, stderr) on exit 0.
     ///
     /// A non-zero exit is an error carrying stderr, because that is exactly how
     /// a rejected put or an unconnectable PV reports itself, and both are
     /// findings rather than absences.
-    fn run(&self, tool: &str, args: &[String]) -> Result<String, ToolError> {
-        self.run_with_stderr(tool, args).map(|(stdout, _)| stdout)
-    }
-
-    /// [`Self::run`], keeping stderr on the **success** path too.
     ///
-    /// Only [`Self::put`] needs it, and it needs it because `caput` can fail
-    /// while exiting 0: on a callback timeout `caput.c:567` prints "Write
-    /// callback operation timed out" but leaves `pvs[0].status` at its
-    /// `ECA_NORMAL` initialiser, falls through to the read-back `caget`, and
-    /// returns *that* status. Discarding stderr on success therefore turns a
-    /// put nobody ever confirmed into an accepted one.
+    /// Stderr is kept on the **success** path because `caput` and `caget` can
+    /// fail while exiting 0. For `caput`, on a callback timeout `caput.c:567`
+    /// prints "Write callback operation timed out" but leaves `pvs[0].status`
+    /// at its `ECA_NORMAL` initialiser, falls through to the read-back `caget`,
+    /// and returns *that* status. Discarding stderr on success therefore turns
+    /// a put nobody ever confirmed into an accepted one. For `caget`, see
+    /// [`Self::run_caget`].
     fn run_with_stderr(&self, tool: &str, args: &[String]) -> Result<(String, String), ToolError> {
         let mut cmd = Command::new(self.bin.join(tool));
         cmd.args(args)
@@ -198,15 +213,12 @@ impl CaTools {
     /// has to match; a port agreeing on the ordinal but not the string is
     /// observably wrong.
     pub fn caget_string(&self, pv: &str) -> Result<String, ToolError> {
-        let out = self.run(
-            "caget",
-            &[
-                "-t".into(),
-                "-w".into(),
-                CA_TIMEOUT_SECS.into(),
-                pv.to_string(),
-            ],
-        )?;
+        let out = self.run_caget(&[
+            "-t".into(),
+            "-w".into(),
+            CA_TIMEOUT_SECS.into(),
+            pv.to_string(),
+        ])?;
         Ok(out.trim().to_string())
     }
 
@@ -214,32 +226,26 @@ impl CaTools {
     /// their string. Diffing both forms separates "wrong number" from "right
     /// number, wrong label", which are different port defects.
     pub fn caget_numeric(&self, pv: &str) -> Result<String, ToolError> {
-        let out = self.run(
-            "caget",
-            &[
-                "-t".into(),
-                "-n".into(),
-                "-w".into(),
-                CA_TIMEOUT_SECS.into(),
-                pv.to_string(),
-            ],
-        )?;
+        let out = self.run_caget(&[
+            "-t".into(),
+            "-n".into(),
+            "-w".into(),
+            CA_TIMEOUT_SECS.into(),
+            pv.to_string(),
+        ])?;
         Ok(out.trim().to_string())
     }
 
     /// `caget -t -# <n> <pv>` — the first `n` elements of an array.
     pub fn caget_array(&self, pv: &str, count: u32) -> Result<String, ToolError> {
-        let out = self.run(
-            "caget",
-            &[
-                "-t".into(),
-                "-#".into(),
-                count.to_string(),
-                "-w".into(),
-                CA_TIMEOUT_SECS.into(),
-                pv.to_string(),
-            ],
-        )?;
+        let out = self.run_caget(&[
+            "-t".into(),
+            "-#".into(),
+            count.to_string(),
+            "-w".into(),
+            CA_TIMEOUT_SECS.into(),
+            pv.to_string(),
+        ])?;
         Ok(out.split_whitespace().collect::<Vec<_>>().join(" "))
     }
 
@@ -263,7 +269,7 @@ impl CaTools {
             args.push("-n".into());
         }
         args.extend(pvs.iter().cloned());
-        let out = self.run("caget", &args)?;
+        let out = self.run_caget(&args)?;
         // `-t` prints exactly one line per PV (an empty field yields an empty
         // line), so a count mismatch means the mapping is unknown.
         let lines: Vec<String> = out.lines().map(|l| l.trim().to_string()).collect();
@@ -294,6 +300,58 @@ impl CaTools {
             .collect()
     }
 
+    /// `caget -d DBR_STRING` over many PVs: the value as the **server** renders
+    /// it to `DBR_STRING`.
+    ///
+    /// The `-t` reads above request the native type and format it in the
+    /// client, so the server-side conversion (`dbConvert.c` `getDoubleString`,
+    /// `getFloatString` and the integer/enum/link string forms) never runs in
+    /// them; a defect there is invisible to every other surface.
+    ///
+    /// `-d` and `-t` are mutually exclusive in `caget.c`, so this reads the
+    /// per-PV block form and takes each block's `Value:` line, or its `***`
+    /// status line. Same all-or-nothing connect contract as
+    /// [`CaTools::caget_batch`].
+    pub fn caget_dbr_string_batch(
+        &self,
+        pvs: &[String],
+        count: Option<u32>,
+    ) -> Result<Vec<String>, ToolError> {
+        if pvs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args: Vec<String> = vec![
+            "-d".into(),
+            "DBR_STRING".into(),
+            "-w".into(),
+            CA_TIMEOUT_SECS.into(),
+        ];
+        if let Some(n) = count {
+            args.push("-#".into());
+            args.push(n.to_string());
+        }
+        args.extend(pvs.iter().cloned());
+        let out = self.run_caget(&args)?;
+        let vals = parse_dbr_string(&out).map_err(|e| self.err("caget", e))?;
+        if vals.len() != pvs.len() {
+            return Err(self.err(
+                "caget",
+                format!(
+                    "batch returned {} blocks for {} PVs — cannot attribute readings",
+                    vals.len(),
+                    pvs.len()
+                ),
+            ));
+        }
+        Ok(vals)
+    }
+
+    /// [`Self::caget_dbr_string_batch`] for one PV.
+    pub fn caget_dbr_string(&self, pv: &str, count: Option<u32>) -> Result<String, ToolError> {
+        let mut v = self.caget_dbr_string_batch(&[pv.to_string()], count)?;
+        Ok(v.remove(0))
+    }
+
     /// `cainfo` over many PVs at once. Same all-or-nothing caveat as
     /// [`CaTools::caget_batch`]; the caller falls back to per-PV on failure.
     pub fn cainfo_batch(&self, pvs: &[String]) -> Result<Vec<CaInfo>, ToolError> {
@@ -302,7 +360,7 @@ impl CaTools {
         }
         let mut args: Vec<String> = vec!["-w".into(), CA_TIMEOUT_SECS.into()];
         args.extend(pvs.iter().cloned());
-        let out = self.run("cainfo", &args)?;
+        let out = self.run_cainfo(&args)?;
         let infos = parse_cainfo_batch(&out);
         if infos.len() != pvs.len() {
             return Err(self.err(
@@ -414,7 +472,7 @@ impl CaTools {
     }
 
     fn cainfo_waiting(&self, pv: &str, wait_secs: &str) -> Result<CaInfo, ToolError> {
-        let out = self.run("cainfo", &["-w".into(), wait_secs.into(), pv.to_string()])?;
+        let out = self.run_cainfo(&["-w".into(), wait_secs.into(), pv.to_string()])?;
         parse_cainfo(&out).ok_or_else(|| self.err("cainfo", format!("unparseable cainfo: {out:?}")))
     }
 }
@@ -708,6 +766,51 @@ fn parse_cainfo(out: &str) -> Option<CaInfo> {
         element_count: element_count?,
         access: access?,
     })
+}
+
+/// Split `caget -d DBR_STRING` output into one reading per PV block.
+///
+/// `caget.c`'s `specifiedDbr` form prints the PV name unindented, then either
+/// a `Request type:` line and a `Value:` line, or one `*** …` status line.
+/// The status line is the server's answer (`no read access`, or `CA error …`
+/// for a conversion it refused) and is kept as the reading, except
+/// `*** not connected`, which means nothing was asked. The value keeps its
+/// leading and trailing spaces: they are part of the string the server built.
+fn parse_dbr_string(out: &str) -> Result<Vec<String>, String> {
+    const VALUE: &str = "    Value:            ";
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    for line in out.lines() {
+        if !line.starts_with(char::is_whitespace) && !line.trim().is_empty() {
+            blocks.push(Vec::new());
+        }
+        if let Some(b) = blocks.last_mut() {
+            b.push(line);
+        }
+    }
+    blocks
+        .iter()
+        .map(|b| {
+            let (name, body) = (b[0], &b[1..]);
+            if let Some(status) = body.iter().map(|l| l.trim()).find(|l| l.starts_with("***")) {
+                return if status == "*** not connected" {
+                    Err(format!("{name}: not connected"))
+                } else {
+                    Ok(status.to_string())
+                };
+            }
+            let request = body
+                .iter()
+                .find_map(|l| l.trim().strip_prefix("Request type:"))
+                .map(str::trim);
+            if request != Some("DBR_STRING") {
+                return Err(format!("{name}: request type {request:?}, not DBR_STRING"));
+            }
+            body.iter()
+                .find_map(|l| l.strip_prefix(VALUE))
+                .map(str::to_string)
+                .ok_or_else(|| format!("{name}: no Value line"))
+        })
+        .collect()
 }
 
 /// Strip host/port/timing noise from a CA error so that two servers refusing a
@@ -1111,6 +1214,54 @@ T:BI.VAL
     fn monitor_disconnect_is_recorded_not_swallowed() {
         let ev = parse_monitor_line("T:AI <undefined> DISCONNECTED").expect("parse");
         assert_eq!(ev.value, "<DISCONNECTED>");
+    }
+
+    /// One reading per block, in order: the server's rendering verbatim
+    /// (padding included), a server refusal kept as its reading, and an
+    /// empty string kept as one rather than dropped.
+    #[test]
+    fn dbr_string_blocks_parse_one_reading_per_pv() {
+        let block = |pv: &str, dbf: &str, v: &str| {
+            format!(
+                "{pv}\n    Native data type: {dbf}\n    Request type:     DBR_STRING\n    \
+                 Element count:    1\n    Value:            {v}\n"
+            )
+        };
+        let out = [
+            block("ORACLE:BO.SDLY", "DBF_DOUBLE", "0.000000"),
+            block("ORACLE:BO.DESC", "DBF_STRING", ""),
+            block("ORACLE:BO.NAME", "DBF_STRING", " lead and trail "),
+            "ORACLE:BO.PROC\n    *** no read access\n".into(),
+            "ORACLE:BO.TPRO\n    *** CA error Invalid element count requested\n".into(),
+        ]
+        .concat();
+        let out = out.as_str();
+        assert_eq!(
+            parse_dbr_string(out).unwrap(),
+            vec![
+                "0.000000",
+                "",
+                " lead and trail ",
+                "*** no read access",
+                "*** CA error Invalid element count requested",
+            ]
+        );
+    }
+
+    /// A block that did not ask for `DBR_STRING` (caget ignores a bad `-d`
+    /// and falls back to its plain form) or was never connected is not a
+    /// reading.
+    #[test]
+    fn a_dbr_string_block_that_measured_nothing_is_an_error() {
+        let native = "\
+ORACLE:BO.SDLY
+    Native data type: DBF_DOUBLE
+    Request type:     DBR_DOUBLE
+    Element count:    1
+    Value:            0
+";
+        assert!(parse_dbr_string(native).is_err());
+        assert!(parse_dbr_string("ORACLE:BO.SDLY\n    *** not connected\n").is_err());
     }
 
     #[test]

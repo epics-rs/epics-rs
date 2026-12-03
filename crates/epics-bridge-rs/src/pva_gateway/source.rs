@@ -1208,10 +1208,7 @@ impl ChannelSource for GatewayChannelSource {
                 pv = %String::from_utf8_lossy(name),
                 "pva-gateway: ctx-less PUT denied by gateway ACF"
             );
-            return Err(OpError::denied(format!(
-                "PUT denied by gateway access security: PV '{}' (anonymous)",
-                String::from_utf8_lossy(name)
-            )));
+            return Err(super::error::put_denied());
         }
         let name = upstream_name_op(name)?;
         // No monitor-gated preflight. The PUT forwards through the shared
@@ -1253,14 +1250,7 @@ impl ChannelSource for GatewayChannelSource {
                 method = %ctx.creds.method,
                 "pva-gateway: PUT denied by gateway ACF"
             );
-            return Err(OpError::denied(format!(
-                "PUT denied by gateway access security: \
-                 PV '{pv}' from {host}/{account}/{method}",
-                pv = checked.pv_name(),
-                host = ctx.creds.host,
-                account = ctx.creds.account,
-                method = ctx.creds.method,
-            )));
+            return Err(super::error::put_denied());
         }
 
         let name = upstream_name_op(checked.pv_name())?;
@@ -1385,14 +1375,7 @@ impl ChannelSource for GatewayChannelSource {
                 method = %ctx.creds.method,
                 "pva-gateway: RPC denied by gateway ACF"
             );
-            return Err(OpError::denied(format!(
-                "RPC denied by gateway access security: \
-                 PV '{pv}' from {host}/{account}/{method}",
-                pv = checked.pv_name(),
-                host = ctx.creds.host,
-                account = ctx.creds.account,
-                method = ctx.creds.method,
-            )));
+            return Err(super::error::rpc_denied());
         }
         let name = upstream_name_op(checked.pv_name())?;
         // no shared-cache preflight (see put_value_checked).
@@ -1921,8 +1904,8 @@ ASG(DEFAULT) {
             OpErrorKind::Denied,
             "gateway ACF write denial must classify as Denied: {err:?}"
         );
-        assert!(
-            err.message.contains("denied by gateway access security"),
+        assert_eq!(
+            err.message, "Put permission denied by gateway",
             "denial reason must name the gateway as enforcement point: {err:?}",
         );
     }
@@ -1987,7 +1970,7 @@ ASG(DEFAULT) {
         let result = src.put_value_checked(allow_token, dummy_value, ctx).await;
         if let Err(msg) = result {
             assert!(
-                !msg.message.contains("denied by gateway access security"),
+                !msg.message.contains("permission denied by gateway"),
                 "post-swap PUT must NOT be ACL-denied: {msg:?}",
             );
             assert_eq!(
@@ -2129,8 +2112,8 @@ ASG(DEFAULT) {
             OpErrorKind::Denied,
             "gateway ACF read-class RPC denial must classify as Denied: {err:?}"
         );
-        assert!(
-            err.message.contains("denied by gateway access security"),
+        assert_eq!(
+            err.message, "RPC permission denied by gateway",
             "denial message must name the gateway as enforcer: {err:?}",
         );
     }
@@ -2167,8 +2150,8 @@ ASG(DEFAULT) {
             OpErrorKind::Denied,
             "write-class RPC denial for read-only peer must classify as Denied: {err:?}"
         );
-        assert!(
-            err.message.contains("denied by gateway access security"),
+        assert_eq!(
+            err.message, "RPC permission denied by gateway",
             "read-only RPC must be ACL-denied at the gateway: {err:?}",
         );
     }
@@ -2195,8 +2178,8 @@ ASG(DEFAULT) {
             OpErrorKind::Denied,
             "ctx-less PUT gateway ACF denial must classify as Denied: {err:?}"
         );
-        assert!(
-            err.message.contains("denied by gateway access security"),
+        assert_eq!(
+            err.message, "Put permission denied by gateway",
             "denial must name the gateway as enforcer: {err:?}",
         );
     }
@@ -2211,7 +2194,7 @@ ASG(DEFAULT) {
         let dummy = PvField::Scalar(epics_pva_rs::pvdata::ScalarValue::Double(0.0));
         if let Err(msg) = src.put_value(b"any:pv", dummy).await {
             assert!(
-                !msg.message.contains("denied by gateway access security"),
+                !msg.message.contains("permission denied by gateway"),
                 "no-ACF PUT must NOT be ACL-denied: {msg:?}",
             );
             assert_eq!(

@@ -69,6 +69,9 @@ fn wait(ms: u64) -> impl std::future::Future<Output = ()> {
 
 #[epics_macros_rs::epics_test]
 async fn an_io_intr_swait_stays_io_intr() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .register_record_type("swait", || Box::new(SwaitRecord::default()))
         .db_string(
@@ -96,6 +99,9 @@ record(swait, "IO:N") { field(CALC, "1") }
 
 #[epics_macros_rs::epics_test]
 async fn an_input_change_processes_an_io_intr_record() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .register_record_type("swait", || Box::new(SwaitRecord::default()))
         .db_string(IO_DB, &HashMap::new())

@@ -92,6 +92,9 @@ async fn the_siol_stamp_is_taken_only_at_device_time_and_not_under_a_time_tsel()
 
 #[epics_macros_rs::epics_test]
 async fn a_siol_that_gives_no_stamp_is_logged_only_when_the_stamp_is_owed() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
     let db = ioc().await;
     stamp_after_processing(&db, "SS_DEAD0").await;

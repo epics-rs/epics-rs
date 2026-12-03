@@ -1,6 +1,6 @@
 //! A refused `SUBL` put removes the link (`dbRemoveLink` precedes the
 //! `SPC_NOMOD` refusal, `dbAccess.c:1167-1174`), and a removed link reads as
-//! C `dbGetLink`'s silent -1 (`dbLink.c:335-337`): aSub's `fetch_values`
+//! C `dbGetLink`'s silent -1 (`dbLink.c:333-335`): aSub's `fetch_values`
 //! returns it, so `do_sub` does not run, and no alarm is raised.
 //!
 //! softIoc R7.0.10-146-g8f5015b66:

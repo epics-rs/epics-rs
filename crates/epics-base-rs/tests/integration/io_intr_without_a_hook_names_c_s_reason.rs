@@ -21,6 +21,9 @@ record(calc, "CALC") { field(SCAN, "I/O Intr") }
 
 #[epics_macros_rs::epics_test]
 async fn scan_add_names_c_s_reason_for_each_record() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let errlog = ErrlogCapture::start();
     let _db = IocBuilder::new()
         .db_string(DB, &HashMap::new())

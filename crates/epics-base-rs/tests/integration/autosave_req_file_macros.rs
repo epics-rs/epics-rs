@@ -8,8 +8,9 @@ use std::collections::HashMap;
 
 use epics_base_rs::server::autosave::macros::MacroContext;
 use epics_base_rs::server::autosave::request::{load_request_file_with_search_paths, pv_names};
+use epics_base_rs::types::PvString;
 
-async fn members(dir: &std::path::Path, macros: &[(&str, &str)]) -> Vec<String> {
+async fn members(dir: &std::path::Path, macros: &[(&str, &str)]) -> Vec<PvString> {
     let map: HashMap<String, String> = macros
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))

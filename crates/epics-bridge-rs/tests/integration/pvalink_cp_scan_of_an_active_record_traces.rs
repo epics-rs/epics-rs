@@ -6,7 +6,6 @@
 #![cfg(all(feature = "pvalink", tokio_backend, unix))]
 
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,6 +17,8 @@ use epics_pva_rs::server::PvDatabaseSource;
 use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
 use fact_budget::FACT_BUDGET;
 
+use own_process::FdCapture;
+
 const REMOTE: &str = r#"
 record(ai, "SRC") { field(VAL, "3") }
 "#;
@@ -28,6 +29,12 @@ record(ai, "T") { field(INP, {pva:{pv:"SRC", proc:"CP"}}) }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cp_update_of_an_active_record_prints_the_tpro_line() {
+    if own_process::rerun_with_env(&[
+        ("EPICS_PVA_ADDR_LIST", Some("")),
+        ("EPICS_PVA_AUTO_ADDR_LIST", Some("NO")),
+    ]) {
+        return;
+    }
     let (remote, _) = IocBuilder::new()
         .db_string(REMOTE, &HashMap::new())
         .unwrap()
@@ -39,12 +46,10 @@ async fn a_cp_update_of_an_active_record_prints_the_tpro_line() {
         PvaServerConfig::isolated(),
     )
     .expect("source PVA server starts");
-    // SAFETY: before the reader IOC builds its PVA client; under nextest, the
-    // repo's runner, each test runs in its own process.
+    // SAFETY: the one test of its process, before the reader IOC builds its
+    // PVA client.
     unsafe {
-        std::env::set_var("EPICS_PVA_NAME_SERVERS", server.tcp_addr().to_string());
-        std::env::set_var("EPICS_PVA_ADDR_LIST", "");
-        std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_PVA_NAME_SERVERS", server.tcp_addr().to_string());
     }
     let (db, _) = IocBuilder::new()
         .register_link_type("pva", |db| async move {
@@ -71,14 +76,7 @@ async fn a_cp_update_of_an_active_record_prints_the_tpro_line() {
         inst.enter_pact();
     }
 
-    let out_sink = tempfile::NamedTempFile::new().expect("stdout capture");
-    // SAFETY: fd 1 is process-global; under nextest, the repo's runner, each
-    // test runs in its own process.
-    let saved_out = unsafe {
-        let saved = libc::dup(1);
-        libc::dup2(out_sink.as_file().as_raw_fd(), 1);
-        saved
-    };
+    let stdout = FdCapture::new(1);
     remote
         .put_record_field_from_ca("SRC", "VAL", EpicsValue::Double(4.0))
         .await
@@ -87,12 +85,7 @@ async fn a_cp_update_of_an_active_record_prints_the_tpro_line() {
         assert!(Instant::now() < deadline, "the update never reached T");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // SAFETY: restoring what this test replaced.
-    unsafe {
-        libc::dup2(saved_out, 1);
-        libc::close(saved_out);
-    }
-    let out = std::fs::read_to_string(out_sink.path()).expect("stdout capture");
+    let out = stdout.finish();
     let active: Vec<&str> = out
         .lines()
         .filter(|line| line.ends_with(": Active T"))

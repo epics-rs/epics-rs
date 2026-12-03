@@ -12,6 +12,9 @@ use parking_lot::Mutex;
 
 #[test]
 fn bare_dbior_lists_drivers_in_stream_app_dbd_order() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     epics_base_rs::runtime::task::test_block_on(async {
         let db = Arc::new(Mutex::new(None));
         let seen = db.clone();

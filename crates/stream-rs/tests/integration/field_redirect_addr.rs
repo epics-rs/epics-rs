@@ -8,6 +8,9 @@ use redirect::{ioc, process};
 
 #[test]
 fn field_formats_compile_and_their_protocols_run() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     epics_base_rs::runtime::task::test_block_on(async {
         let db = ioc(r#"
 record(ao, "src") { field(VAL, "7") }
@@ -17,7 +20,7 @@ record(ao, "c") { field(DTYP, "stream") field(OUT, "@redirect.proto bare R") }
 "#)
         .await;
         for r in ["a", "b", "c"] {
-            assert_eq!(process(&db, r, 1).await.len(), 1, "{r} wrote nothing");
+            assert_eq!(process(&db, r).await.len(), 1, "{r} wrote nothing");
         }
     });
 }
@@ -26,11 +29,14 @@ record(ao, "c") { field(DTYP, "stream") field(OUT, "@redirect.proto bare R") }
 /// it through `prec`, as C's does.
 #[test]
 fn a_format_of_its_own_dbcommon_field_prints_it() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     epics_base_rs::runtime::task::test_block_on(async {
         let db = ioc(r#"
 record(ao, "d") { field(DTYP, "stream") field(OUT, "@redirect.proto own_desc R") field(DESC, "beam") }
 "#)
         .await;
-        assert_eq!(process(&db, "d", 1).await, ["beam"]);
+        assert_eq!(process(&db, "d").await, ["beam"]);
     });
 }

@@ -39,7 +39,7 @@ async fn a_comma_inside_a_c_array_element_is_not_a_separator() {
         &path,
         &[SaveEntry {
             pv_name: "SR:WFS".into(),
-            value: value_to_save_str(&value),
+            value: value_to_save_str(&value).into(),
             connected: true,
             array_fprintfs: Vec::new(),
         }],
@@ -62,7 +62,7 @@ async fn a_comma_inside_a_c_array_element_is_not_a_separator() {
 #[epics_macros_rs::epics_test]
 async fn a_bracket_inside_an_element_is_not_the_terminator() {
     let value = string_array(&["a]b", "c]"]);
-    let parsed = parse_save_value(&value_to_save_str(&value), &string_array(&[])).unwrap();
+    let parsed = parse_save_value(value_to_save_str(&value), &string_array(&[])).unwrap();
     assert_eq!(
         elements_of(&parsed),
         vec!["a]b".to_string(), "c]".to_string()]
@@ -104,7 +104,7 @@ async fn every_element_survives_a_c_format_save_file() {
         &path,
         &[SaveEntry {
             pv_name: "SR:WFS".into(),
-            value: value_to_save_str(&value),
+            value: value_to_save_str(&value).into(),
             connected: true,
             array_fprintfs: Vec::new(),
         }],

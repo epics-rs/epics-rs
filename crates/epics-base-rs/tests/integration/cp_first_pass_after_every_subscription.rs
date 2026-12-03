@@ -1,7 +1,7 @@
 //! At `dbCaRun` the dbCa worker services every link's `CA_MONITOR_NATIVE`
 //! before any `CA_DBPROCESS`: each `CA_CONNECT` re-queues its link's monitor
 //! at the work list's tail, and a first event's process is queued behind those
-//! (`dbCa.c:1209-1236`, `:1312-1319`). A holder with two CP inputs therefore
+//! (`dbCa.c:1209-1236`, `:1249-1256`). A holder with two CP inputs therefore
 //! never processes with its second link still unsubscribed; on the AD IOCs
 //! `PoolUsedBuffers` latched INVALID in ACKS when it did.
 
@@ -181,6 +181,9 @@ record(calc, "HOLD") { field(INPA, "SRC CP") field(CALC, "A") }
 /// holds no other link's process.
 #[epics_macros_rs::epics_test]
 async fn a_link_opened_after_ca_run_holds_no_process() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (pulse, intr) = mpsc::channel(4);
     let device = Mutex::new(Some(Gated {
         intr: Some(intr),

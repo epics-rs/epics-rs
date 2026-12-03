@@ -77,9 +77,11 @@ async fn put_chars(client: &CaClient, name: &str, chars: &[u8]) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dollar_monitor_posts_len_elements() {
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process; set before the IOC reads it.
-    unsafe { std::env::set_var("LSPIN", "hello") };
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    // SAFETY: the process reads its environment only through `std::env`.
+    unsafe { own_process::set_in_own_process("LSPIN", "hello") };
     let server = CaServer::builder()
         .port(0)
         .db_string(DB, &Default::default())
@@ -89,12 +91,11 @@ async fn a_dollar_monitor_posts_len_elements() {
         .expect("build CA server");
     let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process; set before `CaClient::new()`.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
     let client = CaClient::new().await.expect("client");
 

@@ -4,13 +4,13 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
 use std::sync::{Arc, OnceLock};
 
-use epics_base_rs::runtime::log::ErrlogCapture;
 use epics_base_rs::runtime::task::test_block_on;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::types::EpicsValue;
 use parking_lot::Mutex;
 
 use super::*;
+use crate::own_errlog::OwnErrlog;
 use crate::program::{
     ProgOptions, SEQ_MAGIC, SeqChan, SeqProgram, SeqSs, SeqState, StateOptions, VarModel,
 };
@@ -277,15 +277,6 @@ pub(super) fn set_mask(prog: &Program<Vars>, index: usize, events: &[u32]) {
     *prog.ss[index].mask.lock() = Box::leak(m.into_boxed_slice());
 }
 
-/// The errlog lines containing `needle` that `f` logs.
-pub(super) fn logged(needle: &str, f: impl FnOnce()) -> Vec<String> {
-    let errlog = ErrlogCapture::start();
-    f();
-    let mut seen = errlog.finish();
-    seen.retain(|m| m.contains(needle));
-    seen
-}
-
 fn reentrant(ss: usize) -> Arc<Program<Vars>> {
     program(table(VarModel::Reentrant, 0, ss))
 }
@@ -540,10 +531,13 @@ fn queued(prog: &Program<Vars>, values: &[i32]) {
 
 #[test]
 fn an_unqueued_channel_is_a_user_error() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     let p = reentrant(1);
     let s = ss(&p, 0);
     raise(&p, EfId(1));
-    let lines = logged("(n): user error", || {
+    let lines = errlog.logged("(n): user error", || {
         assert!(!s.pv_get_q(N));
         s.pv_flush_q(N);
     });
@@ -675,8 +669,11 @@ const OK: (PvStat, PvSevr, Option<String>) = (PvStat::Ok, PvSevr::None, None);
 
 #[test]
 fn pv_get_of_an_unassigned_channel_is_a_user_error() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     let s = ss(&reentrant(1), 0);
-    let lines = logged("pvGet(", || {
+    let lines = errlog.logged("pvGet(", || {
         assert_eq!(s.pv_get(N, CompType::Sync), PvStat::Error)
     });
     assert_eq!(
@@ -696,10 +693,13 @@ fn safe_mode_gets_an_anonymous_channel_from_the_shared_buffer() {
 
 #[test]
 fn a_sync_get_needs_a_positive_timeout() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     let p = reentrant(1);
     assign(&p, N, "xxx:n", true);
     let s = ss(&p, 0);
-    let lines = logged("user error (timeout", || {
+    let lines = errlog.logged("user error (timeout", || {
         assert_eq!(s.pv_get_tmo(N, CompType::Sync, 0.0), PvStat::Error);
         assert_eq!(s.pv_get_tmo(N, CompType::Sync, -1.5), PvStat::Error);
     });
@@ -714,6 +714,9 @@ fn a_sync_get_needs_a_positive_timeout() {
 
 #[test]
 fn an_async_get_refuses_a_second_one() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     for (options, comp) in [
         (0, CompType::Async),
         (ProgOptions::ASYNC, CompType::Default),
@@ -722,7 +725,7 @@ fn an_async_get_refuses_a_second_one() {
         assign(&p, N, "xxx:n", true);
         let first = pend(&p, PvEventType::Get, 0, N);
         let s = ss(&p, 0);
-        let lines = logged("already a pvGet", || {
+        let lines = errlog.logged("already a pvGet", || {
             assert_eq!(s.pv_get(N, comp), PvStat::Error)
         });
         assert_eq!(
@@ -742,11 +745,14 @@ fn an_async_get_refuses_a_second_one() {
 /// `DEFAULT` without `+a` is `SYNC`: it waits for the pending get.
 #[test]
 fn a_sync_get_times_out_waiting_for_the_pending_one() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     let p = reentrant(1);
     assign(&p, N, "xxx:n", true);
     pend(&p, PvEventType::Get, 0, N);
     let s = ss(&p, 0);
-    let lines = logged("waiting for other", || {
+    let lines = errlog.logged("waiting for other", || {
         assert_eq!(s.pv_get_tmo(N, CompType::Default, 0.05), PvStat::Timeout)
     });
     assert_eq!(
@@ -778,12 +784,15 @@ fn a_sync_get_stops_waiting_when_the_channel_disconnects() {
 /// which refuses it: there is no pv behind the fixture's channels.
 #[test]
 fn a_refused_get_is_cancelled_and_logged() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     let p = reentrant(1);
     assign(&p, N, "xxx:n", true);
     pend(&p, PvEventType::Get, 0, N);
     let done = complete_after(&p, PvEventType::Get, N, 30);
     let s = ss(&p, 0);
-    let lines = logged("pvVarGetCallback", || {
+    let lines = errlog.logged("pvVarGetCallback", || {
         assert_eq!(s.pv_get_tmo(N, CompType::Sync, 5.0), PvStat::Error)
     });
     done.join().unwrap();
@@ -869,9 +878,12 @@ fn wait_complete_times_out_under_other_wakeups() {
 
 #[test]
 fn pv_get_complete_of_an_unassigned_channel_is_complete() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     for (p, log) in [(reentrant(1), true), (safe(1), false)] {
         let s = ss(&p, 0);
-        let lines = logged("pvGetComplete(", || assert!(s.pv_get_complete(N)));
+        let lines = errlog.logged("pvGetComplete(", || assert!(s.pv_get_complete(N)));
         let want: &[&str] = if log {
             &["sevr=major pvGetComplete(n): user error (not assigned to a PV)\n"]
         } else {
@@ -950,9 +962,12 @@ fn pv_get_cancel_drops_the_pending_get() {
 
 #[test]
 fn pv_get_cancel_of_an_unassigned_channel_is_a_user_error_unless_safe() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     for (p, log) in [(reentrant(1), true), (safe(1), false)] {
         let s = ss(&p, 0);
-        let lines = logged("pvGetCancel(", || s.pv_get_cancel(N));
+        let lines = errlog.logged("pvGetCancel(", || s.pv_get_cancel(N));
         let want: &[&str] = if log {
             &["sevr=minor pvGetCancel(n): user error (not assigned to a PV)\n"]
         } else {
@@ -964,8 +979,11 @@ fn pv_get_cancel_of_an_unassigned_channel_is_a_user_error_unless_safe() {
 
 #[test]
 fn pv_put_of_an_unassigned_channel_is_a_user_error() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     let s = ss(&reentrant(1), 0);
-    let lines = logged("pvPut(", || {
+    let lines = errlog.logged("pvPut(", || {
         assert_eq!(s.pv_put(N, CompType::Default), PvStat::Error)
     });
     assert_eq!(
@@ -977,10 +995,13 @@ fn pv_put_of_an_unassigned_channel_is_a_user_error() {
 /// The third put overwrites the newest of the queue's two elements.
 #[test]
 fn safe_mode_puts_an_anonymous_queued_channel_to_its_queue() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     let p = safe(1);
     set_mask(&p, 0, &[p.chans[Q.index()].def.event_num]);
     let s = ss(&p, 0);
-    let lines = logged("queue is full", || {
+    let lines = errlog.logged("queue is full", || {
         for v in [3, 4, 5] {
             s.var().q.set(v);
             assert_eq!(s.pv_put(Q, CompType::Sync), PvStat::Ok);
@@ -1020,12 +1041,15 @@ fn safe_mode_puts_an_anonymous_channel_to_the_shared_buffer() {
 
 #[test]
 fn a_put_to_a_disconnected_channel_fails_before_the_pending_check() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     let p = reentrant(1);
     assign(&p, N, "xxx:n", false);
     pend(&p, PvEventType::Put, 0, N);
     let s = ss(&p, 0);
     for comp in [CompType::Default, CompType::Async, CompType::Sync] {
-        let lines = logged("pvPut", || assert_eq!(s.pv_put(N, comp), PvStat::Disconn));
+        let lines = errlog.logged("pvPut", || assert_eq!(s.pv_put(N, comp), PvStat::Disconn));
         assert!(lines.is_empty(), "{lines:?}");
     }
     assert_eq!(meta_of(&s, N), err(PvStat::Disconn, Some("disconnected")));
@@ -1033,10 +1057,13 @@ fn a_put_to_a_disconnected_channel_fails_before_the_pending_check() {
 
 #[test]
 fn a_sync_put_needs_a_positive_timeout() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     let p = reentrant(1);
     assign(&p, N, "xxx:n", true);
     let s = ss(&p, 0);
-    let lines = logged("user error (timeout", || {
+    let lines = errlog.logged("user error (timeout", || {
         assert_eq!(s.pv_put_tmo(N, CompType::Sync, 0.0), PvStat::Error)
     });
     assert_eq!(
@@ -1047,11 +1074,14 @@ fn a_sync_put_needs_a_positive_timeout() {
 
 #[test]
 fn an_async_put_refuses_a_second_one() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     let p = reentrant(1);
     assign(&p, N, "xxx:n", true);
     let first = pend(&p, PvEventType::Put, 0, N);
     let s = ss(&p, 0);
-    let lines = logged("already a pvPut", || {
+    let lines = errlog.logged("already a pvPut", || {
         assert_eq!(s.pv_put(N, CompType::Async), PvStat::Error)
     });
     assert_eq!(
@@ -1069,11 +1099,14 @@ fn an_async_put_refuses_a_second_one() {
 
 #[test]
 fn a_sync_put_times_out_waiting_for_the_pending_one() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     let p = reentrant(1);
     assign(&p, N, "xxx:n", true);
     pend(&p, PvEventType::Put, 0, N);
     let s = ss(&p, 0);
-    let lines = logged("waiting for other", || {
+    let lines = errlog.logged("waiting for other", || {
         assert_eq!(s.pv_put_tmo(N, CompType::Sync, 0.05), PvStat::Timeout)
     });
     assert_eq!(
@@ -1094,11 +1127,14 @@ fn a_sync_put_times_out_waiting_for_the_pending_one() {
 /// as there is no pv behind the fixture's channels.
 #[test]
 fn a_default_put_goes_without_a_request() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     let p = program(table(VarModel::Reentrant, ProgOptions::ASYNC, 1));
     assign(&p, N, "xxx:n", true);
     let first = pend(&p, PvEventType::Put, 0, N);
     let s = ss(&p, 0);
-    let lines = logged("pvPut", || {
+    let lines = errlog.logged("pvPut", || {
         assert_eq!(s.pv_put(N, CompType::Default), PvStat::Error)
     });
     assert_eq!(
@@ -1114,12 +1150,15 @@ fn a_default_put_goes_without_a_request() {
 
 #[test]
 fn a_refused_put_is_cancelled_and_logged() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     let p = reentrant(1);
     assign(&p, N, "xxx:n", true);
     pend(&p, PvEventType::Put, 0, N);
     let done = complete_after(&p, PvEventType::Put, N, 30);
     let s = ss(&p, 0);
-    let lines = logged("pvVarPutCallback", || {
+    let lines = errlog.logged("pvVarPutCallback", || {
         assert_eq!(s.pv_put_tmo(N, CompType::Sync, 5.0), PvStat::Error)
     });
     done.join().unwrap();
@@ -1133,9 +1172,12 @@ fn a_refused_put_is_cancelled_and_logged() {
 
 #[test]
 fn pv_put_complete_of_an_unassigned_channel_is_complete() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     for (p, log) in [(reentrant(1), true), (safe(1), false)] {
         let s = ss(&p, 0);
-        let lines = logged("pvPutComplete(", || {
+        let lines = errlog.logged("pvPutComplete(", || {
             assert!(s.pv_put_complete(N, 1, false, None))
         });
         let want: &[&str] = if log {
@@ -1195,9 +1237,12 @@ fn pv_put_cancel_drops_the_pending_put() {
 
 #[test]
 fn pv_put_cancel_of_an_unassigned_channel_is_a_user_error_unless_safe() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     for (p, log) in [(reentrant(1), true), (safe(1), false)] {
         let s = ss(&p, 0);
-        let lines = logged("pvPutCancel(", || s.pv_put_cancel(N));
+        let lines = errlog.logged("pvPutCancel(", || s.pv_put_cancel(N));
         let want: &[&str] = if log {
             &["sevr=minor pvPutCancel(n): user error (not assigned to a PV)\n"]
         } else {
@@ -1307,8 +1352,11 @@ fn monitored(s: &StateSet<Vars>, ch: ChId) -> bool {
 /// The array call stops at its first failure.
 #[test]
 fn a_monitor_call_on_an_unassigned_channel_is_a_user_error() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     let s = ss(&reentrant(1), 0);
-    let lines = logged("user error (not assigned", || {
+    let lines = errlog.logged("user error (not assigned", || {
         assert_eq!(s.pv_monitor(N), PvStat::Error);
         assert_eq!(s.pv_stop_monitor(N), PvStat::Error);
         assert_eq!(s.pv_array_monitor(M, 2), PvStat::Error);
@@ -1884,6 +1932,9 @@ fn ef_test_in_safe_mode_reads_the_synced_channels() {
 /// with its own count.
 #[test]
 fn pv_assign_create_failure_leaves_the_channel_anonymous() {
+    let Some(errlog) = OwnErrlog::rerun() else {
+        return;
+    };
     // A database that is gone: every create fails, on either backend.
     let p = program_over(
         table(VarModel::Reentrant, 0, 1),
@@ -1893,7 +1944,7 @@ fn pv_assign_create_failure_leaves_the_channel_anonymous() {
     assign(&p, W, "xxx:w", true);
     p.chans[W.index()].db_count.store(2, Ordering::Relaxed);
     let s = ss(&p, 0);
-    let lines = logged("pvVarCreate()", || {
+    let lines = errlog.logged("pvVarCreate()", || {
         assert_eq!(s.pv_assign(W, "yyy:w"), PvStat::Error)
     });
     assert_eq!(

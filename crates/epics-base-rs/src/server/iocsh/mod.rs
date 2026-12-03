@@ -1,10 +1,10 @@
 // RTEMS-EXEC-MODEL-ALLOW(1): a sync test that hand-builds its own tokio runtime; runs and passes in the exec-backend suite.
 mod access_commands;
-/// C `asInit` (`asDbLib.c:151-154`) with no shell around it — `iocBuild_2`
+/// C `asInit` (`asDbLib.c:152-155`) with no shell around it — `iocBuild_2`
 /// is its other caller (`iocInit.c:187`).
 #[cfg(test)]
 pub(crate) use access_commands::AsInitOutcome;
-pub(crate) use access_commands::{as_init, as_shutdown};
+pub(crate) use access_commands::{as_init, as_shutdown, warn_of_a_relative_acf_path};
 mod breakpoint_commands;
 mod commands;
 pub use commands::{DbLoadRecordsHook, db_load_records_hook, set_db_load_records_hook};
@@ -440,23 +440,11 @@ impl IocShell {
     /// `bridge` carries the runtime access the shell's blocking thread needs;
     /// capture it where the runtime is known (`BlockingBridge::capture()` on
     /// the async setup path).
+    ///
+    /// Its `as*` commands administer `db`'s policy cell
+    /// ([`PvDatabase::acf`]), the one every server of `db` enforces, so a
+    /// script or interactive `asInit` reaches the gates.
     pub fn new(db: Arc<PvDatabase>, bridge: crate::runtime::task::BlockingBridge) -> Self {
-        Self::new_with_acf(
-            db,
-            bridge,
-            crate::server::access_security::new_acf_cell(None),
-        )
-    }
-
-    /// Create a shell whose `as*` commands administer `acf` — the live
-    /// policy cell of the IOC's servers. Server-owning roots
-    /// (`IocApplication::run`, a server's `run_with_shell`) must use
-    /// this so a script or interactive `asInit` reaches the gates.
-    pub fn new_with_acf(
-        db: Arc<PvDatabase>,
-        bridge: crate::runtime::task::BlockingBridge,
-        acf: crate::server::access_security::AcfCell,
-    ) -> Self {
         // The process's table, not one of this shell's own — see
         // [`COMMAND_REGISTRY`].
         let registry = command_registry().clone();
@@ -464,7 +452,7 @@ impl IocShell {
         // environment variables at the same point it registers the commands, so
         // the first `dbLoadRecords` can already expand `$(EPICS_VERSION_FULL)`.
         crate::runtime::env::register_iocsh_env_vars();
-        let ctx = CommandContext::new_with_acf(db, bridge, acf);
+        let ctx = CommandContext::new(db, bridge);
         // C's command table is reachable from any `registryFind`; here the
         // context is told where it is before any command can ask.
         ctx.set_command_registry(&registry);
@@ -2009,11 +1997,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_prompt_after_the_main_one_returns_without_reading() {
-        let mut fds = [0; 2];
-        // SAFETY: `fds` is a two-int out-param; dup2 onto 0 replaces this
-        // test process's stdin with the pipe's read end, kept open by `fds[1]`.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        assert_eq!(unsafe { libc::dup2(fds[0], 0) }, 0);
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (stdin, _writer) = std::io::pipe().unwrap();
+        let _stdin = own_process::FdRedirect::new(0, &stdin);
 
         *MAIN_PROMPT.lock().unwrap() = MainPrompt::Opened;
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2111,8 +2099,10 @@ mod tests {
     /// argument containing `>` was split into a redirect and the text
     /// after it was passed to `File::create`, which truncates.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn a_quoted_or_escaped_gt_is_never_a_redirect() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let shell = make_shell();
         let dir = tempfile::tempdir().unwrap();
         let victim = dir.path().join("st.cmd");
@@ -2162,12 +2152,6 @@ mod tests {
             !std::path::Path::new(&format!("\"{}", unlinted.display())).exists(),
             "a line that fails the lint created its redirect target"
         );
-
-        // SAFETY: single-threaded under the `epics_env` serial group.
-        unsafe {
-            std::env::remove_var("EPICS_RS_REDIR");
-            std::env::remove_var("EPICS_RS_REDIR2");
-        }
     }
 
     /// 09 L-3 — `2>file` actually captures the command's diagnostics, and
@@ -2317,6 +2301,9 @@ mod tests {
     /// spawning the post-init shell, leaving them dead.
     #[test]
     fn command_def_is_clone_and_handler_shared() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let calls = Arc::new(AtomicUsize::new(0));
@@ -2477,8 +2464,13 @@ mod tests {
     /// its own value from then on. Without the clear the installed
     /// macro keeps winning and `$(PORT)` still expands to `OLD`.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn epics_env_set_clears_the_shadowing_load_macro() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_RS_PORT", None::<&str>),
+            ("EPICS_RS_CHOSEN", None),
+        ]) {
+            return;
+        }
         let shell = make_shell();
         let dir = tempfile::tempdir().unwrap();
         let inner = dir.path().join("inner.cmd");
@@ -2489,11 +2481,6 @@ mod tests {
         )
         .unwrap();
 
-        // SAFETY: single-threaded under the `epics_env` serial group.
-        unsafe {
-            std::env::remove_var("EPICS_RS_PORT");
-            std::env::remove_var("EPICS_RS_CHOSEN");
-        }
         shell
             .execute_line(format!(
                 "iocshLoad(\"{}\",\"EPICS_RS_PORT=OLD\")",
@@ -2502,11 +2489,6 @@ mod tests {
             .expect("iocshLoad must run");
 
         let chosen = std::env::var("EPICS_RS_CHOSEN").unwrap_or_default();
-        // SAFETY: same serial group.
-        unsafe {
-            std::env::remove_var("EPICS_RS_PORT");
-            std::env::remove_var("EPICS_RS_CHOSEN");
-        }
         assert_eq!(chosen, "NEW");
     }
 
@@ -2514,8 +2496,11 @@ mod tests {
     /// variable is not still readable through the macro that shadowed
     /// it.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn epics_env_unset_clears_the_shadowing_load_macro() {
+        if own_process::rerun_with_env(&[("EPICS_RS_GONE", None::<&str>), ("EPICS_RS_SEEN", None)])
+        {
+            return;
+        }
         let shell = make_shell();
         let dir = tempfile::tempdir().unwrap();
         let inner = dir.path().join("inner.cmd");
@@ -2526,11 +2511,6 @@ mod tests {
         )
         .unwrap();
 
-        // SAFETY: single-threaded under the `epics_env` serial group.
-        unsafe {
-            std::env::remove_var("EPICS_RS_GONE");
-            std::env::remove_var("EPICS_RS_SEEN");
-        }
         shell
             .execute_line(format!(
                 "iocshLoad(\"{}\",\"EPICS_RS_GONE=OLD\")",
@@ -2539,11 +2519,6 @@ mod tests {
             .expect("iocshLoad must run");
 
         let seen = std::env::var("EPICS_RS_SEEN").unwrap_or_default();
-        // SAFETY: same serial group.
-        unsafe {
-            std::env::remove_var("EPICS_RS_GONE");
-            std::env::remove_var("EPICS_RS_SEEN");
-        }
         assert_eq!(seen, "fallback");
     }
 
@@ -3078,6 +3053,9 @@ mod tests {
     /// so the process-global variable has a single owner.
     #[test]
     fn startup_script_env_is_first_load_only() {
+        if own_process::rerun_with_env(&[("IOCSH_STARTUP_SCRIPT", None::<&str>)]) {
+            return;
+        }
         let shell = make_shell();
         let dir = tempfile::tempdir().unwrap();
         let inner = dir.path().join("inner.cmd");
@@ -3086,9 +3064,12 @@ mod tests {
         std::fs::write(&outer, format!("iocshLoad {}\n", script_token(&inner))).unwrap();
         let outer_path = outer.display().to_string();
 
-        // SAFETY: single-threaded test process (nextest), sole owner of
-        // this variable.
-        unsafe { std::env::remove_var("IOCSH_STARTUP_SCRIPT") };
+        shell.execute_script(inner.display().to_string()).unwrap();
+        assert!(
+            std::env::var_os("IOCSH_STARTUP_SCRIPT").is_none(),
+            "the iocshBody path ('<' includes) must not set the variable"
+        );
+
         shell
             .execute_script_with_macros(&outer_path, &HashMap::new())
             .unwrap();
@@ -3098,14 +3079,8 @@ mod tests {
             "the outer script wins; the nested iocshLoad must not overwrite"
         );
 
-        unsafe { std::env::remove_var("IOCSH_STARTUP_SCRIPT") };
-        shell.execute_script(inner.display().to_string()).unwrap();
-        assert!(
-            std::env::var_os("IOCSH_STARTUP_SCRIPT").is_none(),
-            "the iocshBody path ('<' includes) must not set the variable"
-        );
-
-        unsafe { std::env::set_var("IOCSH_STARTUP_SCRIPT", "inherited.cmd") };
+        // SAFETY: nothing else in this test's process reads the env meanwhile.
+        unsafe { own_process::set_in_own_process("IOCSH_STARTUP_SCRIPT", "inherited.cmd") };
         shell
             .execute_script_with_macros(&outer_path, &HashMap::new())
             .unwrap();
@@ -3114,11 +3089,13 @@ mod tests {
             Ok("inherited.cmd"),
             "a value inherited from the environment is kept (C getenv guard)"
         );
-        unsafe { std::env::remove_var("IOCSH_STARTUP_SCRIPT") };
     }
 
     #[test]
     fn test_register_custom_command() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let shell = make_shell();
         shell.register(CommandDef::new(
             "myCmd",
@@ -3166,6 +3143,9 @@ mod tests {
     /// command's own lines; another thread's print stays on the console.
     #[test]
     fn a_redirect_reaches_a_print_with_no_context() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let shell = make_shell();
         shell.register(CommandDef::new(
             "deepPrint",
@@ -3540,12 +3520,12 @@ mod tests {
     /// Boundaries: {macros empty, non-empty} x {env ref present,
     /// absent} x {`iocshLoad`, `<` include}.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn one_pass_resolves_env_and_iocsh_load_macros_together() {
+        if own_process::rerun_with_env(&[("R3_TOP", "/opt/myioc")]) {
+            return;
+        }
         let shell = make_shell();
         let dir = tempfile::tempdir().unwrap();
-        // SAFETY: serial(epics_env) serialises env-mutating tests.
-        unsafe { std::env::set_var("R3_TOP", "/opt/myioc") };
 
         let sub = dir.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
@@ -3631,14 +3611,6 @@ mod tests {
             .execute_script(after.display().to_string())
             .expect("a skipped line leaves C's ret at 0");
         assert!(std::env::var("R3_AFTER").is_err());
-
-        unsafe {
-            std::env::remove_var("R3_TOP");
-            std::env::remove_var("R3_BOTH");
-            std::env::remove_var("R3_MACRO_ONLY");
-            std::env::remove_var("R3_INNER");
-            std::env::remove_var("R3_ENV_ONLY");
-        }
     }
 
     /// I-R3-2: an undefined macro makes `macDefExpand` return NULL
@@ -3656,12 +3628,11 @@ mod tests {
     /// The `.db` reader keeps C's opposite choice (`dbLexRoutines.c:381-386`
     /// downgrades the same condition to a warning) and is unaffected.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn an_undefined_macro_refuses_the_iocsh_line() {
+        if own_process::rerun_with_env(&[("R3_UNSET", None::<&str>), ("R3_PREFIX", None)]) {
+            return;
+        }
         let shell = make_shell();
-        // SAFETY: serial(epics_env) serialises env-mutating tests.
-        unsafe { std::env::remove_var("R3_UNSET") };
-        unsafe { std::env::remove_var("R3_PREFIX") };
 
         assert!(
             matches!(
@@ -3681,18 +3652,16 @@ mod tests {
             .execute_line("epicsEnvSet(\"R3_PREFIX\", \"$(R3_UNSET=fallback)\")")
             .unwrap();
         assert_eq!(std::env::var("R3_PREFIX").unwrap(), "fallback");
-
-        unsafe { std::env::remove_var("R3_PREFIX") };
     }
 
     /// An escaped argument survives the shell's one expansion and its split
     /// byte for byte, whichever structural byte it holds.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn an_escaped_argument_reaches_the_command_unchanged() {
+        if own_process::rerun_with_env(&[("R3_ESCAPED", "expanded")]) {
+            return;
+        }
         let shell = make_shell();
-        // SAFETY: serial(epics_env) serialises env-mutating tests.
-        unsafe { std::env::set_var("R3_ESCAPED", "expanded") };
         for arg in [
             r#"C:\Users\RUNNER~1\j.db"#,
             r#"a b\t"c" 'd' $(R3_ESCAPED) ${R3_ESCAPED},(e)<f>2>g"#,
@@ -3709,7 +3678,6 @@ mod tests {
             );
             assert_eq!(registry::lint_line(&expanded), None, "{line}");
         }
-        unsafe { std::env::remove_var("R3_ESCAPED") };
     }
 
     /// A macro value carrying token separators is re-tokenized because
@@ -3717,17 +3685,16 @@ mod tests {
     /// (C `iocsh.cpp:1184` then `:1215`). Guards against re-introducing
     /// a per-token expander.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn a_macro_value_with_separators_is_split_into_words() {
+        if own_process::rerun_with_env(&[("R3_MULTIWORD", "dbpr TEST_REC 2")]) {
+            return;
+        }
         let shell = make_shell();
-        // SAFETY: serial(epics_env) serialises env-mutating tests.
-        unsafe { std::env::set_var("R3_MULTIWORD", "dbpr TEST_REC 2") };
         let expanded = shell.expand_line(b"$(R3_MULTIWORD) EXTRA").unwrap();
         assert_eq!(
             registry::tokenize(&expanded),
             vec!["dbpr", "TEST_REC", "2", "EXTRA"]
         );
-        unsafe { std::env::remove_var("R3_MULTIWORD") };
     }
 
     /// A bare `iocshLoad` is not an arity error. C's `iocshLoad` skips the
@@ -3736,9 +3703,13 @@ mod tests {
     /// REPL — so the line succeeds and the enclosing script runs on.
     /// Measured against `softIoc` R7.0.10 with `</dev/null`: the nested shell
     /// reads EOF at once, returns 0, and the next line still executes. The
-    /// test harness gives this process the same EOF-on-read stdin.
+    /// process `rerun_with_env` starts has the same empty stdin; the shared
+    /// one has whatever ran the tests, a terminal included.
     #[test]
     fn a_bare_iocsh_load_runs_the_nested_shell_rather_than_refusing_the_line() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let shell = make_shell();
         assert!(matches!(
             shell.execute_line("iocshLoad"),
@@ -3931,21 +3902,8 @@ mod tests {
     /// filename is a success no-op (C `asInitCommon`, asDbLib.c:127-128:
     /// returns 0 with no ACF file, leaving access security disabled), so
     /// a startup script under `on error break` is not aborted.
-    ///
-    /// `asInit` reads the process-global `as_state()` in
-    /// `access_commands.rs`, which `access_commands::tests` also mutates
-    /// (tempfile paths that get deleted, deliberately malformed ACFs). Take
-    /// the same test lock those tests use, and reset the state itself
-    /// rather than assume it starts fresh — the lock alone only stops a
-    /// *concurrent* sibling from racing in; it does nothing about a
-    /// filename a sibling left behind from running earlier in the same
-    /// process, which is what turned this test's expected `Ok(Continue)`
-    /// into a stale file-read `Err` under `cargo test`'s default
-    /// concurrency.
     #[test]
     fn test_as_commands_registered() {
-        let _guard = super::access_commands::as_state_test_guard();
-        super::access_commands::reset_as_state_for_test();
         let shell = make_shell();
         // asInit without asSetFilename leaves AS disabled and continues.
         assert!(matches!(
@@ -4143,17 +4101,24 @@ mod tests {
         assert!(out.exists(), "'wait' continues the script after the stall");
     }
 
-    /// One unit of `on error wait`, long enough that the boundary between
-    /// "stalled once" and "stalled once per line" survives a loaded box.
-    const WAIT_UNIT: f64 = 0.4;
+    const WAIT_UNIT: f64 = 0.01;
 
-    /// Write `body` to a script in `dir` and time running it.
-    fn timed_script(shell: &IocShell, dir: &std::path::Path, body: &str) -> std::time::Duration {
+    /// Run `body` as a script in `dir` and count the `on error wait` stalls
+    /// it took, one `Waiting` line each.
+    fn script_waits(shell: &IocShell, dir: &std::path::Path, body: &str) -> usize {
         let script = dir.join("st.cmd");
         std::fs::write(&script, body).unwrap();
-        let start = std::time::Instant::now();
-        let _ = shell.execute_script(script.display().to_string());
-        start.elapsed()
+        let captured = dir.join("captured.err");
+        let _ = shell
+            .ctx
+            .with_error(std::fs::File::create(&captured).unwrap(), || {
+                shell.execute_script(script.display().to_string())
+            });
+        std::fs::read_to_string(&captured)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("iocsh Error: Waiting "))
+            .count()
     }
 
     /// C reads `scope.errored` at the TOP of every pass of the line loop
@@ -4168,14 +4133,14 @@ mod tests {
     fn on_error_wait_stalls_once_per_line_that_dispatches_nothing() {
         let shell = make_shell();
         let dir = tempfile::tempdir().unwrap();
-        let elapsed = timed_script(
-            &shell,
-            dir.path(),
-            &format!("on error wait {WAIT_UNIT}\nnonexistent_cmd\n# one\n# two\n"),
-        );
-        assert!(
-            elapsed.as_secs_f64() >= WAIT_UNIT * 2.0,
-            "two comments and the loop's last pass must each stall again: {elapsed:?}"
+        assert_eq!(
+            script_waits(
+                &shell,
+                dir.path(),
+                &format!("on error wait {WAIT_UNIT}\nnonexistent_cmd\n# one\n# two\n"),
+            ),
+            3,
+            "two comments and the loop's last pass must each stall again"
         );
     }
 
@@ -4187,7 +4152,7 @@ mod tests {
         let shell = make_shell();
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("after.txt");
-        let elapsed = timed_script(
+        let waits = script_waits(
             &shell,
             dir.path(),
             &format!(
@@ -4196,9 +4161,9 @@ mod tests {
             ),
         );
         assert!(out.exists(), "'wait' continues the script after the stall");
-        assert!(
-            elapsed.as_secs_f64() < WAIT_UNIT * 2.0,
-            "the `dbl` clears the failure, so nothing after it stalls: {elapsed:?}"
+        assert_eq!(
+            waits, 1,
+            "the `dbl` clears the failure, so nothing after it stalls"
         );
     }
 
@@ -4215,7 +4180,7 @@ mod tests {
         let out = dir.path().join("inner.txt");
         let inner = dir.path().join("inner.cmd");
         std::fs::write(&inner, format!("dbl > {}\n", script_token(&out))).unwrap();
-        let elapsed = timed_script(
+        let waits = script_waits(
             &shell,
             dir.path(),
             &format!(
@@ -4224,9 +4189,9 @@ mod tests {
             ),
         );
         assert!(out.exists(), "the include itself must have run");
-        assert!(
-            elapsed.as_secs_f64() >= WAIT_UNIT * 2.0,
-            "the include line dispatched nothing of the caller's own: {elapsed:?}"
+        assert_eq!(
+            waits, 2,
+            "the include line dispatched nothing of the caller's own"
         );
     }
 
@@ -4237,16 +4202,16 @@ mod tests {
     fn the_on_command_clears_a_pending_error() {
         let shell = make_shell();
         let dir = tempfile::tempdir().unwrap();
-        let elapsed = timed_script(
-            &shell,
-            dir.path(),
-            &format!(
-                "on error wait {WAIT_UNIT}\nnonexistent_cmd\non error wait {WAIT_UNIT}\n# one\n"
+        assert_eq!(
+            script_waits(
+                &shell,
+                dir.path(),
+                &format!(
+                    "on error wait {WAIT_UNIT}\nnonexistent_cmd\non error wait {WAIT_UNIT}\n# one\n"
+                ),
             ),
-        );
-        assert!(
-            elapsed.as_secs_f64() < WAIT_UNIT * 2.0,
-            "the second `on error` cleared the failure: {elapsed:?}"
+            1,
+            "the second `on error` cleared the failure"
         );
     }
 
@@ -4396,38 +4361,28 @@ mod tests {
     }
 
     /// `NO_COLOR` and `EPICS_RS_IOCSH_NO_COLOR` env vars opt out of
-    /// the ANSI prompt. Defensive — uses `serial_test` group key so
-    /// concurrent env-mutating tests don't race.
+    /// the ANSI prompt.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn test_use_ansi_color_respects_no_color() {
-        // Snapshot + restore so the test doesn't leak state to siblings.
-        let no_color = std::env::var_os("NO_COLOR");
-        let epics_no = std::env::var_os("EPICS_RS_IOCSH_NO_COLOR");
-        // Clear both so the default path returns true.
-        unsafe {
-            std::env::remove_var("NO_COLOR");
-            std::env::remove_var("EPICS_RS_IOCSH_NO_COLOR");
+        if own_process::rerun_with_env(&[
+            ("NO_COLOR", None::<&str>),
+            ("EPICS_RS_IOCSH_NO_COLOR", None),
+        ]) {
+            return;
         }
         assert!(use_ansi_color());
 
-        unsafe { std::env::set_var("NO_COLOR", "1") };
+        // SAFETY: nothing else in this test's process reads the env meanwhile.
+        unsafe { own_process::set_in_own_process("NO_COLOR", "1") };
         assert!(!use_ansi_color(), "NO_COLOR=1 must disable color");
+        // SAFETY: as above.
         unsafe { std::env::remove_var("NO_COLOR") };
 
-        unsafe { std::env::set_var("EPICS_RS_IOCSH_NO_COLOR", "yes") };
+        // SAFETY: as above.
+        unsafe { own_process::set_in_own_process("EPICS_RS_IOCSH_NO_COLOR", "yes") };
         assert!(
             !use_ansi_color(),
             "EPICS_RS_IOCSH_NO_COLOR=yes must disable color"
         );
-        unsafe { std::env::remove_var("EPICS_RS_IOCSH_NO_COLOR") };
-
-        // Restore.
-        if let Some(v) = no_color {
-            unsafe { std::env::set_var("NO_COLOR", v) };
-        }
-        if let Some(v) = epics_no {
-            unsafe { std::env::set_var("EPICS_RS_IOCSH_NO_COLOR", v) };
-        }
     }
 }

@@ -8,12 +8,14 @@
 //! The driver publishes through an [`ArrayPublisher`] into a plugin that
 //! hands its input on, copied into a free buffer as C's
 //! `endProcessCallbacks` copies it (NDPluginDriver.cpp:285), to a plugin
-//! that only counts. Everything the publish sets off is counted, on
-//! every thread but libtest's; only the driver's own fill of the frame is
-//! not. A frame with driver attributes allocates nothing either, where C's
-//! copy news each one (NDArrayPool.cpp:301, NDAttribute.cpp:113). A
-//! plugin with its own attributes file evaluates the set under its port
-//! lent to its thread, and that lend is all it allocates.
+//! that only counts. Everything the publish sets off is counted, on the
+//! publishing thread and, by name, on each plugin's port, pool and data-loop
+//! threads, so no other test of the process counts in it; only the driver's
+//! own fill of the frame is not. A frame with driver attributes
+//! allocates nothing either, where C's copy news each one
+//! (NDArrayPool.cpp:301, NDAttribute.cpp:113). A plugin with its own
+//! attributes file evaluates the set under its port lent to its thread, and
+//! that lend is all it allocates.
 //!
 //! Each frame waits for both ports to apply its posts, as C's plugin thread
 //! writes them under the port lock before it takes the next array. A port
@@ -34,17 +36,24 @@ use ad_core_rs::plugin::runtime::{
     create_plugin_runtime, wire_downstream,
 };
 use ad_core_rs::plugin::wiring::WiringRegistry;
-use alloc_count::exempt;
 use alloc_count::named::{self, Name};
+use alloc_count::{exempt, thread};
 use asyn_rs::interrupt::InterruptFilter;
 use asyn_rs::param::ParamValue;
 use asyn_rs::port::{InterfaceMask, PortFlags};
 use epics_libcom_rs::runtime::interrupt_accept::InterruptGate;
 use epics_libcom_rs::runtime::task::test_block_on;
 
-/// libtest's `main`, which only waits for the test's thread, apart from
-/// every other thread.
-static THREADS: [Name; 2] = [Name::Exact("main"), Name::Any];
+/// The threads a plugin on `port` runs a frame on: its port's, its pool's
+/// `{port}_Plugin_N` and its data loop's `plugin-data-{port}`. No port of
+/// this binary begins with another's name.
+fn threads_of(port: &str) -> [Name; 2] {
+    let leak = |name: String| -> &'static str { Box::leak(name.into_boxed_str()) };
+    [
+        Name::Prefix(leak(port.to_owned())),
+        Name::Prefix(leak(format!("plugin-data-{port}"))),
+    ]
+}
 
 /// Hands its input on, as NDPluginStats does (NDPluginStats.cpp:651).
 struct Forward;
@@ -232,12 +241,14 @@ fn steady_allocs(ports: [&str; 2], attributes: &[&str], file: Option<&str>) -> u
     let mut output = NDArrayOutput::new();
     output.add(forward.array_sender().clone());
     let publisher = ArrayPublisher::new(Arc::new(parking_lot::Mutex::new(output)));
+    let [[a, b], [c, d]] = ports.map(threads_of);
+    let threads: &'static [Name; 4] = Box::leak(Box::new([a, b, c, d]));
 
     let mut window = None;
     for i in 0..WARM + FRAMES {
         if i == WARM {
             quiesce(&[&forward, &sink]);
-            window = Some(named::open(&THREADS));
+            window = Some((named::open(threads), thread::open()));
         }
         // The driver's `pArrays[0]`, released and allocated again
         // (simDetector.cpp:625-638); its fill is not the plugin path.
@@ -273,12 +284,14 @@ fn steady_allocs(ports: [&str; 2], attributes: &[&str], file: Option<&str>) -> u
             std::thread::yield_now();
         }
     }
-    let [_, others] = window.unwrap().close();
+    let (plugins, publishing) = window.unwrap();
+    let publishing = publishing.close();
+    let plugins = plugins.close();
     let evaluated = if file.is_some() { WARM + FRAMES } else { 0 };
     assert_eq!(
         tagged.load(Ordering::Relaxed),
         evaluated,
         "frames carrying Cnt"
     );
-    others.allocs
+    publishing.allocs + plugins.iter().map(|c| c.allocs).sum::<u64>()
 }

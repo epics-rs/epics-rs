@@ -62,11 +62,12 @@ this are rejected at parse time.
 Upper bound on the per-channel search retry period in seconds.
 Default: 300. Minimum: 60.
 
-The search engine starts at the base RTT estimate (clamped at 32 ms
-floor) and exponentially increases the lane period on each unanswered
-attempt, capped at this value. Sites with very long-lived disconnect
-periods may want this lower to shorten reconnect time after the IOC
-returns.
+The search engine does not use libca's RTT ladder: it sets the tick of
+its 30-bucket ring to this value / 30 (`normal_tick_for`; 10 s at the
+default, 2 s at the minimum), and an unanswered search moves one more
+bucket ahead per attempt, so its retry interval grows to at most this
+value. Sites with very long-lived disconnect periods may want this
+lower to shorten reconnect time after the IOC returns.
 
 ### `EPICS_CA_NAME_SERVERS` (libca)
 
@@ -74,7 +75,7 @@ Whitespace-separated `host[:port]` entries for TCP-based PV name
 resolution (libca's `registerSearchDest` mechanism). Each entry
 spawns a long-lived TCP connection that:
 
-- Runs the same VERSION + HOST_NAME + CLIENT_NAME handshake as a
+- Runs the same VERSION + CLIENT_NAME + HOST_NAME handshake as a
   regular CA circuit
 - Receives outgoing search payloads from the engine and forwards them
   to TCP
@@ -91,7 +92,7 @@ EPICS_CA_NAME_SERVERS="ns1.facility.org:5064 ns2.facility.org:5064"
 ### `EPICS_CA_MONITOR_QUEUE` (rust-only)
 
 Per-subscription mpsc capacity on the **client** side. Default: 256.
-Minimum: 8.
+Minimum: 10 (`MIN_MONITOR_QUEUE_SIZE`).
 
 When the queue fills (the application is calling `MonitorHandle::recv`
 slower than events arrive), the newest update replaces the one held in
@@ -148,9 +149,10 @@ search responder. Useful for filtering test or rogue clients.
 
 Steady-state beacon period in seconds. Default: 15. Minimum: 0.1.
 
-The beacon emitter starts at 20 ms after each TCP accept/disconnect
-and doubles up to this value, mirroring libca's "fast restart"
-behaviour.
+The beacon emitter starts at 20 ms when the server starts, and again
+after each `CaServer::trigger_beacon_anomaly`, and doubles up to this
+value, as RSRV's ramp does (`online_notify.c:66`). Client accept and
+disconnect do not restart it.
 
 ### `EPICS_CAS_SERVER_PORT` (libca)
 
@@ -249,7 +251,8 @@ strike is recorded.
 
 ### `EPICS_CAS_RATE_LIMIT_BURST` (rust-only)
 
-Per-client burst capacity. Default: `4 × MSGS_PER_SEC`. Sized to
+Per-client burst capacity. Default: four times
+`EPICS_CAS_RATE_LIMIT_MSGS_PER_SEC` (`RateLimitConfig::from_env`). Sized to
 absorb short bursts (channel-create storm at IOC startup) without
 penalizing the well-behaved.
 

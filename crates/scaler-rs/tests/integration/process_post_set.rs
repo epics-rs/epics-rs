@@ -8,17 +8,8 @@
 //! gate→direction copy at `:413-414` (`pdir[i] = pgate[i]`), which C posts
 //! nothing for; `Dn` is posted only from `special()`.
 //!
-//! The framework's generic rule ("post every subscribed field that changed
-//! since its last post") invented `Dn` events on top of C: `Dn` is changed by
-//! the count-start copy and never posted by C's process.
-//! `Record::process_posted_fields` closes that by declaring C's set — a field
-//! outside it is never posted by a process cycle.
-//!
-//! (`Gn`/`PRn` were once double-posted here too — posted by their own put, then
-//! change-detected a second time on the next cycle. That was R11-C10, a
-//! FRAMEWORK defect: the put-time post did not advance `last_posted`. It is
-//! fixed at the framework — every value-class post now advances it — so this
-//! hook no longer carries that load.)
+//! The record makes those posts itself, where C makes them, so a field C
+//! writes without posting (`Dn` by the count-start copy) posts nothing.
 
 // RTEMS-EXEC-MODEL-ALLOW(5): checked, not waived — all 5 ran and passed
 // on the exec backend (measured on this tree:

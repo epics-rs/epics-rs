@@ -125,23 +125,16 @@ fn add_topic_opts(port: &str, drv_info: &str, normalize: bool) -> String {
 // ============ Helper: common 4-arg extraction ============
 
 fn extract_args(args: &[ArgValue]) -> Result<(String, String, String, String), String> {
-    let port = match &args[0] {
-        ArgValue::String(s) => s.to_str()?.to_owned(),
-        _ => return Err("portName required".into()),
+    let arg = |i: usize, name: &str| match sval(args, i) {
+        Some(s) => s.to_str().map(str::to_owned),
+        None => Err(format!("{name} required")),
     };
-    let prefix = match &args[1] {
-        ArgValue::String(s) => s.to_str()?.to_owned(),
-        _ => return Err("prefix required".into()),
-    };
-    let dev = match &args[2] {
-        ArgValue::String(s) => s.to_str()?.to_owned(),
-        _ => return Err("devName required".into()),
-    };
-    let topic = match &args[3] {
-        ArgValue::String(s) => s.to_str()?.to_owned(),
-        _ => return Err("mqttTopic required".into()),
-    };
-    Ok((port, prefix, dev, topic))
+    Ok((
+        arg(0, "portName")?,
+        arg(1, "prefix")?,
+        arg(2, "devName")?,
+        arg(3, "mqttTopic")?,
+    ))
 }
 
 fn z2m_arg_defs() -> Vec<ArgDesc> {

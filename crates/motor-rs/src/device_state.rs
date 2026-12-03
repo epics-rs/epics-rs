@@ -1,5 +1,7 @@
 use asyn_rs::interfaces::motor::MotorStatus;
 use asyn_rs::trace::TraceMask;
+use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
+use epics_base_rs::runtime::task::{CallbackPriority, background_arm, start_cell_background};
 use epics_base_rs::server::database::AsyncDbHandle;
 use epics_base_rs::server::device_support::{IoIntrAction, IoIntrRun};
 use epics_libcom_rs::cfmt::CFloat;
@@ -78,6 +80,14 @@ pub struct MotorDeviceState {
     /// The `seq` [`Self::update_values`] last took: `needUpdate` is
     /// `latest_status` past it.
     consumed_seq: u64,
+    /// `consumed_seq` when motordevCom's last `motor_callback` pass ended: a
+    /// post read past it was read off the band, as C's put reads the
+    /// callback's copy, and its own pass reads nothing new
+    /// (motordevCom.cc:541-556).
+    band_consumed: u64,
+    /// A `motor_callback` pass under way for a post read off the band, set
+    /// and ended in one hold of the record ([`run_motor_callback`]).
+    nothing_new: bool,
     /// Where `latest_status` stamps come from: the list the record is bound
     /// to, or its own while bound to none.
     stamps: Stamps,
@@ -93,6 +103,8 @@ pub struct MotorDeviceState {
     pub pending_actions: Option<DeviceActions>,
 
     pub callbacks: Callbacks,
+    /// The record's settle delay, made by its first request.
+    settle: Option<SettleDelay>,
 }
 
 /// devMotorAsyn's per-record callback state (`motorAsynPvt`): the single
@@ -142,9 +154,29 @@ impl MotorDset {
     }
 }
 
-/// The database a record's callbacks take `dbScanLock(pmr)` in.
+/// The database a record's callbacks take `dbScanLock(pmr)` in. Held as
+/// `dyn` so that proving the record's state `Send` stops here: walking the
+/// whole database from `MotorAxis` exceeds the trait solver's depth limit.
 #[derive(Clone)]
-struct RecordDb(AsyncDbHandle);
+struct RecordDb(Arc<dyn BoundDatabase>);
+
+trait BoundDatabase: Send + Sync {
+    fn handle(&self) -> &AsyncDbHandle;
+}
+
+impl BoundDatabase for AsyncDbHandle {
+    fn handle(&self) -> &AsyncDbHandle {
+        self
+    }
+}
+
+impl std::ops::Deref for RecordDb {
+    type Target = AsyncDbHandle;
+
+    fn deref(&self) -> &AsyncDbHandle {
+        self.0.handle()
+    }
+}
 
 impl std::fmt::Debug for RecordDb {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -166,7 +198,7 @@ pub(crate) fn call_back(
     let db = state.lock().ok().and_then(|ds| ds.callbacks.db.clone());
     let held = state.clone();
     let run = db.map_or(IoIntrRun::Refused, |db| {
-        db.0.run_io_intr_callback_with(record, move |_| {
+        db.run_io_intr_callback_with(record, move |_| {
             held.lock()
                 .map_or(IoIntrAction::Skip, |mut ds| locked(&mut ds))
         })
@@ -176,6 +208,28 @@ pub(crate) fn call_back(
     {
         before_init(&mut ds);
     }
+}
+
+/// motordevCom's `motor_callback` on the band for the post stamped `seq`:
+/// its pass `dbProcess`ed under `dbScanLock(pmr)` (motordevCom.cc:555-557).
+/// The pass's mark ends in the same hold, so a pass `dbProcess` does not
+/// run leaves none for the next read.
+fn run_motor_callback(state: SharedDeviceState, trace: Arc<MotorTrace>, seq: u64) {
+    let Some(db) = state.lock().ok().and_then(|ds| ds.callbacks.db.clone()) else {
+        return;
+    };
+    let held_trace = trace.clone();
+    db.run_io_intr_callback_with(trace.record(), move |held| {
+        let pass = state.lock().is_ok_and(|mut ds| ds.motor_callback(seq));
+        if pass {
+            let _ = held.db_process(held_trace.record());
+            if let Ok(mut ds) = state.lock() {
+                ds.nothing_new = false;
+                ds.band_consumed = ds.consumed_seq;
+            }
+        }
+        IoIntrAction::Skip
+    });
 }
 
 /// C `callbackRequestDelayed` on one of the record's callbacks: its expiry's
@@ -191,12 +245,12 @@ pub(crate) fn request_callback_after(
     let bound =
         |state: &SharedDeviceState| state.lock().ok().and_then(|ds| ds.callbacks.db.clone());
     match bound(state) {
-        Some(db) => db.0.spawn_callback_after(priority, delay, task),
+        Some(db) => db.spawn_callback_after(priority, delay, task),
         None => {
             let state = state.clone();
             let expiry = async move {
                 match bound(&state) {
-                    Some(db) => db.0.spawn_callback(priority, task),
+                    Some(db) => db.spawn_callback(priority, task),
                     None => task.await,
                 }
             };
@@ -205,6 +259,88 @@ pub(crate) fn request_callback_after(
             ));
         }
     }
+}
+
+/// C `dly_callback` (motorRecord.cc:456, :632-634): the record's settle
+/// delay, one cell that each request restarts, as `callbackRequestDelayed`
+/// restarts the pending timer (timer.cpp:65-126). A wait a later request
+/// rescinded leaves nothing pending.
+struct SettleDelay {
+    cell: Arc<CallbackCell<SettleExpiry>>,
+    /// The request the cell was last started for.
+    id: u64,
+}
+
+impl std::fmt::Debug for SettleDelay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SettleDelay")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The settle delay's `callbackFunc` (motorRecord.cc:460-480).
+struct SettleExpiry {
+    /// Weak: the state holds the cell.
+    state: std::sync::Weak<Mutex<MotorDeviceState>>,
+    io_intr_tx: tokio::sync::mpsc::Sender<()>,
+}
+
+impl CallbackBody for SettleExpiry {
+    /// The expiry's `callbackRequest` is judged against the database bound
+    /// by now, so none made after its `scanStop` runs; a record bound to none
+    /// has no scan to stop. Judged here rather than in `admits`, since the
+    /// database is behind the state's lock, which the timer thread must not
+    /// wait for. A full io_intr queue already holds a pass that reads it.
+    fn run(&self) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let Ok(mut ds) = state.lock() else {
+            return;
+        };
+        let due = ds.settle.as_ref().filter(|s| s.cell.take_due());
+        let Some(id) = due.map(|s| s.id) else {
+            return;
+        };
+        let bound = ds.callbacks.db.as_ref();
+        if bound.is_some_and(|db| !db.admits_callback_request()) {
+            return;
+        }
+        if ds.delay_expired(id) {
+            drop(ds);
+            let _ = self.io_intr_tx.try_send(());
+        }
+    }
+}
+
+/// C `callbackRequestDelayed(&pcallback->dly_callback, pmr->dly)`
+/// (motorRecord.cc:1437, :1448) for `request`, on `priority`'s band. A
+/// record no `iocBuild` ran on arms bands still in `cbInit`, as the
+/// database's own timers do, or the expiry would be refused.
+pub(crate) fn start_settle_delay(
+    state: &SharedDeviceState,
+    io_intr_tx: &tokio::sync::mpsc::Sender<()>,
+    priority: CallbackPriority,
+    request: &DelayRequest,
+) {
+    let cell = {
+        let Ok(mut ds) = state.lock() else {
+            return;
+        };
+        let settle = ds.settle.get_or_insert_with(|| SettleDelay {
+            cell: CallbackCell::new(SettleExpiry {
+                state: Arc::downgrade(state),
+                io_intr_tx: io_intr_tx.clone(),
+            }),
+            id: request.id,
+        });
+        settle.id = request.id;
+        settle.cell.clone()
+    };
+    // Started once the state unlocks: the expiry it may wake takes that lock.
+    background_arm();
+    start_cell_background(priority, request.duration, &cell);
 }
 
 /// C `asynCallback`'s tail for a finished move-class command
@@ -356,7 +492,7 @@ impl MotorDeviceState {
 
     /// The record's database, which its callbacks lock it in.
     pub fn bind_database(&mut self, db: AsyncDbHandle) {
-        self.callbacks.db = Some(RecordDb(db));
+        self.callbacks.db = Some(RecordDb(Arc::new(db)));
     }
 
     /// The axis' cached status, as `readGenericPointer` returns it at bind.
@@ -368,12 +504,26 @@ impl MotorDeviceState {
     /// C `update_values` (devMotorAsyn.c:437-480): the status a pending
     /// `needUpdate` carries, clearing it.
     pub fn update_values(&mut self) -> Option<MotorStatus> {
+        if self.nothing_new {
+            return None;
+        }
         let stamped = self
             .latest_status
             .as_ref()
             .filter(|s| s.seq != self.consumed_seq)?;
         self.consumed_seq = stamped.seq;
         Some(stamped.status.clone())
+    }
+
+    /// Whether motordevCom's `motor_callback` for the post stamped `seq`
+    /// processes the record (motordevCom.cc:555-556): not for a post an
+    /// earlier band pass read, as C's own callback for it would have.
+    fn motor_callback(&mut self, seq: u64) -> bool {
+        if self.consumed_seq < seq {
+            return self.need_update();
+        }
+        self.nothing_new = self.band_consumed < seq;
+        self.nothing_new
     }
 
     /// The status init_record reads, then takes with motorRecord's
@@ -516,7 +666,8 @@ impl Bound {
             MotorDset::MotordevCom => {
                 // Copied here, not on the band as C copies it (motordevCom.cc:
                 // 541-548): a put before the band runs reads the post, and the
-                // queued pass then skips instead of landing stale after it.
+                // queued pass then reads nothing new instead of landing it
+                // stale after the put.
                 ds.copy_post(status);
                 if ds.callbacks.init_sem.is_some() || !ds.callbacks.accepting {
                     ds.init_callback();
@@ -527,19 +678,11 @@ impl Bound {
                 };
                 drop(ds);
                 let state = self.device_state.clone();
-                let record = record.to_owned();
-                db.0.spawn_callback(
+                let trace = self.trace.clone();
+                let seq = status.seq;
+                db.spawn_callback(
                     epics_base_rs::runtime::task::CallbackPriority::Medium,
-                    async move {
-                        let unread = |ds: &mut MotorDeviceState| {
-                            if ds.need_update() {
-                                IoIntrAction::Process
-                            } else {
-                                IoIntrAction::Skip
-                            }
-                        };
-                        call_back(&state, &record, unread, |_| {});
-                    },
+                    async move { run_motor_callback(state, trace, seq) },
                 );
             }
             MotorDset::DevMotorSim => {
@@ -763,6 +906,13 @@ pub(crate) mod passes {
                 std::thread::sleep(Duration::from_millis(1));
             }
             self.take()
+        }
+
+        /// The record disabled (`DISA == DISV`), so `dbProcess` skips it.
+        pub(crate) fn disable(&self, disabled: bool) {
+            let rec = self.1.get_record(NAME).unwrap();
+            let mut inst = rec.write();
+            inst.common.disa = i16::from(disabled) * inst.common.disv;
         }
     }
 
@@ -1074,37 +1224,123 @@ mod tests {
         drained.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
     }
 
-    // A put that reads a motordevCom post before the band processes it
-    // leaves that process nothing new; it runs no NOTHING_DONE pass, which
-    // would ask the driver for GET_INFO (motorRecord.cc:2546-2557).
-    #[test]
-    fn a_motordevcom_post_a_put_read_first_is_not_processed_again() {
+    /// The medium band held until the sender is dropped or sent to.
+    fn medium_band_held() -> std::sync::mpsc::Sender<()> {
         use epics_base_rs::runtime::task::{CallbackPriority, spawn_background};
-        let axis = AxisSubscribers::new();
-        let state = new_shared_state();
-        let trace = Arc::<MotorTrace>::default();
-        let reads = passes::bind(&state, &trace);
-        state.lock().unwrap().set_dset(MotorDset::MotordevCom);
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        axis.attach(state.clone(), tx, trace);
         let (release, held) = std::sync::mpsc::channel::<()>();
         drop(spawn_background(CallbackPriority::Medium, async move {
             let _ = held.recv();
         }));
-        assert!(axis.post(at(1.0)).is_empty());
-        let put_read = state.lock().unwrap().update_values();
+        release
+    }
+
+    /// A motordevCom record bound to `axis`, seeded with the axis' cache at
+    /// 0 as `readGenericPointer` returns it.
+    fn motordevcom_record(axis: &AxisSubscribers) -> (SharedDeviceState, passes::Reads) {
+        let state = new_shared_state();
+        let trace = Arc::<MotorTrace>::default();
+        let reads = passes::bind(&state, &trace);
+        state.lock().unwrap().set_dset(MotorDset::MotordevCom);
+        axis.store(at(0.0));
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        axis.attach(state.clone(), tx, trace);
+        (state, reads)
+    }
+
+    fn positions(reads: Vec<Option<MotorStatus>>) -> Vec<Option<f64>> {
+        reads.into_iter().map(|s| s.map(|s| s.position())).collect()
+    }
+
+    /// Each pass's read of a motordevCom record once the band, held through
+    /// `steps`, has run: a step posts its position, or with `None` is a
+    /// put's pass reading off the band.
+    fn band_reads(steps: &[Option<f64>]) -> (Vec<Option<f64>>, Vec<Option<f64>>) {
+        let axis = AxisSubscribers::new();
+        let (state, reads) = motordevcom_record(&axis);
+        let release = medium_band_held();
+        let mut put_reads = Vec::new();
+        for step in steps {
+            match step {
+                Some(position) => assert!(axis.post(at(*position)).is_empty()),
+                None => put_reads.push(read(&mut state.lock().unwrap())),
+            }
+        }
         release.send(()).unwrap();
-        assert!(axis.post(at(2.0)).is_empty());
         medium_band_drained();
-        let read: Vec<_> = reads
-            .take()
-            .into_iter()
-            .map(|s| s.map(|s| s.position()))
-            .collect();
+        (put_reads, positions(reads.take()))
+    }
+
+    // A put that reads a motordevCom post before the band processes it
+    // leaves that process nothing new, and motor_callback processes anyway
+    // (motordevCom.cc:555-556).
+    #[test]
+    fn a_motordevcom_post_a_put_read_first_is_processed_with_nothing_new() {
         assert_eq!(
-            (put_read.map(|s| s.position()), read),
-            (Some(1.0), vec![Some(2.0)])
+            band_reads(&[Some(1.0), None]),
+            (vec![Some(1.0)], vec![None])
         );
+    }
+
+    // The pass a put's read owes reads nothing new before the next post's
+    // pass reads that post, as C's two callbacks would.
+    #[test]
+    fn a_motordevcom_post_after_a_put_read_waits_for_the_owed_pass() {
+        assert_eq!(
+            band_reads(&[Some(1.0), None, Some(2.0)]),
+            (vec![Some(1.0)], vec![None, Some(2.0)])
+        );
+    }
+
+    // A put that reads past two queued posts owes one pass, reading
+    // nothing new, as C's put in one callback's window would.
+    #[test]
+    fn a_put_read_past_two_motordevcom_posts_owes_one_pass() {
+        assert_eq!(
+            band_reads(&[Some(1.0), Some(2.0), None]),
+            (vec![Some(2.0)], vec![None])
+        );
+    }
+
+    // Two posts queued on the band take one pass: the first's reads the
+    // second, whose own pass would read nothing new and ask GET_INFO
+    // (motorRecord.cc:2546-2560).
+    #[test]
+    fn a_motordevcom_post_an_earlier_band_pass_read_is_not_processed_again() {
+        assert_eq!(
+            band_reads(&[Some(1.0), Some(2.0)]),
+            (vec![], vec![Some(2.0)])
+        );
+    }
+
+    // The bind's cache, read by the startup pass, had no callback: it owes
+    // the next post's pass nothing.
+    #[test]
+    fn a_motordevcom_read_of_the_bind_cache_owes_no_pass() {
+        assert_eq!(
+            band_reads(&[None, Some(1.0)]),
+            (vec![Some(0.0)], vec![Some(1.0)])
+        );
+    }
+
+    // A callback whose pass `dbProcess` skips leaves nothing on the next
+    // read: here a put's, which reads the post after it.
+    #[test]
+    fn a_motordevcom_pass_the_record_skips_leaves_the_next_read_whole() {
+        let axis = AxisSubscribers::new();
+        let (state, reads) = motordevcom_record(&axis);
+        let release = medium_band_held();
+        assert!(axis.post(at(1.0)).is_empty());
+        assert_eq!(read(&mut state.lock().unwrap()), Some(1.0));
+        reads.disable(true);
+        drop(release);
+        medium_band_drained();
+        reads.disable(false);
+        let release = medium_band_held();
+        assert!(axis.post(at(2.0)).is_empty());
+        assert_eq!(read(&mut state.lock().unwrap()), Some(2.0));
+        drop(release);
+        medium_band_drained();
+        assert_eq!(positions(reads.take()), [None]);
     }
 
     #[test]
@@ -1184,5 +1420,50 @@ mod tests {
         };
         a.merge_newer(b);
         assert_eq!(a.schedule_delay.as_ref().unwrap().id, 7);
+    }
+
+    /// C restarts the one `dly_callback` timer (timer.cpp:65-126): a settle
+    /// delay requested again before it expires leaves no superseded expiry
+    /// holding the record's state, and the last request is the one that
+    /// expires.
+    #[tokio::test]
+    async fn a_settle_delay_requested_again_keeps_one_pending_expiry() {
+        use crate::device_support::MotorDeviceSupport;
+        use epics_base_rs::server::device_support::DeviceSupport;
+        const REQUESTS: u64 = 1000;
+        let state = accepting();
+        let (poll_cmd_tx, _poll_cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (motor_cmd_tx, _motor_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut dev = MotorDeviceSupport::new(
+            Default::default(),
+            Duration::from_secs(1),
+            poll_cmd_tx,
+            motor_cmd_tx,
+            state.clone(),
+        );
+        let mut pulse = dev.io_intr_receiver().unwrap();
+        let mut rec = crate::MotorRecord::new();
+        let mut request = |id, duration| {
+            state.lock().unwrap().pending_actions = Some(DeviceActions {
+                schedule_delay: Some(DelayRequest { id, duration }),
+                ..Default::default()
+            });
+            dev.write(&mut rec).unwrap();
+        };
+        let held = Arc::strong_count(&state);
+        for id in 0..REQUESTS {
+            request(id, Duration::from_secs(1000));
+        }
+        assert_eq!(
+            Arc::strong_count(&state),
+            held,
+            "a superseded request holds the state"
+        );
+        request(REQUESTS, Duration::from_millis(1));
+        tokio::time::timeout(fact_budget::FACT_BUDGET, pulse.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.lock().unwrap().expired_delay_id, Some(REQUESTS));
     }
 }

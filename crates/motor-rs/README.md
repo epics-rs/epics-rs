@@ -9,7 +9,6 @@ No C dependencies. Just `cargo build`.
 ## Features
 
 - Full motor record processing with multi-phase motion state machine
-- 9 motion phases: Idle, MainMove, BacklashFinal, Retry, Jog, JogStopping, JogBacklash, Homing, DelayWait
 - Coordinate conversion: dial ↔ user position, dial ↔ raw steps
 - Soft/hard limit enforcement; raw soft limits RHLM/RLLM invariant under MRES change
 - Backlash compensation (approach + final move)
@@ -44,11 +43,11 @@ motor-rs/
     record/             # MotorRecord — process(), state machine, field access
       mod.rs            #   Record trait impl, process()
       command_planner.rs#   plan_motion(), accel conversion, move emission
-      state_machine.rs  #   check_completion(), phase transitions
+      state_machine.rs  #   check_completion(), retry and backlash legs
       field_access.rs   #   FIELDS table, get/put handlers
       status_update.rs  #   determine_event(), process_motor_info(), RSTM init
     fields.rs           # Field groups: Position, Velocity, Limit, Control, PID, etc.
-    flags.rs            # MipFlags, MstaFlags, MotionPhase, AccsUsed, RestoreMode
+    flags.rs            # MipFlags, MstaFlags, AccsUsed, RestoreMode
     coordinate.rs       # Dial ↔ user ↔ raw coordinate conversion (raw is i64)
     device_state.rs     # Shared mailbox between record, device support, poll loop
     device_support.rs   # MotorDeviceSupport — bridges record to AsynMotor drivers
@@ -113,7 +112,6 @@ NTM), and simulated motor behaviour.
 ## Dependencies
 
 - epics-base-rs — Record trait, DeviceSupport trait
-- epics-ca-rs — the iocsh side of `simMotorCreate`
 - epics-libcom-rs — `cfmt::CFloat`, C's float formatting
 - asyn-rs — AsynMotor interface, async runtime facade
 - bitflags — MipFlags, MstaFlags

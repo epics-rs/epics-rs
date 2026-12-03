@@ -81,6 +81,7 @@ fn replies_until(sock: &UdpSocket, cid: u32) -> Vec<u32> {
 
 /// Every errlog line `f` produces, in order.
 fn errlog_lines(f: impl FnOnce()) -> Vec<String> {
+    own_process::assert_alone("an errlog capture");
     let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
     f();
     errlog.finish()
@@ -158,7 +159,7 @@ fn versionless_datagrams() -> Vec<Vec<u8>> {
 }
 
 /// Behind a VERSION(13) every header may be extended, and its version is the
-/// annex `m_count` (`camessage.c:2464-2471`), 32 bits wide (`server.h:100`):
+/// annex `m_count` (`camessage.c:2410-2417`), 32 bits wide (`server.h:100`):
 /// softIoc answers 0x41, 0x43, 0x45, 0x46 and 0x47. An annex VERSION of 4
 /// leaves the next header unextended, so its 0xffff postsize misaligns.
 fn extended_minor_datagrams() -> Vec<Vec<u8>> {
@@ -190,7 +191,7 @@ fn reply_version(udp: SocketAddr, version: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 /// `udp_version_action` keeps a V4.11 VERSION's `m_cid` whatever its
-/// `m_dataType` (`camessage.c:2157-2158`), and `cas_send_dg_msg` marks the
+/// `m_dataType` (`camessage.c:2103-2104`), and `cas_send_dg_msg` marks the
 /// echo `sequenceNoIsValid` (`caserverio.c:194-196`), as softIoc answers.
 fn version_echoes(udp: SocketAddr) -> Vec<Option<Vec<u8>>> {
     [(0, 13, 0), (0, 13, 7), (1, 13, 7), (5, 13, 7), (1, 10, 7)]
@@ -206,7 +207,7 @@ fn softioc_version_echoes() -> Vec<Option<Vec<u8>>> {
 
 /// The datagram's last VERSION decides the reply header, an unsupported one
 /// included: `udp_version_action` stores its minor before refusing it
-/// (`camessage.c:2150-2153`).
+/// (`camessage.c:2096-2100`).
 fn last_version_echoes(udp: SocketAddr) -> Vec<Option<Vec<u8>>> {
     let v = |minor, cid| hdr(CA_PROTO_VERSION, 0, 0, minor, cid, 0);
     [
@@ -235,14 +236,7 @@ fn with_blocking_responder<T>(f: impl FnOnce(SocketAddr) -> T) -> T {
     epics_base_rs::runtime::task::block_on_sync(db.add_pv("LO", EpicsValue::Long(0)))
         .expect("no runtime on this thread")
         .expect("add_pv");
-    let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            db,
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .expect("bind"),
-    );
+    let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).expect("bind"));
     let resp = bind_udp_search(std::net::SocketAddrV4::new(
         std::net::Ipv4Addr::LOCALHOST,
         0,
@@ -261,6 +255,10 @@ fn with_blocking_responder<T>(f: impl FnOnce(SocketAddr) -> T) -> T {
 #[test]
 #[serial]
 fn the_blocking_responder_reports_a_partial_datagram() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let (peer, lines, cids) = with_blocking_responder(|udp| exchange(udp, partial_datagrams()));
     assert_eq!(lines, softioc_partial_lines(peer));
     assert!(cids.contains(&7), "the SEARCH before the tail: {cids:x?}");
@@ -270,6 +268,10 @@ fn the_blocking_responder_reports_a_partial_datagram() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn the_async_responder_reports_a_partial_datagram() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let udp = async_responder().await;
     let (peer, lines, cids) =
         tokio::task::spawn_blocking(move || exchange(udp, partial_datagrams()))
@@ -279,12 +281,16 @@ async fn the_async_responder_reports_a_partial_datagram() {
     assert!(cids.contains(&7), "the SEARCH before the tail: {cids:x?}");
 }
 
-/// `camessage.c:2432-2449`: a UDP client is unidentified until a supported
+/// `camessage.c:2427-2446`: a UDP client is unidentified until a supported
 /// VERSION in the same datagram (`cast_server.c:197` resets it), and its
 /// other messages end the datagram silently until then.
 #[test]
 #[serial]
 fn the_blocking_responder_drops_a_datagram_led_by_no_version() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let (_, lines, cids) = with_blocking_responder(|udp| exchange(udp, versionless_datagrams()));
     assert_eq!(lines, Vec::<String>::new());
     assert_eq!(cids, [0x100, 0x101, 0x102]);
@@ -294,6 +300,10 @@ fn the_blocking_responder_drops_a_datagram_led_by_no_version() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn the_async_responder_drops_a_datagram_led_by_no_version() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let udp = async_responder().await;
     let (_, lines, cids) =
         tokio::task::spawn_blocking(move || exchange(udp, versionless_datagrams()))
@@ -306,6 +316,10 @@ async fn the_async_responder_drops_a_datagram_led_by_no_version() {
 #[test]
 #[serial]
 fn the_blocking_responder_reads_the_minor_from_the_annex() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let (_, lines, cids) = with_blocking_responder(|udp| exchange(udp, extended_minor_datagrams()));
     assert_eq!(lines, Vec::<String>::new());
     assert_eq!(cids, EXTENDED_MINOR_CIDS);
@@ -315,6 +329,10 @@ fn the_blocking_responder_reads_the_minor_from_the_annex() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn the_async_responder_reads_the_minor_from_the_annex() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let udp = async_responder().await;
     let (_, lines, cids) =
         tokio::task::spawn_blocking(move || exchange(udp, extended_minor_datagrams()))
@@ -384,6 +402,10 @@ async fn async_responder() -> SocketAddr {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_drained_datagram_is_logged_under_its_own_source() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let udp = async_responder().await;
     let (peer, lines) = tokio::task::spawn_blocking(move || {
         let a = UdpSocket::bind("127.0.0.1:0").unwrap();

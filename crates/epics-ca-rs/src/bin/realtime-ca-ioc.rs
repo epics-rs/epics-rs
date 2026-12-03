@@ -317,7 +317,6 @@ mod ioc {
     use std::time::Instant;
 
     use epics_base_rs::error::CaResult;
-    use epics_base_rs::runtime::net::cas_server_port;
     #[cfg(feature = "bringup-probes")]
     use epics_base_rs::runtime::task::StackSizeClass;
     use epics_base_rs::runtime::task::block_on_sync;
@@ -825,6 +824,9 @@ mod ioc {
                 builder = builder.db_file(path, &macros)?;
             }
         }
+        // RSRV on the server list, so `build_ioc` binds it at C's
+        // `dbInitServers()` and `EPICS_IOC_IGNORE_SERVERS=rsrv` keeps it off.
+        epics_ca_rs::server::iocsh::register_ca_db_server();
         let ioc = block_on_sync(builder.build_ioc())
             .expect("the RTEMS entry point runs on a plain thread with no runtime entered")?;
         let resolver = resolver
@@ -958,7 +960,7 @@ mod ioc {
 
         // (2) The database — every boot argument that was not an
         //     `epicsEnvSet` is a `.db` to load, in order (C `dbLoadRecords`).
-        let (ioc, resolver) = match load_database(&boot_args) {
+        let (mut ioc, resolver) = match load_database(&boot_args) {
             Ok(loaded) => loaded,
             Err(e) => {
                 epics_libcom_rs::stderr_println!("realtime-ca-ioc: iocInit failed: {e}");
@@ -966,6 +968,7 @@ mod ioc {
             }
         };
         let db = ioc.database().clone();
+        let sockets = epics_ca_rs::server::take_rsrv_sockets(ioc.servers());
 
         // (2d) Periodic scan + PINI. C `iocInit` owns `scanInit`/
         //      `initialProcess` (`dbScan.c`, `iocInit.c:653`) independent
@@ -982,11 +985,10 @@ mod ioc {
             return ExitCode::FAILURE;
         }
 
-        // (3) The CA front-end. UDP search port and TCP port are the same
-        //     value, as under a C IOC (caservertask.c:492-500). No ACF is
-        //     configured, so access control is the permissive default.
-        let port = cas_server_port();
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
+        // (3) The CA front-end, on the sockets `build_ioc`'s rsrv init bound
+        //     at the CA server port, UDP search and TCP alike, as under a C
+        //     IOC (caservertask.c:492-500). No ACF is named, so `asInit` left
+        //     the cell empty and access control is the permissive default.
         let db_for_status = db.clone();
         let db_for_names = db.clone();
         // (3b) The status PVs. Nothing on this target has a shell, so these
@@ -1040,7 +1042,14 @@ mod ioc {
         let mut names = db_for_names.all_record_names();
         names.sort();
 
-        let serving = match BlockingCaServing::start(port, port, db, acf, stats.clone()) {
+        let Some(sockets) = sockets else {
+            // The records scan on with no CA to reach them, as a C IOC's do.
+            println!("realtime-ca-ioc: rsrv is not on the server list; serving no CA");
+            loop {
+                std::thread::park();
+            }
+        };
+        let serving = match BlockingCaServing::serve(sockets, db, stats.clone()) {
             Ok(s) => s,
             Err(e) => {
                 epics_libcom_rs::stderr_println!("realtime-ca-ioc: {e}");
@@ -1059,7 +1068,7 @@ mod ioc {
         //     IOC's own responder. After the responder thread above, because
         //     it needs an answer.
         #[cfg(feature = "bringup-probes")]
-        udp_search_report(port, "RTEMS:AO");
+        udp_search_report(serving.udp_port(), "RTEMS:AO");
         // The calink resolver is mounted, so ` CA`-modified and non-local
         // INP/OUT links resolve. Reported at every boot — including
         // `link_count == 0`, when the loaded database configured none —

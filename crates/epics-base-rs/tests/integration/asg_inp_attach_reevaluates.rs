@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use epics_base_rs::runtime::task::{sleep, timeout, yield_now};
 use epics_base_rs::server::access_security::{
-    new_acf_cell, parse_acf, start_acf_watchers, subscribe_asg_changes,
+    parse_acf, start_acf_watchers, subscribe_asg_changes,
 };
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::records::ai::AiRecord;
@@ -33,13 +33,13 @@ async fn gate_db() -> Arc<PvDatabase> {
 #[epics_macros_rs::epics_test]
 async fn a_post_before_the_attach_is_reevaluated() {
     let db = gate_db().await;
-    let cell = new_acf_cell(Some(parse_acf(ACF).unwrap()));
+    db.acf().store(Some(Arc::new(parse_acf(ACF).unwrap())));
     // A client that has already evaluated against GATE = 0.
     let mut client = subscribe_asg_changes();
     db.put_pv_and_post("GATE", EpicsValue::Double(1.0))
         .await
         .unwrap();
-    start_acf_watchers(&db, &cell);
+    start_acf_watchers(&db);
     assert!(
         timeout(WAIT, client.recv()).await.is_ok(),
         "GATE = 1 was posted before the attach and never re-evaluated"
@@ -49,8 +49,8 @@ async fn a_post_before_the_attach_is_reevaluated() {
 #[epics_macros_rs::epics_test]
 async fn a_post_after_the_attach_is_reevaluated() {
     let db = gate_db().await;
-    let cell = new_acf_cell(Some(parse_acf(ACF).unwrap()));
-    start_acf_watchers(&db, &cell);
+    db.acf().store(Some(Arc::new(parse_acf(ACF).unwrap())));
+    start_acf_watchers(&db);
     let rec = db.get_record("GATE").unwrap();
     timeout(WAIT, async {
         while rec.read().subscriber_count("VAL") == 0 {

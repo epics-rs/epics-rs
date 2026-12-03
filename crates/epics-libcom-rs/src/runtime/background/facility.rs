@@ -35,9 +35,92 @@
 
 use std::any::Any;
 use std::cell::Cell;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::future::Future;
+use std::panic::{AssertUnwindSafe, UnwindSafe, catch_unwind};
+use std::task::Poll;
 
 use crate::runtime::log::{ErrlogSevEnum, errlog_sev_vprintf};
+
+thread_local! {
+    /// Whether this thread is inside a [`contain`]. Written only by
+    /// [`contain`]. `const` and without a destructor, so it is a plain
+    /// thread-local static, readable from a panic hook.
+    static INSIDE_CONTAIN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Will the panic now being raised on this thread stop at a boundary on this
+/// thread? Asked once per panic before its unwind: by the panic hook, or by
+/// [`resume`] for a panic raised again, which runs no hook.
+///
+/// Every panic inside a boundary is contained, a second one included. A panic
+/// raised while an earlier one unwinds aborts the process, which `std`
+/// announces; one raised after a bare `catch_unwind` nested in the boundary
+/// caught the earlier one is caught by the boundary. On stable the hook
+/// cannot tell those two apart, so no panic reserves the boundary for itself.
+///
+/// Under `panic = "abort"` no boundary catches, so the answer is no.
+pub(crate) fn panic_is_contained() -> bool {
+    cfg!(panic = "unwind") && (INSIDE_CONTAIN.get() || task_catches())
+}
+
+/// Outside every [`contain`], a tokio task's poll or drop is the boundary:
+/// tokio's harness catches its panic and hands it to the task's join handle,
+/// and the worker thread runs the next task.
+#[cfg(tokio_backend)]
+fn task_catches() -> bool {
+    tokio::task::try_id().is_some()
+}
+
+/// No tokio task polls on this backend: its executor's polls are [`contain`]s.
+#[cfg(not(tokio_backend))]
+fn task_catches() -> bool {
+    false
+}
+
+/// [`catch_unwind`] that the panic hook knows about: a panic inside `f` is
+/// announced as contained, not as the loss of its thread.
+///
+/// For a boundary whose thread goes on after the catch. A catch that ends
+/// its thread anyway, as `run_facility_loop`'s does, uses `catch_unwind`.
+pub fn contain<R>(f: impl FnOnce() -> R + UnwindSafe) -> std::thread::Result<R> {
+    let outer = INSIDE_CONTAIN.replace(true);
+    // No guard: `catch_unwind` returns from every unwind, or the process aborts.
+    #[expect(clippy::disallowed_methods, reason = "contain is the boundary")]
+    let caught = catch_unwind(f);
+    INSIDE_CONTAIN.set(outer);
+    caught
+}
+
+/// [`contain`] for a future, in place of `FutureExt::catch_unwind`: each poll
+/// is a boundary, and a panic in one resolves to `Err` with its payload.
+pub async fn contain_future<F: Future + UnwindSafe>(fut: F) -> std::thread::Result<F::Output> {
+    let mut fut = std::pin::pin!(fut);
+    std::future::poll_fn(
+        move |cx| match contain(AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
+            Ok(polled) => polled.map(Ok),
+            Err(payload) => Poll::Ready(Err(payload)),
+        },
+    )
+    .await
+}
+
+/// `resume_unwind` that the panic hook's line goes with: a panic another
+/// thread caught, raised again here, is announced as contained or as the loss
+/// of this thread, as a raised one is.
+#[track_caller]
+pub fn resume(payload: Box<dyn Any + Send>) -> ! {
+    let contained = panic_is_contained();
+    crate::runtime::log::announce_resumed_panic(
+        contained,
+        std::panic::Location::caller(),
+        &*payload,
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "resume is the announced re-raise"
+    )]
+    std::panic::resume_unwind(payload)
+}
 
 thread_local! {
     /// Set for the whole life of a facility worker loop — see
@@ -68,7 +151,8 @@ thread_local! {
 /// waits forever.
 ///
 /// [`crate::runtime::task::block_on_sync`] is the single gate that consults
-/// this, and refuses rather than deadlocking.
+/// this, and refuses rather than deadlocking;
+/// [`crate::runtime::task::on_plain_thread`] asks the same question first.
 pub(crate) fn on_facility_thread() -> bool {
     ON_FACILITY_THREAD.with(Cell::get)
 }
@@ -138,7 +222,7 @@ pub fn recover<T>(facility: &str, result: std::sync::LockResult<T>) -> T {
 ///
 /// Returns `false` when the callback unwound.
 pub fn run_isolated(facility: &str, cb: impl FnOnce()) -> bool {
-    match catch_unwind(AssertUnwindSafe(cb)) {
+    match contain(AssertUnwindSafe(cb)) {
         Ok(()) => true,
         Err(payload) => {
             errlog_sev_vprintf(
@@ -169,6 +253,10 @@ pub fn run_isolated(facility: &str, cb: impl FnOnce()) -> bool {
 /// been marked. The mark covers the loop's dynamic extent and is restored on
 /// the way out (including on an unwind), so a caller that runs a loop inline on
 /// a borrowed thread does not leave that thread marked afterwards.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the catch ends its thread: the hook announces a lost thread"
+)]
 pub(super) fn run_facility_loop(facility: &str, body: impl FnOnce(), on_lost: impl FnOnce()) {
     let _marked = FacilityThreadMark::set();
     if let Err(payload) = catch_unwind(AssertUnwindSafe(body)) {
@@ -223,6 +311,118 @@ mod tests {
             "callback blew up"
         )));
         assert!(run_isolated("test-facility", || {}));
+    }
+
+    /// What [`panic_is_contained`] told a panic hook for each panic `f` raised
+    /// on this thread, in order.
+    fn contained_at_the_hook(f: impl FnOnce()) -> Vec<bool> {
+        use std::sync::{Arc, Mutex};
+        let here = std::thread::current().id();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |_| {
+            if std::thread::current().id() == here {
+                let contained = panic_is_contained();
+                sink.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(contained);
+            }
+        }));
+        f();
+        std::panic::set_hook(previous);
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.clone()
+    }
+
+    /// Boundary: outside, inside, nested inside, back inside the outer one
+    /// after the inner caught, and outside again.
+    #[test]
+    #[serial_test::serial(errlog)]
+    fn only_a_thread_inside_contain_is_contained() {
+        let seen = contained_at_the_hook(|| {
+            let _ = catch_unwind(|| panic!("outside"));
+            let _ = contain(|| {
+                let _ = contain(|| panic!("nested"));
+                panic!("outer, after the nested one was caught");
+            });
+            let _ = catch_unwind(|| panic!("outside again"));
+        });
+        assert_eq!(seen, [false, true, true, false]);
+    }
+
+    /// Boundary: a panic in a `contain` entered by a destructor that a
+    /// contained unwind runs is contained, and so is the next panic after
+    /// that unwind was caught.
+    #[test]
+    #[serial_test::serial(errlog)]
+    fn a_destructor_may_contain_its_own_panic_during_an_unwind() {
+        struct CatchesInDrop;
+        impl Drop for CatchesInDrop {
+            fn drop(&mut self) {
+                let _ = contain(|| panic!("in the destructor, caught there"));
+            }
+        }
+        let seen = contained_at_the_hook(|| {
+            let _ = contain(|| {
+                let _unwound = CatchesInDrop;
+                panic!("first");
+            });
+            let _ = contain(|| panic!("after"));
+        });
+        assert_eq!(seen, [true, true, true]);
+    }
+
+    /// Boundary: a bare `catch_unwind` nested in `contain` catches the first
+    /// panic, and the next one, which `contain` catches, is contained too.
+    #[test]
+    #[serial_test::serial(errlog)]
+    fn a_bare_catch_inside_contain_leaves_the_next_panic_contained() {
+        let seen = contained_at_the_hook(|| {
+            let _ = contain(|| {
+                let _ = catch_unwind(|| panic!("caught by the bare catch"));
+                panic!("caught by contain");
+            });
+        });
+        assert_eq!(seen, [true, true]);
+    }
+
+    /// Boundary: the hook runs before the unwind, inside `contain` and inside
+    /// the loop catch that ends its thread.
+    #[test]
+    #[serial_test::serial(errlog)]
+    fn the_hook_sees_contain_and_not_a_lost_loop() {
+        let isolated = contained_at_the_hook(|| {
+            run_isolated("test-facility", || panic!("contained"));
+        });
+        assert_eq!(isolated, [true]);
+        let lost = contained_at_the_hook(|| {
+            run_facility_loop("test-facility", || panic!("loop blew up"), || {});
+        });
+        assert_eq!(lost, [false]);
+    }
+
+    /// Boundary: a panic in a poll resolves the future to `Err`, announced as
+    /// contained; a future that does not panic resolves to its output.
+    #[test]
+    #[serial_test::serial(errlog)]
+    fn contain_future_contains_a_panicking_poll() {
+        fn poll_once<F: Future>(fut: F) -> Poll<F::Output> {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            std::pin::pin!(fut).poll(&mut cx)
+        }
+        let mut ok = Poll::Pending;
+        let mut caught = Poll::Pending;
+        let seen = contained_at_the_hook(|| {
+            ok = poll_once(contain_future(async { 7 }));
+            caught = poll_once(contain_future(async {
+                std::future::ready(()).await;
+                panic!("in a poll")
+            }));
+        });
+        assert_eq!(seen, [true]);
+        assert!(matches!(ok, Poll::Ready(Ok(7))));
+        assert!(matches!(caught, Poll::Ready(Err(_))));
     }
 
     #[test]

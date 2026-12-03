@@ -21,8 +21,6 @@
 // file asserts something only the full client claims.
 #![cfg(feature = "client")]
 
-use std::process::Command;
-
 use epics_base_rs::server::records::longout::LongoutRecord;
 use epics_ca_rs::server::CaServer;
 use serial_test::serial;
@@ -45,7 +43,7 @@ async fn cainfo_prints_the_resolved_host_name() {
     tokio::spawn(async move { server.run().await });
 
     let out = tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_cainfo-rs"))
+        own_process::command(env!("CARGO_BIN_EXE_cainfo-rs"))
             .arg("-w")
             .arg(fact_budget::FACT_BUDGET.as_secs().to_string())
             .arg("TST:INFO")

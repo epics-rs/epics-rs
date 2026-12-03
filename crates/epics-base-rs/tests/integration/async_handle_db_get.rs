@@ -6,6 +6,8 @@
 //! reads that record from itself and waits for no lock set, as C's lock-free
 //! `dbGet` does.
 
+#![allow(clippy::disallowed_methods, reason = "tests may catch_unwind")]
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -251,6 +253,24 @@ async fn db_get_from_inside_a_record_resolves_a_link_that_reaches_it() {
     assert_eq!(want.units().map(|u| u.to_string()), Some("mm".into()));
     let got = from_inside(&db, "AI", "H.A", DbFieldType::Double).expect("H.A reads");
     assert_eq!(metadata(&got), metadata(&want));
+}
+
+/// `H.A` is backed by `H.INPA` -> `AI.VAL` (`calcRecord.c:184-203`): from
+/// inside H its metadata and its `DBR_STRING` come through the link as they
+/// do from outside.
+#[epics_macros_rs::epics_test]
+async fn db_get_from_inside_a_record_resolves_its_own_link_backed_field() {
+    let db = ioc().await;
+    let want = unheld(&db, "H.A");
+    assert_eq!(want.precision(), Some(3));
+    let got = from_inside(&db, "H", "H.A", DbFieldType::Double).expect("H.A reads");
+    assert_eq!(metadata(&got), metadata(&want));
+    let h = db.async_handle();
+    let text = h
+        .with_own("H", |rec, own| h.get_dbr_string("H.A", Some(own.of(&*rec))))
+        .flatten()
+        .map(|s| s.to_string());
+    assert_eq!(text, Some("0.000".to_string()));
 }
 
 #[epics_macros_rs::epics_test]

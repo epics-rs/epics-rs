@@ -210,16 +210,84 @@ pub type AsgAslResolver = std::sync::Arc<
 /// QSRV grant cache) and the CA server's `reeval_access_rights` path key
 /// on. A raw `ArcSwapOption` swap would update enforcement (checks load
 /// per-op) but leave those caches and the wire ACCESS_RIGHTS stale.
+///
+/// An IOC's cell is its [`PvDatabase::acf`](crate::server::database::PvDatabase::acf),
+/// and it also holds the rest of C `asInitCommon`'s state for that IOC: its
+/// `firstTime` and `asActive` (`AsPhase`) and the file and substitutions
+/// `asInit` reads (`AsSource`). So what an `asInit` loads, and whether it
+/// is refused, depends on that IOC's cell alone. [`new_acf_cell`] is for
+/// cells that gate no database.
 #[derive(Clone)]
 pub struct AcfCell(std::sync::Arc<AcfShared>);
 
 struct AcfShared {
-    policy: arc_swap::ArcSwapOption<AccessSecurityConfig>,
+    phase: arc_swap::ArcSwap<AsPhase>,
+    /// Held across every phase transition, each of which reads the phase it
+    /// replaces, so `asInit` reads its source in the same hold that clears
+    /// `firstTime`. Readers of the phase take no lock.
+    transition: parking_lot::Mutex<AsSource>,
     /// What the `INP*` watcher has attached, for [`AcfCell::wait_served`].
     served: parking_lot::Mutex<Served>,
     served_cv: parking_lot::Condvar,
     /// [`AcfCell::install_async`]'s wake, fired beside `served_cv`.
     served_notify: tokio::sync::Notify,
+    /// Set by the first [`start_acf_watchers`], so the build and the CA and
+    /// PVA servers of one database start one of each watcher.
+    watchers: std::sync::atomic::AtomicBool,
+}
+
+/// C's `firstTime` (`asDbLib.c:42`) and `asActive` (`asLibRoutines.c:44`)
+/// with the policy they gate, as one state of one cell. Every combination is
+/// reachable and means one thing.
+struct AsPhase {
+    /// C `firstTime`: no `asInit` has run on this cell since it was made or
+    /// shut down.
+    first_time: bool,
+    active: AsActive,
+}
+
+/// C `asActive` with the policy it stands for.
+#[derive(Clone)]
+enum AsActive {
+    /// FALSE: no policy was loaded since the cell was made or shut down, so
+    /// a re-init is refused (`asDbLib.c:130-134`).
+    No,
+    /// TRUE, enforcing this policy.
+    Policy(std::sync::Arc<AccessSecurityConfig>),
+    /// TRUE with its policy cleared by [`AcfCell::store`]: nothing is
+    /// enforced, and as C's `asActive`, set only at `asLibRoutines.c:169`,
+    /// stays TRUE, a re-init reloads the file (`asDbLib.c:135-147`).
+    Cleared,
+}
+
+impl AsPhase {
+    fn policy(&self) -> Option<&std::sync::Arc<AccessSecurityConfig>> {
+        match &self.active {
+            AsActive::Policy(policy) => Some(policy),
+            AsActive::No | AsActive::Cleared => None,
+        }
+    }
+}
+
+/// C's `pacf` (`asDbLib.c:39`) and `psubstitutions` (`:40`): what this
+/// cell's next `asInit` loads.
+#[derive(Clone, Default)]
+pub(crate) struct AsSource {
+    /// Set by `asSetFilename`.
+    pub(crate) filename: Option<Vec<u8>>,
+    /// Set by `asSetSubstitutions`.
+    pub(crate) substitutions: Option<Vec<u8>>,
+}
+
+/// How [`AcfCell::begin_as_init`] found the cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AsInitStart {
+    /// C's `wasFirstTime`.
+    First,
+    /// A re-init of active access security.
+    Again,
+    /// A re-init of access security that never came up.
+    NotActive,
 }
 
 #[derive(Default)]
@@ -237,23 +305,43 @@ fn load_ident(policy: Option<&std::sync::Arc<AccessSecurityConfig>>) -> usize {
 }
 
 impl AcfCell {
-    /// Snapshot the current policy (lock-free guard).
-    pub fn load(&self) -> arc_swap::Guard<Option<std::sync::Arc<AccessSecurityConfig>>> {
-        self.0.policy.load()
-    }
-
     /// Snapshot the current policy as an owned `Option<Arc<..>>`.
     pub fn load_full(&self) -> Option<std::sync::Arc<AccessSecurityConfig>> {
-        self.0.policy.load_full()
+        self.0.phase.load().policy().cloned()
     }
 
-    /// Publish a new policy (or `None` to clear it) and fire the
-    /// process-wide access-policy change notification so live
-    /// connections re-evaluate their rights and derived caches drop
-    /// their entries.
+    /// Publish a new policy, or `None` to clear it, and fire the process-wide
+    /// access-policy change notification so live connections re-evaluate
+    /// their rights and derived caches drop their entries.
+    ///
+    /// A policy is a load, which turns access security on as C's
+    /// `asInitialize` does (`asLibRoutines.c:169`); before the first `asInit`
+    /// it is the load that `asInit` finds active. `None` stops enforcing it
+    /// but leaves access security on, so a later `asInit` reloads the file.
     pub fn store(&self, value: Option<std::sync::Arc<AccessSecurityConfig>>) {
-        self.0.policy.store(value);
+        self.transition(|phase| {
+            let active = match (&phase.active, value) {
+                (_, Some(policy)) => AsActive::Policy(policy),
+                (AsActive::No, None) => AsActive::No,
+                (AsActive::Policy(_) | AsActive::Cleared, None) => AsActive::Cleared,
+            };
+            Some(AsPhase {
+                first_time: phase.first_time,
+                active,
+            })
+        });
         notify_asg_field_changed();
+    }
+
+    /// Replace the phase with what `next` makes of it, if anything, under the
+    /// transition lock. True if it was replaced. The caller signals.
+    fn transition(&self, next: impl FnOnce(&AsPhase) -> Option<AsPhase>) -> bool {
+        let _transition = self.0.transition.lock();
+        let Some(next) = next(&self.0.phase.load()) else {
+            return false;
+        };
+        self.0.phase.store(std::sync::Arc::new(next));
+        true
     }
 
     /// Publish `derived`, computed from `from`, only while `from` is still the
@@ -265,17 +353,59 @@ impl AcfCell {
         from: &std::sync::Arc<AccessSecurityConfig>,
         derived: AccessSecurityConfig,
     ) -> bool {
-        let prev = self
-            .0
-            .policy
-            .compare_and_swap(from, Some(std::sync::Arc::new(derived)));
-        let replaced = prev
-            .as_ref()
-            .is_some_and(|p| std::sync::Arc::ptr_eq(p, from));
+        let replaced = self.transition(|phase| match &phase.active {
+            AsActive::Policy(p) if std::sync::Arc::ptr_eq(p, from) => Some(AsPhase {
+                first_time: phase.first_time,
+                active: AsActive::Policy(std::sync::Arc::new(derived)),
+            }),
+            _ => None,
+        });
         if replaced {
             notify_asg_field_changed();
         }
         replaced
+    }
+
+    /// C `asSetFilename`'s store (`asDbLib.c:70-89`); `None` clears it.
+    pub(crate) fn set_as_filename(&self, filename: Option<Vec<u8>>) {
+        self.0.transition.lock().filename = filename;
+    }
+
+    /// C `asSetSubstitutions` (`asDbLib.c:91-105`); `None` clears them.
+    pub(crate) fn set_as_substitutions(&self, substitutions: Option<Vec<u8>>) {
+        self.0.transition.lock().substitutions = substitutions;
+    }
+
+    /// C `asInitCommon`'s state half (`asDbLib.c:121-134`): clear `firstTime`,
+    /// and refuse a re-init when access security is not active, giving back
+    /// the source to load.
+    pub(crate) fn begin_as_init(&self) -> (AsInitStart, AsSource) {
+        let source = self.0.transition.lock();
+        let phase = self.0.phase.load();
+        let start = if phase.first_time {
+            self.0.phase.store(std::sync::Arc::new(AsPhase {
+                first_time: false,
+                active: phase.active.clone(),
+            }));
+            AsInitStart::First
+        } else if matches!(phase.active, AsActive::No) {
+            AsInitStart::NotActive
+        } else {
+            AsInitStart::Again
+        };
+        (start, source.clone())
+    }
+
+    /// C `asShutdown` (`asDbLib.c:157-164`) for this cell: the policy freed
+    /// and `firstTime` TRUE again. The source stays, as C's `pacf` does.
+    pub(crate) fn shut_down(&self) {
+        self.transition(|_| {
+            Some(AsPhase {
+                first_time: true,
+                active: AsActive::No,
+            })
+        });
+        notify_asg_field_changed();
     }
 
     /// Block until the `INP*` watcher has added the current policy's inputs,
@@ -291,7 +421,7 @@ impl AcfCell {
     }
 
     fn is_served(&self, served: &Served) -> bool {
-        !served.watching || served.load == load_ident(self.load().as_ref())
+        !served.watching || served.load == load_ident(self.0.phase.load().policy())
     }
 
     /// C `asInit` for a parsed file: publish it as a new load, then
@@ -333,65 +463,81 @@ impl AcfCell {
     }
 }
 
-/// Build a shared [`AcfCell`] holding `initial`. The single construction
-/// point, so no caller has to name `arc_swap` or get the `Arc` nesting right.
+/// Build a shared [`AcfCell`] holding `initial`, for a cell that gates no
+/// database: a gateway's proxied namespace or control RPCs. A database's cell
+/// is [`PvDatabase::acf`](crate::server::database::PvDatabase::acf), which
+/// every server and shell of that database is handed.
 pub fn new_acf_cell(initial: Option<AccessSecurityConfig>) -> AcfCell {
     AcfCell(std::sync::Arc::new(AcfShared {
-        policy: arc_swap::ArcSwapOption::new(initial.map(std::sync::Arc::new)),
+        phase: arc_swap::ArcSwap::from_pointee(AsPhase {
+            first_time: true,
+            active: initial.map_or(AsActive::No, |c| AsActive::Policy(std::sync::Arc::new(c))),
+        }),
+        transition: Default::default(),
         served: Default::default(),
         served_cv: Default::default(),
         served_notify: tokio::sync::Notify::new(),
+        watchers: std::sync::atomic::AtomicBool::new(false),
     }))
 }
 
-/// Build a shared [`AcfCell`] that serves `db`, with its ASG `INP*` watcher
-/// already running (C `asCa.c`, see `spawn_asg_inp_watcher`).
+/// `db`'s policy cell with its watchers running ([`start_acf_watchers`]),
+/// `initial` loaded into it when given.
 ///
-/// The constructor every server that enforces a policy over a record database
-/// must use. Access levels are cached per channel, so a policy cell without
-/// the watcher silently keeps a `CALC`-gated grant alive after the gate
-/// closes; welding the watcher to construction is what stops the next serving
-/// entry point from re-opening that hole. [`new_acf_cell`] stays for the cells
-/// that gate no database — the gateways' proxied namespace, fixtures.
+/// What every server that enforces a policy over a record database and has no
+/// IOC build of its own (a bare `CaServerBuilder`/`PvaServerBuilder`) starts
+/// from. Access levels are cached per channel, so a policy cell without the
+/// watcher silently keeps a `CALC`-gated grant alive after the gate closes;
+/// welding the watcher to the serving entry point is what stops the next one
+/// from re-opening that hole. A second call for the same database starts no
+/// second watcher.
 ///
 /// Must be called from within the runtime: it spawns.
-pub fn new_acf_cell_watching(
-    initial: Option<AccessSecurityConfig>,
+pub fn serve_acf(
     db: &std::sync::Arc<crate::server::database::PvDatabase>,
+    initial: Option<AccessSecurityConfig>,
 ) -> AcfCell {
-    let cell = new_acf_cell(initial);
-    spawn_asg_inp_watcher(db, &cell);
+    let cell = db.acf().clone();
+    if let Some(initial) = initial {
+        cell.store(Some(std::sync::Arc::new(initial)));
+    }
+    start_acf_watchers(db);
     cell
 }
 
-/// Start the housekeeping an [`AcfCell`] that gates `db` must have: the ASG
-/// `INP*` watcher (C `asCaStart`, `asCa.c:180-205`) and the HAG DNS
-/// refresher.
+/// Start the housekeeping `db`'s policy cell must have: the ASG `INP*`
+/// watcher (C `asCaStart`, `asCa.c:180-205`) and the HAG DNS refresher, each
+/// once per database.
 ///
-/// Split from [`new_acf_cell_watching`] for one reason. Both tasks run on the
+/// Split from [`serve_acf`] for one reason. Both tasks run on the
 /// process-global callback pool, and building that pool is `iocInit`'s job in
 /// C — `callbackInit` sits inside `iocBuild_1` (`iocInit.c:152`) — because the
 /// pool reads `callbackSetQueueSize` / `callbackParallelThreads` once, when it
 /// is constructed, and both commands refuse afterwards (`callback.c:106-109`,
 /// `:162-165`). Anything that spawns on the pool before the startup script
 /// runs therefore silently disarms those two commands for the whole script.
-/// So an IOC with a lifecycle creates its cell with [`new_acf_cell`] before
-/// the script and calls this from the build.
+/// So every IOC build calls this from its `asInit` step, where C's
+/// `asInitCommon` calls `asCaStart` (`asDbLib.c:147`).
 ///
 /// That leaves the cell unwatched for the length of the script, which cannot
-/// re-open the cached-grant hole [`new_acf_cell_watching`] exists to close:
-/// nothing is serving the database yet, so no channel is holding an access
-/// level to go stale. A caller with no such lifecycle — a bare
+/// re-open the cached-grant hole [`serve_acf`] exists to close: nothing is
+/// serving the database yet, so no channel is holding an access level to go
+/// stale. A caller with no such lifecycle — a bare
 /// `CaServerBuilder`/`PvaServerBuilder`, already past `iocInit` by
-/// construction — keeps using [`new_acf_cell_watching`].
+/// construction — uses [`serve_acf`].
 ///
 /// Must be called from within the runtime: it spawns.
-pub fn start_acf_watchers(
-    db: &std::sync::Arc<crate::server::database::PvDatabase>,
-    cell: &AcfCell,
-) {
-    spawn_asg_inp_watcher(db, cell);
-    spawn_hag_refresh(cell);
+pub fn start_acf_watchers(db: &std::sync::Arc<crate::server::database::PvDatabase>) {
+    if db
+        .acf()
+        .0
+        .watchers
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
+    spawn_asg_inp_watcher(db);
+    spawn_hag_refresh(db.acf());
 }
 
 /// HAG DNS re-resolution cadence — the same 60 s the CA client's
@@ -442,7 +588,7 @@ where
     if !as_check_client_ip() {
         return true;
     }
-    let Some(config) = inner.policy.load_full() else {
+    let Some(config) = AcfCell(inner.clone()).load_full() else {
         return true;
     };
     drop(inner);
@@ -502,7 +648,8 @@ const ASG_INP_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 ///
 /// The task holds only `Weak`s to the cell and the database, and ends when the
 /// owning IOC drops either.
-fn spawn_asg_inp_watcher(db: &std::sync::Arc<crate::server::database::PvDatabase>, cell: &AcfCell) {
+fn spawn_asg_inp_watcher(db: &std::sync::Arc<crate::server::database::PvDatabase>) {
+    let cell = db.acf();
     let weak_cell = std::sync::Arc::downgrade(&cell.0);
     let weak_db = std::sync::Arc::downgrade(db);
     let mut acf_rx = subscribe_asg_changes();
@@ -2052,7 +2199,7 @@ pub fn has_trap_write_listeners() -> bool {
 /// listener-call duration; the writer waits at most for the Vec
 /// clone.
 ///
-/// each listener call is wrapped in `catch_unwind` so a
+/// each listener call is wrapped in `contain` so a
 /// panicking listener does not unwind into the CA per-circuit task.
 /// The listener `Fn` type does NOT carry an `UnwindSafe` bound;
 /// `AssertUnwindSafe` is sound here because the dispatch shares no
@@ -2070,9 +2217,10 @@ pub fn dispatch_trap_write(msg: &TrapWriteMessage<'_>) {
         guard.iter().map(|(_, l)| l.clone()).collect()
     };
     for listener in snapshot {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            listener(msg);
-        }));
+        let result =
+            crate::runtime::background::facility::contain(std::panic::AssertUnwindSafe(|| {
+                listener(msg);
+            }));
         if let Err(payload) = result {
             let descr = if let Some(s) = payload.downcast_ref::<&'static str>() {
                 (*s).to_string()
@@ -3763,29 +3911,8 @@ mod tests {
         items.iter().map(|s| s.as_bytes().to_vec()).collect()
     }
 
-    /// [`AS_CHECK_CLIENT_IP`] is a process-global flag, mirroring C's
-    /// global IOC variable — every `parse_acf` call whose ACF has a
-    /// `HAG(...)` block reads it via [`hag_members`]. Rust's default test
-    /// runner runs every `#[test]` fn in this module concurrently on its
-    /// own thread, so without serialization a test that never touches the
-    /// flag can still observe a value flipped mid-flight by a sibling
-    /// test's `set_as_check_client_ip(true)` / `(false)` window — that
-    /// race is what turned `"host1"` into `"unresolved:host1"` under plain
-    /// `cargo test`. Every test that reads or writes the flag (directly,
-    /// or by parsing an ACF containing a `HAG` block) takes this lock for
-    /// its whole body so at most one such test runs at a time; poisoning
-    /// is ignored so one test's panic doesn't cascade-fail its siblings.
-    static AS_CHECK_CLIENT_IP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn lock_as_check_client_ip() -> std::sync::MutexGuard<'static, ()> {
-        AS_CHECK_CLIENT_IP_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
     #[test]
     fn test_parse_acf_basic() {
-        let _guard = lock_as_check_client_ip();
         let acf = r#"
 UAG(admins) { user1, user2 }
 HAG(operators) { host1, host2 }
@@ -3809,7 +3936,6 @@ ASG(DEFAULT) {
 
     #[test]
     fn test_parse_acf_hag_uag() {
-        let _guard = lock_as_check_client_ip();
         // Use `.invalid` so DNS resolution is guaranteed to fail
         // (RFC 6761 — every resolver returns NXDOMAIN). This isolates
         // the test from `expand_hag_members`' soft-DNS path: the
@@ -3841,7 +3967,9 @@ ASG(SECURE) {
     /// server keyed ACF on the peer IP. Both halves are C's now.
     #[test]
     fn hag_stores_names_by_default() {
-        let _guard = lock_as_check_client_ip();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         set_as_check_client_ip(false);
         let acf = r#"
 HAG(local) { LocalHost }
@@ -3872,7 +4000,9 @@ ASG(DEFAULT) {
     /// on the peer IP.
     #[test]
     fn hag_stores_resolved_ips_under_as_check_client_ip() {
-        let _guard = lock_as_check_client_ip();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         set_as_check_client_ip(true);
         let acf = r#"
 HAG(local) { localhost }
@@ -3899,7 +4029,9 @@ ASG(DEFAULT) {
     /// bare number is a raw address.
     #[test]
     fn hag_host_under_as_check_client_ip_is_c_a_to_ip_addr() {
-        let _guard = lock_as_check_client_ip();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         set_as_check_client_ip(true);
         let config = parse_acf("HAG(lab) { \"010.0.0.1\", \"1.2.3.4:5\", \"16909061\" }\n");
         set_as_check_client_ip(false);
@@ -3914,7 +4046,9 @@ ASG(DEFAULT) {
     /// sentinel that simply never matches.
     #[test]
     fn hag_unresolvable_under_as_check_client_ip_becomes_sentinel() {
-        let _guard = lock_as_check_client_ip();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let capture = crate::runtime::log::ErrlogCapture::start();
         set_as_check_client_ip(true);
         let config = parse_acf("HAG(lab) { lab-pc1.invalid }\n").unwrap();
@@ -3935,7 +4069,9 @@ ASG(DEFAULT) {
     /// errlogs each repeat within one group; a failed parse never gets there.
     #[test]
     fn duplicated_members_are_c_s_errlog_lines() {
-        let _guard = lock_as_check_client_ip();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let capture = crate::runtime::log::ErrlogCapture::start();
         let acf = "HAG(h) {dupHost-q, DUPHOST-Q, other}\n\
                    UAG(u) {dupuser-q, b, dupuser-q, dupuser-q}\n\
@@ -3959,7 +4095,6 @@ ASG(DEFAULT) {
 
     #[test]
     fn hag_unresolvable_name_does_not_abort_parser() {
-        let _guard = lock_as_check_client_ip();
         // `.invalid` TLD guarantees NXDOMAIN (RFC 6761). Pre-fix
         // upstream would `abort()` here; we keep the literal entries
         // verbatim — no resolved IPs are appended and the parser
@@ -3988,7 +4123,9 @@ ASG(DEFAULT) {
     /// over the raw spellings — the periodic refresher's engine.
     #[test]
     fn with_refreshed_hags_recovers_a_stale_resolution() {
-        let _guard = lock_as_check_client_ip();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         set_as_check_client_ip(true);
         let mut config = parse_acf("HAG(local) { localhost }\n").unwrap();
         assert_eq!(config.hag_raw[b"local".as_slice()], bs(&["localhost"]));
@@ -4014,7 +4151,9 @@ ASG(DEFAULT) {
     /// movement.
     #[test]
     fn with_refreshed_hags_is_none_when_resolution_is_unchanged() {
-        let _guard = lock_as_check_client_ip();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         set_as_check_client_ip(true);
         let config = parse_acf("HAG(local) { localhost }\n").unwrap();
         let idempotent = config.with_refreshed_hags();
@@ -4029,10 +4168,12 @@ ASG(DEFAULT) {
     /// lookups block, and publishes what they return.
     #[test]
     fn a_hag_refresh_tick_leaves_cb_medium_free() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::runtime::task::{CallbackPriority, spawn_background};
         use std::sync::mpsc::channel;
         use std::time::Duration;
-        let _guard = lock_as_check_client_ip();
         set_as_check_client_ip(true);
         let cell = new_acf_cell(Some(parse_acf("ASG(DEFAULT) { RULE(1, READ) }\n").unwrap()));
         let weak = std::sync::Arc::downgrade(&cell.0);
@@ -4067,10 +4208,12 @@ ASG(DEFAULT) {
     /// derived from the policy the reload replaced, is dropped.
     #[test]
     fn a_reload_during_a_hag_lookup_is_not_overwritten() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::runtime::task::{CallbackPriority, spawn_background};
         use std::sync::mpsc::channel;
         use std::time::Duration;
-        let _guard = lock_as_check_client_ip();
         set_as_check_client_ip(true);
         let cell = new_acf_cell(Some(parse_acf("ASG(DEFAULT) { RULE(1, READ) }\n").unwrap()));
         let weak = std::sync::Arc::downgrade(&cell.0);
@@ -4107,7 +4250,9 @@ ASG(DEFAULT) {
     /// hold on its own for direct callers).
     #[test]
     fn with_refreshed_hags_is_none_in_name_mode() {
-        let _guard = lock_as_check_client_ip();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         set_as_check_client_ip(false);
         let config = parse_acf("HAG(local) { LocalHost }\n").unwrap();
         assert_eq!(config.hag_raw[b"local".as_slice()], bs(&["LocalHost"]));
@@ -4151,7 +4296,6 @@ ASG(READONLY) {
     /// user matches only its own bytes, never its U+FFFD rendering.
     #[test]
     fn a_uag_member_matches_the_user_s_bytes() {
-        let _guard = lock_as_check_client_ip();
         let acf = "UAG(ops) { \"op\u{fffd}\", \"op\u{e9}\" }\nASG(G) {\n    RULE(1, WRITE) { UAG(ops) }\n}\n";
         let config = parse_acf(acf).unwrap();
         assert_eq!(
@@ -4168,7 +4312,6 @@ ASG(READONLY) {
     /// `.` rule wherever it stands, as `ascheck` reports it.
     #[test]
     fn a_form_feed_is_an_invalid_character_not_whitespace() {
-        let _guard = lock_as_check_client_ip();
         for acf in [
             b"UAG(u) {a,\x0cb}\n".as_slice(),
             b"ASG(DEFAULT) {\x0c RULE(1,READ) }\n",
@@ -4189,7 +4332,6 @@ ASG(READONLY) {
     /// 8-bit `yytext` is unsigned, so no byte sign-extends to `0xffffff..`.
     #[test]
     fn a_high_byte_is_reported_as_ascheck_prints_it() {
-        let _guard = lock_as_check_client_ip();
         for (acf, want) in [
             (b"UAG(u) {a,\xffb}\n".as_slice(), "Invalid character 0xff"),
             (b"UAG(u) {a,\x80b}\n", "Invalid character 0x80"),
@@ -4203,7 +4345,6 @@ ASG(READONLY) {
 
     #[test]
     fn an_empty_quoted_member_is_kept_and_matches_an_empty_user() {
-        let _guard = lock_as_check_client_ip();
         let acf = "UAG(u) { a, \"\", b }\nHAG(h) { \"\" }\n\
                    ASG(G) {\n    RULE(1, WRITE) { UAG(u) }\n}\n";
         let config = parse_acf(acf).unwrap();
@@ -4216,7 +4357,6 @@ ASG(READONLY) {
     /// accepts the file.
     #[test]
     fn a_bare_group_head_is_an_empty_group() {
-        let _guard = lock_as_check_client_ip();
         let config = parse_acf("UAG(e)\nHAG(h)\nASG(G)\nASG(DEFAULT) { RULE(1,READ) }\n").unwrap();
         assert!(config.uag[b"e".as_slice()].is_empty());
         assert!(config.hag[b"h".as_slice()].is_empty());
@@ -4227,7 +4367,6 @@ ASG(READONLY) {
 
     #[test]
     fn a_non_utf8_uag_member_keeps_its_bytes() {
-        let _guard = lock_as_check_client_ip();
         let acf = b"UAG(ops) { \"op\xff\" }\nASG(G) {\n    RULE(1, WRITE) { UAG(ops) }\n}\n";
         let config = parse_acf(acf).unwrap();
         assert_eq!(config.uag[b"ops".as_slice()], [b"op\xff".to_vec()]);
@@ -4247,7 +4386,6 @@ ASG(READONLY) {
     /// ASCII letters (`asLibRoutines.c:1233-1236`, `:378-381`).
     #[test]
     fn non_utf8_group_names_and_hosts_keep_their_bytes() {
-        let _guard = lock_as_check_client_ip();
         let acf = b"HAG(\"h\xff\") { \"Lab\xc0pc\" }\n\
                     ASG(\"g\xff\") {\n    RULE(1, WRITE) { HAG(\"h\xff\") }\n}\n";
         let config = parse_acf(acf).unwrap();
@@ -4270,7 +4408,6 @@ ASG(READONLY) {
     /// in every position a quoted token can take.
     #[test]
     fn quoted_tokens_keep_their_escapes_verbatim() {
-        let _guard = lock_as_check_client_ip();
         let acf = br#"UAG("u\"g") { "op\"x", "a\\b" }
 HAG(h) { "lab\-pc" }
 ASG(G) {
@@ -4492,7 +4629,6 @@ ASG(G) {
 
     #[test]
     fn test_check_access_hag_uag_match() {
-        let _guard = lock_as_check_client_ip();
         let acf = r#"
 UAG(ops) { alice }
 HAG(lab) { lab-pc1 }
@@ -4807,7 +4943,6 @@ ASG(MIXED_CASE) {
     /// denies, matching a C IOC whose only ASG is the empty DEFAULT.
     #[test]
     fn empty_acf_denies_all_access() {
-        let _guard = lock_as_check_client_ip();
         for acf in ["", "# just a comment\n", "UAG(ops){alice}\nHAG(h){pc1}\n"] {
             let config = parse_acf(acf).unwrap();
             assert_eq!(
@@ -5243,7 +5378,6 @@ ASG(DEFAULT) { RULE(1, READ) }
 
     #[test]
     fn hag_host_match_is_case_insensitive() {
-        let _guard = lock_as_check_client_ip();
         let acf = r#"
 HAG(lab) { LabPC1.invalid }
 ASG(C) {
@@ -5977,7 +6111,7 @@ mod as_ca_task_tests {
             .await
             .unwrap();
         let cfg = parse_acf(r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#).unwrap();
-        let cell = new_acf_cell_watching(Some(cfg), &db);
+        let cell = serve_acf(&db, Some(cfg));
         let good = wait_state(&cell, |s| s.bad(1) == 0).await;
         assert_eq!((good.values.vars[0], good.result(0)), (5.0, true));
 
@@ -6000,7 +6134,7 @@ mod as_ca_task_tests {
     async fn a_removed_input_record_is_bad_until_it_returns() {
         let db = rv_db(5.0).await;
         let cfg = parse_acf(r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#).unwrap();
-        let cell = new_acf_cell_watching(Some(cfg), &db);
+        let cell = serve_acf(&db, Some(cfg));
         wait_state(&cell, |s| s.bad(1) == 0).await;
 
         assert!(db.remove_record("rv").await);
@@ -6019,7 +6153,7 @@ mod as_ca_task_tests {
     async fn a_reload_starts_from_a_fresh_state() {
         let db = rv_db(5.0).await;
         let acf = r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#;
-        let cell = new_acf_cell_watching(Some(parse_acf(acf).unwrap()), &db);
+        let cell = serve_acf(&db, Some(parse_acf(acf).unwrap()));
         wait_state(&cell, |s| s.bad(1) == 0).await;
 
         let reloaded = Arc::new(parse_acf(acf).unwrap());
@@ -6035,7 +6169,7 @@ mod as_ca_task_tests {
     #[epics_macros_rs::epics_test]
     async fn wait_served_returns_with_the_first_readings_in_place() {
         let db = rv_db(5.0).await;
-        let cell = new_acf_cell_watching(None, &db);
+        let cell = serve_acf(&db, None);
         // Two ASGs on one record: C opens a channel per input, so each takes
         // its own first event.
         let acf = r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }
@@ -6090,7 +6224,7 @@ mod as_ca_task_tests {
     #[epics_macros_rs::epics_test]
     async fn install_async_completes_on_the_watchers_band() {
         let db = rv_db(5.0).await;
-        let cell = new_acf_cell_watching(None, &db);
+        let cell = serve_acf(&db, None);
         let cfg = parse_acf(r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#).unwrap();
         // Hold `rv`'s lock so the first reading lands only after the install
         // is waiting for it.
@@ -6142,7 +6276,7 @@ mod as_ca_task_tests {
                 ] {
                     db.put_pv(&format!("bi.{field}"), value).await.unwrap();
                 }
-                let cell = new_acf_cell_watching(None, &db);
+                let cell = serve_acf(&db, None);
                 cell.store(Some(Arc::new(parse_acf(acf).unwrap())));
                 cell.wait_served_async().await;
                 let order = if last == "g" {
@@ -6191,7 +6325,7 @@ mod as_ca_task_tests {
         }
         let acf = r#"HAG(local) { localhost }
             ASG(DEFAULT) { INPA(g) INPA(bi) RULE(1,READ) { CALC("A>1") } }"#;
-        let cell = new_acf_cell_watching(None, &db);
+        let cell = serve_acf(&db, None);
         cell.store(Some(Arc::new(parse_acf(acf).unwrap())));
         cell.wait_served_async().await;
         for (name, value) in [("bi", 20.0), ("g", 5.0)] {
@@ -6223,9 +6357,12 @@ mod as_ca_task_tests {
     /// let it cache the old result under the new stamp for good.
     #[epics_macros_rs::epics_test]
     async fn the_change_signal_follows_the_published_state() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let db = rv_db(0.0).await;
         let cfg = parse_acf(r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#).unwrap();
-        let cell = new_acf_cell_watching(Some(cfg), &db);
+        let cell = serve_acf(&db, Some(cfg));
         cell.wait_served_async().await;
         for k in 1..=50 {
             let before = asg_change_generation();
@@ -6335,6 +6472,9 @@ mod as_ca_task_tests {
     /// absence-only test would also pass if the entry were simply never taken.
     #[epics_macros_rs::epics_test]
     async fn the_as_ca_task_row_tracks_the_loaded_policy() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         fn table() -> String {
             let out = std::cell::RefCell::new(String::new());
             crate::runtime::taskwd::taskwd_show(1, &|line| {
@@ -6357,7 +6497,7 @@ mod as_ca_task_tests {
         }
 
         let db = std::sync::Arc::new(crate::server::database::PvDatabase::new());
-        let cell = new_acf_cell_watching(None, &db);
+        let cell = serve_acf(&db, None);
         assert!(
             !table().contains("asCaTask"),
             "a cell built with no policy registered the access-security task"

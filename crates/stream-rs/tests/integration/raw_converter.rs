@@ -158,5 +158,8 @@ fn raw_scan() {
 
 #[test]
 fn raw_debug_lines() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     check("debug", 2);
 }

@@ -25,20 +25,15 @@ fn udp_is_held(port: u16) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_aborted_run_task_releases_both_ports() {
-    // SAFETY: nextest runs this test alone in its process.
-    unsafe {
-        std::env::set_var("EPICS_PVAS_SERVER_PORT", "0");
-        std::env::set_var("EPICS_PVAS_BROADCAST_PORT", "0");
+    if own_process::rerun_with_env(&[
+        ("EPICS_PVAS_SERVER_PORT", "0"),
+        ("EPICS_PVAS_BROADCAST_PORT", "0"),
+    ]) {
+        return;
     }
     let db = Arc::new(PvDatabase::new());
     db.add_pv("LIFE:X", EpicsValue::Double(1.0)).await.unwrap();
-    let server = PvaServer::from_parts(
-        db,
-        None,
-        epics_base_rs::server::access_security::new_acf_cell(None),
-        None,
-        None,
-    );
+    let server = PvaServer::from_parts(db, None, None, None);
     let (tx, mut rx) = watch::channel(None);
     let run = tokio::spawn(async move { server.run_reporting(Some(tx)).await });
     let report = loop {

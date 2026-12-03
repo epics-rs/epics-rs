@@ -52,6 +52,8 @@
 //!   23 copies of one rule cannot drift and none can lose its
 //!   `cargo::rerun-if-env-changed` line.
 
+#![allow(clippy::disallowed_methods, reason = "tests may catch_unwind")]
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -155,7 +157,7 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ("asyn-rs", "tests/integration/process_gate_tests.rs"),
     (
         "epics-base-rs",
-        "tests/integration/a_band_blocks_on_the_programs_runtime.rs",
+        "tests/integration/a_band_blocks_on_the_seams_own_runtime.rs",
     ),
     ("epics-base-rs", "tests/integration/client_server.rs"),
     (
@@ -169,6 +171,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     (
         "epics-bridge-rs",
         "tests/integration/a_qsrv_put_reply_follows_its_update.rs",
+    ),
+    (
+        "epics-bridge-rs",
+        "tests/integration/b106_transform_refusal_is_status_one.rs",
     ),
     (
         "epics-bridge-rs",
@@ -271,6 +277,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-ca-rs",
+        "tests/integration/a_network_dyn_link_get_lands_among_its_monitors.rs",
+    ),
+    (
+        "epics-ca-rs",
         "tests/integration/a_put_callback_resolves_after_its_update.rs",
     ),
     (
@@ -296,6 +306,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     (
         "epics-ca-rs",
         "tests/integration/a_remote_link_put_that_does_not_convert_alarms.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/a_second_shell_s_as_init_reaches_the_ca_server.rs",
     ),
     (
         "epics-ca-rs",
@@ -475,7 +489,15 @@ const SCOPE_GATED: &[(&str, &str)] = &[
         "epics-ca-rs",
         "tests/integration/zero_length_array_write_is_not_a_short_frame.rs",
     ),
+    ("epics-ca-rs", "tests/integration/b89_pre_v48_reply_cid.rs"),
+    ("epics-ca-rs", "tests/integration/b90_pre_v45_reply_port.rs"),
+    ("epics-ca-rs", "tests/integration/b91_pre_v44_claim.rs"),
+    ("epics-ca-rs", "tests/integration/b92_pre_v42_connect.rs"),
     ("epics-libcom-rs", "src/net/loopback_mcast.rs"),
+    (
+        "epics-libcom-rs",
+        "tests/integration/a_panic_tokio_catches_is_contained.rs",
+    ),
     ("epics-pva-rs", "src/server/pva_server.rs"),
     (
         "epics-pva-rs",
@@ -484,6 +506,38 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     (
         "epics-pva-rs",
         "tests/integration/a_put_resolves_beside_its_own_monitor_future.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/a_text_put_into_a_structured_value_is_refused.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/a_typed_value_put_leaves_absent_members_alone.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/b76_server_destroyed_channel_is_echoed.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/b77_cache_disconnect_re_searches.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/b78_destroyed_sid_is_not_reused.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/b94_destroy_reuses_circuit.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/b98_close_during_connect.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/b99_warm_get_after_destroy.rs",
     ),
     (
         "epics-pva-rs",
@@ -553,6 +607,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     ("epics-pva-rs", "tests/integration/monitor_finish_body.rs"),
     ("epics-pva-rs", "tests/integration/multi_pv_streaming.rs"),
+    (
+        "epics-pva-rs",
+        "tests/integration/pv_request_follows_reconnect_order.rs",
+    ),
     ("epics-pva-rs", "tests/integration/put_two_phase.rs"),
     ("epics-pva-rs", "tests/integration/report_info.rs"),
     ("epics-pva-rs", "tests/integration/rpc_empty_reply.rs"),

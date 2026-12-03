@@ -22,8 +22,6 @@
 //! reject, `0x10` → 16, `1e400` → reject) are pinned by the per-boundary
 //! unit tests in `client::transport` and `server::tcp`.
 
-use std::process::Command;
-
 // These are used only by the one `softioc-rs` case below, which the
 // reactor-free backend does not build.
 #[cfg(tokio_backend)]
@@ -35,7 +33,7 @@ use std::process::Stdio;
 /// builds its client, which is where both variables are resolved. `-w 0.1`
 /// keeps the failed search short.
 fn caget_stderr(var: &str, value: &str) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_caget-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
         .args(["-w", "0.1", "R15-17:NO-SUCH-PV"])
         .env(var, value)
         // Keep the run off any real network: no broadcast, no name server.
@@ -203,7 +201,7 @@ fn max_search_period_below_lower_limit_is_named() {
 #[test]
 fn beacon_period_reject_is_diagnosed_once_per_process() {
     let mut child = Reaped(
-        Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+        own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
             .args(["-S", "--port", "0", "--pv", "R16-18:PV:double:1.0"])
             // Keep the IOC off the network: loopback interface, loopback
             // beacon target, and a port the harness picks nothing else on.
@@ -236,7 +234,7 @@ fn beacon_period_reject_is_diagnosed_once_per_process() {
         .and_then(|(_, rest)| rest.split(',').next())
         .and_then(|p| p.parse::<u16>().ok())
         .expect("the banner names the search port");
-    let read = Command::new(env!("CARGO_BIN_EXE_caget-rs"))
+    let read = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
         .args(["-w", "10", "R16-18:PV"])
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
         .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"))

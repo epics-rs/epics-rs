@@ -36,6 +36,7 @@ parking_lot = { version = "0.12", optional = true }
 chrono = { version = "0.4", optional = true }
 
 [dev-dependencies]
+record-seam-gate = { path = "../../tools/record-seam-gate" }
 async-trait = "0.1"
 # Also locates the sequencer checkout whose C snc the reference_* tests
 # compare to.
@@ -46,8 +47,8 @@ epics-macros-rs = { workspace = true }
 # Dev-only, path-only: the one budget a test puts on a fact.
 fact-budget = { path = "../fact-budget" }
 libc = "0.2"
+own-process = { path = "../own-process" }
 # Reads the corpus check's compiler-artifact and compiler-message lines.
 serde_json = { workspace = true }
-serial_test = "3"
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }

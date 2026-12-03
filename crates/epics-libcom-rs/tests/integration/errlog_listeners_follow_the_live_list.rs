@@ -28,6 +28,9 @@ fn heard(n: usize, m: &str) {
 
 #[test]
 fn a_callbacks_add_and_removes_apply_within_the_pass() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     errlog_init(0);
     eltc(false);
     let (go, wait) = mpsc::channel();

@@ -45,6 +45,9 @@ fn kept(out: &[u8]) -> Vec<String> {
 
 #[test]
 fn a_record_on_the_dummy_bus_goes_offline_as_in_c() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     common::setup();
     stream_rs::dummy::register();
     let file = format!("{DIR}/d.proto");
@@ -52,11 +55,11 @@ fn a_record_on_the_dummy_bus_goes_offline_as_in_c() {
     set_stream_debug(1);
     let (rec, ok) = common::load(&file, "p", "rec", &[]);
     assert!(ok);
-    assert!(rec.attach_bus("dummy", 0, ""));
+    assert!(rec.attach_bus("dummy", 0, "").0);
     let (other, _) = common::load(&file, "p", "other", &[]);
-    assert!(!other.attach_bus("dummyX", 0, ""));
+    assert!(!other.attach_bus("dummyX", 0, "").0);
     let (addr, _) = common::load(&file, "p", "addr", &[]);
-    assert!(addr.attach_bus("dummy", 3, ""));
+    assert!(addr.attach_bus("dummy", 3, "").0);
     assert!(!rec.start_protocol(StartMode::StartNormal));
     set_stream_debug(0);
     let want: Vec<String> = std::fs::read_to_string(format!("{DIR}/dummy.log"))
@@ -71,6 +74,9 @@ fn a_record_on_the_dummy_bus_goes_offline_as_in_c() {
 /// and unlock; the rest is StreamBusInterface's, nothing supported.
 #[test]
 fn the_dummy_bus_takes_dummy_only_and_refuses_everything() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::dummy::register();
     let (rec, _) = common::load(&format!("{DIR}/d.proto"), "p", "rec", &[]);
     let client: Arc<dyn Client> = rec;

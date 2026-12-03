@@ -7,17 +7,14 @@
 //! not, then `dbCommon`. Some callers hold only the record type's NAME —
 //! [`crate::types::dbf_link_class`] is the one that matters, because
 //! `check_link_assignment` reaches it from the db loader with nothing but a
-//! type string. For those, the generated table is reachable and the record's
-//! own table is not: a downstream type's declarations live in that crate's own
-//! `dbd_generated` (`motor-rs`'s `MOTOR_FIELDS`, `optics-rs`'s
-//! `TABLE_FIELDS`), which `epics-base-rs` cannot name.
+//! type string. Those answer from the loaded `.dbd` tables, base's and every
+//! [`ContributedDbd`](super::ContributedDbd)'s, as C answers from `pdbbase`.
 //!
-//! This registry closes that half. Every funnel that takes a
-//! [`RecordFactory`](crate::server::RecordFactory) snapshots the type's
-//! declarations here, so a by-name lookup sees exactly what a by-instance one
-//! would. The alternative — reconstructing the declaration from the field's
-//! spelling — is what this replaces: it was wrong for 86 declared link fields
-//! across the workspace, in both directions.
+//! This registry is the fallback for a type no loaded `.dbd` declares: every
+//! funnel that takes a [`RecordFactory`](crate::server::RecordFactory)
+//! snapshots the type's declarations here. The alternative — reconstructing
+//! the declaration from the field's spelling — is what this replaces: it was
+//! wrong for 86 declared link fields across the workspace, in both directions.
 
 use std::collections::HashMap;
 #[cfg(test)]
@@ -91,9 +88,9 @@ fn note_declared_nothing(_record_type: &str) {}
 /// Record `record_type`'s `.dbd` field declarations under its name.
 ///
 /// Called by every path that registers a record factory, with the table the
-/// factory's record reports from `declared_fields`. A type `dbd_generated`
-/// already covers gains nothing from being registered and loses nothing by it:
-/// [`declared_field`] asks the generated table first.
+/// factory's record reports from `declared_fields`. A type a loaded `.dbd`
+/// declares gains nothing from being registered and loses nothing by it:
+/// [`declared_field`] asks the `.dbd` tables first.
 pub fn register_declared_fields(record_type: &str, fields: &'static [FieldDesc]) {
     if fields.is_empty() {
         // Nothing to store, but the attempt is the fact worth keeping — see
@@ -107,23 +104,19 @@ pub fn register_declared_fields(record_type: &str, fields: &'static [FieldDesc])
         .insert(record_type.to_string(), fields);
 }
 
-/// `record_type`'s OWN declarations — the generated table when
-/// `dbd_generated` covers the type, otherwise whatever its factory
-/// registered. `dbCommon` is NOT included; see [`declared_fields`] for the
-/// whole record type.
+/// `record_type`'s OWN declarations — the `.dbd` table when a loaded `.dbd`
+/// declares the type, otherwise whatever its factory registered. `dbCommon`
+/// is NOT included; see [`declared_fields`] for the whole record type.
 ///
-/// `None` for a type nothing has declared, which is the same test
-/// `record_type_field_exists` makes before it reports a field missing: an
-/// unregistered type has no declarations to be missing from.
+/// `None` for a type neither declares.
 pub fn declared_field_table(record_type: &str) -> Option<&'static [FieldDesc]> {
-    match super::dbd_generated::record_fields(record_type) {
-        Some(generated) => Some(generated),
-        None => registry()
+    super::record_fields(record_type).or_else(|| {
+        registry()
             .read()
             .expect("declared-field registry lock poisoned")
             .get(record_type)
-            .copied(),
-    }
+            .copied()
+    })
 }
 
 /// Every declaration `record_type` has, in C's `papFldDes` order: `dbCommon`
@@ -145,8 +138,8 @@ pub fn declared_fields(record_type: &str) -> impl Iterator<Item = &'static Field
 ///
 /// Same resolution order as
 /// `field_desc_of` — the record's own
-/// table shadows `dbCommon`, and the generated table is the record's own table
-/// for every type `dbd_generated` covers. `None` when nothing declares the
+/// table shadows `dbCommon`, and the `.dbd` table is the record's own table
+/// for every type a loaded `.dbd` declares. `None` when nothing declares the
 /// field: an unregistered record type, or a virtual field (`RTYP`, `TIME`)
 /// that C answers from dbStaticLib rather than from a `dbFldDes`.
 pub fn declared_field(record_type: &str, field: &str) -> Option<&'static FieldDesc> {

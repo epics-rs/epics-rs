@@ -94,6 +94,9 @@ fn labels(db: &PvDatabase) -> Vec<String> {
 
 #[epics_macros_rs::epics_test]
 async fn the_labels_a_property_post_announces_are_the_ones_read_on_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     assert!(labels(&db).iter().all(String::is_empty));
     let mut reader = db

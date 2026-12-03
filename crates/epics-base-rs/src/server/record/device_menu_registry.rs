@@ -533,6 +533,9 @@ mod tests {
     /// registered support's row is one.
     #[test]
     fn has_contributed_device_menu_follows_non_empty_registration() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         static EMPTY: &[DevSup] = &[];
         static M: &[DevSup] = &[row("devC")];
         assert!(!has_contributed_device_menu("regtest_has"));
@@ -550,6 +553,9 @@ mod tests {
     /// order; a second identical registration is a no-op (not doubled).
     #[test]
     fn register_is_idempotent_per_slice() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         // A record type name no other test touches, so the process-global
         // registry cannot cross-contaminate this assertion.
         static M: &[DevSup] = &[row("devA"), row("devB")];
@@ -566,6 +572,9 @@ mod tests {
     /// record type's menu already lists.
     #[test]
     fn register_device_row_adds_only_a_missing_choice() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         static NEW: DevSup = row("regtest_row_new");
         static SOFT: DevSup = row("Soft Channel");
         register_device_row("ai", &SOFT);
@@ -582,6 +591,9 @@ mod tests {
     /// whichever comes first.
     #[test]
     fn a_choice_registered_by_row_and_menu_is_listed_once() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         static ROW: DevSup = row("regtest_both");
         static MENU: &[DevSup] = &[row("regtest_both"), row("regtest_both_2")];
         register_device_row("regtest_row_first", &ROW);
@@ -602,6 +614,9 @@ mod tests {
     /// two crates each adding device support to the same type.
     #[test]
     fn distinct_contributions_concatenate() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         static A: &[DevSup] = &[row("a1")];
         static B: &[DevSup] = &[row("b1"), row("b2")];
         register_device_menu("regtest_concat", A);

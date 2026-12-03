@@ -63,13 +63,14 @@ use std::sync::Arc;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::recgbl::alarm_status;
-use epics_base_rs::server::record::{AlarmSeverity, DbLinkType, DevSup, Dset};
+use epics_base_rs::server::record::AlarmSeverity;
 use epics_base_rs::types::EpicsValue;
 
 /// `SIMS = INVALID` (3) on both record types, with a SIOL naming a record no
 /// IOC here carries — the read fails and raises LINK_ALARM/INVALID.
 const DB_BROKEN_SIOL: &str = r#"
 record(mca, "MCA:BROKEN") {
+    field(DTYP, "Soft Channel")
     field(NMAX, "8")
     field(NUSE, "8")
     field(FTVL, "LONG")
@@ -86,6 +87,7 @@ record(longin, "LI:BROKEN") {
 /// is pending at all and both orders must agree on LINK_ALARM.
 const DB_NO_SIMS: &str = r#"
 record(mca, "MCA:NOSIMS") {
+    field(DTYP, "Soft Channel")
     field(NMAX, "8")
     field(NUSE, "8")
     field(FTVL, "LONG")
@@ -104,6 +106,7 @@ record(waveform, "SIM:OK:SPEC") {
     field(NELM, "8")
 }
 record(mca, "MCA:OK") {
+    field(DTYP, "Soft Channel")
     field(NMAX, "8")
     field(NUSE, "8")
     field(FTVL, "LONG")
@@ -112,19 +115,11 @@ record(mca, "MCA:OK") {
 }
 "#;
 
-/// `mcaSupport.dbd`'s `device(mca,CONSTANT,devMCA_soft,"Soft Channel")`.
-static SOFT_MCA: DevSup = DevSup {
-    name: "devMCA_soft",
-    choice: "Soft Channel",
-    link_type: DbLinkType::Constant,
-    dset: Dset::new(6, &[2, 4, 5], false),
-};
-
 async fn build(text: &str) -> Arc<PvDatabase> {
     let (name, factory) = mca_rs::mca_record_factory();
     let (db, _) = IocBuilder::new()
         .register_record_type(name, factory)
-        .register_device_support("mca", &SOFT_MCA, || Box::new(mca_rs::SoftMca))
+        .register_device_support("mca", &mca_rs::DEV_MCA_SOFT, || Box::new(mca_rs::SoftMca))
         .db_string(text, &HashMap::new())
         .unwrap()
         .build()

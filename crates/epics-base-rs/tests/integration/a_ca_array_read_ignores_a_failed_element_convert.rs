@@ -1,5 +1,5 @@
 //! A CA link read with an element count (`dbCaGetLink`'s `nelements`) runs
-//! `aConvert` and ignores its status (dbCa.c:507-524): the read succeeds with
+//! `aConvert` and ignores its status (dbCa.c:478-495): the read succeeds with
 //! `ntoget` elements, no LINK alarm. `getString<Type>` (dbConvert.c) stops at
 //! the first string it cannot parse, so the destination keeps what it held
 //! from that element on. A scalar read (`nelements` NULL) and a DB link still
@@ -249,7 +249,7 @@ async fn a_ca_array_read_keeps_the_destination_from_the_failed_element_on() {
 }
 
 /// C's `dbParseLink` has no scheme rule, so `pva://XSW` is a `PV_LINK` to a
-/// name no record has: a `CA_LINK` (`dbLink.c:118-130`), read as WF2 is.
+/// name no record has: a `CA_LINK` (`dbLink.c:118-128`), read as WF2 is.
 /// `{ca:...}` is a `JSON_LINK` by the braces rule (`dbStaticLib.c:2280-2287`)
 /// and no `CA_LINK`, so its failed element fails the read.
 #[epics_macros_rs::epics_test]
@@ -322,7 +322,7 @@ impl LinkSet for Remote {
 }
 
 /// A DB link to a name this IOC does not serve is a CA link
-/// (`dbLink.c:118-130`), so XW reads as WF2 does above. lnkCalc's child
+/// (`dbLink.c:118-128`), so XW reads as WF2 does above. lnkCalc's child
 /// read passes `&nReq` (`lnkCalc.c:542`, `:585`), so a CA child keeps
 /// `arg[i]` when its string does not parse. No link text yields a CA or DB
 /// child, `lnkCalc_string` refusing a string `args` element

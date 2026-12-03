@@ -400,11 +400,12 @@ mod tests {
     #[test]
     fn string_epics_and_iso_share_local_wallclock() {
         // Force a fixed non-UTC zone (UTC+9, no DST) so the divergence is
-        // deterministic regardless of the host zone. nextest runs each test
-        // in its own process, so this `set_var` is read fresh before the
-        // first `chrono::Local` conversion in this process. POSIX `XXX-9`
+        // deterministic regardless of the host zone. The process starts with
+        // it, so the first `chrono::Local` conversion reads it. POSIX `XXX-9`
         // needs no tzdata files.
-        unsafe { std::env::set_var("TZ", "XXX-9") }
+        if own_process::rerun_with_env(&[("TZ", "XXX-9")]) {
+            return;
+        }
 
         // 2024-01-15 12:34:56.123456 UTC == 2024-01-15 21:34:56.123456 +0900
         let ts = SystemTime::UNIX_EPOCH + Duration::new(1_705_322_096, 123_456_000);

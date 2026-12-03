@@ -173,7 +173,7 @@ impl LinkFetch {
     }
 }
 
-/// C `dbLinkIsConstant` (`dbLink.c:220-225`): `!plset || plset->isConstant`.
+/// C `dbLinkIsConstant` (`dbLink.c:218-223`): `!plset || plset->isConstant`.
 /// An unset link is constant (its `lset` is `dbConst_lset` with a NULL string),
 /// which is why `recGblInitSimm`'s `if (dbLinkIsConstant(psiml))` covers the
 /// unset case too, and so is a removed one, which has no `lset` at all.
@@ -197,7 +197,7 @@ pub fn has_const_lset(link: &crate::server::record::ParsedLink) -> bool {
 
 /// Whether the link has no `lset`, so `dbTryGetLink` fails with
 /// `S_db_noLSET` (`dbLink.c:310-311`) and `dbGetLink` answers a silent -1
-/// (`dbLink.c:336-337`): a removed link, and a hardware link, which
+/// (`dbLink.c:334-335`): a removed link, and a hardware link, which
 /// `dbInitLink` leaves without one (`dbLink.c:112-113`).
 pub fn has_no_lset(link: &crate::server::record::ParsedLink) -> bool {
     use crate::server::record::ParsedLink;
@@ -253,7 +253,7 @@ mod tests {
     use super::*;
 
     /// A removed link: `dbLinkIsConstant` true and `dbLinkIsDefined` false
-    /// (`dbLink.c:215-225`), no `dbConst_lset` to read, and `plink->type` what
+    /// (`dbLink.c:213-223`), no `dbConst_lset` to read, and `plink->type` what
     /// the lset's remove left — `PV_LINK` for a DB link (`dbDbLink.c:132`).
     #[test]
     fn a_removed_link_is_constant_with_no_const_lset_and_keeps_its_type() {

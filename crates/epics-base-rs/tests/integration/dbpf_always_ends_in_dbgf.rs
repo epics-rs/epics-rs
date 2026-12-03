@@ -26,10 +26,7 @@
 //! Unix only: what is asserted is the process console.
 
 #![cfg(unix)]
-#![allow(clippy::disallowed_methods, reason = "tests may take stderr()")]
 
-use std::io::Write;
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use epics_base_rs::server::database::PvDatabase;
@@ -63,40 +60,25 @@ fn answer_to(line: &str) -> (String, String) {
     )
     .expect("write the script");
 
-    let out_sink = tempfile::NamedTempFile::new().expect("stdout capture");
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: the shell writes through fds 1 and 2 for the length of one
-    // script and this test is `serial`, so nothing else holds either.
-    let saved = unsafe {
-        std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path());
-        let saved = (libc::dup(1), libc::dup(2));
-        libc::dup2(out_sink.as_file().as_raw_fd(), 1);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
+    let out_sink = own_process::FdCapture::new(1);
+    let err_sink = own_process::FdCapture::new(2);
 
     let db = Arc::new(PvDatabase::new());
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let path = script.display().to_string();
     let ran = std::thread::spawn(move || IocShell::new(db, bridge).execute_script(&path)).join();
 
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    // SAFETY: restoring the two descriptors this call replaced.
-    unsafe {
-        libc::dup2(saved.0, 1);
-        libc::dup2(saved.1, 2);
-        libc::close(saved.0);
-        libc::close(saved.1);
-        std::env::remove_var("EPICS_DB_INCLUDE_PATH");
-    }
+    let stdout = out_sink.finish();
+    let stderr = err_sink.finish();
     assert!(ran.is_ok(), "the shell panicked running {line}");
 
-    let out = strip_ansi(&std::fs::read_to_string(out_sink.path()).expect("stdout capture"));
+    let out = strip_ansi(&stdout);
     // C's build says two errlog lines of its own around the script's `iocInit`
     // (`iocInit.c:129` and `:273`); they are the shell's, not the command's,
     // so they are not part of what `dbpf` said.
-    let err = strip_ansi(&std::fs::read_to_string(err_sink.path()).expect("stderr capture"))
+    let err = strip_ansi(&stderr)
         .replace("Starting iocInit\n", "")
         .replace("iocRun: All initialization complete\n", "");
     let after = out
@@ -109,8 +91,10 @@ fn answer_to(line: &str) -> (String, String) {
 /// Text no conversion takes is a FAILED PUT, not a parse error: C leaves the
 /// field alone, says nothing, and still echoes what the record kept.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn unconvertible_text_is_a_failed_put_and_still_echoes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (out, err) = answer_to("dbpf T:AI, \"notanumber\"");
     assert_eq!(out, "DBF_DOUBLE:         1.5       \n");
     assert_eq!(err, "", "C's dbpf writes nothing to stderr of its own");
@@ -121,16 +105,20 @@ async fn unconvertible_text_is_a_failed_put_and_still_echoes() {
 /// `DBR_NOACCESS` (17); this port names the type it actually has, a deviation
 /// signed off with the rest of that out-of-bounds read.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_put_whose_readback_fails_still_prints_dbgfs_failure_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (out, _) = answer_to("dbpf T:AI.RSET, \"1\"");
     assert_eq!(out, "DBF_NOACCESS:       failed.   \n");
 }
 
 /// The successful case is unchanged, and still goes through the same printer.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_put_that_lands_echoes_the_new_value() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (out, err) = answer_to("dbpf T:AI, \"2.5\"");
     assert_eq!(out, "DBF_DOUBLE:         2.5       \n");
     assert_eq!(err, "");

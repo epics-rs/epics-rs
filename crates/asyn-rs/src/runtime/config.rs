@@ -142,6 +142,9 @@ mod auto_connect_timeout_tests {
     /// connect poll waits forever (drvAsynIPPort.c:547-555).
     #[test]
     fn the_auto_connect_timeout_readers_part_on_the_sign() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let longest = Duration::from_millis(i32::MAX as u64);
         // posix `convertDoubleToWakeTime`'s cap (osdTime.cpp:97-98).
         let ten_years = Duration::from_secs(60 * 60 * 24 * 36525 / 10);
@@ -165,6 +168,5 @@ mod auto_connect_timeout_tests {
             assert_eq!(auto_connect_timeout(), wait, "registration wait at {secs}");
             assert_eq!(connect_poll_timeout(), poll, "connect poll at {secs}");
         }
-        set_auto_connect_timeout(0.5);
     }
 }

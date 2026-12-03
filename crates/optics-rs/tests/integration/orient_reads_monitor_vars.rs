@@ -225,6 +225,9 @@ fn reflections() -> Vec<(String, EpicsValue)> {
 /// then drives nothing (orient_st.st:588-621).
 #[epics_base_rs::epics_test]
 async fn going_live_clears_the_hkl_written_during_the_init_delay() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut preset = good_inputs();
     preset.push((format!("{P}motPut_Auto"), EpicsValue::Enum(1)));
     let (ioc, db, _orient) = boot_with(&preset).await;
@@ -251,6 +254,9 @@ fn set_rbvs(db: &PvDatabase, rbvs: &[(&str, f64)]) {
 /// good (orient_st.st:187, :193, :199, :1216-1219).
 #[epics_base_rs::epics_test]
 async fn a_bad_matrix_leaves_an_outside_readback_value() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _db, _orient) = boot_with(&[(format!("{P}H_RBV"), EpicsValue::Double(1.5))]).await;
     wait_for(&ioc, &format!("{P}A0_state"), 2.0).await;
     task::sleep(Duration::from_millis(500)).await;
@@ -261,6 +267,9 @@ async fn a_bad_matrix_leaves_an_outside_readback_value() {
 /// zeroes the readbacks (orient_st.st:155-158, :1215-1231).
 #[epics_base_rs::epics_test]
 async fn each_readback_converts_and_a_bad_omtx_zeroes_them() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot().await;
     set_rbvs(&db, &[("tth", 24.3414), ("th", 12.1707)]);
     wait_near(&ioc, &format!("{P}H_RBV"), 4.0).await;
@@ -276,6 +285,9 @@ async fn each_readback_converts_and_a_bad_omtx_zeroes_them() {
 /// H/K/L_RBV through enter_monitor_all's 10 s delay (orient_st.st:1201-1232).
 #[epics_base_rs::epics_test]
 async fn readbacks_convert_during_the_init_delay() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot_with(&good_inputs()).await;
     wait_for_msg(&ioc, "Successful OMTX calc").await;
     set_rbvs(
@@ -304,6 +316,9 @@ async fn readbacks_convert_during_the_init_delay() {
 /// orient is still retrying a failed init (orient_st.st:1235-1248).
 #[epics_base_rs::epics_test]
 async fn stop_motors_stops_them_during_init() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot_with(&[]).await;
     wait_for(&ioc, &format!("{P}A0_state"), 2.0).await;
     let mut stops = Vec::new();
@@ -331,6 +346,9 @@ async fn stop_motors_stops_them_during_init() {
 /// in the 40-byte motPHI_name and ran past it.
 #[epics_base_rs::epics_test]
 async fn a_long_motor_name_is_assigned_and_shown_cut() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     const PHI: &str = "phi-motor-on-a-long-record-name-for-orient";
     let long = format!(r#"record(motor, "X:m:{PHI}") {{ field(HLM, "180") field(LLM, "-180") }}"#);
     let builder = IocBuilder::new()
@@ -385,6 +403,9 @@ fn good_inputs() -> Vec<(String, EpicsValue)> {
 /// secondary reflection.
 #[epics_base_rs::epics_test]
 async fn a0_and_omtx_states_are_published() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot().await;
     assert_eq!(f64_of(&ioc, &format!("{P}A0_state")).await, 1.0);
     assert_eq!(f64_of(&ioc, &format!("{P}OMTX_state")).await, 1.0);
@@ -398,6 +419,9 @@ async fn a0_and_omtx_states_are_published() {
 /// (orient_st.st:511-527).
 #[epics_base_rs::epics_test]
 async fn a_zero_lattice_fails_a0() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut preset = reflections();
     preset.push((format!("{P}energy"), EpicsValue::Double(21.657)));
     preset.push((
@@ -416,6 +440,9 @@ async fn a_zero_lattice_fails_a0() {
 /// "Orient initialized" (orient_st.st:370-590).
 #[epics_base_rs::epics_test]
 async fn a_failing_init_leaves_msg_empty() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _db, _orient) = boot_with(&[]).await;
     wait_for(&ioc, &format!("{P}A0_state"), 2.0).await;
     task::sleep(Duration::from_millis(300)).await;
@@ -427,6 +454,9 @@ async fn a_failing_init_leaves_msg_empty() {
 /// (orient_st.st:370-375, :534-590).
 #[epics_base_rs::epics_test]
 async fn init_retries_omtx_until_the_reflections_are_good() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut preset = lattice();
     preset.push((format!("{P}energy"), EpicsValue::Double(21.657)));
     preset.push((
@@ -457,6 +487,9 @@ async fn init_retries_omtx_until_the_reflections_are_good() {
 /// copies the motor into the trial angle, though the motor is taken first.
 #[epics_base_rs::epics_test]
 async fn a_motor_post_queued_after_mot_get_auto_copies_the_angle() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot().await;
     post(
         &db,
@@ -517,6 +550,9 @@ async fn set_energy(ioc: &PvDatabase, db: &PvDatabase, energy: f64) {
 /// (orient_st.st:175, :228-246, :646-674).
 #[epics_base_rs::epics_test]
 async fn omtx_calc_takes_the_posted_reflections() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot().await;
     set_energy(&ioc, &db, 21.657).await;
     post(&db, &[(format!("{P}OMTX_Calc"), EpicsValue::Enum(1))]);
@@ -534,6 +570,9 @@ async fn omtx_calc_takes_the_posted_reflections() {
 /// (orient_st.st:669-673, :977-979).
 #[epics_base_rs::epics_test]
 async fn a_bad_omtx_calc_sets_mot_put_auto_to_manual() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot().await;
     post(
         &db,
@@ -554,6 +593,9 @@ async fn a_bad_omtx_calc_sets_mot_put_auto_to_manual() {
 /// (orient_st.st:646-668, orient.c:279-285, :296-298).
 #[epics_base_rs::epics_test]
 async fn a_live_omtx_calc_puts_err_angle() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot().await;
     assert!(f64_of(&ioc, &format!("{P}errAngle")).await.is_finite());
     post(&db, &[(format!("{P}K2"), EpicsValue::Double(0.0))]);
@@ -568,6 +610,9 @@ async fn a_live_omtx_calc_puts_err_angle() {
 /// (orient_st.st:1170-1197).
 #[epics_base_rs::epics_test]
 async fn motor_connections_are_published() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _db, _orient) = boot_with(&[]).await;
     for a in ["TTH", "TH", "CHI", "PHI"] {
         wait_for(&ioc, &format!("{P}mot{a}_Connected"), 1.0).await;
@@ -579,6 +624,9 @@ async fn motor_connections_are_published() {
 /// seq_ca.c:87-134): no state set runs, and an HKL write moves nothing.
 #[epics_base_rs::epics_test]
 async fn a_missing_motor_holds_the_program_at_connect() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut preset = good_inputs();
     preset.push((format!("{P}motPut_Auto"), EpicsValue::Enum(1)));
     let (ioc, db, _orient) = boot_with_phi(&preset, "nope").await;
@@ -595,6 +643,9 @@ async fn a_missing_motor_holds_the_program_at_connect() {
 /// (orient_st.st:641-643).
 #[epics_base_rs::epics_test]
 async fn a_motor_without_stop_holds_monitor_all() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _db, _orient) = boot_with_phi(&good_inputs(), "plain").await;
     // enter_monitor_all's delay.
     task::sleep(Duration::from_secs(10)).await;
@@ -674,6 +725,9 @@ async fn wait_near(ioc: &PvDatabase, pv: &str, want: f64) {
 /// 34.6923).
 #[epics_base_rs::epics_test]
 async fn rewriting_the_standing_k_drives_the_motors_again() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot_sim().await;
     set_energy(&ioc, &db, 21.657).await;
     post(&db, &[(format!("{P}motPut_Auto"), EpicsValue::Enum(1))]);
@@ -695,6 +749,9 @@ async fn rewriting_the_standing_k_drives_the_motors_again() {
 /// later outside move (orient_st.st:821-895, :1073).
 #[epics_base_rs::epics_test]
 async fn a_finished_drive_clears_busy_and_lets_mot_get_auto_copy_a_move() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot_sim().await;
     set_energy(&ioc, &db, 21.657).await;
     post(
@@ -743,6 +800,9 @@ async fn a_finished_drive_clears_busy_and_lets_mot_get_auto_copy_a_move() {
 /// (orient_st.st:883-895, :1152-1161).
 #[epics_base_rs::epics_test]
 async fn put_all_and_the_drive_completion_clear_the_busy_records() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot_sim().await;
     set_energy(&ioc, &db, 21.657).await;
     post(&db, &[(format!("{P}motPut_Auto"), EpicsValue::Enum(1))]);
@@ -782,6 +842,9 @@ async fn put_all_and_the_drive_completion_clear_the_busy_records() {
 /// reflections as they now stand (orient_st.st:677-703).
 #[epics_base_rs::epics_test]
 async fn an_energy_change_leaves_the_omtx() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot().await;
     post(&db, &[(format!("{P}K2"), EpicsValue::Double(0.0))]);
     put(&db, "energy", 15.0).await;
@@ -797,6 +860,9 @@ async fn an_energy_change_leaves_the_omtx() {
 /// A0's determinant under invertArray's SMALL.
 #[epics_base_rs::epics_test]
 async fn omtx_calc_waits_for_a_good_a0() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot().await;
     let si_a0_11 = f64_of(&ioc, &format!("{P}A0_11")).await;
     post(&db, &[(format!("{P}a"), EpicsValue::Double(1.0e9))]);
@@ -820,6 +886,9 @@ async fn omtx_calc_waits_for_a_good_a0() {
 /// :1103-1115).
 #[epics_base_rs::epics_test]
 async fn init_and_new_hkl_put_their_state_pvs() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot().await;
     for (a, m) in [("TTH", "tth"), ("TH", "th"), ("CHI", "chi"), ("PHI", "phi")] {
         assert_eq!(
@@ -842,6 +911,9 @@ async fn init_and_new_hkl_put_their_state_pvs() {
 /// newA0 goes back to monitor_all (orient_st.st:706-718, :963-967).
 #[epics_base_rs::epics_test]
 async fn a_singular_user_a0_fails() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot().await;
     post(&db, &[(format!("{P}A0_11"), EpicsValue::Double(0.0))]);
     wait_for_msg(&ioc, "Could not invert A0 array").await;
@@ -853,6 +925,9 @@ async fn a_singular_user_a0_fails() {
 /// (orient_st.st:721-747, :977-979).
 #[epics_base_rs::epics_test]
 async fn a_user_omtx_failing_the_check_sets_mot_put_auto_to_manual() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot().await;
     let omtx_22 = f64_of(&ioc, &format!("{P}OMTX_22")).await;
     post(&db, &[(format!("{P}motPut_Auto"), EpicsValue::Enum(1))]);
@@ -870,6 +945,9 @@ async fn a_user_omtx_failing_the_check_sets_mot_put_auto_to_manual() {
 /// the button half a second later (orient_st.st:598-610, :927-930).
 #[epics_base_rs::epics_test]
 async fn ref_get1_copies_the_current_values() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot().await;
     post(
         &db,
@@ -889,6 +967,9 @@ async fn ref_get1_copies_the_current_values() {
 /// records themselves (orient_st.st:943-946).
 #[epics_base_rs::epics_test]
 async fn ref_put2_writes_the_secondary_reflection() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot().await;
     post(&db, &[(format!("{P}refPut2"), EpicsValue::Enum(1))]);
     wait_for(&ioc, &format!("{P}K"), 4.0).await;
@@ -898,6 +979,9 @@ async fn ref_put2_writes_the_secondary_reflection() {
 /// OperAck erases Msg and clears Alert (orient_st.st:949-953).
 #[epics_base_rs::epics_test]
 async fn oper_ack_clears_msg_and_alert() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot().await;
     post(&db, &[(format!("{P}A0_11"), EpicsValue::Double(0.0))]);
     put(&db, "H", 1.0).await;
@@ -971,6 +1055,9 @@ async fn debug_prints_msg_and_the_debug_lines() {
 /// motor's target where the first put set it. These motors never finish.
 #[epics_base_rs::epics_test]
 async fn a_second_drive_during_a_move_is_refused() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot().await;
     set_energy(&ioc, &db, 21.657).await;
     post(&db, &[(format!("{P}motPut_Auto"), EpicsValue::Enum(1))]);
@@ -1002,6 +1089,9 @@ async fn drive_with_tth(field: &str, v: EpicsValue) -> (Arc<PvDatabase>, PvDatab
 /// processing it, so the drive finishes with TTH never moved.
 #[epics_base_rs::epics_test]
 async fn a_drive_completes_on_a_disabled_motor() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _db, _orient) = drive_with_tth("DISA", EpicsValue::Short(1)).await;
     wait_for(&ioc, &format!("{P}waiting4motTTH"), 0.0).await;
     wait_for(&ioc, &format!("{P}waiting4Mot"), 0.0).await;
@@ -1014,6 +1104,9 @@ async fn a_drive_completes_on_a_disabled_motor() {
 /// do_work :2237, process :1509) until SPMG=Go runs the move.
 #[epics_base_rs::epics_test]
 async fn a_drive_on_a_stopped_motor_waits_for_go() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = drive_with_tth("SPMG", EpicsValue::Enum(0)).await;
     task::sleep(Duration::from_secs(1)).await;
     assert_eq!(f64_of(&ioc, &format!("{P}waiting4motTTH")).await, 1.0);
@@ -1031,6 +1124,9 @@ async fn a_drive_on_a_stopped_motor_waits_for_go() {
 /// `fabs(det) > SMALL` refuses, so A0 fails and is left identity.
 #[epics_base_rs::epics_test]
 async fn a_zero_a_live_fails_a0() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, db, _orient) = boot().await;
     put(&db, "a", 0.0).await;
     wait_for(&ioc, &format!("{P}A0_state"), 2.0).await;
@@ -1042,6 +1138,9 @@ async fn a_zero_a_live_fails_a0() {
 /// readbacks without any motor moving.
 #[epics_base_rs::epics_test]
 async fn standing_readbacks_convert_when_the_matrices_go_good() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let macros: HashMap<String, String> = [("P", "X:"), ("O", "1"), ("PREC", "4")]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))

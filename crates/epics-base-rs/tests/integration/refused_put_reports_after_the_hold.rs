@@ -73,6 +73,9 @@ fn text(s: &str) -> EpicsValue {
 
 #[epics_macros_rs::epics_test]
 async fn a_refused_put_reports_after_the_hold_by_its_canonical_name() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let mut heard = listen();
 
@@ -92,6 +95,9 @@ async fn a_refused_put_reports_after_the_hold_by_its_canonical_name() {
 
 #[epics_macros_rs::epics_test]
 async fn nothing_is_printed_under_the_hold() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let mut heard = listen();
 

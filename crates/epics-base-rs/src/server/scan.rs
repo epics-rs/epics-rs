@@ -3034,8 +3034,10 @@ mod tests {
     /// the facility is torn down, because C's `deletePeriodic` leaves
     /// `papPeriodic` NULL and the C test configures three IOCs in one process.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial(scan_parallel)]
     async fn a_helper_count_is_refused_only_while_the_lists_exist() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         assert!(
             !periodic_lists_built(),
             "a process with no scan facility has no periodic lists"
@@ -3224,6 +3226,9 @@ mod tests {
     /// the thread's way out — which is what the second half asserts.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_running_scan_thread_is_listed_by_the_task_watchdog() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         fn table() -> String {
             let out = std::cell::RefCell::new(String::new());
             crate::runtime::taskwd::taskwd_show(1, &|line| {
@@ -3275,6 +3280,9 @@ mod tests {
     /// that queued a one-shot first would pass on the lazy path too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn starting_the_scan_owner_creates_the_scan_once_worker() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         fn table() -> String {
             let out = std::cell::RefCell::new(String::new());
             crate::runtime::taskwd::taskwd_show(1, &|line| {

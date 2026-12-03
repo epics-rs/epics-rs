@@ -106,37 +106,6 @@ impl XrtDetectorParams {
             sim_nrays: base.create_param("XRT_SIM_NRAYS", ParamType::Int32)?,
         })
     }
-
-    /// List of all motor parameter indices (for dirty flag checking).
-    pub fn motor_params(&self) -> Vec<usize> {
-        vec![
-            self.und_gap,
-            self.und_x,
-            self.und_z,
-            self.dcm_theta,
-            self.dcm_theta2,
-            self.dcm_y,
-            self.dcm_chi1,
-            self.dcm_chi2,
-            self.dcm_z,
-            self.hfm_pitch,
-            self.hfm_roll,
-            self.hfm_yaw,
-            self.hfm_x,
-            self.hfm_y,
-            self.hfm_z,
-            self.hfm_r_major,
-            self.hfm_r_minor,
-            self.vfm_pitch,
-            self.vfm_roll,
-            self.vfm_yaw,
-            self.vfm_x,
-            self.vfm_y,
-            self.vfm_z,
-            self.vfm_r_major,
-            self.vfm_r_minor,
-        ]
-    }
 }
 
 /// Snapshot of all config needed for one simulation step.
@@ -145,8 +114,6 @@ pub struct XrtConfigSnapshot {
     pub acquire_time: f64,
     pub acquire_period: f64,
     pub image_mode: ImageMode,
-    pub num_images: i32,
-    pub array_callbacks: bool,
     pub wait_for_plugins: bool,
 }
 
@@ -200,9 +167,6 @@ impl XrtConfigSnapshot {
             image_mode: ImageMode::from_i32(undefined_as_zero(
                 base.get_int32_param(ad.image_mode, 0),
             )?),
-            num_images: undefined_as_zero(base.get_int32_param(ad.num_images, 0))?,
-            array_callbacks: undefined_as_zero(base.get_int32_param(ad.base.array_callbacks, 0))?
-                != 0,
             wait_for_plugins: undefined_as_zero(base.get_int32_param(ad.base.wait_for_plugins, 0))?
                 != 0,
         })

@@ -9,13 +9,13 @@ use std::time::Duration;
 use asyn_rs::param::ParamValue;
 use asyn_rs::runtime::config::RuntimeConfig;
 use asyn_rs::runtime::port::create_port_runtime;
-use asyn_rs::runtime::sync::Notify;
-use scope_ioc::driver::{ScopeSimulator, sim_task, sim_task_handle};
+use epics_libcom_rs::runtime::sync::EpicsEvent;
+use scope_ioc::driver::{DEFAULT_MAX_POINTS, ScopeSimulator, sim_task, start_sim_task};
 
 #[epics_base_rs::epics_test]
 async fn a_running_simulation_posts_the_waveform() {
-    let notify = Arc::new(Notify::new());
-    let driver = ScopeSimulator::new("scopePost", notify.clone());
+    let notify = Arc::new(EpicsEvent::new());
+    let driver = ScopeSimulator::new("scopePost", DEFAULT_MAX_POINTS, notify.clone());
     let idx = driver.param_indices();
     let claim = asyn_rs::registry::claim_port("scopePost").unwrap();
     let (runtime, _jh) = create_port_runtime(&claim, driver, RuntimeConfig::default()).unwrap();
@@ -32,7 +32,7 @@ async fn a_running_simulation_posts_the_waveform() {
         .to_vec();
 
     let sim = handle.clone();
-    asyn_rs::runtime::task::spawn(async move { sim_task_handle(sim, notify, idx).await });
+    start_sim_task(sim, notify, idx).unwrap();
     handle
         .write_float64(idx.p_update_time, 0, 0.05)
         .await
@@ -72,8 +72,8 @@ async fn a_running_simulation_posts_the_waveform() {
 /// no callback ever posts it, whatever the time-per-division.
 #[epics_base_rs::epics_test]
 async fn the_time_base_is_fixed_at_construction() {
-    let notify = Arc::new(Notify::new());
-    let driver = ScopeSimulator::new("scopeTimeBase", notify.clone());
+    let notify = Arc::new(EpicsEvent::new());
+    let driver = ScopeSimulator::new("scopeTimeBase", DEFAULT_MAX_POINTS, notify.clone());
     let idx = driver.param_indices();
     let claim = asyn_rs::registry::claim_port("scopeTimeBase").unwrap();
     let (runtime, _jh) = create_port_runtime(&claim, driver, RuntimeConfig::default()).unwrap();
@@ -84,7 +84,7 @@ async fn the_time_base_is_fixed_at_construction() {
         .unwrap();
 
     let sim = handle.clone();
-    asyn_rs::runtime::task::spawn(async move { sim_task_handle(sim, notify, idx).await });
+    start_sim_task(sim, notify, idx).unwrap();
     handle
         .write_float64(idx.p_update_time, 0, 0.05)
         .await
@@ -126,8 +126,8 @@ async fn the_time_base_is_fixed_at_construction() {
 /// sees a cycle's min/max/mean before its waveform.
 #[epics_base_rs::epics_test]
 async fn the_statistics_are_posted_before_the_waveform() {
-    let notify = Arc::new(Notify::new());
-    let driver = ScopeSimulator::new("scopeOrder", notify.clone());
+    let notify = Arc::new(EpicsEvent::new());
+    let driver = ScopeSimulator::new("scopeOrder", DEFAULT_MAX_POINTS, notify.clone());
     let idx = driver.param_indices();
     let claim = asyn_rs::registry::claim_port("scopeOrder").unwrap();
     let (runtime, _jh) = create_port_runtime(&claim, driver, RuntimeConfig::default()).unwrap();
@@ -138,7 +138,7 @@ async fn the_statistics_are_posted_before_the_waveform() {
         .unwrap();
 
     let sim = handle.clone();
-    asyn_rs::runtime::task::spawn(async move { sim_task_handle(sim, notify, idx).await });
+    start_sim_task(sim, notify, idx).unwrap();
     handle
         .write_float64(idx.p_update_time, 0, 0.05)
         .await
@@ -175,8 +175,8 @@ async fn the_statistics_are_posted_before_the_waveform() {
 /// The same order from the task that drives a hand-held driver.
 #[epics_base_rs::epics_test]
 async fn sim_task_posts_the_statistics_before_the_waveform() {
-    let notify = Arc::new(Notify::new());
-    let mut driver = ScopeSimulator::new("scopeOrderMutex", notify.clone());
+    let notify = Arc::new(EpicsEvent::new());
+    let mut driver = ScopeSimulator::new("scopeOrderMutex", DEFAULT_MAX_POINTS, notify.clone());
     driver.base.own_interrupts(asyn_rs::registry::open_owner());
     let idx = driver.param_indices();
     let mut rx = driver.base.interrupts.subscribe_async(256, 1 << 16);
@@ -190,7 +190,7 @@ async fn sim_task_posts_the_statistics_before_the_waveform() {
         .unwrap();
     driver.base.set_int32_param(idx.p_run, 0, 1).unwrap();
     let port = Arc::new(parking_lot::Mutex::new(driver));
-    asyn_rs::runtime::task::spawn(async move { sim_task(port, notify, idx).await });
+    std::thread::spawn(move || sim_task(port, notify, idx));
 
     // Each trace is 5 + y at unit volts/div and no offset, so the min posted
     // ahead of it is its own only if the statistics went first.

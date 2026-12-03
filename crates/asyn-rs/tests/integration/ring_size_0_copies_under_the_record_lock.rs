@@ -11,9 +11,9 @@
 //! fires the callback and puts on this thread, then lets the band go.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use asyn_rs::asyn_record::register_port;
 use asyn_rs::interfaces::InterfaceType;
@@ -24,6 +24,7 @@ use asyn_rs::port::{PortDriver, PortDriverBase, PortFlags};
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::runtime::config::RuntimeConfig;
 use asyn_rs::runtime::port::create_port_runtime_unclaimed;
+use asyn_rs::trace::{TraceFile, TraceMask};
 use epics_base_rs::runtime::task::CallbackPriority;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::event_queue::EventReader;
@@ -286,4 +287,60 @@ async fn an_aao_readback_is_in_val_before_its_pass() {
     drop(band);
     block_until_posted(&mut posts);
     assert_eq!(val(&db), Some(EpicsValue::LongArray(vec![7, 8].into())));
+}
+
+/// A SCAN put away from I/O Intr leaves the scan list under the record's
+/// hold (`scanDelete`), while a callback's copy waits for that hold. C's
+/// `removeInterruptUser` waits for the callback there and deadlocks
+/// (asynManager.c:2616-2625); here the put returns and the copy runs after.
+#[epics_base_rs::epics_test]
+async fn a_scan_leave_returns_while_a_copy_waits_for_its_hold() {
+    let (db, handle) = ioc(
+        "rs0Leave",
+        ParamType::Octet,
+        r#"record(stringin, "RS0:REC") {
+            field(DTYP, "asynOctetRead") field(INP, "@asyn(PORT,0)P")
+            field(SCAN, "I/O Intr")
+            info(asyn:FIFO, "0")
+        }"#,
+    )
+    .await;
+    // The callback prints its IO_DEVICE line before its copy takes the hold.
+    let dir = tempfile::tempdir().expect("trace dir");
+    let path = dir.path().join("trace.log");
+    let file = Arc::new(Mutex::new(std::fs::File::create(&path).unwrap()));
+    handle
+        .trace()
+        .set_trace_file(Some("rs0Leave"), TraceFile::File(file));
+    handle
+        .trace()
+        .set_trace_mask(Some("rs0Leave"), TraceMask::IO_DEVICE);
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        let scan = EpicsValue::String("Passive".into());
+        let held = db.lock_for_put(REC, "SCAN", &scan);
+        let notifier = std::thread::spawn(move || {
+            fire(
+                &handle,
+                ParamValue::Octet(Arc::from(&b"X"[..])),
+                InterfaceType::Octet,
+            )
+        });
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("interruptCallback")
+        {
+            assert!(Instant::now() < deadline, "the callback never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        db.put_record_field_from_ca_already_locked(held, scan)
+            .expect("put accepted");
+        let _ = done.send("put returned");
+        notifier.join().unwrap();
+        let _ = done.send("notify returned");
+    });
+    for step in ["put returned", "notify returned"] {
+        assert_eq!(finished.recv_timeout(fact_budget::FACT_BUDGET), Ok(step));
+    }
 }

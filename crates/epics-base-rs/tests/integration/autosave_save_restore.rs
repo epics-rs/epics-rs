@@ -14,25 +14,25 @@ async fn test_write_read_roundtrip() {
     let entries = vec![
         SaveEntry {
             pv_name: "TEMP".into(),
-            value: value_to_save_str(&EpicsValue::Double(25.5)),
+            value: value_to_save_str(&EpicsValue::Double(25.5)).into(),
             connected: true,
             array_fprintfs: Vec::new(),
         },
         SaveEntry {
             pv_name: "MSG".into(),
-            value: value_to_save_str(&EpicsValue::String("hello world".into())),
+            value: value_to_save_str(&EpicsValue::String("hello world".into())).into(),
             connected: true,
             array_fprintfs: Vec::new(),
         },
         SaveEntry {
             pv_name: "COUNT".into(),
-            value: value_to_save_str(&EpicsValue::Long(42)),
+            value: value_to_save_str(&EpicsValue::Long(42)).into(),
             connected: true,
             array_fprintfs: Vec::new(),
         },
         SaveEntry {
             pv_name: "ENUM_PV".into(),
-            value: value_to_save_str(&EpicsValue::Enum(3)),
+            value: value_to_save_str(&EpicsValue::Enum(3)).into(),
             connected: true,
             array_fprintfs: Vec::new(),
         },
@@ -74,8 +74,8 @@ async fn test_missing_end_marker_corrupt() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("corrupt.sav");
 
-    // Write a file without <END>
-    epics_base_rs::runtime::fs::write(&path, "PV1 1.0\nPV2 2.0\n")
+    // Write a file without <END>, under a header whose version needs it.
+    epics_base_rs::runtime::fs::write(&path, "# save/restore V5.x\nPV1 1.0\nPV2 2.0\n")
         .await
         .unwrap();
 
@@ -114,7 +114,8 @@ async fn test_string_with_special_chars() {
         pv_name: "STR".into(),
         value: value_to_save_str(&EpicsValue::String(
             "test \"quoted\" with\\backslash".into(),
-        )),
+        ))
+        .into(),
         connected: true,
         array_fprintfs: Vec::new(),
     }];
@@ -175,7 +176,7 @@ async fn test_disconnected_pv_roundtrip() {
         },
         SaveEntry {
             pv_name: "BAD_PV".into(),
-            value: String::new(),
+            value: Default::default(),
             connected: false,
             array_fprintfs: Vec::new(),
         },

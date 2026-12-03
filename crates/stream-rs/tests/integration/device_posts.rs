@@ -8,7 +8,7 @@ use crate::common;
 
 use std::collections::HashMap;
 use std::sync::Weak;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use epics_base_rs::server::database::PvDatabase;
@@ -17,7 +17,9 @@ use epics_base_rs::server::ioc_app::DeviceSupportContext;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::pv::MonitorEvent;
 use epics_base_rs::server::recgbl::EventMask;
-use epics_base_rs::server::record::{CommonFields, DbLinkType, DevSup, Dset, Record};
+use epics_base_rs::server::record::{
+    AlarmSeverity, CommonFields, DbLinkType, DevSup, Dset, Record,
+};
 use epics_base_rs::types::EpicsValue;
 use stream_rs::bus::{self, Client, ReadInput, StreamBusInterface, StreamIoStatus};
 use stream_rs::epics::{
@@ -33,6 +35,8 @@ static LONGOUT: [DevSup; 1] = [DevSup {
 
 /// What the buses answer every `in`.
 static ANSWER: AtomicI32 = AtomicI32::new(0);
+/// Bus "T"'s answers whose callback has not returned yet.
+static ANSWERING: AtomicUsize = AtomicUsize::new(0);
 
 /// The bus "S" answers each request inline, as a synchronous asyn port
 /// does (`asynManager.c:1555-1584`); "T" answers from a thread of its own.
@@ -52,7 +56,11 @@ impl TestBus {
         if self.inline {
             give();
         } else {
-            std::thread::spawn(give);
+            ANSWERING.fetch_add(1, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                give();
+                ANSWERING.fetch_sub(1, Ordering::SeqCst);
+            });
         }
         true
     }
@@ -125,27 +133,31 @@ impl StreamRecordType for Longout {
     }
 }
 
-/// The events `sub` takes within a second, until `n`.
-async fn events(sub: &mut DbSubscription, n: usize) -> Vec<(i32, EventMask)> {
-    events_by(sub, n, long).await
+/// The events `sub` took by now, and any that follow within 50 ms: the
+/// caller waited on the fact its posts are out, so these are strays.
+async fn events(sub: &mut DbSubscription) -> Vec<(i32, EventMask)> {
+    events_by(sub, long).await
 }
 
 /// [`events`], each as `f` makes it.
-async fn events_by<T>(sub: &mut DbSubscription, n: usize, f: fn(&MonitorEvent) -> T) -> Vec<T> {
-    let mut got = Vec::new();
-    let start = Instant::now();
-    while got.len() < n && start.elapsed() < Duration::from_secs(1) {
-        match sub.try_recv_event() {
-            Ok(e) => got.push(f(&e)),
-            Err(_) => epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await,
-        }
-    }
+async fn events_by<T>(sub: &mut DbSubscription, f: fn(&MonitorEvent) -> T) -> Vec<T> {
     // and nothing after
     epics_base_rs::runtime::task::sleep(Duration::from_millis(50)).await;
+    let mut got = Vec::new();
     while let Ok(e) = sub.try_recv_event() {
         got.push(f(&e));
     }
     got
+}
+
+/// Every answer the bus gave has returned, and with it the posts its
+/// callback made.
+async fn answered() {
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while ANSWERING.load(Ordering::SeqCst) != 0 {
+        assert!(Instant::now() < deadline, "a bus answer never returned");
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// A scalar's value, or an array's first element.
@@ -167,17 +179,15 @@ async fn run() {
     common::setup();
     stream_rs::epics::register_driver();
     bus::register_stream_bus_interface("Test", test_bus);
-    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("device_posts");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(
-        dir.join("dp.proto"),
+        dir.path().join("dp.proto"),
         "readback { out \"W\"; in \"%d\"; wait 200; @init { out \"I\"; in \"%d\"; } }\n\
          mismatch { out \"W\"; in \"X%d\"; @init { out \"I\"; in \"%d\"; } }\n",
     )
     .unwrap();
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process, and this is set before any of its threads reads it.
-    unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", &dir) };
+    // SAFETY: set before any of the test's threads reads it.
+    unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", dir.path()) };
 
     ANSWER.store(5, Ordering::SeqCst);
     let db_text = "record(longout, \"sync\") { field(DTYP, \"stream\") field(OUT, \"@dp.proto readback S\") }\n\
@@ -235,29 +245,44 @@ async fn run() {
     while let Ok(e) = sub.try_recv_event() {
         got.push(long(&e));
     }
-    assert_eq!(got, vec![(-7, EventMask::VALUE)]);
-    let got = events(&mut sub, 1).await;
-    assert_eq!(got, vec![(7, EventMask::VALUE | EventMask::LOG)]);
+    // the completion's own post may follow it here if the `wait` ran out
+    assert_eq!(got.first(), Some(&(-7, EventMask::VALUE)));
+    common::cycle_ended(&db, "sync", |r| {
+        r.record.get_field("VAL") == Some(EpicsValue::Long(7))
+    })
+    .await;
+    got.extend(events(&mut sub).await);
+    assert_eq!(
+        got,
+        vec![
+            (-7, EventMask::VALUE),
+            (7, EventMask::VALUE | EventMask::LOG)
+        ]
+    );
 
     // An aao readback in a process posts nothing itself (`devaaoStream.c:147`,
     // `if (record->pact) return OK`): the record's monitor() posts VAL once
-    // the `wait` ends.
+    // the `wait` ends, and that is the cycle's one post.
     let mut arr2 = subscribe(&db, "arr2").await;
     db.put_record_field_from_ca_no_notify("arr2", "PROC", EpicsValue::Long(1))
         .await
         .unwrap();
-    epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
-    assert!(arr2.try_recv_event().is_err());
-    let got = events(&mut arr2, 1).await;
-    assert_eq!(got, vec![(7, EventMask::VALUE | EventMask::LOG)]);
+    common::cycle_ended(&db, "arr2", |r| {
+        matches!(r.record.get_field("VAL"), Some(EpicsValue::LongArray(v)) if v.first() == Some(&7))
+    })
+    .await;
+    assert_eq!(
+        events(&mut arr2).await,
+        vec![(7, EventMask::VALUE | EventMask::LOG)]
+    );
 
     // arr's process fails its input match: INVALID.
     let mut arr_sevr = subscribe(&db, "arr.SEVR").await;
     db.put_record_field_from_ca_no_notify("arr", "PROC", EpicsValue::Long(1))
         .await
         .unwrap();
-    let got = events(&mut arr_sevr, 1).await;
-    assert_eq!(got, vec![(3, EventMask::VALUE)]);
+    common::cycle_ended(&db, "arr", |r| r.common.sevr == AlarmSeverity::Invalid).await;
+    assert_eq!(events(&mut arr_sevr).await, vec![(3, EventMask::VALUE)]);
     let mut arr = subscribe(&db, "arr").await;
     let mut arr_alarm = DbSubscription::subscribe_with_mask(&db, "arr", 0, EventMask::ALARM.bits())
         .await
@@ -271,8 +296,8 @@ async fn run() {
     db.put_record_field_from_ca_no_notify("rbv", "VAL", EpicsValue::Double(10.0))
         .await
         .unwrap();
-    let got = events(&mut sevr, 1).await;
-    assert_eq!(got, vec![(1, EventMask::VALUE)]);
+    common::cycle_ended(&db, "rbv", |r| r.common.sevr == AlarmSeverity::Minor).await;
+    assert_eq!(events(&mut sevr).await, vec![(1, EventMask::VALUE)]);
 
     // Unlocked: the @init rerun's posts, from the bus thread, masks as C's.
     let mut sub = subscribe(&db, "unlocked").await;
@@ -281,25 +306,27 @@ async fn run() {
     let mut rbv = subscribe(&db, "rbv.RBV").await;
     ANSWER.store(3, Ordering::SeqCst);
     assert_eq!(epics_base_rs::server::ioc_app::ioc_pause(), 0);
+    // The @init run's posts come before the bus's answer returns; C
+    // makes them before iocRun returns, here they can follow it.
     assert_eq!(epics_base_rs::server::ioc_app::ioc_run(), 0);
-    let got = events(&mut sub, 1).await;
-    assert_eq!(got, vec![(-3, EventMask::VALUE)]);
-    let got = events(&mut rbv, 1).await;
-    assert_eq!(got, vec![(3, EventMask::VALUE | EventMask::LOG)]);
+    answered().await;
+    assert_eq!(events(&mut sub).await, vec![(-3, EventMask::VALUE)]);
+    assert_eq!(
+        events(&mut rbv).await,
+        vec![(3, EventMask::VALUE | EventMask::LOG)]
+    );
     // recGblResetAlarms' SEVR post, DBE_VALUE (`recGbl.c:204`)
-    let got = events(&mut sevr, 1).await;
-    assert_eq!(got, vec![(0, EventMask::VALUE)]);
+    assert_eq!(events(&mut sevr).await, vec![(0, EventMask::VALUE)]);
     // devaaoStream.c:149-174: the alarm reset's SEVR, HASH on its change
     // (MPST On Change), then VAL with the reset's DBE_ALARM, MPST's
     // DBE_VALUE and APST Always's DBE_LOG (a subscriber sees its own mask's
     // part).
-    let got = events(&mut arr_sevr, 1).await;
-    assert_eq!(got, vec![(0, EventMask::VALUE)]);
-    let got = events(&mut arr_hash, 1).await;
+    assert_eq!(events(&mut arr_sevr).await, vec![(0, EventMask::VALUE)]);
+    let got = events(&mut arr_hash).await;
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].1, EventMask::VALUE);
     // NORD's element, of NELM's two
-    let got = events_by(&mut arr, 1, |e| {
+    let got = events_by(&mut arr, |e| {
         let v = e.value().as_value().cloned().unwrap();
         (v, e.mask())
     })
@@ -311,11 +338,13 @@ async fn run() {
             EventMask::VALUE | EventMask::LOG
         )]
     );
-    let got = events(&mut arr_alarm, 1).await;
-    assert_eq!(got, vec![(3, EventMask::ALARM)]);
+    assert_eq!(events(&mut arr_alarm).await, vec![(3, EventMask::ALARM)]);
 }
 
 #[test]
 fn a_device_post_reaches_monitors_where_c_posts_it() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     epics_base_rs::runtime::task::test_block_on(run());
 }

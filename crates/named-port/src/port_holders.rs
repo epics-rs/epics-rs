@@ -121,18 +121,13 @@ fn dump_once(
     states: u32,
     port: u16,
 ) -> io::Result<Option<Vec<PortHolder>>> {
-    // SAFETY: plain socket(2); the result is checked before use.
-    let raw = unsafe {
-        libc::socket(
-            libc::AF_NETLINK,
-            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
-            libc::NETLINK_SOCK_DIAG,
-        )
-    };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let fd = Fd(raw);
+    use std::os::fd::IntoRawFd;
+    let fd = Fd(epics_libcom_rs::runtime::socket::os_socket(
+        libc::AF_NETLINK,
+        libc::SOCK_DGRAM,
+        libc::NETLINK_SOCK_DIAG,
+    )?
+    .into_raw_fd());
 
     #[repr(C)]
     struct Request {
@@ -383,12 +378,12 @@ mod tests {
     /// A listener on 127.0.0.1:`port` (0: any) with `SO_REUSEPORT`, so
     /// several share the port's one listening-hash bucket.
     fn reuseport_listener(port: u16) -> std::net::TcpListener {
-        use std::os::fd::FromRawFd;
-        // SAFETY: plain socket(2)/setsockopt(2); the fd is checked, then owned
-        // by the returned listener.
-        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-        assert!(fd >= 0, "{}", io::Error::last_os_error());
-        let l = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+        use std::os::fd::AsRawFd;
+        let l = std::net::TcpListener::from(
+            epics_libcom_rs::runtime::socket::os_socket(libc::AF_INET, libc::SOCK_STREAM, 0)
+                .unwrap(),
+        );
+        let fd = l.as_raw_fd();
         let one: libc::c_int = 1;
         // SAFETY: `one` outlives the call and is the length passed.
         let rc = unsafe {

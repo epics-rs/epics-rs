@@ -13,18 +13,9 @@ use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::iocsh::IocShell;
 use epics_base_rs::server::iocsh::registry::CommandOutcome;
-use epics_base_rs::server::record::{DbLinkType, DevSup, Dset};
 use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
-
-/// `mcaSupport.dbd`'s `device(mca,CONSTANT,devMCA_soft,"Soft Channel")`.
-static SOFT_MCA: DevSup = DevSup {
-    name: "devMCA_soft",
-    choice: "Soft Channel",
-    link_type: DbLinkType::Constant,
-    dset: Dset::new(6, &[2, 4, 5], false),
-};
 
 const DEBUG_CHILD: &str = "SIS38XX_SNL_DEBUG_CHILD";
 
@@ -44,7 +35,7 @@ async fn boot(num_signals: &str) -> Ioc {
         .register_record_type(mca, mca_factory)
         .register_record_type(asyn, asyn_factory)
         .register_record_type("busy", || Box::new(BusyRecord::default()))
-        .register_device_support("mca", &SOFT_MCA, || Box::new(mca_rs::SoftMca))
+        .register_device_support("mca", &mca_rs::DEV_MCA_SOFT, || Box::new(mca_rs::SoftMca))
         .db_string(include_str!("../SIS38XX_soft.db"), &macros)
         .unwrap()
         .build()
@@ -101,6 +92,9 @@ async fn put(db: &PvDatabase, record: &str, field: &str, v: u16) {
 /// to Done reads each array again and clears Acquiring.
 #[epics_base_rs::epics_test]
 async fn a_hardware_stop_reads_every_array_and_clears_acquiring() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot("2").await;
     let db = &ioc.db;
     assert!(eventually(|| value(db, "SIS:SNL_Connected") == 1.0).await);
@@ -120,6 +114,9 @@ async fn a_hardware_stop_reads_every_array_and_clears_acquiring() {
 /// Done it reads nothing.
 #[epics_base_rs::epics_test]
 async fn do_read_all_reads_every_array_and_resets() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot("2").await;
     let db = &ioc.db;
     assert!(eventually(|| reads(db) == [1.0, 1.0]).await);
@@ -136,6 +133,9 @@ async fn do_read_all_reads_every_array_and_resets() {
 /// sets SNL_Connected and answers neither trigger.
 #[epics_base_rs::epics_test]
 async fn a_missing_array_record_holds_the_program() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot("3").await;
     let db = &ioc.db;
     task::sleep(Duration::from_millis(500)).await;

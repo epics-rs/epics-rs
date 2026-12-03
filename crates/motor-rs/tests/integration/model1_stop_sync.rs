@@ -1,7 +1,7 @@
 //! A STOP of a model-1 move whose driver reads no position until the move
 //! is done (drvEMC18011.cc:356-358): every pass is called back, so MOVN is
-//! set, the STOP waits for the move to end (motorRecord.cc:1887-1891) and
-//! postProcess makes VAL the stopped readback (:826-838), with no retry.
+//! set, the STOP waits for the move to end (motorRecord.cc:1890-1894) and
+//! postProcess makes VAL the stopped readback (:827-838), with no retry.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -127,21 +127,19 @@ record(motor, "T:m") { field(DTYP, "TestStopSync") field(OUT, "#C0 S0 @") field(
     db.put_record_field_from_ca("T:m", "VAL", EpicsValue::Double(8.0))
         .await
         .unwrap();
-    for _ in 0..100 {
-        if get("MOVN") == EpicsValue::Short(1) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    assert!(
+        crate::common::wait_until(|| get("MOVN") == EpicsValue::Short(1)).await,
+        "the move never ran"
+    );
     db.put_record_field_from_ca("T:m", "STOP", EpicsValue::Short(1))
         .await
         .unwrap();
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        if get("DMOV") == EpicsValue::Short(1) {
-            break;
-        }
-    }
+    assert!(
+        crate::common::wait_until(|| get("DMOV") == EpicsValue::Short(1)).await,
+        "the stop never completed"
+    );
+    // absence-window: a retry is dispatched by the done pass, so it would
+    // reach the card within 100 ms of DMOV.
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(get("RBV"), EpicsValue::Double(5.08));
     assert_eq!(get("VAL"), EpicsValue::Double(5.08));

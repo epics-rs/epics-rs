@@ -510,17 +510,13 @@ fn print_fields_list(ctx: &CommandContext, name: &[u8], fields: &[String]) {
 /// `dbl` listed no alias at all for as long as the walk had no alias
 /// in it to skip.
 ///
-/// The type sequence is `dbd_generated::RECORD_TYPES`, which the
-/// generator emits in name order; C's is `recordTypeList`, the order
-/// the loaded `.dbd` declared them in. The port has no per-database
-/// declaration order to read, so the grouping is C's and the sequence
-/// of the groups is the table's. A type registered at runtime is not
-/// in the table and follows those that are, by name. An alias ranks by
+/// The type sequence is [`record_types`](crate::server::record::record_types),
+/// C's `recordTypeList` over base's and every contributed `.dbd`. A type
+/// registered with no `.dbd` follows those, by name. An alias ranks by
 /// the type of the record it names, which is the type list C's
 /// `dbCreateAlias` put its node in.
 fn db_nodes_type_major(ctx: &CommandContext) -> Vec<DbNode> {
-    use crate::server::record::dbd_generated::RECORD_TYPES;
-
+    let record_types = crate::server::record::record_types();
     let mut nodes = ctx.block_on(ctx.db().all_db_nodes());
     let rank = |node: &DbNode| {
         let record_type = ctx
@@ -528,7 +524,7 @@ fn db_nodes_type_major(ctx: &CommandContext) -> Vec<DbNode> {
             .get_record(&node.name)
             .map(|rec| rec.read().record.record_type().to_string())
             .unwrap_or_default();
-        match RECORD_TYPES.iter().position(|t| *t == record_type) {
+        match record_types.iter().position(|t| *t == record_type) {
             Some(i) => (0usize, i, String::new()),
             None => (1usize, 0, record_type),
         }
@@ -2401,12 +2397,11 @@ const DBTGF_REQUEST_TYPES: [(&str, crate::types::DbFieldType); 12] = {
 ///
 /// Two C conversions live here and nowhere else on this path:
 ///
-/// * `getDoubleString` (`dbConvert.c:772-799`) and `getFloatString`
-///   (`:1601-1628`) format with `cvtDoubleToString(value, precision)`, taking
-///   `precision` from the record's own `get_precision` slot and 6 when the
-///   record type has none. This is why `dbtgf REC` on an `ai` with `PREC=3`
-///   and `VAL=3.5` prints `"3.500"` where `dbgf REC` — which never leaves the
-///   native type — prints `3.5`.
+/// * `getDoubleString` and `getFloatString` (`dbConvert.c:772-799`,
+///   `:731-758`) format with `cvtDoubleToString`/`cvtFloatToString` at the
+///   precision [`Snapshot::dbr_string_precision`] answers. This is why
+///   `dbtgf REC` on an `ai` with `PREC=3` and `VAL=3.5` prints `"3.500"`
+///   where `dbgf REC` — which never leaves the native type — prints `3.5`.
 /// * `getEnumString`/`getMenuString`/`getDeviceString` render the CHOICE, not
 ///   the index, so C prints `"Passive"` for `REC.SCAN`, both from `dbtgf` and
 ///   from `gft` (measured on `softIoc` R7.0.10-146). The out-of-range answer
@@ -2422,11 +2417,13 @@ const DBTGF_REQUEST_TYPES: [(&str, crate::types::DbFieldType); 12] = {
 /// [`dbtgf_string_elements`] and the row itself stays a pure conversion.
 ///
 /// [`EnumStringForm`]: crate::server::snapshot::EnumStringForm
-fn dbr_string_row(snap: &crate::server::snapshot::Snapshot, precision: i16) -> Option<Vec<String>> {
-    use crate::types::cvt_double_to_string;
+/// [`Snapshot::dbr_string_precision`]: crate::server::snapshot::Snapshot::dbr_string_precision
+fn dbr_string_row(snap: &crate::server::snapshot::Snapshot) -> Option<Vec<String>> {
+    use crate::types::{cvt_double_to_string, cvt_float_to_string};
 
-    let prec = precision.max(0) as u16;
-    let text = |v: f64| cvt_double_to_string(v, prec);
+    let prec = snap.dbr_string_precision();
+    let double = |v: f64| cvt_double_to_string(v, prec);
+    let float = |v: f32| cvt_float_to_string(v, prec);
     let label = |idx: u16| {
         snap.enums
             .as_ref()
@@ -2434,10 +2431,10 @@ fn dbr_string_row(snap: &crate::server::snapshot::Snapshot, precision: i16) -> O
             .unwrap_or_default()
     };
     match &snap.value {
-        EpicsValue::Double(v) => Some(vec![text(*v)]),
-        EpicsValue::Float(v) => Some(vec![text(*v as f64)]),
-        EpicsValue::DoubleArray(v) => Some(v.iter().map(|e| text(*e)).collect()),
-        EpicsValue::FloatArray(v) => Some(v.iter().map(|e| text(*e as f64)).collect()),
+        EpicsValue::Double(v) => Some(vec![double(*v)]),
+        EpicsValue::Float(v) => Some(vec![float(*v)]),
+        EpicsValue::DoubleArray(v) => Some(v.iter().map(|e| double(*e)).collect()),
+        EpicsValue::FloatArray(v) => Some(v.iter().map(|e| float(*e)).collect()),
         EpicsValue::Enum(v) => Some(vec![label(*v)]),
         EpicsValue::EnumArray(v) => Some(v.iter().map(|e| label(*e)).collect()),
         _ => None,
@@ -2445,12 +2442,9 @@ fn dbr_string_row(snap: &crate::server::snapshot::Snapshot, precision: i16) -> O
 }
 
 /// [`dbr_string_row`] through `printBuffer`'s quoting and escaping.
-fn dbtgf_string_elements(
-    snap: &crate::server::snapshot::Snapshot,
-    precision: i16,
-) -> Option<Vec<String>> {
+fn dbtgf_string_elements(snap: &crate::server::snapshot::Snapshot) -> Option<Vec<String>> {
     Some(
-        dbr_string_row(snap, precision)?
+        dbr_string_row(snap)?
             .into_iter()
             .map(|t| dbr_string_element(t.as_bytes()))
             .collect(),
@@ -2767,12 +2761,9 @@ fn cmd_dbtgf() -> CommandDef {
                 }
                 return Ok(CommandOutcome::Continue);
             };
-            // C `long precision = 6` before it asks the record
-            // (`dbConvert.c:778-784`).
-            let precision = snap.precision().unwrap_or(6);
             for (dbr, target) in DBTGF_REQUEST_TYPES {
                 let float_string = (target == crate::types::DbFieldType::String)
-                    .then(|| dbtgf_string_elements(&snap, precision))
+                    .then(|| dbtgf_string_elements(&snap))
                     .flatten();
                 let st_e = (target == crate::types::DbFieldType::Enum)
                     .then(|| crate::server::record::cvt_st_e_input(&snap.value))
@@ -3416,12 +3407,6 @@ struct CaChannel {
     /// C `dbChannelFieldSize(chan)`, or `(none)` where the C number is a fact
     /// about a C struct this port does not have (see [`c_field_size`]).
     field_size: Option<u16>,
-    /// The precision `getDoubleString`/`getFloatString` render a `DBR_STRING`
-    /// row with — the record's own `get_precision`, or C's initialiser 6 when
-    /// the record type has no such slot (`dbConvert.c:778-784`). This is NOT
-    /// the `DBR_PRECISION` option [`ca_dump_dbr`] prints, which `getOptions`
-    /// zeroes for a non-float field (`dbAccess.c:387-395`).
-    string_precision: i16,
 }
 
 impl CaChannel {
@@ -3470,7 +3455,6 @@ impl CaChannel {
                 let served = snap.value.db_field_type().dbf_code();
                 c_field_size(served, served_element_size(&*inst.record, fd, served))
             },
-            string_precision: snap.precision().unwrap_or(6),
             address: Arc::as_ptr(&rec) as *const () as usize,
             snap,
         })
@@ -3528,7 +3512,7 @@ impl CaChannel {
         // RECORD's precision, which a value-to-value conversion cannot see —
         // see [`dbr_string_row`], which `dbtgf` reaches through the same door.
         let precision_row = (family == DbFieldType::String)
-            .then(|| dbr_string_row(&self.snap, self.string_precision))
+            .then(|| dbr_string_row(&self.snap))
             .flatten();
         let converted = match precision_row {
             Some(texts) => {
@@ -3564,7 +3548,6 @@ impl CaChannel {
     fn refresh(&mut self, ctx: &CommandContext) {
         if let Some(fresh) = Self::create(ctx, &self.pv_name()) {
             self.snap = fresh.snap;
-            self.string_precision = fresh.string_precision;
         }
     }
 }
@@ -3592,9 +3575,10 @@ fn cmd_gft() -> CommandDef {
                 LAST_BUFFER_TYPE, dbr_type_to_text,
             };
 
-            // C `db_test.c:44-47`, returning -1.
+            // C `db_test.c:44-47`, returning -1. It tests only for NULL, so
+            // `""` goes on to the lookup below, unlike `dba`'s `!*pname`.
             let name = match args.first() {
-                Some(ArgValue::String(s)) if !s.is_empty() => s,
+                Some(ArgValue::String(s)) => s,
                 _ => {
                     ctx.println("Usage: gft \"pv_name\"");
                     return Ok(CommandOutcome::Failed);
@@ -4312,9 +4296,7 @@ async fn dbtpn_lines(
         // (`dbNotify.c:550-551`), printed unquoted.
         let rendered = db.get_record(base).and_then(|rec| {
             let inst = rec.read();
-            let snap = inst.snapshot_for_field(&field)?;
-            let precision = snap.precision().unwrap_or(6);
-            Some(dbr_string_text(&snap.value, precision))
+            Some(dbr_string_text(inst.snapshot_for_field(&field)?))
         });
         match rendered {
             Some(text) => lines.push(format!("dbtpn:getCallback value {text}")),
@@ -4349,20 +4331,22 @@ async fn dbtpn_lines(
     lines
 }
 
-/// One value as C `dbChannelGet(.., DBR_STRING, ..)` renders it — the
-/// unquoted form of what `dbtgf`'s `DBF_STRING` row prints.
-fn dbr_string_text(value: &EpicsValue, precision: i16) -> String {
-    use crate::types::cvt_double_to_string;
-
-    match value {
-        EpicsValue::Double(v) => cvt_double_to_string(*v, precision.max(0) as u16),
-        EpicsValue::Float(v) => cvt_double_to_string(*v as f64, precision.max(0) as u16),
-        EpicsValue::String(s) => s.to_string(),
-        other => match other.get_convert(crate::types::DbFieldType::String) {
-            Ok(EpicsValue::String(s)) => s.to_string(),
-            _ => String::new(),
-        },
-    }
+/// What `dbtpn`'s `dbChannelGet(.., DBR_STRING, .., 1, ..)` leaves in its
+/// zeroed buffer (`dbNotify.c:537-551`, `:613`): the first element of the
+/// row `dbtgf` prints for `DBR_STRING` (`dbTest.c:539-542`), unquoted, and
+/// nothing for an empty array, of which `dbGet` converts no element
+/// (`dbAccess.c:995-1018`).
+fn dbr_string_text(mut snap: crate::server::snapshot::Snapshot) -> String {
+    snap.value.truncate(1);
+    let row = dbr_string_row(&snap).or_else(|| {
+        match snap.value.get_convert(crate::types::DbFieldType::String) {
+            Ok(EpicsValue::String(s)) => Some(vec![s.to_string()]),
+            Ok(EpicsValue::StringArray(a)) => Some(a.iter().map(|s| s.to_string()).collect()),
+            _ => None,
+        }
+    });
+    row.and_then(|row| row.into_iter().next())
+        .unwrap_or_default()
 }
 
 /// `dbtpn "name", "value"` — C `dbtpn` (`dbNotify.c:590-625`), registered at
@@ -5028,7 +5012,7 @@ fn cmd_db_create_record() -> CommandDef {
         ],
         "dbCreateRecord pdbbase <type> <name> — Create a new record of <type> (before iocInit)",
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
+            check_pdbbase(sval(args, 0))?;
             // Creating a record IS entering the load phase — the record's links
             // are classified by `iocInit`, with the rest of the database. Once
             // `iocInit` has run there is no phase to enter and C refuses.
@@ -5987,8 +5971,8 @@ pub(super) fn parse_macro_string(s: &[u8]) -> HashMap<Vec<u8>, Vec<u8>> {
 /// missing, starting with `0`, or spelled `pdbbase`, and refuses anything else.
 /// Every `dbStaticIocRegister.c` command that carries the argument gets the
 /// same treatment, so the check is shared rather than re-inlined per command.
-pub(super) fn check_pdbbase(arg: &ArgValue) -> Result<(), String> {
-    if let ArgValue::String(pdbbase) = arg
+pub(super) fn check_pdbbase(pdbbase: Option<&IocshString>) -> Result<(), String> {
+    if let Some(pdbbase) = pdbbase
         && !(pdbbase.is_empty() || pdbbase.starts_with(b"0") || pdbbase == "pdbbase")
     {
         return Err(format!("Expecting 'pdbbase' got '{pdbbase}'."));
@@ -6240,7 +6224,7 @@ fn cmd_dblsr() -> CommandDef {
 ///   link field as the `caLink` is.
 /// * **The `[IN IS ON OS]` columns.** `ON`/`OS` are dead at the pin — both
 ///   assignments sit inside `/* Disabled by ANJ ... */` (`dbCa.c:539-542`,
-///   `:555-558`) — so C prints them blank too. `IS` needs C's second,
+///   `:556-558`) — so C prints them blank too. `IS` needs C's second,
 ///   `DBR_STRING` monitor, which this port does not keep: it renders strings
 ///   from the one native monitor, so the column stays blank where C would
 ///   show it for an enum link read as a string.
@@ -6608,8 +6592,6 @@ fn cmd_dbnr() -> CommandDef {
         "dbnr [verbose] — List number of records and aliases by type.\n\
          If verbose, list all record types regardless of being instanced",
         |args: &[ArgValue], ctx: &CommandContext| {
-            use crate::server::record::dbd_generated::RECORD_TYPES;
-
             let verbose = matches!(args[0], ArgValue::Int(v) if v != 0);
 
             // DELIBERATE NON-MATCH under `verbose`: the row set is whatever
@@ -6640,20 +6622,19 @@ fn cmd_dbnr() -> CommandDef {
                 }
             }
 
-            // C walks `recordTypeList`, the order the loaded `.dbd` declared the
-            // types in; the port's sequence is `RECORD_TYPES` (name order) with
-            // any runtime-registered type after it, which is the same rule
-            // `record_names_type_major` states and follows.
+            // C walks `recordTypeList`; a type registered with no `.dbd`
+            // follows it, the rule `db_nodes_type_major` states.
+            let record_types = crate::server::record::record_types();
             let mut runtime_types: Vec<String> = per_type
                 .keys()
-                .filter(|t| !RECORD_TYPES.contains(&t.as_str()))
+                .filter(|t| !record_types.contains(&t.as_str()))
                 .cloned()
                 .collect();
             runtime_types.sort();
 
             ctx.println("Records  Aliases  Record Type");
             let (mut total_records, mut total_aliases) = (0i64, 0i64);
-            for record_type in RECORD_TYPES
+            for record_type in record_types
                 .iter()
                 .map(|t| (*t).to_string())
                 .chain(runtime_types)
@@ -6788,7 +6769,7 @@ fn cmd_db_create_alias() -> CommandDef {
         ],
         "dbCreateAlias pdbbase <record> <alias> — Add a new record alias.",
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
+            check_pdbbase(sval(args, 0))?;
             // C treats either argument missing as `S_dbLib_recNotFound`
             // (`dbStaticIocRegister.c:247-248`) and reports every failure as
             // `ERROR: <status> <errSymMsg>` (`:257-260`). C does NOT gate this
@@ -6873,7 +6854,7 @@ fn cmd_db_state_set() -> CommandDef {
         vec![db_state_name_arg()],
         "dbStateSet <name> — Change state to set for \"state\" filter.",
         |args: &[ArgValue], ctx: &CommandContext| {
-            let Some(state) = find_db_state(&args[0]) else {
+            let Some(state) = find_db_state(sval(args, 0)) else {
                 return Ok(CommandOutcome::Failed);
             };
             state.set(true);
@@ -6890,7 +6871,7 @@ fn cmd_db_state_clear() -> CommandDef {
         vec![db_state_name_arg()],
         "dbStateClear <name> — Change state to clear for \"state\" filter.",
         |args: &[ArgValue], ctx: &CommandContext| {
-            let Some(state) = find_db_state(&args[0]) else {
+            let Some(state) = find_db_state(sval(args, 0)) else {
                 return Ok(CommandOutcome::Failed);
             };
             state.set(false);
@@ -6913,7 +6894,7 @@ fn cmd_db_state_show() -> CommandDef {
         ],
         "dbStateShow <name> [level] — Show set/clear status of named state.",
         |args: &[ArgValue], ctx: &CommandContext| {
-            let Some(state) = find_db_state(&args[0]) else {
+            let Some(state) = find_db_state(sval(args, 0)) else {
                 return Ok(CommandOutcome::Failed);
             };
             let name = match &args[0] {
@@ -6961,11 +6942,8 @@ fn cmd_db_state_show_all() -> CommandDef {
 /// answer with a bare [`CommandOutcome::Failed`]: measured on `softIoc`
 /// R7.0.10-146, `dbStateSet NOPE` prints nothing at all and only sets the
 /// line's status.
-fn find_db_state(arg: &ArgValue) -> Option<std::sync::Arc<DbState>> {
-    let ArgValue::String(name) = arg else {
-        return None;
-    };
-    crate::server::database::filters::sync::db_state_registry().find(name.to_str().ok()?)
+fn find_db_state(name: Option<&IocshString>) -> Option<std::sync::Arc<DbState>> {
+    crate::server::database::filters::sync::db_state_registry().find(name?.to_str().ok()?)
 }
 
 /// `dbDumpBreaktable pdbbase [tableName]` — C `dbDumpBreaktable`
@@ -6988,7 +6966,7 @@ fn cmd_db_dump_path() -> CommandDef {
         }],
         "dbDumpPath pdbbase — Dump .db/.dbd file search path.",
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
+            check_pdbbase(sval(args, 0))?;
             // C takes the empty-list branch on both a NULL `pathPvt` and a
             // list whose first node is absent (`dbStaticLib.c:3272-3275`),
             // so a load that installed a blank list prints the same line as
@@ -7021,7 +6999,7 @@ fn cmd_db_dump_breaktable() -> CommandDef {
         "dbDumpBreaktable pdbbase [tableName] — Dump the given break table.\n\
          If the last argument is missing, dump all breakpoint tables.",
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
+            check_pdbbase(sval(args, 0))?;
             // C compares the name with `strcmp` and skips non-matches
             // (`dbStaticLib.c:3545`); a missing argument is NULL, which
             // matches every table. There is no glob here.
@@ -9791,6 +9769,11 @@ record(lso, "SOD") { field(SIZV, "128") }
         let (out, failed) = run_cmd_outcome(&ctx, "gft", &["NO:SUCH"]);
         assert_eq!(out, "Channel couldn't be created\n");
         assert!(failed, "C returns 1");
+
+        // `""` is not NULL, and `dbChannelCreate` refuses it (`dbChannel.c:457-458`).
+        let (out, failed) = run_cmd_outcome(&ctx, "gft", &[""]);
+        assert_eq!(out, "Channel couldn't be created\n");
+        assert!(failed, "C returns 1");
     }
 
     /// A waveform takes the element loop's other half: no `\tValue: ` prefix,
@@ -10302,6 +10285,9 @@ record(lso, "SOD") { field(SIZV, "128") }
     /// after it belongs to `dbConvertJSON.c`'s port.
     #[test]
     fn a_refused_json_array_answers_on_the_errlog_and_leaves_the_field() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         load_records(
             &ctx,
@@ -10313,23 +10299,14 @@ record(lso, "SOD") { field(SIZV, "128") }
         let good = run_cmd(&ctx, "dbpf", &["P:W.VAL", "[1,2]"]);
         assert_eq!(good, "DBF_LONG[2]:        1 = 0x1   2 = 0x2   \n");
 
-        let buf = CaptureBuf::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(buf.clone())
-            .with_max_level(tracing::Level::INFO)
-            .with_target(false)
-            .without_time()
-            .finish();
-        let (printed, failed) = {
-            let _guard = tracing::subscriber::set_default(subscriber);
-            run_cmd_outcome(&ctx, "dbpf", &["P:W.VAL", "[1,2,zz]"])
-        };
+        let capture = crate::runtime::log::ErrlogCapture::start();
+        let (printed, failed) = run_cmd_outcome(&ctx, "dbpf", &["P:W.VAL", "[1,2,zz]"]);
         assert_eq!(
             printed, "",
             "C prints the refusal on the errlog, not stdout"
         );
         assert!(failed, "a refused JSON literal fails the line");
-        let logged = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
+        let logged = capture.finish().concat();
         assert!(
             logged.contains("dbConvertJSON: "),
             "the converter's own line must survive, got: {logged:?}"
@@ -10342,28 +10319,6 @@ record(lso, "SOD") { field(SIZV, "128") }
         );
     }
 
-    /// A `tracing` writer that keeps every formatted event, so a test
-    /// can read back what the `errlog` sink received.
-    #[derive(Clone, Default)]
-    struct CaptureBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CaptureBuf {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureBuf {
-        type Writer = CaptureBuf;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
     /// `astac` on a record the database does not hold answers through
     /// `errMessage(status, "dbNameToAddr error")` (`asDbLib.c:249-252`),
     /// which `errlog.h:86-87` + `errlog.c:503-508` render as
@@ -10374,21 +10329,15 @@ record(lso, "SOD") { field(SIZV, "128") }
     /// crate's, because C's would name a file this binary lacks.
     #[test]
     fn astac_on_an_unknown_record_answers_on_errlog_in_c_s_shape() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (_db, ctx) = make_ctx();
-        let buf = CaptureBuf::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(buf.clone())
-            .with_max_level(tracing::Level::INFO)
-            .with_target(false)
-            .without_time()
-            .finish();
-        let printed = {
-            let _guard = tracing::subscriber::set_default(subscriber);
-            run_cmd(&ctx, "astac", &["NOSUCH:REC", "user", "host"])
-        };
+        let capture = crate::runtime::log::ErrlogCapture::start();
+        let printed = run_cmd(&ctx, "astac", &["NOSUCH:REC", "user", "host"]);
         assert_eq!(printed, "", "C writes this to the errlog, not stdout");
 
-        let logged = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
+        let logged = capture.finish().concat();
         assert!(
             logged.contains("Record Not Found filename=\"")
                 && logged.contains("access_commands.rs\" line number=")
@@ -11012,8 +10961,10 @@ BO_REC
     /// `EPICS_DB_INCLUDE_PATH` when looking for the `.substitutions`
     /// file itself (`dbLoadTemplate.y:362-368`).
     #[test]
-    #[serial_test::serial(epics_env)]
     fn db_load_template_third_argument_finds_the_subs_file() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         let subs_dir = tempfile::tempdir().unwrap();
         let tpl_dir = tempfile::tempdir().unwrap();
@@ -11030,7 +10981,7 @@ BO_REC
 
         // The templates still come from EPICS_DB_INCLUDE_PATH: C's
         // dbLoadRecords resets the path list from the environment.
-        let _guard = DbIncludePath::set(tpl_dir.path());
+        db_include_path(tpl_dir.path());
         let mut reg = CommandRegistry::new();
         register_builtins(&mut reg);
         let cmd = reg.get("dbLoadTemplate").unwrap();
@@ -11048,8 +10999,10 @@ BO_REC
 
     /// A `.substitutions` that is not UTF-8 loads: C reads it as bytes.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn db_load_template_reads_a_latin1_substitutions_file() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("t.template"), "record(ai,\"$(P)\") { }\n").unwrap();
@@ -11058,7 +11011,7 @@ BO_REC
             b"file \"t.template\" { pattern { P } { \"caf\xe9\" } }\n",
         )
         .unwrap();
-        let _guard = DbIncludePath::set(dir.path());
+        db_include_path(dir.path());
         let subs = dir.path().join("t.substitutions");
         let (_, failed) = run_cmd_outcome(&ctx, "dbLoadTemplate", &[subs.to_str().unwrap()]);
         assert!(!failed);
@@ -11275,6 +11228,9 @@ BO_REC
     /// leaving the soft helpers bound to a hardware DTYP.
     #[test]
     fn db_load_records_dtyp_macro_leaves_literal_dtyp_alone() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use std::io::Write;
         static ROW: crate::server::record::DevSup = crate::server::record::DevSup {
             name: "devScalerRs",
@@ -11470,6 +11426,9 @@ record(bo, "$(P)_calc_ctrl") {{
     /// scaler974-ioc's `dbpf scaler1.DTYP "Asyn Scaler"`.
     #[test]
     fn test_dbpf_dtyp_accepts_contributed_device_support_name() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::record::register_device_menu;
         // A record-type name + DTYP name no other test touches (the registry is
         // process-global and append-only).
@@ -12201,6 +12160,9 @@ record(stringin, "P") { field(INP, "SRC.DESC") }"#,
     /// (8f5015b66) on this database and these commands.
     #[test]
     fn a_refused_subl_put_removes_the_link() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let mut errlog = crate::runtime::log::ErrlogCapture::start();
         let mut no_mod_lines = || {
             errlog
@@ -12722,7 +12684,7 @@ record(ai, "P:FL")      { field(FLNK, "L:B") }
 
     /// A link field prints C's `plink->type` in front of its text
     /// (`dbTest.c:1205-1224`) — one case per branch of `dbInitLink`
-    /// (`dbLink.c:92-130`), not per narrative.
+    /// (`dbLink.c:92-128`), not per narrative.
     ///
     /// Every expectation below is `bin/linux-x86_64/softIoc` (EPICS 7.0.10)
     /// answering `dbpr <rec> 1` on this same `.db` after `iocInit`.
@@ -13309,6 +13271,9 @@ record(ai, "SIM:C") { field(VAL, "1") }
     /// `recGblRecSupError: … stringin::put_enum_str PV: S:SI.VAL`.
     #[test]
     fn dbtgf_reads_a_string_field_as_enum_through_cvt_st_e() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         load_records(
             &ctx,
@@ -13848,6 +13813,113 @@ record(ai, "SIM:C") { field(VAL, "1") }
         );
     }
 
+    /// `dbtgf` (`dbTest.c:539-542`), `gft` (`db_test.c:75`) and `dbtpn`
+    /// (`dbNotify.c:550`) all read `DBR_STRING` through `getDoubleString`
+    /// (`dbConvert.c:772-799`): `bo.SDLY`, which `boRecord.c:301-308` leaves
+    /// alone, keeps the seed 6, and `ai.VAL` at `PREC=-1` reaches
+    /// `cvtDoubleToString` as 65535.
+    #[test]
+    fn dbr_string_readers_take_the_snapshot_string_precision() {
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            "record(bo, \"R:BO\") { field(DTYP, \"Soft Channel\") field(SDLY, \"1.5\") } \
+             record(ai, \"R:AI\") { field(DTYP, \"Soft Channel\") field(VAL, \"3.7\") \
+             field(PREC, \"-1\") }",
+        )
+        .unwrap();
+        ctx.block_on(db.ioc_init());
+
+        let dbtgf_string = |pv: &str| {
+            let out = run_cmd(&ctx, "dbtgf", &[pv]);
+            out.lines()
+                .find(|l| l.starts_with("DBF_STRING:"))
+                .map(|l| l.trim_end().to_string())
+                .unwrap_or(out)
+        };
+        assert_eq!(
+            dbtgf_string("R:BO.SDLY"),
+            "DBF_STRING:         \"1.500000\""
+        );
+        assert_eq!(
+            dbtgf_string("R:AI"),
+            "DBF_STRING:         \" 3.70000000000000018e+00\""
+        );
+        let gft = run_cmd(&ctx, "gft", &["R:BO.SDLY"]);
+        assert!(gft.contains("\nDBR_STRING\t1.500000 \n"), "got:\n{gft}");
+        assert_eq!(
+            ctx.block_on(dbtpn_lines(&db, b"R:BO.SDLY", None)),
+            vec![
+                "dbtpn:getCallback value 1.500000",
+                "dbtpnCallback: success record=R:BO",
+            ]
+        );
+    }
+
+    /// `dbtpn` reads one element of `dbtgf`'s `DBR_STRING` row
+    /// (`dbNotify.c:537-551`, `dbTest.c:539-542`): an enum or menu field its
+    /// choice (`dbFastLinkConv.c:1548-1598`), an array its first element,
+    /// and an empty array nothing (`dbAccess.c:995-1018`).
+    #[test]
+    fn dbtpn_reads_back_the_first_dbr_string_element() {
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            "record(bo, \"R:BO\") { field(ZNAM, \"Off\") field(ONAM, \"On\") field(VAL, \"1\") } \
+             record(waveform, \"R:WF\") { field(FTVL, \"DOUBLE\") field(NELM, \"3\") \
+             field(PREC, \"2\") } \
+             record(waveform, \"R:WL\") { field(FTVL, \"LONG\") field(NELM, \"3\") } \
+             record(waveform, \"R:EMPTY\") { field(FTVL, \"DOUBLE\") field(NELM, \"3\") }",
+        )
+        .unwrap();
+        ctx.block_on(async {
+            db.ioc_init().await;
+            let wf = EpicsValue::DoubleArray(vec![1.5, 2.0, 3.0].into());
+            db.put_pv("R:WF", wf).await.unwrap();
+            let wl = EpicsValue::LongArray(vec![7, 8].into());
+            db.put_pv("R:WL", wl).await.unwrap();
+        });
+        let value = |pv: &[u8]| ctx.block_on(dbtpn_lines(&db, pv, None)).remove(0);
+        assert_eq!(value(b"R:BO"), "dbtpn:getCallback value On");
+        assert_eq!(value(b"R:BO.SCAN"), "dbtpn:getCallback value Passive");
+        assert_eq!(value(b"R:WF"), "dbtpn:getCallback value 1.50");
+        assert_eq!(value(b"R:WL"), "dbtpn:getCallback value 7");
+        assert_eq!(value(b"R:EMPTY"), "dbtpn:getCallback value ");
+    }
+
+    /// `calc.A` behind a live `INPA` takes its `DBR_STRING` precision from
+    /// the link target (`calcRecord.c:184-203` → `dbGetPrecision`,
+    /// `dbLink.c:375-383`, `dbDbLink.c:316-329`), not the calc's own `PREC`,
+    /// whether a DB link, `dbGetField` or `dbGet` reads it.
+    #[test]
+    fn dbr_string_of_a_link_backed_field_takes_its_link_targets_precision() {
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            "record(ai, \"R:SRC\") { field(VAL, \"1.5\") field(PREC, \"5\") } \
+             record(calc, \"R:CALC\") { field(INPA, \"R:SRC\") field(CALC, \"A\") \
+             field(PREC, \"1\") } \
+             record(stringin, \"R:S\") { field(INP, \"R:CALC.A\") }",
+        )
+        .unwrap();
+        ctx.block_on(db.ioc_init());
+        run_cmd(&ctx, "dbpf", &["R:CALC.PROC", "1"]);
+        run_cmd(&ctx, "dbpf", &["R:S.PROC", "1"]);
+
+        assert_eq!(
+            run_cmd(&ctx, "dbgf", &["R:S"]),
+            "DBF_STRING:         \"1.50000\" \n"
+        );
+        let live = db.get_pv("R:CALC.A").unwrap();
+        assert_eq!(db.pv_dbr_string("R:CALC.A", &live).to_string(), "1.50000");
+        assert_eq!(
+            db.async_handle()
+                .get_dbr_string("R:CALC.A", None)
+                .map(|s| s.to_string()),
+            Some("1.50000".to_string())
+        );
+    }
+
     /// `tpn` is the put-only sibling: both arguments are required, the
     /// completion line is `doneCallback`'s (`db_test.c:206-211`) and it
     /// names the RECORD, and a channel that will not resolve is
@@ -13952,11 +14024,13 @@ record(ai, "SIM:C") { field(VAL, "1") }
     /// searched the list for any relative name that did not exist in the
     /// process CWD.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn db_load_records_does_not_search_the_path_list_for_a_name_with_a_separator() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         let dir = tempfile::tempdir().unwrap();
-        let _path = DbIncludePath::set(dir.path());
+        db_include_path(dir.path());
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         write_file(
             &dir.path().join("sub"),
@@ -13987,11 +14061,13 @@ record(ai, "SIM:C") { field(VAL, "1") }
     /// (`dbLexRoutines.c:1508`) looks the target up in `savedPdbbase`,
     /// not in the file being parsed.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn db_load_records_alias_resolves_against_an_earlier_load() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         let dir = tempfile::tempdir().unwrap();
-        let _path = DbIncludePath::set(dir.path());
+        db_include_path(dir.path());
         write_file(
             dir.path(),
             "a.db",
@@ -14026,11 +14102,13 @@ record(ai, "SIM:C") { field(VAL, "1") }
     /// C's `yyerror(NULL)` sets `yyFailed` and returns 0, so the parse
     /// runs to the end and `dbReadCOM` still reports the failure.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn db_load_records_unknown_alias_target_fails_status_but_keeps_records() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         let dir = tempfile::tempdir().unwrap();
-        let _path = DbIncludePath::set(dir.path());
+        db_include_path(dir.path());
         write_file(
             dir.path(),
             "c.db",
@@ -14056,7 +14134,6 @@ record(ai, "SIM:C") { field(VAL, "1") }
     /// non-zero. The port propagated the failure out of the include
     /// expansion, so `dbl` listed nothing.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn an_unopenable_include_keeps_the_records_around_it() {
         let (db, ctx) = make_ctx();
         let err = load_records(
@@ -14388,20 +14465,14 @@ record(mbboDirect, "MBD0") {{ }}
         assert_eq!(measured, ABSENT_DATABASE_COMMANDS);
     }
 
-    /// The knob is a process global, so a case that sets it takes this
-    /// lock for its whole body and puts it back — the same discipline
-    /// `access_commands::as_state_test_guard` keeps for `as_state`.
-    fn once_only_guard() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     /// `var dbRecordsOnceOnly 1` must reach the loader, not just echo: the
     /// name has to be in the variable table AND the value has to be what
     /// the install loop reads.
     #[test]
     fn the_once_only_var_is_registered_and_reaches_the_loader() {
-        let _g = once_only_guard();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (_db, ctx) = make_ctx();
         // The table `var` lists and completes from is filled by
         // `register_builtins`, which `run_cmd` runs; read the knob back
@@ -14427,7 +14498,9 @@ record(mbboDirect, "MBD0") {{ }}
     /// carries the two-line diagnostic asserted here.
     #[test]
     fn once_only_refuses_a_second_declaration_and_drops_its_body() {
-        let _g = once_only_guard();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         run_cmd(&ctx, "var", &["dbRecordsOnceOnly", "1"]);
         let err = load_records(
@@ -14452,7 +14525,9 @@ record(mbboDirect, "MBD0") {{ }}
     /// point of the knob having two settings.
     #[test]
     fn the_default_merges_the_second_declaration() {
-        let _g = once_only_guard();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         run_cmd(&ctx, "var", &["dbRecordsOnceOnly", "0"]);
         load_records(
@@ -14470,7 +14545,9 @@ record(mbboDirect, "MBD0") {{ }}
     /// sees it — a modify block still modifies with the knob set.
     #[test]
     fn once_only_does_not_reach_a_star_modify_block() {
-        let _g = once_only_guard();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         run_cmd(&ctx, "var", &["dbRecordsOnceOnly", "0"]);
         load_records(&ctx, r#"record(ai, "D:ONE") { field(DESC, "first") }"#).expect("load");
@@ -14488,7 +14565,9 @@ record(mbboDirect, "MBD0") {{ }}
     /// and its name-free check saw the first one.
     #[test]
     fn a_repeat_alias_is_silent_by_default_and_an_error_once_only() {
-        let _g = once_only_guard();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         run_cmd(&ctx, "var", &["dbRecordsOnceOnly", "0"]);
         load_records(
@@ -14515,7 +14594,9 @@ record(mbboDirect, "MBD0") {{ }}
     /// stays an error at both settings (`dbLexRoutines.c:1461-1471`).
     #[test]
     fn an_alias_naming_a_different_record_is_still_rejected() {
-        let _g = once_only_guard();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (_db, ctx) = make_ctx();
         run_cmd(&ctx, "var", &["dbRecordsOnceOnly", "0"]);
         load_records(
@@ -14818,9 +14899,12 @@ record(ai, "R4") { field(SCAN, "1 second") }
     /// case-sensitive). Every record still loads, the one after them too.
     #[test]
     fn every_refused_field_class_prints_c_text_from_one_formatter() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         let dir = tempfile::tempdir().unwrap();
-        let _path = DbIncludePath::set(dir.path());
+        db_include_path(dir.path());
         write_file(
             dir.path(),
             "all.db",
@@ -14871,9 +14955,12 @@ record(ai, "C6") { field(DESC, "ok") }
     /// lands on the same stdout a startup script's own output uses.
     #[test]
     fn a_successful_load_prints_nothing() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         let dir = tempfile::tempdir().unwrap();
-        let _path = DbIncludePath::set(dir.path());
+        db_include_path(dir.path());
         write_file(dir.path(), "quiet.db", "record(ai, \"Q1\") { }\n");
 
         let (out, err, result) = run_capturing(&ctx, "dbLoadRecords", &["quiet.db"]);
@@ -14887,9 +14974,12 @@ record(ai, "C6") { field(DESC, "ok") }
     /// each row IS a `dbLoadRecords`, so silence must be the same.
     #[test]
     fn a_successful_template_load_prints_nothing() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         let dir = tempfile::tempdir().unwrap();
-        let _path = DbIncludePath::set(dir.path());
+        db_include_path(dir.path());
         write_file(dir.path(), "row.db", "record(ai, \"$(N)\") { }\n");
         write_file(
             dir.path(),
@@ -14914,9 +15004,12 @@ record(ai, "C6") { field(DESC, "ok") }
     /// again, a second copy of it lands here and this assertion fails.
     #[test]
     fn a_rejected_load_is_reported_once() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         let dir = tempfile::tempdir().unwrap();
-        let _path = DbIncludePath::set(dir.path());
+        db_include_path(dir.path());
         write_file(
             dir.path(),
             "once.db",
@@ -14965,31 +15058,12 @@ record(ai, "C6") { field(DESC, "ok") }
         assert!(!exists(&db, &ctx, "R:LATE2"));
     }
 
-    /// Put `dir` on `EPICS_DB_INCLUDE_PATH` for the life of the guard.
-    /// C `dbLoadRecords` resolves a `.db` (and every template a
-    /// `.substitutions` names) through `dbOpenFile`, which searches
-    /// only that list.
-    struct DbIncludePath(Option<std::ffi::OsString>);
-
-    impl DbIncludePath {
-        fn set(dir: &std::path::Path) -> Self {
-            let prev = std::env::var_os("EPICS_DB_INCLUDE_PATH");
-            // SAFETY: serial(epics_env) serialises env-mutating tests.
-            unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir) };
-            Self(prev)
-        }
-    }
-
-    impl Drop for DbIncludePath {
-        fn drop(&mut self) {
-            // SAFETY: as above.
-            unsafe {
-                match self.0.take() {
-                    Some(v) => std::env::set_var("EPICS_DB_INCLUDE_PATH", v),
-                    None => std::env::remove_var("EPICS_DB_INCLUDE_PATH"),
-                }
-            }
-        }
+    /// Put `dir` on `EPICS_DB_INCLUDE_PATH`. C `dbLoadRecords` resolves a
+    /// `.db` (and every template a `.substitutions` names) through
+    /// `dbOpenFile`, which searches only that list.
+    fn db_include_path(dir: &std::path::Path) {
+        // SAFETY: nothing else in this test's process reads the env meanwhile.
+        unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir) };
     }
 
     /// Drive the real `dbLoadTemplate` command over `sub_file`, optionally
@@ -15037,11 +15111,13 @@ record(ai, "C6") { field(DESC, "ok") }
     /// A `.substitutions` fixture with per-row macros expands to one record
     /// per row, each with its own macros substituted into name and fields.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn db_load_template_expands_rows_with_per_row_macros() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         let dir = tempfile::tempdir().unwrap();
-        let _path = DbIncludePath::set(dir.path());
+        db_include_path(dir.path());
         write_file(
             dir.path(),
             "a.db",
@@ -15075,11 +15151,13 @@ file "a.db" {
     /// records and installed the batch, so one unloadable row threw away
     /// the rows that had already succeeded.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn db_load_template_keeps_the_rows_that_already_loaded() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         let dir = tempfile::tempdir().unwrap();
-        let _path = DbIncludePath::set(dir.path());
+        db_include_path(dir.path());
         write_file(dir.path(), "ok.db", r#"record(ai, "ROW:$(N)") { }"#);
         let subs = write_file(
             dir.path(),
@@ -15117,11 +15195,13 @@ file "ok.db" {
     /// precedence (see the loader-level regression
     /// `substitution_rows_caller_macros_overridden_by_row`).
     #[test]
-    #[serial_test::serial(epics_env)]
     fn db_load_template_global_macros_apply_and_row_overrides() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         let dir = tempfile::tempdir().unwrap();
-        let _path = DbIncludePath::set(dir.path());
+        db_include_path(dir.path());
         write_file(
             dir.path(),
             "b.db",
@@ -15162,10 +15242,12 @@ file "b.db" {
     /// loader parses each template through the same `parse_db_file` as
     /// `dbLoadRecords`.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn db_load_template_parity_with_hand_written_db_load_records() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
-        let _path = DbIncludePath::set(dir.path());
+        db_include_path(dir.path());
         write_file(
             dir.path(),
             "p.db",
@@ -15261,8 +15343,10 @@ record(ai, "IOC:AI2") { field(VAL, "2.5") field(EGU, "amps") }
     /// address`.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(epics_env)]
     fn db_load_template_passes_over_a_sub_file_that_will_not_open() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         let dir = tempfile::tempdir().unwrap();
         let (p1, p2) = (dir.path().join("p1"), dir.path().join("p2"));
@@ -15271,7 +15355,7 @@ record(ai, "IOC:AI2") { field(VAL, "2.5") field(EGU, "amps") }
         let _socket = std::os::unix::net::UnixListener::bind(p1.join("s.subs")).unwrap();
         write_file(&p2, "s.subs", "file t.db { {N=1} }\n");
         write_file(dir.path(), "t.db", "record(ai, \"T$(N)\") {}\n");
-        let _path = DbIncludePath::set(dir.path());
+        db_include_path(dir.path());
 
         let both = std::env::join_paths([&p1, &p2]).unwrap();
         let both = both.to_str().unwrap();
@@ -15708,8 +15792,10 @@ Total 3 records, 2 aliases
     /// — so both are one branch here too, and only a load can leave the
     /// other.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn db_dump_path_reports_the_path_the_last_load_installed() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (_db, ctx) = make_ctx();
 
         // Boundary 1: nothing installed. C's `!ppathList` arm, which a
@@ -15724,7 +15810,7 @@ Total 3 records, 2 aliases
         // Boundary 2: a load installed one. The list is what the load
         // resolved, joined by OSI_PATH_LIST_SEPARATOR.
         let dir = tempfile::tempdir().unwrap();
-        let _path = DbIncludePath::set(dir.path());
+        db_include_path(dir.path());
         write_file(dir.path(), "one.db", r#"record(ai, "PATHONE") { }"#);
         let mut registry = CommandRegistry::new();
         register_builtins(&mut registry);
@@ -15832,6 +15918,9 @@ Total 3 records, 2 aliases
     /// used to build with no scan owner, so nothing periodic ever processed.
     #[test]
     fn a_bare_shell_ioc_init_starts_periodic_scanning() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("per.db");
@@ -15903,6 +15992,9 @@ Total 3 records, 2 aliases
     /// empty.
     #[test]
     fn db_state_show_stays_on_the_console() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let shell = crate::server::iocsh::tests::make_shell();
         shell.execute_line("dbStateCreate tstdout_x").unwrap();
         assert_eq!(

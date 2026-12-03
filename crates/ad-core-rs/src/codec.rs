@@ -148,8 +148,9 @@ pub fn blosc_comp_name(compressor: i32) -> Option<&'static str> {
 
 /// Codec information attached to a compressed NDArray.
 ///
-/// `name`/`level`/`shuffle`/`compressor` mirror C++ `Codec_t` and
-/// `compressed_size` mirrors `NDArray::compressedSize`. `original_data_type`
+/// `name`/`level`/`shuffle`/`compressor` mirror C++ `Codec_t`; C's
+/// `NDArray::compressedSize` is [`NDArray::compressed_size`](crate::ndarray::NDArray::compressed_size),
+/// the encoded data's own length. `original_data_type`
 /// folds in C++ `NDArray::dataType`, which "holds the data type of the
 /// *uncompressed* data ... used for decompression" (NDPluginCodec.cpp:35-36).
 /// The Rust port's typed [`NDDataBuffer`](crate::ndarray::NDDataBuffer)
@@ -161,7 +162,6 @@ pub fn blosc_comp_name(compressor: i32) -> Option<&'static str> {
 #[derive(Debug, Clone)]
 pub struct Codec {
     pub name: CodecName,
-    pub compressed_size: usize,
     pub level: i32,
     pub shuffle: i32,
     pub compressor: i32,
@@ -178,7 +178,7 @@ impl Codec {
     /// The codec C `NDArrayPool::copy` leaves on a copy: only `codec.name`
     /// is assigned (NDArrayPool.cpp:293) over the cleared codec of the
     /// allocation, so level, shuffle and compressor read back UNSET. The
-    /// compressed size and the uncompressed type travel with the data.
+    /// uncompressed type travels with the data.
     pub fn copied(&self) -> Codec {
         Codec {
             level: Self::UNSET,
@@ -202,7 +202,6 @@ mod tests {
     fn test_codec_clone() {
         let c = Codec {
             name: CodecName::LZ4,
-            compressed_size: 1024,
             level: 0,
             shuffle: 0,
             compressor: 0,
@@ -210,7 +209,6 @@ mod tests {
         };
         let c2 = c.clone();
         assert_eq!(c2.name, CodecName::LZ4);
-        assert_eq!(c2.compressed_size, 1024);
         assert_eq!(c2.original_data_type, NDDataType::UInt16);
     }
 

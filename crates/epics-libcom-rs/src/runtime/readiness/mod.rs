@@ -930,12 +930,37 @@ mod tests {
         (server, client)
     }
 
-    /// Whether `fd` is still open in this process. Sound as a test probe
-    /// because nextest runs each test in a process of its own, so a number
-    /// this test closed is reused only by this test.
-    fn is_open(fd: RawFd) -> bool {
-        // SAFETY: `F_GETFD` takes no pointer and touches nothing.
-        unsafe { libc::fcntl(fd, libc::F_GETFD) != -1 }
+    /// A socket by its inode as well as its fd number: once closed, the
+    /// number goes to the process's next `socket` or `accept`, under `cargo
+    /// test` often another test's.
+    #[derive(Clone, Copy)]
+    pub(super) struct SocketId {
+        fd: RawFd,
+        inode: (libc::dev_t, libc::ino_t),
+    }
+
+    impl SocketId {
+        pub(super) fn of(socket: &impl AsRawFd) -> Self {
+            let fd = socket.as_raw_fd();
+            let inode = inode(fd).expect("fstat an open socket");
+            SocketId { fd, inode }
+        }
+
+        /// Whether this socket, not merely its number, is still open.
+        pub(super) fn is_open(self) -> bool {
+            inode(self.fd) == Some(self.inode)
+        }
+    }
+
+    fn inode(fd: RawFd) -> Option<(libc::dev_t, libc::ino_t)> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `st` has room for one `stat`.
+        if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: `fstat` succeeded, so it filled `st`.
+        let st = unsafe { st.assume_init() };
+        Some((st.st_dev, st.st_ino))
     }
 
     /// Two round trips, not one: the second is what fails if the delete the
@@ -1019,7 +1044,7 @@ mod tests {
         let poller = Poller::new("RDT3", ThreadPriority::CaServerHigh).expect("poller");
         let (server, _client) = pair();
         let mut stream = poller.stream(server).expect("stream");
-        let fd = stream.socket().as_raw_fd();
+        let socket = SocketId::of(stream.socket());
 
         // Park a read so the fd is genuinely armed.
         let mut buf = [0u8; 1];
@@ -1036,7 +1061,7 @@ mod tests {
             "StreamInner::drop must clear the armed set at once"
         );
         let deadline = crate::runtime::time::deadline_from_now(std::time::Duration::from_secs(2));
-        while is_open(fd) {
+        while socket.is_open() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the poll thread must close the socket once its delete is out"
@@ -1224,12 +1249,13 @@ mod tests {
         let mut closing = Vec::new();
         let (server, _client) = pair();
         let fd = server.as_raw_fd();
+        let socket = SocketId::of(&server);
 
         arm(&inner, fd, Interest::Read);
         // The connection died before the poll thread ever drained the add.
         inner.disarm_all(server);
         assert!(
-            !is_open(fd),
+            !socket.is_open(),
             "nothing in the kernel to remove: closed at once"
         );
         inner.drain_changes(&mut out, &mut closing);
@@ -1251,18 +1277,25 @@ mod tests {
         let mut closing = Vec::new();
         let (server, _client) = pair();
         let fd = server.as_raw_fd();
+        let socket = SocketId::of(&server);
 
         arm(&inner, fd, Interest::Write);
         inner.drain_changes(&mut out, &mut closing);
         inner.disarm_all(server);
-        assert!(is_open(fd), "registered: the close waits for the delete");
+        assert!(
+            socket.is_open(),
+            "registered: the close waits for the delete"
+        );
         inner.drain_changes(&mut out, &mut closing);
         assert_eq!(out, [change(fd, Interest::Write, Action::Disarm)]);
         assert_eq!(closing.len(), 1, "the socket rides with its delete");
-        assert!(is_open(fd), "and is still open until the backend takes it");
+        assert!(
+            socket.is_open(),
+            "and is still open until the backend takes it"
+        );
         // What a backend does once the delete is applied.
         closing.clear();
-        assert!(!is_open(fd));
+        assert!(!socket.is_open());
 
         inner.drain_changes(&mut out, &mut closing);
         assert!(
@@ -1282,12 +1315,13 @@ mod tests {
         let mut closing = Vec::new();
         let (server, _client) = pair();
         let fd = server.as_raw_fd();
+        let socket = SocketId::of(&server);
 
         arm(&inner, fd, Interest::Read);
         inner.drain_changes(&mut out, &mut closing);
         inner.retire();
         inner.disarm_all(server);
-        assert!(!is_open(fd), "no thread left to close it later");
+        assert!(!socket.is_open(), "no thread left to close it later");
         assert_eq!(inner.armed.lock().expect("armed").slots.len(), 0);
     }
 
@@ -1307,8 +1341,10 @@ mod tests {
         let mut closing = Vec::new();
         let (parked, _c1) = pair();
         let parked_fd = parked.as_raw_fd();
+        let parked_socket = SocketId::of(&parked);
         let (dropped, _c2) = pair();
         let dropped_fd = dropped.as_raw_fd();
+        let dropped_socket = SocketId::of(&dropped);
 
         let woken = Arc::new(Flag(AtomicBool::new(false)));
         let waker = Waker::from(Arc::clone(&woken));
@@ -1317,23 +1353,26 @@ mod tests {
         inner.drain_changes(&mut out, &mut closing);
         inner.disarm_all(dropped);
         assert!(
-            is_open(dropped_fd),
+            dropped_socket.is_open(),
             "held for a delete the thread now never sends"
         );
 
         inner.retire();
         assert!(woken.0.load(Ordering::Acquire), "the parked task is woken");
         assert!(
-            !is_open(dropped_fd),
+            !dropped_socket.is_open(),
             "the held socket is closed by the sweep"
         );
-        assert!(is_open(parked_fd), "a socket still owned by a task is not");
+        assert!(
+            parked_socket.is_open(),
+            "a socket still owned by a task is not"
+        );
         assert!(
             inner.arm(parked_fd, Interest::Read, &waker).is_err(),
             "the woken task's re-arm is refused, which is its error"
         );
         inner.disarm_all(parked);
-        assert!(!is_open(parked_fd), "and its own drop closes at once");
+        assert!(!parked_socket.is_open(), "and its own drop closes at once");
     }
 
     /// The whole point of the changelist: holding connections costs nothing

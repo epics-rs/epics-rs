@@ -1,6 +1,6 @@
 #![cfg(all(feature = "pvalink", feature = "calink-core", tokio_backend))]
 //! A bare (CA) link is the `ca` lset's alone: C picks one lset per link and
-//! never searches across them (`dbLink.c:107-130`), so in softIocPVX, which
+//! never searches across them (`dbLink.c:107-128`), so in softIocPVX, which
 //! has both, a CA link that is down or still connecting is dbCa's and opens
 //! no pva channel for its name.
 
@@ -13,12 +13,12 @@ use epics_ca_rs::calink::CaLinkResolver;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_down_ca_link_opens_no_pva_channel() {
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process; this is before any runtime thread reads the environment.
     // Nothing is searched for: the CA link stays down.
-    unsafe {
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_ADDR_LIST", "");
+    if own_process::rerun_with_env(&[
+        ("EPICS_CA_AUTO_ADDR_LIST", Some("NO")),
+        ("EPICS_CA_ADDR_LIST", Some("")),
+    ]) {
+        return;
     }
     static R: OnceLock<PvaLinkResolver> = OnceLock::new();
     static CA: OnceLock<CaLinkResolver> = OnceLock::new();

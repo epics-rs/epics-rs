@@ -9,6 +9,8 @@ use asyn_rs::runtime::config::RuntimeConfig;
 use asyn_rs::runtime::port::{PortRuntimeHandle, create_port_runtime};
 use asyn_rs::user::AsynUser;
 
+use ad_core_rs::driver::acquire_task::AcquireTask;
+use ad_core_rs::driver::write_tail::{OwnList, WriteTail};
 use ad_core_rs::driver::{ADDriver, ADDriverBase, ImageMode};
 use ad_core_rs::ndarray_pool::DriverPool;
 use ad_core_rs::params::ADBaseParams;
@@ -17,13 +19,11 @@ use ad_core_rs::plugin::runtime::ASYN_NONE;
 use ad_core_rs::runtime as rt;
 
 use crate::params::SimDetectorParams;
-use crate::task::{AcqCommand, AcquisitionContext, start_acquisition_task};
-use crate::types::DirtyFlags;
+use crate::task::{AcqCommand, start_acquisition_task};
 
 pub struct SimDetector {
     pub ad: ADDriverBase,
     pub sim_params: SimDetectorParams,
-    pub dirty: Arc<parking_lot::Mutex<DirtyFlags>>,
     acq_tx: rt::CommandSender<AcqCommand>,
 }
 
@@ -35,7 +35,6 @@ impl SimDetector {
         data_type: i32,
         max_memory: usize,
         acq_tx: rt::CommandSender<AcqCommand>,
-        dirty: Arc<parking_lot::Mutex<DirtyFlags>>,
     ) -> AsynResult<Self> {
         // maxAddr 1, ASYN_CANBLOCK=0: simDetector.cpp:1031-1036.
         let mut ad = ADDriverBase::new(
@@ -106,72 +105,8 @@ impl SimDetector {
         Ok(Self {
             ad,
             sim_params,
-            dirty,
             acq_tx,
         })
-    }
-
-    fn set_dirty_for_int32(&self, reason: usize) {
-        let mut dirty = self.dirty.lock();
-        if reason == self.ad.params.base.data_type || reason == self.ad.params.base.color_mode {
-            dirty.reallocate_buffers = true;
-            dirty.rebuild_background = true;
-            dirty.reset_ramp = true;
-            dirty.reset_peak_cache = true;
-            dirty.reset_sine_state = true;
-        } else if reason == self.sim_params.sim_mode {
-            dirty.reset_ramp = true;
-            dirty.reset_peak_cache = true;
-            dirty.reset_sine_state = true;
-            dirty.rebuild_background = true;
-        } else if reason == self.sim_params.peak_start_x
-            || reason == self.sim_params.peak_start_y
-            || reason == self.sim_params.peak_width_x
-            || reason == self.sim_params.peak_width_y
-            || reason == self.sim_params.peak_num_x
-            || reason == self.sim_params.peak_num_y
-            || reason == self.sim_params.peak_step_x
-            || reason == self.sim_params.peak_step_y
-        {
-            dirty.reset_peak_cache = true;
-        } else if reason == self.sim_params.x_sine_operation
-            || reason == self.sim_params.y_sine_operation
-        {
-            dirty.reset_sine_state = true;
-        }
-    }
-
-    fn set_dirty_for_float64(&self, reason: usize) {
-        let mut dirty = self.dirty.lock();
-        if reason == self.ad.params.gain {
-            dirty.reset_ramp = true;
-            dirty.reset_peak_cache = true;
-        } else if reason == self.sim_params.gain_x || reason == self.sim_params.gain_y {
-            dirty.reset_ramp = true;
-        } else if reason == self.sim_params.gain_red
-            || reason == self.sim_params.gain_green
-            || reason == self.sim_params.gain_blue
-        {
-            dirty.reset_ramp = true;
-        } else if reason == self.sim_params.offset || reason == self.sim_params.noise {
-            dirty.rebuild_background = true;
-        } else if reason == self.sim_params.peak_height_variation {
-            dirty.reset_peak_cache = true;
-        } else if reason == self.sim_params.x_sine1_amplitude
-            || reason == self.sim_params.x_sine1_frequency
-            || reason == self.sim_params.x_sine1_phase
-            || reason == self.sim_params.x_sine2_amplitude
-            || reason == self.sim_params.x_sine2_frequency
-            || reason == self.sim_params.x_sine2_phase
-            || reason == self.sim_params.y_sine1_amplitude
-            || reason == self.sim_params.y_sine1_frequency
-            || reason == self.sim_params.y_sine1_phase
-            || reason == self.sim_params.y_sine2_amplitude
-            || reason == self.sim_params.y_sine2_frequency
-            || reason == self.sim_params.y_sine2_phase
-        {
-            dirty.reset_sine_state = true;
-        }
     }
 }
 
@@ -214,14 +149,17 @@ impl PortDriver for SimDetector {
             self.ad
                 .port_base
                 .set_int32_param(reason, user.addr, value)?;
-            self.set_dirty_for_int32(reason);
             let base = &self.ad.params.base;
-            // simDetector.cpp:937-944: every base-class parameter but
-            // NDDataType and NDColorMode goes on to ADDriver::writeInt32.
-            if reason < self.sim_params.gain_x
-                && reason != base.data_type
-                && reason != base.color_mode
+            let sim = &self.sim_params;
+            // simDetector.cpp:932-944: these recompute the base image; every
+            // other base-class parameter goes on to ADDriver::writeInt32.
+            if reason == base.data_type
+                || reason == base.color_mode
+                || reason == sim.sim_mode
+                || (sim.peak_start_x..=sim.peak_step_y).contains(&reason)
             {
+                self.ad.port_base.set_int32_param(sim.reset_image, 0, 1)?;
+            } else if reason < sim.gain_x {
                 let status = self.ad_write_int32(user, value);
                 self.ad.port_base.call_param_callbacks(0)?;
                 return status;
@@ -233,13 +171,23 @@ impl PortDriver for SimDetector {
     }
 
     fn write_float64(&mut self, user: &mut AsynUser, value: f64) -> AsynResult<()> {
-        let reason = user.reason;
-        self.ad
-            .port_base
-            .set_float64_param(reason, user.addr, value)?;
-        self.set_dirty_for_float64(reason);
-        self.ad.port_base.call_param_callback(0, reason)?;
-        Ok(())
+        const TAIL: WriteTail = WriteTail {
+            error: "simDetector:writeFloat64 error, ",
+            done: "simDetector:writeFloat64: ",
+            list: OwnList::Zero,
+        };
+        TAIL.write_float64(self, user, value, |det, user, _| {
+            let reason = user.reason;
+            if reason == det.ad.params.gain || reason >= det.sim_params.gain_x {
+                det.ad
+                    .port_base
+                    .set_int32_param(det.sim_params.reset_image, 0, 1)
+            } else {
+                // ADDriver and asynNDArrayDriver leave writeFloat64 to
+                // asynPortDriver.
+                det.ad.port_base.write_float64_param(user, value)
+            }
+        })
     }
 }
 
@@ -299,17 +247,9 @@ pub fn create_sim_detector(
 ) -> AsynResult<SimDetectorRuntime> {
     let port_name = claim.name();
     let (acq_tx, acq_rx) = rt::command_channel(16);
-    let dirty = Arc::new(parking_lot::Mutex::new(DirtyFlags::default()));
-    dirty.lock().set_all();
 
     let det = SimDetector::new(
-        port_name,
-        max_size_x,
-        max_size_y,
-        data_type,
-        max_memory,
-        acq_tx,
-        dirty.clone(),
+        port_name, max_size_x, max_size_y, data_type, max_memory, acq_tx,
     )?;
 
     // Capture param indices before driver is moved into PortActor
@@ -321,11 +261,10 @@ pub fn create_sim_detector(
 
     let shared_output = Arc::new(parking_lot::Mutex::new(array_output));
 
-    let task_handle = start_acquisition_task(AcquisitionContext {
+    let task_handle = start_acquisition_task(AcquireTask {
         acq_rx,
         port_handle: runtime_handle.port_handle().clone(),
         publisher: ArrayPublisher::new(shared_output.clone()),
-        dirty,
         ad: ad_params,
         pool: pool.clone(),
     });
@@ -353,7 +292,6 @@ mod tests {
     #[test]
     fn test_port_carries_the_c_interface_and_interrupt_masks() {
         let (acq_tx, _acq_rx) = rt::command_channel(1);
-        let dirty = Arc::new(parking_lot::Mutex::new(DirtyFlags::default()));
         let det = SimDetector::new(
             "SIM_MASKS",
             8,
@@ -361,7 +299,6 @@ mod tests {
             NDDataType::UInt8 as i32,
             1_000_000,
             acq_tx,
-            dirty,
         )
         .unwrap();
         let interrupts = InterfaceMask::INT32
@@ -383,7 +320,6 @@ mod tests {
     #[test]
     fn test_write_int32_hands_a_base_param_to_ad_driver() {
         let (acq_tx, _acq_rx) = rt::command_channel(1);
-        let dirty = Arc::new(parking_lot::Mutex::new(DirtyFlags::default()));
         let mut det = SimDetector::new(
             "SIM_PREALLOC",
             8,
@@ -391,12 +327,62 @@ mod tests {
             NDDataType::UInt8 as i32,
             1_000_000,
             acq_tx,
-            dirty,
         )
         .unwrap();
         let pre_alloc = det.ad.params.base.pool_pre_alloc;
         det.write_int32(&mut AsynUser::new(pre_alloc), 1).unwrap();
         assert_eq!(det.ad.port_base.get_int32_param(pre_alloc, 0).unwrap(), 0);
+    }
+
+    /// A base-class Float64 parameter reaches ADDriver::writeFloat64
+    /// (simDetector.cpp:977-981), which is asynPortDriver's; Gain and the
+    /// sim parameters reset the image instead.
+    #[test]
+    fn test_write_float64_hands_a_base_param_to_ad_driver() {
+        use asyn_rs::services::PortServices;
+        use asyn_rs::trace::{TraceFile, TraceMask};
+        use asyn_rs::user::UserTrace;
+
+        let port = "SIM_FLOAT_BASE";
+        let (acq_tx, _acq_rx) = rt::command_channel(1);
+        let mut det =
+            SimDetector::new(port, 8, 8, NDDataType::UInt8 as i32, 1_000_000, acq_tx).unwrap();
+        let manager = PortServices::global().trace().clone();
+        let log = tempfile::NamedTempFile::new().unwrap();
+        manager.set_trace_file(
+            Some(port),
+            TraceFile::File(Arc::new(std::sync::Mutex::new(log.reopen().unwrap()))),
+        );
+        manager.set_trace_mask(Some(port), TraceMask::ERROR | TraceMask::IO_DRIVER);
+        let (acquire_time, gain, reset) = (
+            det.ad.params.acquire_time,
+            det.ad.params.gain,
+            det.sim_params.reset_image,
+        );
+        let mut user = AsynUser::new(acquire_time);
+        user.trace = Some(UserTrace {
+            manager,
+            port: port.into(),
+        });
+        det.ad.port_base.set_int32_param(reset, 0, 0).unwrap();
+        det.write_float64(&mut user, 0.25).unwrap();
+        assert_eq!(det.ad.port_base.get_int32_param(reset, 0).unwrap(), 0);
+        user.reason = gain;
+        det.write_float64(&mut user, 2.0).unwrap();
+        assert_eq!(det.ad.port_base.get_int32_param(reset, 0).unwrap(), 1);
+
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let base_line = |reason| format!("asynPortDriver:writeFloat64: function={reason},");
+        assert!(text.contains(&base_line(acquire_time)), "{text}");
+        assert!(!text.contains(&base_line(gain)), "{text}");
+        for (reason, value) in [(acquire_time, "0.250000"), (gain, "2.000000")] {
+            assert!(
+                text.contains(&format!(
+                    "simDetector:writeFloat64: function={reason}, value={value}\n"
+                )),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -542,8 +528,25 @@ mod tests {
         }
     }
 
+    fn clear_reset_image(rt: &SimDetectorRuntime) {
+        rt.port_handle()
+            .write_int32_blocking(rt.sim_params.reset_image, 0, 0)
+            .unwrap();
+    }
+
+    /// simDetector.cpp:935-939 and :977-980 set SimResetImage, which the next
+    /// frame's computeImage reads (:536).
+    fn assert_reset_image(rt: &SimDetectorRuntime) {
+        assert_eq!(
+            rt.port_handle()
+                .read_int32_blocking(rt.sim_params.reset_image, 0)
+                .unwrap(),
+            1
+        );
+    }
+
     #[test]
-    fn test_dirty_flags_on_data_type_change() {
+    fn test_reset_image_on_data_type_change() {
         let rt = create_sim_detector(
             &asyn_rs::registry::claim_port("SIM2").unwrap(),
             64,
@@ -554,16 +557,15 @@ mod tests {
         )
         .unwrap();
         let handle = rt.port_handle();
-        // Write data_type via PortHandle (triggers write_int32 -> set_dirty)
+        clear_reset_image(&rt);
         handle
             .write_int32_blocking(rt.ad_params.base.data_type, 0, 3)
             .unwrap();
-        // Can't directly check dirty flags from outside since driver is owned by actor,
-        // but the write succeeds without error.
+        assert_reset_image(&rt);
     }
 
     #[test]
-    fn test_dirty_flags_on_gain_change() {
+    fn test_reset_image_on_gain_change() {
         let rt = create_sim_detector(
             &asyn_rs::registry::claim_port("SIM3").unwrap(),
             64,
@@ -574,11 +576,12 @@ mod tests {
         )
         .unwrap();
         let handle = rt.port_handle();
+        clear_reset_image(&rt);
         handle
             .write_float64_blocking(rt.ad_params.gain, 0, 2.0)
             .unwrap();
-        // Verify write took effect
         assert!((handle.read_float64_blocking(rt.ad_params.gain, 0).unwrap() - 2.0).abs() < 1e-10);
+        assert_reset_image(&rt);
     }
 
     /// `ADBase.template`'s `Gain` record binds `@asyn(PORT,ADDR,TIMEOUT)GAIN`,
@@ -622,7 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dirty_flags_on_offset_change() {
+    fn test_reset_image_on_offset_change() {
         let rt = create_sim_detector(
             &asyn_rs::registry::claim_port("SIM4").unwrap(),
             64,
@@ -633,9 +636,11 @@ mod tests {
         )
         .unwrap();
         let handle = rt.port_handle();
+        clear_reset_image(&rt);
         handle
             .write_float64_blocking(rt.sim_params.offset, 0, 5.0)
             .unwrap();
+        assert_reset_image(&rt);
         assert!(
             (handle
                 .read_float64_blocking(rt.sim_params.offset, 0)
@@ -647,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dirty_flags_on_sine_param_change() {
+    fn test_reset_image_on_sine_param_change() {
         let rt = create_sim_detector(
             &asyn_rs::registry::claim_port("SIM5").unwrap(),
             64,
@@ -658,9 +663,11 @@ mod tests {
         )
         .unwrap();
         let handle = rt.port_handle();
+        clear_reset_image(&rt);
         handle
             .write_float64_blocking(rt.sim_params.x_sine1_amplitude, 0, 100.0)
             .unwrap();
+        assert_reset_image(&rt);
         assert!(
             (handle
                 .read_float64_blocking(rt.sim_params.x_sine1_amplitude, 0)
@@ -672,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dirty_flags_on_mode_change() {
+    fn test_reset_image_on_mode_change() {
         let rt = create_sim_detector(
             &asyn_rs::registry::claim_port("SIM6").unwrap(),
             64,
@@ -683,9 +690,11 @@ mod tests {
         )
         .unwrap();
         let handle = rt.port_handle();
+        clear_reset_image(&rt);
         handle
             .write_int32_blocking(rt.sim_params.sim_mode, 0, 2)
             .unwrap();
+        assert_reset_image(&rt);
         assert_eq!(
             handle
                 .read_int32_blocking(rt.sim_params.sim_mode, 0)

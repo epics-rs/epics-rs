@@ -1,0 +1,290 @@
+//! A test whose subject reads the process environment gets that environment
+//! in a process of its own, never in one another test shares.
+//!
+//! C reads `EPICS_CAS_*` once per IOC process (`rsrv/caservertask.c:491-535`),
+//! and the server here reads them from the process environment too. A test
+//! that sets one with `set_var` changes it for every later test in its
+//! process: under `cargo test`, which runs a whole binary in one process, the
+//! subscription cap one test set was still in force for the next test in name
+//! order. A restore guard does not close that, since parallel tests read the
+//! one environment while it is set.
+//!
+//! [`rerun_with_env`] makes such a test its own process under `cargo test` as
+//! under nextest: the test binary runs again for that one test with the
+//! variables applied to the child, and the test returns in the parent. A value
+//! only the child can know, such as the address of a socket it bound, the
+//! child sets with [`set_in_own_process`], which refuses any other process.
+//! A helper that changes or counts what every test of a process shares, such
+//! as its fds 1 and 2, refuses one with [`assert_alone`].
+//!
+//! A binary the test spawns reads the environment too, and inherits what the
+//! shell exported and any test of the process set. [`command`] starts it with
+//! no `EPICS_*` variable but those the test sets on it.
+//!
+//! Fds 1 and 2 are the process's too. On unix, [`FdRedirect`] points one at
+//! another descriptor and [`FdCapture`] at a temp file, each until it drops,
+//! and both refuse any process but the child.
+
+use std::ffi::OsStr;
+use std::process::Command;
+use std::thread;
+
+#[cfg(unix)]
+mod fd;
+#[cfg(unix)]
+pub use fd::{FdCapture, FdRedirect};
+
+/// Set on the child to the name of the one test it runs.
+const CHILD: &str = "OWN_PROCESS_TEST";
+
+/// Runs the calling test again, alone, in a child process of the test binary
+/// whose environment is this one with `vars` applied: `Some(value)` sets a
+/// variable, `None` removes it. Returns `true` in the parent once the child
+/// passed, and `false` in the child, where the test goes on with its body.
+/// Panics with the child's output when it failed or ran no test.
+///
+/// Call it first, on the test's own thread: libtest names that thread after
+/// the test, and the name is what the child is filtered by.
+#[must_use = "the test returns when this is true: its body already ran in the child"]
+pub fn rerun_with_env<'a, V>(vars: &[(&str, V)]) -> bool
+where
+    V: Copy + Into<Option<&'a str>>,
+{
+    if in_own_process() {
+        return false;
+    }
+    let thread = thread::current();
+    let name = thread
+        .name()
+        .expect("libtest runs each test on a thread named after it");
+    run_child(name, vars).unwrap_or_else(|why| panic!("{why}"));
+    true
+}
+
+/// Sets `key` to `value` in this process, which must be the child
+/// [`rerun_with_env`] started for the calling test; any thread of it may
+/// call this. Panics in any other process, where the variable would outlive
+/// the test.
+///
+/// # Safety
+///
+/// No other thread of the process may read the environment meanwhile except
+/// through `std::env`, whose lock orders those reads with this write.
+pub unsafe fn set_in_own_process(key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) {
+    let key = key.as_ref();
+    assert!(
+        in_own_process(),
+        "{} set outside a process of its own: call rerun_with_env first",
+        key.display()
+    );
+    // SAFETY: the caller's.
+    unsafe { std::env::set_var(key, value) };
+}
+
+/// Panics unless this process is a child [`rerun_with_env`] started, which
+/// runs one test and nothing else. `what` names the caller in the message.
+pub fn assert_alone(what: &str) {
+    assert!(
+        in_own_process(),
+        "{what} in a process other tests share: call rerun_with_env first"
+    );
+}
+
+/// A [`Command`] for `program` that inherits no `EPICS_*` variable, nor the
+/// mark of a [`rerun_with_env`] child: the child reads only what the caller
+/// sets on it.
+pub fn command(program: impl AsRef<OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"EPICS_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env_remove(CHILD);
+    cmd
+}
+
+/// Whether this process is a child [`rerun_with_env`] started. The child runs
+/// that one test alone, so every thread in it is the test's, including one
+/// the test spawned. The argument check refuses a process that only
+/// inherited [`CHILD`] from one.
+fn in_own_process() -> bool {
+    let Some(test) = std::env::var_os(CHILD) else {
+        return false;
+    };
+    let mut args = std::env::args_os();
+    args.any(|a| a == "--exact") && args.next() == Some(test)
+}
+
+fn run_child<'a, V>(name: &str, vars: &[(&str, V)]) -> Result<(), String>
+where
+    V: Copy + Into<Option<&'a str>>,
+{
+    let exe = std::env::current_exe().map_err(|e| format!("the test binary's path: {e}"))?;
+    let mut child = Command::new(&exe);
+    // `--nocapture`: the parent holds the child's streams already, and a test
+    // that reads its own fds 1 and 2 needs `print!` to reach them.
+    child
+        .args([
+            "--exact",
+            name,
+            "--include-ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(CHILD, name);
+    for &(key, value) in vars {
+        match value.into() {
+            Some(value) => child.env(key, value),
+            None => child.env_remove(key),
+        };
+    }
+    let out = child
+        .output()
+        .map_err(|e| format!("spawn {}: {e}", exe.display()))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // libtest exits 0 when the filter matches nothing; the count is what
+    // proves the body ran.
+    if out.status.success() && stdout.contains("test result: ok. 1 passed;") {
+        return Ok(());
+    }
+    Err(format!(
+        "{name} in its own process: {}\n--- stdout\n{stdout}\n--- stderr\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROBE: &str = "OWN_PROCESS_PROBE";
+
+    #[test]
+    fn only_the_child_sees_what_was_set_and_removed() {
+        if rerun_with_env(&[(PROBE, Some("set")), ("PATH", None)]) {
+            assert!(
+                std::env::var_os(PROBE).is_none(),
+                "the parent's env changed"
+            );
+            return;
+        }
+        assert_eq!(std::env::var(PROBE).as_deref(), Ok("set"));
+        assert!(std::env::var_os("PATH").is_none(), "PATH was not removed");
+    }
+
+    #[test]
+    fn the_child_sets_what_only_it_knows() {
+        if rerun_with_env::<&str>(&[]) {
+            assert!(
+                std::env::var_os(PROBE).is_none(),
+                "the parent's env changed"
+            );
+            return;
+        }
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe { set_in_own_process(PROBE, "known in the child") };
+        assert_eq!(std::env::var(PROBE).as_deref(), Ok("known in the child"));
+    }
+
+    #[test]
+    fn a_thread_the_child_spawned_sets_too() {
+        if rerun_with_env::<&str>(&[]) {
+            assert!(
+                std::env::var_os(PROBE).is_none(),
+                "the parent's env changed"
+            );
+            return;
+        }
+        thread::spawn(|| {
+            // SAFETY: the test thread waits in `join` and reads nothing.
+            unsafe { set_in_own_process(PROBE, "from a spawned thread") };
+        })
+        .join()
+        .expect("a thread of the child may set");
+        assert_eq!(std::env::var(PROBE).as_deref(), Ok("from a spawned thread"));
+    }
+
+    #[test]
+    #[should_panic(expected = "set outside a process of its own")]
+    fn a_shared_process_is_refused() {
+        // SAFETY: the call panics before it sets anything.
+        unsafe { set_in_own_process(PROBE, "leaked") };
+    }
+
+    #[test]
+    #[should_panic(expected = "probe in a process other tests share")]
+    fn a_shared_process_is_not_alone() {
+        assert_alone("probe");
+    }
+
+    #[test]
+    fn the_child_is_alone() {
+        if rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        assert_alone("probe");
+    }
+
+    #[test]
+    fn a_process_that_only_inherited_the_marker_is_refused() {
+        let refused = "tests::a_shared_process_is_refused";
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([refused, "--test-threads=1"])
+            .env(CHILD, refused)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains(&format!("{refused} - should panic ... ok")),
+            "{stdout}"
+        );
+    }
+
+    /// What [`a_command_inherits_no_epics_variable`] reads from its child.
+    #[test]
+    fn prints_what_it_inherited() {
+        let mut epics: Vec<_> = std::env::vars_os()
+            .map(|(key, _)| key)
+            .filter(|key| key.as_encoded_bytes().starts_with(b"EPICS_"))
+            .collect();
+        epics.sort();
+        println!("inherited {epics:?} {:?}", std::env::var_os(CHILD));
+    }
+
+    #[test]
+    fn a_command_inherits_no_epics_variable() {
+        if rerun_with_env(&[("EPICS_OWN_PROCESS_PROBE", "exported")]) {
+            return;
+        }
+        let out = command(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::prints_what_it_inherited", "--nocapture"])
+            .env("EPICS_OWN_PROCESS_SET", "set")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(r#"inherited ["EPICS_OWN_PROCESS_SET"] None"#),
+            "{stdout}"
+        );
+    }
+
+    /// Passes when run as itself, fails when run as a child.
+    #[test]
+    fn fails_only_as_a_child() {
+        assert!(std::env::var_os(CHILD).is_none(), "the child's own failure");
+    }
+
+    #[test]
+    fn a_failing_child_is_reported_with_its_output() {
+        let why = run_child::<&str>("tests::fails_only_as_a_child", &[]).unwrap_err();
+        assert!(why.contains("the child's own failure"), "{why}");
+    }
+
+    #[test]
+    fn a_child_that_ran_no_test_is_a_failure() {
+        let why = run_child::<&str>("tests::no_such_test", &[]).unwrap_err();
+        assert!(why.contains(" 0 passed;"), "{why}");
+    }
+}

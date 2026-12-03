@@ -52,15 +52,7 @@ fn every_other_pva_value_is_taken() {
 /// what it printed to stderr.
 #[cfg(unix)]
 async fn build_capturing_stderr(db: &str) -> (bool, String) {
-    use std::os::fd::AsRawFd;
-
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: fd 2 is process-global, which is why this test is `serial`.
-    let saved_err = unsafe {
-        let saved = libc::dup(2);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    let err_sink = own_process::FdCapture::new(2);
     let built = IocBuilder::new()
         .register_link_type("pva", |_db| async { Vec::new() })
         .db_string(db, &HashMap::new())
@@ -68,12 +60,7 @@ async fn build_capturing_stderr(db: &str) -> (bool, String) {
         .build()
         .await
         .is_ok();
-    // SAFETY: restoring what this call replaced.
-    unsafe {
-        libc::dup2(saved_err, 2);
-        libc::close(saved_err);
-    }
-    let err = std::fs::read_to_string(err_sink.path()).expect("stderr capture");
+    let err = err_sink.finish();
     let mut plain = String::with_capacity(err.len());
     let mut rest = err.as_str();
     while let Some(at) = rest.find('\x1b') {
@@ -86,8 +73,10 @@ async fn build_capturing_stderr(db: &str) -> (bool, String) {
 
 #[cfg(unix)]
 #[epics_base_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_pva_link_with_a_double_does_not_load() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (built, err) = build_capturing_stderr(
         r#"record(ai, "R:DBL") { field(INP, {pva:{pv:"T:X",Q:7.5}}) }
 record(ai, "R:AFTER") {}"#,

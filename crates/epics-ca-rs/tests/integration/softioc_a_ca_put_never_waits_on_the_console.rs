@@ -8,7 +8,7 @@
 
 use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use epics_base_rs::types::EpicsValue;
@@ -28,7 +28,7 @@ fn puts_past_a_stalled_console(
     let (mut out, writer) = std::io::pipe().expect("pipe");
     // SAFETY: F_SETPIPE_SZ on a pipe this test owns.
     assert!(unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) } >= 4096);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let mut child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .arg("-d")
         .arg(path)
         .env("EPICS_CA_SERVER_PORT", port.to_string())
@@ -59,11 +59,10 @@ fn puts_past_a_stalled_console(
     }
     // From here nothing reads the console.
 
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process; this is before `CaClient::new` reads them.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -107,6 +106,9 @@ fn puts_past_a_stalled_console(
 
 #[test]
 fn a_put_to_an_errlog_record_returns_while_the_console_is_stalled() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("ls.db");
     std::fs::write(

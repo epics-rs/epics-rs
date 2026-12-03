@@ -125,7 +125,7 @@ impl Client {
 /// This test run again in a child whose stdout is not captured, and the
 /// `dbProcess` lines it printed.
 fn trace_of(test: &str) -> Vec<String> {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
+    let out = own_process::command(std::env::current_exe().unwrap())
         .args([test, "--exact", "--nocapture", "--test-threads=1"])
         .env(CHILD, "1")
         .output()
@@ -173,8 +173,7 @@ async fn a_ca_put_traces_with_the_client_s_name() {
         .await
         .unwrap();
     db.ioc_init().await;
-    let acf = epics_base_rs::server::access_security::new_acf_cell_watching(None, &db);
-    let server = CaServerBuilder::serving(db.clone(), acf, None, None)
+    let server = CaServerBuilder::serving(db.clone(), None, None)
         .port(0)
         .build()
         .await

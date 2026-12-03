@@ -19,7 +19,7 @@ src/client/
 
 ## Top-level: `CaClient` and `CaChannel`
 
-`CaClient::new()` (`mod.rs:274`) bootstraps four long-lived tasks and
+`CaClient::new()` (`client/mod.rs`) bootstraps four long-lived tasks and
 returns a handle to them. The returned struct holds:
 
 ```rust
@@ -38,7 +38,7 @@ pub struct CaClient {
 The `_*` join handles are kept so that dropping the `CaClient` aborts
 its tasks. Tasks communicate strictly through the named channels.
 
-`CaClient::create_channel(name)` (`mod.rs:341`) is non-blocking: it
+`CaClient::create_channel(name)` (`client/mod.rs`) is non-blocking: it
 allocates a `cid`, registers it with the coordinator, schedules an
 initial search, and returns a `CaChannel` immediately. Connection
 state lives behind `CaChannel::wait_connected(timeout)`.
@@ -62,15 +62,12 @@ which fans out `Unsubscribe` for each child subscription, then
 
 ## The coordinator
 
-`run_coordinator` (`mod.rs:858`) is the heart of the client. It owns:
+`run_coordinator` (`client/mod.rs`) is the heart of the client. It owns:
 
 ```rust
 let mut channels:        HashMap<u32, ChannelInner> = HashMap::new();
 let mut subscriptions:   SubscriptionRegistry      = ...;
-let mut server_channels: HashMap<SocketAddr, HashSet<u32>> = ...;
 let mut flow_control:    HashMap<SocketAddr, FlowControlState> = ...;
-let mut read_waiters:    HashMap<u32, oneshot::Sender<...>> = ...;
-let mut write_waiters:   HashMap<u32, oneshot::Sender<...>> = ...;
 let mut pending_wait_connected: HashMap<u32, Vec<oneshot::Sender<()>>> = ...;
 let mut pending_found:   HashMap<u32, SocketAddr> = ...;
 ```
@@ -87,49 +84,66 @@ A single `tokio::select!` multiplexes three input streams:
 |---------|----------|--------|
 | `RegisterChannel` | `create_channel` | Insert `ChannelInner`, drain any early `pending_*` |
 | `WaitConnected` | `wait_connected` | Resolve immediately if already Connected, else stash reply oneshot |
-| `GetChannelInfo` | `get/put/subscribe` | Return current `ChannelSnapshot` |
 | `Subscribe` | `subscribe_with_deadband` | Insert into `SubscriptionRegistry`; if Connected, send `TransportCommand::Subscribe` |
 | `Unsubscribe` | `MonitorHandle::drop` | Send EVENT_CANCEL, remove from registry |
-| `MonitorConsumed` | `MonitorHandle::recv` | Decrement per-server outstanding for flow control |
 | `DropChannel` | `CaChannel::drop` | Cancel subs + ClearChannel + remove |
-| `ReadNotify` | `get_with_timeout` | Stash `(ioid → reply_tx)` in `read_waiters` |
-| `WriteNotify` | `put_with_timeout` | Same for `write_waiters` |
 | `Shutdown` | `CaClient::drop`-time helper | Send ClearChannel for all live channels, exit loop |
-| `ForceRescanServer` | beacon monitor | Re-search every `Disconnected`/`Searching` channel; echo-probe live circuits |
+| `ForceRescanServer` | beacon monitor | Re-search every `Disconnected`/`Searching` channel |
 
-### Reverse server index
+Gets and puts send no `CoordRequest`: they read the channel's
+`ChannelSnapshotPublic` from the `ChannelSnapshots` map the coordinator
+publishes (`CaChannel::with_snapshot`) and write to its circuit.
 
-`server_channels: HashMap<SocketAddr, HashSet<u32>>` is updated on
-every state transition involving an address (Found, ChannelCreated,
-TcpClosed, Drop, ServerDisconn). It exists so that
-`handle_disconnect` can quickly enumerate which channels belong to the
-dead server without scanning every entry.
+### Which circuit a channel rides
+
+A channel belongs to one circuit from the moment its `CreateChannel` is
+routed: the transport manager sends `TransportEvent::CreateQueued { cid,
+circuit }` before the CREATE_CHAN frame, and the channel moves from
+`Link::Creating` to `Link::Connecting(circuit)` (libca
+`tcpiiu::installChannel`). A close, a create reply or a create failure
+acts on a channel only through that circuit's identity, never through
+its address, so the close of an old circuit at the same address leaves a
+channel creating on the new one alone.
 
 ### Disconnect handling
 
-`handle_disconnect` (`mod.rs:1338`) is the centerpiece of reconnection.
-On `TransportEvent::TcpClosed { server_addr }`:
+`handle_disconnect` (`client/mod.rs`) is the centerpiece of reconnection.
+On `TransportEvent::TcpClosed { server_addr, priority, circuit }`, which
+each circuit's close owner, the transport manager, emits exactly once:
 
-1. For every channel with `server_addr == this server`:
+0. Close the circuit's IO table (`CircuitIo::close`): every get and
+   put-callback pending on it fails with `CaError::Disconnected`, and one
+   that reaches it later fails at once (libca `tcpiiu::disconnectAllIO`)
+1. Raise ECA_DISCONN if any channel is installed or creating on
+   `circuit` (libca `cac::destroyIIU` gates it on `channelCount`), before
+   any channel callback.
+2. Every channel creating on `circuit` goes back to search with no
+   callback (libca `tcpiiu::disconnectAllChannels` hands it to
+   `installDisconnectedChannel` alone).
+3. For every channel installed on `circuit` (libca `cac::destroyIIU`
+   takes only the dying iiu's channels):
    - Mark `state = Disconnected`
    - Broadcast `ConnectionEvent::Disconnected`
-   - Compute `reconnect_count` (incremented when previous connection
-     was short-lived <30 s, reset otherwise)
-   - Schedule a `SearchRequest::Schedule` with `initial_lane =
-     min(reconnect_count, 8)` so the search engine applies a backoff +
-     jitter
-2. Mark all subscriptions for the affected cids as `needs_restore = true`
-3. Fail every in-flight `read_waiter` / `write_waiter` for those cids
-   with `CaError::Disconnected` so user code doesn't hang
-4. Remove the address from `server_channels`
+   - Send `SearchRequest::Schedule { reason: Reconnect }`; the search
+     engine puts it in the current bucket, sent on the next tick (see
+     `05-state-machines.md`, "Reconnection backoff")
+4. Mark all subscriptions for the affected cids as `needs_restore = true`
 
-On reconnection (`TransportEvent::ChannelCreated`):
+A failed dial reports its close first, then a `ChannelCreateFailed`
+per queued create, which only puts the server in the penalty box.
+
+On reconnection (`TransportEvent::ChannelCreated`), a reply whose
+circuit is already closed is ignored: the close sent the channel back
+to search, and nothing installs on a dead circuit. A reply from a
+circuit that does not carry the channel's create is ignored as a
+duplicate (libca `tcpiiu::connectNotify`). Otherwise:
 
 1. Update sid, native_type, element_count, server_addr,
    access_rights, last_connected_at
-2. Wake all `connect_waiters`
-3. Broadcast `AccessRightsChanged` + `Connected`
-4. `subscriptions.restore_for_channel(cid, sid, ...)` re-issues
+2. Broadcast `AccessRightsChanged` + `Connected`
+   (`ChannelInner::announce_connected`); sending `Connected` wakes the
+   `wait_connected` callers held in the channel's `ConnEvents`
+3. `subscriptions.restore_for_channel(cid, sid, ...)` re-issues
    EVENT_ADD for every subscription whose receiver is still alive,
    purges the rest as stale
 
@@ -139,21 +153,29 @@ On reconnection (`TransportEvent::ChannelCreated`):
 
 The search engine combines several layered policies:
 
-1. **Per-channel exponential backoff lanes** — each channel sits at
-   `lane_index ∈ [0, ∞)`. `lane_period(i) = base_rtte << i` clamped to
-   `EPICS_CA_MAX_SEARCH_PERIOD` (default 300s, min 60s). Lane increases
-   on every send.
-2. **AIMD send budget** — `frames_per_try` starts high (50), AIMD
-   evaluates each 1-second window (`AIMD_WINDOW`):
-   - response rate >50% → +1 frame_per_try (additive increase)
-   - response rate <10% → frame_per_try=1 (multiplicative decrease)
-3. **Per-path RTT estimator** — Jacobson/Karels (RFC 6298) per
-   destination. Used to size the lane base period. Floor at 32 ms
-   (`MIN_RTT`).
-4. **Penalty box** — after a failed TCP `CreateChannel`, the server
-   address is in penalty for `PENALTY_DURATION` (30 s). Search
-   responses from penalised servers are ignored so the channel can
-   find another server.
+1. **Bucket ring** — pending searches sit in a ring of
+   `N_SEARCH_BUCKETS` (30) buckets, after pvxs `tickSearch`. `placement`
+   puts an `Initial` or `BeaconAnomaly` search one bucket ahead of
+   `current_bucket`, a `Reconnect` in the current bucket, and a
+   `Refused` one in `Slot::Governed`, which the disconnect governor
+   releases as `Initial` every `DISCONNECT_GOVERNOR_PERIOD` (10 s,
+   `release_governed`).
+2. **Retry cadence** — each fire bumps the search's `attempt` and
+   `cascade_smoothed_next` moves it `min(attempt, 30)` buckets ahead,
+   deferring to the following bucket when the chosen one holds more
+   than 100 entries more. The tick is `normal_tick_for`:
+   `EPICS_CA_MAX_SEARCH_PERIOD / 30` (default 300 s → 10 s, floor
+   `MIN_NORMAL_TICK` 2 s). This replaces libca's per-channel RTT
+   ladder; the design note on `normal_tick_for` gives the trade.
+3. **Beacon poke** — `SearchEngineState::poke` (and a `BeaconAnomaly`
+   for an already-pending cid in `handle_request`) resets `attempt` and
+   runs one ring at `FAST_TICK` (200 ms), so every pending search
+   retries within about 6 s without moving buckets.
+4. **Penalty box and breaker** — after a failed TCP `CreateChannel`,
+   the server address is in penalty for `PENALTY_DURATION` (30 s);
+   repeated failures trip its `CircuitBreakerRegistry` entry open with
+   a doubling cooldown. `handle_search_response` ignores replies from a
+   penalised or blocking server so the channel can find another one.
 5. **Datagram sequence number** — outgoing VERSION header carries
    `data_type = 1` (sequenceNoIsValid) plus `cid = seq_no`, which the
    server echoes. libca scores search RTT with the echo; this client
@@ -162,74 +184,97 @@ The search engine combines several layered policies:
 
 ### Send loop
 
-`send_due_searches` (`search.rs:627`) collects all channels whose
-`next_deadline <= now`, builds one or more UDP datagrams under
-`MAX_UDP_SEND` (1024 B), and sends to:
+`run_engine`'s tick calls `process_bucket`, which expires penalties,
+takes the cids in `buckets[current_bucket]`, reschedules each via
+`cascade_smoothed_next`, advances `current_bucket` and hands the cids
+to `fire_searches`. A new `Initial` search does not wait for its
+bucket: `handle_request` places it and `run_engine` fires it at once.
 
-- Every entry in `addr_list` (UDP)
-- Every TCP nameserver connection (one mpsc per connection,
-  forwarded to long-lived TCP task)
+`fire_searches` packs SEARCH payloads behind one VERSION header per
+datagram under `MAX_UDP_SEND` (1024 B; an oversized payload goes
+alone), bumps the cid's `CaChannel::search_attempts` counter, and
+sends each datagram to:
 
-`finalize_due_searches` advances each sent channel's `lane_index`,
-reschedules to `now + lane_period(...)` (with optional fast-rescan
-clamp during the 5-second window after a beacon anomaly).
+- Every `EPICS_CA_ADDR_LIST` destination (`SearchTransport::fanout`,
+  per-interface for the limited broadcast and multicast)
+- Every TCP nameserver connection, through a bounded mpsc per
+  connection (`ns_try_send`; a full queue drops the frame and counts
+  it in `ca_client_nameserver_queue_drops_total`)
 
 ### Nameserver connections (P4)
 
-When `EPICS_CA_NAME_SERVERS` is set, `run_search_engine` spawns one
-task per nameserver. Each task:
+When `EPICS_CA_NAME_SERVERS` is set, `run_engine` spawns one
+`run_nameserver_connection` task per entry, each with an mpsc of
+`EPICS_CA_NAMESERVER_QUEUE_DEPTH` frames (default 256, minimum 8).
+Each task:
 
-1. Opens TCP with 5 s connect timeout, exponential 1→30 s backoff on
-   failure
-2. Sends VERSION + HOST_NAME + CLIENT_NAME handshake
+1. Re-resolves the entry's hostname, dials it with
+   `transport::dial_ca`, and after a failed dial or a retired circuit
+   waits `EPICS_CA_CONN_TMO` before the next attempt, as libca
+   `tcpRecvThread::connect` does
+2. Sends the VERSION, CLIENT_NAME, HOST_NAME handshake
 3. Receives outgoing search bytes via mpsc, writes them to TCP
 4. Reads incoming bytes, forwards them via `tcp_response_tx` to the
    main search loop where the same `handle_udp_response` parser
    processes them
-5. Sends an ECHO every 60 s of idle to keep the connection warm
+5. Retires the circuit through the data circuit's
+   `transport::CircuitWatchdog`: an ECHO after `EPICS_CA_CONN_TMO` of
+   silence, and retirement if it goes unanswered for
+   `ECHO_TIMEOUT_SECS`
 
-Source: `search.rs::run_nameserver_connection`.
+Source: `search.rs::run_nameserver_connection` and
+`search.rs::serve_nameserver_circuit`.
 
 ## Transport manager (`transport.rs`)
 
 ### `connect_server`
 
-Establishes a new TCP connection (`transport.rs:283`):
+Establishes a new TCP connection (`client/transport.rs::connect_server`):
 
-1. `TcpStream::connect` with 5 s timeout
+1. `dial_ca`: `TcpStream::connect` with no application deadline, as C
+   `tcpRecvThread::connect` issues a blocking `connect()` the OS bounds
 2. `set_nodelay(true)`
-3. OS keepalive: 15 s idle, 5 s probe interval (`socket2`)
-4. Build initial handshake frame: VERSION + HOST_NAME + CLIENT_NAME
-5. Spawn a write task and a read task
-6. Return `ServerConnection { write_tx, pending_frames, echo_probe, ... }`
+3. OS keepalive: 15 s idle, 5 s probe interval (`set_circuit_keepalive`)
+4. Build initial handshake frame: VERSION + CLIENT_NAME + HOST_NAME
+5. Build the read and write pumps (`close::Pumps`)
+6. Return `DialedCircuit { write_tx, pending_frames, close, pumps, ... }`;
+   `close::store` starts the pumps and files the circuit as a
+   `ServerConnection`
 
 ### Read loop (`read_loop`)
 
-Source: `transport.rs:401`. Implements:
+Source: `client/transport.rs::read_loop`. Implements:
 
-- **30-second idle timeout** (`EPICS_CA_CONN_TMO`) → send ECHO
-  request, switch to 5-second `echo_pending` mode
-- **5-second echo timeout** (1st miss) → emit
-  `TransportEvent::CircuitUnresponsive`, retry once
-- **5-second echo timeout** (2nd miss) → emit `TcpClosed`
-- **`echo_probe` notify** (from coordinator's beacon-anomaly path) →
-  immediately enter echo_pending without waiting for idle timeout
+- **30-second idle timeout** (`EPICS_CA_CONN_TMO`) → send ECHO; the
+  deadline is now 5 s away
+- **5-second echo timeout** → emit `TransportEvent::CircuitUnresponsive`,
+  send one more ECHO and disarm the watchdog. The socket is kept, as in
+  C `tcpiiu::unresponsiveCircuitNotify` (`tcpiiu.cpp:899-941`); an ECHO
+  answered in time re-arms the watchdog and emits `CircuitResponsive`,
+  and only EOF or a socket error closes the circuit
+- **Beacon anomaly** → set a sticky flag so beacons stop refreshing the
+  deadline; the watchdog still probes on its own schedule (C
+  `tcpRecvWatchdog::beaconAnomalyNotify`)
 - Reassemble framed messages, dispatch by `cmmd`
 - 1 MB cap on accumulated buffer (DoS guard)
+- On EOF, an I/O error or a malformed frame it returns; it never emits
+  `TcpClosed` itself (see the write loop)
 
-Per-opcode handling (just emits TransportEvent for the coordinator):
+Per-opcode handling. Gets and put-callbacks complete here, claimed from
+the circuit's `CircuitIo`; the rest go to the coordinator as a
+`TransportEvent`:
 
-| In | Out (TransportEvent) |
-|----|----------------------|
-| VERSION | (cache `server_minor_version` for ECHO vs READ_SYNC choice) |
+| In | Out |
+|----|-----|
+| VERSION | (sets the circuit's minor, `CircuitIo::set_server_minor`, read by every request framed for it and by ECHO vs READ_SYNC) |
 | ACCESS_RIGHTS | `AccessRightsChanged` |
 | CREATE_CHAN | `ChannelCreated` |
-| READ_NOTIFY | `ReadResponse` or `ReadError` (depending on cid==ECA_NORMAL) |
-| WRITE_NOTIFY | `WriteResponse` |
+| READ_NOTIFY | Completes the get `io.claim_read(ioid)` returns, with the value or `CaError::ServerError(cid)`; a subscription's recovery re-read becomes `MonitorData` or `MonitorStatusError` |
+| WRITE_NOTIFY | Completes the put-callback `io.claim_write(ioid)` returns |
 | EVENT_ADD | `MonitorData` |
 | ECHO / READ_SYNC | (just resets liveness, no event) |
 | CREATE_CH_FAIL | `ChannelCreateFailed` |
-| ERROR | `ServerError` |
+| ERROR | Fails the echoed request's get or put-callback, or sends `MonitorStatusError` for an EVENT_ADD; then `raise_server_exception` |
 | SERVER_DISCONN | `ServerDisconnect` |
 
 ### Write loop (`write_loop`)
@@ -237,7 +282,10 @@ Per-opcode handling (just emits TransportEvent for the coordinator):
 Drains outgoing frames from mpsc, batches them into a single
 `writer.write_all`, with a 10-second send timeout
 (`SEND_BACKPRESSURE_FRAMES = 4096` triggers connection close on
-backpressure). On any I/O error → emit `TcpClosed`.
+backpressure). On any I/O error it returns. However a pump ends,
+returning or panicking, its death guard reports the circuit to the
+transport manager, which retires it and emits its one `TcpClosed`
+(`close::retire`); only that module can make the event.
 
 ### Backpressure
 
@@ -249,39 +297,40 @@ bound). This is the same threshold C libca uses.
 ## Subscription registry (`subscription.rs`)
 
 ```rust
-pub struct SubscriptionRegistry {
+pub(crate) struct SubscriptionRegistry {
     subscriptions: HashMap<u32, SubscriptionRecord>,
+    next_subid: AtomicU32,
 }
 
-pub struct SubscriptionRecord {
+pub(crate) struct SubscriptionRecord {
     pub subid: u32,
     pub cid: u32,
-    pub data_type: Option<u16>,
-    pub count: Option<u32>,
+    pub kind: SubscribeType,
     pub mask: u16,
     pub server_addr: SocketAddr,
-    pub callback_tx: mpsc::Sender<CaResult<Snapshot>>,   // bounded!
+    pub priority: u8,
+    pub consumer: Consumer,   // Handle { tx (bounded), slot } or Callback
     pub needs_restore: bool,
     pub deadband: f64,
     pub last_value: Option<f64>,
-    pub pending_deliveries: usize,
+    pub nreplace: u64,
 }
 ```
 
-`callback_tx` capacity is `EPICS_CA_MONITOR_QUEUE` (default 256).
-`on_monitor_data` does a `try_send`; on `Full` the value goes to the
-coalesce slot (`Slotted`), and on `Closed` (the application dropped its
-`MonitorHandle`) it returns `ConsumerGone` and the coordinator cancels
-the subscription.
+A `Consumer::Handle`'s `tx` capacity is `EPICS_CA_MONITOR_QUEUE`
+(default 256). `on_monitor_data` does a `try_send`; on `Full` the value
+goes to the coalesce slot (`Slotted`), and on `Closed` (the application
+dropped its `MonitorHandle`) it returns `ConsumerGone` and the
+coordinator cancels the subscription.
 
 Client-side deadband (`deadband > 0`) suppresses scalar updates whose
 absolute change is below the threshold. Disabled (0.0) by default.
 
-`mark_disconnected(&[cid])` sets `needs_restore = true` and drains
-each record's `pending_deliveries` (so flow-control accounting
-resets). `restore_for_channel(cid, sid, ...)` re-issues EVENT_ADD for
-every still-live subscription on that cid; entries with closed
-`callback_tx` are purged as stale.
+`mark_disconnected(&[cid])` sets `needs_restore = true` and hands each
+record's consumer the disconnect (`Consumer::disconnected`).
+`restore_for_channel(cid, sid, ...)` re-issues EVENT_ADD for every
+still-live subscription on that cid; entries whose consumer is gone
+are purged as stale.
 
 ## Beacon monitor (`beacon_monitor.rs`)
 
@@ -298,13 +347,13 @@ repeater (in case the repeater was restarted).
 `actual_interval < period_estimate / 3 && count > 3`.
 
 Anomaly action: send `CoordRequest::ForceRescanServer` to the
-coordinator. The coordinator:
-
-- Re-searches every `Disconnected`/`Searching` channel (regardless of
-  which server triggered the anomaly — beacons may use INADDR_ANY)
-- Sends `TransportCommand::EchoProbe` to every connected server
-  (deduplicated per address) so dead TCP circuits are detected within
-  the 5 s echo window instead of the 30 s idle window.
+coordinator, which re-searches every `Disconnected`/`Searching` channel
+(regardless of which server triggered the anomaly — beacons may use
+INADDR_ANY). The circuit watchdog hears of the beacon separately:
+`CoordRequest::BeaconArrival` reaches each circuit to that server as
+`TransportCommand::BeaconArrivalNotify`, and an anomalous one sets the
+sticky flag that stops beacons refreshing its deadline. No echo is sent
+early (libca `tcpRecvWatchdog::beaconAnomalyNotify`).
 
 ## State module (`state.rs`)
 
@@ -324,16 +373,15 @@ pub enum ChannelState {
 ```rust
 pub(crate) struct ChannelInner {
     pub cid: u32,
-    pub pv_name: String,
-    pub state: ChannelState,
+    pub pv_name: PvString,
+    pub priority: u8,
+    pub link: Link,            // state() derives ChannelState from it
     pub sid: u32,
-    pub native_type: Option<DbFieldType>,
+    pub last_native: Option<DbFieldType>,
     pub element_count: u32,
     pub server_addr: Option<SocketAddr>,
     pub access_rights: AccessRights,
-    pub connect_waiters: Vec<oneshot::Sender<()>>,
-    pub conn_tx: broadcast::Sender<ConnectionEvent>,
-    pub reconnect_count: u32,
+    pub conn_tx: ConnEvents,   // event broadcast + wait_connected callers
     pub last_connected_at: Option<Instant>,
 }
 ```

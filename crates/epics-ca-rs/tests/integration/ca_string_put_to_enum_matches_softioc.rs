@@ -141,6 +141,7 @@ fn put(addr: SocketAddr, rec: &str, value: &str) -> Outcome {
 /// Play `cases` against `rec` on a fresh IOC; give back each outcome and
 /// every errlog line.
 fn run(rec: &str, cases: &[&str]) -> (Vec<Outcome>, Vec<String>) {
+    own_process::assert_alone("an errlog capture");
     let mut errlog = ErrlogCapture::start();
 
     let (db, _) = block_on_sync(
@@ -153,14 +154,7 @@ fn run(rec: &str, cases: &[&str]) -> (Vec<Outcome>, Vec<String>) {
     .unwrap()
     .unwrap();
     errlog.take();
-    let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            db,
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .unwrap(),
-    );
+    let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).unwrap());
     let addr = server.local_addr().unwrap();
     let srv = server.clone();
     let accept = thread::spawn(move || srv.serve());
@@ -224,26 +218,46 @@ fn multibit(rec: &str) {
 
 #[test]
 fn bi() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     binary("BI", "On");
 }
 
 #[test]
 fn bo() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     binary("BO", "On");
 }
 
 #[test]
 fn mbbi() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     multibit("MI");
 }
 
 #[test]
 fn mbbo() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     multibit("MO");
 }
 
 #[test]
 fn busy() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let (got, lines) = run("BU", &["Bogus", "2", "99", "0", "Busy"]);
     let fail = Some(ECA_PUTFAIL);
     assert_eq!(

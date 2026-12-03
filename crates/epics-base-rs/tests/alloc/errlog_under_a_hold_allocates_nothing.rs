@@ -26,6 +26,9 @@ static DELIVERED: AtomicUsize = AtomicUsize::new(0);
 
 #[epics_macros_rs::epics_test]
 async fn a_thousand_reports_under_a_hold_allocate_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // An IOC's subscriber: errlog lines must not be rendered through it.
     install_console_subscriber();
     let (db, _) = IocBuilder::new()

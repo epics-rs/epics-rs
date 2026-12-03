@@ -6,7 +6,7 @@
 //! and `Ioc.t` report the same lines.
 //!
 //! The run-time is process-wide (one `PvSystem`, one IOC), so each case
-//! needs a process of its own, which nextest gives it.
+//! runs in a process of its own.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -36,7 +36,8 @@ fn sub_thread_sleep(rec: &mut dyn Record) -> epics_base_rs::error::CaResult<i64>
     Ok(0)
 }
 
-/// seqMain's `-d <stem>.db` and `iocInit`.
+/// seqMain's `-d <stem>.db` and `iocInit`: the database, which carries the
+/// policy cell its servers enforce.
 async fn ioc_init(stem: &str) -> Arc<PvDatabase> {
     let ioc = IocBuilder::new()
         .register_subroutine("subThreadSleep", sub_thread_sleep)
@@ -123,6 +124,9 @@ async fn validate<V: ProgramVars>(
     golden: &str,
     timeout: Duration,
 ) {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = if std::path::Path::new(&db_path(stem)).exists() {
         let db = ioc_init(stem).await;
         sleep(Duration::from_millis(200)).await;
@@ -383,7 +387,6 @@ mod ioc {
     use super::*;
 
     use epics_base_rs::runtime::task::Reactor;
-    use epics_base_rs::server::access_security::new_acf_cell_watching;
     use epics_ca_rs::calink::install_calink_resolver;
     use epics_ca_rs::server::CaServerBuilder;
 
@@ -393,9 +396,11 @@ mod ioc {
         golden: &str,
         timeout: Duration,
     ) {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ioc_db = ioc_init(stem).await;
-        let acf = new_acf_cell_watching(None, &ioc_db);
-        let server = CaServerBuilder::serving(ioc_db, acf, None, None)
+        let server = CaServerBuilder::serving(ioc_db, None, None)
             .port(0)
             .build()
             .await
@@ -403,11 +408,11 @@ mod ioc {
         let port = server.udp_port();
         tokio::spawn(async move { server.run().await });
 
-        // SAFETY: the process is this case's alone, and nothing has read the
-        // CA environment yet.
+        // SAFETY: nothing in the case's own process has read the CA
+        // environment yet.
         unsafe {
-            std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-            std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
         }
         // The program's process: no records, no `iocInit`, every name remote.
         let db = Arc::new(PvDatabase::new());

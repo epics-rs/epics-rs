@@ -39,22 +39,14 @@ fn load(name: &str, body: &str) -> (Arc<PvDatabase>, String, String) {
 /// [`load`], plus whether `dbLoadRecords` failed, the status C's
 /// `iocshSetError` hands `on error` (`dbIocRegister.c:73`).
 fn load_status(name: &str, body: &str) -> (Arc<PvDatabase>, String, String, bool) {
-    use std::os::fd::AsRawFd;
-
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join(name), body).expect("write the .db");
     let found_under = dir.path().display().to_string();
     let db = Arc::new(PvDatabase::new());
 
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: the process-global env and fd 2 are why this test is `serial`;
-    // nothing else holds either while they are swapped.
-    let saved_err = unsafe {
-        std::env::set_var("EPICS_DB_INCLUDE_PATH", &found_under);
-        let saved = libc::dup(2);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
+    let err_sink = own_process::FdCapture::new(2);
 
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let line = format!("dbLoadRecords(\"{name}\")");
@@ -66,25 +58,13 @@ fn load_status(name: &str, body: &str) -> (Arc<PvDatabase>, String, String, bool
     })
     .join();
 
-    // Restore BEFORE anything can panic, or the failure report has nowhere
-    // to go.
-    // SAFETY: restoring the descriptor this call replaced.
-    unsafe {
-        libc::dup2(saved_err, 2);
-        libc::close(saved_err);
-        std::env::remove_var("EPICS_DB_INCLUDE_PATH");
-    }
+    let stderr = err_sink.finish();
     let failed = matches!(
         ran.expect("the shell thread"),
         Err(_) | Ok(CommandOutcome::Failed)
     );
 
-    (
-        db,
-        strip_ansi(&std::fs::read_to_string(err_sink.path()).expect("stderr capture")),
-        found_under,
-        failed,
-    )
+    (db, strip_ansi(&stderr), found_under, failed)
 }
 
 /// The names `dbl` would list, in load order.
@@ -99,8 +79,10 @@ async fn listed(db: &PvDatabase) -> Vec<String> {
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn an_unresolved_macro_in_a_record_name_is_a_bad_character() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, err, dir) = load(
         "dollar.db",
         "record(ai,\"U:A0\"){ }\nrecord(stringin,\"U:S$(IDX)\"){ }\nrecord(ai,\"U:A9\"){ }\n",
@@ -124,8 +106,10 @@ ERROR: Failed to load 'dollar.db'
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn an_empty_record_name_is_refused_with_its_own_error_text() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, err, dir) = load(
         "empty.db",
         "record(ai,\"U:A0\"){ }\nrecord(ai,\"\")\nrecord(ai,\"U:A9\"){ }\n",
@@ -146,8 +130,10 @@ ERROR: Failed to load 'empty.db'
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_bad_alias_name_keeps_the_record_it_is_in() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, err, dir) = load(
         "alias.db",
         "record(ai,\"U:A0\"){ }\nrecord(ai,\"q\"){ alias(\"x.y\") }\nrecord(ai,\"U:A9\"){ }\n",
@@ -168,8 +154,10 @@ ERROR: Failed to load 'alias.db'
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_name_c_warns_about_still_loads() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, err, _) = load(
         "warn.db",
         "record(ai,\"-X\"){ }\nrecord(ai,\"A\u{1}B\"){ }\nrecord(ai,\"U:A9\"){ }\n",
@@ -187,8 +175,10 @@ WARNING: Record/Alias name 'A\u{1}B' contains non-printable 0x01
 /// refusal (`dbLexRoutines.c:1505`). softIoc with `on error break` stops the
 /// script after this load and exits 2.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_file_alias_validates_its_target_after_its_new_name() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, err, dir, failed) = load_status(
         "fa.db",
         "record(ai,\"U:A0\"){ }\nalias(\"a b\",\"Z\")\nrecord(ai,\"U:A9\"){ }\n",

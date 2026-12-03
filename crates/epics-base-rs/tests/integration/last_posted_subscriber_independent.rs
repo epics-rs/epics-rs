@@ -5,10 +5,10 @@
 //! post with no subscriber moves no published state. What reaches the late
 //! subscriber is the record: motor posts DMOV on `MARKED(M_DMOV)`
 //! (`motorRecord.cc:3628-3629`), whatever it compares to, so the mover here
-//! claims DMOV through `fields_posted_only_when_marked` and marks it on the
-//! completion pass. Compared against a `last_posted` that the unwatched posts
-//! never advanced, the next move-start 0 would be dropped — ophyd
-//! `EpicsMotor` waits for a 1→0→1 DMOV and never finished its move.
+//! marks DMOV on the completion pass and its `monitor()` posts the mark.
+//! Compared against a published value that the unwatched posts never
+//! advanced, the next move-start 0 would be dropped — ophyd `EpicsMotor`
+//! waits for a 1→0→1 DMOV and never finished its move.
 //!
 //! One case per boundary: no bucket, bucket emptied by `remove_subscriber`,
 //! and an out-of-band post with no bucket; the control keeps a subscriber
@@ -83,9 +83,6 @@ impl Record for Mover {
     }
     fn declared_fields(&self) -> &'static [FieldDesc] {
         MOVER_FIELDS
-    }
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["DMOV"]
     }
     fn take_cycle_posted_fields(&mut self) -> CycleMarks {
         CycleMarks::of(&MOVER_POSTS, u128::from(std::mem::take(&mut self.marked)))

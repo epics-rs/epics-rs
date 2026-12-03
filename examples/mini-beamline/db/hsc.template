@@ -7,12 +7,24 @@
 # Macros: P, HSC, PORT
 
 # --- Gap/center setpoints (writing either moves both blades of that axis) ---
+#
+# A write to any setpoint of an axis rewrites the other pair of that axis
+# (xiahsc.st:893-897); asyn:READBACK carries the rewrite to these records.
+#
+# Each setpoint's HOPR/LOPR are its soft limits: a move of its axis is
+# refused when it would take the setpoint outside them, and a put to either
+# field takes effect on the next move (xiahsc.st:125-154, :899-905). The
+# values are xiahsc.db's, which gives each readback the same HOPR/LOPR as
+# its display range only.
 
 record(ao, "$(P)$(HSC)width") {
     field(DTYP, "asynFloat64")
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))H_GAP")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "20")
+    field(LOPR, "0")
+    info(asyn:READBACK, "1")
 }
 
 record(ai, "$(P)$(HSC)widthRB") {
@@ -21,6 +33,8 @@ record(ai, "$(P)$(HSC)widthRB") {
     field(SCAN, "I/O Intr")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "20")
+    field(LOPR, "0")
 }
 
 record(ao, "$(P)$(HSC)h0") {
@@ -28,6 +42,9 @@ record(ao, "$(P)$(HSC)h0") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))H_CENTER")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "5.5")
+    field(LOPR, "-5.5")
+    info(asyn:READBACK, "1")
 }
 
 record(ai, "$(P)$(HSC)h0RB") {
@@ -36,6 +53,8 @@ record(ai, "$(P)$(HSC)h0RB") {
     field(SCAN, "I/O Intr")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "5.5")
+    field(LOPR, "-5.5")
 }
 
 record(ao, "$(P)$(HSC)height") {
@@ -43,6 +62,9 @@ record(ao, "$(P)$(HSC)height") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))V_GAP")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "20")
+    field(LOPR, "0")
+    info(asyn:READBACK, "1")
 }
 
 record(ai, "$(P)$(HSC)heightRB") {
@@ -51,6 +73,8 @@ record(ai, "$(P)$(HSC)heightRB") {
     field(SCAN, "I/O Intr")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "20")
+    field(LOPR, "0")
 }
 
 record(ao, "$(P)$(HSC)v0") {
@@ -58,6 +82,9 @@ record(ao, "$(P)$(HSC)v0") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))V_CENTER")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "5.5")
+    field(LOPR, "-5.5")
+    info(asyn:READBACK, "1")
 }
 
 record(ai, "$(P)$(HSC)v0RB") {
@@ -66,6 +93,8 @@ record(ai, "$(P)$(HSC)v0RB") {
     field(SCAN, "I/O Intr")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "5.5")
+    field(LOPR, "-5.5")
 }
 
 # --- Individual blade setpoints and readbacks ---
@@ -75,6 +104,9 @@ record(ao, "$(P)$(HSC)t") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))TOP")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "10")
+    field(LOPR, "-1")
+    info(asyn:READBACK, "1")
 }
 
 record(ai, "$(P)$(HSC)tRB") {
@@ -83,6 +115,8 @@ record(ai, "$(P)$(HSC)tRB") {
     field(SCAN, "I/O Intr")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "10")
+    field(LOPR, "-1")
 }
 
 record(ao, "$(P)$(HSC)b") {
@@ -90,6 +124,9 @@ record(ao, "$(P)$(HSC)b") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))BOTTOM")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "10")
+    field(LOPR, "-1")
+    info(asyn:READBACK, "1")
 }
 
 record(ai, "$(P)$(HSC)bRB") {
@@ -98,6 +135,8 @@ record(ai, "$(P)$(HSC)bRB") {
     field(SCAN, "I/O Intr")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "10")
+    field(LOPR, "-1")
 }
 
 record(ao, "$(P)$(HSC)l") {
@@ -105,6 +144,9 @@ record(ao, "$(P)$(HSC)l") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))LEFT")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "10")
+    field(LOPR, "-1")
+    info(asyn:READBACK, "1")
 }
 
 record(ai, "$(P)$(HSC)lRB") {
@@ -113,6 +155,8 @@ record(ai, "$(P)$(HSC)lRB") {
     field(SCAN, "I/O Intr")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "10")
+    field(LOPR, "-1")
 }
 
 record(ao, "$(P)$(HSC)r") {
@@ -120,6 +164,9 @@ record(ao, "$(P)$(HSC)r") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))RIGHT")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "10")
+    field(LOPR, "-1")
+    info(asyn:READBACK, "1")
 }
 
 record(ai, "$(P)$(HSC)rRB") {
@@ -128,6 +175,8 @@ record(ai, "$(P)$(HSC)rRB") {
     field(SCAN, "I/O Intr")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "10")
+    field(LOPR, "-1")
 }
 
 # --- Status ---
@@ -151,5 +200,21 @@ record(longout, "$(P)$(HSC)power") {
 record(longin, "$(P)$(HSC)powerRB") {
     field(DTYP, "asynInt32")
     field(INP,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))POWER_LEVEL")
+    field(SCAN, "I/O Intr")
+}
+
+# A refused move sets error 15 and the axis's message; an accepted one
+# clears them.
+record(longin, "$(P)$(HSC)error") {
+    field(DESC, "error code")
+    field(DTYP, "asynInt32")
+    field(INP,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))ERROR")
+    field(SCAN, "I/O Intr")
+}
+
+record(stringin, "$(P)$(HSC)errMsg") {
+    field(DESC, "error message")
+    field(DTYP, "asynOctetRead")
+    field(INP,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))ERR_MSG")
     field(SCAN, "I/O Intr")
 }

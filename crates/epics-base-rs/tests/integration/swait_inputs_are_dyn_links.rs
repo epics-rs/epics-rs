@@ -92,6 +92,9 @@ fn wait(ms: u64) -> impl std::future::Future<Output = ()> {
 
 #[epics_macros_rs::epics_test]
 async fn an_input_name_is_a_channel_search() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .register_record_type("swait", || Box::new(SwaitRecord::default()))
         .db_string(DB, &HashMap::new())

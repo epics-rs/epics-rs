@@ -1,9 +1,9 @@
 use crate::error::{CaError, CaResult};
-use crate::server::record::{CycleCell, CycleRead, CycleValue};
 use crate::server::record::{
     DelayedCallback, DelayedCallbackOutcome, FieldMetadataOverride, MENU_YES_NO, ProcessAction,
     ProcessOutcome, Record,
 };
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::{EpicsValue, PvString};
 
 /// EPICS busy record implementation.
@@ -11,22 +11,30 @@ use crate::types::{EpicsValue, PvString};
 /// A busy record is a binary output variant that tracks asynchronous operation
 /// state. VAL=1 means busy, VAL=0 means done. Forward links fire only when
 /// `val == 0 || oval == 0`, suppressing FLNK during sustained busy state (1→1).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, RecordFields)]
+#[record(type = "busy")]
 pub struct BusyRecord {
     // Primary value
+    #[field(put = Self::put_val)]
     pub val: u16,
     pub oval: u32,
     // Enum labels
+    #[field(put = Self::put_znam)]
     pub znam: PvString,
+    #[field(put = Self::put_onam)]
     pub onam: PvString,
     // Timing
+    #[field(put = Self::put_high)]
     pub high: f64,
     // Alarms — ZSV/OSV/COSV are DBF_MENU menu(menuAlarmSevr) (busyRecord.dbd:87-
     // 107). Stored as the RAW epicsEnum16 ordinal, not a clamped enum, exactly as
     // bo does: a numeric `caput .ZSV 4`/`-1` (→65535) must round-trip and its raw
     // ordinal drives the STATE alarm precedence (see check_alarms).
+    #[field(put = Self::put_zsv)]
     pub zsv: i16,
+    #[field(put = Self::put_osv)]
     pub osv: i16,
+    #[field(put = Self::put_cosv)]
     pub cosv: i16,
     pub lalm: u16,
     // Invalid output — IVOA is DBF_MENU menu(menuIvoa) (busyRecord.dbd:148-153),
@@ -34,17 +42,23 @@ pub struct BusyRecord {
     // clamping enum, exactly as bo: an out-of-range `caput .IVOA 3` keeps its raw
     // ordinal, and `caput .IVOV -1` wraps to 65535 (C's epicsUInt16 store) — the
     // framework reads IVOA back as the raw Short ordinal (processing.rs IVOA gate).
+    #[field(put = Self::put_ivoa)]
     pub ivoa: i16,
+    #[field(accept(Enum))]
     pub ivov: u16,
     // Output control — OMSL is DBF_MENU menu(menuOmsl) (busyRecord.dbd:18-23);
     // stored raw so an out-of-range ordinal round-trips (mirrors bo).
+    #[field(put = Self::put_omsl)]
     pub omsl: i16,
+    #[field(put = Self::put_dol)]
     pub dol: PvString,
     // Monitoring
     pub mlst: u16,
     // Raw value (Phase B)
+    #[field(put = Self::put_rval)]
     pub rval: u32,
     pub oraw: u32,
+    #[field(put = Self::put_mask)]
     pub mask: u32,
     pub rbv: u32,
     pub orbv: u32,
@@ -55,16 +69,20 @@ pub struct BusyRecord {
     // framework (`check_simulation_mode` at the `writeValue` point), which
     // reads it off these fields — without them the record looks unconfigured
     // and a simulated busy drives the real output.
+    #[field(accept(Enum))]
     pub simm: i16,
     pub siml: PvString,
     pub siol: PvString,
     pub sims: i16,
-    /// Set by `set_device_did_compute(true)` when a device readback has
-    /// already produced both RVAL and VAL (`apply_raw_readback`). One-shot:
-    /// `process()` then skips the forward `convert_val_to_rval()` that would
-    /// recompute RVAL from VAL and discard the readback — C `processBusy`'s
-    /// callback branch sets `rval`/`val` and never re-converts
-    /// (devBusyAsyn.c:482-488). Mirrors [`bo`](super::bo).
+    /// Set by `set_device_did_compute(true)` when a device without the
+    /// callback-readback contract read RVAL/VAL ahead of `process()` on a
+    /// driver callback; `process()` then skips its forward
+    /// `convert_val_to_rval()`. One-shot. devBusyAsyn's always-on readback
+    /// does not set it: the convert runs and the readback overwrites RVAL/VAL
+    /// after it, in the OUT stage, as C's `processBusy` branch
+    /// (devBusyAsyn.c:482-488) runs in `writeValue` after busyRecord.c:210-214's
+    /// convert.
+    #[state]
     skip_convert: bool,
 }
 
@@ -119,6 +137,162 @@ impl BusyRecord {
 /// carries no settable analogue of it.
 const BUSY_HIGH_PRECISION: i16 = 2;
 
+impl BusyRecord {
+    #[inline(always)]
+    fn put_val(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.val = match value {
+            EpicsValue::Enum(v) => v,
+            EpicsValue::Short(v) => v as u16,
+            EpicsValue::Long(v) => v as u16,
+            EpicsValue::Double(v) => v as u16,
+            // C rset `put_enum_str` (`busyRecord.c`): an EXACT,
+            // case-sensitive `strncmp` against ZNAM/ONAM, else
+            // `S_db_badChoice` — the put fails and nothing is stored.
+            // This arm used to match case-insensitively and then coerce
+            // any unmatched name to state 0, so `caput BUSY Opne` drove
+            // the record to Done and reported success.
+            EpicsValue::String(ref s) => {
+                let resolved = crate::server::record::resolve_enum_state_string("VAL", &*self, s)?;
+                match resolved {
+                    EpicsValue::Enum(v) => v,
+                    _ => return Err(CaError::TypeMismatch(name.to_string())),
+                }
+            }
+            _ => return Err(CaError::TypeMismatch(name.to_string())),
+        };
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_znam(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::String(s) = value {
+            self.znam = s;
+            Ok(())
+        } else {
+            Err(CaError::TypeMismatch(name.to_string()))
+        }
+    }
+
+    #[inline(always)]
+    fn put_onam(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::String(s) = value {
+            self.onam = s;
+            Ok(())
+        } else {
+            Err(CaError::TypeMismatch(name.to_string()))
+        }
+    }
+
+    #[inline(always)]
+    fn put_high(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Double(v) = value {
+            self.high = v;
+            Ok(())
+        } else {
+            Err(CaError::TypeMismatch(name.to_string()))
+        }
+    }
+
+    // ZSV/OSV/COSV are DBF_MENU menu(menuAlarmSevr): store the RAW
+    // epicsEnum16 ordinal the central menu converter resolved, mirroring
+    // bo — an out-of-range numeric put keeps its bit pattern so it
+    // round-trips and drives the raw STATE-alarm precedence.
+    #[inline(always)]
+    fn put_zsv(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.zsv = v;
+            Ok(())
+        } else {
+            Err(CaError::TypeMismatch(name.to_string()))
+        }
+    }
+
+    #[inline(always)]
+    fn put_osv(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.osv = v;
+            Ok(())
+        } else {
+            Err(CaError::TypeMismatch(name.to_string()))
+        }
+    }
+
+    #[inline(always)]
+    fn put_cosv(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.cosv = v;
+            Ok(())
+        } else {
+            Err(CaError::TypeMismatch(name.to_string()))
+        }
+    }
+
+    // IVOA is DBF_MENU menu(menuIvoa): store the RAW epicsEnum16 ordinal
+    // the central menu converter resolved (mirrors bo) — an out-of-range
+    // numeric put keeps its value and round-trips.
+    #[inline(always)]
+    fn put_ivoa(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.ivoa = v;
+            Ok(())
+        } else {
+            Err(CaError::TypeMismatch(name.to_string()))
+        }
+    }
+
+    // OMSL is DBF_MENU menu(menuOmsl): store raw ordinal (mirrors bo). The
+    // framework reads it back as the raw Short and compares == closed_loop.
+    #[inline(always)]
+    fn put_omsl(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.omsl = v;
+            Ok(())
+        } else {
+            Err(CaError::TypeMismatch(name.to_string()))
+        }
+    }
+
+    #[inline(always)]
+    fn put_dol(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::String(s) = value {
+            self.dol = s;
+            Ok(())
+        } else {
+            Err(CaError::TypeMismatch(name.to_string()))
+        }
+    }
+
+    // RVAL is the converted output value (C `boRecord.h`
+    // `DBF_ULONG`). Writable so the IVOA=set_to_IVOV policy
+    // (`apply_invalid_output_value`) can drive it directly.
+    #[inline(always)]
+    fn put_rval(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.rval = match value {
+            EpicsValue::ULong(v) => v,
+            EpicsValue::Long(v) => v as u32,
+            EpicsValue::Enum(v) => v as u32,
+            EpicsValue::Short(v) => v as u32,
+            EpicsValue::Double(v) => v as u32,
+            _ => return Err(CaError::TypeMismatch(name.to_string())),
+        };
+        Ok(())
+    }
+
+    // MASK is DBF_ULONG (boRecord.dbd.pod:261, busyRecord.dbd:69):
+    // accept the native unsigned carrier and tolerate the legacy signed
+    // `Long` (reinterpret preserves the bit pattern for a high-bit mask).
+    #[inline(always)]
+    fn put_mask(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.mask = match value {
+            EpicsValue::ULong(v) => v,
+            EpicsValue::Long(v) => v as u32,
+            _ => return Err(CaError::TypeMismatch(name.to_string())),
+        };
+        Ok(())
+    }
+}
+
+#[record_impl]
 impl Record for BusyRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::busy;
         fields:
@@ -141,48 +315,6 @@ impl Record for BusyRecord {
         crate::server::record::CycleHooks::NONE
     }
 
-    /// C `busyRecord.c:371-380` posts RVAL and RBV with `monitor_mask |
-    /// DBE_VALUE | DBE_LOG` outside the `if (monitor_mask)` that gates VAL.
-    fn fields_posted_with_value_mask(
-        &self,
-    ) -> &'static [(&'static str, crate::server::record::ValuePostGate)] {
-        use crate::server::record::ValuePostGate::OnChangeForced;
-        &[("RVAL", OnChangeForced), ("RBV", OnChangeForced)]
-    }
-
-    /// `monitor()` decides RVAL and RBV from the record's own `oraw` and
-    /// `orbv`, so the framework keeps no published copy of them.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["RVAL", "RBV"]
-    }
-
-    /// `monitor()` posts VAL, RVAL and RBV alone (`busyRecord.c:357-383`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::BUSY_FIELDS,
-                    ["VAL", "RVAL", "RBV"],
-                )
-            },
-        )
-    }
-
-    /// C `if(prec->oraw!=prec->rval) { ...; prec->oraw = prec->rval; }` and
-    /// its RBV twin (`busyRecord.c:371-380`), minus the post. Outside init,
-    /// `monitor()` is the only writer of `oraw`/`orbv`.
-    fn take_secondary_value_changes(
-        &mut self,
-        _value_mask: crate::server::recgbl::EventMask,
-    ) -> crate::server::record::SecondaryTake {
-        if self.oraw == self.rval && self.orbv == self.rbv {
-            return crate::server::record::SecondaryTake::NONE;
-        }
-        let rval = crate::server::record::SecondaryTake::advance(&mut self.oraw, self.rval);
-        let rbv = crate::server::record::SecondaryTake::advance(&mut self.orbv, self.rbv);
-        crate::server::record::SecondaryTake::unguarded(u64::from(rval) | u64::from(rbv) << 1)
-    }
-
     /// C `busyRecord.c:277-284` `get_precision`: `HIGH` — busy's only
     /// `DBF_DOUBLE` field, so the only one past `dbAccess.c:388-389`'s
     /// float/double gate — takes 2, everything else `recGblGetPrec`'s
@@ -196,6 +328,27 @@ impl Record for BusyRecord {
                 precision: Some(BUSY_HIGH_PRECISION),
                 ..Default::default()
             })
+    }
+
+    /// C `busyRecord.c:359-385`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::dbd_generated::slots::busy;
+        let mut mask = m.alarm_mask();
+        if self.mlst != self.val {
+            mask |= EventMask::VALUE | EventMask::LOG;
+            self.mlst = self.val;
+        }
+        m.post(busy::VAL, mask);
+        let mask = mask | EventMask::VALUE | EventMask::LOG;
+        if self.oraw != self.rval {
+            m.post(busy::RVAL, mask);
+            self.oraw = self.rval;
+        }
+        if self.orbv != self.rbv {
+            m.post(busy::RBV, mask);
+            self.orbv = self.rbv;
+        }
     }
 
     fn record_type(&self) -> &'static str {
@@ -320,11 +473,9 @@ impl Record for BusyRecord {
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         // Step 1: DOL reading handled by framework (OMSL=ClosedLoop)
 
-        // Step 2: VAL → RVAL conversion — unless a device readback
-        // (`apply_raw_readback`) already set both RVAL and VAL, in which case
-        // skip the forward convert that would recompute RVAL from VAL and
-        // discard the readback. One-shot, mirrors bo (C `processBusy`'s
-        // callback branch returns without re-converting).
+        // Step 2: VAL → RVAL conversion, unless a device read VAL ahead of
+        // process(). A driver-callback cycle converts here; its readback
+        // overwrites RVAL/VAL later, in the OUT stage.
         if !self.skip_convert {
             self.convert_val_to_rval();
         }
@@ -447,22 +598,13 @@ impl Record for BusyRecord {
     /// raw and resolve VAL to 0/1, mirroring C `processBusy`'s callback branch
     /// (devBusyAsyn.c:484-487 `pr->rval = value; pr->val = (pr->rval) ? 1 :
     /// 0`). No MASK split — busy has only the Int32 device support
-    /// (`asynBusyInt32`), whose readback is unmasked. Returns `true` so the
-    /// store reports `computed` and the framework skips the forward convert
-    /// (via `set_device_did_compute`).
-    fn apply_raw_readback(&mut self, raw: i32) -> bool {
+    /// (`asynBusyInt32`), whose readback is unmasked. `Applied` makes the
+    /// store treat VAL as final; a process-time readback runs in the OUT
+    /// stage, after the forward convert, and overwrites what it computed.
+    fn apply_raw_readback(&mut self, raw: i32) -> crate::server::record::RawReadback {
         self.rval = raw as u32;
         self.val = if self.rval != 0 { 1 } else { 0 };
-        true
-    }
-
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "DOL" => Some(self.dol.as_bytes()),
-            "SIML" => Some(self.siml.as_bytes()),
-            "SIOL" => Some(self.siol.as_bytes()),
-            _ => None,
-        }
+        crate::server::record::RawReadback::Applied
     }
 
     // NO `is_put_complete` override, and none is wanted: the gate above is the
@@ -480,242 +622,6 @@ impl Record for BusyRecord {
     // C `busyRecord.dbd` declares SIML/SIMM/SIOL/SIMS and no SDLY, so the
     // simulation is always synchronous: the -1.0 `check_simulation_mode`
     // takes for an undeclared SDLY.
-    fn simm_cells(&self) -> Option<crate::server::record::SimmCells> {
-        Some(crate::server::record::SimmCells {
-            simm: self.simm,
-            sims: self.sims,
-            sdly: -1.0,
-        })
-    }
-
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(CycleValue::Enum(self.val)),
-            CycleCell::Oval => CycleRead::Value(CycleValue::ULong(self.oval)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::UShort(self.mlst)),
-            CycleCell::Lalm => CycleRead::Value(CycleValue::UShort(self.lalm)),
-            _ => CycleRead::Absent,
-        }
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::Enum(self.val)),
-            "OVAL" => Some(EpicsValue::ULong(self.oval)),
-            "ZNAM" => Some(EpicsValue::String(self.znam.clone())),
-            "ONAM" => Some(EpicsValue::String(self.onam.clone())),
-            "HIGH" => Some(EpicsValue::Double(self.high)),
-            "ZSV" => Some(EpicsValue::Short(self.zsv)),
-            "OSV" => Some(EpicsValue::Short(self.osv)),
-            "COSV" => Some(EpicsValue::Short(self.cosv)),
-            "LALM" => Some(EpicsValue::UShort(self.lalm)),
-            "IVOA" => Some(EpicsValue::Short(self.ivoa)),
-            "IVOV" => Some(EpicsValue::UShort(self.ivov)),
-            "OMSL" => Some(EpicsValue::Short(self.omsl)),
-            "DOL" => Some(EpicsValue::String(self.dol.clone().into())),
-            "MLST" => Some(EpicsValue::UShort(self.mlst)),
-            // RVAL/ORAW/MASK/RBV/ORBV are DBF_ULONG (boRecord.dbd.pod:252,256,
-            // 261,299,303; busyRecord.dbd:55,59,69,108,112) — serve the native
-            // u32 as the unsigned carrier so a high-bit raw/mask value does not
-            // round-trip through a sign-losing `as i32`.
-            "RVAL" => Some(EpicsValue::ULong(self.rval)),
-            "ORAW" => Some(EpicsValue::ULong(self.oraw)),
-            "MASK" => Some(EpicsValue::ULong(self.mask)),
-            "RBV" => Some(EpicsValue::ULong(self.rbv)),
-            "ORBV" => Some(EpicsValue::ULong(self.orbv)),
-            "SIMM" => Some(EpicsValue::Short(self.simm)),
-            "SIML" => Some(EpicsValue::String(self.siml.clone().into())),
-            "SIOL" => Some(EpicsValue::String(self.siol.clone().into())),
-            "SIMS" => Some(EpicsValue::Short(self.sims)),
-            _ => None,
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => {
-                self.val = match value {
-                    EpicsValue::Enum(v) => v,
-                    EpicsValue::Short(v) => v as u16,
-                    EpicsValue::Long(v) => v as u16,
-                    EpicsValue::Double(v) => v as u16,
-                    // C rset `put_enum_str` (`busyRecord.c`): an EXACT,
-                    // case-sensitive `strncmp` against ZNAM/ONAM, else
-                    // `S_db_badChoice` — the put fails and nothing is stored.
-                    // This arm used to match case-insensitively and then coerce
-                    // any unmatched name to state 0, so `caput BUSY Opne` drove
-                    // the record to Done and reported success.
-                    EpicsValue::String(ref s) => {
-                        let resolved =
-                            crate::server::record::resolve_enum_state_string("VAL", &*self, s)?;
-                        match resolved {
-                            EpicsValue::Enum(v) => v,
-                            _ => return Err(CaError::TypeMismatch(name.to_string())),
-                        }
-                    }
-                    _ => return Err(CaError::TypeMismatch(name.to_string())),
-                };
-                Ok(())
-            }
-            "ZNAM" => {
-                if let EpicsValue::String(s) = value {
-                    self.znam = s;
-                    Ok(())
-                } else {
-                    Err(CaError::TypeMismatch(name.to_string()))
-                }
-            }
-            "ONAM" => {
-                if let EpicsValue::String(s) = value {
-                    self.onam = s;
-                    Ok(())
-                } else {
-                    Err(CaError::TypeMismatch(name.to_string()))
-                }
-            }
-            "HIGH" => {
-                if let EpicsValue::Double(v) = value {
-                    self.high = v;
-                    Ok(())
-                } else {
-                    Err(CaError::TypeMismatch(name.to_string()))
-                }
-            }
-            // ZSV/OSV/COSV are DBF_MENU menu(menuAlarmSevr): store the RAW
-            // epicsEnum16 ordinal the central menu converter resolved, mirroring
-            // bo — an out-of-range numeric put keeps its bit pattern so it
-            // round-trips and drives the raw STATE-alarm precedence.
-            "ZSV" => {
-                if let EpicsValue::Short(v) = value {
-                    self.zsv = v;
-                    Ok(())
-                } else {
-                    Err(CaError::TypeMismatch(name.to_string()))
-                }
-            }
-            "OSV" => {
-                if let EpicsValue::Short(v) = value {
-                    self.osv = v;
-                    Ok(())
-                } else {
-                    Err(CaError::TypeMismatch(name.to_string()))
-                }
-            }
-            "COSV" => {
-                if let EpicsValue::Short(v) = value {
-                    self.cosv = v;
-                    Ok(())
-                } else {
-                    Err(CaError::TypeMismatch(name.to_string()))
-                }
-            }
-            // IVOA is DBF_MENU menu(menuIvoa): store the RAW epicsEnum16 ordinal
-            // the central menu converter resolved (mirrors bo) — an out-of-range
-            // numeric put keeps its value and round-trips.
-            "IVOA" => {
-                if let EpicsValue::Short(v) = value {
-                    self.ivoa = v;
-                    Ok(())
-                } else {
-                    Err(CaError::TypeMismatch(name.to_string()))
-                }
-            }
-            // IVOV is DBF_USHORT: accept the coerced unsigned carrier (a
-            // `caput -1` is wrapped to 65535 by `coerce_put_value`), tolerate an
-            // internal Enum (same u16). Served as UShort so the coercion routes a
-            // string put through the numeric parser, not the ZNAM/ONAM enum-state
-            // resolver — mirrors bo (which the enum serving broke: `-1` was
-            // rejected as an unknown state name and IVOV stayed 0).
-            "IVOV" => match value {
-                EpicsValue::UShort(v) => {
-                    self.ivov = v;
-                    Ok(())
-                }
-                EpicsValue::Enum(v) => {
-                    self.ivov = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.to_string())),
-            },
-            // OMSL is DBF_MENU menu(menuOmsl): store raw ordinal (mirrors bo). The
-            // framework reads it back as the raw Short and compares == closed_loop.
-            "OMSL" => {
-                if let EpicsValue::Short(v) = value {
-                    self.omsl = v;
-                    Ok(())
-                } else {
-                    Err(CaError::TypeMismatch(name.to_string()))
-                }
-            }
-            "DOL" => {
-                if let EpicsValue::String(s) = value {
-                    self.dol = s;
-                    Ok(())
-                } else {
-                    Err(CaError::TypeMismatch(name.to_string()))
-                }
-            }
-            // MASK is DBF_ULONG (boRecord.dbd.pod:261, busyRecord.dbd:69):
-            // accept the native unsigned carrier and tolerate the legacy signed
-            // `Long` (reinterpret preserves the bit pattern for a high-bit mask).
-            "MASK" => {
-                self.mask = match value {
-                    EpicsValue::ULong(v) => v,
-                    EpicsValue::Long(v) => v as u32,
-                    _ => return Err(CaError::TypeMismatch(name.to_string())),
-                };
-                Ok(())
-            }
-            // RVAL is the converted output value (C `boRecord.h`
-            // `DBF_ULONG`). Writable so the IVOA=set_to_IVOV policy
-            // (`apply_invalid_output_value`) can drive it directly.
-            "RVAL" => {
-                self.rval = match value {
-                    EpicsValue::ULong(v) => v,
-                    EpicsValue::Long(v) => v as u32,
-                    EpicsValue::Enum(v) => v as u32,
-                    EpicsValue::Short(v) => v as u32,
-                    EpicsValue::Double(v) => v as u32,
-                    _ => return Err(CaError::TypeMismatch(name.to_string())),
-                };
-                Ok(())
-            }
-            "SIMM" => match value {
-                EpicsValue::Short(v) => {
-                    self.simm = v;
-                    Ok(())
-                }
-                EpicsValue::Enum(v) => {
-                    self.simm = v as i16;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.to_string())),
-            },
-            "SIML" => match value {
-                EpicsValue::String(v) => {
-                    self.siml = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.to_string())),
-            },
-            "SIOL" => match value {
-                EpicsValue::String(v) => {
-                    self.siol = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.to_string())),
-            },
-            "SIMS" => match value {
-                EpicsValue::Short(v) => {
-                    self.sims = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.to_string())),
-            },
-            _ => Err(CaError::FieldNotFound(name.to_string())),
-        }
-    }
-
     /// `SIMM` is `DBF_MENU menu(menuYesNo)` (`busyRecord.dbd:137-141`) — the
     /// two-choice NO/YES menu, not the NO/YES/RAW `menuSimm` of the base binary
     /// records. Served as `DBR_ENUM` with those labels; `SIMS` is the shared
@@ -748,27 +654,14 @@ impl Record for BusyRecord {
             &self.znam, &self.onam,
         ]))
     }
-
-    /// C `busyRecord.c:365-369` `monitor()`: `if (prec->mlst != prec->val) { events |=
-    /// DBE_VALUE | DBE_LOG; prec->mlst = prec->val; }` — compared and
-    /// committed HERE, at C's position, never captured during `process()`.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.mlst != self.val;
-        if changed {
-            self.mlst = self.val;
-        }
-        Some(changed)
-    }
-
-    fn uses_monitor_deadband(&self) -> bool {
-        false
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::recgbl::EventMask;
     use crate::server::record::dbd_generated;
+    use crate::server::record::monitor::monitor_posts;
     use crate::types::DbFieldType;
 
     #[test]
@@ -801,19 +694,22 @@ mod tests {
         assert!(rec.can_device_write());
     }
 
-    /// devBusyAsyn.c:484-487 — the driver callback stores the raw unmasked
-    /// (`pr->rval = value`) and maps VAL to 0/1; the following process() must
-    /// not recompute RVAL from VAL (the one-shot `set_device_did_compute`
-    /// gate), or a non-0/1 raw readback would be discarded.
+    /// devBusyAsyn.c:484-487 stores the raw unmasked (`pr->rval = value`) and
+    /// maps VAL to 0/1. Read ahead of process(), that pair is kept by the
+    /// one-shot `set_device_did_compute` gate; recomputing RVAL from VAL would
+    /// discard a non-0/1 raw.
     #[test]
     fn raw_readback_is_kept_through_process() {
         let mut rec = BusyRecord::new();
-        assert!(rec.apply_raw_readback(5));
+        assert_eq!(
+            rec.apply_raw_readback(5),
+            crate::server::record::RawReadback::Applied
+        );
         assert_eq!((rec.rval, rec.val), (5, 1));
         rec.set_device_did_compute(true);
         rec.process().unwrap();
         assert_eq!(rec.rval, 5, "readback RVAL survives the process cycle");
-        // One-shot: the next (non-readback) process converts VAL forward again.
+        // One-shot: the next process converts VAL forward again.
         rec.process().unwrap();
         assert_eq!(rec.rval, 1);
     }
@@ -827,7 +723,10 @@ mod tests {
         rec.put_field("VAL", EpicsValue::Enum(1)).unwrap();
         rec.process().unwrap();
         assert!(!rec.should_fire_forward_link(), "sustained busy: no FLNK");
-        assert!(rec.apply_raw_readback(0));
+        assert_eq!(
+            rec.apply_raw_readback(0),
+            crate::server::record::RawReadback::Applied
+        );
         assert_eq!((rec.rval, rec.val), (0, 0));
         rec.set_device_did_compute(true);
         rec.process().unwrap();
@@ -1165,24 +1064,26 @@ mod tests {
 
     #[test]
     fn test_monitor_mlst() {
-        // `mlst` is committed by `monitor_value_changed`, which is C's
-        // `monitor()` — so a cycle here is `process()` then that hook.
+        // `mlst` is committed by C's `monitor()`, so a cycle here is
+        // `process()` then `monitor()`, and says whether VAL posted.
         let cycle = |rec: &mut BusyRecord| {
             rec.process().unwrap();
-            rec.monitor_value_changed()
+            monitor_posts(rec, EventMask::NONE)
+                .iter()
+                .any(|(name, _)| name == "VAL")
         };
 
         let mut rec = BusyRecord::new();
         rec.val = 1;
-        assert_eq!(cycle(&mut rec), Some(true));
+        assert!(cycle(&mut rec));
         assert_eq!(rec.mlst, 1);
 
         // Same val — mlst stays
-        assert_eq!(cycle(&mut rec), Some(false));
+        assert!(!cycle(&mut rec));
         assert_eq!(rec.mlst, 1);
 
         rec.val = 0;
-        assert_eq!(cycle(&mut rec), Some(true));
+        assert!(cycle(&mut rec));
         assert_eq!(rec.mlst, 0);
     }
 
@@ -1366,12 +1267,11 @@ mod tests {
 
     #[test]
     fn test_state_transition_cycle() {
-        // `mlst` is C `monitor()`'s tracker, committed by
-        // `monitor_value_changed`; `oval` is the record's own, committed by
-        // `process()`. A cycle runs both.
+        // `mlst` is C `monitor()`'s tracker; `oval` is the record's own,
+        // committed by `process()`. A cycle runs both.
         let cycle = |rec: &mut BusyRecord| {
             rec.process().unwrap();
-            rec.monitor_value_changed();
+            monitor_posts(rec, EventMask::NONE);
         };
 
         let mut rec = BusyRecord::new();

@@ -22,6 +22,9 @@ fn line(dbr: i16, pv: &str) -> String {
 
 #[epics_macros_rs::epics_test]
 async fn a_noaccess_field_put_is_a_bad_dbrtype_on_every_entry() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = IocBuilder::new()
         .db_string(
             r#"

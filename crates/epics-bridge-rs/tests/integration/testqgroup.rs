@@ -2444,19 +2444,25 @@ async fn a_dollar_text_member_serves_what_softiocpvx_serves() {
     let mut mon = GroupMonitor::new(db.clone(), def);
     start_seeded(&mut mon, &db).await;
     put("again").await;
-    let mut posted = Vec::new();
-    let mut next = tokio::time::timeout(fact_budget::FACT_BUDGET, mon.poll())
-        .await
-        .expect("the put posts");
-    while let Some(ev) = next {
+    let want = ["fp", "fs.timeStamp", "fs.value"];
+    let mut posted: Vec<(String, PvField)> = Vec::new();
+    let deadline = tokio::time::Instant::from_std(epics_base_rs::runtime::time::deadline_from_now(
+        fact_budget::FACT_BUDGET,
+    ));
+    while !want.iter().all(|w| posted.iter().any(|(p, _)| p == w)) {
+        let ev = tokio::time::timeout_at(deadline, mon.poll())
+            .await
+            .unwrap_or_else(|_| panic!("the put posted {posted:?}, not all of {want:?}"))
+            .expect("the monitor stays open");
         for path in ev.marked.clone().unwrap_or_default() {
             posted.push((path.clone(), member(&ev.value, &path)));
         }
-        // absence-window: 300 ms without an event ends the put's posts.
-        next = tokio::time::timeout(Duration::from_millis(300), mon.poll())
-            .await
-            .ok()
-            .flatten();
+    }
+    // absence-window: a further post of the put lands within 300 ms.
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(300), mon.poll()).await {
+        for path in ev.marked.clone().unwrap_or_default() {
+            posted.push((path.clone(), member(&ev.value, &path)));
+        }
     }
     mon.stop().await;
     posted.sort_by(|a, b| a.0.cmp(&b.0));

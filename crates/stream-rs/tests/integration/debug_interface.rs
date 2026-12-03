@@ -201,9 +201,6 @@ fn case(name: &str) -> Case {
 /// so the first case prints them, for each case.
 static DRV_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// One case at a time: the output and the debug level are the process's.
-static RUN: Mutex<()> = Mutex::new(());
-
 /// The fields the C run's dbgf prints.
 fn fields(db: &PvDatabase) -> Vec<String> {
     let rec = db.get_record("rec").unwrap();
@@ -272,12 +269,12 @@ fn fixed_convert_text(l: &str) -> String {
     l.to_string()
 }
 
-/// Wait until `out` holds `n` kept lines, or the time is up.
+/// Wait until `out` holds `n` kept lines, or the fact budget is spent.
 fn wait_lines(n: usize) -> Vec<String> {
     let start = Instant::now();
     loop {
         let lines = kept(&OUT.lock());
-        if lines.len() >= n || start.elapsed() > Duration::from_secs(5) {
+        if lines.len() >= n || start.elapsed() > fact_budget::FACT_BUDGET {
             return lines;
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -293,9 +290,8 @@ async fn run_case(name: &str) {
         stream_rs::debug_interface::register();
         stream_rs::epics::register_driver();
         common::setup();
-        // SAFETY: under nextest, the repo's runner, each test runs in its own
-        // process, and this is set before any of its threads reads it.
-        unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", oracle_dir()) };
+        // SAFETY: set before any of the test's threads reads it.
+        unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", oracle_dir()) };
         stream_rs::error::set_stream_debug_file(Some(Box::new(Out)));
     });
     let case = case(name);
@@ -342,8 +338,12 @@ async fn run_case(name: &str) {
             .await;
     }
     if case.twice {
-        // run-debug.sh's sleep, then the second dbpf
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(300)).await;
+        // run-debug.sh puts again after its sleep, once the first run is done
+        let done = want
+            .iter()
+            .position(|l| l.starts_with("Stream::process(rec) ready. "))
+            .unwrap();
+        wait_lines(done + 1 - drv);
         let _ = db
             .put_record_field_from_ca_no_notify("rec", "PROC", EpicsValue::Long(1))
             .await;
@@ -376,7 +376,9 @@ macro_rules! cases {
     ($($name:ident),* $(,)?) => {$(
         #[test]
         fn $name() {
-            let _run = RUN.lock();
+            if common::ran_in_own_process() {
+                return;
+            }
             epics_base_rs::runtime::task::test_block_on(run_case(stringify!($name)));
         }
     )*};

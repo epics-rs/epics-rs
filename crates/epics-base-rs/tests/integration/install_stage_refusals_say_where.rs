@@ -24,18 +24,10 @@ use epics_base_rs::server::iocsh::IocShell;
 /// Run `f` with fd 2 pointed at a file, and give back what was written to it
 /// without C's SGR sequences.
 fn stderr_of<T>(f: impl FnOnce() -> T) -> (T, String) {
-    let sink = tempfile::NamedTempFile::new().expect("capture file");
-    let saved = unsafe { libc::dup(2) };
-    assert!(saved >= 0, "dup(2) failed");
-    {
-        use std::os::fd::AsRawFd;
-        assert!(unsafe { libc::dup2(sink.as_file().as_raw_fd(), 2) } >= 0);
-    }
+    let capture = own_process::FdCapture::new(2);
     let ran = f();
-    assert!(unsafe { libc::dup2(saved, 2) } >= 0, "restore fd 2 failed");
-    unsafe { libc::close(saved) };
+    let mut rest = capture.finish();
     let mut out = String::new();
-    let mut rest = std::fs::read_to_string(sink.path()).expect("read the capture");
     while let Some(at) = rest.find('\x1b') {
         out.push_str(&rest[..at]);
         rest = match rest[at..].find('m') {
@@ -133,15 +125,17 @@ fn expected(location: &str, diagnostics: &[Diagnostic], abort: bool, tail: &str)
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn dbloadrecords_locates_install_stage_refusals() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     for (name, text, ..) in CASES {
         std::fs::write(dir.path().join(name), text).expect("write the .db");
     }
     let found_under = dir.path().display().to_string();
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", &found_under) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     for (name, _, diagnostics, abort) in CASES {
         let line = format!("dbLoadRecords(\"{name}\")");
         let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
@@ -162,11 +156,13 @@ async fn dbloadrecords_locates_install_stage_refusals() {
             "{name}\n--- got ---\n{got}\n--- want ---\n{want}"
         );
     }
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 }
 
 #[test]
 fn iocbuilder_locates_install_stage_refusals() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     for (name, text, diagnostics, abort) in CASES {
         let path = dir.path().join(name);

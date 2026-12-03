@@ -3,6 +3,30 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
+/// Whether `dir`'s filesystem holds a name that is not UTF-8. APFS, the
+/// macOS default, refuses one with EILSEQ, so a byte-path test has nothing
+/// to check there; any other refusal, and any refusal off macOS, fails the
+/// test, so Linux never skips.
+#[cfg(unix)]
+pub(crate) fn holds_non_utf8_names(dir: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let probe = dir.join(std::ffi::OsStr::from_bytes(b"probe\xff"));
+    match std::fs::create_dir(&probe) {
+        Ok(()) => {
+            std::fs::remove_dir(&probe).unwrap();
+            true
+        }
+        Err(e) if cfg!(target_os = "macos") && e.raw_os_error() == Some(libc::EILSEQ) => {
+            epics_libcom_rs::stderr_println!(
+                "skipped: {} refuses a non-UTF-8 name: {e}",
+                dir.display()
+            );
+            false
+        }
+        Err(e) => panic!("{}: {e}", probe.display()),
+    }
+}
+
 /// Whether `write` returns while `writer` is held, as by a file write in
 /// progress.
 pub(crate) fn returns_while_busy<W>(writer: &Mutex<W>, write: impl FnOnce() + Send) -> bool {
@@ -72,16 +96,16 @@ pub(crate) fn auto_save_to(
 ) {
     let port = handle.port_runtime().port_handle();
     let params = &handle.ndarray_params;
-    let dir = format!("{}/", file.parent().unwrap().display());
-    let name = file.file_name().unwrap().to_str().unwrap();
+    let dir = [file.parent().unwrap().as_os_str().as_encoded_bytes(), b"/"].concat();
+    let name = file.file_name().unwrap().as_encoded_bytes();
     for (reason, value) in [
-        (params.file_path, dir.as_str()),
+        (params.file_path, &dir[..]),
         (params.file_name, name),
-        (params.file_template, "%s%s"),
+        (params.file_template, b"%s%s"),
     ] {
         port.submit_blocking(
             asyn_rs::request::RequestOp::OctetWrite {
-                data: value.as_bytes().to_vec(),
+                data: value.to_vec(),
             },
             asyn_rs::user::AsynUser::new(reason),
         )
@@ -422,8 +446,8 @@ pub(crate) fn read_file<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
         processor.validate_octet(
             reason,
             0,
-            &value,
-            WriteVerdict::Accept(value.clone()),
+            value.as_bytes(),
+            WriteVerdict::Accept(value.clone().into_bytes()),
             &base,
         );
     }

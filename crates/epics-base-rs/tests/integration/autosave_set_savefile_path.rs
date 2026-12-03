@@ -11,6 +11,9 @@ use epics_base_rs::server::iocsh::IocShell;
 
 #[test]
 fn the_save_path_is_not_created() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let rt = tokio::runtime::Runtime::new().unwrap();
     let bridge = {
         let _guard = rt.enter();

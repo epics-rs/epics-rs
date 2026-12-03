@@ -100,6 +100,9 @@ async fn eventually(secs: u64, mut probe: impl FnMut() -> bool) -> bool {
 /// (Io.st:38, :356).
 #[epics_base_rs::epics_test]
 async fn a_percent_in_a_channel_name_is_copied() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     db.put_pv("sc1.NM2", EpicsValue::String("I0 50%% %d".into()))
         .await

@@ -6,7 +6,6 @@
 //! prefix, which names the C or the Rust source.
 
 use std::fmt::Write;
-use std::sync::Mutex;
 
 use stream_rs::StreamBuffer;
 use stream_rs::converter::{find, parse_format};
@@ -17,9 +16,6 @@ use stream_rs::error::{
 };
 use stream_rs::format::StreamFormat;
 use stream_rs::protocol::FormatType;
-
-/// `streamDebug` is process-wide.
-static SWITCHES: Mutex<()> = Mutex::new(());
 
 fn hex(b: &[u8]) -> String {
     b.iter().fold(String::new(), |mut s, b| {
@@ -125,7 +121,6 @@ fn check_with(
     fixup: impl Fn(&str, &str) -> String,
     part: impl Fn(&str) -> String,
 ) {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
     set_stream_debug_colored(false);
     set_stream_msg_time_stamped(0);
     set_get_thread_name_function(None);
@@ -156,6 +151,9 @@ fn check_with(
 /// case, and the error of the ones it refused.
 #[test]
 fn checksum_parse() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     check(
         |_| true,
         |line| {
@@ -172,12 +170,18 @@ fn checksum_parse() {
 /// `printPseudo`: the output and its debug lines.
 #[test]
 fn checksum_print_pseudo() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     check(|case| case.starts_with("pp\t"), without_debug_location);
 }
 
 /// `scanPseudo`: what it returned and its debug lines.
 #[test]
 fn checksum_scan_pseudo() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     check_with(
         |case| case.starts_with("sp\t"),
         |case, c_line| {
@@ -248,7 +252,9 @@ fn checksum_scan_pseudo() {
 /// endian one; C compares whatever `inchar` held (see `scan_pseudo`).
 #[test]
 fn checksum_scan_refuses_big_endian_non_hex() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     set_stream_debug_colored(false);
     set_stream_msg_time_stamped(0);
     set_get_thread_name_function(None);

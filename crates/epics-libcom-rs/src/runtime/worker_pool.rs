@@ -86,12 +86,13 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 
+use crate::runtime::background::facility::contain;
 use crate::runtime::log::{ErrlogSevEnum, errlog_sev_vprintf};
 use crate::runtime::task::{
     InheritedRuntime, StackSizeClass, StackSpec, ThreadPriority, enter_ioc_thread,
@@ -545,7 +546,7 @@ fn worker_loop(inner: Arc<PoolInner>, set: Arc<SetHandle>, rx: Receiver<Assignme
                 ambient,
                 done,
             } => {
-                let outcome = ambient.run(|| catch_unwind(AssertUnwindSafe(body)));
+                let outcome = ambient.run(|| contain(AssertUnwindSafe(body)));
                 // The joiner gets the panic payload; if it is gone the payload
                 // drops here, which only happens at teardown.
                 let _ = done.send(outcome);
@@ -556,7 +557,7 @@ fn worker_loop(inner: Arc<PoolInner>, set: Arc<SetHandle>, rx: Receiver<Assignme
                 ambient,
                 label,
             } => {
-                let outcome = ambient.run(|| catch_unwind(AssertUnwindSafe(body)));
+                let outcome = ambient.run(|| contain(AssertUnwindSafe(body)));
                 if outcome.is_err() {
                     announce_panic(&label);
                 }
@@ -2299,8 +2300,15 @@ mod tests {
     /// same as being counted: the pool believed it could take the whole budget,
     /// and nothing would have reported the error growing on a target with more
     /// fixed threads.
+    ///
+    /// The account is the process's, and every thread another test starts
+    /// moves it: this and the two tests below read it in a process of their
+    /// own.
     #[test]
     fn a_fixed_thread_charges_the_process_account_and_gives_it_back() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let before = PROCESS_RESERVATION.held();
         let expect = thread_reservation_bytes(StackSizeClass::Small);
         {
@@ -2328,6 +2336,9 @@ mod tests {
     fn the_spawn_helper_holds_its_charge_for_the_thread_and_not_the_call() {
         use crate::runtime::task::spawn_dedicated_thread;
 
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let before = PROCESS_RESERVATION.held();
         let expect = thread_reservation_bytes(StackSizeClass::Small);
         let (release, wait) = channel::<()>();
@@ -2366,6 +2377,9 @@ mod tests {
     fn a_sized_thread_charges_its_spec_not_its_class() {
         use crate::runtime::task::{MandatoryThread, StackSpec};
 
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let before = PROCESS_RESERVATION.held();
         let spec = StackSpec::Bytes(500_000);
         let expect = thread_reservation_bytes(spec);

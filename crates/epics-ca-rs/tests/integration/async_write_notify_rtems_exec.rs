@@ -17,7 +17,7 @@
 //! # What routes where
 //!
 //! * **Server front-end** — [`BlockingCaServer`], all `std::thread`s, driven by
-//!   `block_on_sync` → `park_on`. No tokio runtime, no `runtime::task::spawn`.
+//!   `park_on`. No tokio runtime, no `runtime::task::spawn`.
 //!   The per-client thread that handles the `WRITE_NOTIFY` *parks* on the
 //!   put-notify completion oneshot while the record is async.
 //! * **Async completion** — with `EPICS_RS_BUILD_EXEC_BACKEND=thread`,
@@ -223,8 +223,7 @@ async fn async_write_notify_completion_runs_on_background_executor() {
     let db = build_async_db(capture.clone()).await;
 
     // (2) BlockingCaServer front-end on ephemeral 127.0.0.1 ports (never 5064).
-    let acf = epics_base_rs::server::access_security::new_acf_cell(None);
-    let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), acf).unwrap());
+    let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
     let tcp_port = server.tcp_port();
 
     let udp_sock = bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -341,7 +340,10 @@ async fn async_write_notify_completion_runs_on_background_executor() {
     // Teardown.
     drop(stream);
     server.shutdown();
-    tcp_thread.join().expect("accept thread joins");
+    tcp_thread
+        .join()
+        .expect("accept thread joins")
+        .expect("the accept loop serves");
     udp_thread
         .join()
         .expect("udp thread joins")

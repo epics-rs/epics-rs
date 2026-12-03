@@ -19,7 +19,7 @@
 // command line, so these cases follow `softioc-rs` rather than move.
 #![cfg(tokio_backend)]
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -42,7 +42,7 @@ fn fixture() -> Fixture {
 
 /// Everything the binary wrote to stdout, with argv as given plus `-v`.
 fn verbose_run(args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .arg("-v")
         .args(args)
         // Off the network for the arm that does start a server.

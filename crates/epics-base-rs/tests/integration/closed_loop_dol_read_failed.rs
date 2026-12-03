@@ -1,6 +1,6 @@
 //! R3-2 / R3-3: a FAILED `dbGetLink` is not "no value arrived".
 //!
-//! C's `dbGetLink` (`dbLink.c:322-338`) ends in
+//! C's `dbGetLink` (`dbLink.c:323-340`) ends in
 //!
 //! ```c
 //! if (status) setLinkAlarm(plink);

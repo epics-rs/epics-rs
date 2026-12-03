@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::task::sleep;
 use epics_base_rs::server::access_security::{
-    AccessGate, AccessLevel, AcfCell, AsgAslResolver, new_acf_cell_watching, parse_acf,
+    AccessGate, AccessLevel, AcfCell, AsgAslResolver, parse_acf, serve_acf,
 };
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::records::ai::AiRecord;
@@ -61,7 +61,7 @@ async fn mode_at(value: f64) -> (Arc<PvDatabase>, AcfCell) {
     db.put_record_field_from_ca("gate:mode", "VAL", EpicsValue::Double(value))
         .await
         .unwrap();
-    let cell = new_acf_cell_watching(Some(parse_acf(ACF).unwrap()), &db);
+    let cell = serve_acf(&db, Some(parse_acf(ACF).unwrap()));
     let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while cell.load_full().unwrap().asg[b"OPS".as_slice()].inp_bad() != 0 {
         assert!(Instant::now() < deadline, "gate:mode never delivered");

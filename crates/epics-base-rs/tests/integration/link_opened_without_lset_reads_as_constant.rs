@@ -1,7 +1,7 @@
 //! A link whose lset's `openLink` leaves it with no lset is C's
-//! `plink->lset == NULL` on every path: `dbLinkIsConstant` (`dbLink.c:224`),
-//! `dbGetLink`'s silent -1 (`:336`), `dbPutLink`'s `S_db_noLSET` (`:440`),
-//! `dbScanFwdLink`'s no-op (`:479`). softIocPVX, `local:true` to a PV the IOC
+//! `plink->lset == NULL` on every path: `dbLinkIsConstant` (`dbLink.c:222`),
+//! `dbGetLink`'s silent -1 (`:334`), `dbPutLink`'s `S_db_noLSET` (`:438`),
+//! `dbScanFwdLink`'s no-op (`:477`). softIocPVX, `local:true` to a PV the IOC
 //! does not have (`pvalink_lset.cpp:70-75`), each record processed once:
 //!
 //! ```text

@@ -3,7 +3,7 @@
 //! past what the field holds, on a get (`dbContextReadNotifyCache.cpp:86-90`)
 //! and on each event of a subscription (`dbContext.cpp:178-183`). A count of
 //! 0 reads what the field holds (`dbChannel_get_count`), as dbCa's native
-//! monitor asks (`dbCa.c:1290-1293`).
+//! monitor asks (`dbCa.c:1225-1228`).
 //!
 //! dbCa's attribute get is such a read of one element, so a link to an empty
 //! waveform still caches its units and precision.
@@ -43,7 +43,9 @@ async fn subscribe(
 ) -> (ClientSubscription, mpsc::UnboundedReceiver<EpicsValue>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let mask = (EventMask::VALUE | EventMask::ALARM).bits();
-    let callback = Box::new(move |s: epics_base_rs::server::snapshot::Snapshot| {
+    let callback = Box::new(move |event: epics_base_rs::error::CaResult<_>| {
+        let s: epics_base_rs::server::snapshot::Snapshot =
+            event.expect("an in-process channel has no error event");
         let _ = tx.send(s.value);
     });
     let sub = ch
@@ -63,6 +65,9 @@ async fn next(
 
 #[epics_macros_rs::epics_test]
 async fn a_counted_request_is_truncated_or_zero_padded() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()

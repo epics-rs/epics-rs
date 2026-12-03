@@ -97,8 +97,10 @@ Source: `src/protocol.rs`. All values are u16 big-endian.
 | 26   | `CA_PROTO_CREATE_CH_FAIL`    | S→C             | Channel creation rejected |
 | 27   | `CA_PROTO_SERVER_DISCONN`    | S→C             | Single-channel disconnect |
 
-Codes not implemented here: `READ_BUILD` (16), `SIGNAL` (25). Modern
-clients/servers do not emit these.
+C's `CA_PROTO_READ_BUILD` (16, obsolete) and `CA_PROTO_SIGNAL` (25)
+have no constant here. `protocol::is_legal_tcp_command` rejects both, so
+the server answers either with `ECA_INTERNAL` and closes the circuit, as
+C's `bad_tcp_cmd_action` does.
 
 ## Common opcodes — wire layout
 
@@ -205,7 +207,7 @@ WRITE_NOTIFY: cmmd=19, count=client_count (echo), data_type=DBR type,
 ### CA_PROTO_WRITE (fire-and-forget)
 
 Same as WRITE_NOTIFY but `cmmd=4`. Server does **not** send a reply;
-client does not allocate a write_waiter.
+the client registers nothing in the circuit's `CircuitIo`.
 
 ### EVENT_ADD (subscribe)
 

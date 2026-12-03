@@ -1,6 +1,7 @@
 pub(crate) mod breakpoint;
 mod ca_client;
 mod ca_link;
+mod ca_link_core;
 pub mod channel_io;
 pub mod char_view;
 #[cfg(test)]
@@ -27,10 +28,13 @@ mod subroutine_context;
 
 pub use crate::server::record::OwnRecord;
 pub use ca_client::{
-    CaClientContext, CaClientService, ClientChannel, ClientFuture, ClientSubscription, Connection,
-    EvDisallow, InProcessChannel, InProcessEvents, InProcessSubscription, PutCompletion,
+    Answered, CaClientContext, CaClientService, ClientChannel, ClientFuture, ClientGet,
+    ClientSubscription, Connection, EvDisallow, GetSlot, InProcessChannel, InProcessEvents,
+    InProcessOrderedSubscription, InProcessSubscription, IssuedGet, NetworkValues, Ordered,
+    OrderedSubscription, PutCompletion,
 };
 pub use ca_link::CA_LINK_EVENT_MASK;
+pub use ca_link_core::{CaLinkGet, LinkEventStore, LinkStamp};
 pub use field_io::{
     HeldPuts, HeldRecord, LockedRecord, ProcessMode, PutSplit, RestoreTarget, UnheldLinkPut,
 };
@@ -122,6 +126,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::server::pv::ProcessVariable;
+use crate::server::record::record_instance::FieldReader;
 use crate::server::record::{Record, RecordCell, RecordInstance};
 use crate::types::{EpicsValue, PvString, RecordName};
 
@@ -962,6 +967,9 @@ struct PvDatabaseInner {
     ///
     /// Whole-value replace, as [`Self::search_resolver`] (§3 row L8h).
     existence_gate: ArcSwapOption<ExistenceGate>,
+    /// This IOC's access-security policy and its `asInit` state. See
+    /// [`PvDatabase::acf`].
+    acf: crate::server::access_security::AcfCell,
     /// The database debugger, installed by the first `dbb` and removed when
     /// its last breakpoint goes — C's `lset_stack_count`, which `dbProcess`
     /// tests before it calls either breakpoint hook (`dbAccess.c:504`,
@@ -1010,7 +1018,9 @@ struct PvDatabaseInner {
     /// (`dbCa.c:1093-1260`). See [`link_put_queue`].
     link_puts: Arc<link_put_queue::LinkPutQueue>,
     /// `recDynInp` and `recDynOut`, made by the first `recDynLink` add.
-    rec_dyn_links: std::sync::OnceLock<Arc<crate::server::rec_dyn_link::RecDynLinks>>,
+    /// Opaque so `PvDatabase: Send` is not proved through its link channels,
+    /// which overflows the recursion limit downstream.
+    rec_dyn_links: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     /// True once the ScanScheduler has been started for this DB.
     /// Prevents duplicate scan tasks when multiple protocol servers (CA + PVA)
     /// both try to start scanning on the same DB.
@@ -1623,6 +1633,7 @@ impl PvDatabase {
                     debugging: std::sync::atomic::AtomicBool::new(false),
                     search_resolver: ArcSwapOption::empty(),
                     existence_gate: ArcSwapOption::empty(),
+                    acf: crate::server::access_security::new_acf_cell(None),
                     link_sets: SnapshotCell::new(link_sets),
                     ca_links,
                     link_puts: Arc::new(link_put_queue::LinkPutQueue::default()),
@@ -1663,6 +1674,11 @@ impl PvDatabase {
                 }
             }),
         }
+    }
+
+    /// Whether `self` and `other` are handles to one database.
+    pub fn ptr_eq(&self, other: &PvDatabase) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// C `dbPutAttribute` (`dbAccess.c:436-460`) minus its shell wrapper:
@@ -1979,6 +1995,14 @@ impl PvDatabase {
         self.inner.existence_gate.store(None);
     }
 
+    /// The access-security policy cell of the IOC this database is: what its
+    /// `asInit` loads, every server serving it enforces and every shell over
+    /// it administers. One per database, so two IOCs in one process keep
+    /// apart and no server or shell of one IOC can hold a cell of its own.
+    pub fn acf(&self) -> &crate::server::access_security::AcfCell {
+        &self.inner.acf
+    }
+
     /// True when a cached simple PV named `name` must be treated as
     /// non-existent for `peer` because the installed [`ExistenceGate`]
     /// denied it. Always `false` when no gate is installed (a plain IOC)
@@ -2205,7 +2229,7 @@ impl PvDatabase {
     /// link is mapped through `db_init_link_locality`, so a
     /// `Db` link naming a record this IOC does not have is reported as the
     /// `Ca` link C's `dbDbInitLink` → `dbCaAddLink` fallthrough makes it
-    /// (`dbLink.c:118-130`, `dbDbLink.c:94-96`). Every consumer — the CP
+    /// (`dbLink.c:118-128`, `dbDbLink.c:94-96`). Every consumer — the CP
     /// setup, the init open pass, `dbcaxr`, the pvalink install scan — then
     /// sees one consistent answer to "is this link local or external"
     /// instead of each re-deriving it. `link_string` is still the verbatim
@@ -2292,7 +2316,7 @@ impl PvDatabase {
     /// addressed to
     /// ([`ExternalRef::lset`](crate::server::record::ExternalRef::lset)). No
     /// other lset is asked — C picks one lset per link and never searches
-    /// across them (`dbLink.c:107-130`).
+    /// across them (`dbLink.c:107-128`).
     ///
     /// # Cached read, then a staged open — C `dbCaGetLink`
     ///
@@ -2374,13 +2398,16 @@ impl PvDatabase {
     /// no build has initialised calls it itself, as a C test calls
     /// `testIocInitOk`; until then its external opens and puts wait queued.
     ///
-    /// Returns false, having started nothing, when this database captured no
-    /// reactor: the owner's network work has nowhere to run, which is the same
-    /// condition an external link open already refuses on.
+    /// Returns false, having started and installed nothing, when this
+    /// database captured no reactor: the owner's network work has nowhere to
+    /// run, which is the same condition an external link open already
+    /// refuses on.
     pub fn ca_link_init(&self) -> bool {
         if self.inner.link_puts.network().is_none() {
             return false;
         }
+        // `dbServiceIOInit` (`dbCa.c:331`), before the worker starts.
+        self.install_default_ca_service();
         if let Some(started) = self
             .inner
             .link_puts
@@ -2392,7 +2419,7 @@ impl PvDatabase {
     }
 
     /// Run a link's [`ExternalCpProcess::run_worker`] on the `dbCaLink`
-    /// thread, where C `dbCaTask` runs `CA_DBPROCESS` (`dbCa.c:1314-1321`).
+    /// thread, where C `dbCaTask` runs `CA_DBPROCESS` (`dbCa.c:1249-1256`).
     pub fn spawn_cp_worker(
         &self,
         worker: impl std::future::Future<Output = ()> + Send + 'static,
@@ -2406,7 +2433,7 @@ impl PvDatabase {
         self.inner.ca_links.isolate();
     }
 
-    /// C `dbCaShutdown` (`dbCa.c:324-333`), from `iocShutdown` before
+    /// C `dbCaShutdown` (`dbCa.c:311-320`), from `iocShutdown` before
     /// `initHookAfterStopLinks`: the `dbCaLink` worker drains and is joined.
     pub(crate) fn ca_link_shutdown(&self) {
         self.inner.link_puts.shutdown();
@@ -2451,8 +2478,9 @@ impl PvDatabase {
             return false;
         }
         // C `dbInitLink` adds a local CA link with `DBCA_CALLBACK_INIT_START`
-        // (`dbLink.c:127-129`), which `dbCaRun` waits for. Registered as the
-        // open is queued, so nothing the open does can report it first.
+        // (`dbLink.c:128-130` at `ef4829829`), which `dbCaRun` waits for.
+        // Registered as the open is queued, so nothing the open does can
+        // report it first.
         //
         // Deviation: C's `dbChannelTest` passes a local name whose filter
         // chain `dbChannelCreate` refuses, and `dbCaRun` then waits forever
@@ -3124,57 +3152,64 @@ impl PvDatabase {
         visited: &mut std::collections::HashSet<RecordName>,
         policy: ReadPolicy<'_>,
     ) -> Option<crate::server::snapshot::Snapshot> {
-        if let Some(own) = policy.own(record) {
-            return crate::server::record::record_instance::own_field_snapshot(
-                own,
-                record.rdes().meta,
-                field,
-                string_view,
-            );
-        }
-        // 1. Under a short read lock: is this field link-backed at all, and if
-        //    so what does its link field currently say. Nothing is resolved
-        //    here — resolving needs the target's lock.
-        // A field no link backs is served under that same lock.
-        let link = match policy.read(record, |inst| {
-            match inst.link_backed_metadata_field_of(field) {
-                None => std::ops::ControlFlow::Break(inst.channel_snapshot_for_field(
-                    field,
-                    string_view,
-                    LinkBacking::none(),
-                )),
-                Some(link_field) => std::ops::ControlFlow::Continue(
-                    inst.stored_link_shared(&link_field)
-                        .cloned()
-                        .map(|link| (link_field, link)),
-                ),
-            }
-        })? {
-            std::ops::ControlFlow::Continue(link) => link,
-            std::ops::ControlFlow::Break(served) => return served,
+        self.read_link_backed(record, field, visited, policy, |reader, backing| {
+            reader.snapshot(field, string_view, backing)
+        })
+    }
+
+    /// `f` on `record` with what the link backing `field`'s metadata resolved
+    /// to — the resolve a served snapshot and a `DBR_STRING` render of one
+    /// field share, so the two cannot answer from different links. The
+    /// caller's own record ([`ReadPolicy::own`]) resolves the same link.
+    pub(crate) fn read_link_backed<R>(
+        &self,
+        record: &Arc<RecordCell>,
+        field: &str,
+        visited: &mut std::collections::HashSet<RecordName>,
+        policy: ReadPolicy<'_>,
+        f: impl Fn(FieldReader<'_>, LinkBacking<'_>) -> Option<R>,
+    ) -> Option<R> {
+        let own = policy
+            .own(record)
+            .map(|own| FieldReader::Own(own, record.rdes().meta));
+        let link = match own {
+            Some(reader) => reader.link_backing(field),
+            // 1. Under a short read lock: is this field link-backed at all,
+            //    and if so what does its link field currently say. Nothing is
+            //    resolved here — resolving needs the target's lock.
+            // A field no link backs is served under that same lock.
+            None => match policy.read(record, |inst| {
+                let reader = FieldReader::Held(inst);
+                match reader.link_backing(field) {
+                    None => std::ops::ControlFlow::Break(f(reader, LinkBacking::none())),
+                    Some(link) => std::ops::ControlFlow::Continue(link),
+                }
+            })? {
+                std::ops::ControlFlow::Continue(link) => Some(link),
+                std::ops::ControlFlow::Break(served) => return served,
+            },
         };
 
         // 2. No record lock held. A link that resolves to nothing — CONSTANT,
         //    an unresolvable target, or one the visited guard refused — leaves
         //    the map empty, which serves each slot's C seed.
         let mut resolved = HashMap::new();
-        if let Some((link_field, parsed)) = link {
-            if let Some(meta) = self.link_metadata_through(&parsed, visited, policy) {
-                resolved.insert(link_field, meta);
-            }
+        if let Some((link_field, Some(parsed))) = link
+            && let Some(meta) = self.link_metadata_through(&parsed, visited, policy)
+        {
+            resolved.insert(link_field, meta);
         }
 
         // 3. Re-lock and build with what was just resolved. The borrow ends
         //    with this call, so there is nowhere to keep it.
-        policy
-            .read(record, |inst| {
-                inst.channel_snapshot_for_field(
-                    field,
-                    string_view,
-                    LinkBacking::resolved(&resolved),
-                )
-            })
-            .flatten()
+        match own {
+            Some(reader) => f(reader, LinkBacking::resolved(&resolved)),
+            None => policy
+                .read(record, |inst| {
+                    f(FieldReader::Held(inst), LinkBacking::resolved(&resolved))
+                })
+                .flatten(),
+        }
     }
 
     /// Every link-backed field's metadata for one record, resolved once with
@@ -3409,7 +3444,7 @@ impl PvDatabase {
                     instance.record.record_type(),
                     &name.to_str_lossy(),
                     &field,
-                    &text.as_str_lossy(),
+                    text.as_bytes(),
                 ) {
                     let stored = refusal.stored;
                     refused(
@@ -4698,39 +4733,13 @@ mod tests {
     /// `epicsInt16`, so `caput X.TSE -3` reaches this path.
     #[test]
     fn apply_timestamp_below_best_time_keeps_the_stale_stamp_and_errlogs() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::record::CommonFields;
-        use std::io::Write;
-        use std::sync::{Arc, Mutex};
         use std::time::Duration;
-        use tracing_subscriber::fmt::MakeWriter;
 
-        #[derive(Clone, Default)]
-        struct CaptureBuf(Arc<Mutex<Vec<u8>>>);
-        impl Write for CaptureBuf {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl<'a> MakeWriter<'a> for CaptureBuf {
-            type Writer = CaptureBuf;
-            fn make_writer(&'a self) -> Self::Writer {
-                self.clone()
-            }
-        }
-
-        let buf = CaptureBuf::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(buf.clone())
-            .with_max_level(tracing::Level::INFO)
-            .with_target(false)
-            .without_time()
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-
+        let capture = crate::runtime::log::ErrlogCapture::start();
         let stale = crate::types::WallTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         let mut common = CommonFields::default();
         common.set_tse(-3);
@@ -4742,7 +4751,7 @@ mod tests {
             common.time, stale,
             "TSE below epicsTimeEventBestTime must leave TIME alone, not stamp now"
         );
-        let logged = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
+        let logged = capture.finish().concat();
         assert!(
             logged.contains("recGblGetTimeStampSimm: epicsTimeGetEvent failed, X.TSE = -3"),
             "C errlogs the failed event lookup; captured: {logged:?}"
@@ -5839,6 +5848,9 @@ mod tests {
     // one. Green on the exec backend.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ioc_init_starts_the_ca_link_owner() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         fn table() -> String {
             let out = std::cell::RefCell::new(String::new());
             crate::runtime::taskwd::taskwd_show(1, &|line| {
@@ -5867,12 +5879,15 @@ mod tests {
         }
     }
 
-    /// C `dbCaLinkInit` waits for `dbCaTask` to start (`dbCa.c:355-357`):
+    /// C `dbCaLinkInit` waits for `dbCaTask` to start (`dbCa.c:342-344`):
     /// the `dbCaLink` owner has registered by the time `ca_link_init`
     /// returns, so its first poll is not left to land in record processing.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ca_link_init_returns_with_the_owner_registered() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let db = PvDatabase::new();
         assert!(db.ca_link_init(), "precondition: a captured reactor");
         let out = std::cell::RefCell::new(String::new());
@@ -5887,12 +5902,15 @@ mod tests {
         );
     }
 
-    /// C `dbCaShutdown` then a rebuild's `dbCaLinkInit` (`dbCa.c:324-355`):
+    /// C `dbCaShutdown` then a rebuild's `dbCaLinkInit` (`dbCa.c:311-345`):
     /// the stopped worker is gone from the watchdog table and the rebuild
     /// starts a fresh one.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_rebuild_after_ca_link_shutdown_gets_a_fresh_worker() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         fn up() -> bool {
             let up = std::cell::Cell::new(false);
             crate::runtime::taskwd::taskwd_show(1, &|line| {
@@ -5920,6 +5938,9 @@ mod tests {
     #[cfg(tokio_backend)]
     #[test]
     fn ca_link_init_starts_nothing_without_a_reactor() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let db = PvDatabase::new();
         assert!(
             !db.ca_link_init(),

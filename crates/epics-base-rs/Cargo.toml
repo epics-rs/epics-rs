@@ -9,10 +9,7 @@ repository.workspace = true
 
 [dependencies]
 async-trait = "0.1"
-clap = { version = "4", features = ["derive"] }
 thiserror = "2"
-bytes = "1"
-hostname = "0.4"
 chrono = "0.4"
 parking_lot = "0.12"
 # The record's inline subscriber list (C `mlis`): two monitors without a heap
@@ -38,6 +35,9 @@ epics-libcom-rs = { workspace = true }
 # which is how two copies of a naming rule come to disagree.
 epics-rtems-boot = { workspace = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
+# Already built here for `serde_json`. The .sav readers find each line's end
+# with it, as `str::lines` did; a per-byte search slows the whole read.
+memchr = "2"
 
 # Host-only dependencies — gated out for the embedded target (RTEMS's
 # armv7-rtems-eabihf).
@@ -47,9 +47,6 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 # line editor (`iocsh::Iocsh::run_repl_interactive`); the piped-stdin REPL
 # covers non-interactive use, and embedded-target iocsh wiring is a later
 # increment.
-#
-# `socket2` backs the async UDP net stack (`net::async_udp_v4`); the whole `net` module is gated out on `epics_embedded_target`
-# (S1 raw-libc CA driver), so its deps go host-only too.
 #
 # tokio: the hosted build uses the full runtime; the embedded build drops the
 # `net`, `signal`, and `process` features — the ones that pull `mio`,
@@ -65,7 +62,6 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 [target.'cfg(not(target_os = "rtems"))'.dependencies]
 tokio = { version = "1", features = ["full"] }
 rustyline = "18"
-socket2 = { version = "0.5", features = ["all"] }
 
 [target.'cfg(target_os = "rtems")'.dependencies]
 tokio = { version = "1", default-features = false, features = [
@@ -116,12 +112,14 @@ fact-budget = { path = "../fact-budget" }
 tempfile = "3"
 serial_test = "3"
 criterion = { version = "0.5", features = ["html_reports"] }
-# Test-only: captures the `errlog` `tracing` sink so
-# `tests/integration/stdio_device.rs` can assert the `stdio` "errlog" stream
-# actually printed the record's VAL.
+# Test-only: `server::db_loader::substitution`'s tests capture its `tracing`
+# warnings through a `fmt` subscriber.
 tracing-subscriber = "0.3"
 # Dev-only and path-only: the counting allocator of the `alloc` binary.
 alloc-count = { path = "../alloc-count" }
+# Dev-only, path-only: the re-run that gives a test of process-wide state a
+# process of its own, under `cargo test` as under nextest.
+own-process = { path = "../own-process" }
 
 [features]
 # Test-only: enables the `client_server` integration test, whose

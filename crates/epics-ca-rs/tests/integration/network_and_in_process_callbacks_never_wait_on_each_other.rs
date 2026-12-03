@@ -22,7 +22,6 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::{DBR_DOUBLE, EpicsValue};
 use epics_ca_rs::calink::install_calink_resolver;
 use epics_ca_rs::server::blocking::BlockingCaServer;
-use serial_test::serial;
 
 const UPSTREAM_DB: &str = "record(ao, \"NETIND:AO\") { field(VAL, \"0\") }\n";
 const DOWN_DB: &str = r#"
@@ -96,22 +95,17 @@ impl Iocs {
         .expect("a plain test thread may block")
         .expect("iocInit");
         let server = Arc::new(
-            BlockingCaServer::bind(
-                "127.0.0.1:0",
-                upstream.clone(),
-                epics_base_rs::server::access_security::new_acf_cell(None),
-            )
-            .expect("bind on an ephemeral loopback port"),
+            BlockingCaServer::bind("127.0.0.1:0", upstream.clone())
+                .expect("bind on an ephemeral loopback port"),
         );
         let port = server.local_addr().expect("local_addr").port();
         let srv = server.clone();
-        let accept = thread::spawn(move || srv.serve());
-        // SAFETY: `#[serial(epics_env)]` keeps the tests apart; the client
-        // reads these when the resolver first builds it.
+        let accept = thread::spawn(move || srv.serve().expect("the accept loop starts"));
+        // SAFETY: the process reads its environment only through `std::env`.
         unsafe {
-            std::env::set_var("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{port}"));
-            std::env::set_var("EPICS_CA_ADDR_LIST", "");
-            std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
+            own_process::set_in_own_process("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{port}"));
+            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
+            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
         }
         let held = gate.clone();
         let (downstream, _) = block_on_sync(
@@ -183,7 +177,7 @@ fn on_a_blocking_thread(body: impl FnOnce() + Send + 'static) {
         .build()
         .expect("build runtime");
     if let Err(e) = rt.block_on(rt.spawn_blocking(body)) {
-        std::panic::resume_unwind(e.into_panic());
+        epics_base_rs::runtime::background::facility::resume(e.into_panic());
     }
 }
 
@@ -215,7 +209,11 @@ fn monitor(
         DBR_DOUBLE,
         1,
         MASK,
-        Box::new(move |s| value(s.value.to_f64().unwrap())),
+        Box::new(move |event: epics_base_rs::error::CaResult<_>| {
+            if let Ok(s) = event {
+                value(s.value.to_f64().unwrap())
+            }
+        }),
     ))
     .expect("a plain test thread may block")
     .expect("subscribe")
@@ -225,8 +223,10 @@ fn monitor(
 /// with `A` monitored by the context, a value of `NETIND:AO` reaches the
 /// context's network monitor.
 #[test]
-#[serial(epics_env)]
 fn a_network_value_lands_while_an_in_process_put_is_held() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     on_a_blocking_thread(network_value_while_in_process_put_held);
 }
 
@@ -270,8 +270,10 @@ fn network_value_while_in_process_put_held() {
 /// While the context's network monitor callback is held, a value posted on
 /// `B` reaches the context's in-process monitor of `B`.
 #[test]
-#[serial(epics_env)]
 fn an_in_process_value_lands_while_a_network_callback_is_held() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     on_a_blocking_thread(in_process_value_while_network_callback_held);
 }
 

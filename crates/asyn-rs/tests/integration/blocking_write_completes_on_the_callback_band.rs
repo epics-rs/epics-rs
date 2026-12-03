@@ -83,6 +83,11 @@ async fn put(db: &PvDatabase, prio: i16, value: f64) {
 
 #[epics_macros_rs::epics_test]
 async fn a_blocking_write_completes_once_on_the_record_s_band() {
+    // The thread census is the process's, and a spawned thread is what it
+    // must catch whoever owns it; the other tests of this binary spawn theirs.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     const PORT: &str = "BLKBAND";
     let writes: Threads = Arc::default();
     let passes: Threads = Arc::default();

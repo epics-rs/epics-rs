@@ -44,6 +44,9 @@ fn status(db: &PvDatabase, pv: &str) -> i16 {
 
 #[epics_macros_rs::epics_test]
 async fn an_input_put_leaves_a_connected_input_status() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .register_record_type("ao", || Box::new(AoRecord::default()))
         .register_record_type("scalcout", || Box::new(ScalcoutRecord::default()))

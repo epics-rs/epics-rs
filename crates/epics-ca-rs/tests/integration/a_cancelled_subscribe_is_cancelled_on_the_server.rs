@@ -16,17 +16,15 @@ use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::records::ao::AoRecord;
 use epics_ca_rs::client::CaClient;
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
 const PV: &str = "GONE:X";
 
-/// SAFETY: the test is `#[serial]` and sets the env before `CaClient::new`
-/// snapshots it.
+/// SAFETY: the process reads its environment only through `std::env`.
 fn point_client_at(port: u16) {
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 }
 
@@ -38,8 +36,10 @@ fn monitors_on_val(db: &PvDatabase) -> usize {
 }
 
 #[tokio::test]
-#[serial]
 async fn a_cancelled_subscribe_is_cancelled_on_the_server() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .record(PV, AoRecord::new(1.0))

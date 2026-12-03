@@ -38,6 +38,10 @@ impl DeviceSupport for ProbeDevice {
 
 #[epics_base_rs::epics_test]
 async fn an_out_put_keeps_the_row_0_device_of_an_empty_dtyp() {
+    // Row 0 is the first motor device the process registers.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let made = Arc::new(AtomicUsize::new(0));
     let counted = made.clone();
     let (name, factory) = motor_rs::motor_record_factory();

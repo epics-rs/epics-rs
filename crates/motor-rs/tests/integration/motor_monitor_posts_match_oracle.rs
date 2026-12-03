@@ -405,13 +405,7 @@ impl MotorFixture {
     /// wakes.
     async fn expire_delay(&mut self) {
         let fired = || self.state.lock().unwrap().expired_delay_id.is_some();
-        for _ in 0..500 {
-            if fired() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(fired(), "no delay armed");
+        assert!(crate::common::wait_until(fired).await, "no delay armed");
         self.db
             .process_record_readback("M1", &mut ProcStack::new())
             .await
@@ -694,7 +688,7 @@ async fn a_soft_limit_alarm_posts_the_monitor_list_to_its_tail_as_the_oracle_doe
 /// The same alarm on a put that finds STUP still BUSY: C fires no implicit
 /// GET_INFO (motorRecord.cc:2546), nothing below the short circuit is marked,
 /// and the alarm move posts the five fields above it, to their last entry
-/// MSTA, and stops (:3550-3551). motorSim answers GET_INFO before the next put
+/// MSTA, and stops (:3552-3553). motorSim answers GET_INFO before the next put
 /// reaches the IOC, so the fixture's unanswered status stands in for the
 /// window the oracle cannot hold open.
 #[tokio::test]

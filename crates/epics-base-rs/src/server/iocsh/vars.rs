@@ -451,6 +451,9 @@ mod tests {
     /// the next `dbLoadTemplate` accepts 200 pattern names.
     #[test]
     fn var_reads_and_writes_db_template_max_vars() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::db_loader::{db_template_max_vars, set_db_template_max_vars};
 
         let ctx = make_ctx();
@@ -479,6 +482,9 @@ mod tests {
     /// reading (`iocsh.cpp:1388-1471`).
     #[test]
     fn var_reads_and_writes_as_check_client_ip() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ctx = make_ctx();
         let mut reg = CommandRegistry::new();
         super::super::commands::register_builtins(&mut reg);
@@ -552,11 +558,10 @@ mod tests {
     /// than a fixed list, so a knob added later is covered without
     /// touching the test.
     #[test]
-    // The walk writes every knob, `scanParallelThreadsDefault` included,
-    // and the `scanParallelThreads` tests read that one's declared
-    // default — so they take turns.
-    #[serial_test::serial(scan_parallel)]
     fn every_registered_variable_round_trips_a_write() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ctx = make_ctx();
         let mut reg = CommandRegistry::new();
         super::super::commands::register_builtins(&mut reg);
@@ -629,6 +634,9 @@ mod tests {
     /// negative arm of `callbackParallelThreads` reads.
     #[test]
     fn the_callback_default_is_the_cpu_count_and_is_settable() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::runtime::background::callback_executor as cb;
         let ctx = make_ctx();
         let cpus = cb::cpu_count();
@@ -665,8 +673,10 @@ mod tests {
     /// `scanParallelThreads(0)`; also an iocsh variable"
     /// (`dbScan.h:149-150`).
     #[test]
-    #[serial_test::serial(scan_parallel)]
     fn var_scan_parallel_threads_default_is_what_the_command_resolves_zero_to() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::scan;
         let ctx = make_ctx();
         let restore = scan::parallel_threads_default();
@@ -721,6 +731,9 @@ mod tests {
     /// knob written after a record was created still reaches it.
     #[test]
     fn a_var_write_moves_what_an_existing_record_serves() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::record::Record;
         let ctx = make_ctx();
         let rec = crate::server::records::bo::BoRecord::new(0);
@@ -755,6 +768,9 @@ mod tests {
     /// and `0x10` prints `16`.
     #[test]
     fn an_unparsable_double_leaves_the_knob_alone() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ctx = make_ctx();
         for token in ["nope", "1.0 ", ""] {
             assert_eq!(run_var(&ctx, &["seqDLYlimit", token]).unwrap(), "");
@@ -787,6 +803,9 @@ mod tests {
     /// `int`, and only an `endp` at the end accepted.
     #[test]
     fn an_int_var_takes_c_strtol_into_an_int() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::db_loader::{db_template_max_vars, set_db_template_max_vars};
         use crate::types::c_parse::long_to_int;
 

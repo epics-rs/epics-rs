@@ -45,6 +45,9 @@ fn alarm(db: &PvDatabase, rec: &str) -> (AlarmSeverity, String) {
 
 #[epics_macros_rs::epics_test]
 async fn val_in_expr_is_the_value_put() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     dbpf(&db, "LV:EXPR", 5.0).await;
     process(&db, "LV:RB1").await;
@@ -56,6 +59,9 @@ async fn val_in_expr_is_the_value_put() {
 
 #[epics_macros_rs::epics_test]
 async fn val_in_major_is_the_value_put() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     dbpf(&db, "LV:MAJ", 5.0).await;
     assert_eq!(
@@ -69,6 +75,9 @@ async fn val_in_major_is_the_value_put() {
 /// `expr` 'VAL+1' on 5 is 6, and `major` sees the 6.
 #[epics_macros_rs::epics_test]
 async fn val_in_major_is_the_expr_result() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     dbpf(&db, "LV:POST", 5.0).await;
     assert_eq!(
@@ -81,6 +90,9 @@ async fn val_in_major_is_the_expr_result() {
 
 #[epics_macros_rs::epics_test]
 async fn val_in_a_read_is_the_last_result() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     for want in [1.0, 2.0, 3.0] {
         process(&db, "LV:READ").await;

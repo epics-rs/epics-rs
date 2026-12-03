@@ -75,8 +75,7 @@ async fn sync_udf_mbbo_keeps_epoch_time() {
     );
 }
 
-/// Same for mbboDirect: bit-derived VAL, but it shares the `goto CONTINUE`
-/// timestamp-skip while undefined.
+/// Same for mbboDirect, which has the same `goto CONTINUE`.
 #[epics_macros_rs::epics_test]
 async fn sync_udf_mbbo_direct_keeps_epoch_time() {
     let db = PvDatabase::new();

@@ -126,7 +126,7 @@ async fn r15_65_a_failed_push_does_not_retro_trigger_the_ivov_arm() {
     assert_eq!(
         db.get_record("DF").unwrap().read().common.sevr,
         AlarmSeverity::Invalid,
-        "precondition: the failed OUTA put alarms the record (dbLink.c:444-446)"
+        "precondition: the failed OUTA put alarms the record (dbLink.c:442-444)"
     );
     assert_eq!(
         db.get_pv("DF").unwrap(),

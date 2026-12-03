@@ -4,7 +4,6 @@
 //! the port's announcements reach `Inner::exception_handler` through the
 //! guard [`DeviceUser::exception_callback_add`] returns.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once, OnceLock, Weak};
 use std::time::Duration;
 
@@ -19,13 +18,14 @@ use asyn_rs::port::QueuePriority;
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::request::{CellBody, OctetReadOp, PortCalls, RequestCell, RequestOp, Unrun};
 use asyn_rs::user::AsynUser;
-use epics_base_rs::runtime::task::{CallbackPriority, spawn_background_after};
-use epics_base_rs::runtime::time::thread_sleep_quantum;
+use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
+use epics_base_rs::runtime::task::{CallbackPriority, background_arm, start_cell_background};
+use epics_base_rs::runtime::time::{duration_from_secs, thread_sleep_quantum};
 use epics_libcom_rs::cfmt::CFloat;
 use parking_lot::Mutex;
 
 use crate::buffer::StreamBuffer;
-use crate::bus::{self, Client, ReadInput, StreamBusInterface, StreamIoStatus};
+use crate::bus::{self, Client, ReadInput, Released, StreamBusInterface, StreamIoStatus};
 use crate::error::stream_error;
 use crate::{cmsg, debug, debug2};
 
@@ -179,17 +179,32 @@ struct Inner {
     /// `intrPvtOctet`: the input interrupt registered by
     /// [`Inner::supports_async_read`], canceled when dropped.
     octet: Mutex<Option<SyncCallbackSubscription>>,
-    /// The `timer`: a start or a cancel moves it on, and a sleeping timer
-    /// task expires only if it still finds the value it was started with.
-    timer: AtomicU64,
+    /// The `timer`, made with the interface: a start restarts it.
+    timer: Arc<CallbackCell<TimerExpiry>>,
+    /// What the `timer`'s fire hands [`Client::timer_expired`].
+    expiry: bus::Expiry,
 }
 
 /// The [`StreamBusInterface`] [`get_bus_interface`] hands out.
 pub struct AsynDriverInterface(Arc<Inner>);
 
+/// `expire(currentTime)` (AsynDriverInterface.cc:1343-1347): the timer's
+/// expiry, run by the client under the lock [`Inner::cancel_timer`] takes.
+struct TimerExpiry(Weak<Inner>);
+
+impl CallbackBody for TimerExpiry {
+    fn run(&self) {
+        if let Some(me) = self.0.upgrade()
+            && let Some(client) = me.client()
+        {
+            client.timer_expired(&me.expiry);
+        }
+    }
+}
+
 impl Inner {
     /// `AsynDriverInterface(Client*)`
-    fn new(client: Weak<dyn Client>, client_name: String, name: String) -> Self {
+    fn new(me: &Weak<Self>, client: Weak<dyn Client>, client_name: String, name: String) -> Self {
         debug!(format!("AsynDriverInterface({client_name})\n"));
         debug!(format!(
             "AsynDriverInterface({client_name}) createAsynUser\n"
@@ -226,7 +241,18 @@ impl Inner {
             }),
             events: Mutex::new(None),
             octet: Mutex::new(None),
-            timer: AtomicU64::new(0),
+            timer: CallbackCell::new(TimerExpiry(me.clone())),
+            expiry: bus::Expiry::new({
+                let me = me.clone();
+                // unless a start or a cancel came after the fire
+                move || {
+                    if let Some(me) = me.upgrade()
+                        && me.timer.take_due_unless_restarted()
+                    {
+                        me.timer_expired();
+                    }
+                }
+            }),
         }
     }
 
@@ -458,7 +484,7 @@ impl Inner {
         ));
         if !self.state.lock().connected {
             let status = port
-                .call(&RequestOp::Connect, self.user_on_port())
+                .call(&mut RequestOp::Connect, self.user_on_port())
                 .map(|_| ());
             self.report_asyn_status(&status, "connectToAsynPort");
             if status.is_err() {
@@ -523,7 +549,7 @@ impl Inner {
         ));
         let mut status = StreamIoStatus::StreamIoSuccess;
         if connected {
-            match port.call(&RequestOp::Disconnect, self.user_on_port()) {
+            match port.call(&mut RequestOp::Disconnect, self.user_on_port()) {
                 // C's message names connectRequest.
                 Err(e) => {
                     stream_error(&cmsg!(
@@ -548,7 +574,8 @@ impl Inner {
             "AsynDriverInterface::finish({}) start\n",
             self.client_name
         ));
-        self.cancel_timer();
+        // the client finishes holding what it holds for `cancel_timer`
+        self.timer.cancel();
         self.state.lock().io_action = IoAction::None;
         debug!(format!(
             "AsynDriverInterface::finish({}) done\n",
@@ -646,7 +673,7 @@ impl Inner {
                 "AsynDriverInterface::writeHandler({}): flushing old input\n",
                 self.client_name
             ));
-            let _ = port.call(&RequestOp::Flush, self.user_timed(Duration::ZERO));
+            let _ = port.call(&mut RequestOp::Flush, self.user_timed(Duration::ZERO));
         }
 
         // has stream already added a terminator or should asyn do so?
@@ -659,18 +686,18 @@ impl Inner {
             // stream has already added eos, don't do it again in asyn. C keeps
             // no old terminator when getOutputEos fails; asyn-rs's cannot.
             old_eos = port
-                .call(&RequestOp::GetOutputEos, self.user_timed(write_timeout))
+                .call(&mut RequestOp::GetOutputEos, self.user_timed(write_timeout))
                 .ok()
                 .map(|r| r.data.unwrap_or_default());
             let _ = port.call(
-                &RequestOp::SetOutputEos { eos: Vec::new() },
+                &mut RequestOp::SetOutputEos { eos: Vec::new() },
                 self.user_timed(write_timeout),
             );
         }
         let mut write_try = 0;
         let (status, written, message) = loop {
             let (status, written, message) = match port.call(
-                &RequestOp::OctetWrite {
+                &mut RequestOp::OctetWrite {
                     data: output.clone(),
                 },
                 self.user_timed(write_timeout),
@@ -706,7 +733,7 @@ impl Inner {
         if let Some(eos) = old_eos {
             // restore asyn terminator
             let _ = port.call(
-                &RequestOp::SetOutputEos { eos },
+                &mut RequestOp::SetOutputEos { eos },
                 self.user_timed(write_timeout),
             );
         }
@@ -797,29 +824,22 @@ impl Inner {
     /// and half a sleep quantum, unless started again or canceled first.
     /// C's timer queue thread runs at `epicsThreadPriorityMin + 10`
     /// (epicsTimer.h:84), below every callback band but the lowest.
-    fn start_timer(self: &Arc<Self>, timeout: f64) {
-        let started = self.timer.fetch_add(1, Ordering::AcqRel) + 1;
-        let me = Arc::downgrade(self);
-        let delay = Duration::from_secs_f64(timeout + thread_sleep_quantum() * 0.5);
-        drop(spawn_background_after(
-            CallbackPriority::Low,
-            delay,
-            async move {
-                if let Some(me) = me.upgrade()
-                    && me
-                        .timer
-                        .compare_exchange(started, started + 1, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                {
-                    me.timer_expired();
-                }
-            },
-        ));
+    ///
+    /// An interface no `iocBuild` ran for arms bands still in `cbInit`, or
+    /// the expiry would be refused.
+    fn start_timer(&self, timeout: f64) {
+        let delay = duration_from_secs(timeout + thread_sleep_quantum() * 0.5);
+        background_arm();
+        start_cell_background(CallbackPriority::Low, delay, &self.timer);
     }
 
-    /// `cancelTimer()`
+    /// `cancelTimer()`: held by the client, so an expiry it runs has ended
+    /// or finds the cancel.
     fn cancel_timer(&self) {
-        self.timer.fetch_add(1, Ordering::AcqRel);
+        match self.client() {
+            Some(client) => client.hold(&mut || self.timer.cancel()),
+            None => self.timer.cancel(),
+        }
     }
 
     /// `readRequest(replyTimeout_ms, readTimeout_ms, expectedLength, async)`:
@@ -907,13 +927,13 @@ impl Inner {
         let mut oldeos = None;
         // streameos == None means: don't change eos
         if streameos.is_some()
-            && let Ok(old) = port.call(&RequestOp::GetInputEos, self.user_on_port())
+            && let Ok(old) = port.call(&mut RequestOp::GetInputEos, self.user_on_port())
         {
             let old = old.data.unwrap_or_default();
             // device (e.g. GPIB) might not accept full eos length
             while deveos != old.as_slice() {
                 match port.call(
-                    &RequestOp::SetInputEos {
+                    &mut RequestOp::SetInputEos {
                         eos: deveos.to_vec(),
                     },
                     self.user_on_port(),
@@ -986,7 +1006,7 @@ impl Inner {
                 OctetReadOp::Read {
                     buf_size: bytes_to_read,
                 },
-                self.user_timed(Duration::from_secs_f64(timeout)),
+                self.user_timed(duration_from_secs(timeout)),
             );
             let mut taken_back = read.taken_back();
             let mut eom_reason = read.eom();
@@ -1228,7 +1248,7 @@ impl Inner {
             && deveos != oldeos.as_slice()
         {
             let _ = port.call(
-                &RequestOp::SetInputEos {
+                &mut RequestOp::SetInputEos {
                     eos: oldeos.clone(),
                 },
                 self.user_on_port(),
@@ -1687,7 +1707,7 @@ pub fn get_bus_interface(
     } else {
         portname.to_string()
     };
-    let interface = Arc::new(Inner::new(client, client_name, name));
+    let interface = Arc::new_cyclic(|me| Inner::new(me, client, client_name, name));
     if interface.connect_to_bus(portname, addr) {
         debug!(format!(
             "AsynDriverInterface::getBusInterface({portname}, {addr}): new interface allocated\n"
@@ -1704,8 +1724,10 @@ impl Drop for AsynDriverInterface {
     /// neither callback.
     fn drop(&mut self) {
         self.0.cancel_timer();
-        self.0.events.lock().take();
-        self.0.octet.lock().take();
+        // Dropped with neither lock held: each drop waits out a running callback.
+        let events = self.0.events.lock().take();
+        let octet = self.0.octet.lock().take();
+        drop((events, octet));
         if let Some(bound) = self.0.bound.get() {
             bound.cell.cancel();
         }
@@ -1717,12 +1739,23 @@ impl StreamBusInterface for AsynDriverInterface {
     /// its destructor up to cancelRequest (AsynDriverInterface.cc:285-305),
     /// and the exception callback C's disconnect refuses to drop
     /// (asynManager.c:1382-1385), so nothing of the port reaches a client
-    /// that keeps the interface until it has let its record go.
-    fn release(&self) {
-        self.0.cancel_timer();
-        self.0.events.lock().take();
-        self.0.octet.lock().take();
-        self.0.exception.lock().take();
+    /// that keeps the interface until it has let its record go. Each
+    /// callback ends here; the waits for those in progress go back to the
+    /// client, which holds the core and maybe the record they wait for.
+    fn release(&self) -> Released {
+        // the client releases holding what it holds for `cancel_timer`
+        self.0.timer.cancel();
+        let events = self.0.events.lock().take();
+        let octet = self.0.octet.lock().take();
+        let exception = self.0.exception.lock().take();
+        let mut released = Released::default();
+        for callback in [events, octet].into_iter().flatten() {
+            released.keep(callback.end());
+        }
+        if let Some(exception) = exception {
+            released.keep(exception.end());
+        }
+        released
     }
     fn lock_request(&self, lock_timeout_ms: u64) -> bool {
         self.0.lock_request(lock_timeout_ms)
@@ -1834,4 +1867,172 @@ pub fn iocsh_commands() -> Vec<epics_base_rs::server::iocsh::registry::CommandDe
             Ok(CommandOutcome::Continue)
         },
     )]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    /// A record that hears only its events.
+    struct Events(Mutex<mpsc::Sender<StreamIoStatus>>);
+
+    impl Client for Events {
+        fn lock_callback(&self, _: StreamIoStatus) {}
+        fn event_callback(&self, status: StreamIoStatus) {
+            let _ = self.0.lock().send(status);
+        }
+        fn interrupt_accept(&self) -> bool {
+            true
+        }
+        fn get_in_terminator(&self) -> Option<Vec<u8>> {
+            None
+        }
+        fn get_out_terminator(&self) -> Option<Vec<u8>> {
+            None
+        }
+        fn name(&self) -> String {
+            "rec".into()
+        }
+    }
+
+    /// startTimer restarts the interface's one timer (timer.cpp:65-126): a
+    /// restarted event timeout leaves none of the starts it replaced
+    /// pending, and the last one expires.
+    #[test]
+    fn a_restarted_timer_keeps_one_pending_expiry() {
+        let (tx, events) = mpsc::channel();
+        let client: Arc<dyn Client> = Arc::new(Events(Mutex::new(tx)));
+        let inner =
+            Arc::new_cyclic(|me| Inner::new(me, Arc::downgrade(&client), "rec".into(), "P".into()));
+        assert!(inner.accept_event(1, 1_000_000));
+        let held = Arc::weak_count(&inner);
+        for _ in 0..1000 {
+            assert!(inner.accept_event(1, 1_000_000));
+        }
+        assert_eq!(
+            Arc::weak_count(&inner),
+            held,
+            "a superseded start is still pending"
+        );
+        assert!(inner.accept_event(1, 1));
+        assert_eq!(
+            events.recv_timeout(fact_budget::FACT_BUDGET),
+            Ok(StreamIoStatus::StreamIoTimeout)
+        );
+    }
+
+    /// Boundary: a start after the fire and before the run it requested.
+    /// That expiry was the replaced wait's, so it never times out the new one.
+    #[test]
+    fn a_start_after_the_fire_revokes_its_expiry() {
+        use epics_base_rs::runtime::task::spawn_background;
+        let budget = fact_budget::FACT_BUDGET;
+        let (tx, events) = mpsc::channel();
+        let client: Arc<dyn Client> = Arc::new(Events(Mutex::new(tx)));
+        let inner =
+            Arc::new_cyclic(|me| Inner::new(me, Arc::downgrade(&client), "rec".into(), "P".into()));
+        background_arm();
+        let (started_tx, started) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        drop(spawn_background(CallbackPriority::Low, async move {
+            started_tx.send(()).unwrap();
+            let _ = held.recv();
+        }));
+        started.recv_timeout(budget).unwrap();
+        assert!(inner.accept_event(1, 1));
+        let fired_by = epics_libcom_rs::runtime::time::deadline_from_now(budget);
+        while !inner.timer.is_queued() {
+            assert!(
+                std::time::Instant::now() < fired_by,
+                "the timer never fired"
+            );
+            std::thread::yield_now();
+        }
+        assert!(inner.accept_event(1, 1_000_000));
+        let (ran_tx, ran) = mpsc::channel();
+        drop(spawn_background(CallbackPriority::Low, async move {
+            ran_tx.send(()).unwrap();
+        }));
+        release.send(()).unwrap();
+        ran.recv_timeout(budget).unwrap();
+        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    /// A record whose event callback holds the expiry until let go, its
+    /// entries ordered by one lock as the core's are.
+    struct HeldEvents {
+        core: parking_lot::ReentrantMutex<()>,
+        entered: Mutex<mpsc::Sender<()>>,
+        gate: Mutex<mpsc::Receiver<()>>,
+        running: std::sync::atomic::AtomicBool,
+    }
+
+    impl Client for HeldEvents {
+        fn timer_expired(&self, expire: &bus::Expiry) {
+            let _core = self.core.lock();
+            expire.run();
+        }
+        fn hold(&self, f: &mut dyn FnMut()) {
+            let _core = self.core.lock();
+            f();
+        }
+        fn lock_callback(&self, _: StreamIoStatus) {}
+        fn event_callback(&self, _: StreamIoStatus) {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.running.store(true, SeqCst);
+            let _ = self.entered.lock().send(());
+            let _ = self.gate.lock().recv();
+            self.running.store(false, SeqCst);
+        }
+        fn interrupt_accept(&self) -> bool {
+            true
+        }
+        fn get_in_terminator(&self) -> Option<Vec<u8>> {
+            None
+        }
+        fn get_out_terminator(&self) -> Option<Vec<u8>> {
+            None
+        }
+        fn name(&self) -> String {
+            "rec".into()
+        }
+    }
+
+    /// cancelTimer from another thread returns only once an expiry already
+    /// running has (timer.cpp:154-167), so the expiry never acts after it.
+    #[test]
+    fn a_cancel_waits_for_the_expiry_in_progress() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let budget = fact_budget::FACT_BUDGET;
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let held = Arc::new(HeldEvents {
+            core: Default::default(),
+            entered: Mutex::new(entered_tx),
+            gate: Mutex::new(gate),
+            running: Default::default(),
+        });
+        let client: Arc<dyn Client> = held.clone();
+        let inner =
+            Arc::new_cyclic(|me| Inner::new(me, Arc::downgrade(&client), "rec".into(), "P".into()));
+        assert!(inner.accept_event(1, 1));
+        entered.recv_timeout(budget).unwrap();
+        let (returned_tx, returned) = mpsc::channel();
+        let canceller = {
+            let inner = inner.clone();
+            let held = held.clone();
+            std::thread::spawn(move || {
+                inner.cancel_timer();
+                returned_tx.send(held.running.load(SeqCst)).unwrap();
+            })
+        };
+        // absence-window: a cancel that does not wait returns at once.
+        let early = returned.recv_timeout(Duration::from_millis(200));
+        release.send(()).unwrap();
+        let running = early.or_else(|_| returned.recv_timeout(budget)).unwrap();
+        canceller.join().unwrap();
+        assert!(!running, "cancel_timer returned while the expiry still ran");
+    }
 }

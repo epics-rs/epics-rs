@@ -102,7 +102,14 @@ async fn every_list_gets_a_dated_backup_from_its_pvs() {
         );
         let contents = read_save_file(&files[0]).await.unwrap().unwrap();
         assert_eq!(contents.entries[0].pv_name, "TEMP");
-        assert_eq!(contents.entries[0].value.parse::<f64>().unwrap(), 7.0);
+        assert_eq!(
+            contents.entries[0]
+                .value
+                .as_str_lossy()
+                .parse::<f64>()
+                .unwrap(),
+            7.0
+        );
     }
     assert!(!dir.path().join("a.sav").exists(), "no save ran");
 }
@@ -129,7 +136,14 @@ async fn a_dated_backup_writes_the_last_fetch() {
     let files = dated(dir.path(), "a");
     assert_eq!(files.len(), 1, "{files:?}");
     let contents = read_save_file(&files[0]).await.unwrap().unwrap();
-    assert_eq!(contents.entries[0].value.parse::<f64>().unwrap(), 7.0);
+    assert_eq!(
+        contents.entries[0]
+            .value
+            .as_str_lossy()
+            .parse::<f64>()
+            .unwrap(),
+        7.0
+    );
 }
 
 /// :2253-2258.

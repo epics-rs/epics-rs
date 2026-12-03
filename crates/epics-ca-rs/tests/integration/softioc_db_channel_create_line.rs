@@ -21,7 +21,7 @@
 #![cfg(feature = "client-core")]
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -64,7 +64,7 @@ impl Ioc {
         // is on stderr and the dbpf echo on stdout, and `errlogVprintf`
         // flushes the iocsh thread's line before returning (`errlog.c:186`).
         let (out, out_w) = std::io::pipe().expect("pipe");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+        let mut child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
             .arg("-d")
             .arg(&path)
             .env("EPICS_CA_SERVER_PORT", port.to_string())
@@ -177,13 +177,15 @@ fn filter_lines(heard: &[String]) -> usize {
 
 #[test]
 fn ca_create_with_an_unknown_filter_prints_the_line_once() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let heard = named_port::on_a_named_port(|port| {
         let ioc = Ioc::start("record(ai, \"Y\") { field(VAL, \"2\") }\n", port)?;
-        // SAFETY: under nextest, the repo's runner, each test runs in its own
-        // process, and this is before `CaClient::new` snapshots it.
+        // SAFETY: the process reads its environment only through `std::env`.
         unsafe {
-            std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-            std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
+            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
         }
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -205,7 +207,7 @@ fn ca_create_with_an_unknown_filter_prints_the_line_once() {
     assert_eq!(filter_lines(&heard), 1, "heard:\n{heard:#?}");
 }
 
-/// The second line is the CA link's (`dbLink.c:128-130`): the dbCa thread
+/// The second line is the CA link's (`dbLink.c:183`): the dbCa thread
 /// prints it on its own clock, either side of the echo, in C as here.
 #[test]
 fn a_link_put_with_an_unknown_filter_prints_the_line_before_its_echo() {

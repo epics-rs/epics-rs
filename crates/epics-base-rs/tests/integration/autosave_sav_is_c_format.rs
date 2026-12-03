@@ -17,6 +17,9 @@ record(waveform, "C") { field(FTVL, "CHAR") field(NELM, "20") }
 
 #[epics_macros_rs::epics_test]
 async fn an_st_cmd_ioc_writes_the_c_save_file() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     std::fs::create_dir_all(d.join("req")).unwrap();
@@ -85,6 +88,9 @@ async fn an_st_cmd_ioc_writes_the_c_save_file() {
 /// `write_it` writes each of its channels; the C oracle IOC's file.
 #[epics_macros_rs::epics_test]
 async fn a_pv_listed_twice_is_saved_twice() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     std::fs::write(

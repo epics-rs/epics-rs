@@ -1,7 +1,7 @@
 //! A record whose read routine calls `dbGetLink` on a hardware INP — a C
 //! record type with a `VME_IO` dset loads one — gets `S_db_noLSET` from
 //! `dbTryGetLink`, and `dbGetLink` returns -1 for it without `setLinkAlarm`
-//! (`dbLink.c:335-336`). Any other failed read is LINK/INVALID. Both read
+//! (`dbLink.c:334-335`). Any other failed read is LINK/INVALID. Both read
 //! shapes: a `ReadDbLink` action and the multi-input fetch.
 
 use std::sync::Arc;

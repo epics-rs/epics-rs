@@ -97,8 +97,8 @@ impl RegressionIoc {
         // io_intr_scan_independent drives the record on every readback even
         // though SCAN=Passive, which is exactly the v0.20.0 path under test.
         // Limits in steps: the db's ±100 at MRES 0.01.
-        let motor: Arc<Mutex<dyn AsynMotor>> =
-            Arc::new(Mutex::new(SimMotor::new().with_limits(-10_000.0, 10_000.0)));
+        let sim = Arc::new(Mutex::new(SimMotor::new().with_limits(-10_000.0, 10_000.0)));
+        let motor: Arc<Mutex<dyn AsynMotor>> = sim.clone();
         let AxisSetup {
             axis,
             poll_loop,
@@ -119,6 +119,7 @@ impl RegressionIoc {
         )?;
         motor_rs::devices::register_axis(axis)?;
         tokio::spawn(poll_loop.start());
+        SimMotor::start_task(&sim, &poll_cmd_tx);
         let (motor_type, motor_record_factory) = motor_rs::motor_record_factory();
 
         // dbCa, which every C IOC links, and pvxs's `lsetPVX`.
@@ -148,15 +149,7 @@ impl RegressionIoc {
         // CA server on a kernel-assigned port: `from_parts` binds the
         // sockets and reports the port it got, so nothing can take the
         // number in between.
-        let ca_server = CaServer::from_parts(
-            db.clone(),
-            0,
-            None,
-            epics_base_rs::server::access_security::new_acf_cell(None),
-            None,
-            None,
-        )
-        .await?;
+        let ca_server = CaServer::from_parts(db.clone(), 0, None, None, None).await?;
         let ca_port = ca_server.udp_port();
         let _ca_task = tokio::spawn(async move { ca_server.run().await });
 

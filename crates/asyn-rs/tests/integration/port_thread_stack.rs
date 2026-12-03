@@ -51,8 +51,12 @@ fn current_stack_bytes() -> usize {
 
 #[test]
 fn the_port_thread_takes_register_port_s_stack_size() {
-    // Every port stays up until the end: glibc hands a new thread a cached
-    // stack up to 4x the request, so a freed 1 MiB one would serve 500000.
+    // glibc hands a new thread a cached stack up to 4x the request, so a
+    // freed 1 MiB one would serve 500000: no other test may free one, and
+    // every port stays up until the end.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut live = Vec::new();
     for (raw, asked) in [
         (0, StackSizeClass::Medium.bytes()),
@@ -99,6 +103,10 @@ fn the_port_thread_takes_register_port_s_stack_size() {
 /// request runs on its caller there, so the probe is submitted.
 #[test]
 fn a_synchronous_port_s_stack_size_is_not_read() {
+    // glibc may serve the 1 MiB request from another test's freed 2 MiB stack.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let stack = Arc::new(AtomicUsize::new(0));
     let device = Device {
         base: PortDriverBase::new(

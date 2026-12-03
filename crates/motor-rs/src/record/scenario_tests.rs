@@ -17,6 +17,18 @@ fn polled(motor: &mut (impl AsynMotor + ?Sized), user: &AsynUser) -> MotorStatus
     status
 }
 
+/// Whether `fact` holds within `FACT_BUDGET`, so only a hang fails the wait.
+fn wait_until(mut fact: impl FnMut() -> bool) -> bool {
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while !fact() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
 /// `make_record`'s motor resolution, EGU per step.
 const MRES: f64 = 0.001;
 
@@ -92,7 +104,6 @@ fn absolute_move_reaches_target_and_sets_dmov() {
 
     // Verify move started
     assert!(rec.stat.dmov == 0);
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
     assert!(rec.stat.mip.contains(MipFlags::MOVE));
     assert_eq!(motion(&effects).len(), 1);
     assert!(matches!(
@@ -106,7 +117,6 @@ fn absolute_move_reaches_target_and_sets_dmov() {
 
     // Verify completion
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert_eq!(rec.stat.mip, MipFlags::empty());
     assert!((rec.pos.rbv - 50.0).abs() < 1e-6);
     assert!((rec.pos.drbv - 50.0).abs() < 1e-6);
@@ -175,7 +185,7 @@ fn backlash_generates_two_phase_move() {
     rec.pos.drbv = 0.0;
     let effects = rec.plan_motion(CommandSource::Val);
     assert!(rec.stat.dmov == 0);
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
     assert!(rec.internal.backlash_pending);
 
     // First command should go to pretarget (dval - bdst = -10 - 1 = -11),
@@ -195,7 +205,6 @@ fn backlash_generates_two_phase_move() {
     let effects = rec.check_completion();
 
     // Should start backlash final (move to dval)
-    assert_eq!(rec.stat.phase, MotionPhase::BacklashFinal);
     assert!(rec.stat.mip.contains(MipFlags::MOVE_BL));
     assert!(!rec.internal.backlash_pending);
     // C 955-968: the final leg writes no SET_VEL_BASE.
@@ -223,7 +232,6 @@ fn backlash_generates_two_phase_move() {
 
     // Should be finalized
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
 }
 
 #[test]
@@ -241,7 +249,7 @@ fn retry_reissues_move_when_error_exceeds_rdbd() {
     complete_move(&mut rec, 9.95); // error=0.05 > rdbd=0.01
     let effects = rec.check_completion();
 
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
     assert!(
         rec.stat.mip.contains(MipFlags::RETRY),
         "retry marked in MIP"
@@ -272,7 +280,7 @@ fn retry_modes_arithmetic_geometric_inposition() {
     rec.retry.rdbd = 0.01;
     rec.retry.rtry = 5;
     rec.retry.frac = 0.5;
-    rec.retry.rmod = RetryMode::Arithmetic;
+    rec.retry.rmod = RetryMode::ARITHMETIC;
 
     rec.pos.dval = 10.0;
     rec.plan_motion(CommandSource::Val);
@@ -326,7 +334,6 @@ fn jog_start_stop_backlash_sequence() {
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     let effects = rec.plan_motion(CommandSource::Jogf);
     assert!(rec.stat.dmov == 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Jog);
     assert!(rec.stat.mip.contains(MipFlags::JOGF));
     assert!(matches!(
         motion(&effects)[0],
@@ -344,7 +351,11 @@ fn jog_start_stop_backlash_sequence() {
     let effects = rec.check_completion();
     // C: jog backlash is unconditional when |BDST| >= |MRES|
     // Phase 1 (BL1): move to pretarget at slew velocity
-    assert_eq!(rec.stat.phase, MotionPhase::JogBacklash);
+    assert!(
+        rec.stat
+            .mip
+            .intersects(MipFlags::JOG_BL1 | MipFlags::JOG_BL2)
+    );
     assert!(!effects.commands.is_empty());
 
     // BL1 completes at pretarget
@@ -367,7 +378,6 @@ fn home_forward_reverse_marks_homed() {
     rec.ctrl.homf = 1;
     let effects = rec.plan_motion(CommandSource::Homf);
     assert!(rec.stat.dmov == 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Homing);
     assert!(rec.stat.mip.contains(MipFlags::HOMF));
     assert!(rec.ctrl.homf != 0); // stays latched until home completion (C 893-906)
     assert!(matches!(
@@ -389,7 +399,6 @@ fn home_forward_reverse_marks_homed() {
     let _effects = rec.check_completion();
     assert!(rec.stat.athm != 0);
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
 }
 
 #[test]
@@ -406,7 +415,7 @@ fn dly_delays_final_dmov_assertion() {
     let effects = rec.check_completion();
 
     // Should be in delay wait
-    assert_eq!(rec.stat.phase, MotionPhase::DelayWait);
+    assert!(rec.stat.mip.contains(MipFlags::DELAY_REQ));
     assert!(effects.schedule_delay.is_some());
     assert!(rec.stat.dmov == 0);
 
@@ -420,7 +429,6 @@ fn dly_delays_final_dmov_assertion() {
     complete_move(&mut rec, 10.0);
     let _effects = rec.check_completion();
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
 }
 
 #[test]
@@ -429,7 +437,7 @@ fn spmg_stop_blocks_new_commands() {
     // Bare SPMG=Stop (lspg still Go): the next pass runs the C top block
     // — STOP_AXIS goes out "just in case" and the position write is
     // discarded (motorRecord.cc:1872-1911).
-    rec.ctrl.spmg = SpmgMode::Stop;
+    rec.ctrl.spmg = SpmgMode::STOP;
 
     rec.pos.dval = 50.0;
     let effects = rec.plan_motion(CommandSource::Val);
@@ -443,7 +451,7 @@ fn spmg_stop_blocks_new_commands() {
     );
     assert!(matches!(effects.commands[0], MotorCommand::Stop { .. }));
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.internal.lspg, SpmgMode::Stop);
+    assert_eq!(rec.internal.lspg, SpmgMode::STOP);
 
     // With LSPG synced, a further write is refused outright.
     let effects = rec.plan_motion(CommandSource::Val);
@@ -463,7 +471,7 @@ fn spmg_pause_sends_stop_and_arms_paused_resume() {
     motor_moving(&mut rec, 25.0);
 
     // Pause: sends STOP, sets MIP_STOP, motor still running
-    rec.ctrl.spmg = SpmgMode::Pause;
+    rec.ctrl.spmg = SpmgMode::PAUSE;
     let effects = rec.plan_motion(CommandSource::Spmg);
     assert!(matches!(effects.commands[0], MotorCommand::Stop { .. }));
     assert!(rec.stat.dmov == 0); // still moving
@@ -482,7 +490,7 @@ fn spmg_pause_sends_stop_and_arms_paused_resume() {
 #[test]
 fn ntm_retargets_while_in_motion() {
     let mut rec = make_record();
-    rec.timing.ntm = true;
+    rec.timing.ntm = 1;
     rec.timing.ntmf = 2;
 
     // Start move to 50
@@ -513,7 +521,7 @@ fn set_mode_redefines_coordinates() {
     rec.pos.val = 10.0;
 
     // Enter SET mode
-    rec.conv.set = true;
+    rec.conv.set = 1;
 
     // Write VAL=100 → should update OFF, not move
     rec.put_field("VAL", EpicsValue::Double(100.0)).unwrap();
@@ -524,13 +532,13 @@ fn set_mode_redefines_coordinates() {
     assert_eq!(rec.pos.off, 90.0); // 100 - 1*10
 
     // Exit SET mode
-    rec.conv.set = false;
+    rec.conv.set = 0;
 }
 
 #[test]
 fn frozen_offset_non_set_cascades_normally() {
     let mut rec = make_record();
-    rec.conv.foff = FreezeOffset::Frozen;
+    rec.conv.foff = FreezeOffset::FROZEN;
     rec.pos.val = 10.0;
     rec.internal.lval = 10.0;
     rec.pos.off = 5.0;
@@ -646,7 +654,7 @@ fn device_init_queues_the_rstm_restore_before_the_limits() {
     // init_controller's position load (devMotorAsyn.c:216-231) precedes
     // the record's limit writes (motorRecord.cc:717-718).
     let mut rec = make_record();
-    rec.conv.rstm = RestoreMode::NearZero;
+    rec.conv.rstm = RestoreMode::NEAR_ZERO;
     rec.retry.rdbd = 0.05;
     rec.pos.dval = 5.0; // autosave-restored target
     let commands = device_init(
@@ -700,7 +708,7 @@ fn device_init_sends_no_init_string_to_an_asyn_axis() {
 
 #[test]
 fn startup_closed_loop_omsl_skips_readback_adoption() {
-    // C init_record (705-714): under OMSL=closed_loop the DOL link owns
+    // C init_record (706-714): under OMSL=closed_loop the DOL link owns
     // VAL initialization — the boot readback must not overwrite the
     // drive triplet, only RBV/DRBV update.
     let mut rec = make_record();
@@ -791,11 +799,9 @@ fn idle_status_at(seq: u64, pos: f64) -> crate::device_state::StampedStatus {
 #[test]
 fn set_mode_load_pos_collapses_through_live_path() {
     // C process (1405-1409): the GET_INFO callback after a LOAD_POS
-    // collapses MIP_LOAD_P to MIP_DONE and DMOV returns TRUE. In the
-    // live IOC that callback lands at phase Idle, where
-    // determine_event consumes the status in place — the pass must
-    // still reach the idle completion pipeline, or the SET-mode load
-    // wedges with DMOV stuck low.
+    // collapses MIP_LOAD_P to MIP_DONE and DMOV returns TRUE, or the
+    // SET-mode load wedges with DMOV stuck low. SET is not pp, so its
+    // put processes nothing.
     use crate::device_state::new_shared_state;
 
     let state = new_shared_state();
@@ -806,7 +812,6 @@ fn set_mode_load_pos_collapses_through_live_path() {
     rec.process().unwrap(); // startup
 
     rec.put_field("SET", EpicsValue::Short(1)).unwrap();
-    rec.process().unwrap();
     rec.put_field("DVAL", EpicsValue::Double(3.0)).unwrap();
     rec.process().unwrap();
     assert!(rec.stat.mip.contains(MipFlags::LOAD_P));
@@ -847,13 +852,12 @@ fn frozen_load_on_low_limit(cdir: bool) -> (MotorRecord, crate::device_state::Sh
     let state = new_shared_state();
     state.lock().unwrap().latest_status = Some(on_low_limit_at(1, -5.0));
     let mut rec = make_record();
-    rec.conv.foff = FreezeOffset::Frozen;
+    rec.conv.foff = FreezeOffset::FROZEN;
     rec.set_device_state(state.clone());
     rec.process().unwrap(); // startup
     rec.stat.cdir = i16::from(cdir);
 
     rec.put_field("SET", EpicsValue::Short(1)).unwrap();
-    rec.process().unwrap();
     rec.put_field("VAL", EpicsValue::Double(-6.0)).unwrap();
     rec.process().unwrap();
     assert!(rec.stat.mip.contains(MipFlags::LOAD_P));
@@ -944,7 +948,6 @@ fn load_pos_leaves_rbv_in_old_frame_until_get_info_callback() {
     rec.process().unwrap(); // startup: drbv=0, off=0, rbv=0
 
     rec.put_field("SET", EpicsValue::Short(1)).unwrap();
-    rec.process().unwrap();
     let rbv_before = rec.pos.rbv;
     assert_eq!(rbv_before, 0.0);
 
@@ -988,7 +991,6 @@ fn parked_set_redefinition_replays_at_load_pos_collapse() {
     rec.process().unwrap(); // startup
 
     rec.put_field("SET", EpicsValue::Short(1)).unwrap();
-    rec.process().unwrap();
     rec.put_field("DVAL", EpicsValue::Double(3.0)).unwrap();
     rec.process().unwrap();
     assert!(rec.stat.mip.contains(MipFlags::LOAD_P));
@@ -1042,7 +1044,6 @@ fn latent_sync_latched_during_load_pos_applies_at_collapse() {
     rec.process().unwrap(); // startup
 
     rec.put_field("SET", EpicsValue::Short(1)).unwrap();
-    rec.process().unwrap();
     rec.put_field("DVAL", EpicsValue::Double(3.0)).unwrap();
     rec.process().unwrap();
     assert!(rec.stat.mip.contains(MipFlags::LOAD_P));
@@ -1067,7 +1068,7 @@ fn latent_sync_latched_during_load_pos_applies_at_collapse() {
 
 #[test]
 fn noop_put_pass_fires_implicit_get_info_through_live_path() {
-    // C 2546-2557: a put/scan pass (NOTHING_DONE) that dispatched
+    // C 2546-2560: a put/scan pass (NOTHING_DONE) that dispatched
     // nothing falls to the end of the do_work chain — STUP goes BUSY
     // and a GET_INFO refreshes the device status. The data callback
     // returns STUP to OFF (process_exit 1498-1502) and, being a
@@ -1128,7 +1129,7 @@ fn coalesced_put_and_status_share_one_pass() {
 
     rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
     rec.process().unwrap();
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
     assert!(rec.stat.dmov == 0);
     state.lock().unwrap().pending_actions.take();
 
@@ -1137,12 +1138,10 @@ fn coalesced_put_and_status_share_one_pass() {
     rec.put_field("CNEN", EpicsValue::Short(1)).unwrap();
     rec.process().unwrap(); // the put's pass
     assert_eq!(rec.pos.rbv, 10.0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert!(rec.stat.dmov != 0);
 
     rec.process().unwrap(); // the status's own pass (its io_intr pulse)
     assert_eq!(rec.pos.rbv, 10.0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert!(rec.stat.dmov != 0);
 }
 
@@ -1169,16 +1168,9 @@ fn move_start_notify_posts_diff_and_rdif() {
     assert!(rec.stat.dmov == 0);
     // The pass's monitor() names its fields; the record holds what they post.
     let fields: Vec<(&str, EpicsValue)> = rec
-        .take_cycle_posted_fields()
-        .map(|(ix, _)| {
-            let name = epics_base_rs::server::record::field_at(
-                crate::record::dbd_generated::MOTOR_FIELDS,
-                ix,
-            )
-            .expect("declared")
-            .name;
-            (name, rec.get_field(name).expect("readable"))
-        })
+        .test_monitor(epics_base_rs::server::record::EventMask::NONE)
+        .into_iter()
+        .map(|(name, _)| (name, rec.get_field(name).expect("readable")))
         .collect();
     // diff = dval - drbv = 10 - 0 = 10; rdif = NINT(diff/mres) = 10/0.001 = 10000.
     let diff = fields.iter().find(|(n, _)| *n == "DIFF").map(|(_, v)| v);
@@ -1218,7 +1210,6 @@ fn coalesced_put_and_delay_expiry_ack_on_the_put_pass() {
     // The move completes: DLY schedules the settle watchdog.
     state.lock().unwrap().latest_status = Some(idle_status_at(2, 10.0));
     rec.process().unwrap();
-    assert_eq!(rec.stat.phase, MotionPhase::DelayWait);
     assert!(rec.stat.mip.contains(MipFlags::DELAY_REQ));
     let actions = state.lock().unwrap().pending_actions.take().unwrap();
     let delay = actions.schedule_delay.expect("watchdog armed");
@@ -1237,14 +1228,12 @@ fn coalesced_put_and_delay_expiry_ack_on_the_put_pass() {
 
     rec.process().unwrap(); // the expiry's own pass
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert!(!rec.stat.mip.contains(MipFlags::DELAY_ACK));
 
     // The fresh poll reads an idle axis.
     state.lock().unwrap().latest_status = Some(idle_status_at(3, 10.0));
     rec.process().unwrap();
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
 }
 
 #[test]
@@ -1262,7 +1251,7 @@ fn sub_step_move_leaves_dmov_high() {
 
     // Sub-step move: the target differs from the last-dispatched one
     // (C 2241 enters via dval != ldvl) but by < 1 step -- no motor
-    // command, and an unblinked pass leaves DMOV alone (C 2333).
+    // command, and an unblinked pass leaves DMOV alone (C 2334).
     rec.pos.dval = 0.0004; // 0.4 steps at mres = 0.001
     rec.pos.drbv = 0.0;
     let effects = rec.plan_motion(CommandSource::Val);
@@ -1282,7 +1271,7 @@ fn sub_step_move_leaves_dmov_high() {
 #[test]
 fn dir_neg_swaps_limit_mapping() {
     let mut rec = make_record();
-    rec.conv.dir = MotorDir::Neg;
+    rec.conv.dir = MotorDir::NEG;
     rec.pos.off = 0.0;
 
     rec.put_field("HLM", EpicsValue::Double(100.0)).unwrap();
@@ -1298,7 +1287,7 @@ fn dir_neg_swaps_limit_mapping() {
 #[test]
 fn new_target_opposite_direction_stops_at_the_next_callback() {
     let mut rec = make_record();
-    rec.timing.ntm = true;
+    rec.timing.ntm = 1;
 
     // Moving forward
     rec.pos.dval = 50.0;
@@ -1307,7 +1296,7 @@ fn new_target_opposite_direction_stops_at_the_next_callback() {
     motor_moving(&mut rec, 25.0);
 
     // Target in opposite direction: parked at the put, stopped by the
-    // next moving callback (C 1326-1341).
+    // next moving callback (C 1327-1342).
     rec.pos.dval = -20.0;
     rec.pos.val = -20.0;
     assert_eq!(rec.plan_motion(CommandSource::Val).commands, []);
@@ -1346,15 +1335,11 @@ fn sim_motor_end_to_end() {
     }
 
     // Wait for completion: the ACCL ramp bounds the time, not VELO.
-    let mut status = polled(&mut motor, &user);
-    for _ in 0..150 {
-        std::thread::sleep(Duration::from_millis(20));
+    let mut status = MotorStatus::default();
+    assert!(wait_until(|| {
         status = polled(&mut motor, &user);
-        if status.done {
-            break;
-        }
-    }
-    assert!(status.done);
+        status.done
+    }));
     assert_eq!(status.position(), 10_000.0);
 
     rec.process_motor_info(&status);
@@ -1367,7 +1352,7 @@ fn sim_motor_end_to_end() {
 /// A database put of VAL to the current position blinks DMOV 1→0→1
 /// within its own pass: the special() pass-0 blink
 /// (motorRecord.cc:2591-2620) drops DMOV, the move-block entry gate
-/// (2241) passes via `!dmov`, and too_small (2333-2343) restores it, so
+/// (2241) passes via `!dmov`, and too_small (2334-2343) restores it, so
 /// FLNK and the put-notify complete on that pass (1509) and no reader
 /// sees DMOV low after it. Full framework order: special(pass 0) →
 /// put_field → process pass (consumes last_write).
@@ -1381,7 +1366,6 @@ fn dbput_to_same_position_completes_on_its_pass() {
     rec.pos.rbv = 0.0;
     rec.pos.drbv = 0.0;
     rec.stat.dmov = 1;
-    rec.stat.phase = MotionPhase::Idle;
 
     rec.special("VAL", false, &Default::default()).unwrap();
     assert!(rec.stat.dmov == 0, "pass-0 blink drops DMOV");
@@ -1390,11 +1374,10 @@ fn dbput_to_same_position_completes_on_its_pass() {
     // The pp process pass: put-owned (last_write = Val), it lands in
     // too_small and restores DMOV there.
     let effects = rec.do_process();
-    assert!(rec.stat.dmov != 0, "C 2335: DMOV restored on the put pass");
+    assert!(rec.stat.dmov != 0, "C 2336: DMOV restored on the put pass");
     assert!(rec.stat.movn == 0, "no motion, no MOVN");
     assert!(effects.commands.is_empty(), "no motor command");
     assert!(!effects.request_poll, "nothing left for a later pass");
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert!(rec.should_fire_forward_link(), "C 1509: FLNK on this pass");
 }
 
@@ -1422,7 +1405,7 @@ fn same_position_reput_after_completed_move_completes_on_its_pass() {
     assert!(rec.stat.dmov == 0, "pass-0 blink drops DMOV");
     rec.put_field("VAL", EpicsValue::Double(5.0)).unwrap();
     let effects = rec.do_process();
-    assert!(rec.stat.dmov != 0, "C 2335: DMOV restored on the put pass");
+    assert!(rec.stat.dmov != 0, "C 2336: DMOV restored on the put pass");
     assert!(rec.stat.movn == 0, "no motion, no MOVN");
     assert!(effects.commands.is_empty(), "no motor command");
 
@@ -1438,7 +1421,7 @@ fn same_position_reput_after_completed_move_completes_on_its_pass() {
 /// A blinked drive put while SPMG=Pause parks like C: the special()
 /// blink drops DMOV, the top-block stop_or_pause return (C 2237)
 /// refuses the dispatch with mip=STOP, and DMOV reads 0 — "not done",
-/// a move is pending. Go falls through to the move block (1909-1925)
+/// a move is pending. Go falls through to the move block (1913-1925)
 /// and dispatches the parked target; no pass before Go finalizes the
 /// parked state.
 #[test]
@@ -1446,7 +1429,7 @@ fn blinked_put_while_paused_parks_and_resumes_on_go() {
     let mut rec = make_record();
 
     // Idle at 0, then Pause.
-    rec.ctrl.spmg = SpmgMode::Pause;
+    rec.ctrl.spmg = SpmgMode::PAUSE;
     let effects = rec.plan_motion(CommandSource::Spmg);
     assert!(matches!(effects.commands[0], MotorCommand::Stop { .. }));
     assert_eq!(rec.stat.mip, MipFlags::STOP);
@@ -1467,7 +1450,7 @@ fn blinked_put_while_paused_parks_and_resumes_on_go() {
     assert!(rec.stat.dmov == 0, "a stray pass leaves the parked move");
 
     // Go dispatches the parked target.
-    rec.ctrl.spmg = SpmgMode::Go;
+    rec.ctrl.spmg = SpmgMode::GO;
     let effects = rec.plan_motion(CommandSource::Spmg);
     assert!(
         effects
@@ -1505,7 +1488,7 @@ fn sequential_moves_verify_position() {
             rec.stat.dmov != 0,
             "DMOV should be 1 after completion at {target}"
         );
-        assert_eq!(rec.stat.phase, MotionPhase::Idle);
+        assert_eq!(rec.stat.dmov, 1);
         assert!(
             (rec.pos.rbv - target).abs() < 1e-6,
             "RBV should be {target}, got {}",
@@ -1539,7 +1522,7 @@ fn calibration_set_current_position_updates_offset() {
     rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
     let effects = rec.plan_motion(CommandSource::Val);
 
-    // C 2206-2227: a FOFF=Variable redefinition is offset-only — no
+    // C 2207-2227: a FOFF=Variable redefinition is offset-only — no
     // controller command (LOAD_POS belongs to the Frozen leg and the
     // DVAL/RVAL paths). DVAL is untouched, so the C entry gate (2241)
     // refuses the put pass outright.
@@ -1612,17 +1595,15 @@ fn sim_motor_sequential_moves() {
         }
 
         // Wait for SimMotor to reach target
-        for _ in 0..100 {
-            std::thread::sleep(Duration::from_millis(20));
-            let status = polled(&mut motor, &user);
-            rec.process_motor_info(&status);
-            let _effects = rec.check_completion();
-            if rec.stat.dmov != 0 {
-                break;
-            }
-        }
-
-        assert!(rec.stat.dmov != 0, "Motor should reach target {target}");
+        assert!(
+            wait_until(|| {
+                let status = polled(&mut motor, &user);
+                rec.process_motor_info(&status);
+                let _effects = rec.check_completion();
+                rec.stat.dmov != 0
+            }),
+            "Motor should reach target {target}"
+        );
         assert!(
             (rec.pos.rbv - target).abs() < 0.01,
             "RBV should be ~{target}, got {}",
@@ -1659,9 +1640,9 @@ fn rbv_updates_during_move() {
 
     let mut rbv_history: Vec<f64> = Vec::new();
 
+    // The sim's own step clock, so each sample is one step on.
     for _ in 0..100 {
-        std::thread::sleep(Duration::from_millis(20));
-        let status = polled(&mut motor, &user);
+        let status = motor.step(1);
         rec.process_motor_info(&status);
         rbv_history.push(rec.pos.rbv);
         let _effects = rec.check_completion();
@@ -1718,16 +1699,15 @@ fn sim_motor_homing() {
         }
     }
     // Wait for move to complete (distance=5, velocity=10 → 0.5s)
-    for _ in 0..100 {
-        std::thread::sleep(Duration::from_millis(20));
-        let status = polled(&mut motor, &user);
-        rec.process_motor_info(&status);
-        let _ = rec.check_completion();
-        if rec.stat.dmov != 0 {
-            break;
-        }
-    }
-    assert!(rec.stat.dmov != 0, "First move to 5.0 should complete");
+    assert!(
+        wait_until(|| {
+            let status = polled(&mut motor, &user);
+            rec.process_motor_info(&status);
+            let _ = rec.check_completion();
+            rec.stat.dmov != 0
+        }),
+        "First move to 5.0 should complete"
+    );
 
     // Home toward the switch at 0: motorSim overshoots it and routes back.
     // Away from it the sim runs into the hard limit first, which completes
@@ -1758,17 +1738,15 @@ fn sim_motor_homing() {
     }
 
     // Wait for homing to complete
-    for _ in 0..300 {
-        std::thread::sleep(Duration::from_millis(20));
-        let status = polled(&mut motor, &user);
-        rec.process_motor_info(&status);
-        let _ = rec.check_completion();
-        if rec.stat.dmov != 0 {
-            break;
-        }
-    }
-
-    assert!(rec.stat.dmov != 0, "Homing should complete");
+    assert!(
+        wait_until(|| {
+            let status = polled(&mut motor, &user);
+            rec.process_motor_info(&status);
+            let _ = rec.check_completion();
+            rec.stat.dmov != 0
+        }),
+        "Homing should complete"
+    );
     assert!(
         (rec.pos.drbv - 0.0).abs() < 0.01,
         "After homing, DRBV should be near 0, got {}",
@@ -1788,7 +1766,7 @@ fn sim_motor_homing() {
 
 /// Drive a positional move to the retry-exhaustion (give-up) edge.
 /// Returns with the record one short-completion away from give-up:
-/// rtry=1, rcnt already 1, phase back in MainMove.
+/// rtry=1, rcnt already 1, MIP_MOVE back in flight.
 fn arm_give_up(rec: &mut MotorRecord) {
     rec.retry.rdbd = 0.01;
     rec.retry.rtry = 1;
@@ -1799,7 +1777,7 @@ fn arm_give_up(rec: &mut MotorRecord) {
     complete_move(rec, 9.5);
     let _ = rec.check_completion();
     assert_eq!(rec.retry.rcnt, 1, "first short completion retries");
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
 }
 
 #[test]
@@ -1815,9 +1793,8 @@ fn give_up_refires_held_jogf_same_pass() {
     let effects = rec.check_completion();
 
     assert!(rec.retry.miss != 0, "give-up latches MISS");
-    assert_eq!(
-        rec.stat.phase,
-        MotionPhase::Jog,
+    assert!(
+        rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR),
         "held JOGF re-fires in the give-up pass"
     );
     assert!(
@@ -1841,7 +1818,7 @@ fn give_up_refires_held_homf_same_pass() {
     let effects = rec.check_completion();
 
     assert!(rec.retry.miss != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Homing);
+    assert!(rec.stat.mip.intersects(MipFlags::HOMF | MipFlags::HOMR));
     assert!(
         effects
             .commands
@@ -1863,7 +1840,6 @@ fn give_up_no_button_finalizes_quietly() {
 
     assert!(rec.retry.miss != 0);
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert_eq!(rec.stat.mip, MipFlags::empty());
     assert!(
         effects.commands.is_empty(),
@@ -1893,7 +1869,6 @@ fn close_enough_strands_a_jog_pressed_during_the_move() {
     complete_move(&mut rec, 10.0);
     let effects = rec.check_completion();
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert!(
         !effects
             .commands
@@ -1906,7 +1881,7 @@ fn close_enough_strands_a_jog_pressed_during_the_move() {
 
     complete_move(&mut rec, 10.0);
     let effects = rec.check_completion();
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
+    assert_eq!(rec.stat.dmov, 1);
     assert!(
         !effects
             .commands
@@ -1921,20 +1896,20 @@ fn close_enough_strands_a_jog_pressed_during_the_move() {
 /// The SET-mode pp-resync early-return quiesces the axis WITHOUT
 /// finalize_motion and dispatches nothing — a formerly-bypassing member of the
 /// held-button deferral family. With the idle-poll change-gate it would strand
-/// a held home. The shared `request_poll_for_held_button` owner now closes it
-/// too: the pp-resync must request the forced poll.
+/// a held home, so the forced poll `finish_callback_pass` requests for every
+/// deferring exit covers it too.
 #[test]
 fn pp_resync_requests_forced_poll_for_held_home() {
     let mut rec = make_record();
     // dispatch_res_reanchor (SET && !IGSET) armed pp + a forced poll; the
     // forced poll lands on this Idle-arm pp-resync with a home still held.
-    rec.ctrl.spmg = SpmgMode::Go;
+    rec.ctrl.spmg = SpmgMode::GO;
     rec.internal.pp = 1;
     // Held from an earlier put whose own pass already ran.
     rec.ctrl.homf = 1;
     // Reached only with the axis already done and idle (make_record sets
     // msta=DONE; a fresh record is Idle with movn=false).
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
+    assert_eq!(rec.stat.dmov, 1);
     assert!(rec.stat.movn == 0);
 
     let effects = rec.check_completion();
@@ -1948,11 +1923,11 @@ fn pp_resync_requests_forced_poll_for_held_home() {
 
 /// An armed MIP_JOG_REQ is not MIP_DONE, so the pp pass runs maybeRetry
 /// (C 1427-1431), which keeps the request (1088), and the same pass's do_work
-/// starts the jog (2079).
+/// starts the jog (2081).
 #[test]
 fn pp_resync_dispatches_an_armed_jog_request() {
     let mut rec = make_record();
-    rec.ctrl.spmg = SpmgMode::Go;
+    rec.ctrl.spmg = SpmgMode::GO;
     rec.internal.pp = 1;
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     assert_eq!(rec.stat.mip, MipFlags::JOG_REQ);
@@ -1976,8 +1951,8 @@ fn close_enough_move_oneshot_jog_waits_for_spmg_go() {
     rec.retry.rdbd = 0.5;
     rec.retry.rtry = 3;
     // Motion initiated by the Move button (one-shot): SPMG = Move.
-    rec.ctrl.spmg = SpmgMode::Move;
-    rec.internal.lspg = SpmgMode::Move;
+    rec.ctrl.spmg = SpmgMode::MOVE;
+    rec.internal.lspg = SpmgMode::MOVE;
     rec.pos.dval = 10.0;
     rec.plan_motion(CommandSource::Val);
 
@@ -1988,25 +1963,25 @@ fn close_enough_move_oneshot_jog_waits_for_spmg_go() {
     let _ = rec.check_completion();
     assert_eq!(
         rec.ctrl.spmg,
-        SpmgMode::Pause,
+        SpmgMode::PAUSE,
         "Move one-shot restores SPMG to Pause at close-enough"
     );
 
     // Idle poll while Paused: the held jog must NOT re-fire.
     complete_move(&mut rec, 10.0);
     let effects = rec.check_completion();
-    assert_ne!(rec.stat.phase, MotionPhase::Jog);
+    assert!(!rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR));
     assert!(
         effects.commands.is_empty(),
         "Paused: held jog must wait for SPMG=Go, got {:?}",
         effects.commands
     );
 
-    // Operator presses Go: C 1914-1918 re-arms the jog from the held
+    // Operator presses Go: C 1916-1918 re-arms the jog from the held
     // button.
-    rec.ctrl.spmg = SpmgMode::Go;
+    rec.ctrl.spmg = SpmgMode::GO;
     let effects = rec.plan_motion(CommandSource::Spmg);
-    assert_eq!(rec.stat.phase, MotionPhase::Jog);
+    assert!(rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR));
     assert!(
         effects.commands.iter().any(|c| matches!(
             c,
@@ -2245,7 +2220,7 @@ async fn init_does_not_clobber_live_controller_position() {
     // The poller's startup pass ran before init.
     setup.poll_loop.run_startup_pass();
     setup.record.conv.mres = 1.0; // dial == raw for a clean assertion
-    setup.record.conv.rstm = RestoreMode::NearZero;
+    setup.record.conv.rstm = RestoreMode::NEAR_ZERO;
     setup.record.retry.rdbd = 0.05;
 
     // Autosave restored a STALE DVAL (2.0) that disagrees with the hardware.
@@ -2289,7 +2264,7 @@ async fn startup_reseeds_controller_that_lost_position() {
         std::sync::Arc::new(std::sync::Mutex::new(SimMotor::new().with_position(0.0)));
     let mut setup = make_builder(motor.clone()).build();
     setup.record.conv.mres = 1.0;
-    setup.record.conv.rstm = RestoreMode::NearZero;
+    setup.record.conv.rstm = RestoreMode::NEAR_ZERO;
     setup.record.retry.rdbd = 0.05;
 
     // Autosave restored a meaningful DVAL the controller no longer holds.

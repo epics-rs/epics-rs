@@ -3,13 +3,17 @@
 //! record opens itself on a name its own database does not serve, run on
 //! the CA links' shared client.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 
 use futures_util::StreamExt;
 
+use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::sync::broadcast;
 use epics_base_rs::server::database::{
-    CaClientService, ClientChannel, ClientSubscription, Connection, InProcessEvents, PutCompletion,
+    CaClientService, ClientChannel, ClientSubscription, Connection, GetSlot, InProcessEvents,
+    IssuedGet, Ordered, OrderedSubscription, PutCompletion,
 };
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
@@ -21,7 +25,7 @@ use crate::client::{CaChannel, ConnectionEvent, DbrType, MonitorHandle};
 impl CaClientService for CaLinkResolver {
     async fn create_channel(
         &self,
-        name: &str,
+        name: &[u8],
         events: &InProcessEvents,
     ) -> Option<Arc<dyn ClientChannel>> {
         let client = self.client().await.ok()?;
@@ -55,6 +59,66 @@ struct Watch {
 /// The base DBF of a CA `DBR_*` request type.
 fn dbr_base(dbr_type: u16) -> Option<DbFieldType> {
     DbFieldType::from_u16(dbr_type % 7).ok()
+}
+
+/// A get's answer as [`ClientChannel::issue_get`] gives it.
+fn got_as(dbr_type: u16, got: CaResult<Snapshot>) -> Result<Snapshot, String> {
+    let mut snapshot = got.map_err(|e| e.to_string())?;
+    if let Some(base) = dbr_base(dbr_type) {
+        snapshot.value = snapshot.value.convert_to(base);
+    }
+    Ok(snapshot)
+}
+
+/// One subscription's updates and ordered gets, pushed by the client's
+/// coordinator in its circuit's order and taken by the context's network
+/// thread.
+#[derive(Default)]
+struct OrderedQueue(parking_lot::Mutex<(VecDeque<Ordered>, Option<Waker>)>);
+
+impl OrderedQueue {
+    /// The bound past which an update replaces the update behind it.
+    const UPDATES: usize = 256;
+
+    fn push_event(&self, event: CaResult<Snapshot>) {
+        let mut queue = self.0.lock();
+        let (events, waker) = &mut *queue;
+        let full = events.len() >= Self::UPDATES && event.is_ok();
+        match events.back_mut() {
+            Some(last @ Ordered::Event(Ok(_))) if full => *last = Ordered::Event(event),
+            _ => events.push_back(Ordered::Event(event)),
+        }
+        if let Some(waker) = waker.take() {
+            waker.wake();
+        }
+    }
+
+    fn push_read(&self, dbr_type: u16, got: CaResult<Snapshot>) {
+        let mut queue = self.0.lock();
+        let (events, waker) = &mut *queue;
+        match got_as(dbr_type, got) {
+            Ok(snapshot) => {
+                events.push_back(Ordered::Read(snapshot));
+                events.push_back(Ordered::ReadDone(Ok(())));
+            }
+            Err(e) => events.push_back(Ordered::ReadDone(Err(e))),
+        }
+        if let Some(waker) = waker.take() {
+            waker.wake();
+        }
+    }
+
+    fn poll_next(&self, cx: &mut Context<'_>) -> Poll<Option<Ordered>> {
+        let mut queue = self.0.lock();
+        let (events, waker) = &mut *queue;
+        match events.pop_front() {
+            Some(event) => Poll::Ready(Some(event)),
+            None => {
+                *waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -95,16 +159,18 @@ impl ClientChannel for NetChannel {
         }
     }
 
-    async fn get(&self, dbr_type: u16, count: u32) -> Result<Snapshot, String> {
-        let got = self
-            .channel
-            .get_callback(dbr_type, count)
-            .map_err(|e| e.to_string())?;
-        let mut snapshot = got.await.map_err(|e| e.to_string())?;
-        if let Some(base) = dbr_base(dbr_type) {
-            snapshot.value = snapshot.value.convert_to(base);
-        }
-        Ok(snapshot)
+    fn issue_get<'s>(&self, dbr_type: u16, count: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {
+        let reply = match self.channel.get_callback(dbr_type, count) {
+            Ok(reply) => reply,
+            Err(e) => return slot.ready(Err(e.to_string())),
+        };
+        IssuedGet::Pending(Box::pin(async move {
+            let mut snapshot = reply.await.map_err(|e| e.to_string())?;
+            if let Some(base) = dbr_base(dbr_type) {
+                snapshot.value = snapshot.value.convert_to(base);
+            }
+            Ok(snapshot)
+        }))
     }
 
     async fn subscribe(
@@ -112,7 +178,7 @@ impl ClientChannel for NetChannel {
         dbr_type: u16,
         count: u32,
         mask: u16,
-        callback: Box<dyn Fn(Snapshot) + Send + Sync>,
+        callback: Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>,
     ) -> Result<ClientSubscription, String> {
         let dbr_type = DbrType::new(dbr_type).map_err(|e| e.to_string())?;
         let handle = self
@@ -125,16 +191,44 @@ impl ClientChannel for NetChannel {
             .subscribe_network(Box::new(move |cx| values.poll_next_unpin(cx)), callback)
     }
 
-    async fn put(
+    /// The updates arrive through a callback subscription and the reads
+    /// through [`crate::client::CaChannel::get_ordered`]: both are called
+    /// on the client's coordinator in the circuit's order, into one queue.
+    async fn subscribe_ordered(
         &self,
-        value: EpicsValue,
-        callback: bool,
-    ) -> Result<Option<PutCompletion>, String> {
+        dbr_type: u16,
+        count: u32,
+        mask: u16,
+        callback: Box<dyn Fn(Ordered) + Send + Sync>,
+    ) -> Result<OrderedSubscription, String> {
+        let wire_type = DbrType::new(dbr_type).map_err(|e| e.to_string())?;
+        let queue = Arc::new(OrderedQueue::default());
+        let updates = queue.clone();
+        let monitor = self
+            .channel
+            .subscribe_callback_dbr_type(mask, wire_type, count, move |event| {
+                updates.push_event(event)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let values = queue.clone();
+        let subscription = self
+            .events
+            .subscribe_network_ordered(Box::new(move |cx| values.poll_next(cx)), callback)?;
+        let channel = self.channel.clone();
+        let reads = Box::new(move |count: u32| {
+            let queue = queue.clone();
+            channel.get_ordered(dbr_type, count, move |got| queue.push_read(dbr_type, got));
+        });
+        let held = ClientSubscription::new((subscription, monitor));
+        Ok(OrderedSubscription::new(held, Some(reads)))
+    }
+
+    fn put(&self, value: EpicsValue, callback: bool) -> Result<Option<PutCompletion>, String> {
         if !callback {
             return self
                 .channel
-                .put_nowait(&value)
-                .await
+                .put_no_callback(&value)
                 .map(|()| None)
                 .map_err(|e| e.to_string());
         }
@@ -148,15 +242,9 @@ impl ClientChannel for NetChannel {
     }
 }
 
-/// Each value of `handle`.
-fn values(handle: MonitorHandle) -> impl futures_util::Stream<Item = Snapshot> + Send {
+/// Each event of `handle`, its disconnect's `ECA_DISCONN` among them.
+fn values(handle: MonitorHandle) -> impl futures_util::Stream<Item = CaResult<Snapshot>> + Send {
     futures_util::stream::unfold(handle, |mut handle| async move {
-        loop {
-            // An error event (the disconnect) delivers nothing; the
-            // subscription resumes on the reconnect.
-            if let Ok(snapshot) = handle.recv().await? {
-                return Some((snapshot, handle));
-            }
-        }
+        handle.recv().await.map(|event| (event, handle))
     })
 }

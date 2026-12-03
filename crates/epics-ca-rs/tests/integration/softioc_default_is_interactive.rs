@@ -21,7 +21,7 @@
 #![cfg(tokio_backend)]
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 /// Wait for `child` to exit, killing it if it outlives the budget.
@@ -57,7 +57,7 @@ fn a_script_and_a_closed_stdin_end_the_process_as_c_does() {
     line.push_str("\")\n");
     std::fs::write(&script, &line).expect("write script");
 
-    let child = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .args(["--port", "0"])
         .arg(&script)
         // Off the network: this test is about the exit, not the server.
@@ -89,7 +89,7 @@ fn a_script_and_a_closed_stdin_end_the_process_as_c_does() {
 /// has not exited.
 #[test]
 fn dash_s_keeps_serving_after_stdin_is_closed() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let mut child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .args(["-S", "--port", "0", "--pv", "EOF:SERVED:double:1.0"])
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
         .env("EPICS_CAS_BEACON_ADDR_LIST", "127.0.0.1")
@@ -117,7 +117,7 @@ fn dash_s_keeps_serving_after_stdin_is_closed() {
         let _ = child.wait();
         panic!("the -S IOC never announced its CA server");
     };
-    let read = Command::new(env!("CARGO_BIN_EXE_caget-rs"))
+    let read = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
         .args(["-w", "10", "EOF:SERVED"])
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
         .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"))
@@ -141,7 +141,7 @@ fn dash_s_keeps_serving_after_stdin_is_closed() {
 /// which lists this binary's own long options.
 #[test]
 fn nothing_to_do_is_c_s_refusal_and_c_s_status() {
-    let out = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .arg("-S")
         .stdin(Stdio::null())
         .output()
@@ -165,7 +165,7 @@ fn stdin_is_the_shell_when_no_dash_s_is_given() {
     let db = dir.path().join("typed.db");
     std::fs::write(&db, "record(ai, \"EOF:TYPED\") { field(VAL, \"1\") }\n").expect("write db");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let mut child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .args(["--port", "0", "-d"])
         .arg(&db)
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")

@@ -73,6 +73,10 @@ async fn until(what: &str, done: impl Fn() -> bool) {
 
 #[epics_macros_rs::epics_test]
 async fn an_abort_lands_while_another_state_set_is_in_a_foreign_call() {
+    // An IOC and `seq`'s one pv system per process.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .db_string(
             "record(longout, \"fc:execState\") {}\nrecord(longout, \"fc:abort\") {}\n",

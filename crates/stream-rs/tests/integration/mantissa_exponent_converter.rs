@@ -179,5 +179,8 @@ fn mantexp_scan() {
 
 #[test]
 fn mantexp_debug_lines() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     check_with("debug", 2, printed_as_meant);
 }

@@ -10,6 +10,9 @@ use epics_base_rs::server::iocsh::IocShell;
 
 #[epics_base_rs::epics_test]
 async fn save_data_init_s_lines_go_to_the_line_s_file() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let _ = sscan_rs::sscan_record_factory();
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let db = Arc::new(PvDatabase::new());

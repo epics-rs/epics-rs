@@ -1,6 +1,8 @@
 use crate::address::{PayloadFormat, TopicAddress, ValueType};
 use crate::error::{MqttError, MqttResult};
 use epics_libcom_rs::cfmt::CFloat;
+use std::borrow::Cow;
+use std::fmt;
 
 /// Decoded value from an MQTT payload, ready for param store.
 #[derive(Debug, Clone, PartialEq)]
@@ -342,7 +344,7 @@ fn decode_flat(raw: &str, value_type: ValueType) -> MqttResult<DecodedValue> {
 }
 
 fn decode_json(raw: &str, value_type: ValueType, field_path: &str) -> MqttResult<DecodedValue> {
-    let json: serde_json::Value = serde_json::from_str(raw)?;
+    let json: serde_json::Value = serde_json::from_str(&integer_negative_zero(raw))?;
     let value = extract_json_field(&json, field_path)
         .ok_or_else(|| MqttError::JsonFieldNotFound(field_path.to_string()))?;
 
@@ -367,7 +369,7 @@ fn decode_json(raw: &str, value_type: ValueType, field_path: &str) -> MqttResult
     }
     let carrier = match value {
         serde_json::Value::String(s) => s.clone(),
-        other => dump_sorted(other),
+        other => CDump(other).to_string(),
     };
 
     // Octet/String is C's one non-parsing arm: `setStringParam(val)` uses
@@ -379,36 +381,123 @@ fn decode_json(raw: &str, value_type: ValueType, field_path: &str) -> MqttResult
     decode_flat(&carrier, value_type)
 }
 
-/// Serialize a JSON value the way C's `fieldAddr->dump()` does (drvMqtt.cpp:265):
-/// compact, with object keys in **sorted** order at every level, because
-/// nlohmann's `json` is backed by a `std::map` (drvMqtt.h:19). serde_json with
-/// the `preserve_order` feature — which the shipped IOC build links transitively
-/// via `epics-base-rs` — would otherwise emit keys in document order, so a JSON
-/// object/array carrier on a STRING topic stored different bytes than C. Rebuild
-/// the value with sorted keys first, then serialize. Scalars are unaffected (the
-/// rebuild clones them), so only composite carriers change.
-fn dump_sorted(value: &serde_json::Value) -> String {
-    fn sort_value(v: &serde_json::Value) -> serde_json::Value {
-        match v {
-            serde_json::Value::Object(map) => {
-                let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
-                entries.sort_by(|a, b| a.0.cmp(b.0));
-                // With `preserve_order`, `Map` is an `IndexMap` that keeps
-                // insertion order, so inserting in sorted order yields sorted
-                // output; without it `Map` is a `BTreeMap` (already sorted).
-                let sorted: serde_json::Map<String, serde_json::Value> = entries
-                    .into_iter()
-                    .map(|(k, v)| (k.clone(), sort_value(v)))
-                    .collect();
-                serde_json::Value::Object(sorted)
+/// nlohmann's lexer reads the integer token `-0` as the integer 0
+/// (json.hpp:8338-8352), serde_json as the float -0.0: the one number token
+/// whose class the two parsers disagree on. Blanking its sign hands serde_json
+/// C's integer and keeps the columns serde_json reports errors at.
+fn integer_negative_zero(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut signs = Vec::new();
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'"' => {
+                i += 1;
+                while let Some(&c) = bytes.get(i) {
+                    i += if c == b'\\' { 2 } else { 1 };
+                    if c == b'"' {
+                        break;
+                    }
+                }
             }
-            serde_json::Value::Array(elems) => {
-                serde_json::Value::Array(elems.iter().map(sort_value).collect())
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                while matches!(
+                    bytes.get(i),
+                    Some(b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E')
+                ) {
+                    i += 1;
+                }
+                if &text[start..i] == "-0" {
+                    signs.push(start);
+                }
             }
-            other => other.clone(),
+            _ => i += 1,
         }
     }
-    sort_value(value).to_string()
+    if signs.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut out = text.to_owned();
+    for at in signs {
+        out.replace_range(at..=at, " ");
+    }
+    Cow::Owned(out)
+}
+
+/// Serializes a JSON value the way C's `fieldAddr->dump()` does (drvMqtt.cpp:265):
+/// compact, with object keys in **sorted** order at every level, because
+/// nlohmann's `json` is backed by a `std::map` (drvMqtt.h:19); serde_json with
+/// `preserve_order` (linked via `epics-base-rs`) keeps document order. Floats
+/// take nlohmann's layout ([`write_c_float`]); integers, strings, booleans and
+/// null print as serde_json prints them, which is byte-identical to nlohmann.
+struct CDump<'a>(&'a serde_json::Value);
+
+impl fmt::Display for CDump<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            serde_json::Value::Object(map) => {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_by(|a, b| a.0.cmp(b.0));
+                f.write_str("{")?;
+                for (i, (key, value)) in entries.into_iter().enumerate() {
+                    let sep = if i == 0 { "" } else { "," };
+                    let key = serde_json::Value::from(key.as_str());
+                    write!(f, "{sep}{key}:{}", CDump(value))?;
+                }
+                f.write_str("}")
+            }
+            serde_json::Value::Array(elems) => {
+                f.write_str("[")?;
+                for (i, value) in elems.iter().enumerate() {
+                    let sep = if i == 0 { "" } else { "," };
+                    write!(f, "{sep}{}", CDump(value))?;
+                }
+                f.write_str("]")
+            }
+            serde_json::Value::Number(num) => match num.as_f64() {
+                Some(x) if num.is_f64() => write_c_float(f, x),
+                _ => write!(f, "{num}"),
+            },
+            other => write!(f, "{other}"),
+        }
+    }
+}
+
+/// nlohmann's `to_chars` layout for a finite double (json.hpp:18689-18823): with
+/// `n` the decimal point's position in the shortest digits, `n` up to 15 prints
+/// positional with a trailing `.0` for integers, `n` down to -3 prints `0.000ddd`,
+/// anything else `d.ddde±XX` with at least two exponent digits. The digits are
+/// Rust's shortest round-trip ones, not Grisu2's, which for about 0.7% of short
+/// decimals emits a longer string (`4.9589399999999997e-08` for `4.95894e-08`)
+/// and for some 17-digit values a different last digit.
+fn write_c_float(f: &mut fmt::Formatter<'_>, x: f64) -> fmt::Result {
+    if x.is_sign_negative() {
+        f.write_str("-")?;
+    }
+    if x == 0.0 {
+        return f.write_str("0.0");
+    }
+    let sci = format!("{:e}", x.abs());
+    let (mantissa, exp) = sci.split_once('e').expect("LowerExp emits an exponent");
+    let exp: i32 = exp.parse().expect("LowerExp emits a decimal exponent");
+    let digits = mantissa.replace('.', "");
+    let k = digits.len() as i32;
+    let n = exp + 1;
+    match n {
+        _ if k <= n && n <= 15 => write!(f, "{digits}{}.0", "0".repeat((n - k) as usize)),
+        1..=15 => {
+            let (int, frac) = digits.split_at(n as usize);
+            write!(f, "{int}.{frac}")
+        }
+        -3..=0 => write!(f, "0.{}{digits}", "0".repeat(-n as usize)),
+        _ => {
+            let (head, tail) = digits.split_at(1);
+            let dot = if tail.is_empty() { "" } else { "." };
+            let sign = if n > 0 { '+' } else { '-' };
+            write!(f, "{head}{dot}{tail}e{sign}{:02}", (n - 1).abs())
+        }
+    }
 }
 
 /// Recursively search for `target_key` anywhere in the JSON value,
@@ -925,6 +1014,60 @@ mod tests {
             val,
             DecodedValue::String(r#"[{"x":2,"y":1},{"a":4,"b":3}]"#.into())
         );
+    }
+
+    #[test]
+    fn decode_json_negative_zero_token_is_integer_zero() {
+        let int = TopicAddress::parse("JSON:INT dev/d v").unwrap();
+        let string = TopicAddress::parse("JSON:STRING dev/d v").unwrap();
+        assert_eq!(
+            decode_payload(r#"{"v": -0}"#, &int).unwrap(),
+            DecodedValue::Int32(0)
+        );
+        assert_eq!(
+            decode_payload(r#"{"v": -0}"#, &string).unwrap(),
+            DecodedValue::String("0".into())
+        );
+        assert_eq!(
+            decode_payload(r#"{"v": -0.0}"#, &string).unwrap(),
+            DecodedValue::String("-0.0".into())
+        );
+        assert_eq!(
+            decode_payload(r#"{"v": [-0, "-0"]}"#, &string).unwrap(),
+            DecodedValue::String(r#"[0,"-0"]"#.into())
+        );
+    }
+
+    #[test]
+    fn decode_json_string_carrier_formats_numbers_like_nlohmann_dump() {
+        let addr = TopicAddress::parse("JSON:STRING dev/d v").unwrap();
+        for (number, c) in [
+            ("1e-7", "1e-07"),
+            ("1.5e300", "1.5e+300"),
+            ("1e20", "1e+20"),
+            ("1e15", "1e+15"),
+            ("1e14", "100000000000000.0"),
+            ("1e-4", "0.0001"),
+            ("1e-5", "1e-05"),
+            ("-1.5e-10", "-1.5e-10"),
+            ("100", "100"),
+            ("100.0", "100.0"),
+            ("1E+2", "100.0"),
+            ("2.5e-3", "0.0025"),
+            ("123.456e10", "1234560000000.0"),
+            ("18446744073709551616", "1.8446744073709552e+19"),
+            ("-9223372036854775809", "-9.223372036854776e+18"),
+            (
+                r#"[1e-7,{"b":1e20,"a":0.5}]"#,
+                r#"[1e-07,{"a":0.5,"b":1e+20}]"#,
+            ),
+        ] {
+            assert_eq!(
+                decode_payload(&format!(r#"{{"v": {number}}}"#), &addr).unwrap(),
+                DecodedValue::String(c.into()),
+                "{number}"
+            );
+        }
     }
 
     #[test]

@@ -86,7 +86,8 @@ async fn an_autosaved_dval_is_not_written_to_a_joined_axis() {
         .build()
         .await
         .unwrap();
-    // Time for a set the init queued to reach the driver.
+    // absence-window: a set the init should not queue would reach the
+    // driver within these 500 ms.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(*set.lock().unwrap(), Vec::<f64>::new());
     assert_eq!(db.get_pv("JD:m.DRBV").unwrap(), EpicsValue::Double(5.0));

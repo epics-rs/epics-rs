@@ -37,7 +37,7 @@
 //! socket-per-NIC mapping (e.g. for diagnostics or NS-driven response
 //! correlation).
 
-// RTEMS-EXEC-MODEL-ALLOW(23): every test binds tokio::net UDP sockets, which
+// RTEMS-EXEC-MODEL-ALLOW(25): every test binds tokio::net UDP sockets, which
 // need a reactor the exec backend does not start; on the exec backend these
 // still run on the tokio driver `#[tokio::test]` builds, and pass. b3ab3ab8
 // added the three bundle-port tests without touching the count; all 17 were
@@ -134,9 +134,20 @@ impl std::fmt::Debug for NicSocket {
 /// Per-NIC UDP socket bundle. See module docs.
 pub struct AsyncUdpV4 {
     sockets: Vec<NicSocket>,
+    /// Admits one multi-NIC receive at a time: `poll_recv_ready` keeps a
+    /// single waker per socket, so a second concurrent receiver would
+    /// take the first one's wakeup.
+    rx_gate: tokio::sync::Mutex<()>,
 }
 
 impl AsyncUdpV4 {
+    fn from_sockets(sockets: Vec<NicSocket>) -> Self {
+        Self {
+            sockets,
+            rx_gate: tokio::sync::Mutex::new(()),
+        }
+    }
+
     /// Bind one socket per IPv4 interface (incl. loopback) on `port`.
     /// Use `port = 0` for an ephemeral port — each NIC picks its own.
     ///
@@ -223,7 +234,7 @@ impl AsyncUdpV4 {
                 "AsyncUdpV4: failed to bind any interface",
             ));
         }
-        Ok(Self { sockets })
+        Ok(Self::from_sockets(sockets))
     }
 
     /// Like [`Self::bind`] but every per-NIC socket binds to the *same*
@@ -403,7 +414,7 @@ impl AsyncUdpV4 {
                 }
             }
             if dropped == 0 {
-                return Ok(Self { sockets });
+                return Ok(Self::from_sockets(sockets));
             }
             attempts.push((sockets, dropped));
         }
@@ -452,7 +463,7 @@ impl AsyncUdpV4 {
                 ),
             ));
         }
-        Ok(Self { sockets })
+        Ok(Self::from_sockets(sockets))
     }
 
     /// Bind to a single specific interface IP. Useful when the caller
@@ -484,7 +495,7 @@ impl AsyncUdpV4 {
             broadcast,
             false,
         )?;
-        Ok(Self { sockets: vec![nic] })
+        Ok(Self::from_sockets(vec![nic]))
     }
 
     /// Inspect the per-NIC sockets — diagnostics + response correlation.
@@ -660,41 +671,69 @@ impl AsyncUdpV4 {
     }
 
     /// Receive on whichever NIC's socket becomes ready first. Returns
-    /// [`RecvMeta`] with the receiving NIC info synthesised.
+    /// [`RecvMeta`] with the receiving NIC info synthesised. A datagram
+    /// longer than `buf` is handled as `UdpSocket::recv_from` handles it
+    /// on the platform.
     pub async fn recv_with_meta(&self, buf: &mut [u8]) -> io::Result<RecvMeta> {
-        // Build one future per NIC socket. Each future owns its own
-        // recv buffer; whichever fires first is copied into the
-        // caller's buffer. We don't reuse a single buffer across all
-        // sockets because `tokio::net::UdpSocket::recv_from` takes
-        // `&mut [u8]`, and we'd need shared mutable access to merge.
-        let mut futures = Vec::with_capacity(self.sockets.len());
-        for nic in &self.sockets {
-            let sock = nic.sock.clone();
-            let info = (nic.iface_ip, nic.ifindex, nic.dest());
-            futures.push(Box::pin(async move {
-                let mut local = vec![0u8; 65535];
-                let r = sock.recv_from(&mut local).await;
-                (r, info, local)
-            }));
-        }
-        if futures.is_empty() {
+        let (meta, _) = self
+            .recv_first(buf, |sock, buf| {
+                sock.try_recv_from(buf).map(|(n, src)| (n, src, 0))
+            })
+            .await?;
+        Ok(meta)
+    }
+
+    /// The receive behind [`Self::recv_with_meta`] and
+    /// [`Self::recv_with_meta_with_drops`]: the first NIC socket in index
+    /// order with a datagram queued is read by `try_recv` straight into
+    /// `buf`. Nothing is consumed unless this returns `Ready`, so dropping
+    /// the future loses no datagram.
+    async fn recv_first(
+        &self,
+        buf: &mut [u8],
+        try_recv: impl Fn(&UdpSocket, &mut [u8]) -> io::Result<(usize, SocketAddr, u32)>,
+    ) -> io::Result<(RecvMeta, u32)> {
+        use std::task::Poll;
+        if self.sockets.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "AsyncUdpV4: no NIC sockets",
             ));
         }
-        let ((res, info, local), _idx, _rest) = select_all_owned(futures).await;
-        let (n, src) = res?;
-        let copy_len = n.min(buf.len());
-        buf[..copy_len].copy_from_slice(&local[..copy_len]);
-        let (iface_ip, ifindex, dst_ip) = info;
-        Ok(RecvMeta {
-            n: copy_len,
-            src,
-            dst_ip,
-            ifindex: if ifindex == 0 { None } else { Some(ifindex) },
-            iface_ip,
+        let _gate = self.rx_gate.lock().await;
+        std::future::poll_fn(|cx| {
+            for nic in &self.sockets {
+                loop {
+                    match nic.sock.poll_recv_ready(cx) {
+                        Poll::Ready(Ok(())) => {}
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => break,
+                    }
+                    match try_recv(&nic.sock, buf) {
+                        Ok((n, src, drops)) => {
+                            let meta = RecvMeta {
+                                n,
+                                src,
+                                dst_ip: nic.dest(),
+                                ifindex: if nic.ifindex == 0 {
+                                    None
+                                } else {
+                                    Some(nic.ifindex)
+                                },
+                                iface_ip: nic.iface_ip,
+                            };
+                            return Poll::Ready(Ok((meta, drops)));
+                        }
+                        // Readiness was stale and is now cleared; the next
+                        // `poll_recv_ready` registers the waker.
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => return Poll::Ready(Err(e)),
+                    }
+                }
+            }
+            Poll::Pending
         })
+        .await
     }
 
     /// Convenience equivalent to `tokio::net::UdpSocket::recv_from`.
@@ -907,42 +946,7 @@ impl AsyncUdpV4 {
     ///
     /// On non-Linux platforms `drop_count` is always 0.
     pub async fn recv_with_meta_with_drops(&self, buf: &mut [u8]) -> io::Result<(RecvMeta, u32)> {
-        // Build one future per NIC socket, each calling the cmsg-aware
-        // single-socket recv. `select_all_owned` returns the first
-        // future to complete; the others are dropped (and their local
-        // buffers along with them) without leaking pending recvmsg
-        // calls — same lifetime contract as the plain recv_with_meta.
-        let mut futures = Vec::with_capacity(self.sockets.len());
-        for nic in &self.sockets {
-            let sock = nic.sock.clone();
-            let info = (nic.iface_ip, nic.ifindex, nic.dest());
-            futures.push(Box::pin(async move {
-                let mut local = vec![0u8; 65535];
-                let r = recv_from_with_drop_count_socket(&sock, &mut local).await;
-                (r, info, local)
-            }));
-        }
-        if futures.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "AsyncUdpV4: no NIC sockets",
-            ));
-        }
-        let ((res, info, local), _idx, _rest) = select_all_owned(futures).await;
-        let (n, src, drops) = res?;
-        let copy_len = n.min(buf.len());
-        buf[..copy_len].copy_from_slice(&local[..copy_len]);
-        let (iface_ip, ifindex, dst_ip) = info;
-        Ok((
-            RecvMeta {
-                n: copy_len,
-                src,
-                dst_ip,
-                ifindex: if ifindex == 0 { None } else { Some(ifindex) },
-                iface_ip,
-            },
-            drops,
-        ))
+        self.recv_first(buf, try_recv_with_drop_count).await
     }
 }
 
@@ -1011,69 +1015,11 @@ async fn recv_from_with_drop_count_one(
     sock: &UdpSocket,
     buf: &mut [u8],
 ) -> io::Result<(usize, SocketAddr, u32)> {
-    use std::os::fd::AsRawFd;
-
     loop {
         sock.readable().await?;
-        let raw_fd = sock.as_raw_fd();
-
-        // try_io: drives one non-blocking recvmsg and yields the
-        // result. `Err(WouldBlock)` from the closure tells tokio to
-        // re-register and resume waiting on the next readable.
-        let res = sock.try_io(tokio::io::Interest::READABLE, || {
-            // SAFETY: the iovec / msghdr / cmsghdr scaffolding is
-            // local to this closure and does not outlive recvmsg.
-            // The destination buffers are borrowed for the duration
-            // of the call.
-            unsafe {
-                let mut storage: libc::sockaddr_storage = std::mem::zeroed();
-                let mut iov = libc::iovec {
-                    iov_base: buf.as_mut_ptr() as *mut libc::c_void,
-                    iov_len: buf.len(),
-                };
-                // CMSG_SPACE(4) padded for alignment — one 32-bit
-                // SO_RXQ_OVFL value is the only ancillary we ask for.
-                let mut cbuf = [0u8; 64];
-                let mut msg: libc::msghdr = std::mem::zeroed();
-                msg.msg_name = &mut storage as *mut _ as *mut libc::c_void;
-                msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-                msg.msg_iov = &mut iov;
-                msg.msg_iovlen = 1;
-                msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
-                msg.msg_controllen = cbuf.len() as _;
-
-                let n = libc::recvmsg(raw_fd, &mut msg, 0);
-                if n < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-
-                // Decode the source address.
-                let src = sockaddr_storage_to_socketaddr(&storage, msg.msg_namelen)?;
-
-                // Walk the cmsg list for SOL_SOCKET / SO_RXQ_OVFL.
-                let mut drops: u32 = 0;
-                let mut cmsg_ptr = libc::CMSG_FIRSTHDR(&msg);
-                while !cmsg_ptr.is_null() {
-                    let cmsg = &*cmsg_ptr;
-                    if cmsg.cmsg_level == libc::SOL_SOCKET
-                        && cmsg.cmsg_type == libc::SO_RXQ_OVFL
-                        && cmsg.cmsg_len as usize
-                            >= libc::CMSG_LEN(std::mem::size_of::<u32>() as u32) as usize
-                    {
-                        let data_ptr = libc::CMSG_DATA(cmsg_ptr) as *const u32;
-                        drops = std::ptr::read_unaligned(data_ptr);
-                    }
-                    cmsg_ptr = libc::CMSG_NXTHDR(&msg, cmsg_ptr);
-                }
-
-                Ok((n as usize, src, drops))
-            }
-        });
-
-        match res {
-            Ok(out) => return Ok(out),
+        match try_recv_with_drop_count(sock, buf) {
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(e) => return Err(e),
+            res => return res,
         }
     }
 }
@@ -1085,6 +1031,74 @@ async fn recv_from_with_drop_count_one(
 ) -> io::Result<(usize, SocketAddr, u32)> {
     let (n, src) = sock.recv_from(buf).await?;
     Ok((n, src, 0))
+}
+
+/// One non-blocking recvmsg with the `SO_RXQ_OVFL` cmsg value, or
+/// `WouldBlock` (which clears the socket's readiness).
+#[cfg(target_os = "linux")]
+fn try_recv_with_drop_count(
+    sock: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(usize, SocketAddr, u32)> {
+    use std::os::fd::AsRawFd;
+    let raw_fd = sock.as_raw_fd();
+    sock.try_io(tokio::io::Interest::READABLE, || {
+        // SAFETY: the iovec / msghdr / cmsghdr scaffolding is
+        // local to this closure and does not outlive recvmsg.
+        // The destination buffers are borrowed for the duration
+        // of the call.
+        unsafe {
+            let mut storage: libc::sockaddr_storage = std::mem::zeroed();
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+                iov_len: buf.len(),
+            };
+            // CMSG_SPACE(4) padded for alignment — one 32-bit
+            // SO_RXQ_OVFL value is the only ancillary we ask for.
+            let mut cbuf = [0u8; 64];
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_name = &mut storage as *mut _ as *mut libc::c_void;
+            msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+            msg.msg_controllen = cbuf.len() as _;
+
+            let n = libc::recvmsg(raw_fd, &mut msg, 0);
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            // Decode the source address.
+            let src = sockaddr_storage_to_socketaddr(&storage, msg.msg_namelen)?;
+
+            // Walk the cmsg list for SOL_SOCKET / SO_RXQ_OVFL.
+            let mut drops: u32 = 0;
+            let mut cmsg_ptr = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg_ptr.is_null() {
+                let cmsg = &*cmsg_ptr;
+                if cmsg.cmsg_level == libc::SOL_SOCKET
+                    && cmsg.cmsg_type == libc::SO_RXQ_OVFL
+                    && cmsg.cmsg_len as usize
+                        >= libc::CMSG_LEN(std::mem::size_of::<u32>() as u32) as usize
+                {
+                    let data_ptr = libc::CMSG_DATA(cmsg_ptr) as *const u32;
+                    drops = std::ptr::read_unaligned(data_ptr);
+                }
+                cmsg_ptr = libc::CMSG_NXTHDR(&msg, cmsg_ptr);
+            }
+
+            Ok((n as usize, src, drops))
+        }
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn try_recv_with_drop_count(
+    sock: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(usize, SocketAddr, u32)> {
+    sock.try_recv_from(buf).map(|(n, src)| (n, src, 0))
 }
 
 #[cfg(target_os = "linux")]
@@ -1296,29 +1310,6 @@ fn subnet_contains(ip: Ipv4Addr, mask: Ipv4Addr, candidate: Ipv4Addr) -> bool {
 /// matches fail, never as a priority-1 match.
 fn is_default_route(mask: Ipv4Addr) -> bool {
     u32::from(mask) == 0
-}
-
-/// Hand-rolled `select_all` for owned, pinned futures. Avoids pulling
-/// `futures-util` into `epics-base-rs` for a single use site.
-async fn select_all_owned<F, T>(
-    mut futures: Vec<std::pin::Pin<Box<F>>>,
-) -> (T, usize, Vec<std::pin::Pin<Box<F>>>)
-where
-    F: std::future::Future<Output = T> + ?Sized,
-{
-    use std::future::poll_fn;
-    use std::task::Poll;
-    let (out, idx) = poll_fn(|cx| {
-        for (i, fut) in futures.iter_mut().enumerate() {
-            if let Poll::Ready(v) = fut.as_mut().poll(cx) {
-                return Poll::Ready((v, i));
-            }
-        }
-        Poll::Pending
-    })
-    .await;
-    let _completed = futures.swap_remove(idx);
-    (out, idx, futures)
 }
 
 #[cfg(test)]
@@ -1537,19 +1528,12 @@ mod tests {
     }
 
     /// The configured-port half of the same rule: rsrv binds the broadcast
-    /// RX socket at `EPICS_CA_SERVER_PORT` (`caservertask.c:671-709`).
+    /// RX socket at `EPICS_CA_SERVER_PORT` (`caservertask.c:671-709`), with
+    /// datagram fanout (`caservertask.c:698`), beside whoever holds it.
     #[tokio::test]
     async fn a_configured_port_bundle_receives_a_subnet_broadcast() {
-        // A number free now; another process may take it before the bind.
-        let bundle = (0..5)
-            .find_map(|_| {
-                let port = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-                    .and_then(|s| s.local_addr())
-                    .expect("probe")
-                    .port();
-                AsyncUdpV4::bind(port, PortUse::Exclusive, true).ok()
-            })
-            .expect("a configured-port bundle on a free number");
+        let (_holder, port) = crate::net::fanout::held_fanout_port();
+        let bundle = AsyncUdpV4::bind(port, PortUse::Shared, true).expect("configured-port bundle");
         receives_subnet_broadcasts(&bundle).await;
     }
 
@@ -1575,13 +1559,10 @@ mod tests {
                 .send_to(b"bcast-search", (bcast, port))
                 .unwrap_or_else(|e| panic!("send to {bcast}:{port}: {e}"));
             let mut buf = [0u8; 64];
-            let got = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                bundle.recv_from(&mut buf),
-            )
-            .await
-            .unwrap_or_else(|_| panic!("a datagram to {bcast}:{port} never reached the bundle"))
-            .expect("recv");
+            let got = tokio::time::timeout(fact_budget::FACT_BUDGET, bundle.recv_from(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("a datagram to {bcast}:{port} never reached the bundle"))
+                .expect("recv");
             assert_eq!(&buf[..got.0], b"bcast-search");
         }
     }
@@ -1603,13 +1584,11 @@ mod tests {
         let _n = sender.send_to(payload, lo_addr).await.expect("send to lo");
 
         let mut buf = [0u8; 64];
-        let meta = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            receiver.recv_with_meta(&mut buf),
-        )
-        .await
-        .expect("recv timeout")
-        .expect("recv ok");
+        let meta =
+            tokio::time::timeout(fact_budget::FACT_BUDGET, receiver.recv_with_meta(&mut buf))
+                .await
+                .expect("recv timeout")
+                .expect("recv ok");
         assert_eq!(meta.n, payload.len());
         assert_eq!(&buf[..meta.n], payload);
         assert!(
@@ -1860,6 +1839,93 @@ mod tests {
             .expect("enable_so_rxq_ovfl must succeed on every platform");
     }
 
+    /// A loopback socket labelled with `ifindex`, for a hand-built bundle.
+    fn lo_nic(ifindex: u32) -> NicSocket {
+        let std_sock = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        std_sock.set_nonblocking(true).expect("nonblocking");
+        NicSocket {
+            sock: Arc::new(UdpSocket::from_std(std_sock).expect("from_std")),
+            iface_ip: Ipv4Addr::LOCALHOST,
+            ifindex,
+            netmask: Ipv4Addr::new(255, 0, 0, 0),
+            broadcast: None,
+            is_loopback: true,
+            rx_only_bcast: false,
+        }
+    }
+
+    /// A datagram on a socket other than the first is read into the
+    /// caller's buffer and reported with that socket's NIC.
+    #[tokio::test]
+    async fn recv_with_meta_with_drops_reads_a_later_socket() {
+        let bundle = AsyncUdpV4::from_sockets(vec![lo_nic(7), lo_nic(9)]);
+        let dest = bundle.sockets[1].sock.local_addr().unwrap();
+        let client = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        client.send_to(b"second", dest).unwrap();
+        let mut buf = [0u8; 64];
+        let (meta, _) = tokio::time::timeout(
+            fact_budget::FACT_BUDGET,
+            bundle.recv_with_meta_with_drops(&mut buf),
+        )
+        .await
+        .expect("recv timeout")
+        .expect("recv ok");
+        assert_eq!(&buf[..meta.n], b"second");
+        assert_eq!(meta.ifindex, Some(9));
+        assert_eq!(meta.src, client.local_addr().unwrap());
+    }
+
+    /// Two tasks receiving on one bundle at once each get a datagram.
+    /// `poll_recv_ready` keeps one waker per socket, so without
+    /// `rx_gate` the second receiver's registration hides the first.
+    #[tokio::test]
+    async fn concurrent_receivers_each_get_a_datagram() {
+        let bundle = Arc::new(AsyncUdpV4::from_sockets(vec![lo_nic(1), lo_nic(2)]));
+        let dest = bundle.sockets[1].sock.local_addr().unwrap();
+        // No timer inside the task: a timeout there would re-poll the
+        // receive when it fires and hide a lost wakeup.
+        let receiver = |b: Arc<AsyncUdpV4>| {
+            let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                let mut parked = Some(parked_tx);
+                let n = {
+                    let mut recv = std::pin::pin!(b.recv_with_meta(&mut buf));
+                    std::future::poll_fn(|cx| {
+                        let r = recv.as_mut().poll(cx);
+                        if r.is_pending()
+                            && let Some(p) = parked.take()
+                        {
+                            let _ = p.send(());
+                        }
+                        r
+                    })
+                    .await
+                    .expect("recv ok")
+                    .n
+                };
+                buf[..n].to_vec()
+            });
+            (task, parked_rx)
+        };
+        let ((a, a_parked), (b, b_parked)) = (receiver(bundle.clone()), receiver(bundle.clone()));
+        // Both receivers wait before anything arrives.
+        for parked in [a_parked, b_parked] {
+            tokio::time::timeout(fact_budget::FACT_BUDGET, parked)
+                .await
+                .expect("a receiver never parked")
+                .expect("a receiver ended before it parked");
+        }
+        let client = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        client.send_to(b"one", dest).unwrap();
+        client.send_to(b"two", dest).unwrap();
+        let wait = |h| tokio::time::timeout(fact_budget::FACT_BUDGET, h);
+        let mut got =
+            [wait(a).await, wait(b).await].map(|r| r.expect("a receiver was never woken").unwrap());
+        got.sort();
+        assert_eq!(got, [b"one".to_vec(), b"two".to_vec()]);
+    }
+
     /// Multi-NIC variant: `recv_with_meta_with_drops` must round-trip
     /// `RecvMeta` (n / src / iface_ip) identically to the no-drops
     /// `recv_with_meta` and report `drop_count = 0` under normal load.
@@ -1888,7 +1954,7 @@ mod tests {
 
         let mut buf = [0u8; 64];
         let (meta, drops) = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            fact_budget::FACT_BUDGET,
             server.recv_with_meta_with_drops(&mut buf),
         )
         .await
@@ -1928,7 +1994,7 @@ mod tests {
 
         let mut buf = [0u8; 64];
         let (n, src, drops) = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            fact_budget::FACT_BUDGET,
             server.recv_from_with_drop_count(&mut buf),
         )
         .await

@@ -126,6 +126,9 @@ mod tests {
     /// the program. Io starts without the PINI wait and posts them the same.
     #[epics_base_rs::epics_test]
     async fn every_start_posts_seqs_errlog_lines() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         let db = PvDatabase::new();
         let bridge = BlockingBridge::capture();
@@ -176,6 +179,9 @@ mod tests {
     /// (`filterDrive.st:342`), published to `NumFilters` by `start`.
     #[epics_base_rs::epics_test]
     async fn filter_drive_takes_its_blade_count_from_num_filters() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let db = filter_drive_ioc("F:").await;
         let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
         seq_start(
@@ -198,6 +204,9 @@ mod tests {
     /// (`filterDrive.st:359-382`).
     #[epics_base_rs::epics_test]
     async fn filter_drive_publishes_a_negative_num_filters() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let db = filter_drive_ioc("N:").await;
         let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
         seq_start("filterDrive", "P=N:,R=f:,NUM_FILTERS=-1", &bridge, &db).unwrap();
@@ -218,6 +227,9 @@ mod tests {
     /// last, but each puts its own value, where C could put one twice.
     #[epics_base_rs::epics_test]
     async fn ml_mono_puts_y_off_and_the_y_readback_into_its_y_offset() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let db = ml_mono_ioc().await;
         let mut sub = DbSubscription::subscribe(&db, "Y:ml_mono_yOffset")
             .await
@@ -251,6 +263,9 @@ mod tests {
     /// (`ml_monoCtl.st:1`), which initSequence names in `{P}ml_monoTheta2Pv`.
     #[epics_base_rs::epics_test]
     async fn ml_mono_theta2_motor_defaults_to_m12() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let db = ml_mono_ioc().await;
         let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
         seq_start("ml_monoCtl", "P=Y:,M_THETA=th", &bridge, &db).unwrap();
@@ -270,6 +285,9 @@ mod tests {
     /// it on its prefix alone.
     #[test]
     fn kohzu_ctl_starts_on_its_program_defaults() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let rt = tokio::runtime::Runtime::new().unwrap();
         let bridge = {
             let _guard = rt.enter();
@@ -355,6 +373,9 @@ record(motor, "T:z") {}
     /// the mini-beamline IOC showed. Si(111), a = 5.43102 Å: 2d = 2a/√3.
     #[epics_base_rs::epics_test]
     async fn kohzu_ctl_reads_the_lattice_only_after_pini() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let db = PvDatabase::new();
         load_kohzu(&db).await;
         let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();

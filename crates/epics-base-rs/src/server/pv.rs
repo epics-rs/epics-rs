@@ -45,8 +45,9 @@ impl From<crate::server::event_queue::Closed> for SubscribeRefused {
 /// Per-PV subscriber cap. Default 1024 — comfortably above
 /// any realistic dashboard fan-out, small enough to bound the
 /// per-PV `Vec<Subscriber>` under abuse. Override via
-/// `EPICS_CAS_MAX_SUBSCRIBERS_PER_PV`.
-pub(crate) fn max_subscribers_per_pv() -> usize {
+/// `EPICS_CAS_MAX_SUBSCRIBERS_PER_PV`. A server reads it once, when it is
+/// built, and hands the copy to every [`EventUser`] it makes.
+pub fn max_subscribers_per_pv() -> usize {
     crate::runtime::env::get_lossy("EPICS_CAS_MAX_SUBSCRIBERS_PER_PV")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(1024)
@@ -1056,6 +1057,35 @@ impl Subscriber {
         let head = LogHead::of(&snapshot);
         self.post(&mut PostBurst::new(), &head, Some(&snapshot.value), 0, mask);
     }
+
+    /// Queue the consumer's own read of the target as an
+    /// [`EventMask::READ`](crate::server::recgbl::EventMask::READ) entry, so
+    /// it reaches the consumer in its place among the posts. Not a post: no
+    /// pre chain, and `active` does not gate it. `false` when the
+    /// subscription is gone.
+    pub(crate) fn post_read(&self, snapshot: &Snapshot) -> bool {
+        let head = LogHead::of(snapshot);
+        let value = match self.sink.kind() {
+            crate::server::event_queue::LogKind::Val => {
+                NativeValue::of(&snapshot.value).map_or(LogData::Ref, LogData::Val)
+            }
+            crate::server::event_queue::LogKind::Ref => LogData::Ref,
+        };
+        let parts = LogParts {
+            head: &head,
+            value,
+            origin: 0,
+            mask: crate::server::recgbl::EventMask::READ,
+        };
+        match self.sink.post_parts(&mut PostBurst::new(), parts) {
+            PostOutcome::Closed => false,
+            PostOutcome::Replaced | PostOutcome::Collapsed => {
+                DROPPED_MONITOR_EVENTS.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            PostOutcome::Appended { .. } => true,
+        }
+    }
 }
 
 /// Monitors [`ProcessVariable::remove_subscriber`] took off the list. Its
@@ -1305,9 +1335,7 @@ impl ProcessVariable {
         notify: bool,
     ) -> Result<PutStarted, CaError> {
         let mut held = self.writes.held.lock();
-        if self.is_destroyed() {
-            return Err(CaError::Disconnected);
-        }
+        self.refuse_if_destroyed()?;
         if self.is_pending() {
             // Only this lock's holders change the count, so no wake is lost.
             if held.len() > MAX_SIMUL_WRITE_IO {
@@ -1825,7 +1853,7 @@ impl ProcessVariable {
         context: &DeliveryContext,
         filters: FilterChain,
     ) -> Result<EventReader, SubscribeRefused> {
-        let cap = max_subscribers_per_pv();
+        let cap = user.subscriber_cap();
         // Recursive: `add_monitor_on` attaches under its own value hold.
         let kind = crate::server::event_queue::LogKind::of_value(&self.value.read_recursive());
         let (sink, reader) = crate::server::event_queue::attach_with(user, sid, kind, context);
@@ -1865,6 +1893,20 @@ impl ProcessVariable {
         if let Some(sub) = self.subscribers.load().of(0).find(|s| s.id() == id) {
             sub.post_single(Arc::new(self.snapshot_of(value.clone())));
         }
+    }
+
+    /// [`Subscriber::post_read`] of the value for the subscriber holding
+    /// slot `id`, in one value hold as [`Self::post_single_event`].
+    pub(crate) fn post_read(&self, id: AttachId) -> bool {
+        let value = self.value.read();
+        if self.is_pending() {
+            return false;
+        }
+        self.subscribers
+            .load()
+            .of(0)
+            .find(|s| s.id() == id)
+            .is_some_and(|sub| sub.post_read(&self.snapshot_of(value.clone())))
     }
 
     /// C `db_event_enable` (`true`) / `db_event_disable` (`false`) for the
@@ -1918,8 +1960,26 @@ impl ProcessVariable {
 
     /// Whether `Self::destroy` has run. A server holding an `Arc` to this
     /// PV reads it to learn that the channel it serves has to be torn down.
+    #[inline]
     pub fn is_destroyed(&self) -> bool {
         self.subscribers.is_closed()
+    }
+
+    /// The refusal of a put to a destroyed PV: the `ChannelNotFound` a
+    /// removed record's channel gives.
+    #[inline]
+    pub(crate) fn refuse_if_destroyed(&self) -> Result<(), CaError> {
+        if self.is_destroyed() {
+            return Err(self.destroyed_refusal());
+        }
+        Ok(())
+    }
+
+    // Out of line, so the put's live-PV path is the flag test alone.
+    #[cold]
+    #[inline(never)]
+    fn destroyed_refusal(&self) -> CaError {
+        CaError::ChannelNotFound(self.name.to_string())
     }
 
     /// A fresh, LIVE PV carrying this one's identity: same name, same
@@ -3132,7 +3192,7 @@ mod pending_tests {
         assert_eq!(held.try_end(), Some(Err(DbStatus::CANCELED_ASYNC_IO)));
         assert!(matches!(
             pv.forward_write(forward(&sent, 2, true), false),
-            Err(CaError::Disconnected)
+            Err(CaError::ChannelNotFound(name)) if name == "P:pending"
         ));
         assert!(sent.lock().is_empty());
     }
@@ -3254,7 +3314,7 @@ mod pending_tests {
         assert!(poll_once(woken.as_mut()).await.is_ready());
         assert!(matches!(
             pv.forward_write(forward(&sent, 1000, true), false),
-            Err(CaError::Disconnected)
+            Err(CaError::ChannelNotFound(name)) if name == "P:pending"
         ));
     }
 
@@ -3582,9 +3642,10 @@ mod subscriber_list_consumer_tests {
     /// frees its place.
     #[test]
     fn an_add_at_the_cap_is_refused_until_a_row_closes() {
-        // SAFETY: nextest runs each test in its own process.
         // 8 is the floor `max_subscribers_per_pv` applies.
-        unsafe { std::env::set_var("EPICS_CAS_MAX_SUBSCRIBERS_PER_PV", "8") };
+        if own_process::rerun_with_env(&[("EPICS_CAS_MAX_SUBSCRIBERS_PER_PV", "8")]) {
+            return;
+        }
         let pv = pv();
         let mut held: Vec<_> = (0..8)
             .map(|sid| pv.add_subscriber(sid, DbFieldType::Double, DBE_VALUE))

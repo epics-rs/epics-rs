@@ -1,8 +1,8 @@
 //! A relink completes the old link's put callback still waiting on the
 //! server: `dbCaRemoveLink`'s `CA_CLEAR_CHANNEL` reaches `caLinkDec`, which
-//! calls `putCallback` (`dbCa.c:184-197`), and the server's later answer
+//! calls `putCallback` (`dbCa.c:182-195`), and the server's later answer
 //! completes nothing, because `putComplete` finds `plink` cleared
-//! (`dbCa.c:1063`). So that answer cannot end the record's next cycle, whose
+//! (`dbCa.c:1003`). So that answer cannot end the record's next cycle, whose
 //! put went through the new link.
 
 use std::collections::HashMap;
@@ -95,7 +95,7 @@ async fn the_old_links_late_answer_does_not_complete_the_next_cycle() {
         .await
         .unwrap();
     // The relink drops PACT (`dbAccess.c:1194`), and the put callback it
-    // completes runs `process()` later, from a callback (`dbLink.c:450-457`):
+    // completes runs `process()` later, from a callback (`dbLink.c:448-455`):
     // in C as here, a cycle started before that pass is the one it ends. The
     // pass commits cycle 1's alarm, so A leaves its init UDF/INVALID there.
     let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);

@@ -94,6 +94,9 @@ async fn an_ioc_builder_build_joins_io_intr_after_finish_dev_sup() {
 
 #[epics_macros_rs::epics_test]
 async fn an_ioc_application_joins_io_intr_after_init_database_and_finish_dev_sup() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let adds = Adds::default();
     let at_init_database = Arc::new(Mutex::new(None));
     let seen = at_init_database.clone();
@@ -105,7 +108,7 @@ async fn an_ioc_application_joins_io_intr_after_init_database_and_finish_dev_sup
         .port(0)
         .register_device_support("ai", &ORDERED, factory(&adds))
         .startup_line(&format!("dbLoadRecords(\"{}\")", db_file.display()))
-        .register_after_init_database(move |_db, _acf| async move {
+        .register_after_init_database(move |_db| async move {
             *seen.lock().unwrap() = Some(counted.lock().unwrap().len());
         })
         .run(|_config| async { Ok(()) })

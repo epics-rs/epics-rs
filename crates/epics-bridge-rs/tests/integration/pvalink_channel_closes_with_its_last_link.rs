@@ -20,18 +20,21 @@ record(ai, "H") { field(INP, {pva:{pv:"T:OLD"}}) }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_put_moving_the_last_link_off_a_channel_closes_it() {
+    if own_process::rerun_with_env(&[
+        ("EPICS_PVA_ADDR_LIST", Some("")),
+        ("EPICS_PVA_AUTO_ADDR_LIST", Some("NO")),
+    ]) {
+        return;
+    }
     let closed = named_port::HeldPort::closed_tcp();
-    // SAFETY: before the IOC builds its PVA client; under nextest, the repo's
-    // runner, each test runs in its own process. Nothing listens on
-    // `closed.port`, and the hold keeps a stranger from binding it until the
-    // test ends.
+    // SAFETY: the one test of its process, before the IOC builds its PVA
+    // client. Nothing listens on `closed.port`, and the hold keeps a stranger
+    // from binding it until the test ends.
     unsafe {
-        std::env::set_var(
+        own_process::set_in_own_process(
             "EPICS_PVA_NAME_SERVERS",
             format!("127.0.0.1:{}", closed.port),
         );
-        std::env::set_var("EPICS_PVA_ADDR_LIST", "");
-        std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "NO");
     }
     let (db, _) = IocBuilder::new()
         .register_link_type("pva", |_db| async { Vec::new() })

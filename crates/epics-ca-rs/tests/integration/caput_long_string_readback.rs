@@ -33,7 +33,7 @@ async fn caput_dash_s_prints_both_readbacks_as_long_strings() {
     tokio::spawn(async move { server.run().await });
 
     let bound = fact_budget::FACT_BUDGET.as_secs().to_string();
-    let out = Command::new(env!("CARGO_BIN_EXE_caput-rs"))
+    let out = Command::from(own_process::command(env!("CARGO_BIN_EXE_caput-rs")))
         .args(["-w", &bound, "-S", "R922:LSTR", "hello"])
         .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"))
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")

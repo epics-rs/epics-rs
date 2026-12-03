@@ -450,15 +450,6 @@ impl Delivery {
 }
 
 impl State {
-    /// Byte cost of an array for throttling (C++ `NDPluginDriver::throttled`):
-    /// compressed size when a codec is present, else total raw bytes.
-    fn array_byte_cost(array: &NDArray) -> f64 {
-        match &array.codec {
-            Some(c) => c.compressed_size as f64,
-            None => array.info().total_bytes as f64,
-        }
-    }
-
     /// Takes `cost` bytes from the MaxByteRate bucket; always passes with the
     /// throttle off.
     fn take(&mut self, cost: f64) -> bool {
@@ -468,7 +459,7 @@ impl State {
     /// Apply the output throttle to one array. Returns `true` if the array
     /// should be emitted, `false` if it was dropped (and counts the drop).
     fn throttle_ok(&mut self, array: &NDArray) -> bool {
-        if self.take(Self::array_byte_cost(array)) {
+        if self.take(array.compressed_size() as f64) {
             true
         } else {
             self.sort_buffer.dropped_output_arrays += 1;

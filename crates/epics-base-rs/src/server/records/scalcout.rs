@@ -1,10 +1,11 @@
 use super::calc_compile;
 use crate::error::{CaError, CaResult};
-use crate::server::record::{CycleCell, CycleRead, CycleValue};
+use crate::server::record::{CycleCell, CycleValue};
 use crate::server::record::{
     InputFetchPolicy, LinkType, OutTarget, ProcessAction, ProcessActions, ProcessOutcome, Record,
     RecordProcessResult,
 };
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::{DbfCode, EpicsValue, PvString};
 
 use super::link_status::{
@@ -41,63 +42,79 @@ enum CalcPass {
 /// CALC expression evaluates to SVAL (string) or VAL (numeric).
 /// OCAL provides optional output calculation.
 /// Output decision controlled by OOPT.
+#[derive(RecordFields)]
+#[record(type = "scalcout", link_else = Self::link_other_text, get_else = Self::get_other_field, put_else = Self::put_other_field)]
 pub struct ScalcoutRecord {
     /// VERS: C `vers = VERSION` in `init_record` pass 0; a `.db` VERS lands
     /// until then.
     vers: f64,
+    #[field(put = Self::put_val)]
     pub val: f64,
     pub sval: PvString,
     pub calc: String,
     /// C `RPCL`. Always a program: an empty or uncompilable CALC carries C's
     /// empty `END_EXPRESSION` postfix, which `sCalcPerform` refuses to run
     /// (`sCalcPerform.c:396`), so the record alarms on every process.
+    #[state]
     rpcl: Rpcl<SCALCOUT_RPCL_SIZE>,
     /// CLCV/OCLV — `DBF_LONG` expression-validity fields
     /// (sCalcoutRecord.dbd:75,438). C stores `sCalcPostfix()`'s RETURN VALUE
     /// (`pcalc->clcv = sCalcPostfix(...)`, sCalcoutRecord.c:464,475): 0 when the
     /// expression compiled, -1 when it did not (sCalcPostfix.c:873-881).
+    #[field(put = Self::put_clcv)]
     pub clcv: i32,
+    #[field(put = Self::put_oclv)]
     pub oclv: i32,
     pub oopt: i16, // 0=Every, 1=OnChange, 2=WhenZero, 3=WhenNonzero, 4=TransZero, 5=TransNonzero
     pub dopt: i16, // 0=Use CALC, 1=Use OCAL
     pub ocal: String,
     /// C `ORPC`. Same contract as [`Self::rpcl`].
+    #[state]
     orpc: Rpcl<SCALCOUT_RPCL_SIZE>,
+    #[field(put = Self::put_oval)]
     pub oval: f64,
     pub osv: PvString,
     pub ivoa: i16, // 0=Continue, 1=Don't drive, 2=Set to IVOV
+    #[field(put = Self::put_ivov)]
     pub ivov: f64,
+    #[field(put = Self::put_out)]
     pub out: PvString, // output link
-    pub wait: i16,     // wait for output completion
+    #[field(put = Self::put_wait)]
+    pub wait: i16, // wait for output completion
     pub prec: i16,
     // MDEL / ADEL (C `sCalcoutRecord.dbd:541-550`, both DBF_DOUBLE). MDEL is
     // read on two paths: the OOPT="On Change" test
     // (`sCalcoutRecord.c:379`, `fabs(pval - val) > mdel`) and `monitor()`
-    // (:821-826), which is the framework's MDEL/ADEL deadband path here
-    // (`uses_monitor_deadband` defaults to true, and it reads the deadbands
-    // through `get_field("MDEL")`/`("ADEL")`). Neither field existed, so the
+    // (:821-826). Neither field existed, so the
     // deadbands read back as the framework's 0.0 default, a client put to
     // either was rejected with `FieldNotFound`, and the On-Change test had no
     // deadband to consult.
+    #[field(put = Self::put_mdel)]
     pub mdel: f64,
+    #[field(put = Self::put_adel)]
     pub adel: f64,
     // Input link strings (INPA..INPL)
+    #[state]
     pub inp_links: [PvString; 12],
     // String-input link names (INAA..INLL, C `sCalcoutRecord.dbd:151-223`,
     // DBF_INLINK). C `fetch_values` (890-941) reads each one as DBR_STRING into
     // AA..LL; the record had no such fields at all, so the twelve string inputs
     // could only ever be set by a client put and a `.INAA` put was rejected with
     // `FieldNotFound`. See [`Record::string_input_links`].
+    #[state]
     pub str_inp_links: [PvString; 12],
     // Numeric input values A-L (mapped to vars A-P, but only 12 used)
+    #[state]
     pub num_vals: [f64; 12],
     // String input values AA-LL
+    #[state]
     pub str_vals: [PvString; 12],
     /// PA..PL — C `sCalcoutRecord.c:341-344` copies A..L here at the TOP of
     /// `process`, before `fetch_values`, so they hold the numeric inputs this
     /// cycle STARTED with and `monitor` (`:855-861` for the string twin) can
     /// post only what changed. `special(SPC_NOMOD)`: the record is the only
     /// writer, and a client `caput` is refused before it reaches `put_field`.
+    #[state]
     pub pa: [f64; 12],
     /// PAA..PLL — the same snapshot for the string inputs AA..LL
     /// (`sCalcoutRecord.c:345-353`, `strNcpy(*psprev, *pscurr, STRING_SIZE)`).
@@ -107,6 +124,7 @@ pub struct ScalcoutRecord {
     /// bytes past the NUL are the previous value's. The channel over each is a
     /// read-only scalar `DBF_STRING` (calc#42 — see `prev_str_channel`), which
     /// reads only up to that NUL.
+    #[state]
     pub prev_str_vals: [[u8; PREV_STRING_SIZE]; 12],
     /// PVAL — C `sCalcoutRecord.dbd:60` `field(PVAL,DBF_DOUBLE)`, writable.
     ///
@@ -121,6 +139,7 @@ pub struct ScalcoutRecord {
     /// into VAL) moved the port's previous-value cell and C's does not, so the
     /// On-Change/transition decision diverged; and PVAL, which C lets an
     /// operator write to force or suppress the next output, did not exist.
+    #[field(put = Self::put_pval)]
     pub pval: f64,
     /// LALM — C `sCalcoutRecord.dbd:858` `field(LALM,DBF_DOUBLE)`,
     /// `special(SPC_NOMOD)`.
@@ -130,13 +149,16 @@ pub struct ScalcoutRecord {
     /// deadband. Written only by the framework's analog ladder — the single
     /// owner of the ten-field alarm surface this record shares with
     /// calc/calcout/ai/ao.
+    #[field(put = Self::put_lalm)]
     pub lalm: f64,
     /// MLST / ALST — C `sCalcoutRecord.dbd`, both `DBF_DOUBLE`
     /// `special(SPC_NOMOD)`. `monitor()` deadbands VAL against them
     /// (sCalcoutRecord.c:828,837). The record served neither, so the
     /// framework had no cell to remember the last posted value in and
     /// treated every cycle as the first one.
+    #[field(put = Self::put_mlst)]
     pub mlst: f64,
+    #[field(put = Self::put_alst)]
     pub alst: f64,
     /// PSVL — C `sCalcoutRecord.dbd:63` `field(PSVL,DBF_STRING)`,
     /// `special(SPC_NOMOD)`.
@@ -151,45 +173,55 @@ pub struct ScalcoutRecord {
     /// `process()` and read by nothing.
     psvl: PvString,
     /// Consumed by `check_alarms` every cycle, so it cannot outlive its cycle.
+    #[state]
     calc_pass: CalcPass,
     /// OCAL's `sCalcPerform` failed in `execOutput` (`:768-774`). C raises it
     /// after `checkAlarms`, so `check_analog_alarms` consumes it after the
     /// ladder; it never decides UDF.
+    #[state]
     ocal_failed: bool,
     /// This cycle's `fetch_values()` outcome, pushed by the framework through
     /// `set_fetch_gate_failed`. C `sCalcoutRecord.c::process` (356) runs
     /// `sCalcPerform` only `if (fetch_values(pcalc)==0)`, and `fetch_values`
     /// (884-888) returns at the first failing numeric `dbGetLink`.
+    #[state]
     fetch_gate_failed: bool,
     /// Output decision from the last `process()`. The framework's
     /// generic multi-output dispatch reads `multi_output_links()`
     /// unconditionally, so this caches the OOPT decision and gates
     /// the OUT-link write on it.
+    #[state]
     cached_should_output: bool,
     /// Output delay in seconds — C `sCalcoutRecord.c` `prec->odly`. When
     /// an output should fire and `odly > 0`, the OUT-link write is deferred
     /// by `odly` seconds (C `process` lines 400-408).
+    #[field(put = Self::put_odly)]
     pub odly: f64,
     /// Delay-active flag — C `prec->dlya`. Set to 1 on the delaying cycle
     /// (posted DBE_VALUE) and cleared to 0 on the delayed continuation
     /// (C `process` lines 401/425). Distinguishes the continuation re-entry.
+    #[field(put = Self::put_dlya)]
     dlya: u16,
     /// DLYA moved this pass, posted `DBE_VALUE` alone from `process()`
     /// (`sCalcoutRecord.c:402`, `:426`); TAKEN by
     /// [`Record::take_process_posted_fields`].
+    #[state]
     dlya_moved: bool,
     /// Snapshot of the delaying cycle's output decision, restored into
     /// `cached_should_output` on the continuation so the deferred OUT write
     /// honours the original cycle's OOPT result. Mirrors calcout.rs.
+    #[state]
     pending_output: bool,
     /// `prec->pact` at `process()` entry: C takes the delayed-output arm only
     /// with PACT held, so a re-entry after a device-link put cleared it
     /// (`dbAccess.c:1194`) is a fresh cycle.
+    #[state]
     pact: bool,
     /// `OEVT` ("Event To Issue") — C `sCalcoutRecord.c` `prec->oevt`
     /// (DBF_USHORT). When output fires and `oevt > 0`, `execOutput` posts
     /// the numeric software event (`post_event((int)oevt)`); see
     /// [`Record::output_event`].
+    #[field(put = Self::put_oevt)]
     oevt: u16,
     /// Resolved OUT target, cached before `process()` by
     /// [`ProcessAction::ResolveOutTarget`]. C caches the OUT link's class
@@ -197,10 +229,12 @@ pub struct ScalcoutRecord {
     /// `write_scalcout` reads `plink->type` to pick sync vs async
     /// (`devsCalcoutSoft.c:78`). The record needs the answer BEFORE it issues
     /// anything, because the same test decides whether PACT is held.
+    #[state]
     out_target: OutTarget,
     /// True between issuing a `WAIT` put-callback and its completion — C's
     /// `pact == TRUE` with `dlya == 0`, the state `sCalcoutRecord.c:438`
     /// calls "we must have been called by asynchronous device support".
+    #[state]
     awaiting_out: bool,
     /// `INAV..INLV` / `IAAV..ILLV` / `OUTV` — the per-link connection status C
     /// derives in `init_record` (`sCalcoutRecord.c:254-288`) and re-derives in
@@ -208,28 +242,30 @@ pub struct ScalcoutRecord {
     /// [`Self::refresh_link_status`] (through `post_fields`), never by a
     /// client: the fields are `special(SPC_NOMOD)`.
     /// In `SCALCOUT_LINK_CHECK` order, C's `plinkValid` walk.
+    #[state]
     link_status: [i16; 25],
+    #[state]
     link_check: LinkCheckState,
     /// Async surface + generation gate for `refresh_link_status`, the shape
     /// calcout/transform use (see `link_status::post_link_status`).
+    #[state]
     async_ctx: Option<(crate::types::RecordName, AsyncDbHandle)>,
+    #[state]
     link_gen: LinkStatusGen,
     // A refused CALC/OCAL put's report, made by `special()` under the put's
     // hold and printed by the put's owner after it.
+    #[state]
     put_report: Option<PutReport>,
     /// CLCV (bit 0) / OCLV (bit 1) owed by the last CALC/OCAL `special()`.
+    #[state]
     calc_posts: u64,
     /// POSV — C `field(POSV,DBF_STRING)`, `SPC_NOMOD`: the OSV `monitor()`
     /// last posted (`sCalcoutRecord.c:847-851`).
     posv: PvString,
     /// POVL — C `prec->povl`: the OVAL `monitor()` last compared and posted
     /// (`sCalcoutRecord.c:866-869`). `init_record` leaves it 0.
+    #[field(put = Self::put_povl)]
     povl: f64,
-    /// SVAL (bit 0), OSV (bit 1) and AA..LL (bits 2..) posts the last
-    /// `monitor()` made, each against the record's own previous copy.
-    string_posts: u64,
-    /// This cycle's `monitor()` A..L posts against PA..PL, a bit per input.
-    input_changes: u32,
 }
 
 impl Default for ScalcoutRecord {
@@ -267,8 +303,6 @@ impl Default for ScalcoutRecord {
             calc_posts: 0,
             posv: PvString::new(),
             povl: 0.0,
-            string_posts: 0,
-            input_changes: 0,
             num_vals: [0.0; 12],
             str_vals: Default::default(),
             pa: [0.0; 12],
@@ -295,6 +329,23 @@ impl Default for ScalcoutRecord {
 }
 
 impl ScalcoutRecord {
+    /// The link fields no member stores.
+    #[inline(always)]
+    fn link_other_text(&self, link_field: &str) -> Option<&[u8]> {
+        match *link_field.as_bytes() {
+            [b'I', b'N', b'P', slot] => {
+                let slot = usize::from(slot.checked_sub(b'A')?);
+                self.inp_links.get(slot).map(PvString::as_bytes)
+            }
+            // INAA..INLL, the doubled-letter array/string inputs.
+            [b'I', b'N', slot, tail] if slot == tail => {
+                let slot = usize::from(slot.checked_sub(b'A')?);
+                self.str_inp_links.get(slot).map(PvString::as_bytes)
+            }
+            _ => None,
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -469,38 +520,6 @@ impl ScalcoutRecord {
             6 => false,                                    // Never
             _ => false,                                    // C's `doOutput = 0` init
         }
-    }
-
-    /// C `monitor()`'s comparisons (`sCalcoutRecord.c:842-863`): SVAL against
-    /// PSVL and OSV against POSV, each copy then advanced, and A..L / AA..LL
-    /// against PA..PL / PAA..PLL, which `process` snapshotted. Decided here, at the end of every
-    /// cycle that reaches `monitor()`, and posted by the framework from
-    /// [`Record::take_cycle_posted_fields`]. The ODLY-scheduling cycle is not
-    /// one of them: C `return(0)`s at `:407`, so PSVL lags SVAL for the length
-    /// of the delay.
-    fn monitor_copies(&mut self) {
-        let mut posts = 0;
-        if c_str(self.sval.as_bytes()) != c_str(self.psvl.as_bytes()) {
-            posts |= 1;
-            self.psvl.clone_from(&self.sval);
-        }
-        if c_str(self.osv.as_bytes()) != c_str(self.posv.as_bytes()) {
-            posts |= 1 << 1;
-            self.posv.clone_from(&self.osv);
-        }
-        for (i, (new, prev)) in self.str_vals.iter().zip(&self.prev_str_vals).enumerate() {
-            if c_str(new.as_bytes()) != c_str(prev) {
-                posts |= 1 << (2 + i);
-            }
-        }
-        self.string_posts = posts;
-        let mut changes = 0;
-        for (i, (new, prev)) in self.num_vals.iter().zip(&self.pa).enumerate() {
-            if new != prev {
-                changes |= 1 << i;
-            }
-        }
-        self.input_changes = changes;
     }
 
     /// C `sCalcoutRecord.c::special:463-471` (and the same two lines in
@@ -792,6 +811,230 @@ const SCALCOUT_DOPT_CHOICES: &[&str] = &["Use CALC", "Use OCAL"];
 /// order. C `menu(scalcoutWAIT)` (`sCalcoutRecord.dbd`): 0=NoWait, 1=Wait.
 const SCALCOUT_WAIT_CHOICES: &[&str] = &["NoWait", "Wait"];
 
+impl ScalcoutRecord {
+    #[inline(always)]
+    fn put_val(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.val = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("VAL".into()))?;
+        Ok(())
+    }
+
+    // Plain DBF_LONG fields in C — writable; the next CALC/OCAL put
+    // overwrites them.
+    #[inline(always)]
+    fn put_clcv(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.clcv = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("CLCV".into()))? as i32;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_oclv(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.oclv = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("OCLV".into()))? as i32;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_oval(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.oval = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("OVAL".into()))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_ivov(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.ivov = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("IVOV".into()))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_out(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::String(s) = value {
+            self.out = s;
+            Ok(())
+        } else {
+            Err(CaError::TypeMismatch("OUT".into()))
+        }
+    }
+
+    #[inline(always)]
+    fn put_wait(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.wait = value.to_f64().unwrap_or(0.0) as i16;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_mdel(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.mdel = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("MDEL".into()))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_adel(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.adel = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("ADEL".into()))?;
+        Ok(())
+    }
+
+    // PVAL is writable in C (no SPC_NOMOD): writing it aims the next
+    // OOPT comparison. PSVL is SPC_NOMOD — the framework refuses the put
+    // from `read_only` in the field list, so there is no arm for it.
+    #[inline(always)]
+    fn put_pval(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.pval = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("PVAL".into()))?;
+        Ok(())
+    }
+
+    // SPC_NOMOD to a client (the field list refuses that put); this arm
+    // is the framework analog ladder's write, C `pcalc->lalm = <level>`.
+    #[inline(always)]
+    fn put_lalm(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.lalm = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("LALM".into()))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_mlst(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.mlst = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("MLST".into()))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_alst(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.alst = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("ALST".into()))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_odly(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.odly = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("ODLY".into()))?;
+        Ok(())
+    }
+
+    // SPC_NOMOD: refused at runtime by `check_no_mod_in_db_put`.
+    #[inline(always)]
+    fn put_dlya(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.dlya = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("DLYA".into()))? as u16;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_oevt(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.oevt = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("OEVT".into()))? as u16;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_povl(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.povl = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("POVL".into()))?;
+        Ok(())
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn get_other_field(&self, name: &str) -> Option<EpicsValue> {
+        if let Some(idx) = Self::var_index(name) {
+            return Some(EpicsValue::Double(self.num_vals[idx]));
+        }
+        if let Some(idx) = Self::str_var_index(name) {
+            return Some(EpicsValue::String(self.str_vals[idx].clone()));
+        }
+        if let Some(idx) = Self::pa_index(name) {
+            return Some(EpicsValue::Double(self.pa[idx]));
+        }
+        if let Some(idx) = Self::prev_str_index(name) {
+            return Some(Self::prev_str_channel(&self.prev_str_vals[idx]));
+        }
+        if let Some(idx) = Self::inp_index(name) {
+            return Some(EpicsValue::String(self.inp_links[idx].clone().into()));
+        }
+        if let Some(idx) = Self::str_inp_index(name) {
+            return Some(EpicsValue::String(self.str_inp_links[idx].clone().into()));
+        }
+        Self::status_index(name).map(|i| EpicsValue::Enum(self.link_status[i] as u16))
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn put_other_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        if let Some(idx) = Self::var_index(name) {
+            self.num_vals[idx] = value
+                .to_f64()
+                .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
+            return Ok(());
+        }
+        if let Some(idx) = Self::str_var_index(name) {
+            match value {
+                EpicsValue::String(s) => {
+                    self.str_vals[idx] = s;
+                    return Ok(());
+                }
+                _ => return Err(CaError::TypeMismatch(name.into())),
+            }
+        }
+        // PAA..PLL have no put arm: calc#42 makes them
+        // `special(SPC_NOMOD)` (`Self::field_no_mod`), so the framework
+        // read-only gate refuses the client put before it reaches here.
+        // The snapshot itself is the only writer (`snapshot_prev_str`).
+        if let Some(idx) = Self::inp_index(name) {
+            match value {
+                EpicsValue::String(s) => {
+                    self.inp_links[idx] = s;
+                    return Ok(());
+                }
+                _ => return Err(CaError::TypeMismatch(name.into())),
+            }
+        }
+        if let Some(idx) = Self::str_inp_index(name) {
+            match value {
+                EpicsValue::String(s) => {
+                    self.str_inp_links[idx] = s;
+                    return Ok(());
+                }
+                _ => return Err(CaError::TypeMismatch(name.into())),
+            }
+        }
+        // The link-status menus are `special(SPC_NOMOD)` to clients;
+        // this arm exists for the link-status refresh (`post_fields`
+        // -> `put_field_internal`), their only writer.
+        if let Some(idx) = Self::status_index(name) {
+            self.link_status[idx] = value
+                .to_f64()
+                .ok_or_else(|| CaError::TypeMismatch(name.into()))?
+                as i16;
+            return Ok(());
+        }
+        Err(CaError::FieldNotFound(name.to_string()))
+    }
+}
+
+#[record_impl]
 impl Record for ScalcoutRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::scalcout;
         fields:
@@ -833,8 +1076,53 @@ impl Record for ScalcoutRecord {
         Some(&[])
     }
 
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `sCalcoutRecord.c:812-870`. The ODLY-scheduling pass and a pass whose
+    /// output went asynchronous return before it (`:407`, `:413-416`), so
+    /// PSVL lags SVAL until the pass that completes.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::{EventMask, check_open_coded_deadband};
+        use crate::server::record::FieldSlot;
+        use crate::server::record::dbd_generated::slots::scalcout;
+        let mut mask = m.alarm_mask();
+        check_open_coded_deadband(
+            &mut self.mlst,
+            self.val,
+            self.mdel,
+            &mut mask,
+            EventMask::VALUE,
+        );
+        check_open_coded_deadband(
+            &mut self.alst,
+            self.val,
+            self.adel,
+            &mut mask,
+            EventMask::LOG,
+        );
+        m.post(scalcout::VAL, mask);
+        let posts = mask | EventMask::VALUE | EventMask::LOG;
+        if c_str(self.sval.as_bytes()) != c_str(self.psvl.as_bytes()) {
+            m.post(scalcout::SVAL, posts);
+            self.psvl.clone_from(&self.sval);
+        }
+        if c_str(self.osv.as_bytes()) != c_str(self.posv.as_bytes()) {
+            m.post(scalcout::OSV, posts);
+            self.posv.clone_from(&self.osv);
+        }
+        let alarm = mask.intersects(EventMask::ALARM);
+        for (i, (new, prev)) in (0u16..).zip(self.num_vals.iter().zip(&self.pa)) {
+            if new != prev || alarm {
+                m.post(FieldSlot(scalcout::A.0 + i), posts);
+            }
+        }
+        for (i, (new, prev)) in (0u16..).zip(self.str_vals.iter().zip(&self.prev_str_vals)) {
+            if c_str(new.as_bytes()) != c_str(prev) {
+                m.post(FieldSlot(scalcout::AA.0 + i), posts);
+            }
+        }
+        if self.povl != self.oval {
+            m.post(scalcout::OVAL, posts);
+            self.povl = self.oval;
+        }
     }
 
     fn record_type(&self) -> &'static str {
@@ -959,121 +1247,18 @@ impl Record for ScalcoutRecord {
 
     fn take_cycle_posted_fields(&mut self) -> crate::server::record::CycleMarks {
         use crate::server::record::{CycleMarks, CyclePostMask};
-        // `monitor()`'s string posts carry `monitor_mask|DBE_VALUE|DBE_LOG`.
-        const S: CyclePostMask = CyclePostMask::MonitorValueLog;
-        const POSTS_NAMED: [(&str, CyclePostMask); 16] = [
+        const POSTS_NAMED: [(&str, CyclePostMask); 2] = [
             ("CLCV", CyclePostMask::Value),
             ("OCLV", CyclePostMask::Value),
-            ("SVAL", S),
-            ("OSV", S),
-            ("AA", S),
-            ("BB", S),
-            ("CC", S),
-            ("DD", S),
-            ("EE", S),
-            ("FF", S),
-            ("GG", S),
-            ("HH", S),
-            ("II", S),
-            ("JJ", S),
-            ("KK", S),
-            ("LL", S),
         ];
-        let strings = std::mem::take(&mut self.string_posts);
         static POSTS: [(
             crate::server::record::FieldIx,
             crate::server::record::CyclePostMask,
-        ); 16] = crate::server::record::declared_post_table(
+        ); 2] = crate::server::record::declared_post_table(
             crate::server::record::dbd_generated::SCALCOUT_FIELDS,
             POSTS_NAMED,
         );
-        CycleMarks::of(
-            &POSTS,
-            u128::from(std::mem::take(&mut self.calc_posts) | strings << 2),
-        )
-    }
-
-    /// C `monitor()` posts every input A..L when the alarm moved, changed or
-    /// not: `if ((*pnew != *pprev) || (monitor_mask&DBE_ALARM))` with
-    /// `monitor_mask|DBE_VALUE|DBE_LOG` (`sCalcoutRecord.c:855-856`).
-    fn alarm_cycle_monitored_fields(&self) -> crate::server::record::DeclaredFields {
-        &const {
-            crate::server::record::declared_set(
-                crate::server::record::dbd_generated::SCALCOUT_FIELDS,
-                ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"],
-            )
-        }
-    }
-
-    fn prev_compared_inputs(&self) -> (&'static [&'static str], u32) {
-        (
-            &crate::server::records::calc::CALC_INPUT_FIELDS[..12],
-            self.input_changes,
-        )
-    }
-
-    fn alarm_cycle_posts_value_log(&self) -> bool {
-        true
-    }
-
-    /// C posts these only from `monitor()`'s comparisons with the record's own
-    /// copies, never from a change the framework sees.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &[
-            "SVAL", "OSV", "OVAL", "AA", "BB", "CC", "DD", "EE", "FF", "GG", "HH", "II", "JJ",
-            "KK", "LL",
-        ]
-    }
-
-    /// C `sCalcoutRecord.c:866-869` posts OVAL with `monitor_mask | DBE_VALUE |
-    /// DBE_LOG` outside the `if (monitor_mask)` that gates VAL.
-    fn fields_posted_with_value_mask(
-        &self,
-    ) -> &'static [(&'static str, crate::server::record::ValuePostGate)] {
-        &[("OVAL", crate::server::record::ValuePostGate::OnChangeForced)]
-    }
-
-    /// C `if (pcalc->povl != pcalc->oval) { ...; pcalc->povl = pcalc->oval; }`
-    /// (`sCalcoutRecord.c:866-869`), minus the post. Outside a POVL put this
-    /// is the only writer of `povl`, so an OVAL put posts again from its cycle
-    /// unless the cycle sets back the value `povl` holds.
-    fn take_secondary_value_changes(
-        &mut self,
-        _value_mask: crate::server::recgbl::EventMask,
-    ) -> crate::server::record::SecondaryTake {
-        crate::server::record::SecondaryTake::unguarded(u64::from(
-            crate::server::record::SecondaryTake::advance(&mut self.povl, self.oval),
-        ))
-    }
-
-    /// C's post carries a literal `DBE_VALUE`, not `DBE_VALUE | DBE_LOG`.
-    fn value_only_change_fields(&self) -> &'static [&'static str] {
-        &["CLCV", "OCLV"]
-    }
-
-    /// Every `db_post_events` C's scalcout makes from a process cycle:
-    /// `VAL` (`sCalcoutRecord.c:840`), `SVAL` (`:843`), `OSV` (`:848`),
-    /// `A`..`L` (`:856`), `AA`..`LL` (`:862`), `OVAL` (`:867`) — all of
-    /// `monitor()`. DLYA (`:402`, `:426`) posts as a process mark.
-    ///
-    /// PVAL and PSVL are the reason this list exists: C's `monitor()` posts
-    /// NEITHER (they are the cells it compares against), so exposing them as
-    /// fields must not hand a subscriber events C does not send. Declaring C's
-    /// set — rather than blacklisting the two — keeps that true for any field
-    /// added later.
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::SCALCOUT_FIELDS,
-                    [
-                        "VAL", "SVAL", "OVAL", "OSV", "A", "B", "C", "D", "E", "F", "G", "H", "I",
-                        "J", "K", "L", "AA", "BB", "CC", "DD", "EE", "FF", "GG", "HH", "II", "JJ",
-                        "KK", "LL",
-                    ],
-                )
-            },
-        )
+        CycleMarks::of(&POSTS, u128::from(std::mem::take(&mut self.calc_posts)))
     }
 
     // C recScalcout.c IVOA=set_to_IVOV: oval = ivov (and osv = isvv
@@ -1101,7 +1286,6 @@ impl Record for ScalcoutRecord {
     }
 
     fn process(&mut self) -> CaResult<ProcessOutcome> {
-        self.input_changes = 0;
         // ODLY continuation: this is the delayed re-process scheduled by a
         // previous cycle (C `sCalcoutRecord.c::process` `pact==TRUE` + `dlya`
         // branch, lines 421-432). No input fetch and no CALC pass — C's `pact`
@@ -1126,7 +1310,6 @@ impl Record for ScalcoutRecord {
         if self.awaiting_out {
             self.awaiting_out = false;
             self.cached_should_output = false;
-            self.monitor_copies();
             return Ok(ProcessOutcome::complete());
         }
 
@@ -1136,7 +1319,6 @@ impl Record for ScalcoutRecord {
             self.cached_should_output = self.pending_output;
             self.pending_output = false;
             self.exec_output_data();
-            self.monitor_copies();
             // C `:429-431` — the delayed `execOutput` reaches the same
             // `writeValue`, so the continuation can itself go async.
             if let Some(outcome) = self.issue_wait_put() {
@@ -1268,333 +1450,18 @@ impl Record for ScalcoutRecord {
             // the write, not the DOPT switch that precedes it.
             self.exec_output_data();
         }
-        self.monitor_copies();
         if let Some(outcome) = self.issue_wait_put() {
             return Ok(outcome);
         }
         Ok(ProcessOutcome::complete())
     }
 
-    /// C reads `prec->inpa..inpl / inaa..inll` off the record and copies nothing; the generic
-    /// `get_field` path hands back an owned `EpicsValue` per link, which is
-    /// 24 clones on every cycle of a record that wires none of them.
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match *link_field.as_bytes() {
-            [b'I', b'N', b'P', slot] => {
-                let slot = usize::from(slot.checked_sub(b'A')?);
-                self.inp_links.get(slot).map(PvString::as_bytes)
-            }
-            // INAA..INLL, the doubled-letter array/string inputs.
-            [b'I', b'N', slot, tail] if slot == tail => {
-                let slot = usize::from(slot.checked_sub(b'A')?);
-                self.str_inp_links.get(slot).map(PvString::as_bytes)
-            }
-            _ => None,
-        }
-    }
-
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
-            CycleCell::Oval => CycleRead::Value(CycleValue::Double(self.oval)),
-            CycleCell::Mdel => CycleRead::Value(CycleValue::Double(self.mdel)),
-            CycleCell::Adel => CycleRead::Value(CycleValue::Double(self.adel)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Double(self.mlst)),
-            CycleCell::Alst => CycleRead::Value(CycleValue::Double(self.alst)),
-            CycleCell::Lalm => CycleRead::Value(CycleValue::Double(self.lalm)),
-            _ => CycleRead::Absent,
-        }
-    }
-
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::Double(v)) => self.lalm = v,
-            (CycleCell::Alst, CycleValue::Double(v)) => self.alst = v,
-            (CycleCell::Mlst, CycleValue::Double(v)) => self.mlst = v,
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
         Ok(())
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::Double(self.val)),
-            "SVAL" => Some(EpicsValue::String(self.sval.clone())),
-            "PVAL" => Some(EpicsValue::Double(self.pval)),
-            "LALM" => Some(EpicsValue::Double(self.lalm)),
-            "MLST" => Some(EpicsValue::Double(self.mlst)),
-            "ALST" => Some(EpicsValue::Double(self.alst)),
-            "PSVL" => Some(EpicsValue::String(self.psvl.clone())),
-            "CALC" => Some(EpicsValue::String(self.calc.clone().into())),
-            "CLCV" => Some(EpicsValue::Long(self.clcv)),
-            "OCLV" => Some(EpicsValue::Long(self.oclv)),
-            "OOPT" => Some(EpicsValue::Short(self.oopt)),
-            "DOPT" => Some(EpicsValue::Short(self.dopt)),
-            "OCAL" => Some(EpicsValue::String(self.ocal.clone().into())),
-            "OVAL" => Some(EpicsValue::Double(self.oval)),
-            "OSV" => Some(EpicsValue::String(self.osv.clone())),
-            "POSV" => Some(EpicsValue::String(self.posv.clone())),
-            "POVL" => Some(EpicsValue::Double(self.povl)),
-            "IVOA" => Some(EpicsValue::Short(self.ivoa)),
-            "IVOV" => Some(EpicsValue::Double(self.ivov)),
-            "OUT" => Some(EpicsValue::String(self.out.clone().into())),
-            "WAIT" => Some(EpicsValue::Short(self.wait)),
-            "PREC" => Some(EpicsValue::Short(self.prec)),
-            "MDEL" => Some(EpicsValue::Double(self.mdel)),
-            "ADEL" => Some(EpicsValue::Double(self.adel)),
-            "ODLY" => Some(EpicsValue::Double(self.odly)),
-            "DLYA" => Some(EpicsValue::UShort(self.dlya)),
-            "OEVT" => Some(EpicsValue::UShort(self.oevt)),
-            "VERS" => Some(EpicsValue::Double(self.vers)),
-            _ => {
-                if let Some(idx) = Self::var_index(name) {
-                    return Some(EpicsValue::Double(self.num_vals[idx]));
-                }
-                if let Some(idx) = Self::str_var_index(name) {
-                    return Some(EpicsValue::String(self.str_vals[idx].clone()));
-                }
-                if let Some(idx) = Self::pa_index(name) {
-                    return Some(EpicsValue::Double(self.pa[idx]));
-                }
-                if let Some(idx) = Self::prev_str_index(name) {
-                    return Some(Self::prev_str_channel(&self.prev_str_vals[idx]));
-                }
-                if let Some(idx) = Self::inp_index(name) {
-                    return Some(EpicsValue::String(self.inp_links[idx].clone().into()));
-                }
-                if let Some(idx) = Self::str_inp_index(name) {
-                    return Some(EpicsValue::String(self.str_inp_links[idx].clone().into()));
-                }
-                Self::status_index(name).map(|i| EpicsValue::Enum(self.link_status[i] as u16))
-            }
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => {
-                self.val = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("VAL".into()))?;
-                Ok(())
-            }
-            "SVAL" => match value {
-                EpicsValue::String(s) => {
-                    self.sval = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SVAL".into())),
-            },
-            // PVAL is writable in C (no SPC_NOMOD): writing it aims the next
-            // OOPT comparison. PSVL is SPC_NOMOD — the framework refuses the put
-            // from `read_only` in the field list, so there is no arm for it.
-            "PVAL" => {
-                self.pval = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("PVAL".into()))?;
-                Ok(())
-            }
-            // SPC_NOMOD to a client (the field list refuses that put); this arm
-            // is the framework analog ladder's write, C `pcalc->lalm = <level>`.
-            "LALM" => {
-                self.lalm = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("LALM".into()))?;
-                Ok(())
-            }
-            "MLST" => {
-                self.mlst = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("MLST".into()))?;
-                Ok(())
-            }
-            "ALST" => {
-                self.alst = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("ALST".into()))?;
-                Ok(())
-            }
-            // C `dbPut` stores the string; `special()` compiles it and records
-            // the sCalcPostfix() status in CLCV (see `Self::special`).
-            "CALC" => match value {
-                EpicsValue::String(s) => {
-                    self.calc = s.as_str_lossy().into_owned();
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("CALC".into())),
-            },
-            // Plain DBF_LONG fields in C — writable; the next CALC/OCAL put
-            // overwrites them.
-            "CLCV" => {
-                self.clcv = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("CLCV".into()))?
-                    as i32;
-                Ok(())
-            }
-            "OCLV" => {
-                self.oclv = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("OCLV".into()))?
-                    as i32;
-                Ok(())
-            }
-            "OOPT" => match value {
-                EpicsValue::Short(v) => {
-                    self.oopt = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("OOPT".into())),
-            },
-            "DOPT" => match value {
-                EpicsValue::Short(v) => {
-                    self.dopt = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("DOPT".into())),
-            },
-            "OCAL" => match value {
-                EpicsValue::String(s) => {
-                    self.ocal = s.as_str_lossy().into_owned();
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("OCAL".into())),
-            },
-            "OVAL" => {
-                self.oval = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("OVAL".into()))?;
-                Ok(())
-            }
-            "POVL" => {
-                self.povl = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("POVL".into()))?;
-                Ok(())
-            }
-            "OSV" => match value {
-                EpicsValue::String(s) => {
-                    self.osv = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("OSV".into())),
-            },
-            "IVOA" => match value {
-                EpicsValue::Short(v) => {
-                    self.ivoa = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("IVOA".into())),
-            },
-            "IVOV" => {
-                self.ivov = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("IVOV".into()))?;
-                Ok(())
-            }
-            "OUT" => {
-                if let EpicsValue::String(s) = value {
-                    self.out = s;
-                    Ok(())
-                } else {
-                    Err(CaError::TypeMismatch("OUT".into()))
-                }
-            }
-            "WAIT" => {
-                self.wait = value.to_f64().unwrap_or(0.0) as i16;
-                Ok(())
-            }
-            "PREC" => match value {
-                EpicsValue::Short(v) => {
-                    self.prec = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("PREC".into())),
-            },
-            "MDEL" => {
-                self.mdel = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("MDEL".into()))?;
-                Ok(())
-            }
-            "ADEL" => {
-                self.adel = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("ADEL".into()))?;
-                Ok(())
-            }
-            "ODLY" => {
-                self.odly = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("ODLY".into()))?;
-                Ok(())
-            }
-            // SPC_NOMOD: refused at runtime by `check_no_mod_in_db_put`.
-            "DLYA" => {
-                self.dlya = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("DLYA".into()))?
-                    as u16;
-                Ok(())
-            }
-            "OEVT" => {
-                self.oevt = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("OEVT".into()))?
-                    as u16;
-                Ok(())
-            }
-            _ => {
-                if let Some(idx) = Self::var_index(name) {
-                    self.num_vals[idx] = value
-                        .to_f64()
-                        .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
-                    return Ok(());
-                }
-                if let Some(idx) = Self::str_var_index(name) {
-                    match value {
-                        EpicsValue::String(s) => {
-                            self.str_vals[idx] = s;
-                            return Ok(());
-                        }
-                        _ => return Err(CaError::TypeMismatch(name.into())),
-                    }
-                }
-                // PAA..PLL have no put arm: calc#42 makes them
-                // `special(SPC_NOMOD)` (`Self::field_no_mod`), so the framework
-                // read-only gate refuses the client put before it reaches here.
-                // The snapshot itself is the only writer (`snapshot_prev_str`).
-                if let Some(idx) = Self::inp_index(name) {
-                    match value {
-                        EpicsValue::String(s) => {
-                            self.inp_links[idx] = s;
-                            return Ok(());
-                        }
-                        _ => return Err(CaError::TypeMismatch(name.into())),
-                    }
-                }
-                if let Some(idx) = Self::str_inp_index(name) {
-                    match value {
-                        EpicsValue::String(s) => {
-                            self.str_inp_links[idx] = s;
-                            return Ok(());
-                        }
-                        _ => return Err(CaError::TypeMismatch(name.into())),
-                    }
-                }
-                // The link-status menus are `special(SPC_NOMOD)` to clients;
-                // this arm exists for the link-status refresh (`post_fields`
-                // -> `put_field_internal`), their only writer.
-                if let Some(idx) = Self::status_index(name) {
-                    self.link_status[idx] = value
-                        .to_f64()
-                        .ok_or_else(|| CaError::TypeMismatch(name.into()))?
-                        as i16;
-                    return Ok(());
-                }
-                Err(CaError::FieldNotFound(name.to_string()))
-            }
-        }
     }
 
     /// C `sCalcoutRecord.c:258 (numeric INPA..L only — "Don't InitConstantLink the string links")`: every CONSTANT input link is loaded into its value
@@ -1926,13 +1793,6 @@ impl Record for ScalcoutRecord {
 mod tests {
     use super::*;
 
-    /// The declared name a post table entry `ix` stands for.
-    fn name(ix: crate::server::record::FieldIx) -> &'static str {
-        crate::server::record::field_at(crate::server::record::dbd_generated::SCALCOUT_FIELDS, ix)
-            .expect("declared")
-            .name
-    }
-
     #[test]
     fn link_status_fields_read_derived_constant_and_reject_put() {
         use crate::server::record::RecordInstance;
@@ -2131,24 +1991,27 @@ mod tests {
     /// (`sCalcoutRecord.c:842-846`), with `monitor_mask|DBE_VALUE|DBE_LOG`.
     #[test]
     fn sval_is_posted_from_its_own_previous_copy() {
-        use crate::server::record::CyclePostMask;
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::monitor::monitor_posts;
         let mut rec = ScalcoutRecord::new();
         rec.put_field("CALC", EpicsValue::String("AA".into()))
             .unwrap();
         rec.special("CALC", true, &Default::default()).unwrap();
-        rec.take_cycle_posted_fields();
         rec.put_field("AA", EpicsValue::String("first".into()))
             .unwrap();
         let sval_posts = |rec: &mut ScalcoutRecord| {
-            rec.take_cycle_posted_fields()
-                .filter(|&(f, _)| name(f) == "SVAL")
-                .map(|(f, m)| (name(f), m))
+            monitor_posts(rec, EventMask::ALARM)
+                .into_iter()
+                .filter(|(name, _)| name == "SVAL")
                 .collect::<Vec<_>>()
         };
         rec.process().unwrap();
         assert_eq!(
             sval_posts(&mut rec),
-            [("SVAL", CyclePostMask::MonitorValueLog)]
+            [(
+                "SVAL".to_string(),
+                EventMask::ALARM | EventMask::VALUE | EventMask::LOG
+            )]
         );
         rec.process().unwrap();
         assert_eq!(sval_posts(&mut rec), [], "SVAL equals PSVL");

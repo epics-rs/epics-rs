@@ -3,6 +3,8 @@
 //! hold, and a link put connects its CP edge then. The line is softIoc's for
 //! `dbpf SO zz` with `SO.OUT` = `MS.VAL`, a `dbPut` into `MS` (R7.0.10-146).
 
+#![allow(clippy::disallowed_methods, reason = "tests may catch_unwind")]
+
 use crate::calink_ioc;
 
 use std::collections::HashMap;
@@ -57,6 +59,9 @@ fn val(db: &PvDatabase, pv: &str) -> f64 {
 
 #[epics_macros_rs::epics_test]
 async fn a_held_refusal_is_reported_once_its_gate_drops() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = connected_ioc().await;
     let mut said = listen();
     said();

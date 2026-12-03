@@ -201,6 +201,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+record-seam-gate = { path = "../../tools/record-seam-gate" }
 epics-base-rs = { workspace = true, features = ["test-hooks"] }
 # Dev-only and `path`-only, so `cargo package` drops it from the uploaded
 # manifest: the source guards in this crate share one production-slice rule.
@@ -218,10 +219,16 @@ fact-budget = { path = "../fact-budget" }
 rcgen = "0.13"
 tempfile = "3"
 serial_test = "3"
+# test-util for `start_paused`: the search engine's schedule tests run on
+# tokio's virtual clock, which a loaded runner cannot stretch.
+tokio = { version = "1", features = ["test-util"] }
 # Dev-only, path-only: `pvalink`'s interop tests boot softIocPVX through it.
 # It depends on this crate; a dev-dependency cycle is legal, and those tests
 # hand it no type of this crate's.
 epics-oracle-rs = { path = "../epics-oracle-rs" }
+# Dev-only, path-only: the re-run that gives a test setting the PVA
+# environment a process of its own, under `cargo test` as under nextest.
+own-process = { path = "../own-process" }
 
 # The `pv*` command-line tools ARE the native client, so they carry
 # `required-features = ["client"]` — with the feature off there is no client

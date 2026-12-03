@@ -50,14 +50,7 @@ ERROR: Failed to load 'sc.db'
 /// through errlog and the loader's lines through stderr, and the process
 /// console is the one place their order is the operator's.
 fn stderr_of(line: &str) -> String {
-    let sink = tempfile::NamedTempFile::new().expect("capture file");
-    let saved = unsafe { libc::dup(2) };
-    assert!(saved >= 0, "dup(2) failed");
-    let fd = {
-        use std::os::fd::AsRawFd;
-        sink.as_file().as_raw_fd()
-    };
-    assert!(unsafe { libc::dup2(fd, 2) } >= 0, "dup2 onto fd 2 failed");
+    let capture = own_process::FdCapture::new(2);
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let owned = line.to_string();
     let db = Arc::new(PvDatabase::new());
@@ -67,10 +60,8 @@ fn stderr_of(line: &str) -> String {
         IocShell::new(db, bridge).execute_line(&owned)
     })
     .join();
-    assert!(unsafe { libc::dup2(saved, 2) } >= 0, "restore fd 2 failed");
-    unsafe { libc::close(saved) };
+    let raw = capture.finish();
     ran.expect("the shell thread").ok();
-    let raw = std::fs::read_to_string(sink.path()).expect("read the capture");
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw.as_str();
     while let Some(at) = rest.find('\x1b') {
@@ -82,15 +73,16 @@ fn stderr_of(line: &str) -> String {
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn each_line_s_macro_warning_prints_where_c_reads_the_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("sc.db"), SC_DB).expect("write the .db");
     let dir_text = dir.path().display().to_string();
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", &dir_text) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &dir_text) };
     let got = stderr_of("dbLoadRecords(\"sc.db\")");
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
     let want = WANT.replace("{DIR}", &dir_text);
     assert_eq!(got, want, "\n--- got ---\n{got}\n--- want ---\n{want}");
 }

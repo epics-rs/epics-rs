@@ -1,6 +1,7 @@
 use crate::error::{CaError, CaResult};
-use crate::server::record::{CycleCell, CycleRead, OutView};
+use crate::server::record::OutView;
 use crate::server::record::{MENU_POST, MENU_YES_NO, ProcessOutcome, Record};
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::{EpicsValue, PvString};
 
 /// EPICS `MAX_STRING_SIZE` — `val`/`oval`/`ivov` are fixed 40-byte
@@ -24,10 +25,15 @@ fn truncated(s: &[u8]) -> &[u8] {
 /// (`Set output to IVOV`). C `stringoutRecord.c::process` IVOA=2 just
 /// does `strncpy(prec->val, prec->ivov, 40)`, which the default
 /// `apply_invalid_output_value` (`set_val`) reproduces exactly.
+#[derive(RecordFields)]
+#[record(type = "stringout")]
 pub struct StringoutRecord {
+    #[field(put = Self::put_val)]
     pub val: PvString,
+    #[field(put = Self::put_oval)]
     pub oval: PvString,
     pub ivoa: i16,
+    #[field(put = Self::put_ivov)]
     pub ivov: PvString,
     pub omsl: i16,
     pub dol: PvString,
@@ -74,6 +80,43 @@ impl StringoutRecord {
     }
 }
 
+impl StringoutRecord {
+    #[inline(always)]
+    fn put_ivov(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::String(s) => {
+                self.ivov.set_bytes(truncated(s.as_bytes()));
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch("IVOV".into())),
+        }
+    }
+
+    #[inline(always)]
+    fn put_oval(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::String(s) => {
+                self.oval.set_bytes(truncated(s.as_bytes()));
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch("OVAL".into())),
+        }
+    }
+
+    // C truncates VAL/OVAL/IVOV copies at MAX_STRING_SIZE (40).
+    #[inline(always)]
+    fn put_val(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::String(s) => {
+                self.val.set_bytes(truncated(s.as_bytes()));
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch("VAL".into())),
+        }
+    }
+}
+
+#[record_impl]
 impl Record for StringoutRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::stringout;
         fields:
@@ -90,6 +133,26 @@ impl Record for StringoutRecord {
 
     fn cycle_hooks(&self) -> crate::server::record::CycleHooks {
         crate::server::record::CycleHooks::NONE
+    }
+
+    /// C `stringoutRecord.c:211-227`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        let mut mask = m.alarm_mask();
+        if self.oval != self.val {
+            mask |= EventMask::VALUE | EventMask::LOG;
+            self.oval.clone_from(&self.val);
+        }
+        if self.mpst == MENU_POST_ALWAYS {
+            mask |= EventMask::VALUE;
+        }
+        if self.apst == MENU_POST_ALWAYS {
+            mask |= EventMask::LOG;
+        }
+        m.post(
+            crate::server::record::dbd_generated::slots::stringout::VAL,
+            mask,
+        );
     }
 
     fn record_type(&self) -> &'static str {
@@ -160,25 +223,6 @@ impl Record for StringoutRecord {
         )]
     }
 
-    /// C `stringoutRecord.c::monitor` (:211-227) has no MDEL/ADEL deadband: the
-    /// VAL post is gated on `strncmp(oval, val)` plus the MPST/APST "Always"
-    /// override — identical to `stringin`. See `stringin.rs` for the analog
-    /// deadband owner this replaces.
-    fn uses_monitor_deadband(&self) -> bool {
-        false
-    }
-
-    /// C `stringoutRecord.c:215-218` `monitor()`: the `strncmp(oval, val)` mismatch both
-    /// raises `DBE_VALUE | DBE_LOG` and copies VAL into OVAL. Compared and
-    /// committed HERE, at C's position, never captured during `process()`.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.oval != self.val;
-        if changed {
-            self.oval.clone_from(&self.val);
-        }
-        Some(changed)
-    }
-
     /// SINGLE source of the value both of stringout's output paths carry: the
     /// real write `devSoSoft.c::write_stringout:41` (`dbPutLink(&prec->out,
     /// DBR_STRING, prec->val, 1)`) and the SIMM redirect
@@ -188,7 +232,7 @@ impl Record for StringoutRecord {
     /// The trait default is `OVAL.or(VAL)` — the ao/calcout convention, where
     /// OVAL is the record's computed output. stringout's OVAL is
     /// `monitor()`'s previous-value tracker, committed by
-    /// [`Self::monitor_value_changed`] AFTER the OUT stage has run, so the
+    /// [`Record::monitor`] AFTER the OUT stage has run, so the
     /// default would put the value this record published on the PREVIOUS
     /// cycle.
     fn output_link_value(&self) -> Option<EpicsValue> {
@@ -221,79 +265,12 @@ impl Record for StringoutRecord {
         true
     }
 
-    /// C: `if (mpst == stringoutPOST_Always) monitor_mask |= DBE_VALUE;`
-    /// `if (apst == stringoutPOST_Always) monitor_mask |= DBE_LOG;`
-    fn monitor_always_post(&self) -> (bool, bool) {
-        (self.mpst == MENU_POST_ALWAYS, self.apst == MENU_POST_ALWAYS)
-    }
-
-    /// `monitor()` posts VAL alone (`stringoutRecord.c:212-227`); OVAL is
-    /// its private copy.
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::STRINGOUT_FIELDS,
-                    ["VAL"],
-                )
-            },
-        )
-    }
-
-    /// VAL, the deadband field, is the only post.
-    fn answers_own_posts(&self) -> bool {
-        true
-    }
-
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         Ok(ProcessOutcome::complete())
     }
 
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "DOL" => Some(self.dol.as_bytes()),
-            "SIML" => Some(self.siml.as_bytes()),
-            "SIOL" => Some(self.siol.as_bytes()),
-            _ => None,
-        }
-    }
-
-    fn simm_cells(&self) -> Option<crate::server::record::SimmCells> {
-        Some(crate::server::record::SimmCells {
-            simm: self.simm,
-            sims: self.sims,
-            sdly: self.sdly,
-        })
-    }
-
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val | CycleCell::Oval => CycleRead::ByName,
-            _ => CycleRead::Absent,
-        }
-    }
-
     fn val(&self) -> Option<EpicsValue> {
         Some(EpicsValue::String(self.val.clone()))
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::String(self.val.clone())),
-            "OVAL" => Some(EpicsValue::String(self.oval.clone())),
-            "IVOA" => Some(EpicsValue::Short(self.ivoa)),
-            "IVOV" => Some(EpicsValue::String(self.ivov.clone())),
-            "OMSL" => Some(EpicsValue::Short(self.omsl)),
-            "DOL" => Some(EpicsValue::String(self.dol.clone().into())),
-            "SIMM" => Some(EpicsValue::Short(self.simm)),
-            "SIML" => Some(EpicsValue::String(self.siml.clone().into())),
-            "SIOL" => Some(EpicsValue::String(self.siol.clone().into())),
-            "SIMS" => Some(EpicsValue::Short(self.sims)),
-            "SDLY" => Some(EpicsValue::Double(self.sdly)),
-            "MPST" => Some(EpicsValue::Short(self.mpst)),
-            "APST" => Some(EpicsValue::Short(self.apst)),
-            _ => None,
-        }
     }
 
     // C `stringoutRecord.c:122` copies VAL after `:117-120` returns a nonzero
@@ -301,104 +278,6 @@ impl Record for StringoutRecord {
     fn seed_deadband_tracking(&mut self, dset_init: crate::server::device_support::DsetInit) {
         if dset_init != crate::server::device_support::DsetInit::Failed {
             self.oval.clone_from(&self.val);
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            // C truncates VAL/OVAL/IVOV copies at MAX_STRING_SIZE (40).
-            "VAL" => match value {
-                EpicsValue::String(s) => {
-                    self.val.set_bytes(truncated(s.as_bytes()));
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("VAL".into())),
-            },
-            "OVAL" => match value {
-                EpicsValue::String(s) => {
-                    self.oval.set_bytes(truncated(s.as_bytes()));
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("OVAL".into())),
-            },
-            "IVOA" => match value {
-                EpicsValue::Short(v) => {
-                    self.ivoa = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("IVOA".into())),
-            },
-            "IVOV" => match value {
-                EpicsValue::String(s) => {
-                    self.ivov.set_bytes(truncated(s.as_bytes()));
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("IVOV".into())),
-            },
-            "OMSL" => match value {
-                EpicsValue::Short(v) => {
-                    self.omsl = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("OMSL".into())),
-            },
-            "DOL" => match value {
-                EpicsValue::String(s) => {
-                    self.dol = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("DOL".into())),
-            },
-            "SIMM" => match value {
-                EpicsValue::Short(v) => {
-                    self.simm = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SIMM".into())),
-            },
-            "SIML" => match value {
-                EpicsValue::String(s) => {
-                    self.siml = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SIML".into())),
-            },
-            "SIOL" => match value {
-                EpicsValue::String(s) => {
-                    self.siol = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SIOL".into())),
-            },
-            "SIMS" => match value {
-                EpicsValue::Short(v) => {
-                    self.sims = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SIMS".into())),
-            },
-            "SDLY" => match value {
-                EpicsValue::Double(v) => {
-                    self.sdly = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SDLY".into())),
-            },
-            "MPST" => match value {
-                EpicsValue::Short(v) => {
-                    self.mpst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("MPST".into())),
-            },
-            "APST" => match value {
-                EpicsValue::Short(v) => {
-                    self.apst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("APST".into())),
-            },
-            _ => Err(CaError::FieldNotFound(name.to_string())),
         }
     }
 }

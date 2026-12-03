@@ -24,8 +24,6 @@
 
 #![cfg(unix)]
 
-use std::io::Write;
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use epics_base_rs::server::database::PvDatabase;
@@ -68,31 +66,19 @@ fn answer_to(line: &str) -> String {
     )
     .expect("write the script");
 
-    let sink = tempfile::NamedTempFile::new().expect("stdout capture");
-    // SAFETY: the shell writes through fd 1 for the length of one script and
-    // this test is `serial`, so nothing else holds it while it is swapped.
-    let saved = unsafe {
-        std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path());
-        let saved = libc::dup(1);
-        libc::dup2(sink.as_file().as_raw_fd(), 1);
-        saved
-    };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
+    let sink = own_process::FdCapture::new(1);
 
     let db = Arc::new(PvDatabase::new());
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let path = script.display().to_string();
     let ran = std::thread::spawn(move || IocShell::new(db, bridge).execute_script(&path)).join();
 
-    let _ = std::io::stdout().flush();
-    // SAFETY: restoring the descriptor this call replaced.
-    unsafe {
-        libc::dup2(saved, 1);
-        libc::close(saved);
-        std::env::remove_var("EPICS_DB_INCLUDE_PATH");
-    }
+    let captured = sink.finish();
     assert!(ran.is_ok(), "the shell panicked running {line}");
 
-    let text = strip_ansi(&std::fs::read_to_string(sink.path()).expect("stdout capture"));
+    let text = strip_ansi(&captured);
     text.split_once(&format!("{line}\n"))
         .map(|(_, after)| after.to_string())
         .unwrap_or_else(|| panic!("the shell never echoed {line}; got:\n{text}"))
@@ -101,8 +87,10 @@ fn answer_to(line: &str) -> String {
 /// `DESC` is a `DBF_STRING`, so no limit reaches the block from the record
 /// and all six lines are C's zeros — the whole option block, byte for byte.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn an_unset_limit_prints_zero_on_both_lines() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let out = answer_to("dbtgf T:AI.DESC");
     assert!(
         out.starts_with(
@@ -125,8 +113,10 @@ async fn an_unset_limit_prints_zero_on_both_lines() {
 /// The control: a limit the record DOES state still prints its own value, so
 /// the rule cannot be read as "zero every double".
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_stated_limit_still_prints_itself() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let out = answer_to("dbtgf T:AI.VAL");
     assert!(
         out.contains("\ngrDouble: 0 .. 10\nctrlLong: 0 .. 10\nctrlDouble: 0 .. 10\n"),

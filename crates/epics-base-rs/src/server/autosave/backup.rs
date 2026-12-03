@@ -444,22 +444,31 @@ pub async fn fopen_and_check(fname: &Path, settings: &SrSettings) -> Option<(Pat
     None
 }
 
-/// C `checkFile` (dbrestore.c:1137-1234): whether `file` opens and,
-/// unless its header names a version below 1.8 (:1171-1180), ends in
-/// `<END>`; a file that does not is copied to `file` + `_RBAD_[date]`.
-async fn check_restore_file(file: &Path, settings: &SrSettings) -> bool {
-    let log = |line: String| {
-        crate::runtime::log::errlog_vprintf(format_args!("../dbrestore.c:checkFile {line}\n"))
-    };
-    let debug = settings.debug();
-    if debug >= 2 {
-        crate::epics_println!("checkFile: entry");
-    }
-    let path = file.to_path_buf();
-    let Ok(bytes) = crate::runtime::fs::blocking(move || std::fs::read(path)).await else {
-        log(format!("Can't open file '{}'.", file.display()));
-        return false;
-    };
+/// A `.sav` file's bytes, which C's `checkFile` and `fgets` read; every
+/// reader judges and parses these, so a byte that is not UTF-8 changes no
+/// verdict.
+pub(super) async fn read_sav(path: &Path) -> std::io::Result<Vec<u8>> {
+    let path = path.to_path_buf();
+    crate::runtime::fs::blocking(move || std::fs::read(path)).await
+}
+
+/// C `checkFile`'s verdict on a file it opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Trust {
+    /// Its header names a version older than `<END>`, or `<END>` is where
+    /// C looks.
+    Trusted,
+    /// `<END>` is not where C looks, so C keeps an `_RBAD_` copy.
+    NotTrusted,
+    /// Empty, or too short for the marker: C gives up without a word.
+    Unread,
+}
+
+/// C `checkFile`'s test of a file's `bytes` (dbrestore.c:1155-1219), the
+/// one every restore applies: `<END>` starts 6 or 7 bytes before the end,
+/// so at most two bytes follow it, unless the header names a version
+/// below 1.8. C's lines print only when `debug` is given.
+pub(super) fn check_file_bytes(bytes: &[u8], debug: Option<i32>) -> Trust {
     // C's stream: `fgets` from `pos`, which a failed `fseek` leaves alone.
     let mut pos = 0;
     let gets = |pos: &mut usize, n: usize| -> Option<&[u8]> {
@@ -470,7 +479,7 @@ async fn check_restore_file(file: &Path, settings: &SrSettings) -> bool {
     // An empty file C gives up on without a word (:1159-1161).
     // C's `PATH_SIZE + 50` buffer (save_restore.h:85).
     let Some(header) = gets(&mut pos, 255 + 50) else {
-        return false;
+        return Trust::Unread;
     };
     // The number after the header's first `R`, else its first `V`.
     let tag = header
@@ -487,11 +496,11 @@ async fn check_restore_file(file: &Path, settings: &SrSettings) -> bool {
         } else {
             0.0
         };
-        if debug >= 2 {
+        if debug.is_some_and(|debug| debug >= 2) {
             crate::epics_println!("checkFile: version={:.6}", CFloat(version));
         }
         if version < 1.8 {
-            return true;
+            return Trust::Trusted;
         }
     }
     let len = bytes.len();
@@ -500,27 +509,51 @@ async fn check_restore_file(file: &Path, settings: &SrSettings) -> bool {
             Some(start) => pos = start,
             // `fseek`'s EINVAL, a C library errno and not an OS error: 22
             // and this text in glibc, musl, newlib and the Windows CRT.
-            None => super::save_file::print_errno(
+            None if debug.is_some() => super::save_file::print_errno(
                 "checkFile: fseek error ",
                 "../dbrestore.c",
                 line,
                 22,
                 "Invalid argument",
             ),
+            None => {}
         }
         // A file too short for the marker C gives up on without a word.
         let Some(tail) = gets(&mut pos, back) else {
-            return false;
+            return Trust::Unread;
         };
-        if debug >= 5 {
+        if debug.is_some_and(|debug| debug >= 5) {
             crate::epics_println!(
                 "checkFile: files ends with '{}'",
                 String::from_utf8_lossy(tail)
             );
         }
         if tail.starts_with(END_MARKER.as_bytes()) {
-            return true;
+            return Trust::Trusted;
         }
+    }
+    Trust::NotTrusted
+}
+
+/// C `checkFile` (dbrestore.c:1137-1234): whether `file` opens and
+/// [`check_file_bytes`] trusts it; one it finds no `<END>` in is copied to
+/// `file` + `_RBAD_[date]`.
+async fn check_restore_file(file: &Path, settings: &SrSettings) -> bool {
+    let log = |line: String| {
+        crate::runtime::log::errlog_vprintf(format_args!("../dbrestore.c:checkFile {line}\n"))
+    };
+    let debug = settings.debug();
+    if debug >= 2 {
+        crate::epics_println!("checkFile: entry");
+    }
+    let Ok(bytes) = read_sav(file).await else {
+        log(format!("Can't open file '{}'.", file.display()));
+        return false;
+    };
+    match check_file_bytes(&bytes, Some(debug)) {
+        Trust::Trusted => return true,
+        Trust::Unread => return false,
+        Trust::NotTrusted => {}
     }
     log(format!("File '{}' is not trusted.", file.display()));
     let rbad = appended(

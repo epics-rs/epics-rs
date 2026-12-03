@@ -380,6 +380,9 @@ record(stringout, "{writer}") {{ field(OUT, "{rec} NPP") }}"#
 /// ```
 #[epics_macros_rs::epics_test]
 async fn swait_calc_posts_match_oracle() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut capture = epics_base_rs::runtime::log::ErrlogCapture::start();
     let mut cam = Cam::new(
         r#"
@@ -424,6 +427,9 @@ record(swait, "SW") { field(INAN, "SWIN") field(CALC, "A") }
 /// field value PV: SW`, then CLCV -1.
 #[epics_macros_rs::epics_test]
 async fn swait_init_bad_calc_matches_oracle() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let capture = epics_base_rs::runtime::log::ErrlogCapture::start();
     let cam = Cam::from_script(r#"record(swait, "SW") { field(CALC, "A+") }"#, &["SW.CLCV"]).await;
     // The loader's own `in CALC expression` line, where it refuses the text,

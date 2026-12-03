@@ -94,21 +94,21 @@ struct Busy(Shared);
 impl Busy {
     /// The band's one worker.
     fn band(band: CallbackPriority) -> Self {
-        let shared = Shared::default();
-        request_cell(band, &CallbackCell::new(Holder(shared.clone()))).unwrap();
-        Self::taken(shared)
+        let busy = Busy(Shared::default());
+        request_cell(band, &CallbackCell::new(Holder(busy.0.clone()))).unwrap();
+        busy.taken()
     }
 
     /// The `scanOnce` thread.
     fn scan_once() -> Self {
-        let shared = Shared::default();
-        let held = shared.clone();
+        let busy = Busy(Shared::default());
+        let held = busy.0.clone();
         background_scan_once("HOLD", Box::new(move || hold(&held))).unwrap();
-        Self::taken(shared)
+        busy.taken()
     }
 
-    fn taken(shared: Shared) -> Self {
-        let (hold, cv) = &*shared;
+    fn taken(self) -> Self {
+        let (hold, cv) = &*self.0;
         let (held, wait) = cv
             .wait_timeout_while(hold.lock().unwrap(), fact_budget::FACT_BUDGET, |h| {
                 !h.running
@@ -116,7 +116,7 @@ impl Busy {
             .unwrap();
         drop(held);
         assert!(!wait.timed_out(), "the worker never took the holder");
-        Busy(shared)
+        self
     }
 }
 
@@ -212,6 +212,9 @@ fn pact(db: &PvDatabase, rec: &str) -> bool {
 
 #[epics_macros_rs::epics_test]
 async fn a_read_completion_requested_before_the_scan_stopped_ends_its_cycle() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let (done, band, reads) = queued_read(&db).await;
     let busy = Busy::band(band);
@@ -227,6 +230,9 @@ async fn a_read_completion_requested_before_the_scan_stopped_ends_its_cycle() {
 
 #[epics_macros_rs::epics_test]
 async fn a_read_completion_requested_after_the_scan_stopped_processes_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let (done, band, reads) = queued_read(&db).await;
     db.scan_control().stop();
@@ -238,6 +244,9 @@ async fn a_read_completion_requested_after_the_scan_stopped_processes_nothing() 
 
 #[epics_macros_rs::epics_test]
 async fn a_process_callback_requested_before_the_scan_stopped_processes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let cb = db.async_handle().process_callback("C");
     let busy = Busy::band(CallbackPriority::Low);
@@ -249,6 +258,9 @@ async fn a_process_callback_requested_before_the_scan_stopped_processes() {
 
 #[epics_macros_rs::epics_test]
 async fn a_process_callback_requested_after_the_scan_stopped_processes_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let cb = db.async_handle().process_callback("C");
     db.scan_control().stop();
@@ -260,6 +272,9 @@ async fn a_process_callback_requested_after_the_scan_stopped_processes_nothing()
 /// The event record's post rides the middle band.
 #[epics_macros_rs::epics_test]
 async fn an_event_posted_before_the_scan_stopped_scans_its_records() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let busy = Busy::band(CallbackPriority::Medium);
     process(&db, "EV").await;
@@ -272,6 +287,9 @@ async fn an_event_posted_before_the_scan_stopped_scans_its_records() {
 /// not run by a later `iocRun`.
 #[epics_macros_rs::epics_test]
 async fn an_event_posted_while_paused_scans_nothing_once_resumed() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let busy = Busy::band(CallbackPriority::Medium);
     db.scan_control().pause();
@@ -284,6 +302,9 @@ async fn an_event_posted_while_paused_scans_nothing_once_resumed() {
 
 #[epics_macros_rs::epics_test]
 async fn an_event_posted_after_the_scan_stopped_scans_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     db.scan_control().stop();
     process(&db, "EV").await;
@@ -293,6 +314,9 @@ async fn an_event_posted_after_the_scan_stopped_scans_nothing() {
 
 #[epics_macros_rs::epics_test]
 async fn a_scan_once_queued_before_the_scan_stopped_processes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let busy = Busy::scan_once();
     db.scan_once(b"C");
@@ -303,6 +327,9 @@ async fn a_scan_once_queued_before_the_scan_stopped_processes() {
 
 #[epics_macros_rs::epics_test]
 async fn a_scan_once_requested_after_the_scan_stopped_processes_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     db.scan_control().stop();
     db.scan_once(b"C");

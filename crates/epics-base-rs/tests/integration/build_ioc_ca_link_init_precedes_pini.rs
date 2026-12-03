@@ -1,7 +1,7 @@
 //! `IocBuilder::build_ioc` registers its link sets at C `dbCaLinkInit`
 //! (`iocInit.c:217`), ahead of `iocBuild_2`, so a PINI=YES record reading an
 //! external link reads a CA link — one `dbCaRun` (`:260`) has not yet
-//! connected, so the read raises LINK/INVALID (`dbCa.c:459`).
+//! connected, so the read raises LINK/INVALID (`dbCa.c:430`).
 //! `realtime-ca-ioc` installed its CA link set after the build, so its PINI
 //! pass found none.
 
@@ -29,6 +29,9 @@ impl LinkSet for RemoteLset {
 
 #[epics_macros_rs::epics_test]
 async fn a_pini_record_reads_its_external_link_as_an_unconnected_ca_link() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .register_link_type("ca", |db| async move {
             db.register_link_set("ca", Arc::new(RemoteLset)).await;

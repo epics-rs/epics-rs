@@ -11,9 +11,6 @@
 //! back to the 1 `povl` holds and posts nothing more; under OCAL a put 7
 //! posts again from its cycle (`povl` 1) and a later put 3 does not (`povl`
 //! 7). A delayed cycle posts DLYA 1 then 0, to DBE_VALUE alone.
-//!
-//! Compared per PV: the walk visits A..U in `last_posted`'s hash order, not
-//! C's index order, so the order across fields is not this type's.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

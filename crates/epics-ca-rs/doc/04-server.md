@@ -14,14 +14,14 @@ src/server/
 ├── tcp.rs       TCP listener + per-client handle_client dispatch
 ├── udp.rs       UDP search responder (one task per interface)
 ├── beacon.rs    Beacon emitter (multi-NIC fan-out)
-├── monitor.rs   FlowControlGate + spawn_monitor_sender
+├── monitor.rs   monitor framing (deliver_monitor_event, send_event)
 ├── addr_list.rs EPICS_CAS_* parsing + broadcast discovery
 └── ioc_app.rs   Re-export shim for IocApplication consumers
 ```
 
 ## Top level: `CaServer`
 
-`CaServer` (`ca_server.rs:150`) bundles the runtime state for an IOC:
+`CaServer` (`server/ca_server.rs`) bundles the runtime state for an IOC:
 
 ```rust
 pub struct CaServer {
@@ -37,7 +37,7 @@ pub struct CaServer {
 
 ### Builder pattern
 
-`CaServerBuilder` (`ca_server.rs:24`) wraps an internal
+`CaServerBuilder` (`server/ca_server.rs`) wraps an internal
 `epics_base_rs::server::ioc_builder::IocBuilder` so most IOC-level
 methods (`pv`, `record`, `db_file`, `register_device_support`, etc.)
 delegate to the IOC builder. CA-specific knobs:
@@ -50,7 +50,7 @@ delegate to the IOC builder. CA-specific knobs:
 
 ### Running
 
-`CaServer::run()` (`ca_server.rs:289`) is the top-level lifecycle
+`CaServer::run()` (`server/ca_server.rs`) is the top-level lifecycle
 loop:
 
 1. Build a `ScanScheduler` (epics-base-rs) for record processing
@@ -101,8 +101,7 @@ async fn handle_client(
 
 ```rust
 struct ClientState {
-    channels:        HashMap<sid, ChannelEntry>,
-    subscriptions:   HashMap<AttachId, SubscriptionEntry>,
+    channels:        HashMap<sid, ChannelEntry>,  // each with its subscriptions
     channel_access:  HashMap<sid, AccessLevel>,
     retired:         HashMap<sid, cid>,  // never reissued while a request can name it
     hostname:        HostIdentity,  // Claimed(name) by default; Pinned(ip|cert) otherwise
@@ -110,12 +109,12 @@ struct ClientState {
     acf:             Arc<Option<AccessSecurityConfig>>,
     tcp_port:        u16,
     minor:           CircuitMinor,  // read as each frame is built
-    flow_control:    Arc<FlowControlGate>,
+    event_user:      Arc<EventUser>,  // the circuit's event queue, C client->evuser
 }
 ```
 
 A sid comes from one process-wide counter, C's `bucketID++`
-(`camessage.c:1027-1042`), which skips a sid this circuit holds or has
+(`camessage.c:997-1011`), which skips a sid this circuit holds or has
 retired.
 
 `hostname` is the circuit's access-security identity, and its *source* is
@@ -149,24 +148,37 @@ loop {
         Err(_) => break, // EPICS_CAS_INACTIVITY_TMO expired
     };
     if n == 0 { break }                         // EOF
-    accumulated.extend_from_slice(&buf[..n]);
-    if accumulated.len() > max_accumulated() { break } // DoS guard
-
-    // Frame and dispatch as many full messages as we can.
-    while let Some(msg) = parse_frame(&accumulated, &mut offset) {
-        dispatch_message(...).await?;
+    match accumulated.accept(&buf[..n]) {       // the only growth point
+        Admit::Parse => {}
+        Admit::Draining => continue,            // bytes of a refused message
+        Admit::Overflow(_) => break,            // DoS guard
     }
-    accumulated.drain(..offset);
+
+    // Gate and dispatch as many full messages as we can.
+    loop {
+        match accumulated.next_message(client_minor) {
+            Gate::NeedMore => break,
+            Gate::Deliver { hdr, payload } => dispatch_message(...).await?,
+            Gate::Refuse(err) => report_gate_error(...),  // circuit kept
+            Gate::TearDown { .. } => /* reply if any, then close */,
+            ...
+        }
+    }
 }
 ```
 
-`max_accumulated()` mirrors the client-side cap and prevents a hostile
-or buggy client from declaring a huge `postsize` and streaming nothing
-else (which would otherwise grow the Vec without bound). It is sized at
-`max_payload_size()` (default 16 MB, honours `EPICS_CA_MAX_ARRAY_BYTES`)
-plus the extended header and a 64 KiB slack, so it never rejects a
-legal large waveform — the cap is strictly above the largest frame the
-protocol can carry.
+`accumulated` is a `RecvAccumulator` (`server/recv.rs`), which the
+blocking driver's loop uses too. `accept` will not grow the buffer past
+`accumulation_ceiling()` — one maximum body
+(`RecvAccumulator::body_ceiling`) plus the 24-byte extended header and
+64 KiB of slack — so a client that streams without ever completing a
+message cannot grow it without bound, and a legal large waveform never
+trips it. `next_message` runs C's `camessage.c` gates in C's order; a
+declared body over `body_ceiling` is answered `ECA_TOLARGE` and its
+bytes drained with the circuit kept, as C does. `body_ceiling` is
+`protocol::max_frame_body_bytes`: `EPICS_CA_MAX_ARRAY_BYTES` plus
+header room with `EPICS_CA_AUTO_ARRAY_BYTES` off, and
+`MAX_FRAME_BODY_BYTES` (16 MiB) with it on, C's default.
 
 `inactivity_timeout()` reads `EPICS_CAS_INACTIVITY_TMO` (default
 600 s, minimum 30 s). 0 disables it.
@@ -175,13 +187,15 @@ protocol can carry.
 
 When the read loop ends:
 
-1. Abort every spawned monitor task
-2. For each subscription: call `pv.remove_subscriber(sub_id)` so the
-   PV's subscriber list doesn't keep stale `Sender`s
+1. `cancel_all_subscriptions` drops every `ChannelMonitor`; its
+   `ProducerRow` removes the subscriber from the PV or record, so no
+   `EventSink` outlives the circuit
+2. Drop the put-callback completion owner (`write_notify_queue`) and
+   the monitor consumer (`circuit_monitors`); each drop aborts its task
 
 ### Per-opcode handlers
 
-`dispatch_message` (`tcp.rs:264`) is a big `match` on `hdr.cmmd`.
+`dispatch_message` (`server/tcp.rs`) is a big `match` on `hdr.cmmd`.
 Highlights:
 
 | Opcode | Behaviour |
@@ -192,9 +206,9 @@ Highlights:
 | `CREATE_CHAN` | DoS guard: refuse if `len(channels) >= EPICS_CAS_MAX_CHANNELS`. Look up PV in `db`, allocate sid, build `ChannelEntry`, send `ACCESS_RIGHTS` + `CREATE_CHAN` response (or `CREATE_CH_FAIL` on miss). |
 | `READ` / `READ_NOTIFY` | Same data path; only the response header differs (deprecated `READ` puts sid in `cid`, while `READ_NOTIFY` puts ECA status in `cid`). |
 | `WRITE` / `WRITE_NOTIFY` | Decode payload, route to `pv.set` (simple PV) or `db.put_record_field_from_ca` (record). For DBR_PUT_ACKT/PUT_ACKS, route to record's ACKT/ACKS field. Reply with WRITE_NOTIFY when `is_notify`. |
-| `EVENT_ADD` | DoS guard on per-channel sub count. Spawn `monitor_sender` task. Send initial snapshot. |
-| `EVENT_CANCEL` | Abort task, remove from registry, send final EVENT_ADD with count=0. |
-| `EVENTS_OFF` / `EVENTS_ON` | Pause/resume `FlowControlGate`. |
+| `EVENT_ADD` | `on_event_add`: start the circuit's monitor consumer if needed, then `register_subscription` (DoS guard on per-channel sub count, attach to the circuit's event queue, post the initial snapshot). |
+| `EVENT_CANCEL` | `on_event_cancel` → `cancel_subscription_reply`: drop the monitor, then echo its stored EVENT_ADD header with an empty payload (C `event_cancel_reply`). |
+| `EVENTS_OFF` / `EVENTS_ON` | `flow_ctrl_on()` / `flow_ctrl_off()` on the circuit's `EventUser` (see `07-flow-control.md`). |
 | `READ_SYNC` | Flush buffered output (legacy echo). |
 | `ECHO` | Echo back. |
 | `SEARCH` | (TCP path) v4.4+ only. PV lookup. Reply with TCP search response or NOT_FOUND if `CA_DO_REPLY`. |
@@ -204,24 +218,22 @@ Highlights:
 ### WRITE_NOTIFY async path
 
 When a record's processing is asynchronous (e.g. motor records that
-schedule a move and complete later), the write handler spawns a
-detached task to await completion before sending the WRITE_NOTIFY
-reply. This prevents a slow record from blocking the per-client read
-loop and freezing all monitors on that connection.
+schedule a move and complete later), `serve_write_head` returns
+`WriteHeadOutcome::AsyncPending` instead of replying, so a slow record
+does not block the per-client read loop or freeze the monitors on that
+connection. `finish_write` hands the pending put to
+`hand_off_write_completion`, which gives it to the circuit's single
+completion owner: on the async server, the queue
+`ClientState::write_notify_queue` starts on first use
+(`run_write_notify_queue`); on the blocking backend, the event thread
+via `EventTaskControl::WriteComplete`. One owner per circuit keeps two
+completions on the wire in completion order, as C's FIFO does.
 
-```rust
-if let Some(rx) = completion_rx {
-    let writer_c = writer.clone();
-    tokio::spawn(async move {
-        let _ = rx.await;
-        let mut resp = CaHeader::new(CA_PROTO_WRITE_NOTIFY);
-        ...
-        let _ = writer_c.lock().await.write_all(&resp.to_bytes()).await;
-    });
-}
-```
-
-Source: `tcp.rs:572`.
+Every reply goes through `finish_write_notify`, which also closes the
+put's trap-write guard. `CompletionRoute` picks where it lands: a
+record's reply is staged behind the monitor updates the put posted
+(`EventUser::post_reply`, C `camessage.c:1342-1346`); a simple PV's
+goes straight to the outbox, as pcas answers on the stream.
 
 ## UDP search responder (`udp.rs`)
 
@@ -246,51 +258,50 @@ loop {
 }
 ```
 
-### `local_ip_for(remote)`
+### Server address in a SEARCH reply
 
-To populate the `cid` field of a SEARCH reply with our routable IP,
-we open a temporary unconnected UDP socket and call `connect(remote)`.
-The OS picks an outgoing interface based on routing; we read back
-`local_addr()` and use that. If anything fails we fall back to
-`0.0.0.0`, in which case clients use the UDP packet's source address
-(which is what `cid==0` signals).
-
-This is the equivalent of libca's
-`epicsSocketEnumerateInterfaces` heuristic for the reply IP.
+The reply's `cid` field, which can carry the server's IP, is always
+`~0` (`INADDR_BROADCAST`): the client takes the server's address from
+the reply datagram's source, which is the address it reached. C's
+`search_reply_udp` sends the same (`camessage.c:2193-2197` at R7.0.10).
 
 ## Beacon emitter (`beacon.rs`)
 
-`run_beacon_emitter`:
+`run_beacon_emitter` (`run_blocking_beacon_emitter` on the blocking
+backend) sends on the socket `beacon_socket` opened before serving
+started (`SO_BROADCAST`, multicast TTL and loop):
 
 ```rust
-async fn run_beacon_emitter(
+pub async fn run_beacon_emitter(
+    socket: UdpSocket,
     server_port: u16,
     beacon_addrs: Vec<SocketAddr>,
     max_period: Duration,
     reset: Arc<Notify>,
-) -> CaResult<()>
+    #[cfg(feature = "cap-tokens")] signer: Option<Arc<SignedBeaconEmitter>>,
+) -> std::convert::Infallible
 ```
 
-Algorithm:
+Each cycle (`BeaconCycle`, C `rsrv_online_notify_task`):
 
-1. Bind a fresh UDP socket, set `SO_BROADCAST`
-2. Determine our routable IP (same `connect`-and-read-local trick as
-   above)
-3. Loop:
-   - Send `RSRV_IS_UP` to every entry in `beacon_addrs`
-   - `tokio::select!` between `sleep(interval)` and `reset.notified()`
-     - sleep elapsed → `interval = min(interval * 2, max_period)`
-     - reset → `interval = 20 ms`
-   - Increment `beacon_id`
+- Send `RSRV_IS_UP` to every entry in `beacon_addrs`, with `m_available`
+  left 0 so clients use the packet's source address
+- Sleep `interval`, or wake early on `reset.notified()`
+- `advance`: sleep elapsed → `interval = min(interval * 2, max_period)`;
+  reset → `interval = 20 ms` (`INITIAL_INTERVAL`); then latch the wire
+  id, which lags the counter by one cycle as in C
+  `online_notify.c:124`
 
-The 20 ms initial period mirrors libca's "fast restart" — bursts of
-beacons make beacon-anomaly detection on receivers reliable. After
-~10 doublings the period asymptotes to `EPICS_CAS_BEACON_PERIOD`
+The 20 ms initial period mirrors RSRV's ramp (`online_notify.c:66`) —
+bursts of beacons make beacon-anomaly detection on receivers reliable.
+After ~10 doublings the period reaches `EPICS_CAS_BEACON_PERIOD`
 (default 15 s).
 
-`reset` is notified on every accept/disconnect by the TCP listener
-(`tcp.rs:153, 160`) so client churn is immediately visible to CA
-clients.
+`reset` is pulsed only by `CaServer::trigger_beacon_anomaly` (or the
+`beacon_anomaly_handle` a caller holds), which the bridge ca_gateway
+pulses when it adds a PV (C++ `gateServer::generateBeaconAnomaly`). Client accept and disconnect
+do not reset the ramp, as RSRV does not
+(`tests/integration/beacon_ramp_connect.rs`).
 
 `beacon_addrs` is the union of `EPICS_CAS_BEACON_ADDR_LIST` (or
 `EPICS_CA_ADDR_LIST` fallback) and `discover_broadcast_addrs()`
@@ -326,68 +337,30 @@ returns every IPv4 broadcast on every up, non-loopback interface. When
 the walk fails the result is `vec![]` and we fall back to
 `255.255.255.255` only.
 
-## Monitor sender (`monitor.rs`)
+## Monitor delivery
 
-Each EVENT_ADD on the server spawns a per-subscription task via
-`spawn_monitor_sender(pv, sub_id, data_type, writer, flow_control, rx)`.
+Each circuit has one event user (`ClientState::event_user`, C
+`client->evuser`) whose ring every monitor on the circuit posts into
+through its `Subscriber::sink` (`EventSink::post`). One consumer per
+circuit drains it in post order: `run_circuit_monitors` on the async
+server, `run_event_task` on the blocking backend, both C `event_task`.
+They frame each update with `monitor::send_event`.
 
-Loop body:
-
-```rust
-loop {
-    let next = if let Some(ev) = pv.pop_coalesced(sub_id).await {
-        Some(ev)               // drain coalesce slot first
-    } else {
-        rx.recv().await        // then mpsc
-    };
-    let Some(mut event) = next else { break };
-    if flow_control.is_paused() {
-        // keep coalescing while EVENTS_OFF active
-        event = flow_control.coalesce_while_paused(&mut rx, event).await?;
-    }
-    encode_dbr(...).write_all(&padded).await?;
-}
-```
-
-### `FlowControlGate`
-
-```rust
-pub struct FlowControlGate {
-    paused:  AtomicBool,
-    resumed: Notify,
-}
-```
-
-`pause()` is called when the client sends EVENTS_OFF; `resume()` on
-EVENTS_ON. While paused, `coalesce_while_paused` drains every newly
-arriving event (`try_recv`) keeping only the most recent, so when the
-client unpauses it sees the *latest* value rather than a backlog.
-
-This is the **server-side companion** to the client's coalesce slot
-(see `07-flow-control.md`).
-
-## Subscription overflow coalescing
-
-`epics-base-rs::server::pv::Subscriber` carries an
-`Arc<Mutex<Option<MonitorEvent>>>` slot used for "drop-oldest, keep-newest"
-semantics under producer overload:
-
-- When the bounded mpsc(64) is full, `try_send` fails. The producer
-  stores the latest event in the coalesce slot, overwriting any
-  previous overflow value.
-- The consumer (`spawn_monitor_sender`) drains the slot before each
-  `rx.recv()` so a slow client always converges on the current PV
-  value.
-
-Both `ProcessVariable` and `RecordInstance` have matching
-`pop_coalesced(sid)` accessors.
+EVENTS_OFF / EVENTS_ON switch the queue's flow-control mode. While it
+is on, the queue suspends the consumer, and a monitor's new update
+replaces its last queued entry instead of adding one, so no monitor's
+backlog grows; on EVENTS_ON the client receives the queued backlog,
+the last entry per monitor carrying the newest value. Under
+producer overload the same replace-last rule bounds the ring once its
+free space falls to `EVENTSPERQUE`, so a slow client always converges
+on the current value. `07-flow-control.md` gives both rules.
 
 ## Per-client DoS guards
 
 | Guard | Default | Variable |
 |-------|---------|----------|
 | Inactivity timeout | 600 s (0 disables) | `EPICS_CAS_INACTIVITY_TMO` |
-| Accumulated buffer cap | `max_payload_size()` + 64 KiB | `EPICS_CA_MAX_ARRAY_BYTES` |
+| Accumulated buffer cap | `RecvAccumulator::accumulation_ceiling` (16 MiB + 24 B + 64 KiB) | `EPICS_CA_AUTO_ARRAY_BYTES`, `EPICS_CA_MAX_ARRAY_BYTES` |
 | Max channels per client | unbounded (opt-in) | `EPICS_CAS_MAX_CHANNELS` |
 | Max subscriptions per channel | unbounded (opt-in) | `EPICS_CAS_MAX_SUBS_PER_CHAN` |
 

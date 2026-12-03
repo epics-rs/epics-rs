@@ -2509,10 +2509,6 @@ mod tests {
     // backend.
     #[cfg(tokio_backend)]
     use epics_ca_rs::server::CaServer;
-    // Same predicate as the import above: every `#[serial(epics_env)]` test in
-    // this module is one of the gated ones.
-    #[cfg(tokio_backend)]
-    use serial_test::serial;
 
     /// `connect_rights` takes the last rights before `Connected`, and across
     /// its lag boundary. Eighteen events into the
@@ -2785,16 +2781,15 @@ mod tests {
 
     /// Point the ambient `EPICS_CA_*` env at `127.0.0.1:port` so the
     /// `UpstreamManager`'s internal env-driven `CaClient::new()` connects
-    /// to the test server. Callers must be `#[serial(epics_env)]`.
+    /// to the test server. Callers run in a process of their own
+    /// (`own_process::rerun_with_env`).
     #[cfg(tokio_backend)]
     fn pin_env(port: u16) {
-        // SAFETY: env-touching tests are serialized via
-        // `#[serial(epics_env)]`; no other thread reads/writes these
-        // vars concurrently.
+        // SAFETY: the one test of its process, before the client it pins.
         unsafe {
-            std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-            std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-            std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+            own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
         }
     }
 
@@ -3131,8 +3126,10 @@ ASG(NewGroup) {
     // `epics-ca-rs`'s `two_priorities_open_two_circuits`.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn br_2026_111_reload_updates_live_acl_on_admitted_pv() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let name = "AS:reload:pv";
         let server = CaServer::builder()
             .port(0)
@@ -3190,8 +3187,10 @@ ASG(NewGroup) {
     // Same in-process `CaServer` gate as the test above.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn an_upstream_write_revoked_after_the_connect_reaches_the_access_hook() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let bound = Duration::from_secs(5);
         let name = "AS:revoke:pv";
         let dir = tempfile::tempdir().expect("temp");
@@ -3279,8 +3278,10 @@ ASG(NewGroup) {
     // Same in-process `CaServer` gate as the test above.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn a_read_only_gateway_grants_no_write() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let name = "RO:gw:pv";
         let server = Arc::new(
             CaServer::builder()
@@ -3347,8 +3348,10 @@ ASG(NewGroup) {
     // Same in-process `CaServer` gate as the test above.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn an_upstream_rights_change_reaches_a_downstream_client() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use epics_ca_rs::client::ConnectionEvent;
         let bound = Duration::from_secs(5);
         let name = "AS:live:pv";
@@ -3382,16 +3385,9 @@ ASG(NewGroup) {
         .expect("ensure_subscribed connects to the hosted upstream");
 
         let downstream = Arc::new(
-            CaServer::from_parts(
-                db.clone(),
-                0,
-                None,
-                epics_base_rs::server::access_security::new_acf_cell(None),
-                None,
-                None,
-            )
-            .await
-            .expect("downstream CA server"),
+            CaServer::from_parts(db.clone(), 0, None, None, None)
+                .await
+                .expect("downstream CA server"),
         );
         mgr.install_access_notifier(downstream.access_rights_notifier());
         // The upstream client already holds its address list; this one is
@@ -3488,16 +3484,9 @@ ASG(NewGroup) {
             }
         }
         let downstream = Arc::new(
-            CaServer::from_parts(
-                db.clone(),
-                0,
-                None,
-                epics_base_rs::server::access_security::new_acf_cell(None),
-                None,
-                None,
-            )
-            .await
-            .expect("downstream CA server"),
+            CaServer::from_parts(db.clone(), 0, None, None, None)
+                .await
+                .expect("downstream CA server"),
         );
         pin_env(downstream.udp_port());
         tasks.push(tokio::spawn(async move {
@@ -3566,8 +3555,10 @@ ASG(NewGroup) {
     /// gateVc.cc:1497-1511) and keeps serving.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn a_put_callback_held_upstream_leaves_the_circuit_serving() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let bound = Duration::from_secs(10);
         let (client, mut received, _tasks, mgr) =
             gateway_over_a_held_upstream("WN:held", "WN:other").await;
@@ -3611,8 +3602,10 @@ ASG(NewGroup) {
     /// (`ca_array_put`, gatePv.cc:1131), never as a put callback.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn a_plain_write_goes_upstream_as_a_plain_write() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let bound = Duration::from_secs(10);
         let (client, mut received, _tasks, mgr) =
             gateway_over_a_held_upstream("WP:held", "WP:other").await;
@@ -3633,8 +3626,10 @@ ASG(NewGroup) {
     /// in, plain or as a put callback (gateVc.cc:1459-1460, gatePv.cc:1033-1039).
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn an_alarm_acknowledgement_goes_upstream_as_one() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let bound = Duration::from_secs(10);
         let (client, mut received, _tasks, mgr) =
             gateway_over_a_held_upstream("AK:held", "AK:other").await;
@@ -3691,8 +3686,10 @@ ASG(NewGroup) {
     // `epics-ca-rs`'s `two_priorities_open_two_circuits`.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn br_gw23_seed_miss_first_prop_event_seeds_metadata() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use epics_base_rs::server::snapshot::{DisplayInfo, Snapshot};
 
         let name = "GW23:seed:pv";
@@ -3803,8 +3800,10 @@ ASG(NewGroup) {
     // `epics-ca-rs`'s `two_priorities_open_two_circuits`.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn br_fr2_alias_registers_shadow_pv_under_served_name() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         // Served (alias) name differs from the resolved real PV.
         let served = "Beam:current";
         let real = "SR:DCCT:current";
@@ -3862,8 +3861,10 @@ ASG(NewGroup) {
     // `epics-ca-rs`'s `two_priorities_open_two_circuits`.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn br_fr2_non_alias_keys_shadow_pv_by_same_name() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let name = "Plain:pv";
 
         let server = CaServer::builder()
@@ -3903,8 +3904,10 @@ ASG(NewGroup) {
     /// and never saw the disconnect at all.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn br3_upstream_death_destroys_the_shadow_pv_and_reconnect_respawns_it() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let name = "BR3:death";
 
         let server = CaServer::builder()
@@ -4004,8 +4007,10 @@ ASG(NewGroup) {
     /// only source of 7.0 with no monitor armed.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn br3_no_cache_dies_and_revives_with_no_downstream_monitor() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let name = "BR3:nc";
         let server = CaServer::builder()
             .port(0)
@@ -4089,8 +4094,10 @@ ASG(NewGroup) {
     /// is held past the first life, so it starts into a dead one.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn br3_the_property_monitor_dies_with_the_pv_and_rearms_after_revival() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         property_monitor_follows_the_life(CacheMode::Cached, true).await;
     }
 
@@ -4098,8 +4105,10 @@ ASG(NewGroup) {
     /// the death itself must drop it.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn br3_a_live_property_monitor_dies_with_the_pv() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         property_monitor_follows_the_life(CacheMode::Cached, false).await;
     }
 
@@ -4107,8 +4116,10 @@ ASG(NewGroup) {
     /// else follows the life, so the property monitor must drop by itself.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn br3_no_cache_a_lone_property_monitor_dies_with_the_pv() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         property_monitor_follows_the_life(CacheMode::NoCache, false).await;
     }
 
@@ -4240,8 +4251,10 @@ ASG(NewGroup) {
     // Same in-process `CaServer` gate as the tests above.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn a_death_during_a_revival_ends_that_life() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let bound = Duration::from_secs(10);
         let name = "BR3:revive-death";
         let server = CaServer::builder()
@@ -4457,8 +4470,10 @@ ASG(NewGroup) {
     // Same in-process `CaServer` gate as the tests above.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn a_property_event_readies_a_pending_revival() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use epics_base_rs::server::snapshot::DisplayInfo;
 
         let bound = Duration::from_secs(10);
@@ -4564,8 +4579,10 @@ ASG(NewGroup) {
     // Same in-process `CaServer` gate as the tests above.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn an_unreadable_upstream_is_visible_at_the_connect() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let name = "L0:unreadable";
         let dir = tempfile::tempdir().expect("temp");
         let acf = dir.path().join("none.acf");
@@ -4615,8 +4632,10 @@ ASG(NewGroup) {
     // Same in-process `CaServer` gate as the tests above.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn life_0_arms_the_property_monitor_with_the_value_monitor() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let name = "L0:arm";
         let server = CaServer::builder()
             .port(0)
@@ -4658,8 +4677,10 @@ ASG(NewGroup) {
     // Same in-process `CaServer` gate as the tests above.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn a_get_before_life_0_first_event_waits_for_it() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let name = "L0:get";
         let server = CaServer::builder()
             .port(0)
@@ -4710,8 +4731,10 @@ ASG(NewGroup) {
     // Same in-process `CaServer` gate as the tests above.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn life_0_initial_property_event_never_readies_the_pv() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use epics_base_rs::server::snapshot::{DisplayInfo, Snapshot};
 
         let name = "L0:prop";
@@ -4787,8 +4810,10 @@ ASG(NewGroup) {
     // upstream `CaClient` with no name server under this feature.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn br_r64_dead_upstream_not_registered() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         // A held dead port with NO server bound: the upstream search never
         // resolves and the configured connect_timeout expires. The guard
         // stays alive for the whole test so no parallel `CaServer` can land
@@ -4840,8 +4865,10 @@ ASG(NewGroup) {
     // `epics-ca-rs`'s `two_priorities_open_two_circuits`.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn br24_no_cache_get_forwards_to_upstream() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let name = "NC:get";
         const UPSTREAM: f64 = 3.0;
         const SENTINEL: f64 = 999.0;
@@ -4902,8 +4929,10 @@ ASG(NewGroup) {
     // `epics-ca-rs`'s `two_priorities_open_two_circuits`.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn br24_cached_get_serves_shadow_value() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let name = "C:get";
         const SENTINEL: f64 = 999.0;
 
@@ -4968,8 +4997,10 @@ ASG(NewGroup) {
     // `epics-ca-rs`'s `two_priorities_open_two_circuits`.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn br24_no_cache_monitor_is_lazy() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let name = "NC:mon";
 
         let server = CaServer::builder()
@@ -5057,8 +5088,10 @@ ASG(NewGroup) {
     // `epics-ca-rs`'s `two_priorities_open_two_circuits`.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn br24_cached_monitor_eager_ensure_release_noop() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let name = "C:mon";
 
         let server = CaServer::builder()
@@ -5124,8 +5157,10 @@ ASG(NewGroup) {
     // upstream `CaClient` with no name server under this feature.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    #[serial(epics_env)]
     async fn br_2026_22_lazy_connect_honors_configured_timeout() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         // Deliberately a dead port: nothing is served here, so the
         // configured connect timeout is what ends the search. Hold the
         // guard for the whole test so a parallel `CaServer` cannot land on

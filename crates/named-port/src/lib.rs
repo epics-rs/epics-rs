@@ -263,7 +263,8 @@ fn probe_bind(ty: Type, port: u16) -> std::io::Result<()> {
 /// source port — and the subject then falls back, fails, or reaches a
 /// stranger. The hold never listens and is never handed out by a plain
 /// `bind(0)` or by `connect()`; what else may bind beside it is the
-/// constructor's choice.
+/// constructor's choice, and [`HeldPort::tcp_for_wildcard`] on Windows holds
+/// nothing.
 pub struct HeldPort {
     /// The holds on the number, and any socket that keeps one in place (its
     /// peer).
@@ -285,9 +286,28 @@ impl HeldPort {
     /// on Windows a specific bind over an unoptioned wildcard succeeds. A
     /// connect while no subject listens is refused, as on a free number:
     /// Darwin and the BSDs would drop its SYN, so there the hold is
-    /// connected to a loopback peer it keeps (`BSD_PCB_LOOKUP`).
+    /// connected to a loopback peer it keeps (`BSD_PCB_LOOKUP`). A listener
+    /// on the wildcard takes [`HeldPort::tcp_for_wildcard`].
     pub fn tcp() -> Self {
         Self::tcp_on(0).expect("bind the TCP hold")
+    }
+
+    /// [`HeldPort::tcp`] for a listener on the wildcard. Windows holds
+    /// nothing: the wildcard bind std's `TcpListener` and pvxs make there
+    /// sets no option, so Winsock refuses it beside every socket on the
+    /// number but one on a specific address, and a hold that admits it
+    /// admits any stranger's plain bind. There the number is a candidate,
+    /// and the caller takes losing it as a retry (the crate's rule).
+    pub fn tcp_for_wildcard() -> Self {
+        if cfg!(windows) {
+            let port = free_where(|port| probe_bind(Type::STREAM, port).is_ok())
+                .expect("no port was free for TCP after 64 attempts");
+            return Self {
+                holds: Vec::new(),
+                port,
+            };
+        }
+        Self::tcp()
     }
 
     /// [`HeldPort::tcp`] on `port` (0: the kernel's pick).
@@ -658,6 +678,16 @@ mod tests {
         dial().unwrap();
         drop(subject);
         assert_eq!(refused(), std::io::ErrorKind::ConnectionRefused);
+    }
+
+    /// A wildcard listener with std's options binds beside its hold, and a
+    /// dial on loopback reaches it.
+    #[test]
+    fn a_wildcard_listener_binds_beside_its_hold() {
+        let held = HeldPort::tcp_for_wildcard();
+        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, held.port)).unwrap();
+        std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, held.port)).unwrap();
+        listener.accept().unwrap();
     }
 
     /// The hold keeps a plain bind off the number and lets the subject's on.

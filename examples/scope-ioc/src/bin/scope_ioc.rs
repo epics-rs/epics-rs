@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use epics_base_rs::runtime::sync::Notify;
+use epics_libcom_rs::runtime::sync::EpicsEvent;
 
 use asyn_rs::runtime::config::RuntimeConfig;
 use asyn_rs::runtime::port::{PortRuntimeHandle, create_port_runtime};
@@ -27,7 +27,7 @@ use epics_libcom_rs::cfmt::CFloat;
 
 struct DriverHolder {
     runtime: std::sync::Mutex<Option<PortRuntimeHandle>>,
-    notify: std::sync::Mutex<Option<Arc<Notify>>>,
+    notify: std::sync::Mutex<Option<Arc<EpicsEvent>>>,
     indices: std::sync::Mutex<Option<ParamIndices>>,
 }
 
@@ -43,7 +43,6 @@ impl DriverHolder {
 
 struct ConfigHandler {
     holder: Arc<DriverHolder>,
-    handle: epics_base_rs::runtime::task::RuntimeHandle,
 }
 
 impl CommandHandler for ConfigHandler {
@@ -52,12 +51,18 @@ impl CommandHandler for ConfigHandler {
             ArgValue::String(s) => s.to_str()?.to_owned(),
             _ => return Err("portName required".into()),
         };
+        // An omitted C int is 0, which C's constructor makes 100; omitted
+        // here keeps the 1000 this command had before it took the argument.
+        let max_points = match args.get(1) {
+            Some(ArgValue::Int(n)) => *n as i32,
+            _ => DEFAULT_MAX_POINTS,
+        };
 
         println!("scopeSimulatorConfig: port={port_name}");
 
         let claim = asyn_rs::manager::claim_port_driver(&port_name).map_err(|e| e.to_string())?;
-        let notify = Arc::new(Notify::new());
-        let driver = ScopeSimulator::new(&port_name, notify.clone());
+        let notify = Arc::new(EpicsEvent::new());
+        let driver = ScopeSimulator::new(&port_name, max_points, notify.clone());
         let indices = driver.param_indices();
 
         // Create the port runtime (actor thread + PortHandle)
@@ -74,11 +79,7 @@ impl CommandHandler for ConfigHandler {
             )
             .map_err(|e| e.to_string())?;
 
-        // Start background simulation task using the PortHandle API
-        let sim_notify = notify.clone();
-        self.handle.spawn(async move {
-            sim_task_handle(port_handle, sim_notify, indices).await;
-        });
+        start_sim_task(port_handle, notify.clone(), indices).map_err(|e| e.to_string())?;
 
         *self.holder.runtime.lock().unwrap() = Some(runtime_handle);
         *self.holder.notify.lock().unwrap() = Some(notify);
@@ -176,26 +177,32 @@ async fn main() -> CaResult<()> {
     let holder = DriverHolder::new();
     let holder_for_config = holder.clone();
     let holder_for_report = holder.clone();
-    let handle = epics_base_rs::runtime::task::runtime_handle();
 
     // The server port comes from `IocApplication::new()`, which resolves
     // EPICS_CAS_SERVER_PORT / EPICS_CA_SERVER_PORT through C
     // `envGetInetPortConfigParam` (`runtime::net::cas_server_port`).
     let mut app = IocApplication::new();
+    let (asyn_name, asyn_factory) = asyn_rs::asyn_record::asyn_record_factory();
+    app = app.register_record_type(asyn_name, move || asyn_factory());
 
     // Register universal asyn device support (lowest priority — registered first)
     app = asyn_rs::adapter::register_asyn_device_support(app);
 
     app = app.register_startup_command(CommandDef::new(
         "scopeSimulatorConfig",
-        vec![ArgDesc {
-            name: "portName",
-            arg_type: ArgType::String,
-        }],
-        "scopeSimulatorConfig portName - Configure scope simulator driver",
+        vec![
+            ArgDesc {
+                name: "portName",
+                arg_type: ArgType::String,
+            },
+            ArgDesc {
+                name: "max points",
+                arg_type: ArgType::Int,
+            },
+        ],
+        "scopeSimulatorConfig portName [maxPoints] - Configure scope simulator driver",
         ConfigHandler {
             holder: holder_for_config,
-            handle,
         },
     ));
 

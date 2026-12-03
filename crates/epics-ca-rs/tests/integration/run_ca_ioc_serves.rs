@@ -62,6 +62,9 @@ fn a_held_search_port_reads_as_taken() {
 
 #[test]
 fn run_ca_ioc_serves_records_links_and_casr() {
+    if own_process::rerun_with_env(&[("EPICS_CA_NAME_SERVERS", None)]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("e2e.db");
     std::fs::write(&db, DB).unwrap();
@@ -96,11 +99,10 @@ fn ca_env(port: u16) -> [(&'static str, String); 5] {
 
 /// [`ioc_child`] serving `db` on `port`.
 fn ioc_child_on(db: &std::path::Path, port: u16) -> Command {
-    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    let mut cmd = own_process::command(std::env::current_exe().unwrap());
     cmd.args(["run_ca_ioc_serves::ioc_child", "--exact", "--nocapture"])
         .env(CHILD, db)
-        .envs(ca_env(port))
-        .env_remove("EPICS_CA_NAME_SERVERS");
+        .envs(ca_env(port));
     cmd
 }
 
@@ -115,13 +117,12 @@ fn serves_on(db: &std::path::Path, port: u16) -> Option<()> {
         .expect("spawn the IOC child");
     let mut stdin = child.stdin.take().unwrap();
 
-    // SAFETY: nextest runs this test alone in its process; the client
-    // reads these at construction.
+    // SAFETY: the process reads its environment only through `std::env`. The
+    // server's half reaches only the IOC child, at its spawn.
     unsafe {
-        for (k, v) in &ca_env {
-            std::env::set_var(k, v);
+        for (k, v) in ca_env.iter().filter(|(k, _)| !k.starts_with("EPICS_CAS_")) {
+            own_process::set_in_own_process(k, v);
         }
-        std::env::remove_var("EPICS_CA_NAME_SERVERS");
     }
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(30));
     let got = test_block_on(async {

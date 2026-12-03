@@ -270,6 +270,9 @@ async fn dbpf(db: &Db, rec: &str, value: EpicsValue) {
 /// for its time, takes it.
 #[epics_macros_rs::epics_test]
 async fn a_device_time_reader_takes_the_stamp_the_link_holds() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, _) = build(
         r#"
 record(ao, "OUT1") { field(OUT, "{calc:{expr:'A', time:'A', out:{state:'t1'}, args:[5]}}") }
@@ -331,6 +334,9 @@ record(ai, "AIN") { field(TSE, "-2") field(INP, "{calc:{expr:'A+B', time:'A', ar
 
 #[epics_macros_rs::epics_test]
 async fn the_time_input_stamps_a_writer_and_any_reader() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, _) = build(READERS).await;
     dbpf(&db, "OUTS", EpicsValue::Double(1.0)).await;
     assert_eq!(
@@ -349,6 +355,9 @@ async fn the_time_input_stamps_a_writer_and_any_reader() {
 /// and leaves the inner tag.
 #[epics_macros_rs::epics_test]
 async fn a_nested_time_input_copies_last() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, _) = build(READERS).await;
     proc(&db, "CN").await;
     assert_eq!(
@@ -365,6 +374,9 @@ async fn a_nested_time_input_copies_last() {
 /// A failed read of the `time` input leaves the stamp of the last good one.
 #[epics_macros_rs::epics_test]
 async fn a_failed_time_input_keeps_the_last_good_stamp() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, sources) = build(READERS).await;
     proc(&db, "AIS").await;
     let good = (WallTime::UNIX_EPOCH + B_STAMP, B_UTAG);

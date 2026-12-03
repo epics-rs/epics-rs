@@ -423,8 +423,8 @@ fn a_port_write_to_an_axis_is_posted_after_the_driver_call() {
     port.set_params_blocking(1, vec![marker]).unwrap();
     let (_r, mut move_rel) = subscribe(index::MOVE_REL);
     gate.set(true);
-    let flushed =
-        rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), move_rel.recv()).await });
+    let flushed = rt
+        .block_on(async { tokio::time::timeout(fact_budget::FACT_BUDGET, move_rel.recv()).await });
     assert!(
         matches!(flushed, Ok(Some(_))),
         "the boot flush: {flushed:?}"
@@ -435,7 +435,7 @@ fn a_port_write_to_an_axis_is_posted_after_the_driver_call() {
     assert_eq!(next(&mut ax), MotorCommand::SetClosedLoop { enable: true });
     assert!(matches!(next(&mut ax), MotorCommand::MoveAbsolute { .. }));
     let posted = |rx: &mut asyn_rs::interrupt::InterruptReceiver| {
-        rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), rx.recv()).await })
+        rt.block_on(async { tokio::time::timeout(fact_budget::FACT_BUDGET, rx.recv()).await })
             .ok()
             .flatten()
             .is_some()
@@ -708,7 +708,7 @@ fn readback_profile_converts_each_axis_to_user_units_and_posts_it() {
         .unwrap();
     let posted = |rx: &mut asyn_rs::interrupt::InterruptReceiver| {
         let iv = rt
-            .block_on(async { tokio::time::timeout(Duration::from_secs(1), rx.recv()).await })
+            .block_on(async { tokio::time::timeout(fact_budget::FACT_BUDGET, rx.recv()).await })
             .unwrap()
             .unwrap();
         match iv.value {
@@ -775,7 +775,7 @@ fn profile_readbacks_post_with_the_param_s_status_and_alarm() {
         .build()
         .unwrap();
     let iv = rt
-        .block_on(async { tokio::time::timeout(Duration::from_secs(1), readbacks.recv()).await })
+        .block_on(async { tokio::time::timeout(fact_budget::FACT_BUDGET, readbacks.recv()).await })
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -1804,8 +1804,8 @@ impl ControllerParams for ControllerWrites {
 fn a_write_at_an_address_with_no_axis_runs_the_driver_s_code_first() {
     let params = ControllerWrites::default();
     let seen = params.seen.clone();
-    let port = register_controller_port(&open_owner(), "CPNOAXIS", 2, params).unwrap();
-    let _ax = axis("CPNOAXIS", 0);
+    let port = register_controller_port(&open_owner(), "CPNOAXISDRV", 2, params).unwrap();
+    let _ax = axis("CPNOAXISDRV", 0);
     let (reset, refused, gain) = (
         BASE_PARAMS.len(),
         BASE_PARAMS.len() + 1,
@@ -2038,6 +2038,7 @@ impl ControllerParams for Servo {
         }
         self.entered
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        // not-a-wait: the write's duration, which the record's move overlaps.
         std::thread::sleep(Duration::from_millis(200));
         ParamWrite::Handled(user.run(base, MotorCommand::SetClosedLoop { enable: value != 0 }))
     }
@@ -2090,7 +2091,7 @@ fn a_driver_write_overlapping_a_record_move_does_not_deadlock() {
         std::thread::spawn(move || port.write_int32_blocking(reason, 0, 1))
     };
     // The move below runs while the write holds the axis.
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while !entered.load(std::sync::atomic::Ordering::SeqCst) {
         assert!(std::time::Instant::now() < deadline, "the write never ran");
         std::thread::sleep(Duration::from_millis(1));
@@ -2114,7 +2115,7 @@ fn a_driver_write_overlapping_a_record_move_does_not_deadlock() {
         poll_loop.run_queued_commands();
         poll_loop
     });
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(3));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while !(write.is_finished() && poller.is_finished()) {
         assert!(
             std::time::Instant::now() < deadline,

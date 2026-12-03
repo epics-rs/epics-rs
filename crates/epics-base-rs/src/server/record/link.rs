@@ -633,10 +633,10 @@ pub enum ParsedLink {
     Constant(std::sync::Arc<ConstantLink>),
     /// C `dbRemoveLink` left the field with no `lset` and nothing added it
     /// back (`dbAccess.c:1167-1188`): `dbLinkIsDefined` is false and
-    /// `dbLinkIsConstant` true (`dbLink.c:215-225`), a read is `dbGetLink`'s
-    /// silent -1 and a put `S_db_noLSET` (`dbLink.c:336-337`, `:440-441`).
+    /// `dbLinkIsConstant` true (`dbLink.c:213-223`), a read is `dbGetLink`'s
+    /// silent -1 and a put `S_db_noLSET` (`dbLink.c:334-335`, `:438-439`).
     /// The record keeps the text, and `plink->type` is what the remove left:
-    /// `PV_LINK` for a DB or CA link (`dbDbLink.c:132`, `dbCa.c:441`), the
+    /// `PV_LINK` for a DB or CA link (`dbDbLink.c:132`, `dbCa.c:412`), the
     /// parsed type for any other. No parse makes this. Declared beside
     /// `None` and `Constant`, so the three `dbLinkIsConstant` variants take
     /// adjacent niche values and [`is_constant`] stays one range compare.
@@ -928,7 +928,7 @@ impl PvaJsonLink {
 /// An external link's identity and the state C keeps on its `caLink`: a
 /// [`LinkSerial`] no other link has, set once its open is staged — the one
 /// `CA_CONNECT` `dbCaAddLink` queues per `caLink` (`dbCa.c:397-401`) — and
-/// set again once `dbCaRemoveLink` removed it (`dbCa.c:431-446`). It lives on
+/// set again once `dbCaRemoveLink` removed it (`dbCa.c:403-417`). It lives on
 /// the parse because the parse is the `caLink` — a relink makes a new one,
 /// which opens again — and it is what lets a cycle on a link that is down read
 /// state instead of staging again. Not part of the parse's value, and shared
@@ -1497,7 +1497,7 @@ pub(crate) enum DbLinkAnswer {
         chain: Option<std::sync::Arc<FilterChain>>,
     },
     /// Not served here: C `dbInitLink` hands it to `dbCaAddLink`
-    /// (`dbLink.c:118-130`), and so is settled like an address.
+    /// (`dbLink.c:118-128`), and so is settled like an address.
     External,
 }
 
@@ -1921,7 +1921,7 @@ impl DbLink {
     }
 
     /// [`Self::pvname`] as an external link: C `dbInitLink` makes a target
-    /// this IOC does not hold a CA link (`dbLink.c:118-130`).
+    /// this IOC does not hold a CA link (`dbLink.c:118-128`).
     pub fn external(&self) -> ExternalRef<'_> {
         ExternalRef {
             lset: LinkSetTarget::Ca,
@@ -1975,8 +1975,8 @@ pub struct CaLink {
     /// CA"` is `pvlOptCA` alone (`dbStaticLib.c:2369-2373`): no CP policy.
     pub policy: LinkProcessPolicy,
     /// C `pvlOptFWD`: a `DBF_FWDLINK` whose PV names a PROC field, the only
-    /// CA forward link dbCa's `scanForward` puts through (`dbLink.c:131-136`,
-    /// `:186-191`; `dbCa.c:643-648`). See [`ca_forward_flag`].
+    /// CA forward link dbCa's `scanForward` puts through (`dbLink.c:129-134`,
+    /// `:184-189`; `dbCa.c:614-619`). See [`ca_forward_flag`].
     pub fwd: bool,
     pub open: OpenLatch,
     /// Spelled `{ca:…}`. That JSON link type is this port's only (C base
@@ -2012,7 +2012,7 @@ pub enum ExternalForward<'a> {
 /// when the link is opened (lset registration, `iocInit`, `dbAddLink`) and
 /// only read by a dispatch. Empty means no lset has opened the link, which
 /// a dispatch skips: C `dbScanFwdLink` calls `scanForward` only when
-/// `plink->lset` is set (`dbLink.c:475-481`), and raises nothing.
+/// `plink->lset` is set (`dbLink.c:473-479`), and raises nothing.
 ///
 /// Set once: C opens a link once (`DBLINK_FLAG_INITIALIZED`,
 /// `dbLink.c:96-100`), so the first bind wins, and every clone of the link
@@ -2542,7 +2542,7 @@ impl ParsedLink {
     }
 
     /// C `plink->type == CONSTANT`. `dbInitLink` neither makes nor unmakes a
-    /// `CONSTANT` (`dbLink.c:92-130`), so the parse answers it before and
+    /// `CONSTANT` (`dbLink.c:92-128`), so the parse answers it before and
     /// after locality. Not `dbLinkIsConstant`, which is also true of a
     /// `{const:…}` link and a removed one
     /// ([`is_constant`](crate::server::recgbl::simm::is_constant)).
@@ -2550,8 +2550,8 @@ impl ParsedLink {
         self.db_link_type() == DbLinkType::Constant
     }
 
-    /// C `plink->type` after `dbInitLink` (`dbLink.c:92-130`) and after every
-    /// `dbAddLink` (`:146-191`): the one value every `plink->type` test and
+    /// C `plink->type` after `dbInitLink` (`dbLink.c:92-128`) and after every
+    /// `dbAddLink` (`:145-190`): the one value every `plink->type` test and
     /// `dbpr`'s type word (`dbTest.c:1205-1224`) read.
     ///
     /// `self` must be the stored link, past the database's locality pass
@@ -2565,7 +2565,7 @@ impl ParsedLink {
                 ParsedLink::Db(_) => DbLinkType::DbLink,
                 ParsedLink::Ca(_) => DbLinkType::CaLink,
                 // A removed DB or CA link: `dbDbRemoveLink` / `dbCaRemoveLink`
-                // leave `PV_LINK` (`dbDbLink.c:132`, `dbCa.c:441`).
+                // leave `PV_LINK` (`dbDbLink.c:132`, `dbCa.c:412`).
                 _ => DbLinkType::PvLink,
             },
             other => other,
@@ -2644,7 +2644,7 @@ impl ParsedLink {
     }
 
     /// True iff this link's lset implements `putValue`, so C `dbPutLink`
-    /// (`dbLink.c:434-448`) reaches a put: a DB, CA or PVA link,
+    /// (`dbLink.c:432-446`) reaches a put: a DB, CA or PVA link,
     /// `lnkState_putValue` (`lnkState.c:153-203`) and `lnkCalc_putValue`
     /// (`lnkCalc.c:631-703`, slotted at `:781`). `Constant`/`Hw`/`None`
     /// are not writable targets. The OUT-link write stage in
@@ -2891,7 +2891,7 @@ pub fn parse_c_double(s: &str) -> Option<f64> {
     crate::runtime::stdlib::epics_parse_double(s).ok()
 }
 
-/// What C's `dbLoadLinkLS` (dbLink.c:244) delivers into a long-string VAL.
+/// What C's `dbLoadLinkLS` (dbLink.c:242) delivers into a long-string VAL.
 ///
 /// `loadLS` is a lset entry of its own — NOT `recGblInitConstantLink` — and only
 /// two lsets implement it, with different results:
@@ -6214,9 +6214,9 @@ impl super::record_instance::RecordInstance {
     /// is held — the only way to a lent target. `release_addr` runs only with
     /// the reader exclusively borrowed (`RecordInstance::destroy`,
     /// `release_link_targets_to`), and no other instance holds this
-    /// `Arc<DbLink>`: every `parsed_inp` is its own parse. The reader's
-    /// record is lent beside it, the buffer a failed array read lands in,
-    /// told the address's element count before the read.
+    /// `Arc<DbLink>`: every `parsed_inp` is its own parse. The reader is
+    /// lent beside it: its record is the buffer a failed array read lands
+    /// in, told the address's element count before the read.
     #[inline(always)]
     pub(crate) fn lend_inp_addr(
         &mut self,
@@ -6225,14 +6225,15 @@ impl super::record_instance::RecordInstance {
     ) -> Option<(
         &ParsedLink,
         &super::record_instance::ResolvedTarget,
-        &mut dyn super::Record,
+        super::record_instance::HeldReader<'_>,
     )> {
-        let link = self.parsed_inp.link();
+        let (inp, _, reader) = self.split_reader();
+        let link = inp.link();
         let ParsedLink::Db(db) = link else {
             return None;
         };
         // SAFETY: `self` is borrowed `&mut` for the returned lifetime.
         let at = unsafe { db.lend_addr(revision, || resolve(db)) }?;
-        Some((link, at, &mut *self.record))
+        Some((link, at, reader))
     }
 }

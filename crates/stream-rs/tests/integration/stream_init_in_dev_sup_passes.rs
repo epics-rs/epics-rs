@@ -14,6 +14,9 @@ use stream_rs::error::STREAM_ERROR;
 
 #[test]
 fn stream_init_runs_in_init_dev_sup_and_finish_dev_sup() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     epics_base_rs::runtime::task::test_block_on(async {
         stream_rs::error::set_stream_error(0);
         let seen = Arc::new(Mutex::new(Vec::new()));

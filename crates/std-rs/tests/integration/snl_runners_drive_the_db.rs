@@ -25,10 +25,22 @@ use std_rs::snl::femto::femto;
 const P: &str = "TEST:";
 const R: &str = "dd";
 
+/// [`build_delay_do_ioc`] in the process of its own the test runs again in:
+/// seq's `PvSystem` is the process's one (`createOrAttachPvSystem`), on the
+/// CA client of the database the first program started on, so a program
+/// another test started first would leave this one on that test's records.
+/// `None` in the parent, whose test returns.
+async fn delay_do_ioc() -> Option<CaServer> {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return None;
+    }
+    Some(build_delay_do_ioc().await)
+}
+
 /// Load the shipped template plus a sink for `doSeq`'s first link, so a
 /// processed `doSeq` is observable as a value rather than only as a side
 /// effect.
-async fn delay_do_ioc() -> CaServer {
+async fn build_delay_do_ioc() -> CaServer {
     let template =
         std::fs::read_to_string(format!("{}/delayDo.db", std_rs::STD_DB_DIR)).expect("delayDo.db");
     let db_str = format!("{template}\nrecord(ao, \"TEST:dd:sink\") {{ field(VAL, \"0\") }}\n");
@@ -107,7 +119,9 @@ async fn put_calc(server: &CaServer, leaf: &str, v: f64) {
 /// — and `{P}{R}:state` says so, which is the whole point of binding it.
 #[tokio::test]
 async fn a_started_program_publishes_idle_without_being_driven() {
-    let server = delay_do_ioc().await;
+    let Some(server) = delay_do_ioc().await else {
+        return;
+    };
     let task = start_delay_do(&server);
 
     assert!(
@@ -125,7 +139,9 @@ async fn a_started_program_publishes_idle_without_being_driven() {
 /// `PVPUTSTR` out (`:112-113`).
 #[tokio::test]
 async fn standby_that_clears_with_nothing_active_returns_to_idle_via_no_visible_state() {
-    let server = delay_do_ioc().await;
+    let Some(server) = delay_do_ioc().await else {
+        return;
+    };
     let task = start_delay_do(&server);
     assert!(eventually(async || state_of(&server).await == "idle").await);
 
@@ -155,7 +171,9 @@ async fn standby_that_clears_with_nothing_active_returns_to_idle_via_no_visible_
 /// `STR1`.
 #[tokio::test]
 async fn an_active_event_during_standby_survives_to_arm_the_wait_and_process_doseq() {
-    let server = delay_do_ioc().await;
+    let Some(server) = delay_do_ioc().await else {
+        return;
+    };
     let task = start_delay_do(&server);
     assert!(eventually(async || state_of(&server).await == "idle").await);
 
@@ -200,7 +218,9 @@ async fn an_active_event_during_standby_survives_to_arm_the_wait_and_process_dos
 /// callbacks have raised every flag by then.
 #[tokio::test]
 async fn monitors_queued_together_all_reach_the_evaluation() {
-    let server = delay_do_ioc().await;
+    let Some(server) = delay_do_ioc().await else {
+        return;
+    };
     let task = start_delay_do(&server);
     assert!(eventually(async || state_of(&server).await == "idle").await);
     put_calc(&server, "standbyCalc", 1.0).await;
@@ -229,7 +249,9 @@ async fn monitors_queued_together_all_reach_the_evaluation() {
 /// (`:51-52`).
 #[tokio::test]
 async fn dropping_enable_parks_in_disable_and_raising_it_crosses_an_unpublished_state() {
-    let server = delay_do_ioc().await;
+    let Some(server) = delay_do_ioc().await else {
+        return;
+    };
     let task = start_delay_do(&server);
     assert!(eventually(async || state_of(&server).await == "idle").await);
 
@@ -257,7 +279,9 @@ async fn dropping_enable_parks_in_disable_and_raising_it_crosses_an_unpublished_
 /// finishes at once. (The hand port armed the delay once on entry; C wins.)
 #[tokio::test]
 async fn a_delay_change_mid_wait_retimes_the_wait_in_flight() {
-    let server = delay_do_ioc().await;
+    let Some(server) = delay_do_ioc().await else {
+        return;
+    };
     let task = start_delay_do(&server);
     assert!(eventually(async || state_of(&server).await == "idle").await);
 
@@ -291,7 +315,9 @@ async fn a_delay_change_mid_wait_retimes_the_wait_in_flight() {
 /// drop arms, though the active event is taken first.
 #[tokio::test(flavor = "current_thread")]
 async fn a_delay_posted_before_the_active_drop_times_its_wait() {
-    let server = delay_do_ioc().await;
+    let Some(server) = delay_do_ioc().await else {
+        return;
+    };
     let db = (**server.database()).clone();
     let task = start_delay_do(&server);
     assert!(eventually(async || state_of(&server).await == "idle").await);
@@ -323,7 +349,9 @@ async fn a_delay_posted_before_the_active_drop_times_its_wait() {
 /// the compiled program does what C does.
 #[tokio::test]
 async fn a_program_whose_pvs_are_absent_stays_in_init() {
-    let server = delay_do_ioc().await;
+    let Some(server) = delay_do_ioc().await else {
+        return;
+    };
     server.database().mark_pini_done();
     let tid = seq(&delayDo, "P=NOSUCH:,R=dd", 0, server.database()).expect("seq starts");
 
@@ -341,7 +369,9 @@ async fn a_program_whose_pvs_are_absent_stays_in_init() {
 /// returns to idle without a second `doSeq`.
 #[tokio::test]
 async fn the_active_flag_does_not_survive_into_the_next_standby_cycle() {
-    let server = delay_do_ioc().await;
+    let Some(server) = delay_do_ioc().await else {
+        return;
+    };
     let task = start_delay_do(&server);
     assert!(eventually(async || state_of(&server).await == "idle").await);
 
@@ -407,7 +437,7 @@ async fn rv7_delaydo_debug_names_the_program() {
         assert!(line.contains(",delayDo,3> "), "{line}");
         return;
     }
-    let server = delay_do_ioc().await;
+    let server = build_delay_do_ioc().await;
     server
         .put(&format!("{P}{R}:debug"), EpicsValue::Long(3))
         .await
@@ -425,13 +455,17 @@ async fn rv7_delaydo_debug_names_the_program() {
 
 /// `femto.st` assigns its four gain-bit PVs by whole name, so the test owns
 /// them; `{P}{H}{F}` composes the rest, as `femto.db` names them.
-async fn femto_ioc() -> CaServer {
+async fn femto_ioc() -> Option<CaServer> {
     femto_ioc_with_bits([0; 4]).await
 }
 
 /// The same, with the four bit PVs (`bit0`, `bit1`, `bit2`, `noise`) loaded at
-/// `bits`, so `init` reads them.
-async fn femto_ioc_with_bits(bits: [i32; 4]) -> CaServer {
+/// `bits`, so `init` reads them; in a process of its own as
+/// [`delay_do_ioc`] is.
+async fn femto_ioc_with_bits(bits: [i32; 4]) -> Option<CaServer> {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return None;
+    }
     let template =
         std::fs::read_to_string(format!("{}/femto.db", std_rs::STD_DB_DIR)).expect("femto.db");
     let db_str = format!(
@@ -447,13 +481,14 @@ async fn femto_ioc_with_bits(bits: [i32; 4]) -> CaServer {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
 
-    CaServerBuilder::new()
+    let server = CaServerBuilder::new()
         .port(0)
         .db_string(&db_str, &macros)
         .unwrap()
         .build()
         .await
-        .unwrap()
+        .unwrap();
+    Some(server)
 }
 
 fn start_femto(server: &CaServer) -> SeqThreadId {
@@ -468,7 +503,9 @@ fn start_femto(server: &CaServer) -> SeqThreadId {
 /// `gain` before anything drives it.
 #[tokio::test]
 async fn femto_init_publishes_the_all_bits_off_default() {
-    let server = femto_ioc().await;
+    let Some(server) = femto_ioc().await else {
+        return;
+    };
     let task = start_femto(&server);
 
     assert!(
@@ -487,7 +524,9 @@ async fn femto_init_publishes_the_all_bits_off_default() {
 /// `t0=1, t1=1, t2=0, tx=0`.
 #[tokio::test]
 async fn femto_gain_index_put_drives_the_bit_pvs() {
-    let server = femto_ioc().await;
+    let Some(server) = femto_ioc().await else {
+        return;
+    };
     let task = start_femto(&server);
     assert!(
         eventually(async || {
@@ -527,7 +566,9 @@ async fn femto_gain_index_put_drives_the_bit_pvs() {
 /// (`femto.st:120-148`) without driving the bits back.
 #[tokio::test]
 async fn femto_external_bit_change_recomputes_the_index() {
-    let server = femto_ioc().await;
+    let Some(server) = femto_ioc().await else {
+        return;
+    };
     let task = start_femto(&server);
     assert!(
         eventually(async || {
@@ -564,7 +605,9 @@ async fn femto_external_bit_change_recomputes_the_index() {
 /// instead of C's unchecked shift, whose negative result indexed `powers[]`.
 #[tokio::test]
 async fn femto_out_of_range_bit_falls_back_to_the_invalid_gain() {
-    let server = femto_ioc().await;
+    let Some(server) = femto_ioc().await else {
+        return;
+    };
     let task = start_femto(&server);
     assert!(
         eventually(async || {
@@ -593,7 +636,9 @@ async fn femto_out_of_range_bit_falls_back_to_the_invalid_gain() {
 /// publishes 9 and then 11.
 #[tokio::test]
 async fn femto_bits_raised_back_to_back_end_on_the_index_of_both() {
-    let server = femto_ioc().await;
+    let Some(server) = femto_ioc().await else {
+        return;
+    };
     let task = start_femto(&server);
     assert!(
         eventually(async || server.get("TEST:fem:noise").await.unwrap() == EpicsValue::Long(1))
@@ -628,7 +673,9 @@ async fn femto_bits_raised_back_to_back_end_on_the_index_of_both() {
 /// make the shift undefined or overflow the index range is refused.
 #[tokio::test]
 async fn femto_a_bit_of_two_keeps_c_s_arithmetic() {
-    let server = femto_ioc().await;
+    let Some(server) = femto_ioc().await else {
+        return;
+    };
     let task = start_femto(&server);
     assert!(
         eventually(async || {
@@ -656,7 +703,9 @@ async fn femto_a_bit_of_two_keeps_c_s_arithmetic() {
 /// all-bits-off default (index 8, 1e3) without shifting a negative value.
 #[tokio::test]
 async fn femto_init_bits_summing_to_zero_take_the_default() {
-    let server = femto_ioc_with_bits([1, -1, 0, 0]).await;
+    let Some(server) = femto_ioc_with_bits([1, -1, 0, 0]).await else {
+        return;
+    };
     let task = start_femto(&server);
 
     assert!(
@@ -678,7 +727,9 @@ async fn femto_init_bits_summing_to_zero_take_the_default() {
 /// and then no later put takes effect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn femto_gainidx_put_between_check_and_use_leaves_the_program_running() {
-    let server = femto_ioc().await;
+    let Some(server) = femto_ioc().await else {
+        return;
+    };
     let task = start_femto(&server);
     assert!(
         eventually(async || {
@@ -702,7 +753,9 @@ async fn femto_gainidx_put_between_check_and_use_leaves_the_program_running() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn femto_bit_put_between_read_and_use_leaves_the_program_running() {
-    let server = femto_ioc().await;
+    let Some(server) = femto_ioc().await else {
+        return;
+    };
     let task = start_femto(&server);
     assert!(
         eventually(async || {

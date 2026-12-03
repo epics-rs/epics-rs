@@ -7,8 +7,8 @@ use crate::common;
 
 use std::collections::HashMap;
 use std::sync::Weak;
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
@@ -20,6 +20,9 @@ use stream_rs::bus::{self, Client, ReadInput, StreamBusInterface, StreamIoStatus
 /// What the bus answers every `in`.
 static ANSWER: AtomicI32 = AtomicI32::new(0);
 
+/// The bus's answers whose callback has not returned yet.
+static ANSWERING: AtomicUsize = AtomicUsize::new(0);
+
 /// Answers each request from a thread of its own.
 struct TestBus {
     client: Weak<dyn Client>,
@@ -28,10 +31,12 @@ struct TestBus {
 impl TestBus {
     fn answer(&self, f: impl FnOnce(&dyn Client) + Send + 'static) -> bool {
         let client = self.client.clone();
+        ANSWERING.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
             if let Some(client) = client.upgrade() {
                 f(&*client);
             }
+            ANSWERING.fetch_sub(1, Ordering::SeqCst);
         });
         true
     }
@@ -76,9 +81,18 @@ async fn subscribe(db: &PvDatabase, pv: &str) -> DbSubscription {
     sub
 }
 
+/// Every answer the bus gave has returned, and with it the posts its
+/// callback made.
+async fn answered() {
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while ANSWERING.load(Ordering::SeqCst) != 0 {
+        assert!(Instant::now() < deadline, "a bus answer never returned");
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// The events each of `subs` took by now.
-async fn drain(subs: &mut [DbSubscription]) -> Vec<Vec<(i32, EventMask)>> {
-    epics_base_rs::runtime::task::sleep(Duration::from_millis(300)).await;
+fn drain(subs: &mut [DbSubscription]) -> Vec<Vec<(i32, EventMask)>> {
     subs.iter_mut()
         .map(|sub| {
             let mut got = Vec::new();
@@ -95,23 +109,24 @@ async fn drain(subs: &mut [DbSubscription]) -> Vec<Vec<(i32, EventMask)>> {
 async fn rerun(answer: i32, subs: &mut [DbSubscription]) -> Vec<Vec<(i32, EventMask)>> {
     ANSWER.store(answer, Ordering::SeqCst);
     assert_eq!(ioc_pause(), 0);
+    // The @init run's posts come before the bus's answer returns; C
+    // makes them before iocRun returns, here they can follow it.
     assert_eq!(ioc_run(), 0);
-    drain(subs).await
+    answered().await;
+    drain(subs)
 }
 
 async fn run() {
     common::setup();
     bus::register_stream_bus_interface("Test", test_bus);
-    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dev_mbbo_direct");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(
-        dir.join("md.proto"),
+        dir.path().join("md.proto"),
         "md { out \"W%d\"; @init { out \"I\"; in \"%d\"; } }\n",
     )
     .unwrap();
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process, and this is set before any of its threads reads it.
-    unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", &dir) };
+    // SAFETY: set before any of the test's threads reads it.
+    unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", dir.path()) };
 
     ANSWER.store(1, Ordering::SeqCst);
     let rec = |name: &str, more: &str| {
@@ -176,5 +191,8 @@ async fn run() {
 
 #[test]
 fn mbbo_direct_init_posts() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     epics_base_rs::runtime::task::test_block_on(run());
 }

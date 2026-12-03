@@ -56,25 +56,18 @@ impl DeviceSupport for Woken {
 
 /// Everything written to fd 2 while `f` runs.
 async fn console_of<T>(f: impl std::future::Future<Output = T>) -> (T, String) {
-    use std::os::fd::AsRawFd;
-    let sink = tempfile::NamedTempFile::new().expect("capture file");
-    let saved = unsafe { libc::dup(2) };
-    assert!(saved >= 0, "dup(2) failed");
-    assert!(
-        unsafe { libc::dup2(sink.as_file().as_raw_fd(), 2) } >= 0,
-        "dup2 onto fd 2 failed"
-    );
+    let sink = own_process::FdCapture::new(2);
     let out = f.await;
-    assert!(unsafe { libc::dup2(saved, 2) } >= 0, "restore fd 2 failed");
-    unsafe { libc::close(saved) };
-    let printed = std::fs::read_to_string(sink.path()).expect("read the capture");
-    (out, printed)
+    (out, sink.finish())
 }
 
 const CALLED_AGAIN: &str = "callbackInit called again";
 
 #[epics_base_rs::epics_test]
 async fn ioc_init_after_a_wired_pump_is_silent_and_a_repeat_callback_init_warns() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     register_device_object_row("ai", &WOKEN);
     let wakes = Arc::new(Mutex::new(None));
     let db = Arc::new(PvDatabase::new());

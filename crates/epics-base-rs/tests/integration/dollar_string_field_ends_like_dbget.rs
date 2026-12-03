@@ -387,6 +387,9 @@ async fn a_printf_ls_precision_reads_one_char_more_than_it_prints() {
 #[cfg(tokio_backend)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ca_read_of_a_dollar_string_channel_ends_like_dbget() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::types::{DBR_CHAR, DBR_LONG};
     use epics_ca_rs::client::{CaChannel, CaClient, EnumReadback};
     use epics_ca_rs::protocol::{DBE_ALARM, DBE_LOG, DBE_VALUE};
@@ -417,12 +420,12 @@ async fn a_ca_read_of_a_dollar_string_channel_ends_like_dbget() {
         .expect("build CA server");
     let port = server.udp_port();
     let _run = tokio::spawn(async move { server.run().await });
-    // SAFETY: nextest runs each test in its own process, and this is set
-    // before `CaClient::new` reads it.
+    // SAFETY: nothing else in this test's process reads the env meanwhile,
+    // and this is set before `CaClient::new` reads it.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
     let client = CaClient::new().await.expect("client");
     let ts = r#"SRC.DESC${"ts":{"num":"ts","epoch":"unix"}}"#;

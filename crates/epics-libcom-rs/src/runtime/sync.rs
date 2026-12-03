@@ -1138,7 +1138,7 @@ pub struct EpicsEvent {
 pub fn event_wait_timeout(secs: f64) -> std::time::Duration {
     const TEN_YEARS: f64 = 60.0 * 60.0 * 24.0 * 3652.5;
     if secs > 0.0 {
-        std::time::Duration::from_secs_f64(secs.min(TEN_YEARS))
+        crate::runtime::time::duration_from_secs(secs.min(TEN_YEARS))
     } else {
         std::time::Duration::ZERO
     }
@@ -1322,6 +1322,11 @@ pub struct Event {
     /// can ever read `SLEEPING` — a signaller that finds the event sleeping
     /// finds a sleeper in it.
     sleeper: std::sync::OnceLock<Sleeper>,
+    /// Every [`signal`](Self::signal) and [`wake`](Self::wake) call: a test
+    /// that denies a wake counts it where it is made, not by waiting for the
+    /// waiter not to stir.
+    #[cfg(test)]
+    wakes: std::sync::atomic::AtomicU64,
 }
 
 /// Nobody is parked: either the waiter is running, or it has not claimed the
@@ -1358,6 +1363,8 @@ impl Event {
         Event {
             state: std::sync::atomic::AtomicU32::new(EVENT_AWAKE),
             sleeper: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            wakes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1387,6 +1394,18 @@ impl Event {
     pub(crate) fn announce_for_test(&self) {
         self.state
             .store(EVENT_SLEEPING, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wakes_for_test(&self) -> u64 {
+        self.wakes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The waiter has announced a park and nothing has woken it since: it
+    /// sleeps, or is about to on its next poll's answer.
+    #[cfg(test)]
+    pub(crate) fn announced_for_test(&self) -> bool {
+        self.state.load(std::sync::atomic::Ordering::SeqCst) == EVENT_SLEEPING
     }
 
     /// Release the waiter if it is parked, and cost one atomic if it is not.
@@ -1440,6 +1459,8 @@ impl Event {
 
     pub fn signal(&self) -> Signalled {
         use std::sync::atomic::Ordering;
+        #[cfg(test)]
+        self.wakes.fetch_add(1, Ordering::SeqCst);
         let answer = match self.state.compare_exchange(
             EVENT_SLEEPING,
             EVENT_CLAIMED,
@@ -1465,6 +1486,8 @@ impl Event {
     /// and a signal dropped inside the announce window would hang a join.
     pub fn wake(&self) {
         use std::sync::atomic::Ordering;
+        #[cfg(test)]
+        self.wakes.fetch_add(1, Ordering::SeqCst);
         self.state.store(EVENT_AWAKE, Ordering::SeqCst);
         if let Some(s) = self.sleeper.get() {
             s.wake();

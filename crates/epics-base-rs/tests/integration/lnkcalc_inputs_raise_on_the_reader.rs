@@ -94,6 +94,9 @@ const LINK: u16 = 14;
 
 #[epics_macros_rs::epics_test]
 async fn a_nested_calc_input_raises_its_alarm_on_the_reader() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, _) = ioc().await;
     let major = |val| {
         (
@@ -111,6 +114,9 @@ async fn a_nested_calc_input_raises_its_alarm_on_the_reader() {
 
 #[epics_macros_rs::epics_test]
 async fn a_failed_input_keeps_its_last_value_and_raises_link_invalid() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, remote) = ioc().await;
     assert_eq!(
         process(&db, "F1").await,
@@ -127,6 +133,9 @@ async fn a_failed_input_keeps_its_last_value_and_raises_link_invalid() {
 
 #[epics_macros_rs::epics_test]
 async fn an_output_calc_link_raises_its_inputs_alarms_and_still_puts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, remote) = ioc().await;
     assert_eq!(
         dbpf(&db, "O1", 1.0).await,

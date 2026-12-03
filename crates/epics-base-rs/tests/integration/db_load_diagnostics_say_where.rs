@@ -70,14 +70,7 @@ record(compress, "comp") {
 /// them and a `tracing` subscriber the other, and neither could say what order
 /// the operator reads them in.
 fn stderr_of(line: &str, db: Arc<PvDatabase>) -> String {
-    let sink = tempfile::NamedTempFile::new().expect("capture file");
-    let saved = unsafe { libc::dup(2) };
-    assert!(saved >= 0, "dup(2) failed");
-    let fd = {
-        use std::os::fd::AsRawFd;
-        sink.as_file().as_raw_fd()
-    };
-    assert!(unsafe { libc::dup2(fd, 2) } >= 0, "dup2 onto fd 2 failed");
+    let capture = own_process::FdCapture::new(2);
 
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let owned = line.to_string();
@@ -88,13 +81,10 @@ fn stderr_of(line: &str, db: Arc<PvDatabase>) -> String {
     })
     .join();
 
-    // Restore BEFORE anything can panic on the assertion, or the failure
-    // report has nowhere to go.
-    assert!(unsafe { libc::dup2(saved, 2) } >= 0, "restore fd 2 failed");
-    unsafe { libc::close(saved) };
+    let captured = capture.finish();
     ran.expect("the shell thread").ok();
 
-    strip_ansi(&std::fs::read_to_string(sink.path()).expect("read the capture"))
+    strip_ansi(&captured)
 }
 
 /// C's SGR sequences, dropped. `errlog` strips its own the same way when the
@@ -120,8 +110,10 @@ fn strip_ansi(s: &str) -> String {
 /// Each line's read-time notices sit between the previous line's refusals and
 /// its own, where C's lexer reads it; captured from `softIoc` R7.0.10.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn every_db_diagnostic_names_its_file_and_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("compressTest.db"), COMPRESS_TEST_DB).expect("write the .db");
     let found_under = dir.path().display().to_string();
@@ -129,13 +121,12 @@ async fn every_db_diagnostic_names_its_file_and_line() {
     // A BARE name resolved through the search path, which is how an `st.cmd`
     // names a file and the only way C's `inputFile.path` is ever set — the
     // ` in path "…" ` half of `dbIncludePrint` exists for exactly this shape.
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", &found_under) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     let got = stderr_of(
         "dbLoadRecords(\"compressTest.db\")",
         Arc::new(PvDatabase::new()),
     );
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = format!(
         "\
@@ -196,21 +187,22 @@ ERROR: Failed to load 'compressTest.db'
 /// scores, which is how `$(ALG)` earns `N to 1 Average` where
 /// `$(ALG,undefined)` earned `Average`.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn quiet_macro_warnings_drops_maclibs_notice_and_keeps_the_loaders() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("compressTest.db"), COMPRESS_TEST_DB).expect("write the .db");
     let found_under = dir.path().display().to_string();
 
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", &found_under) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     epics_base_rs::server::db_loader::set_db_quiet_macro_warnings(true);
     let got = stderr_of(
         "dbLoadRecords(\"compressTest.db\")",
         Arc::new(PvDatabase::new()),
     );
     epics_base_rs::server::db_loader::set_db_quiet_macro_warnings(false);
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = format!(
         "\
@@ -251,8 +243,10 @@ ERROR: Failed to load 'compressTest.db'
 /// it reaches the global the loader actually reads, not a copy the table
 /// echoes.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn var_reaches_the_quiet_knob_the_loader_reads() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     std::thread::spawn(move || {
         let shell = IocShell::new(Arc::new(PvDatabase::new()), bridge);
@@ -304,8 +298,10 @@ async fn var_reaches_the_quiet_knob_the_loader_reads() {
 /// The abort falls inside `S1`'s body, so C's `tempList` still holds it and
 /// `dbReadCOM` follows with `Parser stack dirty` (`dbLexRoutines.c:303-306`).
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_syntax_error_names_its_file_line_and_source() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join("syn.db"),
@@ -314,10 +310,9 @@ async fn a_syntax_error_names_its_file_line_and_source() {
     .expect("write the .db");
     let found_under = dir.path().display().to_string();
 
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", &found_under) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     let got = stderr_of("dbLoadRecords(\"syn.db\")", Arc::new(PvDatabase::new()));
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = format!(
         "\
@@ -345,10 +340,9 @@ fn stderr_with_adbase(parent: &str) -> (String, String) {
     std::fs::write(dir.path().join("p.db"), parent).expect("write p.db");
     let found_under = dir.path().display().to_string();
 
-    // SAFETY: the process-global env is why the callers are `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", &found_under) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     let got = stderr_of("dbLoadRecords(\"p.db\")", Arc::new(PvDatabase::new()));
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
     (got, found_under)
 }
 
@@ -357,8 +351,10 @@ fn stderr_with_adbase(parent: &str) -> (String, String) {
 /// in the included file at its line 0, echoing the including line. Measured
 /// on `softIoc` R7.0.10.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_word_after_an_include_is_located_in_the_included_file() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (got, found_under) = stderr_with_adbase("include ADBase.template junk\n");
     let want = format!(
         "\
@@ -378,8 +374,10 @@ ERROR: Failed to load 'p.db'
 /// body opened on the include's line meets the included file's text first.
 /// Measured on `softIoc` R7.0.10.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn an_included_file_is_read_before_the_next_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (got, found_under) =
         stderr_with_adbase("include ADBase.template record(ai, \"P\") {\n field(DESC, \"x\") }\n");
     let want = format!(
@@ -411,17 +409,18 @@ ERROR: Failed to load 'p.db'
 /// Refusing the cycle is an intended deviation; the shape of the refusal is
 /// what is gated.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn an_abort_with_no_line_prints_the_message_and_no_position() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("a.db"), "include \"b.db\"\n").expect("write a.db");
     std::fs::write(dir.path().join("b.db"), "include \"a.db\"\n").expect("write b.db");
     let found_under = dir.path().display().to_string();
 
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", &found_under) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     let got = stderr_of("dbLoadRecords(\"a.db\")", Arc::new(PvDatabase::new()));
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = "\
 ERROR: circular include: a.db -> b.db -> a.db
@@ -489,8 +488,10 @@ ERROR: Failed to load 'a.db'
 /// All three of those lines are matched, the last one being the lexer parked
 /// on the brace that closed the failing row.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_recursive_macro_is_refused_and_said_out_loud() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join("rec.db"),
@@ -504,10 +505,9 @@ async fn a_recursive_macro_is_refused_and_said_out_loud() {
     .expect("write the .substitutions");
     let found_under = dir.path().display().to_string();
 
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", &found_under) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     let got = stderr_of("dbLoadTemplate(\"rec.sub\")", Arc::new(PvDatabase::new()));
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     // ONE pair for the file, as C prints it — three lines of `rec.db`,
     // one table, one expansion pass.
@@ -545,10 +545,9 @@ async fn load_in_dir(
     let found_under = dir.path().display().to_string();
     let pvdb = Arc::new(PvDatabase::new());
 
-    // SAFETY: the process-global env is why the callers are `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", &found_under) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     let got = stderr_of(&format!("dbLoadRecords(\"{name}\")"), pvdb.clone());
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
     let mut records: Vec<String> = pvdb
         .all_record_names()
         .iter()
@@ -565,8 +564,10 @@ async fn load_in_dir(
 /// boundary of the rule; every expected text is `softIoc` R7.0.10's (`dbl`
 /// for the records), with its `"."` search path for the test's directory.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn an_initial_state_refusal_ends_the_load_after_its_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let cases: &[(&str, &[u8], &str, &[&str])] = &[
         // Alone on a line, at file scope: EOF follows, which the grammar
         // accepts there.
@@ -772,8 +773,10 @@ ERROR: Failed to load 'c11.db'
 /// on `softIoc` R7.0.10 with `sub` absent, then a directory, which `fopen`
 /// opens and the first read finds empty.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_slash_after_an_include_name_is_refused() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = b"record(ai, \"A\") {}\ninclude sub/S.template\nrecord(ai, \"B\") {}\n";
     let (got, dir, loaded) = load_in_dir("n2.db", db, |_| {}).await;
     let want = format!(
@@ -825,8 +828,10 @@ ERROR: Failed to load 'c2.db'
 /// A keyword is the whole bareword run, as flex's longest match makes it:
 /// `record.x` is refused as one token. Measured on `softIoc` R7.0.10.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_keyword_is_the_whole_bareword_run() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = b"record(ai, \"A\") {}\nrecord.x(ai, \"B\") {}\n";
     let (got, dir, loaded) = load_in_dir("kw.db", db, |_| {}).await;
     let want = format!(

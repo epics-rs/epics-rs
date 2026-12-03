@@ -110,13 +110,13 @@ struct BusyBand(Shared);
 
 impl BusyBand {
     fn take() -> Self {
-        let shared = Shared::default();
+        let band = BusyBand(Shared::default());
         request_cell(
             CallbackPriority::Low,
-            &CallbackCell::new(Holder(shared.clone())),
+            &CallbackCell::new(Holder(band.0.clone())),
         )
         .unwrap();
-        let (hold, cv) = &*shared;
+        let (hold, cv) = &*band.0;
         let (held, wait) = cv
             .wait_timeout_while(hold.lock().unwrap(), fact_budget::FACT_BUDGET, |h| {
                 !h.running
@@ -124,7 +124,7 @@ impl BusyBand {
             .unwrap();
         drop(held);
         assert!(!wait.timed_out(), "the low band never took the holder");
-        BusyBand(shared)
+        band
     }
 }
 
@@ -154,10 +154,13 @@ async fn expired(delay: Duration) {
 /// starts another one.
 #[epics_macros_rs::epics_test]
 async fn an_abort_after_the_delay_expired_finishes_the_sequence_once() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     process(&db, "Q").await;
     let band = BusyBand::take();
-    expired(Duration::from_secs_f64(0.1)).await;
+    expired(Duration::from_millis(100)).await;
     // A plain put, as `caput` makes: a put-notify waits for the sequence.
     db.put_record_field_from_ca_no_notify("Q", "ABORT", EpicsValue::Short(1))
         .await

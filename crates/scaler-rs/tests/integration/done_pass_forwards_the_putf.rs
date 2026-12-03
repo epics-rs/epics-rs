@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
@@ -68,7 +68,10 @@ async fn put(db: &PvDatabase, rec: &str, field: &str, v: EpicsValue) {
 }
 
 async fn sleep_until(t0: Instant, secs: f64) {
-    let at = epics_base_rs::runtime::time::deadline_after(t0, Duration::from_secs_f64(secs));
+    let at = epics_base_rs::runtime::time::deadline_after(
+        t0,
+        epics_base_rs::runtime::time::duration_from_secs(secs),
+    );
     if let Some(left) = at.checked_duration_since(Instant::now()) {
         tokio::time::sleep(left).await;
     }

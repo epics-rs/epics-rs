@@ -114,6 +114,9 @@ fn monitor(
 /// `B` reaches the context's monitor of `B`.
 #[epics_macros_rs::epics_test]
 async fn a_monitor_lands_while_a_put_on_another_record_is_held() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let gate = Arc::new(Gate::default());
     let db = ioc(&gate).await;
     let ctx = db.ca_client();
@@ -143,6 +146,9 @@ async fn a_monitor_lands_while_a_put_on_another_record_is_held() {
 /// forward link after posting; it does once the put is released.
 #[epics_macros_rs::epics_test]
 async fn a_puts_own_record_monitor_waits_for_the_put() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let gate = Arc::new(Gate::default());
     let db = ioc(&gate).await;
     let ctx = db.ca_client();
@@ -167,6 +173,9 @@ async fn a_puts_own_record_monitor_waits_for_the_put() {
 /// sscan's `saveData` and motor's `motorUtil` put.
 #[epics_macros_rs::epics_test]
 async fn a_create_channel_puts_own_record_monitor_waits_for_the_put() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let gate = Arc::new(Gate::default());
     let db = ioc(&gate).await;
     let ctx = db.ca_client();
@@ -175,7 +184,7 @@ async fn a_create_channel_puts_own_record_monitor_waits_for_the_put() {
         let release = Release(&gate);
         let (values, a_values) = mpsc::channel();
         let _a = monitor(&open(&ctx, "A"), move |v| values.send(v).unwrap());
-        let putter = s.spawn(move || block_on_sync(put.put(EpicsValue::Double(1.0), false)));
+        let putter = s.spawn(move || put.put(EpicsValue::Double(1.0), false));
         gate.until_held();
         // absence-window: `CAC-event` waits on the held put with the entry
         // taken, so no later event of the context can mark the wait.
@@ -185,7 +194,7 @@ async fn a_create_channel_puts_own_record_monitor_waits_for_the_put() {
         );
         drop(release);
         let put = putter.join().unwrap().expect("a plain thread blocks");
-        assert!(put.unwrap().is_none(), "a plain put has no completion");
+        assert!(put.is_none(), "a plain put has no completion");
         assert_eq!(a_values.recv_timeout(fact_budget::FACT_BUDGET), Ok(1.0));
     });
 }
@@ -194,6 +203,9 @@ async fn a_create_channel_puts_own_record_monitor_waits_for_the_put() {
 /// record's value queued, returns, and that value lands after it.
 #[epics_macros_rs::epics_test]
 async fn delivering_inside_a_put_callbacks_issued_returns() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let gate = Arc::new(Gate::default());
     let db = ioc(&gate).await;
     let ctx = db.ca_client();

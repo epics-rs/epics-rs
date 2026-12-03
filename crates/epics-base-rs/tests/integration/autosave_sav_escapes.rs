@@ -73,6 +73,9 @@ fn written_line(sav: &Path) -> String {
 
 #[epics_macros_rs::epics_test]
 async fn a_scalar_string_is_escaped_and_decoded_as_c_does() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let line = r#"S a\"b\\c\nd"#;
     let (value, written) = restore_and_save("S", line).await;
     assert_eq!(value, EpicsValue::String("a\"b\\c\nd".into()));
@@ -84,6 +87,9 @@ async fn a_scalar_string_is_escaped_and_decoded_as_c_does() {
 /// `pq`; here an element is decoded once.
 #[epics_macros_rs::epics_test]
 async fn an_array_element_is_escaped_and_decoded_as_c_does() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let line = r#"W @array@ { "x\"y" "p\\q" "l1\nl2" }"#;
     let (value, written) = restore_and_save("W", line).await;
     assert_eq!(
@@ -98,6 +104,9 @@ async fn an_array_element_is_escaped_and_decoded_as_c_does() {
 /// here it stays an array.
 #[epics_macros_rs::epics_test]
 async fn a_ushort_waveform_round_trips_as_an_array() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let line = r#"H @array@ { "97" "98" "99" }"#;
     let (value, written) = restore_and_save("H", line).await;
     assert_eq!(value, EpicsValue::UShortArray(vec![97, 98, 99].into()));

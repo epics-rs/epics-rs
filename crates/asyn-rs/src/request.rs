@@ -18,8 +18,7 @@ use crate::port::{PortDriver, PortDriverBase};
 ///
 /// A request is `Clone`, a closure runs once: the clones share one slot and the
 /// first to reach the actor takes it. A call with nothing left to run — a second
-/// clone, or one rebuilt from a serialized `PortCommand`, which cannot carry
-/// code — is refused by the actor rather than silently succeeding.
+/// clone — is refused by the actor rather than silently succeeding.
 pub struct OnceCall<F: ?Sized>(Arc<Mutex<Option<Box<F>>>>);
 
 /// The closure a [`RequestOp::WithDriver`] or
@@ -68,13 +67,18 @@ impl<F: ?Sized> std::fmt::Debug for OnceCall<F> {
 /// to the driver, as C's callback calls the interfaces it holds, with no
 /// further `queueRequest`. The driver reads `op` and its data in place, as C
 /// passes the record's own buffer, so a body keeps one op's buffer from
-/// process to process.
+/// process to process. An octet read takes the buffer its op lends and
+/// returns it as the read's data.
 pub trait PortCalls {
-    fn call(&mut self, op: &RequestOp, user: crate::user::AsynUser) -> AsynResult<RequestResult>;
+    fn call(
+        &mut self,
+        op: &mut RequestOp,
+        user: crate::user::AsynUser,
+    ) -> AsynResult<RequestResult>;
 
     /// An octet read on the port, its bytes beside its status.
     fn octet_read(&mut self, op: OctetReadOp, user: crate::user::AsynUser) -> OctetRead {
-        octet_outcome(self.call(&op.into_op(), user))
+        octet_outcome(self.call(&mut op.into_op(), user))
     }
 }
 
@@ -1018,12 +1022,37 @@ impl ParamSetValue {
 /// answer it with an [`OctetRead`]. A generic `submit` replies with
 /// `AsynResult<RequestResult>`, where a `?` on a timeout would drop the bytes C
 /// hands back beside it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReadEntry(());
+///
+/// It also carries the caller's read buffer, which the port reads into in
+/// place, as C passes the record's own buffer, and returns as the read's data.
+/// The buffer is scratch the read zeroes, so a clone lends none.
+pub struct ReadEntry(Vec<u8>);
+
+impl Clone for ReadEntry {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
 
 impl ReadEntry {
     pub(crate) fn new() -> Self {
-        Self(())
+        Self(Vec::new())
+    }
+
+    /// An entry lending `buf`, whatever its contents, to the read.
+    #[cfg(feature = "epics")]
+    pub(crate) fn with(buf: Vec<u8>) -> Self {
+        Self(buf)
+    }
+
+    pub(crate) fn take(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl std::fmt::Debug for ReadEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadEntry")
     }
 }
 
@@ -1050,7 +1079,7 @@ impl OctetReadOp {
     /// Crate-only: a submitted octet read op is answered only through
     /// [`octet_outcome`].
     pub(crate) fn into_op(self) -> RequestOp {
-        let entry = ReadEntry(());
+        let entry = ReadEntry::new();
         match self {
             OctetReadOp::Read { buf_size } => RequestOp::OctetRead { buf_size, entry },
             OctetReadOp::ReadBinary { buf_size } => RequestOp::OctetReadBinary { buf_size, entry },
@@ -1177,16 +1206,19 @@ pub enum RequestOp {
         entry: ReadEntry,
     },
     OctetWriteRead {
-        data: Vec<u8>,
-        buf_size: usize,
-        entry: ReadEntry,
         /// Whether to drain the driver's input buffer before the write.
         /// `true` = `asynOctetSyncIO::writeRead` (flush → write → read), the
         /// StreamDevice/asynRecord pattern that discards stale warm-line bytes.
         /// `false` = `devAsynOctet` raw write-then-read (no flush) — the
         /// command-response dset (`callbackSiCmdResponse`) returns whatever the
         /// device sends, including bytes already in the buffer.
+        ///
+        /// First, beside the byte tag: after the two `Vec`s it would pad the
+        /// op past 64 bytes.
         flush: bool,
+        data: Vec<u8>,
+        buf_size: usize,
+        entry: ReadEntry,
     },
     /// Binary octet write: writes `data` raw with the driver's output EOS
     /// temporarily suppressed. C parity: asynRecord binary output
@@ -2486,7 +2518,11 @@ mod tests {
 
     struct NoPort;
     impl PortCalls for NoPort {
-        fn call(&mut self, _: &RequestOp, _: crate::user::AsynUser) -> AsynResult<RequestResult> {
+        fn call(
+            &mut self,
+            _: &mut RequestOp,
+            _: crate::user::AsynUser,
+        ) -> AsynResult<RequestResult> {
             unreachable!("a probe calls no port")
         }
     }

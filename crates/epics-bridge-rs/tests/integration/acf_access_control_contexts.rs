@@ -51,7 +51,8 @@ async fn restricted_context() -> (AccessContext, &'static str) {
         .await
         .unwrap();
 
-    let acf = AcfAccessControl::new(db, parse_acf(ACF).unwrap());
+    db.acf().store(Some(Arc::new(parse_acf(ACF).unwrap())));
+    let acf = AcfAccessControl::new(db);
     let ctx = AccessContext::with_creds(
         Arc::new(acf),
         ClientCreds {

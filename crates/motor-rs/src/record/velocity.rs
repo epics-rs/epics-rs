@@ -1,5 +1,5 @@
 //! The velocity family's C special() (velcheckA/velcheckB, motorRecord.cc
-//! 2620-2760, 2855-2875, 3057-3146) and its init reconciliation (C
+//! 2622-2760, 2855-2875, 3057-3146) and its init reconciliation (C
 //! check_speed_and_resolution, 3895-4067), worked on a copy of
 //! [`VelocityFields`]. Only a copy whose every value is finite becomes a
 //! [`FiniteVelocity`], and only that is stored into the record.
@@ -8,7 +8,7 @@
 //! NaN or infinite speed or acceleration unchecked, and the products and
 //! quotients they derive (|UREV|·S 2704, 3958; VELO/|UREV| 2693; ACCL
 //! 515; JAR 4061) overflow a finite one; the move and jog then send the
-//! non-finite rate. A put is dropped and a load takes the defaults.
+//! non-finite rate. A put is refused and a load takes the defaults.
 
 use crate::fields::{VelocityFields, m};
 use crate::flags::AccsUsed;
@@ -131,9 +131,10 @@ impl VelocityChange {
         // C updateACCL_ACCSfromVELO (motorRecord.cc:523-546): recomputes/posts
         // the ACCU-named slave field in both the velo > vbas and velo <= vbas
         // cases.
-        match self.vel.accu {
-            AccsUsed::Accl => self.update_accs_from_accl(),
-            AccsUsed::Accs => self.update_accl_from_accs(),
+        if self.vel.accu == AccsUsed::ACCS {
+            self.update_accl_from_accs();
+        } else {
+            self.update_accs_from_accl();
         }
     }
 
@@ -223,7 +224,7 @@ impl VelocityChange {
             self.vel.velo = self.vel.s * urev_abs;
             self.posted |= m::PUT_VELO;
         }
-        // C motorRecord.cc:2710: ACCL/ACCS follow the VELO change.
+        // C motorRecord.cc:2709: ACCL/ACCS follow the VELO change.
         self.apply_accu_cascade();
     }
 
@@ -485,7 +486,7 @@ mod tests {
         // C updateACCSfromACCL (motorRecord.cc:512-521).
         let mut change = below_vbas(0.2, 99.0);
         change.accl(2.0);
-        assert_eq!(change.vel.accu, AccsUsed::Accl);
+        assert_eq!(change.vel.accu, AccsUsed::ACCL);
         assert_eq!(change.vel.accs, 5.0 / 2.0);
     }
 
@@ -495,7 +496,7 @@ mod tests {
         // master it was (63bfe5d0).
         let mut change = below_vbas(99.0, 0.0);
         change.accs(4.0);
-        assert_eq!(change.vel.accu, AccsUsed::Accl);
+        assert_eq!(change.vel.accu, AccsUsed::ACCL);
         assert_eq!(change.vel.accl, 5.0 / 4.0);
     }
 }

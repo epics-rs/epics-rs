@@ -1010,10 +1010,10 @@ impl NDPluginProcess for TiffFileProcessor {
         &self,
         reason: usize,
         _addr: i32,
-        _value: &str,
-        verdict: ad_core_rs::plugin::runtime::WriteVerdict<String>,
+        _value: &[u8],
+        verdict: ad_core_rs::plugin::runtime::WriteVerdict<Vec<u8>>,
         _params: &asyn_rs::port::PortDriverBase,
-    ) -> ad_core_rs::plugin::runtime::WriteOutcome<String> {
+    ) -> ad_core_rs::plugin::runtime::WriteOutcome<Vec<u8>> {
         self.ctrl.lock().write_octet(reason, verdict)
     }
     fn process_array(&self, array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
@@ -1235,6 +1235,37 @@ mod tests {
         assert!(handle.wait_params_applied(std::time::Duration::from_secs(10)));
         assert_eq!(port.read_int32_blocking(p.array_counter, 0).unwrap(), 1);
         std::fs::remove_file(&path).ok();
+    }
+
+    /// C's FilePath and FileName are byte strings from the octet write to
+    /// the open (asynNDArrayDriver.cpp:524-538, NDPluginFile.cpp:43-65), so a
+    /// directory and file whose names are not UTF-8 are written as named.
+    #[cfg(unix)]
+    #[test]
+    fn a_frame_is_saved_under_a_non_utf8_path() {
+        use crate::test_util::{auto_save_to, holds_non_utf8_names, publish, running, wait_saved};
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().unwrap();
+        if !holds_non_utf8_names(root.path()) {
+            return;
+        }
+        let dir = root.path().join(std::ffi::OsStr::from_bytes(b"d\xff"));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(std::ffi::OsStr::from_bytes(b"f\xfe.tif"));
+        let (handle, _rx, _jh) = running("TIFF_RAW", TiffFileProcessor::new());
+        auto_save_to(&handle, &path);
+        let port = handle.port_runtime().port_handle();
+        let p = &handle.ndarray_params;
+        assert_eq!(port.read_int32_blocking(p.file_path_exists, 0).unwrap(), 1);
+        publish(
+            &handle,
+            &NDArray::new(
+                vec![NDDimension::new(4), NDDimension::new(4)],
+                NDDataType::UInt8,
+            ),
+        );
+        wait_saved(&handle, 1);
+        assert!(path.is_file());
     }
 
     /// What a monitor on NumCaptured and a blocking downstream plugin see,
@@ -2006,7 +2037,13 @@ mod tests {
         let reason_read = base.find_param("READ_FILE").unwrap();
 
         let octet = |reason, v: String| {
-            proc.validate_octet(reason, 0, &v, WriteVerdict::Accept(v.clone()), &base);
+            proc.validate_octet(
+                reason,
+                0,
+                v.as_bytes(),
+                WriteVerdict::Accept(v.clone().into_bytes()),
+                &base,
+            );
         };
         // As the port's FilePath write leaves it: with checkPath's separator.
         octet(
@@ -2499,8 +2536,8 @@ mod tests {
         let file_name = path.file_name().unwrap().to_str().unwrap().to_string();
 
         let proc = TiffFileProcessor::new();
-        proc.ctrl.lock().file_base.file_path = file_path.clone() + "/";
-        proc.ctrl.lock().file_base.file_name = file_name;
+        proc.ctrl.lock().file_base.file_path = (file_path.clone() + "/").into();
+        proc.ctrl.lock().file_base.file_name = file_name.into();
         proc.ctrl.lock().file_base.file_template = "%s%s".into();
         proc.ctrl.lock().file_base.set_mode(NDFileMode::Single);
 

@@ -198,7 +198,7 @@ async fn caput_writes_a_read_denied_pv_and_exits_zero() {
 
     let search_port = read_denying_proxy(server_udp, server_tcp).await;
 
-    let out = Command::new(env!("CARGO_BIN_EXE_caput-rs"))
+    let out = Command::from(own_process::command(env!("CARGO_BIN_EXE_caput-rs")))
         .args(["-w", "2", "R921:WRITEONLY", "42"])
         .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"))
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
@@ -258,7 +258,7 @@ async fn caput_new_read_error_prints_the_marker_not_the_submitted_value() {
 
     let search_port = read_denying_proxy(server_udp, server_tcp).await;
 
-    let out = Command::new(env!("CARGO_BIN_EXE_caput-rs"))
+    let out = Command::from(own_process::command(env!("CARGO_BIN_EXE_caput-rs")))
         .args(["-w", "2", "R923:NOREAD", "42"])
         .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"))
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")

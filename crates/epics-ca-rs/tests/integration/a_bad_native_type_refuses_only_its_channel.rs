@@ -24,7 +24,6 @@ use epics_ca_rs::protocol::{
 };
 use epics_ca_rs::server::CaServer;
 use epics_ca_rs::{CaError, DbFieldType};
-use serial_test::serial;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -191,15 +190,16 @@ async fn served_behind_retyping_proxy(retype: Retype) -> (u16, Arc<Retype>) {
 /// timeout, and holds a derived subscribe for a later connect; the channels
 /// beside it on the circuit connect and read.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_bad_native_type_refuses_its_channel_and_spares_the_circuit() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (search_port, retype) = served_behind_retyping_proxy(Retype::default()).await;
-    // SAFETY: `#[serial(epics_env)]` keeps every env-touching test apart, and
-    // `CaClient::new` snapshots its resolver configuration.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", search_port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", search_port.to_string());
     }
     let client = CaClient::new().await.expect("CA client");
 
@@ -260,13 +260,6 @@ async fn a_bad_native_type_refuses_its_channel_and_spares_the_circuit() {
             "the refused channel announced Connected"
         );
     }
-
-    // SAFETY: `#[serial(epics_env)]`.
-    unsafe {
-        std::env::remove_var("EPICS_CA_ADDR_LIST");
-        std::env::remove_var("EPICS_CA_AUTO_ADDR_LIST");
-        std::env::remove_var("EPICS_CA_SERVER_PORT");
-    }
 }
 
 /// `caget` on the refused PV prints libca's text with the type once per
@@ -275,7 +268,7 @@ async fn a_bad_native_type_refuses_its_channel_and_spares_the_circuit() {
 #[tokio::test(flavor = "multi_thread")]
 async fn caget_logs_each_refusal_once_and_reports_the_pv_unconnected() {
     let (search_port, retype) = served_behind_retyping_proxy(Retype::default()).await;
-    let out = Command::new(env!("CARGO_BIN_EXE_caget-rs"))
+    let out = Command::from(own_process::command(env!("CARGO_BIN_EXE_caget-rs")))
         .args(["-w", "3", BAD])
         .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"))
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
@@ -375,17 +368,16 @@ async fn registered_client(repeater: &UdpSocket) -> SocketAddr {
 async fn refusals(retype: Retype, n: usize, beacons: bool) -> Vec<Instant> {
     let (search_port, retype) = served_behind_retyping_proxy(retype).await;
     let repeater = UdpSocket::bind("0.0.0.0:0").await.expect("bind repeater");
-    // SAFETY: `#[serial(epics_env)]` keeps every env-touching test apart, and
-    // `CaClient::new` snapshots its resolver configuration.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", search_port.to_string());
-        std::env::set_var(
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", search_port.to_string());
+        own_process::set_in_own_process(
             "EPICS_CA_REPEATER_PORT",
             repeater.local_addr().unwrap().port().to_string(),
         );
-        std::env::set_var("EPICS_CA_MAX_SEARCH_PERIOD", "60");
+        own_process::set_in_own_process("EPICS_CA_MAX_SEARCH_PERIOD", "60");
     }
     let client = CaClient::new().await.expect("CA client");
     let beacon_socket = registered_client(&repeater).await;
@@ -418,15 +410,6 @@ async fn refusals(retype: Retype, n: usize, beacons: bool) -> Vec<Instant> {
     if let Some(burst) = burst {
         burst.abort();
     }
-
-    // SAFETY: `#[serial(epics_env)]`.
-    unsafe {
-        std::env::remove_var("EPICS_CA_ADDR_LIST");
-        std::env::remove_var("EPICS_CA_AUTO_ADDR_LIST");
-        std::env::remove_var("EPICS_CA_SERVER_PORT");
-        std::env::remove_var("EPICS_CA_REPEATER_PORT");
-        std::env::remove_var("EPICS_CA_MAX_SEARCH_PERIOD");
-    }
     at
 }
 
@@ -434,8 +417,10 @@ async fn refusals(retype: Retype, n: usize, beacons: bool) -> Vec<Instant> {
 /// not on the normal search tick.
 #[cfg(feature = "client")]
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_refused_channel_searches_again_on_the_governors_tick() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     assert_on_governor_ticks(&refusals(Retype::default(), 3, false).await);
 }
 
@@ -443,8 +428,10 @@ async fn a_refused_channel_searches_again_on_the_governors_tick() {
 /// governor's tick.
 #[cfg(feature = "client")]
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_beacon_burst_does_not_hasten_a_refused_channels_search() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     assert_on_governor_ticks(&refusals(Retype::default(), 3, true).await);
 }
 
@@ -453,8 +440,10 @@ async fn a_beacon_burst_does_not_hasten_a_refused_channels_search() {
 /// that does not bring its next search forward either.
 #[cfg(feature = "client")]
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_server_disconnect_does_not_hasten_a_refused_channels_search() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let retype = Retype {
         disconnect: true,
         ..Retype::default()

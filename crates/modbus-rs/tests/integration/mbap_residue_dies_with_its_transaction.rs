@@ -22,7 +22,7 @@ use std::time::Duration;
 use modbus_rs::ModbusDataType;
 use modbus_rs::driver::{ModbusConfig, ModbusEngine, ModbusFunctionCode, OctetTransport};
 use modbus_rs::error::{ModbusError, ModbusResult};
-use modbus_rs::interpose::{LinkType, MbapAccumulator};
+use modbus_rs::interpose::{LinkRead, LinkType, MbapAccumulator};
 
 /// Registers per poll — 125 is the Modbus maximum for function 3, the read
 /// whose 259-byte reply does not fit one segment.
@@ -30,7 +30,7 @@ const COUNT: usize = 125;
 
 /// A Modbus/TCP transport shaped like `SyncIoTransport`: an `MbapAccumulator`
 /// that outlives every read, fed from a scripted sequence of link reads. An
-/// exhausted script reads empty, which is the underlying port's timeout.
+/// exhausted script is the underlying port's timeout.
 struct ChunkedTcpTransport {
     chunks: VecDeque<Vec<u8>>,
     mbap: MbapAccumulator,
@@ -60,7 +60,12 @@ impl OctetTransport for ChunkedTcpTransport {
 
     fn read_frame(&mut self, expected: usize, _timeout: Duration) -> ModbusResult<Vec<u8>> {
         let Self { chunks, mbap } = self;
-        mbap.read_frame(expected, |_need| Ok(chunks.pop_front().unwrap_or_default()))
+        mbap.read_frame(expected, |_need| {
+            chunks
+                .pop_front()
+                .map(LinkRead::Open)
+                .ok_or(ModbusError::Timeout)
+        })
     }
 }
 

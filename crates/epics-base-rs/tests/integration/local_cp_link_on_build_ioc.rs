@@ -23,6 +23,9 @@ async fn until(db: &PvDatabase, pv: &str, want: f64) {
 
 #[epics_macros_rs::epics_test]
 async fn a_local_cp_link_processes_on_source_change() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()

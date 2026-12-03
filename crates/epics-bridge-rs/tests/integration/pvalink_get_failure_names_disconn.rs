@@ -1,7 +1,7 @@
 //! A read through a pva link that is not valid takes pvalink's own message:
 //! `pvaGetValue` raises `"%s Disconn"` (`pvalink_lset.cpp:263-268`) before
 //! `dbGetLink`'s `setLinkAlarm`, whose equal severity leaves it in place
-//! (`dbLink.c:335-339`, `recGbl.c:242`). A put has no such message, so the
+//! (`dbLink.c:333-337`, `recGbl.c:242`). A put has no such message, so the
 //! output keeps `setLinkAlarm`'s `"field OUT"`. softIocPVX, unconnected:
 //!
 //! ```text

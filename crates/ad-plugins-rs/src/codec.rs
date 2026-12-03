@@ -90,11 +90,11 @@ fn codec_output_with(
 /// C's `allocArray(input, -1, bound)` for an encoder: `bound` `UInt8` bytes
 /// under the input's dims, all charged to the pool as C charges them, which
 /// `encode` fills from the start, returning the length the array is cut to
-/// and `codec` records (C `compressedSize`).
+/// (C `compressedSize`).
 fn encoded_output(
     src: &NDArray,
     bound: usize,
-    mut codec: Codec,
+    codec: Codec,
     alloc_failure: &'static str,
     encode: impl FnOnce(&mut [u8]) -> Result<usize, CodecFailure>,
 ) -> Result<NDArray, CodecFailure> {
@@ -111,7 +111,6 @@ fn encoded_output(
         },
     )?;
     arr.data_mut().resize(len);
-    codec.compressed_size = len;
     arr.codec = Some(codec);
     Ok(arr)
 }
@@ -178,7 +177,6 @@ pub fn compress_lz4(src: &NDArray) -> Result<NDArray, CodecFailure> {
     let original_size = raw.len();
     let codec = Codec {
         name: CodecName::LZ4,
-        compressed_size: 0,
         level: Codec::UNSET,
         shuffle: Codec::UNSET,
         compressor: Codec::UNSET,
@@ -251,7 +249,6 @@ pub fn compress_zlib(src: &NDArray, level: i32) -> Result<NDArray, CodecFailure>
 
     let codec = Codec {
         name: CodecName::Zlib,
-        compressed_size: 0,
         level,
         shuffle: Codec::UNSET,
         compressor: Codec::UNSET,
@@ -370,7 +367,6 @@ pub fn compress_lz4hdf5(src: &NDArray, block_size: usize) -> Result<NDArray, Cod
 
     let codec = Codec {
         name: CodecName::LZ4HDF5,
-        compressed_size: 0,
         level: Codec::UNSET,
         shuffle: Codec::UNSET,
         compressor: Codec::UNSET,
@@ -1125,10 +1121,18 @@ fn bslz4_compress_pooled(blocked: usize, block_bytes: usize) -> bool {
     par_util::pool_wins(blocked, 800, 1500, blocked.div_ceil(block_bytes))
 }
 
+/// The runs of frames [`bslz4_compress_blocks`] staged, each a start and
+/// length, in block order, and the pool that compressed them, which the
+/// copy out runs on.
+struct Runs {
+    spans: Vec<(usize, usize)>,
+    #[cfg(feature = "parallel")]
+    pool: Option<&'static rayon::ThreadPool>,
+}
+
 /// Compress `blocked` (whole blocks of `block_bytes`, then the partial
-/// block) into runs of frames in `staging`, which holds every frame's bound,
-/// returning each run's start and length, in block order. C runs these
-/// blocks as one
+/// block) into runs of frames in `staging`, which holds every frame's bound.
+/// C runs these blocks as one
 /// OpenMP loop when built with it (`bshuf_blocked_wrap_fun`,
 /// bitshuffle_core.c:1689), which ADSupport is not.
 fn bslz4_compress_blocks(
@@ -1136,7 +1140,7 @@ fn bslz4_compress_blocks(
     block_bytes: usize,
     elem_size: usize,
     staging: &mut [u8],
-) -> Vec<(usize, usize)> {
+) -> Runs {
     let compress_run = |run: &[u8], slot: &mut [u8], scratch: &mut BshufScratch| {
         run.chunks(block_bytes).fold(0, |len, block| {
             len + bshuf_compress_lz4_block(&mut slot[len..], block, elem_size, scratch)
@@ -1149,7 +1153,7 @@ fn bslz4_compress_blocks(
         let runs = 4 * pool.current_num_threads();
         let run_blocks = blocked.len().div_ceil(block_bytes).div_ceil(runs);
         let slot_bytes = run_blocks * bslz4_frame_bound(block_bytes);
-        return pool.install(|| {
+        let spans = pool.install(|| {
             blocked
                 .par_chunks(run_blocks * block_bytes)
                 .zip(staging.par_chunks_mut(slot_bytes))
@@ -1160,23 +1164,28 @@ fn bslz4_compress_blocks(
                 )
                 .collect()
         });
+        return Runs {
+            spans,
+            pool: Some(pool),
+        };
     }
-    vec![(
-        0,
-        compress_run(blocked, staging, &mut BshufScratch::new(block_bytes)),
-    )]
+    Runs {
+        spans: vec![(
+            0,
+            compress_run(blocked, staging, &mut BshufScratch::new(block_bytes)),
+        )],
+        #[cfg(feature = "parallel")]
+        pool: None,
+    }
 }
 
-/// Write the `runs` of `staging`, each a start and length, back to back,
-/// then the raw `leftover`, into `dst`.
-fn bslz4_write_runs(staging: &[u8], runs: &[(usize, usize)], leftover: &[u8], dst: &mut [u8]) {
-    // There are several runs only when the blocks compressed on the pool,
-    // and the copy pooled with them where that was measured.
-    #[cfg(feature = "parallel")]
-    let parallel = runs.len() > 1;
+/// Write the `runs` of `staging` back to back, then the raw `leftover`,
+/// into `dst`.
+fn bslz4_write_runs(staging: &[u8], runs: &Runs, leftover: &[u8], dst: &mut [u8]) {
     let (mut framed, tail) = dst.split_at_mut(dst.len() - leftover.len());
     tail.copy_from_slice(leftover);
     let slots: Vec<&mut [u8]> = runs
+        .spans
         .iter()
         .map(|&(_, len)| {
             let (slot, rest) = std::mem::take(&mut framed).split_at_mut(len);
@@ -1187,16 +1196,18 @@ fn bslz4_write_runs(staging: &[u8], runs: &[(usize, usize)], leftover: &[u8], ds
     let copy = |&(start, len): &(usize, usize), slot: &mut [u8]| {
         slot.copy_from_slice(&staging[start..start + len]);
     };
+    // The copy pools with the blocks, where that was measured.
     #[cfg(feature = "parallel")]
-    if parallel {
-        par_util::thread_pool().install(|| {
-            runs.par_iter()
+    if let Some(pool) = runs.pool {
+        pool.install(|| {
+            runs.spans
+                .par_iter()
                 .zip(slots)
                 .for_each(|(run, slot)| copy(run, slot));
         });
         return;
     }
-    for (run, slot) in runs.iter().zip(slots) {
+    for (run, slot) in runs.spans.iter().zip(slots) {
         copy(run, slot);
     }
 }
@@ -1261,7 +1272,6 @@ pub fn compress_bslz4(src: &NDArray) -> Result<NDArray, CodecFailure> {
         .split_at((total_elems - total_elems % BSHUF_BLOCKED_MULT) * elem_size);
     let codec = Codec {
         name: CodecName::BSLZ4,
-        compressed_size: 0,
         level: Codec::UNSET,
         shuffle: Codec::UNSET,
         compressor: Codec::UNSET,
@@ -1282,7 +1292,7 @@ pub fn compress_bslz4(src: &NDArray) -> Result<NDArray, CodecFailure> {
     }
     let staged = &mut staging[..room];
     let runs = bslz4_compress_blocks(blocked, block_bytes, elem_size, staged);
-    let compressed_size = runs.iter().map(|&(_, len)| len).sum::<usize>() + leftover.len();
+    let compressed_size = runs.spans.iter().map(|&(_, len)| len).sum::<usize>() + leftover.len();
     // C allocates the input's size (NDPluginCodec.cpp:708) and writes past it
     // for a stream that does not shrink; that one is charged its own size.
     let arr = encoded_output(
@@ -1446,7 +1456,6 @@ pub fn compress_jpeg(src: &NDArray, quality: u8) -> Result<NDArray, JpegCompress
 
     let codec = Codec {
         name: CodecName::JPEG,
-        compressed_size,
         level: Codec::UNSET,
         shuffle: Codec::UNSET,
         compressor: Codec::UNSET,
@@ -1655,11 +1664,9 @@ pub fn compress_blosc(src: &NDArray, config: &BloscConfig) -> Result<NDArray, Co
     let compressed =
         apply_filters(&pipeline, raw).map_err(|_| CodecFailure::from("Internal Blosc error"))?;
 
-    let compressed_size = compressed.len();
     let original_data_type = src.data().data_type();
     let codec = Codec {
         name: CodecName::Blosc,
-        compressed_size,
         // C records the real Blosc params in the codec (NDPluginCodec.cpp:
         // 400-402: codec.level = clevel; shuffle; compressor), not zeros.
         level: config.clevel as i32,
@@ -1995,7 +2002,7 @@ impl NDPluginProcess for CodecProcessor {
             updates.push(ParamUpdate::Octet {
                 reason: idx,
                 addr: 0,
-                value: error,
+                value: error.into(),
             });
         }
 
@@ -2698,7 +2705,7 @@ mod tests {
         let original_size = arr.data().as_u8_slice().len();
 
         let compressed = compress_lz4(&arr).unwrap();
-        let compressed_size = compressed.codec.as_ref().unwrap().compressed_size;
+        let compressed_size = compressed.compressed_size();
         assert!(
             compressed_size < original_size,
             "compressed ({}) should be smaller than original ({})",
@@ -2935,9 +2942,10 @@ mod tests {
     #[test]
     fn bslz4_on_the_pool_is_byte_identical_to_the_serial_encoder() {
         // bslz4_compress_blocks cuts 4 runs per pool worker; 8 blocks per
-        // worker and one more put 2 or more blocks in a run.
+        // worker of the largest pool and one more put 2 or more blocks in a
+        // run on whichever pool the compress takes.
         #[cfg(feature = "parallel")]
-        let threads = crate::par_util::thread_pool().current_num_threads();
+        let threads = crate::par_util::most_workers();
         #[cfg(not(feature = "parallel"))]
         let threads = 1usize;
         let full_blocks = 8 * threads + 1;
@@ -2967,13 +2975,62 @@ mod tests {
             let compressed = compress_bslz4(&arr).unwrap();
             let expected = serial_bslz4(raw, data_type.element_size());
             assert_eq!(compressed.data().as_u8_slice(), expected, "{data_type:?}");
-            assert_eq!(
-                compressed.codec.as_ref().unwrap().compressed_size,
-                expected.len()
-            );
+            assert_eq!(compressed.compressed_size(), expected.len());
             let decompressed = decompress_bslz4(&compressed).unwrap();
             assert_eq!(decompressed.data().as_u8_slice(), raw, "{data_type:?}");
         }
+    }
+
+    /// A frame's runs copy out on the pool that compressed them, whatever
+    /// pool the copying thread's domain has by then: with that pool's one
+    /// worker in a job, the copy is the work the job finds when it yields.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn bslz4_copies_its_runs_out_on_the_pool_that_compressed_them() {
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+        let pool: &'static rayon::ThreadPool = Box::leak(Box::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap(),
+        ));
+        let (holding, hold) = channel();
+        let (ran, copy_ran) = channel();
+        pool.spawn(move || {
+            holding.send(()).unwrap();
+            let deadline =
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            let executed = loop {
+                if pool.yield_now() == Some(rayon::Yield::Executed) {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            ran.send(executed).unwrap();
+        });
+        hold.recv().unwrap();
+        let copier = std::thread::spawn(move || {
+            let staging: Vec<u8> = (0..16).collect();
+            let runs = Runs {
+                spans: vec![(0, 3), (8, 5)],
+                pool: Some(pool),
+            };
+            let mut dst = vec![0; 10];
+            bslz4_write_runs(&staging, &runs, &[0xee, 0xff], &mut dst);
+            dst
+        });
+        assert!(
+            copy_ran.recv().unwrap(),
+            "the copy ran off the pool that compressed"
+        );
+        assert_eq!(
+            copier.join().unwrap(),
+            [0, 1, 2, 8, 9, 10, 11, 12, 0xee, 0xff]
+        );
     }
 
     /// BSLZ4 stages its frames off the pool, in the thread's buffer that
@@ -3110,7 +3167,7 @@ mod tests {
         );
         let original_size = arr.data().as_u8_slice().len();
         let compressed = compress_bslz4(&arr).unwrap();
-        let compressed_size = compressed.codec.as_ref().unwrap().compressed_size;
+        let compressed_size = compressed.compressed_size();
         assert!(
             compressed_size < original_size,
             "bslz4 compressed ({compressed_size}) should be < original ({original_size})"
@@ -3157,7 +3214,7 @@ mod tests {
             .find_map(|u| match u {
                 ParamUpdate::Octet {
                     reason: 13, value, ..
-                } => Some(value.clone()),
+                } => String::from_utf8(value.clone()).ok(),
                 _ => None,
             })
             .expect("CodecError posted");
@@ -3505,7 +3562,7 @@ mod tests {
             .find_map(|u| match u {
                 ParamUpdate::Octet {
                     reason: 13, value, ..
-                } => Some(value.clone()),
+                } => String::from_utf8(value.clone()).ok(),
                 _ => None,
             })
             .expect("CodecError posted");
@@ -3588,8 +3645,8 @@ mod tests {
         let arr = make_u8_array(64, 64);
         let high = compress_jpeg(&arr, 95).unwrap();
         let low = compress_jpeg(&arr, 10).unwrap();
-        let high_size = high.codec.as_ref().unwrap().compressed_size;
-        let low_size = low.codec.as_ref().unwrap().compressed_size;
+        let high_size = high.compressed_size();
+        let low_size = low.compressed_size();
         assert!(
             high_size > low_size,
             "high quality ({}) should produce larger output than low quality ({})",
@@ -3663,7 +3720,7 @@ mod tests {
         );
         let original_size = arr.data().as_u8_slice().len();
         let compressed = compress_zlib(&arr, 6).unwrap();
-        let compressed_size = compressed.codec.as_ref().unwrap().compressed_size;
+        let compressed_size = compressed.compressed_size();
         assert!(
             compressed_size < original_size,
             "zlib compressed ({compressed_size}) should be < original ({original_size})"
@@ -3792,7 +3849,7 @@ mod tests {
         );
         let original_size = arr.data().as_u8_slice().len();
         let compressed = compress_lz4hdf5(&arr, 0).unwrap();
-        let compressed_size = compressed.codec.as_ref().unwrap().compressed_size;
+        let compressed_size = compressed.compressed_size();
         assert!(
             compressed_size < original_size,
             "lz4hdf5 compressed ({compressed_size}) should be < original ({original_size})"
@@ -3915,14 +3972,7 @@ mod tests {
                 *x = (i / 7 % 13) as u8;
             }
         }
-        let size = |level| {
-            compress_zlib(&arr, level)
-                .unwrap()
-                .codec
-                .as_ref()
-                .unwrap()
-                .compressed_size
-        };
+        let size = |level| compress_zlib(&arr, level).unwrap().compressed_size();
         assert!(size(0) > size(9), "level 0 stores, level 9 compresses");
     }
 
@@ -4122,7 +4172,7 @@ mod tests {
         updates.iter().find_map(|u| match u {
             ParamUpdate::Octet {
                 reason: r, value, ..
-            } if *r == reason => Some(value.clone()),
+            } if *r == reason => String::from_utf8(value.clone()).ok(),
             _ => None,
         })
     }
@@ -4169,7 +4219,6 @@ mod tests {
         let mut arr = make_u8_array(8, 8);
         arr.codec = Some(Codec {
             name: CodecName::from_name("szip"),
-            compressed_size: 64,
             level: 0,
             shuffle: 0,
             compressor: 0,
@@ -4607,10 +4656,6 @@ mod tests {
                 let src = pooled_frame(&pool, data_type, incompressible);
                 let before = pool.allocated_bytes();
                 let out = encode(&src);
-                assert_eq!(
-                    out.data().len(),
-                    out.codec.as_ref().unwrap().compressed_size
-                );
                 ((pool.allocated_bytes() - before) as usize, out.data().len())
             };
             let n = 64 * 64 * 2;

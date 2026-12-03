@@ -15,7 +15,6 @@ use epics_base_rs::server::record::{
 };
 use epics_base_rs::types::{DbFieldType, DbfCode, EpicsValue};
 
-static NAMES: [&str; 1] = ["F0"];
 static FIELDS: &[FieldDesc] = &[
     FieldDesc::new("F0", DbFieldType::Double, false),
     FieldDesc {
@@ -90,9 +89,6 @@ impl Record for Probe {
             return CycleMarks::NONE;
         }
         CycleMarks::of(&TABLE, 0b1)
-    }
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &NAMES
     }
     fn get_field(&self, name: &str) -> Option<EpicsValue> {
         match name {

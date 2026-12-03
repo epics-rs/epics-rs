@@ -24,7 +24,7 @@
 // on `exec_backend`.
 #![cfg(tokio_backend)]
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[test]
 fn an_undeclared_json_link_type_fails_the_load_as_in_soft_ioc() {
@@ -35,7 +35,7 @@ fn an_undeclared_json_link_type_fails_the_load_as_in_soft_ioc() {
     )
     .expect("write db");
     std::fs::write(dir.path().join("st.cmd"), "dbLoadRecords(\"j.db\")\n").expect("write st.cmd");
-    let out = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .args(["--port", "0", "st.cmd"])
         .current_dir(dir.path())
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
@@ -65,7 +65,7 @@ fn under_dash_d_the_link_type_line_is_left_to_the_errlog_thread() {
         "record(ai, \"A0\") {}\nrecord(ai, \"A3\") { field(INP, {pva:\"REM:Z\"}) }\n",
     )
     .expect("write db");
-    let out = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .args(["--port", "0", "-d"])
         .arg(&db)
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
@@ -114,7 +114,7 @@ fn a_loaded_link_line_declares_a_type_with_no_support() {
         "dbLoadDatabase(\"pl.dbd\")\ndbLoadRecords(\"j.db\")\n",
     )
     .expect("write st.cmd");
-    let out = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .args(["--port", "0", "st.cmd"])
         .current_dir(dir.path())
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")

@@ -12,7 +12,6 @@ use crate::port::{DeviceTable, PortDriver};
 use crate::port_actor::PortActor;
 use crate::port_handle::PortHandle;
 use crate::registry::PortClaim;
-use crate::transport::InProcessClient;
 
 use super::config::RuntimeConfig;
 use super::event::RuntimeEvent;
@@ -30,7 +29,6 @@ use super::event::RuntimeEvent;
 #[derive(Clone)]
 pub struct PortRuntimeHandle {
     port_handle: PortHandle,
-    client: InProcessClient,
     event_tx: broadcast::Sender<RuntimeEvent>,
     /// Carries an explicit shutdown *request* to the actor. The actor stops on
     /// a `()` **sent** here — never on this channel closing, which merely means
@@ -46,11 +44,6 @@ impl PortRuntimeHandle {
     /// Get the underlying PortHandle for I/O operations.
     pub fn port_handle(&self) -> &PortHandle {
         &self.port_handle
-    }
-
-    /// Get an InProcessClient for protocol-based communication.
-    pub fn client(&self) -> &InProcessClient {
-        &self.client
     }
 
     /// Subscribe to runtime events.
@@ -399,11 +392,9 @@ pub fn create_port_runtime_boxed(
     for hook in runtime_hooks {
         hook(&port_handle, &config);
     }
-    let client = InProcessClient::new(port_handle.clone());
 
     let handle = PortRuntimeHandle {
         port_handle,
-        client,
         event_tx,
         stop: Arc::new(StopRequest {
             devices,
@@ -763,56 +754,6 @@ mod tests {
 
         handle.port_handle().write_int32_blocking(0, 0, 42).unwrap();
         assert_eq!(handle.port_handle().read_int32_blocking(0, 0).unwrap(), 42);
-    }
-
-    #[test]
-    fn port_runtime_client_roundtrip() {
-        use crate::protocol::command::PortCommand;
-        use crate::protocol::reply::ReplyPayload;
-        use crate::protocol::request::{PortRequest, ProtocolPriority, RequestMeta};
-        use crate::protocol::value::ParamValue;
-        use crate::transport::RuntimeClient;
-
-        let (handle, _jh) =
-            create_port_runtime_unclaimed(TestPort::new("rt_client"), RuntimeConfig::default())
-                .expect("the port runtime thread must start");
-
-        let client = handle.client();
-
-        // Write via client
-        let req = PortRequest {
-            meta: RequestMeta {
-                request_id: 1,
-                port_name: "rt_client".into(),
-                addr: 0,
-                reason: 0,
-                timeout_ms: 5000,
-                priority: ProtocolPriority::Medium,
-                block_token: None,
-            },
-            command: PortCommand::Int32Write { value: 77 },
-        };
-        let reply = client.request_blocking(req).unwrap();
-        assert_eq!(reply.payload, ReplyPayload::Ack);
-
-        // Read via client
-        let req = PortRequest {
-            meta: RequestMeta {
-                request_id: 2,
-                port_name: "rt_client".into(),
-                addr: 0,
-                reason: 0,
-                timeout_ms: 5000,
-                priority: ProtocolPriority::Medium,
-                block_token: None,
-            },
-            command: PortCommand::Int32Read,
-        };
-        let reply = client.request_blocking(req).unwrap();
-        match reply.payload {
-            ReplyPayload::Value(ParamValue::Int32(v)) => assert_eq!(v, 77),
-            _ => panic!("expected Int32 value"),
-        }
     }
 
     #[test]

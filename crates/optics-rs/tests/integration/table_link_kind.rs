@@ -3,7 +3,7 @@
 //! C `tableRecord.c::checkLinks` (2318-2352) asks each of the seven links per
 //! axis two questions — `plink->type == CONSTANT` and, for a `CA_LINK`,
 //! `dbCaIsLinkConnected(plink)`. Neither is answerable from the link string:
-//! `dbLink.c:118-130` turns a name no local record carries into a `CA_LINK`
+//! `dbLink.c:118-128` turns a name no local record carries into a `CA_LINK`
 //! that never connects, and the module's own `table.db:145-156` declares a
 //! five-motor table by leaving a macro empty, which still expands to link
 //! TEXT. A table that classified links by `!is_empty()` therefore counted a

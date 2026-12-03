@@ -5,7 +5,7 @@
 //! cycle's alarm only when the last group is done, in `asyncFinish`
 //! (`recGblResetAlarms(prec)`, :227). Every put therefore precedes the commit,
 //! even though seq is an async record: a `dbPutLink` failure's
-//! `LINK_ALARM`/`INVALID` (`setLinkAlarm` inside `dbPutLink`, dbLink.c:444-446)
+//! `LINK_ALARM`/`INVALID` (`setLinkAlarm` inside `dbPutLink`, dbLink.c:442-444)
 //! lands in `nsev` and is committed and posted by THAT cycle.
 //!
 //! The port drove seq's `LNKn` from the post-commit forward-link tail, so the

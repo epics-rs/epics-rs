@@ -2,9 +2,9 @@
 //!
 //! C `write_action` and `write_notify_action` return `RSRV_ERROR` when
 //! `epicsStrnLen(pPayload, m_postsize) >= m_postsize` (camessage.c:761-766,
-//! :1696-1701): softIoc prints "CAS: forcing disconnect" and the record keeps
-//! its value. Rows measured on softIoc 8f5015b66 over this `.db`, each record
-//! first set to "x", then one put of `abcdefghij`x4:
+//! :1696-1701 @8f5015b66): softIoc prints "CAS: forcing disconnect" and the
+//! record keeps its value. Rows measured on softIoc 8f5015b66 over this
+//! `.db`, each record first set to "x", then one put of `abcdefghij`x4:
 //!
 //! ```text
 //! 40 bytes, no NUL    WRITE / WRITE_NOTIFY  L41 L128 SO  circuit closed; VAL "x", LEN 2
@@ -199,14 +199,8 @@ fn seed_db() -> Arc<PvDatabase> {
 }
 
 fn against_blocking(case: &dyn Fn(SocketAddr) -> Observed) -> Observed {
-    let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            seed_db(),
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .expect("bind ephemeral port"),
-    );
+    let server =
+        Arc::new(BlockingCaServer::bind("127.0.0.1:0", seed_db()).expect("bind ephemeral port"));
     let addr = server.local_addr().expect("local_addr");
     let srv = server.clone();
     let accept = thread::spawn(move || srv.serve());

@@ -46,3 +46,6 @@ path = "src/bin/oracle.rs"
 [[bin]]
 name = "oracle-ioc"
 path = "src/bin/oracle_ioc.rs"
+
+[dev-dependencies]
+own-process = { path = "../own-process" }

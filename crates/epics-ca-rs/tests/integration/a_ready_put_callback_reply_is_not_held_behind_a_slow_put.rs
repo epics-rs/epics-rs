@@ -4,7 +4,7 @@
 //! rsrv does not wait for the receive loop to come back for the reply: the
 //! completion queues it on `putNotifyQue` (`write_notify_done_callback`,
 //! `rsrv/camessage.c:1342`) and the event task commits it and flushes the
-//! client's send buffer itself (`rsrv_extra_labor`, `camessage.c:1502-1508`),
+//! client's send buffer itself (`rsrv_extra_labor`, `camessage.c:1471-1477`),
 //! so a later put that blocks the receive loop in record processing (an sscan
 //! PV-name special waiting for a connect) does not hold an earlier reply.
 //!
@@ -274,14 +274,7 @@ fn the_blocking_loop_answers_a_ready_put_callback_behind_a_slow_one() {
             .expect("no async runtime on this thread")
             .expect("add_record");
     }
-    let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            db,
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .expect("bind ephemeral port"),
-    );
+    let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).expect("bind ephemeral port"));
     let addr = server.local_addr().expect("local_addr");
     let srv = server.clone();
     let accept = std::thread::spawn(move || srv.serve());

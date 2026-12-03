@@ -10,7 +10,7 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 /// `db` built and run.
 pub async fn boot(db: &str) -> Arc<PvDatabase> {
     // SAFETY: set before the build, which is the only reader.
-    unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", crate::dbior_harness::DIR) };
+    unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", crate::dbior_harness::DIR) };
     stream_rs::debug_interface::register();
     stream_rs::dummy::register();
     stream_rs::asyn::register();

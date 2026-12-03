@@ -142,14 +142,30 @@ pub(super) struct SelectBackend {
     sets: Mutex<Box<Sets>>,
 }
 
+/// Close-on-exec, as C `epicsSocketCreate` makes every descriptor it opens,
+/// so a child another thread spawns does not inherit the poller's pipe.
+#[cfg(not(target_os = "rtems"))]
+fn wake_pipe() -> io::Result<[RawFd; 2]> {
+    use std::os::fd::IntoRawFd;
+    let (read, write) = io::pipe()?;
+    Ok([read.into_raw_fd(), write.into_raw_fd()])
+}
+
+/// RTEMS has no `exec`, so there is no close-on-exec to ask for.
+#[cfg(target_os = "rtems")]
+fn wake_pipe() -> io::Result<[RawFd; 2]> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `pipe` writes exactly two `int`s through the pointer, which
+    // `fds` provides for the duration of the call.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fds)
+}
+
 impl SelectBackend {
     pub(super) fn new() -> io::Result<Self> {
-        let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: `pipe` writes exactly two `int`s through the pointer, which
-        // `fds` provides for the duration of the call.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let fds = wake_pipe()?;
         for fd in fds {
             if (fd as usize) >= FD_CAPACITY {
                 // SAFETY: both fds are ours and open.
@@ -338,6 +354,7 @@ impl Backend for SelectBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::readiness::tests::SocketId;
 
     #[test]
     fn fd_set_addresses_the_whole_capacity() {
@@ -512,19 +529,21 @@ mod tests {
         (client, server)
     }
 
-    fn is_open(fd: RawFd) -> bool {
-        // SAFETY: `F_GETFD` takes no pointer and touches nothing.
-        unsafe { libc::fcntl(fd, libc::F_GETFD) != -1 }
-    }
-
     /// The fact the deferred close is built on, pinned: a closed fd left in
     /// the set is `EBADF` from the kernel, not a quiet skip. Linux checks at
     /// entry; libbsd's `kern_select` also on every rescan, which no host test
     /// can reach.
+    ///
+    /// The closed number has to stay free until the wait, and the process's
+    /// next `socket` or `accept` takes it, so this runs in a process of its
+    /// own.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_kernel_refuses_a_closed_fd_left_in_the_set() {
         use std::os::fd::AsRawFd;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let backend = SelectBackend::new().expect("backend");
         let (_client, server) = pair();
         let fd = server.as_raw_fd();
@@ -553,6 +572,7 @@ mod tests {
         let backend = SelectBackend::new().expect("backend");
         let (mut client, server) = pair();
         let fd = server.as_raw_fd();
+        let socket = SocketId::of(&server);
         let mut ready = Vec::new();
         client.write_all(b"x").expect("peer write");
         backend
@@ -574,7 +594,7 @@ mod tests {
             .wait(&[disarm], &mut closing, &mut ready)
             .expect("the bit is clear before the fd is closed");
         assert!(closing.is_empty(), "the backend took the close");
-        assert!(!is_open(fd), "and performed it before blocking");
+        assert!(!socket.is_open(), "and performed it before blocking");
         assert!(ready.is_empty(), "nothing else was armed: {ready:?}");
     }
 }

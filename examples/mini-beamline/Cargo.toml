@@ -23,6 +23,9 @@ epics-ca-rs = { workspace = true, optional = true }
 epics-pva-rs = { workspace = true, optional = true }
 epics-bridge-rs = { workspace = true, optional = true }
 
+[dev-dependencies]
+fact-budget = { path = "../../crates/fact-budget" }
+
 [[bin]]
 name = "mini-ioc"
 path = "src/bin/mini_ioc.rs"

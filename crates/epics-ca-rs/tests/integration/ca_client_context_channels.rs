@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use epics_base_rs::error::CaResult;
 use epics_base_rs::server::database::{ClientChannel, ClientSubscription, Connection, PvDatabase};
 use epics_base_rs::server::ioc_app::{IocApplication, RunOutcome};
 use epics_base_rs::server::records::ai::AiRecord;
@@ -17,21 +18,24 @@ use epics_base_rs::types::{DBR_CTRL_DOUBLE, DBR_STRING, DBR_TIME_DOUBLE, EpicsVa
 use epics_ca_rs::calink::{install_calink_resolver, register_calink_commands};
 use epics_ca_rs::protocol::{CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CaHeader};
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 /// Run `db_text` through iocInit with the `ca` link set installed and the
-/// CA address list at `addr_list`, then hand the database to `body`.
+/// CA address list at `addr_list`, then hand the database to `body`. Only in
+/// a process of its own: the iocInit is the process's one, and the
+/// `iocShutdown` the run ends in stops the callback bands every other test of
+/// the process uses.
 async fn with_ioc<F, Fut>(db_text: &str, addr_list: String, body: F)
 where
     F: FnOnce(Arc<PvDatabase>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    // SAFETY: `#[serial(epics_env)]` keeps every env-touching test apart.
+    // SAFETY: a server the test started reads the environment only through
+    // `std::env`, whose lock orders those reads with these writes.
     unsafe {
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_ADDR_LIST", addr_list);
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", addr_list);
     }
     let dir = tempfile::tempdir().expect("temp dir");
     let db_path = dir.path().join("client.db");
@@ -73,8 +77,10 @@ async fn subscribe(
     tokio::sync::mpsc::UnboundedReceiver<Snapshot>,
 ) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let callback = Box::new(move |s| {
-        let _ = tx.send(s);
+    let callback = Box::new(move |event: CaResult<Snapshot>| {
+        if let Ok(s) = event {
+            let _ = tx.send(s);
+        }
     });
     let sub = ch
         .subscribe(DBR_TIME_DOUBLE, 1, 5, callback)
@@ -86,8 +92,10 @@ async fn subscribe(
 /// A served name connects at once, and a put callback completes only when
 /// the target's processing does — here after the calcout's ODLY.
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn a_served_name_is_an_in_process_channel() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     with_ioc(
         "record(ao, \"CC:AO\") { field(VAL, \"2\") field(DRVH, \"9\") field(PREC, \"3\") }\n\
          record(calcout, \"CC:CO\") { field(CALC, \"A\") field(ODLY, \"0.4\") }\n",
@@ -109,12 +117,7 @@ async fn a_served_name_is_an_in_process_channel() {
                 "the first event is the value"
             );
 
-            assert!(
-                ao.put(EpicsValue::Double(4.0), false)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(ao.put(EpicsValue::Double(4.0), false).unwrap().is_none());
             let next = within("the put was not seen", monitor.recv())
                 .await
                 .unwrap();
@@ -124,7 +127,6 @@ async fn a_served_name_is_an_in_process_channel() {
             let started = Instant::now();
             let done = co
                 .put(EpicsValue::Double(1.0), true)
-                .await
                 .expect("put callback issued")
                 .expect("a put callback has a completion");
             within("the put callback never completed", done)
@@ -143,8 +145,10 @@ async fn a_served_name_is_an_in_process_channel() {
 /// A name the IOC does not serve goes to the network context: it connects
 /// when its server answers and reports the disconnect when it goes away.
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn an_unserved_name_goes_to_the_network_context() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // The server runs on a runtime of its own, so dropping that runtime
     // closes its circuits: the disconnect the channel must report.
     let (port_tx, port_rx) = std::sync::mpsc::channel();
@@ -168,10 +172,9 @@ async fn an_unserved_name_goes_to_the_network_context() {
         rt.shutdown_timeout(Duration::from_secs(1));
     });
     let port = port_rx.recv().expect("server port");
-    // SAFETY: `#[serial(epics_env)]`.
-    unsafe {
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
-    }
+    // SAFETY: the server reads the environment only through `std::env`,
+    // whose lock orders those reads with this write.
+    unsafe { own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string()) };
     with_ioc(
         "record(ao, \"CC:LOCAL\") {}\n",
         format!("127.0.0.1:{port}"),
@@ -193,7 +196,6 @@ async fn an_unserved_name_goes_to_the_network_context() {
 
             let done = ai
                 .put(EpicsValue::Double(6.0), true)
-                .await
                 .expect("issued")
                 .expect("a completion");
             within("never completed", done).await.expect("completed");
@@ -211,18 +213,16 @@ async fn an_unserved_name_goes_to_the_network_context() {
     )
     .await;
     serving.join().unwrap();
-    // SAFETY: `#[serial(epics_env)]`.
-    unsafe {
-        std::env::remove_var("EPICS_CA_SERVER_PORT");
-    }
 }
 
 /// A network subscription asks for its DBR type on the wire, as
 /// `ca_create_subscription(DBR_STRING, ...)` does, so a `DBR_STRING`
 /// monitor of an enum delivers the server's state string.
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn a_network_string_monitor_of_an_enum_delivers_its_state_string() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .db_string(
@@ -235,10 +235,9 @@ async fn a_network_string_monitor_of_an_enum_delivers_its_state_string() {
         .expect("CA server");
     let port = server.udp_port();
     let serving = tokio::spawn(async move { server.run().await });
-    // SAFETY: `#[serial(epics_env)]`.
-    unsafe {
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
-    }
+    // SAFETY: the server reads the environment only through `std::env`,
+    // whose lock orders those reads with this write.
+    unsafe { own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string()) };
     with_ioc(
         "record(ao, \"CC:LOCAL\") {}\n",
         format!("127.0.0.1:{port}"),
@@ -253,8 +252,10 @@ async fn a_network_string_monitor_of_an_enum_delivers_its_state_string() {
                 Some(Connection::Connected)
             );
             let (tx, mut monitor) = tokio::sync::mpsc::unbounded_channel();
-            let callback = Box::new(move |s: Snapshot| {
-                let _ = tx.send(s.value);
+            let callback = Box::new(move |event: CaResult<Snapshot>| {
+                if let Ok(s) = event {
+                    let _ = tx.send(s.value);
+                }
             });
             let _sub = bi
                 .subscribe(DBR_STRING, 1, 5, callback)
@@ -268,10 +269,6 @@ async fn a_network_string_monitor_of_an_enum_delivers_its_state_string() {
     )
     .await;
     serving.abort();
-    // SAFETY: `#[serial(epics_env)]`.
-    unsafe {
-        std::env::remove_var("EPICS_CA_SERVER_PORT");
-    }
 }
 
 /// A proxy in front of a server's search port `udp` and circuit port `tcp`
@@ -345,8 +342,10 @@ async fn read_swallowing_proxy(udp: u16, tcp: u16) -> u16 {
 /// deadline: one the server never answers is still waiting past 30 s, and
 /// ends with the disconnect.
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn a_network_get_waits_for_its_answer_with_no_deadline() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (port_tx, port_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let serving = std::thread::spawn(move || {
@@ -371,11 +370,11 @@ async fn a_network_get_waits_for_its_answer_with_no_deadline() {
     });
     let (udp, tcp) = port_rx.recv().expect("server ports");
     let port = read_swallowing_proxy(udp, tcp).await;
-    // SAFETY: `#[serial(epics_env)]`.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
     let db = Arc::new(PvDatabase::new());
     let reactor = epics_base_rs::runtime::task::Reactor::current().expect("test runtime");
@@ -396,8 +395,4 @@ async fn a_network_get_waits_for_its_answer_with_no_deadline() {
     let late = within("the disconnect did not end the get", got).await;
     assert!(late.is_err(), "an unanswered get read {late:?}");
     serving.join().unwrap();
-    // SAFETY: `#[serial(epics_env)]`.
-    unsafe {
-        std::env::remove_var("EPICS_CA_SERVER_PORT");
-    }
 }

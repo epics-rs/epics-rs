@@ -23,7 +23,6 @@ use std::time::Duration;
 
 use c_ca_tools::{require_tool, spawn_softioc, spawn_softioc_on, spawn_softioc_with_acf};
 use epics_base_rs::types::EpicsValue;
-use serial_test::serial;
 
 const TEST_DB: &str = "
 record(ai, \"TEST:AI\") {
@@ -45,16 +44,18 @@ record(waveform, \"TEST:WAV\") {
 
 fn set_client_env(addr_list: &str, port: u16) {
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", addr_list);
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", addr_list);
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn rust_client_can_caget_from_softioc() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     require_tool("softIoc");
     let ioc = spawn_softioc(TEST_DB);
     set_client_env(&ioc.ca_addr_list(), ioc.udp_port);
@@ -75,9 +76,11 @@ async fn rust_client_can_caget_from_softioc() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn rust_client_can_caput_to_softioc() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     require_tool("softIoc");
     let ioc = spawn_softioc(TEST_DB);
     set_client_env(&ioc.ca_addr_list(), ioc.udp_port);
@@ -105,9 +108,11 @@ async fn rust_client_can_caput_to_softioc() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn rust_client_monitors_softioc_changes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     require_tool("softIoc");
     let ioc = spawn_softioc(TEST_DB);
     set_client_env(&ioc.ca_addr_list(), ioc.udp_port);
@@ -152,9 +157,11 @@ async fn rust_client_monitors_softioc_changes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn rust_client_handles_softioc_restart() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     require_tool("softIoc");
 
     // Held across both IOCs: released between them, the number is any
@@ -209,7 +216,7 @@ async fn rust_client_handles_softioc_restart() {
 /// Stop or continue the IOC process; a stopped softIoc keeps its socket and
 /// answers nothing, which is the echo-timeout path, not a circuit close.
 fn signal(pid: u32, sig: &str) {
-    let ok = std::process::Command::new("kill")
+    let ok = own_process::command("kill")
         .args([sig, &pid.to_string()])
         .status()
         .expect("run kill")
@@ -229,7 +236,7 @@ async fn rights_survive_an_unresponsive_circuit(acf: &str) {
     let ioc = spawn_softioc_with_acf("record(ao, \"RIGHTS:PV\") {}\n", acf);
     set_client_env(&ioc.ca_addr_list(), ioc.udp_port);
     // The echo watchdog arms after EPICS_CA_CONN_TMO of silence.
-    unsafe { std::env::set_var("EPICS_CA_CONN_TMO", "1") };
+    unsafe { own_process::set_in_own_process("EPICS_CA_CONN_TMO", "1") };
     let client = epics_ca_rs::client::CaClient::new()
         .await
         .expect("CaClient");
@@ -287,16 +294,20 @@ async fn rights_survive_an_unresponsive_circuit(acf: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn a_write_right_held_across_an_unresponsive_circuit() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     rights_survive_an_unresponsive_circuit("ASG(DEFAULT) { RULE(1, WRITE) }").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn a_read_only_right_held_across_an_unresponsive_circuit() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     rights_survive_an_unresponsive_circuit("ASG(DEFAULT) { RULE(1, READ) }").await;
 }
 
@@ -310,7 +321,7 @@ async fn a_monitor_spans_an_unresponsive_window(subscribe_during: bool) {
     require_tool("softIoc");
     let ioc = spawn_softioc(TEST_DB);
     set_client_env(&ioc.ca_addr_list(), ioc.udp_port);
-    unsafe { std::env::set_var("EPICS_CA_CONN_TMO", "1") };
+    unsafe { own_process::set_in_own_process("EPICS_CA_CONN_TMO", "1") };
     let client = epics_ca_rs::client::CaClient::new()
         .await
         .expect("CaClient");
@@ -368,16 +379,20 @@ async fn a_monitor_spans_an_unresponsive_window(subscribe_during: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn a_monitor_made_before_an_unresponsive_window_sees_updates_after_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     a_monitor_spans_an_unresponsive_window(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn a_monitor_made_inside_an_unresponsive_window_sees_updates_after_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     a_monitor_spans_an_unresponsive_window(true).await;
 }
 
@@ -386,14 +401,16 @@ async fn a_monitor_made_inside_an_unresponsive_window_sees_updates_after_it() {
 /// must not return while softIoc is stopped, and must return at recovery —
 /// the window keeps the circuit, so no `ChannelCreated` follows.
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn wait_connected_inside_an_unresponsive_window_returns_at_recovery() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_ca_rs::client::ConnectionEvent;
     require_tool("softIoc");
     let ioc = spawn_softioc(TEST_DB);
     set_client_env(&ioc.ca_addr_list(), ioc.udp_port);
-    unsafe { std::env::set_var("EPICS_CA_CONN_TMO", "1") };
+    unsafe { own_process::set_in_own_process("EPICS_CA_CONN_TMO", "1") };
     let client = epics_ca_rs::client::CaClient::new()
         .await
         .expect("CaClient");

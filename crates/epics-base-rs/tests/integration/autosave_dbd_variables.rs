@@ -12,6 +12,9 @@ use epics_base_rs::server::iocsh::IocShell;
 
 #[test]
 fn var_writes_the_six_dbd_variables() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let rt = tokio::runtime::Runtime::new().unwrap();
     let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
     let bridge = {

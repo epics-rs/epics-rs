@@ -3,11 +3,6 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use crate::types::PvString;
 use epics_macros_rs::EpicsRecord;
 
-/// Choice labels for the `seq` select-mechanism menu, in index order.
-/// C `menu(seqSELM)` (`seqRecord.dbd.pod:23-26`): 0=All, 1=Specified,
-/// 2=Mask.
-const SEQ_SELM_CHOICES: &[&str] = &["All", "Specified", "Mask"];
-
 /// `seqRecord.c:322-338` `get_graphic_double` answers the 16 `DLYn` delay
 /// fields with a hard-coded `0.0 .. 10.0`, not with their DBF_DOUBLE range and
 /// not from any record field — so `DLYn` can take neither the routed
@@ -118,13 +113,7 @@ pub(crate) fn set_seq_dly_limit(value: f64) {
     ),
     init = seq_init_record,
     take_cycle_posted_fields = seq_monitor_posts,
-    fields_posted_only_when_marked = SEQ_CLAIMED,
-    process_posted_fields = SEQ_POSTED_SET,
-    // seq's VAL is a `pp(TRUE)` "trigger" — C `process()` posts VAL only with
-    // alarm events (`if (events) db_post_events(&prec->val, events)`,
-    // seqRecord.c:227-229), never DBE_VALUE/DBE_LOG. So a run of `caput VAL`
-    // posts no per-put value monitor (only the connect-time snapshot).
-    no_value_monitor,
+    monitor = seq_monitor,
     spill(PREC)
 )]
 pub struct SeqRecord {
@@ -136,7 +125,6 @@ pub struct SeqRecord {
     // through the numeric `c_parse::put_string` Long row; the previous
     // `Enum`/u16 declaration sent it to the enum choice-matcher, which refused a
     // bare "1" as S_db_badChoice.
-    #[field(type = "Long")]
     pub val: i32,
     // OLDN is `DBF_USHORT` (seqRecord.dbd:54), change-detection state for the
     // SELN monitor: C `process` posts a SELN monitor when `seln != oldn`, then
@@ -144,149 +132,79 @@ pub struct SeqRecord {
     // (`seqRecord.c:128` `prec->oldn = prec->seln`), served by
     // `seq_init_record`; the .dbd has no `initial(...)`, so a record that did
     // not store OLDN would serve type-zero (0) where C serves the copied SELN.
-    #[field(type = "UShort")]
     pub oldn: u16,
     // SELM is DBF_MENU menu(seqSELM) (seqRecord.dbd.pod:265): served as
-    // DBR_ENUM with the menu's choice labels (SEQ_SELM_CHOICES). The index
-    // is stored as a short; the framework promotes it to Enum.
-    #[field(type = "Short", menu_choices = SEQ_SELM_CHOICES)]
+    // DBR_ENUM with the menu's choice labels. The index is stored as a
+    // short; the framework promotes it to Enum.
     pub selm: i16,
     // SELN is `DBF_USHORT` (seqRecord.dbd.pod:271): unsigned 0..65535.
-    #[field(type = "UShort")]
     pub seln: u16,
-    #[field(type = "PvStr", link)]
     pub sell: PvString,
-    #[field(type = "Short")]
     pub offs: i16,
-    #[field(type = "Short")]
     pub shft: i16,
-    #[field(type = "Double")]
     pub dly0: f64,
-    #[field(type = "Double")]
     pub dly1: f64,
-    #[field(type = "Double")]
     pub dly2: f64,
-    #[field(type = "Double")]
     pub dly3: f64,
-    #[field(type = "Double")]
     pub dly4: f64,
-    #[field(type = "Double")]
     pub dly5: f64,
-    #[field(type = "Double")]
     pub dly6: f64,
-    #[field(type = "Double")]
     pub dly7: f64,
-    #[field(type = "Double")]
     pub dly8: f64,
-    #[field(type = "Double")]
     pub dly9: f64,
-    #[field(type = "Double")]
     pub dlya: f64,
-    #[field(type = "Double")]
     pub dlyb: f64,
-    #[field(type = "Double")]
     pub dlyc: f64,
-    #[field(type = "Double")]
     pub dlyd: f64,
-    #[field(type = "Double")]
     pub dlye: f64,
-    #[field(type = "Double")]
     pub dlyf: f64,
-    #[field(type = "PvStr", link)]
     pub dol0: PvString,
-    #[field(type = "PvStr", link)]
     pub dol1: PvString,
-    #[field(type = "PvStr", link)]
     pub dol2: PvString,
-    #[field(type = "PvStr", link)]
     pub dol3: PvString,
-    #[field(type = "PvStr", link)]
     pub dol4: PvString,
-    #[field(type = "PvStr", link)]
     pub dol5: PvString,
-    #[field(type = "PvStr", link)]
     pub dol6: PvString,
-    #[field(type = "PvStr", link)]
     pub dol7: PvString,
-    #[field(type = "PvStr", link)]
     pub dol8: PvString,
-    #[field(type = "PvStr", link)]
     pub dol9: PvString,
-    #[field(type = "PvStr", link)]
     pub dola: PvString,
-    #[field(type = "PvStr", link)]
     pub dolb: PvString,
-    #[field(type = "PvStr", link)]
     pub dolc: PvString,
-    #[field(type = "PvStr", link)]
     pub dold: PvString,
-    #[field(type = "PvStr", link)]
     pub dole: PvString,
-    #[field(type = "PvStr", link)]
     pub dolf: PvString,
-    #[field(type = "Double")]
     pub do0: f64,
-    #[field(type = "Double")]
     pub do1: f64,
-    #[field(type = "Double")]
     pub do2: f64,
-    #[field(type = "Double")]
     pub do3: f64,
-    #[field(type = "Double")]
     pub do4: f64,
-    #[field(type = "Double")]
     pub do5: f64,
-    #[field(type = "Double")]
     pub do6: f64,
-    #[field(type = "Double")]
     pub do7: f64,
-    #[field(type = "Double")]
     pub do8: f64,
-    #[field(type = "Double")]
     pub do9: f64,
-    #[field(type = "Double")]
     pub doa: f64,
-    #[field(type = "Double")]
     pub dob: f64,
-    #[field(type = "Double")]
     pub doc: f64,
-    #[field(type = "Double")]
     pub dod: f64,
-    #[field(type = "Double")]
     pub doe: f64,
-    #[field(type = "Double")]
     pub dof: f64,
-    #[field(type = "PvStr", link)]
     pub lnk0: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk1: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk2: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk3: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk4: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk5: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk6: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk7: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk8: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk9: PvString,
-    #[field(type = "PvStr", link)]
     pub lnka: PvString,
-    #[field(type = "PvStr", link)]
     pub lnkb: PvString,
-    #[field(type = "PvStr", link)]
     pub lnkc: PvString,
-    #[field(type = "PvStr", link)]
     pub lnkd: PvString,
-    #[field(type = "PvStr", link)]
     pub lnke: PvString,
-    #[field(type = "PvStr", link)]
     pub lnkf: PvString,
 }
 
@@ -397,21 +315,16 @@ impl SeqRecord {
     }
 }
 
-/// VAL, posted with alarm events alone, SELN, posted by `asyncFinish`, and
-/// DO0..DOF, posted by `processCallback` (`seqRecord.c:227-232`, `:266-268`):
-/// all a cycle posts.
-const SEQ_POSTED: [&str; 18] = [
-    "VAL", "SELN", "DO0", "DO1", "DO2", "DO3", "DO4", "DO5", "DO6", "DO7", "DO8", "DO9", "DOA",
-    "DOB", "DOC", "DOD", "DOE", "DOF",
-];
-
-static SEQ_POSTED_SET: [crate::server::record::FieldIx; 18] = crate::server::record::declared_set(
-    crate::server::record::dbd_generated::SEQ_FIELDS,
-    SEQ_POSTED,
-);
-
-/// SELN and DO0..DOF, each decided against the record's own copy.
-const SEQ_CLAIMED: &[&str] = SEQ_POSTED.split_at(1).1;
+/// C `asyncFinish`'s posts (`seqRecord.c:227-232`); `processCallback` posts
+/// DO0..DOF itself (`:266-268`).
+fn seq_monitor(rec: &mut SeqRecord, m: &mut crate::server::record::Monitor<'_>) {
+    let events = m.alarm_mask();
+    m.post(
+        crate::server::record::dbd_generated::slots::seq::VAL,
+        events,
+    );
+    m.post_marks(seq_monitor_posts(rec), events);
+}
 
 /// C `asyncFinish`'s SELN post (`seqRecord.c:230-232`): `if (prec->seln !=
 /// prec->oldn)` post it with `events | DBE_VALUE | DBE_LOG`, then `oldn = seln`.

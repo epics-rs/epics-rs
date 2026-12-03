@@ -8,13 +8,14 @@
 #![cfg(all(feature = "pvalink", tokio_backend, unix))]
 
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use epics_base_rs::runtime::log::errlog_flush;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_bridge_rs::pvalink::install_pvalink_resolver;
+
+use own_process::FdCapture;
 
 const DB: &str = r#"
 record(ai, "R:PV3") { field(INP, {pva:{pv:"T:A",pv:3}}) }
@@ -25,6 +26,9 @@ record(ai, "R:PVI") { field(INP, {pva:{pv:3}}) }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ignored_pva_link_member_prints_pvxs_warning() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db: Arc<PvDatabase> = IocBuilder::new()
         .register_link_type("pva", |_db| async { Vec::new() })
         .db_string(DB, &HashMap::new())
@@ -34,22 +38,10 @@ async fn ignored_pva_link_member_prints_pvxs_warning() {
         .unwrap()
         .0;
 
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: fd 2 is process-global; under nextest, the repo's runner, each
-    // test runs in its own process.
-    let saved_err = unsafe {
-        let saved = libc::dup(2);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    let stderr = FdCapture::new(2);
     let _resolver = install_pvalink_resolver(&db).await;
     errlog_flush();
-    // SAFETY: restoring what this test replaced.
-    unsafe {
-        libc::dup2(saved_err, 2);
-        libc::close(saved_err);
-    }
-    let err = std::fs::read_to_string(err_sink.path()).expect("stderr capture");
+    let err = stderr.finish();
     // `YYYY-MM-DDTHH:MM:SS.nnnnnnnnn WARN …` → `<ts> WARN …`.
     let mut lines: Vec<String> = err
         .lines()

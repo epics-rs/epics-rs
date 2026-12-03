@@ -392,8 +392,10 @@ async fn server_get_nonexistent_pv_returns_error() {
 // Async `CaServer` path: no tokio reactor under `exec_backend`.
 #[cfg(tokio_backend)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn server_stats_bytes_in_out_track_real_traffic() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .pv("STATS:BYTES", EpicsValue::Double(7.5))
@@ -406,12 +408,11 @@ async fn server_stats_bytes_in_out_track_real_traffic() {
 
     // Drive a real CA caget through the local TCP listener. Tell the
     // client exactly where to find this server so it skips UDP search.
-    // SAFETY: tokio test runtime is multi-threaded; we're mutating env
-    // before the client constructs its name-resolver state.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 
     let client = epics_ca_rs::client::CaClient::new().await.expect("client");
@@ -475,8 +476,10 @@ async fn counter_reaches(counter: &std::sync::atomic::AtomicU64, want: u64) -> u
 // Async `CaServer` path: no tokio reactor under `exec_backend`.
 #[cfg(tokio_backend)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn server_stats_subscription_counters_track_camonitor_lifecycle() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .pv("STATS:SUB:PV", EpicsValue::Double(1.0))
@@ -488,9 +491,9 @@ async fn server_stats_subscription_counters_track_camonitor_lifecycle() {
     let _rs_handle = tokio::spawn(async move { server.run().await });
 
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 
     let client = epics_ca_rs::client::CaClient::new().await.expect("client");
@@ -1284,7 +1287,7 @@ async fn server_tcp_version_below_minimum_drops_connection() {
     );
 }
 
-/// C `write_notify_action` (`rsrv/camessage.c:1678-1682`) emits a
+/// C `write_notify_action` (`rsrv/camessage.c:1647-1651`) emits a
 /// CA_PROTO_WRITE_NOTIFY error reply (`putNotifyErrorReply` with
 /// `m_cid = ECA_BADTYPE`) when the WRITE_NOTIFY data type exceeds
 /// `LAST_BUFFER_TYPE` (= DBR_CLASS_NAME = 38), then returns
@@ -2058,7 +2061,7 @@ async fn mr_r7_rejected_queued_datagram_does_not_reparse_stale_buffer() {
     );
 }
 
-/// C `read_notify_action` (`rsrv/camessage.c:693-697`): `INVALID_DB_REQ`
+/// C `read_notify_action` (`rsrv/camessage.c:695-697`): `INVALID_DB_REQ`
 /// (data_type > LAST_BUFFER_TYPE = 38) returns RSRV_ERROR WITHOUT
 /// emitting any wire frame — only the deprecated `read_action`
 /// (`camessage.c:616-620`) calls `send_err(ECA_BADTYPE)` here.
@@ -2292,6 +2295,16 @@ async fn server_read_sync_echoes_request_header() {
 async fn first_connect_does_not_emit_native_type_changed() {
     use epics_ca_rs::client::{CaClient, ConnectionEvent};
 
+    // `CaClient::new` reads the CA env, which a sibling test may have pointed
+    // at another server holding this PV name; only `add_address` may reach one.
+    if own_process::rerun_with_env(&[
+        ("EPICS_CA_ADDR_LIST", None),
+        ("EPICS_CA_NAME_SERVERS", None),
+        ("EPICS_CA_AUTO_ADDR_LIST", Some("NO")),
+    ]) {
+        return;
+    }
+
     // Two ACFs differing only in the level DEFAULT grants, so reloading the
     // second over the first is a genuine ReadWrite→Read transition. That is
     // what it takes to get a frame: C `asLibRoutines.c:1047-1051` fires the
@@ -2319,8 +2332,6 @@ async fn first_connect_does_not_emit_native_type_changed() {
     let run_server = server.clone();
     let _server_handle = tokio::spawn(async move { run_server.run().await });
 
-    // Target the in-process server directly (no process-global env mutation),
-    // so this test needs no `#[serial]` and cannot race the env other tests set.
     let client = CaClient::new().await.expect("client");
     client.add_address(([127, 0, 0, 1], port).into());
     // The receiver is made with the channel, before its search starts, so the

@@ -6,12 +6,12 @@
 //! motorUtil's state is the process's, as C's statics are: one IOC here.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use asyn_rs::registry::open_owner;
-use epics_base_rs::runtime::log::ErrlogCapture;
-use epics_base_rs::runtime::task::{BlockingBridge, set_thread_ok_to_block, sleep};
+use epics_base_rs::runtime::task::{BlockingBridge, set_thread_ok_to_block};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::iocsh::IocShell;
@@ -20,10 +20,15 @@ use motor_rs::builder::{AxisSetup, MotorBuilder};
 use motor_rs::devices::{device_support_factory, devices, register_axis, register_controller_port};
 use motor_rs::trace::TraceUser;
 
-fn sim(port: &str) {
+use crate::common::held_move::HeldMove;
+use crate::common::own::OwnProcess;
+
+/// An axis on `port` whose move lands only on the returned flag.
+fn held(port: &str) -> (Arc<AtomicBool>, Arc<Mutex<HeldMove>>) {
     register_controller_port(&open_owner(), port, 1, ()).unwrap();
-    let motor: Arc<Mutex<dyn asyn_rs::interfaces::motor::AsynMotor>> =
-        Arc::new(Mutex::new(motor_rs::sim_motor::SimMotor::new()));
+    let (held, land) = HeldMove::new();
+    let held = Arc::new(Mutex::new(held));
+    let motor: Arc<Mutex<dyn asyn_rs::interfaces::motor::AsynMotor>> = held.clone();
     let AxisSetup {
         axis, poll_loop, ..
     } = MotorBuilder::new(motor)
@@ -35,6 +40,7 @@ fn sim(port: &str) {
         .build_axis();
     register_axis(axis).unwrap();
     poll_loop.start();
+    (land, held)
 }
 
 /// One iocsh line, on a thread of its own as the shell runs.
@@ -56,13 +62,9 @@ fn iocsh(db: &Arc<PvDatabase>, line: &str) {
 
 /// Wait for `pv` to read `want`.
 async fn until(db: &PvDatabase, pv: &str, want: EpicsValue) {
-    for _ in 0..1000 {
-        if db.get_pv(pv).unwrap() == want {
-            return;
-        }
-        sleep(Duration::from_millis(10)).await;
+    if !crate::common::wait_until(|| db.get_pv(pv).unwrap() == want).await {
+        panic!("{pv} is {:?}, not {want:?}", db.get_pv(pv).unwrap());
     }
-    panic!("{pv} is {:?}, not {want:?}", db.get_pv(pv).unwrap());
 }
 
 fn diff(s: &str) -> EpicsValue {
@@ -72,16 +74,20 @@ fn diff(s: &str) -> EpicsValue {
 }
 
 /// What `line` sends to errlog.
-fn errlog_of(db: &Arc<PvDatabase>, line: &str) -> String {
-    let errlog = ErrlogCapture::start();
+fn errlog_of(own: &OwnProcess, db: &Arc<PvDatabase>, line: &str) -> String {
+    let errlog = own.errlog();
     iocsh(db, line);
     errlog.finish().concat()
 }
 
 #[epics_base_rs::epics_test]
 async fn alldone_moving_and_allstop_follow_the_motors() {
-    sim("MU1");
-    sim("MU2");
+    // The IOC's state and motorUtil's are the process's, as C's file statics are.
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
+    let (land, axis1) = held("MU1");
+    let (_, axis2) = held("MU2");
     let (name, factory) = motor_rs::motor_record_factory();
     let p: HashMap<String, String> = [("P".to_string(), "MU:".to_string())].into();
     let util = format!("{}/db/motorUtil.db", motor_rs::MOTOR_DIR);
@@ -127,10 +133,10 @@ alias("MU:m1", "MU:m1a")
     until(&db, "MU:moving", EpicsValue::Long(2)).await;
     until(&db, "MU:movingDiff", diff("+MU:m2")).await;
     assert_eq!(
-        errlog_of(&db, "listMovingMotors"),
+        errlog_of(&own, &db, "listMovingMotors"),
         "\nThe following motors are moving:\nMU:m1, index = 0\nMU:m2, index = 1\n"
     );
-    let chids = errlog_of(&db, "printChIDlist");
+    let chids = errlog_of(&own, &db, "printChIDlist");
     let lines: Vec<&str> = chids.lines().collect();
     assert_eq!(lines.len(), 5, "{chids}");
     for (i, (m, l)) in ["MU:m1", "MU:m2"].iter().zip(&lines).enumerate() {
@@ -146,20 +152,30 @@ alias("MU:m1", "MU:m1a")
         assert!(l.starts_with(&format!("chid_{what} = 0x")), "{l}");
     }
 
-    // allstop stops both well short of their 3 s moves.
+    // A stop before the axis reports motion syncs the target to the
+    // pre-move readback, and HeldMove's stop step then retries to it
+    // (motorRecord.cc:1890-1896), so stop only moving axes.
+    until(&db, "MU:m1.MOVN", EpicsValue::Short(1)).await;
+    until(&db, "MU:m2.MOVN", EpicsValue::Short(1)).await;
+    // allstop stops both: neither held move is landed, and each reads
+    // where its axis stopped.
     db.put_record_field_from_ca("MU:allstop", "VAL", EpicsValue::Short(1))
         .await
         .unwrap();
     until(&db, "MU:moving", EpicsValue::Long(0)).await;
     until(&db, "MU:alldone", EpicsValue::Enum(1)).await;
     until(&db, "MU:allstop", EpicsValue::Enum(0)).await;
-    for m in ["MU:m1", "MU:m2"] {
+    for (m, axis) in [("MU:m1", &axis1), ("MU:m2", &axis2)] {
         assert_eq!(
             db.get_pv(format!("{m}.DMOV")).unwrap(),
             EpicsValue::Short(1)
         );
-        let at = db.get_pv(format!("{m}.DRBV")).unwrap().to_f64().unwrap();
-        assert!(at < 2.0, "{m} ran on to {at}");
+        // The axis counts steps; DRBV is steps × MRES.
+        let stopped = axis.lock().unwrap().position() * 0.001;
+        assert_eq!(
+            db.get_pv(format!("{m}.DRBV")).unwrap().to_f64().unwrap(),
+            stopped
+        );
     }
     assert!(
         [diff("-MU:m1"), diff("-MU:m2")].contains(&db.get_pv("MU:movingDiff").unwrap()),
@@ -167,20 +183,21 @@ alias("MU:m1", "MU:m1a")
         db.get_pv("MU:movingDiff").unwrap()
     );
 
-    // A move that ends on its own.
+    // A move that lands on its target.
     let to = db.get_pv("MU:m1.DRBV").unwrap().to_f64().unwrap() + 0.3;
     db.put_record_field_from_ca("MU:m1", "VAL", EpicsValue::Double(to))
         .await
         .unwrap();
     until(&db, "MU:moving", EpicsValue::Long(1)).await;
     until(&db, "MU:movingDiff", diff("+MU:m1")).await;
+    land.store(true, Ordering::SeqCst);
     until(&db, "MU:moving", EpicsValue::Long(0)).await;
     assert_eq!(db.get_pv("MU:alldone").unwrap(), EpicsValue::Enum(1));
     until(&db, "MU:movingDiff", diff("-MU:m1")).await;
     let at = db.get_pv("MU:m1.DRBV").unwrap().to_f64().unwrap();
     assert!((at - to).abs() < 0.001, "{at} {to}");
     assert_eq!(
-        errlog_of(&db, "listMovingMotors"),
+        errlog_of(&own, &db, "listMovingMotors"),
         "\nThe following motors are moving:\n"
     );
 }

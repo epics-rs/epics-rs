@@ -12,9 +12,7 @@ tokio = { version = "1", features = ["sync", "time", "rt", "rt-multi-thread", "m
 parking_lot = "0.12"
 thiserror = "2"
 bitflags = "2"
-serde = { version = "1", features = ["derive"] }
 chrono = "0.4"
-serde_json = { workspace = true }
 tracing = "0.1"
 epics-base-rs = { workspace = true, optional = true }
 # The run-time `src/snl`'s ipSNCServer.st runs on, IOC side only.
@@ -97,6 +95,9 @@ source-guard = { path = "../source-guard" }
 named-port = { path = "../named-port" }
 # Dev-only and path-only: the counting allocator of the `alloc` binary.
 alloc-count = { path = "../alloc-count" }
+# Dev-only and path-only: the re-run that gives a test touching
+# process-wide state a process of its own, under `cargo test` as under nextest.
+own-process = { path = "../own-process" }
 tempfile = "3"
 # Already a normal dependency; named here too so `tests/` can open the
 # interruptAccept gate to the post-`iocInit` precondition a real port has

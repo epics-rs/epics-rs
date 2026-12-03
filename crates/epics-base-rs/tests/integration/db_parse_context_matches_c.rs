@@ -51,18 +51,8 @@ fn strip_ansi(s: &str) -> String {
 /// that went to stdout, and a test that reads only stderr cannot see
 /// the difference between "printed on the wrong stream" and "printed".
 fn streams_of(line: &str, db: Arc<PvDatabase>) -> (String, String) {
-    use std::os::fd::AsRawFd;
-    let out_sink = tempfile::NamedTempFile::new().expect("stdout capture");
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: the shell writes through fds 1 and 2 for the length of one
-    // line and this test is `serial`, so nothing else holds either while
-    // they are swapped.
-    let (saved_out, saved_err) = unsafe {
-        let saved = (libc::dup(1), libc::dup(2));
-        libc::dup2(out_sink.as_file().as_raw_fd(), 1);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    let out_sink = own_process::FdCapture::new(1);
+    let err_sink = own_process::FdCapture::new(2);
 
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let owned = line.to_string();
@@ -73,21 +63,11 @@ fn streams_of(line: &str, db: Arc<PvDatabase>) -> (String, String) {
     })
     .join();
 
-    // Restore BEFORE anything can panic, or the failure report has
-    // nowhere to go.
-    // SAFETY: restoring the two descriptors this call replaced.
-    unsafe {
-        libc::dup2(saved_out, 1);
-        libc::dup2(saved_err, 2);
-        libc::close(saved_out);
-        libc::close(saved_err);
-    }
+    let stdout = out_sink.finish();
+    let stderr = err_sink.finish();
     ran.expect("the shell thread").ok();
 
-    (
-        strip_ansi(&std::fs::read_to_string(out_sink.path()).expect("stdout capture")),
-        strip_ansi(&std::fs::read_to_string(err_sink.path()).expect("stderr capture")),
-    )
+    (strip_ansi(&stdout), strip_ansi(&stderr))
 }
 
 /// Write `body` as `name` in a fresh directory, load it, and give back
@@ -97,13 +77,12 @@ fn load(name: &str, body: &str) -> (String, String, String) {
     std::fs::write(dir.path().join(name), body).expect("write the .db");
     let found_under = dir.path().display().to_string();
 
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", &found_under) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
     let (out, err) = streams_of(
         &format!("dbLoadRecords(\"{name}\")"),
         Arc::new(PvDatabase::new()),
     );
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
     (out, err, found_under)
 }
 
@@ -115,8 +94,10 @@ fn load(name: &str, body: &str) -> (String, String, String) {
 /// and all, and the two spaces before `at or before` are `yyerror(NULL)`
 /// writing a bare `ERROR: ` that the position's own clause continues.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn an_unknown_field_carries_cs_suggestion_and_position() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (out, err, dir) = load(
         "bad2.db",
         "record(ai, \"A2\") {\n    field(NOSUCHFLD, \"3\")\n}\n",
@@ -142,8 +123,10 @@ ERROR: Failed to load 'bad2.db'
 /// unweighted scorer this time. Same shape, different suggester — which
 /// is why both are gated and not just one.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_misspelt_menu_choice_carries_cs_suggestion_and_position() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (out, err, dir) = load(
         "bad5.db",
         "record(ai, \"A5\") {\n    field(SCAN, \"1 secnd\")\n}\n",
@@ -179,8 +162,10 @@ ERROR: Failed to load 'bad5.db'
 /// (`dbLexRoutines.c:303-306`) reports `ellCount(&tempList)`, a C
 /// parser-internal list with no counterpart here, and is not reproduced.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn an_unknown_record_type_gets_cs_sentence_on_cs_stream() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (out, err, dir) = load(
         "bad4.db",
         "record(nosuchtype, \"A4\") {\n    field(VAL, \"1\")\n}\n",
@@ -214,8 +199,10 @@ ERROR: Failed to load 'bad4.db'
 /// come from. softIoc R7.0.10.1 (8f5015b66) `-d unreg.db` prints these lines,
 /// plus the bison unwind the case above leaves out.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn an_unregistered_vendored_record_type_is_not_found() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (out, err, dir) = load(
         "unreg.db",
         "record(swait, \"Z1\") {\n    field(SCAN, \"Passive\")\n}\n",

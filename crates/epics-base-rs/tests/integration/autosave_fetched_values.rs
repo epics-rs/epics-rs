@@ -460,7 +460,7 @@ fn refusals(stdout: &[String], stderr: &[String]) -> Vec<String> {
 
 /// The task's CA context, made once as it starts (save_restore.c:802),
 /// decides how a refused put reaches the console. A set created before
-/// iocInit's `dbServiceIOInit` (dbCa.c:344) gets rsrv's channels: libca's
+/// iocInit's `dbServiceIOInit` (dbCa.c:331) gets rsrv's channels: libca's
 /// block for the memory restore and the status PV, nothing for a file's
 /// `ca_search` channels. After it, `dbChannelIO::write` throws
 /// (dbChannelIO.cpp:93): `ca_put` returns 160, printed and counted, and

@@ -1297,8 +1297,10 @@ file "b.db" { { Y=2 } }
     /// (`dbLexRoutines.c:276`) can resolve it, so `$(TOP)/x.template`
     /// loads exactly when `TOP` is an environment variable.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn template_loads_env_expand_the_template_name() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
         let tpl_dir = tempfile::tempdir().unwrap();
@@ -1311,11 +1313,11 @@ file "b.db" { { Y=2 } }
         let mut f = std::fs::File::create(&subs).unwrap();
         writeln!(f, r#"file "$({key})/t.template" {{ {{ }} }}"#).unwrap();
 
-        // SAFETY: single-threaded under the `epics_env` serial group.
-        unsafe { std::env::set_var(key, super::super::macro_safe_path(tpl_dir.path())) };
+        // SAFETY: nothing else in this test's process reads the env meanwhile.
+        unsafe {
+            own_process::set_in_own_process(key, super::super::macro_safe_path(tpl_dir.path()))
+        };
         let recs = load_rows(&subs, &HashMap::new(), &DbLoadConfig::default());
-        // SAFETY: same serial group.
-        unsafe { std::env::remove_var(key) };
 
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].name, "FROM_ENV");

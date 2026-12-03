@@ -1,7 +1,7 @@
 //! A seed C guards with `plink->type == CONSTANT` skips a `{const:…}` link,
 //! which `dbParseLink` types `JSON_LINK` by its braces (`dbStaticLib.c:2280-2287`).
 //! An unguarded `recGblInitConstantLink` loads the same link through
-//! `lnkConst_loadScalar` (`dbLink.c:234-242`).
+//! `lnkConst_loadScalar` (`dbLink.c:232-240`).
 
 use std::collections::HashMap;
 use std::sync::Arc;

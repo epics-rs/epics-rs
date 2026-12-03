@@ -454,7 +454,7 @@ impl SyncIOHandle {
     fn eos_call(
         &self,
         reason: usize,
-        op: RequestOp,
+        mut op: RequestOp,
         name: &'static str,
     ) -> AsynResult<RequestResult> {
         let handle = match &*self.link {
@@ -470,7 +470,7 @@ impl SyncIOHandle {
         let trace = handle.trace().clone();
         let port = handle.port_name().to_owned();
         handle.lock_port_blocking(user(), move |calls| {
-            let result = calls.call(&op, user())?;
+            let result = calls.call(&mut op, user())?;
             let eoslen = match &op {
                 RequestOp::SetInputEos { eos } | RequestOp::SetOutputEos { eos } => eos.len(),
                 RequestOp::WithDriverAfterQueue(_) => result.nbytes,
@@ -1176,11 +1176,14 @@ mod tests {
     #[test]
     fn test_sync_io_via_manager() {
         let mgr = PortManager::new();
-        mgr.register_port_unclaimed(TestPort::new(), &crate::registry::open_owner())
-            .unwrap();
+        mgr.register_port_unclaimed(
+            TestPort::named("sync_via_manager"),
+            &crate::registry::open_owner(),
+        )
+        .unwrap();
         let sio = SyncIOHandle::connect(
             &mgr,
-            "synctest",
+            "sync_via_manager",
             0,
             Duration::from_secs(1),
             InterfaceType::Int32,
@@ -1360,11 +1363,14 @@ mod tests {
     #[test]
     fn a_manager_connect_refuses_a_missing_interface() {
         let mgr = PortManager::new();
-        mgr.register_port_unclaimed(TestPort::new(), &crate::registry::open_owner())
-            .unwrap();
+        mgr.register_port_unclaimed(
+            TestPort::named("sync_missing_iface"),
+            &crate::registry::open_owner(),
+        )
+        .unwrap();
         let err = SyncIOHandle::connect(
             &mgr,
-            "synctest",
+            "sync_missing_iface",
             0,
             Duration::from_secs(1),
             InterfaceType::Int32Array,
@@ -1383,6 +1389,11 @@ mod tests {
     fn a_user_of_a_missing_port_prints_on_the_global_trace() {
         use crate::trace::TraceFile;
 
+        // The global trace is every portless print's sink in the process,
+        // and the file must end with this test's line.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let path = std::env::temp_dir().join(format!("syncio-global-{}", std::process::id()));
         let file = std::fs::File::create(&path).unwrap();
         let trace = PortServices::global().trace().clone();

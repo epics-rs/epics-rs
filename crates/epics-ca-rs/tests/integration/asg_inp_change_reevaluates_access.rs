@@ -33,7 +33,6 @@ use std::time::Duration;
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::client::{CaChannel, CaClient};
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
 /// `GATE` carries the interlock the ACF reads; `IFACE` is what it protects.
 fn db(gate: i32) -> String {
@@ -70,12 +69,11 @@ ASG(GATED) {
 "#;
 
 fn point_client_at(port: u16) {
-    // SAFETY: this file's tests are `#[serial]` and set the env before
-    // `CaClient::new()` snapshots its resolver configuration.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 }
 
@@ -125,8 +123,10 @@ async fn await_write_bit(ch: &CaChannel, want: bool, what: &str) {
 
 /// Shutting the interlock under a connected client must strip its WRITE.
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 async fn closing_the_gate_revokes_a_live_write_grant() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let port = serve(1).await;
     point_client_at(port);
     let client = CaClient::new().await.expect("client");
@@ -160,8 +160,10 @@ async fn closing_the_gate_revokes_a_live_write_grant() {
 /// The mirror: opening the interlock must hand WRITE to a client that
 /// connected while it was shut.
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 async fn opening_the_gate_grants_write_to_a_connected_client() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let port = serve(0).await;
     point_client_at(port);
     let client = CaClient::new().await.expect("client");

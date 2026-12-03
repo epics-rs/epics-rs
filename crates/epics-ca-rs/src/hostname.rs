@@ -331,8 +331,14 @@ mod tests {
     /// A dead resolver: every miss for an address already being looked up
     /// queues nothing, every lookup waits on the one name thread, and the
     /// shared blocking pool that file writes use still runs.
+    ///
+    /// In a process of its own: the name thread, its queue and the cache are
+    /// the process's, and every lookup another test starts queues behind it.
     #[epics_macros_rs::epics_test]
     async fn a_stuck_resolver_holds_only_the_name_thread() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use epics_base_rs::runtime::task::{sleep, timeout};
         use std::time::Duration;
         let addrs: Vec<SocketAddr> = (0..5)

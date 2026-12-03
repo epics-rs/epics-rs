@@ -82,6 +82,9 @@ async fn read(db: &epics_base_rs::server::database::PvDatabase, rec: &str) -> f6
 /// softIoc: `S:GET` reads 0, then 1 after `dbpf S:SET 1`.
 #[epics_macros_rs::epics_test]
 async fn a_state_link_reads_and_writes_the_named_bit() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = build().await;
 
     assert_eq!(read(&db, "S:GET").await, 0.0, "an unset state is FALSE");
@@ -104,6 +107,9 @@ async fn a_state_link_reads_and_writes_the_named_bit() {
 /// FALSE, and `S:NGET` answers the complement of `S:GET` throughout.
 #[epics_macros_rs::epics_test]
 async fn a_leading_bang_inverts_both_directions_of_one_link() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = build().await;
 
     // Read side: the complement, at both boundary values.
@@ -126,6 +132,9 @@ async fn a_leading_bang_inverts_both_directions_of_one_link() {
 /// `"false"` → 1, `"0"` → 0, `"00"` → 1, `""` → 0.
 #[epics_macros_rs::epics_test]
 async fn a_string_put_is_false_only_when_empty_or_exactly_zero() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = build().await;
 
     for (put, expect) in [("false", 1.0), ("0", 0.0), ("00", 1.0), ("", 0.0)] {
@@ -147,6 +156,9 @@ async fn a_string_put_is_false_only_when_empty_or_exactly_zero() {
 /// having processed, it lists every name any link mentions, all FALSE.
 #[epics_macros_rs::epics_test]
 async fn an_untouched_state_reads_false() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = build().await;
 
     assert!(
@@ -165,6 +177,9 @@ async fn an_untouched_state_reads_false() {
 /// (`lnkState_string`, `lnkState.c:79-89`).
 #[epics_macros_rs::epics_test]
 async fn every_named_state_exists_after_ioc_init() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let _db = build().await;
 
     for name in ["GREEN", "BLUE", "NEVERTOUCHED", "WORD", "", "!"] {
@@ -181,6 +196,9 @@ async fn every_named_state_exists_after_ioc_init() {
 /// jlink types this port implements.
 #[epics_macros_rs::epics_test]
 async fn a_state_link_reports_itself_as_a_json_link() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = build().await;
 
     let rec = db.get_record("S:GET").unwrap();
@@ -206,6 +224,9 @@ async fn a_state_link_reports_itself_as_a_json_link() {
 /// ENUM `[1]` → LINK/INVALID and the state stays 0.
 #[epics_macros_rs::epics_test]
 async fn an_array_put_is_its_element_zero_and_an_empty_one_writes_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = build().await;
     let state = |name: &str| db_state_registry().get(name);
     let stat = |rec: &str| db.get_pv(format!("{rec}.STAT")).unwrap().to_f64();

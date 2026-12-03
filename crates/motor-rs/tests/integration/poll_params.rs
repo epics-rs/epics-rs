@@ -282,13 +282,30 @@ const READBACKS: [usize; 3] = [
     index::ACT_VELOCITY,
 ];
 
+/// Controller port `name` of `params`, past the queuing of the boot sweep its
+/// open owner starts on a thread of its own: a sweep queued after a poll would
+/// post what the poll set without a callback.
+fn swept_port(name: &str, params: impl ControllerParams) -> PortHandle {
+    let owner = open_owner();
+    let port = register_controller_port(&owner, name, 2, params).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, owner.jobs_settled()).await
+    })
+    .expect("the boot sweep was never queued");
+    port
+}
+
 /// Axis 1 of a new controller port `name`, polled from `script`, before its
 /// startup poll.
 fn scripted<const N: usize>(
     name: &str,
     script: [Option<MotorStatus>; N],
 ) -> (PortHandle, AxisSetup) {
-    let port = register_controller_port(&open_owner(), name, 2, ()).unwrap();
+    let port = swept_port(name, ());
     let motor: Arc<Mutex<dyn AsynMotor>> = Arc::new(Mutex::new(Scripted(script.into())));
     let setup = MotorBuilder::new(motor)
         .trace_user(TraceUser::Asyn {
@@ -322,17 +339,18 @@ fn posted(
     port: &PortHandle,
     subs: &mut [(InterruptSubscription, InterruptReceiver)],
 ) -> Vec<Option<f64>> {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
     port.read_int32_blocking(index::STATUS, 1).unwrap();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .unwrap();
     subs.iter_mut()
         .map(|(_, rx)| {
-            let value = rt.block_on(async {
-                tokio::time::timeout(Duration::from_millis(20), rx.recv()).await
-            });
-            value.ok().flatten().map(|iv| match iv.value {
+            // recv's first poll takes what the mailbox holds.
+            let taken = std::pin::pin!(rx.recv()).poll(&mut Context::from_waker(Waker::noop()));
+            let value = match taken {
+                Poll::Ready(value) => value,
+                Poll::Pending => None,
+            };
+            value.map(|iv| match iv.value {
                 ParamValue::Float64(v) => v,
                 other => panic!("{other:?}"),
             })
@@ -512,7 +530,7 @@ fn polled_on(
     params: impl ControllerParams,
     motor: Polls,
 ) -> (PortHandle, MotorPollLoop) {
-    let port = register_controller_port(&open_owner(), name, 2, params).unwrap();
+    let port = swept_port(name, params);
     let motor: Arc<Mutex<dyn AsynMotor>> = Arc::new(Mutex::new(motor));
     let setup = MotorBuilder::new(motor)
         .trace_user(TraceUser::Asyn {
@@ -563,8 +581,6 @@ fn a_quiet_failed_poll_defines_what_it_set_unposted() {
         },
     );
     let mut subs = subscribe(&port);
-    // Past the boot sweep, which posts whatever is defined then.
-    posted(&port, &mut subs);
     poll_loop.run_startup_pass();
     assert_eq!(posted(&port, &mut subs), [None; 3]);
     assert_eq!(readbacks(&port), [Err(10), Ok(0.0), Err(10)]);

@@ -134,6 +134,26 @@ pub fn bind_fanout<E>(
     Ok(())
 }
 
+/// A wildcard IPv4 UDP number held while the socket lives, as a server holds
+/// its configured port: a fanout bind on it joins, an exclusive one is
+/// refused. A probe bound and closed instead leaves the number to anyone.
+#[cfg(all(test, not(target_os = "rtems")))]
+pub(crate) fn held_fanout_port() -> (socket2::Socket, u16) {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).expect("UDP socket");
+    let any = std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0));
+    PortUse::Shared
+        .bind(&sock, any, PortOrigin::Chosen)
+        .expect("hold a number");
+    let port = sock
+        .local_addr()
+        .ok()
+        .and_then(|a| a.as_socket())
+        .expect("the held address")
+        .port();
+    (sock, port)
+}
+
 #[cfg(test)]
 mod predicate_tests {
     use super::*;

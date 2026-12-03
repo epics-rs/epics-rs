@@ -19,7 +19,7 @@
 #![cfg(tokio_backend)]
 
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const LOOP_DB: &str = "\
 record(ao, \"SRC\") {}
@@ -33,7 +33,7 @@ fn traced(db: &str) -> Vec<String> {
     let path = dir.path().join("cp.db");
     std::fs::write(&path, db).expect("write db");
     let (mut output, writer) = std::io::pipe().expect("pipe");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let mut child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .args(["--port", "0", "-d"])
         .arg(&path)
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
@@ -96,8 +96,10 @@ record(calc, \"B\") { field(INPA, \"SRC CP\") field(TPRO, \"1\") field(CALC, \"A
 /// every link's `CA_DBPROCESS`, whichever IOC its channel is on.
 #[cfg(feature = "client-core")]
 #[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(epics_env)]
 async fn a_remote_cp_holder_processes_on_dbcalink() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -119,11 +121,11 @@ async fn a_remote_cp_holder_processes_on_dbcalink() {
     let port = server.udp_port();
     let serving = server.clone();
     let _server = tokio::spawn(async move { serving.run().await });
-    // SAFETY: `#[serial(epics_env)]` keeps every env-touching test apart.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 
     let (db, _h) = IocBuilder::new()

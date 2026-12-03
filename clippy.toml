@@ -9,6 +9,21 @@ disallowed-macros = [
     { path = "std::eprint", reason = "use stderr_print!: one write per line" },
     { path = "std::eprintln", reason = "use stderr_println!: one write per line" },
 ]
+# A panic caught outside `facility::contain` (epics-libcom-rs
+# `runtime::background`) reaches the panic hook as one that ends its thread,
+# so the hook announces a lost thread for work that goes on. A catch that
+# does end its thread keeps `catch_unwind` under `#[expect]`. A panic raised
+# again with `resume_unwind` runs no hook, so it ends its thread unannounced.
 disallowed-methods = [
     { path = "std::io::stderr", reason = "use StagedStderr or stderr_println!: one write per line" },
+    { path = "std::panic::catch_unwind", reason = "use facility::contain: the panic hook reports what it catches as contained" },
+    { path = "futures_util::future::FutureExt::catch_unwind", reason = "use facility::contain_future: the panic hook reports what it catches as contained" },
+    { path = "std::panic::resume_unwind", reason = "use facility::resume: the panic hook never sees a resumed panic" },
+    { path = "libc::socket", reason = "use runtime::socket::os_socket: close-on-exec, as C epicsSocketCreate" },
+    { path = "std::time::Duration::from_secs_f64", reason = "panics on NaN, inf, negative or past u64::MAX s: use runtime::time::duration_from_secs" },
+    { path = "std::time::Duration::from_secs_f32", reason = "panics on NaN, inf, negative or past u64::MAX s: use runtime::time::duration_from_secs" },
+    { path = "std::time::Duration::mul_f64", reason = "panics on NaN, inf, negative or overflow: scale as_secs_f64 and use runtime::time::duration_from_secs" },
+    { path = "std::time::Duration::mul_f32", reason = "panics on NaN, inf, negative or overflow: scale as_secs_f64 and use runtime::time::duration_from_secs" },
+    { path = "std::time::Duration::div_f64", reason = "panics on NaN, inf, negative or overflow: scale as_secs_f64 and use runtime::time::duration_from_secs" },
+    { path = "std::time::Duration::div_f32", reason = "panics on NaN, inf, negative or overflow: scale as_secs_f64 and use runtime::time::duration_from_secs" },
 ]

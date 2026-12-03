@@ -3,6 +3,8 @@
 //! cycle as unwinding its frame would have, PACT included, at every switch
 //! between recursing and parked targets (`hop_rule::sweep`).
 
+#![allow(clippy::disallowed_methods, reason = "tests may catch_unwind")]
+
 use crate::hop_rule;
 
 use std::collections::HashMap;

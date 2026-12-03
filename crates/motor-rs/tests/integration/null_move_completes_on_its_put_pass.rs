@@ -1,6 +1,6 @@
 //! A put-callback of VAL to where the motor stands completes on the put's
 //! own pass: special() blinks DMOV and too_small restores it in the same
-//! locked pass (motorRecord.cc:2603-2606, 2333-2343), so a get right after
+//! locked pass (motorRecord.cc:2603-2606, 2334-2343), so a get right after
 //! the callback reads DMOV=1 and MOVN never rises.
 
 use std::collections::HashMap;
@@ -51,14 +51,13 @@ async fn a_null_move_completes_on_its_put_pass() {
         .await
         .unwrap();
     db.scan_control().run();
-    tokio::time::sleep(Duration::from_millis(500)).await;
 
     // A real move first, so the null moves follow a completion as in a scan.
     let done = db
         .put_record_field_from_ca("NM:M", "VAL", EpicsValue::Double(0.5))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), done.into_handle().unwrap())
+    tokio::time::timeout(fact_budget::FACT_BUDGET, done.into_handle().unwrap())
         .await
         .unwrap()
         .unwrap();

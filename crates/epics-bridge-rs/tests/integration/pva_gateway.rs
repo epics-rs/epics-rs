@@ -589,8 +589,8 @@ async fn multi_tenant_downstream_read_only_rejects_put() {
         .expect_err("PUT through a read-only downstream must be rejected");
     let msg = err.to_string();
     assert!(
-        msg.to_lowercase().contains("read-only"),
-        "rejection must come from the ReadOnly layer: {msg}"
+        msg.contains("Put permission denied by gateway"),
+        "rejection must come from the gateway: {msg}"
     );
 
     // The upstream PV value is untouched — the PUT never reached it.
@@ -646,8 +646,8 @@ async fn critical1_read_only_gateway_rejects_put() {
         .expect_err("PUT through a read-only gateway must be rejected");
     let msg = err.to_string();
     assert!(
-        msg.to_lowercase().contains("read-only"),
-        "rejection must come from the ReadOnly layer: {msg}"
+        msg.contains("Put permission denied by gateway"),
+        "rejection must come from the gateway: {msg}"
     );
 
     // The upstream PV value is untouched — the PUT never reached it.

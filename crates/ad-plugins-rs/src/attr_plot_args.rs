@@ -19,7 +19,7 @@
 //! configuration this paragraph is explaining.
 
 use ad_core_rs::plugin::runtime::ArraySource;
-use epics_base_rs::server::iocsh::registry::ArgValue;
+use epics_base_rs::server::iocsh::registry::{ArgValue, ival, sval};
 
 /// Parsed `NDAttrPlotConfig` arguments.
 pub struct AttrPlotArgs {
@@ -36,42 +36,27 @@ pub struct AttrPlotArgs {
 /// (`NDPluginAttrPlot.cpp:308`): `port, n_attributes, cache_size,
 /// n_selected_blocks, in_port, in_addr, queue_size, blockingCallbacks, ...`.
 ///
-/// A present integer is honoured exactly — including an explicit `0`, which is
-/// meaningful for `cache_size` (`0` = unlimited per-buffer cache). Fallbacks
-/// apply only when an arg is absent; a real st.cmd always passes them, so the
-/// fallbacks only affect malformed calls.
+/// An omitted integer is C's `args[i].ival` 0 (`NDPluginAttrPlot.cpp:348`);
+/// for `cache_size` that is the unlimited per-buffer cache, and the runtime
+/// floors `queue_size` as C does.
 pub fn parse_attr_plot_args(args: &[ArgValue]) -> Result<AttrPlotArgs, String> {
-    let port_name = match args.first() {
-        Some(ArgValue::String(s)) if !s.is_empty() => s.to_str()?.to_owned(),
+    let port_name = match sval(args, 0) {
+        Some(s) if !s.is_empty() => s.to_str()?.to_owned(),
         _ => return Err("NDAttrPlotConfig: portName required".into()),
     };
-    let usize_arg = |i: usize, default: usize| match args.get(i) {
-        Some(ArgValue::Int(n)) => (*n).max(0) as usize,
-        _ => default,
-    };
-    let port = match args.get(4) {
-        Some(ArgValue::String(s)) => s.to_str()?.to_owned(),
-        _ => String::new(),
-    };
-    let addr = match args.get(5) {
-        Some(ArgValue::Int(n)) => *n as i32,
-        _ => 0,
-    };
+    let count = |i: usize| ival(args, i).max(0) as usize;
+    let port = sval(args, 4).map_or(Ok(String::new()), |s| s.to_str().map(str::to_owned))?;
     Ok(AttrPlotArgs {
         port_name,
-        n_attributes: usize_arg(1, 8),
-        cache_size: usize_arg(2, 1000),
-        n_data_blocks: usize_arg(3, 4),
-        source: ArraySource { port, addr },
-        // As written, absent 0: the runtime floors it as C does.
-        queue_size: match args.get(6) {
-            Some(ArgValue::Int(n)) => *n as i32,
-            _ => 0,
+        n_attributes: count(1),
+        cache_size: count(2),
+        n_data_blocks: count(3),
+        source: ArraySource {
+            port,
+            addr: ival(args, 5) as i32,
         },
-        blocking_callbacks: match args.get(7) {
-            Some(ArgValue::Int(n)) => *n as i32,
-            _ => 0,
-        },
+        queue_size: ival(args, 6) as i32,
+        blocking_callbacks: ival(args, 7) as i32,
     })
 }
 
@@ -112,21 +97,20 @@ mod tests {
     }
 
     #[test]
-    fn parse_attr_plot_args_honours_explicit_zero_and_defaults_absent() {
-        // Boundary: an explicit cache_size=0 is meaningful (unlimited) and must be
-        // honoured; absent n_attributes/n_data_blocks fall back.
+    fn parse_attr_plot_args_reads_an_absent_int_as_c_zero() {
+        // C hands every omitted `iocshArgInt` over as 0 (NDPluginAttrPlot.cpp:348).
         let args = vec![
             ArgValue::String("AP2".into()),
             ArgValue::Missing, // n_attributes absent
             ArgValue::Int(0),  // cache_size = unlimited (explicit 0, not a fallback)
         ];
         let p = parse_attr_plot_args(&args).unwrap();
-        assert_eq!(p.n_attributes, 8, "absent n_attributes -> fallback");
+        assert_eq!(p.n_attributes, 0, "absent n_attributes is iocsh's 0");
         assert_eq!(
             p.cache_size, 0,
             "explicit 0 cache_size honoured (unlimited)"
         );
-        assert_eq!(p.n_data_blocks, 4, "absent n_data_blocks -> fallback");
+        assert_eq!(p.n_data_blocks, 0, "absent n_data_blocks is iocsh's 0");
         assert_eq!(p.source.port, "", "absent in_port -> empty");
         // iocsh hands C an absent int as 0, which the runtime floors to 1.
         assert_eq!(p.queue_size, 0, "absent queue_size is iocsh's 0");

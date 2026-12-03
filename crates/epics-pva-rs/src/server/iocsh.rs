@@ -279,9 +279,7 @@ pub fn pvxs_base_registrar(app: IocApplication) -> IocApplication {
             None
         }
     };
-    app.register_server_init(PVXS_SERVER, move |_| async move {
-        Ok::<_, epics_base_rs::error::CaError>(PvxsServer(bound))
-    })
+    app.hand_to_runner(PVXS_SERVER, PvxsServer(bound))
 }
 
 /// pvxs `initHookRegister(&pvxsInitHook)` (`ioc/iochooks.cpp:501`), which a
@@ -309,6 +307,7 @@ pub fn register_qsrv2_db_server() {
             report_server(level as i64, &|line| out(&String::from_utf8_lossy(line)))
         })),
         client: Some(super::current_op::q_client),
+        init: None,
     });
 }
 

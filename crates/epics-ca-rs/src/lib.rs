@@ -8,7 +8,10 @@
 #![warn(unnameable_types)]
 #![cfg_attr(
     test,
-    allow(clippy::disallowed_methods, reason = "tests may take stderr()")
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests may take stderr() and catch_unwind"
+    )
 )]
 #![allow(
     clippy::collapsible_if,

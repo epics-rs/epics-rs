@@ -1,4 +1,4 @@
-//! A link with no scheme that is not a DB link is a CA link (`dbLink.c:118-130`):
+//! A link with no scheme that is not a DB link is a CA link (`dbLink.c:118-128`):
 //! its value, alarm and time come from the `ca` link set alone, never from
 //! another installed lset. Two sets registered once raced in map order, and a
 //! CP holder read the `pva` set's later monitor: one event behind its source.
@@ -105,7 +105,7 @@ async fn a_local_source_is_read_through_ca_on_every_event() {
                 num(&db, "CP") == v && num(&db, "CPP") == v
             })
             .await;
-            // The CA input reads its own link's monitor (`dbCa.c:1290-1294`),
+            // The CA input reads its own link's monitor (`dbCa.c:1225-1229`),
             // whose event may land after the CP and CPP holders' events.
             let deadline = deadline_from_now(FACT_BUDGET);
             loop {

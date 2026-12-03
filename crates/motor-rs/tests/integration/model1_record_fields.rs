@@ -129,11 +129,8 @@ record(motor, "V:m{card}") {{ field(DTYP, "TestFields") field(OUT, "#C{card} S0 
 }
 
 async fn wait_for(calls: &Mutex<Vec<Call>>, done: impl Fn(&[Call]) -> bool) {
-    for _ in 0..200 {
-        if done(&calls.lock().unwrap()) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    if !crate::common::wait_until(|| done(&calls.lock().unwrap())).await {
+        panic!("the calls never came: {:?}", calls.lock().unwrap());
     }
 }
 
@@ -166,6 +163,8 @@ async fn a_transaction_that_does_not_move_carries_no_fields() {
         .await
         .unwrap();
     wait_for(&calls, |c| !c.is_empty()).await;
+    // absence-window: the transaction's other commands would come in the
+    // SetPosition's batch, so within 50 ms of it.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(*calls.lock().unwrap(), [Call::SetPosition]);
 }

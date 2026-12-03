@@ -23,10 +23,8 @@
 //! that diagnostic proves the repeated option parsed, and its exact text
 //! proves clap never got to speak.
 
-use std::process::Command;
-
 fn run(bin: &str, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(bin)
+    let out = own_process::command(bin)
         .args(args)
         .output()
         .expect("spawn the CA tool");

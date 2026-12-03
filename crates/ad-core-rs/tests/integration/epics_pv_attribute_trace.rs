@@ -1,6 +1,7 @@
 //! An `EPICS_PV` attribute traces its connect, its monitor events and its
 //! disconnect on the global asyn trace, line for line as C's `PVAttribute`
-//! (PVAttribute.cpp:122-129, :220-222, :288-290, :304-306).
+//! (PVAttribute.cpp:122-129, :220-222, :288-290, :304-306). That trace is
+//! the process's, so the test runs in a process of its own.
 //!
 //! Needs the `ioc` feature.
 #![cfg(feature = "ioc")]
@@ -14,10 +15,9 @@ use ad_core_rs::plugin::runtime::ASYN_CANBLOCK;
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::services::PortServices;
 use asyn_rs::trace::{TraceFile, TraceMask};
-use epics_base_rs::server::access_security::{new_acf_cell, parse_acf};
+use epics_base_rs::server::access_security::parse_acf;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_ca_rs::EpicsValue;
-use epics_ca_rs::client::CaClient;
 use epics_ca_rs::protocol::ECA_NORDACCESS;
 use epics_ca_rs::server::blocking_serving::BlockingCaServing;
 use epics_ca_rs::server::stats::ServerStats;
@@ -72,6 +72,9 @@ fn chan_id(line: &str) -> &str {
 // its reactor is `#[tokio::test]`'s own, which the exec backend does not remove.
 #[tokio::test]
 async fn an_epics_pv_attribute_traces_connect_monitor_and_disconnect_on_the_global_trace() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let log = std::env::temp_dir().join(format!("pv-attribute-trace-{}.log", std::process::id()));
     let services = PortServices::global();
     let trace = services.trace();
@@ -91,22 +94,14 @@ async fn an_epics_pv_attribute_traces_connect_monitor_and_disconnect_on_the_glob
         .build_served()
         .await
         .expect("build the read-denied database");
-    let readable = BlockingCaServing::start(
-        0,
-        0,
-        readable_db.clone(),
-        new_acf_cell(None),
-        Arc::new(ServerStats::default()),
-    )
-    .expect("serve the readable PV");
-    let denied = BlockingCaServing::start(
-        0,
-        0,
-        denied_db,
-        new_acf_cell(Some(parse_acf(DENY_READ).unwrap())),
-        Arc::new(ServerStats::default()),
-    )
-    .expect("serve the read-denied PV");
+    denied_db
+        .acf()
+        .store(Some(Arc::new(parse_acf(DENY_READ).unwrap())));
+    let readable =
+        BlockingCaServing::start(0, 0, readable_db.clone(), Arc::new(ServerStats::default()))
+            .expect("serve the readable PV");
+    let denied = BlockingCaServing::start(0, 0, denied_db, Arc::new(ServerStats::default()))
+        .expect("serve the read-denied PV");
 
     // SAFETY: under nextest, the repo's runner, each test runs in its own
     // process, and this sets the environment before `CaClient::new`
@@ -122,7 +117,7 @@ async fn an_epics_pv_attribute_traces_connect_monitor_and_disconnect_on_the_glob
         );
         std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
     }
-    let client = Arc::new(CaClient::new().await.expect("CA client"));
+    let _ioc = crate::ioc_ca_context::ioc("").await;
 
     let mut drv = NDArrayDriverBase::new(
         "ADTRACE",
@@ -133,7 +128,6 @@ async fn an_epics_pv_attribute_traces_connect_monitor_and_disconnect_on_the_glob
         InterfaceMask::NONE,
     )
     .expect("driver");
-    drv.set_ca_client(client, tokio::runtime::Handle::current());
     let xml = format!(
         "<Attributes>\
          <Attribute name=\"Value\" type=\"EPICS_PV\" source=\"{READABLE}\"/>\
@@ -221,5 +215,6 @@ async fn an_epics_pv_attribute_traces_connect_monitor_and_disconnect_on_the_glob
         !lines.iter().any(|l| l.contains("eha.status=192")),
         "{lines:#?}"
     );
+    assert_eq!(attribute_value(&drv, "Denied"), NDAttrValue::Undefined);
     let _ = std::fs::remove_file(&log);
 }

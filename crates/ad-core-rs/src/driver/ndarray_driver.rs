@@ -4,31 +4,51 @@ use std::sync::Arc;
 use asyn_rs::error::AsynResult;
 use asyn_rs::param::ParamValue;
 use asyn_rs::port::InterfaceMask;
-use asyn_rs::port::{PortDriverBase, PortFlags};
+use asyn_rs::port::{DrvUserRequest, PortDriverBase, PortFlags};
 use asyn_rs::request::ParamSetValue;
 use asyn_rs::trace::TraceMask;
 use asyn_rs::user::AsynUser;
+use epics_libcom_rs::runtime::stdlib::{long_to_int, strtol};
 use epics_libcom_rs::runtime::task::{
     StackSizeClass, StackSpec, ThreadPriority, spawn_dedicated_thread,
 };
 
 use crate::attributes::{
     EpicsPvAttributeSource, FunctionAttributeSource, NDAttrSource, NDAttrValue, NDAttribute,
-    NDAttributeFunctionRegistry, ParamAttributeSource, PvAttrDbrType,
+    NDAttributeFunctionRegistry, NDAttributeSource, ParamAttributeSource, PvAttrDbrType,
 };
 use crate::color::NDColorMode;
 use crate::ndarray::{NDArray, NDArrayMut};
 use crate::ndarray_pool::{DriverArray, DriverPool, NDArrayPool, PersistentArray, PublishedArray};
 use crate::params::ndarray_driver::NDArrayDriverParams;
 use crate::plugin::channel::{NDArrayOutput, NDArraySender, QueuedArrayCounter};
+use crate::xml::{Front, Token};
 
-/// An octet parameter read back as text.
-///
-/// `getStringParam` hands out the bytes the driver stored, which is what C's
-/// `char *` is; the file-name and attribute paths below are text, so they
-/// decode here rather than making the parameter store guess.
+/// An octet parameter read back as the `String` a `PARAM` string attribute
+/// holds. Paths and the attributes file stay bytes, as C's `char *` does.
 fn octet_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// C's `delim` (asynNDArrayDriver.cpp:36-46), which `checkPath` appends and
+/// `createFilePath` joins with.
+const DELIM: u8 = std::path::MAIN_SEPARATOR as u8;
+
+/// The OS path for a C path string. POSIX paths are bytes; elsewhere std has
+/// no byte path, so only the OS sees a lossy name.
+pub(crate) fn os_path(bytes: &[u8]) -> std::borrow::Cow<'_, Path> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::borrow::Cow::Borrowed(Path::new(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        match String::from_utf8_lossy(bytes) {
+            std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Borrowed(Path::new(s)),
+            std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(std::path::PathBuf::from(s)),
+        }
+    }
 }
 
 /// `ND_ATTRIBUTES_STATUS` code: attributes loaded successfully
@@ -41,8 +61,7 @@ pub const ATTR_STATUS_FILE_NOT_FOUND: i32 = 1;
 /// (C++ `NDAttributesXMLSyntaxError`).
 pub const ATTR_STATUS_XML_SYNTAX_ERROR: i32 = 2;
 /// `ND_ATTRIBUTES_STATUS` code: macro expansion failed
-/// (C++ `NDAttributesMacroError`). Reserved — macro substitution is not
-/// implemented in the Rust port.
+/// (C++ `NDAttributesMacroError`).
 pub const ATTR_STATUS_MACRO_ERROR: i32 = 3;
 
 /// Normalize a FilePath in place and report whether the directory exists.
@@ -53,34 +72,38 @@ pub const ATTR_STATUS_MACRO_ERROR: i32 = 3;
 /// has one), test the directory, then append the separator back **even if the
 /// caller never had one**. An empty path is left untouched and reports `false`.
 pub fn check_path_str(file_path: &mut String) -> bool {
+    let mut bytes = std::mem::take(file_path).into_bytes();
+    let exists = check_path_bytes(&mut bytes);
+    *file_path = String::from_utf8(bytes).expect("only an ASCII separator is removed or added");
+    exists
+}
+
+/// [`check_path_str`] on the bytes C's `std::string` holds.
+pub(crate) fn check_path_bytes(file_path: &mut Vec<u8>) -> bool {
     if file_path.is_empty() {
         return false;
     }
     // C tests '/' on POSIX, and '/' or '\\' on Windows.
-    if file_path.ends_with('/') || file_path.ends_with(std::path::MAIN_SEPARATOR) {
+    if file_path.last().is_some_and(|&b| b == b'/' || b == DELIM) {
         file_path.pop();
     }
-    let exists = Path::new(file_path.as_str()).is_dir();
-    file_path.push(std::path::MAIN_SEPARATOR);
+    let exists = os_path(file_path).is_dir();
+    file_path.push(DELIM);
     exists
-}
-
-/// Extract the value of an XML attribute `key="..."` from a single tag body.
-fn xml_attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
-    let pat = format!("{key}=\"");
-    let start = tag.find(&pat)? + pat.len();
-    let end = tag[start..].find('"')? + start;
-    Some(&tag[start..end])
 }
 
 /// Parse the areaDetector `NDAttributesFile` XML schema.
 ///
-/// Recognizes a root `<Attributes>` element containing
-/// `<Attribute name="..." source="..." type="..." description="..." .../>`
-/// children. The `type` attribute selects the [`NDAttrSource`]; C++
-/// `NDAttribute::attrSourceString` defines the canonical uppercase names
-/// `PARAM`, `EPICS_PV`, `FUNCTION`, `CONST` — the match is case-insensitive so
-/// historic lowercase forms still parse.
+/// C `readNDAttributesFile` (asynNDArrayDriver.cpp:389-401) reads the
+/// document with libxml, requires the root element `<Attributes>`, and takes
+/// each of its element children, whatever their name, as one
+/// `<Attribute name="..." source="..." type="..." description="..." .../>`.
+/// Each attribute is pushed onto `out` as it is read: C adds each to its
+/// list before reading the next and returns at the first bad one
+/// (:401-473), so those before it stay loaded.
+/// The `type` attribute selects the [`NDAttrSource`]; C `strcmp`s it against
+/// `NDAttribute::attrSourceString` (`PARAM`, `EPICS_PV`, `FUNCTION`, `CONST`)
+/// and refuses any other spelling (asynNDArrayDriver.cpp:418-473).
 ///
 /// G10: live attributes are built with concrete [`crate::attributes::NDAttributeSource`]
 /// backends:
@@ -93,38 +116,65 @@ fn xml_attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
 ///   see [`NDArrayDriverBase::read_nd_attributes_file`].
 /// - `CONST` → static value carrying the literal `source` string.
 fn parse_attributes_xml(
-    xml: &str,
+    xml: impl AsRef<[u8]>,
     registry: &std::sync::Arc<NDAttributeFunctionRegistry>,
-) -> Result<Vec<NDAttribute>, String> {
-    if !xml.contains("<Attributes>") {
-        return Err("missing <Attributes> root element".into());
-    }
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(open) = rest.find("<Attribute ") {
-        let after = &rest[open + 1..];
-        let close = after
-            .find("/>")
-            .or_else(|| after.find('>'))
-            .ok_or_else(|| "unterminated <Attribute> tag".to_string())?;
-        let tag = &after[..close];
+    out: &mut Vec<NDAttribute>,
+) -> Result<(), String> {
+    let doc = crate::xml::parse(xml.as_ref(), Front::Tree).map_err(|e| e.0)?;
+    let mut depth = 0usize;
+    for token in doc.tokens() {
+        let tag = match token {
+            Token::Open(tag) => tag,
+            Token::Close(_) => {
+                depth -= 1;
+                continue;
+            }
+        };
+        let at = depth;
+        if !tag.self_closing() {
+            depth += 1;
+        }
+        if at == 0 && tag.name() != "Attributes" {
+            return Err("cannot find Attributes element".into());
+        }
+        if at != 1 {
+            continue;
+        }
 
-        let name = xml_attr(tag, "name")
+        // One pass over the props, then the DTD defaults, keeping the first
+        // of each name as `xmlGetProp` does: `name` and `a:name` with `a`
+        // bound both are.
+        let [mut name, mut description, mut source, mut kind] = [None; 4];
+        let [mut dbrtype, mut addr, mut datatype, mut param] = [None; 4];
+        for (key, value) in tag.attrs_and_defaults() {
+            let slot = match key {
+                "name" => &mut name,
+                "description" => &mut description,
+                "source" => &mut source,
+                "type" => &mut kind,
+                "dbrtype" => &mut dbrtype,
+                "addr" => &mut addr,
+                "datatype" => &mut datatype,
+                "param" => &mut param,
+                _ => continue,
+            };
+            slot.get_or_insert(value);
+        }
+        let name = name
             .ok_or_else(|| "Attribute missing name".to_string())?
             .to_string();
-        let description = xml_attr(tag, "description").unwrap_or("").to_string();
-        let source_str =
-            xml_attr(tag, "source").ok_or_else(|| format!("Attribute {name} missing source"))?;
+        let description = description.unwrap_or("").to_string();
+        let source_str = source.ok_or_else(|| format!("Attribute {name} missing source"))?;
         // C++ default attribute type is EPICS_PV.
-        let attr_type = xml_attr(tag, "type").unwrap_or("EPICS_PV");
+        let attr_type = kind.unwrap_or("EPICS_PV");
 
-        let attr = match attr_type.to_ascii_uppercase().as_str() {
+        let attr = match attr_type {
             "EPICS_PV" => {
                 // C parses `dbrtype` here and returns asynError on a name that
                 // is not one of its nine (asynNDArrayDriver.cpp:421-436), so a
                 // typo fails the whole file rather than silently producing an
                 // attribute of the wrong type.
-                let dbrtype = xml_attr(tag, "dbrtype").unwrap_or("DBR_NATIVE");
+                let dbrtype = dbrtype.unwrap_or("DBR_NATIVE");
                 let dbr_type = PvAttrDbrType::from_xml(dbrtype)
                     .ok_or_else(|| format!("Attribute {name} unknown dbrType {dbrtype}"))?;
                 let src = EpicsPvAttributeSource::new(source_str, dbr_type);
@@ -136,16 +186,15 @@ fn parse_attributes_xml(
                 )
             }
             "PARAM" => {
-                // C++ paramAttribute: optional `addr` (default 0).
-                let addr = xml_attr(tag, "addr")
-                    .and_then(|s| s.parse::<i32>().ok())
-                    .unwrap_or(0);
+                // C `addr = strtol(pAddr, NULL, 0)` into an `int`
+                // (asynNDArrayDriver.cpp:449): hex, octal, a numeric prefix.
+                let addr = addr.map_or(0, |s| long_to_int(strtol(s, 0).0));
                 // The `datatype` attr selects the read/publish type, NOT the
                 // param's runtime type (asynNDArrayDriver.cpp:445-446 →
                 // paramAttribute.cpp:80-95). Omitted → C substitutes the
                 // lower-case `"int"`, which matches no upper-case branch and
                 // leaves the attribute un-typed / never-updated.
-                let datatype = xml_attr(tag, "datatype").unwrap_or("int");
+                let datatype = datatype.unwrap_or("int");
                 let src = ParamAttributeSource::new(
                     source_str,
                     addr,
@@ -164,7 +213,7 @@ fn parse_attributes_xml(
             "FUNCTION" => {
                 // C++ functAttribute: `source` is the function name, optional
                 // `param` is the string passed to the function.
-                let func_param = xml_attr(tag, "param").unwrap_or("");
+                let func_param = param.unwrap_or("");
                 let src = FunctionAttributeSource::new(registry.clone(), source_str, func_param);
                 NDAttribute::new_with_source(
                     name,
@@ -187,57 +236,54 @@ fn parse_attributes_xml(
         };
 
         out.push(attr);
-        rest = &after[close..];
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Parse a C printf-style template with two `%s` and one `%d`-like specifier.
 ///
 /// Handles format specifiers like `%s`, `%d`, `%3.3d`, `%04d`, `%06d`, etc.
 /// The C++ original does: `epicsSnprintf(buf, max, template, path, name, number)`.
-fn sprintf_template(template: &str, path: &str, name: &str, number: i32) -> String {
-    let mut result = String::with_capacity(template.len() + path.len() + name.len() + 16);
-    let mut chars = template.chars().peekable();
+fn sprintf_template(template: &[u8], path: &[u8], name: &[u8], number: i32) -> Vec<u8> {
+    let mut result = Vec::with_capacity(template.len() + path.len() + name.len() + 16);
+    let mut bytes = template.iter().copied().peekable();
     let mut string_arg_idx = 0; // 0 = path, 1 = name
 
-    while let Some(ch) = chars.next() {
-        if ch == '%' {
+    while let Some(ch) = bytes.next() {
+        if ch == b'%' {
             // Collect the format specifier
-            let mut spec = String::new();
+            let mut spec = Vec::new();
             // Collect flags, width, precision
-            while let Some(&c) = chars.peek() {
-                if c == 's' || c == 'd' || c == 'i' || c == 'o' || c == 'x' || c == 'X' {
-                    break;
-                }
-                if c == '%' {
+            while let Some(&c) = bytes.peek() {
+                if matches!(c, b's' | b'd' | b'i' | b'o' | b'x' | b'X' | b'%') {
                     break;
                 }
                 spec.push(c);
-                chars.next();
+                bytes.next();
             }
-            match chars.next() {
-                Some('s') => {
+            match bytes.next() {
+                Some(b's') => {
                     let s = if string_arg_idx == 0 { path } else { name };
                     string_arg_idx += 1;
-                    result.push_str(s);
+                    result.extend_from_slice(s);
                 }
-                Some('d') | Some('i') => {
-                    // Parse width and precision from spec like "3.3", "04", "06"
-                    let formatted = format_int_spec(&spec, number);
-                    result.push_str(&formatted);
+                Some(b'd' | b'i') => {
+                    // Parse width and precision from spec like "3.3", "04", "06";
+                    // only its digits are read.
+                    let formatted = format_int_spec(&String::from_utf8_lossy(&spec), number);
+                    result.extend_from_slice(formatted.as_bytes());
                 }
-                Some('%') => {
-                    result.push('%');
+                Some(b'%') => {
+                    result.push(b'%');
                 }
                 Some(c) => {
-                    result.push('%');
-                    result.push_str(&spec);
+                    result.push(b'%');
+                    result.extend_from_slice(&spec);
                     result.push(c);
                 }
                 None => {
-                    result.push('%');
-                    result.push_str(&spec);
+                    result.push(b'%');
+                    result.extend_from_slice(&spec);
                 }
             }
         } else {
@@ -356,17 +402,10 @@ pub(crate) fn write_array_params(
     port_base.set_int32_param(params.epics_ts_sec, 0, array.timestamp.sec as i32)?;
     port_base.set_int32_param(params.epics_ts_nsec, 0, array.timestamp.nsec as i32)?;
 
-    // G6: codec name and compressed size, published from NDArray.codec.
-    match &array.codec {
-        Some(codec) => {
-            port_base.set_string_param(params.codec, 0, codec.name.as_str())?;
-            port_base.set_int32_param(params.compressed_size, 0, codec.compressed_size as i32)?;
-        }
-        None => {
-            port_base.set_string_param(params.codec, 0, String::new())?;
-            port_base.set_int32_param(params.compressed_size, 0, info.total_bytes as i32)?;
-        }
-    }
+    // G6: codec name and compressed size.
+    let codec = array.codec.as_ref().map_or("", |c| c.name.as_str());
+    port_base.set_string_param(params.codec, 0, codec)?;
+    port_base.set_int32_param(params.compressed_size, 0, array.compressed_size() as i32)?;
     Ok(())
 }
 
@@ -666,7 +705,7 @@ pub(crate) fn trace_write_int32(
 /// `NDArrayDriverBase::clear_attributes`, which replaces both together.
 #[cfg(feature = "ioc")]
 #[derive(Default)]
-pub struct CaMonitorSet(Vec<tokio::task::JoinHandle<()>>);
+pub struct CaMonitorSet(Vec<epics_base_rs::runtime::task::TaskHandle<()>>);
 
 #[cfg(feature = "ioc")]
 impl Drop for CaMonitorSet {
@@ -689,19 +728,12 @@ pub struct DriverAttributes {
     /// Registry of named attribute functions for `FUNCTION`-type attributes
     /// (C++ `registryFunctionFind` / `registerNDAttributeFunction`).
     pub functions: std::sync::Arc<NDAttributeFunctionRegistry>,
-    /// CA client and the runtime its monitors live on, installed by the IOC
-    /// that owns this port ([`Self::set_ca_client`]). C++ has no
-    /// equivalent because `PVAttribute` subscribes through the global CA
-    /// context every IOC already has; here the client is a value someone must
-    /// hand over, and without it an `EPICS_PV` attribute has no feeder.
-    #[cfg(feature = "ioc")]
-    ca_feeder: Option<(
-        std::sync::Arc<epics_ca_rs::client::CaClient>,
-        tokio::runtime::Handle,
-    )>,
     /// Monitors feeding the attributes currently loaded.
     #[cfg(feature = "ioc")]
     ca_monitors: CaMonitorSet,
+    /// The `PARAM` sources the last load produced, shared with the step it
+    /// queued to resolve them until the port runs it.
+    param_sources: Arc<Vec<Arc<dyn NDAttributeSource>>>,
 }
 
 impl Default for DriverAttributes {
@@ -716,9 +748,8 @@ impl DriverAttributes {
             list: crate::attributes::NDAttributeList::new(),
             functions: NDAttributeFunctionRegistry::new(),
             #[cfg(feature = "ioc")]
-            ca_feeder: None,
-            #[cfg(feature = "ioc")]
             ca_monitors: CaMonitorSet::default(),
+            param_sources: Arc::default(),
         }
     }
 
@@ -737,6 +768,59 @@ impl DriverAttributes {
         }
     }
 
+    /// Replace the monitor set with one subscription per loaded `EPICS_PV`
+    /// attribute, and return the names left unfed.
+    ///
+    /// The assignment to `ca_monitors` is the finalizer: it drops the previous
+    /// set, and dropping aborts it, so re-reading the attributes file cannot
+    /// leave a monitor writing into a cell nothing reads.
+    #[cfg(feature = "ioc")]
+    fn feed_epics_pv_attributes(&mut self) -> Vec<String> {
+        let mut handles = Vec::new();
+        let mut unfed = Vec::new();
+        for attr in self.list.iter() {
+            let Some(src) = attr.epics_pv_source() else {
+                continue;
+            };
+            match epics_base_rs::server::database::CaClientContext::of_default_service()
+                .and_then(|ctx| crate::attributes::spawn_ca_monitor(&ctx, src))
+            {
+                Some(handle) => handles.push(handle),
+                None => unfed.push(attr.name.clone()),
+            }
+        }
+        self.ca_monitors = CaMonitorSet(handles);
+        unfed
+    }
+
+    /// Without the `ioc` feature there is no CA context to build a feeder
+    /// from, so every `EPICS_PV` attribute is unfed.
+    #[cfg(not(feature = "ioc"))]
+    fn feed_epics_pv_attributes(&mut self) -> Vec<String> {
+        self.list
+            .iter()
+            .filter(|a| matches!(a.source, NDAttrSource::EpicsPV(_)))
+            .map(|a| a.name.clone())
+            .collect()
+    }
+
+    /// Drop the loaded attributes together with the monitors feeding them.
+    ///
+    /// The two are only ever replaced as a pair; separating them is what would
+    /// let a monitor survive the attribute it writes into.
+    fn clear(&mut self) {
+        self.list.clear();
+        match Arc::get_mut(&mut self.param_sources) {
+            Some(sources) => sources.clear(),
+            // A step not yet run holds the sources its own load produced.
+            None => self.param_sources = Arc::default(),
+        }
+        #[cfg(feature = "ioc")]
+        {
+            self.ca_monitors = CaMonitorSet::default();
+        }
+    }
+
     /// Load NDArray attribute definitions from the `ND_ATTRIBUTES_FILE`
     /// parameter, mirroring C++ `asynNDArrayDriver::readNDAttributesFile`.
     ///
@@ -750,10 +834,12 @@ impl DriverAttributes {
     /// every non-OK code is also returned as an `Err`. An empty name leaves
     /// the status alone, as C `:327` does.
     ///
-    /// An `EPICS_PV` attribute is fed from here when the IOC has handed this
-    /// port a CA client through [`Self::set_ca_client`]; each one gets a
-    /// monitor and the status is OK. Without a client there is no feeder, so
-    /// such an attribute evaluates `Undefined` for the life of the IOC and is
+    /// An `EPICS_PV` attribute gets a monitor on the CA context C++
+    /// `PVAttribute` creates (`PVAttribute.cpp:47-51`): that of the database
+    /// an IOC's `dbCaLinkInit` installed as the default service, so names the
+    /// IOC serves resolve in-process and the rest over CA. A file read before
+    /// any `dbCaLinkInit`, or outside an IOC, has no feeder, so such an
+    /// attribute evaluates `Undefined` until the file is read again and is
     /// dropped by every file writer — that case keeps a non-OK code rather
     /// than letting the operator see "Attributes file OK". The rest of the
     /// file is still loaded, because `PARAM`, `FUNCTION` and `CONST`
@@ -772,84 +858,41 @@ impl DriverAttributes {
     /// loaded nothing at
     /// all. `write_octet` discards this `Err`, so the mbbi is the operator's
     /// only signal that the `EPICS_PV` half is dead.
-    /// Install the CA client that feeds `EPICS_PV` attributes, and start
-    /// feeding any that are already loaded.
     ///
-    /// Feeding the current set here rather than only at load time is what
-    /// makes the order the IOC does things in stop mattering: install first
-    /// then load, or load first then install, and either way every `EPICS_PV`
-    /// attribute ends up with a monitor.
-    ///
-    /// `runtime` is the handle the monitor tasks are spawned on; it is named
-    /// explicitly because `NDAttributesFile` writes arrive on an asyn port
-    /// thread with no ambient runtime.
-    #[cfg(feature = "ioc")]
-    pub fn set_ca_client(
-        &mut self,
-        client: std::sync::Arc<epics_ca_rs::client::CaClient>,
-        runtime: tokio::runtime::Handle,
-    ) {
-        self.ca_feeder = Some((client, runtime));
-        self.feed_epics_pv_attributes();
-    }
-
-    /// Replace the monitor set with one subscription per loaded `EPICS_PV`
-    /// attribute, and return the names left unfed.
-    ///
-    /// The assignment to `ca_monitors` is the finalizer: it drops the previous
-    /// set, and dropping aborts it, so re-reading the attributes file cannot
-    /// leave a monitor writing into a cell nothing reads.
-    #[cfg(feature = "ioc")]
-    fn feed_epics_pv_attributes(&mut self) -> Vec<String> {
-        let Some((client, runtime)) = self.ca_feeder.clone() else {
-            return self
-                .list
-                .iter()
-                .filter(|a| matches!(a.source, NDAttrSource::EpicsPV(_)))
-                .map(|a| a.name.clone())
-                .collect();
-        };
-        let handles: Vec<_> = self
-            .list
-            .iter()
-            .filter_map(|a| a.epics_pv_source())
-            .map(|src| crate::attributes::spawn_ca_monitor(&runtime, client.clone(), src))
-            .collect();
-        self.ca_monitors = CaMonitorSet(handles);
-        Vec::new()
-    }
-
-    /// Without the `ioc` feature there is no CA client to build a feeder from,
-    /// so every `EPICS_PV` attribute is unfed.
-    #[cfg(not(feature = "ioc"))]
-    fn feed_epics_pv_attributes(&mut self) -> Vec<String> {
-        self.list
-            .iter()
-            .filter(|a| matches!(a.source, NDAttrSource::EpicsPV(_)))
-            .map(|a| a.name.clone())
-            .collect()
-    }
-
-    /// Drop the loaded attributes together with the monitors feeding them.
-    ///
-    /// The two are only ever replaced as a pair; separating them is what would
-    /// let a monitor survive the attribute it writes into.
-    fn clear(&mut self) {
-        self.list.clear();
-        #[cfg(feature = "ioc")]
-        {
-            self.ca_monitors = CaMonitorSet::default();
-        }
-    }
-
+    /// C `readNDAttributesFile`, from the driver or from the `NDAttributesFile`
+    /// / `NDAttributesMacros` write rule. The base alone cannot reach the
+    /// driver's own `drvUserCreate`, which C's paramAttribute constructor
+    /// calls (paramAttribute.cpp:65), so the PARAM attributes this load
+    /// produced are resolved through it once the driver call in progress
+    /// returns, even if a later load has replaced them by then.
     pub fn read_file(
         &mut self,
         port_base: &mut PortDriverBase,
         params: &NDArrayDriverParams,
     ) -> AsynResult<()> {
+        let loaded = self.load(port_base, params);
+        if !self.param_sources.is_empty() {
+            let sources = Arc::clone(&self.param_sources);
+            port_base.defer_to_driver(move |driver| {
+                let mut req = DrvUserRequest::new(String::new(), 0);
+                for src in sources.iter() {
+                    if let Some(src) = src.as_any().downcast_ref::<ParamAttributeSource>() {
+                        src.resolve(&mut req, driver);
+                    }
+                }
+            });
+        }
+        loaded
+    }
+
+    fn load(
+        &mut self,
+        port_base: &mut PortDriverBase,
+        params: &NDArrayDriverParams,
+    ) -> AsynResult<()> {
         let file_param = port_base
-            .get_string_param(params.attributes_file, 0)
-            .map(octet_text)?;
+            .get_string_param(params.attributes_file, 0)?
+            .to_vec();
 
         // Clear any existing attributes (C++ clears unconditionally first).
         self.clear();
@@ -862,12 +905,22 @@ impl DriverAttributes {
             return Ok(());
         }
 
-        // The parameter is inline XML if it contains the root element.
-        let xml = if file_param.contains("<Attributes>") {
+        // The parameter is inline XML if it contains the root element. A file
+        // name has no '<', which one memchr pass (`contains(&u8)`) rules out.
+        const ROOT: &[u8] = b"<Attributes>";
+        let xml = if file_param.contains(&b'<') && file_param.windows(ROOT.len()).any(|w| w == ROOT)
+        {
             file_param
         } else {
-            match std::fs::read_to_string(&file_param) {
-                Ok(s) => s,
+            // C opens an ifstream and streams its rdbuf (:333-341): only a
+            // failed open is NDAttributesFileNotFound. A directory opens and
+            // reads nothing; a read error keeps the bytes before it.
+            match std::fs::File::open(os_path(&file_param)) {
+                Ok(mut file) => {
+                    let mut bytes = Vec::new();
+                    let _ = std::io::Read::read_to_end(&mut file, &mut bytes);
+                    bytes
+                }
                 Err(_) => {
                     port_base.set_int32_param(
                         params.attributes_status,
@@ -876,7 +929,10 @@ impl DriverAttributes {
                     )?;
                     return Err(asyn_rs::error::AsynError::Status {
                         status: asyn_rs::error::AsynStatus::Error,
-                        message: format!("readNDAttributesFile: cannot open {file_param}"),
+                        message: format!(
+                            "readNDAttributesFile: cannot open {}",
+                            String::from_utf8_lossy(&file_param)
+                        ),
                     });
                 }
             }
@@ -884,20 +940,35 @@ impl DriverAttributes {
 
         let macros = port_base
             .get_string_param(params.attributes_macros, 0)
-            .map(octet_text)
             .unwrap_or_default();
-        let xml = expand_attribute_macros(port_base, xml, &macros);
+        let Some(xml) = expand_attribute_macros(port_base, xml, macros) else {
+            port_base.set_int32_param(params.attributes_status, 0, ATTR_STATUS_MACRO_ERROR)?;
+            return Err(asyn_rs::error::AsynError::Status {
+                status: asyn_rs::error::AsynStatus::Error,
+                message: "readNDAttributesFile: error expanding macros".into(),
+            });
+        };
 
-        match parse_attributes_xml(&xml, &self.functions) {
-            Ok(attrs) => {
-                for attr in attrs {
-                    self.list.add(attr);
-                }
-                let unfed = self.feed_epics_pv_attributes();
-                if unfed.is_empty() {
-                    port_base.set_int32_param(params.attributes_status, 0, ATTR_STATUS_OK)?;
-                    return Ok(());
-                }
+        let mut read = Vec::new();
+        let parsed = parse_attributes_xml(&xml, &self.functions, &mut read);
+        let sources = Arc::make_mut(&mut self.param_sources);
+        for attr in read {
+            if attr.param_source().is_some()
+                && let Some(src) = &attr.source_impl
+            {
+                sources.push(Arc::clone(src));
+            }
+            self.list.add(attr);
+        }
+        // The EPICS_PV attributes kept before a bad one are live in C too: the
+        // PVAttribute constructor connects its channel.
+        let unfed = self.feed_epics_pv_attributes();
+        match parsed {
+            Ok(()) if unfed.is_empty() => {
+                port_base.set_int32_param(params.attributes_status, 0, ATTR_STATUS_OK)?;
+                Ok(())
+            }
+            Ok(()) => {
                 port_base.set_int32_param(
                     params.attributes_status,
                     0,
@@ -906,8 +977,8 @@ impl DriverAttributes {
                 Err(asyn_rs::error::AsynError::Status {
                     status: asyn_rs::error::AsynStatus::Error,
                     message: format!(
-                        "readNDAttributesFile: no CA client to monitor EPICS_PV \
-                         attribute(s) {}; they will evaluate Undefined",
+                        "readNDAttributesFile: no IOC CA context to monitor \
+                         EPICS_PV attribute(s) {}; they will evaluate Undefined",
                         unfed.join(", ")
                     ),
                 })
@@ -948,7 +1019,7 @@ impl DriverAttributes {
             let Some(src) = attr.param_source() else {
                 continue;
             };
-            let Some(index) = port_base.params.find_param(&src.param_name) else {
+            let Some(index) = src.index() else {
                 continue;
             };
             let stored = port_base
@@ -958,7 +1029,7 @@ impl DriverAttributes {
                 .map(std::mem::discriminant);
             let value = match latest_pending(pending, index, src.addr, stored) {
                 Some(value) => read_as(value, src.param_type),
-                None => Self::read_param_value(port_base, src),
+                None => Self::read_param_value(port_base, index, src),
             };
             if let Some(value) = value {
                 src.cell().set(value);
@@ -981,7 +1052,7 @@ impl DriverAttributes {
             let Some(src) = attr.param_source() else {
                 continue;
             };
-            let Some(index) = port_base.params.find_param(&src.param_name) else {
+            let Some(index) = src.index() else {
                 continue;
             };
             let stored = port_base
@@ -991,11 +1062,10 @@ impl DriverAttributes {
                 .map(std::mem::discriminant);
             let value = match latest_pending(pending, index, src.addr, stored) {
                 Some(_) => None,
-                None => Self::read_param_value(port_base, src),
+                None => Self::read_param_value(port_base, index, src),
             };
             match reads.0.get_mut(taken) {
                 Some(read) => {
-                    read.name.clone_from(&src.param_name);
                     read.addr = src.addr;
                     read.param_type = src.param_type;
                     read.index = index;
@@ -1003,7 +1073,6 @@ impl DriverAttributes {
                     read.value = value;
                 }
                 None => reads.0.push(ParamRead {
-                    name: src.param_name.clone(),
                     addr: src.addr,
                     param_type: src.param_type,
                     index,
@@ -1032,7 +1101,7 @@ impl DriverAttributes {
                 continue;
             };
             let Some(read) = reads.0.iter().find(|r| {
-                r.name == src.param_name && r.addr == src.addr && r.param_type == src.param_type
+                src.index() == Some(r.index) && r.addr == src.addr && r.param_type == src.param_type
             }) else {
                 continue;
             };
@@ -1057,15 +1126,15 @@ impl DriverAttributes {
     /// C sets the value whatever the getter's status, so an undefined value
     /// or a mismatched read type publishes the getter's zero-initialized
     /// local (`0` / `""`). Returns `None` (leaving the attribute's cell at its
-    /// prior value) only when the param is unknown or the `datatype` was
-    /// unrecognized (`ParamAttrType::Unknown` — C's `paramAttrTypeUnknown`,
-    /// which never refreshes the attribute).
+    /// prior value) only when the `datatype` was unrecognized
+    /// (`ParamAttrType::Unknown` — C's `paramAttrTypeUnknown`, which never
+    /// refreshes the attribute).
     fn read_param_value(
         port_base: &PortDriverBase,
+        index: usize,
         src: &crate::attributes::ParamAttributeSource,
     ) -> Option<NDAttrValue> {
         use crate::attributes::ParamAttrType;
-        let index = port_base.params.find_param(&src.param_name)?;
         let addr = src.addr;
         match src.param_type {
             ParamAttrType::Int32 => Some(NDAttrValue::Int32(
@@ -1098,7 +1167,6 @@ pub struct ParamReads(Vec<ParamRead>);
 
 #[derive(Debug, Clone)]
 struct ParamRead {
-    name: String,
     addr: i32,
     param_type: crate::attributes::ParamAttrType,
     index: usize,
@@ -1149,30 +1217,53 @@ fn read_as(
 
 /// The macro pass of C++ `readNDAttributesFile` (asynNDArrayDriver.cpp:345-381):
 /// `macParseDefns` on `NDAttributesMacros`, then `macExpandString` over the
-/// whole file against a handle with no environment behind it. Any failure —
-/// an undefined macro included — is traced and the text goes on to the XML
-/// parser unexpanded, as C's `goto done_macros` leaves `buffer` alone.
-fn expand_attribute_macros(port_base: &PortDriverBase, xml: String, macros: &str) -> String {
-    use epics_libcom_rs::runtime::mac_lib::{MacroExpandOptions, expand_macros, macro_defn_pairs};
+/// whole file against a handle with no environment behind it.
+/// `macExpandString` reads `buffer.c_str()`, so only the bytes before the
+/// first NUL are expanded and passed on. `None` where it returns less than
+/// zero, which C turns into NDAttributesMacroError before parsing (:382-384):
+/// for an undefined macro (macCore.c:220), and for an empty file, whose
+/// buffer of ten times its length (asynNDArrayDriver.cpp:361) is below the
+/// capacity of 2 any expansion needs (macCore.c:200).
+fn expand_attribute_macros(
+    port_base: &PortDriverBase,
+    xml: Vec<u8>,
+    macros: &[u8],
+) -> Option<Vec<u8>> {
+    use epics_libcom_rs::runtime::log::errlog_printf;
+    use epics_libcom_rs::runtime::mac_lib::{
+        MacroDefs, MacroExpandOptions, MacroTable, macro_defn_pairs_bytes,
+    };
 
     if macros.is_empty() {
-        return xml;
+        return Some(xml);
     }
     // A name with no `=` is a deletion, which has nothing to delete in a
     // handle created for this one call.
-    let defs: Vec<(String, String)> = macro_defn_pairs(macros)
-        .into_iter()
-        .filter_map(|(name, value)| value.map(|v| (name, v)))
-        .collect();
-    let expansion = expand_macros(&xml, defs, MacroExpandOptions::default());
-    if expansion.errored() {
-        port_base.trace_print(
-            asyn_rs::trace::TraceMask::ERROR,
-            format_args!("asynNDArrayDriver::readNDAttributesFile, error expanding macros\n"),
-        );
-        return xml;
+    let mut defs = MacroDefs::new();
+    for (name, value) in macro_defn_pairs_bytes(macros) {
+        if let Some(value) = value {
+            defs.put(name, value);
+        }
     }
-    expansion.text
+    let c_str = &xml[..xml.iter().position(|&b| b == 0).unwrap_or(xml.len())];
+    let expansion = (!xml.is_empty()).then(|| {
+        let (expansion, notices) =
+            MacroTable::new(defs, MacroExpandOptions::default()).expand_bytes_deferred(c_str);
+        for notice in &notices {
+            errlog_printf(notice);
+        }
+        expansion
+    });
+    match expansion {
+        Some(expansion) if !expansion.errored() => Some(expansion.text),
+        _ => {
+            port_base.trace_print(
+                asyn_rs::trace::TraceMask::ERROR,
+                format_args!("asynNDArrayDriver::readNDAttributesFile, error expanding macros\n"),
+            );
+            None
+        }
+    }
 }
 
 /// C++ `asynNDArrayDriver::checkPath()` on a port's `FilePath`; see
@@ -1181,14 +1272,12 @@ pub(crate) fn check_path(
     port_base: &mut PortDriverBase,
     params: &NDArrayDriverParams,
 ) -> AsynResult<bool> {
-    let mut path = port_base
-        .get_string_param(params.file_path, 0)
-        .map(octet_text)?;
+    let mut path = port_base.get_string_param(params.file_path, 0)?.to_vec();
     if path.is_empty() {
         return Ok(true);
     }
 
-    let exists = check_path_str(&mut path);
+    let exists = check_path_bytes(&mut path);
     port_base.set_string_param(params.file_path, 0, path)?;
     port_base.set_int32_param(params.file_path_exists, 0, exists as i32)?;
     Ok(exists)
@@ -1230,11 +1319,14 @@ pub(crate) fn write_octet_rules(
             let missing = |base: &mut PortDriverBase| matches!(check_path(base, &p), Ok(false));
             if missing(base) {
                 let depth = base.get_int32_param(p.create_dir, 0).unwrap_or(0);
-                let _ = NDArrayDriverBase::create_file_path(&octet_text(text), depth);
+                let _ = NDArrayDriverBase::create_file_path(text, depth);
                 if missing(base) {
                     return Err(asyn_rs::error::AsynError::Status {
                         status: asyn_rs::error::AsynStatus::Error,
-                        message: format!("checkPath: {} does not exist", octet_text(text)),
+                        message: format!(
+                            "checkPath: {} does not exist",
+                            String::from_utf8_lossy(text)
+                        ),
                     });
                 }
             }
@@ -1810,7 +1902,8 @@ impl NDArrayDriverBase {
     /// Matches C++ `asynNDArrayDriver::createFileName` which uses
     /// `epicsSnprintf(fullFileName, maxChars, fileTemplate, filePath, fileName, fileNumber)`.
     /// The template is a C printf format string, e.g., `"%s%s_%3.3d.dat"`.
-    pub fn create_file_name(&mut self) -> AsynResult<String> {
+    /// The name is bytes, as C's `char *fullFileName` is.
+    pub fn create_file_name(&mut self) -> AsynResult<Vec<u8>> {
         // asynNDArrayDriver.cpp:203 — createFileName calls checkPath() before
         // reading any parameter, so FilePath is normalized (trailing separator
         // written back to the parameter) and FilePathExists refreshed on every
@@ -1819,15 +1912,7 @@ impl NDArrayDriverBase {
         // status here, so a missing directory does not abort the name.
         self.check_path()?;
 
-        // An octet parameter is bytes; a file name is text. Decode here, at
-        // the one place these three become a path.
-        let path = octet_text(self.port_base.get_string_param(self.params.file_path, 0)?);
-        let name = octet_text(self.port_base.get_string_param(self.params.file_name, 0)?);
         let number = self.port_base.get_int32_param(self.params.file_number, 0)?;
-        let template = octet_text(
-            self.port_base
-                .get_string_param(self.params.file_template, 0)?,
-        );
         let auto_increment = self
             .port_base
             .get_int32_param(self.params.auto_increment, 0)
@@ -1836,7 +1921,13 @@ impl NDArrayDriverBase {
         // C parity: an empty FILE_TEMPLATE is passed straight to epicsSnprintf,
         // which yields an empty string. Do NOT fabricate a default template.
         // sprintf_template handles the empty case correctly (no specifiers).
-        let full = sprintf_template(&template, &path, &name, number);
+        let full = sprintf_template(
+            self.port_base
+                .get_string_param(self.params.file_template, 0)?,
+            self.port_base.get_string_param(self.params.file_path, 0)?,
+            self.port_base.get_string_param(self.params.file_name, 0)?,
+            number,
+        );
 
         self.port_base
             .set_string_param(self.params.full_file_name, 0, &full)?;
@@ -1881,28 +1972,21 @@ impl NDArrayDriverBase {
     /// to already exist). A `path_depth` of 0 is a no-op; a negative
     /// `path_depth` counts from the end (`num_parts + path_depth`, clamped to a
     /// minimum of 1). `EEXIST` is not an error.
-    pub fn create_file_path(path: &str, path_depth: i32) -> AsynResult<()> {
+    pub fn create_file_path(path: impl AsRef<[u8]>, path_depth: i32) -> AsynResult<()> {
         if path_depth == 0 {
             return Ok(());
         }
 
         // Leading prefix to preserve verbatim: an optional Windows drive
         // designator ("C:") plus any leading path separators.
-        let bytes: Vec<char> = path.chars().collect();
-        let mut i = 0usize;
-        let mut prefix = String::new();
-        if bytes.len() >= 2 && bytes[1] == ':' {
-            prefix.push(bytes[0]);
-            prefix.push(':');
-            i = 2;
-        }
-        while i < bytes.len() && (bytes[i] == '/' || bytes[i] == '\\') {
-            prefix.push(bytes[i]);
+        let bytes = path.as_ref();
+        let is_sep = |b: &u8| matches!(b, b'/' | b'\\');
+        let mut i = if bytes.get(1) == Some(&b':') { 2 } else { 0 };
+        while bytes.get(i).is_some_and(is_sep) {
             i += 1;
         }
-
-        let rest: String = bytes[i..].iter().collect();
-        let parts: Vec<&str> = rest.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+        let (prefix, rest) = bytes.split_at(i);
+        let parts: Vec<&[u8]> = rest.split(is_sep).filter(|p| !p.is_empty()).collect();
         let num_parts = parts.len() as i32;
 
         let mut depth = path_depth;
@@ -1913,17 +1997,17 @@ impl NDArrayDriverBase {
             }
         }
 
-        let mut next_dir = prefix;
+        let mut next_dir = prefix.to_vec();
         for (idx, part) in parts.iter().enumerate() {
-            next_dir.push_str(part);
+            next_dir.extend_from_slice(part);
             if idx as i32 >= depth {
-                match std::fs::create_dir(&next_dir) {
+                match std::fs::create_dir(os_path(&next_dir)) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(e) => return Err(e.into()),
                 }
             }
-            next_dir.push('/');
+            next_dir.push(DELIM);
         }
         Ok(())
     }
@@ -1931,16 +2015,6 @@ impl NDArrayDriverBase {
     /// C++ `asynNDArrayDriver::writeOctet`, for an override to chain to.
     pub fn write_octet(&mut self, user: &AsynUser, data: &[u8]) -> AsynResult<usize> {
         self.port_base.write_octet(user, data)
-    }
-
-    /// See [`DriverAttributes::set_ca_client`].
-    #[cfg(feature = "ioc")]
-    pub fn set_ca_client(
-        &mut self,
-        client: std::sync::Arc<epics_ca_rs::client::CaClient>,
-        runtime: tokio::runtime::Handle,
-    ) {
-        self.owner.attributes.lock().set_ca_client(client, runtime);
     }
 
     /// See [`DriverAttributes::read_file`].
@@ -2824,7 +2898,7 @@ pub(crate) mod tests {
             .unwrap();
 
         let name = drv.create_file_name().unwrap();
-        assert_eq!(name, "");
+        assert_eq!(name, b"");
     }
 
     #[test]
@@ -2857,7 +2931,7 @@ pub(crate) mod tests {
         // Windows), so the joined name carries `\` there — build the expected
         // with MAIN_SEPARATOR like the sibling checkPath tests.
         let sep = std::path::MAIN_SEPARATOR;
-        assert_eq!(name, format!("/tmp{sep}test_042.dat"));
+        assert_eq!(name, format!("/tmp{sep}test_042.dat").as_bytes());
     }
 
     #[test]
@@ -2896,7 +2970,11 @@ pub(crate) mod tests {
 
         let name = drv.create_file_name().unwrap();
         let expected = format!("{}{}img_042.dat", no_sep, std::path::MAIN_SEPARATOR);
-        assert_eq!(name, expected, "createFileName must run checkPath first");
+        assert_eq!(
+            name,
+            expected.as_bytes(),
+            "createFileName must run checkPath first"
+        );
 
         // checkPath also writes the normalized path back to the parameter and
         // refreshes FilePathExists (asynNDArrayDriver.cpp:107-108).
@@ -3136,13 +3214,12 @@ pub(crate) mod tests {
         let mut arr = drv
             .pool
             .alloc(
-                vec![crate::ndarray::NDDimension::new(16)],
+                vec![crate::ndarray::NDDimension::new(9)],
                 crate::ndarray::NDDataType::UInt8,
             )
             .unwrap();
         arr.fill().set_codec(Some(crate::codec::Codec {
             name: crate::codec::CodecName::BSLZ4,
-            compressed_size: 9,
             level: 0,
             shuffle: 0,
             compressor: 0,
@@ -3249,8 +3326,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         let xml = r#"<Attributes>
-            <Attribute name="Gain" type="param" source="GAIN" description="detector gain"/>
-            <Attribute name="Comment" type="const" source="hello"/>
+            <Attribute name="Gain" type="PARAM" source="GAIN" description="detector gain"/>
+            <Attribute name="Comment" type="CONST" source="hello"/>
             <Attribute name="Temp" type="EPICS_PV" source="$(P)Temp"/>
         </Attributes>"#;
         drv.port_base
@@ -3278,6 +3355,223 @@ pub(crate) mod tests {
                 .unwrap(),
             ATTR_STATUS_XML_SYNTAX_ERROR
         );
+    }
+
+    /// C adds each attribute to pAttributeList as it reads it and returns
+    /// asynError at the first bad one (asynNDArrayDriver.cpp:401-406), so the
+    /// attributes before it stay loaded and are attached to every frame.
+    #[test]
+    fn test_read_nd_attributes_file_keeps_the_attributes_before_a_bad_one() {
+        let mut drv = NDArrayDriverBase::new(
+            "RVPART",
+            1,
+            1_000_000,
+            ASYN_CANBLOCK,
+            InterfaceMask::NONE,
+            InterfaceMask::NONE,
+        )
+        .unwrap();
+        let xml = r#"<Attributes>
+            <Attribute name="A" type="CONST" source="x"/>
+            <Attribute type="CONST" source="y"/>
+            <Attribute name="C" type="CONST" source="z"/>
+        </Attributes>"#;
+        let file = drv.params.attributes_file;
+        drv.port_base.set_string_param(file, 0, xml).unwrap();
+        assert!(drv.read_nd_attributes_file().is_err());
+        let names: Vec<String> = drv.attributes().iter().map(|a| a.name.clone()).collect();
+        assert_eq!(names, ["A"]);
+        assert_eq!(
+            drv.port_base
+                .get_int32_param(drv.params.attributes_status, 0)
+                .unwrap(),
+            ATTR_STATUS_XML_SYNTAX_ERROR
+        );
+    }
+
+    /// Every attribute of a file that loads whole; the error of one that
+    /// does not.
+    pub(super) fn parse_all(xml: impl AsRef<[u8]>) -> Result<Vec<NDAttribute>, String> {
+        let mut attrs = Vec::new();
+        parse_attributes_xml(xml, &NDAttributeFunctionRegistry::new(), &mut attrs).map(|()| attrs)
+    }
+
+    fn attribute_names(xml: &str) -> Result<Vec<String>, String> {
+        parse_all(xml).map(|attrs| attrs.into_iter().map(|a| a.name).collect())
+    }
+
+    /// ADCore's own example file, whose root `<Attributes` carries namespace
+    /// attributes.
+    #[test]
+    fn test_parse_attributes_xml_reads_the_adcore_example() {
+        let attrs = parse_all(include_str!("testdata/example_attributes.xml")).unwrap();
+        let names: Vec<&str> = attrs.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "AcquireTime",
+                "ImageCounter",
+                "calc1_val",
+                "calc2_val",
+                "MaxSizeX",
+                "MaxSizeY",
+                "CameraModel",
+                "CameraManufacturer",
+            ]
+        );
+        assert!(matches!(attrs[0].source, NDAttrSource::EpicsPV(_)));
+        assert_eq!(attrs[1].source.source_string(), "ARRAY_COUNTER");
+        assert_eq!(attrs[7].description, "Camera manufacturer");
+    }
+
+    #[test]
+    fn test_parse_attributes_xml_skips_a_commented_out_attribute() {
+        assert_eq!(
+            attribute_names(
+                r#"<Attributes>
+                    <!-- <Attribute name="Dead" type="CONST" source="x"/> -->
+                    <Attribute name="Live" type="CONST" source="y"/>
+                </Attributes>"#
+            )
+            .unwrap(),
+            ["Live"]
+        );
+    }
+
+    /// `type` is its own attribute, not the tail of `dbrtype` or `datatype`.
+    #[test]
+    fn test_parse_attributes_xml_reads_attributes_in_any_order() {
+        let attrs = parse_all(
+            r#"<Attributes>
+                <Attribute name="T" dbrtype="DBR_DOUBLE" type="EPICS_PV" source="pv"/>
+                <Attribute name="G" datatype="INT" type="PARAM" source="GAIN"/>
+            </Attributes>"#,
+        )
+        .unwrap();
+        assert!(matches!(attrs[0].source, NDAttrSource::EpicsPV(_)));
+        assert!(matches!(attrs[1].source, NDAttrSource::Param { .. }));
+    }
+
+    /// Values as libxml hands them over: either quote, entities replaced, a
+    /// `>` inside a value, a line break before the first attribute.
+    #[test]
+    fn test_parse_attributes_xml_reads_values_as_libxml_does() {
+        let attrs = parse_all(
+            "<Attributes>\
+                <Attribute\n name='A' type='CONST' source='a&amp;b' description='x &lt; y'/>\
+                <Attribute name=\"B\" type=\"CONST\" source=\"a>b\"/>\
+            </Attributes>",
+        )
+        .unwrap();
+        assert_eq!(attrs[0].source.source_string(), "a&b");
+        assert_eq!(attrs[0].description, "x < y");
+        assert_eq!(attrs[1].source.source_string(), "a>b");
+    }
+
+    /// C takes every element child of the root, whatever its name, and none
+    /// of their children.
+    #[test]
+    fn test_parse_attributes_xml_takes_only_the_roots_element_children() {
+        assert_eq!(
+            attribute_names(
+                r#"<Attributes>
+                    <Attr name="A" type="CONST" source="x">
+                        <Attribute name="Nested" type="CONST" source="y"/>
+                    </Attr>
+                    <Attribute name="B" type="CONST" source="z"/>
+                </Attributes>"#
+            )
+            .unwrap(),
+            ["A", "B"]
+        );
+    }
+
+    /// `addr` reads as C `strtol(pAddr, NULL, 0)`: hex, octal, leading
+    /// space, a numeric prefix, and nothing numeric as 0.
+    #[test]
+    fn test_parse_attributes_xml_reads_addr_as_strtol_base_0() {
+        let xml: String = ["0x10", "010", " 3", "2nd", "-1", "none"]
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                format!(r#"<Attribute name="A{i}" type="PARAM" source="GAIN" addr="{a}"/>"#)
+            })
+            .collect();
+        let attrs = parse_all(format!("<Attributes>{xml}</Attributes>")).unwrap();
+        let addrs: Vec<i32> = attrs
+            .iter()
+            .map(|a| a.param_source().unwrap().addr)
+            .collect();
+        assert_eq!(addrs, [16, 8, 3, 2, -1, 0]);
+    }
+
+    #[test]
+    fn test_parse_attributes_xml_refuses_a_root_other_than_attributes() {
+        let err = attribute_names(
+            r#"<Config><Attributes>
+                <Attribute name="A" type="CONST" source="x"/>
+            </Attributes></Config>"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot find Attributes element"), "{err}");
+    }
+
+    #[test]
+    fn test_parse_attributes_xml_refuses_a_document_libxml_refuses() {
+        let err = attribute_names(
+            r#"<Attributes><Attribute name="A" type="CONST" source="x"></Attributes>"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("not well-formed"), "{err}");
+    }
+
+    #[test]
+    fn test_parse_attributes_xml_refuses_a_type_in_another_case() {
+        let err = attribute_names(
+            r#"<Attributes><Attribute name="A" type="const" source="x"/></Attributes>"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown attribute type 'const'"), "{err}");
+    }
+
+    /// C hands the whole buffer, NULs too, to `xmlReadMemory`
+    /// (asynNDArrayDriver.cpp:389), whose input ends at the first NUL.
+    #[test]
+    fn test_parse_attributes_xml_reads_a_file_up_to_a_nul_after_the_root() {
+        for tail in ["\n\0", "\n\0junk"] {
+            let xml = format!(
+                "<Attributes><Attribute name=\"A\" type=\"CONST\" source=\"x\"/></Attributes>{tail}"
+            );
+            assert_eq!(attribute_names(&xml).unwrap(), ["A"], "{tail:?}");
+        }
+    }
+
+    /// `xmlGetProp` (asynNDArrayDriver.cpp:402) finds `a:name` by its local
+    /// part once `a` is bound, on the root or on the element itself.
+    #[test]
+    fn test_parse_attributes_xml_reads_a_bound_prefixed_prop_as_xmlgetprop() {
+        for xml in [
+            r#"<Attributes xmlns:a="urn:x"><Attribute a:name="A" type="CONST" source="x"/></Attributes>"#,
+            r#"<Attributes><Attribute xmlns:a="urn:x" a:name="A" type="CONST" source="x"/></Attributes>"#,
+            r#"<a:Attributes xmlns:a="urn:x"><a:Attribute a:name="A" a:type="CONST" source="x"/></a:Attributes>"#,
+        ] {
+            assert_eq!(attribute_names(xml).unwrap(), ["A"], "{xml}");
+        }
+    }
+
+    /// An unbound prefix leaves the QName as the prop's name, and the first
+    /// of two props with one name is the one `xmlGetProp` returns.
+    #[test]
+    fn test_parse_attributes_xml_matches_props_by_tree_name_first_wins() {
+        let err = attribute_names(
+            r#"<Attributes><Attribute a:name="A" type="CONST" source="x"/></Attributes>"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("missing name"), "{err}");
+        let names = attribute_names(
+            r#"<Attributes xmlns:a="urn:x"><Attribute a:name="A" name="B" type="CONST" source="x"/></Attributes>"#,
+        );
+        assert_eq!(names.unwrap(), ["A"]);
     }
 
     fn load_with_macros(xml: &str, macros: &str) -> NDArrayDriverBase {
@@ -3338,11 +3632,20 @@ pub(crate) mod tests {
         );
     }
 
-    /// Boundary: a reference the macro string does not define. C's
-    /// `goto done_macros` parses the unexpanded buffer, so the defined macro
-    /// in the same file is not applied either.
+    /// NDAttributesStatus and the number of attributes loaded.
+    fn macro_outcome(drv: &NDArrayDriverBase) -> (i32, usize) {
+        let status = drv
+            .port_base
+            .get_int32_param(drv.params.attributes_status, 0)
+            .unwrap();
+        (status, drv.attributes().len())
+    }
+
+    /// Boundary: a reference the macro string does not define fails the
+    /// load before parsing, the defined macro's attribute included
+    /// (asynNDArrayDriver.cpp:369-384).
     #[test]
-    fn test_an_undefined_attributes_macro_leaves_the_file_unexpanded() {
+    fn test_an_undefined_attributes_macro_fails_the_load_with_macro_error() {
         let drv = load_with_macros(
             r#"<Attributes>
                 <Attribute name="A" type="CONST" source="$(X)"/>
@@ -3350,27 +3653,53 @@ pub(crate) mod tests {
             </Attributes>"#,
             "X=1",
         );
-        assert_eq!(
-            drv.attributes().get("A").unwrap().source.source_string(),
-            "$(X)"
-        );
-        assert_eq!(
-            drv.attributes().get("B").unwrap().source.source_string(),
-            "$(MISSING)"
-        );
+        assert_eq!(macro_outcome(&drv), (ATTR_STATUS_MACRO_ERROR, 0));
     }
 
-    /// The environment is not behind the handle (C `macCreateHandle(&h, 0)`).
+    /// The environment is not behind the handle (C `macCreateHandle(&h, 0)`),
+    /// so `$(PATH)` is undefined.
     #[test]
     fn test_attributes_macros_do_not_read_the_environment() {
         let drv = load_with_macros(
             r#"<Attributes><Attribute name="A" type="CONST" source="$(PATH)"/></Attributes>"#,
             "X=1",
         );
-        assert_eq!(
-            drv.attributes().get("A").unwrap().source.source_string(),
-            "$(PATH)"
-        );
+        assert_eq!(macro_outcome(&drv), (ATTR_STATUS_MACRO_ERROR, 0));
+    }
+
+    /// Boundary: an empty file. With macros, C's `10*0`-byte expansion buffer
+    /// is below `macExpandString`'s capacity floor (asynNDArrayDriver.cpp:361,
+    /// macCore.c:200) and the load is a macro error; without, the empty text
+    /// fails to parse.
+    #[test]
+    fn test_an_empty_attributes_file_is_a_macro_error_only_with_macros() {
+        let file =
+            std::env::temp_dir().join(format!("ad_core_rs_empty_attrs_{}", std::process::id()));
+        std::fs::write(&file, b"").unwrap();
+        let name = file.to_str().unwrap();
+        let with = load_with_macros(name, "X=1");
+        let without = load_with_macros(name, "");
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(macro_outcome(&with), (ATTR_STATUS_MACRO_ERROR, 0));
+        assert_eq!(macro_outcome(&without), (ATTR_STATUS_XML_SYNTAX_ERROR, 0));
+    }
+
+    /// `macExpandString` reads `buffer.c_str()` (asynNDArrayDriver.cpp:362),
+    /// so a reference after a NUL in the file is never expanded and cannot
+    /// fail the load.
+    #[test]
+    fn test_attributes_macros_stop_at_a_nul_in_the_file() {
+        let file =
+            std::env::temp_dir().join(format!("ad_core_rs_nul_attrs_{}", std::process::id()));
+        std::fs::write(
+            &file,
+            b"<Attributes><Attribute name=\"$(N)\" type=\"CONST\" source=\"x\"/></Attributes>\n\0$(MISSING)",
+        )
+        .unwrap();
+        let drv = load_with_macros(file.to_str().unwrap(), "N=A");
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(macro_outcome(&drv), (ATTR_STATUS_OK, 1));
+        assert!(drv.attributes().get("A").is_some());
     }
 
     #[test]
@@ -3414,7 +3743,7 @@ pub(crate) mod tests {
                 drv.params.attributes_file,
                 0,
                 r#"<Attributes>
-                    <Attribute name="Comment" type="const" source="hello"/>
+                    <Attribute name="Comment" type="CONST" source="hello"/>
                 </Attributes>"#,
             )
             .unwrap();
@@ -3501,8 +3830,112 @@ pub(crate) mod tests {
         // G10: a PARAM attribute loaded from NDAttributesFile XML must
         // re-evaluate from the driver's asyn parameter library on
         // update_attributes(), not stay frozen at its Undefined load value.
-        let mut drv = NDArrayDriverBase::new(
-            "TEST",
+        let (_port, handle) = attributes_port(
+            "RVPARAM",
+            Plain,
+            r#"<Attributes>
+            <Attribute name="Counter" type="PARAM" source="ARRAY_COUNTER" datatype="INT"/>
+            <Attribute name="Maker" type="PARAM" source="MANUFACTURER" datatype="STRING"/>
+        </Attributes>"#,
+        );
+        handle
+            .with_driver_blocking(|d: &mut Plain| {
+                let drv = &mut d.0;
+                // Drive the parameter library, then re-evaluate the attributes.
+                drv.port_base
+                    .set_int32_param(drv.params.array_counter, 0, 17)
+                    .unwrap();
+                drv.port_base
+                    .set_string_param(drv.params.manufacturer, 0, "ACME")
+                    .unwrap();
+                let snap = drv.update_attributes();
+                assert_eq!(snap.get("Counter").unwrap().value, NDAttrValue::Int32(17));
+                assert_eq!(
+                    snap.get("Maker").unwrap().value,
+                    NDAttrValue::String("ACME".into())
+                );
+
+                // A later parameter change is picked up on the next update.
+                drv.port_base
+                    .set_int32_param(drv.params.array_counter, 0, 99)
+                    .unwrap();
+                let snap2 = drv.update_attributes();
+                assert_eq!(snap2.get("Counter").unwrap().value, NDAttrValue::Int32(99));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn test_param_attribute_resolves_its_param_at_load() {
+        // C resolves paramId in the constructor (paramAttribute.cpp:65-72): a
+        // param created after the file is read is never read.
+        let (_port, handle) = attributes_port(
+            "RVLATE",
+            Plain,
+            r#"<Attributes>
+            <Attribute name="Late" type="PARAM" source="LATE" datatype="INT"/>
+        </Attributes>"#,
+        );
+        let value = handle
+            .with_driver_blocking(|d: &mut Plain| {
+                let late =
+                    d.0.port_base
+                        .create_param("LATE", asyn_rs::param::ParamType::Int32)
+                        .unwrap();
+                d.0.port_base.set_int32_param(late, 0, 7).unwrap();
+                d.0.update_attributes().get("Late").unwrap().value.clone()
+            })
+            .unwrap();
+        assert_eq!(value, NDAttrValue::Undefined);
+    }
+
+    /// A port whose drvUserCreate creates the param it is asked for, as
+    /// eigerDetector's EIG_* and ADGenICam's features do.
+    struct OnDemand(NDArrayDriverBase);
+    impl asyn_rs::port::PortDriver for OnDemand {
+        fn base(&self) -> &PortDriverBase {
+            &self.0.port_base
+        }
+        fn base_mut(&mut self) -> &mut PortDriverBase {
+            &mut self.0.port_base
+        }
+        fn drv_user_create(
+            &mut self,
+            req: &asyn_rs::port::DrvUserRequest,
+        ) -> AsynResult<asyn_rs::port::DrvUserInfo> {
+            let b = &mut self.0.port_base;
+            let r = match b.find_param(&req.drv_info) {
+                Some(r) => r,
+                None => b.create_param(&req.drv_info, asyn_rs::param::ParamType::Int32)?,
+            };
+            Ok(asyn_rs::port::DrvUserInfo::from_reason(r))
+        }
+    }
+
+    const DYN_XML: &str = r#"<Attributes>
+            <Attribute name="Dyn" type="PARAM" source="DYN" datatype="INT"/>
+        </Attributes>"#;
+
+    /// A port with no `drvUserCreate` of its own, so the base's answers.
+    struct Plain(NDArrayDriverBase);
+    impl asyn_rs::port::PortDriver for Plain {
+        fn base(&self) -> &PortDriverBase {
+            &self.0.port_base
+        }
+        fn base_mut(&mut self) -> &mut PortDriverBase {
+            &mut self.0.port_base
+        }
+    }
+
+    /// `wrap` of a new base running as `name`, with `xml` written to its
+    /// NDAttributesFile as a record writes it.
+    fn attributes_port<D: asyn_rs::port::PortDriver>(
+        name: &str,
+        wrap: impl FnOnce(NDArrayDriverBase) -> D,
+        xml: &str,
+    ) -> (impl Sized, asyn_rs::port_handle::PortHandle) {
+        let base = NDArrayDriverBase::new(
+            name,
             1,
             1_000_000,
             ASYN_CANBLOCK,
@@ -3510,35 +3943,107 @@ pub(crate) mod tests {
             InterfaceMask::NONE,
         )
         .unwrap();
-        let xml = r#"<Attributes>
-            <Attribute name="Counter" type="PARAM" source="ARRAY_COUNTER" datatype="INT"/>
-            <Attribute name="Maker" type="PARAM" source="MANUFACTURER" datatype="STRING"/>
-        </Attributes>"#;
-        drv.port_base
-            .set_string_param(drv.params.attributes_file, 0, xml)
+        let file = base.params.attributes_file;
+        let claim = asyn_rs::registry::PortRegistry::new().claim(name).unwrap();
+        let (runtime, actor) = asyn_rs::runtime::port::create_port_runtime(
+            &claim,
+            wrap(base),
+            asyn_rs::runtime::RuntimeConfig::default(),
+        )
+        .unwrap();
+        let handle = runtime.port_handle().clone();
+        handle
+            .submit_blocking(
+                asyn_rs::request::RequestOp::OctetWrite {
+                    data: xml.as_bytes().to_vec(),
+                },
+                AsynUser::new(file),
+            )
             .unwrap();
-        drv.read_nd_attributes_file().unwrap();
+        ((claim, runtime, actor), handle)
+    }
 
-        // Drive the parameter library, then re-evaluate the attributes.
-        drv.port_base
-            .set_int32_param(drv.params.array_counter, 0, 17)
+    /// `OnDemand` running as `name`, with a PARAM attribute on "DYN" written
+    /// to its NDAttributesFile as a record writes it.
+    fn on_demand_port(name: &str) -> (impl Sized, asyn_rs::port_handle::PortHandle) {
+        attributes_port(name, OnDemand, DYN_XML)
+    }
+
+    /// C's paramAttribute constructor resolves its source through the port's
+    /// drvUserCreate (paramAttribute.cpp:58-72), which on such a port creates
+    /// "DYN" at load; the record that later asks for "DYN" gets the same
+    /// param, so the attribute reads 7.
+    #[test]
+    fn test_param_attribute_reads_a_param_the_port_creates_on_demand() {
+        use asyn_rs::port::PortDriver;
+        let (_port, handle) = on_demand_port("RVDYN");
+        let value = handle
+            .with_driver_blocking(|d: &mut OnDemand| {
+                let req = asyn_rs::port::DrvUserRequest::new("DYN", 0);
+                let reason = d.drv_user_create(&req).unwrap().reason;
+                d.0.port_base.set_int32_param(reason, 0, 7).unwrap();
+                d.0.update_attributes().get("Dyn").unwrap().value.clone()
+            })
             .unwrap();
-        drv.port_base
-            .set_string_param(drv.params.manufacturer, 0, "ACME")
+        assert_eq!(value, NDAttrValue::Int32(7));
+    }
+
+    /// No record asks for "DYN": the attributes file alone names it. C's
+    /// constructor drvUserCreate creates it at load (paramAttribute.cpp:65),
+    /// so the driver's own update of "DYN" reaches the attribute.
+    #[test]
+    fn test_param_attribute_creates_its_param_through_the_port_at_load() {
+        let (_port, handle) = on_demand_port("RVDYN2");
+        let value = handle
+            .with_driver_blocking(|d: &mut OnDemand| {
+                if let Some(r) = d.0.port_base.find_param("DYN") {
+                    d.0.port_base.set_int32_param(r, 0, 7).unwrap();
+                }
+                d.0.update_attributes().get("Dyn").unwrap().value.clone()
+            })
             .unwrap();
-        let snap = drv.update_attributes();
-        assert_eq!(snap.get("Counter").unwrap().value, NDAttrValue::Int32(17));
-        assert_eq!(
-            snap.get("Maker").unwrap().value,
-            NDAttrValue::String("ACME".into())
+        assert_eq!(value, NDAttrValue::Int32(7));
+    }
+
+    /// The file is loaded while the driver is built, before it has an actor,
+    /// on a port that starts connected, so no registration connect runs
+    /// first. C's constructor drvUserCreate ran inside that load, so the
+    /// port's first request already reads the attribute.
+    #[test]
+    fn test_param_attribute_loaded_before_the_actor_resolves_by_the_first_request() {
+        let mut drv = OnDemand(
+            NDArrayDriverBase::new(
+                "RVDYN3",
+                1,
+                1_000_000,
+                ASYN_CANBLOCK,
+                InterfaceMask::NONE,
+                InterfaceMask::NONE,
+            )
+            .unwrap(),
         );
-
-        // A later parameter change is picked up on the next update.
-        drv.port_base
-            .set_int32_param(drv.params.array_counter, 0, 99)
+        drv.0.port_base.init_connected(true);
+        let file = AsynUser::new(drv.0.params.attributes_file);
+        drv.0.write_octet(&file, DYN_XML.as_bytes()).unwrap();
+        let claim = asyn_rs::registry::PortRegistry::new()
+            .claim("RVDYN3")
             .unwrap();
-        let snap2 = drv.update_attributes();
-        assert_eq!(snap2.get("Counter").unwrap().value, NDAttrValue::Int32(99));
+        let (runtime, _actor) = asyn_rs::runtime::port::create_port_runtime(
+            &claim,
+            drv,
+            asyn_rs::runtime::RuntimeConfig::default(),
+        )
+        .unwrap();
+        let value = runtime
+            .port_handle()
+            .with_driver_blocking(|d: &mut OnDemand| {
+                if let Some(r) = d.0.port_base.find_param("DYN") {
+                    d.0.port_base.set_int32_param(r, 0, 7).unwrap();
+                }
+                d.0.update_attributes().get("Dyn").unwrap().value.clone()
+            })
+            .unwrap();
+        assert_eq!(value, NDAttrValue::Int32(7));
     }
 
     #[test]
@@ -3551,28 +4056,28 @@ pub(crate) mod tests {
         // the attribute, so it stays NDAttrUndefined. (The port previously
         // derived the type from the param's runtime type and published an
         // Int32 value.)
-        let mut drv = NDArrayDriverBase::new(
-            "TEST",
-            1,
-            1_000_000,
-            ASYN_CANBLOCK,
-            InterfaceMask::NONE,
-            InterfaceMask::NONE,
-        )
-        .unwrap();
-        let xml = r#"<Attributes>
+        let (_port, handle) = attributes_port(
+            "RVNOTYPE",
+            Plain,
+            r#"<Attributes>
             <Attribute name="Counter" type="PARAM" source="ARRAY_COUNTER"/>
-        </Attributes>"#;
-        drv.port_base
-            .set_string_param(drv.params.attributes_file, 0, xml)
+        </Attributes>"#,
+        );
+        let value = handle
+            .with_driver_blocking(|d: &mut Plain| {
+                let drv = &mut d.0;
+                drv.port_base
+                    .set_int32_param(drv.params.array_counter, 0, 17)
+                    .unwrap();
+                drv.update_attributes()
+                    .get("Counter")
+                    .unwrap()
+                    .value
+                    .clone()
+            })
             .unwrap();
-        drv.read_nd_attributes_file().unwrap();
-        drv.port_base
-            .set_int32_param(drv.params.array_counter, 0, 17)
-            .unwrap();
-        let snap = drv.update_attributes();
         assert_eq!(
-            snap.get("Counter").unwrap().value,
+            value,
             NDAttrValue::Undefined,
             "an omitted datatype must leave the PARAM attribute Undefined"
         );
@@ -3586,27 +4091,23 @@ pub(crate) mod tests {
         // an Int32 param — so the attribute is not refreshed (stays Undefined)
         // rather than coercing the Int32 into a Float64. With the matching
         // datatype="INT" the same param publishes Int32(value).
-        let mut drv = NDArrayDriverBase::new(
-            "TEST",
-            1,
-            1_000_000,
-            ASYN_CANBLOCK,
-            InterfaceMask::NONE,
-            InterfaceMask::NONE,
-        )
-        .unwrap();
-        let xml = r#"<Attributes>
+        let (_port, handle) = attributes_port(
+            "RVREADTYPE",
+            Plain,
+            r#"<Attributes>
             <Attribute name="AsDouble" type="PARAM" source="ARRAY_COUNTER" datatype="DOUBLE"/>
             <Attribute name="AsInt" type="PARAM" source="ARRAY_COUNTER" datatype="INT"/>
-        </Attributes>"#;
-        drv.port_base
-            .set_string_param(drv.params.attributes_file, 0, xml)
+        </Attributes>"#,
+        );
+        let snap = handle
+            .with_driver_blocking(|d: &mut Plain| {
+                let drv = &mut d.0;
+                drv.port_base
+                    .set_int32_param(drv.params.array_counter, 0, 42)
+                    .unwrap();
+                drv.update_attributes()
+            })
             .unwrap();
-        drv.read_nd_attributes_file().unwrap();
-        drv.port_base
-            .set_int32_param(drv.params.array_counter, 0, 42)
-            .unwrap();
-        let snap = drv.update_attributes();
         assert_eq!(
             snap.get("AsDouble").unwrap().value,
             NDAttrValue::Float64(0.0),
@@ -3920,5 +4421,167 @@ pub(crate) mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    /// A fresh temp dir whose filesystem holds a name that is not UTF-8, or
+    /// `None` on macOS, where APFS refuses one with EILSEQ and a byte-path
+    /// test has nothing to check. Any other refusal, and any refusal off
+    /// macOS, fails the test, so Linux never skips.
+    #[cfg(unix)]
+    fn non_utf8_temp_dir(tag: &str) -> Option<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        let base = std::env::temp_dir().join(format!(
+            "ad_core_rs_{tag}_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let probe = base.join(std::ffi::OsStr::from_bytes(b"probe\xff"));
+        match std::fs::create_dir(&probe) {
+            Ok(()) => {
+                std::fs::remove_dir(&probe).unwrap();
+                Some(base)
+            }
+            Err(e) if cfg!(target_os = "macos") && e.raw_os_error() == Some(libc::EILSEQ) => {
+                epics_libcom_rs::stderr_println!(
+                    "skipped: {} refuses a non-UTF-8 name: {e}",
+                    base.display()
+                );
+                std::fs::remove_dir(&base).unwrap();
+                None
+            }
+            Err(e) => panic!("{}: {e}", probe.display()),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_file_path_and_file_name_keep_non_utf8_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut drv = NDArrayDriverBase::new(
+            "TEST",
+            1,
+            1_000_000,
+            ASYN_CANBLOCK,
+            InterfaceMask::NONE,
+            InterfaceMask::NONE,
+        )
+        .unwrap();
+        let Some(base) = non_utf8_temp_dir("raw_path") else {
+            return;
+        };
+        let mut path = base.as_os_str().as_bytes().to_vec();
+        path.extend_from_slice(b"/d\xe9/");
+        drv.port_base
+            .set_int32_param(drv.params.create_dir, 0, 1)
+            .unwrap();
+        drv.port_base
+            .set_string_param(drv.params.file_name, 0, b"f\xe9")
+            .unwrap();
+        drv.port_base
+            .set_string_param(drv.params.file_template, 0, "%s%s")
+            .unwrap();
+        drv.write_octet(&AsynUser::new(drv.params.file_path), &path)
+            .unwrap();
+        assert!(base.join(std::ffi::OsStr::from_bytes(b"d\xe9")).is_dir());
+        assert_eq!(
+            drv.port_base
+                .get_string_param(drv.params.file_path, 0)
+                .unwrap(),
+            path.as_slice()
+        );
+        drv.create_file_name().unwrap();
+        assert_eq!(
+            drv.port_base
+                .get_string_param(drv.params.full_file_name, 0)
+                .unwrap(),
+            [path.as_slice(), b"f\xe9"].concat().as_slice()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_read_nd_attributes_file_opens_a_non_utf8_name() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut drv = NDArrayDriverBase::new(
+            "TEST",
+            1,
+            1_000_000,
+            ASYN_CANBLOCK,
+            InterfaceMask::NONE,
+            InterfaceMask::NONE,
+        )
+        .unwrap();
+        let Some(base) = non_utf8_temp_dir("raw_attrs") else {
+            return;
+        };
+        let file = base.join(std::ffi::OsStr::from_bytes(b"a\xe9.xml"));
+        std::fs::write(
+            &file,
+            r#"<Attributes><Attribute name="A" type="CONST" source="x"/></Attributes>"#,
+        )
+        .unwrap();
+        drv.port_base
+            .set_string_param(drv.params.attributes_file, 0, file.as_os_str().as_bytes())
+            .unwrap();
+        drv.read_nd_attributes_file().unwrap();
+        assert!(drv.attributes().get("A").is_some());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_read_nd_attributes_file_expands_non_utf8_macro_bytes() {
+        let mut drv = NDArrayDriverBase::new(
+            "TEST",
+            1,
+            1_000_000,
+            ASYN_CANBLOCK,
+            InterfaceMask::NONE,
+            InterfaceMask::NONE,
+        )
+        .unwrap();
+        drv.port_base
+            .set_string_param(drv.params.attributes_macros, 0, b"V=\xe9")
+            .unwrap();
+        drv.port_base
+            .set_string_param(
+                drv.params.attributes_file,
+                0,
+                r#"<?xml version="1.0" encoding="ISO-8859-1"?><Attributes><Attribute name="A" type="CONST" source="$(V)"/></Attributes>"#,
+            )
+            .unwrap();
+        drv.read_nd_attributes_file().unwrap();
+        assert_eq!(
+            drv.attributes().get("A").unwrap().value,
+            NDAttrValue::String("\u{e9}".into())
+        );
+    }
+}
+
+#[cfg(test)]
+mod review_c3 {
+    // C: the defaulted xmlns:p binds p on each <Attribute>, so xmlGetProp
+    // (asynNDArrayDriver.cpp:402) reads p:name as name. Base's xml_attr read
+    // it too.
+    #[test]
+    fn review_parse_attributes_xml_reads_a_dtd_bound_prefix_as_xmlgetprop() {
+        let xml = r#"<!DOCTYPE Attributes [<!ATTLIST Attribute xmlns:p CDATA "u">]>
+<Attributes><Attribute p:name="A" type="CONST" source="1"/></Attributes>"#;
+        let attrs = super::tests::parse_all(xml).unwrap();
+        assert_eq!(attrs[0].name, "A");
+    }
+
+    // xmlGetProp falls back to the DTD default (xmlHasProp ->
+    // xmlGetDtdAttrDesc), so C reads source="1" from the ATTLIST.
+    #[test]
+    fn review_r2_parse_attributes_xml_reads_a_dtd_default_value_as_xmlgetprop() {
+        let xml = r#"<!DOCTYPE Attributes [<!ATTLIST Attribute source CDATA "1">]>
+<Attributes><Attribute name="A" type="CONST"/></Attributes>"#;
+        let attrs = super::tests::parse_all(xml).unwrap();
+        assert_eq!(attrs[0].name, "A");
+        assert_eq!(attrs[0].source.source_string(), "1");
     }
 }

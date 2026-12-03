@@ -217,6 +217,9 @@ fn forget(sink: &mut ErrlogCapture) {
 /// newline exactly as `"%s.SNAM is empty\n"` renders it.
 #[epics_macros_rs::epics_test]
 async fn emptying_a_running_subs_snam_says_why_it_parked() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = build().await;
     forget(&mut sink);
@@ -236,6 +239,9 @@ async fn emptying_a_running_subs_snam_says_why_it_parked() {
 /// one.
 #[epics_macros_rs::epics_test]
 async fn re_emptying_an_already_parked_sub_says_it_again() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = build().await;
     forget(&mut sink);
@@ -249,6 +255,9 @@ async fn re_emptying_an_already_parked_sub_says_it_again() {
 /// to `registryFunctionFind` (`subRecord.c:188`).
 #[epics_macros_rs::epics_test]
 async fn naming_a_parked_sub_says_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = build().await;
     forget(&mut sink);
@@ -267,6 +276,9 @@ async fn naming_a_parked_sub_says_nothing() {
 /// park — so the line must be the parking record's, not every SNAM's.
 #[epics_macros_rs::epics_test]
 async fn emptying_an_asubs_snam_says_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = IocBuilder::new()
         .register_subroutine("bump", step(1.0))

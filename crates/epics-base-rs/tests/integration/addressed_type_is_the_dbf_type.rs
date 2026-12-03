@@ -53,6 +53,9 @@ fn idle(sseq: &'static str) -> impl Fn(&PvDatabase) -> bool {
 
 #[epics_macros_rs::epics_test]
 async fn sseq_reports_the_dbr_type_its_links_deliver() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc("record(ai, \"X\") {}\n\
          record(waveform, \"W\") { field(FTVL, \"LONG\") field(NELM, \"8\") }\n\
          record(lso, \"L\") { field(SIZV, \"80\") }\n\
@@ -95,6 +98,9 @@ async fn sseq_reports_the_dbr_type_its_links_deliver() {
 /// the target refuses nothing and no `LINK` alarm is raised.
 #[epics_macros_rs::epics_test]
 async fn sseq_puts_nothing_to_a_noaccess_target() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc("record(ai, \"X\") {}\n\
          record(sseq, \"SQ\") { field(DO1, \"5\") field(LNK1, \"X.BKPT\") }\n")
     .await;
@@ -107,6 +113,9 @@ async fn sseq_puts_nothing_to_a_noaccess_target() {
 /// `DO1` keeps its value and the step's put carries it.
 #[epics_macros_rs::epics_test]
 async fn sseq_reads_nothing_from_a_noaccess_source() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc("record(ai, \"X\") {}\n\
          record(ao, \"T\") {}\n\
          record(sseq, \"SQ\") { field(DO1, \"5\") field(DOL1, \"X.TIME\") field(LNK1, \"T.VAL\") }\n")
@@ -122,6 +131,9 @@ async fn sseq_reads_nothing_from_a_noaccess_source() {
 /// so a state named later retypes neither `DT1`/`LT1` nor the step's read.
 #[epics_macros_rs::epics_test]
 async fn sseq_link_keeps_the_type_its_channel_opened_with() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc("record(mbbo, \"M\") {}\n\
          record(mbbo, \"MP\") {}\n\
          record(sseq, \"SQ\") { field(DO1, \"0\") field(DOL1, \"M.VAL\") field(LNK1, \"MP.VAL\") }\n")
@@ -162,6 +174,9 @@ async fn sseq_link_keeps_the_type_its_channel_opened_with() {
 /// `cvt_dbaddr` has run, so scalcout puts `OSV` there, not `OVAL`.
 #[epics_macros_rs::epics_test]
 async fn scalcout_puts_its_string_to_a_string_typed_waveform() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc("record(waveform, \"W\") { field(FTVL, \"STRING\") field(NELM, \"2\") }\n\
          record(scalcout, \"S\") { field(AA, \"hello\") field(CALC, \"AA\") field(OUT, \"W.VAL\") }\n")
     .await;
@@ -177,6 +192,9 @@ async fn scalcout_puts_its_string_to_a_string_typed_waveform() {
 
 #[epics_macros_rs::epics_test]
 async fn name_to_dbaddr_gives_the_dbf_type_of_every_field_class() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::types::DbfCode;
     let db = ioc("record(ai, \"X\") {}\n\
          record(waveform, \"W\") { field(FTVL, \"LONG\") field(NELM, \"8\") }\n\

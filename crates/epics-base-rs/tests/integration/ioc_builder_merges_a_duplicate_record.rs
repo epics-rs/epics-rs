@@ -9,7 +9,6 @@
 #![cfg(unix)]
 
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
 
 use epics_base_rs::server::ioc_builder::IocBuilder;
 
@@ -24,26 +23,17 @@ record(ai, \"D1\") {
 ";
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_same_type_duplicate_adds_and_overrides_fields() {
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: fd 2 is process-global, which is why this test is `serial`.
-    let saved_err = unsafe {
-        let saved = libc::dup(2);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let err_sink = own_process::FdCapture::new(2);
     let built = IocBuilder::new()
         .db_string(DUP_DB, &HashMap::new())
         .expect("dup.db parses")
         .build()
         .await;
-    // SAFETY: restoring what this test replaced.
-    unsafe {
-        libc::dup2(saved_err, 2);
-        libc::close(saved_err);
-    }
-    let err = std::fs::read_to_string(err_sink.path()).expect("stderr capture");
+    let err = err_sink.finish();
     assert_eq!(err, "", "softIoc prints nothing for a same-type duplicate");
     let (db, _) = built.expect("the duplicate merges");
     let rec = db.get_record("D1").expect("D1 loads");
@@ -58,8 +48,10 @@ async fn a_same_type_duplicate_adds_and_overrides_fields() {
 /// this file prints these lines, then reads `DUP.EGU` "mm", `DUP.DESC`
 /// "first", `DUP.SCAN` "Passive" and lists AFTER.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn another_types_duplicate_merges_into_the_existing_record() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("a.db");
     std::fs::write(
@@ -70,27 +62,14 @@ async fn another_types_duplicate_merges_into_the_existing_record() {
     )
     .expect("write a.db");
     let path = path.display().to_string();
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: fd 2 is process-global, which is why this test is `serial`.
-    let saved_err = unsafe {
-        let saved = libc::dup(2);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    let err_sink = own_process::FdCapture::new(2);
     let built = IocBuilder::new()
         .boot_past_failed_loads()
         .db_file(&path, &HashMap::new())
         .expect("a.db is found")
         .build()
         .await;
-    // SAFETY: restoring what this test replaced.
-    unsafe {
-        libc::dup2(saved_err, 2);
-        libc::close(saved_err);
-    }
-    let err = std::fs::read_to_string(err_sink.path())
-        .expect("stderr capture")
-        .replace("\x1b[31;1mERROR\x1b[0m", "ERROR");
+    let err = err_sink.finish().replace("\x1b[31;1mERROR\x1b[0m", "ERROR");
     let line2 =
         " 2 | record(ai, \"DUP\") { field(EGU, \"mm\") field(SCAN, \"Bogus\") field(INP, \"x\") }";
     assert_eq!(

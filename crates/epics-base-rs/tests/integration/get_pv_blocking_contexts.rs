@@ -13,6 +13,8 @@
 //! simply return the value. The three cases are kept as BOUNDARIES: if a future
 //! change re-introduces a blocking bridge, the current-thread case fails again.
 
+#![allow(clippy::disallowed_methods, reason = "tests may catch_unwind")]
+
 use std::time::Duration;
 
 use epics_base_rs::server::database::PvDatabase;
@@ -32,7 +34,7 @@ fn with_watchdog<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + '
         .expect("spawn");
     match rx.recv_timeout(WATCHDOG) {
         Ok(Ok(value)) => value,
-        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Ok(Err(panic)) => epics_base_rs::runtime::background::facility::resume(panic),
         Err(_) => panic!("{what} hung (no result within {WATCHDOG:?})"),
     }
 }

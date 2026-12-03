@@ -16,7 +16,6 @@ use epics_ca_rs::EpicsValue;
 use epics_ca_rs::client::{CaChannel, CaClient, MonitorHandle};
 use epics_ca_rs::protocol::{CA_PROTO_CREATE_CHAN, CA_PROTO_EVENT_ADD, CaHeader};
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const N_AO: usize = 20;
@@ -214,8 +213,10 @@ async fn next_frame(sock: &mut tokio::net::TcpStream, acc: &mut Vec<u8>) -> (CaH
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial(epics_env)]
 async fn a_monitored_scan_cycle_allocates_nothing_on_its_scan_thread() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let scan = named::open(&SCAN);
     let server = CaServer::builder()
         .port(0)
@@ -229,12 +230,11 @@ async fn a_monitored_scan_cycle_allocates_nothing_on_its_scan_thread() {
     let db = server.database().clone();
     let _h = tokio::spawn(async move { server.run().await });
     let _scan = epics_base_rs::server::scan::ScanOwner::start(db.clone());
-    // SAFETY: every test touching the process-wide CA env is
-    // `#[serial(epics_env)]`; set before `CaClient::new()`.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
     db.put_pv("WF", EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into()))
         .await

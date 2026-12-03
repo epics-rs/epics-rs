@@ -394,10 +394,12 @@ async fn wait_for_cancel(flag: Arc<std::sync::atomic::AtomicBool>) {
 mod tests {
     use super::*;
 
+    const DONE_WAIT: Duration = Duration::from_secs(10);
+
     #[epics_macros_rs::epics_test]
     async fn wait_returns_value() {
         let mut op = PvaOperation::spawn(&crate::test_reactor(), async { Ok::<i32, _>(42) });
-        let v = op.wait(Some(Duration::from_secs(1))).await.unwrap();
+        let v = op.wait(Some(DONE_WAIT)).await.unwrap();
         assert_eq!(v, 42);
         assert!(op.is_done());
     }
@@ -414,16 +416,16 @@ mod tests {
 
     #[epics_macros_rs::epics_test]
     async fn interrupt_wakes_waiter_op_continues() {
-        let mut op = PvaOperation::<i32>::spawn(&crate::test_reactor(), async {
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(200)).await;
+        let (release, gate) = oneshot::channel::<()>();
+        let mut op = PvaOperation::<i32>::spawn(&crate::test_reactor(), async move {
+            let _ = gate.await;
             Ok(7)
         });
         let interrupter = op.interrupt.clone();
-        crate::test_reactor().spawn(async move {
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
-            interrupter.notify_waiters();
-        });
-        let r = op.wait(Some(Duration::from_secs(5))).await;
+        let (r, ()) = futures_util::future::join(op.wait(Some(DONE_WAIT)), async move {
+            interrupter.notify_waiters()
+        })
+        .await;
         // interrupt is its own variant, not Timeout.
         assert!(matches!(r, Err(PvaError::Interrupted)));
         assert!(
@@ -432,7 +434,8 @@ mod tests {
         );
         // interrupt does NOT consume the result. The op
         // completes and a second wait still collects its value.
-        let v = op.wait(Some(Duration::from_secs(1))).await.unwrap();
+        release.send(()).unwrap();
+        let v = op.wait(Some(DONE_WAIT)).await.unwrap();
         assert_eq!(v, 7);
         assert!(op.is_done());
     }
@@ -452,16 +455,16 @@ mod tests {
         assert!(!matches!(deadline, Err(PvaError::Interrupted)));
 
         // Interrupt path: woken before completion.
-        let mut op = PvaOperation::<i32>::spawn(&crate::test_reactor(), async {
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(200)).await;
+        let (_release, gate) = oneshot::channel::<()>();
+        let mut op = PvaOperation::<i32>::spawn(&crate::test_reactor(), async move {
+            let _ = gate.await;
             Ok(1)
         });
         let interrupter = op.interrupt.clone();
-        crate::test_reactor().spawn(async move {
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
-            interrupter.notify_waiters();
-        });
-        let interrupted = op.wait(Some(Duration::from_secs(5))).await;
+        let (interrupted, ()) = futures_util::future::join(op.wait(Some(DONE_WAIT)), async move {
+            interrupter.notify_waiters()
+        })
+        .await;
         assert!(matches!(interrupted, Err(PvaError::Interrupted)));
         assert!(!matches!(interrupted, Err(PvaError::Timeout)));
     }
@@ -493,7 +496,7 @@ mod tests {
     #[epics_macros_rs::epics_test]
     async fn cancel_after_completion_reports_not_active() {
         let mut op = PvaOperation::spawn(&crate::test_reactor(), async { Ok::<i32, _>(11) });
-        assert_eq!(op.wait(Some(Duration::from_secs(1))).await.unwrap(), 11);
+        assert_eq!(op.wait(Some(DONE_WAIT)).await.unwrap(), 11);
         // Already completed → not active.
         assert!(
             !op.cancel().await,
@@ -677,26 +680,17 @@ mod tests {
     /// scheduled off — assert the abort actually happens.
     #[epics_macros_rs::epics_test]
     async fn drop_aborts_in_flight_op() {
-        use std::sync::Arc as StdArc;
-        let held = StdArc::new(());
-        let inner = held.clone();
+        let (held, released) = oneshot::channel::<()>();
         let op = PvaOperation::<()>::spawn(&crate::test_reactor(), async move {
-            let _inner = inner;
+            let _held = held;
             epics_base_rs::runtime::task::sleep(Duration::from_secs(60)).await;
             Ok(())
         });
-        assert_eq!(StdArc::strong_count(&held), 2);
         drop(op);
-        // Give the runtime a moment to process the abort + drop the future.
-        for _ in 0..100 {
-            if StdArc::strong_count(&held) == 1 {
-                break;
-            }
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
-        }
-        assert_eq!(
-            StdArc::strong_count(&held),
-            1,
+        assert!(
+            epics_base_rs::runtime::task::timeout(DONE_WAIT, released)
+                .await
+                .is_ok(),
             "dropping the handle must abort the task and release its resources"
         );
     }
@@ -706,13 +700,15 @@ mod tests {
     /// `wait` (pvxs `Operation::wait` is retriable after a timeout).
     #[epics_macros_rs::epics_test]
     async fn timeout_then_wait_again_recovers_result() {
-        let mut op = PvaOperation::<i32>::spawn(&crate::test_reactor(), async {
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(120)).await;
+        let (release, gate) = oneshot::channel::<()>();
+        let mut op = PvaOperation::<i32>::spawn(&crate::test_reactor(), async move {
+            let _ = gate.await;
             Ok(99)
         });
         // First wait deadline expires before the op completes.
         let r1 = op.wait(Some(Duration::from_millis(30))).await;
         assert!(matches!(r1, Err(PvaError::Timeout)), "first wait times out");
+        release.send(()).unwrap();
         // Second wait (no deadline) collects the eventual result.
         let v = op.wait(None).await.unwrap();
         assert_eq!(v, 99, "result survives the earlier timeout");
@@ -722,8 +718,9 @@ mod tests {
     /// result; only actual completion does.
     #[epics_macros_rs::epics_test]
     async fn repeated_timeouts_do_not_consume() {
-        let mut op = PvaOperation::<i32>::spawn(&crate::test_reactor(), async {
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
+        let (release, gate) = oneshot::channel::<()>();
+        let mut op = PvaOperation::<i32>::spawn(&crate::test_reactor(), async move {
+            let _ = gate.await;
             Ok(5)
         });
         for _ in 0..3 {
@@ -732,7 +729,8 @@ mod tests {
                 Err(PvaError::Timeout)
             ));
         }
-        let v = op.wait(Some(Duration::from_secs(1))).await.unwrap();
+        release.send(()).unwrap();
+        let v = op.wait(Some(DONE_WAIT)).await.unwrap();
         assert_eq!(v, 5);
     }
 
@@ -782,7 +780,7 @@ mod tests {
     #[epics_macros_rs::epics_test]
     async fn second_wait_after_success_is_already_consumed() {
         let mut op = PvaOperation::spawn(&crate::test_reactor(), async { Ok::<i32, _>(1) });
-        assert_eq!(op.wait(Some(Duration::from_secs(1))).await.unwrap(), 1);
+        assert_eq!(op.wait(Some(DONE_WAIT)).await.unwrap(), 1);
         let r2 = op.wait(Some(Duration::from_secs(1))).await;
         assert!(
             matches!(r2, Err(PvaError::Protocol(ref m)) if m.contains("already consumed")),

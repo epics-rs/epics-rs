@@ -923,6 +923,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_thread_count_does_not_grow_with_the_client_count() {
+        // `/proc/self/task` counts every test's threads.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         const CLIENTS: usize = 8;
         fn threads() -> usize {
             std::fs::read_dir("/proc/self/task")

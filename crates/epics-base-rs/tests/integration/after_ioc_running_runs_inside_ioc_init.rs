@@ -38,12 +38,12 @@ fn probe(into: Arc<Mutex<Vec<String>>>) -> CommandDef {
 
 #[epics_macros_rs::epics_test]
 async fn queued_lines_run_inside_ioc_init_on_the_one_main_thread() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // The runner's prompt reads this process's stdin; give it an EOF.
     let null = std::fs::File::open("/dev/null").unwrap();
-    assert_eq!(
-        unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&null), 0) },
-        0
-    );
+    let _stdin = own_process::FdRedirect::new(0, &null);
 
     let seen = Arc::new(Mutex::new(Vec::new()));
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));

@@ -96,6 +96,9 @@ fn st_cmd(name: &str, lines: &[&str]) -> String {
 /// propagates its result.
 #[epics_macros_rs::epics_test]
 async fn a_script_line_after_ioc_init_reaches_the_running_server() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let bound = Arc::new(Bound::default());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let runner_bound = bound.clone();
@@ -154,6 +157,9 @@ async fn a_script_line_after_ioc_init_reaches_the_running_server() {
 /// through the runner arm onto the signal arms.
 #[epics_macros_rs::epics_test]
 async fn the_signal_arms_are_not_polled_without_a_reactor() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let outcome = IocApplication::new()
         .port(0)
         .startup_script(&st_cmd(

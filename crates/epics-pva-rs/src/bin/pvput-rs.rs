@@ -308,7 +308,7 @@ mod tests {
         let args = Args::parse_from(["pvput-rs", "-w", "2.5", "PV", "42"]);
         assert_eq!(
             epics_pva_rs::cli::wait_timeout_duration(args.timeout),
-            std::time::Duration::from_secs_f64(2.5)
+            std::time::Duration::from_millis(2500)
         );
     }
 

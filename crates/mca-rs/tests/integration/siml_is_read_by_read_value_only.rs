@@ -25,16 +25,8 @@ use std::collections::HashMap;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::recgbl::alarm_status;
-use epics_base_rs::server::record::{AlarmSeverity, DbLinkType, DevSup, Dset};
+use epics_base_rs::server::record::AlarmSeverity;
 use epics_base_rs::types::EpicsValue;
-
-/// `mcaSupport.dbd`'s `device(mca,CONSTANT,devMCA_soft,"Soft Channel")`.
-static SOFT_MCA: DevSup = DevSup {
-    name: "devMCA_soft",
-    choice: "Soft Channel",
-    link_type: DbLinkType::Constant,
-    dset: Dset::new(6, &[2, 4, 5], false),
-};
 
 const DB: &str = r#"
 record(waveform, "W") { field(FTVL, "LONG") field(NELM, "4") field(INP, "[11, 22, 33]") }
@@ -43,14 +35,14 @@ record(longin, "SW1") { field(VAL, "1") }
 record(longin, "SW0") { field(VAL, "0") }
 record(longin, "SW5") { field(VAL, "5") }
 record(stringin, "SWX") { field(VAL, "x") }
-record(mca, "M:Y") { field(SIML, "SW1") field(SIOL, "W") field(SIMS, "MINOR") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
-record(mca, "M:X") { field(SIML, "SWX") field(SIOL, "W") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
-record(mca, "M:5") { field(SIML, "SW5") field(SIOL, "W") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
-record(mca, "M:N") { field(SIML, "SW0") field(SIOL, "W") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
-record(mca, "M:K") { field(SIMM, "YES") field(SIOL, "W") field(SIMS, "MAJOR") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
-record(mca, "M:SF") { field(SIMM, "YES") field(SIOL, "SWX") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
-record(mca, "M:E0") { field(SIMM, "YES") field(SIOL, "WE") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
-record(mca, "M:CON") { field(SIMM, "YES") field(SIOL, "5") field(SIMS, "MINOR") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
+record(mca, "M:Y") { field(DTYP, "Soft Channel") field(SIML, "SW1") field(SIOL, "W") field(SIMS, "MINOR") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
+record(mca, "M:X") { field(DTYP, "Soft Channel") field(SIML, "SWX") field(SIOL, "W") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
+record(mca, "M:5") { field(DTYP, "Soft Channel") field(SIML, "SW5") field(SIOL, "W") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
+record(mca, "M:N") { field(DTYP, "Soft Channel") field(SIML, "SW0") field(SIOL, "W") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
+record(mca, "M:K") { field(DTYP, "Soft Channel") field(SIMM, "YES") field(SIOL, "W") field(SIMS, "MAJOR") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
+record(mca, "M:SF") { field(DTYP, "Soft Channel") field(SIMM, "YES") field(SIOL, "SWX") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
+record(mca, "M:E0") { field(DTYP, "Soft Channel") field(SIMM, "YES") field(SIOL, "WE") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
+record(mca, "M:CON") { field(DTYP, "Soft Channel") field(SIMM, "YES") field(SIOL, "5") field(SIMS, "MINOR") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
 "#;
 
 const RECORDS: [&str; 8] = ["M:Y", "M:X", "M:5", "M:N", "M:K", "M:SF", "M:E0", "M:CON"];
@@ -79,7 +71,7 @@ async fn only_a_read_pass_reads_siml_and_siol() {
     let (name, factory) = mca_rs::mca_record_factory();
     let (db, _) = IocBuilder::new()
         .register_record_type(name, factory)
-        .register_device_support("mca", &SOFT_MCA, || Box::new(mca_rs::SoftMca))
+        .register_device_support("mca", &mca_rs::DEV_MCA_SOFT, || Box::new(mca_rs::SoftMca))
         .db_string(DB, &HashMap::new())
         .unwrap()
         .build()

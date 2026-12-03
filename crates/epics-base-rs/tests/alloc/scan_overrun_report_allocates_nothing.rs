@@ -25,6 +25,9 @@ const DB: &str = r#"record(calc, "TICK") { field(SCAN, ".1 second") field(CALC, 
 
 #[epics_macros_rs::epics_test]
 async fn an_over_run_report_allocates_nothing_on_the_scan_thread() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()

@@ -4,13 +4,13 @@
 //! Builds the group/dataset tree from a user XML file (`HDF5_layoutFilename`),
 //! mirroring `XML_schema/hdf5_xml_layout_schema.xsd`.
 //!
-//! `xml` reads the document as C's libxml2 does; no external XML crate
-//! dependency.
+//! `ad_core_rs::xml` reads the document as C's libxml2 does; no external
+//! XML crate dependency.
 
 use std::borrow::Cow;
 use std::fmt;
 
-mod xml;
+use ad_core_rs::xml::{self, Element, Front, Token};
 
 /// Data source kind for a layout node (schema `dsetSourceEnum`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +216,12 @@ impl fmt::Display for LayoutError {
 
 impl std::error::Error for LayoutError {}
 
+impl From<xml::XmlError> for LayoutError {
+    fn from(e: xml::XmlError) -> Self {
+        LayoutError(e.0)
+    }
+}
+
 impl Hdf5Layout {
     /// Whether an XMLFileName is the layout itself rather than a path: C
     /// loads one containing `<?xml` from memory (NDFileHDF5LayoutXML.cpp:
@@ -230,23 +236,30 @@ impl Hdf5Layout {
     }
 
     /// C `verifyLayoutXMLFile`'s check of an XMLFileName: libxml
-    /// well-formedness only, so a document that is no layout passes.
+    /// well-formedness only, so a document that is no layout passes. A file
+    /// must open and parse both as `xmlParseFile` and as `xmlReaderForFile`
+    /// open it (NDFileHDF5LayoutXML.cpp:186-213).
     pub fn verify(spec: &str) -> Result<(), LayoutError> {
-        xml::check(&Self::read_spec(spec)?)
+        if !Self::is_inline(spec) {
+            let parsed = crate::xml_file::read_external(spec)
+                .map_err(|e| LayoutError(format!("cannot read layout file: {}", e)))?;
+            xml::check(&parsed)?;
+        }
+        Ok(xml::check(&Self::read_spec(spec)?)?)
     }
 
     fn read_spec(spec: &str) -> Result<Cow<'_, [u8]>, LayoutError> {
         if Self::is_inline(spec) {
             return Ok(Cow::Borrowed(spec.as_bytes()));
         }
-        std::fs::read(spec)
+        crate::xml_file::read(spec)
             .map(Cow::Owned)
             .map_err(|e| LayoutError(format!("cannot read layout file: {}", e)))
     }
 
     /// Parse a layout XML file from disk.
     pub fn from_file(path: &std::path::Path) -> Result<Hdf5Layout, LayoutError> {
-        let bytes = std::fs::read(path)
+        let bytes = crate::xml_file::read(path)
             .map_err(|e| LayoutError(format!("cannot read layout file: {}", e)))?;
         Self::from_bytes(&bytes)
     }
@@ -258,7 +271,7 @@ impl Hdf5Layout {
 
     fn from_bytes(bytes: &[u8]) -> Result<Hdf5Layout, LayoutError> {
         let mut b = Builder::default();
-        for token in xml::parse(bytes)? {
+        for token in xml::parse(bytes, Front::Reader)?.tokens() {
             b.token(token);
         }
         b.finish()
@@ -499,22 +512,6 @@ impl Hdf5Layout {
 }
 
 // ===========================================================================
-// Tokens
-// ===========================================================================
-
-#[derive(Debug, Clone)]
-enum Token {
-    /// `<tag attr="val" ...>` — name, attributes, self-closing flag.
-    Open {
-        name: String,
-        attrs: Vec<(String, String)>,
-        self_closing: bool,
-    },
-    /// `</tag>`.
-    Close(String),
-}
-
-// ===========================================================================
 // Builder
 // ===========================================================================
 
@@ -562,39 +559,35 @@ impl Builder {
         held.unwrap_or_else(|| self.root.as_mut().map_or(Cursor::None, Cursor::Root))
     }
 
-    fn token(&mut self, token: Token) {
-        let (name, attrs, empty) = match token {
-            Token::Open {
-                name,
-                attrs,
-                self_closing,
-            } => (name, attrs, self_closing),
+    fn token(&mut self, token: Token<'_>) {
+        let e = match token {
+            Token::Open(e) => e,
             Token::Close(name) => {
-                if matches!(name.as_str(), "group" | "dataset") {
+                if matches!(name, "group" | "dataset") {
                     self.close();
                 }
                 return;
             }
         };
-        match name.as_str() {
+        match e.name() {
             // parse_root: only "false" changes the default.
             "hdf5_layout" => {
-                if attr_get(&attrs, "auto_ndattr_default").as_deref() == Some("false") {
+                if e.attr("auto_ndattr_default") == Some("false") {
                     self.layout.auto_ndattr_default = false;
                 }
             }
-            "group" | "dataset" => {
+            name @ ("group" | "dataset") => {
                 if name == "group" {
-                    self.open_group(&attrs);
+                    self.open_group(e);
                 } else {
-                    self.open_dataset(&attrs);
+                    self.open_dataset(e);
                 }
-                if empty {
+                if e.self_closing() {
                     self.close();
                 }
             }
             "attribute" => {
-                let Some(a) = parse_attribute(&attrs) else {
+                let Some(a) = parse_attribute(e) else {
                     return;
                 };
                 match self.cursor() {
@@ -604,8 +597,7 @@ impl Builder {
                 }
             }
             "hardlink" => {
-                let (Some(name), Some(target)) =
-                    (attr_get(&attrs, "name"), attr_get(&attrs, "target"))
+                let (Some(name), Some(target)) = (attr_get(e, "name"), attr_get(e, "target"))
                 else {
                     return;
                 };
@@ -617,8 +609,8 @@ impl Builder {
                 }
             }
             "global" => {
-                if attr_get(&attrs, "name").as_deref() == Some("detector_data_destination")
-                    && let Some(v) = attr_get(&attrs, "ndattribute")
+                if e.attr("name") == Some("detector_data_destination")
+                    && let Some(v) = attr_get(e, "ndattribute")
                 {
                     self.layout.detector_data_destination = Some(v);
                 }
@@ -627,8 +619,8 @@ impl Builder {
         }
     }
 
-    fn open_group(&mut self, attrs: &[(String, String)]) {
-        let frame = match attr_get(attrs, "name") {
+    fn open_group(&mut self, e: Element<'_>) {
+        let frame = match attr_get(e, "name") {
             Some(name) => {
                 if self.open.iter().all(|f| matches!(f, Frame::Dropped)) {
                     self.root
@@ -636,7 +628,7 @@ impl Builder {
                 }
                 match self.cursor() {
                     Cursor::Root(p) | Cursor::Group(p) if !p.name_exist(&name) => {
-                        Frame::Group(LayoutGroup::new(name, attr_true(attrs, "ndattr_default")))
+                        Frame::Group(LayoutGroup::new(name, attr_true(e, "ndattr_default")))
                     }
                     _ => Frame::Dropped,
                 }
@@ -646,10 +638,10 @@ impl Builder {
         self.open.push(frame);
     }
 
-    fn open_dataset(&mut self, attrs: &[(String, String)]) {
-        let frame = match (attr_get(attrs, "name"), self.cursor()) {
+    fn open_dataset(&mut self, e: Element<'_>) {
+        let frame = match (attr_get(e, "name"), self.cursor()) {
             (Some(name), Cursor::Root(p) | Cursor::Group(p)) if !p.name_exist(&name) => {
-                Frame::Dataset(parse_dataset(name, attrs))
+                Frame::Dataset(parse_dataset(name, e))
             }
             _ => Frame::Dropped,
         };
@@ -690,30 +682,28 @@ fn add_attribute(attrs: &mut Vec<LayoutAttribute>, a: LayoutAttribute) {
 
 /// C `new_attribute`: no name, no attribute; a missing or unknown source
 /// still adds it, `notset` (process_attribute_xml_attribute).
-fn parse_attribute(attrs: &[(String, String)]) -> Option<LayoutAttribute> {
+fn parse_attribute(e: Element<'_>) -> Option<LayoutAttribute> {
     Some(LayoutAttribute {
-        name: attr_get(attrs, "name")?,
-        source: match attr_get(attrs, "source").as_deref() {
+        name: attr_get(e, "name")?,
+        source: match e.attr("source") {
             Some("constant") => LayoutSource::Constant,
             Some("ndattribute") => LayoutSource::NdAttribute,
             _ => LayoutSource::Unset,
         },
-        data_type: LayoutDataType::parse(
-            &attr_get(attrs, "type").unwrap_or_else(|| "string".into()),
-        ),
-        value: attr_get(attrs, "value").unwrap_or_default(),
-        ndattribute: attr_get(attrs, "ndattribute").unwrap_or_default(),
-        when: LayoutWhen::parse(&attr_get(attrs, "when").unwrap_or_default()),
+        data_type: LayoutDataType::parse(e.attr("type").unwrap_or("string")),
+        value: attr_get(e, "value").unwrap_or_default(),
+        ndattribute: attr_get(e, "ndattribute").unwrap_or_default(),
+        when: LayoutWhen::parse(e.attr("when").unwrap_or_default()),
     })
 }
 
 /// C `new_dataset`: a missing or unknown source is `notset`
 /// (process_dset_xml_attribute).
-fn parse_dataset(name: String, attrs: &[(String, String)]) -> LayoutDataset {
-    let data_type = attr_get(attrs, "type");
+fn parse_dataset(name: String, e: Element<'_>) -> LayoutDataset {
+    let data_type = e.attr("type");
     LayoutDataset {
         name,
-        source: match attr_get(attrs, "source").as_deref() {
+        source: match e.attr("source") {
             Some("detector") => LayoutSource::Detector,
             Some("constant") => LayoutSource::Constant,
             Some("ndattribute") => LayoutSource::NdAttribute,
@@ -722,24 +712,24 @@ fn parse_dataset(name: String, attrs: &[(String, String)]) -> LayoutDataset {
         // C keeps a dataset constant's value only alongside a `type`
         // (NDFileHDF5LayoutXML.cpp:583-592).
         value: match data_type {
-            Some(_) => attr_get(attrs, "value").unwrap_or_default(),
+            Some(_) => attr_get(e, "value").unwrap_or_default(),
             None => String::new(),
         },
-        data_type: LayoutDataType::parse(&data_type.unwrap_or_else(|| "string".into())),
-        ndattribute: attr_get(attrs, "ndattribute").unwrap_or_default(),
-        det_default: attr_true(attrs, "det_default"),
-        when: LayoutWhen::parse(&attr_get(attrs, "when").unwrap_or_default()),
+        data_type: LayoutDataType::parse(data_type.unwrap_or("string")),
+        ndattribute: attr_get(e, "ndattribute").unwrap_or_default(),
+        det_default: attr_true(e, "det_default"),
+        when: LayoutWhen::parse(e.attr("when").unwrap_or_default()),
         attributes: Vec::new(),
     }
 }
 
-fn attr_get(attrs: &[(String, String)], key: &str) -> Option<String> {
-    attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+fn attr_get(e: Element<'_>, key: &str) -> Option<String> {
+    e.attr(key).map(str::to_owned)
 }
 
 /// C sets a flag only on the lower-case `"true"`.
-fn attr_true(attrs: &[(String, String)], key: &str) -> bool {
-    attr_get(attrs, key).as_deref() == Some("true")
+fn attr_true(e: Element<'_>, key: &str) -> bool {
+    e.attr(key) == Some("true")
 }
 
 #[cfg(test)]
@@ -764,6 +754,22 @@ mod tests {
   </group>
 </hdf5_layout>"#;
 
+    /// C `verify_xml` needs `xmlParseFile`, which canonicalises the name,
+    /// and `xmlReaderForFile`, which does not, both to open the file.
+    #[test]
+    fn verify_needs_both_libxml_opens_of_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["my%20b.xml", "my aA.xml"] {
+            std::fs::write(dir.path().join(name), SAMPLE).unwrap();
+        }
+        let root = if cfg!(windows) { "/" } else { "" };
+        let d = format!("file://{root}{}/", dir.path().display()).replace('\\', "/");
+        // xmlParseFile opens only the first, xmlReaderForFile only the second.
+        for name in ["my b.xml", "my a%41.xml"] {
+            assert!(Hdf5Layout::verify(&format!("{d}{name}")).is_err(), "{name}");
+        }
+        assert!(Hdf5Layout::verify(&format!("{d}my%20b.xml")).is_ok());
+    }
     #[test]
     fn parses_full_tree() {
         let layout = Hdf5Layout::parse(SAMPLE).unwrap();
@@ -1056,5 +1062,18 @@ mod tests {
         </hdf5_layout>"#;
         let layout = Hdf5Layout::parse(xml).unwrap();
         assert_eq!(layout.groups[0].datasets[0].value, "a & b");
+    }
+
+    /// Line ends are normalized before attribute values: CR LF and a lone CR
+    /// are each one space. A C0 control is not an XML Char.
+    #[test]
+    fn normalizes_line_ends_and_refuses_a_control_char() {
+        let layout = Hdf5Layout::parse(
+            "<hdf5_layout>\r\n<group name=\"g\"><dataset name=\"d\" source=\"constant\" \
+             value=\"a\r\nb\rc\r\r\nd\r\" type=\"string\"/></group></hdf5_layout>\r",
+        )
+        .unwrap();
+        assert_eq!(layout.groups[0].datasets[0].value, "a b c  d ");
+        assert!(Hdf5Layout::parse("<hdf5_layout>\u{1}</hdf5_layout>").is_err());
     }
 }

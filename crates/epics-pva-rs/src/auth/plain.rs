@@ -350,26 +350,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(epics_env)]
     fn the_user_is_the_passwd_name_not_the_environment() {
         use std::os::unix::ffi::OsStrExt;
-        let saved: Vec<_> = ["USER", "EPICS_PVA_AUTH_USER"]
-            .map(|k| (k, std::env::var_os(k)))
-            .into();
-        for (k, _) in &saved {
-            // SAFETY: single-threaded under the `epics_env` serial group.
-            unsafe { std::env::set_var(k, std::ffi::OsStr::from_bytes(b"op\xff")) };
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        for k in ["USER", "EPICS_PVA_AUTH_USER"] {
+            // SAFETY: no other thread of the child reads the environment.
+            unsafe { own_process::set_in_own_process(k, std::ffi::OsStr::from_bytes(b"op\xff")) };
         }
         let user = authnz_default_user();
-        for (k, v) in saved {
-            // SAFETY: same serial group.
-            unsafe {
-                match v {
-                    Some(v) => std::env::set_var(k, v),
-                    None => std::env::remove_var(k),
-                }
-            }
-        }
         let pw_name = epics_base_rs::runtime::env::user_name().expect("passwd entry");
         assert_eq!(user.as_bytes(), pw_name.as_slice());
     }

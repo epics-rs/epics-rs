@@ -28,7 +28,6 @@ use epics_base_rs::error::CaResult;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::snapshot::DbrClass;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
-use serial_test::serial;
 
 /// Spin up an ephemeral-port server with the given PVs, return
 /// a connected `CaClient` whose ADDR_LIST points at that server.
@@ -38,8 +37,6 @@ async fn setup(pvs: Vec<(&str, EpicsValue)>) -> CaResult<epics_ca_rs::client::Ca
         db.add_pv(name, val).await.unwrap();
     }
 
-    let acf = epics_base_rs::server::access_security::new_acf_cell(None);
-
     // Bind TCP on port 0 — the listener is accepting from here on, and
     // the chosen port is known without a start-up handshake.
     let bound_tcp = epics_ca_rs::server::tcp::bind_tcp_listeners(0)
@@ -47,14 +44,12 @@ async fn setup(pvs: Vec<(&str, EpicsValue)>) -> CaResult<epics_ca_rs::client::Ca
         .expect("TCP listener bound");
     let tcp_port = bound_tcp.port();
     let db_tcp = db.clone();
-    let acf_clone = acf.clone();
     tokio::spawn(async move {
         let drain = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (acf_reload_tx, _) = tokio::sync::broadcast::channel::<()>(16);
         let _ = epics_ca_rs::server::tcp::run_tcp_listener(
             db_tcp,
             bound_tcp,
-            acf_clone,
             acf_reload_tx,
             None, // conn_events: not subscribed in this test
             None, // audit
@@ -93,9 +88,10 @@ async fn setup(pvs: Vec<(&str, EpicsValue)>) -> CaResult<epics_ca_rs::client::Ca
     });
 
     // Point the client at our server's UDP port.
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{udp_port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{udp_port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
     }
 
     epics_ca_rs::client::CaClient::new().await
@@ -106,8 +102,10 @@ async fn setup(pvs: Vec<(&str, EpicsValue)>) -> CaResult<epics_ca_rs::client::Ca
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[serial]
 async fn test_get_double() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let client = setup(vec![("TEST:VAL", EpicsValue::Double(42.0))])
         .await
         .unwrap();
@@ -121,8 +119,10 @@ async fn test_get_double() {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_put_and_readback() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let client = setup(vec![("TEST:SP", EpicsValue::Double(0.0))])
         .await
         .unwrap();
@@ -143,8 +143,10 @@ async fn test_put_and_readback() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[serial]
 async fn test_get_with_metadata_time_double() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let client = setup(vec![("TEST:TEMP", EpicsValue::Double(25.0))])
         .await
         .unwrap();
@@ -162,8 +164,10 @@ async fn test_get_with_metadata_time_double() {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_get_with_metadata_time_short() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let client = setup(vec![("TEST:INT", EpicsValue::Short(7))])
         .await
         .unwrap();
@@ -179,8 +183,10 @@ async fn test_get_with_metadata_time_short() {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_get_with_metadata_time_string() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let client = setup(vec![("TEST:STR", EpicsValue::String("hello".into()))])
         .await
         .unwrap();
@@ -200,8 +206,10 @@ async fn test_get_with_metadata_time_string() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[serial]
 async fn test_get_with_metadata_ctrl_double() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let client = setup(vec![("TEST:CTRL", EpicsValue::Double(PI))])
         .await
         .unwrap();
@@ -224,8 +232,10 @@ async fn test_get_with_metadata_ctrl_double() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[serial]
 async fn test_get_with_metadata_sts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let client = setup(vec![("TEST:STS", EpicsValue::Double(1.0))])
         .await
         .unwrap();
@@ -246,8 +256,10 @@ async fn test_get_with_metadata_sts() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[serial]
 async fn test_monitor_receives_updates() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let client = setup(vec![("TEST:MON", EpicsValue::Double(0.0))])
         .await
         .unwrap();
@@ -283,8 +295,10 @@ async fn test_monitor_receives_updates() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[serial]
 async fn test_get_nonexistent_pv_times_out() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let client = setup(vec![("TEST:EXISTS", EpicsValue::Double(0.0))])
         .await
         .unwrap();
@@ -299,8 +313,10 @@ async fn test_get_nonexistent_pv_times_out() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[serial]
 async fn test_get_with_metadata_all_native_types() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let pvs = vec![
         ("T:DOUBLE", EpicsValue::Double(1.5)),
         ("T:FLOAT", EpicsValue::Float(2.5)),

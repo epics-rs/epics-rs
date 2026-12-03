@@ -26,7 +26,8 @@ use epics_base_rs::server::database::{
 };
 use epics_base_rs::server::iocsh::register_command;
 use epics_base_rs::server::iocsh::registry::{
-    ArgDesc, ArgType, ArgValue, CommandContext, CommandDef, CommandOutcome, CommandResult,
+    ArgDesc, ArgType, ArgValue, CommandContext, CommandDef, CommandOutcome, CommandResult, ival,
+    sval,
 };
 use epics_base_rs::server::iocsh::vars::{VarAccess, VarDef, register_variable};
 use epics_base_rs::server::snapshot::Snapshot;
@@ -290,7 +291,7 @@ impl Ca {
     /// `ca_pend_io` over channels just searched: whether each connected
     /// within `secs`. A channel is pended once, on its first state.
     fn pend(&self, chans: &[Option<&Chan>], secs: f64) -> Vec<bool> {
-        let d = Duration::from_secs_f64(secs);
+        let d = epics_base_rs::runtime::time::duration_from_secs(secs);
         self.run(join_all(chans.iter().map(|ch| async move {
             let Some(ch) = ch else { return false };
             timeout(d, async {
@@ -319,7 +320,7 @@ impl Ca {
     /// failed at once (a disconnected channel), which leaves C's buffer as
     /// it was without failing the pend.
     fn gets(&self, reqs: &[(&Chan, u16, u32)], secs: f64) -> Option<Vec<Option<Snapshot>>> {
-        let d = Duration::from_secs_f64(secs);
+        let d = epics_base_rs::runtime::time::duration_from_secs(secs);
         let out = self.run(join_all(reqs.iter().map(|&(ch, t, n)| async move {
             match timeout(d, ch.get(t, n)).await {
                 Ok(Ok(s)) => Ok(Some(s)),
@@ -337,7 +338,7 @@ impl Ca {
     /// `ca_array_put`, issued and not waited on.
     fn put(&self, ch: Option<&Chan>, v: EpicsValue) {
         if let Some(ch) = ch {
-            let _ = self.run(ch.put(v, false));
+            let _ = ch.put(v, false);
         }
     }
 
@@ -2529,17 +2530,7 @@ fn req_entries(path: &str, macros: &str) -> (Vec<String>, Vec<(String, String)>)
 }
 
 fn arg_str(args: &[ArgValue], i: usize) -> String {
-    match args.get(i) {
-        Some(ArgValue::String(s)) => s.to_str_lossy().into_owned(),
-        _ => String::new(),
-    }
-}
-
-fn arg_int(args: &[ArgValue], i: usize) -> i32 {
-    match args.get(i) {
-        Some(ArgValue::Int(v)) => *v as i32,
-        _ => 0,
-    }
+    sval(args, i).map_or_else(String::new, |s| s.to_str_lossy().into_owned())
 }
 
 /// `saveDataRegistrar`: the seven commands and three variables.
@@ -2580,7 +2571,7 @@ pub fn register_save_data() {
         vec![int("priority")],
         "",
         |args: &[ArgValue], _: &CommandContext| -> CommandResult {
-            save_data_priority(arg_int(args, 0));
+            save_data_priority(ival(args, 0) as i32);
             Ok(CommandOutcome::Continue)
         },
     ));
@@ -2589,7 +2580,7 @@ pub fn register_save_data() {
         vec![int("ms")],
         "",
         |args: &[ArgValue], _: &CommandContext| -> CommandResult {
-            save_data_set_cpt_wait_ms(arg_int(args, 0));
+            save_data_set_cpt_wait_ms(ival(args, 0) as i32);
             Ok(CommandOutcome::Continue)
         },
     ));
@@ -2672,6 +2663,9 @@ mod tests {
     /// made it 0.
     #[test]
     fn cpt_wait_keeps_milliseconds() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         save_data_set_cpt_wait_ms(100);
         assert_eq!(cpt_wait_time(), 0.1);
     }
@@ -2761,6 +2755,9 @@ mod tests {
         use epics_base_rs::runtime::sync::oneshot;
         use epics_base_rs::server::ioc_builder::IocBuilder;
 
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, _) = IocBuilder::new()
             .db_string("record(ao, \"X\") {}\n", &std::collections::HashMap::new())
             .unwrap()
@@ -2835,6 +2832,9 @@ mod tests {
     async fn a_cpt_value_its_full_queue_drops_holds_back_no_later_one() {
         use epics_base_rs::server::ioc_builder::IocBuilder;
 
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, _) = IocBuilder::new()
             .db_string("record(ao, \"X\") {}\n", &std::collections::HashMap::new())
             .unwrap()

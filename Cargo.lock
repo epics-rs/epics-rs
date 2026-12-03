@@ -8,6 +8,7 @@ version = "0.35.0"
 dependencies = [
  "alloc-count",
  "asyn-rs",
+ "async-trait",
  "bytemuck",
  "epics-base-rs",
  "epics-ca-rs",
@@ -15,6 +16,8 @@ dependencies = [
  "fact-budget",
  "fearless_simd 1.0.0",
  "fearless_simd_macros",
+ "libc",
+ "own-process",
  "parking_lot",
  "smallvec",
  "source-guard",
@@ -249,10 +252,9 @@ dependencies = [
  "fact-budget",
  "libc",
  "named-port",
+ "own-process",
  "parking_lot",
  "record-seam-gate",
- "serde",
- "serde_json",
  "socket2 0.5.10",
  "source-guard",
  "tempfile",
@@ -482,6 +484,7 @@ version = "0.35.0"
 dependencies = [
  "fact-budget",
  "named-port",
+ "own-process",
  "tempfile",
 ]
 
@@ -527,9 +530,9 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
 name = "cfg_aliases"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
+checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "cfloat-gate"
@@ -1040,17 +1043,16 @@ dependencies = [
  "alloc-count",
  "arc-swap",
  "async-trait",
- "bytes",
  "chrono",
- "clap",
  "criterion",
  "epics-ca-rs",
  "epics-libcom-rs",
  "epics-macros-rs",
  "epics-rtems-boot",
  "fact-budget",
- "hostname",
  "libc",
+ "memchr",
+ "own-process",
  "parking_lot",
  "record-seam-gate",
  "rtems-exec-gate",
@@ -1058,7 +1060,6 @@ dependencies = [
  "serde_json",
  "serial_test",
  "smallvec",
- "socket2 0.5.10",
  "source-guard",
  "tempfile",
  "thiserror 2.0.18",
@@ -1086,12 +1087,12 @@ dependencies = [
  "fact-budget",
  "libc",
  "named-port",
+ "own-process",
  "parking_lot",
  "regex",
  "rtems-exec-gate",
  "serde",
  "serde_json",
- "serial_test",
  "source-guard",
  "tempfile",
  "thiserror 2.0.18",
@@ -1132,11 +1133,13 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "own-process",
  "parking_lot",
  "proptest",
  "rand_core 0.6.4",
  "raw-ca",
  "rcgen",
+ "record-seam-gate",
  "rtems-exec-gate",
  "rustls-pemfile",
  "rustls-pki-types",
@@ -1167,6 +1170,7 @@ dependencies = [
  "fact-budget",
  "hostname",
  "libc",
+ "own-process",
  "parking_lot",
  "parking_lot_core",
  "rtems-exec-gate",
@@ -1176,7 +1180,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "windows-sys 0.61.2",
 ]
 
@@ -1214,6 +1217,7 @@ dependencies = [
  "epics-pva-rs",
  "named-port",
  "optics-rs",
+ "own-process",
  "scaler-rs",
  "serde",
  "serde_json",
@@ -1241,10 +1245,12 @@ dependencies = [
  "hostname",
  "libc",
  "named-port",
+ "own-process",
  "p12",
  "parking_lot",
  "pkcs5",
  "rcgen",
+ "record-seam-gate",
  "rtems-exec-gate",
  "rustls",
  "rustls-pemfile",
@@ -1308,9 +1314,10 @@ dependencies = [
  "epics-macros-rs",
  "fact-budget",
  "libc",
+ "own-process",
  "parking_lot",
+ "record-seam-gate",
  "serde_json",
- "serial_test",
  "tempfile",
  "tokio",
 ]
@@ -1325,7 +1332,9 @@ dependencies = [
  "epics-libcom-rs",
  "fact-budget",
  "libc",
+ "own-process",
  "parking_lot",
+ "record-seam-gate",
  "stream-pcre-sys",
  "tempfile",
 ]
@@ -2294,6 +2303,9 @@ dependencies = [
  "epics-ca-rs",
  "epics-libcom-rs",
  "epics-seq-rs",
+ "own-process",
+ "record-seam-gate",
+ "tempfile",
  "tokio",
 ]
 
@@ -2379,6 +2391,7 @@ dependencies = [
  "epics-ca-rs",
  "epics-libcom-rs",
  "epics-pva-rs",
+ "fact-budget",
  "libm",
  "motor-rs",
  "optics-rs",
@@ -2434,11 +2447,12 @@ dependencies = [
  "bitflags",
  "criterion",
  "epics-base-rs",
- "epics-ca-rs",
  "epics-libcom-rs",
  "fact-budget",
  "libc",
+ "own-process",
  "parking_lot",
+ "record-seam-gate",
  "tempfile",
  "tokio",
 ]
@@ -2473,6 +2487,7 @@ dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
  "epics-libcom-rs",
+ "fact-budget",
  "libc",
  "rumqttc-v5-next",
  "serde_json",
@@ -2734,8 +2749,8 @@ dependencies = [
  "ad-plugins-rs",
  "asyn-rs",
  "epics-base-rs",
- "epics-ca-rs",
  "epics-libcom-rs",
+ "fact-budget",
  "libm",
  "motor-rs",
  "named-port",
@@ -2753,9 +2768,19 @@ dependencies = [
  "epics-ca-rs",
  "epics-libcom-rs",
  "epics-seq-rs",
+ "fact-budget",
  "motor-rs",
+ "own-process",
+ "record-seam-gate",
  "tokio",
- "tracing",
+]
+
+[[package]]
+name = "own-process"
+version = "0.35.0"
+dependencies = [
+ "libc",
+ "tempfile",
 ]
 
 [[package]]
@@ -3608,6 +3633,9 @@ version = "0.35.0"
 dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
+ "own-process",
+ "record-seam-gate",
+ "tempfile",
  "tokio",
  "tracing",
 ]
@@ -3670,6 +3698,7 @@ dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
  "epics-seq-rs",
+ "own-process",
  "parking_lot",
  "serial_test",
  "tempfile",
@@ -3842,6 +3871,7 @@ dependencies = [
  "asyn-rs",
  "epics-base-rs",
  "epics-libcom-rs",
+ "fact-budget",
  "named-port",
  "parking_lot",
  "rand 0.9.3",
@@ -3943,7 +3973,9 @@ dependencies = [
  "fact-budget",
  "futures-util",
  "libc",
+ "own-process",
  "parking_lot",
+ "record-seam-gate",
  "tempfile",
  "tokio",
 ]
@@ -3964,6 +3996,7 @@ dependencies = [
  "epics-ca-rs",
  "epics-libcom-rs",
  "epics-seq-rs",
+ "own-process",
  "record-seam-gate",
  "scaler-rs",
  "tempfile",
@@ -4942,6 +4975,7 @@ dependencies = [
  "epics-bridge-rs",
  "epics-ca-rs",
  "epics-libcom-rs",
+ "fact-budget",
  "motor-rs",
  "parking_lot",
  "xrt-core",

@@ -302,7 +302,7 @@ pub fn register_rsrv_commands(mut app: IocApplication) -> IocApplication {
         app = app.register_startup_command(cmd.clone());
         app = app.register_shell_command(cmd);
     }
-    app.register_server_init(crate::server::RSRV_SERVER, crate::server::rsrv_init)
+    app
 }
 
 /// C's `registrar(rsrvRegistrar)` line — `softIoc.dbd`'s seventh — whose
@@ -328,21 +328,21 @@ pub fn declare_rsrv_registrar() {
     epics_base_rs::server::iocsh::add_registrars(&["rsrvRegistrar".to_string()]);
 }
 
-/// Register the CA server as a `dbServer` layer, so `dbsr` finds it — C
-/// `rsrv_register_server` (`caservertask.c:1572-1575`), which hands
-/// `dbRegisterServer` a `dbServer` whose `name` is `"rsrv"` and whose `report`
-/// is `casr`. Without this the port's `dbsr` prints C's "No server layers
-/// registered with IOC" forever, because nothing ever joined the list.
+/// Register the CA server as a `dbServer` layer — C `rsrv_register_server`
+/// (`caservertask.c:1572-1575`), which hands `dbRegisterServer` a `dbServer`
+/// whose `name` is `"rsrv"`, whose `report` is `casr` and whose `init` is
+/// [`rsrv_init`](crate::server::rsrv_init). Only a listed RSRV is bound by
+/// `iocInit` and served ([`take_rsrv_sockets`](crate::server::take_rsrv_sockets)).
 ///
 /// The report reads the same published source the `casr` command does,
 /// because C's two entry points are literally one function
 /// (`rsrv_server.report = casr`, `caservertask.c:1563`). Capturing a second
 /// copy of `stats`/`addrs` here would be a second writer of RSRV's wording,
 /// free to drift from the command's — and `EPICS_IOC_IGNORE_SERVERS=rsrv`,
-/// which suppresses only this join, must not also silence `casr`, which C
-/// reads straight out of the statics.
+/// which keeps RSRV off the list and so unbound, must not also take `casr`
+/// off the command table, where C's `rsrvRegistrar` puts it regardless.
 pub fn register_ca_db_server() {
-    use epics_base_rs::server::db_server::{DbServer, db_register_server};
+    use epics_base_rs::server::db_server::{DbServer, db_register_server, server_init};
     declare_rsrv_registrar();
     db_register_server(DbServer {
         name: "rsrv",
@@ -352,6 +352,7 @@ pub fn register_ca_db_server() {
             }
         })),
         client: Some(crate::server::current_client::client_initiating_current_thread),
+        init: Some(server_init(crate::server::rsrv_init)),
     });
 }
 
@@ -575,10 +576,13 @@ mod tests {
     /// up by the Phase-3 protocol runner. The command must therefore have an
     /// empty report, not an invented "no server" line.
     ///
-    /// nextest runs each test in its own process, so the process-global cell
-    /// this publishes into is private to this case.
+    /// In a process of its own: every CA server the process builds publishes
+    /// into the one cell, as into C's statics.
     #[test]
     fn casr_reports_nothing_until_a_server_publishes() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         assert!(
             casr_report_lines(0).is_empty(),
             "no CA server has published; C prints nothing here"
@@ -602,11 +606,14 @@ mod tests {
     async fn building_a_server_publishes_the_casr_source() {
         use epics_base_rs::server::database::PvDatabase;
 
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+
         let server = crate::server::ca_server::CaServer::from_parts(
             Arc::new(PvDatabase::new()),
             0,
             None,
-            epics_base_rs::server::access_security::new_acf_cell(None),
             None,
             None,
         )
@@ -633,15 +640,13 @@ mod tests {
         use crate::server::blocking_serving::BlockingCaServing;
         use epics_base_rs::server::database::PvDatabase;
 
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+
         let stats = Arc::new(ServerStats::default());
-        let serving = BlockingCaServing::start(
-            0,
-            0,
-            Arc::new(PvDatabase::new()),
-            epics_base_rs::server::access_security::new_acf_cell(None),
-            stats.clone(),
-        )
-        .expect("bind an ephemeral server");
+        let serving = BlockingCaServing::start(0, 0, Arc::new(PvDatabase::new()), stats.clone())
+            .expect("bind an ephemeral server");
 
         let detailed = casr_report_lines(1);
         assert!(
@@ -680,11 +685,15 @@ mod tests {
     /// as `dbRegisterServer refused 'rsrv': state=Running`, and read by an
     /// operator as "No server layers registered with IOC" on a running IOC.
     ///
-    /// nextest runs each test in its own process, so the process-global
-    /// registry this touches is private to this case.
+    /// In a process of its own: the `dbServer` list and its phase are the
+    /// process's, and every `run_with_shell` joins and runs them.
     #[test]
     fn the_ca_server_registers_as_the_rsrv_layer() {
         use epics_base_rs::server::db_server::{db_run_servers, dbsr};
+
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
 
         let out = std::cell::RefCell::new(Vec::<String>::new());
         let sink = |s: &str| out.borrow_mut().push(s.to_string());

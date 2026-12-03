@@ -48,7 +48,7 @@ dbr_type = family_offset + native_index
 
 `native_type_for_dbr(code)` maps any DBR code back to its
 `DbFieldType` for codec dispatch
-(`crates/epics-base-rs/src/types/dbr.rs:449`).
+(`crates/epics-base-rs/src/types/dbr.rs`).
 
 ## Wire format per family
 
@@ -138,8 +138,8 @@ lower_warning_limit
 lower_alarm_limit
 ```
 
-Source: `crates/epics-base-rs/src/types/codec.rs::write_gr_meta`
-(`:633`) plus its helpers (`encode_units_limits_*`,
+Source: `crates/epics-base-rs/src/types/codec.rs::write_gr_meta`,
+through `write_gr_ctrl_meta` and its helpers (`encode_units_limits_*`,
 `encode_prec_units_limits_*`).
 
 ### CTRL (28..34)
@@ -218,37 +218,44 @@ substitutes 0.
 
 ## Codec internals
 
-### `encode_dbr(dbr_type, snapshot)`
-(`crates/epics-base-rs/src/types/codec.rs:538`)
+### `encode_dbr_into(dst, dbr_type, snapshot)`
+(`crates/epics-base-rs/src/types/codec.rs`)
 
-The single entry point used by every server-side READ_NOTIFY /
-EVENT_ADD path. It is a thin wrapper over `encode_dbr_into` (`:565`),
-which is where the dispatch sketched below actually lives — callers that
-already own the destination buffer encode into it directly:
+Every server-side READ_NOTIFY / EVENT_ADD path encodes through it,
+appending to the frame buffer it already holds (`server/frame.rs`,
+`server/tcp.rs`, and monitor events through
+`Delivery::encode_dbr_into`). `encode_dbr(dbr_type, snapshot)` wraps it
+for a caller that wants a fresh `Vec<u8>`:
 
 ```rust
-pub fn encode_dbr(
+pub fn encode_dbr_into(
+    dst: &mut Vec<u8>,
     dbr_type: u16,
     snapshot: &Snapshot,
-) -> CaResult<Vec<u8>> {
+) -> CaResult<()> {
+    if dbr_type == DBR_CLASS_NAME { /* 40-byte class name */ return Ok(()); }
     let native = native_type_for_dbr(dbr_type)?;
-    let val_bytes = convert_and_serialize(native, &snapshot.value)?;
-    let status = snapshot.alarm.status;
-    let severity = snapshot.alarm.severity;
+    // metadata precedes the value in every DBR layout
     match dbr_type {
-        0..=6   => Ok(val_bytes),
-        7..=13  => serialize_sts(...),
-        14..=20 => serialize_time(...),
-        21..=27 => write_gr_meta(...),
-        28..=34 => write_ctrl_meta(...),
-        DBR_PUT_ACKT | DBR_PUT_ACKS => Ok(val_bytes),       // write-only, no-op encode
-        DBR_STSACK_STRING => /* 48-byte layout above */,
-        _       => Err(CaError::UnsupportedType(dbr_type)),
+        0..=6   => {}
+        7..=13  => write_sts_meta(dst, native, status, severity),
+        14..=20 => write_time_meta(dst, native, status, severity, snapshot.timestamp),
+        21..=27 => write_gr_meta(dst, native, snapshot),
+        28..=34 => write_ctrl_meta(dst, native, snapshot),
+        DBR_PUT_ACKT | DBR_PUT_ACKS => {}                    // write-only, no-op encode
+        DBR_STSACK_STRING => /* status, severity, ackt, acks */,
+        _       => return Err(CaError::UnsupportedType(dbr_type)),
     }
+    if native == DbFieldType::String {
+        convert_value_to_dbr_string(&snapshot.value, snapshot)?.write_into(dst); // honours PREC
+    } else {
+        convert_and_serialize_into(native, &snapshot.value, dst)?;
+    }
+    Ok(())
 }
 ```
 
-### `convert_and_serialize(native, value)`
+### `convert_and_serialize_into(native, value, dst)`
 
 Performs **type conversion** between the requested DBR native type and
 the actual EpicsValue stored in the snapshot. CA allows e.g. reading
@@ -278,9 +285,10 @@ chooses normal vs extended automatically based on whether either
 exceeds the u16 range. `CaHeader::is_extended()` and `actual_*()`
 return the active values.
 
-The extended header is enabled when `EPICS_CA_MAX_ARRAY_BYTES` is
-configured large enough on both ends; default is 16 MB
-(`MAX_PAYLOAD_SIZE`).
+The largest body a peer accepts is `protocol::max_frame_body_bytes()`:
+`EPICS_CA_MAX_ARRAY_BYTES` plus header room with
+`EPICS_CA_AUTO_ARRAY_BYTES=NO`, else `MAX_FRAME_BODY_BYTES` (16 MiB),
+which is the default.
 
 ## Adding a new DBR type
 
@@ -289,7 +297,7 @@ To add support for a new DBR type code:
 1. Define the constant in `crates/epics-base-rs/src/types/dbr.rs`.
 2. Add a branch in `dbr_native_index` so it maps to a sensible native
    type for codec dispatch.
-3. Add an arm in `encode_dbr` (and `decode_dbr` if it's read-back).
+3. Add an arm in `encode_dbr_into` (and `decode_dbr` if it's read-back).
 4. If it carries new metadata, extend `Snapshot` with optional fields.
 5. Update server `tcp.rs` handlers (`CA_PROTO_READ_NOTIFY`,
    `CA_PROTO_WRITE_NOTIFY`, `CA_PROTO_EVENT_ADD`) to special-case the

@@ -435,7 +435,7 @@ pub(crate) fn classify_parsed_link(
     if crate::server::recgbl::simm::is_constant(parsed) {
         return (LINK_CON, DBF_UNKNOWN);
     }
-    // Base calcout asks the lset (`dbLink.c:220-235`): a hardware link has
+    // Base calcout asks the lset (`dbLink.c:218-230`): a hardware link has
     // none, so it is constant; a state link's is neither constant nor
     // volatile (`lnkState.c:213-214`), so it is local.
     if rule == LinkRule::Volatile {
@@ -464,7 +464,7 @@ pub(crate) fn classify_parsed_link(
         _ => None,
     };
     // An external link is never connected here: `init_record` runs while
-    // dbCaTask is paused until `dbCaRun` (dbCa.c:1173, iocInit.c:260), and
+    // dbCaTask is paused until `dbCaRun` (dbCa.c:1108, iocInit.c:260), and
     // `special()` does not ask. Only `checkLinks` reads the connection.
     match local {
         Some(dbf) => (LINK_LOC, dbf.map_or(DBF_NOACCESS, dbf_static_code)),
@@ -709,6 +709,9 @@ mod tests {
     /// status it classified, INCV's unchanged Constant included.
     #[epics_macros_rs::epics_test]
     async fn a_put_supersedes_only_its_own_link_of_an_init_refresh() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::record::Record;
         let db = PvDatabase::new();
         db.add_record("SRC", Box::new(AiRecord::new(3.0)))
@@ -818,6 +821,9 @@ mod tests {
     /// return.
     #[epics_macros_rs::epics_test]
     async fn a_process_right_after_add_record_reads_an_array_link() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::record::Record;
         use crate::server::records::acalcout::AcalcoutRecord;
         let db = PvDatabase::new();

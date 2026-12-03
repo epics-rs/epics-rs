@@ -539,17 +539,27 @@ impl QueueGate {
         }
     }
 
-    /// `!pport->dpc.enabled → asynDisabled`, then, unless waived,
-    /// `!pport->dpc.connected → asynDisconnected`.
     pub(crate) fn check(&self, connect: ConnectCheck) -> Result<(), QueueRefusal<'_>> {
-        if !self.enabled.load(Ordering::Acquire) {
-            return Err(QueueRefusal::PortDisabled(&self.port_name));
-        }
-        if connect == ConnectCheck::Required && !self.connected.load(Ordering::Acquire) {
-            return Err(QueueRefusal::PortNotConnected(&self.port_name));
-        }
-        Ok(())
+        gate_check(&self.port_name, &self.enabled, &self.connected, connect)
     }
+}
+
+/// `!pport->dpc.enabled → asynDisabled`, then, unless waived,
+/// `!pport->dpc.connected → asynDisconnected` — the one rule behind
+/// [`QueueGate::check`] and [`PortDriverBase::check_gate`].
+fn gate_check<'a>(
+    port_name: &'a str,
+    enabled: &AtomicBool,
+    connected: &AtomicBool,
+    connect: ConnectCheck,
+) -> Result<(), QueueRefusal<'a>> {
+    if !enabled.load(Ordering::Acquire) {
+        return Err(QueueRefusal::PortDisabled(port_name));
+    }
+    if connect == ConnectCheck::Required && !connected.load(Ordering::Acquire) {
+        return Err(QueueRefusal::PortNotConnected(port_name));
+    }
+    Ok(())
 }
 
 /// Runs on every Int32 store of one reason, before the value lands: what a C
@@ -605,6 +615,9 @@ pub type RuntimeHook = Box<
         + Send
         + Sync,
 >;
+
+/// A step [`PortDriverBase::defer_to_driver`] queued.
+pub(crate) type DeferredStep = Box<dyn FnOnce(&mut dyn PortDriver) + Send + Sync>;
 
 pub struct PortDriverBase {
     pub port_name: Arc<str>,
@@ -741,6 +754,9 @@ pub struct PortDriverBase {
     octet_writer: OctetWriter,
     /// Taken and run by `create_port_runtime_boxed`; see [`Self::on_runtime`].
     pub(crate) runtime_hooks: Vec<RuntimeHook>,
+    /// Run by the port actor after each driver call; see
+    /// [`Self::defer_to_driver`].
+    pub(crate) deferred: Vec<DeferredStep>,
     /// Port-level anchor for the 2s auto-reconnect throttle — the
     /// monotonic instant of the last connect/disconnect transition or
     /// auto-connect attempt (C `dpCommon.lastConnectDisconnect`). `None`
@@ -936,6 +952,7 @@ impl PortDriverBase {
             octet_write_rules: Vec::new(),
             octet_writer: OctetWriter::ASYN_PORT_DRIVER,
             runtime_hooks: Vec::new(),
+            deferred: Vec::new(),
             last_connect_disconnect: None,
             connect_retry_at: None,
             seconds_between_port_connect: DEFAULT_SECONDS_BETWEEN_PORT_CONNECT,
@@ -1636,6 +1653,17 @@ impl PortDriverBase {
         self.enabled.load(Ordering::Acquire)
     }
 
+    /// [`QueueGate::check`] read in place, for the actor that owns the cells:
+    /// no `QueueGate` clone per request.
+    pub(crate) fn check_gate(&self, connect: ConnectCheck) -> Result<(), QueueRefusal<'_>> {
+        gate_check(
+            &self.port_name,
+            &self.enabled,
+            self.connected.cell(),
+            connect,
+        )
+    }
+
     /// The port-level queue gate over this port's cells — see [`QueueGate`].
     pub(crate) fn queue_gate(&self) -> QueueGate {
         QueueGate {
@@ -1781,7 +1809,7 @@ impl PortDriverBase {
     /// A SyncIO call on a synchronous port ([`ConnectCheck::SynchronousLock`])
     /// never reaches `queueRequest`: C `queueLockPort` refuses only block 1.
     fn check_queue_inner(&self, addr: i32, connect: ConnectCheck) -> AsynResult<()> {
-        self.queue_gate().check(connect)?;
+        self.check_gate(connect)?;
         if !self.flags.can_block && connect != ConnectCheck::SynchronousLock {
             // C :1563-1569 — the device-enabled refusal in the synchronous block
             // is *not* conditioned on `checkPortConnect`. The connected one
@@ -1857,8 +1885,7 @@ impl PortDriverBase {
     /// `defunct ⟹ !enabled` (see the field doc) lets the one check answer for
     /// both.
     pub fn check_ready(&self) -> AsynResult<()> {
-        self.queue_gate()
-            .check(ConnectCheck::Required)
+        self.check_gate(ConnectCheck::Required)
             .map_err(|refusal| AsynError::Status {
                 status: refusal.status(),
                 message: refusal.to_string(),
@@ -2291,6 +2318,16 @@ impl PortDriverBase {
     /// override that stores the value itself and runs the base's branch.
     pub fn write_octet_rule(&self, reason: usize) -> Option<OctetWriteRule> {
         self.octet_write_rules.get(reason).cloned().flatten()
+    }
+
+    /// Run `f` on the whole driver once the driver call in progress returns,
+    /// before its request completes: the step a hook given only the base (an
+    /// [`OctetWriteRule`]) takes through the driver's own overrides, as C's
+    /// base class calls its subclass's virtual methods. The port actor runs
+    /// it, or as it takes the driver when the base had no actor yet; a base
+    /// never handed to an actor never does.
+    pub fn defer_to_driver(&mut self, f: impl FnOnce(&mut dyn PortDriver) + Send + Sync + 'static) {
+        self.deferred.push(Box::new(f));
     }
 
     /// Name `writer` in [`Self::write_octet`]'s line and error message, for a
@@ -3122,7 +3159,6 @@ fn write_array_not_implemented() -> AsynError {
     }
 }
 
-/// C's `readArray` template default (asynPortDriver.cpp:1812-1818).
 /// What C `paramList::callCallbacks` fires for one changed parameter
 /// (asynPortDriver.cpp:841-866): nothing for an undefined one (:845), and
 /// nothing for an array or generic pointer, which its switch has no arm for.
@@ -3162,6 +3198,7 @@ fn scalar_callback(
     }))
 }
 
+/// C's `readArray` template default (asynPortDriver.cpp:1812-1818).
 fn read_array_not_implemented() -> AsynError {
     AsynError::Status {
         status: AsynStatus::Error,

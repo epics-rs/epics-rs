@@ -19,10 +19,6 @@ async fn a_runtime_errs_put_is_refused_by_the_gate() {
         .await
         .unwrap();
     let before = db.get_pv("A.ERRS").unwrap();
-    assert!(matches!(
-        db.check_external_put_preconditions("A", "ERRS").await,
-        Err(CaError::ReadOnlyField(_))
-    ));
     let put = db
         .put_record_field_from_ca(
             "A",

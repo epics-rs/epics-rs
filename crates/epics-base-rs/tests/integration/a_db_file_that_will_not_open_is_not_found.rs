@@ -9,7 +9,6 @@
 
 #![cfg(unix)]
 
-use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
 use std::sync::Arc;
 
@@ -31,8 +30,10 @@ fn strip_ansi(s: &str) -> String {
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_db_file_that_will_not_open_is_not_found() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let (d1, d2) = (dir.path().join("d1"), dir.path().join("d2"));
     std::fs::create_dir(&d1).expect("d1");
@@ -48,36 +49,27 @@ async fn a_db_file_that_will_not_open_is_not_found() {
     }
     std::fs::write(d2.join("locked.db"), "record(ai, \"L2\") {}\n").expect("write locked.db");
     let both = std::env::join_paths([&d1, &d2]).expect("path list");
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: the process-global env and fd 2 are why this test is `serial`.
-    let saved_err = unsafe {
-        let saved = libc::dup(2);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    let err_sink = own_process::FdCapture::new(2);
     let db = Arc::new(PvDatabase::new());
-    let shell_db = Arc::clone(&db);
-    let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
-    let d1_shell = d1.clone();
-    std::thread::spawn(move || {
-        let shell = IocShell::new(shell_db, bridge);
-        // SAFETY: as above.
-        unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", &both) };
-        let _ = shell.execute_line("dbLoadRecords(\"top1.db\")");
-        // SAFETY: as above.
-        unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", &d1_shell) };
-        let _ = shell.execute_line("dbLoadRecords(\"top2.db\")");
-        let _ = shell.execute_line("dbLoadRecords(\"sock.db\")");
-    })
-    .join()
-    .expect("the shell thread");
-    // SAFETY: restoring what this test replaced.
-    unsafe {
-        libc::dup2(saved_err, 2);
-        libc::close(saved_err);
-        std::env::remove_var("EPICS_DB_INCLUDE_PATH");
-    }
-    let err = strip_ansi(&std::fs::read_to_string(err_sink.path()).expect("stderr capture"));
+    let load = |lines: &'static [&'static str]| {
+        let shell_db = Arc::clone(&db);
+        let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
+        std::thread::spawn(move || {
+            let shell = IocShell::new(shell_db, bridge);
+            for line in lines {
+                let _ = shell.execute_line(line);
+            }
+        })
+        .join()
+        .expect("the shell thread");
+    };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &both) };
+    load(&["dbLoadRecords(\"top1.db\")"]);
+    // SAFETY: as above.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &d1) };
+    load(&["dbLoadRecords(\"top2.db\")", "dbLoadRecords(\"sock.db\")"]);
+    let err = strip_ansi(&err_sink.finish());
     let d1 = d1.display();
     let want = format!(
         "\

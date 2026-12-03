@@ -1355,6 +1355,11 @@ impl SharedPV {
         self.inner.lock().subscribers.retain(|s| !s.is_closed());
     }
 
+    #[cfg(test)]
+    pub(crate) fn subscriber_count(&self) -> usize {
+        self.inner.lock().subscribers.len()
+    }
+
     /// Set the low watermark hint (advisory).
     pub fn set_low_watermark(&self, low: usize) {
         self.inner.lock().low_watermark = low;

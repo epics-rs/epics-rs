@@ -207,6 +207,9 @@ async fn done(f: &Flex) {
 /// setPoint record's FLNK left at 1.
 #[epics_base_rs::epics_test]
 async fn connect_time_set_point_and_stop_are_dropped() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(&[("X:flex:setPoint", 5.0), ("X:flex:stop", 1.0)]).await;
     let mut coarse_stop = DbSubscription::subscribe(&f.ioc, "X:cm.STOP")
         .await
@@ -230,6 +233,9 @@ async fn connect_time_set_point_and_stop_are_dropped() {
 /// `:131-145`, `:314-323`) and never the coarse one.
 #[epics_base_rs::epics_test]
 async fn fine_mode_moves_only_the_fine_axis() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(&[("X:flex:mode", 3.0), ("X:cap:pos", 5.0)]).await;
     command(&f, 8.0).await;
     done(&f).await;
@@ -242,6 +248,9 @@ async fn fine_mode_moves_only_the_fine_axis() {
 /// Fine mode limits the move to the fine range (`:134-143`).
 #[epics_base_rs::epics_test]
 async fn fine_mode_limits_the_move_to_the_fine_range() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(&[
         ("X:flex:mode", 3.0),
         ("X:flex:upperLimit", 3.0),
@@ -263,6 +272,9 @@ async fn fine_mode_limits_the_move_to_the_fine_range() {
 /// move over the upper one takes it and one under it takes the lower.
 #[epics_base_rs::epics_test]
 async fn crossed_fine_limits_take_the_upper_test_first() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(&[
         ("X:flex:mode", 3.0),
         ("X:flex:upperLimit", -1.0),
@@ -284,6 +296,9 @@ async fn crossed_fine_limits_take_the_upper_test_first() {
 /// re-locks the feedback after the sensor drifted.
 #[epics_base_rs::epics_test]
 async fn the_same_set_point_again_relocks_the_feedback() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(&[("X:flex:mode", 3.0), ("X:cap:pos", 5.0)]).await;
     command(&f, 8.0).await;
     done(&f).await;
@@ -299,6 +314,9 @@ async fn the_same_set_point_again_relocks_the_feedback() {
 /// (`:159-164`).
 #[epics_base_rs::epics_test]
 async fn fast_mode_inside_the_fine_range_moves_only_the_fine_axis() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(&[]).await;
     command(&f, 5.0).await;
     done(&f).await;
@@ -312,6 +330,9 @@ async fn fast_mode_inside_the_fine_range_moves_only_the_fine_axis() {
 /// finishes on the fine axis from the sensor (`:250-256`, `:306-309`).
 #[epics_base_rs::epics_test]
 async fn fast_mode_at_a_limit_moves_coarse_then_finishes_fine() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(&[]).await;
     command(&f, 10.0).await;
     coarse_moving(&f).await;
@@ -341,11 +362,17 @@ async fn home_outside_the_limits(home: f64, fine: f64, coarse: f64) {
 
 #[epics_base_rs::epics_test]
 async fn a_home_over_the_high_limit_is_put_on_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     home_outside_the_limits(20.0, 10.0, 15.0).await;
 }
 
 #[epics_base_rs::epics_test]
 async fn a_home_under_the_low_limit_is_put_on_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     home_outside_the_limits(-20.0, -10.0, 35.0).await;
 }
 
@@ -354,6 +381,9 @@ async fn a_home_under_the_low_limit_is_put_on_it() {
 /// the deadband (`:296-300`).
 #[epics_base_rs::epics_test]
 async fn coarse_mode_parks_the_fine_axis_at_home() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(&[("X:flex:mode", 2.0), ("X:flex:homePos", -8.0)]).await;
     command(&f, 1.0).await;
     coarse_moving(&f).await;
@@ -370,6 +400,9 @@ async fn coarse_mode_parks_the_fine_axis_at_home() {
 /// the deadband, counting retries (`:281-288`), then finishes fine.
 #[epics_base_rs::epics_test]
 async fn precise_mode_retries_until_inside_the_deadband() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(&[("X:flex:mode", 1.0)]).await;
     command(&f, 20.0).await;
     coarse_moving(&f).await;
@@ -388,6 +421,9 @@ async fn precise_mode_retries_until_inside_the_deadband() {
 /// an error between the two is not retried.
 #[epics_base_rs::epics_test]
 async fn a_deadband_under_the_coarse_resolution_is_the_resolution() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(&[("X:flex:mode", 1.0), ("X:flex:deadband", 0.0001)]).await;
     command(&f, 20.0).await;
     coarse_moving(&f).await;
@@ -402,6 +438,9 @@ async fn a_deadband_under_the_coarse_resolution_is_the_resolution() {
 /// the fine axis (`:275-279`).
 #[epics_base_rs::epics_test]
 async fn max_retries_zero_gives_up_after_one_coarse_move() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(&[("X:flex:mode", 1.0), ("X:flex:maxRetries", 0.0)]).await;
     command(&f, 20.0).await;
     coarse_moving(&f).await;
@@ -435,6 +474,9 @@ async fn stops_the_coarse_axis(f: &Flex, coarse_stop: &mut DbSubscription) {
 /// ends (`:97-100`).
 #[epics_base_rs::epics_test]
 async fn a_stop_during_a_coarse_move_is_taken_after_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(&[("X:flex:mode", 2.0)]).await;
     let mut coarse_stop = DbSubscription::subscribe(&f.ioc, "X:cm.STOP")
         .await
@@ -452,6 +494,9 @@ async fn a_stop_during_a_coarse_move_is_taken_after_it() {
 /// stops the coarse axis and resets busy.
 #[epics_base_rs::epics_test]
 async fn a_stop_in_idle_stops_the_coarse_axis() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(&[]).await;
     let mut coarse_stop = DbSubscription::subscribe(&f.ioc, "X:cm.STOP")
         .await
@@ -469,6 +514,9 @@ async fn a_stop_in_idle_stops_the_coarse_axis() {
 /// outside the program, while it idles, moves nothing and leaves busy.
 #[epics_base_rs::epics_test]
 async fn a_coarse_move_outside_the_program_is_ignored() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(&[]).await;
     command(&f, 0.0).await;
     done(&f).await;
@@ -485,6 +533,9 @@ async fn a_coarse_move_outside_the_program_is_ignored() {
 /// waits for the move to finish, then starts the next.
 #[epics_base_rs::epics_test]
 async fn a_set_point_during_a_coarse_move_waits_for_idle() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(&[]).await;
     let mut fine = DbSubscription::subscribe(&f.ioc, "X:fm.VAL").await.unwrap();
     command(&f, 20.0).await;
@@ -518,6 +569,9 @@ async fn a_set_point_during_a_coarse_move_waits_for_idle() {
 /// leaves fine.
 #[epics_base_rs::epics_test]
 async fn fine_mode_after_a_coarse_move_holds_in_after_move() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot(&[]).await;
     command(&f, 20.0).await;
     coarse_moving(&f).await;

@@ -11,6 +11,9 @@ use epics_base_rs::server::iocsh::{IocShell, set_db_load_records_hook};
 
 #[test]
 fn a_load_that_read_its_file_calls_the_hook() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let db_file = dir.path().join("a.db");
     std::fs::write(&db_file, "record(ao, \"$(P)$(N=0)\") {}\n").unwrap();

@@ -1,4 +1,4 @@
-//! C `dbPutLinkLS` (`dbLink.c:527-538`): lso and printf put their long
+//! C `dbPutLinkLS` (`dbLink.c:525-536`): lso and printf put their long
 //! string as `DBR_CHAR` elements only into a `DBF_CHAR`/`DBF_UCHAR` field,
 //! and as one `DBR_STRING` into any other, so ao reads "12.5" as 12.5, not
 //! '1'. An aao CHAR source is a plain `dbPutLink` and keeps the array, into

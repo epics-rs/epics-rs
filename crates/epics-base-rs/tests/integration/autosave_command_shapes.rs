@@ -24,6 +24,9 @@ const C_SYNOPSES: &[&str] = &[
 
 #[test]
 fn help_prints_cs_synopsis_alone() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let rt = tokio::runtime::Runtime::new().unwrap();
     let bridge = {
         let _guard = rt.enter();

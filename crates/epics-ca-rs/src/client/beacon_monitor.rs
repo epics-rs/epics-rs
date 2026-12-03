@@ -118,7 +118,7 @@ const BEACON_PERIOD_ALPHA: f64 = 0.125;
 fn update_average_period(average: Option<Duration>, current: Duration) -> Duration {
     match average {
         None => current,
-        Some(prev) => Duration::from_secs_f64(
+        Some(prev) => crate::estdlib::duration_from_secs(
             current.as_secs_f64() * BEACON_PERIOD_ALPHA
                 + prev.as_secs_f64() * (1.0 - BEACON_PERIOD_ALPHA),
         ),
@@ -1015,8 +1015,10 @@ mod repeater_registration_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial]
     async fn registration_retries_every_second_until_confirm_then_stops() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         // `INADDR_ANY`, like the real repeater (C `repeater.cpp:112-114`,
         // `repeater.rs:103`). A loopback-only bind would miss the odd-numbered
         // attempts, which C addresses to `osiLocalAddr()` — see
@@ -1026,9 +1028,8 @@ mod repeater_registration_tests {
             .expect("bind fake repeater on INADDR_ANY");
         let port = repeater.local_addr().unwrap().port();
 
-        let saved = std::env::var("EPICS_CA_REPEATER_PORT").ok();
-        // SAFETY: serial_test::serial serialises env mutation; restored below.
-        unsafe { std::env::set_var("EPICS_CA_REPEATER_PORT", port.to_string()) };
+        // SAFETY: the process reads its environment only through `std::env`.
+        unsafe { own_process::set_in_own_process("EPICS_CA_REPEATER_PORT", port.to_string()) };
 
         let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
         let (_ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
@@ -1110,13 +1111,6 @@ mod repeater_registration_tests {
 
         pacer.abort();
         monitor.abort();
-        // SAFETY: see above.
-        unsafe {
-            match saved {
-                Some(v) => std::env::set_var("EPICS_CA_REPEATER_PORT", v),
-                None => std::env::remove_var("EPICS_CA_REPEATER_PORT"),
-            }
-        }
     }
 
     /// R6-22 residual — the registration address ALTERNATES across retries.
@@ -1135,16 +1129,17 @@ mod repeater_registration_tests {
     /// destination forms — asserting on the 4 datagrams' `m_available` pins
     /// the alternation and proves the odd-attempt datagram is still delivered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial]
     async fn registration_alternates_loopback_and_local_addr_across_attempts() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let repeater = tokio::net::UdpSocket::bind("0.0.0.0:0")
             .await
             .expect("bind fake repeater on INADDR_ANY");
         let port = repeater.local_addr().unwrap().port();
 
-        let saved = std::env::var("EPICS_CA_REPEATER_PORT").ok();
-        // SAFETY: serial_test::serial serialises env mutation; restored below.
-        unsafe { std::env::set_var("EPICS_CA_REPEATER_PORT", port.to_string()) };
+        // SAFETY: the process reads its environment only through `std::env`.
+        unsafe { own_process::set_in_own_process("EPICS_CA_REPEATER_PORT", port.to_string()) };
 
         let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
         let (_ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
@@ -1173,13 +1168,6 @@ mod repeater_registration_tests {
             }
         }
         monitor.abort();
-        // SAFETY: see above.
-        unsafe {
-            match saved {
-                Some(v) => std::env::set_var("EPICS_CA_REPEATER_PORT", v),
-                None => std::env::remove_var("EPICS_CA_REPEATER_PORT"),
-            }
-        }
 
         assert_eq!(
             announced.len(),
@@ -1313,7 +1301,7 @@ mod tests {
         //   10 * 0.125 + 2 * 0.875 = 3.0 s   (alpha = 0.25 gives 4.0 s)
         assert_eq!(
             update_average_period(Some(Duration::from_secs(2)), Duration::from_secs(10)),
-            Duration::from_secs_f64(3.0),
+            Duration::from_secs(3),
             "0.125 smoothing: a single long sample moves the average by an eighth"
         );
 
@@ -1321,7 +1309,7 @@ mod tests {
         //   2 * 0.125 + 10 * 0.875 = 9.0 s
         assert_eq!(
             update_average_period(Some(Duration::from_secs(10)), Duration::from_secs(2)),
-            Duration::from_secs_f64(9.0),
+            Duration::from_secs(9),
         );
 
         // A constant cadence is a fixed point of the EMA at any alpha —

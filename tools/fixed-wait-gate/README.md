@@ -12,9 +12,10 @@ items declare as a module (`#[cfg(test)] mod tests;`, a `#[path]` to
 ## The rule
 
 > A test bounds a wait for something to happen by `fact_budget::FACT_BUDGET`
-> (a timeout of it, or a loop to `Instant::now() + FACT_BUDGET`), and closes a
-> claim that something did not happen on `fact_budget::barrier::until` /
-> `until_async`. It does not sleep a fixed time or bound a wait by a literal
+> (a timeout of it, or a loop to `deadline_from_now(FACT_BUDGET)` from
+> `epics_libcom_rs::runtime::time`, or `runtime::task` on the backend's
+> `Instant`), and closes a claim that something did not happen on
+> `fact_budget::barrier::until` / `until_async`. It does not sleep a fixed time or bound a wait by a literal
 > duration.
 
 A fixed wait bets on how fast the runner is, and a correct test fails on a slow
@@ -49,10 +50,13 @@ between stimuli.
 ## Why a ratchet
 
 Test code held 2823 fixed waits at 451531667 (1339 under `tests/`, 1484
-under `src/`). The gate compares the waits the changed files' test code holds
-at the merge base with what it holds now, matched
-by callee and duration, so moving or re-indenting one passes, and a new one or
-a new number fails.
+under `src/`). The gate compares the waits each changed file's test code holds
+with what the same file held at the merge base, matched by callee and
+duration, so moving or re-indenting one within its file passes, and a new one
+or a new number fails. A file git reports as renamed (`git diff -M`) is
+compared with its path at the merge base, and a file new in the change starts
+from none. A file is never offset by another, so a wait moved to a different
+file is new there unless it carries one of the marks below.
 
 A window whose only job is to prove nothing happens may stay when its line, or
 the comment directly above it, says why:
@@ -67,7 +71,7 @@ between stimuli, may stay marked the same way:
 
 ```rust
 let client = PvaClient::builder()
-    .timeout(Duration::from_secs_f64(1e19)) // not-a-wait: the unbounded timeout is under test
+    .timeout(Duration::from_secs(10_000_000_000_000_000_000)) // not-a-wait: the unbounded timeout is under test
     .build();
 ```
 

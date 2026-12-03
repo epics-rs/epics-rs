@@ -373,73 +373,65 @@ async fn p2_auto_reconnect_after_server_restart() {
     let source = Arc::new(MemSource::new());
     source.add_pv("STAB:RECON", 1.0).await;
 
-    // Started directly (not via `spawn_server`): this test needs the
-    // first server's port genuinely freed before the second bind, and
-    // `JoinHandle::abort()` on a task wrapping `wait()` does not give
-    // that — it cancels the supervisor task without running `wait()`'s
-    // own cross-abort logic, so the listener task is silently detached
-    // and keeps holding the port. `stop()` + awaiting `wait()` to
-    // completion is the API's actual shutdown contract.
-    //
-    // Held across both servers: released between them, a number is any
-    // socket's, and the second server loses it.
-    let (tcp_held, udp_held) = (named_port::HeldPort::tcp(), named_port::HeldPort::udp());
-    let cfg1 = PvaServerConfig {
-        tcp_port: tcp_held.port,
-        udp_port: udp_held.port,
+    // Between the two servers the numbers are free to any socket that names
+    // them, as across a real IOC restart, so a lost number is a retry on new
+    // ones (`named_port`'s rule). A server that cannot rebind its own freed
+    // port loses on every attempt and still fails here.
+    let mut lost = Vec::new();
+    for _ in 0..named_port::ATTEMPTS {
+        let held = (
+            named_port::HeldPort::tcp_for_wildcard(),
+            named_port::HeldPort::udp(),
+        );
+        if reconnects_across_a_restart(&source, &held).await.is_some() {
+            return;
+        }
+        lost.push((held.0.port, held.1.port));
+    }
+    panic!(
+        "a server start lost its TCP/UDP numbers on every attempt: {lost:?}. \
+         Either something on this host takes them, or a stopped server's port \
+         cannot be bound again."
+    );
+}
+
+/// A server on `held`'s numbers, a GET through a client pinned to it, the
+/// server stopped and a second one started on the same numbers, and a GET
+/// through the same client. `None` only when a start lost a number.
+#[cfg(tokio_backend)]
+async fn reconnects_across_a_restart(
+    source: &Arc<MemSource>,
+    (tcp, udp): &(named_port::HeldPort, named_port::HeldPort),
+) -> Option<()> {
+    let config = PvaServerConfig {
+        tcp_port: tcp.port,
+        udp_port: udp.port,
         idle_timeout: Duration::from_secs(60),
         max_connections: 16,
         monitor_queue_depth: 8,
         ..Default::default()
     };
-    let server1 = PvaServer::start(source.clone(), cfg1).expect("test server must start");
-    let tcp = server1.report().tcp_port;
-    let udp = server1.report().udp_port;
-    let client = client_for(tcp);
+    let server1 = start_on_named_ports(source, &config)?;
+    let client = client_for(config.tcp_port);
 
-    // First GET succeeds.
     let v = tokio::time::timeout(Duration::from_secs(3), client.pvget("STAB:RECON"))
         .await
         .expect("pvget timed out")
         .expect("pvget failed");
     assert!(matches!(v, PvField::Structure(_)));
 
-    // Restart server on same port.
+    // `stop()` + awaiting `wait()`, not `spawn_server`'s abort of a task
+    // wrapping `wait()`: that abort skips `wait()`'s cross-abort, and the
+    // detached listener keeps the port.
     server1.stop();
     tokio::time::timeout(Duration::from_secs(2), server1.wait())
         .await
         .expect("server1.wait() timed out — stop did not complete")
         .expect("server1.wait() returned Err");
 
-    // Reuse the same source — but we need to re-bind on the same port.
-    // `PvaServer::start` requests the exact port `client` is already wired
-    // to; if TIME_WAIT is still holding it, start() would silently fall
-    // back to an ephemeral port (the defect this test suite closes), so
-    // assert the readback instead of trusting the request.
-    let source2 = source.clone();
-    let cfg = PvaServerConfig {
-        tcp_port: tcp,
-        udp_port: udp,
-        idle_timeout: Duration::from_secs(60),
-        max_connections: 16,
-        monitor_queue_depth: 8,
-        ..Default::default()
-    };
-    let server2 = PvaServer::start(source2, cfg).expect("server must restart on the freed port");
-    assert_eq!(
-        server2.report().tcp_port,
-        tcp,
-        "second server must rebind the exact same port the first one used"
-    );
-    assert_eq!(
-        server2.report().udp_port,
-        udp,
-        "second server must rebind the exact same UDP port too"
-    );
+    let server2 = start_on_named_ports(source, &config)?;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    // GET on the same client should succeed (channel state machine
-    // reconnects).
     let v = tokio::time::timeout(Duration::from_secs(5), client.pvget("STAB:RECON"))
         .await
         .expect("post-restart pvget timed out")
@@ -448,6 +440,28 @@ async fn p2_auto_reconnect_after_server_restart() {
 
     server2.stop();
     let _ = tokio::time::timeout(Duration::from_secs(2), server2.wait()).await;
+    Some(())
+}
+
+/// `PvaServer::start` on `config`'s numbers, `None` when another socket
+/// held one at the bind: the TCP listener then falls back to a port of the
+/// kernel's, and the search socket's bind fails.
+#[cfg(tokio_backend)]
+fn start_on_named_ports(source: &Arc<MemSource>, config: &PvaServerConfig) -> Option<PvaServer> {
+    let server = match PvaServer::start(source.clone(), config.clone()) {
+        Ok(server) => server,
+        Err(epics_pva_rs::PvaError::Io(e)) if epics_base_rs::net::port_held(&e) => return None,
+        Err(e) => panic!(
+            "server on {}/{} must start: {e}",
+            config.tcp_port, config.udp_port
+        ),
+    };
+    let report = server.report();
+    if report.tcp_port != config.tcp_port {
+        return None;
+    }
+    assert_eq!(report.udp_port, config.udp_port, "search port read back");
+    Some(server)
 }
 
 #[cfg(tokio_backend)]

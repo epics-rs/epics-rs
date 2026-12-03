@@ -112,7 +112,7 @@ pub enum LinkDbfType {
 ///
 /// The database selects the op from the writer: those two use [`Async`];
 /// every other OUT write uses [`Plain`], one inside a put-notify chain
-/// included, as C `dbPutLink` is `dbCaPutLink` there (`dbCa.c:627-631`).
+/// included, as C `dbPutLink` is `dbCaPutLink` there (`dbCa.c:598-602`).
 ///
 /// [`Async`]: LinkPutOp::Async
 /// [`Plain`]: LinkPutOp::Plain
@@ -139,14 +139,14 @@ pub enum LinkPutDone {
     Inline,
     /// Never: the put callback could not be issued, and C's `dbCaTask` only
     /// logs a failed `ca_array_put_callback`, leaving `newOutNative` set
-    /// and never calling `putComplete` (`dbCa.c:1233-1247`).
+    /// and never calling `putComplete` (`dbCa.c:1168-1182`).
     NotIssued,
 }
 
 /// C `dbCaTask`'s report of a put `ca_array_put` did not issue
-/// (`dbCa.c:1240-1243`): the status's `ca_message`, then `printLinks`. A put
+/// (`dbCa.c:1175-1178`): the status's `ca_message`, then `printLinks`. A put
 /// callback that completes with a failure prints nothing (`putComplete`,
-/// `dbCa.c:1056-1072`).
+/// `dbCa.c:994-1010`).
 pub fn report_put_not_issued(status: u32, holder: Option<&[u8]>, pvname: &[u8]) {
     crate::runtime::log::errlog_vprintf(format_args!(
         "dbCaTask ca_array_put {}\n",
@@ -161,7 +161,7 @@ pub fn report_put_not_issued(status: u32, holder: Option<&[u8]>, pvname: &[u8]) 
     }
 }
 
-/// C `dbCaPutLinkCallback`'s conversion into `pputNative` (`dbCa.c:572-590`):
+/// C `dbCaPutLinkCallback`'s conversion into `pputNative` (`dbCa.c:560-579`):
 /// the scalar put row when one element goes to a one-element channel, the
 /// array row otherwise, clamped to the channel's `nelements`. A string that
 /// is not a number of a numeric `native` type is `Err`, the status
@@ -176,7 +176,7 @@ pub fn link_put_convert(
     use crate::types::c_parse::{self, Converted, NumericField};
     let nelements = nelements as usize;
     // A string put to a DBR_ENUM channel goes as one DBR_STRING, cut by
-    // `cvt_st_st`, for the server to resolve (`dbCa.c:561-575`,
+    // `cvt_st_st`, for the server to resolve (`dbCa.c:533-549`,
     // `dbFastLinkConv.c:74-88`).
     if native == crate::types::DbFieldType::Enum {
         let first = match &value {
@@ -241,7 +241,7 @@ pub enum PutAdmission {
     /// for both because C has one outcome for both: `-1`, stage nothing
     /// (`dbCa.c:529-532`). The caller raises the owning record's
     /// LINK/INVALID through `dbPutLink`'s `setLinkAlarm`
-    /// (`dbLink.c:434-448`).
+    /// (`dbLink.c:432-446`).
     ///
     /// Named for the answer rather than for one of its two causes: the
     /// earlier name `Disconnected` was why an implementation of this trait
@@ -496,7 +496,7 @@ impl<'a> LinkHolder<'a> {
 
 /// Which link an lset call is for: one per installed parse, shared by its
 /// clones and never reused, so a relink is a new link even to the same name —
-/// C allocates a new `caLink` for it (`dbCa.c:389-414`).
+/// C allocates a new `caLink` for it (`dbCa.c:380-392`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LinkSerial(u64);
 
@@ -539,7 +539,7 @@ impl<'a> LinkRef<'a> {
     /// that keeps a channel per link checks this under the lock it inserts
     /// the channel under, so an open that was in flight across the removal
     /// leaves nothing behind (`dbCaTask` services `CA_CLEAR_CHANNEL` ahead
-    /// of every other action, `dbCa.c:1200`).
+    /// of every other action, `dbCa.c:1135`).
     pub fn is_removed(&self) -> bool {
         self.link.is_removed()
     }
@@ -676,7 +676,7 @@ pub trait LinkSet: Send + Sync {
         false
     }
 
-    /// C `lset->openLink` (`dbLink.c:194-199`, from `dbJLinkInit`,
+    /// C `lset->openLink` (`dbLink.c:192-197`, from `dbJLinkInit`,
     /// `dbJLink.c:459`): where the lset settles what `name` is, asked of a
     /// link addressed to this lset (a CA name, `{pva:…}`), once per
     /// link at iocInit (`doResolveLinks`, ahead of `init_record` pass 1,
@@ -685,8 +685,8 @@ pub trait LinkSet: Send + Sync {
     /// Synchronous and MUST NOT perform I/O; it may allocate and post to
     /// errlog, as pvalink's open does (`pvalink_lset.cpp:64-75`).
     /// [`LinkOpen::NoLset`] leaves the link [`ParsedLink::Removed`], which
-    /// every path treats as C treats `plink->lset == NULL` (`dbLink.c:224`,
-    /// `:336`, `:440`, `:479`). A local-PV test answers through
+    /// every path treats as C treats `plink->lset == NULL` (`dbLink.c:222`,
+    /// `:334`, `:438`, `:477`). A local-PV test answers through
     /// [`PvDatabase::has_name_no_resolve`](super::PvDatabase::has_name_no_resolve).
     ///
     /// [`ParsedLink::Removed`]: crate::server::record::ParsedLink::Removed
@@ -695,11 +695,11 @@ pub trait LinkSet: Send + Sync {
         LinkOpen::Lset
     }
 
-    /// C `lset->removeLink` (`dbLink.c:202-213`), from `dbPutFieldLink`'s
+    /// C `lset->removeLink` (`dbLink.c:200-211`), from `dbPutFieldLink`'s
     /// `dbRemoveLink` (`dbAccess.c:1167`) and `doCloseLinks`: `holder` no
     /// longer carries `link`, which [`Self::open_link`] opened for it — or, for
     /// a `ca` link, which `dbCaAddLink` added with no open, and which
-    /// `dbCaRemoveLink` clears (`dbCa.c:431-446`). Asked under the put's hold,
+    /// `dbCaRemoveLink` clears (`dbCa.c:403-417`). Asked under the put's hold,
     /// once the put has replaced or removed the link, before the open of
     /// whatever replaced it; `link` already reads as removed. MUST NOT perform
     /// I/O.
@@ -731,7 +731,7 @@ pub trait LinkSet: Send + Sync {
     /// `init` is set for a local CA link opened before `dbCaRun`, which
     /// waits until every clone of it drops: an lset that serves the link
     /// from a local channel holds it until the first event's process has
-    /// run (C `CA_INIT_READY`, `dbCa.c:1323-1330`).
+    /// run (C `CA_INIT_READY`, `dbCa.c:1323-1330` at `ef4829829`).
     ///
     /// Default: drive the lset's own lazy open by reading through
     /// [`Self::get_value`] and discarding the result — correct for every
@@ -788,7 +788,7 @@ pub trait LinkSet: Send + Sync {
 
     /// The native type and element count a put to `name` is converted to
     /// on the record thread, C `pca->dbrType` / `pca->nelements`
-    /// (`dbCa.c:572-590`), from cached state like [`Self::put_admission`].
+    /// (`dbCa.c:551-579`), from cached state like [`Self::put_admission`].
     /// `None`: the link is down, or the lset converts in
     /// [`Self::put_value`] itself (the default).
     fn put_native(&self, link: LinkRef<'_>) -> Option<(crate::types::DbFieldType, u32)> {
@@ -844,7 +844,7 @@ pub trait LinkSet: Send + Sync {
 
     /// Open `name` as a forward link: the handle its `scanForward` runs
     /// through, C `lset->openLink` at `dbInitLink`/`dbAddLink` time, so a
-    /// dispatch resolves nothing (`dbLink.c:475`, `scanForward(plink)`).
+    /// dispatch resolves nothing (`dbLink.c:478`, `scanForward(plink)`).
     ///
     /// Called off the cycle path only, by the database's binding owner
     /// (`PvDatabase::bind_external_forward`). Default: a handle that

@@ -7,7 +7,7 @@
 
 #![cfg(all(unix, tokio_backend))]
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const X_DBD: &str = r#"device(ai,INST_IO,devFoo,"Foo")
 device(bo,CONSTANT,devBar,"Bar")
@@ -85,7 +85,7 @@ fn softioc_on(files: &[(&str, &str)], port: u16) -> Option<(String, String)> {
     for (name, text) in files {
         std::fs::write(dir.path().join(name), text).unwrap();
     }
-    let out = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .current_dir(dir.path())
         .arg("st.cmd")
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")

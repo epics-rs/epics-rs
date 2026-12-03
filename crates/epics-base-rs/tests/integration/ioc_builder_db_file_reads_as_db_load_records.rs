@@ -9,13 +9,14 @@
 #![cfg(unix)]
 
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
 
 use epics_base_rs::server::ioc_builder::IocBuilder;
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn db_file_resolves_its_includes_on_the_path_list() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("top2.db"), "include \"ok.db\"\n").expect("write");
     std::fs::write(
@@ -23,11 +24,9 @@ async fn db_file_resolves_its_includes_on_the_path_list() {
         "record(ai, \"OK\") { field(DESC, \"ok\") }\n",
     )
     .expect("write");
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
     let builder = IocBuilder::new().db_file("top2.db", &HashMap::new());
-    // SAFETY: as above.
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
     let (db, _) = builder
         .expect("top2.db is found on the path")
         .build()
@@ -38,30 +37,21 @@ async fn db_file_resolves_its_includes_on_the_path_list() {
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn db_file_names_a_file_it_cannot_open() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: the process-global env and fd 2 are why this test is `serial`.
-    let saved_err = unsafe {
-        std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path());
-        let saved = libc::dup(2);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
+    let err_sink = own_process::FdCapture::new(2);
     let built = IocBuilder::new()
         .db_file("nope.db", &HashMap::new())
         .expect("an unopened file is the load's failure, not the read's")
         .build()
         .await;
-    // SAFETY: restoring what this test replaced.
-    unsafe {
-        libc::dup2(saved_err, 2);
-        libc::close(saved_err);
-        std::env::remove_var("EPICS_DB_INCLUDE_PATH");
-    }
+    let err = err_sink.finish();
     assert!(built.is_err());
-    let err = std::fs::read_to_string(err_sink.path()).expect("stderr capture");
     // softIoc colours the prefix on a terminal only; strip what this port adds.
     let err = err.replace("\x1b[31;1mERROR\x1b[0m", "ERROR");
     assert_eq!(

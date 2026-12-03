@@ -2,6 +2,7 @@
 //! as one binary: test `t` of the former binary `X` is `X::t` here, and
 //! `binary(integration) & test(/^X::/)` selects what `X` ran.
 
+mod a_pool_panic_is_announced_on_its_caller;
 mod an_ndpvxs_pv_is_listed_under_builtin;
 mod array_posts_at_the_edge;
 mod circular_buff_configure_max_buffers;
@@ -21,6 +22,8 @@ mod plugin_interrupt_sources;
 mod pool_throughput;
 mod reference_plugin_asyn_flags;
 mod reference_plugin_configure_arg_count;
+mod review_c3_nexus;
+mod review_c3_r3_layout;
 mod std_arrays_configure_queue_size;
 mod time_series_array_callbacks;
 mod time_series_pool_buffer;

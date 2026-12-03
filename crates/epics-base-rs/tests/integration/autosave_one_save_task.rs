@@ -9,12 +9,13 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use epics_base_rs::runtime::task::sleep;
 use epics_base_rs::server::autosave::backup::BackupConfig;
 use epics_base_rs::server::autosave::manager::AutosaveBuilder;
 use epics_base_rs::server::autosave::save_set::{SaveSetConfig, SaveStrategy, SrStatus};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::records::ao::AoRecord;
+
+use crate::autosave_pass::{add_probe_record, denied_before_a_later_pass, probe_list, until_seen};
 
 #[epics_macros_rs::epics_test]
 async fn a_manager_started_twice_saves_its_list_once() {
@@ -23,6 +24,8 @@ async fn a_manager_started_twice_saves_its_list_once() {
     db.add_record("TEMP", Box::new(AoRecord::new(0.0)))
         .await
         .unwrap();
+    add_probe_record(&db).await;
+    let (probe, probe_method) = probe_list(dir.path());
     let mgr = Arc::new(
         AutosaveBuilder::new()
             .add_set(
@@ -40,6 +43,7 @@ async fn a_manager_started_twice_saves_its_list_once() {
                     min_interval: Duration::from_millis(500),
                 },
             )
+            .add_set(probe, probe_method)
             .build()
             .await,
     );
@@ -47,20 +51,28 @@ async fn a_manager_started_twice_saves_its_list_once() {
     let second = mgr.clone().start(db.clone());
     let set = mgr.sets()[0].0.clone();
     let want = (SrStatus::Warn, ".savB file was bad");
-    let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-    while std::time::Instant::now() < deadline {
+    let seen = || {
         let status = set.list_status();
-        if (status.code, status.text.as_str()) == want {
-            break;
-        }
-        sleep(Duration::from_millis(20)).await;
-    }
-    // Inside the next window: the member events of enable are spent.
-    sleep(Duration::from_millis(300)).await;
-    assert_eq!(set.stats().save_count.load(Ordering::Relaxed), 1);
-    let status = set.list_status();
-    assert_eq!((status.code, status.text.as_str()), want);
-    assert!(!dir.path().join("s.sav0").exists());
+        (
+            set.stats().save_count.load(Ordering::Relaxed),
+            (status.code, status.text),
+            dir.path().join("s.sav0").exists(),
+        )
+    };
+    until_seen("the first save's status", || {
+        let (_, (code, text), _) = seen();
+        (code, text.as_str()) == want
+    })
+    .await;
+    denied_before_a_later_pass(
+        "a second save of the list",
+        &mgr,
+        &db,
+        dir.path(),
+        |(saves, (code, text), sav0)| *saves > 1 || (*code, text.as_str()) != want || *sav0,
+        seen,
+    )
+    .await;
     mgr.shutdown();
     drop((first, second));
 }

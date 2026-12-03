@@ -3,8 +3,8 @@
 //! A test that sleeps a fixed time, or bounds its wait for a fact by a
 //! literal, bets on how much CPU the runner gives it, and a correct test fails
 //! when the bet is lost. Test code held 2823 of them at 451531667, so the gate
-//! compares what a change's test code holds at the merge base with what it
-//! holds now, and fails only on a wait the change adds.
+//! compares the test code of each file a change touches with that file's at
+//! the merge base, and fails only on a wait the change adds to it.
 //!
 //! Test code is every file under a `tests/` directory, and under `src/` what
 //! [`source_guard::test_lines`] marks (a `cfg(test)` item, a function under a
@@ -45,11 +45,13 @@ pub const RULE: &str = "\
 A fixed sleep or a literal timeout bets on how fast the runner is, not on the
 code under test, and fails a correct test on a slow one. Bound a wait for
 something to happen by fact_budget::FACT_BUDGET: a timeout of FACT_BUDGET, or a
-loop to `Instant::now() + FACT_BUDGET` (a sleep or a timeout on each attempt
+loop to `deadline_from_now(FACT_BUDGET)` (a sleep or a timeout on each attempt
 inside a `loop` or `while` body is its poll interval and is not counted; a
 timeout whose expiry ends that loop, by break, return, `?`, `continue 'outer`
 or a panic, is its bound and is, as is a `select!` sleep arm that does; so is
 a `for` loop that breaks or returns, a poll bounded by count x interval).
+`deadline_from_now` is in epics_libcom_rs::runtime::time (runtime::task for
+the backend's Instant): `Instant + Duration` panics past the clock's range.
 Close a claim that something did not happen on fact_budget::barrier::until or
 fact_budget::barrier::until_async (crates/fact-budget, a path
 dev-dependency). A window that exists only to prove nothing happens may stay
@@ -85,8 +87,9 @@ pub struct Wait {
     pub kind: Kind,
 }
 
-/// A test source as it was at the merge base and as it is now; empty when
-/// the file did not exist on that side.
+/// One test source as it was at the merge base and as it is now; empty when
+/// the file did not exist on that side. A renamed file's `base` is read at
+/// the path it had there.
 #[derive(Debug, Clone)]
 pub struct Change {
     pub path: String,
@@ -101,9 +104,9 @@ pub struct Added {
     pub line: usize,
     pub key: String,
     pub kind: Kind,
-    /// How many waits with this key the changed files held at the merge base.
+    /// How many waits with this key the file held at the merge base.
     pub at_base: usize,
-    /// How many they hold now.
+    /// How many it holds now.
     pub now: usize,
 }
 
@@ -1233,45 +1236,38 @@ fn added_to_now(c: &[u8], name: &str, open: usize, close: usize) -> Option<usize
         .then_some(open + 1 + base.len() + 1)
 }
 
-/// The waits `changes` add: every key the changed files hold more of now than
-/// at the merge base, reported in each file whose own count of it rose.
+/// The waits `changes` add: in each file, every key it holds more of now than
+/// it held at the merge base.
 pub fn added(changes: &[Change]) -> Vec<Added> {
-    let per_file: Vec<(&str, Vec<Wait>, Vec<Wait>)> = changes
-        .iter()
-        .map(|c| (c.path.as_str(), waits(&c.base), waits(&c.now)))
-        .collect();
-    let mut at_base: HashMap<&str, usize> = HashMap::new();
-    let mut now: HashMap<&str, usize> = HashMap::new();
-    for (_, base, cur) in &per_file {
-        for w in base {
-            *at_base.entry(&w.key).or_default() += 1;
-        }
-        for w in cur {
-            *now.entry(&w.key).or_default() += 1;
-        }
-    }
-    let mut out = Vec::new();
-    for (path, base, cur) in &per_file {
-        for w in cur {
-            let (b, n) = (
-                at_base.get(w.key.as_str()).copied().unwrap_or(0),
-                now[w.key.as_str()],
-            );
-            let count = |ws: &[Wait]| ws.iter().filter(|x| x.key == w.key).count();
-            if n > b && count(cur) > count(base) {
-                out.push(Added {
-                    path: (*path).to_owned(),
-                    line: w.line,
-                    key: w.key.clone(),
-                    kind: w.kind,
-                    at_base: b,
-                    now: n,
-                });
-            }
-        }
-    }
+    let mut out: Vec<Added> = changes.iter().flat_map(added_in).collect();
     out.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
     out
+}
+
+fn added_in(change: &Change) -> Vec<Added> {
+    fn tally(ws: &[Wait]) -> HashMap<&str, usize> {
+        let mut t = HashMap::new();
+        for w in ws {
+            *t.entry(w.key.as_str()).or_default() += 1;
+        }
+        t
+    }
+    let (base, now) = (waits(&change.base), waits(&change.now));
+    let (at_base, at_now) = (tally(&base), tally(&now));
+    now.iter()
+        .filter_map(|w| {
+            let b = at_base.get(w.key.as_str()).copied().unwrap_or(0);
+            let n = at_now[w.key.as_str()];
+            (n > b).then(|| Added {
+                path: change.path.clone(),
+                line: w.line,
+                key: w.key.clone(),
+                kind: w.kind,
+                at_base: b,
+                now: n,
+            })
+        })
+        .collect()
 }
 
 /// What the gate prints, and whether it passed.
@@ -1288,21 +1284,36 @@ pub fn check(base: &str) -> Result<Outcome, String> {
     let top = Path::new(top.trim());
     let mb = git(top, &["merge-base", base, "HEAD"])?;
     let mb = mb.trim();
-    let mut paths: Vec<(String, bool)> = Vec::new();
-    let diff = git(top, &["diff", "--no-renames", "--name-status", "-z", mb])?;
+    // Each changed file, now, with the path it had at the merge base: its
+    // own, a renamed file's source, or none for a file new in the change.
+    let mut paths: Vec<(String, Option<String>)> = Vec::new();
+    let diff = git(
+        top,
+        &["diff", "-M", "--name-status", "-z", mb, "--", "*.rs"],
+    )?;
     let mut fields = diff.split('\0');
     while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
-        if path.ends_with(".rs") {
-            paths.push((path.to_owned(), status.starts_with('A')));
-        }
+        paths.push(match status.as_bytes().first() {
+            Some(b'A') => (path.to_owned(), None),
+            Some(b'R') => {
+                let to = fields
+                    .next()
+                    .ok_or_else(|| format!("git diff: rename of {path} names no destination"))?;
+                (to.to_owned(), Some(path.to_owned()))
+            }
+            _ => (path.to_owned(), Some(path.to_owned())),
+        });
     }
     let untracked = git(top, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     for path in untracked.split('\0').filter(|p| p.ends_with(".rs")) {
-        paths.push((path.to_owned(), true));
+        paths.push((path.to_owned(), None));
     }
     // Which files are test modules depends on files the change may not touch,
     // so it is read from the whole tree, on each side.
-    let (at_base, at_now) = if paths.iter().all(|(p, _)| is_test_source(p)) {
+    let (at_base, at_now) = if paths
+        .iter()
+        .all(|(p, b)| is_test_source(p) && b.as_deref().is_none_or(is_test_source))
+    {
         Default::default()
     } else {
         (
@@ -1311,15 +1322,14 @@ pub fn check(base: &str) -> Result<Outcome, String> {
         )
     };
     let mut changes = Vec::new();
-    for (path, added) in paths {
-        let base = if added {
-            String::new()
-        } else {
-            git(top, &["show", &format!("{mb}:{path}")])?
+    for (path, base_path) in paths {
+        let base = match &base_path {
+            None => String::new(),
+            Some(b) => test_code(b, &git(top, &["show", &format!("{mb}:{b}")])?, &at_base),
         };
         let now = read(&top.join(&path))?;
         let change = Change {
-            base: test_code(&path, &base, &at_base),
+            base,
             now: test_code(&path, &now, &at_now),
             path,
         };

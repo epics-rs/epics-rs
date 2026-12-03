@@ -73,7 +73,7 @@ record(ao, "O") { field(OUT, "B CA") }
 "#;
 
 /// C `eventCallback` overwrites `pca->stat`, `sevr` and `timeStamp` on every
-/// event of either monitor (`dbCa.c:1001-1003`). `O.OUT` is no native input,
+/// event of either monitor (`dbCa.c:951-954`). `O.OUT` is no native input,
 /// so the string monitor is its only feed.
 #[epics_macros_rs::epics_test]
 async fn a_local_string_monitors_event_is_the_links_alarm_and_time() {

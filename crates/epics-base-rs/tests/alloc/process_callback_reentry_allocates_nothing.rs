@@ -47,6 +47,9 @@ fn wait_val(db: &PvDatabase, want: u64) {
 
 #[epics_macros_rs::epics_test]
 async fn a_process_callback_reentry_allocates_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = db().await;
     let cb = db.async_handle().process_callback("C");
     // Warm the band and the record: the first cycle arms nothing.

@@ -32,6 +32,9 @@ fn probe(into: Arc<Mutex<Vec<String>>>) -> CommandDef {
 
 #[test]
 fn a_bare_shell_ioc_init_runs_the_queue_before_the_next_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let st_cmd = dir.path().join("st.cmd");
     std::fs::write(

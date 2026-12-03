@@ -127,6 +127,18 @@ pub fn udp_socket_on(
     sys::udp_socket(local, opts, origin)
 }
 
+/// `socket(2)` for a caller that sets its own options and binds by hand.
+/// Close-on-exec, as C `epicsSocketCreate` makes it (osdSock.c:98-113), so a
+/// child another thread spawns does not inherit it.
+#[cfg(unix)]
+pub fn os_socket(
+    domain: libc::c_int,
+    ty: libc::c_int,
+    protocol: libc::c_int,
+) -> io::Result<std::os::fd::OwnedFd> {
+    sys::os_socket(domain, ty, protocol)
+}
+
 /// Open a TCP socket, apply `opts`, bind it to `local`, and start listening.
 pub fn tcp_listener(
     local: SocketAddr,
@@ -580,6 +592,15 @@ mod sys {
         super::std_host_to_ip_addr(name)
     }
 
+    #[cfg(unix)]
+    pub(super) fn os_socket(
+        domain: libc::c_int,
+        ty: libc::c_int,
+        protocol: libc::c_int,
+    ) -> io::Result<std::os::fd::OwnedFd> {
+        Ok(socket2::Socket::new(domain.into(), ty.into(), Some(protocol.into()))?.into())
+    }
+
     fn new_socket(
         addr_is_v6: bool,
         ty: socket2::Type,
@@ -802,7 +823,7 @@ mod sys {
     use super::{SetupError, SetupStep, SocketOptions, TcpConnectError};
     use std::io;
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
-    use std::os::fd::{FromRawFd, RawFd};
+    use std::os::fd::{FromRawFd, IntoRawFd, RawFd};
     use std::time::Duration;
 
     /// RTEMS takes C's `USE_BY` `gethostbyname` (osdSock.c:44-48); it has not
@@ -865,18 +886,37 @@ mod sys {
         Ok(())
     }
 
+    /// RTEMS has no `exec`, so there is no close-on-exec to ask for.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the embedded socket(2): no exec to close on"
+    )]
+    pub(super) fn os_socket(
+        domain: libc::c_int,
+        ty: libc::c_int,
+        protocol: libc::c_int,
+    ) -> io::Result<std::os::fd::OwnedFd> {
+        // SAFETY: `socket()` returns a fresh owned descriptor or -1.
+        let fd = unsafe { libc::socket(domain, ty, protocol) };
+        if fd < 0 {
+            return Err(last_error());
+        }
+        // SAFETY: `fd` was just returned by `socket()` and nothing else owns it.
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    }
+
     fn new_socket(
         ty: libc::c_int,
         protocol: libc::c_int,
         opts: SocketOptions,
     ) -> Result<OwnedFd, SetupError> {
-        // SAFETY: `socket()` returns a fresh owned descriptor or -1.
-        let fd = unsafe { libc::socket(libc::AF_INET, ty, protocol) };
-        if fd < 0 {
-            return Err(SetupError::at(SetupStep::Create)(last_error()));
-        }
         // Own it before the first fallible call below, so every `?` closes it.
-        let owned = OwnedFd(fd);
+        let owned = OwnedFd(
+            os_socket(libc::AF_INET, ty, protocol)
+                .map_err(SetupError::at(SetupStep::Create))?
+                .into_raw_fd(),
+        );
+        let fd = owned.0;
         if opts.broadcast {
             set_bool_opt(fd, libc::SOL_SOCKET, libc::SO_BROADCAST)
                 .map_err(SetupError::at(SetupStep::Broadcast))?;
@@ -1098,12 +1138,8 @@ mod sys {
                 SocketAddr::V4(_) => libc::AF_INET,
                 SocketAddr::V6(_) => libc::AF_INET6,
             };
-            // SAFETY: `socket()` returns a fresh owned descriptor or -1.
-            let fd = unsafe { libc::socket(family, libc::SOCK_STREAM, libc::IPPROTO_TCP) };
-            if fd < 0 {
-                return Err(last_error());
-            }
-            let fd = OwnedFd(fd);
+            let fd =
+                OwnedFd(os_socket(family, libc::SOCK_STREAM, libc::IPPROTO_TCP)?.into_raw_fd());
             // SAFETY: `fd.0` is a valid open socket.
             let flags = unsafe { libc::fcntl(fd.0, libc::F_GETFL) };
             // SAFETY: as above.

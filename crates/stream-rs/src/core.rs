@@ -42,7 +42,7 @@ use epics_libcom_rs::cfmt::CFloat;
 use parking_lot::{Condvar, Mutex, ReentrantMutex, ReentrantMutexGuard};
 
 use crate::buffer::StreamBuffer;
-use crate::bus::{self, BusInterface, ClientBus, ReadInput, StreamIoStatus};
+use crate::bus::{self, BusInterface, ClientBus, ReadInput, Released, StreamIoStatus};
 use crate::cmsg;
 use crate::converter::{self, ESC};
 use crate::cstr::{CPtr, c_isspace};
@@ -255,6 +255,8 @@ pub enum Entry<'a> {
     Exec(StreamIoStatus),
     /// The status of the put a suspended run waits for, 0 for success.
     LinkPut(i32),
+    /// The bus's timer expired ([`bus::Client::timer_expired`]).
+    BusTimer(&'a bus::Expiry),
 }
 
 /// The run an [`Entry`] belongs to: the one in progress when it was made,
@@ -433,14 +435,17 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
     }
 
     /// Run `entry` on the core, the lock taken; nothing when the protocol
-    /// was aborted or `run` has ended. C tests `Aborted` before it takes
-    /// the lock; here the flags are read under it, as they are only shared
-    /// through it. The gate can wait out the end of `run` and the start of
-    /// the next, which C's window (AsynDriverInterface.cc:930 to
-    /// StreamCore.cc:961) is too short for.
+    /// was aborted or `run` has ended, but for the bus's timer. C tests
+    /// `Aborted` before it takes the lock; here the flags are read under it,
+    /// as they are only shared through it. The gate can wait out the end of
+    /// `run` and the start of the next, which C's window
+    /// (AsynDriverInterface.cc:930 to StreamCore.cc:961) is too short for.
     pub fn dispatch(&self, run: RunId, entry: Entry<'_>) -> Dispatch {
         let core = self.lock();
-        if core.has(ABORTED) || self.owner.has_ended(run) {
+        // the bus's timer runs whatever became of the run, as C's does; the
+        // callbacks it makes are tested as they come in
+        let bus_timer = matches!(entry, Entry::BusTimer(_));
+        if !bus_timer && (core.has(ABORTED) || self.owner.has_ended(run)) {
             return Dispatch::Done(0);
         }
         match entry {
@@ -455,6 +460,7 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
             Entry::Disconnect(status) => core.disconnect_callback(status),
             Entry::Timer => core.timer_callback(),
             Entry::Exec(status) => core.exec_callback(status),
+            Entry::BusTimer(expire) => expire.run(),
         }
         Dispatch::Done(0)
     }
@@ -464,12 +470,14 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
         self.core.lock()
     }
 
-    /// `attachBus(busname, addr, param)`
-    pub fn attach_bus(&self, busname: &str, addr: i32, param: &str) -> bool {
+    /// `attachBus(busname, addr, param)`: whether a bus is attached, and
+    /// the one it replaced, which the caller drops holding neither the
+    /// record nor the core.
+    pub fn attach_bus(&self, busname: &str, addr: i32, param: &str) -> (bool, Released) {
         let core = self.lock();
-        core.release_bus();
+        let released = core.release_bus();
         let Some(me) = self.me.upgrade() else {
-            return false;
+            return (false, released);
         };
         let client: Arc<dyn bus::Client> = me;
         let Some(bus) = bus::find(&client, busname, addr, param) else {
@@ -480,7 +488,7 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
                 core.name(),
                 b"'\n"
             ));
-            return false;
+            return (false, released);
         };
         let bus = Arc::new(bus);
         debug!(format!(
@@ -488,7 +496,7 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
             Arc::as_ptr(&bus)
         ));
         *core.businterface.borrow_mut() = Some(bus);
-        true
+        (true, released)
     }
 
     /// `startProtocol(startMode)`
@@ -515,6 +523,15 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
 
 /// The bus callbacks.
 impl<H: StreamCoreHooks> bus::Client for StreamCoreLock<H> {
+    fn timer_expired(&self, expire: &bus::Expiry) {
+        self.enter(Entry::BusTimer(expire));
+    }
+
+    fn hold(&self, f: &mut dyn FnMut()) {
+        let _core = self.lock();
+        f()
+    }
+
     fn lock_callback(&self, status: StreamIoStatus) {
         self.enter(Entry::Lock(status));
     }
@@ -776,15 +793,14 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         self.bus().bus_supports_event()
     }
 
-    /// `releaseBus`
-    pub fn release_bus(&self) {
-        if self.businterface.borrow().is_some() {
-            if self.has(BUS_OWNER) {
-                self.bus().bus_unlock();
-            }
-            let mut bus = self.businterface.borrow_mut().take();
-            bus.bus_release();
+    /// `releaseBus`: the bus, to drop once neither the record nor the core
+    /// is held.
+    pub fn release_bus(&self) -> Released {
+        if self.businterface.borrow().is_some() && self.has(BUS_OWNER) {
+            self.bus().bus_unlock();
         }
+        let mut bus = self.businterface.borrow_mut().take();
+        bus.bus_release()
     }
 
     // debug functions /////////////////////////////////////////////
@@ -3261,7 +3277,9 @@ impl<H: StreamCoreHooks> Drop for StreamCore<H> {
             self.name(),
             self as *const Self
         ));
-        self.release_bus();
+        // The last client reference: no callback of the bus is in the client
+        // on another thread.
+        drop(self.release_bus());
     }
 }
 

@@ -140,6 +140,9 @@ async fn replayed_order(
 /// runs between the two entries of the first record's list.
 #[epics_macros_rs::epics_test]
 async fn a_replay_that_processes_yields_the_band_to_the_next_restart() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let order = replayed_order([
         (
             "RST:A",
@@ -162,6 +165,9 @@ async fn a_replay_that_processes_yields_the_band_to_the_next_restart() {
 /// processes before the first record's next entry.
 #[epics_macros_rs::epics_test]
 async fn a_replay_that_processes_nothing_yields_the_band_too() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let order = replayed_order([
         (
             "RST:A",

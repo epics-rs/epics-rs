@@ -1,6 +1,5 @@
 pub mod params;
 pub mod task;
-pub mod types;
 
 use std::sync::Arc;
 
@@ -13,6 +12,7 @@ use asyn_rs::runtime::config::RuntimeConfig;
 use asyn_rs::runtime::port::{PortRuntimeHandle, create_port_runtime};
 use asyn_rs::user::AsynUser;
 
+use ad_core_rs::driver::acquire_task::AcquireTask;
 use ad_core_rs::driver::{ADDriver, ADDriverBase, ImageMode};
 use ad_core_rs::ndarray_pool::DriverPool;
 use ad_core_rs::params::ADBaseParams;
@@ -23,15 +23,12 @@ use ad_core_rs::runtime as rt;
 use crate::beamline_sim::{MotorPositions, SimConfig};
 
 use params::XrtDetectorParams;
-use task::{AcqCommand, AcquisitionContext, start_acquisition_task};
-use types::DirtyFlags;
+use task::{AcqCommand, start_acquisition_task};
 
 /// XRT beamline detector driver (AreaDetector).
 pub struct XrtDetector {
     pub ad: ADDriverBase,
     pub xrt_params: XrtDetectorParams,
-    motor_param_set: Vec<usize>,
-    dirty: Arc<parking_lot::Mutex<DirtyFlags>>,
     acq_tx: rt::CommandSender<AcqCommand>,
 }
 
@@ -42,7 +39,6 @@ impl XrtDetector {
         size_y: i32,
         max_memory: usize,
         acq_tx: rt::CommandSender<AcqCommand>,
-        dirty: Arc<parking_lot::Mutex<DirtyFlags>>,
     ) -> AsynResult<Self> {
         // ASYN_CANBLOCK=0: no C driver; acquisition runs on its own thread like simDetector.
         let mut ad = ADDriverBase::new(
@@ -54,7 +50,6 @@ impl XrtDetector {
             InterfaceMask::NONE,
         )?;
         let xrt_params = XrtDetectorParams::create(&mut ad.port_base)?;
-        let motor_param_set = xrt_params.motor_params();
 
         let base = &mut ad.port_base;
         base.set_string_param(ad.params.base.manufacturer, 0, "XRT Beamline")?;
@@ -97,13 +92,9 @@ impl XrtDetector {
         base.set_float64_param(xrt_params.vfm_r_major, 0, defaults.vfm_r_major)?;
         base.set_float64_param(xrt_params.vfm_r_minor, 0, defaults.vfm_r_minor)?;
 
-        dirty.lock().set();
-
         Ok(Self {
             ad,
             xrt_params,
-            motor_param_set,
-            dirty,
             acq_tx,
         })
     }
@@ -129,23 +120,25 @@ impl PortDriver for XrtDetector {
                 .get_int32_param(acquire_idx, 0)
                 .unwrap_or(0);
             if value != 0 && acquiring == 0 {
-                self.ad.port_base.set_int32_param(acquire_idx, 0, value)?;
-                self.ad
-                    .port_base
-                    .set_int32_param(self.ad.params.acquire_busy, 0, 1)?;
-                self.ad.port_base.set_int32_param(
-                    self.ad.params.status,
+                self.ad.port_base.set_string_param(
+                    self.ad.params.status_message,
                     0,
-                    ad_core_rs::driver::ADStatus::Acquire as i32,
+                    "Acquiring data",
                 )?;
-                self.ad.port_base.call_param_callbacks(0)?;
+                self.ad.port_base.set_int32_param(acquire_idx, 0, value)?;
                 let _ = self.acq_tx.try_send(AcqCommand::Start);
             } else if value == 0 && acquiring != 0 {
+                self.ad.port_base.set_string_param(
+                    self.ad.params.status_message,
+                    0,
+                    "Acquisition stopped",
+                )?;
                 self.ad.port_base.set_int32_param(acquire_idx, 0, value)?;
                 let _ = self.acq_tx.try_send(AcqCommand::Stop);
             } else {
                 self.ad.port_base.set_int32_param(acquire_idx, 0, value)?;
             }
+            self.ad.port_base.call_param_callbacks(0)?;
         } else if reason < self.xrt_params.und_gap {
             // und_gap is the driver's first parameter; ADDriver::writeInt32
             // owns the ones below it (ADDriver.cpp:84-116).
@@ -165,11 +158,6 @@ impl PortDriver for XrtDetector {
         self.ad
             .port_base
             .set_float64_param(reason, user.addr, value)?;
-
-        if self.motor_param_set.contains(&reason) {
-            self.dirty.lock().set();
-        }
-
         self.ad.port_base.call_param_callback(0, reason)?;
         Ok(())
     }
@@ -225,10 +213,7 @@ pub fn create_xrt_detector(
 ) -> AsynResult<XrtDetectorRuntime> {
     let port_name = claim.name();
     let (acq_tx, acq_rx) = rt::command_channel(16);
-    let dirty = Arc::new(parking_lot::Mutex::new(DirtyFlags::default()));
-    dirty.lock().set();
-
-    let det = XrtDetector::new(port_name, size_x, size_y, max_memory, acq_tx, dirty.clone())?;
+    let det = XrtDetector::new(port_name, size_x, size_y, max_memory, acq_tx)?;
 
     let ad_params = det.ad.params;
     let xrt_params = det.xrt_params;
@@ -238,16 +223,17 @@ pub fn create_xrt_detector(
 
     let shared_output = Arc::new(parking_lot::Mutex::new(array_output));
 
-    let task_handle = start_acquisition_task(AcquisitionContext {
-        acq_rx,
-        port_handle: runtime_handle.port_handle().clone(),
-        publisher: ArrayPublisher::new(shared_output.clone()),
-        dirty,
-        ad: ad_params,
-        xrt: xrt_params,
+    let task_handle = start_acquisition_task(
+        AcquireTask {
+            acq_rx,
+            port_handle: runtime_handle.port_handle().clone(),
+            publisher: ArrayPublisher::new(shared_output.clone()),
+            ad: ad_params,
+            pool: pool.clone(),
+        },
+        xrt_params,
         sim_config,
-        pool: pool.clone(),
-    });
+    );
 
     Ok(XrtDetectorRuntime {
         runtime_handle,
@@ -268,11 +254,106 @@ mod tests {
     #[test]
     fn test_write_int32_hands_a_base_param_to_ad_driver() {
         let (acq_tx, _acq_rx) = rt::command_channel(1);
-        let dirty = Arc::new(parking_lot::Mutex::new(DirtyFlags::default()));
-        let mut det = XrtDetector::new("XRT_PREALLOC", 8, 8, 1_000_000, acq_tx, dirty).unwrap();
+        let mut det = XrtDetector::new("XRT_PREALLOC", 8, 8, 1_000_000, acq_tx).unwrap();
         let pre_alloc = det.ad.params.base.pool_pre_alloc;
         det.write_int32(&mut AsynUser::new(pre_alloc), 1).unwrap();
         assert_eq!(det.ad.port_base.get_int32_param(pre_alloc, 0).unwrap(), 0);
+    }
+
+    /// simDetector's writeInt32 posts "Acquisition stopped" on a stop while
+    /// acquiring (simDetector.cpp:906-913).
+    #[test]
+    fn a_stop_while_acquiring_posts_acquisition_stopped() {
+        let (acq_tx, mut acq_rx) = rt::command_channel(1);
+        let mut det = XrtDetector::new("XRT_STOPPED", 8, 8, 1_000_000, acq_tx).unwrap();
+        let p = det.ad.params;
+        det.write_int32(&mut AsynUser::new(p.acquire), 1).unwrap();
+        assert!(matches!(acq_rx.try_recv(), Ok(AcqCommand::Start)));
+        det.write_int32(&mut AsynUser::new(p.acquire), 0).unwrap();
+        assert!(matches!(acq_rx.try_recv(), Ok(AcqCommand::Stop)));
+        assert_eq!(
+            det.ad
+                .port_base
+                .get_string_param(p.status_message, 0)
+                .unwrap(),
+            b"Acquisition stopped"
+        );
+    }
+
+    /// simDetector's writeInt32 sets only the message on a start
+    /// (simDetector.cpp:903-905); AcquireBusy follows the Acquire store and
+    /// simTask posts the Acquire status.
+    #[test]
+    fn a_start_leaves_the_status_to_the_task() {
+        let (acq_tx, mut acq_rx) = rt::command_channel(1);
+        let mut det = XrtDetector::new("XRT_STARTED", 8, 8, 1_000_000, acq_tx).unwrap();
+        let p = det.ad.params;
+        let status = det.ad.port_base.get_int32_param(p.status, 0).unwrap();
+        det.write_int32(&mut AsynUser::new(p.acquire), 1).unwrap();
+        assert!(matches!(acq_rx.try_recv(), Ok(AcqCommand::Start)));
+        let base = &det.ad.port_base;
+        assert_eq!(base.get_int32_param(p.status, 0).unwrap(), status);
+        assert_eq!(base.get_int32_param(p.acquire_busy, 0).unwrap(), 1);
+        assert_eq!(
+            base.get_string_param(p.status_message, 0).unwrap(),
+            b"Acquiring data"
+        );
+    }
+
+    /// C writeInt32 runs callParamCallbacks on every write (simDetector.cpp:916,
+    /// :945), so an Acquire write that changes nothing still posts what was
+    /// set since the last callbacks.
+    #[test]
+    fn an_unchanged_acquire_write_posts_pending_values() {
+        use asyn_rs::interrupt::InterruptFilter;
+        use asyn_rs::param::ParamValue;
+        use asyn_rs::request::ParamSetValue;
+        let claim = asyn_rs::registry::claim_port("XRT_UNCHANGED").unwrap();
+        let sim = SimConfig {
+            screen_nx: 16,
+            screen_nz: 12,
+            ..SimConfig::default()
+        };
+        let rt = create_xrt_detector(&claim, 16, 12, 1_000_000, NDArrayOutput::new(), sim).unwrap();
+        let h = rt.port_handle();
+        let p = rt.ad_params;
+        let posted = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = posted.clone();
+        let _num_images = h
+            .interrupts()
+            .register_sync_callback(
+                InterruptFilter {
+                    reason: Some(p.num_images),
+                    ..Default::default()
+                },
+                move |iv| {
+                    if let ParamValue::Int32(v) = iv.value {
+                        log.lock().push(v);
+                    }
+                },
+            )
+            .unwrap();
+        claim
+            .publish(h.clone(), &asyn_rs::registry::open_owner())
+            .unwrap();
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        // The boot flush runs on its own thread; past it, nothing else posts.
+        wait_for("no boot flush", &|| !posted.lock().is_empty());
+        h.set_params_blocking(
+            0,
+            vec![ParamSetValue::new(p.num_images, 0, ParamValue::Int32(7))],
+        )
+        .unwrap();
+        h.write_int32_blocking(p.acquire, 0, 0).unwrap();
+        wait_for("the pending NumImages was not posted", &|| {
+            posted.lock().contains(&7)
+        });
     }
 
     /// C releases pArrays[0] and converts the next image into it under the

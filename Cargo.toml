@@ -36,6 +36,9 @@ default-members = [
     # And the counting allocator every crate's `alloc` test binary installs:
     # its boundary tests are what keep a window from passing on nothing.
     "crates/alloc-count",
+    # And the re-run that gives an env-reading test its own process: its
+    # boundary tests are what keep a child that ran nothing from passing.
+    "crates/own-process",
     # Same reason again: the IOC-spawn census checks .config/nextest.toml
     # against the sources, so a new test binary that spawns an IOC without
     # being declared in a test-group is red on the commit that adds it.

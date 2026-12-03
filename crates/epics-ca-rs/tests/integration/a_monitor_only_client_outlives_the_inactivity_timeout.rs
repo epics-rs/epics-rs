@@ -33,10 +33,11 @@ const CAP: Duration = Duration::from_secs(30);
 /// Between two posts of the monitored PV, well inside `CAP`.
 const POST_EVERY: Duration = Duration::from_secs(1);
 
-/// SAFETY: nextest runs each test in a process of its own, and this runs
-/// before the test starts a thread or a server reads the variable.
-fn set_inactivity_cap() {
-    unsafe { std::env::set_var("EPICS_CAS_INACTIVITY_TMO", CAP.as_secs().to_string()) };
+/// Runs the calling test in a process of its own started with
+/// `EPICS_CAS_INACTIVITY_TMO` at `CAP`; `true` in the parent, which returns.
+fn rerun_with_inactivity_cap() -> bool {
+    let cap = CAP.as_secs().to_string();
+    own_process::rerun_with_env(&[("EPICS_CAS_INACTIVITY_TMO", cap.as_str())])
 }
 
 #[derive(Debug)]
@@ -177,7 +178,9 @@ fn assert_monitor_only_client_kept(addr: SocketAddr, db: Arc<PvDatabase>) {
 #[cfg(tokio_backend)]
 #[test]
 fn the_async_loop_keeps_a_monitor_only_client_past_the_cap() {
-    set_inactivity_cap();
+    if rerun_with_inactivity_cap() {
+        return;
+    }
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     let server_thread = thread::spawn(move || {
@@ -213,19 +216,15 @@ fn the_async_loop_keeps_a_monitor_only_client_past_the_cap() {
 
 #[test]
 fn the_blocking_loop_keeps_a_monitor_only_client_past_the_cap() {
-    set_inactivity_cap();
+    if rerun_with_inactivity_cap() {
+        return;
+    }
     let db = Arc::new(PvDatabase::new());
     block_on_sync(db.add_pv(PV, EpicsValue::Double(0.0)))
         .expect("no async runtime on this thread")
         .expect("add_pv");
-    let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            db.clone(),
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .expect("bind ephemeral port"),
-    );
+    let server =
+        Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).expect("bind ephemeral port"));
     let addr = server.local_addr().expect("local_addr");
     let srv = server.clone();
     let accept = thread::spawn(move || srv.serve());

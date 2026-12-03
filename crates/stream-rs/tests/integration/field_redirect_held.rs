@@ -7,7 +7,7 @@
 
 use crate::redirect;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::event_queue::EventReader;
@@ -35,23 +35,32 @@ record(ai, "a") {{ field(DTYP, "stream") field(INP, "@redirect.proto put_then_pr
 "#
     ))
     .await;
-    assert_eq!(process(&db, "a", 2).await, ["H1", "1"]);
+    assert_eq!(process(&db, "a").await, ["H1", "1"]);
     assert_eq!(f(&db, "t"), 42.0);
     assert_eq!(f(&db, "a.SEVR"), 0.0);
 }
 
 #[test]
 fn a_bus_thread_put_answers_before_the_protocol_goes_on() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     epics_base_rs::runtime::task::test_block_on(put_then_print("R"));
 }
 
 #[test]
 fn an_inline_answer_puts_from_inside_the_dset_call() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     epics_base_rs::runtime::task::test_block_on(put_then_print("RI"));
 }
 
 #[test]
 fn a_refused_put_fails_the_protocol() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     REPLIES.lock().push(("H2", "3"));
     epics_base_rs::runtime::task::test_block_on(async {
         let db = ioc(r#"
@@ -59,7 +68,7 @@ record(ao, "dd") { field(DISP, "1") }
 record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_refused R") }
 "#)
         .await;
-        process(&db, "a", 1).await;
+        process(&db, "a").await;
         assert_eq!(f(&db, "dd"), 0.0, "dbPutField refuses DISP");
         assert_eq!(f(&db, "a.SEVR"), 3.0);
         assert_eq!(f(&db, "a.STAT"), 12.0, "CALC: the input did not match");
@@ -68,13 +77,16 @@ record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_refused 
 
 #[test]
 fn the_record_s_own_dbcommon_field() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     REPLIES.lock().push(("H3", "own"));
     epics_base_rs::runtime::task::test_block_on(async {
         let db = ioc(r#"
 record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_own_desc R") }
 "#)
         .await;
-        process(&db, "a", 1).await;
+        process(&db, "a").await;
         assert_eq!(s(&db, "a.DESC"), "own");
         assert_eq!(f(&db, "a.SEVR"), 0.0);
     });
@@ -87,6 +99,9 @@ record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_own_desc
 /// answers; the second run here gets no reply, times out and puts nothing.
 #[test]
 fn a_flnk_chain_back_into_the_stream_record() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     REPLIES_ONCE.lock().push(("H4", "9"));
     epics_base_rs::runtime::task::test_block_on(async {
         let db = ioc(r#"
@@ -94,8 +109,12 @@ record(ao, "tl") { field(FLNK, "sl") }
 record(ai, "sl") { field(DTYP, "stream") field(INP, "@redirect.proto put_loop R") }
 "#)
         .await;
-        process(&db, "sl", 1).await;
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(1000)).await;
+        process(&db, "sl").await;
+        // the rerun's end: its reply timeout
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while f(&db, "sl.STAT") != 10.0 && Instant::now() < deadline {
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(f(&db, "tl"), 9.0);
         let runs = WRITES.lock().iter().filter(|w| *w == "H4").count();
         assert_eq!(runs, 2, "the RPRO rerun, then none");
@@ -109,6 +128,9 @@ record(ai, "sl") { field(DTYP, "stream") field(INP, "@redirect.proto put_loop R"
 /// the entries, and inline, the dset call.
 #[test]
 fn init_puts_through_the_hold() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     REPLIES.lock().push(("H5", "init 17"));
     epics_base_rs::runtime::task::test_block_on(async {
         let db = ioc(r#"
@@ -155,6 +177,9 @@ fn scan(db: &PvDatabase, rec: &str) -> ScanType {
 /// posted once, after the Add (dbAccess.c:1416-1418).
 #[test]
 fn a_scan_put_s_add_answers_inline_and_puts() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     REPLIES.lock().push(("H6", "x"));
     ASYNC_REPLIES.lock().extend([("a", "5"), ("b", "6")]);
     epics_base_rs::runtime::task::test_block_on(async {

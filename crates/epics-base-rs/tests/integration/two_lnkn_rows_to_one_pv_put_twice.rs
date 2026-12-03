@@ -1,6 +1,6 @@
-//! Each forward link holds its own `caLink` (`dbCa.c:398-414`), so two fanout
+//! Each forward link holds its own `caLink` (`dbCa.c:380-392`), so two fanout
 //! `LNKn` naming one remote `.PROC` each `dbCaPutLink` a 1 through
-//! `scanForward` (`dbCa.c:643-648`) and neither supersedes the other.
+//! `scanForward` (`dbCa.c:614-619`) and neither supersedes the other.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

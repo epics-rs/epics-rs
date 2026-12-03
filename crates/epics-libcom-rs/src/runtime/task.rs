@@ -200,6 +200,58 @@ fn park_on<F: Future>(fut: F) -> F::Output {
     park_on_interruptible(fut, || false).expect("uncancellable driver returned None")
 }
 
+/// Proof that the thread holding it is one [`block_on_sync`] parks: no tokio
+/// runtime is entered on it and no background facility's loop runs on it.
+///
+/// [`block_on_sync`] asks that on every call. A thread whose answer cannot
+/// change between calls, such as a blocking driver's client thread serving
+/// every request of its connection, asks once with [`here`](Self::here) and
+/// then parks through [`block_on`](Self::block_on) with no check. Neither
+/// `Send` nor `Sync`, so the proof cannot reach a thread it was not taken on.
+///
+/// ```
+/// use epics_libcom_rs::runtime::task::ParkToken;
+///
+/// let park = ParkToken::here().expect("a test thread enters no runtime");
+/// assert_eq!(park.block_on(async { 5 }), 5);
+/// ```
+///
+/// ```compile_fail,E0277
+/// use epics_libcom_rs::runtime::task::ParkToken;
+///
+/// let park = ParkToken::here().expect("a test thread enters no runtime");
+/// std::thread::spawn(move || park.block_on(async { 5 }));
+/// ```
+pub struct ParkToken {
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl ParkToken {
+    /// The proof for the calling thread, or `None` where [`block_on_sync`]
+    /// would not park: on a background-facility worker, or with a tokio
+    /// runtime entered.
+    pub fn here() -> Option<Self> {
+        parks_here().then_some(Self {
+            _thread: std::marker::PhantomData,
+        })
+    }
+
+    /// Drive `fut` to completion on this thread, parking between polls, as
+    /// [`block_on_sync`] does on the thread `self` was taken on; `fut` may
+    /// likewise only await runtime-agnostic primitives. Entering a runtime on
+    /// this thread after [`here`](Self::here) voids the proof.
+    pub fn block_on<F: Future>(&self, fut: F) -> F::Output {
+        debug_assert!(parks_here(), "a runtime was entered after ParkToken::here");
+        park_on(fut)
+    }
+}
+
+/// Whether [`block_on_sync`] takes its park arm on this thread.
+fn parks_here() -> bool {
+    !crate::runtime::background::facility::on_facility_thread()
+        && RuntimeHandle::try_current().is_err()
+}
+
 /// Block the calling thread on `fut`, picking the mechanism that is sound for
 /// the thread we are actually on.
 ///
@@ -226,6 +278,8 @@ fn park_on<F: Future>(fut: F) -> F::Output {
 /// The two refusals are reported to the caller rather than panicked on (today)
 /// or deadlocked on (the worse alternative) — an illegal blocking bridge is a
 /// value the caller must handle, not a review item.
+///
+/// [`ParkToken`] is the park arm decided once for a thread instead of per call.
 pub fn block_on_sync<F: Future>(fut: F) -> Result<F::Output, NotBlockable> {
     if crate::runtime::background::facility::on_facility_thread() {
         return Err(NotBlockable::BackgroundWorker);
@@ -237,6 +291,14 @@ pub fn block_on_sync<F: Future>(fut: F) -> Result<F::Output, NotBlockable> {
         },
         Err(_) => Ok(park_on(fut)),
     }
+}
+
+/// Whether the calling thread is one no executor runs on: neither a runtime's
+/// nor a background facility's. Only such a thread waits on async work
+/// without holding up a task that work may need.
+pub fn on_plain_thread() -> bool {
+    !crate::runtime::background::facility::on_facility_thread()
+        && RuntimeHandle::try_current().is_err()
 }
 
 /// Drive a dedicated thread's loop on the current-thread runtime the thread
@@ -398,10 +460,7 @@ pub fn test_block_on<F: Future>(fut: F) -> F::Output {
         .enable_all()
         .build()
         .expect("failed to build tokio test runtime")
-        .block_on(async {
-            adopt_current_runtime();
-            fut.await
-        })
+        .block_on(fut)
 }
 
 /// `exec_backend` twin of [`test_block_on`]: see the `tokio_backend` copy for
@@ -435,7 +494,7 @@ pub fn test_ioc_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static
         .join();
     match joined {
         Ok(()) => rx.recv().expect("the IOC thread returned"),
-        Err(panic) => std::panic::resume_unwind(panic),
+        Err(panic) => crate::runtime::background::facility::resume(panic),
     }
 }
 
@@ -760,6 +819,19 @@ pub fn request_cell<B: crate::runtime::background::CallbackBody>(
     background().callbacks().request_cell(priority, cell)
 }
 
+/// Start `cell` on the process-global delayed-callback timer — C
+/// `callbackRequestDelayed` (`callback.c:410-419`) of a requester-owned
+/// cell. Cancel with [`CallbackCell::cancel`].
+///
+/// [`CallbackCell::cancel`]: crate::runtime::background::CallbackCell::cancel
+pub fn start_cell_background<B: crate::runtime::background::CallbackBody>(
+    priority: CallbackPriority,
+    delay: Duration,
+    cell: &Arc<crate::runtime::background::CallbackCell<B>>,
+) {
+    cell.start(&background().timer().handle(), priority, delay);
+}
+
 /// Wait `duration` on the process-global delayed-callback timer, measured on
 /// `std::time` — C `callbackRequestDelayed` (`callback.c:410-419`) of the
 /// running callback from its own body. Like C's timer queue, the wait never
@@ -855,7 +927,11 @@ pub struct Reactor {
 pub struct Reactor {
     /// Where [`Reactor::spawn`] puts the future. `None` is the process-global
     /// callback pool's middle band — see [`Reactor::with_executor`].
-    exec: Option<Arc<crate::runtime::background::DedicatedExecutor>>,
+    ///
+    /// The executor's submission handle, never the executor: a clone can be
+    /// dropped last on one of the executor's workers, and dropping the
+    /// executor joins every worker.
+    exec: Option<crate::runtime::background::CallbackHandle>,
 }
 
 #[cfg(tokio_backend)]
@@ -899,10 +975,7 @@ impl Reactor {
     /// its band is the runtime's to set, so `exec` is ignored. It exists so a
     /// server that chooses its own band compiles unchanged on both backends —
     /// see the `exec_backend` copy for what it does there.
-    pub fn with_executor(
-        &self,
-        _exec: &Arc<crate::runtime::background::DedicatedExecutor>,
-    ) -> Self {
+    pub fn with_executor(&self, _exec: &crate::runtime::background::DedicatedExecutor) -> Self {
         self.clone()
     }
 }
@@ -926,9 +999,9 @@ impl Reactor {
     ///
     /// The `tokio_backend` twin ignores `exec`: there the runtime *is* the
     /// executor, and its band is the runtime's to set.
-    pub fn with_executor(&self, exec: &Arc<crate::runtime::background::DedicatedExecutor>) -> Self {
+    pub fn with_executor(&self, exec: &crate::runtime::background::DedicatedExecutor) -> Self {
         Self {
-            exec: Some(Arc::clone(exec)),
+            exec: Some(exec.handle()),
         }
     }
 
@@ -941,11 +1014,9 @@ impl Reactor {
         F::Output: Send + 'static,
     {
         match &self.exec {
-            Some(exec) => crate::runtime::background::spawn_future(
-                &exec.handle(),
-                CallbackPriority::Medium,
-                future,
-            ),
+            Some(exec) => {
+                crate::runtime::background::spawn_future(exec, CallbackPriority::Medium, future)
+            }
             None => spawn_background(CallbackPriority::Medium, future),
         }
     }
@@ -1000,8 +1071,8 @@ impl Future for YieldNow {
 /// **Not the reactor capability.** What this needs is a pool of threads that
 /// may block, not the I/O and time drivers. On a hosted build that is the
 /// blocking pool of the runtime entered on this thread, or, from a thread with
-/// none (a callback band, a plain thread), of the runtime
-/// [`adopt_current_runtime`] last named; on `exec_backend` it is
+/// none (a callback band, a plain thread), of the seam's own `blockingRt`;
+/// on `exec_backend` it is
 /// [`offload::BLOCKING`]. Neither needs the caller to be on a runtime. A site
 /// that already holds a [`Reactor`] uses [`Reactor::spawn_blocking`] and says
 /// so in its signature.
@@ -1013,22 +1084,9 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    blocking_runtime().spawn_blocking(f)
-}
-
-/// The runtime [`spawn_blocking`] uses from a thread with none entered.
-#[cfg(tokio_backend)]
-static BLOCKING_RUNTIME: std::sync::Mutex<Option<RuntimeHandle>> = std::sync::Mutex::new(None);
-
-/// Name the runtime entered on this thread as the one whose blocking pool
-/// [`spawn_blocking`] uses from threads with none: called where a runtime
-/// starts (`#[epics_main]`, [`test_block_on`], the IOC's `run`). The latest
-/// call wins. A no-op with no runtime entered, and on `exec_backend`, whose
-/// blocking pool needs no runtime.
-pub fn adopt_current_runtime() {
-    #[cfg(tokio_backend)]
-    if let Ok(handle) = RuntimeHandle::try_current() {
-        *BLOCKING_RUNTIME.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    match RuntimeHandle::try_current() {
+        Ok(current) => current.spawn_blocking(f),
+        Err(_) => blocking_runtime().spawn_blocking(f),
     }
 }
 
@@ -1050,32 +1108,19 @@ pub fn ioc_runtime_builder() -> tokio::runtime::Builder {
     builder
 }
 
-/// The current runtime; else the adopted one; else, when nothing has adopted
-/// one, the first runtime a call was made on; else a runtime of this crate's
-/// own, kept for blocking work only, so the seam never panics.
+/// The runtime [`spawn_blocking`] uses from a thread with none entered, never
+/// one another owner can drop: tokio cancels the jobs still queued on a
+/// runtime when it is dropped, and the thread that queued them outlives it.
 #[cfg(tokio_backend)]
-fn blocking_runtime() -> RuntimeHandle {
-    let current = RuntimeHandle::try_current().ok();
-    let mut adopted = BLOCKING_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(current) = current {
-        adopted.get_or_insert_with(|| current.clone());
-        return current;
-    }
-    adopted
-        .get_or_insert_with(|| {
-            static OWN: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-            OWN.get_or_init(|| {
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(1)
-                    .thread_name("blockingRt")
-                    .enable_all()
-                    .build()
-                    .expect("the blocking-work runtime starts")
-            })
-            .handle()
-            .clone()
-        })
-        .clone()
+fn blocking_runtime() -> &'static tokio::runtime::Runtime {
+    static OWN: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| {
+        ioc_runtime_builder()
+            .worker_threads(1)
+            .thread_name("blockingRt")
+            .build()
+            .expect("the blocking-work runtime starts")
+    })
 }
 
 /// RTEMS: the process-global [`offload::BLOCKING`] pool, which needs no
@@ -2606,7 +2651,9 @@ mod main_thread {
         thread.try_spawn(move || {
             SERVING.set(true);
             for job in rx {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                let _ = crate::runtime::background::facility::contain(
+                    std::panic::AssertUnwindSafe(job),
+                );
             }
         })?;
         Ok(tx)
@@ -4343,9 +4390,7 @@ mod tests {
         inner_ready.store(true, Ordering::Release);
         inner_waker.lock().unwrap().take().unwrap().wake();
         assert!(
-            done_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .is_ok(),
+            done_rx.recv_timeout(fact_budget::FACT_BUDGET).is_ok(),
             "the outer drive parked through the wake it was owed"
         );
     }
@@ -4373,7 +4418,7 @@ mod tests {
         cancel.store(true, Ordering::Release);
         waker.lock().unwrap().take().unwrap().wake();
         assert_eq!(
-            done_rx.recv_timeout(std::time::Duration::from_secs(5)),
+            done_rx.recv_timeout(fact_budget::FACT_BUDGET),
             Ok(true),
             "a cancelled, woken drive must return None"
         );
@@ -4405,7 +4450,7 @@ mod tests {
             let _ = done.send(());
         });
         assert!(
-            result.recv_timeout(Duration::from_secs(5)).is_ok(),
+            result.recv_timeout(fact_budget::FACT_BUDGET).is_ok(),
             "the drive parked through a wake an inner park consumed"
         );
     }
@@ -4444,7 +4489,6 @@ mod tests {
     fn a_bound_executor_takes_the_spawned_future_off_the_callback_pool() {
         use crate::runtime::background::DedicatedExecutor;
         use std::sync::mpsc;
-        use std::time::Duration;
 
         fn worker_name_of(reactor: &Reactor) -> String {
             let (tx, rx) = mpsc::channel();
@@ -4455,7 +4499,7 @@ mod tests {
                     .to_string();
                 tx.send(name).expect("send");
             });
-            rx.recv_timeout(Duration::from_secs(5))
+            rx.recv_timeout(fact_budget::FACT_BUDGET)
                 .expect("the future ran")
         }
 
@@ -4474,6 +4518,58 @@ mod tests {
         // The binding is per-reactor, not global: the one it was derived from
         // is unchanged.
         assert!(worker_name_of(&plain).starts_with("cbMedium"));
+    }
+
+    /// A reactor does not own the executor it is bound to: the owner's drop
+    /// stops it while a future on it still holds a clone, and that clone,
+    /// dropped last on the executor's own worker, joins nothing.
+    #[cfg(exec_backend)]
+    #[test]
+    fn the_last_reactor_clone_dropped_on_its_executors_worker_joins_nothing() {
+        use crate::runtime::background::DedicatedExecutor;
+        use std::sync::mpsc;
+
+        struct DropClone {
+            reactor: Option<Reactor>,
+            clean: mpsc::Sender<bool>,
+        }
+        impl Drop for DropClone {
+            fn drop(&mut self) {
+                let reactor = self.reactor.take();
+                let clean =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(reactor)))
+                        .is_ok();
+                let _ = self.clean.send(clean);
+            }
+        }
+
+        let exec = Arc::new(
+            DedicatedExecutor::new("LASTREF", ThreadPriority::Custom(18), 1)
+                .expect("executor starts"),
+        );
+        let reactor = Reactor::default().with_executor(&exec);
+        let (clean_tx, clean_rx) = mpsc::channel();
+        let (parked_tx, parked_rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = tokio::sync::oneshot::channel::<()>();
+        let clone = DropClone {
+            reactor: Some(reactor.clone()),
+            clean: clean_tx,
+        };
+        reactor.spawn(async move {
+            let _clone = clone;
+            parked_tx.send(()).expect("send");
+            let _ = wake_rx.await;
+        });
+        parked_rx
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the future ran");
+        drop(reactor);
+        drop(exec);
+        let _ = wake_tx.send(());
+        let clean = clean_rx
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the future holding the clone was dropped");
+        assert!(clean, "dropping the last reactor clone panicked");
     }
 
     /// The workspace's one production-slice rule, under this file's old name.
@@ -4735,18 +4831,14 @@ mod tests {
 
     /// reviewer3's probe: a cbMedium future awaiting the blocking seam. On a
     /// hosted build that thread has no runtime entered, where
-    /// `tokio::task::spawn_blocking` panics; the job lands on the runtime the
-    /// test driver adopted, not one of the seam's own.
+    /// `tokio::task::spawn_blocking` panics; the job lands on the seam's own
+    /// runtime, not on the test driver's, which ends with the test.
     #[epics_macros_rs::epics_test]
     async fn spawn_blocking_awaited_from_a_band_future() {
         let ran = spawn_background(CallbackPriority::Medium, async {
             spawn_blocking(|| {
                 #[cfg(tokio_backend)]
-                assert_eq!(
-                    RuntimeHandle::current().runtime_flavor(),
-                    RuntimeFlavor::CurrentThread,
-                    "the job ran on a runtime other than the adopted one"
-                );
+                assert_eq!(std::thread::current().name(), Some("blockingRt"));
                 5
             })
             .await
@@ -4931,7 +5023,7 @@ mod tests {
         .expect("dedicated thread spawned");
 
         let (name, value) = rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("the dedicated thread must complete, not panic");
         assert_eq!(name.as_deref(), Some("dedicated-with-runtime"));
         assert_eq!(
@@ -4978,7 +5070,7 @@ mod tests {
         .expect("dedicated thread spawned");
 
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5))
+            rx.recv_timeout(fact_budget::FACT_BUDGET)
                 .expect("the dedicated thread must complete, not panic"),
             Some(9),
             "a dedicated thread must be able to park under a current-thread \
@@ -5008,7 +5100,7 @@ mod tests {
         .expect("dedicated thread spawned");
 
         let (name, value) = rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("the dedicated thread must run with no runtime to capture");
         assert_eq!(name.as_deref(), Some("dedicated-no-runtime"));
         assert_eq!(value, Some(5));
@@ -5019,7 +5111,8 @@ mod tests {
     //
     // MUST NOT: work running on a background-facility worker thread — a
     // callback band, the delayed timer, the scanOnce worker — block that
-    // thread on async progress. The gate is `block_on_sync`; the mark is set
+    // thread on async progress. The gates are `block_on_sync` and
+    // `ParkToken::here`; the mark is set
     // by `background::facility::run_facility_loop`, the one function every
     // worker loop goes through.
     //
@@ -5048,7 +5141,7 @@ mod tests {
             let _ = report.send(block_on_sync(async move { park_here.recv().await }));
         });
 
-        let got = outcome.recv_timeout(Duration::from_secs(5));
+        let got = outcome.recv_timeout(fact_budget::FACT_BUDGET);
         // Release a worker the gate failed to protect, so the assertions below
         // report a failure instead of hanging `CallbackPool::drop`'s join.
         let _ = release.try_send(());
@@ -5084,7 +5177,7 @@ mod tests {
             let _ = report.send(block_on_sync(async move { park_here.recv().await }));
         });
 
-        let got = outcome.recv_timeout(Duration::from_secs(5));
+        let got = outcome.recv_timeout(fact_budget::FACT_BUDGET);
         let _ = release.try_send(());
 
         match got {
@@ -5112,12 +5205,82 @@ mod tests {
             Box::new(move || tx.send(1u32).unwrap()),
         )
         .expect("the band accepts the callback");
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        assert_eq!(rx.recv_timeout(fact_budget::FACT_BUDGET).unwrap(), 1);
         assert_eq!(
             block_on_sync(async { 5u32 }),
             Ok(5),
             "the submitting thread runs no facility loop, so it may still park"
         );
+    }
+
+    /// The token is refused on a band worker as `block_on_sync` is, or it
+    /// would be a way around this invariant.
+    #[test]
+    fn a_band_worker_is_refused_a_park_token() {
+        use crate::runtime::background::callback_executor::{CallbackPool, CallbackPriority};
+
+        let pool = CallbackPool::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        pool.request(
+            CallbackPriority::Medium,
+            Box::new(move || tx.send(ParkToken::here().is_none()).unwrap()),
+        )
+        .expect("the band accepts the callback");
+        assert_eq!(rx.recv_timeout(fact_budget::FACT_BUDGET), Ok(true));
+    }
+
+    /// A token cannot be taken inside a runtime of either flavor, whether the
+    /// thread runs it or only entered its handle, which is how a pooled
+    /// worker carries the runtime its job was submitted from.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_park_token_cannot_be_taken_inside_a_runtime() {
+        let current = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert!(current.block_on(async { ParkToken::here().is_none() }));
+
+        let multi = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let on_worker = multi.block_on(async {
+            tokio::spawn(async { ParkToken::here().is_none() })
+                .await
+                .unwrap()
+        });
+        assert!(on_worker, "refused on a multi-thread worker");
+        let _entered = multi.enter();
+        assert!(
+            ParkToken::here().is_none(),
+            "refused under an entered handle"
+        );
+    }
+
+    /// Accepted on a plain thread, where `block_on` parks until another
+    /// thread's wake.
+    #[test]
+    fn a_park_token_parks_a_plain_thread_until_woken() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let waker = Arc::new(std::sync::Mutex::new(None::<Waker>));
+        let (polled, polls) = std::sync::mpsc::channel();
+        let gate = Gate {
+            ready: ready.clone(),
+            waker: waker.clone(),
+            polled,
+        };
+        let joined = std::thread::spawn(move || {
+            let park = ParkToken::here().expect("a plain thread enters no runtime");
+            park.block_on(gate)
+        });
+        polls.recv().unwrap();
+        ready.store(true, Ordering::Release);
+        waker.lock().unwrap().take().unwrap().wake();
+        joined
+            .join()
+            .expect("the parked thread completes once woken");
     }
 
     #[epics_macros_rs::epics_test]
@@ -5210,9 +5373,13 @@ mod tests {
     /// A `tick()` that loses a `select!` race is dropped mid-wait. The ticker
     /// keeps its timer armed through that drop, so the next `tick()` arms
     /// nothing and the deadline stays put: the per-iteration cost of a loop
-    /// that selects on it.
+    /// that selects on it. The timer and its count are the process's, so this
+    /// runs in a process of its own.
     #[test]
     fn a_dropped_tick_leaves_its_timer_armed_for_the_next() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let timer = background().timer().handle();
         let mut cx = Context::from_waker(Waker::noop());
         let mut every = interval(Period::new(Duration::from_secs(180)).unwrap());
@@ -5324,10 +5491,14 @@ mod tests {
     /// Only a wait's last [`HANDOFF_LEAD`] reaches the shared wall-clock
     /// queue: a bounded wait whose future wins before then does not even start
     /// the background facility, and one that runs out queues one entry.
-    /// Relies on nextest's process-per-test isolation for the first half.
+    /// The facility and its count are the process's, so this runs in a
+    /// process of its own.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn only_a_wait_s_final_stretch_reaches_the_wall_clock_timer() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let won = timeout(
             Duration::from_secs(30),
             tokio::time::sleep(Duration::from_millis(5)),
@@ -5691,9 +5862,16 @@ mod tests {
 
     /// A sized thread gets its bytes, the attr's default below
     /// `PTHREAD_STACK_MIN`, and a class gets exactly what `try_spawn` gives it.
+    ///
+    /// glibc gives a new thread a cached stack of up to four times its
+    /// request, and the cache is the process's: each readback here runs in a
+    /// process of its own, where it holds no other test's stacks.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn a_sized_thread_reports_the_stack_its_spec_asks_for() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         for (stack, asked) in [
             (StackSpec::Bytes(1), pthread_default_stack_bytes()),
             (
@@ -5786,6 +5964,9 @@ mod tests {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dedicated_thread_reports_the_stack_it_was_asked_for() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         for class in [
             StackSizeClass::Small,
             StackSizeClass::Medium,
@@ -5819,6 +6000,9 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_frame_lies_within_its_threads_stack() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let asked = StackSizeClass::Big.bytes();
         std::thread::Builder::new()
             .stack_size(asked)
@@ -6716,7 +6900,7 @@ mod tests {
             "C epicsThreadResume on a suspended thread"
         );
         woke_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("resumed");
         thread.join().unwrap();
     }
@@ -6952,6 +7136,6 @@ mod tests {
                 Box::new(move || tx.send(1u8).unwrap()),
             )
             .unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        assert_eq!(rx.recv_timeout(fact_budget::FACT_BUDGET).unwrap(), 1);
     }
 }

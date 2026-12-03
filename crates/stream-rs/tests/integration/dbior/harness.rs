@@ -47,7 +47,12 @@ pub async fn shell(db: &Arc<PvDatabase>, line: &str) -> Vec<u8> {
     let db = db.clone();
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let thread = std::thread::spawn(move || IocShell::new(db, bridge).execute_line(line).unwrap());
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while !thread.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the command never returned"
+        );
         epics_base_rs::runtime::task::sleep(Duration::from_millis(10)).await;
     }
     thread.join().unwrap();

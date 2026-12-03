@@ -9,7 +9,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -17,6 +16,8 @@ use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 use stream_rs::bus::{self, Client, ReadInput, StreamBusInterface, StreamIoStatus};
+
+use crate::common;
 
 /// Every write the bus took, its terminator cut off.
 pub static WRITES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -162,9 +163,8 @@ pub async fn ioc(db_text: &str) -> Arc<PvDatabase> {
     stream_rs::error::set_stream_msg_time_stamped(0);
     let dir =
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/integration/redirect");
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process, and this is set before any of its threads reads it.
-    unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", dir) };
+    // SAFETY: set before any of the test's threads reads it.
+    unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", dir) };
     let ioc = stream_rs::dev::register(IocBuilder::new())
         .db_string(db_text, &HashMap::new())
         .unwrap()
@@ -176,20 +176,38 @@ pub async fn ioc(db_text: &str) -> Arc<PvDatabase> {
     db
 }
 
-/// Process `record` and wait for its protocol to have written `n` more
-/// lines (or two seconds), giving back what it wrote.
-pub async fn process(db: &PvDatabase, record: &str, n: usize) -> Vec<String> {
+/// A cycle of a record, started by a `dbpf` put to its PROC.
+pub struct Run<'a> {
+    db: &'a PvDatabase,
+    record: &'a str,
+    before: usize,
+}
+
+/// Start processing `record`, as `dbpf record.PROC 1` does; its cycle may
+/// still be running on return. The record must be idle: a put to a busy
+/// one only marks it RPRO, and its PACT clears before the rerun starts.
+pub async fn start<'a>(db: &'a PvDatabase, record: &'a str) -> Run<'a> {
+    let rec = db.get_record(record).unwrap();
+    assert!(!rec.read().is_processing(), "{record} is busy");
     let before = WRITES.lock().len();
     db.put_record_field_from_ca_no_notify(record, "PROC", EpicsValue::Long(1))
         .await
         .unwrap();
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(2));
-    while WRITES.lock().len() < before + n && Instant::now() < deadline {
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(10)).await;
+    Run { db, record, before }
+}
+
+impl Run<'_> {
+    /// What the protocol wrote, once the cycle has ended.
+    pub async fn completed(self) -> Vec<String> {
+        common::cycle_ended(self.db, self.record, |_| true).await;
+        WRITES.lock()[self.before..].to_vec()
     }
-    // let a reply land
-    epics_base_rs::runtime::task::sleep(Duration::from_millis(200)).await;
-    WRITES.lock()[before..].to_vec()
+}
+
+/// Process `record` and give back what its protocol wrote once the cycle
+/// has completed.
+pub async fn process(db: &PvDatabase, record: &str) -> Vec<String> {
+    start(db, record).await.completed().await
 }
 
 /// `record`'s stream.

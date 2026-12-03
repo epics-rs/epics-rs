@@ -30,7 +30,6 @@
 #![cfg(unix)]
 
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
 
 use epics_base_rs::server::ioc_builder::IocBuilder;
 
@@ -72,28 +71,19 @@ fn strip_ansi(s: &str) -> String {
 
 #[epics_macros_rs::epics_test]
 async fn init_reports_follow_c_initdatabase_order() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let builder = IocBuilder::new().db_string(DB, &HashMap::new()).unwrap();
 
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: nextest runs this test in its own process; nothing else holds
-    // fd 2 while it is swapped.
-    let saved_err = unsafe {
-        let saved = libc::dup(2);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    let err_sink = own_process::FdCapture::new(2);
     // C `iocInit` raises its caller to ok-to-block (`iocInit.c:125-127`).
     epics_base_rs::runtime::task::set_thread_ok_to_block(true);
     let built = builder.build().await;
-    // SAFETY: restoring the descriptor this test replaced, before anything
-    // can panic.
-    unsafe {
-        libc::dup2(saved_err, 2);
-        libc::close(saved_err);
-    }
+    let stderr = err_sink.finish();
     built.unwrap();
 
-    let err = strip_ansi(&std::fs::read_to_string(err_sink.path()).unwrap());
+    let err = strip_ansi(&stderr);
     let reports: Vec<&str> = err.lines().filter(|l| SOFTIOC.contains(l)).collect();
     assert_eq!(reports, SOFTIOC, "stderr was:\n{err}");
 }

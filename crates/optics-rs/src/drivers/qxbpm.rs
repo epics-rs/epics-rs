@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use asyn_rs::error::AsynResult;
+use asyn_rs::error::{AsynError, AsynResult, AsynStatus};
 use asyn_rs::param::ParamType;
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::port::{PortDriverBase, PortFlags};
@@ -448,6 +448,12 @@ impl asyn_rs::port::PortDriver for QxbpmDriver {
     fn write_int32(&mut self, user: &mut AsynUser, value: i32) -> AsynResult<()> {
         self.base().check_ready()?;
         let reason = user.reason;
+        if reason == self.params.gain && !(0..NUM_GAINS as i32).contains(&value) {
+            return Err(AsynError::Status {
+                status: AsynStatus::Error,
+                message: format!("gain {value} is not one of the {NUM_GAINS} ranges"),
+            });
+        }
         self.base_mut().set_int32_param(reason, user.addr, value)?;
 
         if reason == self.params.poll {
@@ -456,7 +462,7 @@ impl asyn_rs::port::PortDriver for QxbpmDriver {
         }
         if reason == self.params.gain {
             let mut sim = self.sim.lock().unwrap();
-            sim.gain = value.max(0) as usize;
+            sim.gain = value as usize;
         } else if reason == self.params.mode {
             let mut sim = self.sim.lock().unwrap();
             sim.mode = value;
@@ -827,6 +833,27 @@ mod tests {
 
         assert_eq!(sim.lock().unwrap().gain, 3);
         assert_eq!(driver.base.get_int32_param(p.gain, 0).unwrap(), 3);
+    }
+
+    #[test]
+    fn test_qxbpm_driver_gain_spans_the_six_ranges() {
+        let sim = Arc::new(Mutex::new(SimQxbpm::new(0.0, 0.0)));
+        let mut driver = registered("test_qxbpm_gain_ranges", sim.clone());
+        let p = driver.params;
+        let mut user = AsynUser::new(p.gain);
+
+        for (gain, low) in [(0, 0), (3, 0), (4, 1), (5, 1)] {
+            driver.write_int32(&mut user, gain).unwrap();
+            driver.poll().unwrap();
+            assert_eq!(sim.lock().unwrap().gain, gain as usize);
+            assert_eq!(driver.base.get_int32_param(p.low_current, 0).unwrap(), low);
+        }
+
+        for gain in [-1, 6] {
+            assert!(driver.write_int32(&mut user, gain).is_err());
+            assert_eq!(sim.lock().unwrap().gain, 5);
+            assert_eq!(driver.base.get_int32_param(p.gain, 0).unwrap(), 5);
+        }
     }
 
     #[test]

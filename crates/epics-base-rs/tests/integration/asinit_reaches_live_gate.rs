@@ -9,10 +9,10 @@
 //! security was silently OFF for any IOC configured from its st.cmd
 //! rather than through `IocApplication::acf()`.
 //!
-//! The fix threads ONE `AcfCell` per IOC: created by
-//! `IocApplication::run` before the startup script, administered by the
-//! script/interactive shells, and handed to every protocol server via
-//! `IocRunConfig.acf`. These tests pin both halves of that invariant.
+//! The fix keeps ONE `AcfCell` per IOC on its database
+//! (`PvDatabase::acf`): administered by the script/interactive shells of
+//! that database and enforced by every protocol server serving it. These
+//! tests pin both halves of that invariant.
 
 use std::io::Write;
 
@@ -26,13 +26,16 @@ const ACF: &str =
     "UAG(ops) { alice }\nASG(DEFAULT) { RULE(1, READ) RULE(1, WRITE) { UAG(ops) } }\n";
 
 /// Owner path: st.cmd `asSetFilename` + `asInit` → the parsed policy is
-/// live in `IocRunConfig.acf` — the very cell the protocol runner hands
-/// its servers — by the time the runner is entered. Had the script's
+/// live in the cell of `IocRunConfig.db` — the very cell the protocol
+/// runner's servers enforce — by the time the runner is entered. Had the script's
 /// `asInit` filled a shell-local copy, `iocInit`'s own `asInit` would find
 /// the cell empty and refuse (`asDbLib.c` `S_asLib_asNotActive`), and the
 /// runner would never be entered.
 #[epics_macros_rs::epics_test]
 async fn script_asinit_lands_in_the_run_config_cell() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let acf_file = tempfile::Builder::new().suffix(".acf").tempfile().unwrap();
     write!(acf_file.as_file(), "{ACF}").unwrap();
 
@@ -45,7 +48,7 @@ async fn script_asinit_lands_in_the_run_config_cell() {
     let outcome = IocApplication::new()
         .startup_script(script.path().to_str().unwrap())
         .run_outcome(|config| async move {
-            let policy = config.acf.load_full().expect(
+            let policy = config.db.acf().load_full().expect(
                 "asInit from the startup script must populate the IOC's \
                  live policy cell, not a shell-local copy",
             );

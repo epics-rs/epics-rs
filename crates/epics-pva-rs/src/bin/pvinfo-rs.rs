@@ -329,7 +329,7 @@ mod tests {
         let args = Args::parse_from(["pvinfo-rs", "-w", "2.5", "PV"]);
         assert_eq!(
             epics_pva_rs::cli::wait_timeout_duration(args.timeout),
-            std::time::Duration::from_secs_f64(2.5)
+            std::time::Duration::from_millis(2500)
         );
     }
 
@@ -462,16 +462,14 @@ mod tests {
 
     /// `-D` shows the effective *server* config from `EPICS_PVAS_*`, while
     /// the client-only `-v` block does not — the parity contract the
-    /// pre-fix print broke by omitting the server section. Serialised on
-    /// `epics_env` because the variables are process-global.
+    /// pre-fix print broke by omitting the server section.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn target_information_reflects_pvas_env_but_v_stays_client_only() {
-        // SAFETY: std::env mutation is unsafe in edition 2024; the
-        // `epics_env` serial guard makes it race-free.
-        unsafe {
-            std::env::set_var("EPICS_PVAS_SERVER_PORT", "5099");
-            std::env::set_var("EPICS_PVAS_INTF_ADDR_LIST", "10.1.2.3");
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_SERVER_PORT", "5099"),
+            ("EPICS_PVAS_INTF_ADDR_LIST", "10.1.2.3"),
+        ]) {
+            return;
         }
 
         let d = target_information_string().unwrap();
@@ -491,10 +489,5 @@ mod tests {
             !v.contains("EPICS_PVAS_"),
             "the `-v` client block must not carry server keys: {v}"
         );
-
-        unsafe {
-            std::env::remove_var("EPICS_PVAS_SERVER_PORT");
-            std::env::remove_var("EPICS_PVAS_INTF_ADDR_LIST");
-        }
     }
 }

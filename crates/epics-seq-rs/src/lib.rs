@@ -16,6 +16,8 @@ mod ca;
 mod cmd;
 #[cfg(feature = "runtime")]
 mod mac;
+#[cfg(all(test, feature = "runtime"))]
+mod own_errlog;
 #[cfg(feature = "runtime")]
 mod prog;
 #[cfg(feature = "runtime")]
@@ -47,7 +49,9 @@ pub use cmd::{RegisteredProgram, seq_register_sequencer_commands, seq_register_s
 #[cfg(feature = "runtime")]
 pub use program::*;
 #[cfg(feature = "runtime")]
-pub use qry::{SeqStats, seq_chan_show, seq_gather_stats, seq_queue_show, seq_show, seqcar};
+pub use qry::{
+    SeqStats, seq_chan_show, seq_current_state, seq_gather_stats, seq_queue_show, seq_show, seqcar,
+};
 #[cfg(feature = "runtime")]
 pub use seq::{SeqThreadId, seq};
 #[cfg(feature = "runtime")]

@@ -35,20 +35,18 @@
 //! disconnects first, ahead of the connection handler's `false`.
 
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::task::{Context, Poll, Waker};
 
-use epics_base_rs::error::CaError;
+use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::general_time::{EPICS_EPOCH_UNIX_SECS, get_current};
 use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_sev_printf};
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::TaskHandle;
 use epics_base_rs::server::database::{
-    CaClientContext, ClientChannel, ClientSubscription, Connection, InProcessChannel,
-    InProcessEvents, InProcessSubscription, PutCompletion, PvDatabase,
+    CaClientContext, ClientChannel, ClientSubscription, Connection, GetSlot, InProcessChannel,
+    InProcessEvents, IssuedGet, PutCompletion, PvDatabase,
 };
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::snapshot::Snapshot;
@@ -573,8 +571,14 @@ impl Network {
 struct InProcess {
     chan: InProcessChannel,
     ctx: CaClientContext,
-    monitor: Mutex<Option<InProcessSubscription>>,
+    monitor: Mutex<Option<HeldSubscription>>,
 }
+
+/// An `InProcessSubscription`, held only for its drop. Erased so that a
+/// `Program`'s `Send`/`Sync`, which reaches it through every `PvVar`, stops
+/// here instead of walking the event queue's types past rustc's recursion
+/// limit.
+type HeldSubscription = Box<dyn Send>;
 
 impl InProcess {
     /// `dbChannelIO::subscribe` for monitor `m`, kept unless a monitor-off
@@ -589,9 +593,9 @@ impl InProcess {
             .subscribe(type_to_ca(ty), count, mask, move |snapshot| {
                 m.deliver(&handler, &snapshot)
             });
-        let unused = match sub {
-            Ok(sub) if shared.state.lock().monitor == monid => slot.replace(sub),
-            Ok(sub) => Some(sub),
+        let unused: Option<HeldSubscription> = match sub {
+            Ok(sub) if shared.state.lock().monitor == monid => slot.replace(Box::new(sub)),
+            Ok(sub) => Some(Box::new(sub)),
             Err(e) => {
                 subscribe_refused(shared, monid, &e);
                 None
@@ -981,18 +985,6 @@ fn put_value(mut value: EpicsValue, ty: PvType, count: u32) -> EpicsValue {
     value.into_type(dbr.wire_carrier())
 }
 
-/// Poll `fut` once: its output if it finished, else `None` with the
-/// request it makes on its first poll already sent.
-async fn poll_once<F: Future + Unpin>(fut: &mut F) -> Option<F::Output> {
-    std::future::poll_fn(|cx| {
-        Poll::Ready(match Pin::new(&mut *fut).poll(cx) {
-            Poll::Ready(out) => Some(out),
-            Poll::Pending => None,
-        })
-    })
-    .await
-}
-
 /// A system's network channels and their requests, issued one at a time in
 /// the order they were made, whatever the channel, as libca queues each on
 /// its circuit when it is called: a get made after a put to the same
@@ -1068,15 +1060,13 @@ impl Served {
                 if !shared.is_pending(id) {
                     return;
                 }
-                // Sent on the first poll; the answer is awaited off the
-                // dispatcher, so it holds up nothing.
-                let chan = chan.clone();
-                let mut got = Box::pin(async move { chan.get(dbr, count).await });
-                match poll_once(&mut got).await {
-                    Some(result) => shared.complete(id, result.map(Some)),
-                    None => {
+                // Sent here; the answer is awaited off the dispatcher, so
+                // it holds up nothing.
+                match chan.issue_get(dbr, count, &mut GetSlot::default()) {
+                    IssuedGet::Ready(got) => shared.complete(id, got.take().map(Some)),
+                    IssuedGet::Pending(reply) => {
                         let shared = shared.clone();
-                        drop(ctx.spawn(async move { shared.complete(id, got.await.map(Some)) }));
+                        drop(ctx.spawn(async move { shared.complete(id, reply.await.map(Some)) }));
                     }
                 }
             }
@@ -1084,7 +1074,11 @@ impl Served {
                 if id.is_some_and(|id| !shared.is_pending(id)) {
                     return;
                 }
-                match (chan.put(value, id.is_some()).await, id) {
+                let put = match (chan.put(value, id.is_some()), id) {
+                    (Ok(Some(queued)), None) => queued.await.map(|()| None),
+                    (put, _) => put,
+                };
+                match (put, id) {
                     (Ok(Some(done)), Some(id)) => {
                         let shared = shared.clone();
                         drop(
@@ -1112,7 +1106,11 @@ impl Served {
                 let mask = (EventMask::VALUE | EventMask::ALARM).bits();
                 let (monid, ty, count) = (m.monid, m.ty, m.count);
                 let handler = shared.clone();
-                let callback = Box::new(move |snapshot: Snapshot| m.deliver(&handler, &snapshot));
+                let callback = Box::new(move |event: CaResult<Snapshot>| {
+                    if let Ok(snapshot) = event {
+                        m.deliver(&handler, &snapshot)
+                    }
+                });
                 match chan.subscribe(type_to_ca(ty), count, mask, callback).await {
                     Ok(sub) => drop(self.monitor.replace(sub)),
                     Err(e) => subscribe_refused(shared, monid, &e),
@@ -1142,7 +1140,10 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::Duration;
 
+    use epics_base_rs::server::database::InProcessSubscription;
+
     use super::*;
+    use crate::own_errlog::OwnErrlog;
 
     /// A var whose dispatcher is the returned receiver, never connected.
     fn var() -> (PvVar, mpsc::UnboundedReceiver<Request>) {
@@ -1686,7 +1687,7 @@ mod tests {
             None
         }
 
-        async fn get(&self, _: u16, _: u32) -> Result<Snapshot, String> {
+        fn issue_get<'s>(&self, _: u16, _: u32, _: &'s mut GetSlot) -> IssuedGet<'s> {
             unreachable!()
         }
 
@@ -1695,12 +1696,12 @@ mod tests {
             _: u16,
             _: u32,
             _: u16,
-            _: Box<dyn Fn(Snapshot) + Send + Sync>,
+            _: Box<dyn Fn(epics_base_rs::error::CaResult<Snapshot>) + Send + Sync>,
         ) -> Result<ClientSubscription, String> {
             Err("refused".into())
         }
 
-        async fn put(
+        fn put(
             &self,
             _: EpicsValue,
             _: bool,
@@ -1709,18 +1710,10 @@ mod tests {
         }
     }
 
-    /// The errlog lines containing `needle` that `f` logs.
-    fn logged(needle: &str, f: impl FnOnce()) -> Vec<String> {
-        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
-        f();
-        let mut seen = errlog.finish();
-        seen.retain(|m| m.contains(needle));
-        seen
-    }
-
     /// Run what `var` queued, then `cmds`, against a [`Refusing`] channel,
     /// connected.
     fn serve_refused(
+        errlog: &OwnErrlog,
         var: &PvVar,
         mut rx: mpsc::UnboundedReceiver<Request>,
         cmds: Vec<ChanCmd>,
@@ -1743,7 +1736,7 @@ mod tests {
             var.shared.clone(),
             Arc::new(|_| {}),
         );
-        logged("refused", || {
+        errlog.logged("refused", || {
             epics_base_rs::runtime::task::test_block_on(async {
                 while let Ok((key, cmd)) = rx.try_recv() {
                     d.handle(key, cmd).await;
@@ -1754,10 +1747,13 @@ mod tests {
 
     #[test]
     fn a_failed_subscribe_leaves_the_monitor_off_for_the_next_monitor_on() {
+        let Some(errlog) = OwnErrlog::rerun() else {
+            return;
+        };
         let (var, rx) = var();
         assert_eq!(var.monitor_on(PvType::TimeDouble, 1, |_| {}), PvStat::Ok);
         assert_eq!(
-            serve_refused(&var, rx, Vec::new()),
+            serve_refused(&errlog, &var, rx, Vec::new()),
             [format!("sevr=minor {MONITOR_EXPR}: refused")]
         );
         assert!(!var.monitor_is_on());
@@ -1767,19 +1763,21 @@ mod tests {
 
     #[test]
     fn a_refused_put_logs_the_libca_call() {
+        let Some(errlog) = OwnErrlog::rerun() else {
+            return;
+        };
         let (var, rx) = var();
         let put = ChanCmd::Put {
             id: None,
             value: EpicsValue::Double(1.0),
         };
         assert_eq!(
-            serve_refused(&var, rx, vec![put]),
+            serve_refused(&errlog, &var, rx, vec![put]),
             ["sevr=minor ca_array_put(typeToCA(type), count, var->chid, value): refused"]
         );
     }
 
-    /// A channel that logs each get and put as it sends it, a put on its
-    /// second poll.
+    /// A channel that logs each get and put as it sends it.
     struct Recording {
         name: &'static str,
         log: Log,
@@ -1803,9 +1801,9 @@ mod tests {
             None
         }
 
-        async fn get(&self, _: u16, _: u32) -> Result<Snapshot, String> {
+        fn issue_get<'s>(&self, _: u16, _: u32, _: &'s mut GetSlot) -> IssuedGet<'s> {
             self.log.lock().push(format!("get {}", self.name));
-            std::future::pending().await
+            IssuedGet::Pending(Box::pin(std::future::pending()))
         }
 
         async fn subscribe(
@@ -1813,25 +1811,16 @@ mod tests {
             _: u16,
             _: u32,
             _: u16,
-            _: Box<dyn Fn(Snapshot) + Send + Sync>,
+            _: Box<dyn Fn(epics_base_rs::error::CaResult<Snapshot>) + Send + Sync>,
         ) -> Result<ClientSubscription, String> {
             unreachable!()
         }
 
-        async fn put(
+        fn put(
             &self,
             _: EpicsValue,
             _: bool,
         ) -> Result<Option<epics_base_rs::server::database::PutCompletion>, String> {
-            let mut polled = false;
-            std::future::poll_fn(|cx| {
-                if std::mem::replace(&mut polled, true) {
-                    return Poll::Ready(());
-                }
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            })
-            .await;
             self.log.lock().push(format!("put {}", self.name));
             Ok(None)
         }
@@ -1871,8 +1860,11 @@ mod tests {
 
     #[test]
     fn a_create_failure_logs_the_libca_call() {
+        let Some(errlog) = OwnErrlog::rerun() else {
+            return;
+        };
         let sys = PvSystem::create(&PvDatabase::new());
-        let lines = logged("ca_create_channel", || {
+        let lines = errlog.logged("ca_create_channel", || {
             assert!(PvVar::create(&sys, "SEQ:X", |_| {}).is_err());
         });
         assert_eq!(

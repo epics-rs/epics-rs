@@ -13,21 +13,23 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 /// initialised.
 #[epics_macros_rs::epics_test]
 async fn an_isolated_build_initialises_no_server() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    use epics_base_rs::server::db_server::{DbServer, db_register_server, server_init};
     let inits = Arc::new(AtomicUsize::new(0));
     let counted = inits.clone();
+    assert!(db_register_server(DbServer {
+        name: "probe",
+        report: None,
+        client: None,
+        init: Some(server_init(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async { Ok(()) }
+        })),
+    }));
     let mut ioc = IocBuilder::new()
         .build_mode(BuildMode::Isolated)
-        .register_server_init(
-            "probe",
-            epics_base_rs::server::ioc_app::ServerInitArgs {
-                port: 0,
-                tcp_port: None,
-            },
-            move |_| async move {
-                counted.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            },
-        )
         .build_ioc()
         .await
         .unwrap();
@@ -60,11 +62,14 @@ impl epics_base_rs::server::database::LinkSet for Network {
     }
 }
 
-/// `dbCaLinkInitIsolated` (`dbCa.c:357-360`): a CA link to a name the
+/// `dbCaLinkInitIsolated` (`dbCa.c:347-350`): a CA link to a name the
 /// database does not serve gets `dbChannelNOOP` (`dbContext.cpp:95-97`), so
 /// the network half is never reached.
 #[epics_macros_rs::epics_test]
 async fn an_isolated_ca_link_never_reaches_the_network() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let asked = Arc::new(AtomicUsize::new(0));
     let network = asked.clone();
     let ioc = IocBuilder::new()

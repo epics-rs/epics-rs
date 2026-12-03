@@ -103,7 +103,7 @@ impl DbChannel {
     /// The field as `dbGetField(DBR_STRING)` reads it.
     pub async fn get_string(&self) -> String {
         match self.db.get_pv(&self.name) {
-            Ok(v) => self.db.pv_dbr_string(&self.name, &v),
+            Ok(v) => self.db.pv_dbr_string(&self.name, &v).to_string(),
             Err(_) => String::new(),
         }
     }
@@ -760,6 +760,8 @@ pub struct DbEventSource<D> {
     name: &'static str,
     priority: crate::runtime::task::ThreadPriority,
     stack: crate::runtime::task::StackSizeClass,
+    /// Read when the source is built, so each server keeps its own copy.
+    subscriber_cap: usize,
     drain: parking_lot::Mutex<std::sync::Weak<Drain>>,
     live_drains: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     _delivery: std::marker::PhantomData<fn(D)>,
@@ -885,7 +887,7 @@ impl DbAttachment {
 
 impl<D: EventDelivery> DbEventSource<D> {
     /// A source whose drain thread, while one exists, is `name` at
-    /// `priority` on a `stack` stack.
+    /// `priority` on a `stack` stack, with the subscriber cap read now.
     pub fn new(
         name: &'static str,
         priority: crate::runtime::task::ThreadPriority,
@@ -895,6 +897,7 @@ impl<D: EventDelivery> DbEventSource<D> {
             name,
             priority,
             stack,
+            subscriber_cap: crate::server::pv::max_subscribers_per_pv(),
             drain: parking_lot::Mutex::new(std::sync::Weak::new()),
             live_drains: Default::default(),
             _delivery: std::marker::PhantomData,
@@ -986,7 +989,9 @@ impl<D: EventDelivery> DbEventSource<D> {
         if let Some(drain) = slot.upgrade() {
             return drain;
         }
-        let user = std::sync::Arc::new(crate::server::event_queue::EventUser::new());
+        let user = std::sync::Arc::new(crate::server::event_queue::EventUser::with_subscriber_cap(
+            self.subscriber_cap,
+        ));
         let (stop, stop_rx) = tokio::sync::oneshot::channel();
         let sync = std::sync::Arc::new(DrainSync::default());
         let drain = std::sync::Arc::new(Drain {

@@ -23,7 +23,7 @@ use clap::Parser;
 
 use epics_base_rs::error::CaResult;
 use epics_base_rs::types::EpicsValue;
-use epics_ca_rs::server::RsrvServing;
+use epics_ca_rs::server::{RsrvServing, take_rsrv_sockets};
 use epics_pva_rs::server::PvaServer;
 
 #[derive(Parser, Debug)]
@@ -201,17 +201,15 @@ async fn run() -> ExitCode {
         .unwrap_or_else(epics_base_rs::runtime::net::cas_server_port);
     let pva_port = args.pva_port;
 
-    // C `rsrv_init`, at `dbInitServers()` inside `iocInit`.
+    // C `rsrv_registrar`; its `rsrv_init` runs at `dbInitServers()` inside
+    // `iocInit`, unless `EPICS_IOC_IGNORE_SERVERS` names it.
     if !args.no_ca {
-        builder = builder.register_server_init(
-            epics_ca_rs::server::RSRV_SERVER,
-            epics_base_rs::server::ioc_app::ServerInitArgs {
-                port: ca_port,
-                tcp_port: None,
-            },
-            epics_ca_rs::server::rsrv_init,
-        );
+        epics_ca_rs::server::iocsh::register_ca_db_server();
     }
+    builder = builder.server_args(epics_base_rs::server::ioc_app::ServerInitArgs {
+        port: ca_port,
+        tcp_port: None,
+    });
 
     let mut ioc = match builder.build_ioc().await {
         Ok(ioc) => ioc,
@@ -226,34 +224,25 @@ async fn run() -> ExitCode {
     // subset of the two servers is enabled; `ScanControl::try_claim` keeps
     // any redundant start parked, so the shared database never
     // double-scans.
+    // Both protocol servers gate on `db`'s policy cell, so an ACF (re)load
+    // gates CA and PVA together.
     let db = ioc.database().clone();
-
-    // One live policy cell for both protocol servers, so an ACF
-    // (re)load gates CA and PVA together.
-    let acf = epics_base_rs::server::access_security::new_acf_cell(None);
     // RSRV's sockets, bound at init, served once `iocRun` has run.
     let mut servers = std::mem::take(ioc.servers());
     ioc.run().await;
 
-    let ca = if args.no_ca {
-        None
-    } else {
-        tracing::info!(port = ca_port, "CA listener starting");
-        match RsrvServing::start(
-            db.clone(),
-            ca_port,
-            None,
-            acf.clone(),
-            None,
-            None,
-            &mut servers,
-        )
-        .await
-        {
-            Ok(s) => Some(s),
-            Err(e) => {
-                epics_base_rs::stderr_println!("error binding CA server on port {ca_port}: {e}");
-                return ExitCode::FAILURE;
+    let ca = match take_rsrv_sockets(&mut servers) {
+        None => None,
+        Some(sockets) => {
+            tracing::info!(port = ca_port, "CA listener starting");
+            match RsrvServing::start(db.clone(), sockets, None, None).await {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    epics_base_rs::stderr_println!(
+                        "error starting CA server on port {ca_port}: {e}"
+                    );
+                    return ExitCode::FAILURE;
+                }
             }
         }
     };
@@ -262,7 +251,7 @@ async fn run() -> ExitCode {
         None
     } else {
         tracing::info!(port = ?pva_port, "PVA listener starting");
-        Some(PvaServer::from_parts(db.clone(), pva_port, acf, None, None))
+        Some(PvaServer::from_parts(db.clone(), pva_port, None, None))
     };
 
     let result = match (ca, pva) {

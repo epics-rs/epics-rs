@@ -16,9 +16,9 @@ mod scenario_tests;
 use epics_base_rs::error::CaResult;
 use epics_base_rs::server::device_support::DevicePost;
 use epics_base_rs::server::record::{
-    CycleMarks, CyclePostMask, EventMask, FieldDesc, FieldIx, LinkType, MonitorValueClasses,
-    MonitorValueGate, ParsedLink, ProcessAction, ProcessActions, ProcessOutcome, Record,
-    ResolvedInputLinks, load_constant_link_scalar, parse_link_v2,
+    CycleMarks, CyclePostMask, EventMask, FieldDesc, FieldIx, LinkType, ParsedLink, ProcessAction,
+    ProcessActions, ProcessOutcome, Record, ResolvedInputLinks, load_constant_link_scalar,
+    parse_link_v2,
 };
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 
@@ -83,13 +83,13 @@ enum ProcReason {
 
 /// One row per [`m`] bit: C `monitor()`'s `monitor_mask | DBE_VAL_LOG`
 /// posts, then the literal `DBE_VAL_LOG` ones.
-static MONITOR_POSTS: [(FieldIx, CyclePostMask); 57] =
+static MONITOR_POSTS: [(FieldIx, CyclePostMask); 64] =
     epics_base_rs::server::record::declared_post_table(
         dbd_generated::MOTOR_FIELDS,
         MONITOR_POSTS_NAMED,
     );
 
-const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 57] = {
+const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 64] = {
     use CyclePostMask::{MonitorValueLog as M, ValueLog as L};
     [
         ("VAL", M),
@@ -149,39 +149,86 @@ const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 57] = {
         ("CNEN", M),
         ("HLM", L),
         ("LLM", L),
+        ("RMP", L),
+        ("REP", L),
+        ("RVEL", L),
+        ("TWF", L),
+        ("TWR", L),
+        ("SYNC", L),
+        ("RDBD", L),
     ]
 };
 
-/// C `monitor()`'s fields in its order, RBV aside: the five above its short
-/// circuit (3509-3549), then the rest (3553-3643), then CNEN, which posts only
-/// when the MSTA block derives a change.
-static MONITOR_FIELDS: [&str; 44] = [
-    "RRBV", "DRBV", "DIFF", "RDIF", "MSTA", "VAL", "DVAL", "RVAL", "TDIR", "MIP", "HLM", "LLM",
-    "SPMG", "RCNT", "RLV", "OFF", "DHLM", "DLLM", "HLS", "RHLS", "RLLS", "LLS", "ATHM", "MRES",
-    "ERES", "UEIP", "LVIO", "STOP", "SBAS", "SREV", "UREV", "VELO", "VBAS", "MISS", "MOVN", "DMOV",
-    "STUP", "JOGF", "JOGR", "HOMF", "HOMR", "RHLM", "RLLM", "CNEN",
+/// C `monitor()`'s fields past RBV in its order, each with its mark: the
+/// five above its short circuit (3510-3550), then the rest (3556-3643). The
+/// raw switch beside HLS and LLS stands in both blocks' place.
+const MONITOR_ORDER_NAMED: [(&str, u64); 43] = [
+    ("RRBV", m::RRBV),
+    ("DRBV", m::DRBV),
+    ("DIFF", m::DIFF),
+    ("RDIF", m::RDIF),
+    ("MSTA", m::MSTA),
+    ("VAL", m::VAL),
+    ("DVAL", m::DVAL),
+    ("RVAL", m::RVAL),
+    ("TDIR", m::TDIR),
+    ("MIP", m::MIP),
+    ("HLM", m::HLM),
+    ("LLM", m::LLM),
+    ("SPMG", m::SPMG),
+    ("RCNT", m::RCNT),
+    ("RLV", m::RLV),
+    ("OFF", m::OFF),
+    ("DHLM", m::DHLM),
+    ("DLLM", m::DLLM),
+    ("HLS", m::HLS),
+    ("RHLS", m::RHLS),
+    ("RLLS", m::RLLS),
+    ("LLS", m::LLS),
+    ("ATHM", m::ATHM),
+    ("MRES", m::MRES),
+    ("ERES", m::ERES),
+    ("UEIP", m::UEIP),
+    ("LVIO", m::LVIO),
+    ("STOP", m::STOP),
+    ("SBAS", m::SBAS),
+    ("SREV", m::SREV),
+    ("UREV", m::UREV),
+    ("VELO", m::VELO),
+    ("VBAS", m::VBAS),
+    ("MISS", m::MISS),
+    ("MOVN", m::MOVN),
+    ("DMOV", m::DMOV),
+    ("STUP", m::STUP),
+    ("JOGF", m::JOGF),
+    ("JOGR", m::JOGR),
+    ("HOMF", m::HOMF),
+    ("HOMR", m::HOMR),
+    ("RHLM", m::RHLM),
+    ("RLLM", m::RLLM),
 ];
+/// How many of [`MONITOR_ORDER_NAMED`] sit above the short circuit.
+const MONITOR_UPPER: usize = 5;
 
-/// The fields C posts outside `monitor()`: devMotorAsyn's RMP/REP/RVEL
-/// (devMotorAsyn.c:456-473), `range_check` and the PID clamp
-/// (motorRecord.cc:4377, 3025), and the literal posts of `special()` and
-/// `process()`. C posts no other field from a process.
-const CHANGE_POSTED: [&str; 25] = [
-    "ACCL", "ACCS", "BACC", "BVEL", "DCOF", "FOFF", "FRAC", "HVEL", "ICOF", "JVEL", "NTMF", "PCOF",
-    "RDBD", "REP", "RMP", "RVEL", "S", "SBAK", "SET", "SMAX", "SYNC", "TWF", "TWR", "URIP", "VMAX",
-];
+static MONITOR_ORDER: [(FieldIx, u64); 43] = {
+    let mut names = [""; 43];
+    let mut i = 0;
+    while i < names.len() {
+        names[i] = MONITOR_ORDER_NAMED[i].0;
+        i += 1;
+    }
+    let ix = epics_base_rs::server::record::declared_set(dbd_generated::MOTOR_FIELDS, names);
+    let mut order = [(ix[0], 0); 43];
+    let mut i = 0;
+    while i < order.len() {
+        order[i] = (ix[i], MONITOR_ORDER_NAMED[i].1);
+        i += 1;
+    }
+    order
+};
 
-/// [`MONITOR_FIELDS`] in their post order, then every other motor field but
-/// RBV, the deadband field, and [`CHANGE_POSTED`]: CDIR, LVAL and the other
-/// fields C never posts stay silent however a process changes them.
-static POSTED_ONLY_WHEN_MARKED: std::sync::LazyLock<Vec<&'static str>> =
-    std::sync::LazyLock::new(|| {
-        let never = dbd_generated::MOTOR_FIELDS.iter().map(|field| field.name);
-        let never = never.filter(|name| {
-            *name != "RBV" && !CHANGE_POSTED.contains(name) && !MONITOR_FIELDS.contains(name)
-        });
-        MONITOR_FIELDS.iter().copied().chain(never).collect()
-    });
+static RBV_CNEN: [FieldIx; 2] =
+    epics_base_rs::server::record::declared_set(dbd_generated::MOTOR_FIELDS, ["RBV", "CNEN"]);
 
 impl Default for MotorRecord {
     fn default() -> Self {
@@ -322,12 +369,12 @@ impl MotorRecord {
         println!("{}:tdir = {}", self.trace.record(), self.stat.tdir);
     }
 
-    /// C syncTargetPosition (4414-4458): the readback chain re-derived
+    /// C syncTargetPosition (4414-4457): the readback chain re-derived
     /// (with no initcall gate on RDBL), then the targets synced to it. A
     /// failed RDBL read leaves the readbacks as they were and syncs the
     /// targets to them anyway. DIFF and RDIF wait for the next callback.
     pub(crate) fn sync_target_position(&mut self) {
-        if !self.derive_readback(self.conv.urip) {
+        if !self.derive_readback(self.conv.ueip != 0, self.conv.urip != 0) {
             println!(
                 "{}: syncTargetPosition: error reading RDBL link.",
                 self.trace.record()
@@ -400,7 +447,7 @@ impl MotorRecord {
         }
     }
 
-    /// C `set_dial_highlimit`/`set_dial_lowlimit` (4236-4325): send the
+    /// C `set_dial_highlimit`/`set_dial_lowlimit` (4236-4328): send the
     /// dial limit, then, built or not, set the raw limit to what was sent
     /// and the one user limit it maps to (HLM for a high dial limit under
     /// DIR=Pos, LLM under DIR=Neg) from the dial limit as a refusing device
@@ -428,7 +475,7 @@ impl MotorRecord {
             self.limits.dllm
         };
         let user = coordinate::dial_to_user(dial, self.conv.dir, self.pos.off);
-        if high == (self.conv.dir == MotorDir::Pos) {
+        if high == (self.conv.dir == MotorDir::POS) {
             self.limits.hlm = user;
             self.mark(m::HLM);
         } else {
@@ -524,7 +571,7 @@ impl MotorRecord {
         Some(out)
     }
 
-    /// C `init_record` got past the device init (motorRecord.cc:646-651),
+    /// C `init_record` got past the device init (motorRecord.cc:645-652),
     /// and so runs to its closing `monitor()`: devMotorAsyn's `bad:` arm
     /// returns 0, so a record it parks still gets there. A failed dset init
     /// returns before the ERES seed (692-696) and the limit reset (717-718).
@@ -547,6 +594,13 @@ impl MotorRecord {
     /// CA DOL leaves the collection active even under closed loop.
     pub(crate) fn closed_loop_dol_collection(&self) -> bool {
         self.links.omsl == 1 && self.dol_type == LinkType::Db
+    }
+
+    /// Whether either C reader of RDBL reaches its dbGetLink:
+    /// process_motor_info tests `== Yes` (3676, 3682), syncTargetPosition
+    /// tests truth (4423, 4429).
+    fn rdbl_read_wanted(&self) -> bool {
+        (self.conv.urip == 1 && self.conv.ueip != 1) || (self.conv.urip != 0 && self.conv.ueip == 0)
     }
 
     /// The DOL under C init_record's `dol.type == CONSTANT` (677), the one
@@ -609,7 +663,7 @@ impl MotorRecord {
         }
     }
 
-    /// MOVN as `process_motor_info` posts it, on change (3746-3748).
+    /// MOVN as `process_motor_info` posts it, on change (3741-3753).
     pub(crate) fn set_movn(&mut self, movn: bool) {
         if (self.stat.movn != 0) != movn {
             self.stat.movn = i16::from(movn);
@@ -631,7 +685,7 @@ impl MotorRecord {
         self.internal.nmap &= !((bits >> 32) as u32);
     }
 
-    /// C init_record's tail (motorRecord.cc:720-746), after the device
+    /// C init_record's tail (motorRecord.cc:720-747), after the device
     /// readback it reads DRBV from, ending in `monitor()`: no client hears
     /// that post, but it derives CNEN from MSTA and clears every mark.
     pub(crate) fn init_tail(&mut self) {
@@ -690,18 +744,19 @@ impl MotorRecord {
 
     /// The marks `monitor()` posts from, cleared as its `UNMARK_ALL` does
     /// (motorRecord.cc:3645), with each switch mark carrying the raw switch
-    /// `monitor()` posts beside it (3576-3589).
-    fn take_monitor_marks(&mut self) -> u64 {
+    /// `monitor()` posts beside it (3585-3600). Returns the marks and whether
+    /// the short circuit (3552) lets the group below it post.
+    fn take_monitor_marks(&mut self) -> (u64, bool) {
         let mmap = std::mem::take(&mut self.internal.mmap);
         let nmap = std::mem::take(&mut self.internal.nmap);
-        // The short circuit (3552) reads both whole words, past the upper
-        // block's UNMARKs (3509-3549).
-        self.internal.monitor_lower_marked = mmap & !((m::UPPER | m::RBV) as u32) != 0 || nmap != 0;
+        // The short circuit reads both whole words, past the upper block's
+        // UNMARKs (3510-3550).
+        let lower = mmap & !(m::UPPER as u32) != 0 || nmap != 0;
         let mut bits = (u64::from(mmap) & m::MMAP | u64::from(nmap) << 32 & m::NMAP) & !m::RBV;
         if std::mem::take(&mut self.internal.ueip_posted) {
             bits |= m::UEIP_POSTED;
         }
-        let same = (self.conv.dir == MotorDir::Pos) == (self.conv.mres >= 0.0);
+        let same = (self.conv.dir == MotorDir::POS) == (self.conv.mres >= 0.0);
         if bits & m::HLS != 0 {
             bits |= if same { m::RHLS } else { m::RLLS };
         }
@@ -711,12 +766,70 @@ impl MotorRecord {
         // The MSTA block's position-maintenance readback (3541-3548).
         if bits & m::MSTA != 0 && self.stat.msta.contains(MstaFlags::GAIN_SUPPORT) {
             let pos_maint = self.stat.msta.contains(MstaFlags::POSITION);
-            if pos_maint != self.ctrl.cnen {
-                self.ctrl.cnen = pos_maint;
+            if i16::from(pos_maint) != self.ctrl.cnen {
+                self.ctrl.cnen = i16::from(pos_maint);
                 bits |= m::CNEN;
             }
         }
-        bits
+        (bits, lower)
+    }
+
+    /// C `monitor()` (motorRecord.cc:3456-3646) under the `monitor_mask`
+    /// `alarm`, after the literal posts `process()` made on the way.
+    fn monitor_posts(&mut self, alarm: EventMask, mut post: impl FnMut(FieldIx, EventMask)) {
+        let value_log = EventMask::VALUE | EventMask::LOG;
+        let deadband_off = self.disp.mdel == 0.0 && self.disp.adel == 0.0;
+        let rbv_marked = self.internal.mmap & m::RBV as u32 != 0;
+        let (value, archive) = self.rbv_deadband();
+        let (marks, lower) = self.take_monitor_marks();
+        let literal = std::mem::take(&mut self.internal.put_posted) | marks & m::UEIP_POSTED;
+        for (ix, mask) in CycleMarks::of(&MONITOR_POSTS, u128::from(literal)) {
+            debug_assert!(mask == CyclePostMask::ValueLog, "a literal post");
+            post(ix, value_log);
+        }
+        // C posts an unmarked RBV only with both deadbands off (3468-3476).
+        if deadband_off || rbv_marked {
+            let mut mask = alarm;
+            if value {
+                mask |= EventMask::VALUE;
+            }
+            if archive {
+                mask |= EventMask::LOG;
+            }
+            if !mask.is_empty() {
+                post(RBV_CNEN[0], mask);
+            }
+        }
+        let posted = if lower {
+            MONITOR_ORDER.len()
+        } else {
+            MONITOR_UPPER
+        };
+        for (i, &(ix, bit)) in MONITOR_ORDER[..posted].iter().enumerate() {
+            let mask = if marks & bit != 0 {
+                alarm | value_log
+            } else {
+                alarm
+            };
+            if !mask.is_empty() {
+                post(ix, mask);
+            }
+            // The MSTA block's CNEN (3541-3548).
+            if i + 1 == MONITOR_UPPER && marks & m::CNEN != 0 {
+                post(RBV_CNEN[1], alarm | value_log);
+            }
+        }
+    }
+
+    /// What [`Self::monitor_posts`] posts, by field name.
+    #[cfg(test)]
+    pub(crate) fn test_monitor(&mut self, alarm: EventMask) -> Vec<(&'static str, EventMask)> {
+        let mut posts = Vec::new();
+        self.monitor_posts(alarm, |ix, mask| {
+            let desc = epics_base_rs::server::record::field_at(dbd_generated::MOTOR_FIELDS, ix);
+            posts.push((desc.expect("declared").name, mask));
+        });
+        posts
     }
 
     /// Fire the readback output link (RLNK) with the current RBV.
@@ -779,13 +892,11 @@ impl Record for MotorRecord {
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         // If wired to device state, determine event from shared mailbox;
         // an injected event is not overwritten.
-        if self.pending_event.is_none() && self.device_state.is_some() {
-            if let Some(event) = self.determine_event() {
-                self.pending_event = Some(event);
-            }
-        }
-
-        let effects = self.do_process();
+        let event = match self.pending_event.take() {
+            None if self.device_state.is_some() => self.determine_event(),
+            injected => injected,
+        };
+        let effects = self.process_event(event);
 
         // Write effects to shared mailbox for DeviceSupport.write() to consume.
         // If a previous batch has not been consumed yet (two process() cycles
@@ -806,10 +917,9 @@ impl Record for MotorRecord {
         }
 
         // Every pass, the move-start one included, ends in C process_exit
-        // (motorRecord.cc:1503-1510): alarm_sub and monitor()'s
+        // (motorRecord.cc:1504-1510): alarm_sub and monitor()'s
         // recGblResetAlarms run whatever DMOV is; only recGblFwdLink, and with
         // it put-notify completion, waits for DMOV (should_fire_forward_link).
-        self.internal.monitor_due = true;
         let mut outcome = ProcessOutcome::complete();
         if !effects.process_exit {
             self.push_readback_link_write(&mut outcome.actions);
@@ -863,10 +973,10 @@ impl Record for MotorRecord {
             });
         }
 
-        // C process_motor_info (3676-3699) is an else-if chain: UEIP=Yes
+        // C process_motor_info (3676-3709) is an else-if chain: UEIP=Yes
         // takes the encoder and the RDBL dbGetLink never executes, so a
         // failed RDBL must not stop the axis while the encoder is in use.
-        if self.conv.urip && !self.conv.ueip {
+        if self.rdbl_read_wanted() {
             actions.push(ProcessAction::ReadDbLink {
                 link_field: "RDBL",
                 target_field: "RDBL_VAL",
@@ -899,7 +1009,7 @@ impl Record for MotorRecord {
         if self.stat.dmov != 0 && self.closed_loop_dol_collection() {
             self.internal.dol_udf = Some(!resolved.contains("DOL"));
         }
-        if self.conv.urip && !self.conv.ueip {
+        if self.rdbl_read_wanted() {
             self.conv.rdbl_error = !resolved.contains("RDBL");
         }
     }
@@ -945,7 +1055,7 @@ impl Record for MotorRecord {
     /// link reads landing via `put_field_internal`, which never runs
     /// this hook.
     ///
-    /// C's disabled-record gate (2600-2601): the DISP half is enforced
+    /// C's disabled-record gate (2601-2602): the DISP half is enforced
     /// upstream — the framework rejects the put before this hook runs
     /// (`check_put_disabled`, C dbPutField's put-disable test), so no
     /// blink can land on a DISP'd record. The DISA==DISV half is not
@@ -962,6 +1072,7 @@ impl Record for MotorRecord {
         if after {
             return Ok(());
         }
+        field_access::check_loadpos(self, field)?;
         if ["VAL", "DVAL", "RVAL", "RLV", "TWF", "TWR"]
             .iter()
             .any(|f| field.eq_ignore_ascii_case(f))
@@ -1015,50 +1126,15 @@ impl Record for MotorRecord {
         "VAL"
     }
 
-    /// MDEL/ADEL monitor deadband applies to the readback (RBV), not the
-    /// VAL setpoint. C `monitor()` gates RBV value/archive monitors on
-    /// MDEL/ADEL; VAL is a setpoint that only changes on a move command.
-    fn monitor_deadband_value(&self) -> Option<epics_base_rs::server::record::AlarmLimit> {
-        Some(epics_base_rs::server::record::AlarmLimit::Double(
-            self.pos.rbv,
-        ))
+    fn monitor(&mut self, mon: &mut epics_base_rs::server::record::Monitor<'_>) {
+        let alarm = mon.alarm_mask();
+        self.monitor_posts(alarm, |ix, mask| mon.post_ix(ix, mask));
     }
 
-    /// The deadband gates RBV's monitor delivery (C motorRecord.cc
-    /// 3468-3507), not VAL's.
-    fn monitor_deadband_field(&self) -> &'static str {
-        "RBV"
-    }
-
-    /// C `monitor()` posts every field it lists with `monitor_mask` on an
-    /// alarm move, marked or not, but the group below its short circuit
-    /// only when one of them is marked (motorRecord.cc:3550-3551). RBV is
-    /// the deadband field and CNEN posts only when the MSTA block derives it.
-    fn alarm_cycle_monitored_fields(&self) -> epics_base_rs::server::record::DeclaredFields {
-        static MONITORED: [FieldIx; 44] = epics_base_rs::server::record::declared_set(
-            dbd_generated::MOTOR_FIELDS,
-            MONITOR_FIELDS,
-        );
-        if self.internal.monitor_lower_marked {
-            &MONITORED[..43]
-        } else {
-            &MONITORED[..5]
-        }
-    }
-
-    /// C `monitor()` posts from `mmap`/`nmap`, never on a value change.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &POSTED_ONLY_WHEN_MARKED
-    }
-
-    /// The cycle's `monitor()` drains the marks; a put drains the literal
-    /// posts its `special()` made.
+    /// A put drains the literal posts its `special()` made; the marks wait
+    /// for `monitor()`.
     fn take_cycle_posted_fields(&mut self) -> CycleMarks {
-        let bits = if std::mem::take(&mut self.internal.monitor_due) {
-            self.take_monitor_marks()
-        } else {
-            std::mem::take(&mut self.internal.put_posted)
-        };
+        let bits = std::mem::take(&mut self.internal.put_posted);
         CycleMarks::of(&MONITOR_POSTS, u128::from(bits))
     }
 
@@ -1067,23 +1143,6 @@ impl Record for MotorRecord {
         let [ix] =
             epics_base_rs::server::record::declared_set(dbd_generated::MOTOR_FIELDS, [post.field]);
         Some((ix, post.mask, post.value))
-    }
-
-    /// C `monitor()`'s RBV (motorRecord.cc:3468-3507): posted only when
-    /// marked, through MDEL/ADEL unless both are zero.
-    fn monitor_value_classes(
-        &mut self,
-        _gate: MonitorValueGate,
-        last_posted: &mut [f64; 2],
-    ) -> MonitorValueClasses {
-        let (value, archive) = self.rbv_deadband();
-        *last_posted = [self.disp.mlst, self.disp.alst];
-        MonitorValueClasses {
-            value,
-            archive,
-            hash_changed: false,
-            marked: false,
-        }
     }
 
     /// C `special()` STUP after-write (motorRecord.cc:3084-3090): a STUP put
@@ -1219,7 +1278,7 @@ impl MotorRecord {
 
 #[cfg(test)]
 mod tests {
-    use epics_base_rs::server::record::{FieldDeclaration, field_at};
+    use epics_base_rs::server::record::FieldDeclaration;
 
     use super::*;
 
@@ -1240,13 +1299,13 @@ mod tests {
         let mut rec = MotorRecord::new();
         rec.conv.mres = 0.01;
         rec.pos.dval = 5.0;
-        rec.conv.set = true;
+        rec.conv.set = 1;
         rec.put_field("VAL", EpicsValue::Double(100.0)).unwrap();
         let effects = rec.plan_motion(CommandSource::Val);
         // Offset should be updated, DVAL unchanged
         assert_eq!(rec.pos.dval, 5.0);
         assert_eq!(rec.pos.off, 95.0); // 100 - 1*5
-        // C 2206-2227: the FOFF=Variable redefinition completes in the
+        // C 2207-2227: the FOFF=Variable redefinition completes in the
         // collection — no controller command is dispatched (LOAD_POS
         // belongs to the Frozen/DVAL/RVAL paths) and DMOV stays TRUE.
         assert!(effects.commands.is_empty());
@@ -1365,11 +1424,9 @@ mod tests {
         rec.process().unwrap();
         assert!(rec.stat.dmov == 0, "the pass started the move");
         let fields: Vec<(&str, EpicsValue)> = rec
-            .take_cycle_posted_fields()
-            .map(|(ix, _)| {
-                let name = field_at(dbd_generated::MOTOR_FIELDS, ix).unwrap().name;
-                (name, rec.get_field(name).unwrap())
-            })
+            .test_monitor(EventMask::NONE)
+            .into_iter()
+            .map(|(name, _)| (name, rec.get_field(name).unwrap()))
             .collect();
         let mip = rec.stat.mip.bits();
         assert!(
@@ -1386,26 +1443,12 @@ mod tests {
         );
     }
 
-    // C monitor() (motorRecord.cc:3468-3507): the MDEL/ADEL deadband
-    // gates the RBV post. The framework keys delivery off this hook
-    // pair — both must track RBV.
-    #[test]
-    fn monitor_deadband_hooks_track_rbv() {
-        let mut rec = MotorRecord::new();
-        rec.pos.rbv = 7.25;
-        assert_eq!(rec.monitor_deadband_field(), "RBV");
-        assert_eq!(
-            rec.monitor_deadband_value(),
-            Some(epics_base_rs::server::record::AlarmLimit::Double(7.25))
-        );
-    }
-
     // C motorRecord.cc:3687 — URIP=Yes pulls the readback from the RDBL link
     // before process(); the status path then scales it into RRBV.
     #[test]
     fn urip_pulls_rdbl_link_before_process() {
         let mut rec = MotorRecord::new();
-        rec.conv.urip = true;
+        rec.conv.urip = 1;
         rec.links.rdbl = "ext_readback.RBV".into();
         let actions = rec.pre_process_actions();
         assert!(
@@ -1424,7 +1467,7 @@ mod tests {
     fn no_rdbl_pull_when_urip_off() {
         let mut rec = MotorRecord::new();
         // Link configured, but URIP=No — C reads RRBV from the controller.
-        rec.conv.urip = false;
+        rec.conv.urip = 0;
         rec.links.rdbl = "ext_readback.RBV".into();
         let actions = rec.pre_process_actions();
         assert!(
@@ -1441,11 +1484,11 @@ mod tests {
 
     #[test]
     fn no_rdbl_pull_when_ueip_wins() {
-        // C process_motor_info (3676-3699) else-if: UEIP=Yes takes the
+        // C process_motor_info (3676-3709) else-if: UEIP=Yes takes the
         // encoder and the RDBL dbGetLink never executes.
         let mut rec = MotorRecord::new();
-        rec.conv.urip = true;
-        rec.conv.ueip = true;
+        rec.conv.urip = 1;
+        rec.conv.ueip = 1;
         rec.links.rdbl = "ext_readback.RBV".into();
         let actions = rec.pre_process_actions();
         assert!(
@@ -1612,7 +1655,7 @@ mod tests {
         };
         rec.initial_readback(&status);
         rec.post_init_finalize_undef(&mut 1).unwrap();
-        assert!(rec.ctrl.cnen, "CNEN follows EA_POSITION at init");
+        assert_eq!(rec.ctrl.cnen, 1, "CNEN follows EA_POSITION at init");
         assert_eq!(rec.internal.mmap, 0, "init monitor() drains the marks");
     }
 
@@ -1632,7 +1675,7 @@ mod tests {
         rec
     }
 
-    // C init_record's closing monitor() runs the RBV deadband (3482-3501):
+    // C init_record's closing monitor() runs the RBV deadband (3481-3501):
     // the init readback crossing MDEL or ADEL becomes MLST or ALST.
     #[test]
     fn init_monitor_moves_mlst_and_alst_to_the_readback() {
@@ -1799,9 +1842,9 @@ mod tests {
             assert_eq!(rec.get_field(name), Some(val.clone()), "{name} round-trip");
         }
 
-        // OMSL/HHSV are menu indices and must clamp to their menu range.
+        // A DBF_MENU put stores the raw index (dbConvert.c putDoubleEnum).
         rec.put_field("OMSL", EpicsValue::Short(7)).unwrap();
-        assert_eq!(rec.get_field("OMSL"), Some(EpicsValue::Short(1)));
+        assert_eq!(rec.get_field("OMSL"), Some(EpicsValue::Short(7)));
 
         // Read-only last-value / monitor-map fields (SPC_NOMOD): present,
         // readable, and flagged read-only so the record layer rejects writes.

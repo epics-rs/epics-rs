@@ -22,23 +22,21 @@
 // suite.
 
 use epics_base_rs::server::ioc_app::{IocApplication, RunOutcome};
-use serial_test::serial;
 
+/// In a process of its own: its `iocInit` is the process's one, and the
+/// `iocShutdown` the run ends in stops the callback bands and the `scanOnce`
+/// worker every other test of the process uses.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn pvalink_installs_at_iocinit_seam() {
-    // SAFETY (edition 2024): these process-env writes are serialised
-    // against the other `epics_env`-group tests by `#[serial]`, so no
-    // other thread reads/writes the environment concurrently.
-    unsafe {
-        // Pin QSRV2 ON and clear the ignore list so the IOC's environment
-        // is deterministic regardless of the ambient one.
-        std::env::set_var("PVXS_QSRV_ENABLE", "YES");
-        std::env::remove_var("EPICS_IOC_IGNORE_SERVERS");
-        // Confine the pvalink monitor's background UDP search to
-        // localhost so the test does not broadcast on the LAN.
-        std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_PVA_ADDR_LIST", "127.0.0.1");
+    // QSRV2 on and no ignore list, whatever the ambient environment; the
+    // pvalink monitor's search stays on localhost.
+    if own_process::rerun_with_env(&[
+        ("PVXS_QSRV_ENABLE", Some("YES")),
+        ("EPICS_IOC_IGNORE_SERVERS", None),
+        ("EPICS_PVA_AUTO_ADDR_LIST", Some("NO")),
+        ("EPICS_PVA_ADDR_LIST", Some("127.0.0.1")),
+    ]) {
+        return;
     }
 
     // A Passive `calc` holder whose INPA is a CP pvalink in the canonical
@@ -95,12 +93,4 @@ async fn pvalink_installs_at_iocinit_seam() {
         .await
         .expect("IOC run returns Ok after the seam assertions");
     assert_eq!(outcome, RunOutcome::Served);
-
-    // Best-effort restore so a leaked `PVXS_QSRV_ENABLE=YES` does not
-    // surprise a later `epics_env`-group test.
-    unsafe {
-        std::env::remove_var("PVXS_QSRV_ENABLE");
-        std::env::remove_var("EPICS_PVA_AUTO_ADDR_LIST");
-        std::env::remove_var("EPICS_PVA_ADDR_LIST");
-    }
 }

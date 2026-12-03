@@ -23,10 +23,8 @@
 //! `cainfo.c:200`) — reaching that diagnostic is the proof that the hyphen
 //! value was consumed as an argument.
 
-use std::process::Command;
-
 fn run(bin: &str, args: &[&str]) -> (i32, String, String) {
-    let mut cmd = Command::new(bin);
+    let mut cmd = own_process::command(bin);
     cmd.args(args);
     // On `exec_backend` (this crate built with
     // `EPICS_RS_BUILD_EXEC_BACKEND=thread`, or for the RTEMS target) the

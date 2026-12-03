@@ -825,7 +825,7 @@ mod tests {
     fn test_attributes_file_write_reaches_the_prepared_array() {
         use crate::attributes::NDAttrValue;
         let mut ad = ADDriverBase::new(
-            "TEST",
+            "ADATTRFILE",
             1,
             1_000_000,
             ASYN_CANBLOCK,
@@ -841,25 +841,38 @@ mod tests {
             <Attribute name="Gain" type="PARAM" source="GAIN" datatype="DOUBLE"/>
         </Attributes>"#;
         let file = ad.params.base.attributes_file;
-        ad.write_octet(&AsynUser::new(file), xml.as_bytes())
+        let claim = PortRegistry::new().claim("ADATTRFILE").unwrap();
+        let (runtime, _actor) =
+            create_port_runtime(&claim, BaseShutter(ad), RuntimeConfig::default()).unwrap();
+        let handle = runtime.port_handle().clone();
+        handle
+            .submit_blocking(
+                asyn_rs::request::RequestOp::OctetWrite {
+                    data: xml.as_bytes().to_vec(),
+                },
+                AsynUser::new(file),
+            )
             .unwrap();
 
         for gain in [2.5, 4.0] {
-            ad.port_base
-                .set_float64_param(ad.params.gain, 0, gain)
+            let value = handle
+                .with_driver_blocking(move |d: &mut BaseShutter| {
+                    let ad = &mut d.0;
+                    ad.port_base
+                        .set_float64_param(ad.params.gain, 0, gain)
+                        .unwrap();
+                    let arr = ad
+                        .pool
+                        .alloc(
+                            vec![crate::ndarray::NDDimension::new(8)],
+                            crate::ndarray::NDDataType::UInt8,
+                        )
+                        .unwrap();
+                    let out = ad.prepare_array(arr).unwrap().unwrap();
+                    out.attributes.get("Gain").unwrap().value.clone()
+                })
                 .unwrap();
-            let arr = ad
-                .pool
-                .alloc(
-                    vec![crate::ndarray::NDDimension::new(8)],
-                    crate::ndarray::NDDataType::UInt8,
-                )
-                .unwrap();
-            let out = ad.prepare_array(arr).unwrap().unwrap();
-            assert_eq!(
-                out.attributes.get("Gain").unwrap().value,
-                NDAttrValue::Float64(gain)
-            );
+            assert_eq!(value, NDAttrValue::Float64(gain));
         }
     }
 

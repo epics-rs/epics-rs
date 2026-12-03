@@ -75,7 +75,9 @@ use std::sync::{Arc, LazyLock};
 use std::thread::JoinHandle;
 
 use super::callback_queue::{BandQueue, Parking, ReadyCursor, Returns};
+use super::delayed_timer::{CellTimer, TimerHandle};
 use super::facility::{run_facility_loop, run_isolated};
+use super::future_exec::OwnedTasks;
 use crate::runtime::sync::UnlistedPriorityInheritanceMutex;
 use crate::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority};
 
@@ -369,6 +371,27 @@ mod start_hook {
     }
 }
 
+/// Test-only: a closure run once on this thread between a submission's count
+/// on its band word and its push.
+#[cfg(test)]
+mod admit_hook {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ADMITTED: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn set(f: impl FnOnce() + 'static) {
+        ADMITTED.set(Some(Box::new(f)));
+    }
+
+    pub(super) fn fire() {
+        if let Some(f) = ADMITTED.take() {
+            f();
+        }
+    }
+}
+
 /// One worker's count of the requests it has run, on a line of its own so
 /// the count costs its worker one store and nobody else anything.
 #[repr(align(128))]
@@ -401,6 +424,18 @@ pub trait CallbackBody: Send + Sync + 'static {
     /// One run of the request. The cell is idle again before this is called,
     /// so a request made from inside it queues the cell once more.
     fn run(&self);
+
+    /// Whether a request of the cell made now is taken, judged as it is made:
+    /// for a delayed one, when its timer fires, which is when C's `notify`
+    /// calls `callbackRequest` (`callback.c:404-408`). A refused request is
+    /// dropped, as one made after `callbackStop` is.
+    ///
+    /// A fire asks it with the cell's timer state locked, so the fire's due
+    /// mark lands with its request. It must not start, cancel or take the
+    /// cell, nor wait on a lock the cell's owner holds while doing so.
+    fn admits(&self) -> bool {
+        true
+    }
 }
 
 /// A preallocated, re-armable callback request — C's `epicsCallback` in its
@@ -418,6 +453,7 @@ pub trait CallbackBody: Send + Sync + 'static {
 /// clear.
 pub struct CallbackCell<B> {
     queued: AtomicBool,
+    delayed: CellTimer,
     body: B,
 }
 
@@ -426,8 +462,69 @@ impl<B: CallbackBody> CallbackCell<B> {
     pub fn new(body: B) -> Arc<Self> {
         Arc::new(CallbackCell {
             queued: AtomicBool::new(false),
+            delayed: CellTimer::new(),
             body,
         })
+    }
+
+    /// C `callbackRequestDelayed` (`callback.c:410-419`): request the cell on
+    /// `priority` once `delay` has passed on `timer`. A pending one is
+    /// restarted, as `epicsTimerStartDelay` restarts its pending timer
+    /// (`timer.cpp:65-126`), so a cell holds one entry however often it is
+    /// started, and nothing is allocated per start.
+    ///
+    /// The run a fire requests finds [`take_due`](Self::take_due) `true`
+    /// unless the cell is cancelled first. A start after the fire leaves it
+    /// so: C's `notify` has queued the callback by then, and it runs whatever
+    /// its timer does next (`callback.c:404-408`).
+    ///
+    /// A zero delay fires here, on the caller's thread: it has no deadline
+    /// for the timer to keep, and the hop through the timer thread is all
+    /// the timer would add. A start on a timer that has shut down starts
+    /// nothing, whatever its delay.
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        timer: &TimerHandle,
+        priority: CallbackPriority,
+        delay: std::time::Duration,
+    ) {
+        if delay.is_zero() {
+            self.delayed.fire_now(timer, || {
+                timer
+                    .sink()
+                    .request_cell_taken(priority, self)
+                    .ok()
+                    .flatten()
+            });
+            return;
+        }
+        self.delayed.start(timer, priority, delay, || {
+            Arc::downgrade(self) as std::sync::Weak<dyn CellRun>
+        });
+    }
+
+    /// C `callbackCancelDelayed` (`callback.c:421-428`): drop the pending
+    /// delayed request. One that fired and whose run has not taken it is
+    /// cancelled too: that run finds [`take_due`](Self::take_due) `false`.
+    pub fn cancel(&self) {
+        self.delayed.cancel();
+    }
+
+    /// Whether a delayed request fired and was not cancelled since; `true`
+    /// once, to the run the fire requested. The body asks it under the lock
+    /// its owner starts and cancels the cell under, so the answer holds for
+    /// the rest of the run.
+    #[inline]
+    pub fn take_due(&self) -> bool {
+        self.delayed.take_due()
+    }
+
+    /// [`take_due`](Self::take_due) for an owner whose start begins a new
+    /// wait, which an expiry fired for the one it replaced must not end:
+    /// `false` too once a start has armed the cell after the fire. The mark
+    /// is taken either way.
+    pub fn take_due_unless_restarted(&self) -> bool {
+        self.delayed.take_due_unless_restarted()
     }
 
     /// The body, for the owner that keeps state in it.
@@ -441,19 +538,38 @@ impl<B: CallbackBody> CallbackCell<B> {
     }
 }
 
-/// A cell as its band holds it, type-erased so every body shares one entry.
-trait CellRun: Send + Sync {
+/// A cell as its band and its timer hold it, type-erased so every body shares
+/// one entry.
+pub(super) trait CellRun: Send + Sync {
+    fn admits(&self) -> bool;
+    /// Mark the cell queued; whether it already was.
+    fn claim(&self) -> bool;
     fn idle(&self);
     fn run_body(&self);
+    fn delayed(&self) -> &CellTimer;
 }
 
 impl<B: CallbackBody> CellRun for CallbackCell<B> {
+    fn admits(&self) -> bool {
+        self.body.admits()
+    }
+
+    fn claim(&self) -> bool {
+        // A swap, not a compare-exchange: a coalesced request must still
+        // write, so the run pending for it acquires what it published.
+        self.queued.swap(true, Ordering::AcqRel)
+    }
+
     fn idle(&self) {
         self.queued.swap(false, Ordering::AcqRel);
     }
 
     fn run_body(&self) {
         self.body.run();
+    }
+
+    fn delayed(&self) -> &CellTimer {
+        &self.delayed
     }
 }
 
@@ -475,6 +591,19 @@ impl Drop for CellEntry {
     fn drop(&mut self) {
         if let Some(cell) = self.0.take() {
             cell.idle();
+        }
+    }
+}
+
+/// A [`CallbackCell`] request a run will take. The push that began a batch
+/// owes its band a worker, and dropping this recruits it: the holder drops it
+/// once it holds no lock the run takes, or the woken worker blocks on that.
+pub(super) struct Taken<'a>(Option<&'a Parking>);
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        if let Some(parking) = self.0 {
+            parking.wake_one();
         }
     }
 }
@@ -528,19 +657,25 @@ struct PriorityQueue {
     /// C `cbQueueSet.queueOverflows` — lifetime overflow count
     /// (`callback.c:57`).
     overflows: AtomicU64,
-    /// The band's [`band_state`] and shutdown bit and, above them, the requests taken onto the
-    /// ring — counted before the push and given back when the push is
-    /// refused or coalesced. One word, so no request is counted once the
-    /// band is `STOPPED` and the band is `STOPPED` only with every counted
-    /// request run.
+    /// The band's [`band_state`] and shutdown bit and, above them, the
+    /// entries taken onto the band, requests and task entries alike — counted
+    /// before the push and given back when the push is refused or coalesced.
+    /// One word, so no request is counted once the band is `STOPPED`, the
+    /// band is `STOPPED` only with every counted entry run, and an entry
+    /// counted before `SHUTDOWN` runs before the workers exit.
     word: AtomicU64,
     /// What each worker has run of them; the count equal to their sum is a
     /// drained band.
     finished: Box<[Finished]>,
+    /// A worker's loop unwound, maybe holding a request it never counts as
+    /// run: the rest exit on an empty band instead of on the count.
+    lost: AtomicBool,
     /// C `cbQueueSet.semWakeUp` (`callback.c:54`), as one park slot per
     /// worker. Cache-line aligned, and kept out of `used`'s line — see
     /// `callback_queue::Parking`.
     parking: Parking,
+    /// The spawned futures parked on this band.
+    tasks: OwnedTasks,
 }
 
 impl PriorityQueue {
@@ -552,7 +687,9 @@ impl PriorityQueue {
             overflows: AtomicU64::new(0),
             word: AtomicU64::new(state),
             finished: (0..workers).map(|_| Finished(AtomicU64::new(0))).collect(),
+            lost: AtomicBool::new(false),
             parking: Parking::new(workers),
+            tasks: OwnedTasks::new(),
         }
     }
 
@@ -563,8 +700,8 @@ impl PriorityQueue {
     #[inline]
     fn admit(&self, name: &str) -> Result<bool, CallbackError> {
         // One RMW counts the request and reads the state it was counted in.
-        // The count never carries into the low bits, and a refusal's passing
-        // count cannot meet a seal: no band is sealed from `INIT`/`STOPPED`.
+        // The count never carries into the low bits, and a count given back
+        // only delays a seal, which needs every count run.
         let word = self.word.fetch_add(band_state::ONE, Ordering::AcqRel);
         if word & band_state::REFUSE == 0 {
             return Ok(true);
@@ -598,15 +735,25 @@ impl PriorityQueue {
         Ok(false)
     }
 
-    /// The band's workers are told to exit.
-    fn is_shut_down(&self, order: Ordering) -> bool {
-        self.word.load(order) & band_state::SHUTDOWN != 0
+    /// The band's workers may exit: told to, with every count on the word run
+    /// or given back — or, with a worker lost, with nothing queued.
+    fn may_exit(&self) -> bool {
+        let word = self.word.load(Ordering::SeqCst);
+        if word & band_state::SHUTDOWN == 0 {
+            return false;
+        }
+        if self.lost.load(Ordering::Acquire) {
+            return self.queue.is_empty();
+        }
+        word / band_state::ONE == self.runs()
     }
 
-    /// Give back the count of a request [`Self::admit`] pushed and the
-    /// ring did not keep.
+    /// Give back the count of an entry the band did not keep — refused, full
+    /// or coalesced. Past `SHUTDOWN` a worker may be parked on it.
     fn unadmit(&self) {
-        self.word.fetch_sub(band_state::ONE, Ordering::AcqRel);
+        if self.word.fetch_sub(band_state::ONE, Ordering::AcqRel) & band_state::SHUTDOWN != 0 {
+            self.parking.wake_all();
+        }
     }
 
     /// Move the band from state `from` to `to`, keeping its count; `false`
@@ -632,10 +779,18 @@ impl PriorityQueue {
         self.word.load(Ordering::Acquire) & band_state::MASK
     }
 
-    /// Worker `slot` ran one request.
+    /// Worker `slot` ran one entry.
     fn finish(&self, slot: usize) {
         let count = &self.finished[slot].0;
         count.store(count.load(Ordering::Relaxed) + 1, Ordering::Release);
+    }
+
+    /// The entries the band's workers have run.
+    fn runs(&self) -> u64 {
+        self.finished
+            .iter()
+            .map(|f| f.0.load(Ordering::Acquire))
+            .sum()
     }
 
     /// `STOPPING` to `STOPPED`, if every request the band was given has
@@ -648,12 +803,7 @@ impl PriorityQueue {
             band_state::STOPPING => {}
             state => return state == band_state::STOPPED,
         }
-        let finished: u64 = self
-            .finished
-            .iter()
-            .map(|f| f.0.load(Ordering::Acquire))
-            .sum();
-        let draining = (finished * band_state::ONE) | band_state::STOPPING;
+        let draining = (self.runs() * band_state::ONE) | band_state::STOPPING;
         let mut word = self.word.load(Ordering::Acquire);
         while word & !band_state::SHUTDOWN == draining {
             match self.word.compare_exchange_weak(
@@ -705,6 +855,8 @@ impl PriorityQueue {
             // Dropped here, deallocated and never invoked.
             return Ok(());
         }
+        #[cfg(test)]
+        admit_hook::fire();
         // callback.c:789-824 — the push that begins a batch recruits a worker
         // for it, and only that push can know (`BandQueue::publish`).
         let depth = match self
@@ -729,23 +881,24 @@ impl PriorityQueue {
     /// supply ([`Queued::Cell`]). Never refused for a full band: C loses a
     /// full ring's request (`callback.c:367-373`), and with it a record's
     /// completion; a cell already queued is taken by the run pending for it
-    /// (`callback.c:865-868`, intrusive form).
-    fn request_cell<B: CallbackBody>(
+    /// (`callback.c:865-868`, intrusive form). `Some` when a run will take
+    /// the request, `None` when it was dropped.
+    fn request_cell<C: CellRun + ?Sized>(
         &self,
         name: &str,
-        cell: &Arc<CallbackCell<B>>,
-    ) -> Result<(), CallbackError> {
-        if !self.admit(name)? {
-            return Ok(());
+        cell: &C,
+        entry: impl FnOnce() -> Arc<dyn CellRun>,
+    ) -> Result<Option<Taken<'_>>, CallbackError> {
+        if !cell.admits() || !self.admit(name)? {
+            return Ok(None);
         }
-        // A swap, not a compare-exchange: a coalesced request must still
-        // write, so the run pending for it acquires what it published.
-        if cell.queued.swap(true, Ordering::AcqRel) {
+        if cell.claim() {
             self.unadmit();
-            return Ok(());
+            return Ok(Some(Taken(None)));
         }
-        let entry = Queued::Cell(CellEntry(Some(Arc::clone(cell) as Arc<dyn CellRun>)));
-        if let Err(entry) = self.queue.push_task(entry, || self.parking.wake_one()) {
+        let entry = Queued::Cell(CellEntry(Some(entry())));
+        let mut owed = false;
+        if let Err(entry) = self.queue.push_task(entry, || owed = true) {
             // Only reachable with the whole 4 G index space queued; dropping
             // the entry idles the cell.
             drop(entry);
@@ -755,17 +908,23 @@ impl PriorityQueue {
                 band = name,
                 "callback band queue arena exhausted; cell request dropped"
             );
+            return Ok(None);
         }
-        Ok(())
+        Ok(Some(Taken(owed.then_some(&self.parking))))
     }
 
     /// Queue a spawned future's run-queue entry. Never refused for capacity —
     /// see [`Queued::Task`]. After shutdown `entry` is dropped un-run, which
-    /// is how the task learns it was cancelled.
+    /// is how the task learns it was cancelled. Counted on the word until a
+    /// worker runs it, as a request is, so `SHUTDOWN` either refuses the
+    /// entry or keeps a worker for it.
     fn schedule_task(&self, entry: TaskEntry) {
-        if self.is_shut_down(Ordering::Acquire) {
+        if self.word.fetch_add(band_state::ONE, Ordering::AcqRel) & band_state::SHUTDOWN != 0 {
+            self.unadmit();
             return;
         }
+        #[cfg(test)]
+        admit_hook::fire();
         if let Err(entry) = self
             .queue
             .push_task(Queued::Task(entry), || self.parking.wake_one())
@@ -773,6 +932,7 @@ impl PriorityQueue {
             // Only reachable with the whole 4 G index space queued; dropping
             // the entry finalizes its task rather than stranding it.
             drop(entry);
+            self.unadmit();
             tracing::error!(
                 target: "epics_base_rs::runtime::callback",
                 "callback band queue arena exhausted; task entry dropped"
@@ -844,10 +1004,18 @@ impl PriorityQueue {
     }
 
     /// Stop the band and wake every worker so each re-tests its exit
-    /// condition. Idempotent.
+    /// condition, then cancel the futures parked on it. Idempotent.
     fn request_shutdown(&self) {
         self.word.fetch_or(band_state::SHUTDOWN, Ordering::SeqCst);
         self.parking.wake_all();
+        self.tasks.close();
+    }
+
+    /// A worker's loop unwound: shut the band down, its drain no longer
+    /// countable.
+    fn lose(&self) {
+        self.lost.store(true, Ordering::Release);
+        self.request_shutdown();
     }
 }
 
@@ -916,10 +1084,13 @@ fn drain_band<const BATCHED: bool>(
             // when its worker finds it empty. Left to `stop`'s polling, a
             // steady requester could keep every sampled instant short of it.
             pq.seal();
-            if pq.is_shut_down(Ordering::SeqCst) {
+            if pq.may_exit() {
+                // The run that settled the count woke nobody, and a co-worker
+                // may be parked on it.
+                pq.parking.wake_all();
                 return;
             }
-            parked.park_until(|| !pq.queue.is_empty() || pq.is_shut_down(Ordering::SeqCst));
+            parked.park_until(|| !pq.queue.is_empty() || pq.may_exit());
             // callback.c:607 — a sleep makes the carried root worthless: every
             // entry this worker could have taken from it was taken by whoever
             // emptied the band, so the next pop starts from a fresh read
@@ -952,6 +1123,7 @@ fn drain_band<const BATCHED: bool>(
             }
             Queued::Task(entry) => {
                 run_isolated(FACILITY, move || entry.run());
+                pq.finish(slot);
             }
             Queued::Cell(entry) => {
                 run_isolated(FACILITY, move || entry.run());
@@ -987,7 +1159,29 @@ impl CallbackHandle {
         priority: CallbackPriority,
         cell: &Arc<CallbackCell<B>>,
     ) -> Result<(), CallbackError> {
-        self.queues[priority.index()].request_cell(priority.name_prefix(), cell)
+        self.request_cell_taken(priority, cell).map(drop)
+    }
+
+    /// [`Self::request_cell`]: `Some` when a run will take it.
+    fn request_cell_taken<B: CallbackBody>(
+        &self,
+        priority: CallbackPriority,
+        cell: &Arc<CallbackCell<B>>,
+    ) -> Result<Option<Taken<'_>>, CallbackError> {
+        self.queues[priority.index()].request_cell(priority.name_prefix(), &**cell, || {
+            Arc::clone(cell) as Arc<dyn CellRun>
+        })
+    }
+
+    /// [`Self::request_cell`] for the cell a delayed request fired: `Some`
+    /// when a run will take it.
+    pub(super) fn request_dyn_cell(
+        &self,
+        priority: CallbackPriority,
+        cell: &Arc<dyn CellRun>,
+    ) -> Result<Option<Taken<'_>>, CallbackError> {
+        self.queues[priority.index()]
+            .request_cell(priority.name_prefix(), &**cell, || Arc::clone(cell))
     }
 
     /// Queue a spawned future's run-queue entry on `priority`. Unlike
@@ -995,6 +1189,11 @@ impl CallbackHandle {
     /// slot. The caller guarantees at most one such entry per task.
     pub(super) fn schedule_task(&self, priority: CallbackPriority, entry: TaskEntry) {
         self.queues[priority.index()].schedule_task(entry);
+    }
+
+    /// The list that holds a future parked on `priority`.
+    pub(super) fn owned_tasks(&self, priority: CallbackPriority) -> &OwnedTasks {
+        &self.queues[priority.index()].tasks
     }
 
     /// Lifetime overflow count for a band — C `queueOverflows`
@@ -1007,6 +1206,12 @@ impl CallbackHandle {
     /// `reset` clears the high-water mark, as C's does.
     pub fn stats(&self, priority: CallbackPriority, reset: bool) -> CallbackQueueStats {
         self.queues[priority.index()].stats(reset)
+    }
+}
+
+impl std::fmt::Debug for CallbackHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallbackHandle").finish_non_exhaustive()
     }
 }
 
@@ -1135,7 +1340,7 @@ impl CallbackPool {
                     );
                     WORKER_OF.set(Arc::as_ptr(&pq) as usize);
                     drop(started);
-                    run_facility_loop(FACILITY, || worker_loop(&pq, j), || pq.request_shutdown());
+                    run_facility_loop(FACILITY, || worker_loop(&pq, j), || pq.lose());
                 });
                 // callback.c:216, :333 — `callbackInit` waits on
                 // `startStopEvent` until the thread has registered.
@@ -1283,7 +1488,11 @@ impl CallbackPool {
         priority: CallbackPriority,
         cell: &Arc<CallbackCell<B>>,
     ) -> Result<(), CallbackError> {
-        self.queues[priority.index()].request_cell(priority.name_prefix(), cell)
+        self.queues[priority.index()]
+            .request_cell(priority.name_prefix(), &**cell, || {
+                Arc::clone(cell) as Arc<dyn CellRun>
+            })
+            .map(drop)
     }
 
     /// Lifetime overflow count for a band — C `queueOverflows`
@@ -1385,7 +1594,7 @@ impl DedicatedExecutor {
                         crate::runtime::taskwd::CheckIn::Unbounded,
                         None,
                     );
-                    run_facility_loop(FACILITY, || worker_loop(&pq, j), || pq.request_shutdown());
+                    run_facility_loop(FACILITY, || worker_loop(&pq, j), || pq.lose());
                 },
             );
             match spawned {
@@ -2294,6 +2503,78 @@ mod tests {
         pool.shutdown();
     }
 
+    /// `submit` on the Medium band of a one-worker pool, with the band shut
+    /// down between the submission's count and its push, and the push held
+    /// until the worker, let out of a callback into the empty band, has
+    /// exited or parked. Returns with the band's worker joined.
+    fn submit_across_shutdown(submit: impl FnOnce(&CallbackHandle)) {
+        let mut pool = CallbackPool::with_config(8, 1);
+        let handle = pool.handle();
+        let medium = Arc::clone(&pool.queues[CallbackPriority::Medium.index()]);
+        let worker = Arc::new(pool.workers.remove(CallbackPriority::Medium.index()));
+        let (held_tx, held) = mpsc::channel();
+        let (go, release) = mpsc::channel::<()>();
+        pool.request(
+            CallbackPriority::Medium,
+            Box::new(move || {
+                held_tx.send(()).unwrap();
+                let _ = release.recv();
+            }),
+        )
+        .unwrap();
+        held.recv_timeout(T).unwrap();
+        let exited = Arc::clone(&worker);
+        admit_hook::set(move || {
+            medium.request_shutdown();
+            go.send(()).unwrap();
+            while !exited.is_finished() && medium.parking.sleepers() == 0 {
+                std::thread::yield_now();
+            }
+        });
+        submit(&handle);
+        let worker = Arc::try_unwrap(worker).expect("the submission reached its push");
+        let deadline = crate::runtime::time::deadline_from_now(T);
+        while !worker.is_finished() {
+            assert!(Instant::now() < deadline, "the worker never exited");
+            std::thread::yield_now();
+        }
+        worker.join().unwrap();
+        pool.shutdown();
+    }
+
+    /// A task entry counted before `SHUTDOWN` keeps the band's worker until
+    /// it lands, so the worker runs it rather than leaving it queued with
+    /// its task's handle unresolved.
+    #[test]
+    fn a_task_pushed_across_shutdown_is_run() {
+        let (tx, rx) = mpsc::channel();
+        submit_across_shutdown(|handle| {
+            handle.schedule_task(
+                CallbackPriority::Medium,
+                OnceRun::entry(move || tx.send(()).unwrap()),
+            );
+        });
+        assert!(
+            rx.try_recv().is_ok(),
+            "the task entry was stranded by the shutdown"
+        );
+    }
+
+    /// The same for a request, counted until it is run.
+    #[test]
+    fn a_request_pushed_across_shutdown_is_run() {
+        let ran = Arc::new(AtomicBool::new(false));
+        submit_across_shutdown(|handle| {
+            handle
+                .request(CallbackPriority::Medium, runs(&ran))
+                .unwrap();
+        });
+        assert!(
+            ran.load(Ordering::SeqCst),
+            "the request was stranded by the shutdown"
+        );
+    }
+
     /// A band with two workers must let the second entry through while the
     /// first callback is still blocked inside its own. C keeps queued entries
     /// where every worker of the band can see them; a worker that claimed a
@@ -2595,7 +2876,11 @@ mod tests {
     fn a_cell_dropped_with_its_band_is_idle_again() {
         let (cell, rx) = count_cell();
         let pq = PriorityQueue::new(1, 1, armed());
-        pq.request_cell("test", &cell).unwrap();
+        let entry = || Arc::clone(&cell) as Arc<dyn CellRun>;
+        assert!(matches!(
+            pq.request_cell("test", &*cell, entry),
+            Ok(Some(_))
+        ));
         assert!(cell.is_queued());
         drop(pq);
         assert!(!cell.is_queued(), "the un-run entry left the cell claimed");

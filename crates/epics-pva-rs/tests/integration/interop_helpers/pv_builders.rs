@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 use epics_pva_rs::nt::nd_array::{
-    NdAlarm, NdArrayBuffer, NdAttribute, NdCodec, NdDimension, NdTimeStamp, NtNdArray,
+    NdAlarm, NdArrayBuffer, NdAttribute, NdCodec, NdDimension, NdDisplay, NdTimeStamp, NtNdArray,
     nt_nd_array_desc, nt_nd_array_value,
 };
 use epics_pva_rs::nt::{NTEnum, NTScalar, NTTable, meta};
@@ -229,6 +229,8 @@ fn nt_nd_array_4byte() -> (FieldDesc, PvField) {
             source: "driver".into(),
             ..NdAttribute::default()
         }],
+        descriptor: String::new(),
+        display: NdDisplay::default(),
     };
     (nt_nd_array_desc(), nt_nd_array_value(&nt))
 }

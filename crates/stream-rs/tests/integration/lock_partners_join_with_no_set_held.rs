@@ -11,10 +11,10 @@
 use crate::redirect;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::mpsc;
 
 use epics_base_rs::runtime::task::test_block_on;
 use epics_base_rs::server::database::{PvDatabase, RecordLoad};
@@ -23,36 +23,29 @@ use epics_base_rs::types::EpicsValue;
 use redirect::{db_path, ioc};
 
 /// A deadlocked relink keeps the record's set, and the test's next read of
-/// it waits for it: abort the run instead of hanging it.
-struct Watchdog(Arc<AtomicBool>);
+/// it waits for it: abort the run instead of hanging it, past the fact
+/// budget so a slow run still fails with its own message, and short of
+/// nextest's kill at twice it.
+struct Watchdog(mpsc::Sender<()>);
 
 impl Watchdog {
     fn arm(what: &'static str) -> Self {
-        let done = Arc::new(AtomicBool::new(false));
-        let flag = done.clone();
+        let (ended, end) = mpsc::channel();
+        let bound = fact_budget::FACT_BUDGET * 3 / 2;
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(60));
-            if !flag.load(Ordering::Acquire) {
-                eprintln!("{what}: still running after 60 s, deadlocked");
+            if end.recv_timeout(bound) == Err(mpsc::RecvTimeoutError::Timeout) {
+                eprintln!("{what}: still running after {bound:?}, deadlocked");
                 std::process::abort();
             }
         });
-        Self(done)
+        Self(ended)
     }
 }
 
 impl Drop for Watchdog {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        let _ = self.0.send(());
     }
-}
-
-fn dir(test: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join("lock_partners_join_with_no_set_held")
-        .join(test);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 /// Protocol `p` reads `inputs`; `q` only writes.
@@ -75,28 +68,79 @@ fn reload(record: &str) {
     );
 }
 
+/// A thread taking turns against the test's loop until stopped, returned
+/// once its first turn has begun: the stop then comes after that turn
+/// under any schedule, so the thread takes at least one.
+struct Contender {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// What a [`Contender`]'s thread asks before each turn.
+struct Turns {
+    stop: Arc<AtomicBool>,
+    begun: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl Turns {
+    /// Whether to take another turn; the first tells the test it began.
+    fn next(&mut self) -> bool {
+        if self.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Some(begun) = self.begun.take() {
+            begun.send(()).unwrap();
+        }
+        true
+    }
+}
+
+impl Contender {
+    fn spawn(turns: impl FnOnce(&mut Turns) + Send + 'static) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (begun, first) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn({
+            let stop = stop.clone();
+            move || {
+                turns(&mut Turns {
+                    stop,
+                    begun: Some(begun),
+                })
+            }
+        });
+        first
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the contending thread never began a turn");
+        Self { stop, thread }
+    }
+
+    /// Stop it once the turn it is in ends.
+    fn stop(self) {
+        self.stop.store(true, Ordering::Release);
+        self.thread.join().unwrap()
+    }
+}
+
 /// Takes `[first, second]` in id order, over and over, until stopped.
 fn lock_many(
     db: Arc<PvDatabase>,
     first: &'static str,
     second: impl Fn() -> String + Send + 'static,
-) -> (Arc<AtomicBool>, std::thread::JoinHandle<u64>) {
-    let stop = Arc::new(AtomicBool::new(false));
-    let flag = stop.clone();
-    let thread = std::thread::spawn(move || {
-        let mut n = 0;
-        while !flag.load(Ordering::Acquire) {
+) -> Contender {
+    Contender::spawn(move |turns| {
+        while turns.next() {
             drop(db.lock_records([first.to_string(), second()]));
-            n += 1;
         }
-        n
-    });
-    (stop, thread)
+    })
 }
 
 #[test]
 fn a_reload_against_lock_records_of_a_lower_target() {
-    let file = dir("vs_lock_records").join("p.proto");
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("p.proto");
     protocol(&file, "%d");
     let _watchdog = Watchdog::arm("reload against lock_records");
     test_block_on(async {
@@ -109,52 +153,25 @@ record(ai, "sx") {{ field(DTYP, "stream") field(INP, "@{0} p R") }}
         ))
         .await;
         assert!(id(&db, "t0") < id(&db, "sx"));
-        let (stop, locker) = lock_many(db.clone(), "t0", || "sx".to_string());
+        let locker = lock_many(db.clone(), "t0", || "sx".to_string());
         for round in 0..200 {
             protocol(&file, if round % 2 == 0 { "%(t0.VAL)d" } else { "%d" });
             reload("sx");
         }
-        stop.store(true, Ordering::Release);
-        assert!(locker.join().unwrap() > 0);
+        locker.stop();
     });
 }
 
 /// `t0.FLNK = sx` takes both sets up front, as `dbPutFieldLink` does.
 #[test]
 fn a_reload_against_a_link_put_naming_it() {
-    let file = dir("vs_link_put").join("p.proto");
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("p.proto");
     protocol(&file, "%d");
     let _watchdog = Watchdog::arm("reload against a link put");
-    let stop = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = std::sync::mpsc::channel::<Arc<PvDatabase>>();
-    let putter = {
-        let stop = stop.clone();
-        std::thread::spawn(move || {
-            let db = rx.recv().unwrap();
-            let put = |text: &str| {
-                let db = db.clone();
-                let text = text.to_string();
-                async move {
-                    db.put_record_field_from_ca_no_notify(
-                        "t0",
-                        "FLNK",
-                        EpicsValue::String(text.into()),
-                    )
-                    .await
-                    .unwrap();
-                }
-            };
-            let mut n = 0;
-            test_block_on(async {
-                while !stop.load(Ordering::Acquire) {
-                    put("sx").await;
-                    put("").await;
-                    n += 1;
-                }
-            });
-            n
-        })
-    };
     test_block_on(async {
         let db = ioc(&format!(
             r#"
@@ -165,22 +182,48 @@ record(ai, "sx") {{ field(DTYP, "stream") field(INP, "@{0} p R") }}
         ))
         .await;
         assert!(id(&db, "t0") < id(&db, "sx"));
-        tx.send(db.clone()).unwrap();
+        let putter = Contender::spawn({
+            let db = db.clone();
+            move |turns| {
+                let put = |text: &str| {
+                    let db = db.clone();
+                    let text = text.to_string();
+                    async move {
+                        db.put_record_field_from_ca_no_notify(
+                            "t0",
+                            "FLNK",
+                            EpicsValue::String(text.into()),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                };
+                test_block_on(async {
+                    while turns.next() {
+                        put("sx").await;
+                        put("").await;
+                    }
+                });
+            }
+        });
         for round in 0..400 {
             protocol(&file, if round % 2 == 0 { "%(t0.VAL)d" } else { "%d" });
             reload("sx");
         }
-        stop.store(true, Ordering::Release);
+        putter.stop();
     });
-    assert!(putter.join().unwrap() > 0);
 }
 
 /// A record created after `iocInit` runs its first init then, its set
 /// minted after every set `iocInit` built.
 #[test]
 fn a_record_created_after_ioc_init_against_lock_records() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     const CREATES: usize = 200;
-    let file = dir("created").join("p.proto");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("p.proto");
     protocol(&file, "%(t0.VAL)d");
     let _watchdog = Watchdog::arm("create against lock_records");
     test_block_on(async {
@@ -190,7 +233,7 @@ fn a_record_created_after_ioc_init_against_lock_records() {
         ))
         .await;
         let creating = Arc::new(AtomicUsize::new(0));
-        let (stop, locker) = {
+        let locker = {
             let creating = creating.clone();
             lock_many(db.clone(), "t0", move || {
                 format!("sx{}", creating.load(Ordering::Acquire))
@@ -211,8 +254,7 @@ fn a_record_created_after_ioc_init_against_lock_records() {
                     .unwrap();
             }
         }
-        stop.store(true, Ordering::Release);
-        assert!(locker.join().unwrap() > 0);
+        locker.stop();
         for n in 0..CREATES {
             assert_eq!(id(&db, &format!("sx{n}")), id(&db, "t0"), "sx{n}");
         }

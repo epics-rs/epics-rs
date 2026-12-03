@@ -33,9 +33,9 @@ fn entry_point_refuses_a_build_with_no_runtime_to_run_on() {
     // tokio runtime — that is the whole point of it — so a build whose
     // `runtime::task` seam routes to tokio has nothing for its tasks to run
     // on. It says so and exits rather than booting into a hang.
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
-    let out = Command::new(env!("CARGO_BIN_EXE_realtime-ca-ioc"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_realtime-ca-ioc"))
         .stdin(Stdio::null())
         .output()
         .expect("spawn realtime-ca-ioc");
@@ -125,7 +125,7 @@ mod exec_model {
             let log_path = dir.join(format!("console-{port}.log"));
             let log = std::fs::File::create(&log_path).expect("create the console log");
             let log_err = log.try_clone().expect("clone the console log handle");
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_realtime-ca-ioc"));
+            let mut cmd = own_process::command(env!("CARGO_BIN_EXE_realtime-ca-ioc"));
             argv(&mut cmd, port);
             let child = cmd
                 .stdin(Stdio::null())
@@ -297,9 +297,6 @@ mod exec_model {
             dir.path(),
             |cmd, port| {
                 cmd.arg(&db)
-                    .env_remove("EPICS_CA_NAME_SERVERS")
-                    .env_remove("EPICS_CA_ADDR_LIST")
-                    .env_remove("EPICS_CA_AUTO_ADDR_LIST")
                     .env("EPICS_CA_SERVER_PORT", port.to_string())
                     .env("EPICS_CAS_SERVER_PORT", port.to_string())
                     .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
@@ -348,7 +345,7 @@ mod exec_model {
             let err_path = dir.path().join(format!("stderr-{port}.log"));
             let err = std::fs::File::create(&err_path).expect("create the stderr log");
             let mut child = Killed(
-                Command::new(env!("CARGO_BIN_EXE_realtime-ca-ioc"))
+                own_process::command(env!("CARGO_BIN_EXE_realtime-ca-ioc"))
                     .arg(&db)
                     .env("EPICS_CA_NAME_SERVERS", "")
                     .env("EPICS_CAS_SERVER_PORT", port.to_string())
@@ -540,15 +537,7 @@ mod exec_model {
                     .arg("EPICS_CAS_INTF_ADDR_LIST=127.0.0.1")
                     .arg("EPICS_CAS_BEACON_ADDR_LIST=127.0.0.1")
                     .arg("EPICS_CA_AUTO_ADDR_LIST=NO")
-                    .arg(&db)
-                    // Cleared in the child's inherited environment so the boot
-                    // line is the only thing that can name the port.
-                    // `env_remove` rather than trusting the harness: a developer
-                    // with EPICS_CAS_SERVER_PORT exported would otherwise get a
-                    // green run that proves nothing.
-                    .env_remove("EPICS_CA_SERVER_PORT")
-                    .env_remove("EPICS_CAS_SERVER_PORT")
-                    .env_remove("EPICS_CAS_INTF_ADDR_LIST");
+                    .arg(&db);
             },
             |console| boot_report(console).is_some(),
         );
@@ -777,7 +766,7 @@ mod exec_model {
 
     /// The receive gate's other arm, a refusal that keeps the circuit: a
     /// message before any VERSION is from a client too old to serve
-    /// (`camessage.c:2491-2501`), and softIoc 8f5015b66 printed `log_header`'s
+    /// (`camessage.c:2428-2441`), and softIoc 8f5015b66 printed `log_header`'s
     /// three lines on stderr for this ECHO, then nothing once the client
     /// closed.
     #[test]
@@ -820,7 +809,7 @@ mod exec_model {
     }
 
     /// `tcp_version_action` refuses a minor version below 4 and a priority
-    /// above 99 with `RSRV_ERROR` and no line (`camessage.c:368-375`, the
+    /// above 99 with `RSRV_ERROR` and no line (`camessage.c:366-373`, the
     /// first under `DLOG(2)` only): softIoc 8f5015b66 printed the disconnect
     /// alone for each.
     #[test]
@@ -870,12 +859,8 @@ mod exec_model {
         .expect("no async runtime entered on this test thread")
         .expect("build the upstream");
         let server = Arc::new(
-            BlockingCaServer::bind(
-                "127.0.0.1:0",
-                Arc::clone(&upstream),
-                epics_base_rs::server::access_security::new_acf_cell(None),
-            )
-            .expect("bind the upstream CA server"),
+            BlockingCaServer::bind("127.0.0.1:0", Arc::clone(&upstream))
+                .expect("bind the upstream CA server"),
         );
         let upstream_port = server.local_addr().expect("local_addr").port();
         let srv = Arc::clone(&server);
@@ -948,6 +933,9 @@ mod exec_model {
 
         drop(booted);
         server.shutdown();
-        accept.join().expect("the accept thread exits on shutdown");
+        accept
+            .join()
+            .expect("the accept thread exits on shutdown")
+            .expect("the accept loop serves");
     }
 }

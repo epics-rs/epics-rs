@@ -105,6 +105,9 @@ fn chars(text: &[u8]) -> Vec<f64> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn filters_run_pre_then_post_on_every_ca_path() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .db_string(DB, &Default::default())
@@ -114,12 +117,11 @@ async fn filters_run_pre_then_post_on_every_ca_path() {
         .expect("build CA server");
     let port = server.udp_port();
     let _h = tokio::spawn(async move { server.run().await });
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process; set before `CaClient::new()`.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
     let client = CaClient::new().await.expect("client");
 

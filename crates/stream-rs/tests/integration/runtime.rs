@@ -179,7 +179,7 @@ fn run_case(case: &str, rtype: &str, val: &str, opts: &str) -> Result<(), String
         ..Default::default()
     });
     // Stream::initRecord attaches the bus before it parses.
-    if !core.attach_bus("P", 0, "") || !common::parse(&core, &format!("{case}.proto"), b"p") {
+    if !core.attach_bus("P", 0, "").0 || !common::parse(&core, &format!("{case}.proto"), b"p") {
         return Err(format!("{case}: protocol not loaded"));
     }
     let want = c_log(&std::fs::read_to_string(format!("tests/oracle/rt/{case}.log")).unwrap());
@@ -253,12 +253,18 @@ fn run_cases(list: &str) -> usize {
 
 #[test]
 fn protocols_run_as_c() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     let n = run_cases("cases.txt");
     assert!(n >= 48, "{n} cases");
 }
 
 #[test]
 fn events_run_as_c_prints_them() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     let n = run_cases("nocrun.txt");
     assert!(n >= 3, "{n} cases");
 }

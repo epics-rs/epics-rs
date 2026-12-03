@@ -2324,7 +2324,7 @@ impl PvDatabase {
     ///
     /// Only a link that resolved to a LOCAL record merges: C reaches
     /// `dbLockSetMerge` from `dbDbInitLink`, and a target this IOC does not
-    /// have falls through to `dbCaAddLink` instead (`dbLink.c:118-130`), which
+    /// have falls through to `dbCaAddLink` instead (`dbLink.c:118-128`), which
     /// merges nothing. `record_link_fields` has already applied that same
     /// locality rule, so a CA link to a local record is a `Ca` link here
     /// and does not widen the set.
@@ -3967,6 +3967,9 @@ mod tests {
     /// the bootstrap one.
     #[test]
     fn locking_an_instance_on_the_bootstrap_set_moves_it_off_first() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let db = PvDatabase::new();
         let cell = adopted_cell(&db, "BS:ONE");
         assert!(cell.lock_record().is_bootstrap());
@@ -4371,6 +4374,9 @@ mod tests {
     /// single hold, not re-acquire its set.
     #[test]
     fn an_in_frame_watchdog_arm_reads_under_the_frame_s_single_hold() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::error::CaResult;
         use crate::server::record::{FieldDesc, ProcessAction, ProcessOutcome, Record, RecordCell};
         use crate::types::EpicsValue;
@@ -4431,16 +4437,15 @@ mod tests {
         db.build_lock_sets();
         let rec = db.get_record("WD:ARM").expect("record");
         cell.set(Arc::downgrade(&rec)).expect("cell set once");
-        let generation = rec.read().watchdog_generation.clone();
-        let before = generation.load(Ordering::Acquire);
+        let before = crate::runtime::task::background_timer_scheduled_total();
 
         let mut visited = crate::server::database::ProcStack::new();
         db.execute_process_actions(b"WD:ARM", &rec, [ProcessAction::ArmWatchdog], &mut visited);
 
         assert_eq!(
-            generation.load(Ordering::Acquire),
+            crate::runtime::task::background_timer_scheduled_total(),
             before + 1,
-            "the arm bumped the watchdog generation once"
+            "the arm started the watchdog once"
         );
         assert_eq!(
             *depths.lock().expect("probe mutex"),

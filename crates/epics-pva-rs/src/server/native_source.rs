@@ -225,9 +225,10 @@ impl PvDatabaseSource {
         Some((stream, Some(gate)))
     }
 
+    /// Serve `db`, every operation gated by `db`'s policy cell
+    /// ([`PvDatabase::acf`]) against the record's `ASG`.
     pub fn new(db: Arc<PvDatabase>) -> Self {
-        let acf: AcfCell = epics_base_rs::server::access_security::new_acf_cell(None);
-        let gate = Self::build_gate(db.clone(), acf, None);
+        let gate = Self::build_gate(db.clone(), None);
         Self {
             db,
             gate,
@@ -236,31 +237,16 @@ impl PvDatabaseSource {
         }
     }
 
-    /// Build with ACF enforcement. Mirrors what `PvaServer::run`
-    /// installs from its builder-supplied ACF — every PUT goes
-    /// through `check_access_method` against the record's `ASG`.
-    pub fn new_with_acf(db: Arc<PvDatabase>, acf: AcfCell) -> Self {
-        let gate = Self::build_gate(db.clone(), acf, None);
-        Self {
-            db,
-            gate,
-            channels: Default::default(),
-            events: Arc::new(record_events()),
-        }
-    }
-
-    /// Build with an externally-supplied
-    /// `acl_version` counter. `PvaServer` shares the same `Arc` so
-    /// its `reload_acf_from` / `clear_acf` can bump the version
-    /// that this source's gate exposes, forcing monitor tasks
-    /// spawned on top of this source to re-check on their next
-    /// event.
-    pub fn new_with_acf_and_version(
+    /// [`Self::new`] with an externally-supplied `acl_version` counter.
+    /// `PvaServer` shares the same `Arc` so its `reload_acf_from` /
+    /// `clear_acf` can bump the version that this source's gate exposes,
+    /// forcing monitor tasks spawned on top of this source to re-check on
+    /// their next event.
+    pub fn new_with_version(
         db: Arc<PvDatabase>,
-        acf: AcfCell,
         acl_version: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
-        let gate = Self::build_gate(db.clone(), acf, Some(acl_version));
+        let gate = Self::build_gate(db.clone(), Some(acl_version));
         Self {
             db,
             gate,
@@ -271,10 +257,10 @@ impl PvDatabaseSource {
 
     fn build_gate(
         db: Arc<PvDatabase>,
-        acf: AcfCell,
         acl_version: Option<Arc<std::sync::atomic::AtomicU64>>,
     ) -> epics_base_rs::server::access_security::AccessGate {
         use epics_base_rs::server::access_security::{AccessGate, AsgAslResolver};
+        let acf = db.acf().clone();
         let resolver: AsgAslResolver = Arc::new(move |pv_name| {
             let db = db.clone();
             Box::pin(async move {
@@ -1538,10 +1524,10 @@ impl ChannelSource for PvDatabaseSource {
     /// audited — a mailbox `SharedPV` has no `dbChannel` and no ASG, and
     /// pvxs opens no `SecurityLogger` for one either.
     ///
-    /// The two `doPreProcessing` gates above the logger — `SPC_ATTRIBUTE`
-    /// (`S_db_noMod`) and `DISP` (`S_db_putDisabled`) — are already owned
-    /// by `put_record_field_from_ca_no_notify`'s body (`epics-base-rs`
-    /// `field_io.rs`, `check_no_mod` / `check_put_disabled`), so they hold
+    /// `doPreProcessing`'s one gate above the logger, `DISP`
+    /// (`S_db_putDisabled`), is owned by `put_field_from_client`
+    /// (`epics-base-rs` `field_io.rs`, `check_put_disabled`), and a
+    /// `SPC_NOMOD` field is refused inside the put's `dbPut`, so both hold
     /// for this path without being restated.
     fn put_value_checked(
         &self,
@@ -2409,7 +2395,7 @@ async fn put_record(
     put: RecordPut,
     opts: &PutOptions,
 ) -> Result<(), OpError> {
-    let failed = |e: epics_base_rs::error::CaError| OpError::failed(e.to_string());
+    let failed = |e: epics_base_rs::error::CaError| OpError::failed(e.db_put_message());
     let current = || {
         let value = rec.read().client_field_value(&cn.field);
         value.unwrap_or(EpicsValue::Long(0))
@@ -2477,7 +2463,7 @@ async fn put_record_field(
     };
     db.put_field_from_client(&cn.record, &field, epics, opts.process, opts.block)
         .await
-        .map_err(|e| OpError::failed(e.to_string()))
+        .map_err(|e| OpError::failed(e.db_put_message()))
 }
 
 /// Read the PUT INIT pvRequest's `record._options.process` / `.block`.
@@ -4325,10 +4311,8 @@ ASG(SECURE) {
         let rec = db.get_record("AI:SECURE").unwrap();
         rec.write().common.text.asg = "SECURE".to_string();
 
-        let source = PvDatabaseSource::new_with_acf(
-            db.clone(),
-            epics_base_rs::server::access_security::new_acf_cell(Some(acf)),
-        );
+        db.acf().store(Some(Arc::new(acf)));
+        let source = PvDatabaseSource::new(db.clone());
 
         // Allowed: admin from lab-pc1 — must succeed.
         source
@@ -4381,10 +4365,8 @@ ASG(LOCKED) {
         let rec = db.get_record("AI:LOCKED").unwrap();
         rec.write().common.text.asg = "LOCKED".to_string();
 
-        let source = PvDatabaseSource::new_with_acf(
-            db.clone(),
-            epics_base_rs::server::access_security::new_acf_cell(Some(acf)),
-        );
+        db.acf().store(Some(Arc::new(acf)));
+        let source = PvDatabaseSource::new(db.clone());
 
         // alice gets a value back.
         let v = source
@@ -4421,10 +4403,8 @@ ASG(LOCKED) {
         let rec = db.get_record("AI:MON").unwrap();
         rec.write().common.text.asg = "LOCKED".to_string();
 
-        let source = PvDatabaseSource::new_with_acf(
-            db.clone(),
-            epics_base_rs::server::access_security::new_acf_cell(Some(acf)),
-        );
+        db.acf().store(Some(Arc::new(acf)));
+        let source = PvDatabaseSource::new(db.clone());
 
         let rx = source
             .subscribe_ctx("AI:MON", make_ctx("h", "alice", "anonymous"))
@@ -4455,16 +4435,16 @@ ASG(SECURE) {
 "#,
         )
         .unwrap();
-        let cell: AcfCell = epics_base_rs::server::access_security::new_acf_cell(Some(lockdown));
-
         let db = Arc::new(PvDatabase::new());
+        let cell: AcfCell = db.acf().clone();
+        cell.store(Some(Arc::new(lockdown)));
         db.add_record("AI:LIVE", Box::new(AiRecord::new(0.0)))
             .await
             .unwrap();
         let rec = db.get_record("AI:LIVE").unwrap();
         rec.write().common.text.asg = "SECURE".to_string();
 
-        let source = PvDatabaseSource::new_with_acf(db.clone(), cell.clone());
+        let source = PvDatabaseSource::new(db.clone());
 
         // First put: denied (READ-only ASG).
         assert!(
@@ -4550,10 +4530,8 @@ ASG(LOCKED) {
             .unwrap();
         db.get_record("AI:LOCKED").unwrap().write().common.text.asg = "LOCKED".into();
 
-        let source = PvDatabaseSource::new_with_acf(
-            db.clone(),
-            epics_base_rs::server::access_security::new_acf_cell(Some(acf)),
-        );
+        db.acf().store(Some(Arc::new(acf)));
+        let source = PvDatabaseSource::new(db.clone());
 
         // Allowed peer: gate mints a ReadWrite/Read token → source
         // returns the value.
@@ -4606,10 +4584,8 @@ ASG(LOCKED) {
             .unwrap();
         db.get_record("AI:LOCKED").unwrap().write().common.text.asg = "LOCKED".into();
 
-        let source = PvDatabaseSource::new_with_acf(
-            db.clone(),
-            epics_base_rs::server::access_security::new_acf_cell(Some(acf)),
-        );
+        db.acf().store(Some(Arc::new(acf)));
+        let source = PvDatabaseSource::new(db.clone());
 
         let checked_ok = source
             .access()
@@ -5344,10 +5320,8 @@ ASG(DEFAULT) {
             .unwrap();
         // OPEN keeps the default ASL=0; the WRITE rule applies.
 
-        let source = PvDatabaseSource::new_with_acf(
-            db.clone(),
-            epics_base_rs::server::access_security::new_acf_cell(Some(acf)),
-        );
+        db.acf().store(Some(Arc::new(acf)));
+        let source = PvDatabaseSource::new(db.clone());
 
         // Locked: WRITE rule skipped (record_asl 3 > rule.level 2),
         // so only READ applies — PUT must be denied.
@@ -5431,6 +5405,39 @@ ASG(DEFAULT) {
             EpicsValue::Double(3.0),
             "processing must evaluate CALC=\"A\" into VAL"
         );
+    }
+
+    /// A put to a no-modify field is refused by its `dbPut`, and the client
+    /// reads what pvxs's `doDbPut` throws: `errSymLookup(S_db_noMod)`
+    /// (`iocsource.cpp:451-463`), not this port's error text.
+    #[epics_macros_rs::epics_test]
+    async fn a_nomod_put_answers_the_db_put_status_text() {
+        use epics_base_rs::server::records::ai::AiRecord;
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("NM:ai", Box::new(AiRecord::new(1.0)))
+            .await
+            .unwrap();
+        let source = PvDatabaseSource::new(db.clone());
+        let ctx = make_ctx("localhost", "op", "ca");
+        let checked = source
+            .access()
+            .check(
+                "NM:ai.AFVL",
+                &ctx.creds.host,
+                &ctx.creds.account,
+                &ctx.creds.method,
+                "",
+            )
+            .await;
+        let mut put = PvStructure::new("epics:nt/NTScalar:1.0");
+        put.fields
+            .push(("value".into(), PvField::Scalar(ScalarValue::Double(2.0))));
+        let err = source
+            .put_value_checked(checked, PvField::Structure(put), ctx)
+            .await
+            .expect_err("a no-modify field must refuse the put");
+        assert_eq!(err.message, "Attempt to modify noMod field");
     }
 
     /// A record-process monitor update marks value/alarm/timeStamp and NOT
@@ -6290,10 +6297,8 @@ ASG(AUDIT) {
             .unwrap();
         db.get_record("AI:AUDIT").unwrap().write().common.text.asg = "AUDIT".to_string();
 
-        let source = PvDatabaseSource::new_with_acf(
-            db.clone(),
-            epics_base_rs::server::access_security::new_acf_cell(Some(acf)),
-        );
+        db.acf().store(Some(Arc::new(acf)));
+        let source = PvDatabaseSource::new(db.clone());
 
         // Filter by PV so the assertion holds even under a single-process
         // `cargo test` where another test's put shares the registry.
@@ -6356,10 +6361,8 @@ ASG(AUDIT) {
             .build()
             .await
             .unwrap();
-        let source = PvDatabaseSource::new_with_acf(
-            db,
-            epics_base_rs::server::access_security::new_acf_cell(Some(acf)),
-        );
+        db.acf().store(Some(Arc::new(acf)));
+        let source = PvDatabaseSource::new(db);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = seen.clone();
         let _handle = register_trap_write_listener(Arc::new(move |msg| {
@@ -6411,10 +6414,8 @@ ASG(PLAIN) {
             .unwrap();
         db.get_record("AI:PLAIN").unwrap().write().common.text.asg = "PLAIN".to_string();
 
-        let source = PvDatabaseSource::new_with_acf(
-            db.clone(),
-            epics_base_rs::server::access_security::new_acf_cell(Some(acf)),
-        );
+        db.acf().store(Some(Arc::new(acf)));
+        let source = PvDatabaseSource::new(db.clone());
 
         let hits = Arc::new(AtomicUsize::new(0));
         let sink = hits.clone();
@@ -6947,6 +6948,7 @@ ASG(PLAIN) {
             .finish()
             .iter()
             .filter_map(|m| m.split_once(' ').map(|(_time, line)| line))
+            .filter(|line| line.contains(" Monitor \"AI:CAP\" "))
             .collect();
         assert_eq!(
             heard,

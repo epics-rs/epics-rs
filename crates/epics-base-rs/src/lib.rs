@@ -66,7 +66,7 @@
     allow(
         clippy::disallowed_macros,
         clippy::disallowed_methods,
-        reason = "tests may keep eprintln! and stderr()"
+        reason = "tests may keep eprintln!, stderr() and catch_unwind"
     )
 )]
 #![allow(
@@ -117,13 +117,6 @@ pub mod calc;
 pub mod error;
 pub mod json5;
 pub mod reference;
-// The async UDP net stack (`tokio::net` + `socket2`) is host-only:
-// its deps do not build for RTEMS, and the RTEMS CA server uses the separate
-// S1 raw-libc socket driver, not those modules. The gate now sits on the
-// socket-bearing submodules rather than on `net` itself, so the wire constants
-// beside them (`ORIGIN_TAG_MCAST_GROUP`) stay reachable from the protocol code
-// that has to embed them on RTEMS too — see the module doc.
-//
 // `net` and `runtime` now live in `epics-libcom-rs` (issue #55) so a consumer
 // can take the socket/concurrency layer without the record system. They are
 // re-exported here under their original names rather than left to callers to

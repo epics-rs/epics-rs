@@ -92,6 +92,11 @@ const SETTLE: Duration = Duration::from_secs(5);
 
 #[test]
 fn ioc_shutdown_stops_every_port_actor_and_runs_each_drivers_teardown() {
+    // `call_at_exits` runs every exit handler of the process, so it stops
+    // every port another test of this binary has running.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // ---- port 1: a driver that reports its own Drop --------------------
     let (torn_down_tx, torn_down) = std::sync::mpsc::channel();
     let (recorder, _recorder_thread) = create_port_runtime_unclaimed(

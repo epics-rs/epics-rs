@@ -79,7 +79,7 @@ async fn lsi_soft_read_matches_softioc() {
     assert_eq!(state(&db), (4.0, "abc".into(), 0.0), "proc2");
 }
 
-/// `dbGetLinkLS`'s `pbuffer[--len] = 0` (`dbLink.c:521`) overwrites the last
+/// `dbGetLinkLS`'s `pbuffer[--len] = 0` (`dbLink.c:519`) overwrites the last
 /// char element read, on every reader of it: lsi INP and SIOL, lso DOL.
 /// softIoc R7.0.10.1, SIZV 20, sources written with `caput -a`:
 ///

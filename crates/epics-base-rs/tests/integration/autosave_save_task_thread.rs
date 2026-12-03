@@ -54,10 +54,16 @@ async fn run_ioc(after_init: &str, want: [u32; 2]) {
 
 #[epics_macros_rs::epics_test]
 async fn the_task_is_its_own_thread_at_cs_default_priority() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     run_ioc("", [20, 20]).await;
 }
 
 #[epics_macros_rs::epics_test]
 async fn a_priority_set_after_start_moves_the_thread() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     run_ioc("set_saveTask_priority(30)", [20, 30]).await;
 }

@@ -172,14 +172,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // C `rsrv_init`, at `dbInitServers()` inside `iocInit`: its address-list
     // warnings come between the PINI=YES and PINI=RUN passes.
     if !args.pva {
-        builder = builder.register_server_init(
-            epics_ca_rs::server::RSRV_SERVER,
-            epics_base_rs::server::ioc_app::ServerInitArgs {
-                port: args.port,
-                tcp_port: None,
-            },
-            epics_ca_rs::server::rsrv_init,
-        );
+        epics_ca_rs::server::iocsh::register_ca_db_server();
+        builder = builder.server_args(epics_base_rs::server::ioc_app::ServerInitArgs {
+            port: args.port,
+            tcp_port: None,
+        });
     }
     let mut ioc = match builder.build_ioc().await {
         Ok(ioc) => ioc,
@@ -220,16 +217,12 @@ async fn serve_ca(
     port: u16,
     servers: &mut InitializedServers,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let server = CaServerBuilder::serving(
-        db,
-        epics_base_rs::server::access_security::new_acf_cell(None),
-        None,
-        None,
-    )
-    .port(port)
-    .bound_at_init(servers)
-    .build()
-    .await?;
+    let sockets = epics_ca_rs::server::take_rsrv_sockets(servers)
+        .ok_or_else(|| format!("rsrv is not on the server list; no CA on port {port}"))?;
+    let server = CaServerBuilder::serving(db, None, None)
+        .bound(sockets)
+        .build()
+        .await?;
     announce("ORACLE_IOC_PORT", server.udp_port())?;
     server.run().await?;
     Ok(())
@@ -245,17 +238,11 @@ async fn serve_ca(
     servers: &mut InitializedServers,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use epics_ca_rs::server::blocking_serving::BlockingCaServing;
-    use epics_ca_rs::server::{RSRV_SERVER, RsrvSockets, ServerStats};
+    use epics_ca_rs::server::{RSRV_SERVER, ServerStats};
 
-    let sockets = servers
-        .take::<RsrvSockets>(RSRV_SERVER)
-        .ok_or_else(|| format!("rsrv_init bound no CA sockets on port {port}"))?;
-    let serving = BlockingCaServing::serve(
-        sockets,
-        db,
-        epics_base_rs::server::access_security::new_acf_cell(None),
-        Arc::new(ServerStats::default()),
-    )?;
+    let sockets = epics_ca_rs::server::take_rsrv_sockets(servers)
+        .ok_or_else(|| format!("rsrv is not on the server list; no CA on port {port}"))?;
+    let serving = BlockingCaServing::serve(sockets, db, Arc::new(ServerStats::default()))?;
     epics_base_rs::server::db_server::announce_serving(RSRV_SERVER);
     announce("ORACLE_IOC_PORT", serving.udp_port())?;
     epics_base_rs::runtime::task::spawn_blocking(move || serving.join()).await??;
@@ -277,13 +264,7 @@ async fn serve_ca(
 /// would here produce a silently misattributed reading, which is the one
 /// outcome this harness exists to never produce.
 async fn serve_pva(db: Arc<PvDatabase>, port: u16) -> Result<(), Box<dyn std::error::Error>> {
-    let server = PvaServer::from_parts(
-        db,
-        Some(port),
-        epics_base_rs::server::access_security::new_acf_cell(None),
-        None,
-        None,
-    );
+    let server = PvaServer::from_parts(db, Some(port), None, None);
 
     // Announce from a side task rather than by racing the server future: a
     // healthy `run_reporting` never returns, and selecting on it would drop

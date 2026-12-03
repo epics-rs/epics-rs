@@ -644,22 +644,11 @@ pub fn report(level: i32) -> String {
     out
 }
 
-/// Reset all state for test isolation. Only available in tests.
-#[cfg(test)]
-fn _reset_for_testing() {
-    let mut inner = GENERAL_TIME.lock();
-    *inner = GeneralTimeInner::new();
-    ERROR_COUNTS.store(0, Ordering::Relaxed);
-    USE_OSD_GET_CURRENT.store(true, Ordering::Relaxed);
-}
-
+/// Every test reruns in a process of its own: the provider list, its ratchets
+/// and the sync hooks are the process's, as C's `gtPvt` is.
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    /// Serialize all tests that touch the global GENERAL_TIME state.
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// C creates `gtPvt.timeListLock` with `epicsMutexMustCreate`
     /// (`epicsGeneralTime.c:63`), which puts it in the process `mutexList`
@@ -669,7 +658,9 @@ mod tests {
     /// inheritance for the High-band records that queue behind it.
     #[test]
     fn the_general_time_lock_is_one_epics_mutex_show_all_can_see() {
-        let _g = TEST_LOCK.lock().unwrap();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ours = |r: &crate::runtime::sync::MutexReport| {
             r.shown
                 .iter()
@@ -693,8 +684,9 @@ mod tests {
 
     #[test]
     fn os_clock_default_returns_reasonable_time() {
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let t = get_current();
         let secs = t.unix_secs();
         // Should be after 2020-01-01
@@ -703,8 +695,9 @@ mod tests {
 
     #[test]
     fn custom_provider_overrides_os_clock() {
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let fixed = WallTime::from_unix(2_000_000_000, 0);
         register_current_provider("Test Clock", 10, move || Some(fixed));
 
@@ -715,8 +708,9 @@ mod tests {
 
     #[test]
     fn provider_returning_none_falls_through() {
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let fixed = WallTime::from_unix(2_000_000_000, 0);
         // High-priority provider that always fails.
         register_current_provider("Broken", 1, || None);
@@ -730,8 +724,9 @@ mod tests {
 
     #[test]
     fn monotonic_enforcement() {
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let t1 = WallTime::from_unix(2_000_000_000, 0);
         let t2 = WallTime::from_unix(1_999_999_000, 0); // backwards
 
@@ -759,8 +754,9 @@ mod tests {
 
     #[test]
     fn event_zero_delegates_to_get_current() {
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let fixed = WallTime::from_unix(2_000_000_000, 0);
         register_current_provider("Fixed", 10, move || Some(fixed));
 
@@ -775,8 +771,9 @@ mod tests {
     /// is a bad event, not a request for the wall clock.
     #[test]
     fn an_event_below_best_time_is_a_bad_event() {
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let fixed = WallTime::from_unix(2_000_000_000, 0);
         register_current_provider("Fixed", 10, move || Some(fixed));
         register_event_provider("EventSrc", 10, move |_ev| Some(fixed));
@@ -796,8 +793,9 @@ mod tests {
     /// current time.
     #[test]
     fn an_event_no_provider_serves_is_not_the_current_time() {
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let fixed = WallTime::from_unix(2_000_000_000, 0);
         register_current_provider("Fixed", 10, move || Some(fixed));
 
@@ -807,8 +805,9 @@ mod tests {
 
     #[test]
     fn event_per_slot_ratcheting() {
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let t1 = WallTime::from_unix(2_000_000_000, 0);
         let t2 = WallTime::from_unix(1_999_999_000, 0); // backwards
         let t3 = WallTime::from_unix(2_000_001_000, 0); // forward
@@ -840,8 +839,9 @@ mod tests {
 
     #[test]
     fn event_best_time_ratcheting() {
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let t1 = WallTime::from_unix(2_000_000_000, 0);
         let t2 = WallTime::from_unix(1_999_999_000, 0);
 
@@ -867,15 +867,16 @@ mod tests {
 
     #[test]
     fn error_counts_reset() {
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let t_back = WallTime::from_unix(1, 0);
         register_current_provider("AlwaysBack", 10, move || Some(t_back));
 
         // First call sets last_provided_time, second triggers backward detection
         // Actually: UNIX_EPOCH ratchet means first call with t > EPOCH is fine,
         // but we need the OS clock at priority 999 to not interfere.
-        // After _reset_for_testing, OS clock is present. AlwaysBack at priority 10
+        // The OS clock is present. AlwaysBack at priority 10
         // wins. First call: t=1s > EPOCH → ok. Then the ratchet is at 1s.
         // Need to trigger backward. Let's use get_event(-1) to get a fresh ratchet.
 
@@ -904,6 +905,9 @@ mod tests {
     /// `register_clock_sync_hook`.)
     #[test]
     fn sync_hooks_fire_in_registration_order() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use std::sync::{Arc, Mutex};
         let captured: Arc<Mutex<Vec<(usize, WallTime)>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -919,28 +923,7 @@ mod tests {
         let synced = WallTime::from_unix(5_000_000_000, 0);
         notify_clock_sync(synced);
 
-        let log = captured.lock().unwrap();
-        // Other tests may have registered hooks too — filter to ours.
-        let ours: Vec<_> = log.iter().filter(|(id, _)| *id == 1 || *id == 2).collect();
-        assert!(
-            ours.len() >= 2,
-            "both hooks must have fired at least once: {ours:?}"
-        );
-        // Find the most recent pair-firing — registration order
-        // means the (1, _) entry must precede the (2, _) entry that
-        // share our exact `synced` value.
-        let last1_idx = ours
-            .iter()
-            .rposition(|(id, t)| *id == 1 && *t == synced)
-            .expect("hook 1 fired with our synced timestamp");
-        let last2_idx = ours
-            .iter()
-            .rposition(|(id, t)| *id == 2 && *t == synced)
-            .expect("hook 2 fired with our synced timestamp");
-        assert!(
-            last1_idx < last2_idx,
-            "hook 1 must fire before hook 2 (registration order)"
-        );
+        assert_eq!(*captured.lock().unwrap(), [(1, synced), (2, synced)]);
     }
 
     /// M1 C-parity: while only the built-in OS clock can answer,
@@ -954,8 +937,9 @@ mod tests {
     /// 2033 and bump the error count.
     #[test]
     fn os_clock_only_bypasses_ratchet() {
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
 
         let ahead = WallTime::from_unix(2_000_000_000, 0);
         GENERAL_TIME.lock().last_provided_time = ahead;
@@ -984,8 +968,9 @@ mod tests {
     /// asked to skip its own priority.
     #[test]
     fn os_clock_only_answers_except_priority_regardless_of_ignore() {
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
 
         let (t, prio) = get_current_except_priority(OS_CLOCK_PRIORITY).expect("OS clock answers");
         assert_eq!(prio, OS_CLOCK_PRIORITY);
@@ -997,8 +982,9 @@ mod tests {
     /// `use_osd_get_current` flag, so the ratchet is back in force.
     #[test]
     fn registering_provider_enables_ratchet() {
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let t_high = WallTime::from_unix(2_000_000_000, 0);
         let t_low = WallTime::from_unix(1_999_999_000, 0);
         let call = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -1020,8 +1006,9 @@ mod tests {
     /// provider and applies no ratchet.
     #[test]
     fn except_priority_skips_named_provider() {
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let t10 = WallTime::from_unix(2_000_000_000, 0);
         let t20 = WallTime::from_unix(1_900_000_000, 0);
         register_current_provider("P10", 10, move || Some(t10));
@@ -1042,8 +1029,9 @@ mod tests {
     /// the `*_int` query paths.
     #[test]
     fn int_providers_only_seen_by_int_queries() {
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let t_int = WallTime::from_unix(2_000_000_000, 0);
         register_int_current_provider("IntClock", 5, move || Some(t_int));
         assert_eq!(get_current_int(), Some(t_int));
@@ -1057,8 +1045,9 @@ mod tests {
     /// interrupt-safe event provider is registered.
     #[test]
     fn int_event_query_none_without_int_provider() {
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         // A non-int event provider must not satisfy the int query.
         register_event_provider("Plain", 10, |_| Some(WallTime::from_unix(1, 0)));
         assert_eq!(get_event_int(3), None);
@@ -1068,8 +1057,9 @@ mod tests {
     /// (highest-priority) current provider.
     #[test]
     fn highest_current_name_is_top_priority() {
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         // Only the OS clock (priority 999) -> it is the highest.
         assert_eq!(highest_current_name().as_deref(), Some("OS Clock"));
         register_current_provider("Primary", 1, || None);
@@ -1079,8 +1069,9 @@ mod tests {
     /// M3 C-parity: `report` output mirrors `generalTimeReport`.
     #[test]
     fn report_format_matches_general_time_report() {
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let r = report(0);
         // First line is the backwards-error count.
         assert!(
@@ -1107,8 +1098,9 @@ mod tests {
     /// time sample on a tab-indented line.
     #[test]
     fn report_level_one_prints_time_sample() {
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let r = report(1);
         assert!(
             r.contains("\tCurrent Time is "),
@@ -1120,13 +1112,14 @@ mod tests {
     /// not the Unix epoch (1970-01-01) — `epicsTimeStamp {0,0}`.
     #[test]
     fn ratchet_seeds_at_epics_epoch() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         // 631_152_000 s past the Unix epoch == 1990-01-01 00:00:00 UTC.
         let secs = epics_epoch().unix_secs();
         assert_eq!(secs, EPICS_EPOCH_UNIX_SECS);
         assert_eq!(secs, 631_152_000);
 
-        let _g = TEST_LOCK.lock().unwrap();
-        _reset_for_testing();
         let inner = GENERAL_TIME.lock();
         assert_eq!(inner.last_provided_time, epics_epoch());
         assert_eq!(inner.last_best_time, epics_epoch());

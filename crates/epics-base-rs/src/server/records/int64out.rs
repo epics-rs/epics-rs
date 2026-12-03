@@ -1,7 +1,8 @@
-use crate::error::{CaError, CaResult};
-use crate::server::record::{CycleCell, CycleRead, CycleValue};
+use crate::error::CaResult;
+use crate::server::record::{CycleCell, CycleValue};
 use crate::server::record::{MENU_YES_NO, ProcessOutcome, Record};
-use crate::types::{EpicsValue, PvString};
+use crate::server::record::{RecordFields, record_impl};
+use crate::types::PvString;
 
 // int64out: 64-bit integer output.
 // CA limitation: served as DBR_DOUBLE over Channel Access (precision loss for |val|>2^53).
@@ -14,6 +15,8 @@ use crate::types::{EpicsValue, PvString};
 // Manually implements [`Record`] (rather than `#[derive(EpicsRecord)]`) so the
 // `process()` hook can clamp VAL to the DRVH/DRVL drive-limit window — C parity
 // with `int64outRecord.c::convert` (see [`Record::process`] below).
+#[derive(RecordFields)]
+#[record(type = "int64out")]
 pub struct Int64outRecord {
     pub val: i64,
     pub egu: PvString,
@@ -52,6 +55,7 @@ pub struct Int64outRecord {
     /// [`Record::closed_loop_dol_read_failed`] and cleared by `process()`, so a
     /// dead closed-loop DOL leaves VAL exactly as the last successful cycle (or
     /// a client put) left it instead of re-clamping it into the drive window.
+    #[state]
     pub skip_convert: bool,
 }
 
@@ -93,6 +97,7 @@ impl Int64outRecord {
     }
 }
 
+#[record_impl]
 impl Record for Int64outRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::int64out;
         fields:
@@ -121,20 +126,28 @@ impl Record for Int64outRecord {
         crate::server::record::CycleHooks::NONE
     }
 
-    /// `monitor()` posts VAL alone (`int64outRecord.c:353-377`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::INT64OUT_FIELDS,
-                    ["VAL"],
-                )
-            },
-        )
-    }
-
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `int64outRecord.c:353-376`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::{EventMask, check_delta};
+        let mut mask = m.alarm_mask();
+        check_delta(
+            &mut self.mlst,
+            self.val,
+            self.mdel,
+            &mut mask,
+            EventMask::VALUE,
+        );
+        check_delta(
+            &mut self.alst,
+            self.val,
+            self.adel,
+            &mut mask,
+            EventMask::LOG,
+        );
+        m.post(
+            crate::server::record::dbd_generated::slots::int64out::VAL,
+            mask,
+        );
     }
 
     fn record_type(&self) -> &'static str {
@@ -234,36 +247,6 @@ impl Record for Int64outRecord {
         }
     }
 
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "DOL" => Some(self.dol.as_bytes()),
-            "SIML" => Some(self.siml.as_bytes()),
-            "SIOL" => Some(self.siol.as_bytes()),
-            _ => None,
-        }
-    }
-
-    fn simm_cells(&self) -> Option<crate::server::record::SimmCells> {
-        Some(crate::server::record::SimmCells {
-            simm: self.simm,
-            sims: self.sims,
-            sdly: self.sdly,
-        })
-    }
-
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(CycleValue::Int64(self.val)),
-            CycleCell::Mdel => CycleRead::Value(CycleValue::Int64(self.mdel)),
-            CycleCell::Adel => CycleRead::Value(CycleValue::Int64(self.adel)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Int64(self.mlst)),
-            CycleCell::Alst => CycleRead::Value(CycleValue::Int64(self.alst)),
-            CycleCell::Hyst => CycleRead::Value(CycleValue::Int64(self.hyst)),
-            CycleCell::Lalm => CycleRead::Value(CycleValue::Int64(self.lalm)),
-            _ => CycleRead::Absent,
-        }
-    }
-
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::Int64(v)) => {
@@ -271,201 +254,8 @@ impl Record for Int64outRecord {
                 self.lalm = v;
                 self.on_put("LALM");
             }
-            (CycleCell::Alst, CycleValue::Int64(v)) => {
-                self.validate_put("ALST", &CycleValue::Int64(v).lend())?;
-                self.alst = v;
-                self.on_put("ALST");
-            }
-            (CycleCell::Mlst, CycleValue::Int64(v)) => {
-                self.validate_put("MLST", &CycleValue::Int64(v).lend())?;
-                self.mlst = v;
-                self.on_put("MLST");
-            }
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
-        Ok(())
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::Int64(self.val)),
-            "EGU" => Some(EpicsValue::String(self.egu.clone())),
-            "HOPR" => Some(EpicsValue::Int64(self.hopr)),
-            "LOPR" => Some(EpicsValue::Int64(self.lopr)),
-            "DRVH" => Some(EpicsValue::Int64(self.drvh)),
-            "DRVL" => Some(EpicsValue::Int64(self.drvl)),
-            "HYST" => Some(EpicsValue::Int64(self.hyst)),
-            "LALM" => Some(EpicsValue::Int64(self.lalm)),
-            "IVOA" => Some(EpicsValue::Short(self.ivoa)),
-            "IVOV" => Some(EpicsValue::Int64(self.ivov)),
-            "ADEL" => Some(EpicsValue::Int64(self.adel)),
-            "MDEL" => Some(EpicsValue::Int64(self.mdel)),
-            "ALST" => Some(EpicsValue::Int64(self.alst)),
-            "MLST" => Some(EpicsValue::Int64(self.mlst)),
-            "OMSL" => Some(EpicsValue::Short(self.omsl)),
-            "DOL" => Some(EpicsValue::String(self.dol.clone().into())),
-            "SIMM" => Some(EpicsValue::Short(self.simm)),
-            "SIML" => Some(EpicsValue::String(self.siml.clone().into())),
-            "SIOL" => Some(EpicsValue::String(self.siol.clone().into())),
-            "SIMS" => Some(EpicsValue::Short(self.sims)),
-            "SDLY" => Some(EpicsValue::Double(self.sdly)),
-            _ => None,
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        self.validate_put(name, &value)?;
-        match name {
-            "VAL" => {
-                if let EpicsValue::Int64(v) = value {
-                    self.val = v;
-                } else {
-                    return Err(CaError::TypeMismatch("VAL".into()));
-                }
-            }
-            "EGU" => {
-                if let EpicsValue::String(v) = value {
-                    self.egu.set_bytes(v.as_bytes());
-                } else {
-                    return Err(CaError::TypeMismatch("EGU".into()));
-                }
-            }
-            "HOPR" => {
-                if let EpicsValue::Int64(v) = value {
-                    self.hopr = v;
-                } else {
-                    return Err(CaError::TypeMismatch("HOPR".into()));
-                }
-            }
-            "LOPR" => {
-                if let EpicsValue::Int64(v) = value {
-                    self.lopr = v;
-                } else {
-                    return Err(CaError::TypeMismatch("LOPR".into()));
-                }
-            }
-            "DRVH" => {
-                if let EpicsValue::Int64(v) = value {
-                    self.drvh = v;
-                } else {
-                    return Err(CaError::TypeMismatch("DRVH".into()));
-                }
-            }
-            "DRVL" => {
-                if let EpicsValue::Int64(v) = value {
-                    self.drvl = v;
-                } else {
-                    return Err(CaError::TypeMismatch("DRVL".into()));
-                }
-            }
-            "HYST" => {
-                if let EpicsValue::Int64(v) = value {
-                    self.hyst = v;
-                } else {
-                    return Err(CaError::TypeMismatch("HYST".into()));
-                }
-            }
-            "LALM" => {
-                if let EpicsValue::Int64(v) = value {
-                    self.lalm = v;
-                } else {
-                    return Err(CaError::TypeMismatch("LALM".into()));
-                }
-            }
-            "IVOA" => {
-                if let EpicsValue::Short(v) = value {
-                    self.ivoa = v;
-                } else {
-                    return Err(CaError::TypeMismatch("IVOA".into()));
-                }
-            }
-            "IVOV" => {
-                if let EpicsValue::Int64(v) = value {
-                    self.ivov = v;
-                } else {
-                    return Err(CaError::TypeMismatch("IVOV".into()));
-                }
-            }
-            "ADEL" => {
-                if let EpicsValue::Int64(v) = value {
-                    self.adel = v;
-                } else {
-                    return Err(CaError::TypeMismatch("ADEL".into()));
-                }
-            }
-            "MDEL" => {
-                if let EpicsValue::Int64(v) = value {
-                    self.mdel = v;
-                } else {
-                    return Err(CaError::TypeMismatch("MDEL".into()));
-                }
-            }
-            "ALST" => {
-                if let EpicsValue::Int64(v) = value {
-                    self.alst = v;
-                } else {
-                    return Err(CaError::TypeMismatch("ALST".into()));
-                }
-            }
-            "MLST" => {
-                if let EpicsValue::Int64(v) = value {
-                    self.mlst = v;
-                } else {
-                    return Err(CaError::TypeMismatch("MLST".into()));
-                }
-            }
-            "OMSL" => {
-                if let EpicsValue::Short(v) = value {
-                    self.omsl = v;
-                } else {
-                    return Err(CaError::TypeMismatch("OMSL".into()));
-                }
-            }
-            "DOL" => {
-                if let EpicsValue::String(v) = value {
-                    self.dol = v;
-                } else {
-                    return Err(CaError::TypeMismatch("DOL".into()));
-                }
-            }
-            "SIMM" => {
-                if let EpicsValue::Short(v) = value {
-                    self.simm = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIMM".into()));
-                }
-            }
-            "SIML" => {
-                if let EpicsValue::String(v) = value {
-                    self.siml = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIML".into()));
-                }
-            }
-            "SIOL" => {
-                if let EpicsValue::String(v) = value {
-                    self.siol = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIOL".into()));
-                }
-            }
-            "SIMS" => {
-                if let EpicsValue::Short(v) = value {
-                    self.sims = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIMS".into()));
-                }
-            }
-            "SDLY" => {
-                if let EpicsValue::Double(v) = value {
-                    self.sdly = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SDLY".into()));
-                }
-            }
-            _ => return Err(CaError::FieldNotFound(name.to_string())),
-        }
-        self.on_put(name);
         Ok(())
     }
 }
@@ -473,6 +263,7 @@ impl Record for Int64outRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::EpicsValue;
 
     #[test]
     fn clamps_val_into_drive_window() {

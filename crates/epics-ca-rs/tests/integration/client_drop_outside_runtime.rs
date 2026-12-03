@@ -18,22 +18,22 @@
 // and while it stood the exec-backend suite could not see this file at all.
 
 use epics_ca_rs::client::CaClient;
-use serial_test::serial;
 
-/// SAFETY: `#[serial]` — no other test mutates the environment
-/// concurrently, and the env is set before `CaClient::new()` snapshots
-/// its resolver configuration. The address list points at loopback so
-/// the client never probes the live network.
+/// The address list points at loopback so the client never probes the live
+/// network.
 fn pin_env_to_loopback() {
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", "127.0.0.1");
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "127.0.0.1");
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
     }
 }
 
 #[test]
-#[serial]
 fn client_drop_outside_runtime_does_not_panic() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     pin_env_to_loopback();
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let client = rt.block_on(async { CaClient::new().await.expect("client") });

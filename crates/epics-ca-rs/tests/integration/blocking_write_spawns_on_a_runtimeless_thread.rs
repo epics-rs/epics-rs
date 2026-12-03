@@ -3,8 +3,8 @@
 //!
 //! `BlockingCaServer` runs one plain `std::thread` per client with NO async
 //! runtime entered, and its WRITE / WRITE_NOTIFY branch (`blocking.rs`) drives
-//! `serve_write_head` through `block_on_sync`, which with no runtime visible
-//! selects `park_on` (`epics-libcom-rs/src/runtime/task.rs`). The record
+//! `serve_write_head` through `ParkToken::block_on`, which is `park_on`
+//! (`epics-libcom-rs/src/runtime/task.rs`). The record
 //! processing reached from that head is synchronous all the way down into
 //! `PvDatabase`, which defers tails: `ProcessAction::ReprocessAfter` through
 //! `schedule_delayed_reprocess`, an `OEVT` post from the OUT stage of
@@ -19,12 +19,8 @@
 //! `a_deferred_record_tail_never_uses_the_ambient_seam` census keeps every site
 //! on the owner; the cases here are the runtime half of that pair.
 //!
-//! `command_drives_without_spawn` (`blocking.rs`) is the fail-closed allowlist
-//! that answers "may this command run on a runtime-less thread", but WRITE /
-//! WRITE_NOTIFY are routed by a dedicated branch ahead of it, so nothing
-//! consults it for them — and it could not be the owner anyway: whether a tail
-//! is deferred is a property of the record's process cycle, not of the CA
-//! command.
+//! No per-command classification can own this: whether a tail is deferred is
+//! a property of the record's process cycle, not of the CA command.
 //!
 //! `ReprocessAfter` is what ODLY (calcout), swait's delay and the sequence
 //! record's `DLYn` reduce to, so the record below is the narrowest faithful
@@ -210,14 +206,8 @@ const DBR_DOUBLE: u16 = 6;
 const READ_TIMEOUT: Duration = Duration::from_millis(1500);
 
 fn start_server(db: Arc<PvDatabase>) -> (Arc<BlockingCaServer>, SocketAddr) {
-    let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            db,
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .expect("bind ephemeral loopback port"),
-    );
+    let server =
+        Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).expect("bind ephemeral loopback port"));
     let addr = server.local_addr().expect("local_addr");
     let srv = server.clone();
     std::thread::spawn(move || srv.serve());
@@ -313,10 +303,11 @@ fn ioid_of(frame: &[u8]) -> u32 {
 }
 
 /// Capture panic messages from the server's own threads so a dead dispatch
-/// thread names itself instead of showing up only as a silent socket.
-///
-/// Safe as a process-global: nextest runs one process per test.
+/// thread names itself instead of showing up only as a silent socket. Only in
+/// a process of its own: the hook is the process's, and hears every other
+/// test's panic too.
 fn capture_panics() -> Arc<std::sync::Mutex<Vec<String>>> {
+    own_process::assert_alone("a panic hook");
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = seen.clone();
     let previous = std::panic::take_hook();
@@ -336,6 +327,9 @@ fn capture_panics() -> Arc<std::sync::Mutex<Vec<String>>> {
 
 #[test]
 fn blocking_write_notify_to_a_reprocessing_record_answers_the_client() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let panics = capture_panics();
     let (db, processes) = seed_db();
     let (server, addr) = start_server(db);

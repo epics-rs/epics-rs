@@ -541,6 +541,9 @@ mod tests {
     use super::recording::Recording;
     use super::*;
 
+    // RTEMS-EXEC-MODEL-ALLOW(6): checked - these run and pass in the
+    // exec-backend suite (`EPICS_RS_BUILD_EXEC_BACKEND=thread`).
+
     fn watcher(feed: PolicyFeed, client: Arc<Recording>) {
         spawn_inp_watcher(&crate::test_reactor(), feed, client, || {});
     }

@@ -68,11 +68,10 @@
 //! # Ok(()) }
 //! ```
 
-// RTEMS-EXEC-MODEL-ALLOW(1): checked to pass on the exec backend under
-// `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
-// --features pva-gateway` (the gateway's spawns/timers ride the runtime::task
-// seam; 739 run, 739 passed on this tree). The default exec-backend gate omits
-// `pva-gateway`, so re-run that combo when touching this module.
+// RTEMS-EXEC-MODEL-ALLOW(2): this file does not build on the exec backend —
+// `pva_gateway/mod.rs` declares it under `#[cfg(tokio_backend)] pub mod
+// multi_gateway;`, because each downstream owns a `PvaServer`, which needs a
+// reactor.
 
 use std::sync::Arc;
 use std::time::Duration;

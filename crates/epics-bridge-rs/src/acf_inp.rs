@@ -139,6 +139,11 @@ pub trait InpClient: Send + Sync + 'static {
     /// [`InpEvent::Disconnected`], until the returned handle drops. `None`
     /// when it could not subscribe: the input stays bad.
     async fn watch(&self, name: &str, sink: InpSink) -> Option<InpWatch>;
+
+    /// Told once a load's wait for its first readings ends, with each input's
+    /// channel name and whether it is connected, in
+    /// [`AccessSecurityConfig::inputs`] order.
+    fn first_readings(&self, _inputs: &[(&str, bool)]) {}
 }
 
 /// Serve the inputs of each policy `feed` publishes through `client`, one
@@ -176,12 +181,16 @@ async fn serve_inputs(mut feed: PolicyFeed, client: Arc<dyn InpClient>, changed:
         }
         let mut ready = false;
         loop {
-            if !ready && served.as_ref().is_none_or(Served::first_readings_in) {
+            if !ready
+                && served
+                    .as_mut()
+                    .is_none_or(|s| s.first_readings_in(client.as_ref()))
+            {
                 ready = true;
                 feed.ack(generation);
                 changed();
             }
-            let due = served.as_ref().filter(|_| !ready).map(|s| s.due);
+            let due = served.as_ref().and_then(Served::due);
             tokio::select! {
                 biased;
                 published = feed.policy.changed() => {
@@ -216,9 +225,14 @@ struct Served {
     config: Arc<AccessSecurityConfig>,
     channels: Vec<InpChannel>,
     updates: mpsc::UnboundedReceiver<(usize, InpEvent)>,
-    /// Channels whose first update is still awaited: `gateAsCa.cc`'s `count`.
+    /// Until the first readings are in.
+    wait: Option<FirstReadings>,
+}
+
+/// `gateAsCa.cc`'s `count` and `start_time`.
+struct FirstReadings {
+    /// Channels whose first update is still awaited.
     awaited: usize,
-    /// When the wait for them ends.
     due: Instant,
 }
 
@@ -227,6 +241,7 @@ struct InpChannel {
     /// `(ASG, INP index)` of every input reading this channel.
     inputs: Vec<(Vec<u8>, u8)>,
     awaiting: bool,
+    connected: bool,
     _watch: Option<InpWatch>,
 }
 
@@ -242,6 +257,7 @@ impl Served {
                         name: input.link.to_owned(),
                         inputs: Vec::new(),
                         awaiting: false,
+                        connected: false,
                         _watch: None,
                     });
                     channels.len() - 1
@@ -264,22 +280,45 @@ impl Served {
             config,
             channels,
             updates,
-            awaited,
-            due,
+            wait: Some(FirstReadings { awaited, due }),
         }
     }
 
-    fn first_readings_in(&self) -> bool {
-        self.awaited == 0 || Instant::now() >= self.due
+    /// Whether the first readings are in; the first time they are, `client`
+    /// is told how each input's channel stands.
+    fn first_readings_in(&mut self, client: &dyn InpClient) -> bool {
+        let Some(wait) = &self.wait else {
+            return true;
+        };
+        if wait.awaited > 0 && Instant::now() < wait.due {
+            return false;
+        }
+        self.wait = None;
+        let inputs: Vec<(&str, bool)> = self
+            .config
+            .inputs()
+            .map(|input| {
+                let channel = self.channels.iter().find(|c| c.name == input.link);
+                (input.link, channel.is_some_and(|c| c.connected))
+            })
+            .collect();
+        client.first_readings(&inputs);
+        true
+    }
+
+    fn due(&self) -> Option<Instant> {
+        self.wait.as_ref().map(|wait| wait.due)
     }
 
     /// Updates in arrival order, each into every input its channel feeds.
     fn deliver(&mut self, batch: Vec<(usize, InpEvent)>) {
         for (channel, event) in batch {
             let channel = &mut self.channels[channel];
-            if channel.awaiting {
-                channel.awaiting = false;
-                self.awaited -= 1;
+            channel.connected = matches!(event, InpEvent::Reading(_));
+            if std::mem::take(&mut channel.awaiting)
+                && let Some(wait) = &mut self.wait
+            {
+                wait.awaited -= 1;
             }
             for (asg, index) in &channel.inputs {
                 self.config.deliver_input(asg, *index, event);
@@ -318,6 +357,7 @@ pub(crate) mod recording {
 
     pub(crate) struct Recording {
         watched: parking_lot::Mutex<Vec<String>>,
+        reports: parking_lot::Mutex<Vec<Vec<(String, bool)>>>,
         live: Arc<watch::Sender<Vec<String>>>,
         sinks: parking_lot::Mutex<HashMap<String, InpSink>>,
     }
@@ -326,6 +366,7 @@ pub(crate) mod recording {
         pub(crate) fn new() -> Arc<Self> {
             Arc::new(Self {
                 watched: Default::default(),
+                reports: Default::default(),
                 live: Arc::new(watch::channel(Vec::new()).0),
                 sinks: Default::default(),
             })
@@ -347,6 +388,11 @@ pub(crate) mod recording {
             .await
             .unwrap_or_else(|_| panic!("live subscriptions never became {names:?}"))
             .expect("the recording client is alive");
+        }
+
+        /// Every [`InpClient::first_readings`] report, in order.
+        pub(crate) fn reports(&self) -> Vec<Vec<(String, bool)>> {
+            self.reports.lock().clone()
         }
 
         pub(crate) fn sink(&self, name: &str) -> InpSink {
@@ -376,6 +422,11 @@ pub(crate) mod recording {
                 name: name.to_owned(),
                 live: self.live.clone(),
             }))
+        }
+
+        fn first_readings(&self, inputs: &[(&str, bool)]) {
+            let report = inputs.iter().map(|(n, c)| ((*n).to_owned(), *c)).collect();
+            self.reports.lock().push(report);
         }
     }
 }
@@ -475,6 +526,39 @@ mod tests {
             bad_at_commit.get(),
             Some(0),
             "both readings were in at commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_first_readings_report_gives_each_input_s_channel_state() {
+        let cfg = parse_acf(
+            r#"ASG(H) { INPA(z) RULE(1,READ) }
+               ASG(G) { INPA(x) INPB(y) INPC(x) RULE(1,READ) }"#,
+        )
+        .unwrap();
+        let publisher = PolicyPublisher::new(Some(Arc::new(cfg)));
+        let client = Recording::new();
+        watcher(publisher.subscribe(), client.clone());
+        client.live_until(&["x", "y", "z"]).await;
+        client.sink("x").post(reading(1.0, AlarmSeverity::Invalid));
+        client.sink("y").post(InpEvent::Disconnected);
+        client.sink("z").post(reading(1.0, AlarmSeverity::NoAlarm));
+        within("the first readings", publisher.served()).await;
+        let report = |pairs: &[(&str, bool)]| {
+            pairs
+                .iter()
+                .map(|(n, c)| ((*n).to_owned(), *c))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            client.reports(),
+            [report(&[
+                ("x", true),
+                ("y", false),
+                ("x", true),
+                ("z", true)
+            ])],
+            "one report, ASGs by name, inputs in file order"
         );
     }
 

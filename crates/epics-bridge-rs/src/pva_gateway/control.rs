@@ -694,6 +694,7 @@ impl ChannelSource for ControlSource {
 mod tests {
     use super::*;
     use crate::pva_gateway::channel_cache::{ChannelCache, DEFAULT_CLEANUP_INTERVAL};
+    #[cfg(tokio_backend)]
     use epics_base_rs::server::access_security::AccessLevel;
     use epics_pva_rs::client::PvaClient;
     use epics_pva_rs::server_native::source::OpErrorKind;
@@ -1130,6 +1131,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[cfg(tokio_backend)]
     fn empty_request() -> (FieldDesc, PvField) {
         (
             FieldDesc::Structure {
@@ -1140,6 +1142,7 @@ mod tests {
         )
     }
 
+    #[cfg(tokio_backend)]
     async fn proxied_level(src: &GatewayChannelSource, pv: &str) -> AccessLevel {
         src.access()
             .check(pv, "localhost", "ops", "ca", "")

@@ -14,15 +14,17 @@
 // seam; 739 run, 739 passed on this tree). The default exec-backend gate omits
 // `pva-gateway`, so re-run that combo when touching this module.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
-use tokio::sync::RwLock;
 use tokio::sync::mpsc;
 
 use epics_base_rs::runtime::task::{Period, Reactor};
@@ -42,6 +44,7 @@ use epics_pva_rs::server_native::source::{
 use super::channel_cache::{
     CacheStatus, ChannelCache, DEFAULT_CLEANUP_INTERVAL, DEFAULT_MAX_ENTRIES,
 };
+use crate::pvlist::{PolicyHost, PvList, PvListMatch};
 
 /// An upstream GET as the downstream framing
 /// contract sees it: the value plus the leaves the UPSTREAM marked.
@@ -163,21 +166,20 @@ fn value_overrun_paths(value: &PvField) -> Vec<String> {
     }
 }
 
-/// PV-name → ASG-name resolver. Returns the ASG that the gateway
-/// should consult for the given downstream channel. Default impl
-/// (see `default_asg_resolver`) returns `"DEFAULT"` for every name —
-/// matching the legacy behaviour. Sites that want
-/// per-PV granularity (e.g. `set:.*` → `OPERATOR`, `dev:.*` → `DEV`)
-/// install a custom resolver via [`GatewayChannelSource::set_asg_resolver`].
-///
-/// MUST be cheap: this is called on every ACL check, which is on the
-/// hot path of every GET / PUT / MONITOR. Avoid regex recompilation
-/// or hashmap allocation per call — capture pre-built tables in the
-/// closure.
-pub type AsgResolver = Arc<dyn Fn(&[u8]) -> String + Send + Sync>;
-
-fn default_asg_resolver() -> AsgResolver {
-    Arc::new(|_pv| "DEFAULT".to_string())
+/// The ASG and ASL the gateway's ACF check uses for `name`. With no pvlist,
+/// and for a name the pvlist refuses, that is ca-gateway's implicit
+/// `.* ALLOW`: the `DEFAULT` group at [`PvListMatch::effective_asl`]'s level.
+fn asg_asl(pvlist: Option<&PvList>, name: &[u8]) -> (String, u8) {
+    let m = pvlist
+        .and_then(|list| list.match_name(name))
+        .unwrap_or_else(|| PvListMatch {
+            resolved_name: name.into(),
+            asg: None,
+            asl: None,
+            is_alias: false,
+        });
+    let asl = m.effective_asl().clamp(0, u8::MAX.into()) as u8;
+    (m.asg.unwrap_or_else(|| "DEFAULT".to_string()), asl)
 }
 
 /// identity key for the per-credential upstream `PvaClient`
@@ -349,23 +351,12 @@ pub struct GatewayChannelSource {
     /// behaviour) — pvxs `pva2pva` parity for sites
     /// that delegate all ACL to upstream.
     acf: AcfCell,
-    /// PV→ASG resolver. Defaults to `DEFAULT` for every name; sites
-    /// that want per-PV ASG granularity replace this via
-    /// [`GatewayChannelSource::set_asg_resolver`].
-    ///
-    /// Wrapped in `RwLock` so the resolver can
-    /// be hot-swapped at runtime — the gateway is typically handed
-    /// off to `PvaServer` behind an `Arc` (or its trait-object
-    /// equivalent), so a `&mut self` setter is unreachable after
-    /// installation. Mirrors the `acf` cell's hot-swap pattern.
-    asg_resolver: Arc<RwLock<AsgResolver>>,
-    /// Type-state-enforced access gate. The closure
-    /// captures the `asg_resolver` cell so a hot-swap of the
-    /// resolver via [`GatewayChannelSource::set_asg_resolver`] is visible on the next
-    /// `check`. ASL is fixed at 0 for gateway-side checks — the
-    /// upstream record's ASL is not visible to the gateway and the
-    /// site policy on the gateway is expected to use UAG/HAG
-    /// gating rather than per-record ASL.
+    /// The pvlist (p4p's per-server `pvlist`): which names each peer is
+    /// answered for, the upstream name each forwards to, and the ASG/ASL
+    /// of its ACF check. `None` serves every name unchanged.
+    pvlist: Arc<ArcSwapOption<PvList>>,
+    /// Type-state-enforced access gate over `acf`, resolving ASG/ASL
+    /// through `pvlist` on every check.
     gate: epics_base_rs::server::access_security::AccessGate,
     /// per-`UpstreamIdentityKey` upstream ChannelCache pool.
     /// When a credentialed downstream peer issues a GET/MONITOR, the
@@ -419,8 +410,8 @@ fn upstream_op_error(e: epics_pva_rs::error::PvaError) -> OpError {
 impl GatewayChannelSource {
     pub fn new(cache: Arc<ChannelCache>) -> Self {
         let acf: AcfCell = epics_base_rs::server::access_security::new_acf_cell(None);
-        let asg_resolver = Arc::new(RwLock::new(default_asg_resolver()));
-        let gate = Self::build_gate(acf.clone(), asg_resolver.clone());
+        let pvlist = Arc::new(ArcSwapOption::empty());
+        let gate = Self::build_gate(acf.clone(), Arc::clone(&pvlist));
         Self {
             cache,
             connect_timeout: Duration::from_secs(5),
@@ -432,7 +423,7 @@ impl GatewayChannelSource {
             subscriber_count: Arc::new(AtomicUsize::new(0)),
             upstream_pool: Arc::new(Mutex::new(BoundedPool::new(256))),
             acf,
-            asg_resolver,
+            pvlist,
             gate,
             upstream_caches: Arc::new(Mutex::new(BoundedPool::new(256))),
             channel_invalidator: Arc::new(OnceLock::new()),
@@ -441,40 +432,51 @@ impl GatewayChannelSource {
 
     fn build_gate(
         acf: AcfCell,
-        asg_resolver: Arc<RwLock<AsgResolver>>,
+        pvlist: Arc<ArcSwapOption<PvList>>,
     ) -> epics_base_rs::server::access_security::AccessGate {
         use epics_base_rs::server::access_security::{AccessGate, AsgAslResolver};
         let resolver: AsgAslResolver = Arc::new(move |pv_name| {
-            let asg_resolver = asg_resolver.clone();
-            Box::pin(async move {
-                let g = asg_resolver.read().await;
-                let asg = (g)(&pv_name);
-                (asg, 0u8)
-            })
+            let resolved = asg_asl(pvlist.load().as_deref(), &pv_name);
+            Box::pin(async move { resolved })
         });
         AccessGate::required(acf, resolver)
     }
 
-    /// Install (or hot-swap) the PV→ASG resolver. Mirrors the C IOC's
-    /// per-record `ASG` field: each downstream channel name maps to
-    /// the ASG that gates GET / PUT / MONITOR for that PV. The
-    /// resolver is called on every op so should be O(1) on average
-    /// — typically a pre-built `HashMap` or compiled-regex table.
-    /// Pass `None` to reset to the `DEFAULT`-everywhere default.
-    ///
-    /// Takes `&self` and writes through `RwLock`, so the
-    /// resolver may be replaced after the source has been handed to
-    /// `PvaServer` behind an `Arc`.
-    pub async fn set_asg_resolver(&self, resolver: Option<AsgResolver>) {
-        *self.asg_resolver.write().await = resolver.unwrap_or_else(default_asg_resolver);
-        // bump the gate's ACL generation so monitor tasks
-        // observing this gate detect the policy swap on their next
-        // event and re-check. Without this, gateway monitors after
-        // a resolver hot-swap kept running under the prior ASG
-        // mapping forever (the version compared the same value at
-        // every event because the private counter on
-        // `AccessGate::required()` never moved).
+    /// Install (or hot-swap) the pvlist. Its `DENY FROM` hosts must already
+    /// be resolved ([`PvList::resolve_hosts`]): an unresolved host name
+    /// matches no peer. `None` serves every name unchanged.
+    pub fn set_pvlist(&self, pvlist: Option<Arc<PvList>>) {
+        self.pvlist.store(pvlist);
         self.gate.bump_acl_version();
+    }
+
+    /// The upstream name `name` forwards to, or `None` when the pvlist
+    /// refuses it to `peer`. Paths that carry no peer match host-less, so
+    /// only global `DENY` rules apply there.
+    fn upstream_of<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
+        let pvlist = self.pvlist.load();
+        let Some(list) = pvlist.as_deref() else {
+            return upstream_name(name).map(Cow::Borrowed);
+        };
+        let m = match peer.map(PolicyHost::from_peer) {
+            Some(host) => list.match_name_for_host(name, &host),
+            None => list.match_name(name),
+        }?;
+        upstream_name(&m.resolved_name).map(|n| Cow::Owned(n.to_owned()))
+    }
+
+    fn upstream_of_op<'a>(
+        &self,
+        name: &'a [u8],
+        peer: Option<SocketAddr>,
+    ) -> Result<Cow<'a, str>, OpError> {
+        upstream_name_op(name)?;
+        self.upstream_of(name, peer).ok_or_else(|| {
+            OpError::denied(format!(
+                "PV '{}' is not served by this gateway",
+                String::from_utf8_lossy(name)
+            ))
+        })
     }
 
     /// Install (or hot-swap) the gateway-side ACF policy. None
@@ -482,8 +484,8 @@ impl GatewayChannelSource {
     /// pass-through (upstream IOC remains the sole authority).
     pub async fn set_acf(&self, cfg: Option<AccessSecurityConfig>) {
         self.acf.store(cfg.map(std::sync::Arc::new));
-        // bump the gate's ACL generation — see comment on
-        // `set_asg_resolver`.
+        // Monitors compare this generation on every event and re-check
+        // when it moves; without the bump they keep the old policy.
         self.gate.bump_acl_version();
     }
 
@@ -495,7 +497,7 @@ impl GatewayChannelSource {
     // tasks observing this gate at the pre-swap version forever.
     // Single-owner closure on the ACL-change transition: every
     // policy mutation MUST flow through `set_acf` or
-    // `set_asg_resolver`, both of which bump the gate's version.
+    // `set_pvlist`, both of which bump the gate's version.
     // If a future requirement needs shared-AcfCell semantics across
     // multiple sources, the API will return a wrapper that wires
     // the version-bump into the write path.
@@ -516,18 +518,12 @@ impl GatewayChannelSource {
         match self.acf.load_full() {
             None => AccessLevel::ReadWrite,
             Some(cfg) => {
-                // read-lock the resolver cell; the closure
-                // runs while the read lock is held so the swap is
-                // serialized vs. in-flight evaluations. The closure
-                // itself should be O(1) — comment on `AsgResolver`
-                // documents this.
-                let resolver = self.asg_resolver.read().await;
-                let asg = (resolver)(pv.as_bytes());
+                let (asg, asl) = asg_asl(self.pvlist.load().as_deref(), pv.as_bytes());
                 cfg.check_access_method(
                     &asg,
                     &ctx.creds.host,
                     &ctx.creds.account,
-                    0,
+                    asl,
                     &ctx.creds.method,
                     "",
                 )
@@ -1089,7 +1085,7 @@ impl ChannelSource for GatewayChannelSource {
     }
 
     async fn has_pv(&self, name: &[u8]) -> bool {
-        let Some(name) = upstream_name(name) else {
+        let Some(name) = self.upstream_of(name, None) else {
             return false;
         };
         // Admit a channel on upstream CONNECTION, not on a first MONITOR
@@ -1110,13 +1106,25 @@ impl ChannelSource for GatewayChannelSource {
         // `channelFind` (`chancache.cpp:166-199`) instead of leaving an
         // untracked connection.
         self.cache
-            .admit_connection(name, self.connect_timeout)
+            .admit_connection(&name, self.connect_timeout)
+            .await
+            .is_ok()
+    }
+
+    /// The SEARCH half of `has_pv`, matched against the requester so a
+    /// pvlist `DENY FROM` withholds the reply (p4p `GWHandler::testChannel`).
+    async fn searchable_from(&self, name: &[u8], requester: SocketAddr) -> bool {
+        let Some(name) = self.upstream_of(name, Some(requester)) else {
+            return false;
+        };
+        self.cache
+            .admit_connection(&name, self.connect_timeout)
             .await
             .is_ok()
     }
 
     async fn get_introspection(&self, name: &[u8]) -> Option<FieldDesc> {
-        let name = upstream_name(name)?;
+        let name = self.upstream_of(name, None)?;
         // Forward a real upstream GET_FIELD rather than reading the monitor
         // cache descriptor. pva2pva forwards introspection through the
         // connected channel independently of monitor setup
@@ -1125,7 +1133,7 @@ impl ChannelSource for GatewayChannelSource {
         // waits on a first monitor event (see `has_pv`).
         epics_base_rs::runtime::task::timeout(
             self.connect_timeout,
-            self.cache.client().pvinfo(name),
+            self.cache.client().pvinfo(&name),
         )
         .await
         .ok()?
@@ -1149,13 +1157,32 @@ impl ChannelSource for GatewayChannelSource {
     /// reachable by the all-layers `:drop`/`:flush` — the same accounting
     /// `has_pv` gets on the shared cache.
     async fn has_pv_checked(&self, name: &[u8], ctx: ChannelContext) -> bool {
-        let Some(name) = upstream_name(name) else {
+        let Some(name) = self.upstream_of(name, Some(ctx.peer)) else {
             return false;
         };
         self.upstream_cache_for(&ctx)
-            .admit_connection(name, self.connect_timeout)
+            .admit_connection(&name, self.connect_timeout)
             .await
             .is_ok()
+    }
+
+    /// A name the pvlist no longer serves to this peer (after `:reload`)
+    /// fails the per-event ACL re-check, so its monitors end like a revoked
+    /// READ.
+    async fn revalidate_read(&self, pv_name: &[u8], ctx: ChannelContext) -> Option<AccessChecked> {
+        self.upstream_of(pv_name, Some(ctx.peer))?;
+        let checked = self
+            .gate
+            .check_with_roles(
+                pv_name,
+                &ctx.creds.host,
+                &ctx.creds.account,
+                &ctx.creds.roles,
+                &ctx.creds.method,
+                &ctx.creds.authority,
+            )
+            .await;
+        checked.allows_read().then_some(checked)
     }
 
     /// descriptor discovery for a credentialed downstream peer
@@ -1169,10 +1196,10 @@ impl ChannelSource for GatewayChannelSource {
         name: &[u8],
         ctx: ChannelContext,
     ) -> Option<FieldDesc> {
-        let name = upstream_name(name)?;
+        let name = self.upstream_of(name, Some(ctx.peer))?;
         epics_base_rs::runtime::task::timeout(
             self.connect_timeout,
-            self.upstream_client_for(&ctx).pvinfo(name),
+            self.upstream_client_for(&ctx).pvinfo(&name),
         )
         .await
         .ok()?
@@ -1180,7 +1207,7 @@ impl ChannelSource for GatewayChannelSource {
     }
 
     async fn get_value(&self, name: &[u8]) -> Option<PvField> {
-        let name = upstream_name(name)?;
+        let name = self.upstream_of(name, None)?;
         // Forward a real upstream ChannelGet rather than serving the cached
         // monitor snapshot. pva2pva `p2pApp/channel.cpp:109-115` implements
         // GET as `entry->channel->createChannelGet(channelGetRequester,
@@ -1190,7 +1217,7 @@ impl ChannelSource for GatewayChannelSource {
         // any upstream GET-side processing, and forced non-monitorable PVs
         // through the monitor path. `pvget` issues a one-shot GET that reuses
         // the client's connection pool, so no extra upstream search is paid.
-        self.cache.client().pvget(name).await.ok()
+        self.cache.client().pvget(&name).await.ok()
     }
 
     /// Ctx-less PUT (no downstream credentials). BUG 3: this path
@@ -1210,7 +1237,7 @@ impl ChannelSource for GatewayChannelSource {
             );
             return Err(super::error::put_denied());
         }
-        let name = upstream_name_op(name)?;
+        let name = self.upstream_of_op(name, None)?;
         // No monitor-gated preflight. The PUT forwards through the shared
         // client, which connects on demand and surfaces the upstream error
         // itself — exactly as `put_value_checked` does. pva2pva forwards
@@ -1224,7 +1251,7 @@ impl ChannelSource for GatewayChannelSource {
         // string round-trip in the reference implementation.
         self.cache
             .client()
-            .pvput_pv_field(name, &value)
+            .pvput_pv_field(&name, &value)
             .await
             .map_err(upstream_op_error)
     }
@@ -1253,7 +1280,7 @@ impl ChannelSource for GatewayChannelSource {
             return Err(super::error::put_denied());
         }
 
-        let name = upstream_name_op(checked.pv_name())?;
+        let name = self.upstream_of_op(checked.pv_name(), Some(ctx.peer))?;
         // no shared-cache preflight. The earlier
         // `self.cache.lookup(...)` confirmed existence but warmed the
         // *shared* client's pool and opened an upstream monitor under
@@ -1281,16 +1308,16 @@ impl ChannelSource for GatewayChannelSource {
         let result = match ctx.pv_request.as_ref() {
             Some(req) => {
                 client
-                    .pvput_pv_field_with_request_value(name, req, &value)
+                    .pvput_pv_field_with_request_value(&name, req, &value)
                     .await
             }
-            None => client.pvput_pv_field(name, &value).await,
+            None => client.pvput_pv_field(&name, &value).await,
         };
         result.map_err(upstream_op_error)
     }
 
     async fn is_writable(&self, name: &[u8]) -> bool {
-        let Some(name) = upstream_name(name) else {
+        let Some(name) = self.upstream_of(name, None) else {
             return false;
         };
         // Proxy the UPSTREAM channel's connection state, not the local cache.
@@ -1314,7 +1341,7 @@ impl ChannelSource for GatewayChannelSource {
         // `:drop`/`:flush`, so repeated probes reuse the one cached channel
         // rather than opening an untracked connection per call.
         self.cache
-            .admit_connection(name, self.connect_timeout)
+            .admit_connection(&name, self.connect_timeout)
             .await
             .is_ok()
     }
@@ -1330,7 +1357,7 @@ impl ChannelSource for GatewayChannelSource {
         request_desc: FieldDesc,
         request_value: PvField,
     ) -> Result<RpcReply, OpError> {
-        let name = upstream_name_op(name)?;
+        let name = self.upstream_of_op(name, None)?;
         // No monitor-gated preflight (see `put_value`): the RPC forwards
         // through the shared client, which connects on demand and surfaces
         // the upstream error itself.
@@ -1338,7 +1365,7 @@ impl ChannelSource for GatewayChannelSource {
             self.rpc_timeout,
             self.cache
                 .client()
-                .pvrpc(name, &request_desc, &request_value),
+                .pvrpc(&name, &request_desc, &request_value),
         )
         .await;
         match result {
@@ -1377,7 +1404,7 @@ impl ChannelSource for GatewayChannelSource {
             );
             return Err(super::error::rpc_denied());
         }
-        let name = upstream_name_op(checked.pv_name())?;
+        let name = self.upstream_of_op(checked.pv_name(), Some(ctx.peer))?;
         // no shared-cache preflight (see put_value_checked).
         // The RPC runs through the per-credential client, which resolves
         // existence and returns the upstream error itself.
@@ -1396,10 +1423,10 @@ impl ChannelSource for GatewayChannelSource {
                 Some(req) => {
                     let req_desc = req.descriptor();
                     client
-                        .pvrpc_with_request(name, &req_desc, req, &request_desc, &request_value)
+                        .pvrpc_with_request(&name, &req_desc, req, &request_desc, &request_value)
                         .await
                 }
-                None => client.pvrpc(name, &request_desc, &request_value).await,
+                None => client.pvrpc(&name, &request_desc, &request_value).await,
             }
         };
         let result = epics_base_rs::runtime::task::timeout(self.rpc_timeout, call).await;
@@ -1414,21 +1441,21 @@ impl ChannelSource for GatewayChannelSource {
         &self,
         name: &[u8],
     ) -> Option<MonitorStream<epics_pva_rs::server_native::RawMonitorEvent>> {
-        let name = upstream_name(name)?;
+        let name = self.upstream_of(name, None)?;
         // legacy ctx-less path: updates-only, seed discarded (the
         // single-seed server path uses `subscribe_raw_seeded`).
-        self.subscribe_raw_inner(self.cache.clone(), name, None)
+        self.subscribe_raw_inner(self.cache.clone(), &name, None)
             .await
             .map(|(_initial, updates)| MonitorStream::Channel(updates))
     }
 
     async fn subscribe(&self, name: &[u8]) -> Option<MonitorStream<PvField>> {
-        let name = upstream_name(name)?;
+        let name = self.upstream_of(name, None)?;
         // legacy ctx-less path: updates-only, seed discarded (the
         // single-seed server path uses `subscribe_seeded`). The internal
         // stream is `MonitorUpdate`; adapt to bare `PvField` for this
         // legacy signature (boundary dropped — not a wire-dispatch path).
-        self.subscribe_inner(self.cache.clone(), name, None)
+        self.subscribe_inner(self.cache.clone(), &name, None)
             .await
             .map(|(_initial, updates)| monitor_updates_to_values(self.reactor(), updates))
     }
@@ -1456,7 +1483,7 @@ impl ChannelSource for GatewayChannelSource {
         checked: AccessChecked,
         ctx: ChannelContext,
     ) -> Option<SourceRead> {
-        let name = upstream_name(checked.pv_name())?;
+        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
         if !checked.allows_read() {
             return None;
         }
@@ -1464,10 +1491,10 @@ impl ChannelSource for GatewayChannelSource {
         let read = match ctx.pv_request.as_ref() {
             Some(req) => {
                 client
-                    .pvget_pv_field_with_request_value_marked(name, req)
+                    .pvget_pv_field_with_request_value_marked(&name, req)
                     .await
             }
-            None => client.pvget_marked(name).await,
+            None => client.pvget_marked(&name).await,
         };
         read.ok().map(upstream_read)
     }
@@ -1477,7 +1504,7 @@ impl ChannelSource for GatewayChannelSource {
         checked: AccessChecked,
         ctx: ChannelContext,
     ) -> Option<PvField> {
-        let name = upstream_name(checked.pv_name())?;
+        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
         if !checked.allows_read() {
             return None;
         }
@@ -1500,11 +1527,11 @@ impl ChannelSource for GatewayChannelSource {
         let client = self.upstream_client_for(&ctx);
         match ctx.pv_request.as_ref() {
             Some(req) => client
-                .pvget_pv_field_with_request_value(name, req)
+                .pvget_pv_field_with_request_value(&name, req)
                 .await
                 .map(|(_desc, value)| value)
                 .ok(),
-            None => client.pvget(name).await.ok(),
+            None => client.pvget(&name).await.ok(),
         }
     }
 
@@ -1514,13 +1541,17 @@ impl ChannelSource for GatewayChannelSource {
         checked: AccessChecked,
         ctx: ChannelContext,
     ) -> Option<MonitorStream<PvField>> {
-        let name = upstream_name(checked.pv_name())?;
+        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
         if !checked.allows_read() {
             return None;
         }
-        self.subscribe_inner(self.upstream_cache_for(&ctx), name, ctx.pv_request.as_ref())
-            .await
-            .map(|(_initial, updates)| monitor_updates_to_values(self.reactor(), updates))
+        self.subscribe_inner(
+            self.upstream_cache_for(&ctx),
+            &name,
+            ctx.pv_request.as_ref(),
+        )
+        .await
+        .map(|(_initial, updates)| monitor_updates_to_values(self.reactor(), updates))
     }
 
     /// route raw MONITOR through per-credential upstream cache.
@@ -1529,13 +1560,17 @@ impl ChannelSource for GatewayChannelSource {
         checked: AccessChecked,
         ctx: ChannelContext,
     ) -> Option<MonitorStream<epics_pva_rs::server_native::RawMonitorEvent>> {
-        let name = upstream_name(checked.pv_name())?;
+        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
         if !checked.allows_read() {
             return None;
         }
-        self.subscribe_raw_inner(self.upstream_cache_for(&ctx), name, ctx.pv_request.as_ref())
-            .await
-            .map(|(_initial, updates)| MonitorStream::Channel(updates))
+        self.subscribe_raw_inner(
+            self.upstream_cache_for(&ctx),
+            &name,
+            ctx.pv_request.as_ref(),
+        )
+        .await
+        .map(|(_initial, updates)| MonitorStream::Channel(updates))
     }
 
     /// decoded MONITOR with the downstream's event-affecting
@@ -1607,12 +1642,16 @@ impl ChannelSource for GatewayChannelSource {
             epics_pva_rs::server_native::source::MonitorUpdate,
         >,
     > {
-        let name = upstream_name(checked.pv_name())?;
+        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
         if !checked.allows_read() {
             return None;
         }
         let (initial, updates) = self
-            .subscribe_inner(self.upstream_cache_for(&ctx), name, ctx.pv_request.as_ref())
+            .subscribe_inner(
+                self.upstream_cache_for(&ctx),
+                &name,
+                ctx.pv_request.as_ref(),
+            )
             .await?;
         // `subscribe_inner` already yields a `MonitorUpdate` stream that
         // carries the `type_changed` boundary; forward it as the
@@ -1650,12 +1689,16 @@ impl ChannelSource for GatewayChannelSource {
             epics_pva_rs::server_native::RawMonitorEvent,
         >,
     > {
-        let name = upstream_name(checked.pv_name())?;
+        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
         if !checked.allows_read() {
             return None;
         }
         let (initial, updates) = self
-            .subscribe_raw_inner(self.upstream_cache_for(&ctx), name, ctx.pv_request.as_ref())
+            .subscribe_raw_inner(
+                self.upstream_cache_for(&ctx),
+                &name,
+                ctx.pv_request.as_ref(),
+            )
             .await?;
         Some(epics_pva_rs::server_native::source::SubscriptionSeed {
             // Same contract as `subscribe_seeded`: the seed is whole-structure
@@ -1981,12 +2024,15 @@ ASG(DEFAULT) {
         }
     }
 
+    fn pvlist(text: &str) -> Option<Arc<PvList>> {
+        Some(Arc::new(crate::pvlist::parse_pvlist(text).unwrap()))
+    }
+
     /// The gateway no longer hard-codes the ASG name to
-    /// `DEFAULT`. An installed [`AsgResolver`] routes each channel
-    /// through its own ASG, mirroring the per-record `ASG` field
-    /// behaviour of a C IOC.
+    /// `DEFAULT`. The pvlist routes each channel through its own ASG,
+    /// mirroring the per-record `ASG` field behaviour of a C IOC.
     #[tokio::test]
-    async fn acl_level_uses_per_pv_asg_resolver() {
+    async fn acl_level_uses_per_pv_asg_from_the_pvlist() {
         let src = make_source();
         // Two PV namespaces — `set:*` lives under WRITE-restricted
         // OPERATOR; `dev:*` lives under READ-only LOCKED. A peer
@@ -2010,16 +2056,11 @@ ASG(LOCKED) {
         .unwrap();
         src.set_acf(Some(cfg)).await;
 
-        src.set_asg_resolver(Some(Arc::new(|pv: &[u8]| {
-            if pv.starts_with(b"set:") {
-                "OPERATOR".to_string()
-            } else if pv.starts_with(b"dev:") {
-                "LOCKED".to_string()
-            } else {
-                "DEFAULT".to_string()
-            }
-        })))
-        .await;
+        src.set_pvlist(pvlist(
+            ".*      ALLOW\n\
+             set:.*  ALLOW OPERATOR\n\
+             dev:.*  ALLOW LOCKED\n",
+        ));
 
         let guest = make_ctx("anyhost", "guest", "anonymous");
         let admin = make_ctx("anyhost", "admin", "anonymous");
@@ -2045,13 +2086,11 @@ ASG(LOCKED) {
         assert_eq!(src.acl_level("dev:hwid", &guest).await, AccessLevel::Read);
     }
 
-    /// The resolver must be hot-swappable after
-    /// the gateway is wrapped behind an Arc / handed to PvaServer.
-    /// Pre-fix `set_asg_resolver(&mut self)` was unreachable in the
-    /// production path; this confirms the `&self` + RwLock swap
-    /// works and the new policy is observed on subsequent ACL checks.
+    /// The pvlist must be hot-swappable after the gateway is wrapped
+    /// behind an Arc / handed to PvaServer, and the new policy observed
+    /// on subsequent ACL checks.
     #[tokio::test]
-    async fn asg_resolver_swap_takes_effect_on_next_acl_check() {
+    async fn pvlist_swap_takes_effect_on_next_acl_check() {
         let src = make_source();
         let cfg = parse_acf(
             r#"
@@ -2067,18 +2106,109 @@ ASG(LOCKED) {
         .unwrap();
         src.set_acf(Some(cfg)).await;
 
-        // Initial resolver: everything is DEFAULT (RW).
+        // No pvlist: everything is DEFAULT (RW).
         let ctx = make_ctx("h", "anyone", "anonymous");
         assert_eq!(src.acl_level("X", &ctx).await, AccessLevel::ReadWrite);
 
         // Hot-swap: route everything to LOCKED (read-only).
-        src.set_asg_resolver(Some(Arc::new(|_pv| "LOCKED".to_string())))
-            .await;
+        src.set_pvlist(pvlist(".* ALLOW LOCKED"));
         assert_eq!(src.acl_level("X", &ctx).await, AccessLevel::Read);
 
-        // Swap back to default.
-        src.set_asg_resolver(None).await;
+        // Swap back to no pvlist.
+        src.set_pvlist(None);
         assert_eq!(src.acl_level("X", &ctx).await, AccessLevel::ReadWrite);
+    }
+
+    /// A rule applies iff the channel's ASL is at most the rule's level, so
+    /// the pvlist ASL decides between `RULE(0, WRITE)` and `RULE(1, READ)`.
+    /// An omitted ASL, and no pvlist at all, is ca-gateway's level 1: a
+    /// level-0 grant does not apply there.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn pvlist_asl_zero_reaches_level_zero_rules_and_the_default_is_one() {
+        let src = make_source();
+        src.set_acf(Some(
+            parse_acf("ASG(DEFAULT) {\n RULE(1, READ)\n RULE(0, WRITE)\n}\n").unwrap(),
+        ))
+        .await;
+        let ctx = make_ctx("h", "anyone", "anonymous");
+
+        assert_eq!(check(&src, "B:X", &ctx).await.level(), AccessLevel::Read);
+
+        src.set_pvlist(pvlist(".* ALLOW\nA:.* ALLOW DEFAULT 0\n"));
+        assert_eq!(
+            check(&src, "A:X", &ctx).await.level(),
+            AccessLevel::ReadWrite
+        );
+        assert_eq!(check(&src, "B:X", &ctx).await.level(), AccessLevel::Read);
+    }
+
+    /// A name the pvlist refuses is answered for no peer and never reaches
+    /// the upstream: SEARCH, CREATE and the ops all stop at the pvlist.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_pvlist_deny_stops_search_create_and_ops_before_the_upstream() {
+        let src = make_source();
+        src.set_pvlist(pvlist(".* ALLOW\nGW:SECRET.* DENY\n"));
+        let ctx = make_ctx("h", "alice", "ca");
+        let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
+
+        assert!(!src.searchable_from(b"GW:SECRET", peer).await);
+        assert!(!src.has_pv_checked(b"GW:SECRET", ctx.clone()).await);
+        assert!(!src.has_pv(b"GW:SECRET").await);
+        let token = check(&src, "GW:SECRET", &ctx).await;
+        let err = src
+            .put_value_checked(
+                token,
+                PvField::Scalar(epics_pva_rs::pvdata::ScalarValue::Double(1.0)),
+                ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, OpErrorKind::Denied);
+        assert_eq!(src.total_cached_entry_count().await, 0);
+    }
+
+    /// `DENY FROM` refuses only the named host: the refused peer is not
+    /// answered at SEARCH or CREATE, and the host-less ACF check still
+    /// resolves the name's ASG for every other peer.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn deny_from_refuses_only_the_named_peer() {
+        let src = make_source();
+        let mut list = crate::pvlist::parse_pvlist(".* ALLOW\nGW:PV DENY FROM 10.1.2.3\n").unwrap();
+        list.resolve_hosts().await;
+        src.set_pvlist(Some(Arc::new(list)));
+        let denied: SocketAddr = "10.1.2.3:40000".parse().unwrap();
+        let mut ctx = make_ctx("h", "alice", "ca");
+        ctx.peer = denied;
+
+        assert!(!src.searchable_from(b"GW:PV", denied).await);
+        assert!(!src.has_pv_checked(b"GW:PV", ctx).await);
+        assert_eq!(
+            src.upstream_of(b"GW:PV", Some("10.9.9.9:40000".parse().unwrap()))
+                .as_deref(),
+            Some("GW:PV")
+        );
+    }
+
+    /// An ALIAS sends the downstream name upstream under the rule's
+    /// expansion, for every op and every peer.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn alias_maps_the_downstream_name_to_the_upstream_name() {
+        let src = make_source();
+        src.set_pvlist(pvlist(".* ALLOW\nGW:\\(.*\\) ALIAS IOC:\\1\n"));
+        let peer: SocketAddr = "10.9.9.9:40000".parse().unwrap();
+        assert_eq!(
+            src.upstream_of(b"GW:TEMP", Some(peer)).as_deref(),
+            Some("IOC:TEMP")
+        );
+        assert_eq!(
+            src.upstream_of(b"GW:TEMP", None).as_deref(),
+            Some("IOC:TEMP")
+        );
+        assert_eq!(src.upstream_of(b"OTHER", None).as_deref(), Some("OTHER"));
     }
 
     /// RPC must consult the gateway ACF too.

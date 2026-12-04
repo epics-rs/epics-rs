@@ -296,7 +296,7 @@ impl PvaGateway {
 
         // Build the middleware chain over a clone of the proxy source.
         // The retained `source` field stays the *unlayered*
-        // `GatewayChannelSource` so `set_acf` / `set_asg_resolver` /
+        // `GatewayChannelSource` so `set_acf` / `set_pvlist` /
         // `prefetch` keep operating on the live policy holder; the
         // ACL/ReadOnly/Audit layers forward `access()` to it.
         //

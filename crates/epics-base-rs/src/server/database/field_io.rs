@@ -3157,7 +3157,9 @@ impl PvDatabase {
     ) -> CaResult<()> {
         let (field, at) =
             crate::server::record::record_instance::PutAddr::resolve_named(rec, field)?;
-        self.put_record_body(canonical, rec, &field, &at, value, chain)
+        crate::runtime::task::run_blocking(|| {
+            self.put_record_body(canonical, rec, &field, &at, value, chain)
+        })
     }
 
     /// [`Self::put_pv_body`] for a record already resolved — C's `dbPut` on a
@@ -4304,12 +4306,14 @@ impl PvDatabase {
         rec: &RecordCell,
         split: Option<PutSplit>,
     ) -> CaResult<()> {
-        let gate = super::FrameGate::of_held(rec.lock_record());
-        if !db_process_claim(rec, gate.set(), split) {
-            return Ok(());
-        }
-        let mut visited = crate::server::database::ProcStack::new();
-        self.process_record_with_links_already_locked(record_name, &mut visited)
+        crate::runtime::task::run_blocking(|| {
+            let gate = super::FrameGate::of_held(rec.lock_record());
+            if !db_process_claim(rec, gate.set(), split) {
+                return Ok(());
+            }
+            let mut visited = crate::server::database::ProcStack::new();
+            self.process_record_with_links_already_locked(record_name, &mut visited)
+        })
     }
 
     /// C `restartCheck` (dbNotify.c:149-170) plus the restarted
@@ -4581,7 +4585,24 @@ impl PvDatabase {
     /// The gate-held body of the whole CA field-put family — a `fn`, so
     /// nothing in it can suspend while the L1 gate is held. The gate is
     /// `held`'s, taken on the cell the body writes; see `gate_put`.
+    ///
+    /// Record support may block in it, so with [`Self::put_driven_process`]'s
+    /// body and `put_resolved_pv_body` it is where a put enters `run_blocking`.
     fn put_record_field_from_ca_body(
+        &self,
+        held: &GatedRecord,
+        field: &str,
+        value: EpicsValue,
+        notify_request: NotifyRequest,
+        parses: &mut LinkPutParses,
+        tail: &mut PutTail,
+    ) -> Result<crate::server::record::ProcessCompletion, PutRefused> {
+        crate::runtime::task::run_blocking(|| {
+            self.put_field_body_inline(held, field, value, notify_request, parses, tail)
+        })
+    }
+
+    fn put_field_body_inline(
         &self,
         held: &GatedRecord,
         field: &str,

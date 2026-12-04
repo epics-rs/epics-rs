@@ -495,52 +495,48 @@ pub async fn put(
                 )),
             }
         }
-        // Record processing may block (device support, a special waiting on
-        // a connect), as C's runs on the putting thread.
         ChannelTarget::RecordField { record, field } => {
-            crate::runtime::task::run_blocking(|| -> Result<PutStarted, PutRefused> {
-                let at = PutAt::Cell(record);
-                let value = match write {
-                    PvWrite::Value(value) => value,
-                    // `dbPut` dispatches on the request type (`dbAccess.c:1333-1336`)
-                    // and `putAckt`/`putAcks` read the buffer's first element.
-                    PvWrite::AlarmAck(ack, levels) => {
-                        let level = match &levels {
-                            EpicsValue::Short(v) => *v as u16,
-                            EpicsValue::ShortArray(a) => a.first().map_or(0, |v| *v as u16),
-                            _ => 0,
-                        };
-                        return Ok(put_alarm_ack(db, record, field, ack, level)
-                            .map(|()| PutStarted::Started(ProcessCompletion::Sync))?);
-                    }
-                };
-                // A `$` channel puts by its `$` name, which the database
-                // resolves to C's DBR_CHAR address of the field.
-                let dollar;
-                let field: &str = match long_string_mode {
-                    LongStringMode::DollarChar { .. } => {
-                        dollar = format!("{field}$");
-                        &dollar
-                    }
-                    _ => field,
-                };
-                if notify {
-                    db.put_notify_at(at, field, value).map(PutStarted::Started)
-                } else {
-                    // C `write_action` (`rsrv/camessage.c:781-789`)
-                    // routes CA_PROTO_WRITE through `dbPutField` —
-                    // no putNotify is ever built. Parking a wait-set
-                    // whose receiver this fire-and-forget arm drops
-                    // would occupy the record's notify slot until
-                    // any async processing it starts settles (a
-                    // motor's whole motion), failing every
-                    // legitimate WRITE_NOTIFY on the record with
-                    // ECA_PUTCBINPROG in the meantime.
-                    Ok(db
-                        .put_no_notify_at(at, field, value, 0)
-                        .map(|()| PutStarted::Started(ProcessCompletion::Sync))?)
+            let at = PutAt::Cell(record);
+            let value = match write {
+                PvWrite::Value(value) => value,
+                // `dbPut` dispatches on the request type (`dbAccess.c:1333-1336`)
+                // and `putAckt`/`putAcks` read the buffer's first element.
+                PvWrite::AlarmAck(ack, levels) => {
+                    let level = match &levels {
+                        EpicsValue::Short(v) => *v as u16,
+                        EpicsValue::ShortArray(a) => a.first().map_or(0, |v| *v as u16),
+                        _ => 0,
+                    };
+                    return Ok(put_alarm_ack(db, record, field, ack, level)
+                        .map(|()| PutStarted::Started(ProcessCompletion::Sync))?);
                 }
-            })
+            };
+            // A `$` channel puts by its `$` name, which the database
+            // resolves to C's DBR_CHAR address of the field.
+            let dollar;
+            let field: &str = match long_string_mode {
+                LongStringMode::DollarChar { .. } => {
+                    dollar = format!("{field}$");
+                    &dollar
+                }
+                _ => field,
+            };
+            if notify {
+                db.put_notify_at(at, field, value).map(PutStarted::Started)
+            } else {
+                // C `write_action` (`rsrv/camessage.c:781-789`)
+                // routes CA_PROTO_WRITE through `dbPutField` —
+                // no putNotify is ever built. Parking a wait-set
+                // whose receiver this fire-and-forget arm drops
+                // would occupy the record's notify slot until
+                // any async processing it starts settles (a
+                // motor's whole motion), failing every
+                // legitimate WRITE_NOTIFY on the record with
+                // ECA_PUTCBINPROG in the meantime.
+                Ok(db
+                    .put_no_notify_at(at, field, value, 0)
+                    .map(|()| PutStarted::Started(ProcessCompletion::Sync))?)
+            }
         }
     }
 }

@@ -2033,10 +2033,30 @@ fn get_double(result: epics_pva_rs::client::PvGetResult) -> f64 {
 }
 
 /// The pvlist decides what the gateway answers: an allowed name is
-/// forwarded, a `DENY`ed one is refused before any upstream channel opens.
+/// forwarded, a `DENY`ed one is refused before any upstream channel opens,
+/// though the upstream serves both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pvlist_deny_refuses_the_name_and_allow_forwards_it() {
-    let (_us, us_addr, _pv) = spawn_upstream("US:OPEN", 4.5);
+    let source = SharedSource::new();
+    for (name, value) in [("US:OPEN", 4.5), ("US:SECRET", 9.0)] {
+        let pv = SharedPV::new();
+        pv.open(nt_double_desc(), nt_double_value(value)).unwrap();
+        source.add(name, pv);
+    }
+    let (_us, us_addr) = spawn_upstream_source(source);
+    let direct = PvaClient::builder()
+        .server_addr(us_addr)
+        .timeout(FACT_BUDGET)
+        .build();
+    assert_eq!(
+        get_double(
+            direct
+                .pvget_full("US:SECRET")
+                .await
+                .expect("the upstream serves the denied name")
+        ),
+        9.0
+    );
     let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\nUS:SECRET.* DENY\n").await;
     let ds = gw.client_config();
 

@@ -129,6 +129,9 @@ pub mod convert;
 #[cfg(feature = "qsrv-core")]
 pub mod qsrv;
 
+#[cfg(any(feature = "ca-gateway", feature = "pva-gateway"))]
+pub mod acf_inp;
+
 #[cfg(feature = "ca-gateway")]
 pub mod ca_gateway;
 

@@ -12407,11 +12407,11 @@ record(ai, "AE") { field(DTYP, "Async Soft Channel") field(INP, "EQ.DO1") }"#,
             r#"DBF_STRING:         "S2 NMS""#
         );
         assert_eq!(gf("AB.PACT"), ZERO);
+        // SQ.PACT says nothing here: CN turns 1 inside the first cycle, and
+        // the restart re-takes PACT only later, from the low callback band.
         settle("CN.VAL", "DBF_DOUBLE:         1");
-        settle("SQ.PACT", ONE);
         settle("AE.PACT", ZERO);
         assert_eq!(gf("CN.VAL"), "DBF_DOUBLE:         1");
-        assert_eq!(gf("SQ.PACT"), ONE);
         assert_eq!(gf("AS.PACT"), ONE);
         assert_eq!(gf("AS.VAL"), "DBF_DOUBLE:         0");
         assert_eq!(gf("EN.VAL"), "DBF_DOUBLE:         1");

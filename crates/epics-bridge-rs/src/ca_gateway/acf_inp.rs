@@ -43,6 +43,24 @@ impl InpClient for CaInpClient {
             }
         }
     }
+
+    fn first_readings(&self, inputs: &[(&str, bool)]) {
+        report_connections(inputs);
+    }
+}
+
+/// `gateAsCa`'s report at the end of its wait (gateAsCa.cc:196-223).
+fn report_connections(inputs: &[(&str, bool)]) {
+    for (name, _) in inputs.iter().filter(|(_, connected)| !connected) {
+        epics_base_rs::epics_println!("Access security did not connect to {name}");
+    }
+    if !inputs.is_empty() {
+        let connected = inputs.iter().filter(|(_, connected)| *connected).count();
+        epics_base_rs::epics_println!(
+            "Access security connected to {connected} of {} INP PVs",
+            inputs.len()
+        );
+    }
 }
 
 /// `gateAsCa.cc` `eventCB` for one callback: a disconnect or lost read access
@@ -58,5 +76,45 @@ fn inp_event(update: CaResult<Snapshot>) -> Option<InpEvent> {
             tracing::warn!(error = %e, "asCa: eventCallback error");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::io;
+    use std::rc::Rc;
+
+    use epics_base_rs::runtime::stdio::redirect_stdout;
+
+    use super::report_connections;
+
+    #[derive(Clone, Default)]
+    struct Sink(Rc<RefCell<Vec<u8>>>);
+
+    impl io::Write for Sink {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn stdout_of(inputs: &[(&str, bool)]) -> String {
+        let sink = Sink::default();
+        redirect_stdout(sink.clone(), || report_connections(inputs));
+        String::from_utf8(sink.0.take()).unwrap()
+    }
+
+    #[test]
+    fn the_connection_report_prints_gate_as_ca_s_lines() {
+        assert_eq!(
+            stdout_of(&[("AS:a", true), ("AS:b", false), ("AS:a", true)]),
+            "Access security did not connect to AS:b\n\
+             Access security connected to 2 of 3 INP PVs\n"
+        );
+        assert_eq!(stdout_of(&[]), "", "no INP, no report");
     }
 }

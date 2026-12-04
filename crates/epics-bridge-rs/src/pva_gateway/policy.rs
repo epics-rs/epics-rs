@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use epics_base_rs::server::access_security::{AccessSecurityConfig, parse_acf};
 
+use super::channel_cache::ChannelCache;
 use super::error::{GwError, GwResult};
 use super::source::GatewayChannelSource;
+use crate::acf_inp::InpClient;
 use crate::pvlist::{PvList, parse_pvlist};
 
 /// The files a gateway's policy is read from; `<prefix>:reload` re-reads them.
@@ -56,12 +58,31 @@ impl GatewayPolicy {
         &self.files
     }
 
-    pub fn install(&self, source: &GatewayChannelSource) {
-        if let Some(acf) = &self.acf {
-            source.store_acf(Some(Arc::clone(acf)));
-        }
-        if let Some(pvlist) = &self.pvlist {
-            source.set_pvlist(Some(Arc::clone(pvlist)));
+    /// A source enforcing this policy from its first operation, the ACF's
+    /// `INP*` inputs read through `inputs`.
+    pub fn source(
+        &self,
+        cache: Arc<ChannelCache>,
+        inputs: Option<Arc<dyn InpClient>>,
+    ) -> GatewayChannelSource {
+        GatewayChannelSource::enforcing(cache, self.acf.clone(), self.pvlist.clone(), inputs)
+    }
+
+    /// Replace the present parts on `source`. A new ACF reaches its gate,
+    /// together with the new pvlist, only once its `INP*` inputs hold their
+    /// first readings.
+    pub async fn install(&self, source: &GatewayChannelSource) {
+        match &self.acf {
+            Some(acf) => {
+                source
+                    .store_policy(Some(Arc::clone(acf)), self.pvlist.clone())
+                    .await
+            }
+            None => {
+                if let Some(pvlist) = &self.pvlist {
+                    source.set_pvlist(Some(Arc::clone(pvlist)));
+                }
+            }
         }
     }
 }

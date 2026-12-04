@@ -404,11 +404,7 @@ impl MultiTenantPvaGatewayBuilder {
             for (i, (label, cache)) in sources.iter().enumerate() {
                 let mut src = match gw_sources.first() {
                     Some(first) => GatewayChannelSource::new(cache.clone()).share_policy(first),
-                    None => {
-                        let src = GatewayChannelSource::new(cache.clone());
-                        ds.policy.install(&src);
-                        src
-                    }
+                    None => ds.policy.source(cache.clone(), ds.inp_client.clone()),
                 };
                 src.connect_timeout = self.connect_timeout;
                 src.max_subscribers = self.max_subscribers;
@@ -428,9 +424,6 @@ impl MultiTenantPvaGatewayBuilder {
                         ds.label
                     ))
                 })?;
-            }
-            if let (Some(client), Some(first)) = (ds.inp_client.clone(), gw_sources.first()) {
-                first.spawn_inp_watcher(client);
             }
             if let Some(prefix) = ds.control_prefix.as_ref() {
                 if !prefix.is_empty() {

@@ -432,7 +432,7 @@ impl ControlSource {
             // Hot-swap the policy on EVERY upstream tenant of this
             // downstream, not just the first.
             for src in &self.gateway_sources {
-                policy.install(src);
+                policy.install(src).await;
             }
             let files = policy.files();
             let shown = |p: &Option<PathBuf>| {
@@ -701,9 +701,12 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     fn make_source() -> GatewayChannelSource {
+        GatewayChannelSource::new(make_cache())
+    }
+
+    fn make_cache() -> Arc<ChannelCache> {
         let client = Arc::new(PvaClient::builder().build());
-        let cache = ChannelCache::new(crate::test_reactor(), client, DEFAULT_CLEANUP_INTERVAL);
-        GatewayChannelSource::new(cache)
+        ChannelCache::new(crate::test_reactor(), client, DEFAULT_CLEANUP_INTERVAL)
     }
 
     /// Control ACF granting WRITE to everyone (the old allow-all
@@ -1172,7 +1175,8 @@ mod tests {
         GatewayPolicy::load(files.clone())
             .await
             .unwrap()
-            .install(&gw);
+            .install(&gw)
+            .await;
         let ctrl = ControlSource::new("gw", gw.clone())
             .with_control_acf(allow_all_acf())
             .with_policy_files(&files, None);
@@ -1215,11 +1219,14 @@ mod tests {
 
     /// `:reload` hands the new ACF load to the `INP*` watcher, which drops
     /// the old load's subscriptions and subscribes the new load's, an
-    /// unchanged name included (C `gateAs::reInitialize`).
+    /// unchanged name included (C `gateAs::reInitialize`); the reply waits
+    /// for the new inputs' first readings.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn reload_rpc_with_a_different_inp_set_rebuilds_the_subscriptions() {
         use crate::acf_inp::recording::Recording;
+        use epics_base_rs::server::access_security::{InpEvent, InpReading};
+        use epics_base_rs::server::record::AlarmSeverity;
         let dir = tempfile::tempdir().unwrap();
         let acf = dir.path().join("gw.acf");
         std::fs::write(&acf, "ASG(DEFAULT) { INPA(x) INPB(y) RULE(1,READ) }").unwrap();
@@ -1227,13 +1234,11 @@ mod tests {
             access: Some(acf.clone()),
             pvlist: None,
         };
-        let gw = make_source();
-        GatewayPolicy::load(files.clone())
+        let client = Recording::new();
+        let gw = GatewayPolicy::load(files.clone())
             .await
             .unwrap()
-            .install(&gw);
-        let client = Recording::new();
-        gw.spawn_inp_watcher(client.clone());
+            .source(make_cache(), Some(client.clone()));
         client.live_until(&["x", "y"]).await;
 
         std::fs::write(&acf, "ASG(DEFAULT) { INPA(x) INPB(z) RULE(1,READ) }").unwrap();
@@ -1241,10 +1246,20 @@ mod tests {
             .with_control_acf(allow_all_acf())
             .with_policy_files(&files, None);
         let (desc, req) = empty_request();
-        ctrl.rpc_checked(checked("gw:reload").await, desc, req, ctx("ops", "ca"))
-            .await
-            .expect("reload of a valid ACF must succeed");
-        client.live_until(&["x", "z"]).await;
+        let first_readings = async {
+            client.live_until(&["x", "z"]).await;
+            for name in ["x", "z"] {
+                client.sink(name).post(InpEvent::Reading(InpReading {
+                    value: 1.0,
+                    severity: AlarmSeverity::NoAlarm,
+                }));
+            }
+        };
+        let (reloaded, ()) = tokio::join!(
+            ctrl.rpc_checked(checked("gw:reload").await, desc, req, ctx("ops", "ca")),
+            first_readings
+        );
+        reloaded.expect("reload of a valid ACF must succeed");
         assert_eq!(client.watched(), ["x", "y", "x", "z"]);
     }
 

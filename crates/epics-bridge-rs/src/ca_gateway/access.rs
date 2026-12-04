@@ -35,12 +35,13 @@
 //! putlog with outcome=DENIED.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwap;
+use epics_base_rs::runtime::task::{Reactor, TaskHandle};
 use epics_base_rs::server::access_security::{AccessLevel, AccessSecurityConfig, parse_acf};
-use tokio::sync::watch;
 
+use crate::acf_inp::{InpClient, PolicyPublisher, spawn_inp_watcher};
 use crate::error::{BridgeError, BridgeResult};
 
 /// The gateway's access policy. Modelled as one sum type so the
@@ -253,19 +254,20 @@ impl Default for AccessConfig {
 }
 
 /// The gateway's live access policy: what every hook and report reads, and
-/// the feed its `INP*` watcher serves. Both change in [`Self::store`] alone,
-/// so no reload can leave the watcher serving a policy the hooks dropped.
+/// what its `INP*` watcher serves.
 pub struct AccessSlot {
     current: ArcSwap<AccessConfig>,
-    feed: watch::Sender<Option<Arc<AccessSecurityConfig>>>,
+    publisher: PolicyPublisher,
+    /// Set by [`Self::serve_inputs`].
+    changed: OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl AccessSlot {
     pub fn new(config: AccessConfig) -> Self {
-        let feed = watch::Sender::new(config.policy().cloned());
         Self {
+            publisher: PolicyPublisher::new(config.policy().cloned()),
             current: ArcSwap::from_pointee(config),
-            feed,
+            changed: OnceLock::new(),
         }
     }
 
@@ -277,18 +279,51 @@ impl AccessSlot {
         self.current.load_full()
     }
 
-    pub fn store(&self, config: AccessConfig) {
-        // Under the feed's lock, so two stores reach the hooks and the
-        // watcher in one order.
-        self.feed.send_modify(|policy| {
-            *policy = config.policy().cloned();
-            self.current.store(Arc::new(config));
-        });
+    /// Replace the policy. The hooks keep the one it replaces until the new
+    /// one's `INP*` inputs hold their first readings, as C serves no client
+    /// between `gateAs::reInitialize`'s `gateAsCaClear` and the end of its
+    /// `gateAsCa`; then `changed` runs.
+    pub async fn store(&self, config: AccessConfig) {
+        let policy = config.policy().cloned();
+        let config = Arc::new(config);
+        if self
+            .publisher
+            .publish(policy, || self.current.store(config))
+            .await
+            && let Some(changed) = self.changed.get()
+        {
+            changed();
+        }
     }
 
-    /// What an `INP*` watcher serves; it ends when this slot drops.
-    pub fn policy_feed(&self) -> crate::acf_inp::PolicyFeed {
-        self.feed.subscribe()
+    /// Wait until the current policy's `INP*` inputs hold their first
+    /// readings; see [`PolicyPublisher::served`].
+    pub async fn served(&self) {
+        self.publisher.served().await;
+    }
+
+    /// Serve the policy's `INP*` inputs through `client` until this slot
+    /// drops. `changed` runs whenever rights computed from the slot may have
+    /// changed.
+    ///
+    /// # Panics
+    ///
+    /// If the slot is already served: a second watcher would subscribe every
+    /// input again.
+    pub fn serve_inputs(
+        &self,
+        reactor: &Reactor,
+        client: Arc<dyn InpClient>,
+        changed: impl Fn() + Send + Sync + 'static,
+    ) -> TaskHandle<()> {
+        let changed: Arc<dyn Fn() + Send + Sync> = Arc::new(changed);
+        assert!(
+            self.changed.set(changed.clone()).is_ok(),
+            "one INP watcher serves an AccessSlot"
+        );
+        spawn_inp_watcher(reactor, self.publisher.subscribe(), client, move || {
+            changed()
+        })
     }
 }
 

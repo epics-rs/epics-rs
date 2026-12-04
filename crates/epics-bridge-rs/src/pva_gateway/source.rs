@@ -25,9 +25,9 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 
-use epics_base_rs::runtime::task::{Period, Reactor, TaskHandle};
+use epics_base_rs::runtime::task::{Period, Reactor};
 use epics_base_rs::server::access_security::AccessSecurityConfig;
 // `AccessLevel` is referenced only by the `#[cfg(test)]` `acl_level`
 // introspection helper, so the import is gated to match.
@@ -44,7 +44,7 @@ use epics_pva_rs::server_native::source::{
 use super::channel_cache::{
     CacheStatus, ChannelCache, DEFAULT_CLEANUP_INTERVAL, DEFAULT_MAX_ENTRIES,
 };
-use crate::acf_inp::InpClient;
+use crate::acf_inp::{InpClient, PolicyPublisher};
 use crate::putlog::PutLog;
 use crate::pvlist::{PolicyHost, PvList, PvListMatch};
 
@@ -414,20 +414,36 @@ struct SourcePolicy {
     /// Type-state-enforced access gate over `acf`, resolving ASG/ASL
     /// through `pvlist` on every check.
     gate: epics_base_rs::server::access_security::AccessGate,
-    /// The ACF the `INP*` watcher serves: always the one `acf` holds.
-    feed: watch::Sender<Option<Arc<AccessSecurityConfig>>>,
+    /// Every ACF reaches the `INP*` watcher here before `acf` takes it.
+    publisher: PolicyPublisher,
 }
 
 impl SourcePolicy {
-    fn new() -> Self {
-        let acf: AcfCell = epics_base_rs::server::access_security::new_acf_cell(None);
-        let pvlist = Arc::new(ArcSwapOption::empty());
-        let gate = Self::build_gate(acf.clone(), Arc::clone(&pvlist));
+    /// With `inputs`, the policy's one `INP*` watcher reads them through
+    /// it until the policy drops; without, every input stays bad. Each
+    /// update re-evaluates access for live monitors and the next operation.
+    fn new(
+        reactor: &Reactor,
+        acf: Option<Arc<AccessSecurityConfig>>,
+        pvlist: Option<Arc<PvList>>,
+        inputs: Option<Arc<dyn InpClient>>,
+    ) -> Self {
+        let cell: AcfCell = epics_base_rs::server::access_security::new_acf_cell(None);
+        cell.store(acf.clone());
+        let pvlist = Arc::new(ArcSwapOption::new(pvlist));
+        let gate = Self::build_gate(cell.clone(), Arc::clone(&pvlist));
+        let publisher = PolicyPublisher::new(acf);
+        if let Some(client) = inputs {
+            let gate = gate.clone();
+            crate::acf_inp::spawn_inp_watcher(reactor, publisher.subscribe(), client, move || {
+                gate.bump_acl_version()
+            });
+        }
         Self {
-            acf,
+            acf: cell,
             pvlist,
             gate,
-            feed: watch::Sender::new(None),
+            publisher,
         }
     }
 
@@ -443,16 +459,26 @@ impl SourcePolicy {
         AccessGate::required(acf, resolver)
     }
 
-    fn store_acf(&self, cfg: Option<Arc<AccessSecurityConfig>>) {
-        // Under the feed's lock, so the gate and the watcher see two stores
-        // in one order.
-        self.feed.send_modify(|served| {
-            served.clone_from(&cfg);
-            self.acf.store(cfg);
-        });
-        // Monitors compare this generation on every event and re-check
-        // when it moves; without the bump they keep the old policy.
-        self.gate.bump_acl_version();
+    /// Hand `acf`, with `pvlist` when given, to the gate once `acf`'s
+    /// `INP*` inputs hold their first readings or 4 s pass. Until then the
+    /// gate keeps the pair it has, as C serves the old groups until
+    /// `gateAsCa` ends, so no CALC rule reads a not-yet-connected input. A
+    /// later store supersedes one still waiting.
+    async fn store(&self, acf: Option<Arc<AccessSecurityConfig>>, pvlist: Option<Arc<PvList>>) {
+        let committed = self
+            .publisher
+            .publish(acf.clone(), || {
+                self.acf.store(acf);
+                if let Some(pvlist) = pvlist {
+                    self.pvlist.store(Some(pvlist));
+                }
+            })
+            .await;
+        if committed {
+            // Monitors compare this generation on every event and re-check
+            // when it moves; without the bump they keep the old policy.
+            self.gate.bump_acl_version();
+        }
     }
 
     fn set_pvlist(&self, pvlist: Option<Arc<PvList>>) {
@@ -463,6 +489,18 @@ impl SourcePolicy {
 
 impl GatewayChannelSource {
     pub fn new(cache: Arc<ChannelCache>) -> Self {
+        Self::enforcing(cache, None, None, None)
+    }
+
+    /// A source enforcing `acf` and `pvlist` from its first operation, its
+    /// `INP*` inputs read through `inputs`.
+    pub(super) fn enforcing(
+        cache: Arc<ChannelCache>,
+        acf: Option<Arc<AccessSecurityConfig>>,
+        pvlist: Option<Arc<PvList>>,
+        inputs: Option<Arc<dyn InpClient>>,
+    ) -> Self {
+        let policy = Arc::new(SourcePolicy::new(cache.reactor(), acf, pvlist, inputs));
         Self {
             cache,
             connect_timeout: Duration::from_secs(5),
@@ -474,31 +512,17 @@ impl GatewayChannelSource {
             putlog: None,
             subscriber_count: Arc::new(AtomicUsize::new(0)),
             upstream_pool: Arc::new(Mutex::new(BoundedPool::new(256))),
-            policy: Arc::new(SourcePolicy::new()),
+            policy,
             upstream_caches: Arc::new(Mutex::new(BoundedPool::new(256))),
             channel_invalidator: Arc::new(OnceLock::new()),
         }
     }
 
     /// Enforce `other`'s policy from now on: its ACF, pvlist, gate and
-    /// `INP*` feed, for a source serving the same downstream.
+    /// `INP*` watcher, for a source serving the same downstream.
     pub fn share_policy(mut self, other: &GatewayChannelSource) -> Self {
         self.policy = Arc::clone(&other.policy);
         self
-    }
-
-    /// Serve the ACF's `INP*` inputs through `client` until the policy
-    /// drops with its last source. A new ACF load resubscribes them, and
-    /// each input update re-evaluates access for live monitors and the next
-    /// operation.
-    pub fn spawn_inp_watcher(&self, client: Arc<dyn InpClient>) -> TaskHandle<()> {
-        let gate = self.policy.gate.clone();
-        crate::acf_inp::spawn_inp_watcher(
-            self.reactor(),
-            self.policy.feed.subscribe(),
-            client,
-            move || gate.bump_acl_version(),
-        )
     }
 
     /// Install (or hot-swap) the pvlist. Its `DENY FROM` hosts must already
@@ -540,18 +564,25 @@ impl GatewayChannelSource {
     /// Install (or hot-swap) the gateway-side ACF policy. None
     /// disables gateway-level enforcement and falls back to
     /// pass-through (upstream IOC remains the sole authority).
+    /// The gate keeps the ACF it has until the new one's `INP*` inputs
+    /// hold their first readings; see `SourcePolicy::store`.
     pub async fn set_acf(&self, cfg: Option<AccessSecurityConfig>) {
-        self.store_acf(cfg.map(Arc::new));
+        self.policy.store(cfg.map(Arc::new), None).await;
     }
 
-    pub(super) fn store_acf(&self, cfg: Option<Arc<AccessSecurityConfig>>) {
-        self.policy.store_acf(cfg);
+    /// [`Self::set_acf`], swapping in `pvlist`, when given, with the ACF.
+    pub(super) async fn store_policy(
+        &self,
+        acf: Option<Arc<AccessSecurityConfig>>,
+        pvlist: Option<Arc<PvList>>,
+    ) {
+        self.policy.store(acf, pvlist).await;
     }
 
     // No accessor hands out the `AcfCell`: a direct cell write would skip
-    // `gate.bump_acl_version()` and the INP feed, leaving monitors on the
-    // old policy and the watcher serving inputs the gate no longer reads.
-    // Every policy mutation flows through `SourcePolicy::store_acf` or
+    // `gate.bump_acl_version()` and the INP publisher, leaving monitors on
+    // the old policy and the watcher serving inputs the gate no longer
+    // reads. Every policy mutation flows through `SourcePolicy::store` or
     // `SourcePolicy::set_pvlist`.
 
     /// Test-only ACL introspection: evaluate the gateway-side ACL
@@ -1857,13 +1888,16 @@ mod tests {
     }
 
     fn make_source() -> GatewayChannelSource {
+        GatewayChannelSource::new(make_cache())
+    }
+
+    fn make_cache() -> Arc<ChannelCache> {
         let client = Arc::new(PvaClient::builder().build());
-        let cache = ChannelCache::new(
+        ChannelCache::new(
             crate::test_reactor(),
             client,
             Period::new(Duration::from_secs(60)).unwrap(),
-        );
-        GatewayChannelSource::new(cache)
+        )
     }
 
     /// Mint an [`AccessChecked`] token for `(pv, ctx)` through the
@@ -2215,17 +2249,18 @@ ASG(LOCKED) {
         use epics_base_rs::server::access_security::{InpEvent, InpReading};
         use epics_base_rs::server::record::AlarmSeverity;
 
-        let src = make_source();
-        src.set_acf(Some(
-            parse_acf(
-                "ASG(DEFAULT) {\n INPA(gw:enable)\n RULE(1, READ)\n \
-                 RULE(1, WRITE) { CALC(\"A=1\") }\n}\n",
-            )
-            .unwrap(),
-        ))
-        .await;
+        let acf = parse_acf(
+            "ASG(DEFAULT) {\n INPA(gw:enable)\n RULE(1, READ)\n \
+             RULE(1, WRITE) { CALC(\"A=1\") }\n}\n",
+        )
+        .unwrap();
         let client = Recording::new();
-        src.spawn_inp_watcher(client.clone());
+        let src = GatewayChannelSource::enforcing(
+            make_cache(),
+            Some(Arc::new(acf)),
+            None,
+            Some(client.clone()),
+        );
         client.live_until(&["gw:enable"]).await;
         let ctx = make_ctx("h", "alice", "ca");
         assert!(

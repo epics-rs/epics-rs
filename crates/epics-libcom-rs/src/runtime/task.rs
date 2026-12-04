@@ -5605,15 +5605,27 @@ mod tests {
     /// millisecond: a 0.93 ms wait on the wheel alone lasted 2.0 ms, where C's
     /// `epicsEventWaitWithTimeout` waits on the OS clock. Both holders of the
     /// wheel, the one-shot `sleep` and the re-armable `Sleep`, and a wait the
-    /// wheel paces first, each within 0.5 ms of [`condvar_lateness`], which
-    /// C's hand-off pays too.
+    /// wheel paces first, each nearer [`condvar_lateness`], which C's
+    /// hand-off pays too, than the wheel alone for the same wait. Not within
+    /// a fixed margin of the condvar: waking tokio's parked thread costs more
+    /// than waking a condvar waiter, 0.19 ms more on one Linux host and
+    /// 0.5 ms through Windows' IOCP, where the wheel alone ends on the
+    /// 15.6 ms tick.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn a_runtime_thread_s_wait_wakes_at_its_deadline() {
         let short = Duration::from_micros(930);
         let floor = condvar_lateness(21, short);
-        // Long enough for the wheel to pace it first.
-        let long = HANDOFF_LEAD + Duration::from_micros(3300);
+        // Long enough for the wheel to pace it first, and, where the lead is
+        // whole ms, as far into its last millisecond as `short`, which the
+        // wheel's rounding makes the latest.
+        let long = HANDOFF_LEAD + Duration::from_millis(3) + short;
+        let wheel_alone = async |n, period| {
+            // not-a-wait: how late the wheel alone wakes is the measure.
+            median_lateness(n, period, async || tokio::time::sleep(period).await).await
+        };
+        let wheel_short = wheel_alone(21, short).await;
+        let wheel_long = wheel_alone(11, long).await;
         let mut rearmed = Sleep::until(Instant::now());
         let one_shot = median_lateness(21, short, async || sleep(short).await).await;
         let re_armed = median_lateness(21, short, async || {
@@ -5622,14 +5634,14 @@ mod tests {
         })
         .await;
         let paced = median_lateness(11, long, async || sleep(long).await).await;
-        for (what, late) in [
-            ("sleep", one_shot),
-            ("Sleep", re_armed),
-            ("long sleep", paced),
+        for (what, late, wheel) in [
+            ("sleep", one_shot, wheel_short),
+            ("Sleep", re_armed, wheel_short),
+            ("long sleep", paced, wheel_long),
         ] {
             assert!(
-                late < floor + Duration::from_micros(500),
-                "{what}: median {late:?} late, a condvar waiter {floor:?}"
+                late < (floor + wheel) / 2,
+                "{what}: median {late:?} late, a condvar waiter {floor:?}, the wheel {wheel:?}"
             );
         }
     }

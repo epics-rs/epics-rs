@@ -75,9 +75,22 @@ fn nt_double_value(v: f64) -> PvField {
 }
 
 /// Build a 1-PV upstream PvaServer on a random loopback port and
-/// return (server, addr, shared_pv).
+/// return (server, addr, shared_pv). The PV refuses every PUT, as a pvxs
+/// `SharedPV` without `onPut` does.
 fn spawn_upstream(pv_name: &str, initial: f64) -> (PvaServer, SocketAddr, SharedPV) {
-    let pv = SharedPV::new();
+    serve_upstream_pv(pv_name, SharedPV::new(), initial)
+}
+
+/// [`spawn_upstream`] with a mailbox PV, which posts every PUT it receives.
+fn spawn_writable_upstream(pv_name: &str, initial: f64) -> (PvaServer, SocketAddr, SharedPV) {
+    serve_upstream_pv(pv_name, SharedPV::build_mailbox(), initial)
+}
+
+fn serve_upstream_pv(
+    pv_name: &str,
+    pv: SharedPV,
+    initial: f64,
+) -> (PvaServer, SocketAddr, SharedPV) {
     pv.open(nt_double_desc(), nt_double_value(initial)).unwrap();
     let source = SharedSource::new();
     source.add(pv_name, pv.clone());
@@ -1915,7 +1928,7 @@ fn ctx_from(peer: &str, account: &str, method: &str) -> ChannelContext {
 /// rule writes none. Both reach the upstream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_trapwrite_put_writes_one_p4p_audit_line() {
-    let (_us, us_addr, us_pv) = spawn_upstream("US:PV", 0.0);
+    let (_us, us_addr, us_pv) = spawn_writable_upstream("US:PV", 0.0);
     let upstream_client = Arc::new(
         PvaClient::builder()
             .server_addr(us_addr)

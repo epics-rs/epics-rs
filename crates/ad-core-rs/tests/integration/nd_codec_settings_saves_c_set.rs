@@ -42,6 +42,10 @@ async fn nd_codec_settings_saves_c_set() {
         "BloscNumThreads",
         "LZ4HDF5BlockSize",
     ];
-    // Then NDPluginBase_settings.req's, from NDArrayPort on.
-    assert_eq!(own[..=c.len()], [&c[..], &["NDArrayPort"]].concat());
+    // Then the Rust-only zstd level, and NDPluginBase_settings.req's from
+    // NDArrayPort on.
+    assert_eq!(
+        own[..c.len() + 2],
+        [&c[..], &["ZstdCLevel", "NDArrayPort"]].concat()
+    );
 }

@@ -143,7 +143,24 @@ pub(crate) fn running<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
     ad_core_rs::plugin::channel::NDArrayReceiver,
     impl Sized + use<P>,
 ) {
-    start(&asyn_rs::asyn_record::claim_port(port).unwrap(), processor)
+    running_threads(port, processor, 1)
+}
+
+/// [`running`] on a port of `max_threads` callback threads.
+pub(crate) fn running_threads<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
+    port: &str,
+    processor: P,
+    max_threads: i32,
+) -> (
+    ad_core_rs::plugin::runtime::PluginRuntimeHandle,
+    ad_core_rs::plugin::channel::NDArrayReceiver,
+    impl Sized + use<P>,
+) {
+    start(
+        &asyn_rs::asyn_record::claim_port(port).unwrap(),
+        processor,
+        ad_core_rs::plugin::runtime::DEFAULT_PLUGIN_THREADS.with_max_threads(max_threads),
+    )
 }
 
 /// A NumThreads write over MaxThreads, which NDPluginDriver refuses, through
@@ -205,7 +222,11 @@ pub(crate) fn registered<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
     impl Sized + use<P>,
 ) {
     let claim = asyn_rs::asyn_record::claim_port(port).unwrap();
-    let started = start(&claim, processor);
+    let started = start(
+        &claim,
+        processor,
+        ad_core_rs::plugin::runtime::DEFAULT_PLUGIN_THREADS,
+    );
     let handle = started.0.port_runtime().port_handle().clone();
     claim
         .publish(handle, &asyn_rs::registry::open_owner())
@@ -216,6 +237,7 @@ pub(crate) fn registered<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
 fn start<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
     claim: &asyn_rs::registry::PortClaim,
     processor: P,
+    threads: ad_core_rs::plugin::runtime::PluginThreads,
 ) -> (
     ad_core_rs::plugin::runtime::PluginRuntimeHandle,
     ad_core_rs::plugin::channel::NDArrayReceiver,
@@ -234,7 +256,7 @@ fn start<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
         output,
         "",
         std::sync::Arc::new(ad_core_rs::plugin::wiring::WiringRegistry::new()),
-        ad_core_rs::plugin::runtime::DEFAULT_PLUGIN_THREADS,
+        threads,
     );
     let port = handle.port_runtime().port_handle();
     port.write_int32_blocking(handle.plugin_params.enable_callbacks, 0, 1)

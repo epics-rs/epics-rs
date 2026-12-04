@@ -26,7 +26,10 @@ use flate2::bufread::ZlibDecoder;
 use flate2::{Compress, Compression, FlushCompress, Status};
 use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
 use parking_lot::Mutex;
-use rust_hdf5::{BloscCompressor, BloscShuffle, blosc_compress_ctx, blosc_decompress_ctx};
+use rust_hdf5::format::messages::filter::{apply_filters_masked, reverse_filters_masked_into};
+use rust_hdf5::{
+    BloscCompressor, BloscShuffle, FilterPipeline, blosc_compress_ctx, blosc_decompress_ctx,
+};
 
 /// The original (uncompressed) element type of an NDArray.
 ///
@@ -1339,15 +1342,24 @@ pub fn decompress_bslz4(src: &NDArray) -> Result<NDArray, CodecFailure> {
 
 /// Decode the block stream of `src` into `dst`, the bytes of its dims.
 fn decode_bslz4_into(src: &NDArray, dst: &mut [u8]) -> Option<()> {
-    let buf = src.data().as_u8_slice();
     let elem_size = original_data_type(src).element_size();
-    let total_elems = dst.len() / elem_size;
     let block_bytes = bshuf_default_block_size(elem_size) * elem_size;
-    let (blocked, leftover) =
-        dst.split_at_mut((total_elems - total_elems % BSHUF_BLOCKED_MULT) * elem_size);
-
     // Walk the frame prefixes first, so the blocks decode independently.
-    let n_blocks = blocked.len().div_ceil(block_bytes);
+    let (frames, tail) = bshuf_frames(src.data().as_u8_slice(), dst.len(), elem_size)?;
+    let (blocked, leftover) = dst.split_at_mut(dst.len() - tail.len());
+    leftover.copy_from_slice(tail);
+    bslz4_decode_blocks(&frames, blocked, block_bytes, elem_size)
+}
+
+/// The block frames of a BSLZ4 or bszstd stream whose image is `image`
+/// bytes of `elem_size`-byte elements, and the final `size % 8` elements,
+/// copied raw, that end it. `None` when the stream does not end there: one
+/// with more blocks decodes past the image.
+fn bshuf_frames(buf: &[u8], image: usize, elem_size: usize) -> Option<(Vec<&[u8]>, &[u8])> {
+    let total_elems = image / elem_size;
+    let block_bytes = bshuf_default_block_size(elem_size) * elem_size;
+    let blocked = (total_elems - total_elems % BSHUF_BLOCKED_MULT) * elem_size;
+    let n_blocks = blocked.div_ceil(block_bytes);
     let mut frames = Vec::with_capacity(n_blocks);
     let mut pos = 0usize;
     for _ in 0..n_blocks {
@@ -1355,13 +1367,8 @@ fn decode_bslz4_into(src: &NDArray, dst: &mut [u8]) -> Option<()> {
         frames.push(buf.get(pos + 4..)?.get(..clen)?);
         pos += 4 + clen;
     }
-    // The final `size % 8` elements were copied raw, and end the frame: one
-    // with more blocks decodes past the image.
-    if buf.len() != pos + leftover.len() {
-        return None;
-    }
-    leftover.copy_from_slice(&buf[pos..]);
-    bslz4_decode_blocks(&frames, blocked, block_bytes, elem_size)
+    let tail = &buf[pos..];
+    (tail.len() == image - blocked).then_some((frames, tail))
 }
 
 /// Compress an NDArray to JPEG.
@@ -1703,6 +1710,138 @@ pub fn decompress_blosc(src: &NDArray, num_threads: usize) -> Result<NDArray, Co
     )
 }
 
+/// `ZSTD_CLEVEL` at start: zstd's `ZSTD_CLEVEL_DEFAULT`.
+const ZSTD_DEFAULT_LEVEL: i32 = 3;
+
+/// The bitshuffle filter's chunk header, big-endian `[u64 image bytes][u32
+/// block bytes]`, which a BSLZ4 or bszstd frame leaves to the file writer.
+const BSHUF_HEADER_LEN: usize = 12;
+
+/// The HDF5 pipeline whose stored chunk the `name` codec's frame is, as a
+/// dataset of `elem_size`-byte elements records it: the zstd filter
+/// (32015), or bitshuffle (32008) compressing with Zstandard. `None` for a
+/// level the filter refuses, or another codec.
+fn zstd_pipeline(name: &CodecName, elem_size: usize, level: i32) -> Option<FilterPipeline> {
+    let level = u32::try_from(level).ok()?;
+    match name {
+        CodecName::Zstd => Some(FilterPipeline::zstd(level)),
+        CodecName::BSZstd => {
+            let mut pipeline = FilterPipeline::bshuf_zstd(level)?;
+            // bshuf_h5_set_local puts the filter version and the element
+            // size ahead of the block size, compression and level.
+            pipeline.filters[0]
+                .cd_values
+                .splice(0..0, [0, 4, elem_size as u32]);
+            Some(pipeline)
+        }
+        _ => None,
+    }
+}
+
+/// Compress an NDArray to the chunk the HDF5 zstd filter (32015) stores for
+/// it at `level`, so a direct chunk write can store it as it is. Not in C.
+pub fn compress_zstd(src: &NDArray, level: i32) -> Result<NDArray, CodecFailure> {
+    compress_as_stored(
+        src,
+        CodecName::Zstd,
+        level,
+        "Failed to allocate zstd output array",
+    )
+}
+
+/// Compress an NDArray to the chunk the HDF5 bitshuffle filter (32008)
+/// stores for it, compressing with Zstandard at `level`, less the chunk
+/// header: framed as [`compress_bslz4`] is, the file writer adds the header.
+/// Not in C.
+pub fn compress_bszstd(src: &NDArray, level: i32) -> Result<NDArray, CodecFailure> {
+    compress_as_stored(
+        src,
+        CodecName::BSZstd,
+        level,
+        "Failed to allocate bszstd output array",
+    )
+}
+
+fn compress_as_stored(
+    src: &NDArray,
+    name: CodecName,
+    level: i32,
+    alloc_failure: &'static str,
+) -> Result<NDArray, CodecFailure> {
+    let raw = src.data().as_u8_slice();
+    let original_data_type = src.data().data_type();
+    let failure = || CodecFailure::from(format!("Failed to {} compress", name.as_str()));
+    let pipeline =
+        zstd_pipeline(&name, original_data_type.element_size(), level).ok_or_else(failure)?;
+    // An optional filter that fails stores the chunk raw under a filter
+    // mask, which a codec frame has no field for.
+    let stored = match apply_filters_masked(&pipeline, raw) {
+        Ok((stored, 0)) => stored,
+        _ => return Err(failure()),
+    };
+    let payload = match name {
+        CodecName::BSZstd => &stored[BSHUF_HEADER_LEN..],
+        _ => &stored[..],
+    };
+    let codec = Codec {
+        name,
+        level,
+        shuffle: Codec::UNSET,
+        compressor: Codec::UNSET,
+        original_data_type,
+    };
+    compressed_output(src, payload.len(), payload, codec, alloc_failure)
+}
+
+/// Decompress a [`compress_zstd`] frame.
+pub fn decompress_zstd(src: &NDArray) -> Result<NDArray, CodecFailure> {
+    decompress_as_stored(
+        src,
+        CodecName::Zstd,
+        "Failed to zstd decompress",
+        "Failed to allocate zstd output array",
+    )
+}
+
+/// Decompress a [`compress_bszstd`] frame.
+pub fn decompress_bszstd(src: &NDArray) -> Result<NDArray, CodecFailure> {
+    decompress_as_stored(
+        src,
+        CodecName::BSZstd,
+        "Failed to bszstd decompress",
+        "Failed to allocate bszstd output array",
+    )
+}
+
+fn decompress_as_stored(
+    src: &NDArray,
+    name: CodecName,
+    decode_failure: &'static str,
+    alloc_failure: &'static str,
+) -> Result<NDArray, CodecFailure> {
+    let data_type = original_data_type(src);
+    let elem_size = data_type.element_size();
+    // No decoder reads the level.
+    let pipeline = zstd_pipeline(&name, elem_size, ZSTD_DEFAULT_LEVEL);
+    let headed = name == CodecName::BSZstd;
+    decoded_output(src, name, data_type, decode_failure, alloc_failure, |dst| {
+        let payload = src.data().as_u8_slice();
+        let chunk: std::borrow::Cow<[u8]> = if headed {
+            // The filter ignores what follows the blocks its header plans.
+            bshuf_frames(payload, dst.len(), elem_size)?;
+            let block_bytes = bshuf_default_block_size(elem_size) * elem_size;
+            let mut chunk = Vec::with_capacity(BSHUF_HEADER_LEN + payload.len());
+            chunk.extend_from_slice(&(dst.len() as u64).to_be_bytes());
+            chunk.extend_from_slice(&(block_bytes as u32).to_be_bytes());
+            chunk.extend_from_slice(payload);
+            chunk.into()
+        } else {
+            payload.into()
+        };
+        reverse_filters_masked_into(pipeline.as_ref()?, &chunk, 0, dst).ok()
+    })
+}
+
 /// Codec operation mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodecMode {
@@ -1726,6 +1865,7 @@ struct CodecParamIndices {
     blosc_clevel: Option<usize>,
     blosc_shuffle: Option<usize>,
     blosc_numthreads: Option<usize>,
+    zstd_clevel: Option<usize>,
     lz4hdf5_block_size: Option<usize>,
     codec_status: Option<usize>,
     codec_error: Option<usize>,
@@ -1740,6 +1880,7 @@ struct CodecState {
     jpeg_quality: u8,
     zlib_clevel: i32,
     blosc_config: BloscConfig,
+    zstd_clevel: i32,
     lz4hdf5_block_size: usize,
 }
 
@@ -1761,6 +1902,7 @@ impl CodecProcessor {
                 jpeg_quality: quality,
                 zlib_clevel: ZLIB_DEFAULT_LEVEL,
                 blosc_config: BloscConfig::default(),
+                zstd_clevel: ZSTD_DEFAULT_LEVEL,
                 lz4hdf5_block_size: 0,
             }),
             params: CodecParamIndices::default(),
@@ -1850,13 +1992,14 @@ impl NDPluginProcess for CodecProcessor {
         // compression itself never holds it. `mode`, `jpeg_quality` and
         // `blosc_config` are the selection; `compression_ratio` is this
         // frame's result and goes back under the lock at the end.
-        let (mode, jpeg_quality, zlib_clevel, blosc_config, lz4hdf5_block_size) = {
+        let (mode, jpeg_quality, zlib_clevel, blosc_config, zstd_clevel, lz4hdf5_block_size) = {
             let state = self.state.lock();
             (
                 state.mode.clone(),
                 state.jpeg_quality,
                 state.zlib_clevel,
                 state.blosc_config,
+                state.zstd_clevel,
                 state.lz4hdf5_block_size,
             )
         };
@@ -1898,6 +2041,8 @@ impl NDPluginProcess for CodecProcessor {
                     CodecOutcome::from(compress_lz4hdf5(array, lz4hdf5_block_size))
                 }
                 CodecName::BSLZ4 => CodecOutcome::from(compress_bslz4(array)),
+                CodecName::Zstd => CodecOutcome::from(compress_zstd(array, zstd_clevel)),
+                CodecName::BSZstd => CodecOutcome::from(compress_bszstd(array, zstd_clevel)),
                 // `None` is matched by the first arm above, and
                 // `from_ordinal` never selects an `Other` name.
                 CodecName::None | CodecName::Other(_) => CodecOutcome::PassThrough,
@@ -1932,6 +2077,8 @@ impl NDPluginProcess for CodecProcessor {
                     // (:431), but it is the text the CodecError PV shows for a
                     // corrupt BSLZ4 frame, so it is the contract.
                     CodecName::BSLZ4 => CodecOutcome::from(decompress_bslz4(array)),
+                    CodecName::Zstd => CodecOutcome::from(decompress_zstd(array)),
+                    CodecName::BSZstd => CodecOutcome::from(decompress_bszstd(array)),
                     // C :966-970: no compressor value, the frame republished.
                     CodecName::Other(name) => {
                         CodecOutcome::Failed(format!("Unexpected codec: '{name}'").into())
@@ -2029,6 +2176,7 @@ impl NDPluginProcess for CodecProcessor {
         let blosc_clevel = base.create_param("BLOSC_CLEVEL", ParamType::Int32)?;
         let blosc_shuffle = base.create_param("BLOSC_SHUFFLE", ParamType::Int32)?;
         let blosc_numthreads = base.create_param("BLOSC_NUMTHREADS", ParamType::Int32)?;
+        let zstd_clevel = base.create_param("ZSTD_CLEVEL", ParamType::Int32)?;
         let lz4hdf5_block_size = base.create_param("LZ4HDF5_BLOCKSIZE", ParamType::Int32)?;
         let codec_status = base.create_param("CODEC_STATUS", ParamType::Int32)?;
         let codec_error = base.create_param("CODEC_ERROR", ParamType::Octet)?;
@@ -2044,6 +2192,7 @@ impl NDPluginProcess for CodecProcessor {
         base.set_int32_param(blosc_compressor, 0, 0)?;
         base.set_int32_param(blosc_clevel, 0, 5)?;
         base.set_int32_param(blosc_numthreads, 0, 1)?;
+        base.set_int32_param(zstd_clevel, 0, ZSTD_DEFAULT_LEVEL)?;
         base.set_int32_param(lz4hdf5_block_size, 0, 0)?;
 
         self.params.mode = Some(mode);
@@ -2055,6 +2204,7 @@ impl NDPluginProcess for CodecProcessor {
         self.params.blosc_clevel = Some(blosc_clevel);
         self.params.blosc_shuffle = Some(blosc_shuffle);
         self.params.blosc_numthreads = Some(blosc_numthreads);
+        self.params.zstd_clevel = Some(zstd_clevel);
         self.params.lz4hdf5_block_size = Some(lz4hdf5_block_size);
         self.params.codec_status = Some(codec_status);
         self.params.codec_error = Some(codec_error);
@@ -2085,6 +2235,8 @@ impl NDPluginProcess for CodecProcessor {
             value.max(0)
         } else if r == p.blosc_numthreads {
             value.max(1)
+        } else if r == p.zstd_clevel {
+            value.clamp(0, 22)
         } else if let WriteVerdict::Refuse { .. } = verdict {
             let name = params.params.param_name(reason).unwrap_or("");
             return WriteOutcome::from(verdict).print(
@@ -2153,6 +2305,8 @@ impl NDPluginProcess for CodecProcessor {
             state.blosc_config.shuffle = params.value.as_i32().max(0) as u32;
         } else if Some(reason) == self.params.blosc_numthreads {
             state.blosc_config.num_threads = params.value.as_i32().max(1) as usize;
+        } else if Some(reason) == self.params.zstd_clevel {
+            state.zstd_clevel = params.value.as_i32();
         }
 
         ad_core_rs::plugin::runtime::ParamChangeResult::updates(vec![])
@@ -2190,6 +2344,7 @@ mod tests {
             ("BLOSC_COMPRESSOR", 0),
             ("BLOSC_CLEVEL", 5),
             ("BLOSC_NUMTHREADS", 1),
+            ("ZSTD_CLEVEL", 3),
             ("LZ4HDF5_BLOCKSIZE", 0),
         ] {
             assert_eq!(int(name).unwrap(), v, "{name}");
@@ -2518,16 +2673,20 @@ mod tests {
         let lz4 = compress_lz4(&arr).unwrap();
         let lz4hdf5 = compress_lz4hdf5(&arr, 0).unwrap();
         let bslz4 = compress_bslz4(&arr).unwrap();
+        let zstd = compress_zstd(&arr, 3).unwrap();
+        let bszstd = compress_bszstd(&arr, 3).unwrap();
         let jpeg = compress_jpeg(&make_u8_array(256, 256), 90).unwrap();
         let dims = [[elems, 1], [elems - 1, 1], [elems + 1, 1]];
         // (codec, decoder, frame, [the dims it fills, dims an element or row
         // under them, dims one over])
-        let cases: [(&str, Decoder, NDArray, [[usize; 2]; 3]); 6] = [
+        let cases: [(&str, Decoder, NDArray, [[usize; 2]; 3]); 8] = [
             ("blosc", |f| decompress_blosc(f, 1), blosc, dims),
             ("zlib", decompress_zlib, zlib, dims),
             ("lz4", decompress_lz4, lz4, dims),
             ("lz4hdf5", decompress_lz4hdf5, lz4hdf5, dims),
             ("bslz4", decompress_bslz4, bslz4, dims),
+            ("zstd", decompress_zstd, zstd, dims),
+            ("bszstd", decompress_bszstd, bszstd, dims),
             (
                 "jpeg",
                 decompress_jpeg,
@@ -3633,6 +3792,8 @@ mod tests {
         assert_eq!(v(p.blosc_clevel, 12), Accept(12));
         assert_eq!(v(p.blosc_shuffle, -1), Accept(0));
         assert_eq!(v(p.blosc_numthreads, 0), Accept(1));
+        assert_eq!(v(p.zstd_clevel, -1), Accept(0));
+        assert_eq!(v(p.zstd_clevel, 23), Accept(22));
         assert_eq!(v(p.mode, -7), Accept(-7));
 
         // NumThreads=98 over MaxThreads: the base clamps and fails. C
@@ -4003,6 +4164,211 @@ mod tests {
         }
         let size = |level| compress_zlib(&arr, level).unwrap().compressed_size();
         assert!(size(0) > size(9), "level 0 stores, level 9 compresses");
+    }
+
+    fn fields(a: &NDArray) -> Option<(CodecName, i32, i32, i32, NDDataType)> {
+        let c = a.codec.as_ref()?;
+        Some((
+            c.name.clone(),
+            c.level,
+            c.shuffle,
+            c.compressor,
+            c.original_data_type,
+        ))
+    }
+
+    #[test]
+    fn zstd_clevel_is_stored_and_used() {
+        use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
+        let proc = {
+            let mut p = CodecProcessor::new(CodecMode::Compress {
+                codec: CodecName::Zstd,
+                quality: 85,
+            });
+            p.params.zstd_clevel = Some(3);
+            p
+        };
+        let snapshot = PluginParamSnapshot {
+            enable_callbacks: true,
+            reason: 3,
+            addr: 0,
+            value: ParamChangeValue::Int32(19),
+        };
+        proc.on_param_change(3, &snapshot);
+        assert_eq!(proc.state.lock().zstd_clevel, 19);
+        let arr = Arc::new(make_u8_array(256, 256));
+        let result = proc.process_array(&arr, &NDArrayPool::new(0));
+        let [out] = &result.output_arrays[..] else {
+            panic!("{} outputs", result.output_arrays.len());
+        };
+        assert_eq!(out.codec.as_ref().unwrap().level, 19);
+        assert_eq!(
+            out.data().as_u8_slice(),
+            compress_zstd(&arr, 19).unwrap().data().as_u8_slice()
+        );
+    }
+
+    /// A zstd frame is the chunk the HDF5 zstd filter (32015) stores, and a
+    /// bszstd frame the one the bitshuffle filter (32008) stores compressing
+    /// with Zstandard, less the big-endian `[u64 image bytes][u32 block
+    /// bytes]` header the file writer adds as it does for BSLZ4. Each type
+    /// spans full blocks, a short block and a raw tail.
+    #[test]
+    fn zstd_frames_are_the_chunks_the_hdf5_filters_store() {
+        type Stored = fn(&[u8], FilterPipeline) -> Vec<u8>;
+        fn stored<T: rust_hdf5::H5Type>(raw: &[u8], pipeline: FilterPipeline) -> Vec<u8> {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("chunk.h5");
+            let n = [(raw.len() / std::mem::size_of::<T>()) as u64];
+            let file = rust_hdf5::H5File::create(&path).unwrap();
+            let ds = file
+                .new_dataset::<T>()
+                .shape(n)
+                .chunk(&n)
+                .filter_pipeline(pipeline)
+                .create("data")
+                .unwrap();
+            ds.write_chunk_at(&[0], raw).unwrap();
+            file.close().unwrap();
+            let file = rust_hdf5::H5File::open(&path).unwrap();
+            let (chunk, mask) = file
+                .dataset("data")
+                .unwrap()
+                .read_chunk_raw_at(&[0])
+                .unwrap();
+            assert_eq!(mask, 0);
+            chunk
+        }
+        let cases: [(NDDataType, Stored, &[i32]); 6] = [
+            (NDDataType::UInt8, stored::<u8>, &[3]),
+            (NDDataType::UInt16, stored::<u16>, &[0, 3, 22]),
+            (NDDataType::Int32, stored::<i32>, &[3]),
+            (NDDataType::Float32, stored::<f32>, &[3]),
+            (NDDataType::Int64, stored::<i64>, &[3]),
+            (NDDataType::Float64, stored::<f64>, &[3]),
+        ];
+        for (data_type, stored, levels) in cases {
+            let elem_size = data_type.element_size();
+            let mut src = NDArray::new(vec![NDDimension::new(20003)], data_type);
+            let mut s = 12345u32;
+            for (i, b) in src.data_mut().as_u8_slice_mut().iter_mut().enumerate() {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                *b = if s >> 29 == 0 {
+                    (s >> 24) as u8
+                } else {
+                    (i / 97) as u8
+                };
+            }
+            let raw = src.data().as_u8_slice();
+            for &level in levels {
+                let at = format!("{data_type:?} level {level}");
+                let codec = |name| Some((name, level, Codec::UNSET, Codec::UNSET, data_type));
+
+                let zstd = compress_zstd(&src, level).unwrap();
+                assert_eq!(fields(&zstd), codec(CodecName::Zstd), "{at}");
+                let chunk = stored(raw, FilterPipeline::zstd(level as u32));
+                assert_eq!(zstd.data().as_u8_slice(), chunk, "zstd {at}");
+                assert_eq!(decompress_zstd(&zstd).unwrap().data().as_u8_slice(), raw);
+
+                let bszstd = compress_bszstd(&src, level).unwrap();
+                assert_eq!(fields(&bszstd), codec(CodecName::BSZstd), "{at}");
+                let chunk = stored(raw, FilterPipeline::bshuf_zstd(level as u32).unwrap());
+                let block_bytes = bshuf_default_block_size(elem_size) * elem_size;
+                let (header, payload) = chunk.split_at(BSHUF_HEADER_LEN);
+                assert_eq!(
+                    header,
+                    [
+                        &(raw.len() as u64).to_be_bytes()[..],
+                        &(block_bytes as u32).to_be_bytes()
+                    ]
+                    .concat(),
+                    "bszstd {at}"
+                );
+                assert_eq!(bszstd.data().as_u8_slice(), payload, "bszstd {at}");
+                assert_eq!(
+                    decompress_bszstd(&bszstd).unwrap().data().as_u8_slice(),
+                    raw
+                );
+            }
+        }
+    }
+
+    /// NumThreads callback threads compress zstd and bszstd frames side by
+    /// side, the largest first so later ones finish ahead of it, and SortMode
+    /// hands them on in UniqueId order, each the frame one call makes at the
+    /// ZSTD_CLEVEL level.
+    #[test]
+    fn zstd_frames_compress_on_every_thread_and_leave_sorted() {
+        const FRAMES: i32 = 8;
+        for (ordinal, encode) in [
+            (
+                7,
+                compress_zstd as fn(&NDArray, i32) -> Result<NDArray, CodecFailure>,
+            ),
+            (8, compress_bszstd),
+        ] {
+            let (handle, mut rx, _jh) = crate::test_util::running_threads(
+                &format!("CODEC_ZSTD_SORT{ordinal}"),
+                CodecProcessor::new(CodecMode::Compress {
+                    codec: CodecName::None,
+                    quality: 85,
+                }),
+                4,
+            );
+            let port = handle.port_runtime().port_handle();
+            let reason = |name| {
+                port.drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new(name, 0))
+                    .unwrap()
+                    .reason
+            };
+            let p = &handle.plugin_params;
+            // A downstream plugin not compression-aware drops these frames.
+            rx.admission().set_compression_aware(true);
+            port.write_int32_blocking(p.num_threads, 0, 4).unwrap();
+            port.write_int32_blocking(p.sort_size, 0, FRAMES).unwrap();
+            port.write_float64_blocking(p.sort_time, 0, 0.2).unwrap();
+            port.write_int32_blocking(p.sort_mode, 0, 1).unwrap();
+            port.write_int32_blocking(reason("COMPRESSOR"), 0, ordinal)
+                .unwrap();
+            port.write_int32_blocking(reason("ZSTD_CLEVEL"), 0, 30)
+                .unwrap();
+            assert!(handle.wait_params_applied(std::time::Duration::from_secs(10)));
+            assert_eq!(
+                port.read_int32_blocking(reason("ZSTD_CLEVEL"), 0).unwrap(),
+                22
+            );
+            port.write_int32_blocking(reason("ZSTD_CLEVEL"), 0, 1)
+                .unwrap();
+            assert!(handle.wait_params_applied(std::time::Duration::from_secs(10)));
+
+            let frames: Vec<NDArray> = (1..=FRAMES)
+                .map(|id| {
+                    let n = (FRAMES + 1 - id) as usize * 16384;
+                    let mut a = NDArray::new(vec![NDDimension::new(n)], NDDataType::UInt16);
+                    if let NDDataViewMut::U16(v) = a.data_mut().view_mut() {
+                        for (i, x) in v.iter_mut().enumerate() {
+                            *x = (i * id as usize % 4099) as u16;
+                        }
+                    }
+                    a.unique_id = id;
+                    a
+                })
+                .collect();
+            for f in &frames {
+                crate::test_util::publish(&handle, f);
+            }
+            for f in &frames {
+                let out = rx.blocking_recv().unwrap();
+                assert_eq!(out.unique_id, f.unique_id, "COMPRESSOR {ordinal}");
+                let one = encode(f, 1).unwrap();
+                assert_eq!(fields(&out), fields(&one), "frame {}", f.unique_id);
+                assert!(
+                    out.data().as_u8_slice() == one.data().as_u8_slice(),
+                    "frame {}",
+                    f.unique_id
+                );
+            }
+        }
     }
 
     /// C's `compress2` fits any frame in `compressBound`, so every level
@@ -4540,6 +4906,8 @@ mod tests {
             compress_lz4hdf5(&src, 1024).unwrap(),
             compress_bslz4(&src).unwrap(),
             compress_blosc(&src, &BloscConfig::default()).unwrap(),
+            compress_zstd(&src, 3).unwrap(),
+            compress_bszstd(&src, 3).unwrap(),
         ];
         (pool, src, compressed)
     }
@@ -4551,6 +4919,8 @@ mod tests {
             CodecName::LZ4HDF5 => decompress_lz4hdf5(array),
             CodecName::BSLZ4 => decompress_bslz4(array),
             CodecName::Blosc => decompress_blosc(array, 1),
+            CodecName::Zstd => decompress_zstd(array),
+            CodecName::BSZstd => decompress_bszstd(array),
             ref other => panic!("{other:?}"),
         }
     }
@@ -4707,6 +5077,10 @@ mod tests {
             assert!(len <= n + 16);
             let (charged, len) = charge(NDDataType::UInt8, &|a| compress_jpeg(a, 90).unwrap());
             assert_eq!(charged, len);
+            for encode in [compress_zstd, compress_bszstd] {
+                let (charged, len) = charge(u16, &|a| encode(a, 3).unwrap());
+                assert_eq!(charged, len);
+            }
         }
     }
 

@@ -1060,7 +1060,9 @@ impl Hdf5Settings {
             CodecName::LZ4 => vec![(Type, COMPRESS_LZ4)],
             CodecName::LZ4HDF5 => vec![(Type, COMPRESS_LZ4HDF5)],
             CodecName::JPEG => vec![(Type, COMPRESS_JPEG)],
-            CodecName::None | CodecName::Other(_) => Vec::new(),
+            CodecName::None | CodecName::Other(_) | CodecName::Zstd | CodecName::BSZstd => {
+                Vec::new()
+            }
         }
     }
 

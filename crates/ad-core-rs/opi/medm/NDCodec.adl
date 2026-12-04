@@ -116,7 +116,7 @@ rectangle {
 		x=390
 		y=40
 		width=380
-		height=260
+		height=285
 	}
 	"basic attribute" {
 		clr=14
@@ -432,6 +432,49 @@ text {
 }
 text {
 	object {
+		x=406
+		y=250
+		width=170
+		height=20
+	}
+	"basic attribute" {
+		clr=14
+	}
+	textix="Zstd Comp. Level"
+	align="horiz. right"
+}
+"text entry" {
+	object {
+		x=581
+		y=250
+		width=80
+		height=20
+	}
+	control {
+		chan="$(P)$(R)ZstdCLevel"
+		clr=14
+		bclr=51
+	}
+	limits {
+	}
+}
+"text update" {
+	object {
+		x=666
+		y=251
+		width=100
+		height=18
+	}
+	monitor {
+		chan="$(P)$(R)ZstdCLevel_RBV"
+		clr=54
+		bclr=4
+	}
+	limits {
+	}
+}
+text {
+	object {
 		x=396
 		y=100
 		width=180
@@ -461,7 +504,7 @@ text {
 text {
 	object {
 		x=456
-		y=250
+		y=275
 		width=120
 		height=20
 	}
@@ -474,7 +517,7 @@ text {
 "text update" {
 	object {
 		x=581
-		y=251
+		y=276
 		width=80
 		height=18
 	}
@@ -492,7 +535,7 @@ text {
 text {
 	object {
 		x=396
-		y=275
+		y=300
 		width=110
 		height=20
 	}
@@ -505,7 +548,7 @@ text {
 "text update" {
 	object {
 		x=511
-		y=278
+		y=303
 		width=255
 		height=14
 	}

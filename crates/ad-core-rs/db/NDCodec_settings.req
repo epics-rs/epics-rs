@@ -7,4 +7,5 @@ $(P)$(R)BloscCLevel
 $(P)$(R)BloscShuffle
 $(P)$(R)BloscNumThreads
 $(P)$(R)LZ4HDF5BlockSize
+$(P)$(R)ZstdCLevel
 file "NDPluginBase_settings.req", P=$(P), R=$(R)

@@ -779,7 +779,7 @@ enum Hdf5Handle {
         compression_dropped: bool,
         /// `Some` when the streaming dataset is a fixed multi-extra-dimension
         /// grid (`HDF5_nExtraDims >= 1`): frames are placed at
-        /// odometer positions via `write_chunk_at`. `None` for the common
+        /// odometer positions via `write_chunks_at`. `None` for the common
         /// single frame-axis case, which streams via `append_frame`.
         grid: Option<SwmrGridLayout>,
         /// The performance `timestamp` dataset, when StorePerform was set at
@@ -803,7 +803,7 @@ impl Hdf5Handle {
 /// Fixed multi-extra-dimension grid layout for the SWMR write path. The
 /// streaming dataset is a `create_grid_dataset` of full shape
 /// `[eds[N], …, eds[0], Y, X]`; each frame is written at its odometer chunk
-/// position with `SwmrFileWriter::write_chunk_at`, mirroring the standard
+/// position with `SwmrFileWriter::write_chunks_at`, mirroring the standard
 /// path's [`Hdf5Writer::flush_band`].
 struct SwmrGridLayout {
     /// Fixed leading axes, outermost-first (`OpenExtraDims::axes`).
@@ -1941,10 +1941,11 @@ impl Hdf5Writer {
     /// `leading_coords` is the frame's full position and every leading chunk
     /// is 1, so one frame is written per call; a Single file has none.
     ///
-    /// The frame is split into chunk tiles, each written with
-    /// `write_chunk_at(leading_coords ++ tile_coords, ..)`. Edge tiles and a
-    /// partial final band (fewer than `fc` frames) are zero-padded; the frame
-    /// axes' maximum is the frame size, so an edge tile does not extend them.
+    /// The frame is split into chunk tiles at `leading_coords ++ tile_coords`,
+    /// written by one `write_chunks_at`, which compresses them in parallel.
+    /// Edge tiles and a partial final band (fewer than `fc` frames) are
+    /// zero-padded; the frame axes' maximum is the frame size, so an edge tile
+    /// does not extend them.
     fn flush_band(
         ds: &rust_hdf5::H5Dataset,
         leading_coords: &[u64],
@@ -1953,14 +1954,11 @@ impl Hdf5Writer {
         chunk: &[u64],
         elem_size: usize,
     ) -> ADResult<()> {
-        for (coords, buf) in
-            Self::band_chunk_writes(leading_coords, frames, frame_dims, chunk, elem_size)
-        {
-            ds.write_chunk_at(&coords, &buf).map_err(|e| {
-                ADError::UnsupportedConversion(format!("HDF5 write_chunk_at error: {}", e))
-            })?;
-        }
-        Ok(())
+        let writes = Self::band_chunk_writes(leading_coords, frames, frame_dims, chunk, elem_size);
+        let chunks: Vec<(&[u64], &[u8])> = writes.iter().map(|(c, b)| (&c[..], &b[..])).collect();
+        ds.write_chunks_at(&chunks).map_err(|e| {
+            ADError::UnsupportedConversion(format!("HDF5 write_chunks_at error: {}", e))
+        })
     }
 
     /// Write one frame at its leading `coords` by read-modify-write of the
@@ -2050,9 +2048,9 @@ impl Hdf5Writer {
 
     /// Compute the `(chunk_coords, chunk_bytes)` writes for one band of `frames`
     /// at `leading_coords`. The single source of tile math shared by the
-    /// standard path's [`flush_band`](Self::flush_band) (writes each via
-    /// `H5Dataset::write_chunk_at`) and the SWMR grid path
-    /// ([`write_swmr`](Self::write_swmr), via `SwmrFileWriter::write_chunk_at`).
+    /// standard path's [`flush_band`](Self::flush_band) (via
+    /// `H5Dataset::write_chunks_at`) and the SWMR grid path
+    /// ([`write_swmr`](Self::write_swmr), via `SwmrFileWriter::write_chunks_at`).
     ///
     /// `chunk` is the full per-chunk shape `[leading_chunk…, frame_chunk…]`;
     /// `fc`, the innermost leading chunk, frames stack along that axis (one
@@ -2998,7 +2996,7 @@ impl Hdf5Writer {
                 written.map_err(FrameError::Dataset)?;
             } else {
                 // Uncompressed: frames accumulate in this dataset's band and a
-                // full `fc`-deep band is flushed as a grid of write_chunk_at
+                // full `fc`-deep band is flushed as a grid of write_chunks_at
                 // tiles; close_file flushes the partial final band. Unbanded,
                 // every leading chunk is 1, so `fc == 1` and each frame is
                 // placed at its coordinates.
@@ -3767,7 +3765,7 @@ impl Hdf5Writer {
             })?;
         } else {
             // The SWMR streaming dataset declares a little-endian element type and
-            // both `append_frame` and `write_chunk_at` copy the supplied `&[u8]`
+            // both `append_frame` and `write_chunks_at` copy the supplied `&[u8]`
             // verbatim; serialize to LE explicitly (see `extend_le`) so the file
             // is portable.
             frame.clear();
@@ -3797,25 +3795,24 @@ impl Hdf5Writer {
                             )))
                         })?;
                 }
-                // Otherwise each frame is its own chunk(s), placed via
-                // `write_chunk_at` as the standard path's `flush_band` does.
+                // Otherwise each frame is its own chunk(s), placed as the
+                // standard path's `flush_band` places them.
                 (Some(g), Some(leading_coords)) => {
-                    for (coords, tile) in Self::band_chunk_writes(
+                    let writes = Self::band_chunk_writes(
                         &leading_coords,
                         frame,
                         &g.frame_dims,
                         &g.chunk,
                         g.elem_size,
-                    ) {
-                        writer
-                            .write_chunk_at(ds_index, &coords, &tile)
-                            .map_err(|e| {
-                                FrameError::Dataset(ADError::UnsupportedConversion(format!(
-                                    "SWMR write_chunk_at error: {}",
-                                    e
-                                )))
-                            })?;
-                    }
+                    );
+                    let chunks: Vec<(&[u64], &[u8])> =
+                        writes.iter().map(|(c, b)| (&c[..], &b[..])).collect();
+                    writer.write_chunks_at(ds_index, &chunks).map_err(|e| {
+                        FrameError::Dataset(ADError::UnsupportedConversion(format!(
+                            "SWMR write_chunks_at error: {}",
+                            e
+                        )))
+                    })?;
                 }
                 _ => {
                     writer.append_frame(ds_index, frame.bytes()).map_err(|e| {
@@ -11454,6 +11451,74 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
                 assert_eq!(read, le, "{scheme}");
             }
             std::fs::remove_file(&path).ok();
+        }
+    }
+
+    /// Frames chunked smaller than themselves are stored, on the standard
+    /// path and the SWMR grid path, as zstd chunks rust-hdf5 and h5py with
+    /// hdf5plugin read back; edge chunks are padded.
+    #[test]
+    fn sub_frame_zstd_chunks_h5py_decodes() {
+        const DATA: &str = "entry/instrument/detector/data";
+        // A 64x48 frame in 24x20 chunks: a 3x3 grid with short edges.
+        let (rows, cols, frames) = (64, 48, 3u16);
+        let mut arr = NDArray::new(
+            vec![NDDimension::new(cols), NDDimension::new(rows)],
+            NDDataType::UInt16,
+        );
+        let mut values = Vec::new();
+        let mut stream = Vec::new();
+        for f in 0..frames {
+            let NDDataViewMut::U16(v) = arr.data_mut().view_mut() else {
+                unreachable!()
+            };
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = f * 1000 + (i % 97) as u16;
+            }
+            values.extend_from_slice(v);
+            stream.push(Arc::new(arr.clone()));
+        }
+        let le: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+        for swmr in [false, true] {
+            for scheme in [COMPRESS_ZSTD, COMPRESS_BSZSTD] {
+                let path = temp_path("hdf5_zstd_tiles");
+                let mut writer = Hdf5Writer::new();
+                writer.set_compression_type(scheme);
+                writer.set_chunk_size_auto(false);
+                writer.set_n_row_chunks(24);
+                writer.set_n_col_chunks(20);
+                writer.set_num_capture(frames.into());
+                writer.set_swmr_mode(swmr);
+                if swmr {
+                    // The tile loop is the grid's: frames at [0, f].
+                    writer.set_n_extra_dims(1);
+                    writer.set_extra_dim_size(0, frames.into());
+                    writer.set_extra_dim_size(1, 1);
+                }
+                let mode = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+                writer.open_file(&path, mode, &stream[0]).unwrap();
+                for frame in &stream {
+                    writer.write_file(frame).unwrap();
+                }
+                writer.close_file().unwrap();
+
+                let file = H5File::open(&path).unwrap();
+                let ds = file.dataset(DATA).unwrap();
+                let chunk = ds.chunk_dims().unwrap();
+                let lead = chunk.len() - 2;
+                assert_eq!(chunk[lead..], [24, 20], "{swmr} {scheme}");
+                for t in 0..9 {
+                    let mut at = vec![0; lead];
+                    at.extend([t / 3, t % 3]);
+                    let (_, mask) = ds.read_chunk_raw_at(&at).unwrap();
+                    assert_eq!(mask, 0, "{swmr} {scheme} tile {at:?}");
+                }
+                assert_eq!(ds.read_raw::<u16>().unwrap(), values, "{swmr} {scheme}");
+                if let Some(read) = h5py_read(&path, DATA) {
+                    assert_eq!(read, le, "{swmr} {scheme}");
+                }
+                std::fs::remove_file(&path).ok();
+            }
         }
     }
 

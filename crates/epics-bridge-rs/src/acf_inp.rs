@@ -7,7 +7,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use epics_base_rs::runtime::task::{Instant, Reactor, TaskHandle, deadline_from_now, sleep_until};
+#[cfg(feature = "pva-gateway")]
+use epics_base_rs::server::access_security::InpReading;
 use epics_base_rs::server::access_security::{AccessSecurityConfig, InpEvent};
+#[cfg(feature = "pva-gateway")]
+use epics_base_rs::server::record::AlarmSeverity;
 use tokio::sync::{mpsc, watch};
 
 /// How long a new load waits for its inputs' first updates: `gateAsCa.cc`
@@ -343,6 +347,104 @@ async fn updates(served: &mut Option<Served>) -> Vec<(usize, InpEvent)> {
     batch
 }
 
+/// A PVA gateway's [`InpClient`]: p4p reads its ACF inputs through one of
+/// its client contexts, `acf_client` (`gw.py:620-640`).
+#[cfg(feature = "pva-gateway")]
+pub struct PvaInpClient {
+    client: epics_pva_rs::client::PvaClient,
+}
+
+#[cfg(feature = "pva-gateway")]
+impl PvaInpClient {
+    pub fn new(client: epics_pva_rs::client::PvaClient) -> Self {
+        Self { client }
+    }
+}
+
+#[cfg(feature = "pva-gateway")]
+#[async_trait::async_trait]
+impl InpClient for PvaInpClient {
+    async fn watch(&self, name: &str, sink: InpSink) -> Option<InpWatch> {
+        use epics_pva_rs::client_native::ops_v2::MonitorConnEvent;
+        let on_conn = {
+            let sink = sink.clone();
+            move |event| match event {
+                MonitorConnEvent::Connected { .. } => {}
+                MonitorConnEvent::Disconnected | MonitorConnEvent::Finished => {
+                    sink.post(InpEvent::Disconnected)
+                }
+            }
+        };
+        let subscribed = self
+            .client
+            .pvmonitor_handle(
+                name,
+                move |_, value| {
+                    if let Some(reading) = nt_reading(value) {
+                        sink.post(InpEvent::Reading(reading));
+                    }
+                },
+                on_conn,
+            )
+            .await;
+        match subscribed {
+            Ok(handle) => Some(Box::new(handle)),
+            Err(e) => {
+                tracing::warn!(channel = name, error = %e, "ACF INP monitor failed");
+                None
+            }
+        }
+    }
+}
+
+/// An NT update as an input reading: `value`, or an NTEnum's `value.index`,
+/// with `alarm.severity`, `NO_ALARM` when the structure has no alarm.
+#[cfg(feature = "pva-gateway")]
+fn nt_reading(update: &epics_pva_rs::pvdata::PvField) -> Option<InpReading> {
+    use epics_pva_rs::pvdata::{PvField, convert};
+    let PvField::Structure(root) = update else {
+        return None;
+    };
+    let value = match root.get_field("value")? {
+        PvField::Scalar(value) => scalar_f64(value)?,
+        PvField::Structure(choice) => match choice.get_field("index")? {
+            PvField::Scalar(index) => scalar_f64(index)?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let severity = match root
+        .get_alarm()
+        .and_then(|alarm| alarm.get_field("severity"))
+    {
+        Some(severity) => {
+            let severity = convert::as_u64(severity).ok()?;
+            AlarmSeverity::from_u16(u16::try_from(severity).unwrap_or(u16::MAX))
+        }
+        None => AlarmSeverity::NoAlarm,
+    };
+    Some(InpReading { value, severity })
+}
+
+#[cfg(feature = "pva-gateway")]
+fn scalar_f64(value: &epics_pva_rs::pvdata::ScalarValue) -> Option<f64> {
+    use epics_pva_rs::pvdata::{ScalarValue, convert};
+    Some(match value {
+        ScalarValue::Boolean(b) => f64::from(u8::from(*b)),
+        ScalarValue::Byte(n) => f64::from(*n),
+        ScalarValue::Short(n) => f64::from(*n),
+        ScalarValue::Int(n) => f64::from(*n),
+        ScalarValue::Long(n) => *n as f64,
+        ScalarValue::UByte(n) => f64::from(*n),
+        ScalarValue::UShort(n) => f64::from(*n),
+        ScalarValue::UInt(n) => f64::from(*n),
+        ScalarValue::ULong(n) => *n as f64,
+        ScalarValue::Float(n) => f64::from(*n),
+        ScalarValue::Double(n) => *n,
+        ScalarValue::String(s) => convert::parse_to_f64(&s.as_str_lossy()).ok()?,
+    })
+}
+
 /// An [`InpClient`] with no network behind it: it records each name watched
 /// and which handles are still alive, and keeps each sink for the test to post
 /// through.
@@ -595,5 +697,112 @@ mod tests {
         client.live_until(&["x"]).await;
         drop(publisher);
         client.live_until(&[]).await;
+    }
+
+    #[cfg(feature = "pva-gateway")]
+    fn nt(
+        value: epics_pva_rs::pvdata::PvField,
+        severity: Option<i32>,
+    ) -> epics_pva_rs::pvdata::PvField {
+        use epics_pva_rs::nt::Alarm;
+        use epics_pva_rs::pvdata::{PvField, PvStructure};
+        let mut root = PvStructure::new("epics:nt/NTScalar:1.0");
+        root.fields.push(("value".into(), value));
+        if let Some(severity) = severity {
+            let alarm = Alarm {
+                severity,
+                ..Alarm::default()
+            };
+            root.fields
+                .push(("alarm".into(), alarm.alarm_to_pv_field()));
+        }
+        PvField::Structure(root)
+    }
+
+    #[cfg(feature = "pva-gateway")]
+    #[test]
+    fn an_nt_update_reads_its_value_or_enum_index_with_its_severity() {
+        use epics_pva_rs::pvdata::{PvField, PvStructure, ScalarValue};
+        let double = |v| PvField::Scalar(ScalarValue::Double(v));
+        assert_eq!(
+            nt_reading(&nt(double(2.5), Some(2))),
+            Some(InpReading {
+                value: 2.5,
+                severity: AlarmSeverity::Major
+            })
+        );
+        assert_eq!(
+            nt_reading(&nt(double(1.0), None)),
+            Some(InpReading {
+                value: 1.0,
+                severity: AlarmSeverity::NoAlarm
+            }),
+            "no alarm field reads as NO_ALARM"
+        );
+        assert_eq!(
+            nt_reading(&nt(double(1.0), Some(7))).map(|r| r.severity),
+            Some(AlarmSeverity::Invalid),
+            "an out-of-range severity is INVALID"
+        );
+        let mut choice = PvStructure::new("enum_t");
+        choice
+            .fields
+            .push(("index".into(), PvField::Scalar(ScalarValue::Int(3))));
+        assert_eq!(
+            nt_reading(&nt(PvField::Structure(choice), Some(0))).map(|r| r.value),
+            Some(3.0),
+            "an NTEnum reads as its index"
+        );
+        let text = PvField::Scalar(ScalarValue::String("x".into()));
+        assert_eq!(
+            nt_reading(&nt(text, Some(0))),
+            None,
+            "no number, no reading"
+        );
+    }
+
+    /// A monitored input posts each update with its severity, and the
+    /// channel's loss as [`InpEvent::Disconnected`].
+    #[cfg(all(feature = "pva-gateway", tokio_backend))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pva_input_posts_its_updates_and_its_disconnect() {
+        use epics_pva_rs::client::PvaClient;
+        use epics_pva_rs::nt::meta::alarm_desc;
+        use epics_pva_rs::pvdata::{FieldDesc, PvField, ScalarType, ScalarValue};
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+
+        let desc = FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![
+                ("value".into(), FieldDesc::Scalar(ScalarType::Double)),
+                ("alarm".into(), alarm_desc()),
+            ]
+            .into(),
+        };
+        let double = |v| PvField::Scalar(ScalarValue::Double(v));
+        let pv = SharedPV::new();
+        pv.open(desc, nt(double(1.0), Some(0))).unwrap();
+        let source = SharedSource::new();
+        source.add("AS:pva", pv.clone());
+        let server = PvaServer::start(Arc::new(source), PvaServerConfig::isolated())
+            .expect("upstream PVA server");
+        let client = PvaInpClient::new(
+            PvaClient::builder()
+                .server_addr(server.tcp_addr())
+                .timeout(Duration::from_secs(5))
+                .build(),
+        );
+        let (tx, mut posted) = mpsc::unbounded_channel();
+        let _watch = client
+            .watch("AS:pva", InpSink { channel: 0, tx })
+            .await
+            .expect("the monitor starts");
+        let mut next = async || within("an INP post", posted.recv()).await.unwrap().1;
+
+        assert_eq!(next().await, reading(1.0, AlarmSeverity::NoAlarm));
+        pv.try_post(nt(double(2.0), Some(3)));
+        assert_eq!(next().await, reading(2.0, AlarmSeverity::Invalid));
+        pv.close();
+        assert_eq!(next().await, InpEvent::Disconnected);
     }
 }

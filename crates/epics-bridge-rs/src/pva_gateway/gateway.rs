@@ -31,7 +31,7 @@ use super::middleware::{
 };
 use super::policy::{GatewayPolicy, PolicyFiles};
 use super::source::GatewayChannelSource;
-use crate::acf_inp::InpClient;
+use crate::acf_inp::{InpClient, PvaInpClient};
 use crate::putlog::PutLog;
 
 /// Read + parse an ACF file into an [`AccessSecurityConfig`], mapping
@@ -128,8 +128,9 @@ pub struct PvaGatewayConfig {
     /// Put log for PUTs an ACF `TRAPWRITE` rule grants.
     pub putlog: Option<Arc<PutLog>>,
 
-    /// The client the ACF's `INP*` inputs are read through (p4p's
-    /// `acf_client`). `None` subscribes none, so every input stays bad.
+    /// The client the ACF's `INP*` inputs are read through. `None` reads
+    /// them through the upstream client, as p4p reads them through its
+    /// server's `acf_client`, by default the server's first client.
     pub inp_client: Option<Arc<dyn InpClient>>,
 }
 
@@ -298,13 +299,16 @@ impl PvaGateway {
         let client = config
             .upstream_client
             .unwrap_or_else(|| Arc::new(PvaClient::builder().build()));
+        let inputs = config
+            .inp_client
+            .unwrap_or_else(|| Arc::new(PvaInpClient::new(PvaClient::clone(&client))));
         let cache = ChannelCache::with_max_entries(
             reactor.clone(),
             client,
             config.cleanup_interval,
             config.max_cache_entries,
         );
-        let mut source = config.policy.source(cache.clone(), config.inp_client);
+        let mut source = config.policy.source(cache.clone(), Some(inputs));
         source.connect_timeout = config.connect_timeout;
         source.max_subscribers = config.max_subscribers;
         // Carry the configured cache policy to per-credential caches too,

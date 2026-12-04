@@ -2179,3 +2179,59 @@ async fn a_get_before_the_inp_first_readings_waits_for_them() {
         .expect("A=1 grants the read");
     assert_eq!(get_double(got), 3.5);
 }
+
+/// Without an `inp_client` the ACF's `INP*` inputs are read through the
+/// upstream client, as p4p reads them through its server's first client,
+/// and each update moves the right of the next operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_acf_inputs_are_read_through_the_upstream_client() {
+    let enable = SharedPV::new();
+    enable.open(nt_double_desc(), nt_double_value(1.0)).unwrap();
+    let gated = SharedPV::new();
+    gated.open(nt_double_desc(), nt_double_value(2.5)).unwrap();
+    let source = SharedSource::new();
+    source.add("US:ENABLE", enable.clone());
+    source.add("US:GATED", gated);
+    let (_us, us_addr) = spawn_upstream_source(source);
+    let dir = tempfile::tempdir().unwrap();
+    let acf = dir.path().join("gw.acf");
+    std::fs::write(
+        &acf,
+        "ASG(DEFAULT) {\n INPA(US:ENABLE)\n RULE(1, READ) { CALC(\"A=1\") }\n}\n",
+    )
+    .unwrap();
+    let client = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let mut cfg = gateway_cfg(client);
+    cfg.policy = epics_bridge_rs::pva_gateway::GatewayPolicy::load(
+        epics_bridge_rs::pva_gateway::PolicyFiles {
+            access: Some(acf),
+            pvlist: None,
+        },
+    )
+    .await
+    .expect("ACF loads");
+    let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
+    let ds = gw.client_config();
+
+    assert_eq!(
+        get_double(
+            ds.pvget_full("US:GATED")
+                .await
+                .expect("A=1 grants the read")
+        ),
+        2.5
+    );
+    enable.try_post(nt_double_value(0.0));
+    tokio::time::timeout(FACT_BUDGET, async {
+        while ds.pvget_full("US:GATED").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("A=0 refuses the read");
+}

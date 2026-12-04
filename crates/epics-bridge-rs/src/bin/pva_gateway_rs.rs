@@ -219,6 +219,10 @@ struct ServerSpec {
     /// rule grants (p4p sends these lines to its `audit` logger).
     #[serde(default)]
     putlog: Option<String>,
+    /// p4p: the client the ACF's `INP*` inputs are read through; absent,
+    /// the first of `clients`.
+    #[serde(default)]
+    acf_client: Option<String>,
 }
 
 fn default_provider() -> String {
@@ -362,7 +366,7 @@ fn validate(cfg: &GatewayConfigFile) -> Result<(), String> {
                 a.name
             ));
         }
-        for needed in &a.clients {
+        for needed in a.clients.iter().chain(&a.acf_client) {
             if !cfg.clients.iter().any(|c| &c.name == needed) {
                 return Err(format!(
                     "server '{}' references non-existent client '{needed}'",
@@ -420,6 +424,13 @@ async fn load_server_policies(
         std::collections::HashMap::new();
     let mut out = Vec::with_capacity(cfg.servers.len());
     for s in &cfg.servers {
+        if s.acf_client.is_none() && s.clients.len() > 1 && s.access.is_some() {
+            epics_base_rs::stderr_println!(
+                "Warning: server '{}': multiple clients and ACF is ambiguous. \
+                 Add key 'acf_client' to disambiguate",
+                s.name
+            );
+        }
         let files = PolicyFiles {
             access: server_file(&s.access, config_dir),
             pvlist: server_file(&s.pvlist, config_dir),
@@ -506,6 +517,9 @@ fn build_gateway(
             // default path. Parse errors surface at `builder.start()`.
             .downstream_control_acf(control_acf, control_reload_acf)
             .downstream_policy(policy, putlog);
+        if let Some(label) = &s.acf_client {
+            builder = builder.downstream_acf_client(label.clone());
+        }
     }
 
     builder.start(reactor).map_err(|e| e.to_string())
@@ -807,6 +821,25 @@ mod tests {
         .expect("parse");
         assert_eq!(
             validate(&cfg).unwrap_err(),
+            "server 's1' references non-existent client 'nope'"
+        );
+    }
+
+    /// p4p looks `acf_client` up among every configured client, not only
+    /// the server's own.
+    #[test]
+    fn an_acf_client_must_name_a_configured_client() {
+        let with_acf_client = |name: &str| {
+            parse_config(&format!(
+                r#"{{"version":1,
+                    "clients":[{{"name":"c1","provider":"pva"}},{{"name":"c2","provider":"pva"}}],
+                    "servers":[{{"name":"s1","clients":["c1"],"acf_client":"{name}"}}]}}"#
+            ))
+            .expect("parse")
+        };
+        validate(&with_acf_client("c2")).expect("c2 is configured");
+        assert_eq!(
+            validate(&with_acf_client("nope")).unwrap_err(),
             "server 's1' references non-existent client 'nope'"
         );
     }

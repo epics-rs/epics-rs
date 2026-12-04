@@ -4,21 +4,21 @@
 //! and returns the screen capture (2D intensity) plus beam statistics.
 
 use epics_libcom_rs::cfmt::CFloat;
-use xrt_core::consts::CH;
-use xrt_materials::crystal::CrystalGeometry;
-use xrt_materials::crystal_variants::CrystalSi;
-use xrt_materials::data::ScatteringTable;
-use xrt_materials::material::{Material, MaterialKind};
+use xrt_rs::core::consts::CH;
+use xrt_rs::materials::crystal::CrystalGeometry;
+use xrt_rs::materials::crystal_variants::CrystalSi;
+use xrt_rs::materials::data::ScatteringTable;
+use xrt_rs::materials::material::{Material, MaterialKind};
 #[cfg(test)]
-use xrt_oes::beamline::Beamline;
-use xrt_oes::beamline::{BeamlineOutput, OeParamsBuilder};
-use xrt_oes::crystal_oe::CrystalOpticalElement;
-use xrt_oes::material_oe::MaterialOpticalElement;
-use xrt_oes::screen::{Screen, ScreenCapture};
-use xrt_oes::surfaces::bent_flat::BentFlatSurface;
-use xrt_oes::surfaces::flat::FlatSurface;
-use xrt_sources::distributions::{EnergyDist, SpatialDist};
-use xrt_sources::geometric::GeometricSource;
+use xrt_rs::oes::beamline::Beamline;
+use xrt_rs::oes::beamline::{BeamlineOutput, OeParamsBuilder};
+use xrt_rs::oes::crystal_oe::CrystalOpticalElement;
+use xrt_rs::oes::material_oe::MaterialOpticalElement;
+use xrt_rs::oes::screen::{Screen, ScreenCapture};
+use xrt_rs::oes::surfaces::bent_flat::BentFlatSurface;
+use xrt_rs::oes::surfaces::flat::FlatSurface;
+use xrt_rs::sources::distributions::{EnergyDist, SpatialDist};
+use xrt_rs::sources::geometric::GeometricSource;
 
 /// Beamline geometry constants (distances in mm).
 pub struct BeamlineGeometry {
@@ -219,7 +219,7 @@ pub struct SimResult {
 /// Kill non-Good rays so subsequent OEs don't process them.
 /// Not used after xrt-rs state==1 filter fix, but kept for reference.
 #[allow(dead_code)]
-fn kill_lost_rays(beam: &mut xrt_core::beam::Beam) {
+fn kill_lost_rays(beam: &mut xrt_rs::core::beam::Beam) {
     for i in 0..beam.nrays() {
         if beam.state[i] != 1 {
             beam.state[i] = -1;
@@ -459,7 +459,7 @@ pub fn simulate(config: &SimConfig, motors: &MotorPositions) -> SimResult {
 mod tests {
     use super::*;
 
-    fn beam_stats(beam: &xrt_core::beam::Beam) -> (f64, f64, f64, f64, f64, f64, usize) {
+    fn beam_stats(beam: &xrt_rs::core::beam::Beam) -> (f64, f64, f64, f64, f64, f64, usize) {
         let good: Vec<usize> = (0..beam.nrays()).filter(|&i| beam.state[i] == 1).collect(); // Good only, not Over/Dead
         if good.is_empty() {
             return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);

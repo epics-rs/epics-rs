@@ -19,11 +19,7 @@ epics-base-rs = { workspace = true, optional = true }
 epics-ca-rs = { workspace = true, optional = true }
 epics-bridge-rs = { workspace = true, optional = true }
 
-# xrt-rs crates (from GitHub)
-xrt-core = { git = "https://github.com/physwkim/xrt-rs.git" }
-xrt-sources = { git = "https://github.com/physwkim/xrt-rs.git" }
-xrt-materials = { git = "https://github.com/physwkim/xrt-rs.git" }
-xrt-oes = { git = "https://github.com/physwkim/xrt-rs.git" }
+xrt-rs = "0.2"
 
 [dev-dependencies]
 fact-budget = { path = "../../crates/fact-budget" }

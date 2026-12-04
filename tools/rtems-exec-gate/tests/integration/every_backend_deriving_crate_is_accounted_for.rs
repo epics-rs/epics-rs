@@ -509,6 +509,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-pva-rs",
+        "tests/integration/a_ready_put_reply_is_not_held_behind_a_slow_put.rs",
+    ),
+    (
+        "epics-pva-rs",
         "tests/integration/a_text_put_into_a_structured_value_is_refused.rs",
     ),
     (

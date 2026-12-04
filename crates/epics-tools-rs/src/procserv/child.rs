@@ -28,11 +28,12 @@ use nix::sys::resource::{Resource, getrlimit, setrlimit};
 use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::Pid;
-use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::procserv::error::{ProcServError, ProcServResult};
+
+use pty_master::PtyMaster;
 
 /// Faithful child-exit classification, mirroring C procServ's
 /// `WIFEXITED` / `WIFSIGNALED` split in the SIGCHLD reaper
@@ -84,7 +85,7 @@ pub struct ChildSpec {
 #[derive(Clone)]
 pub struct ChildHandle {
     pid: Pid,
-    master: Arc<AsyncFd<OwnedFd>>,
+    master: Arc<PtyMaster>,
     /// Filter applied to outbound bytes (matches C `--ignore` flag).
     ignore_chars: Arc<Vec<u8>>,
     alive: Arc<AtomicBool>,
@@ -128,7 +129,7 @@ impl ChildHandle {
                 set_nonblocking(&master)
                     .map_err(|e| ProcServError::Forkpty(format!("set O_NONBLOCK: {e}")))?;
                 let master_fd = Arc::new(
-                    AsyncFd::new(master)
+                    PtyMaster::register(master)
                         .map_err(|e| ProcServError::Forkpty(format!("AsyncFd: {e}")))?,
                 );
 
@@ -188,7 +189,7 @@ impl ChildHandle {
         let mut written = 0;
         while written < filtered.len() {
             let mut guard = self.master.writable().await.map_err(ProcServError::Io)?;
-            let raw = self.master.as_ref().as_raw_fd();
+            let raw = self.master.as_raw_fd();
             let result = guard.try_io(|_| {
                 let n = unsafe {
                     libc::write(
@@ -484,10 +485,10 @@ fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
 /// Reader task: pumps PTY-master into [`ChildEvent::Output`]
 /// messages until EOF / EIO (which is what we get when the child
 /// exits and its slave side closes).
-fn spawn_reader(master: Arc<AsyncFd<OwnedFd>>, tx: mpsc::Sender<ChildEvent>) -> JoinHandle<()> {
+fn spawn_reader(master: Arc<PtyMaster>, tx: mpsc::Sender<ChildEvent>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 4096];
-        let raw: RawFd = master.as_ref().as_raw_fd();
+        let raw: RawFd = master.as_raw_fd();
         loop {
             let mut guard = match master.readable().await {
                 Ok(g) => g,
@@ -526,6 +527,44 @@ fn spawn_reader(master: Arc<AsyncFd<OwnedFd>>, tx: mpsc::Sender<ChildEvent>) -> 
             }
         }
     })
+}
+
+mod pty_master {
+    use std::io;
+    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+
+    use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
+
+    /// The PTY master registered with the tokio reactor.
+    ///
+    /// `AsyncFd::register` needs the fd open, and the same fd, for the
+    /// registration's whole life. The `AsyncFd` owns the `OwnedFd`, and this
+    /// module hands out only `&self` access to it, so nothing can reach
+    /// `AsyncFd::get_mut` or `into_inner` to close or swap it while registered.
+    pub(super) struct PtyMaster(AsyncFd<OwnedFd>);
+
+    impl PtyMaster {
+        pub(super) fn register(master: OwnedFd) -> io::Result<Self> {
+            // SAFETY: `master` is open and owned by the `AsyncFd` from here on;
+            // see the type's invariant for why it stays so until drop.
+            let fd = unsafe { AsyncFd::register(master) }?;
+            Ok(Self(fd))
+        }
+
+        pub(super) async fn readable(&self) -> io::Result<AsyncFdReadyGuard<'_, OwnedFd>> {
+            self.0.readable().await
+        }
+
+        pub(super) async fn writable(&self) -> io::Result<AsyncFdReadyGuard<'_, OwnedFd>> {
+            self.0.writable().await
+        }
+    }
+
+    impl AsRawFd for PtyMaster {
+        fn as_raw_fd(&self) -> RawFd {
+            self.0.as_raw_fd()
+        }
+    }
 }
 
 /// Reaper task: blocking `waitpid` on a thread; emits the final

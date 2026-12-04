@@ -1882,3 +1882,85 @@ async fn r18_27_gateway_forwards_the_upstream_status_verbatim() {
          (kind/message/stack intact), not a rendering of it"
     );
 }
+
+fn ctx_from(peer: &str, account: &str, method: &str) -> ChannelContext {
+    ChannelContext {
+        peer: peer.parse().unwrap(),
+        creds: Arc::new(epics_pva_rs::server_native::config::ClientCredentials {
+            account: account.to_string().into(),
+            method: method.to_string(),
+            host: "localhost".to_string(),
+            authority: String::new(),
+            roles: Vec::new(),
+        }),
+        pv_request: None,
+        log: Default::default(),
+    }
+}
+
+/// A PUT an ACF `TRAPWRITE` rule grants writes one p4p audit line naming
+/// the downstream and the aliased upstream PV; a PUT under an untrapped
+/// rule writes none. Both reach the upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trapwrite_put_writes_one_p4p_audit_line() {
+    let (_us, us_addr, us_pv) = spawn_upstream("US:PV", 0.0);
+    let upstream_client = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let cache = ChannelCache::new(
+        test_reactor(),
+        upstream_client,
+        Period::new(Duration::from_secs(60)).unwrap(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("put.log");
+    let mut src = GatewayChannelSource::new(cache);
+    src.connect_timeout = Duration::from_secs(5);
+    src.putlog = Some(Arc::new(epics_bridge_rs::putlog::PutLog::new(path.clone())));
+    src.set_acf(Some(
+        epics_base_rs::server::access_security::parse_acf(
+            "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\n\
+             ASG(TRAPPED) {\n RULE(1, READ)\n RULE(1, WRITE, TRAPWRITE)\n}\n",
+        )
+        .unwrap(),
+    ))
+    .await;
+    src.set_pvlist(Some(Arc::new(
+        epics_bridge_rs::pvlist::parse_pvlist(".* ALLOW\nGW:\\(.*\\) ALIAS US:\\1 TRAPPED\n")
+            .unwrap(),
+    )));
+    let ctx = ctx_from("127.0.0.1:1234", "alice", "ca");
+
+    for (pv, v) in [("GW:PV", 7.0), ("US:PV", 8.0)] {
+        let checked = src
+            .access()
+            .check(
+                pv,
+                &ctx.creds.host,
+                &ctx.creds.account,
+                &ctx.creds.method,
+                "",
+            )
+            .await;
+        src.put_value_checked(checked, nt_double_value(v), ctx.clone())
+            .await
+            .unwrap_or_else(|e| panic!("PUT {pv}: {e:?}"));
+    }
+
+    assert_eq!(us_pv.current().as_ref().and_then(scalar_double), Some(8.0));
+    let log = std::fs::read_to_string(&path).expect("the trapped PUT must create the put log");
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 1, "one line per trapped PUT only: {log:?}");
+    let shape = regex::Regex::new(
+        r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{9} ca/alice@127\.0\.0\.1:1234 GW:PV as US:PV -> double = 7$",
+    )
+    .unwrap();
+    assert!(
+        shape.is_match(lines[0]),
+        "p4p audit line shape: {:?}",
+        lines[0]
+    );
+}

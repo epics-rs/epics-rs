@@ -44,6 +44,7 @@ use epics_pva_rs::server_native::source::{
 use super::channel_cache::{
     CacheStatus, ChannelCache, DEFAULT_CLEANUP_INTERVAL, DEFAULT_MAX_ENTRIES,
 };
+use crate::putlog::PutLog;
 use crate::pvlist::{PolicyHost, PvList, PvListMatch};
 
 /// An upstream GET as the downstream framing
@@ -321,6 +322,10 @@ pub struct GatewayChannelSource {
     /// ceiling that defends against a coordinated burst from many peers
     /// exhausting the gateway's monitor-fanout machinery. Default 100 000.
     pub max_subscribers: usize,
+    /// Put log for PUTs an ACF `TRAPWRITE` rule grants, one p4p audit line
+    /// each. Every source writing one file must share this `Arc`: the
+    /// writer's lock is what keeps their lines and rotation in order.
+    pub putlog: Option<Arc<PutLog>>,
     /// Live subscribe-bridge counter (decremented when the bridge
     /// task exits). Shared via Arc so cloning the source preserves
     /// the count across the multiple `Arc<dyn ChannelSourceObj>`
@@ -420,6 +425,7 @@ impl GatewayChannelSource {
             subscriber_queue: 64,
             rpc_timeout: Duration::from_secs(30),
             max_subscribers: 100_000,
+            putlog: None,
             subscriber_count: Arc::new(AtomicUsize::new(0)),
             upstream_pool: Arc::new(Mutex::new(BoundedPool::new(256))),
             acf,
@@ -1024,6 +1030,31 @@ fn monitor_updates_to_values(
 
 /// Upstream `PvaClient` names are text: a downstream name that is not UTF-8
 /// has no upstream counterpart and is refused here, as the CA gateway does.
+/// p4p's put audit line (`pvxs_gw.cpp` `GWSource::auditPush`):
+/// `<local time> <method>/<account>@<peer> <dsname> as <usname>`, then
+/// ` -> <value>` when the PUT carries a non-compound `value`, shown as pvxs
+/// `Value::format().arrayLimit(10)` does.
+fn audit_line(dsname: &[u8], usname: &str, value: &PvField, ctx: &ChannelContext) -> String {
+    let mut line = format!(
+        "{} {}/{}@{} {} as {}",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.9f"),
+        ctx.creds.method,
+        ctx.creds.account,
+        ctx.peer,
+        String::from_utf8_lossy(dsname),
+        usname,
+    );
+    if let PvField::Structure(s) = value
+        && let Some(
+            v @ (PvField::Scalar(_) | PvField::ScalarArray(_) | PvField::ScalarArrayTyped(_)),
+        ) = s.get_field("value")
+    {
+        line.push_str(" -> ");
+        line.push_str(epics_pva_rs::pvdata::render_value_limited(v, 10).trim_end_matches('\n'));
+    }
+    line
+}
+
 fn upstream_name(name: &[u8]) -> Option<&str> {
     std::str::from_utf8(name).ok()
 }
@@ -1281,6 +1312,13 @@ impl ChannelSource for GatewayChannelSource {
         }
 
         let name = self.upstream_of_op(checked.pv_name(), Some(ctx.peer))?;
+        if let Some(putlog) = self.putlog.as_ref().filter(|_| checked.rule_was_trap())
+            && let Err(e) = putlog
+                .write_record(audit_line(checked.pv_name(), &name, &value, &ctx).as_bytes())
+                .await
+        {
+            tracing::warn!(path = %putlog.path().display(), error = %e, "pva-gateway: put log write failed");
+        }
         // no shared-cache preflight. The earlier
         // `self.cache.lookup(...)` confirmed existence but warmed the
         // *shared* client's pool and opened an upstream monitor under

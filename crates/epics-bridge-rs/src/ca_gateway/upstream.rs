@@ -3498,13 +3498,13 @@ ASG(NewGroup) {
         .await
         .expect("manager builds");
         tokio::time::timeout(
-            Duration::from_secs(5),
+            fact_budget::FACT_BUDGET,
             mgr.ensure_subscribed(served.as_bytes(), served.as_bytes(), None, 0),
         )
         .await
         .expect("ensure_subscribed returns")
         .expect("ensure_subscribed connects to the hosted upstream");
-        tokio::time::timeout(Duration::from_secs(10), mgr.write_env.access.served())
+        tokio::time::timeout(fact_budget::FACT_BUDGET, mgr.write_env.access.served())
             .await
             .expect("the ACF inputs are served");
         let downstream = Arc::new(
@@ -3524,7 +3524,7 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     async fn next_rights(events: &mut broadcast::Receiver<ConnectionEvent>) -> (bool, bool) {
         loop {
-            let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            let event = tokio::time::timeout(fact_budget::FACT_BUDGET, events.recv())
                 .await
                 .expect("downstream rights change inside the bound")
                 .expect("receiver open, not lagged");
@@ -3628,7 +3628,7 @@ ASG(NewGroup) {
         assert_eq!(next_rights(&mut events).await, (true, true));
 
         tokio::time::timeout(
-            Duration::from_secs(10),
+            fact_budget::FACT_BUDGET,
             mgr.write_env
                 .access
                 .store(AccessConfig::from_string(acf).expect("ACF parses")),

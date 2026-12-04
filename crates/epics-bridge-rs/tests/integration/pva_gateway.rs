@@ -2102,30 +2102,26 @@ async fn a_pvlist_alias_routes_to_the_upstream_name() {
     assert!(!cached.iter().any(|n| n == "GW:REAL"), "{cached:?}");
 }
 
-/// An `InpClient` holding each sink it is given, for the test to post
-/// through when it chooses.
-struct HeldInput(tokio::sync::watch::Sender<Option<epics_bridge_rs::acf_inp::InpSink>>);
+/// An `InpClient` whose inputs subscribe but never post.
+struct SilentInput;
 
 #[async_trait::async_trait]
-impl epics_bridge_rs::acf_inp::InpClient for HeldInput {
+impl epics_bridge_rs::acf_inp::InpClient for SilentInput {
     async fn watch(
         &self,
         _name: &str,
         sink: epics_bridge_rs::acf_inp::InpSink,
     ) -> Option<epics_bridge_rs::acf_inp::InpWatch> {
-        self.0.send_replace(Some(sink));
-        Some(Box::new(()))
+        Some(Box::new(sink))
     }
 }
 
 /// A client reaching the gateway before the ACF's `INP*` inputs hold their
-/// first readings waits for them instead of being refused by a CALC rule
-/// over an input not yet read: C serves no client before `gateAsCa` ends.
+/// first readings is held, as C serves no client before `gateAsCa` ends:
+/// with an input that never posts it is answered only once the 4 s wait
+/// is over, then refused by the CALC rule over the unread input.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_get_before_the_inp_first_readings_waits_for_them() {
-    use epics_base_rs::server::access_security::{InpEvent, InpReading};
-    use epics_base_rs::server::record::AlarmSeverity;
-
+async fn a_get_before_the_inp_first_readings_is_held_through_the_wait() {
     let (_us, us_addr, _pv) = spawn_upstream("US:HELD", 3.5);
     let dir = tempfile::tempdir().unwrap();
     let acf = dir.path().join("gw.acf");
@@ -2149,35 +2145,29 @@ async fn a_get_before_the_inp_first_readings_waits_for_them() {
     )
     .await
     .expect("ACF loads");
-    let input = Arc::new(HeldInput(tokio::sync::watch::Sender::new(None)));
-    cfg.inp_client = Some(input.clone());
+    cfg.inp_client = Some(Arc::new(SilentInput));
+    let started = std::time::Instant::now();
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
-    let sink = input
-        .0
-        .subscribe()
-        .wait_for(Option::is_some)
-        .await
-        .expect("the input watcher is alive")
-        .clone()
-        .expect("subscribed");
+    let ds = PvaClient::builder()
+        .server_addr(SocketAddr::from(([127, 0, 0, 1], gw.report().tcp_port)))
+        .timeout(FACT_BUDGET)
+        .build();
 
-    let ds = gw.client_config();
-    let get = tokio::spawn(async move { ds.pvget_full("US:HELD").await });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !get.is_finished(),
-        "the gateway answered before the inputs were read"
-    );
-    sink.post(InpEvent::Reading(InpReading {
-        value: 1.0,
-        severity: AlarmSeverity::NoAlarm,
-    }));
-    let got = tokio::time::timeout(FACT_BUDGET, get)
+    let refused = ds
+        .pvget_full("US:HELD")
         .await
-        .expect("the GET completes once the input is read")
-        .unwrap()
-        .expect("A=1 grants the read");
-    assert_eq!(get_double(got), 3.5);
+        .expect_err("an unread input keeps the CALC false");
+    assert!(
+        !matches!(refused, epics_pva_rs::error::PvaError::Timeout),
+        "the GET was never answered"
+    );
+    let answered = started.elapsed();
+    // not-a-wait: the 4 s first-readings wait (gateAsCa) is the value under test
+    let hold = Duration::from_secs(4);
+    assert!(
+        answered >= hold,
+        "answered after {answered:?}, inside the first-readings wait"
+    );
 }
 
 /// Without an `inp_client` the ACF's `INP*` inputs are read through the

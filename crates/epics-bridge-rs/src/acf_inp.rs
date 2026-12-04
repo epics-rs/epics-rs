@@ -484,7 +484,7 @@ pub(crate) mod recording {
         pub(crate) async fn live_until(&self, names: &[&str]) {
             let mut live = self.live.subscribe();
             tokio::time::timeout(
-                std::time::Duration::from_secs(5),
+                fact_budget::FACT_BUDGET,
                 live.wait_for(|live| live.iter().map(String::as_str).eq(names.iter().copied())),
             )
             .await
@@ -535,8 +535,6 @@ pub(crate) mod recording {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use epics_base_rs::server::access_security::{InpReading, parse_acf};
     use epics_base_rs::server::record::AlarmSeverity;
 
@@ -552,7 +550,7 @@ mod tests {
     }
 
     async fn within<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
-        tokio::time::timeout(Duration::from_secs(10), fut)
+        tokio::time::timeout(fact_budget::FACT_BUDGET, fut)
             .await
             .unwrap_or_else(|_| panic!("{what} never happened"))
     }
@@ -789,7 +787,7 @@ mod tests {
         let client = PvaInpClient::new(
             PvaClient::builder()
                 .server_addr(server.tcp_addr())
-                .timeout(Duration::from_secs(5))
+                .timeout(fact_budget::FACT_BUDGET)
                 .build(),
         );
         let (tx, mut posted) = mpsc::unbounded_channel();

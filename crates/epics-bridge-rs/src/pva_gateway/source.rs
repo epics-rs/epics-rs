@@ -2239,7 +2239,7 @@ ASG(LOCKED) {
         ctx: &ChannelContext,
         writable: bool,
     ) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
             while check(src, pv, ctx).await.allows_write() != writable {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -2301,6 +2301,35 @@ ASG(LOCKED) {
         }
     }
 
+    /// Search and channel creation wait for the ACF's first readings, as C
+    /// serves no client before `gateAsCa` ends. The pvlist refuses the name
+    /// so the answer needs no upstream: only when it comes is under test.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn admission_waits_for_the_inp_first_readings() {
+        let client = crate::acf_inp::recording::Recording::new();
+        let src = GatewayChannelSource::enforcing(
+            make_cache(),
+            Some(Arc::new(parse_acf(ENABLE_GATED_WRITE).unwrap())),
+            pvlist(".* DENY\n"),
+            Some(client.clone()),
+        );
+        client.live_until(&["gw:enable"]).await;
+        let mut search =
+            std::pin::pin!(src.searchable_from(b"GW:PV", "127.0.0.1:5000".parse().unwrap()));
+        tokio::select! {
+            biased;
+            _ = &mut search => panic!("answered before the input was read"),
+            () = std::future::ready(()) => {}
+        }
+        client.sink("gw:enable").post(reading(1.0));
+        assert!(
+            !tokio::time::timeout(fact_budget::FACT_BUDGET, search)
+                .await
+                .expect("answered once the input is read")
+        );
+    }
+
     /// A new ACF reaches the gate only with its inputs' first readings, so
     /// reloading the same rules never drops a CALC grant in between:
     /// `gateAs::reInitialize` runs `gateAsCa` before any client sees the
@@ -2316,7 +2345,7 @@ ASG(LOCKED) {
 
         let reload = src.set_acf(Some(parse_acf(ENABLE_GATED_WRITE).unwrap()));
         let between = async {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(fact_budget::FACT_BUDGET, async {
                 while client.watched().len() < 2 {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }

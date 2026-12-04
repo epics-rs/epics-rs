@@ -137,13 +137,21 @@ fn render_array_element(v: &ScalarValue) -> String {
     }
 }
 
-/// pvxs `showArr()`'s array body: `{<count>}[e0, e1, …]`.
-fn render_array_body(elements: impl ExactSizeIterator<Item = ScalarValue>) -> String {
-    let count = elements.len();
+/// pvxs `showArr()`'s array body: `{<count>}[e0, e1, …]`, cut to `, ...`
+/// after `limit` elements when `limit` is non-zero.
+fn render_array_body(
+    count: usize,
+    elements: impl Iterator<Item = ScalarValue>,
+    limit: usize,
+) -> String {
     let mut out = format!("{{{count}}}[");
     for (i, e) in elements.enumerate() {
         if i != 0 {
             out.push_str(", ");
+        }
+        if limit != 0 && i >= limit {
+            out.push_str("...");
+            break;
         }
         out.push_str(&render_array_element(&e));
     }
@@ -151,22 +159,8 @@ fn render_array_body(elements: impl ExactSizeIterator<Item = ScalarValue>) -> St
     out
 }
 
-/// The elements of a [`TypedScalarArray`] as [`ScalarValue`]s.
-fn typed_elements(arr: &TypedScalarArray) -> Vec<ScalarValue> {
-    match arr {
-        TypedScalarArray::Boolean(a) => a.iter().map(|&v| ScalarValue::Boolean(v)).collect(),
-        TypedScalarArray::Byte(a) => a.iter().map(|&v| ScalarValue::Byte(v)).collect(),
-        TypedScalarArray::UByte(a) => a.iter().map(|&v| ScalarValue::UByte(v)).collect(),
-        TypedScalarArray::Short(a) => a.iter().map(|&v| ScalarValue::Short(v)).collect(),
-        TypedScalarArray::UShort(a) => a.iter().map(|&v| ScalarValue::UShort(v)).collect(),
-        TypedScalarArray::Int(a) => a.iter().map(|&v| ScalarValue::Int(v)).collect(),
-        TypedScalarArray::UInt(a) => a.iter().map(|&v| ScalarValue::UInt(v)).collect(),
-        TypedScalarArray::Long(a) => a.iter().map(|&v| ScalarValue::Long(v)).collect(),
-        TypedScalarArray::ULong(a) => a.iter().map(|&v| ScalarValue::ULong(v)).collect(),
-        TypedScalarArray::Float(a) => a.iter().map(|&v| ScalarValue::Float(v)).collect(),
-        TypedScalarArray::Double(a) => a.iter().map(|&v| ScalarValue::Double(v)).collect(),
-        TypedScalarArray::String(a) => a.iter().cloned().map(ScalarValue::String).collect(),
-    }
+fn typed_elements(arr: &TypedScalarArray) -> impl Iterator<Item = ScalarValue> + '_ {
+    (0..arr.len()).filter_map(|i| arr.get(i))
 }
 
 /// Render a [`PvField`] exactly as pvxs's `SB() << Value` does.
@@ -183,15 +177,21 @@ fn typed_elements(arr: &TypedScalarArray) -> Vec<ScalarValue> {
 /// is always a [`PvField::ScalarArrayTyped`], which carries its element type
 /// even at length 0.
 pub fn render_value(f: &PvField) -> String {
+    render_value_limited(f, 0)
+}
+
+/// [`render_value`] under pvxs `Value::Fmt::arrayLimit(limit)`: every array
+/// shows at most `limit` elements and then `...`. `0` is pvxs's "no limit".
+pub fn render_value_limited(f: &PvField, limit: usize) -> String {
     let mut out = String::new();
-    show(f, "", 0, &mut out);
+    show(f, "", 0, limit, &mut out);
     out
 }
 
 /// pvxs `FmtTree::show()` (`datafmt.cpp:187-311`). `member` is the field name
 /// this value is bound to under its parent (empty at the top), `level` the
 /// indent depth (pvxs `indent{}` = four spaces per level, `src/util.cpp:128-139`).
-fn show(f: &PvField, member: &str, level: usize, out: &mut String) {
+fn show(f: &PvField, member: &str, level: usize, limit: usize, out: &mut String) {
     // `if(!fld) { strm<<"null\n"; return; }` — an empty Value.
     if matches!(f, PvField::Null) {
         out.push_str("null\n");
@@ -212,7 +212,7 @@ fn show(f: &PvField, member: &str, level: usize, out: &mut String) {
             out.push_str("[]");
             push_member(out, member);
             out.push_str(" = ");
-            out.push_str(&render_array_body(typed_elements(arr).into_iter()));
+            out.push_str(&render_array_body(arr.len(), typed_elements(arr), limit));
             out.push('\n');
         }
         PvField::ScalarArray(items) => {
@@ -226,7 +226,11 @@ fn show(f: &PvField, member: &str, level: usize, out: &mut String) {
             }
             push_member(out, member);
             out.push_str(" = ");
-            out.push_str(&render_array_body(items.iter().cloned()));
+            out.push_str(&render_array_body(
+                items.len(),
+                items.iter().cloned(),
+                limit,
+            ));
             out.push('\n');
         }
         // `any NAME <inner>` / `union NAME.MEM <inner>` (`datafmt.cpp:212-238`):
@@ -244,23 +248,23 @@ fn show(f: &PvField, member: &str, level: usize, out: &mut String) {
                 out.push_str(variant_name);
             }
             out.push(' ');
-            show(value, "", level, out);
+            show(value, "", level, limit, out);
         }
         PvField::Variant(v) => {
             out.push_str("any");
             push_member(out, member);
             out.push(' ');
-            show(&v.value, "", level, out);
+            show(&v.value, "", level, limit, out);
         }
         // `struct "id" { … } NAME` (`datafmt.cpp:239-273`).
-        PvField::Structure(s) => show_structure(s, member, level, out),
+        PvField::Structure(s) => show_structure(s, member, level, limit, out),
         // `<type>[] NAME = {N}[ … ]` (`datafmt.cpp:274-311`).
         PvField::StructureArray(items) => {
             out.push_str("struct[]");
             push_member(out, member);
-            show_compound_array(items.len(), level, out, |i, level, out| {
+            show_compound_array(items.len(), level, limit, out, |i, level, out| {
                 match &items[i] {
-                    Some(s) => show_structure(s, "", level, out),
+                    Some(s) => show_structure(s, "", level, limit, out),
                     // A null element — pvxs `show()`'s `if(!fld)`.
                     None => out.push_str("null\n"),
                 }
@@ -269,39 +273,53 @@ fn show(f: &PvField, member: &str, level: usize, out: &mut String) {
         PvField::UnionArray(items) => {
             out.push_str("union[]");
             push_member(out, member);
-            show_compound_array(items.len(), level, out, |i, level, out| match &items[i] {
-                Some(UnionItem {
-                    selector,
-                    variant_name,
-                    value,
-                }) => show(
-                    &PvField::Union {
-                        selector: *selector,
-                        variant_name: variant_name.clone(),
-                        value: Box::new(value.clone()),
-                    },
-                    "",
-                    level,
-                    out,
-                ),
-                None => out.push_str("null\n"),
-            });
+            show_compound_array(
+                items.len(),
+                level,
+                limit,
+                out,
+                |i, level, out| match &items[i] {
+                    Some(UnionItem {
+                        selector,
+                        variant_name,
+                        value,
+                    }) => show(
+                        &PvField::Union {
+                            selector: *selector,
+                            variant_name: variant_name.clone(),
+                            value: Box::new(value.clone()),
+                        },
+                        "",
+                        level,
+                        limit,
+                        out,
+                    ),
+                    None => out.push_str("null\n"),
+                },
+            );
         }
         PvField::VariantArray(items) => {
             out.push_str("any[]");
             push_member(out, member);
-            show_compound_array(items.len(), level, out, |i, level, out| match &items[i] {
-                Some(VariantValue { value, .. }) => show(
-                    &PvField::Variant(Box::new(VariantValue {
-                        desc: None,
-                        value: value.clone(),
-                    })),
-                    "",
-                    level,
-                    out,
-                ),
-                None => out.push_str("null\n"),
-            });
+            show_compound_array(
+                items.len(),
+                level,
+                limit,
+                out,
+                |i, level, out| match &items[i] {
+                    Some(VariantValue { value, .. }) => show(
+                        &PvField::Variant(Box::new(VariantValue {
+                            desc: None,
+                            value: value.clone(),
+                        })),
+                        "",
+                        level,
+                        limit,
+                        out,
+                    ),
+                    None => out.push_str("null\n"),
+                },
+            );
         }
     }
 }
@@ -324,7 +342,7 @@ fn indent(out: &mut String, level: usize) {
 /// member, then `}` at the parent's indent. An EMPTY structure keeps its
 /// braces on one line (`first` never flips, so no newline and no closing
 /// indent are written).
-fn show_structure(s: &PvStructure, member: &str, level: usize, out: &mut String) {
+fn show_structure(s: &PvStructure, member: &str, level: usize, limit: usize, out: &mut String) {
     out.push_str("struct");
     if !s.struct_id.is_empty() {
         out.push_str(&format!(" \"{}\"", s.struct_id));
@@ -338,7 +356,7 @@ fn show_structure(s: &PvStructure, member: &str, level: usize, out: &mut String)
             out.push('\n');
         }
         indent(out, level + 1);
-        show(child, name, level + 1, out);
+        show(child, name, level + 1, limit, out);
     }
     if !s.fields.is_empty() {
         indent(out, level);
@@ -349,10 +367,12 @@ fn show_structure(s: &PvStructure, member: &str, level: usize, out: &mut String)
 }
 
 /// pvxs `datafmt.cpp:274-311` — ` = {N}[` newline, one indented element per
-/// line, then `]`. The member name was already emitted by the caller.
+/// line (a `...` line after `limit` of them), then `]`. The member name was
+/// already emitted by the caller.
 fn show_compound_array(
     len: usize,
     level: usize,
+    limit: usize,
     out: &mut String,
     mut element: impl FnMut(usize, usize, &mut String),
 ) {
@@ -364,6 +384,10 @@ fn show_compound_array(
             out.push('\n');
         }
         indent(out, level + 1);
+        if limit != 0 && i >= limit {
+            out.push_str("...\n");
+            break;
+        }
         element(i, level + 1, out);
     }
     if len > 0 {
@@ -600,6 +624,37 @@ mod tests {
                 vec![].into()
             ))),
             "double[] = {0}[]\n"
+        );
+    }
+
+    /// `Fmt::arrayLimit` (sharedarray.cpp:104-123, datafmt.cpp:285-300):
+    /// a scalar array shows `limit` elements then `, ...`; a structure array
+    /// shows `limit` elements then a `...` line; `limit` elements exactly is
+    /// not cut.
+    #[test]
+    fn array_limit_cuts_after_limit_elements() {
+        let ints = |n: i32| {
+            PvField::ScalarArrayTyped(TypedScalarArray::Int((0..n).collect::<Vec<_>>().into()))
+        };
+        assert_eq!(
+            render_value_limited(&ints(12), 10),
+            "int32_t[] = {12}[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, ...]\n"
+        );
+        assert_eq!(
+            render_value_limited(&ints(10), 10),
+            "int32_t[] = {10}[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]\n"
+        );
+        assert_eq!(
+            render_value_limited(&ints(3), 0),
+            "int32_t[] = {3}[0, 1, 2]\n"
+        );
+        assert_eq!(
+            render_value_limited(&PvField::StructureArray(vec![None, None, None]), 2),
+            "struct[] = {3}[\n\
+             \x20   null\n\
+             \x20   null\n\
+             \x20   ...\n\
+             ]\n"
         );
     }
 

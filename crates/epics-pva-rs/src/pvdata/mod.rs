@@ -19,7 +19,7 @@ pub mod fmt;
 
 pub use convert::{Kind, NoConvert};
 pub use field::{FieldDesc, Member, StructFields, TypeDef};
-pub use fmt::render_value;
+pub use fmt::{render_value, render_value_limited};
 pub use pv_array::PvArray;
 pub use rpc_reply::RpcReply;
 pub use scalar::{ScalarType, ScalarValue};

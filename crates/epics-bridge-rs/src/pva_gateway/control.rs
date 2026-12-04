@@ -424,8 +424,8 @@ impl ControlSource {
                      pvlist path configured on this gateway)"
                     .to_string());
             }
-            // Both files parse before either is swapped in: a bad pvlist
-            // must not leave a new ACF running over the old pvlist.
+            // Both files load before either is swapped in: an unreadable
+            // pvlist must not leave a new ACF running over the old pvlist.
             let policy = GatewayPolicy::load(files)
                 .await
                 .map_err(|e| format!("reload: {e}"))?;
@@ -1186,16 +1186,17 @@ mod tests {
         assert_eq!(proxied_level(&gw, "X").await, AccessLevel::ReadWrite);
     }
 
-    /// Both files load before either is swapped in: a pvlist that fails to
-    /// parse leaves the running ACF in place even when the ACF parses.
+    /// Both files load before either is swapped in: a pvlist that cannot be
+    /// read leaves the running ACF in place even when the ACF parses. A
+    /// pvlist never fails to parse, since a malformed line is skipped as C
+    /// ca-gateway skips it.
     #[cfg(tokio_backend)]
     #[tokio::test]
-    async fn reload_rpc_with_a_bad_pvlist_keeps_the_running_acf() {
+    async fn reload_rpc_with_an_unreadable_pvlist_keeps_the_running_acf() {
         let dir = tempfile::tempdir().unwrap();
         let acf = dir.path().join("gw.acf");
-        let pvlist = dir.path().join("gw.pvlist");
+        let pvlist = dir.path().join("missing.pvlist");
         std::fs::write(&acf, "ASG(DEFAULT) {\n RULE(1, READ)\n}\n").unwrap();
-        std::fs::write(&pvlist, "X ALIAS\n").unwrap();
         let gw = make_source();
         let files = PolicyFiles {
             access: Some(acf),
@@ -1208,10 +1209,7 @@ mod tests {
         let res = ctrl
             .rpc_checked(checked("gw:reload").await, desc, req, ctx("ops", "ca"))
             .await;
-        assert!(
-            res.is_err(),
-            "a pvlist that fails to parse must fail the reload"
-        );
+        assert!(res.is_err(), "an unreadable pvlist must fail the reload");
         assert_eq!(proxied_level(&gw, "X").await, AccessLevel::ReadWrite);
     }
 

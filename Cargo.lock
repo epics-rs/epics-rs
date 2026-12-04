@@ -46,6 +46,7 @@ dependencies = [
  "jpeg-encoder",
  "libc",
  "lz4_flex",
+ "own-process",
  "parking_lot",
  "rayon",
  "rust-hdf5",

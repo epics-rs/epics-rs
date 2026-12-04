@@ -334,6 +334,19 @@ fn flush_swmr_writer(
     attr_datasets: &mut [AttributeDataset],
     writer: &mut SwmrFileWriter,
 ) -> ADResult<()> {
+    write_swmr_attribute_grids(attr_datasets, writer)?;
+    writer
+        .flush()
+        .map_err(|e| ADError::UnsupportedConversion(format!("SWMR flush error: {e}")))
+}
+
+/// Write the attribute grid chunks changed since the last flush, and each
+/// grid's extent. A close needs no flush after them: finalizing the file
+/// writes every changed chunk index, syncing only by the close rule.
+fn write_swmr_attribute_grids(
+    attr_datasets: &mut [AttributeDataset],
+    writer: &mut SwmrFileWriter,
+) -> ADResult<()> {
     let err = |e: rust_hdf5::Hdf5Error| {
         ADError::UnsupportedConversion(format!("SWMR attribute grid error: {e}"))
     };
@@ -356,9 +369,7 @@ fn flush_swmr_writer(
         }
         writer.set_extent(*index, &ad.extent).map_err(err)?;
     }
-    writer
-        .flush()
-        .map_err(|e| ADError::UnsupportedConversion(format!("SWMR flush error: {e}")))
+    Ok(())
 }
 
 /// C `writeAttributeDataset(whenToSave, positionMode, offsets)`
@@ -771,10 +782,84 @@ impl FrameBand {
     }
 }
 
+/// A writer's file, standard or SWMR. However it is let go, by `close` or
+/// dropped on a failed open, close or write, it is finalized by the one
+/// `AD_HDF5_FSYNC_ON_CLOSE` rule: rust-hdf5's own drop would always sync.
+struct OpenFile<F: Closes> {
+    file: Option<F>,
+    fsync: bool,
+}
+
+/// rust-hdf5's two closes of a writer, with and without the final syncs.
+trait Closes {
+    fn close_by(self, fsync: bool) -> rust_hdf5::Result<()>;
+}
+
+impl Closes for H5File {
+    fn close_by(self, fsync: bool) -> rust_hdf5::Result<()> {
+        if fsync {
+            self.close()
+        } else {
+            self.close_no_sync()
+        }
+    }
+}
+
+impl Closes for Box<SwmrFileWriter> {
+    fn close_by(self, fsync: bool) -> rust_hdf5::Result<()> {
+        if fsync {
+            self.close()
+        } else {
+            self.close_no_sync()
+        }
+    }
+}
+
+impl<F: Closes> OpenFile<F> {
+    fn new(file: F, fsync: bool) -> Self {
+        Self {
+            file: Some(file),
+            fsync,
+        }
+    }
+
+    fn close(mut self) -> rust_hdf5::Result<()> {
+        self.finalize()
+    }
+
+    fn finalize(&mut self) -> rust_hdf5::Result<()> {
+        self.file
+            .take()
+            .map_or(Ok(()), |file| file.close_by(self.fsync))
+    }
+}
+
+impl<F: Closes> std::ops::Deref for OpenFile<F> {
+    type Target = F;
+
+    fn deref(&self) -> &F {
+        self.file.as_ref().expect("only finalize takes the file")
+    }
+}
+
+impl<F: Closes> std::ops::DerefMut for OpenFile<F> {
+    fn deref_mut(&mut self) -> &mut F {
+        self.file.as_mut().expect("only finalize takes the file")
+    }
+}
+
+impl<F: Closes> Drop for OpenFile<F> {
+    fn drop(&mut self) {
+        if let Err(e) = self.finalize() {
+            epics_base_rs::stderr_println!("NDFileHDF5: finalizing the HDF5 file failed: {e}");
+        }
+    }
+}
+
 /// Internal handle: either a standard H5File or a SWMR streaming writer.
 enum Hdf5Handle {
     Standard {
-        file: H5File,
+        file: OpenFile<H5File>,
         /// Detector image datasets keyed by C full name (leading slash) — the
         /// C `detDataMap`. Created at open; one entry for the
         /// common single-`<dataset source="detector">` layout.
@@ -787,7 +872,7 @@ enum Hdf5Handle {
     },
     Swmr {
         // Boxed: `SwmrFileWriter` is much larger than the `Standard` variant.
-        writer: Box<SwmrFileWriter>,
+        writer: OpenFile<Box<SwmrFileWriter>>,
         ds_index: usize,
         /// True only when a compression type was requested but no filter
         /// pipeline could be built for it; false when compression is applied.
@@ -1325,12 +1410,10 @@ pub struct Hdf5Writer {
     multi_frame: bool,
     num_capture: i32,
     pub swmr_cb_counter: u32,
-    /// Whether to fsync on file close (durable). Default `true`; set
-    /// `AD_HDF5_FSYNC_ON_CLOSE=0` (or `false`/`no`/`off`) to skip the
-    /// close-time fsync on the standard (non-SWMR) write path, trading
-    /// durability for a faster close (`H5File::close_no_sync`, rust-hdf5
-    /// 0.3.2). SWMR is unaffected — its high-level writer exposes no
-    /// no-fsync close, and it streams/flushes incrementally regardless.
+    /// Whether a file syncs when it is finalized: the rule each [`OpenFile`]
+    /// is created with. Off, as C's `H5Fclose` over libhdf5's sec2 driver
+    /// never syncs (NDFileHDF5.cpp:1545, :1607); `AD_HDF5_FSYNC_ON_CLOSE`
+    /// opts in.
     fsync_on_close: bool,
     pub total_runtime: f64,
     pub total_bytes: u64,
@@ -1418,18 +1501,16 @@ impl Hdf5Writer {
         Self::parse_fsync_on_close_env(std::env::var("AD_HDF5_FSYNC_ON_CLOSE").ok().as_deref())
     }
 
-    /// Pure parse of the `AD_HDF5_FSYNC_ON_CLOSE` value. `None` (unset) or any
-    /// value outside the falsey set keeps the durable default (`true`);
-    /// `0` / `false` / `no` / `off` (trimmed, case-insensitive) opts into the
-    /// no-fsync fast close on the standard write path.
+    /// Pure parse of the `AD_HDF5_FSYNC_ON_CLOSE` value: `1` / `true` / `yes` /
+    /// `on` (trimmed, case-insensitive) syncs at close; unset or anything else,
+    /// `0` / `false` / `no` / `off` included, does not.
     fn parse_fsync_on_close_env(v: Option<&str>) -> bool {
-        match v {
-            Some(s) => !matches!(
+        v.is_some_and(|s| {
+            matches!(
                 s.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "no" | "off"
-            ),
-            None => true,
-        }
+                "1" | "true" | "yes" | "on"
+            )
+        })
     }
 
     /// The store this writer reads; the port writes settings through it.
@@ -2214,7 +2295,8 @@ impl Hdf5Writer {
     ) -> ADResult<()> {
         let (shape, grid_shape, mut grid_leading) =
             self.shape_at_open(array, extra_dims, attr_chunk);
-        let mut swmr = SwmrFileWriter::create(path).map_err(|e| Self::create_failed(path, e))?;
+        let swmr = SwmrFileWriter::create(path).map_err(|e| Self::create_failed(path, e))?;
+        let mut swmr = OpenFile::new(Box::new(swmr), self.fsync_on_close);
         self.build_swmr_layout_groups(&mut swmr)?;
         if let Some(layout) = self.layout.as_ref() {
             Self::layout_detector_paths(layout)?;
@@ -2347,7 +2429,7 @@ impl Hdf5Writer {
             None
         };
         self.handle = Some(Hdf5Handle::Swmr {
-            writer: Box::new(swmr),
+            writer: swmr,
             ds_index,
             compression_dropped,
             grid,
@@ -3880,18 +3962,15 @@ impl Hdf5Writer {
                     file, detectors, ..
                 }) = self.handle.take()
                 {
-                    let closed = if self.fsync_on_close {
-                        file.close()
-                    } else {
-                        file.close_no_sync()
-                    };
+                    let closed = file.close();
                     drop(detectors);
                     closed.map_err(|x| e(&x))?;
                 }
             }
             Some(Hdf5Handle::Swmr { .. }) => {
                 if let Some(Hdf5Handle::Swmr { mut writer, .. }) = self.handle.take() {
-                    flush_swmr_writer(&mut self.attr_datasets, &mut writer).map_err(|x| e(&x))?;
+                    write_swmr_attribute_grids(&mut self.attr_datasets, &mut writer)
+                        .map_err(|x| e(&x))?;
                     writer.close().map_err(|x| e(&x))?;
                 }
             }
@@ -4807,7 +4886,8 @@ impl NDFileWriter for Hdf5Writer {
         if let Err(e) = self.load_layout() {
             // C creates the file before it loads the layout (NDFileHDF5.cpp:
             // 271, :279), so a failed layout leaves the empty file behind.
-            drop(H5File::create(path).map_err(|e| Self::create_failed(path, e))?);
+            let file = H5File::create(path).map_err(|e| Self::create_failed(path, e))?;
+            drop(OpenFile::new(file, self.fsync_on_close));
             return Err(e);
         }
         // Resolve where image/attribute/performance datasets land for this
@@ -4821,6 +4901,7 @@ impl NDFileWriter for Hdf5Writer {
             self.open_swmr(path, array, extra_dims, attr_chunk)
         } else {
             let h5file = H5File::create(path).map_err(|e| Self::create_failed(path, e))?;
+            let h5file = OpenFile::new(h5file, self.fsync_on_close);
             let (shape, dims, leading) = self.shape_at_open(array, extra_dims, attr_chunk);
             self.handle = Some(Hdf5Handle::Standard {
                 file: h5file,
@@ -4952,25 +5033,16 @@ impl NDFileWriter for Hdf5Writer {
                         }
                         _ => unreachable!("handle is Standard in this arm"),
                     }
-                    // Finalize the file. Dropping the `H5File` finalizes durably
-                    // (with fsync); when `AD_HDF5_FSYNC_ON_CLOSE` opts out, use the
-                    // no-fsync fast close instead (rust-hdf5 0.3.2 `close_no_sync`).
-                    // Detector dataset handles are released only after finalize,
-                    // preserving the prior file-before-datasets drop order.
+                    // Detector dataset handles are released only after the file
+                    // is finalized, preserving the prior file-before-datasets
+                    // drop order.
                     if let Some(Hdf5Handle::Standard {
                         file, detectors, ..
                     }) = w.handle.take()
                     {
-                        if w.fsync_on_close {
-                            drop(file);
-                        } else {
-                            file.close_no_sync().map_err(|e| {
-                                ADError::UnsupportedConversion(format!(
-                                    "HDF5 close_no_sync error: {}",
-                                    e
-                                ))
-                            })?;
-                        }
+                        file.close().map_err(|e| {
+                            ADError::UnsupportedConversion(format!("HDF5 close error: {e}"))
+                        })?;
                         drop(detectors);
                     }
                 }
@@ -5043,13 +5115,7 @@ impl NDFileWriter for Hdf5Writer {
                                 .set_extent(index, &[w.perf_rows.len() as u64, 5])
                                 .map_err(err)?;
                         }
-                        // Commit any chunk writes made since the last periodic flush
-                        // before closing. `SwmrFileWriter::close` finalizes the
-                        // extensible-array index of the `append_frame` path but does
-                        // not flush the fixed-array index that the grid path's
-                        // `write_chunk_at` records, so a grid file's tail frames
-                        // would otherwise read back as fill.
-                        flush_swmr_writer(&mut w.attr_datasets, &mut writer)?;
+                        write_swmr_attribute_grids(&mut w.attr_datasets, &mut writer)?;
                         writer.close().map_err(|e| {
                             ADError::UnsupportedConversion(format!("SWMR close error: {}", e))
                         })?;
@@ -7636,32 +7702,90 @@ mod tests {
 
     #[test]
     fn test_parse_fsync_on_close_env() {
-        // Unset keeps the durable default.
-        assert!(Hdf5Writer::parse_fsync_on_close_env(None));
-        // The falsey set opts into the no-fsync fast close.
-        for v in ["0", "false", "no", "off", "FALSE", "Off", "  no  "] {
-            assert!(
-                !Hdf5Writer::parse_fsync_on_close_env(Some(v)),
-                "{v:?} should disable fsync-on-close"
-            );
+        assert!(!Hdf5Writer::parse_fsync_on_close_env(None), "unset");
+        for v in ["1", "true", "yes", "on", "TRUE", "On", "  yes  "] {
+            assert!(Hdf5Writer::parse_fsync_on_close_env(Some(v)), "{v:?}");
         }
-        // Anything else — including empty and truthy values — stays durable.
-        for v in ["", "1", "true", "yes", "on", "durable"] {
-            assert!(
-                Hdf5Writer::parse_fsync_on_close_env(Some(v)),
-                "{v:?} should keep fsync-on-close"
+        for v in ["0", "false", "no", "off", "FALSE", "", "durable"] {
+            assert!(!Hdf5Writer::parse_fsync_on_close_env(Some(v)), "{v:?}");
+        }
+    }
+
+    /// A SWMR file closes without a sync unless `AD_HDF5_FSYNC_ON_CLOSE`
+    /// opted in: with every sync failing, only the opted-in close fails, and
+    /// the default's file is complete.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn a_swmr_close_syncs_only_when_opted_in() {
+        for opt_in in [None, Some("1")] {
+            if own_process::rerun_with_env(&[("AD_HDF5_FSYNC_ON_CLOSE", opt_in)]) {
+                continue;
+            }
+            let path = temp_path("hdf5_swmr_close_sync");
+            let mut writer = Hdf5Writer::new();
+            writer.set_swmr_mode(true);
+            let arr = NDArray::new(
+                vec![NDDimension::new(4), NDDimension::new(4)],
+                NDDataType::UInt16,
             );
+            writer
+                .open_file(
+                    &path,
+                    NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                    &arr,
+                )
+                .unwrap();
+            writer.write_file(&Arc::new(arr)).unwrap();
+            let synced = writer.fsync_on_close;
+            fail_every_sync();
+            match (synced, writer.close_file()) {
+                (false, Ok(())) => {
+                    let h5 = H5File::open(&path).expect("the closed file is complete");
+                    let ds = h5.dataset("entry/data/data").unwrap();
+                    assert_eq!(ds.shape().unwrap(), vec![1, 4, 4]);
+                }
+                (true, Err(e)) => assert!(e.to_string().contains("os error 5"), "{e}"),
+                (synced, closed) => panic!("synced {synced}: {closed:?}"),
+            }
+            std::fs::remove_file(&path).ok();
+            return;
+        }
+    }
+
+    /// A writer closes without fsync unless the environment it starts in
+    /// opts in.
+    #[test]
+    fn close_fsync_is_off_unless_the_environment_opts_in() {
+        for (value, want) in [(None, "false"), (Some("1"), "true"), (Some("off"), "false")] {
+            let vars = [
+                ("AD_HDF5_FSYNC_ON_CLOSE", value),
+                ("AD_HDF5_FSYNC_WANT", Some(want)),
+            ];
+            if own_process::rerun_with_env(&vars) {
+                continue;
+            }
+            assert_eq!(
+                Hdf5Writer::new().fsync_on_close.to_string(),
+                std::env::var("AD_HDF5_FSYNC_WANT").unwrap()
+            );
+            return;
         }
     }
 
     #[test]
     fn test_no_fsync_close_writes_valid_file() {
-        // The no-fsync fast close (`H5File::close_no_sync`) must still finalize
-        // a complete, readable file — it only skips the durability fsync, not
-        // the header/superblock writes.
-        let path = temp_path("hdf5_no_fsync");
+        // Either close finalizes a complete, readable file: the default
+        // `close_no_sync` skips only the durability fsync, not the
+        // header/superblock writes.
+        for fsync in [false, true] {
+            close_writes_valid_file(fsync);
+        }
+    }
+
+    fn close_writes_valid_file(fsync: bool) {
+        let path = temp_path(&format!("hdf5_fsync_{fsync}"));
         let mut writer = Hdf5Writer::new();
-        writer.fsync_on_close = false;
+        writer.fsync_on_close = fsync;
 
         let mut arr = NDArray::new(
             vec![NDDimension::new(4), NDDimension::new(4)],
@@ -13046,14 +13170,10 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         }
     }
 
-    /// D2: a close whose finalisation fails partway must still release the H5
-    /// file id and its dataset ids. The broken `<hardlink>` stands in for the
-    /// ENOSPC flush failure: it fails `build_layout_hardlinks`, one of the five
-    /// fallible steps that used to sit ahead of `handle.take()`.
-    #[test]
-    fn close_file_releases_the_handle_when_finalisation_fails() {
-        let dir = std::env::temp_dir();
-        let layout = dir.join(format!(
+    /// A writer with one frame written to a file whose layout `<hardlink>`
+    /// targets nothing, so its close fails partway; and the layout's path.
+    fn writer_whose_close_fails(path: &Path) -> (Hdf5Writer, PathBuf) {
+        let layout = std::env::temp_dir().join(format!(
             "adcore_layout_broken_hardlink_{}.xml",
             std::process::id()
         ));
@@ -13070,22 +13190,28 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         )
         .unwrap();
 
-        let path = temp_path("hdf5_close_fail_releases_handle");
         let mut writer = Hdf5Writer::new();
         writer.set_layout_filename(layout.to_str().unwrap());
-
         let arr = NDArray::new(
             vec![NDDimension::new(4), NDDimension::new(4)],
             NDDataType::UInt16,
         );
         writer
-            .open_file(
-                &path,
-                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
-                &arr,
-            )
+            .open_file(path, NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE, &arr)
             .unwrap();
         writer.write_file(&Arc::new(arr)).unwrap();
+        (writer, layout)
+    }
+
+    /// D2: a close whose finalisation fails partway must still release the H5
+    /// file id and its dataset ids, and finalize the file it releases. The
+    /// broken `<hardlink>` stands in for the ENOSPC flush failure: it fails
+    /// `build_layout_hardlinks`, a fallible step the close runs before it
+    /// releases the handle.
+    #[test]
+    fn close_file_releases_the_handle_when_finalisation_fails() {
+        let path = temp_path("hdf5_close_fail_releases_handle");
+        let (mut writer, layout) = writer_whose_close_fails(&path);
 
         assert!(
             writer.close_file().is_err(),
@@ -13096,12 +13222,78 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
             "a failed close must still release the H5 file id and its dataset ids"
         );
         assert!(writer.current_path.is_none());
+        let h5 = H5File::open(&path).expect("the released file is finalized");
+        assert_eq!(
+            h5.dataset("entry/data/data").unwrap().shape().unwrap(),
+            vec![1, 4, 4]
+        );
+        drop(h5);
         // The writer is reusable: a second close is a no-op rather than another
         // run at the same failing finalisation.
         writer.close_file().unwrap();
 
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(&layout).ok();
+    }
+
+    /// Makes fsync and fdatasync fail with EIO on this thread and any it
+    /// starts.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn fail_every_sync() {
+        const LD_W_ABS: u16 = 0x20;
+        const JEQ_K: u16 = 0x15;
+        const RET_K: u16 = 0x06;
+        const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+        let op = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+        let prog = [
+            op(LD_W_ABS, 0, 0, 4), // seccomp_data.arch
+            op(JEQ_K, 0, 4, AUDIT_ARCH_X86_64),
+            op(LD_W_ABS, 0, 0, 0), // .nr
+            op(JEQ_K, 1, 0, libc::SYS_fsync as u32),
+            op(JEQ_K, 0, 1, libc::SYS_fdatasync as u32),
+            op(RET_K, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EIO as u32),
+            op(RET_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+        ];
+        let fprog = libc::sock_fprog {
+            len: prog.len() as u16,
+            filter: prog.as_ptr() as *mut _,
+        };
+        // SAFETY: `fprog` points at `prog`, live across both calls.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            assert_eq!(
+                libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &fprog),
+                0
+            );
+        }
+    }
+
+    /// The file a failed close releases is finalized by the same rule as a
+    /// closed one: with every sync failing, only the release
+    /// `AD_HDF5_FSYNC_ON_CLOSE` opted into reports the failed sync, and the
+    /// default's file is complete.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn a_failed_close_syncs_only_when_opted_in() {
+        for opt_in in [None, Some("1")] {
+            if own_process::rerun_with_env(&[("AD_HDF5_FSYNC_ON_CLOSE", opt_in)]) {
+                continue;
+            }
+            let path = temp_path("hdf5_failed_close_sync");
+            let (mut writer, layout) = writer_whose_close_fails(&path);
+            let synced = writer.fsync_on_close;
+            fail_every_sync();
+            let stderr = own_process::FdCapture::new(2);
+            assert!(writer.close_file().is_err());
+            let printed = stderr.finish();
+            assert_eq!(printed.contains("os error 5"), synced, "{printed}");
+            if !synced {
+                H5File::open(&path).expect("the released file is finalized");
+            }
+            std::fs::remove_file(&path).ok();
+            std::fs::remove_file(&layout).ok();
+            return;
+        }
     }
 
     #[test]

@@ -55,6 +55,7 @@ fact-budget = { path = "../fact-budget" }
 source-guard = { path = "../source-guard" }
 # Dev-only and `path`-only too: the counting allocator of the `alloc` binary.
 alloc-count = { path = "../alloc-count" }
+own-process = { path = "../own-process" }
 tempfile = "3"
 # Independent TIFF decoder, used only to check the bytes our hand-written
 # encoder produces (src/file_tiff.rs). Not used by the writer itself.

@@ -89,8 +89,8 @@ impl PolicyPublisher {
     }
 
     /// Wait until every input of the latest publication has its first update
-    /// or [`FIRST_READINGS_WAIT`] has passed since its watcher subscribed them,
-    /// or no watcher serves this publisher. `gateServer::mainLoop` runs
+    /// or 4 s have passed since its watcher subscribed them (`gateAsCa.cc`'s
+    /// wait), or no watcher serves this publisher. `gateServer::mainLoop` runs
     /// `gateAsCa` before it serves a client.
     pub async fn served(&self) {
         let generation = self.feed.borrow().generation;

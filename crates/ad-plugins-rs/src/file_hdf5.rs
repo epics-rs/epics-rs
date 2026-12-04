@@ -693,9 +693,11 @@ struct DetectorDataset {
     extent: Vec<u64>,
 }
 
-/// Frames not yet written to one dataset, each the open-time frame as the
-/// little-endian words the dataset stores, back to back in one buffer that
-/// `clear` keeps, so a steady stream writes them without a buffer per frame.
+/// The frames of one chunk band of a dataset, as the little-endian words of
+/// the stored width the dataset holds. A band of one frame whose bytes
+/// already are those words is the array's own bytes; a deeper band, a
+/// widened element or a big-endian host stages its frames back to back in a
+/// buffer `clear` keeps, so a steady stream stages without a buffer per frame.
 struct FrameBand {
     bytes: Vec<u8>,
     frames: usize,
@@ -714,12 +716,36 @@ impl FrameBand {
         }
     }
 
-    /// Stage the open-time frame from the front of `data`, as C's `H5Dwrite`
-    /// of the open-time memspace reads it: isFrameValid checks only element
-    /// width and X/Y size (NDPluginFile.cpp:665-703), so a frame larger in
-    /// another dimension gets here. A shorter one, which `H5Dwrite` would
-    /// read past, is refused.
-    fn push(&mut self, data: &NDDataBuffer) -> ADResult<()> {
+    /// Add the open-time frame from the front of `data` to a band of `depth`
+    /// frames, and give the band's bytes once it holds `depth`. The frame is
+    /// read as C's `H5Dwrite` of the open-time memspace reads it: isFrameValid
+    /// checks only element width and X/Y size (NDPluginFile.cpp:665-703), so a
+    /// frame larger in another dimension gets here. A shorter one, which
+    /// `H5Dwrite` would read past, is refused.
+    fn add<'a>(&'a mut self, data: &'a NDDataBuffer, depth: usize) -> ADResult<Option<&'a [u8]>> {
+        if depth == 1 {
+            return self.one(data).map(Some);
+        }
+        self.check(data)?;
+        extend_le(data, self.elements, self.stored, &mut self.bytes);
+        self.frames += 1;
+        Ok((self.frames >= depth).then_some(&self.bytes[..]))
+    }
+
+    /// A band of the one frame at the front of `data`, which leaves no frame
+    /// pending.
+    fn one<'a>(&'a mut self, data: &'a NDDataBuffer) -> ADResult<&'a [u8]> {
+        self.check(data)?;
+        let len = self.elements * self.stored;
+        if stored_as_is(data.data_type().element_size(), self.stored, LITTLE_ENDIAN) {
+            return Ok(&data.as_u8_slice()[..len]);
+        }
+        self.bytes.clear();
+        extend_le(data, self.elements, self.stored, &mut self.bytes);
+        Ok(&self.bytes)
+    }
+
+    fn check(&self, data: &NDDataBuffer) -> ADResult<()> {
         if data.len() < self.elements {
             return Err(ADError::UnsupportedConversion(format!(
                 "HDF5 frame of {} elements is shorter than the open-time frame of {}",
@@ -727,8 +753,6 @@ impl FrameBand {
                 self.elements
             )));
         }
-        extend_le(data, self.elements, self.stored, &mut self.bytes);
-        self.frames += 1;
         Ok(())
     }
 
@@ -737,22 +761,13 @@ impl FrameBand {
         self.frames = 0;
     }
 
-    fn len(&self) -> usize {
-        self.frames
-    }
-
     fn is_empty(&self) -> bool {
         self.frames == 0
     }
 
+    /// The frames staged so far.
     fn bytes(&self) -> &[u8] {
         &self.bytes
-    }
-
-    /// The bytes of frame `f`.
-    fn frame(&self, f: usize) -> &[u8] {
-        let size = self.elements * self.stored;
-        &self.bytes[f * size..(f + 1) * size]
     }
 }
 
@@ -1949,7 +1964,7 @@ impl Hdf5Writer {
     fn flush_band(
         ds: &rust_hdf5::H5Dataset,
         leading_coords: &[u64],
-        frames: &FrameBand,
+        frames: &[u8],
         frame_dims: &[u64],
         chunk: &[u64],
         elem_size: usize,
@@ -2062,7 +2077,7 @@ impl Hdf5Writer {
     /// written from its own buffer.
     fn band_chunk_writes<'a>(
         leading_coords: &[u64],
-        frames: &'a FrameBand,
+        frames: &'a [u8],
         frame_dims: &[u64],
         chunk: &[u64],
         elem_size: usize,
@@ -2070,10 +2085,11 @@ impl Hdf5Writer {
         let lead = leading_coords.len();
         let fc = Self::frames_per_chunk(chunk, lead);
         let tile = &chunk[lead..];
-        if tile == frame_dims && frames.len() == fc {
+        let frame_len = frame_dims.iter().product::<u64>() as usize * elem_size;
+        if tile == frame_dims && frames.len() == fc * frame_len {
             let mut coords = leading_coords.to_vec();
             coords.resize(chunk.len(), 0);
-            return vec![(coords, std::borrow::Cow::Borrowed(frames.bytes()))];
+            return vec![(coords, std::borrow::Cow::Borrowed(frames))];
         }
         let grid: Vec<u64> = frame_dims
             .iter()
@@ -2110,9 +2126,9 @@ impl Hdf5Writer {
                     }
                     let src = bytes(src_row * inner + col);
                     // A partial band leaves its trailing frames zero.
-                    for f in 0..frames.len().min(fc) {
+                    for (f, frame) in frames.chunks_exact(frame_len).take(fc).enumerate() {
                         let dst = f * tile_len + bytes(r * run);
-                        buf[dst..dst + width].copy_from_slice(&frames.frame(f)[src..src + width]);
+                        buf[dst..dst + width].copy_from_slice(&frame[src..src + width]);
                     }
                 }
                 let mut coords = leading_coords.to_vec();
@@ -2152,7 +2168,7 @@ impl Hdf5Writer {
                 Self::flush_band(
                     &det.ds,
                     &leading_coords,
-                    &det.frame_band,
+                    det.frame_band.bytes(),
                     frame_dims,
                     chunk,
                     elem_size,
@@ -2980,44 +2996,30 @@ impl Hdf5Writer {
                         e
                     )))
                 })?;
-                det.frame_band
-                    .push(array.data())
+                let frame = det
+                    .frame_band
+                    .one(array.data())
                     .map_err(FrameError::Dataset)?;
-                let written = Self::write_frame_slice(
-                    &det.ds,
-                    &coords,
-                    frame_dims,
-                    det.frame_band.bytes(),
-                    elem_size,
-                );
-                // Written or failed, the frame leaves the band, so close_file
-                // does not flush it as a partial band.
-                det.frame_band.clear();
-                written.map_err(FrameError::Dataset)?;
+                Self::write_frame_slice(&det.ds, &coords, frame_dims, frame, elem_size)
+                    .map_err(FrameError::Dataset)?;
             } else {
                 // Uncompressed: frames accumulate in this dataset's band and a
                 // full `fc`-deep band is flushed as a grid of write_chunks_at
                 // tiles; close_file flushes the partial final band. Unbanded,
                 // every leading chunk is 1, so `fc == 1` and each frame is
                 // placed at its coordinates.
-                det.frame_band
-                    .push(array.data())
+                let band = det
+                    .frame_band
+                    .add(array.data(), fc)
                     .map_err(FrameError::Dataset)?;
-                if det.frame_band.len() >= fc {
+                if let Some(band) = band {
                     let leading_coords = if banded {
                         vec![frame_idx / fc as u64]
                     } else {
                         coords
                     };
-                    Self::flush_band(
-                        &det.ds,
-                        &leading_coords,
-                        &det.frame_band,
-                        frame_dims,
-                        chunk,
-                        elem_size,
-                    )
-                    .map_err(FrameError::Dataset)?;
+                    Self::flush_band(&det.ds, &leading_coords, band, frame_dims, chunk, elem_size)
+                        .map_err(FrameError::Dataset)?;
                     det.frame_band.clear();
                 }
             }
@@ -3766,10 +3768,8 @@ impl Hdf5Writer {
         } else {
             // The SWMR streaming dataset declares a little-endian element type and
             // both `append_frame` and `write_chunks_at` copy the supplied `&[u8]`
-            // verbatim; serialize to LE explicitly (see `extend_le`) so the file
-            // is portable.
-            frame.clear();
-            frame.push(array.data()).map_err(FrameError::Dataset)?;
+            // verbatim, so they take the frame as the band gives it.
+            let frame = frame.one(array.data()).map_err(FrameError::Dataset)?;
             match (grid, leading_coords) {
                 // A chunk shared with other frames is patched, as on the
                 // standard path.
@@ -3787,7 +3787,7 @@ impl Hdf5Writer {
                         .chain(g.frame_dims.iter().copied())
                         .collect();
                     writer
-                        .write_slice(ds_index, &starts, &counts, frame.bytes())
+                        .write_slice(ds_index, &starts, &counts, frame)
                         .map_err(|e| {
                             FrameError::Dataset(ADError::UnsupportedConversion(format!(
                                 "SWMR write_slice error: {}",
@@ -3815,7 +3815,7 @@ impl Hdf5Writer {
                     })?;
                 }
                 _ => {
-                    writer.append_frame(ds_index, frame.bytes()).map_err(|e| {
+                    writer.append_frame(ds_index, frame).map_err(|e| {
                         FrameError::Dataset(ADError::UnsupportedConversion(format!(
                             "SWMR append error: {}",
                             e
@@ -4014,6 +4014,14 @@ fn codec_chunk_bytes(codec: &Codec, uncompressed_total_bytes: usize, payload: &[
     }
 }
 
+const LITTLE_ENDIAN: bool = cfg!(target_endian = "little");
+
+/// Whether a host's `native`-byte elements already are the little-endian
+/// words of `stored` bytes the dataset holds.
+fn stored_as_is(native: usize, stored: usize, little_endian_host: bool) -> bool {
+    native == stored && little_endian_host
+}
+
 /// Append `buf`'s first `elements` elements to `out` as the little-endian
 /// words of `stored` bytes the dataset holds, each widened as [`widen_le`]
 /// widens.
@@ -4025,7 +4033,7 @@ fn codec_chunk_bytes(codec: &Codec, uncompressed_total_bytes: usize, payload: &[
 fn extend_le(buf: &NDDataBuffer, elements: usize, stored: usize, out: &mut Vec<u8>) {
     let data_type = buf.data_type();
     let native = data_type.element_size();
-    if stored == native && cfg!(target_endian = "little") {
+    if stored_as_is(native, stored, LITTLE_ENDIAN) {
         out.extend_from_slice(&buf.as_u8_slice()[..elements * native]);
         return;
     }
@@ -6114,6 +6122,44 @@ mod tests {
             NDDataView::F32(v) => v.iter().flat_map(|&x| x.to_le_bytes()).collect(),
             NDDataView::F64(v) => v.iter().flat_map(|&x| x.to_le_bytes()).collect(),
         }
+    }
+
+    /// A one-frame band whose array bytes are the stored words gives the
+    /// array's own bytes; a deeper band, a widened element and a big-endian
+    /// host stage the frame.
+    #[test]
+    fn a_band_stages_only_a_frame_not_stored_as_is() {
+        let data = NDDataBuffer::from_vec::<u16>((0..16).collect());
+        let own = data.as_u8_slice().as_ptr();
+        let band = |stored| FrameBand {
+            bytes: Vec::new(),
+            frames: 0,
+            elements: 16,
+            stored,
+        };
+
+        let mut whole = band(2);
+        assert_eq!(whole.one(&data).unwrap().as_ptr(), own);
+        assert_eq!(whole.add(&data, 1).unwrap().unwrap().as_ptr(), own);
+        assert_eq!(whole.bytes.capacity(), 0, "nothing staged");
+
+        let mut deep = band(2);
+        assert!(deep.add(&data, 2).unwrap().is_none());
+        let both = deep.add(&data, 2).unwrap().unwrap();
+        assert_eq!(both.len(), 64);
+        assert_ne!(both.as_ptr(), own);
+
+        let mut wide = band(4);
+        let widened = wide.one(&data).unwrap();
+        assert_eq!(
+            widened,
+            widen_le(nd_buffer_to_le_bytes(&data), NDDataType::UInt16, 4)
+        );
+        assert!(wide.is_empty(), "a one-frame band leaves nothing pending");
+
+        assert!(stored_as_is(2, 2, true));
+        assert!(!stored_as_is(2, 2, false), "a big-endian host swaps");
+        assert!(!stored_as_is(2, 4, true));
     }
 
     #[test]

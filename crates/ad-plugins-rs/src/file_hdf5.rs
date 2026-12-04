@@ -1060,9 +1060,9 @@ impl Hdf5Settings {
             CodecName::LZ4 => vec![(Type, COMPRESS_LZ4)],
             CodecName::LZ4HDF5 => vec![(Type, COMPRESS_LZ4HDF5)],
             CodecName::JPEG => vec![(Type, COMPRESS_JPEG)],
-            CodecName::None | CodecName::Other(_) | CodecName::Zstd | CodecName::BSZstd => {
-                Vec::new()
-            }
+            CodecName::Zstd => vec![(Type, COMPRESS_ZSTD), (ZstdLevel, c.level)],
+            CodecName::BSZstd => vec![(Type, COMPRESS_BSZSTD), (ZstdLevel, c.level)],
+            CodecName::None | CodecName::Other(_) => Vec::new(),
         }
     }
 
@@ -1104,6 +1104,7 @@ impl Hdf5Settings {
                 CompressionParam::BloscLevel => self.blosc_compress_level = v,
                 CompressionParam::BloscShuffle => self.blosc_shuffle_type = v,
                 CompressionParam::BloscCompressor => self.blosc_compressor = v,
+                CompressionParam::ZstdLevel => self.zstd_level = v,
                 CompressionParam::NbitOffset => self.nbit_offset = v as u32,
                 CompressionParam::NbitPrecision => self.nbit_precision = v as u32,
             }
@@ -1127,13 +1128,8 @@ impl Hdf5Settings {
             COMPRESS_BSHUF => (CodecName::BSLZ4, unset, unset, unset),
             COMPRESS_LZ4 => (CodecName::LZ4, unset, unset, unset),
             COMPRESS_LZ4HDF5 => (CodecName::LZ4HDF5, unset, unset, unset),
-            COMPRESS_ZSTD => (CodecName::from_name("zstd"), self.zstd_level, unset, unset),
-            COMPRESS_BSZSTD => (
-                CodecName::from_name("bszstd"),
-                self.zstd_level,
-                unset,
-                unset,
-            ),
+            COMPRESS_ZSTD => (CodecName::Zstd, self.zstd_level, unset, unset),
+            COMPRESS_BSZSTD => (CodecName::BSZstd, self.zstd_level, unset, unset),
             COMPRESS_JPEG => {
                 Self::jpeg_geometry(frame)?;
                 (CodecName::JPEG, unset, unset, unset)
@@ -3937,6 +3933,7 @@ enum CompressionParam {
     BloscLevel,
     BloscShuffle,
     BloscCompressor,
+    ZstdLevel,
     NbitOffset,
     NbitPrecision,
 }
@@ -3991,10 +3988,12 @@ fn codecs_match(a: Option<&Codec>, b: Option<&Codec>) -> bool {
 ///   is not), so prepend the 12-byte big-endian header the HDF5 bitshuffle filter
 ///   expects — uncompressed size (u64) and the bitshuffle block size **in bytes**
 ///   (u32 = `block_elems * elem_size`; C hardcodes its 8192 default,
-///   NDFileHDF5Dataset.cpp:316-328) — then the stream.
-/// - **BLOSC / JPEG**: this port's codecs already emit the exact on-disk filter
-///   format (blosc and jpeg streams are self-describing), so the payload is
-///   written verbatim — the same bytes C produces after its per-codec header step.
+///   NDFileHDF5Dataset.cpp:316-328) — then the stream. A BSZstd frame, the
+///   same stream with zstd blocks, takes the same header.
+/// - **BLOSC / JPEG / zstd**: this port's codecs already emit the exact on-disk
+///   filter format (blosc and jpeg streams are self-describing, a zstd frame is
+///   the whole chunk), so the payload is written verbatim — the same bytes C
+///   produces after its per-codec header step.
 fn codec_chunk_bytes(codec: &Codec, uncompressed_total_bytes: usize, payload: &[u8]) -> Vec<u8> {
     match codec.name {
         CodecName::LZ4 => {
@@ -4005,7 +4004,7 @@ fn codec_chunk_bytes(codec: &Codec, uncompressed_total_bytes: usize, payload: &[
             out.extend_from_slice(payload);
             out
         }
-        CodecName::BSLZ4 => {
+        CodecName::BSLZ4 | CodecName::BSZstd => {
             let elem_size = codec.original_data_type.element_size();
             let block_bytes = crate::codec::bshuf_default_block_size(elem_size) * elem_size;
             let mut out = Vec::with_capacity(12 + payload.len());
@@ -5210,6 +5209,7 @@ impl Hdf5FileProcessor {
                             CompressionParam::BloscLevel => p.blosc_compress_level,
                             CompressionParam::BloscShuffle => p.blosc_shuffle_type,
                             CompressionParam::BloscCompressor => p.blosc_compressor,
+                            CompressionParam::ZstdLevel => p.zstd_level,
                             CompressionParam::NbitOffset => p.nbit_offset,
                             CompressionParam::NbitPrecision => p.nbit_precision,
                         };
@@ -14184,6 +14184,70 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         let read = ds.read_raw::<u16>().unwrap();
         assert_eq!(read, expect, "BSLZ4 direct-chunk-write must round-trip");
         std::fs::remove_file(&path).ok();
+    }
+
+    /// A frame the codec compressed as zstd or bitshuffle+zstd sets the
+    /// scheme and level, and its chunk is stored as the filter stores the
+    /// frame.
+    #[test]
+    fn a_zstd_codec_frame_is_stored_as_the_filter_stores_it() {
+        const DATA: &str = "entry/instrument/detector/data";
+        // Whole bitshuffle blocks: 4096 u16 elements each.
+        let orig = Arc::new(ramp_u16(128, 128));
+        let le: Vec<u8> = u16_pixels(&orig)
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        type Compress = fn(&NDArray, i32) -> Result<NDArray, crate::codec::CodecFailure>;
+        for (scheme, name, compress) in [
+            (
+                COMPRESS_ZSTD,
+                "zstd",
+                crate::codec::compress_zstd as Compress,
+            ),
+            (COMPRESS_BSZSTD, "bszstd", crate::codec::compress_bszstd),
+        ] {
+            let filtered = temp_path("hdf5_zstd_filtered");
+            let mut w = Hdf5Writer::new();
+            w.set_compression_type(scheme);
+            w.set_zstd_level(7);
+            w.open_file(&filtered, NDFileOpenMode::WRITE, &orig)
+                .unwrap();
+            w.write_file(&orig).unwrap();
+            w.close_file().unwrap();
+            let want = H5File::open(&filtered).unwrap().dataset(DATA).unwrap();
+            let origin = vec![0; want.shape().unwrap().len()];
+            let (chunk, mask) = want.read_chunk_raw_at(&origin).unwrap();
+            assert_eq!(mask, 0, "{name}");
+
+            let comp = Arc::new(compress(&orig, 7).unwrap());
+            assert_eq!(comp.codec.as_ref().unwrap().name.as_str(), name);
+            let path = temp_path("hdf5_dcw_zstd");
+            let mut writer = Hdf5Writer::new();
+            writer
+                .open_file(&path, NDFileOpenMode::WRITE, &comp)
+                .unwrap();
+            writer.write_file(&comp).unwrap();
+            writer.close_file().unwrap();
+            assert_eq!(
+                writer
+                    .settings()
+                    .get(|s| (s.compression_type, s.zstd_level)),
+                (scheme, 7),
+                "{name}"
+            );
+
+            let h5 = H5File::open(&path).unwrap();
+            let ds = h5.dataset(DATA).unwrap();
+            assert_eq!(ds.filters().unwrap(), want.filters().unwrap(), "{name}");
+            assert_eq!(ds.read_chunk_raw_at(&origin).unwrap(), (chunk, 0), "{name}");
+            assert_eq!(ds.read_raw::<u16>().unwrap(), u16_pixels(&orig), "{name}");
+            if let Some(read) = h5py_read(&path, DATA) {
+                assert_eq!(read, le, "{name}");
+            }
+            std::fs::remove_file(&filtered).ok();
+            std::fs::remove_file(&path).ok();
+        }
     }
 
     #[test]

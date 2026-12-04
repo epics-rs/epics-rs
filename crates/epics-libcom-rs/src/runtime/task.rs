@@ -293,6 +293,23 @@ pub fn block_on_sync<F: Future>(fut: F) -> Result<F::Output, NotBlockable> {
     }
 }
 
+/// Run `f`, which may block the calling thread, without holding up the tasks
+/// queued on it.
+///
+/// On a multi-thread runtime worker this is [`tokio::task::block_in_place`]:
+/// the worker's queue moves to a sibling before `f` runs, and what `f` wakes
+/// is queued there too. Otherwise a task woken just before `f` sits in the
+/// worker's LIFO slot, which no sibling steals, until `f` returns. Off a
+/// runtime, or on a current-thread one, `f` runs inline.
+pub fn run_blocking<R>(f: impl FnOnce() -> R) -> R {
+    match RuntimeHandle::try_current() {
+        Ok(handle) if handle.runtime_flavor() != RuntimeFlavor::CurrentThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 /// Whether the calling thread is one no executor runs on: neither a runtime's
 /// nor a background facility's. Only such a thread waits on async work
 /// without holding up a task that work may need.

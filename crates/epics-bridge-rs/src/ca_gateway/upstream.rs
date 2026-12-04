@@ -3592,7 +3592,7 @@ ASG(NewGroup) {
             "AS:pv",
         )
         .await;
-        while next_rights(&mut events).await != (true, true) {}
+        assert_eq!(next_rights(&mut events).await, (true, true));
 
         assert!(upstream.database().remove_simple_pv("AS:b").await.is_some());
         assert_eq!(

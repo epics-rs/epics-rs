@@ -2101,3 +2101,81 @@ async fn a_pvlist_alias_routes_to_the_upstream_name() {
     assert!(cached.iter().any(|n| n == "US:REAL"), "{cached:?}");
     assert!(!cached.iter().any(|n| n == "GW:REAL"), "{cached:?}");
 }
+
+/// An `InpClient` holding each sink it is given, for the test to post
+/// through when it chooses.
+struct HeldInput(tokio::sync::watch::Sender<Option<epics_bridge_rs::acf_inp::InpSink>>);
+
+#[async_trait::async_trait]
+impl epics_bridge_rs::acf_inp::InpClient for HeldInput {
+    async fn watch(
+        &self,
+        _name: &str,
+        sink: epics_bridge_rs::acf_inp::InpSink,
+    ) -> Option<epics_bridge_rs::acf_inp::InpWatch> {
+        self.0.send_replace(Some(sink));
+        Some(Box::new(()))
+    }
+}
+
+/// A client reaching the gateway before the ACF's `INP*` inputs hold their
+/// first readings waits for them instead of being refused by a CALC rule
+/// over an input not yet read: C serves no client before `gateAsCa` ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_before_the_inp_first_readings_waits_for_them() {
+    use epics_base_rs::server::access_security::{InpEvent, InpReading};
+    use epics_base_rs::server::record::AlarmSeverity;
+
+    let (_us, us_addr, _pv) = spawn_upstream("US:HELD", 3.5);
+    let dir = tempfile::tempdir().unwrap();
+    let acf = dir.path().join("gw.acf");
+    std::fs::write(
+        &acf,
+        "ASG(DEFAULT) {\n INPA(gw:enable)\n RULE(1, READ) { CALC(\"A=1\") }\n}\n",
+    )
+    .unwrap();
+    let client = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let mut cfg = gateway_cfg(client);
+    cfg.policy = epics_bridge_rs::pva_gateway::GatewayPolicy::load(
+        epics_bridge_rs::pva_gateway::PolicyFiles {
+            access: Some(acf),
+            pvlist: None,
+        },
+    )
+    .await
+    .expect("ACF loads");
+    let input = Arc::new(HeldInput(tokio::sync::watch::Sender::new(None)));
+    cfg.inp_client = Some(input.clone());
+    let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
+    let sink = input
+        .0
+        .subscribe()
+        .wait_for(Option::is_some)
+        .await
+        .expect("the input watcher is alive")
+        .clone()
+        .expect("subscribed");
+
+    let ds = gw.client_config();
+    let get = tokio::spawn(async move { ds.pvget_full("US:HELD").await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !get.is_finished(),
+        "the gateway answered before the inputs were read"
+    );
+    sink.post(InpEvent::Reading(InpReading {
+        value: 1.0,
+        severity: AlarmSeverity::NoAlarm,
+    }));
+    let got = tokio::time::timeout(FACT_BUDGET, get)
+        .await
+        .expect("the GET completes once the input is read")
+        .unwrap()
+        .expect("A=1 grants the read");
+    assert_eq!(get_double(got), 3.5);
+}

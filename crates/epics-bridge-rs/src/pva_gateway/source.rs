@@ -547,6 +547,15 @@ impl GatewayChannelSource {
         upstream_name(&m.resolved_name).map(|n| Cow::Owned(n.to_owned()))
     }
 
+    /// [`Self::upstream_of`] once the ACF's `INP*` inputs hold their first
+    /// readings (or 4 s pass). C serves no client before `gateAsCa` ends; a
+    /// channel admitted earlier would meet CALC rules reading inputs not
+    /// yet read, and be refused what the first readings grant.
+    async fn admitted<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
+        self.policy.publisher.served().await;
+        self.upstream_of(name, peer)
+    }
+
     fn upstream_of_op<'a>(
         &self,
         name: &'a [u8],
@@ -1193,7 +1202,7 @@ impl ChannelSource for GatewayChannelSource {
     }
 
     async fn has_pv(&self, name: &[u8]) -> bool {
-        let Some(name) = self.upstream_of(name, None) else {
+        let Some(name) = self.admitted(name, None).await else {
             return false;
         };
         // Admit a channel on upstream CONNECTION, not on a first MONITOR
@@ -1222,7 +1231,7 @@ impl ChannelSource for GatewayChannelSource {
     /// The SEARCH half of `has_pv`, matched against the requester so a
     /// pvlist `DENY FROM` withholds the reply (p4p `GWHandler::testChannel`).
     async fn searchable_from(&self, name: &[u8], requester: SocketAddr) -> bool {
-        let Some(name) = self.upstream_of(name, Some(requester)) else {
+        let Some(name) = self.admitted(name, Some(requester)).await else {
             return false;
         };
         self.cache
@@ -1265,7 +1274,7 @@ impl ChannelSource for GatewayChannelSource {
     /// reachable by the all-layers `:drop`/`:flush` — the same accounting
     /// `has_pv` gets on the shared cache.
     async fn has_pv_checked(&self, name: &[u8], ctx: ChannelContext) -> bool {
-        let Some(name) = self.upstream_of(name, Some(ctx.peer)) else {
+        let Some(name) = self.admitted(name, Some(ctx.peer)).await else {
             return false;
         };
         self.upstream_cache_for(&ctx)
@@ -2239,28 +2248,46 @@ ASG(LOCKED) {
         .unwrap_or_else(|_| panic!("PUT to {pv} never became writable={writable}"));
     }
 
+    #[cfg(tokio_backend)]
+    const ENABLE_GATED_WRITE: &str = "ASG(DEFAULT) {\n INPA(gw:enable)\n RULE(1, READ)\n \
+                                      RULE(1, WRITE) { CALC(\"A=1\") }\n}\n";
+
+    /// A source enforcing `acf` with its inputs read through a recording
+    /// client.
+    #[cfg(tokio_backend)]
+    fn source_reading_inputs(
+        acf: &str,
+    ) -> (
+        GatewayChannelSource,
+        Arc<crate::acf_inp::recording::Recording>,
+    ) {
+        let client = crate::acf_inp::recording::Recording::new();
+        let src = GatewayChannelSource::enforcing(
+            make_cache(),
+            Some(Arc::new(parse_acf(acf).unwrap())),
+            None,
+            Some(client.clone()),
+        );
+        (src, client)
+    }
+
+    #[cfg(tokio_backend)]
+    fn reading(value: f64) -> epics_base_rs::server::access_security::InpEvent {
+        epics_base_rs::server::access_security::InpEvent::Reading(
+            epics_base_rs::server::access_security::InpReading {
+                value,
+                severity: epics_base_rs::server::record::AlarmSeverity::NoAlarm,
+            },
+        )
+    }
+
     /// An `INP*` input opens and closes a CALC write rule: each update
     /// moves the gate's ACL version, so the next PUT check (and a live
     /// monitor's per-event re-check) sees the new right.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn an_inp_update_opens_and_closes_a_calc_write_rule() {
-        use crate::acf_inp::recording::Recording;
-        use epics_base_rs::server::access_security::{InpEvent, InpReading};
-        use epics_base_rs::server::record::AlarmSeverity;
-
-        let acf = parse_acf(
-            "ASG(DEFAULT) {\n INPA(gw:enable)\n RULE(1, READ)\n \
-             RULE(1, WRITE) { CALC(\"A=1\") }\n}\n",
-        )
-        .unwrap();
-        let client = Recording::new();
-        let src = GatewayChannelSource::enforcing(
-            make_cache(),
-            Some(Arc::new(acf)),
-            None,
-            Some(client.clone()),
-        );
+        let (src, client) = source_reading_inputs(ENABLE_GATED_WRITE);
         client.live_until(&["gw:enable"]).await;
         let ctx = make_ctx("h", "alice", "ca");
         assert!(
@@ -2269,12 +2296,41 @@ ASG(LOCKED) {
         );
 
         for (value, writable) in [(1.0, true), (0.0, false)] {
-            client.sink("gw:enable").post(InpEvent::Reading(InpReading {
-                value,
-                severity: AlarmSeverity::NoAlarm,
-            }));
+            client.sink("gw:enable").post(reading(value));
             write_right_becomes(&src, "GW:PV", &ctx, writable).await;
         }
+    }
+
+    /// A new ACF reaches the gate only with its inputs' first readings, so
+    /// reloading the same rules never drops a CALC grant in between:
+    /// `gateAs::reInitialize` runs `gateAsCa` before any client sees the
+    /// new groups.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_new_acf_keeps_the_old_grant_until_its_inp_first_readings() {
+        let (src, client) = source_reading_inputs(ENABLE_GATED_WRITE);
+        client.live_until(&["gw:enable"]).await;
+        client.sink("gw:enable").post(reading(1.0));
+        let ctx = make_ctx("h", "alice", "ca");
+        write_right_becomes(&src, "GW:PV", &ctx, true).await;
+
+        let reload = src.set_acf(Some(parse_acf(ENABLE_GATED_WRITE).unwrap()));
+        let between = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while client.watched().len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the new load subscribes its input");
+            assert!(
+                check(&src, "GW:PV", &ctx).await.allows_write(),
+                "the new load reached the gate before its input was read"
+            );
+            client.sink("gw:enable").post(reading(1.0));
+        };
+        tokio::join!(reload, between);
+        assert!(check(&src, "GW:PV", &ctx).await.allows_write());
     }
 
     /// The pvlist must be hot-swappable after the gateway is wrapped

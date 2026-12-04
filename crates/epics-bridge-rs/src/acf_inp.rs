@@ -4,14 +4,115 @@
 //! [`AccessSecurityConfig::deliver_input`]'s; this owns only the channels.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use epics_base_rs::runtime::task::{Reactor, TaskHandle};
+use epics_base_rs::runtime::task::{Instant, Reactor, TaskHandle, deadline_from_now, sleep_until};
 use epics_base_rs::server::access_security::{AccessSecurityConfig, InpEvent};
 use tokio::sync::{mpsc, watch};
 
-/// The policy a gateway publishes, `None` while it enforces none. The
-/// watcher serving it ends when the sender drops.
-pub type PolicyFeed = watch::Receiver<Option<Arc<AccessSecurityConfig>>>;
+/// How long a new load waits for its inputs' first updates: `gateAsCa.cc`
+/// waits `while(count>0 && (cur_time-start_time)<4)`.
+const FIRST_READINGS_WAIT: Duration = Duration::from_secs(4);
+
+#[derive(Clone)]
+struct Publication {
+    policy: Option<Arc<AccessSecurityConfig>>,
+    generation: u64,
+}
+
+/// The publishing end of a gateway's policy, `None` while it enforces none.
+/// The watcher serving it ends when this drops.
+pub struct PolicyPublisher {
+    feed: watch::Sender<Publication>,
+    /// The latest generation whose inputs hold their first readings.
+    ready: Arc<watch::Sender<u64>>,
+}
+
+/// What an `INP*` watcher serves; see [`spawn_inp_watcher`].
+pub struct PolicyFeed {
+    policy: watch::Receiver<Publication>,
+    ready: Arc<watch::Sender<u64>>,
+}
+
+impl PolicyPublisher {
+    pub fn new(policy: Option<Arc<AccessSecurityConfig>>) -> Self {
+        Self {
+            feed: watch::Sender::new(Publication {
+                policy,
+                generation: 1,
+            }),
+            ready: Arc::new(watch::Sender::new(0)),
+        }
+    }
+
+    pub fn subscribe(&self) -> PolicyFeed {
+        PolicyFeed {
+            policy: self.feed.subscribe(),
+            ready: self.ready.clone(),
+        }
+    }
+
+    /// Publish `policy`, wait for its first readings (see [`Self::served`]),
+    /// then run `commit` unless a later publication superseded this one.
+    /// Returns whether `commit` ran.
+    ///
+    /// `gateAs::reInitialize` runs `gateAsCa`, and so its wait, before
+    /// `gateServer::newAs` re-adds any client to the new groups: `commit` is
+    /// where a gateway hands the policy to its clients.
+    pub async fn publish(
+        &self,
+        policy: Option<Arc<AccessSecurityConfig>>,
+        commit: impl FnOnce(),
+    ) -> bool {
+        let mut generation = 0;
+        self.feed.send_modify(|p| {
+            p.generation += 1;
+            p.policy = policy;
+            generation = p.generation;
+        });
+        self.first_readings(generation).await;
+        // Under the feed's lock, so no publication lands between the check
+        // and the commit.
+        let mut committed = false;
+        self.feed.send_if_modified(|p| {
+            if p.generation == generation {
+                commit();
+                committed = true;
+            }
+            false
+        });
+        committed
+    }
+
+    /// Wait until every input of the latest publication has its first update
+    /// or [`FIRST_READINGS_WAIT`] has passed since its watcher subscribed them,
+    /// or no watcher serves this publisher. `gateServer::mainLoop` runs
+    /// `gateAsCa` before it serves a client.
+    pub async fn served(&self) {
+        let generation = self.feed.borrow().generation;
+        self.first_readings(generation).await;
+    }
+
+    async fn first_readings(&self, generation: u64) {
+        let mut ready = self.ready.subscribe();
+        tokio::select! {
+            _ = ready.wait_for(|served| *served >= generation) => {}
+            () = self.feed.closed() => {}
+        }
+    }
+}
+
+impl PolicyFeed {
+    fn ack(&self, generation: u64) {
+        self.ready.send_if_modified(|served| {
+            let newer = generation > *served;
+            if newer {
+                *served = generation;
+            }
+            newer
+        });
+    }
+}
 
 /// A subscription made by [`InpClient::watch`]; dropping it cancels it.
 pub type InpWatch = Box<dyn Send>;
@@ -40,28 +141,31 @@ pub trait InpClient: Send + Sync + 'static {
     async fn watch(&self, name: &str, sink: InpSink) -> Option<InpWatch>;
 }
 
-/// Serve the inputs of each policy `policy` publishes through `client`, one
+/// Serve the inputs of each policy `feed` publishes through `client`, one
 /// subscription per distinct channel name, until the publisher drops.
 ///
 /// A new load replaces every subscription, as `gateAs::reInitialize` clears
 /// the old channels before it creates the new ones; a republish of the same
-/// load keeps them and the state their updates built. `changed` runs after
-/// each publication (C's `asComputeAllAsg` at the end of `gateAsCa`) and after
-/// each burst of updates, for whatever holds rights computed from the policy.
+/// load keeps them and the state their updates built. A publication is served
+/// once its inputs hold their first readings ([`PolicyPublisher::served`]);
+/// `changed` runs then (C's `asComputeAllAsg` at the end of `gateAsCa`) and
+/// after each later burst of updates, for whatever holds rights computed from
+/// the policy. Before then updates reach the policy's state but not `changed`,
+/// as `gateAsCa.cc`'s callbacks skip `asComputeAsg` until `ready`.
 pub fn spawn_inp_watcher(
     reactor: &Reactor,
-    policy: PolicyFeed,
+    feed: PolicyFeed,
     client: Arc<dyn InpClient>,
     changed: impl Fn() + Send + Sync + 'static,
 ) -> TaskHandle<()> {
-    reactor.spawn(serve_inputs(policy, client, changed))
+    reactor.spawn(serve_inputs(feed, client, changed))
 }
 
-async fn serve_inputs(mut policy: PolicyFeed, client: Arc<dyn InpClient>, changed: impl Fn()) {
+async fn serve_inputs(mut feed: PolicyFeed, client: Arc<dyn InpClient>, changed: impl Fn()) {
     let mut served: Option<Served> = None;
     loop {
-        let next = policy.borrow_and_update().clone();
-        match (next, &mut served) {
+        let Publication { policy, generation } = feed.policy.borrow_and_update().clone();
+        match (policy, &mut served) {
             (Some(next), Some(s)) if next.same_load(&s.config) => s.config = next,
             (next, _) => {
                 served = None;
@@ -70,24 +174,40 @@ async fn serve_inputs(mut policy: PolicyFeed, client: Arc<dyn InpClient>, change
                 }
             }
         }
-        changed();
+        let mut ready = false;
         loop {
+            if !ready && served.as_ref().is_none_or(Served::first_readings_in) {
+                ready = true;
+                feed.ack(generation);
+                changed();
+            }
+            let due = served.as_ref().filter(|_| !ready).map(|s| s.due);
             tokio::select! {
                 biased;
-                published = policy.changed() => {
+                published = feed.policy.changed() => {
                     if published.is_err() {
                         return;
                     }
                     break;
                 }
                 batch = updates(&mut served) => {
-                    if let Some(s) = &served {
+                    if let Some(s) = &mut served {
                         s.deliver(batch);
                     }
-                    changed();
+                    if ready {
+                        changed();
+                    }
                 }
+                () = until(due) => {}
             }
         }
+    }
+}
+
+async fn until(due: Option<Instant>) {
+    match due {
+        Some(due) => sleep_until(due).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -96,17 +216,23 @@ struct Served {
     config: Arc<AccessSecurityConfig>,
     channels: Vec<InpChannel>,
     updates: mpsc::UnboundedReceiver<(usize, InpEvent)>,
+    /// Channels whose first update is still awaited: `gateAsCa.cc`'s `count`.
+    awaited: usize,
+    /// When the wait for them ends.
+    due: Instant,
 }
 
 struct InpChannel {
     name: String,
     /// `(ASG, INP index)` of every input reading this channel.
     inputs: Vec<(Vec<u8>, u8)>,
+    awaiting: bool,
     _watch: Option<InpWatch>,
 }
 
 impl Served {
     async fn attach(config: Arc<AccessSecurityConfig>, client: &dyn InpClient) -> Self {
+        let due = deadline_from_now(FIRST_READINGS_WAIT);
         let mut channels: Vec<InpChannel> = Vec::new();
         for input in config.inputs() {
             let ix = match channels.iter().position(|c| c.name == input.link) {
@@ -115,6 +241,7 @@ impl Served {
                     channels.push(InpChannel {
                         name: input.link.to_owned(),
                         inputs: Vec::new(),
+                        awaiting: false,
                         _watch: None,
                     });
                     channels.len() - 1
@@ -123,24 +250,38 @@ impl Served {
             channels[ix].inputs.push((input.asg.to_vec(), input.index));
         }
         let (tx, updates) = mpsc::unbounded_channel();
+        let mut awaited = 0;
         for (channel, slot) in channels.iter_mut().enumerate() {
             let sink = InpSink {
                 channel,
                 tx: tx.clone(),
             };
             slot._watch = client.watch(&slot.name, sink).await;
+            slot.awaiting = slot._watch.is_some();
+            awaited += usize::from(slot.awaiting);
         }
         Self {
             config,
             channels,
             updates,
+            awaited,
+            due,
         }
     }
 
+    fn first_readings_in(&self) -> bool {
+        self.awaited == 0 || Instant::now() >= self.due
+    }
+
     /// Updates in arrival order, each into every input its channel feeds.
-    fn deliver(&self, batch: Vec<(usize, InpEvent)>) {
+    fn deliver(&mut self, batch: Vec<(usize, InpEvent)>) {
         for (channel, event) in batch {
-            for (asg, index) in &self.channels[channel].inputs {
+            let channel = &mut self.channels[channel];
+            if channel.awaiting {
+                channel.awaiting = false;
+                self.awaited -= 1;
+            }
+            for (asg, index) in &channel.inputs {
                 self.config.deliver_input(asg, *index, event);
             }
         }
@@ -241,51 +382,48 @@ pub(crate) mod recording {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use epics_base_rs::server::access_security::{InpReading, parse_acf};
     use epics_base_rs::server::record::AlarmSeverity;
 
     use super::recording::Recording;
     use super::*;
 
-    /// A watcher over `policy`, and the count of its change signals.
-    fn watcher(policy: PolicyFeed, client: Arc<Recording>) -> watch::Receiver<usize> {
-        let (count, signals) = watch::channel(0);
-        spawn_inp_watcher(&crate::test_reactor(), policy, client, move || {
-            count.send_modify(|n| *n += 1)
-        });
-        signals
+    fn watcher(feed: PolicyFeed, client: Arc<Recording>) {
+        spawn_inp_watcher(&crate::test_reactor(), feed, client, || {});
     }
 
-    async fn signalled(signals: &mut watch::Receiver<usize>, n: usize) {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            signals.wait_for(|got| *got >= n),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("change signal {n} never came"))
-        .expect("the watcher signals");
+    fn reading(value: f64, severity: AlarmSeverity) -> InpEvent {
+        InpEvent::Reading(InpReading { value, severity })
+    }
+
+    async fn within<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), fut)
+            .await
+            .unwrap_or_else(|_| panic!("{what} never happened"))
     }
 
     #[tokio::test]
     async fn a_republish_of_the_same_load_keeps_the_subscriptions() {
         let cfg = parse_acf(r#"ASG(G) { INPA(x) INPB(y) INPC(x) RULE(1,WRITE) { CALC("A=1") } }"#)
             .unwrap();
-        let (publish, policy) = watch::channel(Some(Arc::new(cfg.clone())));
+        let publisher = PolicyPublisher::new(Some(Arc::new(cfg.clone())));
         let client = Recording::new();
-        let mut signals = watcher(policy, client.clone());
+        watcher(publisher.subscribe(), client.clone());
         client.live_until(&["x", "y"]).await;
-        signalled(&mut signals, 1).await;
-
-        client.sink("x").post(InpEvent::Reading(InpReading {
-            value: 1.0,
-            severity: AlarmSeverity::NoAlarm,
-        }));
-        signalled(&mut signals, 2).await;
+        client.sink("x").post(reading(1.0, AlarmSeverity::NoAlarm));
+        client.sink("y").post(reading(1.0, AlarmSeverity::Invalid));
+        within("the first readings", publisher.served()).await;
         let group = &cfg.asg[b"G".as_slice()];
-        assert_eq!(group.inp_bad(), 0b010, "x feeds A and C, y has not posted");
+        assert_eq!(group.inp_bad(), 0b010, "x feeds A and C, y is INVALID");
 
-        publish.send_replace(Some(Arc::new(cfg.clone())));
-        signalled(&mut signals, 3).await;
+        let committed = within(
+            "the republish",
+            publisher.publish(Some(Arc::new(cfg.clone())), || {}),
+        )
+        .await;
+        assert!(committed);
         assert_eq!(
             client.watched(),
             ["x", "y"],
@@ -297,13 +435,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_new_load_commits_only_after_each_channel_first_posts() {
+        let first = parse_acf(r#"ASG(G) { INPA(x) RULE(1,READ) }"#).unwrap();
+        let publisher = PolicyPublisher::new(Some(Arc::new(first)));
+        let client = Recording::new();
+        watcher(publisher.subscribe(), client.clone());
+        client.live_until(&["x"]).await;
+        client.sink("x").post(reading(1.0, AlarmSeverity::NoAlarm));
+        within("the first readings", publisher.served()).await;
+
+        let next = Arc::new(
+            parse_acf(r#"ASG(G) { INPA(x) INPB(y) RULE(1,READ) { CALC("A&&B") } }"#).unwrap(),
+        );
+        let group = &next.asg[b"G".as_slice()];
+        let bad_at_commit = std::cell::Cell::new(None);
+        let mut publish = std::pin::pin!(publisher.publish(Some(next.clone()), || {
+            bad_at_commit.set(Some(group.inp_bad()))
+        }));
+        tokio::select! {
+            biased;
+            _ = &mut publish => panic!("committed before the watcher subscribed"),
+            () = client.live_until(&["x", "y"]) => {}
+        }
+        client.sink("x").post(reading(1.0, AlarmSeverity::NoAlarm));
+        within("x's delivery", async {
+            while group.inp_bad() != 0b10 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        tokio::select! {
+            biased;
+            _ = &mut publish => panic!("committed before y posted"),
+            () = std::future::ready(()) => {}
+        }
+        client.sink("y").post(reading(1.0, AlarmSeverity::NoAlarm));
+        assert!(within("the commit", &mut publish).await);
+        assert_eq!(
+            bad_at_commit.get(),
+            Some(0),
+            "both readings were in at commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_channel_that_never_posts_holds_a_new_load_for_four_seconds() {
+        let publisher = PolicyPublisher::new(None);
+        let client = Recording::new();
+        watcher(publisher.subscribe(), client.clone());
+        within("the empty policy served", publisher.served()).await;
+
+        let cfg = parse_acf(r#"ASG(G) { INPA(x) RULE(1,READ) }"#).unwrap();
+        let start = Instant::now();
+        assert!(within("the commit", publisher.publish(Some(Arc::new(cfg)), || {})).await);
+        assert!(
+            start.elapsed() >= FIRST_READINGS_WAIT,
+            "committed after {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_publication_nothing_serves_commits_at_once() {
+        let publisher = PolicyPublisher::new(None);
+        let cfg = parse_acf(r#"ASG(G) { INPA(x) RULE(1,READ) }"#).unwrap();
+        assert!(within("the commit", publisher.publish(Some(Arc::new(cfg)), || {})).await);
+    }
+
+    #[tokio::test]
     async fn the_watcher_ends_when_the_publisher_drops() {
         let cfg = parse_acf(r#"ASG(G) { INPA(x) RULE(1,READ) }"#).unwrap();
-        let (publish, policy) = watch::channel(Some(Arc::new(cfg)));
+        let publisher = PolicyPublisher::new(Some(Arc::new(cfg)));
         let client = Recording::new();
-        let _signals = watcher(policy, client.clone());
+        watcher(publisher.subscribe(), client.clone());
         client.live_until(&["x"]).await;
-        drop(publish);
+        drop(publisher);
         client.live_until(&[]).await;
     }
 }

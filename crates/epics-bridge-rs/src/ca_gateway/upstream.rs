@@ -834,11 +834,9 @@ impl UpstreamManager {
         let client = Arc::new(client);
         let access_notifier: Arc<ArcSwapOption<AccessRightsNotifier>> =
             Arc::new(ArcSwapOption::empty());
-        // C ca-gateway runs `gateAsCa` on its upstream CA context; the
-        // watcher ends with the access slot, which it does not hold.
-        crate::acf_inp::spawn_inp_watcher(
+        // C ca-gateway runs `gateAsCa` on its upstream CA context.
+        cfg.access.serve_inputs(
             &reactor,
-            cfg.access.policy_feed(),
             Arc::new(super::acf_inp::CaInpClient::new(client.clone())),
             {
                 let notifier = access_notifier.clone();
@@ -3506,6 +3504,9 @@ ASG(NewGroup) {
         .await
         .expect("ensure_subscribed returns")
         .expect("ensure_subscribed connects to the hosted upstream");
+        tokio::time::timeout(Duration::from_secs(10), mgr.write_env.access.served())
+            .await
+            .expect("the ACF inputs are served");
         let downstream = Arc::new(
             CaServer::from_parts(db, 0, None, None, None)
                 .await
@@ -3598,6 +3599,47 @@ ASG(NewGroup) {
             next_rights(&mut events).await,
             (true, false),
             "B's disconnect must revoke only the WRITE rule that reads it"
+        );
+
+        mgr.shutdown().await;
+    }
+
+    /// An `AS` reload reaches a connected client only once the new load's
+    /// inputs hold their first readings, so a CALC grant that holds on both
+    /// sides of the reload never drops in between: `gateAs::reInitialize`
+    /// runs `gateAsCa` before `gateServer::newAs` re-adds any client.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_as_reload_keeps_a_calc_grant_while_the_new_inputs_connect() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let acf = r#"ASG(DEFAULT) {
+            INPA(AS:a) INPB(AS:b)
+            RULE(1,READ) { CALC("A=1") }
+            RULE(1,WRITE) { CALC("B=1") }
+        }"#;
+        let (upstream, mgr, _client, _channel, mut events) = gateway_enforcing(
+            acf,
+            &[("AS:a", 1.0), ("AS:b", 1.0), ("AS:pv", 1.0)],
+            "AS:pv",
+        )
+        .await;
+        assert_eq!(next_rights(&mut events).await, (true, true));
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            mgr.write_env
+                .access
+                .store(AccessConfig::from_string(acf).expect("ACF parses")),
+        )
+        .await
+        .expect("the reload commits");
+        upstream.put("AS:b", EpicsValue::Double(0.0)).await.unwrap();
+        assert_eq!(
+            next_rights(&mut events).await,
+            (true, false),
+            "the reload pushed a transient change before the put's"
         );
 
         mgr.shutdown().await;

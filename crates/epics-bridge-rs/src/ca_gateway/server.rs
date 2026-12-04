@@ -869,6 +869,10 @@ impl GatewayServer {
 
     /// Run the gateway daemon. Blocks until shutdown.
     pub async fn run(self) -> BridgeResult<()> {
+        // `gateServer::mainLoop` runs `gateAsCa` before it serves a client
+        // (gateServer.cc:226).
+        self.access.served().await;
+
         // Pre-load configured upstream PVs
         let preloaded = self.preload_pvs().await?;
         tracing::info!(preloaded, "ca-gateway-rs: preloaded upstream PVs");

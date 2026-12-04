@@ -226,7 +226,7 @@ impl CommandHandler {
                         // pick up the new ones. No lock against the
                         // put hot path.
                         let new_cfg = AccessConfig::from_file(path)?;
-                        self.access.store(new_cfg);
+                        self.access.store(new_cfg).await;
                         out.push_str(&format!("Reloaded access file: {}\n", path.display()));
                     }
                     None => out.push_str("No access path configured\n"),
@@ -832,18 +832,15 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn an_as_reload_with_a_different_inp_set_rebuilds_the_subscriptions() {
-        use crate::acf_inp::{recording::Recording, spawn_inp_watcher};
+        use crate::acf_inp::recording::Recording;
+        use epics_base_rs::server::access_security::{InpEvent, InpReading};
+        use epics_base_rs::server::record::AlarmSeverity;
         let dir = tempfile::tempdir().unwrap();
         let acf_path = dir.path().join("gw.access");
         std::fs::write(&acf_path, "ASG(DEFAULT) { INPA(x) INPB(y) RULE(1,READ) }").unwrap();
         let access = Arc::new(AccessSlot::new(AccessConfig::from_file(&acf_path).unwrap()));
         let client = Recording::new();
-        spawn_inp_watcher(
-            &crate::test_reactor(),
-            access.policy_feed(),
-            client.clone(),
-            || {},
-        );
+        access.serve_inputs(&crate::test_reactor(), client.clone(), || {});
         client.live_until(&["x", "y"]).await;
 
         std::fs::write(&acf_path, "ASG(DEFAULT) { INPA(x) INPB(z) RULE(1,READ) }").unwrap();
@@ -854,11 +851,20 @@ mod tests {
             None,
             Some(acf_path),
         );
-        handler
-            .dispatch(GatewayCommand::ReloadAccess)
-            .await
-            .unwrap();
-        client.live_until(&["x", "z"]).await;
+        let first_readings = async {
+            client.live_until(&["x", "z"]).await;
+            for name in ["x", "z"] {
+                client.sink(name).post(InpEvent::Reading(InpReading {
+                    value: 1.0,
+                    severity: AlarmSeverity::NoAlarm,
+                }));
+            }
+        };
+        let (reloaded, ()) = tokio::join!(
+            handler.dispatch(GatewayCommand::ReloadAccess),
+            first_readings
+        );
+        reloaded.unwrap();
         assert_eq!(client.watched(), ["x", "y", "x", "z"]);
     }
 }

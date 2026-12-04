@@ -27,7 +27,7 @@ The umbrella crate pulls in what you select by feature:
 
 ```toml
 [dependencies]
-epics-rs = { version = "0.36", features = ["ad"] }
+epics-rs = { version = "0.37", features = ["ad"] }
 ```
 
 ```rust
@@ -60,8 +60,8 @@ depend on them directly when needed.
 You can also depend on sub-crates directly:
 
 ```toml
-epics-base-rs = "0.36"  # just the IOC runtime
-epics-ca-rs   = "0.36"  # just Channel Access
+epics-base-rs = "0.37"  # just the IOC runtime
+epics-ca-rs   = "0.37"  # just Channel Access
 ```
 
 ## Workspace

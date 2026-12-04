@@ -2787,7 +2787,7 @@ mod tests {
             .unwrap();
         // Fence: the write only queues the enable for the data thread.
         assert!(
-            handle.wait_params_applied(std::time::Duration::from_secs(10)),
+            handle.wait_params_applied(fact_budget::FACT_BUDGET),
             "data thread did not apply EnableCallbacks"
         );
 
@@ -4332,14 +4332,14 @@ mod tests {
                 .unwrap();
             port.write_int32_blocking(reason("ZSTD_CLEVEL"), 0, 30)
                 .unwrap();
-            assert!(handle.wait_params_applied(std::time::Duration::from_secs(10)));
+            assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
             assert_eq!(
                 port.read_int32_blocking(reason("ZSTD_CLEVEL"), 0).unwrap(),
                 22
             );
             port.write_int32_blocking(reason("ZSTD_CLEVEL"), 0, 1)
                 .unwrap();
-            assert!(handle.wait_params_applied(std::time::Duration::from_secs(10)));
+            assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
 
             let frames: Vec<NDArray> = (1..=FRAMES)
                 .map(|id| {

@@ -410,9 +410,9 @@ pub fn ca_local_host_name() -> Vec<u8> {
 }
 
 /// C `osiGetUserName` into its callers' 256-byte buffer: the passwd name of
-/// the real uid (`posix/osdProcess.c:39`), never `$USER`. `None` is
-/// `osiGetUserNameFail`, whose fallback each caller picks (libca `""`, pvxs
-/// `"nobody"`). Windows is not ported and reports a failure.
+/// the real uid (`posix/osdProcess.c:39`), never `$USER`, and on Windows
+/// `GetUserName` (`WIN32/osdProcess.c:39`). `None` is `osiGetUserNameFail`,
+/// whose fallback each caller picks (libca `""`, pvxs `"nobody"`).
 pub fn user_name() -> Option<Vec<u8>> {
     #[cfg(all(unix, not(epics_embedded_target)))]
     let name = {
@@ -444,9 +444,26 @@ pub fn user_name() -> Option<Vec<u8>> {
                 .to_vec();
         }
     };
+    #[cfg(windows)]
+    let name = {
+        let mut buf = [0u8; 256];
+        let mut size = buf.len() as u32;
+        // SAFETY: `size` is `buf`'s length, which bounds what the call writes.
+        let ok = unsafe {
+            windows_sys::Win32::System::WindowsProgramming::GetUserNameA(
+                buf.as_mut_ptr(),
+                &mut size,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        // `size` counts the NUL.
+        buf[..(size as usize).saturating_sub(1)].to_vec()
+    };
     #[cfg(target_os = "rtems")]
     let name = b"rtems".to_vec();
-    #[cfg(not(any(all(unix, not(epics_embedded_target)), target_os = "rtems")))]
+    #[cfg(not(any(all(unix, not(epics_embedded_target)), target_os = "rtems", windows)))]
     let name: Vec<u8> = Vec::new();
     // `osdProcess.c`: empty, or no room for the NUL in 256 bytes, fails.
     (!name.is_empty() && name.len() + 1 < 256).then_some(name)
@@ -859,5 +876,12 @@ mod tests {
             std::ffi::CStr::from_ptr((*pw).pw_name).to_bytes().to_vec()
         };
         assert_eq!(got, Some(want));
+    }
+
+    /// A Windows process has a user, so a CA client there is not nameless.
+    #[cfg(windows)]
+    #[test]
+    fn user_name_reports_the_windows_user() {
+        assert!(user_name().is_some());
     }
 }

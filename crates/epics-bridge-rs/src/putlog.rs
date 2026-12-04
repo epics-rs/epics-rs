@@ -205,14 +205,19 @@ impl PutLog {
             } => format!(" {pv} {value} old={old} {}", outcome.as_str()),
         };
         record.extend_from_slice(rest.as_bytes());
+        self.write_record(&record).await
+    }
 
-        // THE write point. Every record — both line shapes, and any shape
-        // added later — is framed here and nowhere else: the escape and the
-        // single terminating newline are applied to the assembled record, so
-        // no field can carry the line ending and no future field can be
-        // added "raw". `user`, `host`, `pv`, `value` and `old` are all
-        // attacker-reachable off the CA wire; see the fn docs.
-        let mut line = epics_base_rs::runtime::log::single_line_bytes(&record).into_owned();
+    /// Append one record as one line, rotating past `max_bytes`.
+    ///
+    /// THE write point. Every record — the CA line shapes above, a line
+    /// another gateway assembles, and any shape added later — is framed here
+    /// and nowhere else: the escape and the single terminating newline are
+    /// applied to the assembled record, so no field can carry the line ending
+    /// and no future field can be added "raw". Every field a caller puts in a
+    /// record is attacker-reachable off the wire.
+    pub async fn write_record(&self, record: &[u8]) -> BridgeResult<()> {
+        let mut line = epics_base_rs::runtime::log::single_line_bytes(record).into_owned();
         line.push(b'\n');
 
         let mut guard = self.file.lock().await;

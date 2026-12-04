@@ -68,11 +68,10 @@
 //! # Ok(()) }
 //! ```
 
-// RTEMS-EXEC-MODEL-ALLOW(1): checked to pass on the exec backend under
-// `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
-// --features pva-gateway` (the gateway's spawns/timers ride the runtime::task
-// seam; 739 run, 739 passed on this tree). The default exec-backend gate omits
-// `pva-gateway`, so re-run that combo when touching this module.
+// RTEMS-EXEC-MODEL-ALLOW(2): this file does not build on the exec backend —
+// `pva_gateway/mod.rs` declares it under `#[cfg(tokio_backend)] pub mod
+// multi_gateway;`, because each downstream owns a `PvaServer`, which needs a
+// reactor.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -85,7 +84,10 @@ use super::channel_cache::{ChannelCache, DEFAULT_CLEANUP_INTERVAL};
 use super::control::ControlSource;
 use super::error::{GwError, GwResult};
 use super::middleware::{AclConfig, AuditSink, NoopAudit, layer_access_control};
+use super::policy::GatewayPolicy;
 use super::source::GatewayChannelSource;
+use crate::acf_inp::{InpClient, PvaInpClient};
+use crate::putlog::PutLog;
 
 /// One upstream tenant — a `PvaClient` (with its own connection pool
 /// and EPICS_PVA_ADDR_LIST scope) labelled for routing.
@@ -117,6 +119,12 @@ struct DownstreamSpec {
     /// B6: default ACF path the `<prefix>:reload` RPC re-parses (for
     /// the PROXIED-PV policy) when the caller omits an explicit `path`.
     control_reload_acf_path: Option<String>,
+    /// Enforced by every upstream proxy of this downstream, which share it.
+    policy: GatewayPolicy,
+    putlog: Option<Arc<PutLog>>,
+    /// The upstream whose client reads the ACF's `INP*` inputs (p4p's
+    /// `acf_client`); `None` is the first of `upstream_labels`.
+    acf_client: Option<String>,
 }
 
 /// Builder for [`MultiTenantPvaGateway`]. Add upstreams first, then
@@ -180,6 +188,9 @@ impl MultiTenantPvaGatewayBuilder {
             audit: None,
             control_acf_path: None,
             control_reload_acf_path: None,
+            policy: GatewayPolicy::default(),
+            putlog: None,
+            acf_client: None,
         });
         self
     }
@@ -229,6 +240,33 @@ impl MultiTenantPvaGatewayBuilder {
         spec.acl = acl;
         spec.read_only = read_only;
         spec.audit = audit;
+        self
+    }
+
+    /// Set the p4p `access`/`pvlist` policy and the put log of the
+    /// most-recently-added downstream, for every upstream it proxies.
+    /// Downstreams logging to one file must be given one `Arc<PutLog>`.
+    /// Panics if called before any [`Self::add_downstream`].
+    pub fn downstream_policy(mut self, policy: GatewayPolicy, putlog: Option<Arc<PutLog>>) -> Self {
+        let spec = self
+            .downstreams
+            .last_mut()
+            .expect("downstream_policy called before add_downstream");
+        spec.policy = policy;
+        spec.putlog = putlog;
+        self
+    }
+
+    /// Read the ACF `INP*` inputs of the most-recently-added downstream
+    /// through the upstream labelled `label` (p4p's `acf_client`), any
+    /// registered upstream; by default its first upstream. Panics if called
+    /// before any [`Self::add_downstream`].
+    pub fn downstream_acf_client(mut self, label: impl Into<String>) -> Self {
+        let spec = self
+            .downstreams
+            .last_mut()
+            .expect("downstream_acf_client called before add_downstream");
+        spec.acf_client = Some(label.into());
         self
     }
 
@@ -356,6 +394,19 @@ impl MultiTenantPvaGatewayBuilder {
             // multi-tenant deployment cannot silently lose access
             // control. The audit sink is shared (`Arc`) across the
             // downstream's proxies.
+            let acf_label = ds.acf_client.as_ref().unwrap_or(&ds.upstream_labels[0]);
+            let acf_client = self
+                .upstreams
+                .iter()
+                .find(|u| &u.label == acf_label)
+                .ok_or_else(|| {
+                    GwError::Other(format!(
+                        "downstream '{}' acf_client names unknown upstream label '{acf_label}'",
+                        ds.label
+                    ))
+                })?;
+            let inputs: Arc<dyn InpClient> =
+                Arc::new(PvaInpClient::new(PvaClient::clone(&acf_client.client)));
             let acl_cfg = ds.acl.clone().unwrap_or_default();
             let audit_sink: Arc<dyn AuditSink> =
                 ds.audit.clone().unwrap_or_else(|| Arc::new(NoopAudit));
@@ -366,13 +417,17 @@ impl MultiTenantPvaGatewayBuilder {
             // PVs are not access-gated.
             let mut gw_sources: Vec<GatewayChannelSource> = Vec::new();
             for (i, (label, cache)) in sources.iter().enumerate() {
-                let mut src = GatewayChannelSource::new(cache.clone());
+                let mut src = match gw_sources.first() {
+                    Some(first) => GatewayChannelSource::new(cache.clone()).share_policy(first),
+                    None => ds.policy.source(cache.clone(), Some(inputs.clone())),
+                };
                 src.connect_timeout = self.connect_timeout;
                 src.max_subscribers = self.max_subscribers;
                 // Per-credential caches built lazily by this source must
                 // honor the configured policy too.
                 src.cleanup_interval = self.cleanup_interval;
                 src.per_credential_max_entries = self.max_cache_entries;
+                src.putlog = ds.putlog.clone();
                 gw_sources.push(src.clone());
                 let order = i as i32; // earlier labels win
                 let name = format!("gateway:{label}");
@@ -402,9 +457,10 @@ impl MultiTenantPvaGatewayBuilder {
                             control =
                                 control.with_control_acf(super::gateway::load_acf_file(path)?);
                         }
-                        if let Some(path) = ds.control_reload_acf_path.clone() {
-                            control = control.with_acf_path(path);
-                        }
+                        control = control.with_policy_files(
+                            ds.policy.files(),
+                            ds.control_reload_acf_path.clone(),
+                        );
                         composite
                             .add_source("__gw_control", Arc::new(control), -100)
                             .map_err(|e| {
@@ -501,5 +557,25 @@ mod tests {
             res.is_err(),
             "unreadable control ACF must fail the multi-tenant build"
         );
+    }
+
+    /// p4p looks `acf_client` up among every configured client; a label
+    /// naming none fails the build instead of leaving the inputs bad.
+    #[tokio::test]
+    async fn the_acf_client_must_name_a_registered_upstream() {
+        let client = Arc::new(PvaClient::builder().build());
+        let build = |label: &str| {
+            MultiTenantPvaGatewayBuilder::new()
+                .add_upstream("up", client.clone())
+                .add_upstream("other", client.clone())
+                .add_downstream("down", PvaServerConfig::isolated(), &["up"], None)
+                .downstream_acf_client(label)
+                .start(&crate::test_reactor())
+        };
+        assert!(
+            build("other").is_ok(),
+            "an upstream the downstream does not proxy still reads the inputs"
+        );
+        assert!(build("nope").is_err());
     }
 }

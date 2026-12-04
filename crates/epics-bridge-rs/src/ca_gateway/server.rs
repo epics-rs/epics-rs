@@ -29,7 +29,7 @@ use tokio::sync::RwLock;
 
 use crate::error::BridgeResult;
 
-use super::access::AccessConfig;
+use super::access::{AccessConfig, AccessSlot};
 use super::beacon::BeaconAnomaly;
 use super::cache::{CacheTimeouts, PvCache};
 // `CommandHandler` (the control-PV command owner) is used on all targets;
@@ -346,11 +346,10 @@ pub struct GatewayServer {
     /// Every WriteHook reads via `load_full()` (wait-free).
     pvlist: Arc<ArcSwap<PvList>>,
     /// Same hot-reload pattern as `pvlist` — SIGUSR1 `AS` command
-    /// stores a fresh `Arc<AccessConfig>` here; in-flight puts that
-    /// already loaded the previous one continue with the old rules
-    /// (acceptable; matches the pvlist semantics and what C ca-gateway
-    /// does on reload).
-    access: Arc<ArcSwap<AccessConfig>>,
+    /// stores a fresh policy here; in-flight puts that already loaded the
+    /// previous one continue with the old rules (acceptable; matches the
+    /// pvlist semantics and what C ca-gateway does on reload).
+    access: Arc<AccessSlot>,
     cache: Arc<RwLock<PvCache>>,
     shadow_db: Arc<PvDatabase>,
     upstream: Arc<UpstreamManager>,
@@ -440,7 +439,7 @@ impl GatewayServer {
         } else {
             AccessConfig::read_only()
         };
-        let access = Arc::new(ArcSwap::from_pointee(access));
+        let access = Arc::new(AccessSlot::new(access));
 
         // Cache + shadow database
         let cache = Arc::new(RwLock::new(PvCache::new()));
@@ -846,10 +845,10 @@ impl GatewayServer {
     }
 
     /// Access the access-security config slot. SIGUSR1 `AS`
-    /// (RELOAD_ACCESS) `store`s a fresh `Arc<AccessConfig>` here;
-    /// in-flight puts that already loaded the previous one continue
-    /// with the old rules, while later puts pick up the new ones.
-    pub fn access(&self) -> &Arc<ArcSwap<AccessConfig>> {
+    /// (RELOAD_ACCESS) `store`s a fresh policy here; in-flight puts that
+    /// already loaded the previous one continue with the old rules, while
+    /// later puts pick up the new ones.
+    pub fn access(&self) -> &Arc<AccessSlot> {
         &self.access
     }
 
@@ -870,6 +869,10 @@ impl GatewayServer {
 
     /// Run the gateway daemon. Blocks until shutdown.
     pub async fn run(self) -> BridgeResult<()> {
+        // `gateServer::mainLoop` runs `gateAsCa` before it serves a client
+        // (gateServer.cc:226).
+        self.access.served().await;
+
         // Pre-load configured upstream PVs
         let preloaded = self.preload_pvs().await?;
         tracing::info!(preloaded, "ca-gateway-rs: preloaded upstream PVs");

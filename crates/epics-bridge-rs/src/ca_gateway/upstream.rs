@@ -65,7 +65,7 @@ use tokio::sync::RwLock;
 
 use crate::error::{BridgeError, BridgeResult};
 
-use super::access::AccessConfig;
+use super::access::AccessSlot;
 use super::cache::{PvCache, PvState};
 use super::putlog::{PutLog, PutLogLine, PutLogScope, PutOutcome};
 use super::pvlist::{PolicyHost, PvList};
@@ -436,7 +436,7 @@ struct WriteHookEnv {
     /// Read-only mode rejects all puts.
     read_only: bool,
     /// Live access security config (hot-reloadable, lock-free reads).
-    access: Arc<ArcSwap<AccessConfig>>,
+    access: Arc<AccessSlot>,
     /// Live pvlist (hot-reloadable). Used for `DENY FROM host` checks.
     pvlist: Arc<ArcSwap<PvList>>,
     /// Optional put-event log.
@@ -469,7 +469,7 @@ struct WriteHookEnv {
 pub struct UpstreamManagerConfig {
     pub cache: Arc<RwLock<PvCache>>,
     pub shadow_db: Arc<PvDatabase>,
-    pub access: Arc<ArcSwap<AccessConfig>>,
+    pub access: Arc<AccessSlot>,
     pub pvlist: Arc<ArcSwap<PvList>>,
     pub putlog: Option<Arc<PutLog>>,
     /// Put-log scope: `TrapWrite` (C contract) or `AllWrites` (broader
@@ -784,8 +784,9 @@ pub struct UpstreamManager {
     /// exists (the manager is built first), so it is wrapped in an
     /// `ArcSwapOption` for lock-free interior mutability. Fired whenever a
     /// gateway-side change flips a channel's computed downstream access —
-    /// an upstream IOC access-rights event (the subscription's watcher) or an
-    /// `.acf`/`.pvlist` reload re-resolving per-PV ACLs
+    /// an upstream IOC access-rights event (the subscription's watcher), a
+    /// policy published or one of its `INP*` inputs updated (the ACF input
+    /// watcher), or an `.acf`/`.pvlist` reload re-resolving per-PV ACLs
     /// ([`Self::notify_downstream_access_change`]). Mirrors C ca-gateway
     /// `postAccessRights` / `gateChan::resetAsClient` (gateVc.cc:170-199,
     /// 1624-1638) and RSRV `asComputeAllAsg`.
@@ -828,10 +829,27 @@ impl UpstreamManager {
         let client = CaClient::new()
             .await
             .map_err(|e| BridgeError::PutRejected(format!("CaClient init: {e}")))?;
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("UpstreamManager::new is awaited on the gateway's reactor");
+        let client = Arc::new(client);
+        let access_notifier: Arc<ArcSwapOption<AccessRightsNotifier>> =
+            Arc::new(ArcSwapOption::empty());
+        // C ca-gateway runs `gateAsCa` on its upstream CA context.
+        cfg.access.serve_inputs(
+            &reactor,
+            Arc::new(super::acf_inp::CaInpClient::new(client.clone())),
+            {
+                let notifier = access_notifier.clone();
+                move || {
+                    if let Some(notifier) = notifier.load_full() {
+                        notifier.notify();
+                    }
+                }
+            },
+        );
         Ok(Self {
-            reactor: epics_base_rs::runtime::task::Reactor::current()
-                .expect("UpstreamManager::new is awaited on the gateway's reactor"),
-            client: Arc::new(client),
+            reactor,
+            client,
             cache: cfg.cache.clone(),
             shadow_db: cfg.shadow_db,
             write_env: WriteHookEnv {
@@ -856,7 +874,7 @@ impl UpstreamManager {
             prop_gate: parking_lot::Mutex::new(None),
             #[cfg(test)]
             value_gate: parking_lot::Mutex::new(None),
-            access_notifier: Arc::new(ArcSwapOption::empty()),
+            access_notifier,
         })
     }
 
@@ -1989,7 +2007,7 @@ impl UpstreamManager {
 /// build the per-PV access hook the CA server's
 /// `compute_access` consults to report read/write rights and gate
 /// downstream reads. Symmetric to [`build_write_hook`]: it captures the
-/// same single `ArcSwap<AccessConfig>` and the PV's `.pvlist` ASG/ASL,
+/// same single [`AccessSlot`] and the PV's `.pvlist` ASG/ASL,
 /// so a downstream `caget`/`camonitor` is gated by the same `can_read`
 /// the operator configured for `caput` — closing the gap where an ACF
 /// read deny still let reads through because the read path never
@@ -2013,7 +2031,7 @@ impl UpstreamManager {
 /// `asclient->readAccess() && vc->readAccess()`.
 fn build_access_hook(
     acl: PvAclCell,
-    access: Arc<ArcSwap<AccessConfig>>,
+    access: Arc<AccessSlot>,
     upstream: impl Fn() -> AccessRights + Send + Sync + 'static,
 ) -> epics_base_rs::server::pv::AccessHook {
     Arc::new(move |user: &[u8], host: &[u8]| {
@@ -2490,6 +2508,7 @@ fn format_value_for_audit(v: &EpicsValue, max_len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ca_gateway::access::AccessConfig;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// `gdd_to_log_string` prints a real as `%g` (gateResources.cc:229).
@@ -2714,7 +2733,7 @@ mod tests {
     fn dummy_env() -> WriteHookEnv {
         WriteHookEnv {
             read_only: false,
-            access: Arc::new(ArcSwap::from_pointee(AccessConfig::allow_all())),
+            access: Arc::new(AccessSlot::new(AccessConfig::allow_all())),
             pvlist: Arc::new(ArcSwap::from_pointee(PvList::new())),
             putlog: None,
             putlog_scope: PutLogScope::default(),
@@ -2964,7 +2983,7 @@ ASG(DEFAULT) {
     RULE(0, READ) { UAG(ops) }
 }
 "#;
-        let access = Arc::new(ArcSwap::from_pointee(
+        let access = Arc::new(AccessSlot::new(
             AccessConfig::from_string(acf).expect("ACF parses"),
         ));
         let upstream_write = Arc::new(AtomicBool::new(true));
@@ -2998,7 +3017,7 @@ ASG(DEFAULT) {
     /// the gateway's default permissive posture is unchanged.
     #[test]
     fn br_fr1_access_hook_allow_all_grants_both() {
-        let access = Arc::new(ArcSwap::from_pointee(AccessConfig::allow_all()));
+        let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
         let upstream_write = Arc::new(AtomicBool::new(true));
         let upstream_read = Arc::new(AtomicBool::new(true));
         let acl = Arc::new(ArcSwap::from_pointee(PvAcl { asg: None, asl: 0 }));
@@ -3013,7 +3032,7 @@ ASG(DEFAULT) {
     /// asclient->writeAccess() && vc->writeAccess().
     #[test]
     fn br_r51_upstream_write_denied_overrides_local_acf_allow() {
-        let access = Arc::new(ArcSwap::from_pointee(AccessConfig::allow_all()));
+        let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
         let upstream_write = Arc::new(AtomicBool::new(false));
         let upstream_read = Arc::new(AtomicBool::new(true));
         let acl = Arc::new(ArcSwap::from_pointee(PvAcl { asg: None, asl: 0 }));
@@ -3040,7 +3059,7 @@ ASG(DEFAULT) {
     /// `asclient->readAccess() && vc->readAccess()`.
     #[test]
     fn br_gw40_upstream_read_denied_overrides_local_acf_allow() {
-        let access = Arc::new(ArcSwap::from_pointee(AccessConfig::allow_all()));
+        let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
         let upstream_write = Arc::new(AtomicBool::new(true));
         let upstream_read = Arc::new(AtomicBool::new(false));
         let acl = Arc::new(ArcSwap::from_pointee(PvAcl { asg: None, asl: 0 }));
@@ -3077,7 +3096,7 @@ ASG(NewGroup) {
     RULE(1, READ) { UAG(others) }
 }
 "#;
-        let access = Arc::new(ArcSwap::from_pointee(
+        let access = Arc::new(AccessSlot::new(
             AccessConfig::from_string(acf).expect("ACF parses"),
         ));
         let upstream_write = Arc::new(AtomicBool::new(true));
@@ -3423,6 +3442,204 @@ ASG(NewGroup) {
                 write: false
             },
             "the downstream client was never told WRITE was revoked"
+        );
+
+        mgr.shutdown().await;
+    }
+
+    /// A gateway over an upstream serving `pvs`, enforcing `acf`, with a
+    /// downstream server for its shadow database and a client of that server
+    /// connected to `served`. Returns the client's channel events, read from
+    /// its first, and the upstream server for the test to drive.
+    #[cfg(tokio_backend)]
+    async fn gateway_enforcing(
+        acf: &str,
+        pvs: &[(&str, f64)],
+        served: &str,
+    ) -> (
+        Arc<CaServer>,
+        UpstreamManager,
+        CaClient,
+        CaChannel,
+        broadcast::Receiver<ConnectionEvent>,
+    ) {
+        let mut builder = CaServer::builder().port(0);
+        for (name, value) in pvs {
+            builder = builder.pv(name, EpicsValue::Double(*value));
+        }
+        let upstream = Arc::new(builder.build().await.expect("upstream CA server"));
+        pin_env(upstream.udp_port());
+        tokio::spawn({
+            let server = upstream.clone();
+            async move { server.run().await }
+        });
+        let db = Arc::new(PvDatabase::new());
+        let env = dummy_env();
+        let mgr = UpstreamManager::new(UpstreamManagerConfig {
+            cache: Arc::new(RwLock::new(PvCache::new())),
+            shadow_db: db.clone(),
+            access: Arc::new(AccessSlot::new(
+                AccessConfig::from_string(acf).expect("ACF parses"),
+            )),
+            pvlist: env.pvlist.clone(),
+            putlog: None,
+            putlog_scope: PutLogScope::default(),
+            stats: env.stats.clone(),
+            read_only: false,
+            cache_mode: CacheMode::Cached,
+            connect_timeout: NO_CONNECT_DEADLINE,
+            event_mask: crate::ca_gateway::server::DEFAULT_EVENT_MASK,
+            beacon_anomaly: env.beacon_anomaly.clone(),
+            #[cfg(feature = "ca-gateway-tls")]
+            upstream_tls: None,
+            #[cfg(feature = "ca-gateway-tls")]
+            upstream_tls_server_name: None,
+        })
+        .await
+        .expect("manager builds");
+        tokio::time::timeout(
+            fact_budget::FACT_BUDGET,
+            mgr.ensure_subscribed(served.as_bytes(), served.as_bytes(), None, 0),
+        )
+        .await
+        .expect("ensure_subscribed returns")
+        .expect("ensure_subscribed connects to the hosted upstream");
+        tokio::time::timeout(fact_budget::FACT_BUDGET, mgr.write_env.access.served())
+            .await
+            .expect("the ACF inputs are served");
+        let downstream = Arc::new(
+            CaServer::from_parts(db, 0, None, None, None)
+                .await
+                .expect("downstream CA server"),
+        );
+        mgr.install_access_notifier(downstream.access_rights_notifier());
+        pin_env(downstream.udp_port());
+        tokio::spawn(async move { downstream.run().await });
+        let client = CaClient::new().await.expect("downstream client");
+        let (channel, events) = client.create_channel_with_events(served, 0);
+        (upstream, mgr, client, channel, events)
+    }
+
+    /// The next `(read, write)` the downstream client is told.
+    #[cfg(tokio_backend)]
+    async fn next_rights(events: &mut broadcast::Receiver<ConnectionEvent>) -> (bool, bool) {
+        loop {
+            let event = tokio::time::timeout(fact_budget::FACT_BUDGET, events.recv())
+                .await
+                .expect("downstream rights change inside the bound")
+                .expect("receiver open, not lagged");
+            if let ConnectionEvent::AccessRightsChanged { read, write } = event {
+                return (read, write);
+            }
+        }
+    }
+
+    /// An `INP*` update re-evaluates a CALC rule and pushes the moved rights
+    /// to a client already connected — gateAsCa.cc eventCB → asComputeAsg →
+    /// asClientCOAR.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_inp_update_opens_and_closes_a_calc_rule_for_a_connected_client() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (upstream, mgr, _client, _channel, mut events) = gateway_enforcing(
+            r#"ASG(DEFAULT) { INPA(AS:gate) RULE(1,READ) RULE(1,WRITE) { CALC("A=1") } }"#,
+            &[("AS:gate", 0.0), ("AS:pv", 1.0)],
+            "AS:pv",
+        )
+        .await;
+        assert_eq!(next_rights(&mut events).await, (true, false));
+
+        upstream
+            .put("AS:gate", EpicsValue::Double(1.0))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_rights(&mut events).await,
+            (true, true),
+            "the open gate never granted WRITE"
+        );
+        upstream
+            .put("AS:gate", EpicsValue::Double(0.0))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_rights(&mut events).await,
+            (true, false),
+            "the shut gate never revoked WRITE"
+        );
+
+        mgr.shutdown().await;
+    }
+
+    /// A lost input disables only the rules whose CALC reads it
+    /// (asLibRoutines.c:1049 `inpBad & inpUsed`): the WRITE rule reading B
+    /// goes, the READ rule reading A stays.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_inp_disconnect_disables_only_the_rules_that_read_it() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (upstream, mgr, _client, _channel, mut events) = gateway_enforcing(
+            r#"ASG(DEFAULT) {
+                INPA(AS:a) INPB(AS:b)
+                RULE(1,READ) { CALC("A=1") }
+                RULE(1,WRITE) { CALC("B=1") }
+            }"#,
+            &[("AS:a", 1.0), ("AS:b", 1.0), ("AS:pv", 1.0)],
+            "AS:pv",
+        )
+        .await;
+        assert_eq!(next_rights(&mut events).await, (true, true));
+
+        assert!(upstream.database().remove_simple_pv("AS:b").await.is_some());
+        assert_eq!(
+            next_rights(&mut events).await,
+            (true, false),
+            "B's disconnect must revoke only the WRITE rule that reads it"
+        );
+
+        mgr.shutdown().await;
+    }
+
+    /// An `AS` reload reaches a connected client only once the new load's
+    /// inputs hold their first readings, so a CALC grant that holds on both
+    /// sides of the reload never drops in between: `gateAs::reInitialize`
+    /// runs `gateAsCa` before `gateServer::newAs` re-adds any client.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_as_reload_keeps_a_calc_grant_while_the_new_inputs_connect() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let acf = r#"ASG(DEFAULT) {
+            INPA(AS:a) INPB(AS:b)
+            RULE(1,READ) { CALC("A=1") }
+            RULE(1,WRITE) { CALC("B=1") }
+        }"#;
+        let (upstream, mgr, _client, _channel, mut events) = gateway_enforcing(
+            acf,
+            &[("AS:a", 1.0), ("AS:b", 1.0), ("AS:pv", 1.0)],
+            "AS:pv",
+        )
+        .await;
+        assert_eq!(next_rights(&mut events).await, (true, true));
+
+        tokio::time::timeout(
+            fact_budget::FACT_BUDGET,
+            mgr.write_env
+                .access
+                .store(AccessConfig::from_string(acf).expect("ACF parses")),
+        )
+        .await
+        .expect("the reload commits");
+        upstream.put("AS:b", EpicsValue::Double(0.0)).await.unwrap();
+        assert_eq!(
+            next_rights(&mut events).await,
+            (true, false),
+            "the reload pushed a transient change before the put's"
         );
 
         mgr.shutdown().await;

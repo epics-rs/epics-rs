@@ -144,22 +144,66 @@ Or via the binary:
 pva-gateway-rs --tcp-port 5076 --udp-port 5077 -vv
 ```
 
+## Access control
+
+Access control follows p4p's gateway. Each `servers` entry of the
+`pva-gateway-rs` JSON config takes these keys, with paths relative to
+the config file:
+
+| key | meaning |
+|-----|---------|
+| `access` | ACF for the proxied PVs. Without it the gateway checks nothing and leaves access to the upstream IOCs, as pva2pva does. |
+| `pvlist` | Which names each client is answered for, the upstream name each one forwards to, and the ASG and ASL of its ACF check. Without it every name is served unchanged. |
+| `putlog` | gateway-rs extension: the file for the put log below. Servers naming one path share one writer. |
+| `acf_client` | The client the ACF's `INP` channels are read through, by default the server's first client. A name that is no configured client fails validation. |
+
+`dual-gateway-rs` takes `access`, `pvlist` and `putlog` in its `[pva]`
+section or as `--pva-access`, `--pva-pvlist` and `--pva-putlog`, and
+reads `INP` channels through its PVA upstream client. In code these are
+`PvaGatewayConfig::policy` (`GatewayPolicy::load`), `putlog` and
+`inp_client`.
+
+The pvlist goes through the CA gateway's parser
+(`epics_bridge_rs::pvlist`), so C ca-gateway rules apply where p4p
+differs: both `EVALUATION ORDER`s work, a malformed line is skipped
+rather than fatal, and a line without an ASL gets 1 where p4p gives 0,
+so a `RULE(0, …)` grants nothing to its names. Search and channel
+creation match against the client's address, so `DENY FROM host`
+withholds a name from that host only; host names resolve when the file
+loads. `ALIAS` maps the downstream name to the upstream name for every
+operation, and the upstream cache is keyed by the upstream name. A
+refused name never opens an upstream channel.
+
+A PUT granted by an ACF `TRAPWRITE` rule writes one line in p4p's
+format (`pvxs_gw.cpp`) before it is forwarded, with `-> value` when the
+PUT carries a scalar or array `value`:
+
+```text
+2026-12-04 10:15:02.123456789 ca/alice@10.0.0.5:51234 GW:PV as US:PV -> 1.5
+```
+
+The ACF's `INPA`…`INPU` channels are monitored through `acf_client`,
+and each update re-evaluates `CALC` rules for live monitors and the next
+operation. A new load reaches the access check only once every input has
+its first reading or 4 s have passed, as C `gateAsCa` waits. Until then
+searches and channel creations wait and existing channels keep the
+previous policy, so no client is refused by a `CALC` rule over an input
+not yet read.
+
+`<prefix>:reload`, writable when `control_acf` is set, re-reads the ACF
+and the pvlist together; a `path` argument replaces the ACF path. Both
+files load before either is swapped in, so a failed reload keeps the
+running policy.
+
 ## Gaps vs pvxs / p2pApp
 
 The current implementation covers the read / monitor / put paths.
 Open work:
 
-- **No pvlist (allow/deny)** — every PV name searched downstream gets
-  proxied. p2pApp has `pvlist` filtering. Add a regex- or glob-based
-  matcher in `ChannelCache::lookup` before spawning the upstream
-  monitor.
 - **No GUID-based server tracking** — relies on `PvaClient`'s own
   beacon-driven reconnect. pvxs gateway tracks upstream GUIDs to
   detect IOC restarts; we get the same effect via the underlying
   client.
-- **No ACL on PUT** — `is_writable` returns `true` unconditionally.
-  Wire up via `PvaServerConfig::auth_complete` or a gateway-level
-  config.
 - **PUT is string-form only** — `pvfield_to_pvput_string` converts
   `PvField` → str → `pvput`. Lossy for compound types; awaiting a
   typed `pvput_field` API in `pva-rs::client::PvaClient`.

@@ -9,6 +9,8 @@ Hosts multiple bridge implementations as feature-gated sub-modules:
 - **`pvalink`** — `{pva:…}` links for record INP/OUT, pulled in by `qsrv`
 - **`pva_gateway`** — PVA-to-PVA proxy, with tower-style middleware and a
   multi-tenant variant
+- **`pvlist`**, **`putlog`**, **`acf_inp`** — the pvlist parser, the put-log
+  writer and the ACF `INP` channel watcher, shared by both gateways
 
 ## Feature levers
 
@@ -49,6 +51,8 @@ Pure Rust port of [EPICS ca-gateway](https://github.com/epics-modules/ca-gateway
 - Connects to upstream IOCs (CA client side, via `epics-ca-rs`)
 - Caches PV values and fans out monitor events to multiple clients
 - Applies access security rules from `.pvlist` (regex-based, with alias backreferences)
+  and the `.access` ACF, whose `INP`/`CALC` rules read their channels through the
+  upstream CA client
 - Tracks per-PV statistics and exposes them as PVs (`gateway:totalPvs`, etc.)
 - Supports auto-restart supervisor (NRESTARTS pattern)
 - Logs put events to a configurable putlog file
@@ -67,19 +71,22 @@ Upstream IOCs                Gateway                 Downstream Clients
 ### Modules
 
 - `cache` — `PvCache`, `GwPvEntry`, `PvState` (5-state FSM: Dead/Connecting/Inactive/Active/Disconnect), timeout-based cleanup
-- `pvlist` — `.pvlist` parser (ALLOW/DENY/ALIAS, regex backreferences, EVALUATION ORDER)
 - `access` — `.access` ACF parser adapter (via `epics-base-rs`)
+- `acf_inp` — `CaInpClient`, the ACF `INP` channels on the upstream CA client
 - `upstream` — CaClient adapter, manages per-PV monitor tasks
 - `downstream` — CaServer adapter, hosts shadow `PvDatabase`
 - `stats` — gateway runtime statistics + PV publication
 - `beacon` — beacon anomaly throttle (5-min reconnect inhibit)
-- `putlog` — put-event audit log
 - `command` — runtime command interface (R1/R2/R3/AS/PVL/V)
 - `master` — auto-restart supervisor (NRESTARTS=10, RESTART_INTERVAL=10min)
 - `server` — `GatewayServer` top-level + main event loop
 - `routing` — split downstream/upstream network routing
 - `report` — C-compatible R1/R2/R3 report rendering and file append
 - `control` — the gateway's own command/control PVs
+
+`pvlist` (ALLOW/DENY/DENY FROM/ALIAS, regex backreferences, EVALUATION ORDER)
+and `putlog` (put-event audit log) live at the crate root, shared with
+`pva_gateway`, and are re-exported here.
 
 ### Binary
 
@@ -116,7 +123,9 @@ CLI options:
 
 Working skeleton with:
 - ✅ Full `.pvlist` parser (ALLOW/DENY/ALIAS, regex backreferences)
-- ✅ ACF integration via `epics-base-rs`
+- ✅ ACF integration via `epics-base-rs`, including `INP`/`CALC` rules: startup
+  and `AS` reloads wait until each input has its first reading or 4 s pass, as
+  `gateAsCa` does
 - ✅ 5-state FSM PV cache with timeout-based cleanup
 - ✅ Upstream client (subscribe/get/put) wired to `epics-ca-rs`
 - ✅ Downstream server hosting a shadow `PvDatabase`
@@ -131,6 +140,24 @@ Working skeleton with:
 - ✅ Auto-restart supervisor
 
 The `--preload` file is still supported as an optional warm-cache mechanism but is no longer required: any name that matches an `ALLOW`/`ALIAS` rule in `.pvlist` is resolved on first downstream search.
+
+## pva_gateway — PVA-to-PVA gateway
+
+Port of pva2pva `p2pApp`, configured by its JSON schema (`pva-gateway-rs
+<CONFIG>`), with access control following p4p's gateway. Each `servers` entry
+takes:
+
+| key | meaning |
+|-----|---------|
+| `access` | ACF for the proxied PVs; absent, nothing is checked here |
+| `pvlist` | names served per client, ALIAS upstream names, ASG and ASL (default 1, as C ca-gateway; p4p uses 0) |
+| `putlog` | file for one p4p-format line per PUT a `TRAPWRITE` rule grants |
+| `acf_client` | client the ACF's `INP` channels are read through; default the server's first client |
+
+`dual-gateway-rs` takes `access`, `pvlist` and `putlog` in its `[pva]` section,
+or `--pva-access`, `--pva-pvlist` and `--pva-putlog`; the CA and PVA put logs
+must be different files. `<prefix>:reload` re-reads the ACF and the pvlist
+together. Details are in `crates/epics-pva-rs/doc/11-gateway.md`.
 
 ## Features
 
@@ -186,10 +213,13 @@ epics-bridge-rs/src/
     trap_write.rs         # asTrapWrite emission on PUT
     pva_adapter.rs        # BridgeProvider -> the native PVA ChannelSource
     iocsh.rs              # dbpr-style QSRV commands
-  ca_gateway/             # see the module list above, plus routing/report/control
+  pvlist.rs               # .pvlist parser, shared by both gateways
+  putlog.rs               # put-log writer, shared by both gateways
+  acf_inp.rs              # ACF INP watcher, InpClient trait, PvaInpClient
+  ca_gateway/             # see the module list above
   pvalink/                # link.rs, registry.rs, config.rs, iocsh.rs, integration.rs
   pva_gateway/            # gateway.rs, channel_cache.rs, source.rs, middleware.rs,
-                          #   multi_gateway.rs, control.rs
+                          #   multi_gateway.rs, control.rs, policy.rs, error.rs
   bin/                    # ca-gateway-rs, qsrv-rs, pva-gateway-rs, dual-ioc-rs,
                           #   dual-gateway-rs, realtime-pva-ioc
 ```

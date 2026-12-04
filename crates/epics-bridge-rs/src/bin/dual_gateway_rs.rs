@@ -36,6 +36,7 @@ use std::net::IpAddr;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::parser::ValueSource;
@@ -46,7 +47,9 @@ use epics_base_rs::runtime::task::Period;
 #[cfg(tokio_backend)]
 use epics_bridge_rs::ca_gateway::{GatewayConfig, GatewayServer, PutLogScope};
 #[cfg(tokio_backend)]
-use epics_bridge_rs::pva_gateway::{PvaGateway, PvaGatewayConfig};
+use epics_bridge_rs::putlog::PutLog;
+#[cfg(tokio_backend)]
+use epics_bridge_rs::pva_gateway::{GatewayPolicy, PolicyFiles, PvaGateway, PvaGatewayConfig};
 use epics_pva_rs::server_native::PvaServerConfig;
 
 #[derive(Parser, Debug)]
@@ -232,6 +235,19 @@ struct Args {
     #[arg(long = "pva-prefetch", num_args = 1.., value_delimiter = ',')]
     pva_prefetch: Vec<String>,
 
+    /// Path to a pvlist file (PVA gateway; p4p `pvlist`).
+    #[arg(long)]
+    pva_pvlist: Option<PathBuf>,
+
+    /// Path to an ACF file for the proxied PVs (PVA gateway; p4p `access`).
+    #[arg(long)]
+    pva_access: Option<PathBuf>,
+
+    /// Path to the put log of TRAPWRITE-granted PUTs (PVA gateway). Must
+    /// differ from `--ca-putlog`: each file has one writer.
+    #[arg(long)]
+    pva_putlog: Option<PathBuf>,
+
     // ── shared flags ─────────────────────────────────────────────────
     /// Path to a TOML config file. Values from the file fill in
     /// defaults; explicit CLI flags still take precedence so
@@ -304,6 +320,9 @@ struct PvaSection {
     cleanup_interval_secs: Option<NonZeroU64>,
     control_prefix: Option<String>,
     prefetch: Option<Vec<String>>,
+    pvlist: Option<PathBuf>,
+    access: Option<PathBuf>,
+    putlog: Option<PathBuf>,
 }
 
 fn load_config(path: &PathBuf) -> Result<ConfigFile, String> {
@@ -352,6 +371,9 @@ fn default_config_toml() -> &'static str {
 # cleanup_interval_secs = 30
 # control_prefix = "gw"
 # prefetch = ["UPS:VOLTAGE", "UPS:CURRENT"]
+# pvlist = "/etc/gw/pva.pvlist"
+# access = "/etc/gw/pva.acf"
+# putlog = "/var/log/pva-gateway-puts.log"  # must differ from [ca] putlog
 "#
 }
 
@@ -457,6 +479,12 @@ async fn run_pva_gateway(args: &Args) -> Result<(), String> {
         Some(s) => Some(s.to_string()),
         None => base.control_prefix.clone(),
     };
+    let policy = GatewayPolicy::load(PolicyFiles {
+        access: args.pva_access.clone(),
+        pvlist: args.pva_pvlist.clone(),
+    })
+    .await
+    .map_err(|e| format!("PVA policy: {e}"))?;
     let cfg = PvaGatewayConfig {
         upstream_client: None,
         server_config,
@@ -469,6 +497,8 @@ async fn run_pva_gateway(args: &Args) -> Result<(), String> {
             .map(Duration::from_secs)
             .unwrap_or(base.connect_timeout),
         control_prefix,
+        policy,
+        putlog: args.pva_putlog.clone().map(|p| Arc::new(PutLog::new(p))),
         ..base
     };
     tracing::info!("dual-gateway-rs: starting PVA gateway");
@@ -680,6 +710,33 @@ fn merge_config(args: &mut Args, cfg: &ConfigFile, matches: &ArgMatches) {
             args.pva_prefetch = v.clone();
         }
     }
+    if !cli_set("pva_pvlist") {
+        if let Some(v) = &cfg.pva.pvlist {
+            args.pva_pvlist = Some(v.clone());
+        }
+    }
+    if !cli_set("pva_access") {
+        if let Some(v) = &cfg.pva.access {
+            args.pva_access = Some(v.clone());
+        }
+    }
+    if !cli_set("pva_putlog") {
+        if let Some(v) = &cfg.pva.putlog {
+            args.pva_putlog = Some(v.clone());
+        }
+    }
+}
+
+/// The CA and PVA put logs are written by separate writers, so one path
+/// may not name both.
+fn check_putlog_owners(args: &Args) -> Result<(), String> {
+    match (&args.ca_putlog, &args.pva_putlog) {
+        (Some(ca), Some(pva)) if ca == pva && !args.no_ca && !args.no_pva => Err(format!(
+            "the CA and PVA put logs both name '{}'; give each its own file",
+            ca.display()
+        )),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(tokio_backend)]
@@ -713,6 +770,10 @@ fn main() -> ExitCode {
         epics_base_rs::stderr_println!(
             "dual-gateway-rs: --no-ca and --no-pva together leave nothing to run"
         );
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = check_putlog_owners(&args) {
+        epics_base_rs::stderr_println!("dual-gateway-rs: {e}");
         return ExitCode::FAILURE;
     }
 
@@ -917,6 +978,54 @@ mod tests {
         assert_eq!(args.pva_udp_port, None);
         assert_eq!(args.pva_connect_timeout_secs, None);
         assert_eq!(args.pva_cleanup_interval_secs, None);
+    }
+
+    /// The PVA policy keys stay unset without flag or TOML (no policy, as
+    /// before the keys), and a flag outranks the TOML key.
+    #[test]
+    fn the_pva_policy_keys_merge_from_toml_under_the_flags() {
+        let (mut args, matches) = args_and_matches(&["dual-gateway-rs"]);
+        merge_config(&mut args, &cfg(""), &matches);
+        assert_eq!(
+            (&args.pva_pvlist, &args.pva_access, &args.pva_putlog),
+            (&None, &None, &None)
+        );
+
+        let (mut args, matches) =
+            args_and_matches(&["dual-gateway-rs", "--pva-access", "/cli.acf"]);
+        merge_config(
+            &mut args,
+            &cfg("[pva]\npvlist = \"/gw.pvlist\"\naccess = \"/toml.acf\"\nputlog = \"/pva.log\"\n"),
+            &matches,
+        );
+        assert_eq!(args.pva_pvlist, Some(PathBuf::from("/gw.pvlist")));
+        assert_eq!(args.pva_access, Some(PathBuf::from("/cli.acf")));
+        assert_eq!(args.pva_putlog, Some(PathBuf::from("/pva.log")));
+    }
+
+    /// One put log path may not be given to both gateways while both run.
+    #[test]
+    fn one_putlog_path_for_both_gateways_is_refused() {
+        let run = |argv: &[&str]| check_putlog_owners(&args_and_matches(argv).0);
+        let both = [
+            "dual-gateway-rs",
+            "--ca-putlog",
+            "/p.log",
+            "--pva-putlog",
+            "/p.log",
+        ];
+        assert!(run(&both).is_err());
+        assert!(
+            run(&[
+                "dual-gateway-rs",
+                "--ca-putlog",
+                "/p.log",
+                "--pva-putlog",
+                "/q.log"
+            ])
+            .is_ok()
+        );
+        assert!(run(&[&both[..], &["--no-ca"]].concat()).is_ok());
     }
 
     /// The CA cleanup/stats and PVA cleanup periods feed

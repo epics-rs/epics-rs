@@ -75,9 +75,22 @@ fn nt_double_value(v: f64) -> PvField {
 }
 
 /// Build a 1-PV upstream PvaServer on a random loopback port and
-/// return (server, addr, shared_pv).
+/// return (server, addr, shared_pv). The PV refuses every PUT, as a pvxs
+/// `SharedPV` without `onPut` does.
 fn spawn_upstream(pv_name: &str, initial: f64) -> (PvaServer, SocketAddr, SharedPV) {
-    let pv = SharedPV::new();
+    serve_upstream_pv(pv_name, SharedPV::new(), initial)
+}
+
+/// [`spawn_upstream`] with a mailbox PV, which posts every PUT it receives.
+fn spawn_writable_upstream(pv_name: &str, initial: f64) -> (PvaServer, SocketAddr, SharedPV) {
+    serve_upstream_pv(pv_name, SharedPV::build_mailbox(), initial)
+}
+
+fn serve_upstream_pv(
+    pv_name: &str,
+    pv: SharedPV,
+    initial: f64,
+) -> (PvaServer, SocketAddr, SharedPV) {
     pv.open(nt_double_desc(), nt_double_value(initial)).unwrap();
     let source = SharedSource::new();
     source.add(pv_name, pv.clone());
@@ -113,6 +126,9 @@ async fn gateway_get_forwards_upstream_value() {
         audit: None,
         control_acf_path: None,
         control_reload_acf_path: None,
+        policy: Default::default(),
+        putlog: None,
+        inp_client: None,
     };
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
 
@@ -156,6 +172,9 @@ async fn gateway_monitor_fans_out_to_two_clients() {
         audit: None,
         control_acf_path: None,
         control_reload_acf_path: None,
+        policy: Default::default(),
+        putlog: None,
+        inp_client: None,
     };
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
 
@@ -264,6 +283,9 @@ async fn gateway_155_monitor_seeds_current_value_once() {
         audit: None,
         control_acf_path: None,
         control_reload_acf_path: None,
+        policy: Default::default(),
+        putlog: None,
+        inp_client: None,
     };
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
     let client = gw.client_config();
@@ -365,6 +387,9 @@ async fn gateway_control_prefix_cache_size() {
         audit: None,
         control_acf_path: None,
         control_reload_acf_path: None,
+        policy: Default::default(),
+        putlog: None,
+        inp_client: None,
     };
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
 
@@ -619,6 +644,9 @@ fn gateway_cfg(upstream: Arc<PvaClient>) -> PvaGatewayConfig {
         audit: None,
         control_acf_path: None,
         control_reload_acf_path: None,
+        policy: Default::default(),
+        putlog: None,
+        inp_client: None,
     }
 }
 
@@ -1622,6 +1650,9 @@ async fn gateway_get_frames_upstream_marks_not_a_full_mask() {
             audit: None,
             control_acf_path: None,
             control_reload_acf_path: None,
+            policy: Default::default(),
+            putlog: None,
+            inp_client: None,
         },
     )
     .expect("gateway start");
@@ -1881,4 +1912,336 @@ async fn r18_27_gateway_forwards_the_upstream_status_verbatim() {
         "the gateway must put the upstream's own Status on the downstream wire \
          (kind/message/stack intact), not a rendering of it"
     );
+}
+
+fn ctx_from(peer: &str, account: &str, method: &str) -> ChannelContext {
+    ChannelContext {
+        peer: peer.parse().unwrap(),
+        creds: Arc::new(epics_pva_rs::server_native::config::ClientCredentials {
+            account: account.to_string().into(),
+            method: method.to_string(),
+            host: "localhost".to_string(),
+            authority: String::new(),
+            roles: Vec::new(),
+        }),
+        pv_request: None,
+        log: Default::default(),
+    }
+}
+
+/// A PUT an ACF `TRAPWRITE` rule grants writes one p4p audit line naming
+/// the downstream and the aliased upstream PV; a PUT under an untrapped
+/// rule writes none. Both reach the upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trapwrite_put_writes_one_p4p_audit_line() {
+    let (_us, us_addr, us_pv) = spawn_writable_upstream("US:PV", 0.0);
+    let upstream_client = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let cache = ChannelCache::new(
+        test_reactor(),
+        upstream_client,
+        Period::new(Duration::from_secs(60)).unwrap(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("put.log");
+    let mut src = GatewayChannelSource::new(cache);
+    src.connect_timeout = Duration::from_secs(5);
+    src.putlog = Some(Arc::new(epics_bridge_rs::putlog::PutLog::new(path.clone())));
+    src.set_acf(Some(
+        epics_base_rs::server::access_security::parse_acf(
+            "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\n\
+             ASG(TRAPPED) {\n RULE(1, READ)\n RULE(1, WRITE, TRAPWRITE)\n}\n",
+        )
+        .unwrap(),
+    ))
+    .await;
+    src.set_pvlist(Some(Arc::new(
+        epics_bridge_rs::pvlist::parse_pvlist(".* ALLOW\nGW:\\(.*\\) ALIAS US:\\1 TRAPPED\n")
+            .unwrap(),
+    )));
+    let ctx = ctx_from("127.0.0.1:1234", "alice", "ca");
+
+    for (pv, v) in [("GW:PV", 7.0), ("US:PV", 8.0)] {
+        let checked = src
+            .access()
+            .check(
+                pv,
+                &ctx.creds.host,
+                &ctx.creds.account,
+                &ctx.creds.method,
+                "",
+            )
+            .await;
+        src.put_value_checked(checked, nt_double_value(v), ctx.clone())
+            .await
+            .unwrap_or_else(|e| panic!("PUT {pv}: {e:?}"));
+    }
+
+    assert_eq!(us_pv.current().as_ref().and_then(scalar_double), Some(8.0));
+    let log = std::fs::read_to_string(&path).expect("the trapped PUT must create the put log");
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 1, "one line per trapped PUT only: {log:?}");
+    let shape = regex::Regex::new(
+        r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{9} ca/alice@127\.0\.0\.1:1234 GW:PV as US:PV -> double = 7$",
+    )
+    .unwrap();
+    assert!(
+        shape.is_match(lines[0]),
+        "p4p audit line shape: {:?}",
+        lines[0]
+    );
+}
+
+/// A gateway over `upstream` enforcing a policy loaded from a pvlist file
+/// holding `pvlist` (no ACF).
+async fn gateway_with_pvlist(
+    upstream: SocketAddr,
+    pvlist: &str,
+) -> (PvaGateway, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gw.pvlist");
+    std::fs::write(&path, pvlist).unwrap();
+    let client = Arc::new(
+        PvaClient::builder()
+            .server_addr(upstream)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let mut cfg = gateway_cfg(client);
+    cfg.policy = epics_bridge_rs::pva_gateway::GatewayPolicy::load(
+        epics_bridge_rs::pva_gateway::PolicyFiles {
+            access: None,
+            pvlist: Some(path),
+        },
+    )
+    .await
+    .expect("pvlist loads");
+    let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
+    (gw, dir)
+}
+
+fn get_double(result: epics_pva_rs::client::PvGetResult) -> f64 {
+    match &result.value {
+        PvField::Structure(s) => s.get_field("value").and_then(scalar_double),
+        other => scalar_double(other),
+    }
+    .unwrap_or_else(|| panic!("unexpected value shape: {:?}", result.value))
+}
+
+/// The pvlist decides what the gateway answers: an allowed name is
+/// forwarded, a `DENY`ed one is refused before any upstream channel opens,
+/// though the upstream serves both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pvlist_deny_refuses_the_name_and_allow_forwards_it() {
+    let source = SharedSource::new();
+    for (name, value) in [("US:OPEN", 4.5), ("US:SECRET", 9.0)] {
+        let pv = SharedPV::new();
+        pv.open(nt_double_desc(), nt_double_value(value)).unwrap();
+        source.add(name, pv);
+    }
+    let (_us, us_addr) = spawn_upstream_source(source);
+    let direct = PvaClient::builder()
+        .server_addr(us_addr)
+        .timeout(FACT_BUDGET)
+        .build();
+    assert_eq!(
+        get_double(
+            direct
+                .pvget_full("US:SECRET")
+                .await
+                .expect("the upstream serves the denied name")
+        ),
+        9.0
+    );
+    let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\nUS:SECRET.* DENY\n").await;
+    let ds = gw.client_config();
+
+    assert_eq!(
+        get_double(ds.pvget_full("US:OPEN").await.expect("allowed get")),
+        4.5
+    );
+    ds.pvget_full("US:SECRET")
+        .await
+        .expect_err("a DENYed name must not be served");
+    let cached: Vec<String> = gw
+        .source()
+        .cache_status(64)
+        .await
+        .into_iter()
+        .flat_map(|c| c.entries.into_iter().map(|e| e.pv_name))
+        .collect();
+    assert!(
+        !cached.iter().any(|n| n.starts_with("US:SECRET")),
+        "a DENYed name must open no upstream channel: {cached:?}"
+    );
+}
+
+/// `DENY FROM` names the peer's host: the loopback client is refused a name
+/// every other name stays served to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pvlist_deny_from_refuses_the_named_peer() {
+    let (_us, us_addr, _pv) = spawn_upstream("US:HOSTED", 1.0);
+    let (gw, _dir) =
+        gateway_with_pvlist(us_addr, ".* ALLOW\nUS:HOSTED DENY FROM 127.0.0.1\n").await;
+    let ds = gw.client_config();
+    ds.pvget_full("US:HOSTED")
+        .await
+        .expect_err("DENY FROM 127.0.0.1 must refuse the loopback peer");
+    assert!(
+        gw.source()
+            .searchable_from(b"US:HOSTED", "10.1.1.1:40000".parse().unwrap())
+            .await,
+        "a peer the rule does not name must still be answered"
+    );
+}
+
+/// An `ALIAS` serves the downstream name from the aliased upstream PV, and
+/// the upstream cache holds the upstream name only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pvlist_alias_routes_to_the_upstream_name() {
+    let (_us, us_addr, _pv) = spawn_upstream("US:REAL", 12.25);
+    let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\nGW:\\(.*\\) ALIAS US:\\1\n").await;
+    let ds = gw.client_config();
+
+    assert_eq!(
+        get_double(ds.pvget_full("GW:REAL").await.expect("alias get")),
+        12.25
+    );
+    let cached: Vec<String> = gw
+        .source()
+        .cache_status(64)
+        .await
+        .into_iter()
+        .flat_map(|c| c.entries.into_iter().map(|e| e.pv_name))
+        .collect();
+    assert!(cached.iter().any(|n| n == "US:REAL"), "{cached:?}");
+    assert!(!cached.iter().any(|n| n == "GW:REAL"), "{cached:?}");
+}
+
+/// An `InpClient` whose inputs subscribe but never post.
+struct SilentInput;
+
+#[async_trait::async_trait]
+impl epics_bridge_rs::acf_inp::InpClient for SilentInput {
+    async fn watch(
+        &self,
+        _name: &str,
+        sink: epics_bridge_rs::acf_inp::InpSink,
+    ) -> Option<epics_bridge_rs::acf_inp::InpWatch> {
+        Some(Box::new(sink))
+    }
+}
+
+/// A client reaching the gateway before the ACF's `INP*` inputs hold their
+/// first readings is held, as C serves no client before `gateAsCa` ends:
+/// with an input that never posts it is answered only once the 4 s wait
+/// is over, then refused by the CALC rule over the unread input.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_before_the_inp_first_readings_is_held_through_the_wait() {
+    let (_us, us_addr, _pv) = spawn_upstream("US:HELD", 3.5);
+    let dir = tempfile::tempdir().unwrap();
+    let acf = dir.path().join("gw.acf");
+    std::fs::write(
+        &acf,
+        "ASG(DEFAULT) {\n INPA(gw:enable)\n RULE(1, READ) { CALC(\"A=1\") }\n}\n",
+    )
+    .unwrap();
+    let client = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let mut cfg = gateway_cfg(client);
+    cfg.policy = epics_bridge_rs::pva_gateway::GatewayPolicy::load(
+        epics_bridge_rs::pva_gateway::PolicyFiles {
+            access: Some(acf),
+            pvlist: None,
+        },
+    )
+    .await
+    .expect("ACF loads");
+    cfg.inp_client = Some(Arc::new(SilentInput));
+    let started = std::time::Instant::now();
+    let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
+    let ds = PvaClient::builder()
+        .server_addr(SocketAddr::from(([127, 0, 0, 1], gw.report().tcp_port)))
+        .timeout(FACT_BUDGET)
+        .build();
+
+    let refused = ds
+        .pvget_full("US:HELD")
+        .await
+        .expect_err("an unread input keeps the CALC false");
+    assert!(
+        !matches!(refused, epics_pva_rs::error::PvaError::Timeout),
+        "the GET was never answered"
+    );
+    let answered = started.elapsed();
+    // not-a-wait: the 4 s first-readings wait (gateAsCa) is the value under test
+    let hold = Duration::from_secs(4);
+    assert!(
+        answered >= hold,
+        "answered after {answered:?}, inside the first-readings wait"
+    );
+}
+
+/// Without an `inp_client` the ACF's `INP*` inputs are read through the
+/// upstream client, as p4p reads them through its server's first client,
+/// and each update moves the right of the next operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_acf_inputs_are_read_through_the_upstream_client() {
+    let enable = SharedPV::new();
+    enable.open(nt_double_desc(), nt_double_value(1.0)).unwrap();
+    let gated = SharedPV::new();
+    gated.open(nt_double_desc(), nt_double_value(2.5)).unwrap();
+    let source = SharedSource::new();
+    source.add("US:ENABLE", enable.clone());
+    source.add("US:GATED", gated);
+    let (_us, us_addr) = spawn_upstream_source(source);
+    let dir = tempfile::tempdir().unwrap();
+    let acf = dir.path().join("gw.acf");
+    std::fs::write(
+        &acf,
+        "ASG(DEFAULT) {\n INPA(US:ENABLE)\n RULE(1, READ) { CALC(\"A=1\") }\n}\n",
+    )
+    .unwrap();
+    let client = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let mut cfg = gateway_cfg(client);
+    cfg.policy = epics_bridge_rs::pva_gateway::GatewayPolicy::load(
+        epics_bridge_rs::pva_gateway::PolicyFiles {
+            access: Some(acf),
+            pvlist: None,
+        },
+    )
+    .await
+    .expect("ACF loads");
+    let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
+    let ds = gw.client_config();
+
+    assert_eq!(
+        get_double(
+            ds.pvget_full("US:GATED")
+                .await
+                .expect("A=1 grants the read")
+        ),
+        2.5
+    );
+    enable.try_post(nt_double_value(0.0));
+    tokio::time::timeout(FACT_BUDGET, async {
+        while ds.pvget_full("US:GATED").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("A=0 refuses the read");
 }

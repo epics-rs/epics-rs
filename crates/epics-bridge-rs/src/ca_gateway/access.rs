@@ -35,8 +35,11 @@
 //! putlog with outcome=DENIED.
 
 use std::path::Path;
+use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use epics_base_rs::server::access_security::{AccessLevel, AccessSecurityConfig, parse_acf};
+use tokio::sync::watch;
 
 use crate::error::{BridgeError, BridgeResult};
 
@@ -53,7 +56,7 @@ enum Mode {
     /// Explicit opt-in only; not the no-file default.
     AllowAll,
     /// Rules parsed from an `.access` file.
-    Rules(Box<AccessSecurityConfig>),
+    Rules(Arc<AccessSecurityConfig>),
 }
 
 /// Access security configuration for the gateway.
@@ -103,9 +106,23 @@ impl AccessConfig {
     pub fn from_string(content: impl AsRef<[u8]>) -> BridgeResult<Self> {
         let config = parse_acf(content)
             .map_err(|e| BridgeError::GroupConfigError(format!("ACF parse: {e}")))?;
-        Ok(Self {
-            mode: Mode::Rules(Box::new(config)),
-        })
+        Ok(Self::from_config(config))
+    }
+
+    /// Enforce an already-parsed policy. A clone of a published one is the
+    /// same load, whose inputs stay subscribed.
+    pub fn from_config(config: AccessSecurityConfig) -> Self {
+        Self {
+            mode: Mode::Rules(Arc::new(config)),
+        }
+    }
+
+    /// The parsed policy, whose `INP*` inputs the gateway serves.
+    pub fn policy(&self) -> Option<&Arc<AccessSecurityConfig>> {
+        match &self.mode {
+            Mode::Rules(cfg) => Some(cfg),
+            Mode::ReadOnly | Mode::AllowAll => None,
+        }
     }
 
     /// Whether reading the given (asg, asl, user, host) tuple is allowed.
@@ -217,8 +234,7 @@ impl AccessConfig {
     ///
     /// Delegates to the single dump-format owner
     /// [`AccessSecurityConfig::dump_report`] in `epics-base-rs`, shared
-    /// with the `asdbdump` iocsh command. The gateway resolves no `INP*`
-    /// link, so each prints as C's never-connected channel.
+    /// with the `asdbdump` iocsh command.
     pub fn dump_report(&self) -> Option<String> {
         match &self.mode {
             // The R1-R3 reports are assembled as text; a non-UTF-8 name is
@@ -233,6 +249,46 @@ impl Default for AccessConfig {
     fn default() -> Self {
         // the no-config default is read-only, not allow-all.
         Self::read_only()
+    }
+}
+
+/// The gateway's live access policy: what every hook and report reads, and
+/// the feed its `INP*` watcher serves. Both change in [`Self::store`] alone,
+/// so no reload can leave the watcher serving a policy the hooks dropped.
+pub struct AccessSlot {
+    current: ArcSwap<AccessConfig>,
+    feed: watch::Sender<Option<Arc<AccessSecurityConfig>>>,
+}
+
+impl AccessSlot {
+    pub fn new(config: AccessConfig) -> Self {
+        let feed = watch::Sender::new(config.policy().cloned());
+        Self {
+            current: ArcSwap::from_pointee(config),
+            feed,
+        }
+    }
+
+    pub fn load(&self) -> arc_swap::Guard<Arc<AccessConfig>> {
+        self.current.load()
+    }
+
+    pub fn load_full(&self) -> Arc<AccessConfig> {
+        self.current.load_full()
+    }
+
+    pub fn store(&self, config: AccessConfig) {
+        // Under the feed's lock, so two stores reach the hooks and the
+        // watcher in one order.
+        self.feed.send_modify(|policy| {
+            *policy = config.policy().cloned();
+            self.current.store(Arc::new(config));
+        });
+    }
+
+    /// What an `INP*` watcher serves; it ends when this slot drops.
+    pub fn policy_feed(&self) -> crate::acf_inp::PolicyFeed {
+        self.feed.subscribe()
     }
 }
 

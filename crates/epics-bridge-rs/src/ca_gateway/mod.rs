@@ -28,6 +28,7 @@
 //! - [`cache`] — PvCache, GwPvEntry, PvState (5-state FSM)
 //! - [`pvlist`] — `.pvlist` configuration file parser
 //! - [`access`] — access security adapter (epics-base-rs ACF)
+//! - [`acf_inp`] — the ACF `INP*` client over the upstream CA client
 //! - [`upstream`] — CaClient adapter
 //! - [`downstream`] — CaServer adapter
 //! - [`stats`] — gateway statistics PVs
@@ -48,6 +49,7 @@
 #![cfg_attr(exec_backend, allow(dead_code, unused_imports))]
 
 pub mod access;
+pub mod acf_inp;
 pub mod beacon;
 pub mod cache;
 pub mod command;
@@ -62,7 +64,8 @@ pub mod server;
 pub mod stats;
 pub mod upstream;
 
-pub use access::AccessConfig;
+pub use access::{AccessConfig, AccessSlot};
+pub use acf_inp::CaInpClient;
 pub use beacon::BeaconAnomaly;
 pub use cache::{CacheTimeouts, GwPvEntry, PvCache, PvState};
 #[cfg(tokio_backend)]

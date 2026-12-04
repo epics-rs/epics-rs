@@ -349,7 +349,7 @@ async fn dispatch_logged(handler: &CommandHandler, cmd: GatewayCommand) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ca_gateway::access::AccessConfig;
+    use crate::ca_gateway::access::{AccessConfig, AccessSlot};
     use crate::ca_gateway::cache::PvCache;
     use crate::ca_gateway::pvlist::PvList;
     use crate::ca_gateway::stats::Stats;
@@ -449,7 +449,7 @@ mod tests {
 
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let pvlist = Arc::new(ArcSwap::from_pointee(PvList::new()));
-        let access = Arc::new(ArcSwap::from_pointee(AccessConfig::allow_all()));
+        let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
         let handler = CommandHandler::new(cache, pvlist, access, None, None);
         let shutdown = Arc::new(Notify::new());
         let owner = spawn_control_owner(
@@ -491,7 +491,7 @@ mod tests {
 
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let pvlist = Arc::new(ArcSwap::from_pointee(PvList::new()));
-        let access = Arc::new(ArcSwap::from_pointee(AccessConfig::allow_all()));
+        let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
         let handler = CommandHandler::new(cache, pvlist, access, None, None);
         let shutdown = Arc::new(Notify::new());
         let owner = spawn_control_owner(
@@ -522,7 +522,7 @@ mod tests {
     fn report_handler(report_path: std::path::PathBuf) -> CommandHandler {
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let pvlist = Arc::new(ArcSwap::from_pointee(PvList::new()));
-        let access = Arc::new(ArcSwap::from_pointee(AccessConfig::allow_all()));
+        let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
         CommandHandler::new(cache, pvlist, access, None, None)
             .with_stats(Arc::new(Stats::new("gw".to_string())))
             .with_report_path(Some(report_path))

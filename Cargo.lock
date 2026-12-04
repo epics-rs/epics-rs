@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ad-core-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "alloc-count",
  "asyn-rs",
@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "ad-plugins-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "ad-core-rs",
  "alloc-count",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "alloc-count"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "epics-libcom-rs",
  "fact-budget",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "asyn-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "alloc-count",
  "asyn-rs",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "c-ca-tools"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "fact-budget",
  "named-port",
@@ -1124,7 +1124,7 @@ version = "0.0.0"
 
 [[package]]
 name = "epics-base-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "alloc-count",
  "arc-swap",
@@ -1159,7 +1159,7 @@ dependencies = [
 
 [[package]]
 name = "epics-bridge-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "alloc-count",
  "arc-swap",
@@ -1192,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "epics-ca-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "alloc-count",
  "arc-swap",
@@ -1251,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "epics-libcom-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "alloc-count",
  "chrono",
@@ -1274,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "epics-macros-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "epics-base-rs",
  "proc-macro-crate",
@@ -1285,7 +1285,7 @@ dependencies = [
 
 [[package]]
 name = "epics-modbus-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "epics-base-rs",
@@ -1296,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "epics-oracle-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "clap",
@@ -1316,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "epics-pva-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -1364,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "epics-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "ad-core-rs",
  "ad-plugins-rs",
@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "epics-rtems-boot"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "cc",
  "libc",
@@ -1393,7 +1393,7 @@ dependencies = [
 
 [[package]]
 name = "epics-seq-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1413,7 +1413,7 @@ dependencies = [
 
 [[package]]
 name = "epics-stream-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "chrono",
@@ -1430,7 +1430,7 @@ dependencies = [
 
 [[package]]
 name = "epics-tools-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "chrono",
  "clap",
@@ -1469,7 +1469,7 @@ checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
 name = "fact-budget"
-version = "0.36.0"
+version = "0.37.0"
 
 [[package]]
 name = "fastrand"
@@ -2403,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "mca-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "chrono",
@@ -2489,7 +2489,7 @@ checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
 name = "mini-beamline"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "ad-core-rs",
  "ad-plugins-rs",
@@ -2547,7 +2547,7 @@ dependencies = [
 
 [[package]]
 name = "modbus-ioc"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "epics-base-rs",
@@ -2559,7 +2559,7 @@ dependencies = [
 
 [[package]]
 name = "motor-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "bitflags",
@@ -2587,7 +2587,7 @@ dependencies = [
 
 [[package]]
 name = "mqtt-ioc"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "epics-base-rs",
@@ -2599,7 +2599,7 @@ dependencies = [
 
 [[package]]
 name = "mqtt-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "epics-base-rs",
@@ -2627,7 +2627,7 @@ dependencies = [
 
 [[package]]
 name = "named-port"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "epics-libcom-rs",
  "fact-budget",
@@ -2870,7 +2870,7 @@ dependencies = [
 
 [[package]]
 name = "ophyd-test-ioc"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "ad-core-rs",
  "ad-plugins-rs",
@@ -2888,7 +2888,7 @@ dependencies = [
 
 [[package]]
 name = "optics-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "epics-base-rs",
@@ -2904,7 +2904,7 @@ dependencies = [
 
 [[package]]
 name = "own-process"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "libc",
  "tempfile",
@@ -3273,7 +3273,7 @@ dependencies = [
 
 [[package]]
 name = "qsrv-ioc"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "epics-base-rs",
  "epics-bridge-rs",
@@ -3448,7 +3448,7 @@ dependencies = [
 
 [[package]]
 name = "raw-ca"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
@@ -3560,7 +3560,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "regression-ioc"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "epics-base-rs",
@@ -3593,7 +3593,7 @@ dependencies = [
 
 [[package]]
 name = "rt-probe"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "clap",
  "epics-base-rs",
@@ -3811,7 +3811,7 @@ dependencies = [
 
 [[package]]
 name = "scaler-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
@@ -3824,7 +3824,7 @@ dependencies = [
 
 [[package]]
 name = "scope-ioc"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "epics-base-rs",
@@ -3860,7 +3860,7 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "seq-validate"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
@@ -4031,7 +4031,7 @@ dependencies = [
 
 [[package]]
 name = "sim-detector"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "ad-core-rs",
  "ad-plugins-rs",
@@ -4098,7 +4098,7 @@ dependencies = [
 
 [[package]]
 name = "source-guard"
-version = "0.36.0"
+version = "0.37.0"
 
 [[package]]
 name = "spin"
@@ -4131,7 +4131,7 @@ dependencies = [
 
 [[package]]
 name = "sscan-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
@@ -4168,7 +4168,7 @@ dependencies = [
 
 [[package]]
 name = "std-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "chrono",
@@ -4187,7 +4187,7 @@ dependencies = [
 
 [[package]]
 name = "stream-pcre-sys"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "cc",
 ]
@@ -5182,7 +5182,7 @@ dependencies = [
 
 [[package]]
 name = "xrt-beamline"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "ad-core-rs",
  "ad-plugins-rs",

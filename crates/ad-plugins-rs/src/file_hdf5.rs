@@ -49,6 +49,11 @@ const COMPRESS_JPEG: i32 = 7;
 /// is reached only through a frame's codec (`Hdf5Settings::codec_override`),
 /// and the 8 it posts to Compression_RBV has no menu state, as C's JPEG = 8.
 const COMPRESS_LZ4HDF5: i32 = 8;
+/// Past C's list, which refuses 9 and 10, so no C setting changes meaning:
+/// zstd (filter 32015) and bitshuffle+zstd (filter 32008, compression 3),
+/// both at `HDF5_zstdLevel`.
+const COMPRESS_ZSTD: i32 = 9;
+const COMPRESS_BSZSTD: i32 = 10;
 
 /// SZIP nearest-neighbor coding option mask (`H5_SZIP_NN_OPTION_MASK`,
 /// H5Zpublic.h); C passes this to `H5Pset_szip` (NDFileHDF5.cpp:3372).
@@ -829,6 +834,7 @@ pub struct Hdf5Settings {
     blosc_shuffle_type: i32,
     blosc_compressor: i32,
     blosc_compress_level: i32,
+    zstd_level: i32,
     chunk: ChunkConfig,
     n_extra_dims: usize,
     extra_dims: [ExtraDim; MAX_EXTRA_DIMS],
@@ -862,6 +868,7 @@ impl Default for Hdf5Settings {
             blosc_shuffle_type: 1,
             blosc_compressor: 0,
             blosc_compress_level: 5,
+            zstd_level: 3,
             chunk: ChunkConfig::default(),
             n_extra_dims: 0,
             extra_dims: Default::default(),
@@ -929,6 +936,8 @@ impl Hdf5Settings {
                     self.blosc_compressor as u32,
                 ],
             )),
+            COMPRESS_ZSTD => self.zstd_level_u32().map(FilterPipeline::zstd),
+            COMPRESS_BSZSTD => self.zstd_level_u32().and_then(FilterPipeline::bshuf_zstd),
             // The nbit filter travels with its narrowed datatype
             // (NDFileHDF5.cpp:3362-3364), so `nbit_packing` builds both.
             COMPRESS_NBIT => None,
@@ -946,6 +955,12 @@ impl Hdf5Settings {
             }
             _ => None,
         }
+    }
+
+    /// The zstd level both zstd choices take, `None` outside 0-22 as for a
+    /// zlib level `H5Pset_deflate` refuses: no filter, the codec kept.
+    fn zstd_level_u32(&self) -> Option<u32> {
+        u32::try_from(self.zstd_level).ok().filter(|&l| l <= 22)
     }
 
     /// C's JPEG `cds[1..4]`, `[ncols, nrows, rgb]`, for the frame
@@ -1110,6 +1125,13 @@ impl Hdf5Settings {
             COMPRESS_BSHUF => (CodecName::BSLZ4, unset, unset, unset),
             COMPRESS_LZ4 => (CodecName::LZ4, unset, unset, unset),
             COMPRESS_LZ4HDF5 => (CodecName::LZ4HDF5, unset, unset, unset),
+            COMPRESS_ZSTD => (CodecName::from_name("zstd"), self.zstd_level, unset, unset),
+            COMPRESS_BSZSTD => (
+                CodecName::from_name("bszstd"),
+                self.zstd_level,
+                unset,
+                unset,
+            ),
             COMPRESS_JPEG => {
                 Self::jpeg_geometry(frame)?;
                 (CodecName::JPEG, unset, unset, unset)
@@ -1147,6 +1169,10 @@ impl Hdf5Settings {
 
     pub fn set_blosc_compress_level(&mut self, v: i32) {
         self.blosc_compress_level = v;
+    }
+
+    pub fn set_zstd_level(&mut self, v: i32) {
+        self.zstd_level = v;
     }
 
     pub fn set_nbit_precision(&mut self, v: u32) {
@@ -1500,6 +1526,10 @@ impl Hdf5Writer {
 
     pub fn set_blosc_compress_level(&mut self, v: i32) {
         self.cfg.store().update(|s| s.set_blosc_compress_level(v));
+    }
+
+    pub fn set_zstd_level(&mut self, v: i32) {
+        self.cfg.store().update(|s| s.set_zstd_level(v));
     }
 
     pub fn set_nbit_precision(&mut self, v: u32) {
@@ -5046,6 +5076,7 @@ struct Hdf5ParamIndices {
     blosc_shuffle_type: Option<usize>,
     blosc_compressor: Option<usize>,
     blosc_compress_level: Option<usize>,
+    zstd_level: Option<usize>,
     store_attributes: Option<usize>,
     store_performance: Option<usize>,
     total_runtime: Option<usize>,
@@ -5284,11 +5315,13 @@ impl Hdf5FileProcessor {
             n if n.starts_with("HDF5_extraDimSize") => open || value <= 0,
             n if n.starts_with("HDF5_extraDimChunk") => open || value < 0,
             "HDF5_storeAttributes" | "HDF5_storePerformance" => open,
-            // HDF5Compression_t (NDFileHDF5.cpp:36-44) ends at JPEG = 8.
-            "HDF5_compressionType" => open || !(0..=8).contains(&value),
+            // HDF5Compression_t (NDFileHDF5.cpp:36-44) ends at JPEG = 8;
+            // 9 and 10 are this port's zstd choices.
+            "HDF5_compressionType" => open || !(0..=COMPRESS_BSZSTD).contains(&value),
             "HDF5_nbitsPrecision" | "HDF5_nbitsOffset" => open || value < 0,
             "HDF5_szipNumPixels" => open || !(0..=32).contains(&value),
             "HDF5_zCompressLevel" => open || !(0..=9).contains(&value),
+            "HDF5_zstdLevel" => open || !(0..=22).contains(&value),
             // Read-only: the write fails and the param shows the support.
             "HDF5_SWMRSupported" => return Some(refuse(1)),
             // :2042 stores 1; the flush clears it (:398).
@@ -5424,6 +5457,10 @@ impl Hdf5FileProcessor {
         if Some(reason) == self.hdf5_params.blosc_compress_level {
             self.settings
                 .update(|s| s.set_blosc_compress_level(value.as_i32()));
+            return;
+        }
+        if Some(reason) == self.hdf5_params.zstd_level {
+            self.settings.update(|s| s.set_zstd_level(value.as_i32()));
             return;
         }
         if Some(reason) == self.hdf5_params.nbit_precision {
@@ -5619,6 +5656,7 @@ fn register_hdf5_params(
     base.create_param("HDF5_bloscShuffleType", ParamType::Int32)?;
     base.create_param("HDF5_bloscCompressor", ParamType::Int32)?;
     base.create_param("HDF5_bloscCompressLevel", ParamType::Int32)?;
+    base.create_param("HDF5_zstdLevel", ParamType::Int32)?;
     base.create_param("HDF5_jpegQuality", ParamType::Int32)?;
     base.create_param("HDF5_dimAttDatasets", ParamType::Int32)?;
     base.create_param("HDF5_layoutErrorMsg", ParamType::Octet)?;
@@ -5862,6 +5900,7 @@ impl NDPluginProcess for Hdf5FileProcessor {
         self.hdf5_params.blosc_shuffle_type = base.find_param("HDF5_bloscShuffleType");
         self.hdf5_params.blosc_compressor = base.find_param("HDF5_bloscCompressor");
         self.hdf5_params.blosc_compress_level = base.find_param("HDF5_bloscCompressLevel");
+        self.hdf5_params.zstd_level = base.find_param("HDF5_zstdLevel");
         self.hdf5_params.store_attributes = base.find_param("HDF5_storeAttributes");
         self.hdf5_params.store_performance = base.find_param("HDF5_storePerformance");
         self.hdf5_params.total_runtime = base.find_param("HDF5_totalRuntime");
@@ -5902,7 +5941,7 @@ impl NDPluginProcess for Hdf5FileProcessor {
         // outputs read these back at init and write them again, so an unset
         // or zero param here is written as 0 at boot and refused
         // (extraDimSize must be > 0).
-        let int32: [(&str, i32); 27] = [
+        let int32: [(&str, i32); 28] = [
             ("HDF5_chunkSizeAuto", 1),
             ("HDF5_extraDimOffsetX", 0),
             ("HDF5_extraDimOffsetY", 0),
@@ -5922,6 +5961,7 @@ impl NDPluginProcess for Hdf5FileProcessor {
             ("HDF5_bloscShuffleType", 1),
             ("HDF5_bloscCompressor", 0),
             ("HDF5_bloscCompressLevel", 5),
+            ("HDF5_zstdLevel", 3),
             ("HDF5_dimAttDatasets", 0),
             ("HDF5_jpegQuality", 90),
             ("HDF5_layoutValid", 1),
@@ -6194,6 +6234,7 @@ mod tests {
             ("HDF5_bloscShuffleType", 1),
             ("HDF5_bloscCompressor", 0),
             ("HDF5_bloscCompressLevel", 5),
+            ("HDF5_zstdLevel", 3),
             ("HDF5_dimAttDatasets", 0),
             ("HDF5_jpegQuality", 90),
             ("HDF5_layoutValid", 1),
@@ -6390,7 +6431,11 @@ mod tests {
         assert_eq!(v("HDF5_szipNumPixels", 33), refused(16));
         assert_eq!(v("HDF5_nExtraDims", 9), WriteVerdict::Accept(9));
         assert_eq!(v("HDF5_nExtraDims", 10), refused(0));
-        assert_eq!(v("HDF5_compressionType", 9), refused(0));
+        assert_eq!(v("HDF5_compressionType", 10), WriteVerdict::Accept(10));
+        assert_eq!(v("HDF5_compressionType", 11), refused(0));
+        assert_eq!(v("HDF5_zstdLevel", 22), WriteVerdict::Accept(22));
+        assert_eq!(v("HDF5_zstdLevel", 23), refused(3));
+        assert_eq!(v("HDF5_zstdLevel", -1), refused(3));
         assert_eq!(v("HDF5_flushNthFrame", 3), refused(0));
         assert_eq!(v("HDF5_flushNthFrame", 4), WriteVerdict::Accept(4));
         assert_eq!(v("HDF5_extraDimSizeX", 0), refused(1));
@@ -6417,6 +6462,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(v("HDF5_zCompressLevel", 3), refused(6));
+        assert_eq!(v("HDF5_zstdLevel", 5), refused(3));
         assert_eq!(v("HDF5_nFramesChunks", 8), refused(4));
         assert_eq!(v("HDF5_storeAttributes", 0), refused(1));
         assert_eq!(v("HDF5_SWMRFlushNow", 1), WriteVerdict::Accept(1));
@@ -11323,6 +11369,90 @@ mod tests {
         assert_eq!(data[9], 1);
 
         std::fs::remove_file(&path).ok();
+    }
+
+    /// A dataset's values as h5py reads them with hdf5plugin's decoders,
+    /// as little-endian bytes. `None`, and the decode skipped, when the
+    /// interpreter (`H5PY_PYTHON`, else `python3`) lacks either.
+    fn h5py_read(path: &Path, dataset: &str) -> Option<Vec<u8>> {
+        const READ: &str = r#"
+import sys, h5py, hdf5plugin
+with h5py.File(sys.argv[1], "r") as f:
+    a = f[sys.argv[2]][()]
+sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
+"#;
+        let python = std::env::var_os("H5PY_PYTHON").unwrap_or_else(|| "python3".into());
+        let probe = std::process::Command::new(&python)
+            .args(["-c", "import h5py, hdf5plugin"])
+            .output();
+        if !probe.is_ok_and(|o| o.status.success()) {
+            epics_base_rs::stderr_println!(
+                "h5py decode skipped: {python:?} lacks h5py or hdf5plugin"
+            );
+            return None;
+        }
+        let out = std::process::Command::new(&python)
+            .arg("-c")
+            .arg(READ)
+            .arg(path)
+            .arg(dataset)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "h5py could not read {dataset}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some(out.stdout)
+    }
+
+    /// Both zstd choices store chunks rust-hdf5 and h5py with hdf5plugin
+    /// decode, under the filter values hdf5plugin itself writes.
+    #[test]
+    fn zstd_choices_write_chunks_h5py_decodes() {
+        use rust_hdf5::format::messages::filter::FILTER_ZSTD;
+        let mut arr = NDArray::new(
+            vec![NDDimension::new(48), NDDimension::new(64)],
+            NDDataType::UInt16,
+        );
+        let NDDataViewMut::U16(v) = arr.data_mut().view_mut() else {
+            unreachable!()
+        };
+        for (i, x) in v.iter_mut().enumerate() {
+            *x = ((i * i) % 4093) as u16;
+        }
+        let values = v.to_vec();
+        let le: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let arr = Arc::new(arr);
+        for (scheme, level, id, cd_tail) in [
+            (COMPRESS_ZSTD, 19, FILTER_ZSTD, vec![19]),
+            (COMPRESS_BSZSTD, 3, FILTER_BSHUF, vec![2, 0, 3, 3]),
+        ] {
+            let path = temp_path("hdf5_zstd");
+            let mut writer = Hdf5Writer::new();
+            writer.set_compression_type(scheme);
+            writer.set_zstd_level(level);
+            writer
+                .open_file(&path, NDFileOpenMode::WRITE, &arr)
+                .unwrap();
+            writer.write_file(&arr).unwrap();
+            writer.close_file().unwrap();
+
+            let file = H5File::open(&path).unwrap();
+            let ds = file.dataset("entry/instrument/detector/data").unwrap();
+            let filter = &ds.filters().unwrap()[0];
+            assert_eq!(filter.id, id, "{scheme}");
+            assert!(filter.cd_values.ends_with(&cd_tail), "{scheme}: {filter:?}");
+            let rank = ds.shape().unwrap().len();
+            let (stored, mask) = ds.read_chunk_raw_at(&vec![0; rank]).unwrap();
+            assert_eq!(mask, 0, "{scheme}: the filter ran");
+            assert!(stored.len() < le.len(), "{scheme}: {} bytes", stored.len());
+            assert_eq!(ds.read_raw::<u16>().unwrap(), values, "{scheme}");
+            if let Some(read) = h5py_read(&path, "entry/instrument/detector/data") {
+                assert_eq!(read, le, "{scheme}");
+            }
+            std::fs::remove_file(&path).ok();
+        }
     }
 
     #[test]

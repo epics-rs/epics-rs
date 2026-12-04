@@ -793,31 +793,26 @@ struct InpWatch {
 impl InpWatch {
     fn of(config: &AccessSecurityConfig) -> Self {
         let mut watch = Self::default();
-        let mut names: Vec<_> = config.asg.keys().collect();
-        names.sort();
-        for name in names {
-            for inp in &config.asg[name].inp {
-                let Some(link) = inp.record_link() else {
-                    continue;
-                };
-                let (record, field) = inp_link_target(link);
-                let found = watch
-                    .targets
-                    .iter()
-                    .position(|t| t.record == record && t.field == field);
-                let ix = found.unwrap_or_else(|| {
-                    watch.targets.push(InpTarget {
-                        record: record.to_string(),
-                        field: field.to_string(),
-                        inputs: Vec::new(),
-                        reader: None,
-                        reported: false,
-                    });
-                    watch.targets.len() - 1
+        for input in config.inputs() {
+            let (record, field) = inp_link_target(input.link);
+            let found = watch
+                .targets
+                .iter()
+                .position(|t| t.record == record && t.field == field);
+            let ix = found.unwrap_or_else(|| {
+                watch.targets.push(InpTarget {
+                    record: record.to_string(),
+                    field: field.to_string(),
+                    inputs: Vec::new(),
+                    reader: None,
+                    reported: false,
                 });
-                watch.targets[ix].inputs.push((name.clone(), inp.index));
-                watch.order.push((name.clone(), inp.index, ix));
-            }
+                watch.targets.len() - 1
+            });
+            watch.targets[ix]
+                .inputs
+                .push((input.asg.to_vec(), input.index));
+            watch.order.push((input.asg.to_vec(), input.index, ix));
         }
         watch
     }
@@ -853,8 +848,8 @@ impl InpWatch {
             } else {
                 continue;
             };
-            if let (Some(reading), Some(group)) = (reading, config.asg.get(asg)) {
-                group.deliver([(*index, InpEvent::Reading(reading))]);
+            if let Some(reading) = reading {
+                config.deliver_input(asg, *index, InpEvent::Reading(reading));
             }
         }
         fresh.contains(&true)
@@ -909,9 +904,7 @@ impl InpWatch {
             CircuitEvent::Reply { .. } => unreachable!("ASG inputs post no replies"),
         };
         for (asg, index) in &self.targets[ix].inputs {
-            if let Some(group) = config.asg.get(asg) {
-                group.deliver([(*index, event)]);
-            }
+            config.deliver_input(asg, *index, event);
         }
     }
 }
@@ -1450,9 +1443,9 @@ pub struct AccessSecurityGroup {
 }
 
 /// C's per-ASG `asCa` state: `pavalue`, `inpBad`, `inpChanged` and every
-/// rule's `result`. The ASG `INP*` watcher is its only writer, through
-/// `AccessSecurityGroup::deliver`; access checks and the dumps read the
-/// published snapshot and never resolve a link themselves.
+/// rule's `result`. An `INP*` watcher, the IOC's or a gateway's, is its only
+/// writer, through [`AccessSecurityConfig::deliver_input`]; access checks and
+/// the dumps read the published snapshot and never resolve a link themselves.
 #[derive(Debug, Clone, Default)]
 pub struct AsgState {
     /// C `pasg->pavalue`.
@@ -1467,12 +1460,14 @@ pub struct AsgState {
     results: Vec<bool>,
 }
 
-/// One `asCa.c` callback for an input.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum InpEvent {
+/// One `asCa.c` callback for an input, as [`AccessSecurityConfig::deliver_input`]
+/// takes it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum InpEvent {
     /// `eventCallback` with a `DBR_STS_DOUBLE`.
     Reading(InpReading),
-    /// `connectCallback` on a disconnect: the record went away.
+    /// `connectCallback` on a disconnect, or `eventCallback` without read
+    /// access: the input is bad and keeps its last value.
     Disconnected,
 }
 
@@ -1551,15 +1546,14 @@ impl AccessSecurityGroup {
         self.state.load().bad(self.declared())
     }
 
-    /// Apply `events` in order, each followed by `asComputeAsg` as
-    /// `asCa.c:161` runs it, and publish the result once.
-    pub(crate) fn deliver(&self, events: impl IntoIterator<Item = (u8, InpEvent)>) {
-        let mut state = AsgState::clone(&self.state.load());
-        for (index, event) in events {
+    /// Apply `event`, then `asComputeAsg` as `asCa.c:161` runs it.
+    fn deliver(&self, index: u8, event: InpEvent) {
+        self.state.rcu(|state| {
+            let mut state = AsgState::clone(state);
             state.apply(index, event);
             state.compute(&self.rules);
-        }
-        self.state.store(std::sync::Arc::new(state));
+            state
+        });
     }
 }
 
@@ -1569,6 +1563,17 @@ impl AccessSecurityGroup {
 pub struct InpReading {
     pub value: f64,
     pub severity: crate::server::record::AlarmSeverity,
+}
+
+/// One `INP*` input as `asCaTask` adds it, from
+/// [`AccessSecurityConfig::inputs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AsgInputLink<'a> {
+    pub asg: &'a [u8],
+    /// Letter index: 0 = `A`, .. 20 = `U`.
+    pub index: u8,
+    /// The channel name the input reads.
+    pub link: &'a str,
 }
 
 /// A single `INP(A..U)` link declaration within an ASG.
@@ -1668,6 +1673,42 @@ impl AccessSecurityConfig {
         let mut new = self.clone();
         new.hag = refreshed;
         Some(new)
+    }
+
+    /// Every input a watcher subscribes, in `asCaTask`'s add order
+    /// (`asCa.c:178-200`): ASGs by name, as `asAsgAdd` keeps them, inputs as
+    /// the file lists them. An input whose link is not UTF-8 names no channel
+    /// and is left out, so it stays bad.
+    pub fn inputs(&self) -> impl Iterator<Item = AsgInputLink<'_>> {
+        let mut names: Vec<_> = self.asg.iter().collect();
+        names.sort_by(|a, b| a.0.cmp(b.0));
+        names.into_iter().flat_map(|(name, group)| {
+            group.inp.iter().filter_map(move |inp| {
+                Some(AsgInputLink {
+                    asg: name,
+                    index: inp.index,
+                    link: inp.record_link()?,
+                })
+            })
+        })
+    }
+
+    /// Deliver `event` to input `index` of group `asg` and rerun the CALCs
+    /// that read it: an `asCa.c` callback followed by `asComputeAsg`. The
+    /// single path into the inputs' state, whoever reads the link. The caller
+    /// then signals whatever holds rights computed from this policy.
+    pub fn deliver_input(&self, asg: &[u8], index: u8, event: InpEvent) {
+        if let Some(group) = self.asg.get(asg) {
+            group.deliver(index, event);
+        }
+    }
+
+    /// Whether `other` is this same load of the file, whose input state it
+    /// shares. A HAG refresh republishes a load; only a parse makes a new one,
+    /// as C's `asInit` does, and only a new one needs its inputs subscribed
+    /// afresh.
+    pub fn same_load(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.load.0, &other.load.0)
     }
 
     /// C `asDumpFP(fp, memcallback, NULL, verbose=TRUE)`, the `asdbdump` and
@@ -3893,7 +3934,7 @@ mod tests {
             for (link, reading) in links {
                 if inp_link_target(link) == (target.record.as_str(), target.field.as_str()) {
                     let event = reading.map_or(InpEvent::Disconnected, InpEvent::Reading);
-                    cfg.asg[asg].deliver([(*index, event)]);
+                    cfg.deliver_input(asg, *index, event);
                 }
             }
         }
@@ -6432,8 +6473,8 @@ mod as_ca_task_tests {
                 severity: crate::server::record::AlarmSeverity::NoAlarm,
             })
         };
-        g.deliver([(0, at(5.0))]);
-        g.deliver([(0, at(0.0))]);
+        g.deliver(0, at(5.0));
+        g.deliver(0, at(0.0));
         assert!(g.state().result(0), "VAL latched the TRUE result");
     }
 
@@ -6453,9 +6494,9 @@ mod as_ca_task_tests {
                 severity: crate::server::record::AlarmSeverity::NoAlarm,
             })
         };
-        g.deliver([(0, at(1.0))]);
+        g.deliver(0, at(1.0));
         assert!(g.state().result(0));
-        g.deliver([(1, at(1.0))]);
+        g.deliver(1, at(1.0));
         let state = g.state();
         assert_eq!((state.result(0), state.result(1)), (true, true));
         assert_eq!(state.changed, 0);

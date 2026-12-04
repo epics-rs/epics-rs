@@ -22,7 +22,7 @@ use tokio::sync::RwLock;
 
 use crate::error::BridgeResult;
 
-use super::access::AccessConfig;
+use super::access::{AccessConfig, AccessSlot};
 use super::cache::PvCache;
 use super::pvlist::{PvList, parse_pvlist_file};
 use super::report::{self, PvReportEntry, StatsSnapshot};
@@ -88,9 +88,10 @@ pub struct CommandHandler {
     cache: Arc<RwLock<PvCache>>,
     pvlist: Arc<ArcSwap<PvList>>,
     /// Live access-security config slot. SIGUSR1 `AS` (RELOAD_ACCESS)
-    /// re-reads the file and `store`s the new `Arc<AccessConfig>` so
-    /// every per-PV WriteHook picks up the new rules without restart.
-    access: Arc<ArcSwap<AccessConfig>>,
+    /// re-reads the file and `store`s it, so every per-PV hook picks up
+    /// the new rules and the `INP*` watcher resubscribes, as
+    /// `reInitialize` runs `gateAsCaClear` and `gateAsCa` around the load.
+    access: Arc<AccessSlot>,
     /// Upstream subscription manager. ReloadPvList walks this on a
     /// pvlist edit and unsubscribes any PVs that no longer match —
     /// without the unsubscribe step, removed entries leak shadow
@@ -119,7 +120,7 @@ impl CommandHandler {
     pub fn new(
         cache: Arc<RwLock<PvCache>>,
         pvlist: Arc<ArcSwap<PvList>>,
-        access: Arc<ArcSwap<AccessConfig>>,
+        access: Arc<AccessSlot>,
         pvlist_path: Option<PathBuf>,
         access_path: Option<PathBuf>,
     ) -> Self {
@@ -220,13 +221,12 @@ impl CommandHandler {
                 let mut out = String::new();
                 match &self.access_path {
                     Some(path) => {
-                        // Re-parse, then `store` the new `Arc` into the
-                        // ArcSwap. In-flight puts that already loaded the
-                        // previous `Arc` continue with the old rules;
-                        // later puts pick up the new ones. Reload is
-                        // wait-free — no lock against the put-hot-path.
+                        // In-flight puts that already loaded the previous
+                        // policy continue with the old rules; later puts
+                        // pick up the new ones. No lock against the
+                        // put hot path.
                         let new_cfg = AccessConfig::from_file(path)?;
-                        self.access.store(Arc::new(new_cfg));
+                        self.access.store(new_cfg);
                         out.push_str(&format!("Reloaded access file: {}\n", path.display()));
                     }
                     None => out.push_str("No access path configured\n"),
@@ -523,7 +523,7 @@ mod tests {
     async fn dispatch_version() {
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let pvlist = Arc::new(ArcSwap::from_pointee(PvList::new()));
-        let access = Arc::new(ArcSwap::from_pointee(AccessConfig::allow_all()));
+        let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
         let handler = CommandHandler::new(cache, pvlist, access, None, None);
         let out = handler.dispatch(GatewayCommand::Version).await.unwrap();
         assert!(out.contains("ca-gateway-rs"));
@@ -534,7 +534,7 @@ mod tests {
     async fn dispatch_summary_empty_cache() {
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let pvlist = Arc::new(ArcSwap::from_pointee(PvList::new()));
-        let access = Arc::new(ArcSwap::from_pointee(AccessConfig::allow_all()));
+        let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
         let handler = CommandHandler::new(cache, pvlist, access, None, None);
         // No report file configured → the R2 section is returned directly.
         let out = handler
@@ -577,9 +577,7 @@ mod tests {
         // R3 renders the *parsed* access-security structures (the
         // UAG/HAG/ASG/RULE dump), not the raw ACF file text — so load the
         // ACF as parsed rules here.
-        let access = Arc::new(ArcSwap::from_pointee(
-            AccessConfig::from_file(&acf_path).unwrap(),
-        ));
+        let access = Arc::new(AccessSlot::new(AccessConfig::from_file(&acf_path).unwrap()));
         let handler = CommandHandler::new(cache, pvlist, access, None, Some(acf_path.clone()))
             .with_stats(Arc::new(Stats::new("gw".to_string())))
             .with_report_path(Some(report_path.clone()));
@@ -654,7 +652,7 @@ mod tests {
         // Start with an empty pvlist so the reload is observable.
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let pvlist = Arc::new(ArcSwap::from_pointee(PvList::new()));
-        let access = Arc::new(ArcSwap::from_pointee(AccessConfig::allow_all()));
+        let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
         let handler = CommandHandler::new(
             cache,
             pvlist.clone(),
@@ -700,7 +698,7 @@ mod tests {
 
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let pvlist = Arc::new(ArcSwap::from_pointee(PvList::new()));
-        let access = Arc::new(ArcSwap::from_pointee(AccessConfig::allow_all()));
+        let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
         let beacon = Arc::new(super::super::beacon::BeaconAnomaly::new());
         let handler = CommandHandler::new(cache, pvlist, access, Some(pvl_path.clone()), None)
             .with_beacon_anomaly(beacon.clone());
@@ -740,7 +738,7 @@ mod tests {
 
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let pvlist = Arc::new(ArcSwap::from_pointee(PvList::new()));
-        let access = Arc::new(ArcSwap::from_pointee(AccessConfig::allow_all()));
+        let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
         let handler = CommandHandler::new(cache, pvlist, access, None, None);
 
         let out = handler.process_file(&cmd_path).await.unwrap();
@@ -777,7 +775,7 @@ mod tests {
 
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let pvlist = Arc::new(ArcSwap::from_pointee(PvList::new()));
-        let access = Arc::new(ArcSwap::from_pointee(AccessConfig::allow_all()));
+        let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
         // No access/pvlist path → AS emits its "No access path configured"
         // marker; that marker must appear BETWEEN R1 and R3.
         let handler = CommandHandler::new(cache, pvlist, access, None, None);
@@ -817,7 +815,7 @@ mod tests {
 
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let pvlist = Arc::new(ArcSwap::from_pointee(PvList::new()));
-        let access = Arc::new(ArcSwap::from_pointee(AccessConfig::allow_all()));
+        let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
         let handler = CommandHandler::new(cache, pvlist, access, Some(pvl_path.clone()), None);
 
         handler
@@ -826,5 +824,41 @@ mod tests {
             .expect("reload without a beacon handle must succeed");
 
         let _ = std::fs::remove_file(&pvl_path);
+    }
+
+    /// C `reInitialize` clears every INP channel before the new load creates
+    /// its own (gateAs.cc:681-716): an `AS` reload resubscribes, an unchanged
+    /// name included, and drops the name the new file no longer reads.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_as_reload_with_a_different_inp_set_rebuilds_the_subscriptions() {
+        use crate::acf_inp::{recording::Recording, spawn_inp_watcher};
+        let dir = tempfile::tempdir().unwrap();
+        let acf_path = dir.path().join("gw.access");
+        std::fs::write(&acf_path, "ASG(DEFAULT) { INPA(x) INPB(y) RULE(1,READ) }").unwrap();
+        let access = Arc::new(AccessSlot::new(AccessConfig::from_file(&acf_path).unwrap()));
+        let client = Recording::new();
+        spawn_inp_watcher(
+            &crate::test_reactor(),
+            access.policy_feed(),
+            client.clone(),
+            || {},
+        );
+        client.live_until(&["x", "y"]).await;
+
+        std::fs::write(&acf_path, "ASG(DEFAULT) { INPA(x) INPB(z) RULE(1,READ) }").unwrap();
+        let handler = CommandHandler::new(
+            Arc::new(RwLock::new(PvCache::new())),
+            Arc::new(ArcSwap::from_pointee(PvList::new())),
+            access,
+            None,
+            Some(acf_path),
+        );
+        handler
+            .dispatch(GatewayCommand::ReloadAccess)
+            .await
+            .unwrap();
+        client.live_until(&["x", "z"]).await;
+        assert_eq!(client.watched(), ["x", "y", "x", "z"]);
     }
 }

@@ -14,7 +14,8 @@ use arc_swap::ArcSwap;
 use epics_base_rs::server::database::PvDatabase;
 use epics_bridge_rs::ca_gateway::upstream::{UpstreamManager, UpstreamManagerConfig};
 use epics_bridge_rs::ca_gateway::{
-    AccessConfig, BeaconAnomaly, CacheMode, PutLogScope, PvCache, PvList, Stats, resolve_event_mask,
+    AccessConfig, AccessSlot, BeaconAnomaly, CacheMode, PutLogScope, PvCache, PvList, Stats,
+    resolve_event_mask,
 };
 use epics_oracle_rs::ioc::{
     BootError, BootNames, LogPolicy, OutputTail, Side, boot_on_free_port_claiming,
@@ -26,7 +27,7 @@ async fn manager(db: Arc<PvDatabase>) -> UpstreamManager {
     UpstreamManager::new(UpstreamManagerConfig {
         cache: Arc::new(RwLock::new(PvCache::new())),
         shadow_db: db,
-        access: Arc::new(ArcSwap::from_pointee(AccessConfig::allow_all())),
+        access: Arc::new(AccessSlot::new(AccessConfig::allow_all())),
         pvlist: Arc::new(ArcSwap::from_pointee(PvList::new())),
         putlog: None,
         putlog_scope: PutLogScope::default(),

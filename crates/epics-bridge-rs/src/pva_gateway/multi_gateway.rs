@@ -87,6 +87,7 @@ use super::error::{GwError, GwResult};
 use super::middleware::{AclConfig, AuditSink, NoopAudit, layer_access_control};
 use super::policy::GatewayPolicy;
 use super::source::GatewayChannelSource;
+use crate::acf_inp::InpClient;
 use crate::putlog::PutLog;
 
 /// One upstream tenant — a `PvaClient` (with its own connection pool
@@ -119,9 +120,10 @@ struct DownstreamSpec {
     /// B6: default ACF path the `<prefix>:reload` RPC re-parses (for
     /// the PROXIED-PV policy) when the caller omits an explicit `path`.
     control_reload_acf_path: Option<String>,
-    /// Installed on every upstream proxy of this downstream.
+    /// Enforced by every upstream proxy of this downstream, which share it.
     policy: GatewayPolicy,
     putlog: Option<Arc<PutLog>>,
+    inp_client: Option<Arc<dyn InpClient>>,
 }
 
 /// Builder for [`MultiTenantPvaGateway`]. Add upstreams first, then
@@ -187,6 +189,7 @@ impl MultiTenantPvaGatewayBuilder {
             control_reload_acf_path: None,
             policy: GatewayPolicy::default(),
             putlog: None,
+            inp_client: None,
         });
         self
     }
@@ -250,6 +253,18 @@ impl MultiTenantPvaGatewayBuilder {
             .expect("downstream_policy called before add_downstream");
         spec.policy = policy;
         spec.putlog = putlog;
+        self
+    }
+
+    /// Read the ACF `INP*` inputs of the most-recently-added downstream
+    /// through `client` (p4p's `acf_client`); without one every input stays
+    /// bad. Panics if called before any [`Self::add_downstream`].
+    pub fn downstream_inp_client(mut self, client: Arc<dyn InpClient>) -> Self {
+        let spec = self
+            .downstreams
+            .last_mut()
+            .expect("downstream_inp_client called before add_downstream");
+        spec.inp_client = Some(client);
         self
     }
 
@@ -387,7 +402,14 @@ impl MultiTenantPvaGatewayBuilder {
             // PVs are not access-gated.
             let mut gw_sources: Vec<GatewayChannelSource> = Vec::new();
             for (i, (label, cache)) in sources.iter().enumerate() {
-                let mut src = GatewayChannelSource::new(cache.clone());
+                let mut src = match gw_sources.first() {
+                    Some(first) => GatewayChannelSource::new(cache.clone()).share_policy(first),
+                    None => {
+                        let src = GatewayChannelSource::new(cache.clone());
+                        ds.policy.install(&src);
+                        src
+                    }
+                };
                 src.connect_timeout = self.connect_timeout;
                 src.max_subscribers = self.max_subscribers;
                 // Per-credential caches built lazily by this source must
@@ -395,7 +417,6 @@ impl MultiTenantPvaGatewayBuilder {
                 src.cleanup_interval = self.cleanup_interval;
                 src.per_credential_max_entries = self.max_cache_entries;
                 src.putlog = ds.putlog.clone();
-                ds.policy.install(&src);
                 gw_sources.push(src.clone());
                 let order = i as i32; // earlier labels win
                 let name = format!("gateway:{label}");
@@ -407,6 +428,9 @@ impl MultiTenantPvaGatewayBuilder {
                         ds.label
                     ))
                 })?;
+            }
+            if let (Some(client), Some(first)) = (ds.inp_client.clone(), gw_sources.first()) {
+                first.spawn_inp_watcher(client);
             }
             if let Some(prefix) = ds.control_prefix.as_ref() {
                 if !prefix.is_empty() {

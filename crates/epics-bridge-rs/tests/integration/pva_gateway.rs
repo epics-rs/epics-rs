@@ -128,6 +128,7 @@ async fn gateway_get_forwards_upstream_value() {
         control_reload_acf_path: None,
         policy: Default::default(),
         putlog: None,
+        inp_client: None,
     };
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
 
@@ -173,6 +174,7 @@ async fn gateway_monitor_fans_out_to_two_clients() {
         control_reload_acf_path: None,
         policy: Default::default(),
         putlog: None,
+        inp_client: None,
     };
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
 
@@ -283,6 +285,7 @@ async fn gateway_155_monitor_seeds_current_value_once() {
         control_reload_acf_path: None,
         policy: Default::default(),
         putlog: None,
+        inp_client: None,
     };
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
     let client = gw.client_config();
@@ -386,6 +389,7 @@ async fn gateway_control_prefix_cache_size() {
         control_reload_acf_path: None,
         policy: Default::default(),
         putlog: None,
+        inp_client: None,
     };
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
 
@@ -642,6 +646,7 @@ fn gateway_cfg(upstream: Arc<PvaClient>) -> PvaGatewayConfig {
         control_reload_acf_path: None,
         policy: Default::default(),
         putlog: None,
+        inp_client: None,
     }
 }
 
@@ -1647,6 +1652,7 @@ async fn gateway_get_frames_upstream_marks_not_a_full_mask() {
             control_reload_acf_path: None,
             policy: Default::default(),
             putlog: None,
+            inp_client: None,
         },
     )
     .expect("gateway start");

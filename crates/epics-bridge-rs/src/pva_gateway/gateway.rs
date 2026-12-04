@@ -31,6 +31,7 @@ use super::middleware::{
 };
 use super::policy::{GatewayPolicy, PolicyFiles};
 use super::source::GatewayChannelSource;
+use crate::acf_inp::InpClient;
 use crate::putlog::PutLog;
 
 /// Read + parse an ACF file into an [`AccessSecurityConfig`], mapping
@@ -126,6 +127,10 @@ pub struct PvaGatewayConfig {
 
     /// Put log for PUTs an ACF `TRAPWRITE` rule grants.
     pub putlog: Option<Arc<PutLog>>,
+
+    /// The client the ACF's `INP*` inputs are read through (p4p's
+    /// `acf_client`). `None` subscribes none, so every input stays bad.
+    pub inp_client: Option<Arc<dyn InpClient>>,
 }
 
 impl Default for PvaGatewayConfig {
@@ -153,6 +158,7 @@ impl Default for PvaGatewayConfig {
             control_reload_acf_path: None,
             policy: GatewayPolicy::default(),
             putlog: None,
+            inp_client: None,
         }
     }
 }
@@ -307,6 +313,9 @@ impl PvaGateway {
         source.per_credential_max_entries = config.max_cache_entries;
         source.putlog = config.putlog;
         config.policy.install(&source);
+        if let Some(client) = config.inp_client {
+            source.spawn_inp_watcher(client);
+        }
 
         // Build the middleware chain over a clone of the proxy source.
         // The retained `source` field stays the *unlayered*

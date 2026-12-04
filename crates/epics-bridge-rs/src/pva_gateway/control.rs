@@ -1213,6 +1213,41 @@ mod tests {
         assert_eq!(proxied_level(&gw, "X").await, AccessLevel::ReadWrite);
     }
 
+    /// `:reload` hands the new ACF load to the `INP*` watcher, which drops
+    /// the old load's subscriptions and subscribes the new load's, an
+    /// unchanged name included (C `gateAs::reInitialize`).
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn reload_rpc_with_a_different_inp_set_rebuilds_the_subscriptions() {
+        use crate::acf_inp::recording::Recording;
+        let dir = tempfile::tempdir().unwrap();
+        let acf = dir.path().join("gw.acf");
+        std::fs::write(&acf, "ASG(DEFAULT) { INPA(x) INPB(y) RULE(1,READ) }").unwrap();
+        let files = PolicyFiles {
+            access: Some(acf.clone()),
+            pvlist: None,
+        };
+        let gw = make_source();
+        GatewayPolicy::load(files.clone())
+            .await
+            .unwrap()
+            .install(&gw);
+        let client = Recording::new();
+        gw.spawn_inp_watcher(client.clone());
+        client.live_until(&["x", "y"]).await;
+
+        std::fs::write(&acf, "ASG(DEFAULT) { INPA(x) INPB(z) RULE(1,READ) }").unwrap();
+        let ctrl = ControlSource::new("gw", gw.clone())
+            .with_control_acf(allow_all_acf())
+            .with_policy_files(&files, None);
+        let (desc, req) = empty_request();
+        ctrl.rpc_checked(checked("gw:reload").await, desc, req, ctx("ops", "ca"))
+            .await
+            .expect("reload of a valid ACF must succeed");
+        client.live_until(&["x", "z"]).await;
+        assert_eq!(client.watched(), ["x", "y", "x", "z"]);
+    }
+
     #[tokio::test]
     async fn reload_rpc_rejects_unparseable_acf() {
         let gw = make_source();

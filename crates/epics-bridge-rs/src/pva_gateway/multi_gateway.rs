@@ -85,7 +85,9 @@ use super::channel_cache::{ChannelCache, DEFAULT_CLEANUP_INTERVAL};
 use super::control::ControlSource;
 use super::error::{GwError, GwResult};
 use super::middleware::{AclConfig, AuditSink, NoopAudit, layer_access_control};
+use super::policy::GatewayPolicy;
 use super::source::GatewayChannelSource;
+use crate::putlog::PutLog;
 
 /// One upstream tenant — a `PvaClient` (with its own connection pool
 /// and EPICS_PVA_ADDR_LIST scope) labelled for routing.
@@ -117,6 +119,9 @@ struct DownstreamSpec {
     /// B6: default ACF path the `<prefix>:reload` RPC re-parses (for
     /// the PROXIED-PV policy) when the caller omits an explicit `path`.
     control_reload_acf_path: Option<String>,
+    /// Installed on every upstream proxy of this downstream.
+    policy: GatewayPolicy,
+    putlog: Option<Arc<PutLog>>,
 }
 
 /// Builder for [`MultiTenantPvaGateway`]. Add upstreams first, then
@@ -180,6 +185,8 @@ impl MultiTenantPvaGatewayBuilder {
             audit: None,
             control_acf_path: None,
             control_reload_acf_path: None,
+            policy: GatewayPolicy::default(),
+            putlog: None,
         });
         self
     }
@@ -229,6 +236,20 @@ impl MultiTenantPvaGatewayBuilder {
         spec.acl = acl;
         spec.read_only = read_only;
         spec.audit = audit;
+        self
+    }
+
+    /// Set the p4p `access`/`pvlist` policy and the put log of the
+    /// most-recently-added downstream, for every upstream it proxies.
+    /// Downstreams logging to one file must be given one `Arc<PutLog>`.
+    /// Panics if called before any [`Self::add_downstream`].
+    pub fn downstream_policy(mut self, policy: GatewayPolicy, putlog: Option<Arc<PutLog>>) -> Self {
+        let spec = self
+            .downstreams
+            .last_mut()
+            .expect("downstream_policy called before add_downstream");
+        spec.policy = policy;
+        spec.putlog = putlog;
         self
     }
 
@@ -373,6 +394,8 @@ impl MultiTenantPvaGatewayBuilder {
                 // honor the configured policy too.
                 src.cleanup_interval = self.cleanup_interval;
                 src.per_credential_max_entries = self.max_cache_entries;
+                src.putlog = ds.putlog.clone();
+                ds.policy.install(&src);
                 gw_sources.push(src.clone());
                 let order = i as i32; // earlier labels win
                 let name = format!("gateway:{label}");
@@ -402,9 +425,10 @@ impl MultiTenantPvaGatewayBuilder {
                             control =
                                 control.with_control_acf(super::gateway::load_acf_file(path)?);
                         }
-                        if let Some(path) = ds.control_reload_acf_path.clone() {
-                            control = control.with_acf_path(path);
-                        }
+                        control = control.with_policy_files(
+                            ds.policy.files(),
+                            ds.control_reload_acf_path.clone(),
+                        );
                         composite
                             .add_source("__gw_control", Arc::new(control), -100)
                             .map_err(|e| {

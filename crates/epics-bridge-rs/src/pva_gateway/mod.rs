@@ -76,6 +76,7 @@ pub mod gateway;
 pub mod middleware;
 #[cfg(tokio_backend)]
 pub mod multi_gateway;
+pub mod policy;
 pub mod source;
 
 pub use channel_cache::{ChannelCache, DEFAULT_CLEANUP_INTERVAL, UpstreamEntry};
@@ -89,4 +90,5 @@ pub use middleware::{
 };
 #[cfg(tokio_backend)]
 pub use multi_gateway::{MultiTenantPvaGateway, MultiTenantPvaGatewayBuilder};
+pub use policy::{GatewayPolicy, PolicyFiles};
 pub use source::GatewayChannelSource;

@@ -56,6 +56,7 @@
 // seam; 739 run, 739 passed on this tree). The default exec-backend gate omits
 // `pva-gateway`, so re-run that combo when touching this module.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use epics_base_rs::server::access_security::{AccessGate, AccessSecurityConfig, AsgAslResolver};
@@ -68,6 +69,7 @@ use epics_pva_rs::server_native::source::{
 };
 use tokio::sync::mpsc;
 
+use super::policy::{GatewayPolicy, PolicyFiles};
 use super::source::GatewayChannelSource;
 
 /// Diagnostic + control PV source that lives behind the gateway's
@@ -103,11 +105,10 @@ pub struct ControlSource {
     /// authority here — `None` is the only "no policy" state and it is
     /// closed.
     control_gate: Option<AccessGate>,
-    /// B6: ACF file path used by the `<prefix>:reload` RPC when the
-    /// caller does not supply an explicit `path` argument. `None`
-    /// means "no default path configured" — `reload` then requires
-    /// the `path` argument or fails with a clear error.
-    acf_path: Option<String>,
+    /// The files `<prefix>:reload` re-reads. A `path` argument replaces
+    /// `access` for that call; with neither file nor argument, `reload`
+    /// fails.
+    policy_files: PolicyFiles,
     /// The executor the diagnostic-refresh task in `subscribe` is spawned
     /// through. Taken from the first registered `GatewayChannelSource`, so
     /// the control surface and the namespace it administers spawn on one
@@ -132,7 +133,7 @@ impl ControlSource {
             // Closed-by-default: with no control ACF the writable
             // surface denies every caller (see `control_gate`).
             control_gate: None,
-            acf_path: None,
+            policy_files: PolicyFiles::default(),
         }
     }
 
@@ -168,7 +169,19 @@ impl ControlSource {
     /// B6: set the default ACF file path the `<prefix>:reload` RPC
     /// re-parses when the caller omits an explicit `path` argument.
     pub fn with_acf_path(mut self, path: impl Into<String>) -> Self {
-        self.acf_path = Some(path.into());
+        self.policy_files.access = Some(PathBuf::from(path.into()));
+        self
+    }
+
+    /// Re-read `files` on `<prefix>:reload`; `reload_acf`, when given,
+    /// replaces their ACF file.
+    pub fn with_policy_files(mut self, files: &PolicyFiles, reload_acf: Option<String>) -> Self {
+        self.policy_files = PolicyFiles {
+            access: reload_acf
+                .map(PathBuf::from)
+                .or_else(|| files.access.clone()),
+            pvlist: files.pvlist.clone(),
+        };
         self
     }
 
@@ -399,37 +412,40 @@ impl ControlSource {
                 Self::control_reply(i64::from(dropped), msg),
             ))
         } else {
-            // <prefix>:reload — re-parse the ACF file and hot-swap.
-            let path = Self::rpc_string_arg(request_value, "path")
-                .filter(|p| !p.is_empty())
-                .or_else(|| self.acf_path.clone())
-                .ok_or_else(|| {
-                    "reload RPC requires a 'path' argument (no default ACF path \
-                     configured on this gateway)"
-                        .to_string()
-                })?;
-            // Async file read — `std::fs` would block the tokio
-            // worker thread for the duration of the disk read inside
-            // this RPC handler.
-            let content = tokio::fs::read_to_string(&path)
+            // <prefix>:reload — re-read the ACF and pvlist, then swap both.
+            let mut files = self.policy_files.clone();
+            if let Some(path) =
+                Self::rpc_string_arg(request_value, "path").filter(|p| !p.is_empty())
+            {
+                files.access = Some(PathBuf::from(path));
+            }
+            if files == PolicyFiles::default() {
+                return Err("reload RPC requires a 'path' argument (no default ACF or \
+                     pvlist path configured on this gateway)"
+                    .to_string());
+            }
+            // Both files parse before either is swapped in: a bad pvlist
+            // must not leave a new ACF running over the old pvlist.
+            let policy = GatewayPolicy::load(files)
                 .await
-                .map_err(|e| format!("reload: cannot read ACF file '{path}': {e}"))?;
-            let cfg = epics_base_rs::server::access_security::parse_acf(&content)
-                .map_err(|e| format!("reload: cannot parse ACF file '{path}': {e}"))?;
+                .map_err(|e| format!("reload: {e}"))?;
             // Hot-swap the policy on EVERY upstream tenant of this
             // downstream, not just the first.
             for src in &self.gateway_sources {
-                src.set_acf(Some(cfg.clone())).await;
+                policy.install(src);
             }
-            tracing::info!(
-                gateway_control = %name,
-                acf_path = %path,
-                "pva-gateway: operator reloaded ACF policy via RPC"
+            let files = policy.files();
+            let shown = |p: &Option<PathBuf>| {
+                p.as_ref()
+                    .map_or_else(|| "-".to_string(), |p| format!("'{}'", p.display()))
+            };
+            let msg = format!(
+                "reloaded ACF policy from {} and pvlist from {}",
+                shown(&files.access),
+                shown(&files.pvlist)
             );
-            Ok((
-                Self::control_reply_desc(),
-                Self::control_reply(0, format!("reloaded ACF policy from '{path}'")),
-            ))
+            tracing::info!(gateway_control = %name, "pva-gateway: operator {msg} via RPC");
+            Ok((Self::control_reply_desc(), Self::control_reply(0, msg)))
         }
     }
 }
@@ -678,6 +694,7 @@ impl ChannelSource for ControlSource {
 mod tests {
     use super::*;
     use crate::pva_gateway::channel_cache::{ChannelCache, DEFAULT_CLEANUP_INTERVAL};
+    use epics_base_rs::server::access_security::AccessLevel;
     use epics_pva_rs::client::PvaClient;
     use epics_pva_rs::server_native::source::OpErrorKind;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -1111,6 +1128,88 @@ mod tests {
             .await;
         assert!(res.is_ok(), "reload must use the configured default path");
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn empty_request() -> (FieldDesc, PvField) {
+        (
+            FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: vec![].into(),
+            },
+            PvField::Structure(PvStructure::new("")),
+        )
+    }
+
+    async fn proxied_level(src: &GatewayChannelSource, pv: &str) -> AccessLevel {
+        src.access()
+            .check(pv, "localhost", "ops", "ca", "")
+            .await
+            .level()
+    }
+
+    /// `:reload` re-reads the configured pvlist with the ACF, so a pvlist
+    /// edit moves a name to another ASG on the next check.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn reload_rpc_swaps_the_pvlist_with_the_acf() {
+        let dir = tempfile::tempdir().unwrap();
+        let acf = dir.path().join("gw.acf");
+        let pvlist = dir.path().join("gw.pvlist");
+        std::fs::write(
+            &acf,
+            "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\nASG(RO) {\n RULE(1, READ)\n}\n",
+        )
+        .unwrap();
+        std::fs::write(&pvlist, ".* ALLOW RO\n").unwrap();
+        let files = PolicyFiles {
+            access: Some(acf.clone()),
+            pvlist: Some(pvlist.clone()),
+        };
+        let gw = make_source();
+        GatewayPolicy::load(files.clone())
+            .await
+            .unwrap()
+            .install(&gw);
+        let ctrl = ControlSource::new("gw", gw.clone())
+            .with_control_acf(allow_all_acf())
+            .with_policy_files(&files, None);
+        assert_eq!(proxied_level(&gw, "X").await, AccessLevel::Read);
+
+        std::fs::write(&pvlist, ".* ALLOW\n").unwrap();
+        let (desc, req) = empty_request();
+        ctrl.rpc_checked(checked("gw:reload").await, desc, req, ctx("ops", "ca"))
+            .await
+            .expect("reload of a valid ACF and pvlist must succeed");
+        assert_eq!(proxied_level(&gw, "X").await, AccessLevel::ReadWrite);
+    }
+
+    /// Both files load before either is swapped in: a pvlist that fails to
+    /// parse leaves the running ACF in place even when the ACF parses.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn reload_rpc_with_a_bad_pvlist_keeps_the_running_acf() {
+        let dir = tempfile::tempdir().unwrap();
+        let acf = dir.path().join("gw.acf");
+        let pvlist = dir.path().join("gw.pvlist");
+        std::fs::write(&acf, "ASG(DEFAULT) {\n RULE(1, READ)\n}\n").unwrap();
+        std::fs::write(&pvlist, "X ALIAS\n").unwrap();
+        let gw = make_source();
+        let files = PolicyFiles {
+            access: Some(acf),
+            pvlist: Some(pvlist),
+        };
+        let ctrl = ControlSource::new("gw", gw.clone())
+            .with_control_acf(allow_all_acf())
+            .with_policy_files(&files, None);
+        let (desc, req) = empty_request();
+        let res = ctrl
+            .rpc_checked(checked("gw:reload").await, desc, req, ctx("ops", "ca"))
+            .await;
+        assert!(
+            res.is_err(),
+            "a pvlist that fails to parse must fail the reload"
+        );
+        assert_eq!(proxied_level(&gw, "X").await, AccessLevel::ReadWrite);
     }
 
     #[tokio::test]

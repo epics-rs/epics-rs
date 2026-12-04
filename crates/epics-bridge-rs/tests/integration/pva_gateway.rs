@@ -113,6 +113,8 @@ async fn gateway_get_forwards_upstream_value() {
         audit: None,
         control_acf_path: None,
         control_reload_acf_path: None,
+        policy: Default::default(),
+        putlog: None,
     };
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
 
@@ -156,6 +158,8 @@ async fn gateway_monitor_fans_out_to_two_clients() {
         audit: None,
         control_acf_path: None,
         control_reload_acf_path: None,
+        policy: Default::default(),
+        putlog: None,
     };
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
 
@@ -264,6 +268,8 @@ async fn gateway_155_monitor_seeds_current_value_once() {
         audit: None,
         control_acf_path: None,
         control_reload_acf_path: None,
+        policy: Default::default(),
+        putlog: None,
     };
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
     let client = gw.client_config();
@@ -365,6 +371,8 @@ async fn gateway_control_prefix_cache_size() {
         audit: None,
         control_acf_path: None,
         control_reload_acf_path: None,
+        policy: Default::default(),
+        putlog: None,
     };
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
 
@@ -619,6 +627,8 @@ fn gateway_cfg(upstream: Arc<PvaClient>) -> PvaGatewayConfig {
         audit: None,
         control_acf_path: None,
         control_reload_acf_path: None,
+        policy: Default::default(),
+        putlog: None,
     }
 }
 
@@ -1622,6 +1632,8 @@ async fn gateway_get_frames_upstream_marks_not_a_full_mask() {
             audit: None,
             control_acf_path: None,
             control_reload_acf_path: None,
+            policy: Default::default(),
+            putlog: None,
         },
     )
     .expect("gateway start");
@@ -1963,4 +1975,110 @@ async fn a_trapwrite_put_writes_one_p4p_audit_line() {
         "p4p audit line shape: {:?}",
         lines[0]
     );
+}
+
+/// A gateway over `upstream` enforcing a policy loaded from a pvlist file
+/// holding `pvlist` (no ACF).
+async fn gateway_with_pvlist(
+    upstream: SocketAddr,
+    pvlist: &str,
+) -> (PvaGateway, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gw.pvlist");
+    std::fs::write(&path, pvlist).unwrap();
+    let client = Arc::new(
+        PvaClient::builder()
+            .server_addr(upstream)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let mut cfg = gateway_cfg(client);
+    cfg.policy = epics_bridge_rs::pva_gateway::GatewayPolicy::load(
+        epics_bridge_rs::pva_gateway::PolicyFiles {
+            access: None,
+            pvlist: Some(path),
+        },
+    )
+    .await
+    .expect("pvlist loads");
+    let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
+    (gw, dir)
+}
+
+fn get_double(result: epics_pva_rs::client::PvGetResult) -> f64 {
+    match &result.value {
+        PvField::Structure(s) => s.get_field("value").and_then(scalar_double),
+        other => scalar_double(other),
+    }
+    .unwrap_or_else(|| panic!("unexpected value shape: {:?}", result.value))
+}
+
+/// The pvlist decides what the gateway answers: an allowed name is
+/// forwarded, a `DENY`ed one is refused before any upstream channel opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pvlist_deny_refuses_the_name_and_allow_forwards_it() {
+    let (_us, us_addr, _pv) = spawn_upstream("US:OPEN", 4.5);
+    let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\nUS:SECRET.* DENY\n").await;
+    let ds = gw.client_config();
+
+    assert_eq!(
+        get_double(ds.pvget_full("US:OPEN").await.expect("allowed get")),
+        4.5
+    );
+    ds.pvget_full("US:SECRET")
+        .await
+        .expect_err("a DENYed name must not be served");
+    let cached: Vec<String> = gw
+        .source()
+        .cache_status(64)
+        .await
+        .into_iter()
+        .flat_map(|c| c.entries.into_iter().map(|e| e.pv_name))
+        .collect();
+    assert!(
+        !cached.iter().any(|n| n.starts_with("US:SECRET")),
+        "a DENYed name must open no upstream channel: {cached:?}"
+    );
+}
+
+/// `DENY FROM` names the peer's host: the loopback client is refused a name
+/// every other name stays served to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pvlist_deny_from_refuses_the_named_peer() {
+    let (_us, us_addr, _pv) = spawn_upstream("US:HOSTED", 1.0);
+    let (gw, _dir) =
+        gateway_with_pvlist(us_addr, ".* ALLOW\nUS:HOSTED DENY FROM 127.0.0.1\n").await;
+    let ds = gw.client_config();
+    ds.pvget_full("US:HOSTED")
+        .await
+        .expect_err("DENY FROM 127.0.0.1 must refuse the loopback peer");
+    assert!(
+        gw.source()
+            .searchable_from(b"US:HOSTED", "10.1.1.1:40000".parse().unwrap())
+            .await,
+        "a peer the rule does not name must still be answered"
+    );
+}
+
+/// An `ALIAS` serves the downstream name from the aliased upstream PV, and
+/// the upstream cache holds the upstream name only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pvlist_alias_routes_to_the_upstream_name() {
+    let (_us, us_addr, _pv) = spawn_upstream("US:REAL", 12.25);
+    let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\nGW:\\(.*\\) ALIAS US:\\1\n").await;
+    let ds = gw.client_config();
+
+    assert_eq!(
+        get_double(ds.pvget_full("GW:REAL").await.expect("alias get")),
+        12.25
+    );
+    let cached: Vec<String> = gw
+        .source()
+        .cache_status(64)
+        .await
+        .into_iter()
+        .flat_map(|c| c.entries.into_iter().map(|e| e.pv_name))
+        .collect();
+    assert!(cached.iter().any(|n| n == "US:REAL"), "{cached:?}");
+    assert!(!cached.iter().any(|n| n == "GW:REAL"), "{cached:?}");
 }

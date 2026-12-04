@@ -29,7 +29,9 @@ use super::error::{GwError, GwResult};
 use super::middleware::{
     AclConfig, AclLayer, AuditLayer, AuditSink, Layer, NoopAudit, ReadOnlyLayer,
 };
+use super::policy::{GatewayPolicy, PolicyFiles};
 use super::source::GatewayChannelSource;
+use crate::putlog::PutLog;
 
 /// Read + parse an ACF file into an [`AccessSecurityConfig`], mapping
 /// I/O and parse failures into [`GwError::Other`] so a misconfigured
@@ -116,6 +118,14 @@ pub struct PvaGatewayConfig {
     /// `path` argument. `None` ⇒ `reload` requires the `path` argument.
     /// Override via `EPICS_PVA_GW_CONTROL_RELOAD_ACF`.
     pub control_reload_acf_path: Option<String>,
+
+    /// p4p's per-server `access` and `pvlist`, installed before the
+    /// server answers and re-read by `<prefix>:reload`. The default serves
+    /// every name unchanged with no ACF.
+    pub policy: GatewayPolicy,
+
+    /// Put log for PUTs an ACF `TRAPWRITE` rule grants.
+    pub putlog: Option<Arc<PutLog>>,
 }
 
 impl Default for PvaGatewayConfig {
@@ -141,6 +151,8 @@ impl Default for PvaGatewayConfig {
             audit: None,
             control_acf_path: None,
             control_reload_acf_path: None,
+            policy: GatewayPolicy::default(),
+            putlog: None,
         }
     }
 }
@@ -293,6 +305,8 @@ impl PvaGateway {
         // not just the shared cache built above.
         source.cleanup_interval = config.cleanup_interval;
         source.per_credential_max_entries = config.max_cache_entries;
+        source.putlog = config.putlog;
+        config.policy.install(&source);
 
         // Build the middleware chain over a clone of the proxy source.
         // The retained `source` field stays the *unlayered*
@@ -334,6 +348,7 @@ impl PvaGateway {
                 &source,
                 &config.control_prefix,
                 control_acf,
+                config.policy.files().clone(),
                 config.control_reload_acf_path,
                 config.server_config,
             )?
@@ -344,6 +359,7 @@ impl PvaGateway {
                 &source,
                 &config.control_prefix,
                 control_acf,
+                config.policy.files().clone(),
                 config.control_reload_acf_path,
                 config.server_config,
             )?
@@ -365,6 +381,7 @@ impl PvaGateway {
         source: &GatewayChannelSource,
         control_prefix: &Option<String>,
         control_acf: Option<AccessSecurityConfig>,
+        policy_files: PolicyFiles,
         control_reload_acf_path: Option<String>,
         server_config: PvaServerConfig,
     ) -> GwResult<PvaServer>
@@ -381,9 +398,7 @@ impl PvaGateway {
                 if let Some(cfg) = control_acf {
                     control = control.with_control_acf(cfg);
                 }
-                if let Some(path) = control_reload_acf_path {
-                    control = control.with_acf_path(path);
-                }
+                control = control.with_policy_files(&policy_files, control_reload_acf_path);
                 composite
                     .add_source("__gw_control", Arc::new(control) as DynSource, -100)
                     .map_err(|e| GwError::Other(format!("control source registration: {e}")))?;

@@ -489,7 +489,11 @@ impl GatewayChannelSource {
     /// disables gateway-level enforcement and falls back to
     /// pass-through (upstream IOC remains the sole authority).
     pub async fn set_acf(&self, cfg: Option<AccessSecurityConfig>) {
-        self.acf.store(cfg.map(std::sync::Arc::new));
+        self.store_acf(cfg.map(Arc::new));
+    }
+
+    pub(super) fn store_acf(&self, cfg: Option<Arc<AccessSecurityConfig>>) {
+        self.acf.store(cfg);
         // Monitors compare this generation on every event and re-check
         // when it moves; without the bump they keep the old policy.
         self.gate.bump_acl_version();

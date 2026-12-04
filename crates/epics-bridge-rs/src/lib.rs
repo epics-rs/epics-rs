@@ -132,6 +132,11 @@ pub mod qsrv;
 #[cfg(feature = "ca-gateway")]
 pub mod ca_gateway;
 
+#[cfg(any(feature = "ca-gateway", feature = "pva-gateway"))]
+pub mod putlog;
+#[cfg(any(feature = "ca-gateway", feature = "pva-gateway"))]
+pub mod pvlist;
+
 #[cfg(feature = "pvalink")]
 pub mod pvalink;
 

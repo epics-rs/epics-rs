@@ -54,13 +54,13 @@ pub mod command;
 pub mod control;
 pub mod downstream;
 pub mod master;
-pub mod putlog;
-pub mod pvlist;
 pub mod report;
 pub mod routing;
 pub mod server;
 pub mod stats;
 pub mod upstream;
+
+pub use crate::{putlog, pvlist};
 
 pub use access::AccessConfig;
 pub use beacon::BeaconAnomaly;

@@ -4978,82 +4978,25 @@ dependencies = [
  "fact-budget",
  "motor-rs",
  "parking_lot",
- "xrt-core",
- "xrt-materials",
- "xrt-oes",
- "xrt-sources",
+ "xrt-rs",
 ]
 
 [[package]]
-name = "xrt-core"
+name = "xrt-rs"
 version = "0.2.0"
-source = "git+https://github.com/physwkim/xrt-rs.git#b03de916606a82b2f84373e5c064c34079e9f196"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9f27c4b2536aea3f5ff32a69887b17e53f7fd1ce7644d34982fc9dc65a5a897"
 dependencies = [
  "anyhow",
  "ndarray",
- "num-complex",
- "num-traits",
- "rayon",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "xrt-materials"
-version = "0.2.0"
-source = "git+https://github.com/physwkim/xrt-rs.git#b03de916606a82b2f84373e5c064c34079e9f196"
-dependencies = [
- "ndarray",
  "npyz",
- "num-complex",
- "num-traits",
- "thiserror 2.0.18",
- "xrt-core",
- "xrt-math",
- "zip",
-]
-
-[[package]]
-name = "xrt-math"
-version = "0.2.0"
-source = "git+https://github.com/physwkim/xrt-rs.git#b03de916606a82b2f84373e5c064c34079e9f196"
-dependencies = [
- "ndarray",
- "num-complex",
- "num-traits",
- "rayon",
- "thiserror 2.0.18",
- "xrt-core",
-]
-
-[[package]]
-name = "xrt-oes"
-version = "0.2.0"
-source = "git+https://github.com/physwkim/xrt-rs.git#b03de916606a82b2f84373e5c064c34079e9f196"
-dependencies = [
- "ndarray",
- "num-complex",
- "num-traits",
- "rayon",
- "thiserror 2.0.18",
- "xrt-core",
- "xrt-materials",
- "xrt-math",
-]
-
-[[package]]
-name = "xrt-sources"
-version = "0.2.0"
-source = "git+https://github.com/physwkim/xrt-rs.git#b03de916606a82b2f84373e5c064c34079e9f196"
-dependencies = [
- "ndarray",
  "num-complex",
  "num-traits",
  "rand 0.8.5",
  "rand_distr",
  "rayon",
  "thiserror 2.0.18",
- "xrt-core",
- "xrt-math",
+ "zip",
 ]
 
 [[package]]

@@ -8,6 +8,7 @@ use epics_base_rs::runtime::sync::{mpsc, oneshot};
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString};
 
 use crate::channel::AccessRights;
+use crate::client::callbacks::CallbackLane;
 use crate::client::state::ChannelState;
 use crate::protocol::{ECA_NORDACCESS, ECA_NOWTACCESS};
 
@@ -449,7 +450,57 @@ pub type CaExceptionHandler = Arc<dyn Fn(&CaException) + Send + Sync>;
 /// keeps the read path lock-free in the common (no handler set)
 /// case after the first install. One slot per CaClient instance —
 /// not a process-global singleton.
-pub(crate) type CaExceptionSlot = Arc<parking_lot::RwLock<Option<CaExceptionHandler>>>;
+pub(crate) type CaExceptionSlot = Arc<ExceptionHook>;
+
+/// A client's exception handler, raised on its [`CallbackLane`].
+pub(crate) struct ExceptionHook {
+    handler: parking_lot::RwLock<Option<CaExceptionHandler>>,
+    lane: CallbackLane,
+}
+
+impl ExceptionHook {
+    pub(crate) fn new(lane: CallbackLane) -> Self {
+        Self {
+            handler: parking_lot::RwLock::new(None),
+            lane,
+        }
+    }
+
+    /// Install `handler`, returning the one it replaces.
+    pub(crate) fn replace(&self, handler: CaExceptionHandler) -> Option<CaExceptionHandler> {
+        self.handler.write().replace(handler)
+    }
+
+    pub(crate) fn take(&self) -> Option<CaExceptionHandler> {
+        self.handler.write().take()
+    }
+
+    /// The job that raises `exc`, on the lane.
+    fn raise(self: &Arc<Self>, exc: CaException) -> impl FnOnce() + Send + 'static {
+        let hook = self.clone();
+        move || {
+            let handler = hook.handler.read().clone();
+            match handler {
+                // Catch panics so a buggy handler doesn't poison the
+                // lane. We can't recover the handler's bug but we can keep
+                // the rest of the client functional.
+                Some(h) => {
+                    let _ = epics_base_rs::runtime::background::facility::contain(
+                        std::panic::AssertUnwindSafe(|| h(&exc)),
+                    );
+                }
+                None => print_default_exception(&exc),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl Default for ExceptionHook {
+    fn default() -> Self {
+        Self::new(CallbackLane::inline())
+    }
+}
 
 /// Best-effort dispatch — never panics, even if the handler does.
 ///
@@ -460,19 +511,11 @@ pub(crate) type CaExceptionSlot = Arc<parking_lot::RwLock<Option<CaExceptionHand
 /// that installs no handler still sees the `CA.Client.Exception` block. Rust
 /// used to drop the no-handler case on the floor, which is why a
 /// server-rejected `caput` printed nothing at all (R13-24).
+///
+/// It is raised on the client's lane, after the callbacks queued before it,
+/// as libca raises it under the callback lock.
 pub(crate) fn dispatch_exception(slot: &CaExceptionSlot, exc: CaException) {
-    let handler = slot.read().clone();
-    match handler {
-        // Catch panics so a buggy handler doesn't poison the
-        // dispatching task. We can't recover the handler's bug but
-        // we can keep the rest of the client functional.
-        Some(h) => {
-            let _ = epics_base_rs::runtime::background::facility::contain(
-                std::panic::AssertUnwindSafe(|| h(&exc)),
-            );
-        }
-        None => print_default_exception(&exc),
-    }
+    slot.lane.run(slot.raise(exc));
 }
 
 /// libca's default exception handler: `ca_client_context::vSignal`
@@ -677,7 +720,8 @@ pub(crate) type WriteReplyTx = oneshot::Sender<Answer<()>>;
 /// wire order (`tcpiiu.cpp:1263`), so a put-callback completes after the
 /// monitor callbacks for the updates the put caused. Here a reply wakes its
 /// caller directly while an update reaches its subscription through the
-/// coordinator, so the reply waits for those updates ([`Self::settle`]).
+/// coordinator and the client's callback thread, so the reply waits for
+/// those updates ([`Self::settle`]).
 pub(crate) struct Answer<T> {
     result: CaResult<T>,
     after: FencePoint,
@@ -798,12 +842,21 @@ pub(crate) enum ReadWaiter {
 }
 
 /// The completion of a get answered in its circuit's order: called once,
-/// with `Disconnected` when the get ends unanswered.
-pub(crate) struct OrderedRead(Option<Box<dyn FnOnce(CaResult<ReadReply>) + Send>>);
+/// on its client's lane, with `Disconnected` when the get ends unanswered.
+pub(crate) struct OrderedRead {
+    done: Option<Box<dyn FnOnce(CaResult<ReadReply>) + Send>>,
+    lane: CallbackLane,
+}
 
 impl OrderedRead {
-    pub(crate) fn new(done: impl FnOnce(CaResult<ReadReply>) + Send + 'static) -> Self {
-        Self(Some(Box::new(done)))
+    pub(crate) fn new(
+        lane: CallbackLane,
+        done: impl FnOnce(CaResult<ReadReply>) + Send + 'static,
+    ) -> Self {
+        Self {
+            done: Some(Box::new(done)),
+            lane,
+        }
     }
 
     pub(crate) fn answer(mut self, result: CaResult<ReadReply>) {
@@ -811,13 +864,15 @@ impl OrderedRead {
     }
 
     fn complete(&mut self, result: CaResult<ReadReply>) {
-        let Some(done) = self.0.take() else {
+        let Some(done) = self.done.take() else {
             return;
         };
-        let call = std::panic::AssertUnwindSafe(move || done(result));
-        if epics_base_rs::runtime::background::facility::contain(call).is_err() {
-            tracing::error!("CA ordered get callback panicked");
-        }
+        self.lane.run(move || {
+            let call = std::panic::AssertUnwindSafe(move || done(result));
+            if epics_base_rs::runtime::background::facility::contain(call).is_err() {
+                tracing::error!("CA ordered get callback panicked");
+            }
+        });
     }
 }
 
@@ -1404,13 +1459,14 @@ mod default_exception_tests {
 
     /// The server's diagnostic is C's `pCtx`: `ctx=%.400s` and the
     /// channel-write `ctx="%s"` both print its bytes.
-    #[test]
-    fn a_non_utf8_server_diagnostic_reaches_the_exception_as_its_bytes() {
+    #[epics_macros_rs::epics_test]
+    async fn a_non_utf8_server_diagnostic_reaches_the_exception_as_its_bytes() {
         let got = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let sink = got.clone();
-        let slot: CaExceptionSlot = Arc::new(parking_lot::RwLock::new(Some(Arc::new(
-            move |exc: &CaException| sink.lock().push(exc.message.clone()),
-        ))));
+        let slot = CaExceptionSlot::default();
+        slot.replace(Arc::new(move |exc: &CaException| {
+            sink.lock().push(exc.message.clone())
+        }));
         for cmd in [
             crate::protocol::CA_PROTO_WRITE,
             crate::protocol::CA_PROTO_SEARCH,
@@ -1426,7 +1482,8 @@ mod default_exception_tests {
                     count: 1,
                     pv_name: None,
                 },
-            );
+            )
+            .await;
         }
         let got = got.lock();
         assert_eq!(got[0], b"bad\xff");
@@ -1435,8 +1492,8 @@ mod default_exception_tests {
 
     /// C cuts each context by bytes: `%.64s` for the DBLCHNL name and
     /// `%.400s` for the server's diagnostic.
-    #[test]
-    fn contexts_are_cut_at_c_s_byte_widths() {
+    #[epics_macros_rs::epics_test]
+    async fn contexts_are_cut_at_c_s_byte_widths() {
         let name = [b'n'; 70];
         let exc = multiply_defined_pv_exception(
             PvString::from(name.as_slice()),
@@ -1448,9 +1505,10 @@ mod default_exception_tests {
 
         let got = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let sink = got.clone();
-        let slot: CaExceptionSlot = Arc::new(parking_lot::RwLock::new(Some(Arc::new(
-            move |exc: &CaException| sink.lock().push(exc.message.clone()),
-        ))));
+        let slot = CaExceptionSlot::default();
+        slot.replace(Arc::new(move |exc: &CaException| {
+            sink.lock().push(exc.message.clone())
+        }));
         let diag: Vec<u8> = (0..450).map(|i| b'a' + (i % 26) as u8).collect();
         raise_server_exception(
             &slot,
@@ -1463,7 +1521,8 @@ mod default_exception_tests {
                 count: 1,
                 pv_name: None,
             },
-        );
+        )
+        .await;
         let got = got.lock();
         assert!(got[0].ends_with(&[b" ctx=".as_slice(), &diag[..400]].concat()));
     }
@@ -2086,7 +2145,9 @@ pub(crate) struct ServerErrorFrame {
     pub(crate) pv_name: Option<Arc<[u8]>>,
 }
 
-pub(crate) fn raise_server_exception(slot: &CaExceptionSlot, err: ServerErrorFrame) {
+/// Resolved once the exception is raised, so a circuit's later replies
+/// follow it as they do in libca's receive thread.
+pub(crate) async fn raise_server_exception(slot: &CaExceptionSlot, err: ServerErrorFrame) {
     let ServerErrorFrame {
         eca_status,
         original_request,
@@ -2153,28 +2214,26 @@ pub(crate) fn raise_server_exception(slot: &CaExceptionSlot, err: ServerErrorFra
         ]
         .concat()
     };
-    dispatch_exception(
-        slot,
-        CaException {
-            kind: CaExceptionKind::ServerError,
-            message,
-            server_addr: Some(server_addr),
-            pv_name,
-            status: Some(eca_status),
-            op,
-            data_type: is_channel_exception.then_some(data_type),
-            count: is_channel_exception.then_some(count),
-            // `cac::defaultExcep` (`cac.cpp:1006-1016`) is libca's one
-            // null-file producer, so it is the one block with no
-            // `Source File:` line; the channel-write exception carries its
-            // own.
-            source: if is_channel_exception {
-                LIBCA_WRITE_EXCEPTION_SITE
-            } else {
-                ExceptionSite::NullFile
-            },
+    let exc = CaException {
+        kind: CaExceptionKind::ServerError,
+        message,
+        server_addr: Some(server_addr),
+        pv_name,
+        status: Some(eca_status),
+        op,
+        data_type: is_channel_exception.then_some(data_type),
+        count: is_channel_exception.then_some(count),
+        // `cac::defaultExcep` (`cac.cpp:1006-1016`) is libca's one
+        // null-file producer, so it is the one block with no
+        // `Source File:` line; the channel-write exception carries its
+        // own.
+        source: if is_channel_exception {
+            LIBCA_WRITE_EXCEPTION_SITE
+        } else {
+            ExceptionSite::NullFile
         },
-    );
+    };
+    slot.lane.run_and_wait(slot.raise(exc)).await;
 }
 
 #[cfg(all(test, not(epics_embedded_target)))]

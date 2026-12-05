@@ -71,7 +71,7 @@ fn got_as(dbr_type: u16, got: CaResult<Snapshot>) -> Result<Snapshot, String> {
 }
 
 /// One subscription's updates and ordered gets, pushed by the client's
-/// coordinator in its circuit's order and taken by the context's network
+/// callback thread in its circuit's order and taken by the context's network
 /// thread.
 #[derive(Default)]
 struct OrderedQueue(parking_lot::Mutex<(VecDeque<Ordered>, Option<Waker>)>);
@@ -193,7 +193,8 @@ impl ClientChannel for NetChannel {
 
     /// The updates arrive through a callback subscription and the reads
     /// through [`crate::client::CaChannel::get_ordered`]: both are called
-    /// on the client's coordinator in the circuit's order, into one queue.
+    /// on the client's callback thread in the circuit's order, into one
+    /// queue.
     async fn subscribe_ordered(
         &self,
         dbr_type: u16,

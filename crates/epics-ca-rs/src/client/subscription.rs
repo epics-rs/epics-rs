@@ -13,6 +13,7 @@ use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue, decode_dbr};
 
+use super::callbacks::CallbackLane;
 use super::types::{CircuitIo, TransportCommand};
 
 /// The delivery queue of one [`super::MonitorHandle`], shared between the
@@ -334,8 +335,8 @@ impl Drop for QueueRx {
 /// from socket occupancy in `transport::read_loop`, never from how far
 /// behind the application is.
 pub(crate) enum MonitorDeliveryOutcome {
-    /// Queued in a [`MonitorQueue`] outside coalescing, or passed to the
-    /// callback.
+    /// Queued in a [`MonitorQueue`] outside coalescing, or queued for the
+    /// callback on the client's lane.
     Delivered,
     /// Queued in a [`MonitorQueue`] while it coalesces, or held in its
     /// during-pause `gated` cell. Diagnostic only.
@@ -356,12 +357,13 @@ const ECA_DISCONN: u32 = 192; // protocol::ECA_DISCONN
 pub(crate) enum Consumer {
     /// A [`super::MonitorHandle`]: its [`MonitorQueue`].
     Handle(QueueTx),
-    /// A [`super::CallbackMonitor`]: called on the coordinator as each
+    /// A [`super::CallbackMonitor`]: queued on the client's lane as each
     /// update is read, so the callbacks of every subscription run in wire
     /// order and before a reply read after them settles.
     Callback {
-        callback: Box<dyn FnMut(CaResult<Snapshot>) + Send>,
+        callback: Arc<parking_lot::Mutex<Box<dyn FnMut(CaResult<Snapshot>) + Send>>>,
         gone: Arc<AtomicBool>,
+        lane: CallbackLane,
     },
 }
 
@@ -376,47 +378,64 @@ impl Consumer {
     fn value(&mut self, snapshot: Snapshot) -> MonitorDeliveryOutcome {
         match self {
             Consumer::Handle(queue) => queue.value(snapshot),
-            Consumer::Callback { callback, gone } => call(callback, gone, Ok(snapshot)),
+            Consumer::Callback {
+                callback,
+                gone,
+                lane,
+            } => call(callback, gone, lane, Ok(snapshot)),
         }
     }
 
     fn error(&mut self, err: CaError) -> MonitorDeliveryOutcome {
         match self {
             Consumer::Handle(queue) => queue.error(err),
-            Consumer::Callback { callback, gone } => call(callback, gone, Err(err)),
+            Consumer::Callback {
+                callback,
+                gone,
+                lane,
+            } => call(callback, gone, lane, Err(err)),
         }
     }
 
     fn disconnected(&mut self) {
         match self {
             Consumer::Handle(queue) => queue.disconnected(),
-            Consumer::Callback { callback, gone } => {
-                call(callback, gone, Err(CaError::ServerError(ECA_DISCONN)));
+            Consumer::Callback {
+                callback,
+                gone,
+                lane,
+            } => {
+                call(callback, gone, lane, Err(CaError::ServerError(ECA_DISCONN)));
             }
         }
     }
 }
 
-/// The one place a subscription callback runs. A callback that panics is
-/// gone: the panic stays off the coordinator, which serves every channel.
+/// The one place a subscription callback is queued. A callback found gone
+/// when its turn comes is not called; one that panics is gone, and the next
+/// update cancels its subscription.
 fn call(
-    callback: &mut Box<dyn FnMut(CaResult<Snapshot>) + Send>,
-    gone: &AtomicBool,
+    callback: &Arc<parking_lot::Mutex<Box<dyn FnMut(CaResult<Snapshot>) + Send>>>,
+    gone: &Arc<AtomicBool>,
+    lane: &CallbackLane,
     msg: CaResult<Snapshot>,
 ) -> MonitorDeliveryOutcome {
     if gone.load(Ordering::Acquire) {
         return MonitorDeliveryOutcome::ConsumerGone;
     }
-    match epics_base_rs::runtime::background::facility::contain(std::panic::AssertUnwindSafe(
-        || callback(msg),
-    )) {
-        Ok(()) => MonitorDeliveryOutcome::Delivered,
-        Err(_) => {
+    let (callback, gone) = (callback.clone(), gone.clone());
+    lane.run(move || {
+        if gone.load(Ordering::Acquire) {
+            return;
+        }
+        let mut callback = callback.lock();
+        let run = std::panic::AssertUnwindSafe(|| (*callback)(msg));
+        if epics_base_rs::runtime::background::facility::contain(run).is_err() {
             gone.store(true, Ordering::Release);
             tracing::error!("CA monitor callback panicked; cancelling its subscription");
-            MonitorDeliveryOutcome::ConsumerGone
         }
-    }
+    });
+    MonitorDeliveryOutcome::Delivered
 }
 
 pub(crate) struct SubscriptionRecord {
@@ -1929,8 +1948,9 @@ mod tests {
             log.lock().unwrap().push((subid, msg));
         };
         let consumer = Consumer::Callback {
-            callback: Box::new(callback),
+            callback: Arc::new(parking_lot::Mutex::new(Box::new(callback))),
             gone: gone.clone(),
+            lane: CallbackLane::inline(),
         };
         (long_record(subid, consumer), gone)
     }
@@ -1943,8 +1963,9 @@ mod tests {
             .collect()
     }
 
-    /// Each update reaches its callback before `on_monitor_data` returns,
-    /// so the callbacks of different subscriptions run in wire order.
+    /// Each update is queued for its callback before `on_monitor_data`
+    /// returns, so the callbacks of different subscriptions run in wire
+    /// order.
     #[test]
     fn callbacks_run_in_wire_order_across_subscriptions() {
         let mut reg = SubscriptionRegistry::new();
@@ -1985,8 +2006,8 @@ mod tests {
         assert!(log.lock().unwrap().is_empty());
     }
 
-    /// A panicking callback is cancelled instead of unwinding through the
-    /// coordinator, and is not called again.
+    /// A panicking callback is gone instead of unwinding through the lane,
+    /// is not called again, and its next update cancels it.
     #[test]
     fn a_panicking_callback_is_gone() {
         let mut reg = SubscriptionRegistry::new();
@@ -1996,16 +2017,17 @@ mod tests {
         reg.add(long_record(
             1,
             Consumer::Callback {
-                callback: Box::new(move |_| {
+                callback: Arc::new(parking_lot::Mutex::new(Box::new(move |_| {
                     counted.fetch_add(1, Ordering::Relaxed);
                     panic!("callback bug");
-                }),
+                }))),
                 gone: gone.clone(),
+                lane: CallbackLane::inline(),
             },
         ));
         assert!(matches!(
             post_long(&mut reg, 1),
-            MonitorDeliveryOutcome::ConsumerGone
+            MonitorDeliveryOutcome::Delivered
         ));
         assert!(gone.load(Ordering::Acquire));
         assert!(matches!(

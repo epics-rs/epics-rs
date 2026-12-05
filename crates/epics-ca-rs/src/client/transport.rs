@@ -4148,15 +4148,16 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         .write_identities
                         .get(&echo.available)
                         .map(|n| n.clone());
-                    // Raise here, on the circuit's receive thread, in frame
-                    // order — `cac::exceptionRespAction` (`cac.cpp:1079-1117`)
+                    // Raised before the next response off this circuit is
+                    // read — `cac::exceptionRespAction` (`cac.cpp:1079-1117`)
                     // runs inside `executeResponse`, so libca has already
                     // raised the exception by the time it dispatches the next
                     // response off the same circuit. Posting it to the
                     // coordinator instead put it behind a queue that the
                     // in-flight fast path does not use, and a readback landing
                     // on that fast path could finish the tool before the
-                    // exception was ever raised.
+                    // exception was ever raised. The handler runs on the
+                    // client's lane; this circuit waits for it there.
                     super::types::raise_server_exception(
                         &exception_slot,
                         super::types::ServerErrorFrame {
@@ -4168,7 +4169,8 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             count: echo.count,
                             pv_name,
                         },
-                    );
+                    )
+                    .await;
                 }
                 CA_PROTO_SERVER_DISCONN => {
                     // server retired this cid — drop it from
@@ -5756,7 +5758,7 @@ mod error_echo_dispatch_tests {
         let raised = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let raised_in_hook = raised.clone();
         let exception_slot = crate::client::types::CaExceptionSlot::default();
-        *exception_slot.write() = Some(std::sync::Arc::new(
+        exception_slot.replace(std::sync::Arc::new(
             move |_: &crate::client::types::CaException| {
                 raised_in_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             },
@@ -6067,7 +6069,7 @@ mod write_identity_tests {
         // block is printed from.
         let (exc_tx, mut exc_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
         let exception_slot = crate::client::types::CaExceptionSlot::default();
-        *exception_slot.write() = Some(Arc::new(move |e: &crate::client::types::CaException| {
+        exception_slot.replace(Arc::new(move |e: &crate::client::types::CaException| {
             let _ = exc_tx.send(e.pv_name.as_ref().map(|n| n.as_bytes().to_vec()));
         }));
 

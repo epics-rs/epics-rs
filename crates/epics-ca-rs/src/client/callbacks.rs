@@ -1,0 +1,230 @@
+//! The thread a client runs its users' code on.
+//!
+//! libca calls a context's subscription callbacks, get callbacks and
+//! exception handler under the context's callback lock, on its own
+//! auxiliary threads (`tcpiiu.cpp:502`, `cac.cpp:867`, `cac.cpp:1082-1119`,
+//! `tcpRecvWatchdog.cpp:75`), so one that blocks holds that context and no
+//! other. Here each of them is a job on the client's [`CallbackLane`]: one
+//! thread of its own, never a runtime worker nor a thread a circuit or the
+//! coordinator runs on, taking the jobs one at a time in the order queued.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use epics_base_rs::runtime::background::DedicatedExecutor;
+use epics_base_rs::runtime::sync::{mpsc, oneshot};
+use epics_base_rs::runtime::task::{Reactor, ThreadPriority};
+
+use super::types::Delivery;
+
+/// libca runs the callbacks on `CAC-TCP-recv`, one band below the thread
+/// that created the context (`tcpiiu.cpp:677`).
+const CALLBACK_PRIORITY: ThreadPriority =
+    ThreadPriority::Custom(ThreadPriority::Medium.value() - 1);
+
+type Job = Box<dyn FnOnce() + Send>;
+
+enum Msg {
+    Run(Job),
+    /// The executor the lane runs on, so the lane drops it on its own
+    /// thread when it ends, where dropping it joins nothing.
+    Hold(DedicatedExecutor),
+    End,
+}
+
+/// A client's queue of user code. Jobs run one at a time in the order
+/// queued; once the lane has ended and run every job queued before, a job
+/// runs where it is queued.
+#[derive(Clone)]
+pub(crate) struct CallbackLane {
+    tx: mpsc::UnboundedSender<Msg>,
+    shared: Arc<Shared>,
+}
+
+#[derive(Default)]
+struct Shared {
+    /// Jobs queued and not yet returned.
+    queued: AtomicUsize,
+    /// The jobs the closed channel refuses.
+    tail: parking_lot::Mutex<Tail>,
+}
+
+#[derive(Default)]
+struct Tail {
+    jobs: VecDeque<Job>,
+    /// A thread is running `jobs`: the lane's own from `Msg::End` until it
+    /// has run every job queued, then the first caller to find none running.
+    running: bool,
+}
+
+/// The owner of a client's lane: dropping it ends the lane once the jobs
+/// queued before have run.
+pub(crate) struct CallbackThread(CallbackLane);
+
+impl CallbackThread {
+    /// Start the lane's thread, with `reactor`'s runtime entered while its
+    /// jobs run, so user code can spawn and time as it could on the reactor.
+    pub(crate) fn start(reactor: &Reactor) -> std::io::Result<Self> {
+        let exec = DedicatedExecutor::new("CAC-cb", CALLBACK_PRIORITY, 1)?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let shared = Arc::<Shared>::default();
+        drop(reactor.spawn_on(&exec, drain(rx, shared.clone())));
+        let _ = tx.send(Msg::Hold(exec));
+        Ok(Self(CallbackLane { tx, shared }))
+    }
+
+    pub(crate) fn lane(&self) -> &CallbackLane {
+        &self.0
+    }
+
+    /// [`CallbackLane::inline`]'s owner.
+    #[cfg(test)]
+    pub(crate) fn inline() -> Self {
+        Self(CallbackLane::inline())
+    }
+}
+
+impl Drop for CallbackThread {
+    fn drop(&mut self) {
+        let _ = self.0.tx.send(Msg::End);
+    }
+}
+
+async fn drain(mut rx: mpsc::UnboundedReceiver<Msg>, shared: Arc<Shared>) {
+    let mut _exec = None;
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            Msg::Run(job) => shared.run(job),
+            Msg::Hold(exec) => _exec = Some(exec),
+            Msg::End => break,
+        }
+    }
+    // Every job the channel refuses from here joins the tail, which this
+    // thread runs after the jobs already queued.
+    shared.tail.lock().running = true;
+    rx.close();
+    while let Ok(msg) = rx.try_recv() {
+        if let Msg::Run(job) = msg {
+            shared.run(job);
+        }
+    }
+    shared.run_tail();
+}
+
+impl Shared {
+    fn run(&self, job: Job) {
+        job();
+        self.queued.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Run the tail until it is empty, for the thread that set `running`.
+    fn run_tail(&self) {
+        loop {
+            let mut tail = self.tail.lock();
+            let Some(job) = tail.jobs.pop_front() else {
+                tail.running = false;
+                return;
+            };
+            drop(tail);
+            self.run(job);
+        }
+    }
+}
+
+impl CallbackLane {
+    /// Run `job` after every job queued before it.
+    pub(crate) fn run(&self, job: impl FnOnce() + Send + 'static) {
+        self.shared.queued.fetch_add(1, Ordering::SeqCst);
+        if let Err(mpsc::error::SendError(Msg::Run(job))) = self.tx.send(Msg::Run(Box::new(job))) {
+            let mut tail = self.shared.tail.lock();
+            tail.jobs.push_back(job);
+            if !std::mem::replace(&mut tail.running, true) {
+                drop(tail);
+                self.shared.run_tail();
+            }
+        }
+    }
+
+    /// [`Self::run`], resolved once `job` has returned.
+    pub(crate) async fn run_and_wait(&self, job: impl FnOnce() + Send + 'static) {
+        let (done, returned) = oneshot::channel();
+        self.run(move || {
+            job();
+            let _ = done.send(());
+        });
+        let _ = returned.await;
+    }
+
+    /// Drop `delivery` once every job queued before it has returned, so the
+    /// replies it fences settle after the callbacks of the updates before
+    /// them. With none queued that is now.
+    pub(crate) fn release(&self, delivery: Delivery) {
+        if self.shared.queued.load(Ordering::SeqCst) == 0 {
+            drop(delivery);
+        } else {
+            self.run(move || drop(delivery));
+        }
+    }
+
+    /// A lane with no thread: each job runs where it is queued.
+    #[cfg(test)]
+    pub(crate) fn inline() -> Self {
+        let (tx, _) = mpsc::unbounded_channel();
+        Self {
+            tx,
+            shared: Arc::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::mpsc as std_mpsc;
+
+    use epics_base_rs::runtime::task::timeout;
+    use fact_budget::FACT_BUDGET;
+
+    /// A job the ended lane refuses while it still runs a job queued before
+    /// the end runs after that job returns, not on its caller at once.
+    #[epics_macros_rs::epics_test]
+    async fn a_job_refused_in_teardown_runs_after_those_queued_before() {
+        let reactor = Reactor::current().expect("reactor");
+        let thread = CallbackThread::start(&reactor).expect("lane");
+        let lane = thread.lane().clone();
+        let log = Arc::new(Mutex::new(Vec::new()));
+
+        let (open_a, a_gate) = std_mpsc::channel::<()>();
+        lane.run(move || {
+            let _ = a_gate.recv_timeout(FACT_BUDGET);
+        });
+        drop(thread);
+        let (b_started, b_running) = oneshot::channel();
+        let (open_b, b_gate) = std_mpsc::channel::<()>();
+        lane.run({
+            let log = log.clone();
+            move || {
+                let _ = b_started.send(());
+                let _ = b_gate.recv_timeout(FACT_BUDGET);
+                log.lock().unwrap().push("B");
+            }
+        });
+        open_a.send(()).unwrap();
+        // B runs in the pass after the end, so the channel is closed now.
+        timeout(FACT_BUDGET, b_running).await.unwrap().unwrap();
+
+        let (c_done, c_ran) = oneshot::channel();
+        lane.run({
+            let log = log.clone();
+            move || {
+                log.lock().unwrap().push("C");
+                let _ = c_done.send(());
+            }
+        });
+        open_b.send(()).unwrap();
+        timeout(FACT_BUDGET, c_ran).await.unwrap().unwrap();
+        assert_eq!(*log.lock().unwrap(), ["B", "C"]);
+    }
+}

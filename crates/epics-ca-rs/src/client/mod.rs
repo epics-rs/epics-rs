@@ -23,6 +23,7 @@
 // exec-backend suite on the tokio driver.
 #[cfg(ca_beacon_monitor)]
 mod beacon_monitor;
+mod callbacks;
 mod circuit_breaker;
 mod search;
 mod state;
@@ -473,6 +474,9 @@ pub struct CaClient {
     /// [`CaClient::set_user_name`] / [`CaClient::set_host_name`] mutate it
     /// and notify already-connected circuits out of band.
     client_identity: types::ClientIdentitySlot,
+    /// Where this client's subscription callbacks, ordered gets and
+    /// exception handler run.
+    callbacks: callbacks::CallbackLane,
     // The spawned client background tasks. Typed as the `runtime::task` seam
     // handle (not a bare `tokio::JoinHandle`) because they are spawned
     // through `runtime::task::spawn`; under the hosted default this alias IS
@@ -939,11 +943,16 @@ impl CaClient {
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
         let client_identity: types::ClientIdentitySlot =
             Arc::new(parking_lot::RwLock::new(types::ClientIdentity::from_os()));
+        // The coordinator owns the thread, so its lane ends only after the
+        // last callback the coordinator queues.
+        let callback_thread = callbacks::CallbackThread::start(&reactor)?;
+        let lane = callback_thread.lane().clone();
         // Built before the transport, because the circuit's receive path — not
         // the coordinator — is what raises server exceptions (C ref:
         // `cac::exceptionRespAction`, `cac.cpp:1079-1117`, runs inside
         // `executeResponse` on the receive thread).
-        let exception_slot: types::CaExceptionSlot = Arc::new(parking_lot::RwLock::new(None));
+        let exception_slot: types::CaExceptionSlot =
+            Arc::new(types::ExceptionHook::new(lane.clone()));
 
         let transport_task = {
             #[cfg(feature = "experimental-rust-tls")]
@@ -994,6 +1003,7 @@ impl CaClient {
             diagnostics.clone(),
             exception_slot.clone(),
             search_attempts.clone(),
+            callback_thread,
             #[cfg(ca_beacon_monitor)]
             beacon_ctrl_tx,
         ));
@@ -1017,6 +1027,7 @@ impl CaClient {
             exception_slot,
             client_identity,
             reactor,
+            callbacks: lane,
             _coordinator: coordinator,
             _search_task: search_task,
             _transport_task: transport_task,
@@ -1057,15 +1068,13 @@ impl CaClient {
     where
         F: Fn(&types::CaException) + Send + Sync + 'static,
     {
-        let new = Arc::new(f);
-        let mut slot = self.exception_slot.write();
-        slot.replace(new)
+        self.exception_slot.replace(Arc::new(f))
     }
 
     /// Drop the registered handler. Subsequent OOB errors will only
     /// surface through `tracing::error!` (the default behaviour).
     pub fn clear_exception_handler(&self) -> Option<types::CaExceptionHandler> {
-        self.exception_slot.write().take()
+        self.exception_slot.take()
     }
 
     /// Override the user name this client advertises to servers
@@ -1238,6 +1247,7 @@ impl CaClient {
             user_data: Arc::new(Mutex::new(None)),
             _lifecycle: lifecycle,
             reactor: self.reactor.clone(),
+            callbacks: self.callbacks.clone(),
         };
         (channel, conn_rx)
     }
@@ -1831,6 +1841,8 @@ pub struct CaChannel {
     /// channel's own tasks (`sync_group`) start from a thread that has
     /// entered no runtime.
     reactor: epics_base_rs::runtime::task::Reactor,
+    /// The owning client's lane, where this channel's callbacks run.
+    callbacks: callbacks::CallbackLane,
 }
 
 /// The value C `caput` puts for one scalar token (`caput.c:455-552`): every
@@ -1911,6 +1923,7 @@ impl CaChannel {
             // one would be testing an object that cannot exist.
             reactor: epics_base_rs::runtime::task::Reactor::current()
                 .expect("`CaChannel::for_test` must be called from an async test body"),
+            callbacks: callbacks::CallbackLane::inline(),
         }
     }
 }
@@ -2629,8 +2642,8 @@ impl CaChannel {
         self.with_snapshot(|snap| self.read_raw(snap, dbr_type, count.into()))
     }
 
-    /// [`Self::get_callback`] answered on the coordinator, in this
-    /// channel's circuit order among the updates a callback subscription
+    /// [`Self::get_callback`] answered on the client's callback thread, in
+    /// this channel's circuit order among the updates a callback subscription
     /// ([`Self::subscribe_callback`]) takes there: `done` runs after the
     /// callback of every update read before the answer and before any read
     /// after it. Called exactly once, with the refusal when nothing was
@@ -2643,6 +2656,7 @@ impl CaChannel {
     ) {
         let count = count.into();
         let mut done = Some(types::OrderedRead::new(
+            self.callbacks.clone(),
             move |reply: CaResult<ReadReply>| done(reply.and_then(Self::decode_raw_read_reply)),
         ));
         let sent = self.with_snapshot(|snap| {
@@ -3092,12 +3106,14 @@ impl CaChannel {
     /// disconnect (`Err` with ECA_DISCONN) of the native type at CA
     /// autosize, as `ca_create_subscription` calls its handler.
     ///
-    /// The callback runs on the client's coordinator as the update is read,
-    /// so the callbacks of every subscription of this client run in wire
-    /// order, and a get or put reply read after an update settles after its
-    /// callback has returned — libca's order (`tcpiiu.cpp:1263`). It holds
-    /// up every channel of the client while it runs, so it must return
-    /// promptly: hand the update off, never block on this client.
+    /// The callback runs on the client's own callback thread, where its
+    /// ordered gets and exception handler also run, so the callbacks of
+    /// every subscription of this client run in wire order, and a get or put
+    /// reply read after an update settles after its callback has returned —
+    /// libca's order (`tcpiiu.cpp:1263`). While it runs it holds up the
+    /// client's other callbacks and those replies, never another client, so
+    /// it must return promptly: hand the update off, never block on this
+    /// client.
     pub async fn subscribe_callback<F>(&self, mask: u16, callback: F) -> CaResult<CallbackMonitor>
     where
         F: FnMut(CaResult<Snapshot>) + Send + 'static,
@@ -3139,8 +3155,9 @@ impl CaChannel {
             _channel: self.clone(),
         };
         let consumer = subscription::Consumer::Callback {
-            callback,
+            callback: Arc::new(Mutex::new(callback)),
             gone: monitor.gone.clone(),
+            lane: self.callbacks.clone(),
         };
         monitor.subid = self.subscribe_consumer(0.0, mask, kind, consumer).await?;
         Ok(monitor)
@@ -3416,8 +3433,8 @@ impl Drop for MonitorHandle {
 }
 
 /// A subscription made with [`CaChannel::subscribe_callback`]. Dropping it
-/// cancels the subscription; a call the coordinator had already begun when
-/// it dropped may still run.
+/// cancels the subscription; a call already begun on the client's callback
+/// thread when it dropped may still run.
 pub struct CallbackMonitor {
     /// 0 until the coordinator answers; never a live subid.
     subid: u32,
@@ -3471,8 +3488,10 @@ async fn run_coordinator(
     diag: Arc<CaDiagnostics>,
     exception_slot: types::CaExceptionSlot,
     search_attempts: types::SearchAttempts,
+    callback_thread: callbacks::CallbackThread,
     #[cfg(ca_beacon_monitor)] beacon_ctrl_tx: mpsc::UnboundedSender<beacon_monitor::BeaconControl>,
 ) {
+    let lane = callback_thread.lane();
     let mut channels: HashMap<u32, ChannelInner> = HashMap::new();
     let mut pending_wait_connected: HashMap<u32, Vec<oneshot::Sender<()>>> = HashMap::new();
     let mut pending_found: HashMap<u32, (SocketAddr, types::ReplySetUp)> = HashMap::new();
@@ -4134,14 +4153,14 @@ async fn run_coordinator(
                             MonitorDeliveryOutcome::Filtered
                             | MonitorDeliveryOutcome::NotFound => {}
                         }
-                        // The update is in its subscription: a reply read
-                        // after it may now resolve.
-                        drop(delivery);
+                        // A reply read after the update resolves once it is
+                        // in its subscription and its callback has returned.
+                        lane.release(delivery);
                     }
                     TransportEvent::ReadDone(read) => {
                         let types::ReadDone { done, result, delivery } = *read;
                         done.answer(result);
-                        drop(delivery);
+                        lane.release(delivery);
                     }
                     TransportEvent::MonitorStatusError { subid, eca_status, delivery } => {
                         // libca `cac::eventAddRespAction`
@@ -4175,7 +4194,7 @@ async fn run_coordinator(
                             MonitorDeliveryOutcome::Filtered
                             | MonitorDeliveryOutcome::NotFound => {}
                         }
-                        drop(delivery);
+                        lane.release(delivery);
                     }
                     TransportEvent::AccessRightsChanged(update) => {
                         let types::AccessRightsUpdate { cid, access, circuit } = *update;
@@ -6346,6 +6365,7 @@ mod receive_watchdog_delay_tests {
             Arc::new(CaDiagnostics::default()),
             types::CaExceptionSlot::default(),
             Arc::new(dashmap::DashMap::new()),
+            callbacks::CallbackThread::inline(),
             #[cfg(ca_beacon_monitor)]
             beacon_ctrl_tx,
         ));
@@ -6494,12 +6514,11 @@ mod disconnect_transition_tests {
             let raised: Arc<parking_lot::Mutex<Vec<(u32, Vec<u8>, types::ExceptionSite)>>> =
                 Arc::new(parking_lot::Mutex::new(Vec::new()));
             let sink = raised.clone();
-            let slot: types::CaExceptionSlot = Arc::new(parking_lot::RwLock::new(Some(Arc::new(
-                move |exc: &types::CaException| {
-                    sink.lock()
-                        .push((exc.status.unwrap_or(0), exc.message.clone(), exc.source));
-                },
-            ))));
+            let slot = types::CaExceptionSlot::default();
+            slot.replace(Arc::new(move |exc: &types::CaException| {
+                sink.lock()
+                    .push((exc.status.unwrap_or(0), exc.message.clone(), exc.source));
+            }));
             // The close names the circuit the channel is on.
             let circuit = channels
                 .get(&42)
@@ -6611,11 +6630,10 @@ mod disconnect_transition_tests {
         .unwrap();
         let raised = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let sink = raised.clone();
-        let slot: types::CaExceptionSlot = Arc::new(parking_lot::RwLock::new(Some(Arc::new(
-            move |_: &types::CaException| {
-                sink.fetch_add(1, Ordering::Relaxed);
-            },
-        ))));
+        let slot = types::CaExceptionSlot::default();
+        slot.replace(Arc::new(move |_: &types::CaException| {
+            sink.fetch_add(1, Ordering::Relaxed);
+        }));
         let mut subscriptions = SubscriptionRegistry::new();
         let (search_tx, _search_rx) = mpsc::unbounded_channel();
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
@@ -6668,6 +6686,7 @@ mod disconnect_transition_tests {
             Arc::new(CaDiagnostics::default()),
             types::CaExceptionSlot::default(),
             Arc::new(dashmap::DashMap::new()),
+            callbacks::CallbackThread::inline(),
             #[cfg(ca_beacon_monitor)]
             beacon_ctrl_tx,
         ));
@@ -7838,19 +7857,18 @@ mod review_race_tests {
         let raised: Arc<parking_lot::Mutex<Vec<u32>>> = Arc::default();
         let sink = raised.clone();
         let (probed_tx, probed) = mpsc::unbounded_channel();
-        let slot: types::CaExceptionSlot = Arc::new(parking_lot::RwLock::new(Some(Arc::new(
-            move |exc: &types::CaException| {
-                if exc
-                    .pv_name
-                    .as_ref()
-                    .is_some_and(|n| n.as_bytes() == PROBE_PV.as_bytes())
-                {
-                    let _ = probed_tx.send(());
-                } else {
-                    sink.lock().push(exc.status.unwrap_or(0));
-                }
-            },
-        ))));
+        let slot = types::CaExceptionSlot::default();
+        slot.replace(Arc::new(move |exc: &types::CaException| {
+            if exc
+                .pv_name
+                .as_ref()
+                .is_some_and(|n| n.as_bytes() == PROBE_PV.as_bytes())
+            {
+                let _ = probed_tx.send(());
+            } else {
+                sink.lock().push(exc.status.unwrap_or(0));
+            }
+        }));
         #[cfg(ca_beacon_monitor)]
         let (beacon_ctrl_tx, beacon_ctrl_rx) = mpsc::unbounded_channel();
         #[cfg(ca_beacon_monitor)]
@@ -7869,6 +7887,7 @@ mod review_race_tests {
                 Arc::new(CaDiagnostics::default()),
                 slot,
                 Arc::new(dashmap::DashMap::new()),
+                callbacks::CallbackThread::inline(),
                 #[cfg(ca_beacon_monitor)]
                 beacon_ctrl_tx,
             ));
@@ -8378,13 +8397,14 @@ mod review_race_tests {
                 mask: DBE_VALUE,
                 deadband: 0.0,
                 consumer: subscription::Consumer::Callback {
-                    callback: Box::new(move |update: CaResult<Snapshot>| {
+                    callback: Arc::new(Mutex::new(Box::new(move |update: CaResult<Snapshot>| {
                         sink.lock().push(match update {
                             Ok(s) => format!("{:?}", s.value),
                             Err(e) => format!("{e:?}"),
                         })
-                    }),
+                    }))),
                     gone: Arc::default(),
+                    lane: callbacks::CallbackLane::inline(),
                 },
                 kind: subscription::SubscribeType::Fixed {
                     dbr_type: DbrType::new(epics_base_rs::types::DBR_DOUBLE).unwrap(),

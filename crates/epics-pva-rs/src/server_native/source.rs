@@ -896,6 +896,23 @@ impl From<crate::pvdata::NoConvert> for OpError {
 
 /// A backend that can answer pvAccess GET / PUT / MONITOR requests for a
 /// set of named PVs.
+/// The target of every PUT on one op, opened by [`ChannelSource::open_put`]
+/// at the op's INIT: pvxs's `onPut` handler, held by the op instead of
+/// resolved per PUT. The server owns it with the op and drops it when the
+/// client destroys the op or its channel, or the connection ends.
+pub trait PutSink: Send {
+    /// One PUT on the op, under [`ChannelSource::put_delta_checked`]'s
+    /// contract: only the `changed`-marked leaves of `delta` carry client
+    /// data, and a `checked` that does not allow writing is refused here.
+    fn put<'a>(
+        &'a mut self,
+        checked: AccessChecked,
+        changed: crate::proto::BitSet,
+        delta: &'a PvField,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>>;
+}
+
 pub trait ChannelSource: Send + Sync + 'static {
     /// Per-source access policy. Returns the [`AccessGate`] used by
     /// the wire layer to mint [`AccessChecked`] tokens for the typed
@@ -1331,6 +1348,22 @@ pub trait ChannelSource: Send + Sync + 'static {
             };
             self.put_value_checked(checked, merged, ctx).await
         }
+    }
+
+    /// Open the [`PutSink`] every PUT on one op goes to, at the op's INIT:
+    /// `desc` is the op's introspection and `ctx.pv_request` its INIT
+    /// pvRequest. `Ok(None)`, the default, sends each PUT through
+    /// [`Self::put_delta_checked`] instead; `Err` answers the INIT with that
+    /// error and creates no op. The INIT reply waits for it on the
+    /// connection's read loop.
+    fn open_put(
+        &self,
+        checked: AccessChecked,
+        desc: std::sync::Arc<FieldDesc>,
+        ctx: ChannelContext,
+    ) -> impl std::future::Future<Output = Result<Option<Box<dyn PutSink>>, OpError>> + Send {
+        let _ = (checked, desc, ctx);
+        async { Ok(None) }
     }
 
     /// True iff PUT is allowed against this PV (for ACL gating).
@@ -2654,6 +2687,17 @@ pub trait ChannelSourceObj: Send + Sync {
         delta: &'a PvField,
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>>;
+    /// Dyn forwarder for [`ChannelSource::open_put`].
+    fn open_put<'a>(
+        &'a self,
+        checked: AccessChecked,
+        desc: std::sync::Arc<FieldDesc>,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<Box<dyn PutSink>>, OpError>> + Send + 'a,
+        >,
+    >;
     fn is_writable<'a>(
         &'a self,
         name: &'a [u8],
@@ -2911,6 +2955,18 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         Box::pin(<Self as ChannelSource>::put_delta_checked(
             self, checked, desc, changed, delta, ctx,
         ))
+    }
+    fn open_put<'a>(
+        &'a self,
+        checked: AccessChecked,
+        desc: std::sync::Arc<FieldDesc>,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<Box<dyn PutSink>>, OpError>> + Send + 'a,
+        >,
+    > {
+        Box::pin(<Self as ChannelSource>::open_put(self, checked, desc, ctx))
     }
     fn is_writable<'a>(
         &'a self,

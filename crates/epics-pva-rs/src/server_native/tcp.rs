@@ -1902,6 +1902,23 @@ struct OpState {
     /// task complete, so a re-INIT racing the slow source cannot reuse the
     /// IOID while the first reply is still in flight.
     last_request: bool,
+    /// The PUT target the source opened at this op's INIT
+    /// ([`ChannelSource::open_put`](crate::server_native::ChannelSource::open_put));
+    /// `None` sends every PUT through `put_delta_checked`.
+    put_sink: Option<OpPutSink>,
+}
+
+/// A PUT op's [`PutSink`](crate::server_native::PutSink). The op holds it
+/// for its lifetime, and an EXEC task holds it only while that PUT runs: a
+/// task aborted by CANCEL leaves it with the op, and one aborted by the op's
+/// removal drops the last holder with it.
+#[derive(Clone)]
+struct OpPutSink(Arc<tokio::sync::Mutex<Box<dyn crate::server_native::PutSink>>>);
+
+impl std::fmt::Debug for OpPutSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpPutSink")
+    }
 }
 
 /// atomically cross a pipeline-window watermark and mint
@@ -6013,6 +6030,7 @@ fn non_monitor_op_state(intro: Arc<FieldDesc>, kind: OpKind, mask: BitSet) -> Op
         monitor_start_ctl: None,
         exec_state: ExecState::Idle,
         last_request: false,
+        put_sink: None,
     }
 }
 
@@ -7254,6 +7272,44 @@ async fn handle_op(
             flush_remote_log(&init_ctx.log, ioid, order, &chan_tx).await;
         }
 
+        // The source's target for every PUT on this op, opened before the
+        // INIT reply so a refusal answers the INIT and creates no op.
+        let put_sink = if kind == OpKind::Put {
+            let init_ctx = crate::server_native::source::ChannelContext {
+                peer,
+                creds: cred.clone(),
+                pv_request: req_value.clone(),
+                log: Default::default(),
+            };
+            let checked = source
+                .access_gate()
+                .check_with_roles(
+                    &ch.name,
+                    &init_ctx.creds.host,
+                    &init_ctx.creds.account,
+                    &init_ctx.creds.roles,
+                    &init_ctx.creds.method,
+                    &init_ctx.creds.authority,
+                )
+                .await;
+            let op_log = init_ctx.log.clone();
+            let opened = catch_handler_panic(source.open_put(checked, intro.clone(), init_ctx))
+                .await
+                .map_err(OpError::failed)
+                .and_then(|r| r);
+            flush_remote_log(&op_log, ioid, order, &chan_tx).await;
+            match opened {
+                Ok(sink) => sink.map(|s| OpPutSink(Arc::new(tokio::sync::Mutex::new(s)))),
+                Err(e) => {
+                    send_chan_op_error(&chan_tx, kind, ioid, subcmd, e.wire_status(), order)
+                        .await?;
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
+
         ch.insert_op(
             ioid,
             OpState {
@@ -7276,6 +7332,7 @@ async fn handle_op(
                 monitor_start_ctl: None,
                 exec_state: ExecState::Idle,
                 last_request: false,
+                put_sink,
             },
         );
 
@@ -7414,7 +7471,7 @@ async fn handle_op(
 
     // Data phase
     let op = ch.ops().get(&ioid).cloned();
-    let (intro, mask, init_pv_request) = match op {
+    let (intro, mask, init_pv_request, put_sink) = match op {
         Some(o) => {
             // data/control frames must match the operation
             // kind bound at INIT. pvxs `serverget.cpp:421-436`
@@ -7432,7 +7489,7 @@ async fn handle_op(
                     kind, o.kind
                 )));
             }
-            (o.intro, o.mask, o.pv_request)
+            (o.intro, o.mask, o.pv_request, o.put_sink)
         }
         None => {
             // silently drop — pvxs serverget.cpp:423-428 returns without reply here
@@ -7781,14 +7838,23 @@ async fn handle_op(
                         .await;
                     // a panic in the user PUT handler becomes an
                     // error reply instead of skipping the reply below.
-                    catch_handler_panic(src.put_delta_checked(
-                        checked,
-                        intro_t.clone(),
-                        changed,
-                        &delta,
-                        ctx.clone(),
-                    ))
-                    .await
+                    match put_sink {
+                        Some(sink) => {
+                            let mut sink = sink.0.lock_owned().await;
+                            catch_handler_panic(sink.put(checked, changed, &delta, ctx.clone()))
+                                .await
+                        }
+                        None => {
+                            catch_handler_panic(src.put_delta_checked(
+                                checked,
+                                intro_t.clone(),
+                                changed,
+                                &delta,
+                                ctx.clone(),
+                            ))
+                            .await
+                        }
+                    }
                     .map_err(|e| OpError::failed(e))
                     .and_then(|r| r)
                 };
@@ -14885,6 +14951,7 @@ mod tests {
                 monitor_start_ctl: None,
                 exec_state: ExecState::Idle,
                 last_request: false,
+                put_sink: None,
             },
         );
         let mut channels = ChannelTable::new();
@@ -15897,6 +15964,7 @@ mod tests {
                 monitor_start_ctl: None,
                 exec_state: ExecState::Idle,
                 last_request: false,
+                put_sink: None,
             },
         );
         channels.insert(
@@ -19512,6 +19580,7 @@ mod tests {
                 monitor_start_ctl: None,
                 exec_state: ExecState::Idle,
                 last_request: false,
+                put_sink: None,
             },
         );
         channels.insert(

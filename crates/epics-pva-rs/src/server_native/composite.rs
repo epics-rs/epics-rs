@@ -705,6 +705,25 @@ impl ChannelSource for CompositeSource {
         }
     }
 
+    fn open_put(
+        &self,
+        checked: AccessChecked,
+        desc: std::sync::Arc<FieldDesc>,
+        ctx: crate::server_native::source::ChannelContext,
+    ) -> impl std::future::Future<
+        Output = Result<Option<Box<dyn crate::server_native::source::PutSink>>, OpError>,
+    > + Send {
+        let name = checked.pv_name().clone();
+        let this = self.snapshot();
+        async move {
+            match Self::resolve_checked(this, &name, &ctx).await {
+                Some((src, inner_checked)) => src.open_put(inner_checked, desc, ctx).await,
+                // `put_delta_checked` answers each PUT for a name no source serves.
+                None => Ok(None),
+            }
+        }
+    }
+
     fn subscribe_checked(
         &self,
         checked: AccessChecked,

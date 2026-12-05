@@ -23,6 +23,7 @@
 //! | scalar + 0x08 | scalar array of the tag above            |
 
 use std::io::Cursor;
+use std::sync::Arc;
 
 use epics_base_rs::types::PvString;
 
@@ -155,21 +156,14 @@ pub(crate) fn decode_typed_scalar_array(
     let same_endian = host_be == wire_be;
     Ok(Some(match st {
         ScalarType::Boolean => {
-            let bytes = cur.get_bytes(n)?;
-            TypedScalarArray::Boolean(bytes.iter().map(|&b| b != 0).collect::<Vec<_>>().into())
+            let bytes = take_slice(cur, n)?;
+            TypedScalarArray::Boolean(bytes.iter().map(|&b| b != 0).collect::<Arc<[_]>>().into())
         }
         ScalarType::Byte => {
-            let bytes = cur.get_bytes(n)?;
-            // SAFETY: bytes is owned Vec<u8>; reinterpret as Vec<i8>
-            // via pointer cast preserves layout (i8 and u8 are repr-
-            // compatible) and length / capacity.
-            let v: Vec<i8> = bytes.into_iter().map(|b| b as i8).collect();
-            TypedScalarArray::Byte(v.into())
+            let bytes = take_slice(cur, n)?;
+            TypedScalarArray::Byte(bytes.iter().map(|&b| b as i8).collect::<Arc<[_]>>().into())
         }
-        ScalarType::UByte => {
-            let bytes = cur.get_bytes(n)?;
-            TypedScalarArray::UByte(bytes.into())
-        }
+        ScalarType::UByte => TypedScalarArray::UByte(Arc::<[u8]>::from(take_slice(cur, n)?).into()),
         ScalarType::Short => {
             TypedScalarArray::Short(read_pod_array::<i16, 2, _>(n, cur, same_endian, |b| {
                 if wire_be {
@@ -279,7 +273,7 @@ where
             "scalar array length {n} ({nbytes} bytes) exceeds {remaining} remaining"
         ));
     }
-    let bytes = cur.get_bytes(nbytes)?;
+    let bytes = take_slice(cur, nbytes)?;
     // Decode straight into an `Arc<[T]>` so the array is adopted, not
     // copied, by every later holder (`PvArray::as_arc`): a `Vec` here
     // would cost a second copy when the elements become a record's VAL.
@@ -329,6 +323,7 @@ where
         }
     }
 }
+use crate::proto::buffer::take_slice;
 use crate::proto::{
     ByteOrder, DecodeError, ReadExt, WriteExt, decode_size, decode_size_nonnull, decode_string,
     decode_string_value, encode_size_into, encode_string_bytes_into, encode_string_into,

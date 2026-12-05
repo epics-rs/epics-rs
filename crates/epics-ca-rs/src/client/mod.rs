@@ -3356,10 +3356,10 @@ impl MonitorHandle {
 
     /// Receive the next monitor update.
     ///
-    /// Values and errors come in arrival order. Past the queue's capacity
-    /// a value replaces the newest queued value and an error the newest
-    /// queued error, so coalescing never reorders; with nothing queued
-    /// this blocks until the producer writes.
+    /// Values and errors come in arrival order. Once the queue is full,
+    /// values and errors merge into the newest entry until the queue has
+    /// drained, so the latest state wins; a disconnect is never merged.
+    /// With nothing queued this blocks until the producer writes.
     ///
     /// `None` means the producer side closed (subscription cancelled
     /// or coordinator shut down).

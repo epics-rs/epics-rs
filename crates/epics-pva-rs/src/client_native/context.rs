@@ -36,6 +36,7 @@ use super::ops_v2::{
     MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, PutSession, RpcArg,
     SubscriptionHandle, get_exec_reply, op_get, op_monitor, op_monitor_events, op_monitor_handle,
     op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request, op_put, op_rpc,
+    sentinel_all_fields, take_cached_get,
 };
 use super::search_engine::{ClientSearchConfig, SearchEngine};
 
@@ -2241,25 +2242,13 @@ impl PvaClient {
                 }
             };
 
-            // Cold path on first call — populates cached_get.
-            if channel.cached_get.lock().is_none() {
-                match op_get(&channel, &[], self.inner.timeout).await {
-                    Ok((_intro, value)) => {
-                        // Result is delivered via cold path; record it now.
-                        results[idx] = Ok(value);
-                        continue;
-                    }
-                    Err(e) => {
-                        results[idx] = Err(e);
-                        continue;
-                    }
-                }
-            }
-
-            // Take warm state for batching.
-            let warm = match channel.cached_get.lock().take() {
-                Some(w) => w,
-                None => continue,
+            // Take warm state for batching: an op opened with the default
+            // request. With none, the cold GET populates cached_get.
+            let Some(warm) = take_cached_get(&channel, sentinel_all_fields()) else {
+                results[idx] = op_get(&channel, &[], self.inner.timeout)
+                    .await
+                    .map(|(_, v)| v);
+                continue;
             };
             let armed = match warm.server.upgrade() {
                 Some(s) if s.is_alive() => {

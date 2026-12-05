@@ -618,34 +618,27 @@ async fn op_get_inner(
     op_timeout: Duration,
 ) -> PvaResult<MarkedRead> {
     let get = OneShotGet { fields, request };
-    if !get.is_default() {
-        return run_one_shot(channel, op_timeout, get).await;
-    }
     requeue_on_disconnect(channel, op_timeout, |budget| {
-        op_get_default_attempt(channel, budget, get)
+        op_get_attempt(channel, budget, get)
     })
     .await
 }
 
-/// One attempt of a default [`op_get_inner`]: the warm GET when the channel
-/// holds one, else the cold op, which caches the next warm GET.
-async fn op_get_default_attempt(
+/// One attempt of [`op_get_inner`]: the warm GET when the channel holds an
+/// op opened with this GET's INIT pvRequest, else the cold op, which
+/// caches the next warm GET.
+async fn op_get_attempt(
     channel: &Arc<Channel>,
     op_timeout: Duration,
     get: OneShotGet<'_>,
 ) -> PvaResult<MarkedRead> {
     let (server, sid) = ensure_active_with_op_timeout(channel, op_timeout).await?;
+    let order = server.byte_order();
+    let pv_req = get.pv_request(order);
 
-    // Warm-GET fast path: skip INIT when we already have a cached
-    // (sid, ioid) bound to this channel from a previous default GET
-    // (no `fields` filter, no raw pv_request). Cuts the wire cost in
-    // half (1 RTT instead of 2) and saves one frame-decode + one
-    // type-cache mutex acquisition. Only applies to the default
-    // "fetch every field" path because that's the binding the
-    // server cached on our behalf last time.
-    if let Some(warm) = take_warm_get(channel, &server, sid) {
+    if let Some(warm) = take_warm_get(channel, &server, sid, &pv_req) {
         let codec = PvaCodec {
-            big_endian: matches!(server.byte_order(), ByteOrder::Big),
+            big_endian: matches!(order, ByteOrder::Big),
         };
         // Arm the route with a fresh oneshot, send GET, await
         // single response.
@@ -660,21 +653,15 @@ async fn op_get_default_attempt(
         // before the cold INIT allocates a new one, as pvxs `_cancel` drops
         // an op a refused re-exec left `Idle` (`clientget.cpp:524`).
     }
-    one_shot_attempt(channel, op_timeout, get).await
+    one_shot_on(channel, server, sid, order, op_timeout, get, &pv_req).await
 }
 
-/// The GET through [`run_one_shot`]. `request` wins over `fields`; with
-/// neither it is the default GET, whose success caches the warm GET.
+/// The GET through [`one_shot_on`]. `request` wins over `fields`; with
+/// neither it is the default GET. Its success caches the warm GET.
 #[derive(Clone, Copy)]
 struct OneShotGet<'a> {
     fields: &'a [&'a str],
     request: Option<&'a dyn EncodePvRequest>,
-}
-
-impl OneShotGet<'_> {
-    fn is_default(&self) -> bool {
-        self.request.is_none() && self.fields.is_empty()
-    }
 }
 
 impl<'a> OneShotOp for OneShotGet<'a> {
@@ -727,9 +714,10 @@ impl<'a> OneShotOp for OneShotGet<'a> {
         Ok(get_exec_reply(server, sid, frame, intro)?.map(|d| marked_read(intro, d)))
     }
 
-    /// Cache (sid, ioid, intro) so the next default GET on this channel can
-    /// take the warm path: the TwoShot slot becomes a Reusable slot the warm
-    /// path arms, and the server keeps the binding alive for our reuse.
+    /// Cache (sid, ioid, intro, pvRequest) so the next GET on this channel
+    /// with the same INIT pvRequest can take the warm path: the TwoShot slot
+    /// becomes a Reusable slot the warm path arms, and the server keeps the
+    /// binding alive for our reuse.
     fn keep(
         &self,
         channel: &Arc<Channel>,
@@ -737,9 +725,9 @@ impl<'a> OneShotOp for OneShotGet<'a> {
         sid: u32,
         ioid: u32,
         intro: &Arc<FieldDesc>,
-        result: &PvaResult<MarkedRead>,
+        pv_request: &[u8],
     ) -> bool {
-        if !self.is_default() || result.is_err() || !server.make_ioid_reusable(ioid) {
+        if !server.make_ioid_reusable(ioid) {
             return false;
         }
         *channel.cached_get.lock() = Some(super::channel::CachedGet {
@@ -747,22 +735,37 @@ impl<'a> OneShotOp for OneShotGet<'a> {
             sid,
             ioid,
             intro: intro.clone(),
+            request: pv_request.into(),
         });
         true
     }
 }
 
-/// Take the cached warm-GET state if it's still bound to the same
-/// (server, sid). Lazy invalidation: a stale cache (different sid /
-/// dropped server / disconnected) silently returns None and the
-/// caller falls through to the cold path.
+/// Take the channel's cached GET op if it was opened with `pv_request`.
+/// One that was not is dropped, which ends its op: the GET about to run
+/// cold caches its own in its place.
+pub(super) fn take_cached_get(
+    channel: &Channel,
+    pv_request: &[u8],
+) -> Option<super::channel::CachedGet> {
+    channel
+        .cached_get
+        .lock()
+        .take()
+        .filter(|cached| *cached.request == *pv_request)
+}
+
+/// [`take_cached_get`], if the op is still bound to the same (server, sid).
+/// Lazy invalidation: a stale cache (different sid / dropped server /
+/// disconnected) silently returns None and the caller falls through to the
+/// cold path.
 fn take_warm_get(
     channel: &Arc<Channel>,
     server: &Arc<super::server_conn::ServerConn>,
     sid: u32,
+    pv_request: &[u8],
 ) -> Option<super::channel::CachedGet> {
-    let mut guard = channel.cached_get.lock();
-    let cached = guard.take()?;
+    let cached = take_cached_get(channel, pv_request)?;
     let cached_server = cached.server.upgrade()?;
     if Arc::ptr_eq(&cached_server, server) && cached.sid == sid && server.is_alive() {
         Some(cached)
@@ -1147,8 +1150,8 @@ trait OneShotOp: Copy {
         intro: &Self::Intro,
     ) -> PvaResult<PvaResult<Self::Out>>;
 
-    /// Whether the op keeps its ioid, router slot and server op past this
-    /// attempt instead of destroying them.
+    /// Whether an op whose exec succeeded keeps its ioid, router slot and
+    /// server op past this attempt instead of destroying them.
     fn keep(
         &self,
         _: &Arc<Channel>,
@@ -1156,7 +1159,7 @@ trait OneShotOp: Copy {
         _: u32,
         _: u32,
         _: &Self::Intro,
-        _: &PvaResult<Self::Out>,
+        _: &[u8],
     ) -> bool {
         false
     }
@@ -1184,11 +1187,25 @@ async fn one_shot_attempt<O: OneShotOp>(
 ) -> PvaResult<O::Out> {
     let (server, sid) = ensure_active_with_op_timeout(channel, op_timeout).await?;
     let order = server.byte_order();
+    let pv_req = op.pv_request(order);
+    one_shot_on(channel, server, sid, order, op_timeout, op, pv_req.as_ref()).await
+}
+
+/// The op on the circuit and SID the attempt resolved, with its INIT
+/// pvRequest encoded in `order`.
+async fn one_shot_on<O: OneShotOp>(
+    channel: &Arc<Channel>,
+    server: Arc<ServerConn>,
+    sid: u32,
+    order: ByteOrder,
+    op_timeout: Duration,
+    op: O,
+    pv_req: &[u8],
+) -> PvaResult<O::Out> {
     let big_endian = matches!(order, ByteOrder::Big);
     let codec = PvaCodec { big_endian };
     let ioid = alloc_ioid();
 
-    let pv_req = op.pv_request(order);
     let (init_rx, mut reply_rx) = server.register_ioid_twoshot(sid, ioid, O::COMMAND.code());
     let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
 
@@ -1200,10 +1217,7 @@ async fn one_shot_attempt<O: OneShotOp>(
     // gets the whole circuit reset with no MESSAGE and no Status
     // (serverget.cpp:429-434). The INIT reply is the proof the op left
     // `Creating`.
-    server.send_for_channel_sync(
-        sid,
-        O::init_frame(&codec, sid, ioid, order, pv_req.as_ref()),
-    )?;
+    server.send_for_channel_sync(sid, O::init_frame(&codec, sid, ioid, order, pv_req))?;
     let init_frame = await_oneshot_frame(init_rx, op_timeout).await?;
     let init = op_init_reply(&server, sid, &init_frame, O::NAME)?;
     ioid_guard.answered();
@@ -1237,7 +1251,7 @@ async fn one_shot_attempt<O: OneShotOp>(
 
     // Free the router slot before this attempt's frames: freed after them,
     // glibc's free lists cost a multi-field PUT 0.4% more instructions.
-    if op.keep(channel, &server, sid, ioid, &intro, &result) {
+    if result.is_ok() && op.keep(channel, &server, sid, ioid, &intro, pv_req) {
         ioid_guard.keep();
     } else {
         ioid_guard.done();
@@ -4448,7 +4462,7 @@ async fn await_oneshot_frame(
     .map_err(|_| PvaError::Timeout)?
 }
 
-fn sentinel_all_fields() -> &'static [u8] {
+pub(super) fn sentinel_all_fields() -> &'static [u8] {
     &[0xFD, 0x02, 0x00, 0x80, 0x00, 0x00]
 }
 
@@ -8886,8 +8900,10 @@ mod tests {
     }
 
     /// A GET that ends in a DESTROY counts the DESTROY in its channel's
-    /// transmit bytes, as pvxs's `GPROp` does (clientget.cpp:321); a default
-    /// GET keeps its op for the warm GET and sends none.
+    /// transmit bytes, as pvxs's `GPROp` does (clientget.cpp:339). A GET that
+    /// succeeds keeps its op for the next GET with its request and sends
+    /// none; a kept op another request replaces is cancelled, which pvxs
+    /// leaves uncounted (`_cancel`, clientget.cpp:198-204).
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_destroyed_get_counts_its_destroy_in_the_channel_tx() {
@@ -8920,7 +8936,7 @@ mod tests {
                 .bytes_tx
         };
 
-        // Connects the channel; a fields GET caches no warm GET.
+        // Connects the channel and keeps the fields GET's op.
         client.pvget_fields("OPS:GET", &["value"]).await.unwrap();
         chan_tx();
 
@@ -8930,14 +8946,18 @@ mod tests {
         let destroy = codec.build_destroy_request(0, 0).len();
 
         client.pvget_fields("OPS:GET", &["value"]).await.unwrap();
-        let init = codec
-            .build_get_init(0, 0, &build_pv_request_fields(&["value"], false))
-            .len();
-        assert_eq!(chan_tx(), (init + exec + destroy) as u64);
+        assert_eq!(chan_tx(), exec as u64);
 
         client.pvget("OPS:GET").await.unwrap();
         let init = codec.build_get_init(0, 0, sentinel_all_fields()).len();
         assert_eq!(chan_tx(), (init + exec) as u64);
+
+        let refused = client.pvget_fields("OPS:GET", &["nosuch"]).await;
+        let init = codec
+            .build_get_init(0, 0, &build_pv_request_fields(&["nosuch"], false))
+            .len();
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(chan_tx(), (init + destroy) as u64);
     }
 
     /// A marked GET hands out the op's descriptor, not a copy: the cold GET

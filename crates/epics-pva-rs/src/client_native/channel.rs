@@ -144,12 +144,12 @@ pub struct Channel {
     /// `SearchReason::Reconnect` and waits for the next ring tick, as pvxs
     /// `Channel::disconnect` puts the channel back in the current bucket.
     searched_before: std::sync::atomic::AtomicBool,
-    /// Warm-GET fast path: cache the (sid, ioid, intro, slot) of a
-    /// successfully completed default `op_get` so subsequent calls on
-    /// the same channel can skip INIT and reuse the server-side
-    /// introspection binding. Lazily invalidated when `ensure_active`
-    /// returns a different (server, sid) — no need to hook the state
-    /// transition path. See `op_get_inner`.
+    /// Warm-GET fast path: cache the (sid, ioid, intro, pvRequest) of the
+    /// last successfully completed GET so a later GET on the same channel
+    /// with the same INIT pvRequest can skip INIT and reuse the server-side
+    /// binding. Lazily invalidated when `ensure_active` returns a different
+    /// (server, sid) — no need to hook the state transition path. See
+    /// `op_get_inner`.
     pub(crate) cached_get: parking_lot::Mutex<Option<CachedGet>>,
     /// This channel's report counters (pvxs `Channel::statTx` / `statRx`,
     /// clientimpl.h:213): every request sent and reply received for it,
@@ -157,14 +157,17 @@ pub struct Channel {
     stats: Arc<ChanStat>,
 }
 
-/// Server-side state cached after the first successful default GET
-/// against a channel. Lets subsequent GETs skip INIT — saves one
-/// round-trip per call (~50µs localhost).
+/// Server-side state cached after a successful GET against a channel. Lets
+/// later GETs with the same pvRequest skip INIT — saves one round-trip per
+/// call (~50µs localhost).
 pub(crate) struct CachedGet {
     pub(crate) server: std::sync::Weak<ServerConn>,
     pub(crate) sid: u32,
     pub(crate) ioid: u32,
     pub(crate) intro: Arc<crate::pvdata::FieldDesc>,
+    /// The INIT pvRequest the op was opened with, as encoded on the wire:
+    /// only a GET sending the same bytes may re-exec it.
+    pub(crate) request: Box<[u8]>,
 }
 
 /// A cached op that is not put back is abandoned however it left the

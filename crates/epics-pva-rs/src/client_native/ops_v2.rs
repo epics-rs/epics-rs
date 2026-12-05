@@ -457,8 +457,9 @@ impl Drop for IoidGuard {
 /// leaves the upstream never sent.
 #[derive(Debug, Clone)]
 pub struct MarkedRead {
-    /// Reply introspection (the GET-side descriptor).
-    pub desc: FieldDesc,
+    /// Reply introspection (the GET-side descriptor), shared with the op
+    /// that read it rather than copied per reply.
+    pub desc: Arc<FieldDesc>,
     /// The decoded value.
     pub value: PvField,
     /// Field paths the reply's changed-bitset marked, or `None` when the
@@ -485,7 +486,7 @@ pub async fn op_get(
 ) -> PvaResult<(FieldDesc, PvField)> {
     op_get_inner(channel, fields, None, op_timeout)
         .await
-        .map(|r| (r.desc, r.value))
+        .map(|r| (Arc::unwrap_or_clone(r.desc), r.value))
 }
 
 /// [`op_get`] keeping the reply's marked leaves — for a caller that
@@ -518,7 +519,7 @@ pub async fn op_get_raw(
 ) -> PvaResult<(FieldDesc, PvField)> {
     op_get_inner(channel, &[], Some(pv_req), op_timeout)
         .await
-        .map(|r| (r.desc, r.value))
+        .map(|r| (Arc::unwrap_or_clone(r.desc), r.value))
 }
 
 /// Bound the search-and-connect phase by the operation's overall
@@ -832,7 +833,7 @@ fn accept_op_reply<T>(
     }
 }
 
-fn marked_read(intro: &FieldDesc, d: OpDataResponse) -> MarkedRead {
+fn marked_read(intro: &Arc<FieldDesc>, d: OpDataResponse) -> MarkedRead {
     MarkedRead {
         marked: reply_marks(intro, &d.changed),
         desc: intro.clone(),
@@ -8734,6 +8735,34 @@ mod tests {
         client.pvget("OPS:GET").await.unwrap();
         let init = codec.build_get_init(0, 0, sentinel_all_fields()).len();
         assert_eq!(chan_tx(), (init + exec) as u64);
+    }
+
+    /// A marked GET hands out the op's descriptor, not a copy: the cold GET
+    /// and the warm GET it caches return one `Arc`.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn marked_gets_share_the_op_descriptor() {
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add("OPS:MARKED", pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = server.client_config();
+        let cold = client.pvget_marked("OPS:MARKED").await.unwrap();
+        let warm = client.pvget_marked("OPS:MARKED").await.unwrap();
+        assert!(Arc::ptr_eq(&cold.desc, &warm.desc));
     }
 
     /// Every raw frame of one INIT cycle carries that cycle's descriptor

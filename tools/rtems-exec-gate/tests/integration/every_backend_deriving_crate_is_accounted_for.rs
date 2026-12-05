@@ -615,6 +615,16 @@ const SCOPE_GATED: &[(&str, &str)] = &[
         "epics-pva-rs",
         "tests/integration/pv_request_follows_reconnect_order.rs",
     ),
+    (
+        "epics-pva-rs",
+        "tests/integration/pv_request_reaches_the_source.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/put_open_off_the_read_loop.rs",
+    ),
+    ("epics-pva-rs", "tests/integration/put_session.rs"),
+    ("epics-pva-rs", "tests/integration/put_sink.rs"),
     ("epics-pva-rs", "tests/integration/put_two_phase.rs"),
     ("epics-pva-rs", "tests/integration/report_info.rs"),
     ("epics-pva-rs", "tests/integration/rpc_empty_reply.rs"),

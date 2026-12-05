@@ -2774,6 +2774,7 @@ ASG(DEFAULT) {
             struct_id: "epics:nt/NTScalar:1.0".into(),
             fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
         };
+        let desc = Arc::new(desc);
         let frame = |v: f64| {
             let mut s = epics_pva_rs::pvdata::PvStructure::new("epics:nt/NTScalar:1.0");
             s.fields

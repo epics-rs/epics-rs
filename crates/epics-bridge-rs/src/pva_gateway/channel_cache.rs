@@ -137,41 +137,13 @@ struct EntryState {
     /// — the ROOT bit, "all changed" (`moncache.cpp:304-312`). See
     /// `monitor_seed`, the one owner of that rule.
     latest: Option<PvField>,
-    /// The descriptor of `latest`.
-    introspection: Introspection,
+    /// The descriptor `latest` was decoded under: the `Arc` the client hands
+    /// every frame of that upstream INIT cycle. Each INIT allocates a new
+    /// one, so a frame's descriptor is compared only when its `Arc` is new.
+    introspection: Option<Arc<FieldDesc>>,
     /// Boundaries sent so far, so a subscriber that dropped events can tell
     /// whether one was among them (`FanoutRx::resync`).
     boundaries: u64,
-}
-
-/// The cached descriptor, and whether the upstream monitor cycle now
-/// running is known to carry it. A monitor's type is fixed at its INIT, so
-/// a frame's descriptor is compared only on the first frame of a cycle.
-#[derive(Default)]
-enum Introspection {
-    /// No frame has been decoded yet.
-    #[default]
-    Unknown,
-    /// Every frame of the current upstream cycle carries this descriptor.
-    Confirmed(Arc<FieldDesc>),
-    /// A new upstream cycle began; its first frame is compared with this.
-    Pending(Arc<FieldDesc>),
-}
-
-impl EntryState {
-    /// A new upstream monitor cycle is starting.
-    fn monitor_connected(&mut self) {
-        if let Introspection::Confirmed(desc) = &self.introspection {
-            self.introspection = Introspection::Pending(desc.clone());
-        }
-    }
-
-    fn introspection(&self) -> Option<&Arc<FieldDesc>> {
-        match &self.introspection {
-            Introspection::Unknown => None,
-            Introspection::Confirmed(desc) | Introspection::Pending(desc) => Some(desc),
-        }
-    }
 }
 
 /// The monitor seed for a cached snapshot — the ONE place the gateway
@@ -228,7 +200,7 @@ impl Fanout {
     fn publish(
         &self,
         pv_name: &str,
-        desc: &FieldDesc,
+        desc: &Arc<FieldDesc>,
         body: bytes::Bytes,
         order: epics_pva_rs::proto::ByteOrder,
     ) -> bool {
@@ -365,8 +337,7 @@ impl<T: Clone> FanoutRx<T> {
         if state.boundaries != self.boundaries {
             return Delivery::Boundary;
         }
-        let (Some(seed), Some(desc)) = (monitor_seed(&state), state.introspection().cloned())
-        else {
+        let (Some(seed), Some(desc)) = (monitor_seed(&state), state.introspection.clone()) else {
             return Delivery::Boundary;
         };
         let order = fanout
@@ -405,7 +376,7 @@ struct MonitorEventOutcome {
 /// decode starts a new snapshot from the type's defaults.
 fn apply_monitor_event(
     state: &RwLock<EntryState>,
-    desc: &FieldDesc,
+    desc: &Arc<FieldDesc>,
     body: &[u8],
     order: epics_pva_rs::proto::ByteOrder,
 ) -> MonitorEventOutcome {
@@ -417,9 +388,8 @@ fn apply_monitor_event(
     let mut s = state.write();
     let s = &mut *s;
     let (was_first, type_changed) = match &s.introspection {
-        Introspection::Unknown => (true, false),
-        Introspection::Pending(cached) => (false, **cached != *desc),
-        Introspection::Confirmed(_) => (false, false),
+        None => (true, false),
+        Some(cached) => (false, !Arc::ptr_eq(cached, desc) && **cached != **desc),
     };
     // Every frame takes the snapshot out and only a completely decoded one
     // puts it back, so a torn copy is never left to serve.
@@ -463,11 +433,7 @@ fn apply_monitor_event(
             changed: None,
         };
     };
-    if was_first || type_changed {
-        s.introspection = Introspection::Confirmed(Arc::new(desc.clone()));
-    } else if let Introspection::Pending(cached) = &s.introspection {
-        s.introspection = Introspection::Confirmed(cached.clone());
-    }
+    s.introspection = Some(desc.clone());
     MonitorEventOutcome {
         was_first,
         type_changed,
@@ -498,13 +464,6 @@ fn broadcast_boundary(fanout: &Fanout, byte_order: epics_pva_rs::proto::ByteOrde
 }
 
 impl Fanout {
-    /// A new upstream monitor cycle (INIT) is starting, so its first frame
-    /// may carry a new descriptor.
-    fn monitor_connected(&self) {
-        let _held = self.publish.lock();
-        self.state.write().monitor_connected();
-    }
-
     /// Surface an upstream disconnect to downstream monitors as a
     /// subscription boundary, mirroring pva2pva `moncache.cpp:212-235`
     /// (`MonitorCacheEntry`'s lost upstream → downstream *unlisten* / MONITOR
@@ -553,7 +512,7 @@ impl UpstreamEntry {
 
     /// Cached introspection if known.
     pub fn introspection(&self) -> Option<Arc<FieldDesc>> {
-        self.fanout.state.read().introspection().cloned()
+        self.fanout.state.read().introspection.clone()
     }
 
     /// Subscribe to upstream events, with the seed: the cached snapshot,
@@ -1334,7 +1293,7 @@ impl ChannelCache {
                 let conn_cb = move |ev: epics_pva_rs::client_native::ops_v2::MonitorConnEvent| {
                     use epics_pva_rs::client_native::ops_v2::MonitorConnEvent;
                     match ev {
-                        MonitorConnEvent::Connected { .. } => fanout_conn.monitor_connected(),
+                        MonitorConnEvent::Connected { .. } => {}
                         MonitorConnEvent::Disconnected | MonitorConnEvent::Finished => {
                             tracing::debug!(
                                 pv = %pv_name_conn,
@@ -1767,7 +1726,7 @@ impl ChannelCache {
     pub(crate) async fn test_publish_frame(
         &self,
         pv_name: &str,
-        desc: &FieldDesc,
+        desc: &Arc<FieldDesc>,
         body: bytes::Bytes,
         order: epics_pva_rs::proto::ByteOrder,
     ) {
@@ -1800,7 +1759,7 @@ impl ChannelCache {
         let _held = entry.fanout.publish.lock();
         {
             let mut s = entry.fanout.state.write();
-            s.introspection = Introspection::Confirmed(Arc::new(value.descriptor()));
+            s.introspection = Some(Arc::new(value.descriptor()));
             s.latest = Some(value.clone());
         }
         let _ = entry.fanout.tx.send(MonitorUpdate::from(value));
@@ -1909,6 +1868,7 @@ mod tests {
     fn a_subscriber_gets_each_event_once_in_its_seed_or_its_stream() {
         const N: usize = 5000;
         let desc = FieldDesc::Scalar(ScalarType::Double);
+        let desc = Arc::new(desc);
         let fanout = Arc::new(Fanout::new(N + 1));
         let publisher = {
             let fanout = fanout.clone();
@@ -1954,6 +1914,7 @@ mod tests {
     #[test]
     fn bug2_get_value_tracks_every_monitor_event() {
         let desc = FieldDesc::Scalar(ScalarType::Double);
+        let desc = Arc::new(desc);
         let state = RwLock::new(EntryState::default());
 
         // First event: value = 1.0.
@@ -1997,6 +1958,7 @@ mod tests {
     #[test]
     fn brpvagw4_decode_failure_first_event_still_signals_arrival() {
         let desc = FieldDesc::Scalar(ScalarType::Double);
+        let desc = Arc::new(desc);
         let state = RwLock::new(EntryState::default());
 
         // An empty body fails `BitSet::decode` (size byte short-reads) →
@@ -2046,6 +2008,7 @@ mod tests {
             ]
             .into(),
         };
+        let desc = Arc::new(desc);
         let value = |a: i32, b: &str, c: i32| {
             let mut s = epics_pva_rs::pvdata::PvStructure::new("");
             s.fields
@@ -2096,6 +2059,7 @@ mod tests {
             ]
             .into(),
         };
+        let desc = Arc::new(desc);
         let full = |a: i32, b: i32| {
             let mut s = epics_pva_rs::pvdata::PvStructure::new("");
             s.fields
@@ -2138,6 +2102,7 @@ mod tests {
             ]
             .into(),
         };
+        let desc = Arc::new(desc);
         let full = |a: i32, b: i32| {
             let mut s = epics_pva_rs::pvdata::PvStructure::new("");
             s.fields
@@ -2181,8 +2146,8 @@ mod tests {
     /// A late subscriber's seed, decoded or raw, is the merged upstream
     /// state whichever leaves each frame carried, with or without a decoded
     /// subscriber attached; a reconnect or a type change starts the merge
-    /// over from the new cycle's frames alone. Each cycle opens with
-    /// `monitor_connected`, as the client announces it before INIT.
+    /// over from the new cycle's frames alone. Each INIT cycle's frames share
+    /// one descriptor `Arc`, as the client hands them.
     #[test]
     fn a_late_subscriber_seed_is_the_merged_upstream_state() {
         use epics_pva_rs::pvdata::PvStructure;
@@ -2255,7 +2220,7 @@ mod tests {
         };
 
         let fanout = Fanout::new(8);
-        let publish = |desc: &FieldDesc, value: PvField, bits: &[usize]| {
+        let publish = |desc: &Arc<FieldDesc>, value: PvField, bits: &[usize]| {
             let body = encode_body(desc, &value, bits);
             fanout.publish("X", desc, body.into(), ByteOrder::Little);
         };
@@ -2270,16 +2235,16 @@ mod tests {
             );
         };
 
-        fanout.monitor_connected();
-        publish(&desc_a, a(1.0, 0, "", "t1"), &[0]);
+        let cycle = Arc::new(desc_a.clone());
+        publish(&cycle, a(1.0, 0, "", "t1"), &[0]);
         assert_seeds(a(1.0, 0, "", "t1"), "a whole first frame");
-        publish(&desc_a, a(2.0, 9, "x", "zz"), &[1]);
+        publish(&cycle, a(2.0, 9, "x", "zz"), &[1]);
         assert_seeds(a(2.0, 0, "", "t1"), "a value-only frame");
-        publish(&desc_a, a(0.0, 9, "minor", "zz"), &[4]);
+        publish(&cycle, a(0.0, 9, "minor", "zz"), &[4]);
         assert_seeds(a(2.0, 0, "minor", "t1"), "a nested-leaf frame");
 
         let (_, mut rx, _) = fanout.subscribe();
-        publish(&desc_a, a(0.0, 2, "major", "zz"), &[2]);
+        publish(&cycle, a(0.0, 2, "major", "zz"), &[2]);
         assert_eq!(
             rx.try_recv().map(|u| u.value.into_owned()).ok(),
             Some(a(2.0, 2, "major", "t1")),
@@ -2287,23 +2252,23 @@ mod tests {
         );
         assert_seeds(a(2.0, 2, "major", "t1"), "a whole-subtree frame");
         drop(rx);
-        publish(&desc_a, a(0.0, 0, "", "t2"), &[5]);
+        publish(&cycle, a(0.0, 0, "", "t2"), &[5]);
         assert_seeds(
             a(2.0, 2, "major", "t2"),
             "a frame with no decoded subscriber",
         );
 
         fanout.signal_disconnect_boundary();
-        fanout.monitor_connected();
-        publish(&desc_a, a(3.0, 1, "re", "t3"), &[0]);
-        publish(&desc_a, a(4.0, 0, "", ""), &[1]);
+        let cycle = Arc::new(desc_a);
+        publish(&cycle, a(3.0, 1, "re", "t3"), &[0]);
+        publish(&cycle, a(4.0, 0, "", ""), &[1]);
         assert_seeds(a(4.0, 1, "re", "t3"), "a reconnect of the same type");
 
         fanout.signal_disconnect_boundary();
-        fanout.monitor_connected();
-        publish(&desc_b, b(7, "mm"), &[0]);
+        let cycle = Arc::new(desc_b);
+        publish(&cycle, b(7, "mm"), &[0]);
         assert_seeds(b(7, "mm"), "a type change replaces the merged state");
-        publish(&desc_b, b(0, "cm"), &[2]);
+        publish(&cycle, b(0, "cm"), &[2]);
         assert_seeds(b(7, "cm"), "the new type merges on its own frames");
     }
 
@@ -2379,6 +2344,7 @@ mod tests {
             ]
             .into(),
         };
+        let desc = Arc::new(desc);
         let full = |a: i32, b: i32| {
             let mut s = epics_pva_rs::pvdata::PvStructure::new("");
             s.fields
@@ -2439,7 +2405,7 @@ mod tests {
     #[test]
     fn br_r42_apply_monitor_event_flags_descriptor_change() {
         // Start: scalar double, value 1.0.
-        let desc1 = FieldDesc::Scalar(ScalarType::Double);
+        let desc1 = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         let state = RwLock::new(EntryState::default());
         let body1 = encode_body(&desc1, &PvField::Scalar(ScalarValue::Double(1.0)), &[0]);
         let o1 = apply_monitor_event(&state, &desc1, &body1, ByteOrder::Little);
@@ -2461,8 +2427,7 @@ mod tests {
         // so the apply_monitor_event call MUST flag `type_changed=true`
         // so the gateway loop suppresses fan-out under the old INIT
         // descriptor and emits the marker event instead.
-        let desc2 = FieldDesc::Scalar(ScalarType::Int);
-        state.write().monitor_connected();
+        let desc2 = Arc::new(FieldDesc::Scalar(ScalarType::Int));
         let body3 = encode_body(&desc2, &PvField::Scalar(ScalarValue::Int(42)), &[0]);
         let o3 = apply_monitor_event(&state, &desc2, &body3, ByteOrder::Little);
         assert!(
@@ -2486,11 +2451,10 @@ mod tests {
         })
     }
 
-    fn publish_double(entry: &UpstreamEntry, v: f64) {
-        let desc = FieldDesc::Scalar(ScalarType::Double);
+    fn publish_double(entry: &UpstreamEntry, cycle: &Arc<FieldDesc>, v: f64) {
         let value = PvField::Scalar(ScalarValue::Double(v));
-        let body = bytes::Bytes::from(encode_body(&desc, &value, &[0]));
-        entry.fanout.publish("X", &desc, body, ByteOrder::Little);
+        let body = bytes::Bytes::from(encode_body(cycle, &value, &[0]));
+        entry.fanout.publish("X", cycle, body, ByteOrder::Little);
     }
 
     fn update_double(u: &MonitorUpdate) -> f64 {
@@ -2506,16 +2470,17 @@ mod tests {
     #[tokio::test]
     async fn a_lagged_receiver_resumes_after_its_reframe() {
         let entry = parked_entry(4);
-        publish_double(&entry, 0.0);
+        let cycle = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        publish_double(&entry, &cycle, 0.0);
         let (_, mut rx) = entry.subscribe();
         for i in 1..=10 {
-            publish_double(&entry, f64::from(i));
+            publish_double(&entry, &cycle, f64::from(i));
         }
         let Delivery::Resync { seed, .. } = rx.next().await else {
             panic!("a lag must resync");
         };
         assert_eq!(seed.value, PvField::Scalar(ScalarValue::Double(10.0)));
-        publish_double(&entry, 11.0);
+        publish_double(&entry, &cycle, 11.0);
         let Delivery::Event(u) = rx.next().await else {
             panic!("the next event follows the re-frame");
         };
@@ -2527,11 +2492,12 @@ mod tests {
     #[tokio::test]
     async fn a_boundary_among_dropped_events_ends_the_receiver() {
         let entry = parked_entry(4);
-        publish_double(&entry, 0.0);
+        let cycle = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        publish_double(&entry, &cycle, 0.0);
         let (_, mut rx) = entry.subscribe();
         entry.fanout.signal_disconnect_boundary();
         for i in 1..=10 {
-            publish_double(&entry, f64::from(i));
+            publish_double(&entry, &cycle, f64::from(i));
         }
         assert!(matches!(rx.next().await, Delivery::Boundary));
     }

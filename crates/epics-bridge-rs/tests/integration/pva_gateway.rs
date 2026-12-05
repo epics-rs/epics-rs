@@ -1405,7 +1405,7 @@ async fn br_99_decoded_monitor_gets_finish_on_upstream_descriptor_change() {
     });
 
     // Both subscriptions take the seed (1.0) and the update through the
-    // gateway's shared upstream monitor, which caches `latest_raw` and so arms
+    // gateway's shared upstream monitor, which caches the snapshot and so arms
     // `signal_disconnect_boundary` (it no-ops without a cached snapshot).
     let took = |seen: &std::sync::Mutex<Vec<f64>>, v: f64| seen.lock().unwrap().contains(&v);
     wait_until("both monitors take the seed", || {

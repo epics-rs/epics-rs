@@ -133,7 +133,10 @@ struct EntryState {
     /// it does not declare one: pva2pva's seed is `elem->changedBitSet->set(0)`
     /// — the ROOT bit, "all changed" (`moncache.cpp:304-312`). See
     /// `monitor_seed`, the one owner of that rule.
-    latest: Option<PvField>,
+    ///
+    /// Downstream may have been served it, so whatever removes it sends a
+    /// boundary in its byte order.
+    latest: Option<Snapshot>,
     /// The descriptor `latest` was decoded under: the `Arc` the client hands
     /// every frame of that upstream INIT cycle. Each INIT allocates a new
     /// one, so a frame's descriptor is compared only when its `Arc` is new.
@@ -146,6 +149,19 @@ struct EntryState {
     /// moves it past every id handed out, so no subscription is live until
     /// the monitor task opens the next.
     subscription: u64,
+}
+
+/// The merged upstream value and the byte order its upstream speaks.
+struct Snapshot {
+    value: PvField,
+    order: epics_pva_rs::proto::ByteOrder,
+}
+
+/// A frame that did not decode completely. It took the snapshot it was
+/// being folded into, whose byte order `revoked` carries.
+#[cfg_attr(test, derive(Debug))]
+struct Torn {
+    revoked: Option<epics_pva_rs::proto::ByteOrder>,
 }
 
 /// An upstream subscription's claim on a [`Fanout`]. Only the live one's
@@ -183,7 +199,10 @@ enum Published {
 /// `!havedata`, `moncache.cpp:285` + `:304`), so there is no seed frame at
 /// all: the downstream monitor's first frame is the first upstream update.
 fn monitor_seed(state: &EntryState) -> Option<SourceRead> {
-    state.latest.clone().map(SourceRead::from)
+    state
+        .latest
+        .as_ref()
+        .map(|snapshot| SourceRead::from(snapshot.value.clone()))
 }
 
 /// One upstream monitor's cached value and its two downstream fan-out
@@ -199,9 +218,6 @@ struct Fanout {
     /// first event, and the first after a revocation. `await_snapshot` waits
     /// on it.
     snapshot_ready: Notify,
-    /// The latest raw upstream frame, cleared on a boundary so the old
-    /// descriptor's bytes are not replayed. `moncache.cpp` `lastelem`.
-    latest_raw: RwLock<Option<crate::pva_gateway::source::RawEvent>>,
     tx: broadcast::Sender<MonitorUpdate>,
     /// Raw MONITOR DATA bodies (`changed | value | overrun`), refcounted so
     /// every raw subscriber shares one allocation.
@@ -214,7 +230,6 @@ impl Fanout {
             publish: parking_lot::Mutex::new(()),
             state: RwLock::new(EntryState::default()),
             snapshot_ready: Notify::new(),
-            latest_raw: RwLock::new(None),
             tx: broadcast::channel(capacity).0,
             tx_raw: broadcast::channel(capacity).0,
         }
@@ -249,14 +264,20 @@ impl Fanout {
         if self.state.read().subscription != sub.0 {
             return Published::Stale;
         }
-        let Some(outcome) = apply_monitor_event(&self.state, desc, &body, order) else {
-            // pvxs resets the circuit on a MONITOR frame it cannot decode
-            // (clientmon.cpp:601-605) and the reconnect's INIT brings a
-            // complete first update. Folding this subscription's next delta
-            // frame onto no snapshot would rebuild it from type defaults.
-            self.state.write().subscription += 1;
-            self.revoke();
-            return Published::Undecodable;
+        let outcome = match apply_monitor_event(&self.state, desc, &body, order) {
+            Ok(outcome) => outcome,
+            Err(Torn { revoked }) => {
+                // pvxs resets the circuit on a MONITOR frame it cannot decode
+                // (clientmon.cpp:601-605) and the reconnect's INIT brings a
+                // complete first update. Folding this subscription's next
+                // delta frame onto no snapshot would rebuild it from type
+                // defaults.
+                self.state.write().subscription += 1;
+                if let Some(order) = revoked {
+                    broadcast_boundary(self, order);
+                }
+                return Published::Undecodable;
+            }
         };
         if outcome.refilled {
             self.snapshot_ready.notify_waiters();
@@ -273,7 +294,6 @@ impl Fanout {
             // under a downstream's original INIT descriptor is undecodable, so
             // the boundary (MONITOR FINISH downstream) replaces it, on both
             // streams.
-            *self.latest_raw.write() = None;
             broadcast_boundary(self, order);
             return Published::Folded;
         }
@@ -284,13 +304,11 @@ impl Fanout {
         {
             let _ = self.tx.send(update);
         }
-        let raw_ev = RawEvent {
+        let _ = self.tx_raw.send(RawEvent {
             body,
             byte_order: order,
             type_changed: false,
-        };
-        *self.latest_raw.write() = Some(raw_ev.clone());
-        let _ = self.tx_raw.send(raw_ev);
+        });
         Published::Folded
     }
 
@@ -304,7 +322,7 @@ impl Fanout {
         desc: &FieldDesc,
         changed: &epics_pva_rs::proto::BitSet,
     ) -> Option<MonitorUpdate> {
-        let value = self.state.read().latest.clone()?;
+        let value = self.state.read().latest.as_ref()?.value.clone();
         let marked = (!changed.get(0))
             .then(|| epics_pva_rs::pvdata::encode::changed_bitset_paths(desc, changed).into());
         Some(MonitorUpdate {
@@ -333,11 +351,10 @@ impl Fanout {
         u64,
     ) {
         let _held = self.publish.lock();
-        let order = self.latest_raw.read().as_ref().map(|e| e.byte_order);
         let state = self.state.read();
         (
             monitor_seed(&state),
-            order,
+            state.latest.as_ref().map(|snapshot| snapshot.order),
             self.tx_raw.subscribe(),
             state.boundaries,
         )
@@ -390,14 +407,14 @@ impl<T: Clone> FanoutRx<T> {
         if state.boundaries != self.boundaries {
             return Delivery::Boundary;
         }
-        let (Some(seed), Some(desc)) = (monitor_seed(&state), state.introspection.clone()) else {
+        let (Some(seed), Some(desc), Some(snapshot)) = (
+            monitor_seed(&state),
+            state.introspection.clone(),
+            state.latest.as_ref(),
+        ) else {
             return Delivery::Boundary;
         };
-        let order = fanout
-            .latest_raw
-            .read()
-            .as_ref()
-            .map_or(epics_pva_rs::proto::ByteOrder::Little, |e| e.byte_order);
+        let order = snapshot.order;
         self.rx = self.rx.resubscribe();
         Delivery::Resync { seed, desc, order }
     }
@@ -414,7 +431,7 @@ struct MonitorEventOutcome {
     changed: epics_pva_rs::proto::BitSet,
 }
 
-/// Decode one upstream raw monitor frame and fold it into `state`; `None`
+/// Decode one upstream raw monitor frame and fold it into `state`; [`Torn`]
 /// when it does not decode completely.
 ///
 /// BUG 2: this runs for EVERY upstream monitor event so a gateway GET
@@ -433,7 +450,7 @@ fn apply_monitor_event(
     desc: &Arc<FieldDesc>,
     body: &[u8],
     order: epics_pva_rs::proto::ByteOrder,
-) -> Option<MonitorEventOutcome> {
+) -> Result<MonitorEventOutcome, Torn> {
     use epics_pva_rs::pvdata::encode::{
         TypeCache, decode_pv_field_with_bitset_into, default_value_for,
     };
@@ -448,14 +465,19 @@ fn apply_monitor_event(
     // Every frame takes the snapshot out and only a completely decoded one
     // puts it back, so a torn copy is never left to serve.
     let prior = s.latest.take();
+    let torn = Torn {
+        revoked: prior.as_ref().map(|snapshot| snapshot.order),
+    };
     let refilled = prior.is_none();
-    let changed = changed.ok()?;
-    let mut snapshot = match prior {
-        Some(snapshot) if !type_changed => snapshot,
+    let Ok(changed) = changed else {
+        return Err(torn);
+    };
+    let mut value = match prior {
+        Some(snapshot) if !type_changed => snapshot.value,
         _ => default_value_for(desc),
     };
-    decode_pv_field_with_bitset_into(
-        &mut snapshot,
+    if decode_pv_field_with_bitset_into(
+        &mut value,
         desc,
         &changed,
         0,
@@ -463,10 +485,13 @@ fn apply_monitor_event(
         order,
         &mut TypeCache::new(),
     )
-    .ok()?;
-    s.latest = Some(snapshot);
+    .is_err()
+    {
+        return Err(torn);
+    }
+    s.latest = Some(Snapshot { value, order });
     s.introspection = Some(desc.clone());
-    Some(MonitorEventOutcome {
+    Ok(MonitorEventOutcome {
         refilled,
         type_changed,
         changed,
@@ -507,7 +532,7 @@ impl Fanout {
     /// (`server_native/tcp.rs` `build_monitor_finish`) so each downstream
     /// re-opens with a fresh INIT.
     ///
-    /// Also clears the cached snapshot (`latest_raw` + `state.latest`): after
+    /// Also clears the cached snapshot (`state.latest`): after
     /// the boundary there is no live value, so a subscriber attaching during
     /// the outage waits for the reconnect's first frame instead of being
     /// served stale data flagged live.
@@ -515,7 +540,7 @@ impl Fanout {
     /// Idempotent within one outage *by construction*: it no-ops when no
     /// snapshot is cached, and the first call clears it — so repeated
     /// re-subscribe failures during a single outage emit FINISH at most once,
-    /// while the next reconnect event repopulates `latest_raw`, re-arming the
+    /// while the next reconnect event repopulates the snapshot, re-arming the
     /// boundary for the following disconnect. This invariant replaces the
     /// former `disconnected_alarm_sent` flag.
     ///
@@ -531,13 +556,10 @@ impl Fanout {
     fn revoke(&self) {
         // No cached snapshot ⇒ nothing was delivered downstream this connection
         // cycle (or the boundary already fired and cleared it): nothing to revoke.
-        let byte_order = match self.latest_raw.read().as_ref() {
-            Some(ev) => ev.byte_order,
-            None => return,
+        let Some(snapshot) = self.state.write().latest.take() else {
+            return;
         };
-        *self.latest_raw.write() = None;
-        self.state.write().latest = None;
-        broadcast_boundary(self, byte_order);
+        broadcast_boundary(self, snapshot.order);
     }
 }
 
@@ -1815,7 +1837,10 @@ impl ChannelCache {
         {
             let mut s = entry.fanout.state.write();
             s.introspection = Some(Arc::new(value.descriptor()));
-            s.latest = Some(value.clone());
+            s.latest = Some(Snapshot {
+                value: value.clone(),
+                order: epics_pva_rs::proto::ByteOrder::Little,
+            });
         }
         let _ = entry.fanout.tx.send(MonitorUpdate::from(value));
     }
@@ -1839,7 +1864,7 @@ mod tests {
     /// declares on the wire is asserted by
     /// [`r18_28_monitor_seed_declares_the_whole_structure`].
     fn latest_value(state: &RwLock<EntryState>) -> Option<PvField> {
-        state.read().latest.clone()
+        state.read().latest.as_ref().map(|s| s.value.clone())
     }
 
     /// The reconnect loop's re-subscribe delay must be applied on EVERY
@@ -1985,7 +2010,7 @@ mod tests {
         // Second event: value = 2.0. Pre-fix this was DROPPED — the
         // snapshot would still read 1.0.
         let body2 = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(2.0)), &[0]);
-        apply_monitor_event(&state, &desc, &body2, ByteOrder::Little);
+        apply_monitor_event(&state, &desc, &body2, ByteOrder::Little).expect("decodes");
         assert_eq!(
             latest_value(&state),
             Some(PvField::Scalar(ScalarValue::Double(2.0))),
@@ -1994,7 +2019,7 @@ mod tests {
 
         // Third event: value = 3.0.
         let body3 = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(3.0)), &[0]);
-        apply_monitor_event(&state, &desc, &body3, ByteOrder::Little);
+        apply_monitor_event(&state, &desc, &body3, ByteOrder::Little).expect("decodes");
         assert_eq!(
             latest_value(&state),
             Some(PvField::Scalar(ScalarValue::Double(3.0))),
@@ -2133,13 +2158,13 @@ mod tests {
 
         // First event: full value a=10, b=20 (whole struct marked).
         let body1 = encode_body(&desc, &full(10, 20), &[0, 1, 2]);
-        apply_monitor_event(&state, &desc, &body1, ByteOrder::Little);
+        apply_monitor_event(&state, &desc, &body1, ByteOrder::Little).expect("decodes");
         assert_eq!(latest_value(&state), Some(full(10, 20)));
 
         // Delta event: only `a` changed → bit 1. `b` is unmarked and
         // arrives zero-filled; the merge must restore b=20.
         let body2 = encode_body(&desc, &full(99, 0), &[1]);
-        apply_monitor_event(&state, &desc, &body2, ByteOrder::Little);
+        apply_monitor_event(&state, &desc, &body2, ByteOrder::Little).expect("decodes");
         assert_eq!(
             latest_value(&state),
             Some(full(99, 20)),
@@ -2429,7 +2454,8 @@ mod tests {
             &desc,
             &encode_body(&desc, &full(10, 0), &[1]),
             ByteOrder::Little,
-        );
+        )
+        .expect("decodes");
         let seed = monitor_seed(&state.read()).expect("an upstream event ⟹ a seed");
         assert_eq!(seed.value, full(10, 0));
         assert!(
@@ -2443,7 +2469,8 @@ mod tests {
             &desc,
             &encode_body(&desc, &full(0, 20), &[2]),
             ByteOrder::Little,
-        );
+        )
+        .expect("decodes");
         let seed = monitor_seed(&state.read()).expect("an upstream event ⟹ a seed");
         assert_eq!(seed.value, full(10, 20));
         assert!(seed.marked.is_none());
@@ -2454,7 +2481,8 @@ mod tests {
             &desc,
             &encode_body(&desc, &full(1, 2), &[0, 1, 2]),
             ByteOrder::Little,
-        );
+        )
+        .expect("decodes");
         let seed = monitor_seed(&state.read()).expect("an upstream event ⟹ a seed");
         assert_eq!(seed.value, full(1, 2));
         assert!(seed.marked.is_none());
@@ -2634,13 +2662,10 @@ mod tests {
     /// closes, on the disconnect arm).
     #[test]
     fn disconnect_emits_unlisten_boundary_and_clears_snapshot() {
-        use crate::pva_gateway::source::RawEvent;
         let fanout = Fanout::new(8);
-        fanout.state.write().latest = Some(PvField::Scalar(ScalarValue::Double(1.0)));
-        *fanout.latest_raw.write() = Some(RawEvent {
-            body: bytes::Bytes::from_static(&[1, 2, 3]),
-            byte_order: ByteOrder::Big,
-            type_changed: false,
+        fanout.state.write().latest = Some(Snapshot {
+            value: PvField::Scalar(ScalarValue::Double(1.0)),
+            order: ByteOrder::Big,
         });
         let mut rx = fanout.tx.subscribe();
         let mut rx_raw = fanout.tx_raw.subscribe();
@@ -2657,12 +2682,52 @@ mod tests {
             "decoded fanout must also carry the boundary"
         );
         assert!(
-            fanout.latest_raw.read().is_none(),
-            "latest_raw cleared on disconnect"
-        );
-        assert!(
             fanout.state.read().latest.is_none(),
             "state.latest cleared on disconnect"
+        );
+    }
+
+    /// A retype leaves a snapshot under the new descriptor, served to a
+    /// subscriber that attaches after the type-change boundary, so a
+    /// disconnect right after it revokes that snapshot with a boundary in
+    /// the retyped upstream's byte order.
+    #[test]
+    fn a_disconnect_after_a_retype_revokes_the_retyped_snapshot() {
+        let fanout = Fanout::new(8);
+        let sub = fanout.open_subscription();
+        let double = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        let byte = Arc::new(FieldDesc::Scalar(ScalarType::Byte));
+        let body = |desc: &FieldDesc, v: ScalarValue| {
+            bytes::Bytes::from(encode_body(desc, &PvField::Scalar(v), &[0]))
+        };
+        let first = body(&double, ScalarValue::Double(1.0));
+        assert_eq!(
+            fanout.publish(sub, "X", &double, first, ByteOrder::Little),
+            Published::Folded
+        );
+        // One byte under a one-byte bitset reads the same in either order.
+        let retyped = body(&byte, ScalarValue::Byte(2));
+        assert_eq!(
+            fanout.publish(sub, "X", &byte, retyped, ByteOrder::Big),
+            Published::Folded
+        );
+        let (seed, mut rx, _) = fanout.subscribe();
+        let (_, order, mut rx_raw, _) = fanout.subscribe_raw();
+        assert_eq!(
+            seed.map(|s| s.value),
+            Some(PvField::Scalar(ScalarValue::Byte(2))),
+            "the retyped snapshot is served"
+        );
+        assert_eq!(order, Some(ByteOrder::Big));
+
+        fanout.signal_disconnect_boundary(sub);
+        assert!(rx.try_recv().expect("decoded boundary").type_changed);
+        let raw = rx_raw.try_recv().expect("raw boundary");
+        assert!(raw.type_changed && raw.body.is_empty());
+        assert_eq!(raw.byte_order, ByteOrder::Big);
+        assert!(
+            fanout.subscribe().0.is_none(),
+            "nothing is served as live after the disconnect"
         );
     }
 
@@ -2671,7 +2736,6 @@ mod tests {
     /// first call clears the snapshot so a retry storm cannot re-emit.
     #[test]
     fn disconnect_boundary_is_idempotent_per_outage() {
-        use crate::pva_gateway::source::RawEvent;
         let fanout = Fanout::new(8);
         let mut rx = fanout.tx.subscribe();
         let mut rx_raw = fanout.tx_raw.subscribe();
@@ -2688,10 +2752,9 @@ mod tests {
         );
 
         // Arm with a snapshot, fire once — both streams get exactly one.
-        *fanout.latest_raw.write() = Some(RawEvent {
-            body: bytes::Bytes::from_static(&[9]),
-            byte_order: ByteOrder::Little,
-            type_changed: false,
+        fanout.state.write().latest = Some(Snapshot {
+            value: PvField::Scalar(ScalarValue::Double(9.0)),
+            order: ByteOrder::Little,
         });
         fanout.signal_disconnect_boundary(fanout.live_subscription());
         assert!(

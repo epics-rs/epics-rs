@@ -21,7 +21,7 @@ use epics_pva_rs::proto::{
     BitSet, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,
     encode_string_into,
 };
-use epics_pva_rs::pvdata::encode::encode_type_desc;
+use epics_pva_rs::pvdata::encode::{encode_pv_field_with_bitset, encode_type_desc};
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 use fact_budget::FACT_BUDGET;
 
@@ -38,6 +38,9 @@ enum Seen {
         ioid: u32,
         changed: Vec<usize>,
         value: Vec<u8>,
+    },
+    PutGet {
+        ioid: u32,
     },
     Destroy {
         ioid: u32,
@@ -183,6 +186,11 @@ async fn serve_conn(
                         pv_request: payload[9..].to_vec(),
                     });
                     encode_type_desc(&desc(), ORDER, &mut p);
+                } else if subcmd & 0x40 != 0 {
+                    let _ = seen.send(Seen::PutGet { ioid });
+                    let marked = bits(&[1]);
+                    marked.write_into(ORDER, &mut p);
+                    encode_pv_field_with_bitset(&value(4.5, 0), &desc(), &marked, 0, ORDER, &mut p);
                 } else {
                     let mut cur = Cursor::new(&payload[9..]);
                     let changed = BitSet::decode(&mut cur, ORDER).expect("changed bitset");
@@ -262,6 +270,47 @@ async fn n_puts_on_one_session_ride_one_op() {
             }
         );
     }
+    assert_eq!(next(&mut seen).await, Seen::Destroy { ioid });
+    drop(client);
+}
+
+/// A readback rides the session's op and leaves it open; one whose call was
+/// dropped is read past by the next put.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_readback_rides_the_sessions_op() {
+    let (addr, mut seen) = spawn_server(Exec::Answer).await;
+    let client = client(addr);
+    let mut session = client.pvput_open("PS:PV", None).await.unwrap();
+    let (present, marked) = session.get().await.unwrap();
+    let PvField::Structure(s) = &present else {
+        panic!("not a structure: {present:?}");
+    };
+    assert_eq!(
+        s.get_field("value"),
+        Some(&PvField::Scalar(ScalarValue::Double(4.5)))
+    );
+    assert_eq!(marked.iter().collect::<Vec<_>>(), vec![1]);
+    {
+        let get = session.get();
+        tokio::pin!(get);
+        assert!(futures_poll_once(get.as_mut()).await.is_none());
+    }
+    session.put(&value(1.0, 0), &bits(&[1])).await.unwrap();
+
+    let Seen::PutInit { ioid, .. } = next(&mut seen).await else {
+        panic!("expected the PUT INIT first");
+    };
+    assert_eq!(next(&mut seen).await, Seen::PutGet { ioid });
+    assert_eq!(next(&mut seen).await, Seen::PutGet { ioid });
+    assert_eq!(
+        next(&mut seen).await,
+        Seen::PutExec {
+            ioid,
+            changed: vec![1],
+            value: 1.0f64.to_le_bytes().to_vec(),
+        }
+    );
+    drop(session);
     assert_eq!(next(&mut seen).await, Seen::Destroy { ioid });
     drop(client);
 }

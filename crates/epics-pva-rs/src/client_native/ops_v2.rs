@@ -2061,7 +2061,7 @@ pub async fn op_put_open(
         _held: held,
         order,
         intro,
-        unanswered: false,
+        unanswered: None,
     })
 }
 
@@ -2078,9 +2078,16 @@ pub struct PutSession {
     _held: HeldIoid,
     order: ByteOrder,
     intro: Arc<FieldDesc>,
-    /// DATA went out and its completion is still on `stream`: the put that
+    /// A request went out and its reply is still on `stream`: the call that
     /// sent it was dropped before reading it.
-    unanswered: bool,
+    unanswered: Option<Unanswered>,
+}
+
+/// Which request a [`PutSession`] left unanswered.
+#[derive(Debug, Clone, Copy)]
+enum Unanswered {
+    Put,
+    Get,
 }
 
 impl std::fmt::Debug for PutSession {
@@ -2102,27 +2109,64 @@ impl PutSession {
     /// so exactly the marked leaves are sent; returns the completion status
     /// and leaves the op open for the next put.
     pub async fn put(&mut self, value: &PvField, changed: &BitSet) -> Result<(), PutError> {
-        if self.unanswered {
-            let stale = await_reply(&mut self.stream)
-                .await
-                .map_err(PutError::NotSent)?;
-            let _ = put_done_reply(&self.server, self.sid, &stale, &self.intro)
-                .map_err(PutError::NotSent)?;
-            self.unanswered = false;
-        }
+        self.read_past_unanswered().await?;
         let frame = put_data_frame(self.sid, self.ioid, self.order, &self.intro, value, changed);
         self.server
             .send_for_channel(self.sid, frame)
             .await
             .map_err(PutError::NotSent)?;
-        self.unanswered = true;
+        self.unanswered = Some(Unanswered::Put);
         let done = await_reply(&mut self.stream)
             .await
             .map_err(PutError::Sent)?;
-        self.unanswered = false;
+        self.unanswered = None;
         put_done_reply(&self.server, self.sid, &done, &self.intro)
             .and_then(|r| r)
             .map_err(PutError::Sent)
+    }
+
+    /// The op's readback, pvxs's `reExecGet` (`client.h:150-154`): the
+    /// present value, of [`Self::introspection`]'s type, and the leaves the
+    /// server marked in it. Leaves the op open.
+    pub async fn get(&mut self) -> Result<(PvField, BitSet), PutError> {
+        self.read_past_unanswered().await?;
+        let codec = PvaCodec {
+            big_endian: self.order.is_big(),
+        };
+        self.server
+            .send_for_channel(self.sid, codec.build_put_get(self.sid, self.ioid))
+            .await
+            .map_err(PutError::NotSent)?;
+        self.unanswered = Some(Unanswered::Get);
+        let frame = await_reply(&mut self.stream)
+            .await
+            .map_err(PutError::Sent)?;
+        self.unanswered = None;
+        put_readback_reply(&self.server, self.sid, &frame, &self.intro)
+            .and_then(|r| r)
+            .map(|d| (d.value, d.changed))
+            .map_err(PutError::Sent)
+    }
+
+    /// Reads the reply a dropped call left on `stream`, so the next one reads
+    /// its own. Nothing of the next call has gone out yet.
+    async fn read_past_unanswered(&mut self) -> Result<(), PutError> {
+        let Some(kind) = self.unanswered else {
+            return Ok(());
+        };
+        let stale = await_reply(&mut self.stream)
+            .await
+            .map_err(PutError::NotSent)?;
+        match kind {
+            Unanswered::Put => put_done_reply(&self.server, self.sid, &stale, &self.intro)
+                .map(drop)
+                .map_err(PutError::NotSent)?,
+            Unanswered::Get => put_readback_reply(&self.server, self.sid, &stale, &self.intro)
+                .map(drop)
+                .map_err(PutError::NotSent)?,
+        }
+        self.unanswered = None;
+        Ok(())
     }
 }
 

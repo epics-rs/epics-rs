@@ -2608,8 +2608,8 @@ impl<'a> ConnectBuilder<'a> {
     /// pvxs `Channel::build()` starts initial discovery immediately
     /// (src/client.cpp:347-390) — a searchable channel is pushed into the
     /// initial search bucket, a forced-server channel opens the
-    /// connection and sends `createChannels()`. A background driver
-    /// task calls `ensure_active()` to start (and, across reconnects,
+    /// connection and sends `createChannels()`. The handle's task also
+    /// calls `ensure_active()` to start (and, across reconnects,
     /// keep) the connection without issuing any GET/PUT/MONITOR, so
     /// `connect()` is a self-contained connection primitive instead of
     /// depending on some other operation to resolve the same channel.
@@ -2637,108 +2637,115 @@ impl<'a> ConnectBuilder<'a> {
         let on_connect = self.on_connect;
         let on_disconnect = self.on_disconnect;
         let cancel = tokio_util::sync::CancellationToken::new();
-        let cancel_task = cancel.clone();
-
-        // Resolution driver: start the search/connect immediately and
-        // re-drive after each disconnect or failed attempt until the handle
-        // is dropped or the channel can never connect again, as pvxs keeps a
-        // built channel in its search ring (or its forced server's reconnect
-        // timer) until it is closed. A failed attempt arms the channel's
-        // holdoff, which the next `ensure_active()` waits out.
-        let ch_drive = ch.clone();
-        let cancel_drive = cancel.clone();
+        let task_cancel = cancel.clone();
         let driver_done = tokio_util::sync::CancellationToken::new();
         let done = driver_done.clone().drop_guard();
         let exec_reactor = ch.reactor().clone();
-        let driver = exec_reactor.spawn(async move {
-            let _done = done;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel_drive.cancelled() => break,
-                    r = ch_drive.ensure_active() => {
-                        if r.is_err() {
-                            if ch_drive.is_closed() {
-                                break;
+
+        // The resolution driver and the callback watcher share one task.
+        let task = exec_reactor.spawn(async move {
+            let cancel = task_cancel;
+
+            // Resolution driver: start the search/connect immediately and
+            // re-drive after each disconnect or failed attempt until the
+            // handle is dropped or the channel can never connect again, as
+            // pvxs keeps a built channel in its search ring (or its forced
+            // server's reconnect timer) until it is closed. A failed attempt
+            // arms the channel's holdoff, which the next `ensure_active()`
+            // waits out.
+            let drive = async {
+                let _done = done;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        // Boxed: a held channel's task keeps no room for a
+                        // connect attempt between attempts.
+                        r = Box::pin(ch.ensure_active()) => {
+                            if r.is_err() {
+                                if ch.is_closed() {
+                                    break;
+                                }
+                                continue;
                             }
-                            continue;
                         }
                     }
+                    // Connected: wait for the next inactive transition
+                    // before re-driving so we don't spin while Active.
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = ch.wait_until_inactive() => {}
+                    }
                 }
-                // Connected: wait for the next inactive transition
-                // before re-driving so we don't spin while Active.
-                tokio::select! {
-                    biased;
-                    _ = cancel_drive.cancelled() => break,
-                    _ = ch_drive.wait_until_inactive() => {}
-                }
-            }
-        });
+            };
 
-        let task = exec_reactor.spawn(async move {
-            // pvxs invokes the initial callback right after building the
-            // channel: `onConnect` if already active, otherwise
-            // `onDisconnect` once (src/client.cpp:274-282). A fresh channel
-            // is Idle, so a searchable connect fires `on_disconnect`
-            // first — the previous passive watcher fired nothing for the
-            // initial not-connected state. Use the snapshot captured in
-            // `exec()` before the resolution driver started, not a fresh
-            // `ch.is_active()` here: re-sampling inside this spawned task
-            // races the driver, which on a fast server can set the channel
-            // Active first and skip the initial `on_disconnect`.
-            let mut was_active = initial_active;
-            if was_active {
-                if let Some(cb) = &on_connect {
-                    cb();
-                }
-            } else if let Some(cb) = &on_disconnect {
-                cb();
-            }
-
-            loop {
-                // Register the wakeup futures BEFORE re-sampling state:
-                // `state_changed` uses `notify_waiters()` (no stored
-                // permit), so a transition racing between the sample and
-                // the await would be lost otherwise. `enable()` registers
-                // the waiter eagerly — same idiom as
-                // `Channel::wait_until_inactive`.
-                let state_n = ch.state_changed.notified();
-                let destroyed_n = ch.server_destroyed_notify().notified();
-                tokio::pin!(state_n);
-                tokio::pin!(destroyed_n);
-                state_n.as_mut().enable();
-                destroyed_n.as_mut().enable();
-
-                // Use `is_active()` (not the raw `ChannelState::Active`
-                // pattern) so a server-initiated CMD_DESTROY_CHANNEL —
-                // which sets `server_destroyed` without firing
-                // `state_changed` — flips us to `active_now = false` and
-                // lets `on_disconnect` run.
-                let active_now = ch.is_active();
-                if active_now && !was_active {
+            let watch = async {
+                // pvxs invokes the initial callback right after building the
+                // channel: `onConnect` if already active, otherwise
+                // `onDisconnect` once (src/client.cpp:274-282). A fresh
+                // channel is Idle, so a searchable connect fires
+                // `on_disconnect` first — the previous passive watcher fired
+                // nothing for the initial not-connected state. Use the
+                // snapshot captured in `exec()` before the resolution driver
+                // started, not a fresh `ch.is_active()` here: re-sampling
+                // after the driver has run races it, and on a fast server the
+                // driver can set the channel Active first and skip the
+                // initial `on_disconnect`.
+                let mut was_active = initial_active;
+                if was_active {
                     if let Some(cb) = &on_connect {
                         cb();
                     }
-                } else if !active_now && was_active {
-                    if let Some(cb) = &on_disconnect {
-                        cb();
+                } else if let Some(cb) = &on_disconnect {
+                    cb();
+                }
+
+                loop {
+                    // Register the wakeup futures BEFORE re-sampling state:
+                    // `state_changed` uses `notify_waiters()` (no stored
+                    // permit), so a transition racing between the sample and
+                    // the await would be lost otherwise. `enable()` registers
+                    // the waiter eagerly — same idiom as
+                    // `Channel::wait_until_inactive`.
+                    let state_n = ch.state_changed.notified();
+                    let destroyed_n = ch.server_destroyed_notify().notified();
+                    tokio::pin!(state_n);
+                    tokio::pin!(destroyed_n);
+                    state_n.as_mut().enable();
+                    destroyed_n.as_mut().enable();
+
+                    // Use `is_active()` (not the raw `ChannelState::Active`
+                    // pattern) so a server-initiated CMD_DESTROY_CHANNEL —
+                    // which sets `server_destroyed` without firing
+                    // `state_changed` — flips us to `active_now = false` and
+                    // lets `on_disconnect` run.
+                    let active_now = ch.is_active();
+                    if active_now && !was_active {
+                        if let Some(cb) = &on_connect {
+                            cb();
+                        }
+                    } else if !active_now && was_active {
+                        if let Some(cb) = &on_disconnect {
+                            cb();
+                        }
+                    }
+                    was_active = active_now;
+
+                    tokio::select! {
+                        _ = state_n => {}
+                        // server_destroyed_notify is the explicit DESTROY
+                        // signal; without this arm the watcher stays blocked
+                        // on state_changed even after the flag flips.
+                        _ = destroyed_n => {}
+                        _ = cancel.cancelled() => break,
                     }
                 }
-                was_active = active_now;
+            };
 
-                tokio::select! {
-                    _ = state_n => {}
-                    // server_destroyed_notify is the explicit DESTROY
-                    // signal; without this arm the watcher stays blocked
-                    // on state_changed even after the flag flips.
-                    _ = destroyed_n => {}
-                    _ = cancel_task.cancelled() => break,
-                }
-            }
-            // Tear the resolution driver down with the watcher (it also
-            // observes the shared cancel token, so this is belt-and-
-            // suspenders).
-            driver.abort();
+            // Both end on the cancel; the driver alone also ends once the
+            // channel is closed, and the watcher goes on without it.
+            tokio::join!(drive, watch);
         });
 
         Ok(ConnectHandle {

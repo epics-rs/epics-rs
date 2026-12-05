@@ -3250,7 +3250,7 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
 }
 
 /// The least room a data circuit's read gets — C libca's `comBufSize`.
-const READ_ROOM: usize = 0x4000;
+const READ_ROOM: usize = crate::protocol::COM_BUF_SIZE;
 
 #[allow(clippy::too_many_arguments)]
 async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
@@ -3379,7 +3379,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         // below (after data arrives).
         unresponsive.set_recv_busy(false);
         accumulated.reserve(READ_ROOM.max(awaiting.min(accumulated.len())));
-        tokio::select! {
+        let read = tokio::select! {
             // No `biased;` — let tokio randomize. With three
             // branches (watchdog notices, sleep expiry, data read)
             // a fixed priority would risk starving whichever lost
@@ -3509,10 +3509,10 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             read_result = reader.read_buf(&mut accumulated) => {
                 match read_result {
                     Ok(0) | Err(_) => return,
-                    Ok(_) => {}
+                    Ok(n) => n,
                 }
             }
-        }
+        };
 
         // Mark the recv thread busy across the message processing that
         // follows (C `_receiveThreadIsBusy = true`, `tcpiiu.cpp:494`);
@@ -4173,7 +4173,10 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         accumulated.advance(offset);
 
         // libca flow control, once per received frame, after the frame's
-        // messages have been processed (C `tcpiiu.cpp:543-572`).
+        // messages have been processed (C `tcpiiu.cpp:543-572`). C receives
+        // into `comBufSize` buffers, one frame each, and its trigger is scaled
+        // in them (`cac.cpp:233-237`), so a read counts one frame per buffer
+        // it would have filled.
         //
         // Key on the OS socket buffer, never on how far behind the
         // application is. A consumer that stops polling its `MonitorHandle`
@@ -4182,7 +4185,8 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         // this socket reads clean, flow control lifts.
         let want_flow_control = if bytes_pending_in_os() {
             if !flow_control_active {
-                contig_recv_msg_count = contig_recv_msg_count.saturating_add(1);
+                contig_recv_msg_count =
+                    contig_recv_msg_count.saturating_add(read.div_ceil(READ_ROOM));
             }
             contig_recv_msg_count >= max_contig_frames
         } else {
@@ -6171,8 +6175,12 @@ mod flow_control_tests {
     /// parked in this frame's probe. The next frame is written only after
     /// this one is evaluated, so every call is exactly one receive frame.
     async fn frame(h: &mut Harness) -> Vec<u16> {
-        let frame = CaHeader::new(CA_PROTO_ECHO).to_bytes().to_vec();
-        h.client.write_all(&frame).await.expect("write");
+        read(h, &CaHeader::new(CA_PROTO_ECHO).to_bytes()).await
+    }
+
+    /// [`frame`] for any bytes, which `read_loop` must take in one read.
+    async fn read(h: &mut Harness, bytes: &[u8]) -> Vec<u16> {
+        h.client.write_all(bytes).await.expect("write");
         h.client.flush().await.expect("flush");
         tokio::time::timeout(fact_budget::FACT_BUDGET, h.evaluated.recv())
             .await
@@ -6232,6 +6240,50 @@ mod flow_control_tests {
             CA_PROTO_EVENTS_ON,
             "a drained socket must lift EVENTS_OFF immediately, with no \
              consumer-side drain"
+        );
+
+        h.task.abort();
+    }
+
+    /// C receives into `COM_BUF_SIZE` buffers and scales the trigger in
+    /// them, so EVENTS_OFF trips at `max_contiguous_frames()` buffers of
+    /// busy bytes however they were split into reads. One monitor body,
+    /// large enough for the read room to grow, is fed one read at a time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn events_off_trips_at_one_byte_backlog_whatever_the_read_size() {
+        use crate::protocol::COM_BUF_SIZE;
+        let trigger = crate::protocol::max_contiguous_frames();
+        let total = trigger * COM_BUF_SIZE;
+        let body = total - CaHeader::SIZE - crate::protocol::EXTENDED_EXTRA;
+        let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
+        hdr.set_payload_size(body, body as u32, crate::protocol::CA_MINOR_VERSION)
+            .unwrap();
+        hdr.data_type = 4;
+        hdr.cid = ECA_NORMAL;
+        hdr.available = 1;
+        let mut msg = hdr.to_bytes_extended().to_vec();
+        msg.resize(total, 0);
+
+        let mut h = harness();
+        h.busy.store(true, Ordering::SeqCst);
+        let (mut fed, mut largest) = (0, 0);
+        while fed < total {
+            // The room `read_loop` gives a read, within the pipe's 64 KiB.
+            let room = COM_BUF_SIZE.max((total - fed).min(fed)).min(64 * 1024);
+            let piece = room.min(total - fed);
+            assert_eq!(
+                read(&mut h, &msg[fed..fed + piece]).await,
+                Vec::<u16>::new(),
+                "{fed} of {total} busy bytes must not trip EVENTS_OFF"
+            );
+            fed += piece;
+            largest = largest.max(piece);
+        }
+        assert!(largest > COM_BUF_SIZE, "no read was larger than one buffer");
+        assert_eq!(
+            sent_by_last_frame(&mut h).await,
+            CA_PROTO_EVENTS_OFF,
+            "{total} busy bytes are {trigger} buffers and must trip EVENTS_OFF"
         );
 
         h.task.abort();

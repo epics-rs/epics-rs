@@ -2079,7 +2079,9 @@ pub struct PutSession {
     order: ByteOrder,
     intro: Arc<FieldDesc>,
     /// A request went out and its reply is still on `stream`: the call that
-    /// sent it was dropped before reading it.
+    /// sent it was dropped before taking it. Written only by
+    /// [`PutSession::send_request`] and [`PutSession::take_reply`], each in
+    /// the same step as the send or the take it records.
     unanswered: Option<Unanswered>,
 }
 
@@ -2111,15 +2113,13 @@ impl PutSession {
     pub async fn put(&mut self, value: &PvField, changed: &BitSet) -> Result<(), PutError> {
         self.read_past_unanswered().await?;
         let frame = put_data_frame(self.sid, self.ioid, self.order, &self.intro, value, changed);
-        self.server
-            .send_for_channel(self.sid, frame)
+        self.send_request(frame, Unanswered::Put)?;
+        let done = self
+            .take_reply()
             .await
-            .map_err(PutError::NotSent)?;
-        self.unanswered = Some(Unanswered::Put);
-        let done = await_reply(&mut self.stream)
-            .await
-            .map_err(PutError::Sent)?;
-        self.unanswered = None;
+            .map_err(PutError::Sent)?
+            .settle()
+            .await;
         put_done_reply(&self.server, self.sid, &done, &self.intro)
             .and_then(|r| r)
             .map_err(PutError::Sent)
@@ -2133,15 +2133,13 @@ impl PutSession {
         let codec = PvaCodec {
             big_endian: self.order.is_big(),
         };
-        self.server
-            .send_for_channel(self.sid, codec.build_put_get(self.sid, self.ioid))
+        self.send_request(codec.build_put_get(self.sid, self.ioid), Unanswered::Get)?;
+        let frame = self
+            .take_reply()
             .await
-            .map_err(PutError::NotSent)?;
-        self.unanswered = Some(Unanswered::Get);
-        let frame = await_reply(&mut self.stream)
-            .await
-            .map_err(PutError::Sent)?;
-        self.unanswered = None;
+            .map_err(PutError::Sent)?
+            .settle()
+            .await;
         put_readback_reply(&self.server, self.sid, &frame, &self.intro)
             .and_then(|r| r)
             .map(|d| (d.value, d.changed))
@@ -2154,9 +2152,12 @@ impl PutSession {
         let Some(kind) = self.unanswered else {
             return Ok(());
         };
-        let stale = await_reply(&mut self.stream)
+        let stale = self
+            .take_reply()
             .await
-            .map_err(PutError::NotSent)?;
+            .map_err(PutError::NotSent)?
+            .settle()
+            .await;
         match kind {
             Unanswered::Put => put_done_reply(&self.server, self.sid, &stale, &self.intro)
                 .map(drop)
@@ -2165,8 +2166,26 @@ impl PutSession {
                 .map(drop)
                 .map_err(PutError::NotSent)?,
         }
-        self.unanswered = None;
         Ok(())
+    }
+
+    /// Queues `frame`, a request the server answers on the op, and records
+    /// it as unanswered.
+    fn send_request(&mut self, frame: Vec<u8>, kind: Unanswered) -> Result<(), PutError> {
+        self.server
+            .send_for_channel_sync(self.sid, frame)
+            .map_err(PutError::NotSent)?;
+        self.unanswered = Some(kind);
+        Ok(())
+    }
+
+    /// Takes the next reply off the op, and with it the request it answers:
+    /// a call dropped later, while the reply settles, leaves the next call
+    /// nothing to wait for.
+    async fn take_reply(&mut self) -> PvaResult<Reply> {
+        let reply = self.stream.recv().await.ok_or(PvaError::Disconnected)?;
+        self.unanswered = None;
+        Ok(reply)
     }
 }
 

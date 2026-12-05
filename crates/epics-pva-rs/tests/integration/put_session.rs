@@ -454,3 +454,89 @@ async fn futures_poll_once<F: std::future::Future + Unpin>(f: F) -> Option<F::Ou
     })
     .await
 }
+
+/// A put dropped after its reply arrived, while the reply still waited for
+/// the monitor callback ahead of it, leaves the next put nothing to wait for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_dropped_while_its_reply_settles_does_not_stall_the_next() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use epics_pva_rs::nt::NTScalar;
+    use epics_pva_rs::pvdata::encode::default_value_for;
+    use epics_pva_rs::server_native::{PvaServer, SharedPV, SharedSource};
+
+    const PV: &str = "PS:SETTLE";
+    let desc = NTScalar::new(ScalarType::Double).build();
+    let pv = SharedPV::build_mailbox();
+    pv.open(desc.clone(), default_value_for(&desc))
+        .expect("open");
+    let source = SharedSource::new();
+    source.add(PV, pv.clone());
+    let server = PvaServer::isolated(Arc::new(source)).expect("isolated server");
+    let client = server.client_config();
+    let with_value = |x: f64| {
+        let mut v = default_value_for(&desc);
+        if let PvField::Structure(s) = &mut v {
+            s.set("value", PvField::Scalar(ScalarValue::Double(x)));
+        }
+        v
+    };
+
+    // The callback for the put's update blocks until `release` sends.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let entered = Arc::new(AtomicUsize::new(0));
+    let e = entered.clone();
+    let _monitor = client
+        .pvmonitor_handle(
+            PV,
+            move |_, _| {
+                if e.fetch_add(1, Ordering::SeqCst) == 1 {
+                    let _ = released.recv();
+                }
+            },
+            |_| {},
+        )
+        .await
+        .expect("subscribe");
+    let until_entered = |n: usize| {
+        let entered = entered.clone();
+        async move {
+            tokio::time::timeout(FACT_BUDGET, async {
+                while entered.load(Ordering::SeqCst) < n {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("monitor callback not entered");
+        }
+    };
+    until_entered(1).await;
+
+    let mut session = client.pvput_open(PV, None).await.unwrap();
+    {
+        let first = with_value(1.5);
+        let mark = bits(&[1]);
+        let put = session.put(&first, &mark);
+        tokio::pin!(put);
+        tokio::select! {
+            r = put.as_mut() => panic!("the put resolved past a held callback: {r:?}"),
+            () = until_entered(2) => {}
+        }
+        // The reply follows its update on the wire: give the put time to
+        // take it and park on the callback ahead of it.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), put.as_mut())
+                .await
+                .is_err(),
+            "the put resolved past a held callback"
+        );
+    }
+    release.send(()).unwrap();
+    tokio::time::timeout(FACT_BUDGET, session.put(&with_value(2.5), &bits(&[1])))
+        .await
+        .expect("the next put waited for a reply already taken")
+        .expect("put");
+    drop(session);
+    drop(client);
+}

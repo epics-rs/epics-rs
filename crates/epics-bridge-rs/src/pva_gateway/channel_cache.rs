@@ -734,9 +734,9 @@ enum Link {
 impl UpstreamHold {
     fn open(reactor: &Reactor, client: Arc<PvaClient>, pv_name: String) -> Self {
         let (tx, link) = watch::channel(Link::Opening(Instant::now()));
-        // The hold is driven for as long as it exists and its client is open:
-        // a connect that fails to open, or whose driver stops, is opened
-        // again. Once the client is closed the task ends, closing `link`.
+        // The hold is driven until its client is closed: a connect that fails
+        // to open, or whose driver stops, is opened again. Closing the client
+        // ends the task in whatever state it is in, which closes `link`.
         let task = reactor.spawn(async move {
             let link = Arc::new(tx);
             let mark_down = |link: &watch::Sender<Link>| {
@@ -748,41 +748,45 @@ impl UpstreamHold {
                     was_up
                 });
             };
-            let floor = Duration::from_millis(250);
-            let mut backoff = floor;
-            loop {
-                let connected = Arc::new(AtomicBool::new(false));
-                let (up, down, seen) = (link.clone(), link.clone(), connected.clone());
-                match client
-                    .connect(&pv_name)
-                    .on_connect(move || {
-                        seen.store(true, Ordering::Relaxed);
-                        up.send_replace(Link::Up);
-                    })
-                    .on_disconnect(move || mark_down(&down))
-                    .exec()
-                    .await
-                {
-                    Ok(handle) => handle.closed().await,
-                    Err(e) => tracing::debug!(
-                        pv = %pv_name,
-                        error = %e,
-                        "pva-gateway: upstream hold failed to open, will retry"
-                    ),
+            let drive = async {
+                let floor = Duration::from_millis(250);
+                let mut backoff = floor;
+                loop {
+                    let connected = Arc::new(AtomicBool::new(false));
+                    let (up, down, seen) = (link.clone(), link.clone(), connected.clone());
+                    match client
+                        .connect(&pv_name)
+                        .on_connect(move || {
+                            seen.store(true, Ordering::Relaxed);
+                            up.send_replace(Link::Up);
+                        })
+                        .on_disconnect(move || mark_down(&down))
+                        .exec()
+                        .await
+                    {
+                        Ok(handle) => handle.closed().await,
+                        Err(e) => tracing::debug!(
+                            pv = %pv_name,
+                            error = %e,
+                            "pva-gateway: upstream hold failed to open, will retry"
+                        ),
+                    }
+                    mark_down(&link);
+                    let (delay, next) = resubscribe_backoff(
+                        connected.load(Ordering::Relaxed),
+                        backoff,
+                        floor,
+                        Duration::from_secs(30),
+                    );
+                    epics_base_rs::runtime::task::sleep(delay).await;
+                    backoff = next;
                 }
-                mark_down(&link);
-                if client.is_closed() {
-                    return;
-                }
-                let (delay, next) = resubscribe_backoff(
-                    connected.load(Ordering::Relaxed),
-                    backoff,
-                    floor,
-                    Duration::from_secs(30),
-                );
-                epics_base_rs::runtime::task::sleep(delay).await;
-                backoff = next;
+            };
+            tokio::select! {
+                () = client.closed() => {}
+                () = drive => {}
             }
+            mark_down(&link);
         });
         Self {
             link,
@@ -3020,10 +3024,10 @@ mod tests {
         );
     }
 
-    /// Once the upstream client is closed a hold stops reopening its connect
-    /// and ends, closing its link.
+    /// Closing the upstream client ends a hold at once, closing its link,
+    /// whether it is connected or waiting out its backoff.
     #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(flavor = "current_thread")]
     async fn a_hold_ends_once_its_client_is_closed() {
         use epics_pva_rs::pvdata::PvStructure;
         use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
@@ -3074,7 +3078,27 @@ mod tests {
             }
         })
         .await
-        .expect("the hold ends with its client");
+        .expect("the connected hold ends with its client");
+        drop((cache, server));
+
+        // Every open of a name the client refuses fails, so on the paused
+        // clock the hold opens at 0, 0.25, 0.75 and 1.75 s; at 2 s it is
+        // 1.75 s into a 2 s backoff.
+        tokio::time::pause();
+        let client = Arc::new(PvaClient::builder().timeout(FACT_BUDGET).build());
+        let hold = UpstreamHold::open(&crate::test_reactor(), client.clone(), String::new());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut link = hold.link.clone();
+        let closed_at = tokio::time::Instant::now();
+        client.close();
+        tokio::time::timeout(FACT_BUDGET, async { while link.changed().await.is_ok() {} })
+            .await
+            .expect("the hold in backoff ends with its client");
+        assert!(
+            closed_at.elapsed() < Duration::from_millis(250),
+            "the hold waited {:?} of its backoff",
+            closed_at.elapsed()
+        );
     }
 
     /// Holds a search storm opens for names the upstream does not serve fill

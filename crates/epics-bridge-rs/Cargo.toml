@@ -316,4 +316,7 @@ alloc-count = { path = "../alloc-count" }
 # state a process of its own, under `cargo test` as under nextest.
 own-process = { path = "../own-process" }
 tempfile = "3"
+# test-util for `time::pause`: a hold's backoff is measured on tokio's
+# virtual clock, which a loaded runner cannot stretch.
+tokio = { version = "1", features = ["test-util"] }
 tracing-subscriber = "0.3"

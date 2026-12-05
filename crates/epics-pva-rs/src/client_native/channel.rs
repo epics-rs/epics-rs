@@ -540,6 +540,11 @@ impl ConnectionPool {
     pub fn is_shutdown(&self) -> bool {
         self.shutdown.is_cancelled()
     }
+
+    /// Resolves once [`Self::clear`] has run.
+    pub async fn until_shutdown(&self) {
+        self.shutdown.cancelled().await;
+    }
 }
 
 /// A *searched* channel re-enters the search ring, and pvxs paces it by how

@@ -8977,11 +8977,14 @@ fn coalesce_raw_monitor_event(
         },
         newer.byte_order,
     ) {
-        Ok(body) => crate::server_native::RawMonitorEvent {
-            body_bytes: crate::peer_buf::into_exact_bytes(body),
-            byte_order: newer.byte_order,
-            type_changed: false,
-        },
+        Ok(crate::pvdata::monitor_squash::Squashed::Newer) => newer,
+        Ok(crate::pvdata::monitor_squash::Squashed::Body(body)) => {
+            crate::server_native::RawMonitorEvent {
+                body_bytes: crate::peer_buf::into_exact_bytes(body),
+                byte_order: newer.byte_order,
+                type_changed: false,
+            }
+        }
         Err(reason) => {
             // A malformed upstream body cannot be merged. Keep the newest
             // verbatim so the existing malformed-raw policy still applies to

@@ -45,7 +45,7 @@ use tokio::sync::Notify;
 use crate::decode::Frame;
 use crate::proto::PvaHeader;
 use crate::pvdata::FieldDesc;
-use crate::pvdata::monitor_squash::{MonitorBody, squash_monitor_bodies};
+use crate::pvdata::monitor_squash::{MonitorBody, Squashed, squash_monitor_bodies};
 
 /// Offset of the MONITOR body (`changed | value | overrun`) inside an
 /// application frame payload: `ioid` (4) + `subcmd` (1).
@@ -120,7 +120,12 @@ impl Inner {
             frame.order(),
         );
         match merged {
-            Ok(body) => {
+            Ok(Squashed::Newer) => {
+                let tail = self.q.back_mut().expect("filtered on `back().is_some_and`");
+                tail.0 = frame;
+                self.n_squash += 1;
+            }
+            Ok(Squashed::Body(body)) => {
                 let mut payload = Vec::with_capacity(BODY_AT + body.len());
                 payload.extend_from_slice(&frame.payload[..BODY_AT]);
                 payload.extend_from_slice(&body);

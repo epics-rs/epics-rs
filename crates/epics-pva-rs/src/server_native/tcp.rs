@@ -31,16 +31,16 @@ use std::time::Duration;
 use epics_base_rs::runtime::background::facility::{contain, contain_future};
 use epics_base_rs::runtime::task::Period;
 use epics_base_rs::types::RecordName;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::decode::{Frame, PeerRole};
 use crate::error::{PvaError, PvaResult};
 use crate::frame_rx::FrameRx;
+use crate::frame_tx::WireBatch;
 use crate::proto::{
-    BitSet, ByteOrder, Command, ControlCommand, MessageType, PVA_VERSION, PvaHeader, QosFlags,
-    Status, WriteExt, encode_size_into, encode_string_into,
+    BitSet, ByteOrder, Command, ControlCommand, FrameBuf, MessageType, PVA_VERSION, PvaHeader,
+    QosFlags, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use crate::pvdata::encode::{
     EncodeTypeCache, TypeCache, decode_pv_field_cached, decode_pv_field_with_bitset_into,
@@ -3733,12 +3733,11 @@ pub(super) const TCP_TX_LIMIT_MULT: usize = 2;
 /// deviation — a failed `getsockopt` is not worth a lost client.
 pub(super) const TX_LIMIT_FALLBACK: usize = TCP_TX_LIMIT_MULT * 256 * 1024;
 
-/// Bytes the writer task gathers from already-queued frames before one
-/// `write_all`. A monitor storm queues thousands of sub-100-byte frames
-/// and a write per frame is a syscall per frame; pvxs pays none of that
-/// because libevent's evbuffer drains everything pending in one
-/// `writev`. The cap only bounds the copy — a frame larger than it is
-/// written on its own, uncopied.
+/// Bytes the writer task gathers from already-queued frames into one
+/// vectored write ([`WireBatch`]). A monitor storm queues thousands of
+/// sub-100-byte frames and a write per frame is a syscall per frame; pvxs
+/// pays none of that because libevent's evbuffer drains everything pending
+/// in one `writev`.
 const WRITER_COALESCE_BYTES: usize = 64 * 1024;
 
 /// `rx` entries the writer takes per write before it polls the MONITOR
@@ -3805,8 +3804,38 @@ impl TxBudget {
 /// anywhere, a cancelled producer included, returns them once.
 struct TxBytes(tokio::sync::OwnedSemaphorePermit);
 
+/// A frame for the writer: `head`, encoded for this connection, then `body`,
+/// bytes shared with every other holder (a raw MONITOR body goes to each
+/// downstream subscriber as the one allocation it was read into).
+pub(super) struct TxFrame {
+    head: Vec<u8>,
+    body: bytes::Bytes,
+}
+
+impl TxFrame {
+    fn len(&self) -> usize {
+        self.head.len() + self.body.len()
+    }
+
+    #[cfg(test)]
+    fn into_vec(self) -> Vec<u8> {
+        let mut out = self.head;
+        out.extend_from_slice(&self.body);
+        out
+    }
+}
+
+impl From<Vec<u8>> for TxFrame {
+    fn from(head: Vec<u8>) -> Self {
+        Self {
+            head,
+            body: bytes::Bytes::new(),
+        }
+    }
+}
+
 /// A frame in a writer queue and the [`TxBytes`] it holds.
-struct Queued(Vec<u8>, TxBytes);
+struct Queued(TxFrame, TxBytes);
 
 /// Closes the budget when the writer task's future is dropped — whether
 /// the loop broke on a write error/timeout or `AbortOnDrop` cancelled it
@@ -3877,7 +3906,7 @@ impl Outbound {
     /// The frame, dropping its bytes and any subscriber it carries.
     fn into_frame(self) -> Vec<u8> {
         match self {
-            Self::Frame(Queued(frame, _)) | Self::Hosting(Queued(frame, _), _) => frame,
+            Self::Frame(Queued(frame, _)) | Self::Hosting(Queued(frame, _), _) => frame.into_vec(),
         }
     }
 }
@@ -3947,7 +3976,7 @@ impl SrvTx {
             let _ = task.await;
         }))));
         if let Ok(slot) = self.reserve_rx(frame.len()).await {
-            slot.send(frame, |queued| Outbound::Hosting(queued, task));
+            slot.send(frame.into(), |queued| Outbound::Hosting(queued, task));
         }
         (HostedAbort(abort), ret)
     }
@@ -3979,7 +4008,11 @@ impl SrvTx {
         Ok(RxSlot { bytes, permit })
     }
 
-    async fn send(&self, buf: Vec<u8>) -> Result<(), tokio::sync::mpsc::error::SendError<Vec<u8>>> {
+    async fn send(
+        &self,
+        buf: impl Into<TxFrame>,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<TxFrame>> {
+        let buf = buf.into();
         match self.reserve(buf.len()).await {
             Ok(permit) => {
                 permit.send(buf);
@@ -4216,7 +4249,7 @@ impl WriterQueues {
             self.ahead
                 .extend(std::iter::from_fn(|| self.subscribers.take_frame()));
         }
-        while batch.bytes.len() < WRITER_COALESCE_BYTES {
+        while batch.len() < WRITER_COALESCE_BYTES {
             let Some(frame) = self.ahead.pop_front() else {
                 break;
             };
@@ -4239,8 +4272,8 @@ impl WriterQueues {
             }
             self.poll_subscribers().await;
         }
-        let rx_bytes = batch.bytes.len();
-        while batch.bytes.len() - rx_bytes < WRITER_COALESCE_BYTES {
+        let rx_bytes = batch.len();
+        while batch.len() - rx_bytes < WRITER_COALESCE_BYTES {
             let Some(frame) = self.subscribers.take_frame() else {
                 break;
             };
@@ -4258,19 +4291,23 @@ impl WriterQueues {
     }
 }
 
-/// The frames of one write, back to back, each one's length, and the
-/// [`TxBudget`] bytes they hold until [`Self::write_to`] has written them.
+/// The frames of one write, each one's length, and the [`TxBudget`] bytes
+/// they hold until [`Self::write_to`] has written them.
 #[derive(Default)]
 struct WriteBatch {
-    bytes: Vec<u8>,
+    wire: WireBatch,
     lens: Vec<usize>,
     held: Option<TxBytes>,
 }
 
 impl WriteBatch {
     fn reset(&mut self) {
-        self.bytes = Vec::new();
+        self.wire.clear();
         self.lens.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.wire.len()
     }
 
     /// Write the frames to `w` within `send_tmo`; once they have left for
@@ -4280,7 +4317,7 @@ impl WriteBatch {
         w: &mut (impl tokio::io::AsyncWrite + Unpin),
         send_tmo: Duration,
     ) -> Result<std::io::Result<()>, epics_base_rs::runtime::task::Elapsed> {
-        let res = epics_base_rs::runtime::task::timeout(send_tmo, w.write_all(&self.bytes)).await;
+        let res = epics_base_rs::runtime::task::timeout(send_tmo, self.wire.write_to(w)).await;
         if matches!(res, Ok(Ok(()))) {
             self.held = None;
         }
@@ -4293,21 +4330,18 @@ impl WriteBatch {
             None => self.held = Some(bytes),
         }
         self.lens.push(frame.len());
-        if self.bytes.is_empty() {
-            self.bytes = frame;
-        } else {
-            self.bytes.extend_from_slice(&frame);
-        }
+        self.wire.push(frame.head, frame.body);
     }
 
     #[cfg(test)]
     fn frames(&self) -> Vec<Vec<u8>> {
+        let wire = self.wire.wire();
         let mut at = 0;
         self.lens
             .iter()
             .map(|len| {
                 at += len;
-                self.bytes[at - len..at].to_vec()
+                wire[at - len..at].to_vec()
             })
             .collect()
     }
@@ -4321,7 +4355,7 @@ struct RxSlot<'a> {
 }
 
 impl RxSlot<'_> {
-    fn send(self, frame: Vec<u8>, entry: impl FnOnce(Queued) -> Outbound) {
+    fn send(self, frame: TxFrame, entry: impl FnOnce(Queued) -> Outbound) {
         self.permit.send(entry(Queued(frame, self.bytes)));
     }
 }
@@ -4335,7 +4369,8 @@ enum TxPermit<'a> {
 }
 
 impl TxPermit<'_> {
-    fn send(self, buf: Vec<u8>) {
+    fn send(self, buf: impl Into<TxFrame>) {
+        let buf = buf.into();
         match self {
             Self::Writer(slot) => slot.send(buf, Outbound::Frame),
             Self::Hosted(host, bytes) => host.push(Queued(buf, bytes)),
@@ -4372,7 +4407,11 @@ impl ChannelTx {
     /// Emit a per-channel frame, charging its length to the channel's
     /// `statTx` first so the report stays exact even if the send races
     /// a writer-task shutdown.
-    async fn send(&self, buf: Vec<u8>) -> Result<(), tokio::sync::mpsc::error::SendError<Vec<u8>>> {
+    async fn send(
+        &self,
+        buf: impl Into<TxFrame>,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<TxFrame>> {
+        let buf = buf.into();
         self.stat.add_tx(buf.len());
         self.tx.send(buf).await
     }
@@ -4416,7 +4455,8 @@ struct ChannelTxPermit<'a> {
 }
 
 impl ChannelTxPermit<'_> {
-    fn send(self, buf: Vec<u8>) {
+    fn send(self, buf: impl Into<TxFrame>) {
+        let buf = buf.into();
         self.stat.add_tx(buf.len());
         self.permit.send(buf);
     }
@@ -4784,7 +4824,7 @@ pub(super) async fn handle_connection_io(
                 match batch.write_to(&mut writer_raw, send_tmo).await {
                     Ok(Ok(())) => {
                         // bytes_out counter for PvaServer::report().
-                        peer_entry_writer.touch_tx(batch.bytes.len());
+                        peer_entry_writer.touch_tx(batch.len());
                     }
                     Ok(Err(e)) => {
                         debug!(peer = ?writer_peer, error = %e, "writer task: TCP write failed, dropping connection");
@@ -7505,7 +7545,7 @@ async fn handle_op(
                         .await;
                     return;
                 }
-                let mut payload = Vec::new();
+                let mut payload = FrameBuf::new();
                 payload.put_u32(ioid, order);
                 payload.put_u8(subcmd);
                 Status::ok().write_into(order, &mut payload);
@@ -7522,11 +7562,7 @@ async fn handle_op(
                     order,
                     &mut payload,
                 );
-                let h =
-                    PvaHeader::application(true, order, Command::Get.code(), payload.len() as u32);
-                let mut buf = Vec::new();
-                h.write_into(&mut buf);
-                buf.extend_from_slice(&payload);
+                let buf = payload.seal(true, order, Command::Get.code());
                 // Successful GET data reply: a last_request op is cleaned up by
                 // the completion owner (pvxs serverget.cpp:112-114). Every
                 // error path above returned before reaching here.
@@ -7630,7 +7666,7 @@ async fn handle_op(
                             return;
                         }
                     };
-                    let mut payload = Vec::new();
+                    let mut payload = FrameBuf::new();
                     payload.put_u32(ioid, order);
                     payload.put_u8(subcmd);
                     Status::ok().write_into(order, &mut payload);
@@ -7644,15 +7680,7 @@ async fn handle_op(
                         order,
                         &mut payload,
                     );
-                    let h = PvaHeader::application(
-                        true,
-                        order,
-                        Command::Put.code(),
-                        payload.len() as u32,
-                    );
-                    let mut buf = Vec::new();
-                    h.write_into(&mut buf);
-                    buf.extend_from_slice(&payload);
+                    let buf = payload.seal(true, order, Command::Put.code());
                     // Successful PUT/Get readback reply (subcmd & 0x40): a
                     // last_request op is cleaned up by the completion owner;
                     // every error path above returned before reaching here.
@@ -8051,7 +8079,7 @@ async fn handle_op(
                 .and_then(|r| r);
                 flush_remote_log(&op_log, ioid, order, &tx_clone).await;
 
-                let mut payload = Vec::new();
+                let mut payload = FrameBuf::new();
                 payload.put_u32(ioid, order);
                 // pvxs `serverget.cpp:83` echoes the request subcmd.
                 payload.put_u8(subcmd);
@@ -8087,11 +8115,7 @@ async fn handle_op(
                         false
                     }
                 };
-                let h =
-                    PvaHeader::application(true, order, Command::Rpc.code(), payload.len() as u32);
-                let mut buf = Vec::new();
-                h.write_into(&mut buf);
-                buf.extend_from_slice(&payload);
+                let buf = payload.seal(true, order, Command::Rpc.code());
                 exec_fin_guard.reply(&tx_clone, buf, replied_ok).await;
             });
             finish_exec_data_task(&mut ch, ioid, subcmd, abort);
@@ -8601,7 +8625,7 @@ fn coalesce_raw_monitor_event(
 /// an error rather than being silently dropped.
 enum RawMonitorFrame {
     /// Forward this frame to the downstream subscriber.
-    Forward(Vec<u8>),
+    Forward(TxFrame),
     /// The raw body could not be re-encoded (malformed/truncated under
     /// the upstream byte order). Emit `frame` (a terminal MONITOR error)
     /// and end the stream; `reason` is for server-side logging.
@@ -8631,7 +8655,7 @@ fn raw_monitor_frame(
 ) -> RawMonitorFrame {
     if ev.byte_order != downstream_order {
         match reencode_raw_monitor(ioid, intro, ev, downstream_order) {
-            Ok(p) => RawMonitorFrame::Forward(p),
+            Ok(p) => RawMonitorFrame::Forward(p.into()),
             Err(reason) => RawMonitorFrame::Terminate {
                 frame: build_monitor_error(
                     ioid,
@@ -8687,7 +8711,7 @@ fn reencode_raw_monitor(
     let overrun = BitSet::decode(&mut cur, ev.byte_order)
         .map_err(|e| format!("decode overrun bitset: {e}"))?;
 
-    let mut payload = Vec::new();
+    let mut payload = FrameBuf::new();
     payload.put_u32(ioid, downstream_order);
     payload.put_u8(0x00);
     changed.write_into(downstream_order, &mut payload);
@@ -8700,39 +8724,27 @@ fn reencode_raw_monitor(
         &mut payload,
     );
     overrun.write_into(downstream_order, &mut payload);
-
-    let h = PvaHeader::application(
-        true,
-        downstream_order,
-        Command::Monitor.code(),
-        payload.len() as u32,
-    );
-    let mut buf = Vec::with_capacity(8 + payload.len());
-    h.write_into(&mut buf);
-    buf.extend_from_slice(&payload);
-    Ok(buf)
+    Ok(payload.seal(true, downstream_order, Command::Monitor.code()))
 }
 
 /// Raw-frame variant: build a MONITOR data frame from a
-/// pre-encoded [`crate::server_native::RawMonitorEvent`]. The body
-/// (`changed | value | overrun`) is reused verbatim with a single
-/// `extend_from_slice` (memcpy); only the per-subscription PVA
-/// header + downstream IOID + subcmd are fresh.
+/// pre-encoded [`crate::server_native::RawMonitorEvent`]. Only the
+/// per-subscription PVA header + downstream IOID + subcmd are fresh; the
+/// body (`changed | value | overrun`) goes out as the event's own bytes.
 fn build_monitor_payload_raw(
     ioid: u32,
     ev: &crate::server_native::RawMonitorEvent,
     order: ByteOrder,
-) -> Vec<u8> {
-    let total = 4 /* ioid */ + 1 /* subcmd */ + ev.body_bytes.len();
-    let mut payload = Vec::with_capacity(total);
-    payload.put_u32(ioid, order);
-    payload.put_u8(0x00);
-    payload.extend_from_slice(&ev.body_bytes);
-    let h = PvaHeader::application(true, order, Command::Monitor.code(), payload.len() as u32);
-    let mut buf = Vec::with_capacity(8 + payload.len());
-    h.write_into(&mut buf);
-    buf.extend_from_slice(&payload);
-    buf
+) -> TxFrame {
+    let len = 4 /* ioid */ + 1 /* subcmd */ + ev.body_bytes.len();
+    let mut head = Vec::with_capacity(PvaHeader::SIZE + 5);
+    PvaHeader::application(true, order, Command::Monitor.code(), len as u32).write_into(&mut head);
+    head.put_u32(ioid, order);
+    head.put_u8(0x00);
+    TxFrame {
+        head,
+        body: ev.body_bytes.clone(),
+    }
 }
 
 /// Build a MONITOR FINISH frame (subcmd `0x10` + Status). Sent when the
@@ -8807,10 +8819,10 @@ impl TestRx {
 
     fn take(&self, item: Outbound) -> Vec<u8> {
         match item {
-            Outbound::Frame(Queued(frame, _)) => frame,
+            Outbound::Frame(Queued(frame, _)) => frame.into_vec(),
             Outbound::Hosting(Queued(frame, _), task) => {
                 let _ = self.adopt.send(task);
-                frame
+                frame.into_vec()
             }
         }
     }
@@ -20112,7 +20124,7 @@ mod tests {
             byte_order: order,
             type_changed: false,
         };
-        let frame_bytes = build_monitor_payload_raw(7, &ev, order);
+        let frame_bytes = build_monitor_payload_raw(7, &ev, order).into_vec();
         // Layout: [8-byte PVA header][4-byte ioid][1-byte subcmd][body].
         let prefix = 8 + 4 + 1;
         assert_eq!(
@@ -20227,6 +20239,7 @@ mod tests {
         // Same-endian → forward the malformed body verbatim.
         match raw_monitor_frame(7, &intro, &ev, ByteOrder::Little) {
             RawMonitorFrame::Forward(frame) => {
+                let frame = frame.into_vec();
                 let prefix = 8 + 4 + 1;
                 assert_eq!(
                     &frame[prefix..],
@@ -23958,6 +23971,63 @@ mod tx_byte_budget_tests {
         assert_eq!(budget.sem.available_permits(), 1024 - 1 - 10);
     }
 
+    /// A raw MONITOR forward of a 1 MiB body, queued between small frames,
+    /// reaches the socket byte-exact: header, downstream ioid and subcmd,
+    /// then the upstream body, written from the event's own allocation.
+    #[epics_macros_rs::epics_test]
+    async fn a_large_raw_forward_reaches_the_wire_whole() {
+        use tokio::io::AsyncReadExt;
+        let order = ByteOrder::Little;
+        let body: Vec<u8> = (0..1usize << 20).map(|i| (i % 251) as u8).collect();
+        let ev = crate::server_native::RawMonitorEvent {
+            body_bytes: bytes::Bytes::from(body.clone()),
+            byte_order: order,
+            type_changed: false,
+        };
+        let RawMonitorFrame::Forward(frame) = raw_monitor_frame(
+            9,
+            &FieldDesc::Scalar(crate::pvdata::ScalarType::Int),
+            &ev,
+            order,
+        ) else {
+            panic!("a same-endian event forwards");
+        };
+        let mut expect_raw = Vec::new();
+        PvaHeader::application(true, order, Command::Monitor.code(), body.len() as u32 + 5)
+            .write_into(&mut expect_raw);
+        expect_raw.put_u32(9, order);
+        expect_raw.put_u8(0x00);
+        expect_raw.extend_from_slice(&body);
+
+        let (tx, rx, _budget, subscribers) = SrvTx::channel(8, 4 << 20);
+        let mut queues = WriterQueues::new(rx, subscribers);
+        tx.send(vec![1u8; 20]).await.unwrap();
+        tx.send(frame).await.unwrap();
+        tx.send(vec![2u8; 30]).await.unwrap();
+        let mut expect = vec![1u8; 20];
+        expect.extend_from_slice(&expect_raw);
+        expect.extend_from_slice(&[2u8; 30]);
+
+        // The large frame fills the first write; the last frame takes a second.
+        let (mut sock, mut peer) = tokio::io::duplex(4096);
+        let mut got = vec![0u8; expect.len()];
+        let write = async {
+            for _ in 0..2 {
+                let mut batch = WriteBatch::default();
+                let first = queues.rx.try_recv().ok();
+                queues.fill(first, &mut batch).await;
+                batch
+                    .write_to(&mut sock, Duration::from_secs(10))
+                    .await
+                    .expect("in time")
+                    .expect("written");
+            }
+        };
+        let ((), read) = tokio::join!(write, peer.read_exact(&mut got));
+        read.expect("read");
+        assert!(got == expect, "the wire differs from the frames queued");
+    }
+
     /// Frames from `rx` and a hosted subscriber hold their bytes while the
     /// writer's `write_all` waits on a full socket, and return all of them
     /// once it completes. Revert-verify: returning them before the write, not
@@ -24386,7 +24456,7 @@ mod hosted_subscriber_tests {
         })
         .await;
         assert_eq!(
-            queues.subscribers.take_frame().map(|q| q.0),
+            queues.subscribers.take_frame().map(|q| q.0.into_vec()),
             Some(b"s".to_vec())
         );
     }
@@ -24422,7 +24492,7 @@ mod hosted_subscriber_tests {
         std::future::poll_fn(|cx| queues.subscribers.poll_drive(cx)).await;
         assert_eq!(queues.subscribers.live.len(), 1);
         assert_eq!(
-            queues.subscribers.take_frame().map(|q| q.0),
+            queues.subscribers.take_frame().map(|q| q.0.into_vec()),
             Some(b"s".to_vec())
         );
     }

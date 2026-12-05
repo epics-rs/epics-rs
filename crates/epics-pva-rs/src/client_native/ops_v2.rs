@@ -1307,7 +1307,7 @@ fn put_data_frame(
     value: &PvField,
     changed: &BitSet,
 ) -> Vec<u8> {
-    let mut payload = Vec::new();
+    let mut payload = crate::proto::FrameBuf::new();
     payload.put_u32(sid, order);
     payload.put_u32(ioid, order);
     payload.put_u8(0x00);
@@ -1316,11 +1316,7 @@ fn put_data_frame(
     // only the fields whose bit is set. Encode consistently so a desync
     // does not corrupt the server-side decode.
     encode_pv_field_with_bitset(value, intro, changed, 0, order, &mut payload);
-    let header = PvaHeader::application(false, order, Command::Put.code(), payload.len() as u32);
-    let mut frame = Vec::new();
-    header.write_into(&mut frame);
-    frame.extend_from_slice(&payload);
-    frame
+    payload.seal(false, order, Command::Put.code())
 }
 
 /// A PUT's completion reply. The outer error is a reply that faulted the

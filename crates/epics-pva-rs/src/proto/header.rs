@@ -88,6 +88,37 @@ pub struct PvaHeader {
     pub payload_length: u32,
 }
 
+/// An application frame encoded in one buffer: the payload is written after
+/// room left for the header, which [`Self::seal`] fills in once its length is
+/// known, so the payload is never copied behind a header written first.
+pub(crate) struct FrameBuf(Vec<u8>);
+
+impl FrameBuf {
+    pub(crate) fn new() -> Self {
+        Self(vec![0; PvaHeader::SIZE])
+    }
+
+    pub(crate) fn seal(mut self, server: bool, order: ByteOrder, command: u8) -> Vec<u8> {
+        let len = (self.0.len() - PvaHeader::SIZE) as u32;
+        let header = PvaHeader::application(server, order, command, len);
+        self.0[..PvaHeader::SIZE].copy_from_slice(&header.encode());
+        self.0
+    }
+}
+
+impl std::ops::Deref for FrameBuf {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for FrameBuf {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.0
+    }
+}
+
 impl PvaHeader {
     pub const SIZE: usize = 8;
 

@@ -55,6 +55,7 @@ use super::decode::{
 };
 use super::monitor_queue::{DeliveryFence, FencePoint};
 use crate::frame_rx::FrameRx;
+use crate::frame_tx::WireBatch;
 
 /// How often we send the heartbeat application CMD_ECHO.
 ///
@@ -768,16 +769,16 @@ impl ServerConn {
         let alive_writer = alive.clone();
         let bytes_tx_writer = bytes_tx.clone();
         reactor.spawn(async move {
-            let mut batch = Vec::with_capacity(8192);
+            let mut batch = WireBatch::default();
             loop {
                 tokio::select! {
                     biased;
                     _ = cancel_writer.cancelled() => break,
                     msg = writer_rx.recv() => match msg {
                         Some(bytes) => {
-                            batch.extend_from_slice(&bytes);
+                            batch.push(bytes, bytes::Bytes::new());
                             while let Ok(next) = writer_rx.try_recv() {
-                                batch.extend_from_slice(&next);
+                                batch.push(next, bytes::Bytes::new());
                             }
                             // `close` and each task's exit clear `alive` before
                             // they return, so a frame queued after that is
@@ -788,7 +789,7 @@ impl ServerConn {
                             let written = tokio::select! {
                                 biased;
                                 _ = cancel_writer.cancelled() => break,
-                                res = writer_owned.write_all(&batch) => res,
+                                res = batch.write_to(&mut writer_owned) => res,
                             };
                             if written.is_err() {
                                 break;

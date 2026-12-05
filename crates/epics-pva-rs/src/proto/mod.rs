@@ -30,6 +30,7 @@ pub mod string;
 pub use bitset::BitSet;
 pub use buffer::{ByteOrder, DecodeError, ReadExt, WriteExt};
 pub use command::{Command, ControlCommand, MessageType, QosFlags};
+pub(crate) use header::FrameBuf;
 pub use header::{HeaderFlags, MAGIC, PVA_VERSION, PvaHeader};
 pub use ip::{ip_from_bytes, ip_from_bytes_allow_unspec, ip_to_bytes};
 pub use selector::Selector;

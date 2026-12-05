@@ -2321,7 +2321,7 @@ impl PvaClient {
             };
             results[idx] = match reply {
                 Ok(Ok(d)) => {
-                    *channel.cached_get.lock() = Some(warm);
+                    channel.cached_get.lock().keep(warm);
                     Ok(d.value)
                 }
                 // Refused, or its op went with its channel or circuit (a

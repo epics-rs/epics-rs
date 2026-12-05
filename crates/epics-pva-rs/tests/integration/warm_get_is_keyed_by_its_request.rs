@@ -1,11 +1,12 @@
 //! A GET re-execs a kept op only when the op was opened with the GET's own
-//! INIT pvRequest, whatever that request is.
+//! INIT pvRequest, whatever that request is, and a channel keeps one op per
+//! request, up to four.
 //!
 //! The scripted server answers every exec with the number of the op it ran
 //! on, counting from 1 in INIT order, so the value a GET returns names the
 //! op that served it.
 
-// RTEMS-EXEC-MODEL-ALLOW(1): checked - this runs under
+// RTEMS-EXEC-MODEL-ALLOW(3): checked - these run under
 // EPICS_RS_BUILD_EXEC_BACKEND=thread, as on tokio.
 #![cfg(test)]
 #![cfg(feature = "client")]
@@ -166,53 +167,104 @@ async fn get_with(client: &PvaClient, text: &str) -> usize {
     op_of(&read.value)
 }
 
-#[tokio::test]
-async fn a_get_re_execs_only_an_op_opened_with_its_own_request() {
-    let (client, ops) = server().await;
-    let run = async {
-        let a = "field(value)";
-        let b = "field(value,alarm)";
-        assert_eq!(
-            [
-                get_with(&client, a).await,
-                get_with(&client, a).await,
-                get_with(&client, a).await,
-            ],
-            [1, 1, 1],
-            "the same request should re-exec the op it opened"
-        );
-        assert_eq!(
-            get_with(&client, b).await,
-            2,
-            "another request ran on an op opened with the first one"
-        );
-        assert_eq!(
-            get_with(&client, a).await,
-            3,
-            "the first request ran on the op opened with the second"
-        );
-        let mut many = client.pvget_many(&[NAME]).await;
-        let many = op_of(&many.remove(0).expect("pvget_many"));
-        assert_eq!(many, 4, "pvget_many ran on an op opened with a request");
-        let one = op_of(&client.pvget(NAME).await.expect("pvget"));
-        assert_eq!(
-            one, 4,
-            "pvget did not re-exec the default op pvget_many kept"
-        );
-    };
+async fn pvget(client: &PvaClient) -> usize {
+    op_of(&client.pvget(NAME).await.expect("pvget"))
+}
+
+async fn within_budget<T>(what: &str, run: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(FACT_BUDGET, run)
         .await
-        .expect("the GETs did not finish");
+        .unwrap_or_else(|_| panic!("{what} did not finish"))
+}
 
-    let ops = ops.lock();
-    let r = &ops.requests;
-    assert!(
-        r[0] != r[1] && r[0] == r[2] && r[3] != r[0] && r[3] != r[1],
-        "the ops' INIT requests: {r:?}"
-    );
+/// Default and field GETs alternating on one channel each re-exec their own
+/// op after their first GET: neither evicts the other.
+#[tokio::test]
+async fn alternating_default_and_field_gets_each_re_exec_their_own_op() {
+    let (client, ops) = server().await;
+    let field = "field(value)";
+    let got = within_budget("the GETs", async {
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            got.push(pvget(&client).await);
+            got.push(get_with(&client, field).await);
+        }
+        let mut many = client.pvget_many(&[NAME]).await;
+        got.push(op_of(&many.remove(0).expect("pvget_many")));
+        got
+    })
+    .await;
     assert_eq!(
-        ops.destroyed,
-        [1, 2, 3],
-        "each replaced op should be destroyed before the next opens"
+        got,
+        [1, 2, 1, 2, 1, 2, 1],
+        "each request should re-exec the op it opened, pvget_many the default one"
     );
+    let ops = ops.lock();
+    assert_eq!(ops.requests.len(), 2, "INITs: {:?}", ops.requests);
+    assert_ne!(ops.requests[0], ops.requests[1]);
+    assert!(ops.destroyed.is_empty(), "destroyed: {:?}", ops.destroyed);
+}
+
+/// Past four requests the least recently used op is destroyed, and its
+/// request runs cold on a new one.
+#[tokio::test]
+async fn past_the_bound_the_least_recently_used_op_is_destroyed() {
+    let (client, ops) = server().await;
+    let requests = [
+        "field(value)",
+        "field(alarm)",
+        "field(timeStamp)",
+        "field(value,alarm)",
+        "field(value,timeStamp)",
+    ];
+    let got = within_budget("the GETs", async {
+        let mut got = Vec::new();
+        for r in requests {
+            got.push(get_with(&client, r).await);
+        }
+        got.push(get_with(&client, requests[1]).await);
+        got.push(get_with(&client, requests[0]).await);
+        // An op is evicted after the GET that displaced it; one more GET on
+        // the circuit lands behind the DESTROY.
+        got.push(get_with(&client, requests[0]).await);
+        got
+    })
+    .await;
+    assert_eq!(got, [1, 2, 3, 4, 5, 2, 6, 6]);
+    assert_eq!(
+        ops.lock().destroyed,
+        [1, 3],
+        "the fifth op should evict the first, and the sixth the least recently used"
+    );
+}
+
+/// A GET whose request's op another GET has taken runs cold on its own op;
+/// one of the two stays kept, the other is destroyed.
+#[tokio::test]
+async fn a_concurrent_get_with_the_same_request_runs_cold() {
+    let (client, ops) = server().await;
+    let field = "field(value)";
+    within_budget("the first GET", get_with(&client, field)).await;
+    let (a, b) = within_budget("the concurrent GETs", async {
+        tokio::join!(get_with(&client, field), get_with(&client, field))
+    })
+    .await;
+    let mut both = [a, b];
+    both.sort_unstable();
+    assert_eq!(
+        both,
+        [1, 2],
+        "one GET re-execs the kept op, the other opens one"
+    );
+    // The op not kept is destroyed after both GETs; the next GET on the
+    // circuit lands behind its DESTROY.
+    let last = within_budget("the last GET", get_with(&client, field)).await;
+    let ops = ops.lock();
+    assert_eq!(ops.destroyed.len(), 1, "destroyed: {:?}", ops.destroyed);
+    assert_eq!(
+        last,
+        3 - ops.destroyed[0],
+        "the next GET should re-exec the op that stayed"
+    );
+    assert_eq!(ops.requests.len(), 2);
 }

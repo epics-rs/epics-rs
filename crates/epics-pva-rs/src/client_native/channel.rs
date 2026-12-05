@@ -144,13 +144,12 @@ pub struct Channel {
     /// `SearchReason::Reconnect` and waits for the next ring tick, as pvxs
     /// `Channel::disconnect` puts the channel back in the current bucket.
     searched_before: std::sync::atomic::AtomicBool,
-    /// Warm-GET fast path: cache the (sid, ioid, intro, pvRequest) of the
-    /// last successfully completed GET so a later GET on the same channel
-    /// with the same INIT pvRequest can skip INIT and reuse the server-side
-    /// binding. Lazily invalidated when `ensure_active` returns a different
-    /// (server, sid) — no need to hook the state transition path. See
-    /// `op_get_inner`.
-    pub(crate) cached_get: parking_lot::Mutex<Option<CachedGet>>,
+    /// Warm-GET fast path: the ops of successfully completed GETs, one per
+    /// INIT pvRequest, so a later GET on the same channel with the same
+    /// request can skip INIT and reuse the server-side binding. Lazily
+    /// invalidated when `ensure_active` returns a different (server, sid) —
+    /// no need to hook the state transition path. See `op_get_inner`.
+    pub(crate) cached_get: parking_lot::Mutex<WarmGets>,
     /// This channel's report counters (pvxs `Channel::statTx` / `statRx`,
     /// clientimpl.h:213): every request sent and reply received for it,
     /// across every circuit it has been on.
@@ -168,6 +167,37 @@ pub(crate) struct CachedGet {
     /// The INIT pvRequest the op was opened with, as encoded on the wire:
     /// only a GET sending the same bytes may re-exec it.
     pub(crate) request: Box<[u8]>,
+}
+
+/// A channel's kept GET ops, at most [`WarmGets::BOUND`], least recently
+/// kept first. A GET takes its request's op out for as long as it runs, so a
+/// concurrent GET with the same request finds none and runs cold; whichever
+/// of the two is kept last stays, and the other is dropped.
+#[derive(Default)]
+pub(crate) struct WarmGets(Vec<CachedGet>);
+
+impl WarmGets {
+    /// Each kept op holds a server op and a router slot, so the bound caps
+    /// what one channel pins upstream however many requests its callers
+    /// send. Past it a request runs cold, as every GET did before the cache.
+    const BOUND: usize = 4;
+
+    /// The op opened with `request`, out of the cache.
+    pub(crate) fn take(&mut self, request: &[u8]) -> Option<CachedGet> {
+        let at = self.0.iter().position(|c| *c.request == *request)?;
+        Some(self.0.remove(at))
+    }
+
+    /// Keep `op` as the most recently used. Dropped, which ends them: an op
+    /// kept for the same request, and past the bound the least recently
+    /// kept, which is where an op of a lost binding ends up.
+    pub(crate) fn keep(&mut self, op: CachedGet) {
+        self.0.retain(|c| *c.request != *op.request);
+        if self.0.len() == Self::BOUND {
+            self.0.remove(0);
+        }
+        self.0.push(op);
+    }
 }
 
 /// A cached op that is not put back is abandoned however it left the
@@ -673,7 +703,7 @@ impl Channel {
             server_destroyed_notify: Arc::new(Notify::new()),
             last_close_registration: parking_lot::Mutex::new(None),
             searched_before: std::sync::atomic::AtomicBool::new(false),
-            cached_get: parking_lot::Mutex::new(None),
+            cached_get: parking_lot::Mutex::new(WarmGets::default()),
             stats: ChanStat::new(&pv_name),
             pv_name,
         }
@@ -709,7 +739,7 @@ impl Channel {
             server_destroyed_notify: Arc::new(Notify::new()),
             last_close_registration: parking_lot::Mutex::new(None),
             searched_before: std::sync::atomic::AtomicBool::new(false),
-            cached_get: parking_lot::Mutex::new(None),
+            cached_get: parking_lot::Mutex::new(WarmGets::default()),
             stats: ChanStat::new(&pv_name),
             pv_name,
         }

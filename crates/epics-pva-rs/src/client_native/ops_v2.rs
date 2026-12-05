@@ -645,7 +645,7 @@ async fn op_get_attempt(
         if let Some(d) = try_warm_get(&server, &codec, &warm, op_timeout).await? {
             let read = marked_read(&warm.intro, d);
             // Re-cache so the next call also takes the fast path.
-            *channel.cached_get.lock() = Some(warm);
+            channel.cached_get.lock().keep(warm);
             return Ok(read);
         }
         // Refused (the server forgot the ioid): run cold; the next cold
@@ -730,7 +730,7 @@ impl<'a> OneShotOp for OneShotGet<'a> {
         if !server.make_ioid_reusable(ioid) {
             return false;
         }
-        *channel.cached_get.lock() = Some(super::channel::CachedGet {
+        channel.cached_get.lock().keep(super::channel::CachedGet {
             server: Arc::downgrade(server),
             sid,
             ioid,
@@ -741,18 +741,12 @@ impl<'a> OneShotOp for OneShotGet<'a> {
     }
 }
 
-/// Take the channel's cached GET op if it was opened with `pv_request`.
-/// One that was not is dropped, which ends its op: the GET about to run
-/// cold caches its own in its place.
+/// Take the channel's cached GET op opened with `pv_request`, if any.
 pub(super) fn take_cached_get(
     channel: &Channel,
     pv_request: &[u8],
 ) -> Option<super::channel::CachedGet> {
-    channel
-        .cached_get
-        .lock()
-        .take()
-        .filter(|cached| *cached.request == *pv_request)
+    channel.cached_get.lock().take(pv_request)
 }
 
 /// [`take_cached_get`], if the op is still bound to the same (server, sid).
@@ -8902,8 +8896,8 @@ mod tests {
     /// A GET that ends in a DESTROY counts the DESTROY in its channel's
     /// transmit bytes, as pvxs's `GPROp` does (clientget.cpp:339). A GET that
     /// succeeds keeps its op for the next GET with its request and sends
-    /// none; a kept op another request replaces is cancelled, which pvxs
-    /// leaves uncounted (`_cancel`, clientget.cpp:198-204).
+    /// none; a kept op the cache drops is cancelled, which pvxs leaves
+    /// uncounted (`_cancel`, clientget.cpp:198-204).
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_destroyed_get_counts_its_destroy_in_the_channel_tx() {

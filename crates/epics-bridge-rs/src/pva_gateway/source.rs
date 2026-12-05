@@ -37,7 +37,7 @@ use epics_pva_rs::pvdata::{FieldDesc, PvField, RpcReply};
 use epics_pva_rs::server::native_source::AcfCell;
 use epics_pva_rs::server_native::source::{
     AccessChecked, ChannelContext, ChannelInvalidator, ChannelSource, MonitorStream, OpError,
-    SourceRead,
+    PutSink, SourceRead,
 };
 
 use super::channel_cache::{ChannelCache, Delivery};
@@ -433,6 +433,35 @@ impl SourcePolicy {
         self.pvlist.store(pvlist);
         self.gate.bump_acl_version();
     }
+
+    /// The upstream name `name` forwards to, or `None` when the pvlist
+    /// refuses it to `peer`. Paths that carry no peer match host-less, so
+    /// only global `DENY` rules apply there.
+    fn upstream_of<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
+        let pvlist = self.pvlist.load();
+        let Some(list) = pvlist.as_deref() else {
+            return upstream_name(name).map(Cow::Borrowed);
+        };
+        let m = match peer.map(PolicyHost::from_peer) {
+            Some(host) => list.match_name_for_host(name, &host),
+            None => list.match_name(name),
+        }?;
+        upstream_name(&m.resolved_name).map(|n| Cow::Owned(n.to_owned()))
+    }
+
+    fn upstream_of_op<'a>(
+        &self,
+        name: &'a [u8],
+        peer: Option<SocketAddr>,
+    ) -> Result<Cow<'a, str>, OpError> {
+        upstream_name_op(name)?;
+        self.upstream_of(name, peer).ok_or_else(|| {
+            OpError::denied(format!(
+                "PV '{}' is not served by this gateway",
+                String::from_utf8_lossy(name)
+            ))
+        })
+    }
 }
 
 impl GatewayChannelSource {
@@ -476,19 +505,9 @@ impl GatewayChannelSource {
         self.policy.set_pvlist(pvlist);
     }
 
-    /// The upstream name `name` forwards to, or `None` when the pvlist
-    /// refuses it to `peer`. Paths that carry no peer match host-less, so
-    /// only global `DENY` rules apply there.
+    /// [`SourcePolicy::upstream_of`].
     fn upstream_of<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
-        let pvlist = self.policy.pvlist.load();
-        let Some(list) = pvlist.as_deref() else {
-            return upstream_name(name).map(Cow::Borrowed);
-        };
-        let m = match peer.map(PolicyHost::from_peer) {
-            Some(host) => list.match_name_for_host(name, &host),
-            None => list.match_name(name),
-        }?;
-        upstream_name(&m.resolved_name).map(|n| Cow::Owned(n.to_owned()))
+        self.policy.upstream_of(name, peer)
     }
 
     /// [`Self::upstream_of`] once the ACF's `INP*` inputs hold their first
@@ -505,13 +524,7 @@ impl GatewayChannelSource {
         name: &'a [u8],
         peer: Option<SocketAddr>,
     ) -> Result<Cow<'a, str>, OpError> {
-        upstream_name_op(name)?;
-        self.upstream_of(name, peer).ok_or_else(|| {
-            OpError::denied(format!(
-                "PV '{}' is not served by this gateway",
-                String::from_utf8_lossy(name)
-            ))
-        })
+        self.policy.upstream_of_op(name, peer)
     }
 
     /// Install (or hot-swap) the gateway-side ACF policy. `None` disables
@@ -905,7 +918,12 @@ fn monitor_updates_to_values(
 /// `<local time> <method>/<account>@<peer> <dsname> as <usname>`, then
 /// ` -> <value>` when the PUT carries a non-compound `value`, shown as pvxs
 /// `Value::format().arrayLimit(10)` does.
-fn audit_line(dsname: &[u8], usname: &str, value: &PvField, ctx: &ChannelContext) -> String {
+fn audit_line(
+    dsname: &[u8],
+    usname: &str,
+    value: Option<&PvField>,
+    ctx: &ChannelContext,
+) -> String {
     let mut line = format!(
         "{} {}/{}@{} {} as {}",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.9f"),
@@ -915,7 +933,7 @@ fn audit_line(dsname: &[u8], usname: &str, value: &PvField, ctx: &ChannelContext
         String::from_utf8_lossy(dsname),
         usname,
     );
-    if let PvField::Structure(s) = value
+    if let Some(PvField::Structure(s)) = value
         && let Some(
             v @ (PvField::Scalar(_) | PvField::ScalarArray(_) | PvField::ScalarArrayTyped(_)),
         ) = s.get_field("value")
@@ -924,6 +942,106 @@ fn audit_line(dsname: &[u8], usname: &str, value: &PvField, ctx: &ChannelContext
         line.push_str(epics_pva_rs::pvdata::render_value_limited(v, 10).trim_end_matches('\n'));
     }
     line
+}
+
+/// The upstream PUT op one downstream PUT op forwards to, from the
+/// downstream INIT until the server drops the sink, as pva2pva's
+/// `GWChannel::createChannelPut` hands the downstream op the upstream's
+/// (`p2pApp/channel.cpp:117-127`). Each put sends exactly the leaves the
+/// downstream marked, after the checks `put_value_checked` makes. A session
+/// an upstream disconnect spent, or one for a name the pvlist no longer
+/// routes to, is replaced on the next put.
+struct GatewayPutSink {
+    client: Arc<PvaClient>,
+    policy: Arc<SourcePolicy>,
+    pv_request: Option<PvField>,
+    desc: Arc<FieldDesc>,
+    /// The upstream name the session was opened for, and the session.
+    session: Option<(String, epics_pva_rs::client_native::ops_v2::PutSession)>,
+    putlog: Option<Arc<PutLog>>,
+}
+
+impl GatewayPutSink {
+    /// The downstream's changed bits are numbered against `desc`, so they
+    /// are forwarded only to an upstream op of the same type.
+    async fn open(
+        client: &PvaClient,
+        name: &str,
+        pv_request: Option<&PvField>,
+        desc: &FieldDesc,
+    ) -> Result<epics_pva_rs::client_native::ops_v2::PutSession, OpError> {
+        let session = client
+            .pvput_open(name, pv_request)
+            .await
+            .map_err(upstream_op_error)?;
+        if **session.introspection() != *desc {
+            return Err(OpError::failed(format!(
+                "upstream PUT type of '{name}' differs from the channel's"
+            )));
+        }
+        Ok(session)
+    }
+}
+
+impl PutSink for GatewayPutSink {
+    fn put<'a>(
+        &'a mut self,
+        checked: AccessChecked,
+        changed: epics_pva_rs::proto::BitSet,
+        delta: &'a PvField,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>> {
+        Box::pin(async move {
+            if !checked.allows_write() {
+                tracing::debug!(
+                    pv = %checked.pv_name(),
+                    account = %ctx.creds.account,
+                    method = %ctx.creds.method,
+                    "pva-gateway: PUT denied by gateway ACF"
+                );
+                return Err(super::error::put_denied());
+            }
+            let name = self
+                .policy
+                .upstream_of_op(checked.pv_name().as_bytes(), Some(ctx.peer))?;
+            if let Some(putlog) = self.putlog.as_ref().filter(|_| checked.rule_was_trap()) {
+                let value_marked = self
+                    .desc
+                    .bit_for_path("value")
+                    .is_some_and(|bit| changed.get(bit) || changed.get(0));
+                let line = audit_line(
+                    checked.pv_name(),
+                    &name,
+                    value_marked.then_some(delta),
+                    &ctx,
+                );
+                if let Err(e) = putlog.write_record(line.as_bytes()).await {
+                    tracing::warn!(path = %putlog.path().display(), error = %e, "pva-gateway: put log write failed");
+                }
+            }
+            if self
+                .session
+                .as_ref()
+                .is_some_and(|(open, _)| *open != *name)
+            {
+                self.session = None;
+            }
+            let (_, session) = match &mut self.session {
+                Some(open) => open,
+                slot @ None => {
+                    let session =
+                        Self::open(&self.client, &name, self.pv_request.as_ref(), &self.desc)
+                            .await?;
+                    slot.insert((name.into_owned(), session))
+                }
+            };
+            let result = session.put(delta, &changed).await;
+            if matches!(result, Err(epics_pva_rs::error::PvaError::Disconnected)) {
+                self.session = None;
+            }
+            result.map_err(upstream_op_error)
+        })
+    }
 }
 
 fn upstream_name(name: &[u8]) -> Option<&str> {
@@ -1155,7 +1273,7 @@ impl ChannelSource for GatewayChannelSource {
         let name = self.upstream_of_op(checked.pv_name(), Some(ctx.peer))?;
         if let Some(putlog) = self.putlog.as_ref().filter(|_| checked.rule_was_trap())
             && let Err(e) = putlog
-                .write_record(audit_line(checked.pv_name(), &name, &value, &ctx).as_bytes())
+                .write_record(audit_line(checked.pv_name(), &name, Some(&value), &ctx).as_bytes())
                 .await
         {
             tracing::warn!(path = %putlog.path().display(), error = %e, "pva-gateway: put log write failed");
@@ -1252,6 +1370,30 @@ impl ChannelSource for GatewayChannelSource {
             Ok(Err(e)) => Err(upstream_op_error(e)),
             Err(_) => Err(OpError::failed(format!("upstream rpc timeout for {name}"))),
         }
+    }
+
+    /// One upstream PUT op per downstream PUT op, under the downstream
+    /// peer's identity like `put_value_checked`; every put on it is gated
+    /// by the gateway ACF in [`GatewayPutSink::put`].
+    async fn open_put(
+        &self,
+        checked: AccessChecked,
+        desc: Arc<FieldDesc>,
+        ctx: ChannelContext,
+    ) -> Result<Option<Box<dyn PutSink>>, OpError> {
+        let name = self
+            .upstream_of_op(checked.pv_name(), Some(ctx.peer))?
+            .into_owned();
+        let client = self.upstream_client_for(&ctx);
+        let session = GatewayPutSink::open(&client, &name, ctx.pv_request.as_ref(), &desc).await?;
+        Ok(Some(Box::new(GatewayPutSink {
+            client,
+            policy: Arc::clone(&self.policy),
+            pv_request: ctx.pv_request,
+            desc,
+            session: Some((name, session)),
+            putlog: self.putlog.clone(),
+        })))
     }
 
     /// Credential-aware RPC. RPC is treated as WRITE-class for ACF: a

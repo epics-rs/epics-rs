@@ -35,7 +35,8 @@ use epics_base_rs::types::RecordName;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, RpcReply};
 use epics_pva_rs::server_native::ChannelContext;
 use epics_pva_rs::server_native::source::{
-    ChannelSource, MonitorStream, OpError, OpErrorKind, RawMonitorEvent, SourceRead, WatermarkEvent,
+    ChannelSource, MonitorStream, OpError, OpErrorKind, PutSink, RawMonitorEvent, SourceRead,
+    WatermarkEvent,
 };
 // Follows `layer_access_control`, its only user.
 #[cfg(any(tokio_backend, test))]
@@ -525,7 +526,34 @@ impl AclLayer {
 
 pub struct Acl<S> {
     inner: Arc<S>,
-    config: AclConfig,
+    config: Arc<AclConfig>,
+}
+
+fn acl_denied(name: &RecordName) -> OpError {
+    OpError::denied(format!("ACL: PV '{name}' denied"))
+}
+
+/// The inner source's PUT sink behind an [`Acl`]: every put passes the
+/// allowlist before it reaches the inner sink.
+struct AclPutSink {
+    inner: Box<dyn PutSink>,
+    config: Arc<AclConfig>,
+}
+
+impl PutSink for AclPutSink {
+    fn put<'a>(
+        &'a mut self,
+        checked: epics_pva_rs::server_native::source::AccessChecked,
+        changed: epics_pva_rs::proto::BitSet,
+        delta: &'a PvField,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>> {
+        if !self.config.allowed(checked.pv_name().as_bytes()) {
+            let denied = acl_denied(checked.pv_name());
+            return Box::pin(async move { Err(denied) });
+        }
+        self.inner.put(checked, changed, delta, ctx)
+    }
 }
 
 impl<S: ChannelSource> Layer<S> for AclLayer {
@@ -533,7 +561,7 @@ impl<S: ChannelSource> Layer<S> for AclLayer {
     fn layer(self, inner: S) -> Acl<S> {
         Acl {
             inner: Arc::new(inner),
-            config: self.config,
+            config: Arc::new(self.config),
         }
     }
 }
@@ -665,6 +693,23 @@ impl<S: ChannelSource> ChannelSource for Acl<S> {
         self.inner
             .put_delta_checked(checked, desc, changed, delta, ctx)
             .await
+    }
+    async fn open_put(
+        &self,
+        checked: epics_pva_rs::server_native::source::AccessChecked,
+        desc: std::sync::Arc<FieldDesc>,
+        ctx: ChannelContext,
+    ) -> Result<Option<Box<dyn PutSink>>, OpError> {
+        if !self.config.allowed(checked.pv_name().as_bytes()) {
+            return Err(acl_denied(checked.pv_name()));
+        }
+        let sink = self.inner.open_put(checked, desc, ctx).await?;
+        Ok(sink.map(|inner| {
+            Box::new(AclPutSink {
+                inner,
+                config: self.config.clone(),
+            }) as Box<dyn PutSink>
+        }))
     }
     async fn is_writable(&self, name: &[u8]) -> bool {
         self.config.allowed(name) && self.inner.is_writable(name).await
@@ -1172,6 +1217,34 @@ pub struct Audited<S, A> {
     audit_rpc: bool,
 }
 
+/// The inner source's PUT sink behind an [`Audited`]: every put records the
+/// row `put_delta_checked` records.
+struct AuditedPutSink<A> {
+    inner: Box<dyn PutSink>,
+    audit: Arc<A>,
+}
+
+impl<A: AuditSink> PutSink for AuditedPutSink<A> {
+    fn put<'a>(
+        &'a mut self,
+        checked: epics_pva_rs::server_native::source::AccessChecked,
+        changed: epics_pva_rs::proto::BitSet,
+        delta: &'a PvField,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>> {
+        let pv = checked.pv_name().to_string();
+        let user = ctx.creds.account.clone();
+        let host = ctx.creds.host.clone();
+        let put = self.inner.put(checked, changed, delta, ctx);
+        let audit = &self.audit;
+        Box::pin(async move {
+            let result = put.await;
+            audit.record(make_audit_event(&pv, &user, &host, &result));
+            result
+        })
+    }
+}
+
 impl<S: ChannelSource, A: AuditSink> Layer<S> for AuditLayer<A> {
     type Wrapped = Audited<S, A>;
     fn layer(self, inner: S) -> Audited<S, A> {
@@ -1280,6 +1353,20 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         self.sink
             .record(make_audit_event(&pv, &user, &host, &result));
         result
+    }
+    async fn open_put(
+        &self,
+        checked: epics_pva_rs::server_native::source::AccessChecked,
+        desc: std::sync::Arc<FieldDesc>,
+        ctx: ChannelContext,
+    ) -> Result<Option<Box<dyn PutSink>>, OpError> {
+        let sink = self.inner.open_put(checked, desc, ctx).await?;
+        Ok(sink.map(|inner| {
+            Box::new(AuditedPutSink {
+                inner,
+                audit: self.sink.clone(),
+            }) as Box<dyn PutSink>
+        }))
     }
     async fn get_value_checked(
         &self,

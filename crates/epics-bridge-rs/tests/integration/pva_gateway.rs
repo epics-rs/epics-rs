@@ -767,6 +767,206 @@ async fn reads_use_the_gateway_identity_and_puts_the_peer_account() {
     h.abort();
 }
 
+/// `{value: double, tag: string}`, so a PUT can change a leaf other than
+/// `value`.
+fn tagged_desc() -> FieldDesc {
+    FieldDesc::Structure {
+        struct_id: "test:tagged/1.0".into(),
+        fields: vec![
+            ("value".into(), FieldDesc::Scalar(ScalarType::Double)),
+            ("tag".into(), FieldDesc::Scalar(ScalarType::String)),
+        ]
+        .into(),
+    }
+}
+
+fn tagged(value: f64, tag: &str) -> PvField {
+    let mut s = PvStructure::new("test:tagged/1.0");
+    s.set("value", PvField::Scalar(ScalarValue::Double(value)));
+    s.set("tag", PvField::Scalar(ScalarValue::String(tag.into())));
+    PvField::Structure(s)
+}
+
+fn tag_of(field: &PvField) -> Option<String> {
+    match field {
+        PvField::Structure(s) => match s.get_field("tag")? {
+            PvField::Scalar(ScalarValue::String(t)) => Some(t.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The changed bitset marking only `leaf` of [`tagged_desc`].
+fn marks(leaf: &str) -> epics_pva_rs::proto::BitSet {
+    let mut changed = epics_pva_rs::proto::BitSet::new();
+    changed.set(
+        tagged_desc()
+            .bit_for_path(leaf)
+            .expect("leaf of tagged_desc"),
+    );
+    changed
+}
+
+/// A writable `tagged_desc` upstream behind a gateway with `acf`.
+async fn tagged_gateway(
+    pv_name: &str,
+    acf: Option<&str>,
+    audit: Option<Arc<dyn epics_bridge_rs::pva_gateway::AuditSink>>,
+) -> (
+    PvaServer,
+    SharedPV,
+    PvaGateway,
+    SocketAddr,
+    Option<tempfile::TempDir>,
+) {
+    let pv = SharedPV::build_mailbox();
+    pv.open(tagged_desc(), tagged(1.0, "a")).unwrap();
+    let source = SharedSource::new();
+    source.add(pv_name, pv.clone());
+    let us = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).expect("upstream");
+    let upstream = Arc::new(
+        PvaClient::builder()
+            .server_addr(us.tcp_addr())
+            .user("gateway")
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let mut cfg = gateway_cfg(upstream);
+    cfg.audit = audit;
+    let dir = match acf {
+        Some(acf) => {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("gw.acf");
+            std::fs::write(&path, acf).unwrap();
+            cfg.policy = epics_bridge_rs::pva_gateway::GatewayPolicy::load(
+                epics_bridge_rs::pva_gateway::PolicyFiles {
+                    access: Some(path),
+                    pvlist: None,
+                },
+            )
+            .await
+            .expect("ACF loads");
+            Some(dir)
+        }
+        None => None,
+    };
+    let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
+    let addr = SocketAddr::from(([127, 0, 0, 1], gw.report().tcp_port));
+    (us, pv, gw, addr, dir)
+}
+
+fn peer(gw: SocketAddr, user: &str) -> PvaClient {
+    PvaClient::builder()
+        .server_addr(gw)
+        .user(user)
+        .timeout(FACT_BUDGET)
+        .build()
+}
+
+/// Every PUT on one downstream put op goes upstream as exactly the leaves
+/// it marked, on one upstream put op: a `tag`-only PUT moves `tag` and
+/// leaves `value`, and two PUTs open one upstream op.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_session_forwards_only_its_marked_leaves_on_one_upstream_op() {
+    let (us, us_pv, _gw, gw_addr, _dir) = tagged_gateway("GW:TAG:PV", None, None).await;
+    let alice = peer(gw_addr, "alice");
+    let mut session = alice
+        .pvput_open("GW:TAG:PV", None)
+        .await
+        .expect("downstream put op");
+    for tag in ["b", "c"] {
+        session
+            .put(&tagged(0.0, tag), &marks("tag"))
+            .await
+            .expect("tag PUT");
+        let current = us_pv.current().expect("upstream value");
+        assert_eq!(tag_of(&current).as_deref(), Some(tag), "{current:?}");
+        assert_eq!(scalar_double(&current), Some(1.0), "{current:?}");
+    }
+    let ops: Vec<(u64, u64)> = upstream_accounts(&us)
+        .into_iter()
+        .filter(|(account, ..)| account == "alice")
+        .map(|(_, _, created, ops)| (created, ops))
+        .collect();
+    // Every PUT frame counts: one INIT, then one per put. A put op per put
+    // would count two frames per put.
+    assert_eq!(ops, [(1, 3)], "one upstream channel, one put op");
+}
+
+/// The gateway ACF gates every PUT on a put op: a user it does not let
+/// write is refused through the session, one it does is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_session_is_refused_for_a_user_the_acf_denies() {
+    let acf = "UAG(writers) {alice}\nASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE) { UAG(writers) }\n}\n";
+    let (_us, us_pv, _gw, gw_addr, _dir) = tagged_gateway("GW:ACF:PV", Some(acf), None).await;
+    let bob_client = peer(gw_addr, "bob");
+    let mut bob = bob_client
+        .pvput_open("GW:ACF:PV", None)
+        .await
+        .expect("bob's put op opens");
+    let err = bob
+        .put(&tagged(0.0, "bob"), &marks("tag"))
+        .await
+        .expect_err("bob may not write");
+    assert!(
+        err.to_string().contains("Put permission denied by gateway"),
+        "{err}"
+    );
+    assert_eq!(
+        tag_of(&us_pv.current().unwrap()).as_deref(),
+        Some("a"),
+        "bob's PUT must not reach the upstream"
+    );
+    let alice_client = peer(gw_addr, "alice");
+    let mut alice = alice_client
+        .pvput_open("GW:ACF:PV", None)
+        .await
+        .expect("alice's put op opens");
+    alice
+        .put(&tagged(0.0, "alice"), &marks("tag"))
+        .await
+        .expect("alice may write");
+    assert_eq!(tag_of(&us_pv.current().unwrap()).as_deref(), Some("alice"));
+}
+
+/// Every PUT on a put op through an audited gateway records its row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_session_audits_every_put() {
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = {
+        let events = events.clone();
+        epics_bridge_rs::pva_gateway::ClosureAudit(move |ev| events.lock().unwrap().push(ev))
+    };
+    let (_us, _us_pv, _gw, gw_addr, _dir) =
+        tagged_gateway("GW:AUD:PV", None, Some(Arc::new(sink))).await;
+    let alice = peer(gw_addr, "alice");
+    let mut session = alice
+        .pvput_open("GW:AUD:PV", None)
+        .await
+        .expect("put op opens");
+    for tag in ["x", "y"] {
+        session
+            .put(&tagged(0.0, tag), &marks("tag"))
+            .await
+            .expect("PUT");
+    }
+    let rows: Vec<(String, String, bool)> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|ev| matches!(ev.event, epics_bridge_rs::pva_gateway::AuditEventKind::Put))
+        .map(|ev| (ev.pv.clone(), ev.user.clone(), ev.error.is_empty()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("GW:AUD:PV".to_string(), "alice".to_string(), true),
+            ("GW:AUD:PV".to_string(), "alice".to_string(), true),
+        ]
+    );
+}
+
 /// Regression: an ACL deny list installed on the gateway
 /// config must short-circuit a denied PV name before it reaches the
 /// upstream — `has_pv` / GET return "not found" at the `AclLayer`.

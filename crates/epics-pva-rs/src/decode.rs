@@ -78,27 +78,9 @@ pub fn try_parse_frame(buf: &[u8]) -> PvaResult<Option<(Frame, usize)>> {
 /// it SET. Mismatches return `Err(Protocol)` so the caller can drop the
 /// connection. [`PeerRole::Either`] skips the check entirely.
 pub fn try_parse_frame_role(buf: &[u8], role: PeerRole) -> PvaResult<Option<(Frame, usize)>> {
-    if buf.len() < PvaHeader::SIZE {
+    let Some(header) = parse_header(buf, role)? else {
         return Ok(None);
-    }
-    let mut cur = Cursor::new(buf);
-    let header = PvaHeader::decode(&mut cur).map_err(|e| PvaError::Decode(e.to_string()))?;
-    let from_server = header.flags.is_server();
-    match role {
-        PeerRole::Server if from_server => {
-            return Err(PvaError::Protocol(format!(
-                "inbound frame has Server direction bit set (cmd=0x{:02X}, flags=0x{:02X}) — expected client→server",
-                header.command, header.flags.0
-            )));
-        }
-        PeerRole::Client if !from_server => {
-            return Err(PvaError::Protocol(format!(
-                "inbound frame has Server direction bit clear (cmd=0x{:02X}, flags=0x{:02X}) — expected server→client",
-                header.command, header.flags.0
-            )));
-        }
-        _ => {}
-    }
+    };
     if header.flags.is_control() {
         // Control messages have no body; payload_length carries the data word.
         return Ok(Some((
@@ -115,6 +97,28 @@ pub fn try_parse_frame_role(buf: &[u8], role: PeerRole) -> PvaResult<Option<(Fra
     }
     let payload = bytes::Bytes::copy_from_slice(&buf[PvaHeader::SIZE..needed]);
     Ok(Some((Frame { header, payload }, needed)))
+}
+
+/// The header at the start of `buf`, with the direction bit checked against
+/// `role` as [`try_parse_frame_role`] does; `None` until 8 bytes are there.
+pub(crate) fn parse_header(buf: &[u8], role: PeerRole) -> PvaResult<Option<PvaHeader>> {
+    if buf.len() < PvaHeader::SIZE {
+        return Ok(None);
+    }
+    let mut cur = Cursor::new(buf);
+    let header = PvaHeader::decode(&mut cur).map_err(|e| PvaError::Decode(e.to_string()))?;
+    let from_server = header.flags.is_server();
+    match role {
+        PeerRole::Server if from_server => Err(PvaError::Protocol(format!(
+            "inbound frame has Server direction bit set (cmd=0x{:02X}, flags=0x{:02X}) — expected client→server",
+            header.command, header.flags.0
+        ))),
+        PeerRole::Client if !from_server => Err(PvaError::Protocol(format!(
+            "inbound frame has Server direction bit clear (cmd=0x{:02X}, flags=0x{:02X}) — expected server→client",
+            header.command, header.flags.0
+        ))),
+        _ => Ok(Some(header)),
+    }
 }
 
 /// One circuit's segment reassembly, the state pvxs `ConnBase::bevRead`

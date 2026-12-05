@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use dashmap::DashMap;
 use parking_lot::Mutex;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 // NOT `use tokio::net::TcpStream`. An unconditional import is resolved whether
 // or not anything reaches the item, so on `armv7-rtems-eabihf` — where
 // `tokio::net` does not exist — one import line was an E0432 that poisoned this
@@ -52,9 +52,9 @@ use crate::proto::{
 
 use super::decode::{
     Frame, PeerRole, decode_connection_validated, decode_connection_validation_request,
-    try_parse_frame_role,
 };
 use super::monitor_queue::{DeliveryFence, FencePoint};
+use crate::frame_rx::FrameRx;
 
 /// How often we send the heartbeat application CMD_ECHO.
 ///
@@ -101,8 +101,8 @@ pub struct ConnConfig {
     /// optional opt-in cap on a single inbound message's
     /// payload length. `None` = **unbounded**, matching pvxs, which
     /// deliberately keeps no client-side RX message-size limit. The
-    /// streaming reader stays bounded regardless via incremental 4 KiB
-    /// reads plus the heartbeat/`op_timeout` deadlines, so the absence
+    /// streaming reader reserves memory only in step with the bytes that
+    /// arrive, under the heartbeat/`op_timeout` deadlines, so the absence
     /// of a cap is not itself an OOM vector. `Some(n)` rejects (and
     /// drops the connection on) any server header announcing more than
     /// `n` bytes.
@@ -718,9 +718,9 @@ impl ServerConn {
             max_message_size,
         } = conn;
         // Step 1+2: read handshake frames until we get CONNECTION_VALIDATION.
-        let mut rx_buf: Vec<u8> = Vec::with_capacity(8192);
+        let mut rx = FrameRx::new(PeerRole::Client, max_message_size);
         let (byte_order, validation) =
-            read_handshake_init(&mut reader, &mut rx_buf, op_timeout, max_message_size).await?;
+            read_handshake_init(&mut reader, &mut rx, op_timeout).await?;
 
         // Step 3: send our CONNECTION_VALIDATION reply on the (still-not-spawned) writer.
         let mut writer_owned = writer;
@@ -731,14 +731,7 @@ impl ServerConn {
             .map_err(PvaError::Io)?;
 
         // Step 4: wait for CONNECTION_VALIDATED.
-        wait_for_validated(
-            target,
-            &mut reader,
-            &mut rx_buf,
-            op_timeout,
-            max_message_size,
-        )
-        .await?;
+        wait_for_validated(target, &mut reader, &mut rx, op_timeout).await?;
 
         // Spawn background tasks.
         let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -835,8 +828,7 @@ impl ServerConn {
         reactor.spawn(async move {
             // A body local, so the teardown runs wherever the body ends.
             let circuit = circuit;
-            let mut buf = rx_buf;
-            let mut chunk = vec![0u8; 4096];
+            let mut rx = rx;
             // client-side segmented-message reassembly. Mirror
             // of the server-side state machine. pvxs
             // sends large monitor events (NTNDArray frames, multi-MiB
@@ -860,7 +852,7 @@ impl ServerConn {
                 tokio::select! {
                     biased;
                     _ = circuit.cancel.cancelled() => break,
-                    res = reader.read(&mut chunk) => match res {
+                    res = rx.read_from(&mut reader) => match res {
                         Ok(0) => {
                             debug!("server closed");
                             break;
@@ -873,61 +865,9 @@ impl ServerConn {
                             if circuit.cancel.is_cancelled() {
                                 break;
                             }
-                            if let Err(e) = crate::peer_buf::try_extend(
-                                &mut buf, &chunk[..n], "the connection receive buffer"
-                            ) {
-                                warn!(error = %e, "PVA client reader: closing");
-                                return;
-                            }
                             last_rx_reader.store(reader_clock.now_nanos(), Ordering::SeqCst);
                             // count bytes read off the socket.
                             bytes_rx_reader.fetch_add(n as u64, Ordering::Relaxed);
-                            // Peek the header once we have 8 bytes — when
-                            // the client opted into a cap, drop the
-                            // connection if the announced payload exceeds
-                            // it (`None` = unbounded, pvxs
-                            // parity). Defends a hardened client against a
-                            // compromised server announcing a 4 GiB header.
-                            if buf.len() >= crate::proto::PvaHeader::SIZE {
-                                // decode the prefix to enforce
-                                // the payload cap. An undecodable
-                                // header here would have been
-                                // swallowed by `if let Ok` pre-fix —
-                                // close the connection so the cap
-                                // path is reachable for every header
-                                // shape we receive. pvxs
-                                // `conn.cpp:153-165` disconnects
-                                // immediately on bad magic / zero
-                                // version / direction-bit mismatch.
-                                match crate::proto::PvaHeader::decode(
-                                    &mut std::io::Cursor::new(&buf[..])
-                                ) {
-                                    Ok(hdr) => {
-                                        // only enforce when the
-                                        // client opted into a cap; `None`
-                                        // is unbounded (pvxs parity).
-                                        if let Some(cap) = max_message_size {
-                                            if !hdr.flags.is_control()
-                                                && hdr.payload_length as usize > cap
-                                            {
-                                                warn!(
-                                                    payload = hdr.payload_length,
-                                                    cap,
-                                                    "PVA inbound payload exceeds cap, closing"
-                                                );
-                                                return;
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        warn!(
-                                            error = %e,
-                                            "PVA client reader: malformed header from server, closing"
-                                        );
-                                        return;
-                                    }
-                                }
-                            }
                             // split frame-parse result. `Ok(None)`
                             // keeps buffering for more bytes; `Ok(Some(..))`
                             // drains + dispatches; `Err(e)` closes the
@@ -941,19 +881,17 @@ impl ServerConn {
                             // Role-aware parse: a client's inbound frames
                             // must have the Server direction bit SET.
                             loop {
-                                let (frame, fn_) =
-                                    match try_parse_frame_role(&buf, PeerRole::Client) {
-                                        Ok(Some(pair)) => pair,
-                                        Ok(None) => break, // need more bytes
-                                        Err(e) => {
-                                            warn!(
-                                                error = %e,
-                                                "PVA client reader: frame parse failed, closing"
-                                            );
-                                            return;
-                                        }
-                                    };
-                                buf.drain(..fn_);
+                                let frame = match rx.next_frame() {
+                                    Ok(Some(frame)) => frame,
+                                    Ok(None) => break, // need more bytes
+                                    Err(e) => {
+                                        warn!(
+                                            error = %e,
+                                            "PVA client reader: frame parse failed, closing"
+                                        );
+                                        return;
+                                    }
+                                };
                                 if frame.header.flags.is_control() {
                                     handle_control_frame(
                                         &frame,
@@ -1009,6 +947,10 @@ impl ServerConn {
                                     return;
                                 }
                             }
+                        }
+                        Err(e @ PvaError::ResourceExhausted(_)) => {
+                            warn!(error = %e, "PVA client reader: closing");
+                            break;
                         }
                         Err(_) => break,
                     }
@@ -1658,13 +1600,12 @@ fn handle_validation_frame(
 /// The handshake's byte order and the server's first CONNECTION_VALIDATION.
 pub(super) async fn read_handshake_init<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
-    rx_buf: &mut Vec<u8>,
+    rx: &mut FrameRx,
     op_timeout: Duration,
-    max_message_size: Option<usize>,
 ) -> PvaResult<(ByteOrder, Frame)> {
     let mut byte_order = ByteOrder::Little;
     loop {
-        let frame = read_one_frame(reader, rx_buf, op_timeout, max_message_size).await?;
+        let frame = read_one_frame(reader, rx, op_timeout).await?;
         if frame.header.flags.is_control() {
             if frame.header.command == ControlCommand::SetByteOrder.code() {
                 byte_order = frame.header.flags.byte_order();
@@ -1680,12 +1621,11 @@ pub(super) async fn read_handshake_init<R: tokio::io::AsyncRead + Unpin>(
 pub(super) async fn wait_for_validated<R: tokio::io::AsyncRead + Unpin>(
     peer: SocketAddr,
     reader: &mut R,
-    rx_buf: &mut Vec<u8>,
+    rx: &mut FrameRx,
     op_timeout: Duration,
-    max_message_size: Option<usize>,
 ) -> PvaResult<()> {
     loop {
-        let frame = read_one_frame(reader, rx_buf, op_timeout, max_message_size).await?;
+        let frame = read_one_frame(reader, rx, op_timeout).await?;
         if frame.header.flags.is_control() {
             continue;
         }
@@ -1697,45 +1637,20 @@ pub(super) async fn wait_for_validated<R: tokio::io::AsyncRead + Unpin>(
 
 async fn read_one_frame<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
-    rx_buf: &mut Vec<u8>,
+    rx: &mut FrameRx,
     op_timeout: Duration,
-    max_message_size: Option<usize>,
 ) -> PvaResult<Frame> {
     loop {
-        // Role-aware: read_one_frame is used by client connections, so
-        // require the Server direction bit on inbound frames (pvxs
-        // `conn.cpp:160` parity).
-        if let Some((frame, n)) = try_parse_frame_role(rx_buf, PeerRole::Client)? {
-            rx_buf.drain(..n);
+        if let Some(frame) = rx.next_frame()? {
             return Ok(frame);
         }
-        // Same opt-in payload peek as the streaming reader.
-        // `None` = unbounded (pvxs parity); the handshake
-        // read is `op_timeout`-deadlined regardless.
-        if let Some(cap) = max_message_size {
-            if rx_buf.len() >= crate::proto::PvaHeader::SIZE {
-                if let Ok(hdr) =
-                    crate::proto::PvaHeader::decode(&mut std::io::Cursor::new(&rx_buf[..]))
-                {
-                    if !hdr.flags.is_control() && hdr.payload_length as usize > cap {
-                        return Err(PvaError::Protocol(format!(
-                            "inbound payload {} exceeds max_message_size {}",
-                            hdr.payload_length, cap
-                        )));
-                    }
-                }
-            }
-        }
-        let mut chunk = [0u8; 4096];
-        let n = match timeout(op_timeout, reader.read(&mut chunk)).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => return Err(PvaError::Io(e)),
+        let n = match timeout(op_timeout, rx.read_from(reader)).await {
+            Ok(n) => n?,
             Err(_) => return Err(PvaError::Timeout),
         };
         if n == 0 {
             return Err(PvaError::Protocol("server closed during handshake".into()));
         }
-        crate::peer_buf::try_extend(rx_buf, &chunk[..n], "the connection receive buffer")?;
     }
 }
 
@@ -2388,6 +2303,8 @@ fn _suppress(_: HeaderFlags, _: Status) {}
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::decode::try_parse_frame_role;
+    use tokio::io::AsyncReadExt;
 
     /// pvxs `buildCAMethod` stores the `osiGetUserName` and `gethostname`
     /// bytes (client.cpp:519-533); both go on the wire as they are.
@@ -2575,13 +2492,12 @@ pub(crate) mod tests {
         frame.extend_from_slice(&payload);
 
         let mut reader = std::io::Cursor::new(frame);
-        let mut rx_buf = Vec::new();
+        let mut rx = FrameRx::new(PeerRole::Client, None);
         let res = wait_for_validated(
             "127.0.0.1:5075".parse().unwrap(),
             &mut reader,
-            &mut rx_buf,
+            &mut rx,
             Duration::from_secs(1),
-            None,
         )
         .await;
         assert!(
@@ -3712,6 +3628,58 @@ pub(crate) mod tests {
         .await
         .unwrap();
         (conn, server.await.unwrap())
+    }
+
+    /// 1 MiB GET replies arrive byte-exact through the reader however the
+    /// server's writes cut them, and the small replies between them keep
+    /// their framing.
+    #[tokio::test]
+    async fn large_replies_arrive_whole_across_split_writes() {
+        use tokio::io::AsyncWriteExt;
+        let (conn, mut sock) = validated_circuit().await;
+        let mut replies = conn.register_ioid_stream(1, 7, Command::Get.code());
+        let reply = |len: usize, seed: u8| {
+            let mut payload = Vec::new();
+            payload.put_u32(7, ByteOrder::Little);
+            payload.put_u8(0x00);
+            payload.extend((0..len).map(|i| (i as u8).wrapping_mul(13).wrapping_add(seed)));
+            let mut frame = Vec::new();
+            PvaHeader::application(
+                true,
+                ByteOrder::Little,
+                Command::Get.code(),
+                payload.len() as u32,
+            )
+            .write_into(&mut frame);
+            frame.extend_from_slice(&payload);
+            (frame, payload)
+        };
+        let sent = [
+            reply(1 << 20, 1),
+            reply(3, 2),
+            reply((1 << 20) + 5, 3),
+            reply(0, 4),
+        ];
+        let wire: Vec<u8> = sent.iter().flat_map(|(f, _)| f.clone()).collect();
+        let writer = tokio::spawn(async move {
+            for (i, piece) in wire.chunks(65_521).enumerate() {
+                let cut = 1 + i % 9;
+                sock.write_all(&piece[..cut]).await.unwrap();
+                tokio::task::yield_now().await;
+                sock.write_all(&piece[cut..]).await.unwrap();
+            }
+            sock
+        });
+        for (i, (_, payload)) in sent.iter().enumerate() {
+            let got = tokio::time::timeout(fact_budget::FACT_BUDGET, replies.recv())
+                .await
+                .expect("reply in time")
+                .expect("circuit open")
+                .settle()
+                .await;
+            assert!(got.payload == payload[..], "reply {i} differs");
+        }
+        let _sock = writer.await.unwrap();
     }
 
     /// A reader fault fails the ops in flight at once, as a server close does

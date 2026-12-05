@@ -200,8 +200,8 @@ impl PvaClientBuilder {
     /// opt in to a hard cap on a single inbound message's
     /// payload length. By default the client is **unbounded** (pvxs
     /// parity — pvxs keeps no client-side RX message-size limit), since
-    /// the streaming reader stays bounded by incremental 4 KiB reads
-    /// plus the heartbeat/operation deadlines. Call this only for a
+    /// the streaming reader reserves memory only in step with the bytes
+    /// that arrive, under the heartbeat/operation deadlines. Call this only for a
     /// hardened client that should reject (and drop) any server header
     /// announcing more than `cap` bytes.
     pub fn max_message_size(mut self, cap: usize) -> Self {

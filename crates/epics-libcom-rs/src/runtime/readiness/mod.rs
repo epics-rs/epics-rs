@@ -754,13 +754,26 @@ impl StreamInner {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<io::Result<()>> {
-        use std::io::Read;
-        // SAFETY-adjacent, but not `unsafe`: read into the uninitialised tail
-        // is avoided by going through `initialize_unfilled`, which is what
-        // costs a memset and what keeps this file free of raw buffers.
-        let dst = buf.initialize_unfilled();
-        match (&*self.stream).read(dst) {
+        // Straight into the unfilled tail, never zeroed first: a caller offers
+        // all the capacity a frame may grow to on every read, so zeroing it
+        // would cost the buffer on each poll rather than the bytes read.
+        //
+        // SAFETY: `recv` only writes, at most `dst.len()` bytes, and nothing
+        // de-initialises `dst`; only the `n` bytes it reports are marked
+        // initialised.
+        let dst = unsafe { buf.unfilled_mut() };
+        let got = unsafe {
+            libc::recv(
+                self.stream.as_raw_fd(),
+                dst.as_mut_ptr().cast(),
+                dst.len(),
+                0,
+            )
+        };
+        match usize::try_from(got).map_err(|_| io::Error::last_os_error()) {
             Ok(n) => {
+                // SAFETY: `recv` wrote these `n` bytes.
+                unsafe { buf.assume_init(n) };
                 buf.advance(n);
                 std::task::Poll::Ready(Ok(()))
             }
@@ -992,6 +1005,43 @@ mod tests {
             .expect("read completed")
             .expect("join");
         assert_eq!(&got, b"helloagain");
+    }
+
+    /// A caller's spare capacity costs nothing until bytes land in it: a
+    /// receive buffer growing toward a large frame is offered whole on every
+    /// read, so a read that zeroed it would cost the buffer, not the bytes.
+    #[test]
+    fn r_a_read_initialises_only_the_bytes_it_reads() {
+        let poller = Poller::new("RDT9", ThreadPriority::CaServerHigh).expect("poller");
+        let (server, mut client) = pair();
+        let mut stream = poller.stream(server).expect("stream");
+        let mut spare = vec![std::mem::MaybeUninit::<u8>::uninit(); 1 << 20];
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut read = |buf: &mut tokio::io::ReadBuf<'_>| {
+            tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut stream), &mut cx, buf)
+        };
+
+        let mut buf = tokio::io::ReadBuf::uninit(&mut spare);
+        assert!(read(&mut buf).is_pending(), "nothing was sent yet");
+        assert_eq!(
+            buf.initialized().len(),
+            0,
+            "a read that parks writes nothing"
+        );
+
+        client.write_all(b"0123456789").expect("peer write");
+        let mut buf = tokio::io::ReadBuf::uninit(&mut spare);
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while read(&mut buf).map(|r| r.expect("read")).is_pending() {
+            assert!(std::time::Instant::now() < deadline, "the bytes never came");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(buf.filled(), b"0123456789");
+        assert_eq!(
+            buf.initialized().len(),
+            10,
+            "only the bytes read are written"
+        );
     }
 
     #[tokio::test]

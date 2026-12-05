@@ -1,0 +1,317 @@
+//! The receive side of a PVA TCP circuit: one owner turning a byte stream
+//! into [`Frame`]s, shared by the server connection, the client connection
+//! and the name-server circuit.
+//!
+//! Reads land in a fixed staging buffer. A frame wholly inside it is copied
+//! out; a frame that is not gets its own buffer at once, and the rest of its
+//! payload is read straight into that buffer, so a large payload is copied at
+//! most once (the part that arrived with its header) and reaches its
+//! consumers as that allocation.
+
+use bytes::{BufMut, Bytes};
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+use crate::decode::{Frame, PeerRole, parse_header};
+use crate::error::{PvaError, PvaResult};
+use crate::peer_buf::{try_extend, try_reserve_exact_or_shed};
+use crate::proto::PvaHeader;
+
+/// Capacity of the staging buffer. It never grows: what stays in it between
+/// reads is at most a partial header.
+const STAGING: usize = 16 * 1024;
+
+/// A frame's own buffer is reserved whole once this fraction of its payload
+/// has arrived, and doubles from [`STAGING`] until then: an announced length
+/// reserves memory only in step with what the peer sends, and the copies the
+/// doubling costs stay under 4/128 of the payload.
+const WHOLE_AT: usize = 128;
+
+pub(crate) struct FrameRx {
+    role: PeerRole,
+    /// The largest payload accepted; `None` is pvxs's uncapped receive.
+    cap: Option<usize>,
+    /// Bytes read and not framed yet are `staging[start..]`.
+    staging: Vec<u8>,
+    start: usize,
+    /// The frame being read into its own buffer, if any.
+    partial: Option<(PvaHeader, Vec<u8>)>,
+}
+
+impl FrameRx {
+    pub(crate) fn new(role: PeerRole, cap: Option<usize>) -> Self {
+        Self {
+            role,
+            cap,
+            staging: Vec::with_capacity(STAGING),
+            start: 0,
+            partial: None,
+        }
+    }
+
+    /// The next whole frame received, or `None` when more bytes are needed.
+    /// `Err` is a protocol fault: the circuit must close.
+    pub(crate) fn next_frame(&mut self) -> PvaResult<Option<Frame>> {
+        if let Some((header, payload)) = &self.partial {
+            if payload.len() < header.payload_length as usize {
+                return Ok(None);
+            }
+            let (header, payload) = self.partial.take().expect("checked above");
+            return Ok(Some(Frame {
+                header,
+                payload: Bytes::from(payload),
+            }));
+        }
+        let buffered = &self.staging[self.start..];
+        let Some(header) = parse_header(buffered, self.role)? else {
+            return Ok(None);
+        };
+        if header.flags.is_control() {
+            // No body; payload_length carries the data word.
+            self.start += PvaHeader::SIZE;
+            return Ok(Some(Frame {
+                header,
+                payload: Bytes::new(),
+            }));
+        }
+        let len = header.payload_length as usize;
+        if let Some(cap) = self.cap {
+            if len > cap {
+                return Err(PvaError::Protocol(format!(
+                    "inbound payload {len} exceeds max_message_size {cap}"
+                )));
+            }
+        }
+        let body = &buffered[PvaHeader::SIZE..];
+        if body.len() >= len {
+            let payload = Bytes::copy_from_slice(&body[..len]);
+            self.start += PvaHeader::SIZE + len;
+            return Ok(Some(Frame { header, payload }));
+        }
+        let mut payload = Vec::new();
+        try_reserve_exact_or_shed(&mut payload, step(len, body.len()), WHAT)?;
+        try_extend(&mut payload, body, WHAT)?;
+        self.start = self.staging.len();
+        self.partial = Some((header, payload));
+        Ok(None)
+    }
+
+    /// One read from `reader` into where the next bytes belong; `Ok(0)` is the
+    /// peer closing. Call only after [`Self::next_frame`] returned `None`.
+    /// Cancel-safe: a read that does not complete consumes nothing.
+    pub(crate) async fn read_from<R>(&mut self, reader: &mut R) -> PvaResult<usize>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
+        let n = if let Some((header, payload)) = &mut self.partial {
+            let len = header.payload_length as usize;
+            if payload.len() == payload.capacity() {
+                let more = step(len, payload.len()) - payload.len();
+                try_reserve_exact_or_shed(payload, more, WHAT)?;
+            }
+            let room = payload.capacity().min(len) - payload.len();
+            reader.read_buf(&mut payload.limit(room)).await?
+        } else {
+            self.staging.drain(..self.start);
+            self.start = 0;
+            let room = STAGING - self.staging.len();
+            reader
+                .read_buf(&mut (&mut self.staging).limit(room))
+                .await?
+        };
+        Ok(n)
+    }
+
+    /// Bytes received and not yet returned as a frame.
+    #[cfg(test)]
+    pub(crate) fn buffered(&self) -> usize {
+        self.staging.len() - self.start + self.partial.as_ref().map_or(0, |(_, p)| p.len())
+    }
+}
+
+const WHAT: &str = "the connection receive buffer";
+
+/// The capacity a `len`-byte payload's buffer may have once `have` bytes of
+/// it arrived: always more than `have`, never more than `len`.
+fn step(len: usize, have: usize) -> usize {
+    if have.saturating_mul(WHOLE_AT) >= len {
+        len
+    } else {
+        len.min(have.saturating_mul(2).max(STAGING))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{ByteOrder, Command, ControlCommand};
+
+    fn app_frame(cmd: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        PvaHeader::application(true, ByteOrder::Little, cmd, payload.len() as u32)
+            .write_into(&mut out);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn control_frame(cmd: u8, data: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        PvaHeader::control(true, ByteOrder::Little, cmd, data).write_into(&mut out);
+        out
+    }
+
+    /// Hands out `wire` in pieces of the sizes `cuts` lists, cycling.
+    struct Pieces {
+        wire: Vec<u8>,
+        at: usize,
+        cuts: Vec<usize>,
+        next: usize,
+    }
+
+    impl AsyncRead for Pieces {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let cut = self.cuts[self.next % self.cuts.len()];
+            self.next += 1;
+            let n = cut.min(buf.remaining()).min(self.wire.len() - self.at);
+            let at = self.at;
+            buf.put_slice(&self.wire[at..at + n]);
+            self.at += n;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn frames_of(wire: Vec<u8>, cuts: Vec<usize>) -> (Vec<Frame>, usize) {
+        let mut rx = FrameRx::new(PeerRole::Client, None);
+        let mut reader = Pieces {
+            wire,
+            at: 0,
+            cuts,
+            next: 0,
+        };
+        let (mut out, mut reads) = (Vec::new(), 0);
+        loop {
+            while let Some(f) = rx.next_frame().unwrap() {
+                out.push(f);
+            }
+            reads += 1;
+            if rx.read_from(&mut reader).await.unwrap() == 0 {
+                assert_eq!(rx.buffered(), 0, "a frame was left half-read");
+                return (out, reads);
+            }
+        }
+    }
+
+    fn pattern(len: usize, seed: u8) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+            .collect()
+    }
+
+    /// A 1 MiB MONITOR and GET reply between small frames arrive byte-exact
+    /// however the stream is cut, and the small frames keep their framing.
+    #[epics_macros_rs::epics_test]
+    async fn large_and_small_frames_survive_every_split() {
+        let big_mon = pattern(1 << 20, 1);
+        let big_get = pattern((1 << 20) + 13, 2);
+        let mut wire = Vec::new();
+        wire.extend(control_frame(ControlCommand::SetByteOrder.code(), 0));
+        wire.extend(app_frame(Command::Echo.code(), b"a"));
+        wire.extend(app_frame(Command::Monitor.code(), &big_mon));
+        wire.extend(app_frame(Command::Echo.code(), &[]));
+        wire.extend(app_frame(Command::Get.code(), &big_get));
+        wire.extend(app_frame(Command::Echo.code(), b"tail"));
+        let expect: Vec<(u8, Vec<u8>)> = vec![
+            (ControlCommand::SetByteOrder.code(), vec![]),
+            (Command::Echo.code(), b"a".to_vec()),
+            (Command::Monitor.code(), big_mon.clone()),
+            (Command::Echo.code(), vec![]),
+            (Command::Get.code(), big_get.clone()),
+            (Command::Echo.code(), b"tail".to_vec()),
+        ];
+        for cuts in [
+            vec![usize::MAX],
+            vec![1],
+            vec![3, 7, 4096, 5],
+            vec![8],
+            vec![9, 65_536],
+            vec![STAGING - 1, 1, STAGING + 3],
+        ] {
+            let (frames, _) = frames_of(wire.clone(), cuts.clone()).await;
+            let got: Vec<(u8, Vec<u8>)> = frames
+                .iter()
+                .map(|f| (f.header.command, f.payload.to_vec()))
+                .collect();
+            assert_eq!(got.len(), expect.len(), "cuts {cuts:?}");
+            for (i, (g, e)) in got.iter().zip(&expect).enumerate() {
+                assert!(g == e, "frame {i} differs under cuts {cuts:?}");
+            }
+        }
+    }
+
+    /// A payload read in place is not read in staging-sized pieces.
+    #[epics_macros_rs::epics_test]
+    async fn a_large_payload_is_read_in_place() {
+        let big = pattern(1 << 20, 3);
+        let (frames, reads) =
+            frames_of(app_frame(Command::Monitor.code(), &big), vec![1 << 20]).await;
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].payload == big[..]);
+        assert!(reads <= 4, "{reads} reads for one 1 MiB frame");
+    }
+
+    /// One case per boundary of the reservation rule.
+    #[test]
+    fn a_payload_is_reserved_whole_once_a_128th_has_arrived() {
+        let mib = 1 << 20;
+        // 1 MiB behind a header that shared a full staging read: whole at once.
+        assert_eq!(step(mib + 600, STAGING - 8), mib + 600);
+        assert_eq!(step(128 * 1000, 1000), 128 * 1000);
+        assert_eq!(step(128 * 1000 + 1, 1000), STAGING);
+        assert_eq!(step(128 * 100_000 + 1, 100_000), 200_000);
+        // Never past the payload, always past what is held.
+        assert_eq!(step(100, 0), 100);
+        assert_eq!(step(u32::MAX as usize, 0), STAGING);
+    }
+
+    /// An announced length reserves memory only in step with what arrives.
+    #[epics_macros_rs::epics_test]
+    async fn an_announced_length_alone_reserves_little() {
+        let mut rx = FrameRx::new(PeerRole::Client, None);
+        let mut wire = Vec::new();
+        PvaHeader::application(true, ByteOrder::Little, Command::Get.code(), u32::MAX)
+            .write_into(&mut wire);
+        wire.push(0);
+        let mut reader = std::io::Cursor::new(wire);
+        assert_eq!(
+            rx.read_from(&mut reader).await.unwrap(),
+            PvaHeader::SIZE + 1
+        );
+        assert!(rx.next_frame().unwrap().is_none());
+        let (_, payload) = rx.partial.as_ref().expect("frame in progress");
+        assert!(payload.capacity() <= STAGING * 2, "{}", payload.capacity());
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn an_over_cap_header_is_refused_before_its_body() {
+        let mut rx = FrameRx::new(PeerRole::Client, Some(16));
+        let mut reader = std::io::Cursor::new(app_frame(Command::Get.code(), &[0u8; 17]));
+        rx.read_from(&mut reader).await.unwrap();
+        let err = rx.next_frame().unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds max_message_size"),
+            "{err}"
+        );
+        assert!(rx.partial.is_none());
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_frame_in_the_wrong_direction_is_refused() {
+        let mut rx = FrameRx::new(PeerRole::Server, None);
+        let mut reader = std::io::Cursor::new(app_frame(Command::Echo.code(), b"x"));
+        rx.read_from(&mut reader).await.unwrap();
+        assert!(rx.next_frame().is_err());
+    }
+}

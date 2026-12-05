@@ -58,7 +58,7 @@ use std::time::Duration;
 use crate::config::Endpoint;
 use crate::server_native::search_engine::McastJoins;
 use epics_base_rs::net::search_udp::{BeaconUdpSocket, SearchUdpSocket, SearchUdpSocketV6};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 // The periodic/one-shot timers come from the `runtime::task` seam, NOT from
 // `tokio::time`: this loop is spawned through `runtime::task::spawn`, which on
@@ -92,6 +92,7 @@ use super::server_conn::{
     accept_connection_validated, answer_connection_validation, heartbeat_timeout,
     read_handshake_init, wait_for_validated,
 };
+use crate::frame_rx::FrameRx;
 
 /// Search retry intervals in seconds.
 ///
@@ -3052,8 +3053,9 @@ async fn ns_run_once(
         .await
         .map_err(std::io::Error::other)?;
 
-    let mut rx_buf: Vec<u8> = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
+    // `None` message cap = pvxs-parity unbounded; the handshake read is
+    // deadlined by `tcp_timeout`.
+    let mut rx = FrameRx::new(PeerRole::Client, None);
 
     // CONNECTION_VALIDATION handshake. pvxs builds name-server peers with the
     // same Connection::build()/auth negotiation as ordinary TCP servers and
@@ -3061,12 +3063,9 @@ async fn ns_run_once(
     // no name-server auth exception (clientconn.cpp:215-263). Reuse the normal
     // client handshake helpers so the NS sees the same "ca"-preferred user/host
     // identity a regular server connection presents, instead of forced anonymous.
-    // `None` message cap = pvxs-parity unbounded; the read is deadlined by
-    // `tcp_timeout`.
-    let (mut byte_order, validation) =
-        read_handshake_init(&mut reader, &mut rx_buf, tcp_timeout, None)
-            .await
-            .map_err(std::io::Error::other)?;
+    let (mut byte_order, validation) = read_handshake_init(&mut reader, &mut rx, tcp_timeout)
+        .await
+        .map_err(std::io::Error::other)?;
     let reply = answer_connection_validation(
         ns_addr,
         &validation,
@@ -3076,7 +3075,7 @@ async fn ns_run_once(
     )
     .map_err(std::io::Error::other)?;
     ns_write_all(&mut writer, &reply, tcp_timeout).await?;
-    wait_for_validated(ns_addr, &mut reader, &mut rx_buf, tcp_timeout, None)
+    wait_for_validated(ns_addr, &mut reader, &mut rx, tcp_timeout)
         .await
         .map_err(std::io::Error::other)?;
 
@@ -3158,8 +3157,8 @@ async fn ns_run_once(
                     None => return Ok(()),
                 }
             }
-            res = reader.read(&mut tmp) => {
-                let n = res?;
+            res = rx.read_from(&mut reader) => {
+                let n = res.map_err(std::io::Error::other)?;
                 if n == 0 {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
@@ -3170,23 +3169,10 @@ async fn ns_run_once(
                 // control frame — proves the peer is alive, the same rule
                 // `ServerConn`'s heartbeat applies to `last_rx_nanos`.
                 last_rx = Instant::now();
-                // Fallible growth: this buffer is sized by the name server's
-                // stream, and an infallible `extend_from_slice` would take the
-                // whole process down through `handle_alloc_error`. Losing the
-                // NS connection is survivable — the caller reconnects.
-                crate::peer_buf::try_extend(
-                    &mut rx_buf, &tmp[..n], "the name-server receive buffer"
-                )
-                .map_err(std::io::Error::other)?;
                 // The same frame rules as every other circuit (pvxs
                 // `ConnBase::bevRead`): direction bit, 8-byte control frames,
                 // a SetEndian re-latching the send order, segment reassembly.
-                let mut pos = 0;
-                while let Some((frame, used)) =
-                    try_parse_frame_role(&rx_buf[pos..], PeerRole::Client)
-                        .map_err(std::io::Error::other)?
-                {
-                    pos += used;
+                while let Some(frame) = rx.next_frame().map_err(std::io::Error::other)? {
                     if frame.header.flags.is_control() {
                         if frame.header.command == ControlCommand::SetByteOrder.code() {
                             byte_order = frame.order();
@@ -3247,7 +3233,6 @@ async fn ns_run_once(
                         let _ = ready_tx.try_send(());
                     }
                 }
-                rx_buf.drain(..pos);
             }
         }
     }
@@ -3262,6 +3247,7 @@ mod tests {
     use crate::decode::Frame;
     use crate::proto::HeaderFlags;
     use crate::proto::{ByteOrder, WriteExt, encode_string_into};
+    use tokio::io::AsyncReadExt;
 
     // ---- name-server dedup (pvxs split_addr_into sort+unique) ----
     //

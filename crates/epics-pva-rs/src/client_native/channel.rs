@@ -249,8 +249,8 @@ pub struct ConnectionPool {
     /// Optional opt-in cap on a single inbound message's payload length,
     /// threaded into every `ServerConn` this pool dials. `None` (the
     /// default) means **unbounded** — pvxs keeps no client-side RX cap,
-    /// and the streaming reader stays bounded by incremental 4 KiB reads
-    /// plus the `op_timeout` deadline regardless. `Some(n)` rejects (and
+    /// and the streaming reader reserves memory only in step with the bytes
+    /// that arrive, under the `op_timeout` deadline, regardless. `Some(n)` rejects (and
     /// drops) any server header announcing more than `n` bytes.
     max_message_size: parking_lot::Mutex<Option<usize>>,
     /// Set by `PvaClient::close` (pvxs `Context::close`). Once true,

@@ -31,13 +31,13 @@ use std::time::Duration;
 use epics_base_rs::runtime::background::facility::{contain, contain_future};
 use epics_base_rs::runtime::task::Period;
 use epics_base_rs::types::RecordName;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
-use crate::decode::{Frame, PeerRole, try_parse_frame_role};
+use crate::decode::{Frame, PeerRole};
 use crate::error::{PvaError, PvaResult};
-use crate::peer_buf::try_extend;
+use crate::frame_rx::FrameRx;
 use crate::proto::{
     BitSet, ByteOrder, Command, ControlCommand, MessageType, PVA_VERSION, PvaHeader, QosFlags,
     Status, WriteExt, encode_size_into, encode_string_into,
@@ -4907,7 +4907,7 @@ pub(super) async fn handle_connection_io(
     let _ = tx.send(val_req).await;
 
     // Step 3+: drive the read loop.
-    let mut rx_buf: Vec<u8> = Vec::with_capacity(8192);
+    let mut rx = FrameRx::new(PeerRole::Server, config.max_message_size);
     let mut channels = ChannelTable::new();
     // pvxs `ServerConn::nextSID` (`serverconn.h:141`): SIDs are scoped to
     // the connection, like the table they index.
@@ -5075,11 +5075,11 @@ pub(super) async fn handle_connection_io(
                 // does.
                 let mut reserve =
                     std::pin::pin!((!pending_creates.is_empty()).then(|| cc_req_tx.reserve()));
-                let mut read = std::pin::pin!(pending_creates.is_empty().then(|| read_frame(
-                    &mut reader,
-                    &mut rx_buf,
-                    max_msg_size
-                )));
+                let mut read = std::pin::pin!(
+                    pending_creates
+                        .is_empty()
+                        .then(|| read_frame(&mut reader, &mut rx))
+                );
                 let (inv_open, hb_live) = (!inv_closed, !hb_stopped);
                 std::future::poll_fn(|cx| {
                     use futures_util::Stream;
@@ -5134,7 +5134,7 @@ pub(super) async fn handle_connection_io(
                     }
                     // A fresh future each pass, but the reader keeps the waker a
                     // `Pending` read left it, and a `Ready` one leaves the arm due
-                    // for whatever `rx_buf` still holds.
+                    // for whatever `rx` still holds.
                     if let Some(read) = read.as_mut().as_pin_mut()
                         && let Ready(frame) = arms.poll(Arm::Read, |cx| read.poll(cx))
                     {
@@ -5978,53 +5978,25 @@ fn non_monitor_op_state(intro: Arc<FieldDesc>, kind: OpKind, mask: BitSet) -> Op
 
 async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
-    rx_buf: &mut Vec<u8>,
-    max_msg_size: Option<usize>,
+    rx: &mut FrameRx,
 ) -> PvaResult<Frame> {
     loop {
-        // Role-aware parse: a server's inbound frames must have the
-        // Server direction bit CLEAR (pvxs `conn.cpp:160` —
-        // `isClient ^ !!(header[2]&pva_flags::Server)`). Reject and
-        // tear down the connection if the peer echoes our own
-        // outbound shape back at us.
-        if let Some((frame, n)) = try_parse_frame_role(rx_buf, PeerRole::Server)? {
-            rx_buf.drain(..n);
+        // Role-aware parse (`rx` was built for `PeerRole::Server`): a
+        // server's inbound frames must have the Server direction bit CLEAR
+        // (pvxs `conn.cpp:160` — `isClient ^ !!(header[2]&pva_flags::Server)`).
+        // A header announcing more than `max_message_size` is refused before
+        // any of its body is buffered.
+        if let Some(frame) = rx.next_frame()? {
             return Ok(frame);
-        }
-        // Peek the header length once we have 8 bytes — if `max_msg_size` is
-        // set and the peer claimed more, refuse before growing rx_buf any
-        // further, so the IOC never spends the memory or the bandwidth on a
-        // message it has already decided to reject. `None` is the explicit
-        // opt-out to pvxs's uncapped RX. Even unbounded, the read stays
-        // incremental (4 KiB chunks), `op_timeout`-deadlined, and now
-        // fallible (`peer_buf::try_extend`), so a stalled, oversized, or
-        // heap-exhausting peer costs this connection and no other.
-        if let Some(cap) = max_msg_size {
-            if rx_buf.len() >= PvaHeader::SIZE {
-                if let Ok(hdr) = PvaHeader::decode(&mut std::io::Cursor::new(&rx_buf[..])) {
-                    if !hdr.flags.is_control() && hdr.payload_length as usize > cap {
-                        return Err(PvaError::Protocol(format!(
-                            "inbound payload {} exceeds max_message_size {}",
-                            hdr.payload_length, cap
-                        )));
-                    }
-                }
-            }
         }
         // No per-read timer: wrapping every read in `timeout()` minted
         // and cancelled a timer-wheel entry per pending read — pure
         // churn on a hot circuit. The read-stall bound (`op_timeout`)
         // is enforced coarsely by the connection loop's deadline tick,
         // which checks the age of the last completed frame.
-        let mut chunk = [0u8; 4096];
-        let n = match reader.read(&mut chunk).await {
-            Ok(n) => n,
-            Err(e) => return Err(PvaError::Io(e)),
-        };
-        if n == 0 {
+        if rx.read_from(reader).await? == 0 {
             return Err(PvaError::Protocol("client closed".into()));
         }
-        try_extend(rx_buf, &chunk[..n], "the connection receive buffer")?;
     }
 }
 
@@ -23825,8 +23797,8 @@ mod inbound_message_cap_tests {
     async fn the_default_ceiling_refuses_an_oversized_header_without_reading_a_body() {
         let wire = header_announcing(DEFAULT_MAX_MESSAGE_SIZE as u32 + 1);
         let mut reader = std::io::Cursor::new(wire);
-        let mut rx_buf = Vec::new();
-        let err = read_frame(&mut reader, &mut rx_buf, Some(DEFAULT_MAX_MESSAGE_SIZE))
+        let mut rx = FrameRx::new(PeerRole::Server, Some(DEFAULT_MAX_MESSAGE_SIZE));
+        let err = read_frame(&mut reader, &mut rx)
             .await
             .expect_err("an over-cap header must be refused");
         let msg = err.to_string();
@@ -23837,7 +23809,7 @@ mod inbound_message_cap_tests {
         // Only the header was ever buffered — the refusal happened before the
         // body could be read, which is the whole reason the cap is checked on
         // the header rather than after reassembly.
-        assert_eq!(rx_buf.len(), PvaHeader::SIZE);
+        assert_eq!(rx.buffered(), PvaHeader::SIZE);
     }
 
     /// The comparison is `>`, not `>=`: a message exactly at the ceiling is
@@ -23848,8 +23820,8 @@ mod inbound_message_cap_tests {
         let mut wire = header_announcing(cap as u32);
         wire.extend_from_slice(&[0u8; 16]);
         let mut reader = std::io::Cursor::new(wire);
-        let mut rx_buf = Vec::new();
-        let frame = read_frame(&mut reader, &mut rx_buf, Some(cap))
+        let mut rx = FrameRx::new(PeerRole::Server, Some(cap));
+        let frame = read_frame(&mut reader, &mut rx)
             .await
             .expect("a message exactly at the cap must be admitted");
         assert_eq!(frame.payload.len(), cap);
@@ -23860,8 +23832,8 @@ mod inbound_message_cap_tests {
         let cap = 16usize;
         let wire = header_announcing(cap as u32 + 1);
         let mut reader = std::io::Cursor::new(wire);
-        let mut rx_buf = Vec::new();
-        let err = read_frame(&mut reader, &mut rx_buf, Some(cap))
+        let mut rx = FrameRx::new(PeerRole::Server, Some(cap));
+        let err = read_frame(&mut reader, &mut rx)
             .await
             .expect_err("one byte over the cap must be refused");
         assert!(err.to_string().contains("exceeds max_message_size"));
@@ -23874,8 +23846,8 @@ mod inbound_message_cap_tests {
     async fn an_explicit_none_still_means_unbounded() {
         let wire = header_announcing(DEFAULT_MAX_MESSAGE_SIZE as u32 + 1);
         let mut reader = std::io::Cursor::new(wire);
-        let mut rx_buf = Vec::new();
-        let err = read_frame(&mut reader, &mut rx_buf, None)
+        let mut rx = FrameRx::new(PeerRole::Server, None);
+        let err = read_frame(&mut reader, &mut rx)
             .await
             .expect_err("the stream ends after the header, so this cannot succeed");
         // The refusal must be the *stream ending*, not the cap.

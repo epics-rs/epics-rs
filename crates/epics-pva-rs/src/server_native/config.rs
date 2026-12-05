@@ -280,10 +280,11 @@ pub struct PvaServerConfig {
     ///   "the machine" are the same number.
     ///
     /// Set `None` for pvxs-exact behaviour, or `Some(n)` to pick your own
-    /// ceiling. The reassembly and receive paths stay bounded regardless via
-    /// incremental 4 KiB reads, the `op_timeout` deadline, and
-    /// `safe_capacity`, so this cap is a resource policy rather than the only
-    /// thing standing between a peer and the heap.
+    /// ceiling. The reassembly and receive paths stay bounded regardless —
+    /// the receive side reserves memory only in step with the bytes that
+    /// arrive, under the `op_timeout` deadline and `safe_capacity` — so this
+    /// cap is a resource policy rather than the only thing standing between a
+    /// peer and the heap.
     pub max_message_size: Option<usize>,
     /// UDP-SEARCH ignore list. Each entry is `(IpAddr, port_or_zero)` —
     /// matching UDP SEARCH datagrams are silently dropped before

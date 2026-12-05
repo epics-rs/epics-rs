@@ -257,7 +257,7 @@ pub struct ConnectionPool {
     /// 4d12da87205e adds the same gate on the C++ side. Without it,
     /// an in-flight operation tearing down can spawn fresh
     /// connections during shutdown and leak the search-engine task.
-    shutdown: std::sync::atomic::AtomicBool,
+    shutdown: tokio_util::sync::CancellationToken,
 }
 
 /// RAII guard for the single-flight gate slot in
@@ -520,8 +520,7 @@ impl ConnectionPool {
     /// with `None`. Mirrors pvxs `Connection::cleanup()` resetting the
     /// socket on context close (clientconn.cpp:176-204).
     pub fn clear(&self) {
-        self.shutdown
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.shutdown.cancel();
         // Drain under the lock, then close after releasing it so a
         // connection teardown can never re-enter the pool while held.
         let conns: Vec<Arc<ServerConn>> = self
@@ -539,7 +538,7 @@ impl ConnectionPool {
     /// Channel reconnect paths consult this to skip name-server
     /// fallback during shutdown.
     pub fn is_shutdown(&self) -> bool {
-        self.shutdown.load(std::sync::atomic::Ordering::Acquire)
+        self.shutdown.is_cancelled()
     }
 }
 
@@ -765,6 +764,22 @@ impl Channel {
         matches!(*self.state.read(), ChannelState::Closed) || self.pool.is_shutdown()
     }
 
+    /// Resolves once [`Self::is_closed`] holds.
+    async fn until_closed(&self) {
+        loop {
+            let changed = self.state_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.is_closed() {
+                return;
+            }
+            tokio::select! {
+                () = changed => {}
+                () = self.pool.shutdown.cancelled() => return,
+            }
+        }
+    }
+
     /// pvxs `Channel::disconnect` (`client.cpp:151-228`): end the binding as a
     /// server's DESTROY_CHANNEL ends it, so the SID's ops wake to a destroyed
     /// channel and their next `ensure_active` connects it again. Refused on a
@@ -842,6 +857,18 @@ impl Channel {
             self.alternatives.lock().clear();
         }
 
+        // A closed channel waits on neither the wire nor the clock: closing
+        // it, or its client, ends whatever search, holdoff, dial or create
+        // is in flight, and the search engine never sends a dropped search.
+        tokio::select! {
+            biased;
+            () = self.until_closed() => Err(PvaError::Protocol("channel closed".into())),
+            r = self.resolve() => r,
+        }
+    }
+
+    /// [`Self::ensure_active`] past its quick path.
+    async fn resolve(&self) -> PvaResult<(Arc<ServerConn>, u32)> {
         // Serialize transitions across concurrent callers.
         let _guard = self.transition_lock.lock().await;
 
@@ -1688,6 +1715,102 @@ mod tests {
             "the owning dialer must remove its gate slot after the dial \
              completes (success OR failure) — no churn-window leak"
         );
+    }
+
+    /// Closing the client ends a channel's wait on its connect holdoff at
+    /// once, not when the holdoff ends.
+    #[epics_macros_rs::epics_test]
+    async fn a_client_close_ends_the_holdoff_wait() {
+        use fact_budget::FACT_BUDGET;
+        use std::time::Duration;
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let client = crate::client_native::context::PvaClient::builder()
+            .server_addr(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)))
+            .timeout(Duration::from_secs(2))
+            .build();
+        let ch = client.channel("HOLD:PV").await.unwrap();
+        assert!(ch.ensure_active().await.is_err());
+        let holdoff_end = ch
+            .holdoff_until
+            .lock()
+            .expect("a refused connect arms the holdoff");
+
+        let close = async {
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(50)).await;
+            client.close();
+        };
+        let (got, ()) = epics_base_rs::runtime::task::timeout(FACT_BUDGET, async {
+            tokio::join!(ch.ensure_active(), close)
+        })
+        .await
+        .expect("the holdoff wait never ended");
+        assert!(
+            std::time::Instant::now() < holdoff_end,
+            "the wait lasted the whole holdoff"
+        );
+        assert!(got.is_err());
+    }
+
+    /// Closing the client ends a search nobody answers, and the channel's
+    /// search never goes out again.
+    #[epics_macros_rs::epics_test]
+    async fn a_client_close_ends_an_unanswered_search() {
+        use fact_budget::FACT_BUDGET;
+        use std::time::Duration;
+
+        const NAME: &str = "QUIET:SEARCH:PV";
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sink.set_nonblocking(true).unwrap();
+        let searches = || {
+            let mut buf = [0u8; 2048];
+            let mut n = 0;
+            while let Ok(len) = sink.recv(&mut buf) {
+                if buf[..len].windows(NAME.len()).any(|w| w == NAME.as_bytes()) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        let client = crate::client_native::context::PvaClient::builder()
+            .auto_addr_list(false)
+            .addr_list(vec![crate::config::Endpoint::from(
+                sink.local_addr().unwrap(),
+            )])
+            .timeout(FACT_BUDGET)
+            .build();
+        let ch = client.channel(NAME).await.unwrap();
+        let active = ch.ensure_active();
+        tokio::pin!(active);
+        epics_base_rs::runtime::task::timeout(FACT_BUDGET, async {
+            while searches() == 0 {
+                tokio::select! {
+                    got = &mut active => {
+                        panic!("resolved with no server: {:?}", got.map(|(_, sid)| sid))
+                    }
+                    () = epics_base_rs::runtime::task::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        })
+        .await
+        .expect("no search went out");
+
+        client.close();
+        let got = epics_base_rs::runtime::task::timeout(Duration::from_secs(1), active)
+            .await
+            .expect("the search outlived the close");
+        assert!(got.is_err());
+
+        // One in flight at the close may still land; none may follow it,
+        // though an unanswered search is resent within 2 s.
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
+        searches();
+        epics_base_rs::runtime::task::sleep(Duration::from_secs(3)).await;
+        assert_eq!(searches(), 0, "the closed channel searched again");
     }
 
     /// A connect handle keeps driving a direct channel after its first

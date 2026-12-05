@@ -698,6 +698,59 @@ fn upstream_accounts(us: &PvaServer) -> Vec<(String, String, u64, u64)> {
         .collect()
 }
 
+/// A downstream monitor with pvxs's default request, `field()`, shares the
+/// upstream monitor a prefetch opened with none: both select every field
+/// with no option.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_default_request_monitor_shares_the_prefetched_upstream_monitor() {
+    const PV: &str = "GW:DEFAULT:PV";
+    let (us, us_addr, _us_pv) = spawn_upstream(PV, 1.0);
+    let upstream = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .user("gateway")
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let gw = PvaGateway::start(&test_reactor(), gateway_cfg(upstream)).expect("gateway start");
+    // Every MONITOR frame the gateway sends upstream counts.
+    let monitor_frames = || -> Vec<u64> {
+        upstream_accounts(&us)
+            .into_iter()
+            .filter(|(account, ..)| account == "gateway")
+            .map(|(.., frames)| frames)
+            .collect()
+    };
+    gw.prefetch(&[PV]).await;
+    let prefetched = monitor_frames();
+
+    let mut pvxs_default = PvStructure::new("");
+    pvxs_default
+        .fields
+        .push(("field".into(), PvField::Structure(PvStructure::new(""))));
+    let (tx, mut updates) = tokio::sync::mpsc::unbounded_channel();
+    let _monitor = gw
+        .client_config()
+        .pvmonitor_raw_frames_handle_with_request(
+            PV,
+            PvField::Structure(pvxs_default),
+            move |_, _, _| {
+                let _ = tx.send(());
+            },
+            |_| {},
+        )
+        .await
+        .expect("downstream monitor");
+    tokio::time::timeout(FACT_BUDGET, updates.recv())
+        .await
+        .expect("the downstream monitor gets its first update");
+    assert_eq!(
+        monitor_frames(),
+        prefetched,
+        "the downstream monitor opened no upstream monitor of its own"
+    );
+}
+
 /// A credentialed peer's CREATE and MONITOR ride the gateway's shared upstream
 /// connection under the gateway's own identity; only its PUT goes upstream
 /// under its own account, so the IOC checks the write against the real user.

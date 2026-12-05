@@ -847,12 +847,33 @@ fn remove_variant(map: &mut HashMap<String, ChannelEntry>, pv_name: &str, req_ke
     }
 }
 
-/// Serialize a downstream pvRequest VALUE into the canonical key bytes for
-/// a [`ChannelEntry`]'s nested monitor-variant map. Fixed little-endian so
-/// the key is stable regardless of the downstream connection's byte order —
-/// it is a dedup key, never sent on the wire (the forward path re-encodes
-/// per upstream connection). `None` (no pvRequest captured) maps to the
-/// empty default-fanout key.
+/// `pv_request`, or `None` when it selects every field and sets no option,
+/// as no request does: the Rust default `{}`, pvxs's default `field()`
+/// (`clientreq.cpp:297-301`) and an empty `record` all mean the default
+/// monitor, so they key one variant and open one upstream monitor.
+fn canonical_request(pv_request: Option<&PvField>) -> Option<&PvField> {
+    fn no_leaves(field: &PvField) -> bool {
+        matches!(field, PvField::Structure(s) if s.fields.iter().all(|(_, f)| no_leaves(f)))
+    }
+    let selects_all_without_options = |req: &PvField| {
+        let PvField::Structure(req) = req else {
+            return false;
+        };
+        req.fields.iter().all(|(name, member)| match name.as_str() {
+            "field" => matches!(member, PvField::Structure(f) if f.fields.is_empty()),
+            "record" => no_leaves(member),
+            _ => false,
+        })
+    };
+    pv_request.filter(|req| !selects_all_without_options(req))
+}
+
+/// Serialize a downstream pvRequest VALUE, in its [`canonical_request`]
+/// form, into the key bytes for a [`ChannelEntry`]'s nested monitor-variant
+/// map. Fixed little-endian so the key is stable regardless of the
+/// downstream connection's byte order — it is a dedup key, never sent on
+/// the wire (the forward path re-encodes per upstream connection). `None`
+/// maps to the empty default-fanout key.
 fn pv_request_key(pv_request: Option<&PvField>) -> Vec<u8> {
     match pv_request {
         Some(req) => epics_pva_rs::client_native::ops_v2::encode_pv_request_value(
@@ -1106,6 +1127,7 @@ impl ChannelCache {
         pv_request: Option<&PvField>,
         connect_timeout: Duration,
     ) -> GwResult<Arc<UpstreamEntry>> {
+        let pv_request = canonical_request(pv_request);
         let req_key = pv_request_key(pv_request);
         let (entry, was_fresh) = {
             let mut map = self.entries.lock().await;
@@ -1907,6 +1929,43 @@ mod tests {
     /// [`r18_28_monitor_seed_declares_the_whole_structure`].
     fn latest_value(state: &RwLock<EntryState>) -> Option<PvField> {
         state.read().latest.as_ref().map(|s| s.value.clone())
+    }
+
+    /// Absent, empty and default requests are one request; a field
+    /// selection or a set option is another.
+    #[test]
+    fn requests_selecting_all_with_no_option_are_canonically_absent() {
+        use epics_pva_rs::pvdata::PvStructure;
+        fn st(fields: Vec<(&str, PvField)>) -> PvField {
+            let mut s = PvStructure::new("");
+            s.fields = fields.into_iter().map(|(n, v)| (n.into(), v)).collect();
+            PvField::Structure(s)
+        }
+        let process = st(vec![(
+            "_options",
+            st(vec![(
+                "process",
+                PvField::Scalar(ScalarValue::String("true".into())),
+            )]),
+        )]);
+        let default = [
+            st(vec![]),
+            st(vec![("field", st(vec![]))]),
+            st(vec![
+                ("field", st(vec![])),
+                ("record", st(vec![("_options", st(vec![]))])),
+            ]),
+        ];
+        for req in &default {
+            assert!(canonical_request(Some(req)).is_none(), "{req:?}");
+        }
+        let selective = [
+            st(vec![("field", st(vec![("value", st(vec![]))]))]),
+            st(vec![("record", process)]),
+        ];
+        for req in &selective {
+            assert!(canonical_request(Some(req)).is_some(), "{req:?}");
+        }
     }
 
     /// The reconnect loop's re-subscribe delay must be applied on EVERY

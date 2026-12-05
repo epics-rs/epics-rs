@@ -2821,7 +2821,7 @@ struct RawCycle<F, C> {
 
 impl<F, C> MonitorCycle for RawCycle<F, C>
 where
-    F: FnMut(&FieldDesc, bytes::Bytes, ByteOrder) + Send,
+    F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send,
     C: FnMut(MonitorConnEvent) + Send,
 {
     const LABEL: &'static str = "raw monitor";
@@ -3004,8 +3004,11 @@ where
 /// [`crate::server_native::RawMonitorEvent`] for downstream
 /// re-emission without an intermediate decode.
 ///
-/// Callback shape: `(intro: &FieldDesc, body: bytes::Bytes,
-/// byte_order: ByteOrder)`. Body is refcount-shared (cheap clone).
+/// Callback shape: `(intro: &Arc<FieldDesc>, body: bytes::Bytes,
+/// byte_order: ByteOrder)`. Body is refcount-shared (cheap clone). Every
+/// frame of one INIT cycle carries the same `intro` Arc, and each INIT
+/// (the first and every reopen) allocates a new one, so `Arc::ptr_eq`
+/// tells whether two frames were described by the same INIT.
 pub async fn op_monitor_raw_frames<F>(
     channel: &Arc<Channel>,
     fields: &[&str],
@@ -3013,7 +3016,7 @@ pub async fn op_monitor_raw_frames<F>(
     callback: F,
 ) -> PvaResult<()>
 where
-    F: FnMut(&FieldDesc, bytes::Bytes, ByteOrder) + Send + 'static,
+    F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send + 'static,
 {
     let fields_owned: Vec<String> = fields.iter().map(|s| s.to_string()).collect();
     let ch = channel.clone();
@@ -3045,6 +3048,9 @@ where
 /// upstream came or went. It is a required parameter, not an option, so no
 /// call site can open a raw monitor with no way to observe a disconnect
 /// (the shape that produced the §12.8 defect family).
+///
+/// Every frame of one INIT cycle carries the same descriptor `Arc`, and
+/// each INIT (the first and every reopen) allocates a new one.
 pub fn op_monitor_raw_frames_handle<F, C>(
     channel: Arc<Channel>,
     fields: &[&str],
@@ -3053,7 +3059,7 @@ pub fn op_monitor_raw_frames_handle<F, C>(
     on_conn: C,
 ) -> SubscriptionHandle
 where
-    F: FnMut(&FieldDesc, bytes::Bytes, ByteOrder) + Send + 'static,
+    F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send + 'static,
     C: FnMut(MonitorConnEvent) + Send + 'static,
 {
     let fields_owned: Vec<String> = fields.iter().map(|s| s.to_string()).collect();
@@ -3077,6 +3083,9 @@ where
 /// downstream pvRequest rather than a gateway-default request, and
 /// `moncache.cpp:34-37` caches one upstream monitor per distinct
 /// request.
+///
+/// Every frame of one INIT cycle carries the same descriptor `Arc`, and
+/// each INIT (the first and every reopen) allocates a new one.
 pub fn op_monitor_raw_frames_handle_with_request<F, C>(
     channel: Arc<Channel>,
     pv_request: PvField,
@@ -3085,7 +3094,7 @@ pub fn op_monitor_raw_frames_handle_with_request<F, C>(
     on_conn: C,
 ) -> SubscriptionHandle
 where
-    F: FnMut(&FieldDesc, bytes::Bytes, ByteOrder) + Send + 'static,
+    F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send + 'static,
     C: FnMut(MonitorConnEvent) + Send + 'static,
 {
     spawn_raw_frames_handle(
@@ -3107,7 +3116,7 @@ fn spawn_raw_frames_handle<F, C>(
     on_conn: C,
 ) -> SubscriptionHandle
 where
-    F: FnMut(&FieldDesc, bytes::Bytes, ByteOrder) + Send + 'static,
+    F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send + 'static,
     C: FnMut(MonitorConnEvent) + Send + 'static,
 {
     // Flow control shares one origin with the wire request: a forwarded
@@ -3177,7 +3186,7 @@ fn run_raw_monitor_loop<F>(
     state: Option<Arc<SubscriptionState>>,
 ) -> impl std::future::Future<Output = Result<(), MonitorEnd>>
 where
-    F: FnMut(&FieldDesc, bytes::Bytes, ByteOrder) + Send,
+    F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send,
 {
     let Deliver { callback, on } = deliver;
     let order = server.byte_order();
@@ -3248,7 +3257,7 @@ trait FrameSink {
     fn on_frame(
         &mut self,
         frame: &Frame,
-        intro: &FieldDesc,
+        intro: &Arc<FieldDesc>,
         order: ByteOrder,
         td: &MonitorTeardown<'_>,
     ) -> Result<FrameStep, PvaError>;
@@ -3261,13 +3270,13 @@ struct RawFrameSink<F> {
 
 impl<F> FrameSink for RawFrameSink<F>
 where
-    F: FnMut(&FieldDesc, bytes::Bytes, ByteOrder) + Send,
+    F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send,
 {
     #[inline]
     fn on_frame(
         &mut self,
         frame: &Frame,
-        intro: &FieldDesc,
+        intro: &Arc<FieldDesc>,
         order: ByteOrder,
         td: &MonitorTeardown<'_>,
     ) -> Result<FrameStep, PvaError> {
@@ -3338,10 +3347,11 @@ where
     fn on_frame(
         &mut self,
         frame: &Frame,
-        intro: &FieldDesc,
+        intro: &Arc<FieldDesc>,
         _order: ByteOrder,
         td: &MonitorTeardown<'_>,
     ) -> Result<FrameStep, PvaError> {
+        let intro: &FieldDesc = intro;
         // Decode DATA with no shared cache. The reader side
         // (`flatten_type_cache_markers`) has already flattened every
         // `0xFD`/`0xFE` type-cache marker — both the INIT descriptor and
@@ -3514,7 +3524,7 @@ where
         return Err(td.remote(PvaError::RemoteError(init.status)));
     }
     let intro = match reply_type(init.introspection, "MONITOR") {
-        Ok(d) => d,
+        Ok(d) => Arc::new(d),
         Err(e) => return Err(td.untyped(e)),
     };
     // The backlog can merge only once it knows the descriptor. Armed
@@ -3522,7 +3532,7 @@ where
     // "a squashable DATA frame implies an armed backlog" holds by the
     // protocol handshake, not by timing: the server may not send DATA
     // before it receives the START below.
-    stream.arm(Arc::new(intro.clone()));
+    stream.arm(intro.clone());
     // START with pipeline ack window — unless the handle was paused
     // before this reconnect cycle, in which case start in STOP state
     // so the server doesn't begin emitting until resume() is called.
@@ -8722,5 +8732,64 @@ mod tests {
         client.pvget("OPS:GET").await.unwrap();
         let init = codec.build_get_init(0, 0, sentinel_all_fields()).len();
         assert_eq!(chan_tx(), (init + exec) as u64);
+    }
+
+    /// Every raw frame of one INIT cycle carries that cycle's descriptor
+    /// `Arc`; a reopen on a new circuit allocates a new one.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn raw_frames_of_one_init_cycle_share_one_descriptor() {
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+
+        let desc = FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+        };
+        let value = |v: f64| {
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(v)))],
+            })
+        };
+        let pv = SharedPV::build_mailbox();
+        pv.open(desc, value(1.0)).unwrap();
+        let source = SharedSource::new();
+        source.add("OPS:RAW", pv.clone());
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = server.client_config();
+        let ch = client.channel("OPS:RAW").await.unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Arc<FieldDesc>>();
+        let _handle = op_monitor_raw_frames_handle(
+            ch.clone(),
+            &[],
+            4,
+            move |intro, _body, _order| {
+                let _ = tx.send(intro.clone());
+            },
+            |_| {},
+        );
+        let mut next = async || {
+            epics_base_rs::runtime::task::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("a frame in time")
+                .expect("the monitor runs")
+        };
+
+        let first = next().await;
+        pv.try_post(value(2.0));
+        let second = next().await;
+        assert!(Arc::ptr_eq(&first, &second), "one INIT, one descriptor");
+
+        let (conn, _) = ch.ensure_active().await.unwrap();
+        conn.close();
+        let reopened = next().await;
+        assert!(
+            !Arc::ptr_eq(&first, &reopened),
+            "a reopen's INIT allocates its own descriptor"
+        );
+        pv.try_post(value(3.0));
+        let after = next().await;
+        assert!(Arc::ptr_eq(&reopened, &after));
     }
 }

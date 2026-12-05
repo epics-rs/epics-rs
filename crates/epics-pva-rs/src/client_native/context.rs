@@ -757,7 +757,7 @@ impl PvaClient {
             .await
     }
 
-    async fn channel(&self, pv_name: &str) -> PvaResult<Arc<Channel>> {
+    pub(crate) async fn channel(&self, pv_name: &str) -> PvaResult<Arc<Channel>> {
         self.channel_with_forced(pv_name, None).await
     }
 
@@ -1681,9 +1681,12 @@ impl PvaClient {
     /// a decoded [`PvField`]. Used by bridge `pva_gateway` upstream
     /// task to skip the decode-and-re-encode round-trip when fanning
     /// events out to many downstream subscribers.
+    ///
+    /// Every frame of one INIT cycle carries the same descriptor `Arc`,
+    /// and each INIT (the first and every reopen) allocates a new one.
     pub async fn pvmonitor_raw_frames<F>(&self, pv_name: &str, mut callback: F) -> PvaResult<()>
     where
-        F: FnMut(&FieldDesc, bytes::Bytes, crate::proto::ByteOrder) + Send + 'static,
+        F: FnMut(&Arc<FieldDesc>, bytes::Bytes, crate::proto::ByteOrder) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
         crate::client_native::ops_v2::op_monitor_raw_frames(
@@ -1704,6 +1707,9 @@ impl PvaClient {
     /// `on_conn` carries the subscription's connection-state transitions —
     /// the only sanctioned source of upstream connect/disconnect for a
     /// handle monitor (see [`MonitorConnEvent`]).
+    ///
+    /// Every frame of one INIT cycle carries the same descriptor `Arc`,
+    /// and each INIT (the first and every reopen) allocates a new one.
     pub async fn pvmonitor_raw_frames_handle<F, C>(
         &self,
         pv_name: &str,
@@ -1711,7 +1717,7 @@ impl PvaClient {
         on_conn: C,
     ) -> PvaResult<SubscriptionHandle>
     where
-        F: FnMut(&FieldDesc, bytes::Bytes, crate::proto::ByteOrder) + Send + 'static,
+        F: FnMut(&Arc<FieldDesc>, bytes::Bytes, crate::proto::ByteOrder) + Send + 'static,
         C: FnMut(MonitorConnEvent) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
@@ -1735,6 +1741,9 @@ impl PvaClient {
     /// correct). pva2pva `p2pApp/channel.cpp:157-193` forwards the
     /// serialized downstream pvRequest; `moncache.cpp:34-37` caches one
     /// upstream monitor per distinct request.
+    ///
+    /// Every frame of one INIT cycle carries the same descriptor `Arc`,
+    /// and each INIT (the first and every reopen) allocates a new one.
     pub async fn pvmonitor_raw_frames_handle_with_request<F, C>(
         &self,
         pv_name: &str,
@@ -1743,7 +1752,7 @@ impl PvaClient {
         on_conn: C,
     ) -> PvaResult<SubscriptionHandle>
     where
-        F: FnMut(&FieldDesc, bytes::Bytes, crate::proto::ByteOrder) + Send + 'static,
+        F: FnMut(&Arc<FieldDesc>, bytes::Bytes, crate::proto::ByteOrder) + Send + 'static,
         C: FnMut(MonitorConnEvent) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;

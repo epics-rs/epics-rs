@@ -1301,7 +1301,7 @@ impl ChannelCache {
                 let pv_clone = pv_name_owned.clone();
                 let event_seen_inner = event_seen.clone();
                 let raw_cb =
-                    move |desc: &FieldDesc,
+                    move |desc: &Arc<FieldDesc>,
                           body: bytes::Bytes,
                           order: epics_pva_rs::proto::ByteOrder| {
                         // An upstream frame arrived: this subscription is

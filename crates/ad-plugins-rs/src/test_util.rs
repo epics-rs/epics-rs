@@ -503,7 +503,7 @@ pub(crate) fn read_native(
 ) -> ad_core_rs::ndarray::NDDataBuffer {
     use ad_core_rs::ndarray::NDDataBuffer;
     use rust_hdf5::types::H5Type;
-    let shape = ds.shape();
+    let shape = ds.shape().unwrap();
     let stored = ds.datatype().unwrap();
     macro_rules! read_as {
         ($($t:ty),*) => {
@@ -511,7 +511,7 @@ pub(crate) fn read_native(
                 return NDDataBuffer::from_vec::<$t>(match frames {
                     Some(n) => {
                         let mut counts = shape.clone();
-                        counts[0] = n;
+                        counts[0] = n as u64;
                         ds.read_slice::<$t>(&vec![0; shape.len()], &counts).unwrap()
                     }
                     None => ds.read_raw::<$t>().unwrap(),

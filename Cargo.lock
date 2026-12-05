@@ -3643,15 +3643,15 @@ dependencies = [
 
 [[package]]
 name = "rust-hdf5"
-version = "0.7.16"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf2c37ca635ade111281dabd624ae8f5cacebd9364e89eb9e7d70be612d3dbb1"
+checksum = "028e5b4ab39d1e27a379b5e240481dd5be6265d9af584dd19db54c92248fbdc9"
 dependencies = [
  "bzip2",
  "fearless_simd 1.3.0",
  "fearless_simd_macros",
  "flate2",
- "lz4_flex",
+ "libc",
  "rayon",
  "rust-zstd",
  "snap",

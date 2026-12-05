@@ -27,7 +27,7 @@ use parking_lot::Mutex;
 use rust_hdf5::H5File;
 use rust_hdf5::format::messages::datatype::DatatypeMessage;
 use rust_hdf5::format::messages::filter::{
-    FILTER_BLOSC, FILTER_BSHUF, FILTER_JPEG, FILTER_SZIP, Filter, FilterPipeline,
+    FILTER_BLOSC, FILTER_BSHUF, FILTER_JPEG, FILTER_SZIP, FLAG_OPTIONAL, Filter, FilterPipeline,
 };
 use rust_hdf5::swmr::SwmrFileWriter;
 use rust_hdf5::types::H5Type;
@@ -140,7 +140,7 @@ struct ExtraDim {
 struct OpenExtraDims {
     /// C `virtualdims_`: each extra axis's size, outermost first, the
     /// frames-per-point axis last; a frame carries one position per axis.
-    sizes: Vec<usize>,
+    sizes: Vec<u64>,
     /// C `virtualchunkdims_`: each axis's extraDimChunk as written, in the
     /// same order.
     chunks: Vec<i32>,
@@ -155,7 +155,7 @@ impl OpenExtraDims {
         let n = if multi_frame { s.n_extra_dims } else { 0 };
         let axes = s.extra_dims[..=n].iter().rev();
         Self {
-            sizes: axes.clone().map(|d| d.size.max(1)).collect(),
+            sizes: axes.clone().map(|d| d.size.max(1) as u64).collect(),
             chunks: axes.map(|d| d.chunk).collect(),
             positioned: s.pos_running,
         }
@@ -170,14 +170,14 @@ impl OpenExtraDims {
     /// `{Nth virtual, …, Y, X, frames-per-point, frame Y, frame X}`): axis `i`
     /// uses `extraDimSize[N - i]`, so outermost is `extraDimSize[N]` and the
     /// innermost leading axis is `extraDimSize[0]` ("N", frames per point).
-    fn axes(&self) -> Option<Vec<usize>> {
+    fn axes(&self) -> Option<Vec<u64>> {
         (self.sizes.len() > 1).then(|| self.sizes.clone())
     }
 
     /// C `NDFileHDF5Dataset::extendDataSet(extradims, offsets)`
     /// (NDFileHDF5Dataset.cpp:161-185): an offset past its extra dimension
     /// fails the frame, with a line for each such axis.
-    fn check_positions(&self, offsets: &[usize], dataset: &str) -> ADResult<()> {
+    fn check_positions(&self, offsets: &[u64], dataset: &str) -> ADResult<()> {
         let lines: Vec<String> = offsets
             .iter()
             .zip(&self.sizes)
@@ -203,7 +203,7 @@ struct OpenShape {
     extra_dims: OpenExtraDims,
     /// Rows per chunk of the attribute and `timestamp` datasets: C's
     /// `calculateAttributeChunking` at open.
-    attr_chunk: usize,
+    attr_chunk: u64,
     /// The detector dataset's element type: a pre-compressed first frame's
     /// original one.
     data_type: NDDataType,
@@ -211,9 +211,9 @@ struct OpenShape {
     /// than `data_type` (see [`widen_le`]).
     elem_size: usize,
     /// Spatial (per-frame) dimensions, fastest-varying last.
-    frame_dims: Vec<usize>,
+    frame_dims: Vec<u64>,
     /// Chunk geometry of the detector dataset(s), leading axes first.
-    chunk: Vec<usize>,
+    chunk: Vec<u64>,
     /// C `NDFileHDF5Dataset::codec`: the codec of the file's scheme, which
     /// `verifyChunking` requires of a frame to direct-chunk-write it.
     codec: Option<Codec>,
@@ -253,7 +253,7 @@ struct AttributeDataset {
     /// series.
     offset_axes: Vec<usize>,
     /// C `dims_`: 1 on each axis until an element lands further out.
-    extent: Vec<usize>,
+    extent: Vec<u64>,
     sink: AttrSink,
     /// Elements written through `sink` (C `nextRecord_`).
     count: usize,
@@ -265,10 +265,10 @@ struct AttributeDataset {
 #[derive(Clone, Debug, PartialEq)]
 enum AttrShape {
     /// One element per write along an unlimited axis, `chunk` deep.
-    Series { chunk: usize },
+    Series { chunk: u64 },
     /// The extra-dimension grid `dims` (outermost first), unlimited on every
     /// axis, filled in the detector dataset's odometer order.
-    Grid { dims: Vec<usize>, chunk: Vec<usize> },
+    Grid { dims: Vec<u64>, chunk: Vec<u64> },
     /// A Single file's rank-0 dataset: the frame has no frame axis.
     Scalar,
 }
@@ -287,7 +287,7 @@ enum AttrSink {
     SwmrGrid {
         index: usize,
         cells: Vec<u8>,
-        dirty: std::collections::BTreeSet<Vec<usize>>,
+        dirty: std::collections::BTreeSet<Vec<u64>>,
     },
     /// SWMR path of an [`AttrShape::Scalar`]: C's contiguous rank-0 dataset,
     /// rewritten whole by each element.
@@ -295,24 +295,18 @@ enum AttrSink {
 }
 
 /// The positioned `cells` of a row-major grid of `dims`, `fill` to its end.
-fn grid_cells(cells: &[u8], dims: &[usize], fill: &[u8]) -> Vec<u8> {
-    let total: usize = dims.iter().product();
+fn grid_cells(cells: &[u8], dims: &[u64], fill: &[u8]) -> Vec<u8> {
+    let total = dims.iter().product::<u64>() as usize;
     let mut all = cells.to_vec();
     all.extend(fill.repeat(total.saturating_sub(cells.len() / fill.len())));
     all
 }
 
 /// The chunk at `coords` of the grid `cells`, `fill` past the grid's edge.
-fn grid_tile(
-    cells: &[u8],
-    dims: &[usize],
-    chunk: &[usize],
-    coords: &[usize],
-    fill: &[u8],
-) -> Vec<u8> {
+fn grid_tile(cells: &[u8], dims: &[u64], chunk: &[u64], coords: &[u64], fill: &[u8]) -> Vec<u8> {
     let es = fill.len();
-    let n: usize = chunk.iter().product();
-    let mut tile = Vec::with_capacity(n * es);
+    let n: u64 = chunk.iter().product();
+    let mut tile = Vec::with_capacity(n as usize * es);
     for i in 0..n {
         let at = Hdf5Writer::unravel(i, chunk)
             .iter()
@@ -321,7 +315,7 @@ fn grid_tile(
                 let x = c * ch + p;
                 (x < d).then_some(lin * d + x)
             });
-        match at {
+        match at.map(|lin| lin as usize) {
             Some(lin) => tile.extend_from_slice(&cells[lin * es..(lin + 1) * es]),
             None => tile.extend_from_slice(fill),
         }
@@ -353,11 +347,9 @@ fn flush_swmr_writer(
         };
         for coords in std::mem::take(dirty) {
             let tile = grid_tile(cells, dims, chunk, &coords, &fill);
-            let coords: Vec<u64> = coords.iter().map(|&c| c as u64).collect();
             writer.write_chunk_at(*index, &coords, &tile).map_err(err)?;
         }
-        let extent: Vec<u64> = ad.extent.iter().map(|&d| d as u64).collect();
-        writer.set_extent(*index, &extent).map_err(err)?;
+        writer.set_extent(*index, &ad.extent).map_err(err)?;
     }
     writer
         .flush()
@@ -374,7 +366,7 @@ fn write_attribute_datasets(
     attr_datasets: &mut [AttributeDataset],
     file_attributes: &FileAttributes,
     when: LayoutWhen,
-    offsets: Option<&[usize]>,
+    offsets: Option<&[u64]>,
     mut swmr: Option<&mut SwmrFileWriter>,
 ) -> ADResult<()> {
     for ad in attr_datasets.iter_mut().filter(|ad| ad.when == when) {
@@ -462,7 +454,7 @@ impl AttributeDataset {
 
     /// This dataset's element position for a frame at `offsets`, or `None`
     /// when the frame does not place it.
-    fn position(&self, offsets: &[usize]) -> Option<Vec<usize>> {
+    fn position(&self, offsets: &[u64]) -> Option<Vec<u64>> {
         if self.offset_axes.is_empty() {
             return None;
         }
@@ -477,13 +469,14 @@ impl AttributeDataset {
     fn put(
         &mut self,
         element: &[u8],
-        at: Option<Vec<usize>>,
+        at: Option<Vec<u64>>,
         swmr: Option<&mut SwmrFileWriter>,
     ) -> ADResult<()> {
+        let count = self.count as u64;
         let coords = at.unwrap_or_else(|| match &self.shape {
-            AttrShape::Series { .. } => vec![self.count],
+            AttrShape::Series { .. } => vec![count],
             AttrShape::Grid { dims, .. } => {
-                Hdf5Writer::unravel(self.count % dims.iter().product::<usize>(), dims)
+                Hdf5Writer::unravel(count % dims.iter().product::<u64>(), dims)
             }
             AttrShape::Scalar => Vec::new(),
         });
@@ -499,7 +492,7 @@ impl AttributeDataset {
                 coords.iter().zip(dims).fold(0, |l, (c, d)| l * d + c)
             }
             AttrShape::Scalar => 0,
-        };
+        } as usize;
         for (e, c) in self.extent.iter_mut().zip(&coords) {
             *e = (*e).max(c + 1);
         }
@@ -662,7 +655,8 @@ const MAX_ATTRIBUTE_STRING_SIZE: usize = 256;
 #[repr(transparent)]
 struct FixedStr256([u8; MAX_ATTRIBUTE_STRING_SIZE]);
 
-impl rust_hdf5::types::H5Type for FixedStr256 {
+// SAFETY: a byte array, every byte of it initialized and any bytes valid.
+unsafe impl rust_hdf5::types::H5Type for FixedStr256 {
     fn hdf5_type() -> rust_hdf5::format::messages::datatype::DatatypeMessage {
         rust_hdf5::format::messages::datatype::DatatypeMessage::fixed_string(
             MAX_ATTRIBUTE_STRING_SIZE as u32,
@@ -691,7 +685,7 @@ struct DetectorDataset {
     frame_band: FrameBand,
     /// The leading axes' extent, C `dims_`: 1 each until a frame lands
     /// further out.
-    extent: Vec<usize>,
+    extent: Vec<u64>,
 }
 
 /// Frames not yet written to one dataset, each the open-time frame as the
@@ -710,7 +704,7 @@ impl FrameBand {
         Self {
             bytes: Vec::new(),
             frames: 0,
-            elements: shape.frame_dims.iter().product(),
+            elements: shape.frame_dims.iter().product::<u64>() as usize,
             stored: shape.elem_size,
         }
     }
@@ -768,7 +762,7 @@ enum Hdf5Handle {
         /// The fixed leading axes the datasets were created with, outermost
         /// first, or `None` when the one frame axis extends: C's
         /// `virtualdims`, fixed from open until close.
-        leading: Option<Vec<usize>>,
+        leading: Option<Vec<u64>>,
         shape: OpenShape,
     },
     Swmr {
@@ -808,17 +802,17 @@ impl Hdf5Handle {
 /// path's [`Hdf5Writer::flush_band`].
 struct SwmrGridLayout {
     /// Fixed leading axes, outermost-first (`OpenExtraDims::axes`).
-    leading: Vec<usize>,
+    leading: Vec<u64>,
     /// HDF5-order frame dims `[Y, X]` (fastest-varying last).
-    frame_dims: Vec<usize>,
+    frame_dims: Vec<u64>,
     /// Full per-chunk shape `[leading chunk…, rc, cc]` (same rank as the
     /// dataset).
-    chunk: Vec<usize>,
+    chunk: Vec<u64>,
     /// Element size in bytes.
     elem_size: usize,
     /// The leading axes' extent, C `dims_`: 1 each until a frame lands
     /// further out.
-    extent: Vec<usize>,
+    extent: Vec<u64>,
 }
 
 /// The HDF5 settings as C keeps them in the param library: the port's write
@@ -886,8 +880,19 @@ impl Default for Hdf5Settings {
 }
 
 impl Hdf5Settings {
-    /// Build a FilterPipeline from the current compression settings.
-    fn build_pipeline(&self, element_size: usize, frame: &NDArray) -> Option<FilterPipeline> {
+    /// Build a FilterPipeline from the current compression settings, each
+    /// filter with the values C's `H5Pset_*` call passes: rust-hdf5 fills in
+    /// the rest from the datatype and chunk when the dataset is created, as
+    /// libhdf5's `set_local` callbacks do.
+    fn build_pipeline(&self, frame: &NDArray) -> Option<FilterPipeline> {
+        let filter = |id, flags, cd_values| FilterPipeline {
+            filters: vec![Filter {
+                id,
+                flags,
+                cd_values,
+                name: None,
+            }],
+        };
         match self.compression_type {
             COMPRESS_NONE => None,
             // H5Pset_deflate refuses a level past 9, -1 included as unsigned
@@ -896,58 +901,48 @@ impl Hdf5Settings {
                 .ok()
                 .filter(|&level| level <= 9)
                 .map(FilterPipeline::deflate),
-            COMPRESS_SZIP => Some(FilterPipeline {
-                filters: vec![Filter {
-                    id: FILTER_SZIP,
-                    flags: 0,
-                    // C calls H5Pset_szip(cparms, H5_SZIP_NN_OPTION_MASK, szipNumPixels)
-                    // (NDFileHDF5.cpp:3372): nearest-neighbor coding (mask 32), not
-                    // entropy coding (mask 4). cd_values[1] is pixels_per_block; the
-                    // rust-hdf5 SZIP filter defaults bits_per_pixel/pixels_per_scanline.
-                    cd_values: vec![SZIP_NN_OPTION_MASK, self.szip_num_pixels],
-                }],
-            }),
+            // C calls H5Pset_szip(cparms, H5_SZIP_NN_OPTION_MASK, szipNumPixels)
+            // (NDFileHDF5.cpp:3372): nearest-neighbor coding (mask 32), not
+            // entropy coding (mask 4), and optional, so a chunk szip cannot
+            // shrink is stored raw.
+            COMPRESS_SZIP => Some(filter(
+                FILTER_SZIP,
+                FLAG_OPTIONAL,
+                vec![SZIP_NN_OPTION_MASK, self.szip_num_pixels],
+            )),
             // C sets FILTER_LZ4 for both (NDFileHDF5.cpp:3422-3438).
             COMPRESS_LZ4 | COMPRESS_LZ4HDF5 => Some(FilterPipeline::lz4()),
-            COMPRESS_BSHUF => Some(FilterPipeline {
-                // Bitshuffle (HDF5 filter 32008): cd_values are
-                // [major_ver, minor_ver, elem_size, block_size, comp_type].
-                // comp_type 2 == LZ4, matching ADCore's default bitshuffle.
-                filters: vec![Filter {
-                    id: FILTER_BSHUF,
-                    flags: 0,
-                    cd_values: vec![0, 0, element_size as u32, 0, 2],
-                }],
-            }),
+            // Automatic block size, LZ4 (NDFileHDF5.cpp:3412-3414).
+            COMPRESS_BSHUF => Some(filter(FILTER_BSHUF, 0, vec![0, 2])),
             // C passes level, shuffle and compressor through as unsigned
             // (NDFileHDF5.cpp:3395-3397), so a -1 is 0xFFFFFFFF.
-            COMPRESS_BLOSC => Some(FilterPipeline {
-                filters: vec![Filter {
-                    id: FILTER_BLOSC,
-                    flags: 0,
-                    cd_values: vec![
-                        2,
-                        2,
-                        element_size as u32,
-                        0,
-                        self.blosc_compress_level as u32,
-                        self.blosc_shuffle_type as u32,
-                        self.blosc_compressor as u32,
-                    ],
-                }],
-            }),
+            COMPRESS_BLOSC => Some(filter(
+                FILTER_BLOSC,
+                0,
+                vec![
+                    0,
+                    0,
+                    0,
+                    0,
+                    self.blosc_compress_level as u32,
+                    self.blosc_shuffle_type as u32,
+                    self.blosc_compressor as u32,
+                ],
+            )),
             // The nbit filter travels with its narrowed datatype
             // (NDFileHDF5.cpp:3362-3364), so `nbit_packing` builds both.
             COMPRESS_NBIT => None,
+            // C's filter is mandatory (NDFileHDF5.cpp:3459), but rust-hdf5
+            // refuses to create a dataset whose mandatory filter it cannot
+            // encode, and it has no JPEG encoder: frames reach the dataset
+            // already compressed (`direct_chunk`).
             COMPRESS_JPEG => {
                 let [ncols, nrows, rgb] = Self::jpeg_geometry(frame)?;
-                Some(FilterPipeline {
-                    filters: vec![Filter {
-                        id: FILTER_JPEG,
-                        flags: 0,
-                        cd_values: vec![self.jpeg_quality, ncols, nrows, rgb],
-                    }],
-                })
+                Some(filter(
+                    FILTER_JPEG,
+                    FLAG_OPTIONAL,
+                    vec![self.jpeg_quality, ncols, nrows, rgb],
+                ))
             }
             _ => None,
         }
@@ -979,25 +974,13 @@ impl Hdf5Settings {
     /// then registers a parameterless `H5Pset_nbit` (NDFileHDF5.cpp:3362-3364)
     /// whatever the setters refused; libhdf5's `set_local` callback reads the
     /// datatype to build the filter `cd_values`. Here `DatasetBuilder::datatype`
-    /// supplies [`nbit_datatype`](Self::nbit_datatype) and `FilterPipeline::nbit`
-    /// builds the matching `cd_values` tree `[nparms, need_not_compress,
-    /// d_nelmts, NBIT_ATOMIC, size, order, precision, offset]`, so the dataset
-    /// is byte-readable by h5py / libhdf5.
+    /// supplies [`nbit_datatype`](Self::nbit_datatype), and rust-hdf5 builds
+    /// the filter's parameters from it when the dataset is created.
     ///
     /// Returns `None` unless the scheme is `COMPRESS_NBIT`.
-    ///
-    /// `chunk_nelmts` is the element count of one on-disk chunk (= `d_nelmts`);
-    /// `flush_band` always writes a full, zero-padded chunk, so every filtered
-    /// write supplies exactly `chunk_nelmts * element_size` bytes — the size
-    /// `apply_nbit` requires.
-    fn nbit_packing(
-        &self,
-        data_type: NDDataType,
-        chunk_nelmts: usize,
-    ) -> Option<(DatatypeMessage, FilterPipeline)> {
+    fn nbit_packing(&self, data_type: NDDataType) -> Option<(DatatypeMessage, FilterPipeline)> {
         let dt = self.nbit_datatype(data_type)?;
-        let pipeline = FilterPipeline::nbit(&dt, chunk_nelmts);
-        Some((dt, pipeline))
+        Some((dt, FilterPipeline::nbit()))
     }
 
     /// The datatype C's `H5Tset_precision` then `H5Tset_offset` leave on a
@@ -1452,8 +1435,8 @@ impl Hdf5Writer {
     /// then reads; a multi-frame file takes at least one frame per chunk,
     /// and flushNthFrame is raised to nFramesChunks.
     fn configure_chunking(&mut self, array: &NDArray) {
-        let frame_dims: Vec<usize> = array.dims.iter().rev().map(|d| d.size).collect();
-        let sizes: Vec<usize> = self
+        let frame_dims: Vec<u64> = array.dims.iter().rev().map(|d| d.size as u64).collect();
+        let sizes: Vec<u64> = self
             .frame_chunk_dims(&frame_dims)
             .into_iter()
             .rev()
@@ -1475,7 +1458,7 @@ impl Hdf5Writer {
         }
         self.cfg.store().update(|s| {
             for (dim, &v) in sizes.iter().enumerate() {
-                s.set_chunk_size(dim, v);
+                s.set_chunk_size(dim, v as usize);
             }
             s.set_n_frames_chunks(frames_chunks);
             if raise_flush {
@@ -1723,14 +1706,14 @@ impl Hdf5Writer {
     /// Chunk dims for the frame axes only, outermost first: each NDArray
     /// dimension's `HDF5_chunkSize` param, clamped as C `configureDims`
     /// does (NDFileHDF5.cpp:3248-3263).
-    fn frame_chunk_dims(&self, frame_dims: &[usize]) -> Vec<usize> {
+    fn frame_chunk_dims(&self, frame_dims: &[u64]) -> Vec<u64> {
         let rank = frame_dims.len();
         frame_dims
             .iter()
             .enumerate()
             .map(|(axis, &d)| {
                 let requested = self.cfg.chunk.sizes.get(rank - 1 - axis).copied();
-                Self::clamp_chunk(requested.unwrap_or(0), d.max(1), self.cfg.chunk.auto)
+                Self::clamp_chunk(requested.unwrap_or(0) as u64, d.max(1), self.cfg.chunk.auto)
             })
             .collect()
     }
@@ -1738,7 +1721,7 @@ impl Hdf5Writer {
     /// C's chunk on each extra axis, outermost first: `extraDimChunk`
     /// clamped to `1..=size` (NDFileHDF5.cpp:3184-3200), the innermost then
     /// replaced by nFramesChunks (:3266-3274).
-    fn extra_dim_chunks(&self, extra: &OpenExtraDims) -> Vec<usize> {
+    fn extra_dim_chunks(&self, extra: &OpenExtraDims) -> Vec<u64> {
         let OpenExtraDims { sizes, chunks, .. } = extra;
         let innermost = sizes.len() - 1;
         sizes
@@ -1746,8 +1729,8 @@ impl Hdf5Writer {
             .zip(chunks)
             .enumerate()
             .map(|(i, (&size, &chunk))| match i {
-                _ if i == innermost => self.cfg.chunk.n_frames_chunks,
-                _ => (chunk.max(1) as usize).min(size),
+                _ if i == innermost => self.cfg.chunk.n_frames_chunks as u64,
+                _ => (chunk.max(1) as u64).min(size),
             })
             .collect()
     }
@@ -1761,7 +1744,7 @@ impl Hdf5Writer {
         &self,
         extra: &OpenExtraDims,
         array: &NDArray,
-    ) -> ADResult<Option<Vec<usize>>> {
+    ) -> ADResult<Option<Vec<u64>>> {
         if !extra.positioned {
             return Ok(None);
         }
@@ -1780,7 +1763,7 @@ impl Hdf5Writer {
             };
             // C `getValue(NDAttrInt32)` leaves the -1 for a string.
             let pos = attr.value.as_i64().map_or(-1, |v| v as i32);
-            offsets[n - index] = usize::try_from(pos).map_err(|_| ADError::Reported {
+            offsets[n - index] = u64::try_from(pos).map_err(|_| ADError::Reported {
                 lines: Vec::new(),
                 message: format!("position attribute {name} is {pos}"),
             })?;
@@ -1808,8 +1791,8 @@ impl Hdf5Writer {
     fn standard_layout(
         &self,
         extra: &OpenExtraDims,
-        frame_dims: &[usize],
-    ) -> (Vec<usize>, Vec<usize>, Option<Vec<usize>>) {
+        frame_dims: &[u64],
+    ) -> (Vec<u64>, Vec<u64>, Option<Vec<u64>>) {
         let frame_chunk = self.frame_chunk_dims(frame_dims);
         if !self.multi_frame {
             return (frame_dims.to_vec(), frame_chunk, Some(vec![]));
@@ -1823,9 +1806,9 @@ impl Hdf5Writer {
                 (shape, chunk, Some(leading))
             }
             None => {
-                let mut shape = vec![1usize];
+                let mut shape = vec![1];
                 shape.extend_from_slice(frame_dims);
-                let mut chunk = vec![self.cfg.chunk.n_frames_chunks];
+                let mut chunk = vec![self.cfg.chunk.n_frames_chunks as u64];
                 chunk.extend_from_slice(&frame_chunk);
                 (shape, chunk, None)
             }
@@ -1840,15 +1823,15 @@ impl Hdf5Writer {
         &mut self,
         array: &NDArray,
         extra_dims: OpenExtraDims,
-        attr_chunk: usize,
-    ) -> (OpenShape, Vec<usize>, Option<Vec<usize>>) {
+        attr_chunk: u64,
+    ) -> (OpenShape, Vec<u64>, Option<Vec<u64>>) {
         // A pre-compressed first frame gives the dataset its ORIGINAL element
         // type. The chunk is the user's as for any frame (NDFileHDF5.cpp:
         // 3234-3271), so a compressed frame that is not exactly one chunk is
         // refused in `write_frame` as `verifyChunking` refuses it. The filter is
         // the scheme's, after the frame's codec has overridden it in the params.
         self.configure_compression(array);
-        let frame_dims: Vec<usize> = array.dims.iter().rev().map(|d| d.size).collect();
+        let frame_dims: Vec<u64> = array.dims.iter().rev().map(|d| d.size as u64).collect();
         let data_type = array
             .codec
             .as_ref()
@@ -1882,13 +1865,13 @@ impl Hdf5Writer {
     /// C maxdims (NDFileHDF5.cpp:3196-3218) of the `standard_layout` shape:
     /// a single frame axis is NumCapture, unlimited when that is 0; every
     /// other axis is its size.
-    fn detector_max_shape(&self, shape: &[usize], frame_axis: bool) -> Vec<Option<usize>> {
+    fn detector_max_shape(&self, shape: &[u64], frame_axis: bool) -> Vec<Option<u64>> {
         shape
             .iter()
             .enumerate()
             .map(|(i, &s)| {
                 if frame_axis && i == 0 {
-                    (self.num_capture > 0).then_some(self.num_capture as usize)
+                    (self.num_capture > 0).then_some(self.num_capture as u64)
                 } else {
                     Some(s)
                 }
@@ -1901,8 +1884,8 @@ impl Hdf5Writer {
     /// extra-dimension odometer — `NDFileHDF5Dataset::extendDataSet`
     /// (NDFileHDF5Dataset.cpp:137-157) increments the innermost axis first and
     /// carries outward.
-    fn unravel(mut idx: usize, dims: &[usize]) -> Vec<usize> {
-        let mut coords = vec![0usize; dims.len()];
+    fn unravel(mut idx: u64, dims: &[u64]) -> Vec<u64> {
+        let mut coords = vec![0; dims.len()];
         for d in (0..dims.len()).rev() {
             let s = dims[d].max(1);
             coords[d] = idx % s;
@@ -1913,7 +1896,7 @@ impl Hdf5Writer {
 
     /// C++ `NDFileHDF5` chunk-size rule: 0, auto, or a value larger than the
     /// dimension means "chunk the whole dimension"; otherwise the user value.
-    fn clamp_chunk(requested: usize, dim: usize, auto: bool) -> usize {
+    fn clamp_chunk(requested: u64, dim: u64, auto: bool) -> u64 {
         if auto || requested == 0 || requested > dim {
             dim
         } else {
@@ -1936,10 +1919,10 @@ impl Hdf5Writer {
     /// axes' maximum is the frame size, so an edge tile does not extend them.
     fn flush_band(
         ds: &rust_hdf5::H5Dataset,
-        leading_coords: &[usize],
+        leading_coords: &[u64],
         frames: &FrameBand,
-        frame_dims: &[usize],
-        chunk: &[usize],
+        frame_dims: &[u64],
+        chunk: &[u64],
         elem_size: usize,
     ) -> ADResult<()> {
         for (coords, buf) in
@@ -1953,52 +1936,88 @@ impl Hdf5Writer {
     }
 
     /// Write one frame at its leading `coords` by read-modify-write of the
-    /// chunks it shares. The LE frame bytes go in as unsigned words of the
-    /// stored element size; the dataset keeps its own datatype.
+    /// chunks it shares. The LE frame words go in as the values the stored
+    /// datatype gives them, which a typed write converts back into the same
+    /// bits, so the frame is stored as the band path's `write_chunk_at`
+    /// stores it.
     fn write_frame_slice(
         ds: &rust_hdf5::H5Dataset,
-        coords: &[usize],
-        frame_dims: &[usize],
+        coords: &[u64],
+        frame_dims: &[u64],
         frame_le: &[u8],
         elem_size: usize,
     ) -> ADResult<()> {
-        let starts: Vec<usize> = coords
+        let starts: Vec<u64> = coords
             .iter()
             .copied()
             .chain(frame_dims.iter().map(|_| 0))
             .collect();
-        let counts: Vec<usize> = coords
+        let counts: Vec<u64> = coords
             .iter()
             .map(|_| 1)
             .chain(frame_dims.iter().copied())
             .collect();
+        let err = |e| ADError::UnsupportedConversion(format!("HDF5 write_slice error: {e}"));
+        let stored = ds.datatype().map_err(err)?;
+        let words = frame_le.chunks_exact(elem_size);
         macro_rules! slice {
-            ($t:ty) => {{
-                let words: Vec<$t> = frame_le
-                    .chunks_exact(std::mem::size_of::<$t>())
-                    .map(|b| <$t>::from_le_bytes(b.try_into().expect("exact chunk")))
-                    .collect();
-                ds.write_slice(&starts, &counts, &words)
+            ($t:ty, $value:expr) => {{
+                let values: Vec<$t> = words.map($value).collect();
+                ds.write_slice(&starts, &counts, &values)
             }};
         }
-        let written = match elem_size {
-            1 => slice!(u8),
-            2 => slice!(u16),
-            4 => slice!(u32),
-            8 => slice!(u64),
-            n => {
-                return Err(ADError::UnsupportedConversion(format!(
-                    "HDF5 positioned write of {n}-byte elements"
-                )));
+        let written = match stored {
+            DatatypeMessage::FixedPoint {
+                size,
+                signed,
+                bit_offset,
+                bit_precision,
+                ..
+            } if size as usize == elem_size && elem_size <= 8 => {
+                // An nbit datatype's value is the `bit_precision` bits from
+                // `bit_offset`, the bits its filter keeps.
+                let unused = 64 - u32::from(bit_precision);
+                let value = |b: &[u8]| {
+                    let mut word = [0u8; 8];
+                    word[..b.len()].copy_from_slice(b);
+                    let bits = u64::from_le_bytes(word) >> bit_offset;
+                    if signed {
+                        ((bits << unused) as i64 >> unused) as u64
+                    } else {
+                        bits << unused >> unused
+                    }
+                };
+                match (elem_size, signed) {
+                    (1, false) => slice!(u8, |b| value(b) as u8),
+                    (1, true) => slice!(i8, |b| value(b) as i8),
+                    (2, false) => slice!(u16, |b| value(b) as u16),
+                    (2, true) => slice!(i16, |b| value(b) as i16),
+                    (4, false) => slice!(u32, |b| value(b) as u32),
+                    (4, true) => slice!(i32, |b| value(b) as i32),
+                    (8, false) => slice!(u64, value),
+                    (8, true) => slice!(i64, |b| value(b) as i64),
+                    _ => Err(rust_hdf5::Hdf5Error::TypeMismatch(format!(
+                        "no integer holds a {elem_size}-byte element"
+                    ))),
+                }
             }
+            stored if stored == f32::hdf5_type() => slice!(f32, |b| f32::from_le_bytes(
+                b.try_into().expect("exact chunk")
+            )),
+            stored if stored == f64::hdf5_type() => slice!(f64, |b| f64::from_le_bytes(
+                b.try_into().expect("exact chunk")
+            )),
+            stored => Err(rust_hdf5::Hdf5Error::TypeMismatch(format!(
+                "no positioned write of {elem_size}-byte {stored}"
+            ))),
         };
-        written.map_err(|e| ADError::UnsupportedConversion(format!("HDF5 write_slice error: {e}")))
+        written.map_err(err)
     }
 
     /// Frames one chunk holds: the innermost leading axis's chunk, or one
     /// frame when the dataset is the frame alone (a Single file).
-    fn frames_per_chunk(chunk: &[usize], lead: usize) -> usize {
-        lead.checked_sub(1).map_or(1, |i| chunk[i])
+    fn frames_per_chunk(chunk: &[u64], lead: usize) -> usize {
+        lead.checked_sub(1).map_or(1, |i| chunk[i] as usize)
     }
 
     /// Compute the `(chunk_coords, chunk_bytes)` writes for one band of `frames`
@@ -2016,12 +2035,12 @@ impl Hdf5Writer {
     /// tile is the whole frame, a full band already is the chunk and is
     /// written from its own buffer.
     fn band_chunk_writes<'a>(
-        leading_coords: &[usize],
+        leading_coords: &[u64],
         frames: &'a FrameBand,
-        frame_dims: &[usize],
-        chunk: &[usize],
+        frame_dims: &[u64],
+        chunk: &[u64],
         elem_size: usize,
-    ) -> Vec<(Vec<usize>, std::borrow::Cow<'a, [u8]>)> {
+    ) -> Vec<(Vec<u64>, std::borrow::Cow<'a, [u8]>)> {
         let lead = leading_coords.len();
         let fc = Self::frames_per_chunk(chunk, lead);
         let tile = &chunk[lead..];
@@ -2030,7 +2049,7 @@ impl Hdf5Writer {
             coords.resize(chunk.len(), 0);
             return vec![(coords, std::borrow::Cow::Borrowed(frames.bytes()))];
         }
-        let grid: Vec<usize> = frame_dims
+        let grid: Vec<u64> = frame_dims
             .iter()
             .zip(tile)
             .map(|(&d, &c)| d.div_ceil(c))
@@ -2042,13 +2061,14 @@ impl Hdf5Writer {
         let (inner, row_dims) = frame_dims
             .split_last()
             .map_or((1, &[][..]), |(&x, rest)| (x, rest));
-        let tile_rows: usize = row_chunk.iter().product();
-        let tile_len = tile_rows * run * elem_size;
-        (0..grid.iter().product::<usize>())
+        let tile_rows: u64 = row_chunk.iter().product();
+        let bytes = |elements: u64| elements as usize * elem_size;
+        let tile_len = bytes(tile_rows * run);
+        (0..grid.iter().product::<u64>())
             .map(|t| {
                 let at = Self::unravel(t, &grid);
                 let col = at.last().map_or(0, |&c| c * run);
-                let width = run.min(inner - col) * elem_size;
+                let width = bytes(run.min(inner - col));
                 let mut buf = vec![0u8; fc * tile_len];
                 for r in 0..tile_rows {
                     let within = Self::unravel(r, row_chunk);
@@ -2062,10 +2082,10 @@ impl Hdf5Writer {
                     if !inside {
                         continue;
                     }
-                    let src = (src_row * inner + col) * elem_size;
+                    let src = bytes(src_row * inner + col);
                     // A partial band leaves its trailing frames zero.
                     for f in 0..frames.len().min(fc) {
-                        let dst = (f * tile_rows + r) * run * elem_size;
+                        let dst = f * tile_len + bytes(r * run);
                         buf[dst..dst + width].copy_from_slice(&frames.frame(f)[src..src + width]);
                     }
                 }
@@ -2100,8 +2120,8 @@ impl Hdf5Writer {
             if !det.frame_band.is_empty() {
                 let last = total.saturating_sub(1);
                 let leading_coords = match &leading {
-                    Some(lead) => Self::unravel(last, lead),
-                    None => vec![last / fc],
+                    Some(lead) => Self::unravel(last as u64, lead),
+                    None => vec![(last / fc) as u64],
                 };
                 Self::flush_band(
                     &det.ds,
@@ -2148,9 +2168,9 @@ impl Hdf5Writer {
         path: &Path,
         array: &NDArray,
         extra_dims: OpenExtraDims,
-        attr_chunk: usize,
+        attr_chunk: u64,
     ) -> ADResult<()> {
-        let (shape, grid_shape_usize, mut grid_leading) =
+        let (shape, grid_shape, mut grid_leading) =
             self.shape_at_open(array, extra_dims, attr_chunk);
         let mut swmr = SwmrFileWriter::create(path).map_err(|e| Self::create_failed(path, e))?;
         self.build_swmr_layout_groups(&mut swmr)?;
@@ -2165,7 +2185,6 @@ impl Hdf5Writer {
                 .string("hostname", &self.hostname);
         }
 
-        let frame_dims: Vec<u64> = shape.frame_dims.iter().map(|&d| d as u64).collect();
         let ds_data_type = shape.data_type;
 
         // Full chunk geometry, `[fc, rc, cc]`: HDF5_nFramesChunks deep and
@@ -2180,32 +2199,24 @@ impl Hdf5Writer {
         // C defect, not copied: C's SWMR Single file closes with its frame
         // unwritten, so `data` reads all fill (C oracle: storage 0). The
         // frame is written here as in a standard Single file.
-        let max_shape: Vec<Option<u64>> = self
-            .detector_max_shape(&grid_shape_usize, grid_leading.is_none())
-            .into_iter()
-            .map(|m| m.map(|v| v as u64))
-            .collect();
+        let max_shape = self.detector_max_shape(&grid_shape, grid_leading.is_none());
         // rust-hdf5 appends to a SWMR frame axis in order only; positioned
         // frames are placed in a grid over their positions.
         if grid_leading.is_none() && shape.extra_dims.positioned {
             grid_leading = Some(shape.extra_dims.sizes.clone());
         }
         let use_grid = grid_leading.is_some();
-        let grid_chunk: Vec<u64> = shape.chunk.iter().map(|&v| v as u64).collect();
         // C `dims_` starts at 1 on each leading axis.
-        let lead_rank = grid_shape_usize.len() - shape.frame_dims.len();
+        let lead_rank = grid_shape.len() - shape.frame_dims.len();
         let grid_dims: Vec<u64> = std::iter::repeat_n(1, lead_rank)
-            .chain(frame_dims.iter().copied())
+            .chain(shape.frame_dims.iter().copied())
             .collect();
         // The nbit filter travels with its datatype, as on the standard path.
-        let (datatype, pipeline) = match self
-            .cfg
-            .nbit_packing(ds_data_type, shape.chunk.iter().product())
-        {
+        let (datatype, pipeline) = match self.cfg.nbit_packing(ds_data_type) {
             Some((dt, pl)) => (dt, Some(pl)),
             None => (
                 native_datatype(ds_data_type),
-                self.cfg.build_pipeline(ds_data_type.element_size(), array),
+                self.cfg.build_pipeline(array),
             ),
         };
 
@@ -2223,15 +2234,15 @@ impl Hdf5Writer {
                 datatype,
                 &grid_dims,
                 &max_shape,
-                &grid_chunk,
+                &shape.chunk,
                 pipeline.clone(),
             )
         } else {
             swmr.create_streaming_dataset_with_max_frames(
                 &ds_name,
                 datatype,
-                &frame_dims,
-                &grid_chunk,
+                &shape.frame_dims,
+                &shape.chunk,
                 max_shape[0],
                 pipeline.clone(),
             )
@@ -2618,7 +2629,14 @@ impl Hdf5Writer {
             // The enclosing group already exists (created by
             // `build_layout_groups`); re-open it and create the link inside it.
             let parent = Self::open_write_group(file, parent_path)?;
-            parent.link(&hl.name, &hl.target).map_err(|e| {
+            // C resolves the target from the file (`H5Lcreate_hard(this->file,
+            // target, …)`, NDFileHDF5.cpp:738); `H5Group::link` resolves a
+            // relative one from the group.
+            let target = match hl.target.as_str() {
+                t if t.is_empty() || t.starts_with('/') => t.to_owned(),
+                t => format!("/{t}"),
+            };
+            parent.link(&hl.name, &target).map_err(|e| {
                 ADError::UnsupportedConversion(format!(
                     "HDF5 layout hardlink '{}/{}' -> '{}': {}",
                     parent_path, hl.name, hl.target, e
@@ -2654,7 +2672,7 @@ impl Hdf5Writer {
     /// (`createDatasetDetector`, NDFileHDF5.cpp:1324-1357) and routes frames
     /// among them; the common single-dataset layout produces exactly one. All
     /// datasets share the datatype/dataspace/frame shape of the open array.
-    fn create_detector_datasets(&mut self, array: &NDArray, dims: &[usize]) -> ADResult<()> {
+    fn create_detector_datasets(&mut self, array: &NDArray, dims: &[u64]) -> ADResult<()> {
         let Some(Hdf5Handle::Standard {
             file: h5file,
             leading,
@@ -2667,14 +2685,9 @@ impl Hdf5Writer {
         let ds_data_type = shape.data_type;
         // N-bit packing couples a reduced-precision datatype override with the
         // nbit filter (C narrows `this->datatype` then `H5Pset_nbit`).
-        // `d_nelmts` is the per-chunk element count.
-        let chunk_nelmts: usize = shape.chunk.iter().product();
-        let (nbit_dt, pipeline) = match self.cfg.nbit_packing(ds_data_type, chunk_nelmts) {
+        let (nbit_dt, pipeline) = match self.cfg.nbit_packing(ds_data_type) {
             Some((dt, pl)) => (Some(dt), Some(pl)),
-            None => (
-                None,
-                self.cfg.build_pipeline(ds_data_type.element_size(), array),
-            ),
+            None => (None, self.cfg.build_pipeline(array)),
         };
         let stored_elem_size = shape.elem_size;
         let max_shape = self.detector_max_shape(dims, leading.is_none());
@@ -2890,14 +2903,14 @@ impl Hdf5Writer {
             // The frame's leading-axis coordinates: its positions, or the
             // per-dataset odometer, which a fixed extra-dim layout bounds by
             // the product of the extra-dim sizes.
-            let frame_idx = det.frame_count;
+            let frame_idx = det.frame_count as u64;
             // Frames in order along the one extensible axis go out a whole
             // `fc`-deep chunk at a time.
             let banded = leading.is_none() && positions.is_none();
             let coords = match (positions, &leading) {
                 (Some(offsets), _) => offsets,
                 (None, Some(lead)) => {
-                    let total: usize = lead.iter().product();
+                    let total: u64 = lead.iter().product();
                     if frame_idx >= total {
                         return Err(FrameError::Dataset(ADError::UnsupportedConversion(
                             format!(
@@ -2965,7 +2978,11 @@ impl Hdf5Writer {
                     .push(array.data())
                     .map_err(FrameError::Dataset)?;
                 if det.frame_band.len() >= fc {
-                    let leading_coords = if banded { vec![frame_idx / fc] } else { coords };
+                    let leading_coords = if banded {
+                        vec![frame_idx / fc as u64]
+                    } else {
+                        coords
+                    };
                     Self::flush_band(
                         &det.ds,
                         &leading_coords,
@@ -3074,15 +3091,15 @@ impl Hdf5Writer {
     /// (NDFileHDF5.cpp:2869-2920). The `HDF5_NDAttributeChunk` param (0 = auto):
     /// when auto, Single mode chunks at 1; otherwise at the capture target
     /// (`NDFileNumCapture`), or `16*1024` when that is unlimited (≤ 0).
-    fn attribute_chunking(&self) -> usize {
+    fn attribute_chunking(&self) -> u64 {
         if self.cfg.chunk.ndattr_chunk != 0 {
-            return self.cfg.chunk.ndattr_chunk;
+            return self.cfg.chunk.ndattr_chunk as u64;
         }
         if !self.multi_frame {
             return 1;
         }
         if self.num_capture > 0 {
-            self.num_capture as usize
+            self.num_capture as u64
         } else {
             16 * 1024
         }
@@ -3102,10 +3119,10 @@ impl Hdf5Writer {
             return AttrShape::Scalar;
         }
         // C `mdim_chunking[k]`; an extra-dimension size here is at least 1.
-        let chunk = |size: usize| match (self.cfg.chunk.ndattr_chunk, self.num_capture) {
+        let chunk = |size: u64| match (self.cfg.chunk.ndattr_chunk, self.num_capture) {
             (0, 0) => 32,
             (0, _) => size,
-            (c, _) => c,
+            (c, _) => c as u64,
         };
         match open.extra_dims.axes() {
             // C's rank-1 dataset grows as a series (NDFileHDF5AttributeDataset.cpp:385-389).
@@ -3289,7 +3306,10 @@ impl Hdf5Writer {
             // storeOnOpenCloseAttribute only warns on a failed attribute.
             let path = e.element_path.trim_start_matches('/');
             if e.is_dataset {
-                if let Some(index) = swmr.dataset_index(path) {
+                let index = swmr.dataset_index(path).map_err(|e| {
+                    ADError::UnsupportedConversion(format!("SWMR dataset '{path}': {e}"))
+                })?;
+                if let Some(index) = index {
                     let mut target = self.created_attrs.on(path, SwmrDataset(swmr, index));
                     let _ = write_ndattr_value(&mut target, &e.attr_name, value);
                 }
@@ -3310,7 +3330,7 @@ impl Hdf5Writer {
     fn create_swmr_performance_dataset(
         &self,
         swmr: &mut SwmrFileWriter,
-        attr_chunk: usize,
+        attr_chunk: u64,
     ) -> Option<usize> {
         let group = self
             .resolved_perf_group
@@ -3321,13 +3341,12 @@ impl Hdf5Writer {
         } else {
             format!("{group}/timestamp")
         };
-        let chunk = attr_chunk as u64;
         swmr.create_grid_dataset_with_max(
             &path,
             f64::hdf5_type(),
             &[1, 5],
             &[None, None],
-            &[chunk, 5],
+            &[attr_chunk, 5],
             None,
         )
         .ok()
@@ -3365,7 +3384,6 @@ impl Hdf5Writer {
                 }
                 shape => shape,
             };
-            let to64 = |v: &[usize]| v.iter().map(|&x| x as u64).collect::<Vec<_>>();
             ad.sink = match &ad.shape {
                 // C `dims_` 1 and `maxdims_` unlimited on every axis
                 // (NDFileHDF5AttributeDataset.cpp:251-255, :298-304).
@@ -3376,7 +3394,7 @@ impl Hdf5Writer {
                             ad.datatype(),
                             &vec![1; dims.len()],
                             &vec![None; dims.len()],
-                            &to64(chunk),
+                            chunk,
                             None,
                         )
                         .map_err(err)?;
@@ -3391,7 +3409,7 @@ impl Hdf5Writer {
                         &path,
                         ad.datatype(),
                         &[],
-                        &[*chunk as u64],
+                        &[*chunk],
                         None,
                         None,
                     )
@@ -3554,18 +3572,18 @@ impl Hdf5Writer {
             ADError::UnsupportedConversion(format!("HDF5 chunk write error: {}", e))
         };
         let attr_chunk = self.open_shape()?.attr_chunk;
-        for (c, chunk) in self.performance_chunks(attr_chunk).iter().enumerate() {
-            ds.write_chunk_at(&[c, 0], chunk).map_err(hdf5_err)?;
+        for (c, chunk) in (0..).zip(self.performance_chunks(attr_chunk)) {
+            ds.write_chunk_at(&[c, 0], &chunk).map_err(hdf5_err)?;
         }
-        ds.set_extent(&[n, 5]).map_err(hdf5_err)?;
+        ds.set_extent(&[n as u64, 5]).map_err(hdf5_err)?;
         Ok(())
     }
 
     /// The `timestamp` rows as the `[chunking, 5]` little-endian chunks of
     /// C's two-unlimited-axis dataset (NDFileHDF5.cpp:2600, :2645-2647), a
     /// v2 B-tree written by grid coordinate; the last is zero-padded.
-    fn performance_chunks(&self, attr_chunk: usize) -> Vec<Vec<u8>> {
-        let band = attr_chunk * 5 * 8;
+    fn performance_chunks(&self, attr_chunk: u64) -> Vec<Vec<u8>> {
+        let band = attr_chunk as usize * 5 * 8;
         let raw: Vec<u8> = self
             .perf_rows
             .iter()
@@ -3599,6 +3617,17 @@ impl Hdf5Writer {
         array: &NDArray,
     ) -> Result<Option<Vec<u8>>, FrameError> {
         let Some(codec) = array.codec.as_ref() else {
+            // The JPEG filter is optional (`build_pipeline`), so rust-hdf5,
+            // which cannot encode it, would store this frame unfiltered.
+            if shape
+                .codec
+                .as_ref()
+                .is_some_and(|c| c.name == CodecName::JPEG)
+            {
+                return Err(FrameError::Dataset(ADError::UnsupportedConversion(
+                    "HDF5 JPEG filter: no encoder for an uncompressed frame".into(),
+                )));
+            }
             return Ok(None);
         };
         let (chunk, frame_dims) = (&shape.chunk, &shape.frame_dims);
@@ -3613,7 +3642,7 @@ impl Hdf5Writer {
                 .iter()
                 .rev()
                 .enumerate()
-                .all(|(i, &d)| array.dims.get(i).map_or(d == 1, |a| a.size == d))
+                .all(|(i, &d)| array.dims.get(i).map_or(d == 1, |a| a.size as u64 == d))
             && !(self.multi_frame && shape.extra_dims.chunks.iter().any(|&c| c > 1));
         if !(one_frame && codecs_match(shape.codec.as_ref(), Some(codec))) {
             return Err(FrameError::Dataset(ADError::Reported {
@@ -3627,7 +3656,7 @@ impl Hdf5Writer {
             }));
         }
         let total_bytes =
-            frame_dims.iter().product::<usize>() * codec.original_data_type.element_size();
+            frame_dims.iter().product::<u64>() as usize * codec.original_data_type.element_size();
         Ok(Some(codec_chunk_bytes(
             codec,
             total_bytes,
@@ -3657,7 +3686,7 @@ impl Hdf5Writer {
 
         // This frame's 0-based odometer index (`frame_count` increments only
         // after `write_swmr` returns); read before the mutable handle borrow.
-        let frame_idx = self.frame_count;
+        let frame_idx = self.frame_count as u64;
 
         let (writer, ds_index, grid, frame) = match self.handle {
             Some(Hdf5Handle::Swmr {
@@ -3683,12 +3712,7 @@ impl Hdf5Writer {
             coords
         });
         if let Some(g) = grid.as_ref() {
-            let dims: Vec<u64> = g
-                .extent
-                .iter()
-                .chain(&g.frame_dims)
-                .map(|&d| d as u64)
-                .collect();
+            let dims: Vec<u64> = g.extent.iter().chain(&g.frame_dims).copied().collect();
             writer.set_extent(ds_index, &dims).map_err(|e| {
                 FrameError::Dataset(ADError::UnsupportedConversion(format!(
                     "SWMR set_extent error: {}",
@@ -3701,9 +3725,7 @@ impl Hdf5Writer {
         // because the codec applied the whole pipeline.
         if let Some(cb) = chunk_bytes {
             let stored = match (grid, leading_coords) {
-                (Some(g), Some(leading_coords)) => {
-                    let mut coords: Vec<u64> =
-                        leading_coords.into_iter().map(|c| c as u64).collect();
+                (Some(g), Some(mut coords)) => {
                     coords.resize(g.chunk.len(), 0);
                     writer.write_chunk_raw_at(ds_index, &coords, &cb, 0)
                 }
@@ -3730,13 +3752,13 @@ impl Hdf5Writer {
                 {
                     let starts: Vec<u64> = leading_coords
                         .iter()
-                        .map(|&c| c as u64)
+                        .copied()
                         .chain(g.frame_dims.iter().map(|_| 0))
                         .collect();
                     let counts: Vec<u64> = leading_coords
                         .iter()
                         .map(|_| 1)
-                        .chain(g.frame_dims.iter().map(|&d| d as u64))
+                        .chain(g.frame_dims.iter().copied())
                         .collect();
                     writer
                         .write_slice(ds_index, &starts, &counts, frame.bytes())
@@ -3757,9 +3779,8 @@ impl Hdf5Writer {
                         &g.chunk,
                         g.elem_size,
                     ) {
-                        let coords_u64: Vec<u64> = coords.iter().map(|&c| c as u64).collect();
                         writer
-                            .write_chunk_at(ds_index, &coords_u64, &tile)
+                            .write_chunk_at(ds_index, &coords, &tile)
                             .map_err(|e| {
                                 FrameError::Dataset(ADError::UnsupportedConversion(format!(
                                     "SWMR write_chunk_at error: {}",
@@ -4080,11 +4101,7 @@ fn write_chunked_buffer(
     buffer: &[u8],
     chunk_bytes: usize,
 ) -> ADResult<()> {
-    let n_chunks = buffer.len().div_ceil(chunk_bytes.max(1));
-    for c in 0..n_chunks {
-        let start = c * chunk_bytes;
-        let end = ((c + 1) * chunk_bytes).min(buffer.len());
-        let slice = &buffer[start..end];
+    for (c, slice) in (0..).zip(buffer.chunks(chunk_bytes.max(1))) {
         if slice.len() == chunk_bytes {
             ds.write_chunk(c, slice)
         } else {
@@ -4115,12 +4132,12 @@ fn write_standard_attribute_dataset<T: rust_hdf5::types::H5Type>(
             // The chunk is not clamped to the element count: the axis is
             // unlimited (`calculateAttributeChunking` → numCapture).
             let ds = builder
-                .shape([n])
+                .shape([n as u64])
                 .chunk(&[*chunk])
                 .max_shape(&[None])
                 .create(&ad.dset_name)
                 .map_err(err)?;
-            write_chunked_buffer(&ds, buffer, chunk * es)?;
+            write_chunked_buffer(&ds, buffer, *chunk as usize * es)?;
             Ok(ds)
         }
         AttrShape::Grid { dims, chunk } => {
@@ -4133,7 +4150,7 @@ fn write_standard_attribute_dataset<T: rust_hdf5::types::H5Type>(
                 .map_err(err)?;
             let fill = ad.fill();
             let cells = grid_cells(buffer, dims, &fill);
-            let tiles: Vec<usize> = extent
+            let tiles: Vec<u64> = extent
                 .iter()
                 .zip(chunk)
                 .map(|(e, c)| e.div_ceil(*c))
@@ -4322,8 +4339,8 @@ impl<'a> LayoutConst<'a> {
 
 /// writeH5dsetInt32 / writeH5dsetFloat64 store one value in a scalar
 /// dataspace and any other count in a 1-D one.
-fn const_list_dims(n: usize) -> Vec<usize> {
-    if n == 1 { Vec::new() } else { vec![n] }
+fn const_list_dims(n: usize) -> Vec<u64> {
+    if n == 1 { Vec::new() } else { vec![n as u64] }
 }
 
 /// writeDefaultDatasetAttributes (NDFileHDF5.cpp:3697-3753): the NDArray
@@ -4423,10 +4440,9 @@ fn write_swmr_const_dataset(
     d: &crate::hdf5_layout::LayoutDataset,
     created: &CreatedAttrs,
 ) -> rust_hdf5::Result<usize> {
-    let dims = |n: usize| -> Vec<u64> { const_list_dims(n).iter().map(|&v| v as u64).collect() };
     let index = match LayoutConst::new(d.data_type, &d.value) {
-        LayoutConst::Int(v) => swmr.write_dataset(path, &dims(v.len()), &v)?,
-        LayoutConst::Float(v) => swmr.write_dataset(path, &dims(v.len()), &v)?,
+        LayoutConst::Int(v) => swmr.write_dataset(path, &const_list_dims(v.len()), &v)?,
+        LayoutConst::Float(v) => swmr.write_dataset(path, &const_list_dims(v.len()), &v)?,
         LayoutConst::Str(s) => {
             let (datatype, bytes) = c_string(s);
             swmr.write_dataset_typed(path, datatype, &[1], &bytes)?
@@ -4495,7 +4511,7 @@ impl AttrTarget for &rust_hdf5::H5Dataset {
     }
     fn array<T: H5Type>(&mut self, name: &str, values: &[T]) -> rust_hdf5::Result<()> {
         self.new_attr::<T>()
-            .shape([values.len()])
+            .shape([values.len() as u64])
             .create(name)?
             .write_array(values)
     }
@@ -4963,7 +4979,7 @@ impl NDFileWriter for Hdf5Writer {
                                 data_type,
                                 shape.elem_size,
                             );
-                            let elements: usize = shape.frame_dims.iter().product();
+                            let elements = shape.frame_dims.iter().product::<u64>() as usize;
                             writer
                                 .append_frame(ds_index, &fill.repeat(elements))
                                 .map_err(|e| {
@@ -6282,7 +6298,7 @@ mod tests {
         // A Single file is the frame alone.
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(ds.shape(), vec![4, 4]);
+        assert_eq!(ds.shape().unwrap(), vec![4, 4]);
         let data: Vec<u8> = ds.read_raw().unwrap();
         assert_eq!(data[0], 0);
         assert_eq!(data[15], 15);
@@ -6479,6 +6495,7 @@ mod tests {
             compressor: 1,
             clevel: 7,
             shuffle: 2,
+            num_threads: 1,
         };
         let blosc = crate::codec::compress_blosc(&ramp_u16(4, 5), &cfg).unwrap();
         proc.ctrl.lock().latest_array = Some(Arc::new(blosc));
@@ -6995,7 +7012,7 @@ mod tests {
             } else {
                 vec![1, 5, 4]
             };
-            assert_eq!(ds.shape(), want, "{mode:?}");
+            assert_eq!(ds.shape().unwrap(), want, "{mode:?}");
             assert_eq!(ds.read_raw::<u16>().unwrap(), u16_pixels(&arr), "{mode:?}");
             std::fs::remove_file(&path).ok();
         }
@@ -7573,7 +7590,7 @@ mod tests {
 
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(ds.shape(), vec![4, 4]);
+        assert_eq!(ds.shape().unwrap(), vec![4, 4]);
         let data: Vec<u8> = ds.read_raw().unwrap();
         assert_eq!(data[0], 0);
         assert_eq!(data[15], 15);
@@ -7620,15 +7637,17 @@ mod tests {
 
         // Single extensible dataset [3, 4, 4] — NOT one dataset per frame.
         let h5 = H5File::open(&path).unwrap();
-        let names = h5.dataset_names();
-        assert!(names.contains(&"entry/instrument/detector/data".to_string()));
+        let names = h5.dataset_names().unwrap();
+        // The file listing names each object once, by its first path.
+        let detector = h5.root_group().group("entry/instrument/detector").unwrap();
+        assert_eq!(detector.dataset_names().unwrap(), ["data"]);
         assert!(
             !names.contains(&"data_1".to_string()),
             "must not write per-frame datasets"
         );
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
         assert_eq!(
-            ds.shape(),
+            ds.shape().unwrap(),
             vec![3, 4, 4],
             "rank/shape must be [nframes,Y,X]"
         );
@@ -7679,7 +7698,11 @@ mod tests {
 
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(ds.shape(), vec![3, 8, 8], "shape must not be chunk-padded");
+        assert_eq!(
+            ds.shape().unwrap(),
+            vec![3, 8, 8],
+            "shape must not be chunk-padded"
+        );
         assert_eq!(
             ds.chunk_dims(),
             Some(vec![1, 4, 4]),
@@ -7739,7 +7762,7 @@ mod tests {
 
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(ds.shape(), vec![2, 8, 8]);
+        assert_eq!(ds.shape().unwrap(), vec![2, 8, 8]);
         assert_eq!(ds.chunk_dims(), Some(vec![1, 4, 4]));
         let raw: Vec<u16> = ds.read_raw().unwrap();
         for f in 0..2u16 {
@@ -7785,7 +7808,11 @@ mod tests {
 
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(ds.shape(), vec![2, 8, 8], "extent trimmed, not padded");
+        assert_eq!(
+            ds.shape().unwrap(),
+            vec![2, 8, 8],
+            "extent trimmed, not padded"
+        );
         assert_eq!(ds.chunk_dims(), Some(vec![1, 3, 4]));
         let raw: Vec<u16> = ds.read_raw().unwrap();
         assert_eq!(raw.len(), 2 * 64);
@@ -7833,7 +7860,11 @@ mod tests {
 
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(ds.shape(), vec![5, 4, 4], "exact frame count, no padding");
+        assert_eq!(
+            ds.shape().unwrap(),
+            vec![5, 4, 4],
+            "exact frame count, no padding"
+        );
         assert_eq!(ds.chunk_dims(), Some(vec![2, 4, 4]));
         let raw: Vec<u16> = ds.read_raw().unwrap();
         for f in 0..5u16 {
@@ -7884,7 +7915,7 @@ mod tests {
 
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(ds.shape(), vec![3, 8, 8], "exact frame count");
+        assert_eq!(ds.shape().unwrap(), vec![3, 8, 8], "exact frame count");
         assert_eq!(ds.chunk_dims(), Some(vec![2, 4, 4]));
         let raw: Vec<u16> = ds.read_raw().unwrap();
         assert_eq!(raw.len(), 3 * 64);
@@ -7945,7 +7976,7 @@ mod tests {
 
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(ds.shape(), vec![5, 3, 6], "swmr={swmr}");
+        assert_eq!(ds.shape().unwrap(), vec![5, 3, 6], "swmr={swmr}");
         assert_eq!(ds.chunk_dims(), Some(vec![2, 3, 4]), "swmr={swmr}");
         let raw: Vec<u16> = ds.read_raw().unwrap();
         assert_eq!(raw, (0..90).collect::<Vec<u16>>(), "swmr={swmr}");
@@ -8070,7 +8101,7 @@ mod tests {
 
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(ds.shape(), vec![2, 5, 4]);
+        assert_eq!(ds.shape().unwrap(), vec![2, 5, 4]);
         assert_eq!(ds.chunk_dims(), Some(vec![3, 2, 2]));
         let want: Vec<u16> = [frame(0), frame(1)].iter().flat_map(u16_pixels).collect();
         assert_eq!(ds.read_raw::<u16>().unwrap(), want);
@@ -8205,7 +8236,7 @@ mod tests {
         let exp = h5
             .dataset("entry/instrument/NDAttributes/exposure")
             .unwrap();
-        assert_eq!(exp.shape(), vec![3]);
+        assert_eq!(exp.shape().unwrap(), vec![3]);
         let exp_vals: Vec<f64> = exp.read_raw().unwrap();
         assert_eq!(exp_vals, vec![0.5, 0.75, 1.25]);
         assert_eq!(
@@ -8214,7 +8245,7 @@ mod tests {
         );
 
         let cnt = h5.dataset("entry/instrument/NDAttributes/count").unwrap();
-        assert_eq!(cnt.shape(), vec![3]);
+        assert_eq!(cnt.shape().unwrap(), vec![3]);
         // Numeric type preserved: i32, not stringified.
         let cnt_vals: Vec<i32> = cnt.read_raw().unwrap();
         assert_eq!(cnt_vals, vec![10, 20, 30]);
@@ -8423,7 +8454,7 @@ mod tests {
             );
             let h5 = H5File::open(&file).unwrap();
             assert_eq!(
-                h5.dataset("entry/data").unwrap().shape(),
+                h5.dataset("entry/data").unwrap().shape().unwrap(),
                 vec![2, 4],
                 "swmr={swmr}"
             );
@@ -8495,7 +8526,7 @@ mod tests {
                     vec![2],
                     "layout {i} swmr={swmr}"
                 );
-                let names = h5.dataset_names();
+                let names = h5.dataset_names().unwrap();
                 assert_eq!(names, vec!["entry/c".to_owned()], "layout {i} swmr={swmr}");
                 if i == 0 {
                     let entry = h5.root_group().group("entry").unwrap();
@@ -8548,12 +8579,12 @@ mod tests {
         );
         let h5 = H5File::open(&file).unwrap();
         assert_eq!(
-            h5.dataset("entry/data").unwrap().shape(),
+            h5.dataset("entry/data").unwrap().shape().unwrap(),
             vec![1, 4],
             "swmr={swmr}"
         );
         let exposure = h5.dataset("entry/NDAttributes/exposure").unwrap();
-        assert_eq!(exposure.shape(), vec![1], "swmr={swmr}");
+        assert_eq!(exposure.shape().unwrap(), vec![1], "swmr={swmr}");
         assert_eq!(
             exposure.read_raw::<f64>().unwrap(),
             vec![0.0],
@@ -8587,7 +8618,10 @@ mod tests {
         );
         let h5 = H5File::open(&file).unwrap();
         assert_eq!(
-            h5.dataset("entry/NDAttributes/timestamp").unwrap().shape(),
+            h5.dataset("entry/NDAttributes/timestamp")
+                .unwrap()
+                .shape()
+                .unwrap(),
             vec![0, 5],
             "swmr={swmr}"
         );
@@ -8655,7 +8689,10 @@ mod tests {
         let h5 = H5File::open(&path).unwrap();
         let ts = h5.dataset("entry/NDAttributes/timestamp").unwrap();
         assert_eq!(ts.read_raw::<f64>().unwrap(), [1.5, 2.5], "swmr={swmr}");
-        assert_eq!(h5.dataset("entry/link").unwrap().shape(), vec![2, 4]);
+        assert_eq!(
+            h5.dataset("entry/link").unwrap().shape().unwrap(),
+            vec![2, 4]
+        );
         let entry = h5.root_group().group("entry").unwrap();
         assert!(entry.attr_names().unwrap().contains(&"AtClose".to_owned()));
         std::fs::remove_file(&path).ok();
@@ -8739,7 +8776,7 @@ mod tests {
         );
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/NDAttributes/AcqT").unwrap();
-        assert_eq!(ds.shape(), vec![3, 2], "swmr={swmr}");
+        assert_eq!(ds.shape().unwrap(), vec![3, 2], "swmr={swmr}");
         assert_eq!(ds.chunk_dims(), Some(vec![3, 2]), "swmr={swmr}");
         assert_eq!(
             ds.read_raw::<f64>().unwrap(),
@@ -8809,7 +8846,7 @@ mod tests {
         );
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/NDAttributes/AcqT").unwrap();
-        assert_eq!(ds.shape(), Vec::<usize>::new(), "swmr={swmr}");
+        assert_eq!(ds.shape().unwrap(), Vec::<u64>::new(), "swmr={swmr}");
         assert_eq!(ds.read_raw::<f64>().unwrap(), [1.0], "swmr={swmr}");
         std::fs::remove_file(&path).ok();
     }
@@ -9056,7 +9093,7 @@ mod tests {
     }
 
     /// The data's shape and each frame cell's pixel value, row-major.
-    fn positioned_cells(path: &std::path::Path) -> (Vec<usize>, Vec<u8>) {
+    fn positioned_cells(path: &std::path::Path) -> (Vec<u64>, Vec<u8>) {
         let h5 = H5File::open(path).unwrap();
         let ds = h5.dataset("entry/data").unwrap();
         let cells = ds
@@ -9065,7 +9102,7 @@ mod tests {
             .chunks(16)
             .map(|c| c[0])
             .collect();
-        (ds.shape(), cells)
+        (ds.shape().unwrap(), cells)
     }
 
     /// PositionMode places each frame where its `PosNameDim*` NDAttributes
@@ -9158,12 +9195,12 @@ mod tests {
             let h5 = H5File::open(&path).unwrap();
             let data = h5.dataset("entry/data").unwrap();
             let file = (
-                data.shape(),
+                data.shape().unwrap(),
                 data.read_raw::<u8>().unwrap(),
                 ["PosN", "PosX"].map(|n| {
                     h5.dataset(&format!("entry/NDAttributes/{n}"))
                         .ok()
-                        .map(|d| (d.shape(), d.read_raw::<i32>().unwrap()))
+                        .map(|d| (d.shape().unwrap(), d.read_raw::<i32>().unwrap()))
                 }),
             );
             std::fs::remove_file(&path).ok();
@@ -9272,7 +9309,7 @@ mod tests {
             &str,
             Box<dyn FnOnce(&mut Hdf5Writer)>,
             &[(i32, i32)],
-            &[usize],
+            &[u64],
             &[u8],
         ); 3] = [
             (
@@ -9370,7 +9407,11 @@ mod tests {
                 let h5 = H5File::open(&path).unwrap();
                 let ds = h5.dataset("entry/data").unwrap();
                 assert_eq!(ds.max_shape().unwrap(), [max, Some(4), Some(4)], "{at}");
-                assert_eq!(ds.chunk_dims().unwrap(), [frames_chunks, 4, 4], "{at}");
+                assert_eq!(
+                    ds.chunk_dims().unwrap(),
+                    [frames_chunks as u64, 4, 4],
+                    "{at}"
+                );
                 std::fs::remove_file(&path).ok();
             }
         }
@@ -9454,7 +9495,7 @@ mod tests {
             assert!(err.is_aborted(), "swmr={swmr}");
             let h5 = H5File::open(&path).unwrap();
             let ds = h5.dataset("entry/NDAttributes/timestamp").unwrap();
-            assert_eq!(ds.shape(), [1, 5], "swmr={swmr}");
+            assert_eq!(ds.shape().unwrap(), [1, 5], "swmr={swmr}");
             assert_eq!(ds.max_shape().unwrap(), [None, None], "swmr={swmr}");
             assert_eq!(ds.chunk_dims().unwrap(), [6, 5], "swmr={swmr}");
             assert_eq!(ds.read_raw::<f64>().unwrap(), [0.0; 5], "swmr={swmr}");
@@ -9495,7 +9536,7 @@ mod tests {
                 "swmr={swmr} {name} {max:?}"
             );
             (
-                ds.shape(),
+                ds.shape().unwrap(),
                 ds.chunk_dims().unwrap(),
                 ds.read_raw::<i32>().unwrap(),
             )
@@ -9603,7 +9644,7 @@ mod tests {
         writer.close_file().unwrap();
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(ds.shape(), vec![1, 1, 4, 4], "swmr={swmr}");
+        assert_eq!(ds.shape().unwrap(), vec![1, 1, 4, 4], "swmr={swmr}");
         std::fs::remove_file(&path).ok();
     }
 
@@ -9709,7 +9750,7 @@ mod tests {
         assert!(h5.dataset("entry/aa/timestamp").is_ok(), "swmr={swmr}");
         assert!(h5.dataset("entry/zz/timestamp").is_err(), "swmr={swmr}");
         assert_eq!(
-            h5.dataset("entry/adata").unwrap().shape()[0],
+            h5.dataset("entry/adata").unwrap().shape().unwrap()[0],
             2,
             "swmr={swmr}"
         );
@@ -9733,7 +9774,7 @@ mod tests {
         );
         let h5 = H5File::open(&file).unwrap();
         assert_eq!(
-            h5.dataset("entry/data").unwrap().shape(),
+            h5.dataset("entry/data").unwrap().shape().unwrap(),
             vec![2, 4],
             "swmr={swmr}"
         );
@@ -9823,7 +9864,7 @@ mod tests {
         let exp = h5
             .dataset("entry/instrument/NDAttributes/exposure")
             .unwrap();
-        assert_eq!(exp.shape(), vec![3]);
+        assert_eq!(exp.shape().unwrap(), vec![3]);
         let exp_vals: Vec<f64> = exp.read_raw().unwrap();
         assert_eq!(exp_vals, vec![0.5, 0.75, 0.75]);
 
@@ -9866,7 +9907,8 @@ mod tests {
         assert_eq!(
             h5.dataset("entry/instrument/NDAttributes/count")
                 .unwrap()
-                .shape(),
+                .shape()
+                .unwrap(),
             vec![2]
         );
         assert!(
@@ -9931,7 +9973,7 @@ mod tests {
 
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/NDAttributes/novalue").unwrap();
-        assert_eq!(ds.shape(), vec![3]);
+        assert_eq!(ds.shape().unwrap(), vec![3]);
         // Float32, not the Int32 the first concrete value would imply.
         let vals: Vec<f32> = ds.read_raw().unwrap();
         assert_eq!(vals.len(), 3);
@@ -10062,7 +10104,7 @@ mod tests {
 
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/NDAttributes/count").unwrap();
-        assert_eq!(ds.shape(), vec![3]);
+        assert_eq!(ds.shape().unwrap(), vec![3]);
         assert_eq!(ds.chunk_dims(), Some(vec![10]));
         let vals: Vec<i32> = ds.read_raw().unwrap();
         assert_eq!(vals, vec![1, 2, 3]);
@@ -10143,7 +10185,7 @@ mod tests {
             .dataset("entry/instrument/detector/NDAttributes/ColorMode")
             .unwrap();
         // Rank-1 [2] of a 256-byte fixed-length string element, not [2,256] u8.
-        assert_eq!(ds.shape(), vec![2]);
+        assert_eq!(ds.shape().unwrap(), vec![2]);
         assert_eq!(ds.element_size(), MAX_ATTRIBUTE_STRING_SIZE);
 
         let frames: Vec<FixedStr256> = ds.read_raw().unwrap();
@@ -10446,7 +10488,7 @@ mod tests {
 
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/detector/ModeTrace").unwrap();
-        assert_eq!(ds.shape(), vec![2]);
+        assert_eq!(ds.shape().unwrap(), vec![2]);
         assert!(h5.dataset("entry/detector/ColorMode").is_err());
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(&layout).ok();
@@ -10783,7 +10825,7 @@ mod tests {
         let ts = h5
             .dataset("entry/instrument/performance/timestamp")
             .unwrap();
-        assert_eq!(ts.shape(), vec![2, 5]);
+        assert_eq!(ts.shape().unwrap(), vec![2, 5]);
         let vals: Vec<f64> = ts.read_raw().unwrap();
         assert_eq!(vals.len(), 10);
 
@@ -10832,7 +10874,7 @@ mod tests {
         let ts = h5
             .dataset("entry/instrument/performance/timestamp")
             .unwrap();
-        assert_eq!(ts.shape(), vec![2, 5], "swmr={swmr}");
+        assert_eq!(ts.shape().unwrap(), vec![2, 5], "swmr={swmr}");
         assert_eq!(ts.chunk_dims(), Some(vec![8, 5]), "swmr={swmr}");
         let vals: Vec<f64> = ts.read_raw().unwrap();
         assert_eq!(vals.len(), 10);
@@ -10884,7 +10926,7 @@ mod tests {
             .unwrap();
         assert_eq!(ts.max_shape().unwrap(), vec![None, None], "swmr={swmr}");
         assert_eq!(ts.chunk_dims(), Some(vec![4, 5]), "swmr={swmr}");
-        assert_eq!(ts.shape(), vec![3, 5], "swmr={swmr}");
+        assert_eq!(ts.shape().unwrap(), vec![3, 5], "swmr={swmr}");
         let vals: Vec<f64> = ts.read_raw().unwrap();
         assert_eq!(vals.len(), 15);
         assert!(vals[10..].iter().any(|&v| v != 0.0), "swmr={swmr} {vals:?}");
@@ -10933,7 +10975,7 @@ mod tests {
             .dataset("entry/instrument/performance/timestamp")
             .unwrap();
         assert_eq!(ts.chunk_dims(), Some(vec![4, 5]), "swmr={swmr}");
-        assert_eq!(ts.shape(), vec![3, 5], "swmr={swmr}");
+        assert_eq!(ts.shape().unwrap(), vec![3, 5], "swmr={swmr}");
         let vals: Vec<f64> = ts.read_raw().unwrap();
         // Column 0 is the write time, positive on every row written.
         assert!(
@@ -10987,7 +11029,7 @@ mod tests {
             num_capture: i32,
             extra: &[usize],
             frames: u16,
-        ) -> (Vec<usize>, Vec<Option<usize>>, Vec<u16>) {
+        ) -> (Vec<u64>, Vec<Option<u64>>, Vec<u16>) {
             let std = layout_swmr(name, mode, num_capture, extra, frames, false);
             let swmr = layout_swmr(
                 &format!("{name}_swmr"),
@@ -11007,7 +11049,7 @@ mod tests {
             extra: &[usize],
             frames: u16,
             swmr: bool,
-        ) -> (Vec<usize>, Vec<Option<usize>>, Vec<u16>) {
+        ) -> (Vec<u64>, Vec<Option<u64>>, Vec<u16>) {
             let path = temp_path(name);
             let mut writer = Hdf5Writer::new();
             writer.set_swmr_mode(swmr);
@@ -11035,7 +11077,11 @@ mod tests {
             writer.close_file().unwrap();
             let h5 = H5File::open(&path).unwrap();
             let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-            let out = (ds.shape(), ds.max_shape().unwrap(), ds.read_raw().unwrap());
+            let out = (
+                ds.shape().unwrap(),
+                ds.max_shape().unwrap(),
+                ds.read_raw().unwrap(),
+            );
             std::fs::remove_file(&path).ok();
             out
         }
@@ -11044,7 +11090,7 @@ mod tests {
                 .flat_map(|f| (0..64).map(move |i| f * 100 + i))
                 .collect()
         };
-        let m = |v: &[usize]| v.iter().map(|&d| Some(d)).collect::<Vec<_>>();
+        let m = |v: &[u64]| v.iter().map(|&d| Some(d)).collect::<Vec<_>>();
 
         // Single: C `multiFrameFile` is false, so the frame alone.
         let (shape, max, data) = layout("hdf5_c_dims_single", NDFileMode::Single, 1, &[], 1);
@@ -11288,7 +11334,7 @@ mod tests {
         writer.read_settings(); // as open_file does
         let pipeline = writer
             .cfg
-            .build_pipeline(1, &mono_frame())
+            .build_pipeline(&mono_frame())
             .expect("szip pipeline");
         assert_eq!(pipeline.filters[0].cd_values[0], SZIP_NN_OPTION_MASK);
 
@@ -11325,7 +11371,7 @@ mod tests {
         writer.read_settings(); // as open_file does
         let pipeline = writer
             .cfg
-            .build_pipeline(2, &mono_frame())
+            .build_pipeline(&mono_frame())
             .expect("blosc pipeline");
         assert_eq!(pipeline.filters[0].cd_values[5], 1);
     }
@@ -11347,7 +11393,7 @@ mod tests {
         writer.set_nbit_offset(0);
         writer.read_settings(); // as open_file does
         assert!(
-            writer.cfg.build_pipeline(2, &mono_frame()).is_none(),
+            writer.cfg.build_pipeline(&mono_frame()).is_none(),
             "N-bit packing is applied via a datatype override, not build_pipeline"
         );
 
@@ -11714,7 +11760,7 @@ mod tests {
 
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(ds.shape(), vec![2, 8, 8]);
+        assert_eq!(ds.shape().unwrap(), vec![2, 8, 8]);
         // Data still round-trips correctly through the per-frame chunks.
         let data: Vec<u16> = ds.read_raw().unwrap();
         assert_eq!(data.len(), 2 * 64);
@@ -11773,7 +11819,7 @@ mod tests {
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
         // Rank-5 multi-extra-dimension dataspace: [Y, X, N, frameY, frameX].
-        assert_eq!(ds.shape(), vec![4, 3, 2, 4, 4]);
+        assert_eq!(ds.shape().unwrap(), vec![4, 3, 2, 4, 4]);
         let data: Vec<u16> = ds.read_raw().unwrap();
         assert_eq!(data.len(), 24 * 16);
         for f in 0..24usize {
@@ -11782,6 +11828,68 @@ mod tests {
             }
         }
         std::fs::remove_file(&path).ok();
+    }
+
+    /// A frame sharing its chunk is patched in by a typed write, which
+    /// converts into the stored type; it must store what the band path's raw
+    /// chunk write stores, signed, float and nbit alike.
+    #[test]
+    fn a_frame_patched_into_a_shared_chunk_stores_what_a_band_stores() {
+        let write = |name: &str, data_type: NDDataType, nbit: bool, frames_chunks: usize| {
+            let path = temp_path(name);
+            let mut writer = Hdf5Writer::new();
+            writer.set_n_extra_dims(1);
+            writer.set_extra_dim_size(0, 2);
+            writer.set_extra_dim_size(1, 2);
+            writer.set_extra_dim_chunk(1, 1);
+            writer.set_n_frames_chunks(frames_chunks);
+            if nbit {
+                writer.set_compression_type(COMPRESS_NBIT);
+                writer.set_nbit_precision(10);
+                writer.set_nbit_offset(3);
+            }
+            let mut arr = NDArray::new(vec![NDDimension::new(4), NDDimension::new(2)], data_type);
+            for f in 0..4i16 {
+                match arr.data_mut().view_mut() {
+                    NDDataViewMut::I16(v) => v
+                        .iter_mut()
+                        .zip(0i16..)
+                        .for_each(|(x, i)| *x = -1000 * f - 37 * i - 1),
+                    NDDataViewMut::F32(v) => v
+                        .iter_mut()
+                        .zip(0i16..)
+                        .for_each(|(x, i)| *x = -1.25 * f32::from(f) - 0.5 * f32::from(i)),
+                    _ => unreachable!(),
+                }
+                if f == 0 {
+                    writer
+                        .open_file(
+                            &path,
+                            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                            &arr,
+                        )
+                        .unwrap();
+                }
+                writer.write_file(&Arc::new(arr.clone())).unwrap();
+            }
+            writer.close_file().unwrap();
+            let h5 = H5File::open(&path).unwrap();
+            let ds = h5.dataset("entry/instrument/detector/data").unwrap();
+            let out = (ds.chunk_dims().unwrap(), ds.read_raw_bytes().unwrap());
+            std::fs::remove_file(&path).ok();
+            out
+        };
+        for (what, data_type, nbit) in [
+            ("i16", NDDataType::Int16, false),
+            ("f32", NDDataType::Float32, false),
+            ("nbit", NDDataType::Int16, true),
+        ] {
+            let (band_chunk, band) = write(&format!("hdf5_band_{what}"), data_type, nbit, 1);
+            let (slice_chunk, slice) = write(&format!("hdf5_slice_{what}"), data_type, nbit, 2);
+            assert_eq!(band_chunk[..2], [1, 1], "{what}: band path");
+            assert_eq!(slice_chunk[..2], [1, 2], "{what}: shared-chunk path");
+            assert_eq!(slice, band, "{what}");
+        }
     }
 
     #[test]
@@ -11820,7 +11928,7 @@ mod tests {
 
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(ds.shape(), vec![3, 2, 4, 4]);
+        assert_eq!(ds.shape().unwrap(), vec![3, 2, 4, 4]);
         let data: Vec<u16> = ds.read_raw().unwrap();
         assert_eq!(data.len(), 6 * 16);
         for f in 0..6usize {
@@ -12153,7 +12261,11 @@ mod tests {
 
             let h5 = H5File::open(&path).unwrap();
             let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-            assert!(ds.shape().ends_with(&[2, 6, 8]), "{case}: {:?}", ds.shape());
+            assert!(
+                ds.shape().unwrap().ends_with(&[2, 6, 8]),
+                "{case}: {:?}",
+                ds.shape().unwrap()
+            );
             let data = ds.read_raw::<u16>().unwrap();
             let want: Vec<u16> = (0..48)
                 .map(|i| 1000 + i)
@@ -12306,7 +12418,7 @@ mod tests {
 
         let h5file = H5File::open(&path).unwrap();
         let ds = h5file.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(ds.shape(), vec![3, 2, 4, 4]);
+        assert_eq!(ds.shape().unwrap(), vec![3, 2, 4, 4]);
         assert_eq!(
             ds.filters()
                 .unwrap()
@@ -12417,7 +12529,7 @@ mod tests {
         writer.close_file().unwrap();
 
         let h5 = H5File::open(&path).unwrap();
-        let names = h5.dataset_names();
+        let names = h5.dataset_names().unwrap();
         // Image dataset at the nested layout path, NOT flat `data`.
         assert!(
             names.contains(&"entry/instrument/detector/data".to_string()),
@@ -12429,7 +12541,7 @@ mod tests {
             "must not also write a flat-root `data` dataset"
         );
         let img = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(img.shape(), vec![2, 4, 4]);
+        assert_eq!(img.shape().unwrap(), vec![2, 4, 4]);
         // Layout constant attribute materialised.
         assert_eq!(
             img.attr("signal").unwrap().read_numeric::<i32>().unwrap(),
@@ -12531,7 +12643,7 @@ mod tests {
         writer.close_file().unwrap();
 
         let h5 = H5File::open(&path).unwrap();
-        let names = h5.dataset_names();
+        let names = h5.dataset_names().unwrap();
         assert!(
             names.contains(&"entry/data1".to_string())
                 && names.contains(&"entry/data2".to_string()),
@@ -12541,7 +12653,7 @@ mod tests {
 
         // data1 received f0, f3, f4 (in write order); data2 received f1, f2.
         let d1 = h5.dataset("entry/data1").unwrap();
-        assert_eq!(d1.shape(), vec![3, 2, 2], "default dataset extent");
+        assert_eq!(d1.shape().unwrap(), vec![3, 2, 2], "default dataset extent");
         let v1: Vec<u16> = d1.read_raw().unwrap();
         assert_eq!(
             v1,
@@ -12550,7 +12662,7 @@ mod tests {
         );
 
         let d2 = h5.dataset("entry/data2").unwrap();
-        assert_eq!(d2.shape(), vec![2, 2, 2], "routed dataset extent");
+        assert_eq!(d2.shape().unwrap(), vec![2, 2, 2], "routed dataset extent");
         let v2: Vec<u16> = d2.read_raw().unwrap();
         assert_eq!(
             v2,
@@ -12624,62 +12736,71 @@ mod tests {
         // produce a real HDF5 hard link in the written file. C ADCore
         // `NDFileHDF5::createHardLinks` walks the layout and calls
         // `H5Lcreate_hard`; without that, files written from a layout with a
-        // `<hardlink>` silently lack the link.
-        let dir = std::env::temp_dir();
-        let layout = dir.join(format!("adcore_layout_hardlink_{}.xml", std::process::id()));
-        std::fs::write(
-            &layout,
-            r#"<hdf5_layout>
-              <group name="entry">
-                <group name="data">
-                  <dataset name="data" source="detector" det_default="true"/>
-                  <hardlink name="data_alias" target="/entry/data/data"/>
-                </group>
-              </group>
-            </hdf5_layout>"#,
-        )
-        .unwrap();
-
-        let path = temp_path("hdf5_layout_hardlink");
-        let mut writer = Hdf5Writer::new();
-        writer.set_layout_filename(layout.to_str().unwrap());
-
-        let arr = NDArray::new(
-            vec![NDDimension::new(4), NDDimension::new(4)],
-            NDDataType::UInt16,
-        );
-        writer
-            .open_file(
-                &path,
-                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
-                &arr,
+        // `<hardlink>` silently lack the link. C resolves the target from the
+        // file (NDFileHDF5.cpp:738), so a relative one names the same object.
+        for (case, target) in [("abs", "/entry/data/data"), ("rel", "entry/data/data")] {
+            let dir = std::env::temp_dir();
+            let layout = dir.join(format!(
+                "adcore_layout_hardlink_{case}_{}.xml",
+                std::process::id()
+            ));
+            std::fs::write(
+                &layout,
+                format!(
+                    r#"<hdf5_layout>
+                  <group name="entry">
+                    <group name="data">
+                      <dataset name="data" source="detector" det_default="true"/>
+                      <hardlink name="data_alias" target="{target}"/>
+                    </group>
+                  </group>
+                </hdf5_layout>"#
+                ),
             )
             .unwrap();
-        writer.write_file(&Arc::new(arr)).unwrap();
-        writer.close_file().unwrap();
 
-        let h5 = H5File::open(&path).unwrap();
-        let names = h5.dataset_names();
-        // The primary dataset at its layout path.
-        assert!(
-            names.contains(&"entry/data/data".to_string()),
-            "image dataset must exist at the layout path; got {:?}",
-            names
-        );
-        // The hard link is an additional name resolving to the same object.
-        assert!(
-            names.contains(&"entry/data/data_alias".to_string()),
-            "layout <hardlink> must be materialised as a hard link; got {:?}",
-            names
-        );
-        // The link shares the target object: same shape, readable as a dataset.
-        let alias = h5.dataset("entry/data/data_alias").unwrap();
-        let orig = h5.dataset("entry/data/data").unwrap();
-        assert_eq!(alias.shape(), orig.shape());
+            let path = temp_path(&format!("hdf5_layout_hardlink_{case}"));
+            let mut writer = Hdf5Writer::new();
+            writer.set_layout_filename(layout.to_str().unwrap());
 
-        drop(h5);
-        std::fs::remove_file(&path).ok();
-        std::fs::remove_file(&layout).ok();
+            let arr = NDArray::new(
+                vec![NDDimension::new(4), NDDimension::new(4)],
+                NDDataType::UInt16,
+            );
+            writer
+                .open_file(
+                    &path,
+                    NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                    &arr,
+                )
+                .unwrap();
+            writer.write_file(&Arc::new(arr)).unwrap();
+            writer.close_file().unwrap();
+
+            let h5 = H5File::open(&path).unwrap();
+            let names = h5.dataset_names().unwrap();
+            // The primary dataset at its layout path.
+            assert!(
+                names.contains(&"entry/data/data".to_string()),
+                "{case}: image dataset must exist at the layout path; got {:?}",
+                names
+            );
+            // The hard link is an additional name resolving to the same object.
+            let group = h5.root_group().group("entry/data").unwrap();
+            assert_eq!(
+                group.link_class("data_alias").unwrap(),
+                rust_hdf5::LinkClass::Hard,
+                "{case}: layout <hardlink> must be materialised as a hard link"
+            );
+            // The link shares the target object: same shape, readable as a dataset.
+            let alias = h5.dataset("entry/data/data_alias").unwrap();
+            let orig = h5.dataset("entry/data/data").unwrap();
+            assert_eq!(alias.shape().unwrap(), orig.shape().unwrap(), "{case}");
+
+            drop(h5);
+            std::fs::remove_file(&path).ok();
+            std::fs::remove_file(&layout).ok();
+        }
     }
 
     /// D2: a close whose finalisation fails partway must still release the H5
@@ -12802,7 +12923,7 @@ mod tests {
         writer.close_file().unwrap();
 
         let h5 = H5File::open(&path).unwrap();
-        let names = h5.dataset_names();
+        let names = h5.dataset_names().unwrap();
         // The primary SWMR dataset at its nested layout path.
         assert!(
             names.contains(&"entry/data/data".to_string()),
@@ -12810,16 +12931,17 @@ mod tests {
             names
         );
         // The hard link materialised under the layout group.
-        assert!(
-            names.contains(&"entry/data/data_alias".to_string()),
-            "SWMR layout <hardlink> must be materialised as a hard link; got {:?}",
-            names
+        let group = h5.root_group().group("entry/data").unwrap();
+        assert_eq!(
+            group.link_class("data_alias").unwrap(),
+            rust_hdf5::LinkClass::Hard,
+            "SWMR layout <hardlink> must be materialised as a hard link"
         );
         // The link shares the target object: same shape, readable as a dataset.
         let alias = h5.dataset("entry/data/data_alias").unwrap();
         let orig = h5.dataset("entry/data/data").unwrap();
-        assert_eq!(alias.shape(), orig.shape());
-        assert_eq!(orig.shape(), vec![2, 4, 4]);
+        assert_eq!(alias.shape().unwrap(), orig.shape().unwrap());
+        assert_eq!(orig.shape().unwrap(), vec![2, 4, 4]);
 
         drop(h5);
         std::fs::remove_file(&path).ok();
@@ -12890,7 +13012,7 @@ mod tests {
         // Read back via the SWMR reader — these are the exact paths a live
         // reader attaching during the streaming window would resolve.
         let mut reader = rust_hdf5::swmr::SwmrFileReader::open(&path).unwrap();
-        let names = reader.dataset_names();
+        let names = reader.dataset_names().unwrap();
         // Image dataset at the nested layout path, NOT flat `data`.
         assert!(
             names.contains(&"entry/instrument/detector/data".to_string()),
@@ -12904,15 +13026,20 @@ mod tests {
         );
         // The empty placeholder group exists.
         assert!(
-            reader.has_group("entry/empty_placeholder"),
+            reader.has_group("entry/empty_placeholder").unwrap(),
             "empty layout group must be materialised; groups {:?}",
-            reader.group_paths()
+            reader.group_paths().unwrap()
         );
         // The layout `<hardlink>` resolves to the nested dataset.
-        assert!(
-            names.contains(&"entry/instrument/detector/data_alias".to_string()),
-            "SWMR layout <hardlink> must resolve to the nested dataset; got {:?}",
-            names
+        let detector = H5File::open(&path)
+            .unwrap()
+            .root_group()
+            .group("entry/instrument/detector")
+            .unwrap();
+        assert_eq!(
+            detector.link_class("data_alias").unwrap(),
+            rust_hdf5::LinkClass::Hard,
+            "SWMR layout <hardlink> must be a hard link"
         );
         let nested = reader
             .dataset_shape("entry/instrument/detector/data")
@@ -12996,15 +13123,15 @@ mod tests {
         let h5 = H5File::open(&path).unwrap();
         // Detector dataset at the NeXus path, not flat root.
         let det = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(det.shape(), vec![4, 4]);
+        assert_eq!(det.shape().unwrap(), vec![4, 4]);
         assert!(
-            !h5.dataset_names().contains(&"data".to_string()),
+            !h5.dataset_names().unwrap().contains(&"data".to_string()),
             "must not write a flat-root `data`; got {:?}",
-            h5.dataset_names()
+            h5.dataset_names().unwrap()
         );
         // The NXdata hardlink /entry/data/data resolves to the same image.
         let linked = h5.dataset("entry/data/data").unwrap();
-        assert_eq!(linked.shape(), vec![4, 4]);
+        assert_eq!(linked.shape().unwrap(), vec![4, 4]);
         std::fs::remove_file(&path).ok();
     }
 
@@ -13339,10 +13466,10 @@ mod tests {
     /// so a value that reads no number is a 1-D dataset of length 0.
     fn assert_numeric_constant_datasets(h5: &H5File) {
         use rust_hdf5::StorageLayout;
-        let check = |name: &str, dt: DatatypeMessage, shape: Vec<usize>| {
+        let check = |name: &str, dt: DatatypeMessage, shape: Vec<u64>| {
             let ds = h5.dataset(&format!("entry/{name}")).unwrap();
             assert_eq!(ds.datatype().unwrap(), dt, "{name}");
-            assert_eq!(ds.shape(), shape, "{name}");
+            assert_eq!(ds.shape().unwrap(), shape, "{name}");
             assert_eq!(
                 ds.storage_layout().unwrap(),
                 StorageLayout::Contiguous,
@@ -13398,7 +13525,7 @@ mod tests {
                 },
                 "{name} swmr={swmr}"
             );
-            assert_eq!(ds.shape(), vec![1], "{name}");
+            assert_eq!(ds.shape().unwrap(), vec![1], "{name}");
             assert_eq!(ds.read_raw_bytes().unwrap(), bytes, "{name}");
         }
         std::fs::remove_file(&path).ok();
@@ -13758,7 +13885,7 @@ mod tests {
         s.set_blosc_compress_level(-1);
         s.set_blosc_shuffle_type(-1);
         s.set_blosc_compressor(-1);
-        let p = s.build_pipeline(2, &mono_frame()).unwrap();
+        let p = s.build_pipeline(&mono_frame()).unwrap();
         assert_eq!(p.filters[0].cd_values[4..], [u32::MAX; 3]);
     }
 
@@ -13771,13 +13898,13 @@ mod tests {
         s.set_compression_type(COMPRESS_ZLIB);
         for level in [-1, 10] {
             s.set_z_compress_level(level);
-            assert!(s.build_pipeline(2, &mono_frame()).is_none(), "{level}");
+            assert!(s.build_pipeline(&mono_frame()).is_none(), "{level}");
             let c = s.dataset_codec(NDDataType::UInt16, &mono_frame()).unwrap();
             assert_eq!((c.name, c.level), (CodecName::Zlib, level));
         }
         for level in [0, 9] {
             s.set_z_compress_level(level);
-            let p = s.build_pipeline(2, &mono_frame()).unwrap();
+            let p = s.build_pipeline(&mono_frame()).unwrap();
             assert_eq!(p.filters[0].cd_values, [level as u32], "{level}");
         }
     }
@@ -13810,7 +13937,7 @@ mod tests {
         };
         let id = |name| {
             over(name)
-                .build_pipeline(2, &mono_frame())
+                .build_pipeline(&mono_frame())
                 .map(|p| p.filters[0].id)
         };
         assert_eq!(id(CodecName::LZ4), Some(FILTER_LZ4));
@@ -13822,7 +13949,7 @@ mod tests {
         assert_eq!(id(CodecName::from_name("szip")), None);
         let blosc = over(CodecName::Blosc);
         assert_eq!(
-            blosc.build_pipeline(2, &mono_frame()).unwrap().filters[0].cd_values[4..],
+            blosc.build_pipeline(&mono_frame()).unwrap().filters[0].cd_values[4..],
             [5, 1, 2]
         );
         let codec = |s: Hdf5Settings| {
@@ -13862,7 +13989,7 @@ mod tests {
         // HDF5 axes are the NDArray dims reversed (fastest-varying last), so a
         // [4, 5] frame is stored as [5, 4]; the flat pixel buffer order is
         // unchanged and round-trips through the reversed filter intact.
-        assert_eq!(ds.shape(), vec![5, 4]);
+        assert_eq!(ds.shape().unwrap(), vec![5, 4]);
         assert!(ds.is_chunked());
         let read = ds.read_raw::<u16>().unwrap();
         assert_eq!(
@@ -13889,7 +14016,7 @@ mod tests {
 
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(ds.shape(), vec![5, 4]);
+        assert_eq!(ds.shape().unwrap(), vec![5, 4]);
         let read = ds.read_raw::<u16>().unwrap();
         assert_eq!(read, expect, "BLOSC direct-chunk-write must round-trip");
         std::fs::remove_file(&path).ok();
@@ -13919,7 +14046,7 @@ mod tests {
 
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(ds.shape(), vec![128, 128]);
+        assert_eq!(ds.shape().unwrap(), vec![128, 128]);
         assert!(ds.is_chunked());
         assert_eq!(ds.element_size(), 2, "dataset keeps the original u16 type");
         let read = ds.read_raw::<u16>().unwrap();
@@ -13981,7 +14108,11 @@ mod tests {
 
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(ds.shape(), vec![3, 5, 4], "three compressed frames stacked");
+        assert_eq!(
+            ds.shape().unwrap(),
+            vec![3, 5, 4],
+            "three compressed frames stacked"
+        );
         let read = ds.read_raw::<u16>().unwrap();
         let mut expect = Vec::new();
         for f in 0..3u16 {
@@ -14016,7 +14147,7 @@ mod tests {
 
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(ds.shape(), vec![8, 8]);
+        assert_eq!(ds.shape().unwrap(), vec![8, 8]);
         assert!(ds.is_chunked());
         std::fs::remove_file(&path).ok();
     }
@@ -14040,10 +14171,7 @@ mod tests {
         s.set_compression_type(COMPRESS_JPEG);
         let dims = |d: &[usize]| d.iter().map(|&n| NDDimension::new(n)).collect::<Vec<_>>();
         let frame = |d: &[usize]| NDArray::new(dims(d), NDDataType::UInt8);
-        let cds = |f: &NDArray| {
-            s.build_pipeline(1, f)
-                .map(|p| p.filters[0].cd_values.clone())
-        };
+        let cds = |f: &NDArray| s.build_pipeline(f).map(|p| p.filters[0].cd_values.clone());
         let codec = |f: &NDArray| s.dataset_codec(NDDataType::UInt8, f).map(|c| c.name);
 
         let mono = frame(&[4, 5]);
@@ -14085,6 +14213,25 @@ mod tests {
             ["JPEG compression only supports 2-D mono and 3-D RGB1 modes\n"]
         );
         assert_eq!(err.lines(), [MISMATCHED, ABORTING]);
+        writer.close_file().ok();
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// rust-hdf5 has no JPEG encoder, so its optional JPEG filter would leave
+    /// an uncompressed frame unfiltered in a dataset that names JPEG.
+    #[test]
+    fn an_uncompressed_frame_into_a_jpeg_dataset_is_refused() {
+        let path = temp_path("hdf5_jpeg_raw_frame");
+        let mut writer = Hdf5Writer::new();
+        writer.set_compression_type(COMPRESS_JPEG);
+        let arr = NDArray::new(
+            vec![NDDimension::new(8), NDDimension::new(8)],
+            NDDataType::UInt8,
+        );
+        writer
+            .open_file(&path, NDFileOpenMode::WRITE, &arr)
+            .unwrap();
+        assert!(writer.write_file(&Arc::new(arr)).is_err());
         writer.close_file().ok();
         std::fs::remove_file(&path).ok();
     }
@@ -14141,8 +14288,8 @@ mod tests {
             writer.close_file().unwrap();
             let h5 = H5File::open(&path).unwrap();
             let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-            let leading: &[usize] = if extra_dims == 0 { &[3] } else { &[1, 3] };
-            assert_eq!(ds.shape(), [leading, &[5, 4]].concat(), "{what}");
+            let leading: &[u64] = if extra_dims == 0 { &[3] } else { &[1, 3] };
+            assert_eq!(ds.shape().unwrap(), [leading, &[5, 4]].concat(), "{what}");
             assert_eq!(
                 ds.read_raw::<u16>().unwrap(),
                 u16_pixels(&ramp_u16(4, 5)).repeat(3),
@@ -14275,7 +14422,7 @@ mod tests {
 
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(ds.shape(), vec![2, 8, 8]);
+        assert_eq!(ds.shape().unwrap(), vec![2, 8, 8]);
         let one = u16_pixels(&plain);
         assert_eq!(ds.read_raw::<u16>().unwrap(), [one.clone(), one].concat());
         std::fs::remove_file(&path).ok();
@@ -14369,7 +14516,7 @@ mod tests {
             writer.close_file().unwrap();
             let h5 = H5File::open(&path).unwrap();
             let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-            assert_eq!(ds.shape(), [2, 1, 6, 8], "swmr={swmr}");
+            assert_eq!(ds.shape().unwrap(), [2, 1, 6, 8], "swmr={swmr}");
             let want: Vec<u16> = (0..48).map(|i| 1000 + i).chain(2000..2048).collect();
             assert_eq!(ds.read_raw::<u16>().unwrap(), want, "swmr={swmr}");
             std::fs::remove_file(&path).ok();
@@ -14481,7 +14628,7 @@ mod tests {
         writer.close_file().unwrap();
         let h5 = H5File::open(&path).unwrap();
         let ds = h5.dataset("entry/instrument/detector/data").unwrap();
-        assert_eq!(ds.shape(), vec![2, 5, 4]);
+        assert_eq!(ds.shape().unwrap(), vec![2, 5, 4]);
         let one = u16_pixels(&ramp_u16(4, 5));
         assert_eq!(ds.read_raw::<u16>().unwrap(), [one.clone(), one].concat());
         std::fs::remove_file(&path).ok();

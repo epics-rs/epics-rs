@@ -26,9 +26,7 @@ use flate2::bufread::ZlibDecoder;
 use flate2::{Compress, Compression, FlushCompress, Status};
 use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
 use parking_lot::Mutex;
-use rust_hdf5::format::messages::filter::{
-    FILTER_BLOSC, Filter, FilterPipeline, apply_filters, reverse_filters_masked_into,
-};
+use rust_hdf5::{BloscCompressor, BloscShuffle, blosc_compress_ctx, blosc_decompress_ctx};
 
 /// The original (uncompressed) element type of an NDArray.
 ///
@@ -1616,6 +1614,8 @@ pub struct BloscConfig {
     pub clevel: u32,
     /// Shuffle mode: 0=None, 1=ByteShuffle, 2=BitShuffle.
     pub shuffle: u32,
+    /// `numinternalthreads`: 1 compresses on the calling thread.
+    pub num_threads: usize,
 }
 
 impl Default for BloscConfig {
@@ -1628,41 +1628,47 @@ impl Default for BloscConfig {
             // plugin.
             clevel: 5,
             shuffle: 0,
+            num_threads: 1,
         }
     }
 }
 
-/// Compress an NDArray using Blosc via rust-hdf5's filter pipeline.
+/// Compress an NDArray with c-blosc's `blosc_compress_ctx`.
 pub fn compress_blosc(src: &NDArray, config: &BloscConfig) -> Result<NDArray, CodecFailure> {
     let raw = src.data().as_u8_slice();
     let element_size = src.data().data_type().element_size();
-
-    // Standard H5Zblosc cd_values layout (c-blosc `blosc_filter.c`):
-    // [filter_ver, blosc_ver, typesize, nbytes, clevel, shuffle, compcode].
-    // The HDF5 reader keys on typesize@2, doshuffle@5 and compcode@6; placing
-    // the sub-compressor anywhere but index 6 makes the pipeline compress with
-    // the wrong codec (e.g. clevel 5 at slot 6 selects ZSTD instead of the
-    // configured BloscLZ).
-    let pipeline = FilterPipeline {
-        filters: vec![Filter {
-            id: FILTER_BLOSC,
-            flags: 0,
-            cd_values: vec![
-                2,                   // filter version (cd_values[0])
-                2,                   // blosc version (cd_values[1])
-                element_size as u32, // type size (cd_values[2])
-                raw.len() as u32,    // uncompressed chunk size (cd_values[3])
-                config.clevel,       // compression level (cd_values[4])
-                config.shuffle,      // shuffle (cd_values[5])
-                config.compressor,   // sub-compressor (cd_values[6])
-            ],
-        }],
+    let internal = || CodecFailure::from("Internal Blosc error");
+    let shuffle = match config.shuffle {
+        0 => BloscShuffle::None,
+        1 => BloscShuffle::Byte,
+        2 => BloscShuffle::Bit,
+        _ => return Err(internal()),
     };
-
+    let compressor = match config.compressor {
+        0 => BloscCompressor::BloscLz,
+        1 => BloscCompressor::Lz4,
+        2 => BloscCompressor::Lz4Hc,
+        3 => BloscCompressor::Snappy,
+        4 => BloscCompressor::Zlib,
+        5 => BloscCompressor::Zstd,
+        _ => return Err(internal()),
+    };
+    // C allocates `totalBytes + BLOSC_MAX_OVERHEAD` (NDPluginCodec.cpp:466,
+    // blosc.h:39) and hands that room to blosc_compress_ctx (:476-478),
+    // which its memcpy fallback always fits.
+    let destsize = raw.len() + 16;
     // C reports a failed blosc_compress_ctx as an error (NDPluginCodec.cpp:
     // 480-484), it does not hand the frame on uncompressed.
-    let compressed =
-        apply_filters(&pipeline, raw).map_err(|_| CodecFailure::from("Internal Blosc error"))?;
+    let compressed = blosc_compress_ctx(
+        config.clevel,
+        shuffle,
+        element_size,
+        raw,
+        destsize,
+        compressor,
+        config.num_threads,
+    )
+    .map_err(|_| internal())?;
 
     let original_data_type = src.data().data_type();
     let codec = Codec {
@@ -1674,57 +1680,27 @@ pub fn compress_blosc(src: &NDArray, config: &BloscConfig) -> Result<NDArray, Co
         compressor: config.compressor as i32,
         original_data_type,
     };
-    // C allocates `totalBytes + BLOSC_MAX_OVERHEAD` (NDPluginCodec.cpp:466,
-    // blosc.h:39), which its memcpy fallback always fits, as rust-hdf5's does.
     compressed_output(
         src,
-        raw.len() + 16,
+        destsize,
         &compressed,
         codec,
         "Failed to allocate Blosc output array",
     )
 }
 
-/// Decompress a Blosc-compressed NDArray via rust-hdf5's filter pipeline.
-pub fn decompress_blosc(src: &NDArray) -> Result<NDArray, CodecFailure> {
+/// Decompress a Blosc-compressed NDArray with c-blosc's
+/// `blosc_decompress_ctx` (NDPluginCodec.cpp:514-515), which refuses a frame
+/// whose nbytes the image cannot hold.
+pub fn decompress_blosc(src: &NDArray, num_threads: usize) -> Result<NDArray, CodecFailure> {
     decoded_output(
         src,
         CodecName::Blosc,
         original_data_type(src),
         "Failed to Blosc decompress",
         "Failed to allocate Blosc output array",
-        |dst| decode_blosc_into(src, dst),
+        |dst| blosc_decompress_ctx(src.data().as_u8_slice(), dst, num_threads).ok(),
     )
-}
-
-/// Reverse the Blosc stream of `src` into `dst`, returning the image length;
-/// rust-hdf5 refuses a frame whose nbytes `dst` cannot hold, as C's
-/// `blosc_decompress_ctx` into the image does (NDPluginCodec.cpp:506-515).
-fn decode_blosc_into(src: &NDArray, dst: &mut [u8]) -> Option<usize> {
-    let codec = src.codec.as_ref()?;
-    let element_size = original_data_type(src).element_size();
-
-    // The blosc chunk header self-describes typesize/nbytes/flags, but the HDF5
-    // reader takes the sub-compressor from cd_values[6] (defaulting to LZ4). An
-    // empty cd_values therefore mis-decodes any non-LZ4 buffer, so author the
-    // standard layout with the codec's recorded sub-compressor at index 6.
-    let pipeline = FilterPipeline {
-        filters: vec![Filter {
-            id: FILTER_BLOSC,
-            flags: 0,
-            cd_values: vec![
-                2,
-                2,
-                element_size as u32,
-                0,
-                codec.level as u32,
-                codec.shuffle as u32,
-                codec.compressor as u32,
-            ],
-        }],
-    };
-
-    reverse_filters_masked_into(&pipeline, src.data().as_u8_slice(), 0, dst).ok()
 }
 
 /// Codec operation mode.
@@ -1944,7 +1920,9 @@ impl NDPluginProcess for CodecProcessor {
                     CodecName::LZ4 => CodecOutcome::from(decompress_lz4(array)),
                     CodecName::JPEG => CodecOutcome::from(decompress_jpeg(array)),
                     CodecName::Zlib => CodecOutcome::from(decompress_zlib(array)),
-                    CodecName::Blosc => CodecOutcome::from(decompress_blosc(array)),
+                    CodecName::Blosc => {
+                        CodecOutcome::from(decompress_blosc(array, blosc_config.num_threads))
+                    }
                     CodecName::LZ4HDF5 => {
                         decoded_block_size = lz4hdf5_header_block_size(array);
                         CodecOutcome::from(decompress_lz4hdf5(array))
@@ -2173,6 +2151,8 @@ impl NDPluginProcess for CodecProcessor {
             state.blosc_config.clevel = params.value.as_i32().clamp(0, 9) as u32;
         } else if Some(reason) == self.params.blosc_shuffle {
             state.blosc_config.shuffle = params.value.as_i32().max(0) as u32;
+        } else if Some(reason) == self.params.blosc_numthreads {
+            state.blosc_config.num_threads = params.value.as_i32().max(1) as usize;
         }
 
         ad_core_rs::plugin::runtime::ParamChangeResult::updates(vec![])
@@ -2377,7 +2357,7 @@ mod tests {
             "blosc must actually compress (not fall back to the raw clone)"
         );
 
-        let decompressed = decompress_blosc(&compressed).expect("blosc round-trip");
+        let decompressed = decompress_blosc(&compressed, 1).expect("blosc round-trip");
         assert!(decompressed.codec.is_none());
         assert_eq!(decompressed.data().data_type(), NDDataType::UInt16);
         assert_eq!(decompressed.data().as_u8_slice(), original.as_slice());
@@ -2391,6 +2371,7 @@ mod tests {
             compressor: 1,
             clevel: 5,
             shuffle: 1,
+            num_threads: 1,
         };
         let mut arr = NDArray::new(vec![NDDimension::new(256)], NDDataType::UInt16);
         if let NDDataViewMut::U16(v) = arr.data_mut().view_mut() {
@@ -2405,8 +2386,56 @@ mod tests {
         assert_eq!(codec.compressor, 1, "records the LZ4 sub-compressor");
         assert_eq!(codec.shuffle, 1, "records byte shuffle");
 
-        let decompressed = decompress_blosc(&compressed).expect("blosc lz4 round-trip");
+        let decompressed = decompress_blosc(&compressed, 1).expect("blosc lz4 round-trip");
         assert_eq!(decompressed.data().as_u8_slice(), original.as_slice());
+    }
+
+    /// BLOSC_NUMTHREADS reaches compressBlosc and decompressBlosc
+    /// (NDPluginCodec.cpp:478, :515), where it changes who runs the blocks,
+    /// never the frame.
+    #[test]
+    fn blosc_numthreads_is_stored_and_changes_no_byte() {
+        use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
+        let proc = {
+            let mut p = CodecProcessor::new(CodecMode::Decompress);
+            p.params.blosc_numthreads = Some(3);
+            p
+        };
+        for (write, stored) in [(0, 1), (4, 4)] {
+            let snapshot = PluginParamSnapshot {
+                enable_callbacks: true,
+                reason: 3,
+                addr: 0,
+                value: ParamChangeValue::Int32(write),
+            };
+            proc.on_param_change(3, &snapshot);
+            assert_eq!(proc.state.lock().blosc_config.num_threads, stored);
+        }
+        // 1 MiB in BloscLZ's 16 KiB blocks at clevel 1.
+        let mut arr = NDArray::new(vec![NDDimension::new(512 * 1024)], NDDataType::UInt16);
+        if let NDDataViewMut::U16(v) = arr.data_mut().view_mut() {
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = (i / 9 % 300) as u16;
+            }
+        }
+        let one = BloscConfig {
+            clevel: 1,
+            ..BloscConfig::default()
+        };
+        let four = BloscConfig {
+            num_threads: 4,
+            ..one
+        };
+        let frame = compress_blosc(&arr, &one).unwrap();
+        assert!(frame.data().len() < arr.data().as_u8_slice().len() / 4);
+        assert_eq!(
+            compress_blosc(&arr, &four).unwrap().data().as_u8_slice(),
+            frame.data().as_u8_slice()
+        );
+        for n in [1, 4] {
+            let out = decompress_blosc(&frame, n).unwrap();
+            assert_eq!(out.data().as_u8_slice(), arr.data().as_u8_slice(), "{n}");
+        }
     }
 
     /// The frame is c-blosc's, which C `blosc_decompress_ctx` reads: its one
@@ -2494,7 +2523,7 @@ mod tests {
         // (codec, decoder, frame, [the dims it fills, dims an element or row
         // under them, dims one over])
         let cases: [(&str, Decoder, NDArray, [[usize; 2]; 3]); 6] = [
-            ("blosc", decompress_blosc, blosc, dims),
+            ("blosc", |f| decompress_blosc(f, 1), blosc, dims),
             ("zlib", decompress_zlib, zlib, dims),
             ("lz4", decompress_lz4, lz4, dims),
             ("lz4hdf5", decompress_lz4hdf5, lz4hdf5, dims),
@@ -4521,7 +4550,7 @@ mod tests {
             CodecName::Zlib => decompress_zlib(array),
             CodecName::LZ4HDF5 => decompress_lz4hdf5(array),
             CodecName::BSLZ4 => decompress_bslz4(array),
-            CodecName::Blosc => decompress_blosc(array),
+            CodecName::Blosc => decompress_blosc(array, 1),
             ref other => panic!("{other:?}"),
         }
     }

@@ -75,7 +75,8 @@ impl<const N: usize> FixedStr<N> {
     }
 }
 
-impl<const N: usize> rust_hdf5::types::H5Type for FixedStr<N> {
+// SAFETY: a byte array, every byte of it initialized and any bytes valid.
+unsafe impl<const N: usize> rust_hdf5::types::H5Type for FixedStr<N> {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::fixed_string(N as u32)
     }
@@ -156,7 +157,7 @@ struct OpenFile {
     /// the first `attrs.len()` entries of the sticky list, which only grows
     /// and never re-orders (C's comment at :418 requires the set not change).
     attrs: Vec<(H5Dataset, NDAttrValue)>,
-    records: usize,
+    records: u64,
 }
 
 impl NetcdfWriter {
@@ -175,7 +176,7 @@ fn map_h5(e: rust_hdf5::Hdf5Error) -> ADError {
 }
 
 /// The `NAME` netcdf-c gives the scale of a dimension of length `len`.
-fn dim_scale_name(len: usize) -> String {
+fn dim_scale_name(len: u64) -> String {
     format!("{DIM_WITHOUT_VARIABLE}{len:10}")
 }
 
@@ -184,7 +185,7 @@ fn dim_scale_name(len: usize) -> String {
 /// variable is. `set_scale` writes the `CLASS`/`NAME` pair in the fixed-length
 /// form `H5DSis_scale` requires, and the returned handle is what the data
 /// variables attach to.
-fn create_dim_scale(file: &H5File, name: &str, len: usize) -> ADResult<H5Dataset> {
+fn create_dim_scale(file: &H5File, name: &str, len: u64) -> ADResult<H5Dataset> {
     let ds = file
         .new_dataset::<f32>()
         .shape(&[len][..])
@@ -202,12 +203,12 @@ fn create_dim_scale(file: &H5File, name: &str, len: usize) -> ADResult<H5Dataset
 fn create_record_var<T: rust_hdf5::types::H5Type>(
     file: &H5File,
     name: &str,
-    record_dims: &[usize],
+    record_dims: &[u64],
     multiple: bool,
 ) -> ADResult<H5Dataset> {
-    let mut shape = vec![0usize];
+    let mut shape = vec![0];
     shape.extend_from_slice(record_dims);
-    let mut chunk = vec![1usize];
+    let mut chunk = vec![1];
     chunk.extend(record_dims.iter().map(|&d| d.max(1)));
     let mut max_shape = vec![if multiple { None } else { Some(1) }];
     max_shape.extend(record_dims.iter().map(|&d| Some(d)));
@@ -336,7 +337,7 @@ impl OpenFile {
         // numArrays first, then the array dimensions reversed: netCDF's first
         // dimension varies slowest, the opposite of the NDArray convention
         // (:123-132).
-        let record_dims: Vec<usize> = dims.iter().rev().map(|d| d.size).collect();
+        let record_dims: Vec<u64> = dims.iter().rev().map(|d| d.size as u64).collect();
         let frame_scale = create_record_var::<f32>(&file, DIM_UNLIMITED, &[], multiple)?;
         frame_scale
             .set_scale(Some(&dim_scale_name(0)))
@@ -690,10 +691,10 @@ mod tests {
     fn read_back(path: &Path) -> NDArray {
         let file = H5File::open(path).unwrap();
         let ds = file.dataset(VAR_NAME).unwrap();
-        let dims = ds.shape()[1..]
+        let dims = ds.shape().unwrap()[1..]
             .iter()
             .rev()
-            .map(|&s| NDDimension::new(s))
+            .map(|&s| NDDimension::new(s as usize))
             .collect();
         let data = crate::test_util::read_native(&ds, Some(1));
         NDArray::with_data(dims, data)
@@ -858,9 +859,9 @@ mod tests {
         // Every frame is in the file, each on its own row of the frame axis.
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset(VAR_NAME).unwrap();
-        assert_eq!(ds.shape(), vec![3, 4, 4]);
+        assert_eq!(ds.shape().unwrap(), vec![3, 4, 4]);
         for (k, frame) in frames.iter().enumerate() {
-            let got = ds.read_slice::<u8>(&[k, 0, 0], &[1, 4, 4]).unwrap();
+            let got = ds.read_slice::<u8>(&[k as u64, 0, 0], &[1, 4, 4]).unwrap();
             let NDDataView::U8(want) = frame.data().view() else {
                 unreachable!()
             };
@@ -880,7 +881,7 @@ mod tests {
     /// HDF5 dataspace with no maximum on that axis.
     #[test]
     fn the_frame_axis_is_extensible_for_capture_and_stream_not_single() {
-        let frame_axis_max = |path: &Path| -> Option<usize> {
+        let frame_axis_max = |path: &Path| -> Option<u64> {
             let file = H5File::open(path).unwrap();
             let ds = file.dataset(VAR_NAME).unwrap();
             ds.max_shape().unwrap()[0]
@@ -1140,7 +1141,10 @@ mod tests {
         let path = write_frames("nc_rank", NDFileMode::Single, &[make_u8(&[4, 3], |_| 0)]);
 
         let file = H5File::open(&path).unwrap();
-        assert_eq!(file.dataset(VAR_NAME).unwrap().shape(), vec![1, 3, 4]);
+        assert_eq!(
+            file.dataset(VAR_NAME).unwrap().shape().unwrap(),
+            vec![1, 3, 4]
+        );
         drop(file);
 
         let back = read_back(&path);
@@ -1299,7 +1303,7 @@ mod tests {
         ] {
             let ds = file.dataset(name).unwrap();
             assert_eq!(ds.element_size(), width, "{name} element width");
-            assert_eq!(ds.shape(), vec![1], "{name} shape");
+            assert_eq!(ds.shape().unwrap(), vec![1], "{name} shape");
         }
         assert_eq!(
             file.dataset("Attr_I64").unwrap().read_raw::<i64>().unwrap(),
@@ -1333,7 +1337,7 @@ mod tests {
         let path = write_frames("nc_dims", NDFileMode::Single, &[make_u8(&[4, 2], |_| 0)]);
 
         let file = H5File::open(&path).unwrap();
-        let mut names = file.dataset_names();
+        let mut names = file.dataset_names().unwrap();
         names.sort();
         assert_eq!(
             names,
@@ -1369,7 +1373,7 @@ mod tests {
         }
         for (name, len) in [("numArrays", 1), ("dim0", 2), ("dim1", 4)] {
             let ds = file.dataset(name).unwrap();
-            assert_eq!(ds.shape(), vec![len], "{name} length");
+            assert_eq!(ds.shape().unwrap(), vec![len], "{name} length");
             let class = ds.attr("CLASS").unwrap();
             assert_eq!(
                 class.read_string().unwrap(),
@@ -1424,7 +1428,7 @@ mod tests {
             fb.process_array(Arc::clone(frame), &mut writer).unwrap();
             assert!(fb.is_open());
             assert_eq!(fb.num_captured(), n + 1);
-            assert_eq!(writer.open.as_ref().unwrap().records, n + 1);
+            assert_eq!(writer.open.as_ref().unwrap().records, n as u64 + 1);
         }
         assert!(
             frames.iter().all(|f| Arc::strong_count(f) == 1),
@@ -1440,7 +1444,7 @@ mod tests {
             let NDDataView::U8(want) = frame.data().view() else {
                 unreachable!()
             };
-            assert_eq!(&ds.read_slice::<u8>(&[k, 0], &[1, 4]).unwrap(), want);
+            assert_eq!(&ds.read_slice::<u8>(&[k as u64, 0], &[1, 4]).unwrap(), want);
         }
         assert_eq!(
             file.dataset(DIM_UNLIMITED)
@@ -1475,8 +1479,8 @@ mod tests {
         let path = write_frames("nc_big_capture", NDFileMode::Capture, &[mk(0), mk(77)]);
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset(VAR_NAME).unwrap();
-        for (record, seed) in [(0usize, 0u8), (1, 77)] {
-            let got = ds.read_slice::<u8>(&[record, 0], &[1, n]).unwrap();
+        for (record, seed) in [(0u64, 0u8), (1, 77)] {
+            let got = ds.read_slice::<u8>(&[record, 0], &[1, n as u64]).unwrap();
             let sent = mk(seed);
             let NDDataView::U8(want) = sent.data().view() else {
                 unreachable!()

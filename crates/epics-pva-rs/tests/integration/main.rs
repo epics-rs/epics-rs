@@ -6,6 +6,7 @@
 #[path = "interop_helpers/pv_builders.rs"]
 mod interop_helpers_pv_builders;
 
+mod a_blocked_connect_callback_leaves_another_client_answering;
 mod a_blocked_monitor_callback_leaves_other_circuits_answering;
 mod a_put_resolves_after_its_monitor_callback;
 mod a_put_resolves_beside_its_own_monitor_future;

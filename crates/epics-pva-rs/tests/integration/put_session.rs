@@ -529,18 +529,17 @@ async fn a_put_dropped_while_its_reply_settles_does_not_stall_the_next() {
         // The server answers a channel created now after the put it already
         // ran, and no callback holds that answer back: once the channel
         // connects, the put's reply waits on its op, and one poll takes it.
-        let (up, mut connected) = tokio::sync::mpsc::unbounded_channel();
-        let _later = client
-            .connect(LATER)
-            .on_connect(move || {
-                let _ = up.send(());
-            })
-            .exec()
-            .await
-            .expect("connect");
+        // The connect is read off the report: an `on_connect` would run on
+        // this client's callback thread, behind the held callback.
+        let _later = client.connect(LATER).exec().await.expect("connect");
+        let connected = async {
+            while client.report_zeroed(false).channels_active < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
         tokio::select! {
             r = put.as_mut() => panic!("the put resolved past a held callback: {r:?}"),
-            r = tokio::time::timeout(FACT_BUDGET, connected.recv()) => {
+            r = tokio::time::timeout(FACT_BUDGET, connected) => {
                 r.expect("the later channel never connected");
             }
         }

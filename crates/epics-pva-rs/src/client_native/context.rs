@@ -2600,7 +2600,7 @@ impl<'a> ConnectBuilder<'a> {
         self
     }
 
-    /// Spawn the connect operation. The returned handle owns the task;
+    /// Spawn the connect operation. The returned handle owns its tasks;
     /// drop it to stop watching. The channel itself stays in the
     /// client's channel map so other ops can keep using it.
     ///
@@ -2608,7 +2608,7 @@ impl<'a> ConnectBuilder<'a> {
     /// pvxs `Channel::build()` starts initial discovery immediately
     /// (src/client.cpp:347-390) — a searchable channel is pushed into the
     /// initial search bucket, a forced-server channel opens the
-    /// connection and sends `createChannels()`. The handle's task also
+    /// connection and sends `createChannels()`. The handle's driver
     /// calls `ensure_active()` to start (and, across reconnects,
     /// keep) the connection without issuing any GET/PUT/MONITOR, so
     /// `connect()` is a self-contained connection primitive instead of
@@ -2637,23 +2637,18 @@ impl<'a> ConnectBuilder<'a> {
         let on_connect = self.on_connect;
         let on_disconnect = self.on_disconnect;
         let cancel = tokio_util::sync::CancellationToken::new();
-        let task_cancel = cancel.clone();
         let driver_done = tokio_util::sync::CancellationToken::new();
         let done = driver_done.clone().drop_guard();
-        let exec_reactor = ch.reactor().clone();
 
-        // The resolution driver and the callback watcher share one task.
-        let task = exec_reactor.spawn(async move {
-            let cancel = task_cancel;
-
-            // Resolution driver: start the search/connect immediately and
-            // re-drive after each disconnect or failed attempt until the
-            // handle is dropped or the channel can never connect again, as
-            // pvxs keeps a built channel in its search ring (or its forced
-            // server's reconnect timer) until it is closed. A failed attempt
-            // arms the channel's holdoff, which the next `ensure_active()`
-            // waits out.
-            let drive = async {
+        // Resolution driver: start the search/connect immediately and
+        // re-drive after each disconnect or failed attempt until the handle
+        // is dropped or the channel can never connect again, as pvxs keeps a
+        // built channel in its search ring (or its forced server's reconnect
+        // timer) until it is closed. A failed attempt arms the channel's
+        // holdoff, which the next `ensure_active()` waits out.
+        let driver = ch.reactor().spawn({
+            let (ch, cancel) = (ch.clone(), cancel.clone());
+            async move {
                 let _done = done;
                 loop {
                     tokio::select! {
@@ -2678,9 +2673,24 @@ impl<'a> ConnectBuilder<'a> {
                         _ = ch.wait_until_inactive() => {}
                     }
                 }
-            };
+            }
+        });
 
-            let watch = async {
+        struct AbortOnDrop(epics_base_rs::runtime::task::TaskHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
+        // The callbacks run where the client's monitor callbacks do, on its
+        // callback thread, as pvxs runs them on the context's worker: one that
+        // blocks there holds that client's callbacks, not the reactor's I/O
+        // and timers.
+        let watcher = ch.reactor().spawn_on(ch.callbacks(), {
+            let (ch, cancel) = (ch.clone(), cancel.clone());
+            let mut driver = AbortOnDrop(driver);
+            async move {
                 // pvxs invokes the initial callback right after building the
                 // channel: `onConnect` if already active, otherwise
                 // `onDisconnect` once (src/client.cpp:274-282). A fresh
@@ -2741,16 +2751,17 @@ impl<'a> ConnectBuilder<'a> {
                         _ = cancel.cancelled() => break,
                     }
                 }
-            };
 
-            // Both end on the cancel; the driver alone also ends once the
-            // channel is closed, and the watcher goes on without it.
-            tokio::join!(drive, watch);
+                // Both end on the cancel; the driver alone also ends once the
+                // channel is closed, and the watcher goes on without it.
+                // Joined, so `ConnectHandle::wait` covers the driver too.
+                let _ = (&mut driver.0).await;
+            }
         });
 
         Ok(ConnectHandle {
             cancel,
-            task: Some(task),
+            task: Some(watcher),
             sync_cancel,
             driver_done,
         })
@@ -2789,7 +2800,9 @@ impl<'a> ConnectBuilder<'a> {
 ///   [`ConnectHandle::wait`].
 pub struct ConnectHandle {
     cancel: tokio_util::sync::CancellationToken,
-    task: Option<epics_base_rs::runtime::task::TaskHandle<()>>,
+    /// The watcher, on the client's callback thread. It owns the resolution
+    /// driver, so stopping it stops both.
+    task: Option<epics_base_rs::runtime::background::JoinFuture<()>>,
     /// Teardown mode selected by [`ConnectBuilder::sync_cancel`]; consulted
     /// only by `Drop` (an explicit `wait()` is always synchronous).
     sync_cancel: bool,
@@ -3409,6 +3422,84 @@ mod tests {
         drop(handle);
     }
 
+    /// The thread the hand-built handles below run their task on, as `exec`
+    /// runs its watcher on the client's callback thread.
+    fn callback_thread() -> &'static epics_base_rs::runtime::background::DedicatedExecutor {
+        static THREAD: std::sync::LazyLock<epics_base_rs::runtime::background::DedicatedExecutor> =
+            std::sync::LazyLock::new(|| {
+                epics_base_rs::runtime::background::DedicatedExecutor::new(
+                    "PVAC-cb-test",
+                    super::super::server_conn::PVA_CLIENT_PRIORITY,
+                    1,
+                )
+                .expect("start the test callback thread")
+            });
+        &THREAD
+    }
+
+    /// Every teardown of a handle `exec` built stops both its tasks: `Drop`
+    /// in either `sync_cancel` mode, and `wait()`, which returns only once
+    /// the driver has stopped as well as the watcher.
+    #[epics_macros_rs::epics_test]
+    async fn every_connect_handle_teardown_stops_its_driver_and_watcher() {
+        use fact_budget::FACT_BUDGET;
+
+        /// Lives in the watcher's callback, so it drops with the watcher.
+        struct Watched {
+            called: tokio::sync::mpsc::UnboundedSender<()>,
+            gone: tokio::sync::mpsc::UnboundedSender<()>,
+        }
+        impl Watched {
+            fn call(&self) {
+                let _ = self.called.send(());
+            }
+        }
+        impl Drop for Watched {
+            fn drop(&mut self) {
+                let _ = self.gone.send(());
+            }
+        }
+
+        // Nothing listens, so the driver keeps retrying until it is stopped.
+        let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let client = PvaClient::builder()
+            .server_addr(dead)
+            .timeout(FACT_BUDGET)
+            .build();
+        for (n, (sync_cancel, wait)) in [(true, false), (false, false), (true, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let (called, mut calls) = tokio::sync::mpsc::unbounded_channel();
+            let (gone, mut gone_rx) = tokio::sync::mpsc::unbounded_channel();
+            let watched = Watched { called, gone };
+            let handle = client
+                .connect(&format!("TEARDOWN:{n}"))
+                .sync_cancel(sync_cancel)
+                .on_disconnect(move || watched.call())
+                .exec()
+                .await
+                .expect("connect builder");
+            epics_base_rs::runtime::task::timeout(FACT_BUDGET, calls.recv())
+                .await
+                .expect("the watcher never fired its initial on_disconnect");
+            let driver = handle.driver_done.clone();
+            let mode = format!("sync_cancel({sync_cancel}), wait: {wait}");
+            if wait {
+                handle.wait().await;
+                assert!(driver.is_cancelled(), "{mode}: the driver outlived wait()");
+            } else {
+                drop(handle);
+            }
+            epics_base_rs::runtime::task::timeout(FACT_BUDGET, driver.cancelled())
+                .await
+                .unwrap_or_else(|_| panic!("{mode}: the driver outlived its handle"));
+            epics_base_rs::runtime::task::timeout(FACT_BUDGET, gone_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{mode}: the watcher outlived its handle"));
+        }
+    }
+
     /// `sync_cancel` must actually select the `Drop` teardown path. Built
     /// directly so the test is deterministic and does not depend on a live
     /// server: async mode detaches (the task observes the cancel token and
@@ -3425,7 +3516,7 @@ mod tests {
         let (reached_end, wound_down) = tokio::sync::oneshot::channel::<()>();
         let handle = ConnectHandle {
             cancel: cancel.clone(),
-            task: Some(crate::test_reactor().spawn({
+            task: Some(crate::test_reactor().spawn_on(callback_thread(), {
                 let c = cancel.clone();
                 async move {
                     c.cancelled().await;
@@ -3466,7 +3557,7 @@ mod tests {
         let (parked_tx, parked) = tokio::sync::oneshot::channel::<()>();
         let handle2 = ConnectHandle {
             cancel: CancellationToken::new(),
-            task: Some(crate::test_reactor().spawn({
+            task: Some(crate::test_reactor().spawn_on(callback_thread(), {
                 let (open, gate) = (open.clone(), gate.clone());
                 async move {
                     let on_drop = OnDrop(ended_tx);
@@ -3581,7 +3672,7 @@ mod tests {
         let finished = Arc::new(AtomicBool::new(false));
         let handle = ConnectHandle {
             cancel: cancel.clone(),
-            task: Some(crate::test_reactor().spawn({
+            task: Some(crate::test_reactor().spawn_on(callback_thread(), {
                 let g = gate.clone();
                 let f = finished.clone();
                 async move {
@@ -3612,7 +3703,7 @@ mod tests {
         let done = Arc::new(AtomicBool::new(false));
         let handle2 = ConnectHandle {
             cancel: cancel2.clone(),
-            task: Some(crate::test_reactor().spawn({
+            task: Some(crate::test_reactor().spawn_on(callback_thread(), {
                 let c = cancel2.clone();
                 let d = done.clone();
                 async move {

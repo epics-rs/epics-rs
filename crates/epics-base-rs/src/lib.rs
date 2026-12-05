@@ -126,8 +126,8 @@ pub mod reference;
 // this crate too, so the split cost zero call-site edits.
 pub use epics_libcom_rs::{epics_print, epics_println, net, runtime, stderr_print, stderr_println};
 pub mod server;
-#[cfg(all(feature = "simd", target_endian = "little"))]
 mod simd;
+pub use simd::{Pod, copy_byte_reversed};
 pub mod sync;
 pub mod types;
 

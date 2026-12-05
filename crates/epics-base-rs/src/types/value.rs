@@ -104,38 +104,17 @@ fn nul_terminated(chars: &[u8]) -> &[u8] {
     &chars[..chars.iter().position(|&c| c == 0).unwrap_or(chars.len())]
 }
 
-/// A DBR element whose wire form is its bytes in big-endian order.
-pub(crate) trait BeElem<const N: usize>: Lanes {
-    fn from_be(bytes: [u8; N]) -> Self;
-    fn to_be(self) -> [u8; N];
-}
+/// A DBR element of `N` bytes; `N` is what the byte-order copy needs.
+pub(crate) trait BeElem<const N: usize>: crate::Pod {}
 
-#[cfg(all(feature = "simd", target_endian = "little"))]
-use crate::simd::Lanes;
-
-/// Without the kernels an element needs no vector type.
-#[cfg(not(all(feature = "simd", target_endian = "little")))]
-pub(crate) trait Lanes: Copy {}
-
-#[cfg(not(all(feature = "simd", target_endian = "little")))]
-impl<T: Copy> Lanes for T {}
-
-macro_rules! be_elem {
-    ($($t:ty => $n:literal),*) => {$(
-        impl BeElem<$n> for $t {
-            #[inline(always)]
-            fn from_be(bytes: [u8; $n]) -> Self {
-                <$t>::from_be_bytes(bytes)
-            }
-            #[inline(always)]
-            fn to_be(self) -> [u8; $n] {
-                self.to_be_bytes()
-            }
-        }
-    )*};
-}
-
-be_elem!(i16 => 2, u16 => 2, i32 => 4, u32 => 4, f32 => 4, i64 => 8, u64 => 8, f64 => 8);
+impl BeElem<2> for i16 {}
+impl BeElem<2> for u16 {}
+impl BeElem<4> for i32 {}
+impl BeElem<4> for u32 {}
+impl BeElem<4> for f32 {}
+impl BeElem<8> for i64 {}
+impl BeElem<8> for u64 {}
+impl BeElem<8> for f64 {}
 
 /// Append `arr` as big-endian DBR elements, `wire` giving each element's
 /// bytes: an element converted on its way out. One `resize` and a
@@ -148,29 +127,18 @@ fn write_be_with<T: Copy, const N: usize>(
 ) {
     let start = dst.len();
     dst.resize(start + arr.len() * N, 0);
-    write_be_body(dst[start..].as_chunks_mut::<N>().0, arr, wire);
+    for (out, &v) in dst[start..].as_chunks_mut::<N>().0.iter_mut().zip(arr) {
+        *out = wire(v);
+    }
 }
 
 /// Append `arr` as its big-endian DBR elements.
 fn write_be<T: BeElem<N>, const N: usize>(dst: &mut Vec<u8>, arr: &[T]) {
-    let start = dst.len();
-    dst.resize(start + arr.len() * N, 0);
-    let out = dst[start..].as_chunks_mut::<N>().0;
-    #[cfg(all(feature = "simd", target_endian = "little"))]
-    fearless_simd::dispatch!(crate::simd::level(), s => crate::simd::to_be(s, arr, out));
-    #[cfg(not(all(feature = "simd", target_endian = "little")))]
-    write_be_body(out, arr, T::to_be);
-}
-
-#[inline(always)]
-pub(crate) fn write_be_body<T: Copy, const N: usize>(
-    out: &mut [[u8; N]],
-    arr: &[T],
-    wire: impl Fn(T) -> [u8; N],
-) {
-    for (out, &v) in out.iter_mut().zip(arr) {
-        *out = wire(v);
-    }
+    let len = arr.len() * N;
+    dst.reserve(len);
+    crate::simd::copy_be::<N, _, _>(arr, &mut dst.spare_capacity_mut()[..len]);
+    // SAFETY: `copy_be` wrote all `len` bytes past the length.
+    unsafe { dst.set_len(dst.len() + len) };
 }
 
 /// The first `count` complete `N`-byte big-endian elements of `data`; a
@@ -180,23 +148,9 @@ fn read_be<T: BeElem<N>, const N: usize>(data: &[u8], count: usize) -> SharedArr
     let src = &src[..count.min(src.len())];
     let mut buf = std::sync::Arc::<[T]>::new_uninit_slice(src.len());
     let dst = std::sync::Arc::get_mut(&mut buf).expect("a new Arc has one holder");
-    #[cfg(all(feature = "simd", target_endian = "little"))]
-    fearless_simd::dispatch!(crate::simd::level(), s => crate::simd::from_be(s, src, dst));
-    #[cfg(not(all(feature = "simd", target_endian = "little")))]
-    read_be_into(src, dst);
-    // SAFETY: `dst` and `src` have one length, and both fills write every
-    // element.
+    crate::simd::copy_be::<N, _, _>(src.as_flattened(), dst);
+    // SAFETY: `copy_be` wrote every element of `dst`.
     SharedArray::from(unsafe { buf.assume_init() })
-}
-
-#[inline(always)]
-pub(crate) fn read_be_into<T: BeElem<N>, const N: usize>(
-    src: &[[u8; N]],
-    dst: &mut [std::mem::MaybeUninit<T>],
-) {
-    for (d, c) in dst.iter_mut().zip(src) {
-        d.write(T::from_be(*c));
-    }
 }
 
 /// A numeric scalar classified once for narrowing: an integer source keeps
@@ -2459,31 +2413,12 @@ mod wire_array_tests {
         }
     }
 
-    /// Every element type round-trips byte for byte through each lowering
-    /// of the swap: with `simd` the kernel at every level this machine runs,
-    /// the scalar fallback among them, and `read_be`/`write_be` on the level
-    /// the process picked; without it the plain loop.
+    /// Every element type round-trips byte for byte through `read_be` and
+    /// `write_be`, whatever the count and alignment.
     #[test]
-    fn every_swap_lowering_round_trips_byte_exact() {
+    fn every_element_type_round_trips_byte_exact() {
         fn round_trip<T: BeElem<N>, const N: usize>(wire: &[u8]) {
-            let src = wire.as_chunks::<N>().0;
-            #[cfg(all(feature = "simd", target_endian = "little"))]
-            for level in crate::simd::levels() {
-                // Initialized first, so an element the kernel skips reads
-                // back as the sentinel rather than as uninitialized memory.
-                let sentinel = T::from_be([0xA5; N]);
-                let mut got = vec![std::mem::MaybeUninit::new(sentinel); src.len()];
-                fearless_simd::dispatch!(level, s => crate::simd::from_be(s, src, &mut got));
-                // SAFETY: every element was initialized above.
-                let got: Vec<T> = got
-                    .into_iter()
-                    .map(|m| unsafe { m.assume_init() })
-                    .collect();
-                let mut out = vec![[0u8; N]; got.len()];
-                fearless_simd::dispatch!(level, s => crate::simd::to_be(s, &got, &mut out));
-                assert_eq!(out.as_flattened(), wire, "{N}-byte elements at {level:?}");
-            }
-            let arr = read_be::<T, N>(wire, src.len());
+            let arr = read_be::<T, N>(wire, wire.len() / N);
             let mut out = Vec::new();
             write_be(&mut out, &arr);
             assert_eq!(out, wire, "{N}-byte elements");

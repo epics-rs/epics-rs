@@ -38,8 +38,9 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 # Already built here for `serde_json`. The .sav readers find each line's end
 # with it, as `str::lines` did; a per-byte search slows the whole read.
 memchr = "2"
-# The DBR array byte swap's kernels, picked once per process by the SIMD
-# level the CPU runs: the workspace's convention (ad-core-rs).
+# The array byte swap's kernels (`copy_byte_reversed`, CA and PVA), picked
+# once per process by the SIMD level the CPU runs: the workspace's convention
+# (ad-core-rs).
 fearless_simd = { version = "1.3", optional = true }
 fearless_simd_macros = { version = "0.1", optional = true }
 
@@ -127,7 +128,7 @@ own-process = { path = "../own-process" }
 
 [features]
 default = ["simd"]
-# Run-time dispatched SIMD for the DBR array byte swap. Off, the plain loop
+# Run-time dispatched SIMD for `copy_byte_reversed`. Off, the plain loop
 # runs, vectorised for the target baseline only.
 simd = ["dep:fearless_simd", "dep:fearless_simd_macros"]
 # Test-only: enables the `client_server` integration test, whose

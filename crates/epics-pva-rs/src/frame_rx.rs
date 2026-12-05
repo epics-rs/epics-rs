@@ -4,9 +4,9 @@
 //!
 //! Reads land in a fixed staging buffer. A frame wholly inside it is copied
 //! out; a frame that is not gets its own buffer at once, and the rest of its
-//! payload is read straight into that buffer, so a large payload is copied at
-//! most once (the part that arrived with its header) and reaches its
-//! consumers as that allocation.
+//! payload is read straight into that buffer, which reaches its consumers as
+//! that allocation. The buffer grows only with what arrived, so a large
+//! payload costs at most one more copy of itself in reallocations.
 
 use bytes::{BufMut, Bytes};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -19,12 +19,6 @@ use crate::proto::PvaHeader;
 /// Capacity of the staging buffer. It never grows: what stays in it between
 /// reads is at most a partial header.
 const STAGING: usize = 16 * 1024;
-
-/// A frame's own buffer is reserved whole once this fraction of its payload
-/// has arrived, and doubles from [`STAGING`] until then: an announced length
-/// reserves memory only in step with what the peer sends, and the copies the
-/// doubling costs stay under 4/128 of the payload.
-const WHOLE_AT: usize = 128;
 
 pub(crate) struct FrameRx {
     role: PeerRole,
@@ -131,13 +125,10 @@ impl FrameRx {
 const WHAT: &str = "the connection receive buffer";
 
 /// The capacity a `len`-byte payload's buffer may have once `have` bytes of
-/// it arrived: always more than `have`, never more than `len`.
+/// it arrived: always more than `have`, never more than `len`, and never past
+/// twice what arrived, so a peer's announced length alone reserves nothing.
 fn step(len: usize, have: usize) -> usize {
-    if have.saturating_mul(WHOLE_AT) >= len {
-        len
-    } else {
-        len.min(have.saturating_mul(2).max(STAGING))
-    }
+    len.min(have.saturating_mul(2).max(STAGING))
 }
 
 #[cfg(test)]
@@ -251,7 +242,8 @@ mod tests {
         }
     }
 
-    /// A payload read in place is not read in staging-sized pieces.
+    /// A payload read in place takes reads logarithmic in its size, not one
+    /// per staging buffer.
     #[epics_macros_rs::epics_test]
     async fn a_large_payload_is_read_in_place() {
         let big = pattern(1 << 20, 3);
@@ -259,21 +251,45 @@ mod tests {
             frames_of(app_frame(Command::Monitor.code(), &big), vec![1 << 20]).await;
         assert_eq!(frames.len(), 1);
         assert!(frames[0].payload == big[..]);
-        assert!(reads <= 4, "{reads} reads for one 1 MiB frame");
+        let doublings = (big.len() / STAGING).ilog2() as usize;
+        assert!(reads <= doublings + 3, "{reads} reads for one 1 MiB frame");
     }
 
     /// One case per boundary of the reservation rule.
     #[test]
-    fn a_payload_is_reserved_whole_once_a_128th_has_arrived() {
-        let mib = 1 << 20;
-        // 1 MiB behind a header that shared a full staging read: whole at once.
-        assert_eq!(step(mib + 600, STAGING - 8), mib + 600);
-        assert_eq!(step(128 * 1000, 1000), 128 * 1000);
-        assert_eq!(step(128 * 1000 + 1, 1000), STAGING);
-        assert_eq!(step(128 * 100_000 + 1, 100_000), 200_000);
-        // Never past the payload, always past what is held.
+    fn a_payload_buffer_grows_to_twice_what_arrived() {
+        // Whole once half of it arrived, and not before.
+        assert_eq!(step(100_000, 50_000), 100_000);
+        assert_eq!(step(100_001, 50_000), 100_000);
+        // However small the fraction still owed.
+        assert_eq!(step(128 * 100_000, 100_000), 200_000);
+        // Never past the payload, never under staging.
         assert_eq!(step(100, 0), 100);
         assert_eq!(step(u32::MAX as usize, 0), STAGING);
+        assert_eq!(step(u32::MAX as usize, STAGING / 4), STAGING);
+    }
+
+    /// A peer announcing a payload far larger than it sends holds a buffer
+    /// of at most twice what it sent.
+    #[epics_macros_rs::epics_test]
+    async fn a_body_short_of_its_length_holds_twice_what_arrived() {
+        let mut rx = FrameRx::new(PeerRole::Client, None);
+        let mut wire = Vec::new();
+        PvaHeader::application(true, ByteOrder::Little, Command::Get.code(), 4 << 20)
+            .write_into(&mut wire);
+        wire.extend(pattern(64 << 10, 4));
+        let mut reader = std::io::Cursor::new(wire);
+        while rx.read_from(&mut reader).await.unwrap() > 0 {
+            assert!(rx.next_frame().unwrap().is_none());
+        }
+        let (_, payload) = rx.partial.as_ref().expect("frame in progress");
+        assert_eq!(payload.len(), 64 << 10);
+        assert!(
+            payload.capacity() <= 2 * payload.len(),
+            "{} bytes held for {} received",
+            payload.capacity(),
+            payload.len()
+        );
     }
 
     /// An announced length reserves memory only in step with what arrives.

@@ -188,7 +188,7 @@ struct PvAcl {
 type PvAclCell = Arc<ArcSwap<PvAcl>>;
 
 /// One upstream subscription: the long-lived [`CaChannel`] is shared
-/// between the PV's [`PvTask`] and any direct
+/// between the PV's `PvTask` and any direct
 /// `UpstreamManager::put` / `UpstreamManager::get` calls so we
 /// don't pay a fresh CREATE_CHAN round-trip per write. Mirrors C
 /// CA-gateway behaviour (cas/io/casChannel.cc) where the upstream
@@ -201,7 +201,7 @@ struct UpstreamSubscription {
     /// `asg`/`asl` capture that left hooks enforcing the identity
     /// resolved at first subscription forever.
     acl: PvAclCell,
-    /// The [`PvTask`]: the shadow PV's lives and both upstream monitors.
+    /// The `PvTask`: the shadow PV's lives and both upstream monitors.
     /// Aborted on drop (when the subscription is removed via
     /// `unsubscribe`).
     task: AbortOnDrop,

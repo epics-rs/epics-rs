@@ -8943,7 +8943,7 @@ fn coalesce_raw_monitor_event(
         newer.byte_order,
     ) {
         Ok(body) => crate::server_native::RawMonitorEvent {
-            body_bytes: bytes::Bytes::from(body),
+            body_bytes: crate::peer_buf::into_exact_bytes(body),
             byte_order: newer.byte_order,
             type_changed: false,
         },
@@ -10616,6 +10616,12 @@ mod tests {
             "a last-wins squash drops `a` here"
         );
         assert_eq!(v, three_field_value(1, 2, 0));
+        // The merged body is held in the queue: it owns its bytes and no more.
+        let len = merged.body_bytes.len();
+        let Ok(held) = merged.body_bytes.try_into_mut() else {
+            panic!("a second view of the merged body is alive");
+        };
+        assert_eq!(held.capacity(), len);
 
         // Boundary: a descriptor change on EITHER side wins outright, so a
         // later post cannot overwrite a terminal held in the tail.

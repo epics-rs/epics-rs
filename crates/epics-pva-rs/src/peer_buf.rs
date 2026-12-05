@@ -59,6 +59,13 @@ pub fn try_extend(buf: &mut Vec<u8>, data: &[u8], what: &str) -> PvaResult<()> {
     Ok(())
 }
 
+/// `buf` as [`bytes::Bytes`] owning exactly its bytes. `Bytes::from(Vec)`
+/// keeps the Vec's spare capacity, and every slice of the result then pins
+/// it for as long as the slice is held.
+pub(crate) fn into_exact_bytes(buf: Vec<u8>) -> bytes::Bytes {
+    bytes::Bytes::from(buf.into_boxed_slice())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

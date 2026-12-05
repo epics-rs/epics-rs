@@ -186,7 +186,7 @@ impl SegmentAssembler {
                 command: self.cmd,
                 payload_length: payload.len() as u32,
             },
-            payload: payload.into(),
+            payload: crate::peer_buf::into_exact_bytes(payload),
         }))
     }
 }
@@ -1140,6 +1140,34 @@ pub fn is_server_frame(flags: HeaderFlags) -> bool {
 mod tests {
     use super::*;
     use crate::codec::PvaCodec;
+
+    /// A slice of a reassembled message, such as a raw MONITOR body a
+    /// gateway forwards, pins the message's allocation: it must hold the
+    /// message and no more.
+    #[test]
+    fn a_reassembled_message_holds_only_its_bytes() {
+        let mut seg = SegmentAssembler::default();
+        let mut whole = None;
+        for (flags, len) in [
+            (HeaderFlags::SEGMENT_FIRST, 1000),
+            (HeaderFlags::SEGMENT_FIRST | HeaderFlags::SEGMENT_LAST, 1000),
+            (HeaderFlags::SEGMENT_LAST, 1),
+        ] {
+            let mut header =
+                PvaHeader::application(true, ByteOrder::Little, Command::Monitor.code(), len);
+            header.flags = HeaderFlags(header.flags.0 | flags);
+            let payload = bytes::Bytes::from(vec![7u8; len as usize]);
+            whole = seg.push(Frame { header, payload }, None).unwrap();
+        }
+        let body = whole.expect("the last segment ends the message").payload;
+        assert_eq!(body.len(), 2001);
+        let tail = body.slice(5..);
+        drop(body);
+        let Ok(tail) = tail.try_into_mut() else {
+            panic!("a second view of the message is alive");
+        };
+        assert_eq!(tail.capacity(), 2001 - 5);
+    }
 
     #[test]
     fn frame_round_trip_codec_create_channel() {

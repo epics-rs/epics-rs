@@ -2373,9 +2373,9 @@ async fn a_put_lost_after_its_data_went_out_is_not_retried() {
     assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-/// An upstream that answers a PUT INIT carrying a pvRequest with the type
-/// it selects, as pvDatabase does: the op is [`tagged_desc`] cut to
-/// `value`. It records each put's `value`.
+/// An upstream that answers a PUT INIT whose pvRequest selects fields with
+/// the type they select, as pvDatabase does: the op is [`tagged_desc`] cut
+/// to `value`. It records each put's `value`.
 struct ProjectingUpstream(Arc<std::sync::Mutex<Vec<f64>>>);
 
 impl ProjectingUpstream {
@@ -2458,18 +2458,20 @@ impl ChannelSource for ProjectingUpstream {
         _desc: Arc<FieldDesc>,
         ctx: ChannelContext,
     ) -> Result<Option<Box<dyn epics_pva_rs::server_native::PutSink>>, OpError> {
-        Ok(ctx
-            .pv_request
-            .is_some()
-            .then(|| Box::new(ProjectedPut(self.0.clone())) as _))
+        let selects = matches!(
+            &ctx.pv_request,
+            Some(PvField::Structure(req)) if matches!(
+                req.get_field("field"),
+                Some(PvField::Structure(field)) if !field.fields.is_empty()
+            )
+        );
+        Ok(selects.then(|| Box::new(ProjectedPut(self.0.clone())) as _))
     }
 }
 
 /// A downstream PUT op takes the type its upstream PUT op gives: with
 /// `field(value)` against an upstream that projects it, the op is the
-/// projection and its puts reach the upstream. The request carries a
-/// record option because a field-only pvRequest has no value body, and the
-/// server hands a source `pv_request: None` for it.
+/// projection and its puts reach the upstream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_put_op_takes_the_type_its_upstream_projects() {
     let puts = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2483,10 +2485,9 @@ async fn a_put_op_takes_the_type_its_upstream_projects() {
     let gw =
         PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
     let client = gw.client_config();
-    let request =
-        epics_pva_rs::pv_request::PvRequestExpr::parse("record[process=true]field(value)")
-            .unwrap()
-            .to_pv_field();
+    let request = epics_pva_rs::pv_request::PvRequestExpr::parse("field(value)")
+        .unwrap()
+        .to_pv_field();
     let mut session = client
         .pvput_open(ProjectingUpstream::PV, Some(&request))
         .await

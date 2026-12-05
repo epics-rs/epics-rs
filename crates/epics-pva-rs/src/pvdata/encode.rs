@@ -1584,6 +1584,48 @@ pub fn marked_wire_changed_bitset(
     canonical_changed_bitset(desc, &selected)
 }
 
+/// [`marked_wire_changed_bitset`] for marks given as a changed bitset in
+/// `desc`'s numbering instead of as paths: a set node marks its whole
+/// subtree and the root bit marks nothing. Equal to
+/// `marked_wire_changed_bitset(desc, &changed_bitset_paths(desc, marks), mask)`,
+/// walking only the subtrees that hold a mark.
+pub fn marked_bits_wire_changed_bitset(
+    desc: &FieldDesc,
+    marks: &crate::proto::BitSet,
+    mask: &crate::proto::BitSet,
+) -> crate::proto::BitSet {
+    fn walk(
+        desc: &FieldDesc,
+        bit_offset: usize,
+        covered: bool,
+        marks: &crate::proto::BitSet,
+        mask: &crate::proto::BitSet,
+        out: &mut crate::proto::BitSet,
+    ) {
+        match desc {
+            FieldDesc::Structure { fields, .. } => {
+                let mut child_bit = bit_offset + 1;
+                for (_, child) in fields {
+                    let span = child.total_bits();
+                    if covered || marks.any_in(child_bit..child_bit + span) {
+                        let covered = covered || marks.get(child_bit);
+                        walk(child, child_bit, covered, marks, mask, out);
+                    }
+                    child_bit += span;
+                }
+            }
+            _ => {
+                if covered && mask.get(bit_offset) {
+                    out.set(bit_offset);
+                }
+            }
+        }
+    }
+    let mut out = crate::proto::BitSet::new();
+    walk(desc, 0, false, marks, mask, &mut out);
+    out
+}
+
 /// Inverse of [`marked_changed_bitset`]: collect the dot-separated field
 /// paths whose bit is set in `changed`, respecting pvData parent-bit
 /// compression — a node whose OWN bit is set yields that node's path and
@@ -4166,6 +4208,51 @@ mod tests {
         let mut bs_root = crate::proto::BitSet::new();
         bs_root.set(0);
         assert!(changed_bitset_paths(&desc, &bs_root).is_empty());
+    }
+
+    /// Framing marks from bits frames exactly what framing their paths
+    /// does, for every mark set and mask over a three-level descriptor.
+    #[test]
+    fn marked_bits_frame_what_their_paths_frame() {
+        let leaf = || FieldDesc::Scalar(ScalarType::Int);
+        let s = |fields: Vec<(&str, FieldDesc)>| FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: fields
+                .into_iter()
+                .map(|(n, d)| (n.to_string(), d))
+                .collect::<Vec<_>>()
+                .into(),
+        };
+        let desc = s(vec![
+            (
+                "a",
+                s(vec![
+                    ("b", s(vec![("c", leaf()), ("d", leaf())])),
+                    ("e", leaf()),
+                ]),
+            ),
+            ("f", leaf()),
+        ]);
+        let bits = |n: u32| {
+            let mut bs = crate::proto::BitSet::new();
+            for b in (0..8).filter(|b| n & (1 << b) != 0) {
+                bs.set(b);
+            }
+            bs
+        };
+        for m in 0..256 {
+            for k in 0..256 {
+                let (marks, mask) = (bits(m), bits(k));
+                let by_bits = marked_bits_wire_changed_bitset(&desc, &marks, &mask);
+                let paths = changed_bitset_paths(&desc, &marks);
+                let by_paths = marked_wire_changed_bitset(&desc, &paths, &mask);
+                assert_eq!(
+                    by_bits.iter().collect::<Vec<_>>(),
+                    by_paths.iter().collect::<Vec<_>>(),
+                    "marks {m:#b} mask {k:#b}"
+                );
+            }
+        }
     }
 
     /// Paths three levels deep come out whole after a sibling subtree, and

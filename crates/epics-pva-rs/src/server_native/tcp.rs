@@ -2939,10 +2939,10 @@ fn monitor_subscriber(
                                 mon_acl_version_at_subscribe_cell
                                     .store(live_v, std::sync::atomic::Ordering::Release);
                             }
-                            let changed = read_changed_bitset(
+                            let changed = source_read_changed_bitset(
                                 &intro_clone,
                                 &mask_clone,
-                                initial.marked.as_deref(),
+                                initial.marked.as_ref(),
                             );
                             let payload = build_monitor_payload(
                                 ioid,
@@ -7552,7 +7552,7 @@ async fn handle_op(
                 // pvxs `serverget.cpp:104`: `to_wire_valid(R, value, &pvMask)`
                 // — the leaves the source assigned into the reply value, not
                 // every leaf the request selected.
-                let changed = read_changed_bitset(&intro_t, &mask_t, read.marked.as_deref());
+                let changed = source_read_changed_bitset(&intro_t, &mask_t, read.marked.as_ref());
                 changed.write_into(order, &mut payload);
                 crate::pvdata::encode::encode_pv_field_with_bitset(
                     &read.value,
@@ -7670,7 +7670,8 @@ async fn handle_op(
                     payload.put_u32(ioid, order);
                     payload.put_u8(subcmd);
                     Status::ok().write_into(order, &mut payload);
-                    let changed = read_changed_bitset(&intro_t, &mask_t, read.marked.as_deref());
+                    let changed =
+                        source_read_changed_bitset(&intro_t, &mask_t, read.marked.as_ref());
                     changed.write_into(order, &mut payload);
                     crate::pvdata::encode::encode_pv_field_with_bitset(
                         &read.value,
@@ -8426,6 +8427,30 @@ const _: u8 = PVA_VERSION;
 ///
 /// `MonitorQueue::push` gates on this same computation, so an admitted post
 /// can never frame an empty changed-bitset.
+/// [`read_changed_bitset`] for a [`crate::server_native::ReadMarks`]. Bits
+/// numbered against this channel's descriptor are framed as they are; bits
+/// numbered against another descriptor are resolved through field names.
+fn source_read_changed_bitset(
+    intro: &FieldDesc,
+    mask: &BitSet,
+    marked: Option<&crate::server_native::ReadMarks>,
+) -> BitSet {
+    use crate::server_native::ReadMarks;
+    match marked {
+        Some(ReadMarks::Bits { desc, bits })
+            if std::ptr::eq(&**desc, intro) || **desc == *intro =>
+        {
+            crate::pvdata::encode::marked_bits_wire_changed_bitset(intro, bits, mask)
+        }
+        Some(ReadMarks::Bits { desc, bits }) => {
+            let paths = crate::pvdata::encode::changed_bitset_paths(desc, bits);
+            read_changed_bitset(intro, mask, Some(&paths))
+        }
+        Some(ReadMarks::Paths(paths)) => read_changed_bitset(intro, mask, Some(paths)),
+        None => read_changed_bitset(intro, mask, None),
+    }
+}
+
 fn read_changed_bitset(intro: &FieldDesc, mask: &BitSet, marked: Option<&[String]>) -> BitSet {
     match marked {
         Some(paths) => crate::pvdata::encode::marked_wire_changed_bitset(intro, paths, mask),
@@ -16411,6 +16436,58 @@ mod tests {
             vec![1],
             "the request mask bounds the assigned set"
         );
+    }
+
+    /// A read's marks given as bits frame what the same marks given as
+    /// paths frame: from the bits when they are numbered against this
+    /// channel's descriptor (the same `Arc` or an equal one), through
+    /// field names when the descriptor orders its fields differently.
+    #[test]
+    fn bit_marks_frame_what_path_marks_frame() {
+        use crate::server_native::ReadMarks;
+        let s = |fields: &[&str]| FieldDesc::Structure {
+            struct_id: "structure".into(),
+            fields: fields
+                .iter()
+                .map(|n| (n.to_string(), FieldDesc::Scalar(ScalarType::Double)))
+                .collect::<Vec<_>>()
+                .into(),
+        };
+        let intro = Arc::new(s(&["a", "b", "c"]));
+        let all = BitSet::all_set(intro.total_bits());
+        let framed = |marks: ReadMarks| {
+            source_read_changed_bitset(&intro, &all, Some(&marks))
+                .iter()
+                .collect::<Vec<_>>()
+        };
+        let bits = |b: &[usize]| {
+            let mut bs = BitSet::new();
+            b.iter().for_each(|&i| bs.set(i));
+            bs
+        };
+        let by_paths = framed(ReadMarks::Paths(vec!["a".into(), "c".into()]));
+        assert_eq!(by_paths, vec![1, 3]);
+        let same = ReadMarks::Bits {
+            desc: intro.clone(),
+            bits: bits(&[1, 3]),
+        };
+        assert_eq!(framed(same), by_paths);
+        let equal = ReadMarks::Bits {
+            desc: Arc::new(s(&["a", "b", "c"])),
+            bits: bits(&[1, 3]),
+        };
+        assert_eq!(framed(equal), by_paths);
+        // `c, b, a`: bits 1 and 3 name `c` and `a`, framed at their places here.
+        let reordered = ReadMarks::Bits {
+            desc: Arc::new(s(&["c", "b", "a"])),
+            bits: bits(&[2]),
+        };
+        assert_eq!(framed(reordered), vec![2]);
+        let reordered = ReadMarks::Bits {
+            desc: Arc::new(s(&["c", "b", "a"])),
+            bits: bits(&[1]),
+        };
+        assert_eq!(framed(reordered), vec![3]);
     }
 
     /// W10-C2: byte-level pin on the connect-time monitor **seed** frame.

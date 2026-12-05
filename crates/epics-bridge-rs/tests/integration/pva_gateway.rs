@@ -1745,7 +1745,7 @@ async fn gateway_get_frames_upstream_marks_not_a_full_mask() {
         .await
         .expect("upstream get must succeed");
     assert_eq!(
-        up.marked,
+        up.marked_paths(),
         Some(vec!["value".to_string()]),
         "upstream must frame only the leaf it assigned"
     );
@@ -1756,7 +1756,7 @@ async fn gateway_get_frames_upstream_marks_not_a_full_mask() {
         .await
         .expect("downstream get must succeed");
     assert_eq!(
-        down.marked,
+        down.marked_paths(),
         Some(vec!["value".to_string()]),
         "the gateway must forward the upstream's marks, not a full mask: {:?}",
         down.marked

@@ -56,7 +56,7 @@ use crate::pvlist::{PolicyHost, PvList, PvListMatch};
 /// ship values the upstream never sent.
 fn upstream_read(read: MarkedRead) -> SourceRead {
     match read.marked {
-        Some(marked) => SourceRead::marked(read.value, marked),
+        Some(marked) => SourceRead::marked_bits(read.value, read.desc, marked),
         None => SourceRead::from(read.value),
     }
 }

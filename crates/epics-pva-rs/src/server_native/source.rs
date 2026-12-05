@@ -2005,8 +2005,8 @@ impl crate::server_native::shared_pv::SquashTail for MonitorUpdate {
 /// reply, a PUT readback, or a connect-time monitor seed — plus the
 /// leaves the source assigned into it. The read-side mirror of
 /// [`MonitorUpdate`]'s `value` + `marked` pair, and `marked` carries the
-/// identical meaning on both: the dot-separated field paths the source
-/// actually wrote, or `None` for "everything the request selected".
+/// identical meaning on both: the leaves the source actually wrote
+/// ([`ReadMarks`]), or `None` for "everything the request selected".
 ///
 /// This exists because pvxs reads a `cloneEmpty()` that its source only
 /// partially fills (`IOCSource::initialize` + `IOCSource::get`), so
@@ -2018,7 +2018,32 @@ pub struct SourceRead {
     /// The value to serialize.
     pub value: PvField,
     /// The leaves the source assigned, or `None` for "all of them".
-    pub marked: Option<Vec<String>>,
+    pub marked: Option<ReadMarks>,
+}
+
+/// The leaves a [`SourceRead`]'s source assigned into its value.
+#[derive(Debug, Clone)]
+pub enum ReadMarks {
+    /// Dot-separated field paths, resolved against the channel's descriptor.
+    Paths(Vec<String>),
+    /// A changed bitset in `desc`'s wire numbering: a set node marks its
+    /// whole subtree, the root bit marks nothing. When `desc` is the
+    /// channel's descriptor the server frames from the bits directly;
+    /// otherwise it resolves them through field names.
+    Bits {
+        desc: Arc<FieldDesc>,
+        bits: crate::proto::BitSet,
+    },
+}
+
+impl ReadMarks {
+    /// The marks as dot-separated field paths.
+    pub fn into_paths(self) -> Vec<String> {
+        match self {
+            Self::Paths(paths) => paths,
+            Self::Bits { desc, bits } => crate::pvdata::encode::changed_bitset_paths(&desc, &bits),
+        }
+    }
 }
 
 impl SourceRead {
@@ -2026,7 +2051,16 @@ impl SourceRead {
     pub fn marked(value: PvField, marked: Vec<String>) -> Self {
         Self {
             value,
-            marked: Some(marked),
+            marked: Some(ReadMarks::Paths(marked)),
+        }
+    }
+
+    /// A read whose marked leaves are `bits`, numbered against `desc`, the
+    /// descriptor the value was read under (a GET reply's changed bitset).
+    pub fn marked_bits(value: PvField, desc: Arc<FieldDesc>, bits: crate::proto::BitSet) -> Self {
+        Self {
+            value,
+            marked: Some(ReadMarks::Bits { desc, bits }),
         }
     }
 }
@@ -2049,7 +2083,7 @@ impl From<SourceRead> for MonitorUpdate {
     fn from(read: SourceRead) -> Self {
         Self {
             value: read.value.into(),
-            marked: read.marked.map(Marks::from),
+            marked: read.marked.map(|m| Marks::from(m.into_paths())),
             type_changed: false,
             overrun: Vec::new(),
         }

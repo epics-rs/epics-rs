@@ -788,7 +788,11 @@ mod tests {
             let checked = AccessGate::open()
                 .check("M", "127.0.0.1", "anonymous", "anonymous", "")
                 .await;
-            src.read_checked(checked, ctx).await.expect("open").marked
+            src.read_checked(checked, ctx)
+                .await
+                .expect("open")
+                .marked
+                .map(epics_pva_rs::server_native::ReadMarks::into_paths)
         })
     }
 

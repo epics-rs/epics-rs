@@ -32,7 +32,7 @@ use epics_base_rs::types::RecordName;
 use parking_lot::Mutex;
 use tokio::sync::mpsc::error::TryRecvError;
 
-use super::source::{Marks, MonitorStream, MonitorUpdate, SourceRead};
+use super::source::{Marks, MonitorStream, MonitorUpdate, ReadMarks, SourceRead};
 use crate::proto::BitSet;
 use crate::pvdata::{FieldDesc, PvField, RpcReply};
 use crate::server_native::source::{ChannelInvalidator, OpError};
@@ -937,7 +937,7 @@ impl SharedPV {
         };
         Some(SourceRead {
             value: value.clone(),
-            marked: marked_paths(desc, marks),
+            marked: marked_paths(desc, marks).map(ReadMarks::Paths),
         })
     }
 
@@ -3167,19 +3167,25 @@ mod tests {
         let pv = SharedPV::new();
         pv.open_value(crate::pvdata::Value::create_from(nt_scalar_ts_desc()))
             .unwrap();
-        assert_eq!(pv.read().unwrap().marked, paths(&[]));
+        assert_eq!(
+            pv.read().unwrap().marked.map(ReadMarks::into_paths),
+            paths(&[])
+        );
         let (seed, mut rx) = pv.subscribe_seeded(4).unwrap();
-        assert_eq!(seed.marked, paths(&[]));
+        assert_eq!(seed.marked.clone().map(ReadMarks::into_paths), paths(&[]));
 
         pv.post_delta(&bits(&[1]), &nt_scalar_ts_value(5, 0, 0))
             .unwrap();
-        assert_eq!(pv.read().unwrap().marked, paths(&["value"]));
+        assert_eq!(
+            pv.read().unwrap().marked.map(ReadMarks::into_paths),
+            paths(&["value"])
+        );
         assert_eq!(update_marks(rx.try_recv().unwrap()), paths(&["value"]));
 
         pv.post_delta(&bits(&[3]), &nt_scalar_ts_value(0, 9, 0))
             .unwrap();
         assert_eq!(
-            pv.read().unwrap().marked,
+            pv.read().unwrap().marked.map(ReadMarks::into_paths),
             paths(&["value", "timeStamp.secondsPastEpoch"])
         );
         assert_eq!(
@@ -3188,7 +3194,7 @@ mod tests {
         );
 
         pv.try_post_checked(nt_scalar_ts_value(6, 1, 1)).unwrap();
-        assert_eq!(pv.read().unwrap().marked, None);
+        assert_eq!(pv.read().unwrap().marked.map(ReadMarks::into_paths), None);
         assert_eq!(update_marks(rx.try_recv().unwrap()), None);
 
         // `open()` assigns every field.
@@ -3196,7 +3202,10 @@ mod tests {
         whole
             .open(nt_scalar_ts_desc(), nt_scalar_ts_value(0, 0, 0))
             .unwrap();
-        assert_eq!(whole.read().unwrap().marked, None);
+        assert_eq!(
+            whole.read().unwrap().marked.map(ReadMarks::into_paths),
+            None
+        );
     }
 
     /// A full queue folds a post into its tail with `assign`
@@ -3239,7 +3248,10 @@ mod tests {
         pv.put_delta(&desc, &bits(&[1]), nt_scalar_ts_value(11, 0, 0))
             .unwrap();
         assert_eq!(update_marks(rx.try_recv().unwrap()), stamped);
-        assert_eq!(pv.read().unwrap().marked, stamped);
+        assert_eq!(
+            pv.read().unwrap().marked.map(ReadMarks::into_paths),
+            stamped
+        );
 
         pv.put_delta(&desc, &bits(&[1, 3]), nt_scalar_ts_value(12, 5, 0))
             .unwrap();

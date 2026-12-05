@@ -411,7 +411,10 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
             let name = checked.pv_name().clone();
             let value = self.get_value_checked(checked, ctx).await?;
             let marked = read_marks(&provider, &name, &value).await;
-            Some(epics_pva_rs::server_native::source::SourceRead { value, marked })
+            Some(epics_pva_rs::server_native::source::SourceRead {
+                value,
+                marked: marked.map(epics_pva_rs::server_native::ReadMarks::Paths),
+            })
         }
     }
 
@@ -659,7 +662,10 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
                         if let Some(paths) = marked.as_mut() {
                             paths.push("record._options.queueSize".to_string());
                         }
-                        Some(epics_pva_rs::server_native::source::SourceRead { value, marked })
+                        Some(epics_pva_rs::server_native::source::SourceRead {
+                            value,
+                            marked: marked.map(epics_pva_rs::server_native::ReadMarks::Paths),
+                        })
                     }
                     None => self.read_checked(checked, ctx).await,
                 }

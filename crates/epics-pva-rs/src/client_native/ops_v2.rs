@@ -451,10 +451,11 @@ impl Drop for IoidGuard {
 /// decoder zero-fills the rest. The zero-fill is invisible in the decoded
 /// [`PvField`], so a consumer that must re-publish the reply — a gateway
 /// forwarding an upstream read downstream — has to be told which leaves
-/// were real. `marked` is that fact, in the same dot-path form the server
-/// side uses ([`crate::server_native::source::SourceRead`]); dropping it
-/// and re-framing a full mask would put fabricated zeros on the wire for
-/// leaves the upstream never sent.
+/// were real. `marked` is that fact, as the reply's own changed bitset,
+/// which a server re-framing the value takes as it is
+/// (`SourceRead::marked_bits`); dropping it and re-framing a full mask
+/// would put fabricated zeros on the wire for leaves the upstream never
+/// sent.
 #[derive(Debug, Clone)]
 pub struct MarkedRead {
     /// Reply introspection (the GET-side descriptor), shared with the op
@@ -462,20 +463,19 @@ pub struct MarkedRead {
     pub desc: Arc<FieldDesc>,
     /// The decoded value.
     pub value: PvField,
-    /// Field paths the reply's changed-bitset marked, or `None` when the
-    /// root bit (0) was set — the wire's way of saying "the whole
-    /// structure", which needs no per-leaf list.
-    pub marked: Option<Vec<String>>,
+    /// The reply's changed bitset, numbered against `desc`, or `None` when
+    /// the root bit (0) was set — the wire's way of saying "the whole
+    /// structure".
+    pub marked: Option<BitSet>,
 }
 
-/// The changed-leaf paths of a reply bitset. Root bit ⇒ `None` (whole
-/// structure), matching the gateway's monitor-cache decode of the same
-/// wire field.
-fn reply_marks(desc: &FieldDesc, changed: &BitSet) -> Option<Vec<String>> {
-    if changed.get(0) {
-        None
-    } else {
-        Some(crate::pvdata::encode::changed_bitset_paths(desc, changed))
+impl MarkedRead {
+    /// The marked nodes as dot-separated field paths.
+    pub fn marked_paths(&self) -> Option<Vec<String>> {
+        let bits = self.marked.as_ref()?;
+        Some(crate::pvdata::encode::changed_bitset_paths(
+            &self.desc, bits,
+        ))
     }
 }
 
@@ -834,8 +834,10 @@ fn accept_op_reply<T>(
 }
 
 fn marked_read(intro: &Arc<FieldDesc>, d: OpDataResponse) -> MarkedRead {
+    // Root bit ⇒ `None` (whole structure), matching the gateway's
+    // monitor-cache decode of the same wire field.
     MarkedRead {
-        marked: reply_marks(intro, &d.changed),
+        marked: (!d.changed.get(0)).then_some(d.changed),
         desc: intro.clone(),
         value: d.value,
     }
@@ -8763,6 +8765,7 @@ mod tests {
         let cold = client.pvget_marked("OPS:MARKED").await.unwrap();
         let warm = client.pvget_marked("OPS:MARKED").await.unwrap();
         assert!(Arc::ptr_eq(&cold.desc, &warm.desc));
+        assert_eq!(warm.marked_paths(), Some(vec!["value".to_string()]));
     }
 
     /// Every raw frame of one INIT cycle carries that cycle's descriptor

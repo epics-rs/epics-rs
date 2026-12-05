@@ -4641,7 +4641,11 @@ ASG(LOCKED) {
                 .read_checked(checked, ctx.clone())
                 .await
                 .expect("served");
-            let marked = read.marked.clone().unwrap_or_default();
+            let marked = read
+                .marked
+                .clone()
+                .map(crate::server_native::ReadMarks::into_paths)
+                .unwrap_or_default();
             assert_eq!(
                 marked.iter().any(|l| l == "display.precision"),
                 precision,

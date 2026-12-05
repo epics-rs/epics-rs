@@ -111,5 +111,5 @@ pub use shared_pv::{AddPvError, MonitorOutbox, MonitorRing, SharedPV, SharedSour
 pub use source::{
     ChannelContext, ChannelInvalidator, ChannelSource, ChannelSourceObj, DynSource, Marks,
     MonitorOptions, MonitorStream, MonitorUpdate, OpError, OpErrorKind, PostValue, RawMonitorEvent,
-    RegistryEntry, SourceShow, UpstreamMonitor, plain_monitor_updates,
+    ReadMarks, RegistryEntry, SourceShow, UpstreamMonitor, plain_monitor_updates,
 };

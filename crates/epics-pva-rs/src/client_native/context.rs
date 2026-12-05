@@ -1160,10 +1160,10 @@ impl PvaClient {
     }
 
     /// Drop cached state for `pv_name` using the default pvxs `Clean` action:
-    /// only channels with no live external reference are removed, in-use
-    /// channels are preserved, and the matching pending search (if any) is
-    /// cancelled. Mirrors pvxs `Context::cacheClear` (src/client.cpp:441-451),
-    /// whose default `cacheAction` is `Clean`.
+    /// only channels with no live external reference are removed, and in-use
+    /// channels are preserved and keep searching. Mirrors pvxs
+    /// `Context::cacheClear` (src/client.cpp:441-451), whose default
+    /// `cacheAction` is `Clean`.
     ///
     /// Pass an empty `pv_name` to sweep every cached name (the pvxs wildcard).
     /// For `Drop`/`Disconnect` semantics use [`PvaClient::cache_clear_action`].
@@ -1178,8 +1178,9 @@ impl PvaClient {
     /// src/client.cpp:1341-1348). The channel-map effect is governed by `action`:
     /// `Clean` keeps in-use channels, `Drop` removes unconditionally, and
     /// `Disconnect` additionally disconnects each removed channel so in-progress
-    /// operations observe the disconnect and run again (src/client.cpp:1350-1369). The pending
-    /// search for the name(s) is always cancelled regardless of `action`.
+    /// operations observe the disconnect and run again (src/client.cpp:1350-1369). No
+    /// search an operation still awaits is cancelled: on a shared search
+    /// engine it may be another client's.
     pub async fn cache_clear_action(&self, pv_name: &str, action: CacheAction) {
         // Collect the channels to remove under the map lock, then release it
         // before disconnecting any of them: that takes the channel's own state
@@ -3162,6 +3163,82 @@ mod tests {
         assert!(
             client.inner.search.get().is_none(),
             "shared-engine path must not spawn a per-client engine"
+        );
+    }
+
+    /// Two clients on the shared engine searching one name both resolve it:
+    /// the second client's search used to cancel the first's pending one.
+    #[epics_macros_rs::epics_test]
+    async fn two_clients_on_the_shared_engine_both_resolve_one_name() {
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+        use fact_budget::FACT_BUDGET;
+
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_ADDR_LIST", "127.0.0.1"),
+            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+        ]) {
+            return;
+        }
+        const NAME: &str = "SHARED:PV";
+        let source = Arc::new(SharedSource::new());
+        let server = PvaServer::isolated(source.clone()).expect("server");
+        // SAFETY: no other thread reads the environment; clients read it at
+        // build, below.
+        unsafe {
+            own_process::set_in_own_process(
+                "EPICS_PVA_BROADCAST_PORT",
+                server.report().udp_port.to_string(),
+            );
+        }
+        let client = || {
+            PvaClient::builder()
+                .share_udp(true)
+                .timeout(FACT_BUDGET)
+                .build()
+        };
+        let (a, b) = (client(), client());
+        assert!(a.uses_shared_search_engine() && b.uses_shared_search_engine());
+
+        let get_a = a.pvget(NAME);
+        let get_b = b.pvget(NAME);
+        tokio::pin!(get_a, get_b);
+        // Unserved, neither search may end.
+        let early = epics_base_rs::runtime::task::timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                r = &mut get_a => ("first", r.err()),
+                r = &mut get_b => ("second", r.err()),
+            }
+        })
+        .await;
+        assert!(
+            early.is_err(),
+            "a search ended before the name was served: {early:?}"
+        );
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        source.add(NAME, pv);
+        let (ra, rb) = epics_base_rs::runtime::task::timeout(FACT_BUDGET, async {
+            tokio::join!(get_a, get_b)
+        })
+        .await
+        .expect("both gets end once the name is served");
+        assert!(
+            ra.is_ok() && rb.is_ok(),
+            "first: {:?}, second: {:?}",
+            ra.err(),
+            rb.err()
         );
     }
 

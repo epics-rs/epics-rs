@@ -186,7 +186,8 @@ pub enum SearchCommand {
         responder: oneshot::Sender<Vec<SearchHit>>,
         reason: SearchReason,
     },
-    /// Cancel an outstanding search (channel was dropped or closed).
+    /// Drop the searches for `pv_name` whose requester dropped its `find()`
+    /// (channel dropped or closed); one still awaited is kept.
     Cancel { pv_name: String },
     /// Notify the engine that we observed a beacon — used by external code
     /// (e.g. when running an embedded server in the same process) to feed
@@ -204,9 +205,9 @@ pub enum SearchCommand {
     /// from a new server, but driven externally (e.g. an app that
     /// learned via OOB channel that an IOC restarted).
     HurryUp,
-    /// Drop any cached state for a single PV name: cancel its
-    /// outstanding search if one exists. The next `find()` call
-    /// starts a fresh search round. Mirrors pvxs `Context::cacheClear`.
+    /// Drop the searches for a PV name, or every name when it is empty,
+    /// that no requester awaits any more. pvxs `Context::cacheClear` keeps
+    /// every channel still in use searching likewise.
     CacheClear { pv_name: String },
     /// Replace the GUID blocklist. Search responses (including discovery
     /// pongs) whose server GUID matches an entry are silently dropped;
@@ -945,9 +946,9 @@ impl SearchEngine {
         let _ = self.cmd_tx.send(SearchCommand::HurryUp).await;
     }
 
-    /// Drop any cached state for `pv_name` — cancels its outstanding
-    /// search and removes the name → search-id mapping. The next
-    /// `find()` re-runs from scratch. Mirrors pvxs `cacheClear`.
+    /// Drop the searches for `pv_name` (every name when empty) that no
+    /// requester awaits any more; one still awaited is kept, as pvxs
+    /// `cacheClear` keeps a channel in use searching.
     pub async fn cache_clear(&self, pv_name: &str) {
         let _ = self
             .cmd_tx
@@ -1231,6 +1232,32 @@ enum Responder {
     },
 }
 
+impl Responder {
+    fn is_closed(&self) -> bool {
+        match self {
+            Responder::Single(tx) => tx.is_closed(),
+            Responder::Multi { responder, .. } => responder.is_closed(),
+        }
+    }
+}
+
+/// Ends the pending searches for `pv_name` (every name when `None`) whose
+/// requester dropped its `find()`. A search still awaited ends only when it
+/// is answered or dropped, so no command can cancel another caller's.
+fn drop_abandoned(
+    pending: &mut HashMap<u32, Pending>,
+    search_buckets: &mut [Vec<u32>],
+    pv_name: Option<&str>,
+) {
+    pending.retain(|sid, p| {
+        let keep = pv_name.is_some_and(|n| n != p.pv_name) || !p.responder.is_closed();
+        if !keep && let Some(b) = p.bucket {
+            search_buckets[b].retain(|x| x != sid);
+        }
+        keep
+    });
+}
+
 struct Pending {
     pv_name: String,
     responder: Responder,
@@ -1419,7 +1446,6 @@ async fn run_engine(
     // do (`UdpTransport::response_port`, `::response_port_v6`).
 
     let mut pending: HashMap<u32, Pending> = HashMap::new(); // by search_id
-    let mut by_name: HashMap<String, u32> = HashMap::new(); // pv_name → search_id
     let mut subscribers: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
     // Search bucket ring (pvxs client.cpp searchBuckets[30]). Each
     // bucket holds the search_ids whose retry slot is "this bucket"
@@ -1556,18 +1582,10 @@ async fn run_engine(
         tokio::select! {
             cmd = cmd_rx.recv() => match cmd {
                 Some(SearchCommand::Find { pv_name, responder, reason }) => {
-                    // drop any prior pending search for the
-                    // same name so a tight retry loop doesn't grow
-                    // pending / search_buckets without bound. The
-                    // old responder gets dropped (oneshot Sender drops
-                    // → caller's find() future returns Cancelled).
-                    if let Some(old_sid) = by_name.remove(&pv_name) {
-                        if let Some(old) = pending.remove(&old_sid) {
-                            if let Some(b) = old.bucket {
-                                search_buckets[b].retain(|x| *x != old_sid);
-                            }
-                        }
-                    }
+                    // A search of its own per request, even for a name
+                    // already pending: a request must not cancel another
+                    // caller's, which may be another client's on the shared
+                    // engine. A dropped request is reaped on the next tick.
                     let sid = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
                     let bucket = if reason == SearchReason::Initial {
                         // Defer the first broadcast into the coalescing
@@ -1585,24 +1603,15 @@ async fn run_engine(
                         Some(b)
                     };
                     let p = Pending {
-                        pv_name: pv_name.clone(),
+                        pv_name,
                         responder: Responder::Single(responder),
                         n_search: 0,
                         bucket,
                     };
-                    by_name.insert(pv_name, sid);
                     pending.insert(sid, p);
                 }
                 Some(SearchCommand::FindAll { pv_name, responder, reason }) => {
-                    // same dedup as Find — drop any prior
-                    // pending search for the same name.
-                    if let Some(old_sid) = by_name.remove(&pv_name) {
-                        if let Some(old) = pending.remove(&old_sid) {
-                            if let Some(b) = old.bucket {
-                                search_buckets[b].retain(|x| *x != old_sid);
-                            }
-                        }
-                    }
+                    // A search of its own, as for Find.
                     let sid = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
                     let bucket = if reason == SearchReason::Initial {
                         // Coalesce with any other initial searches in the
@@ -1618,7 +1627,7 @@ async fn run_engine(
                         Some(b)
                     };
                     let p = Pending {
-                        pv_name: pv_name.clone(),
+                        pv_name,
                         responder: Responder::Multi {
                             responder,
                             accumulated: Vec::new(),
@@ -1627,17 +1636,10 @@ async fn run_engine(
                         n_search: 0,
                         bucket,
                     };
-                    by_name.insert(pv_name, sid);
                     pending.insert(sid, p);
                 }
                 Some(SearchCommand::Cancel { pv_name }) => {
-                    if let Some(sid) = by_name.remove(&pv_name) {
-                        if let Some(p) = pending.remove(&sid) {
-                            if let Some(b) = p.bucket {
-                                search_buckets[b].retain(|x| *x != sid);
-                            }
-                        }
-                    }
+                    drop_abandoned(&mut pending, &mut search_buckets, Some(&pv_name));
                 }
                 Some(SearchCommand::BeaconObserved { server, guid }) => {
                     // pvxs `ignoreServerGUIDs` is a SEARCH_RESPONSE-only
@@ -1694,24 +1696,10 @@ async fn run_engine(
                     maybe_poke(&mut next_tick, &mut fast_ticks_remaining, &mut last_poke);
                 }
                 Some(SearchCommand::CacheClear { pv_name }) => {
-                    // Same drop-the-name path as Cancel, but the name
-                    // is the public identifier. An empty name is a
-                    // wildcard over every pending search, matching pvxs
-                    // cacheClean's `name.empty()` skip-the-filter rule
-                    // (src/client.cpp:1341-1348).
-                    if pv_name.is_empty() {
-                        by_name.clear();
-                        pending.clear();
-                        for bucket in &mut search_buckets {
-                            bucket.clear();
-                        }
-                    } else if let Some(sid) = by_name.remove(&pv_name) {
-                        if let Some(p) = pending.remove(&sid) {
-                            if let Some(b) = p.bucket {
-                                search_buckets[b].retain(|x| *x != sid);
-                            }
-                        }
-                    }
+                    // An empty name is a wildcard, pvxs cacheClean's
+                    // `name.empty()` rule (src/client.cpp:1341-1348).
+                    let name = (!pv_name.is_empty()).then_some(pv_name.as_str());
+                    drop_abandoned(&mut pending, &mut search_buckets, name);
                 }
                 Some(SearchCommand::IgnoreServerGuids { guids }) => {
                     // Replace (not merge) so callers can also CLEAR
@@ -1748,7 +1736,7 @@ async fn run_engine(
                     while pos < n {
                         let consumed = handle_search_response(
                             &search_buf[pos..n],
-                            &mut pending, &mut by_name, &beacons, &ignore_guids.read(),
+                            &mut pending, &beacons, &ignore_guids.read(),
                             &mut subscribers, &mut poke, peer,
                         );
                         if consumed == 0 {
@@ -1774,7 +1762,7 @@ async fn run_engine(
                     while pos < n {
                         let consumed = handle_search_response(
                             &search_buf_v6[pos..n],
-                            &mut pending, &mut by_name, &beacons, &ignore_guids.read(),
+                            &mut pending, &beacons, &ignore_guids.read(),
                             &mut subscribers, &mut poke, peer,
                         );
                         if consumed == 0 {
@@ -1862,7 +1850,7 @@ async fn run_engine(
                 if let Some(NsReply { resp, version, from }) = ns_rsp {
                     let mut poke = false;
                     apply_search_response(
-                        resp, version, &mut pending, &mut by_name, &beacons,
+                        resp, version, &mut pending, &beacons,
                         &mut subscribers, &mut poke, from, true,
                     );
                 }
@@ -1878,11 +1866,7 @@ async fn run_engine(
                 // server case resolves at `MULTI_SERVER_WINDOW`
                 // (200 ms), regardless of where the tick happens
                 // to fall.
-                flush_expired_pending(
-                    &mut pending,
-                    &mut by_name,
-                    &mut search_buckets,
-                );
+                flush_expired_pending(&mut pending, &mut search_buckets);
             }
 
             _ = held(&mut initial_sleep) => {
@@ -1918,11 +1902,7 @@ async fn run_engine(
                 //    find() future via outer timeout / abort) are
                 //    cleaned up in the same pass to keep pending
                 //    bounded.
-                flush_expired_pending(
-                    &mut pending,
-                    &mut by_name,
-                    &mut search_buckets,
-                );
+                flush_expired_pending(&mut pending, &mut search_buckets);
 
                 // 2. Process exactly one search bucket per tick. Each
                 //    pending in this bucket gets one UDP retransmit
@@ -1981,9 +1961,7 @@ async fn run_engine(
                         None => true,
                     };
                     if responder_dead {
-                        if let Some(p) = pending.remove(&sid) {
-                            by_name.remove(&p.pv_name);
-                        }
+                        pending.remove(&sid);
                         continue;
                     }
 
@@ -2297,11 +2275,7 @@ fn flush_initial_searches(
 /// Single entries whose responder has been closed by the caller.
 /// Idempotent — safe to call from both the precise deadline-arm path
 /// and the fallback 1 Hz tick.
-fn flush_expired_pending(
-    pending: &mut HashMap<u32, Pending>,
-    by_name: &mut HashMap<String, u32>,
-    search_buckets: &mut [Vec<u32>],
-) {
+fn flush_expired_pending(pending: &mut HashMap<u32, Pending>, search_buckets: &mut [Vec<u32>]) {
     let now = Instant::now();
     let mut to_flush_multi = Vec::new();
     let mut to_drop_single = Vec::new();
@@ -2330,7 +2304,6 @@ fn flush_expired_pending(
     }
     for sid in to_flush_multi {
         if let Some(p) = pending.remove(&sid) {
-            by_name.remove(&p.pv_name);
             if let Some(b) = p.bucket {
                 search_buckets[b].retain(|x| *x != sid);
             }
@@ -2346,7 +2319,6 @@ fn flush_expired_pending(
     }
     for sid in to_drop_single {
         if let Some(p) = pending.remove(&sid) {
-            by_name.remove(&p.pv_name);
             if let Some(b) = p.bucket {
                 search_buckets[b].retain(|x| *x != sid);
             }
@@ -2445,7 +2417,6 @@ fn emit_beacon_action(
 fn handle_search_response(
     bytes: &[u8],
     pending: &mut HashMap<u32, Pending>,
-    by_name: &mut HashMap<String, u32>,
     beacons: &Arc<BeaconTracker>,
     ignore_guids: &std::collections::HashSet<[u8; 12]>,
     subscribers: &mut Vec<mpsc::UnboundedSender<Discovered>>,
@@ -2473,7 +2444,6 @@ fn handle_search_response(
             resp,
             frame.header.version,
             pending,
-            by_name,
             beacons,
             subscribers,
             poke_request,
@@ -2493,7 +2463,6 @@ fn apply_search_response(
     resp: SearchResponse,
     peer_version: u8,
     pending: &mut HashMap<u32, Pending>,
-    by_name: &mut HashMap<String, u32>,
     beacons: &Arc<BeaconTracker>,
     subscribers: &mut Vec<mpsc::UnboundedSender<Discovered>>,
     poke_request: &mut bool,
@@ -2603,7 +2572,6 @@ fn apply_search_response(
                 // from this hit, so a later reconnect that resolves to a
                 // different GUID is what surfaces server replacement.
                 let p = pending.remove(&cid).unwrap();
-                by_name.remove(&p.pv_name);
                 if let Responder::Single(tx) = p.responder {
                     let _ = tx.send(hit);
                 }
@@ -3477,7 +3445,6 @@ mod tests {
         let frame = found_false_response();
         let beacons = BeaconTracker::new();
         let mut pending: HashMap<u32, Pending> = HashMap::new();
-        let mut by_name: HashMap<String, u32> = HashMap::new();
         let ignore_guids: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
         let mut subscribers: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new(); // no discover() active
         let mut poke = false;
@@ -3486,7 +3453,6 @@ mod tests {
         let consumed = handle_search_response(
             &frame,
             &mut pending,
-            &mut by_name,
             &beacons,
             &ignore_guids,
             &mut subscribers,
@@ -3517,7 +3483,6 @@ mod tests {
         let frame = found_false_response();
         let beacons = BeaconTracker::new();
         let mut pending: HashMap<u32, Pending> = HashMap::new();
-        let mut by_name: HashMap<String, u32> = HashMap::new();
         let ignore_guids: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
         let (tx, mut rx) = mpsc::unbounded_channel::<Discovered>();
         let mut subscribers: Vec<mpsc::UnboundedSender<Discovered>> = vec![tx]; // discover() active
@@ -3527,7 +3492,6 @@ mod tests {
         let consumed = handle_search_response(
             &frame,
             &mut pending,
-            &mut by_name,
             &beacons,
             &ignore_guids,
             &mut subscribers,
@@ -3573,7 +3537,6 @@ mod tests {
         );
         let beacons = BeaconTracker::new();
         let mut pending: HashMap<u32, Pending> = HashMap::new();
-        let mut by_name: HashMap<String, u32> = HashMap::new();
         let ignore_guids: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
         let (tx, mut rx) = mpsc::unbounded_channel::<Discovered>();
         let mut subscribers: Vec<mpsc::UnboundedSender<Discovered>> = vec![tx]; // discover() active
@@ -3583,7 +3546,6 @@ mod tests {
         let consumed = handle_search_response(
             &frame,
             &mut pending,
-            &mut by_name,
             &beacons,
             &ignore_guids,
             &mut subscribers,
@@ -3727,7 +3689,6 @@ mod tests {
                 bucket: Some(0),
             },
         );
-        let mut by_name: HashMap<String, u32> = std::iter::once(("dut".to_string(), 1)).collect();
         let beacons = BeaconTracker::new();
         let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
         let mut poke = false;
@@ -3742,7 +3703,6 @@ mod tests {
         handle_search_response(
             &found_true,
             &mut pending,
-            &mut by_name,
             &beacons,
             &ignore,
             &mut subs,
@@ -3770,7 +3730,6 @@ mod tests {
         handle_search_response(
             &pong,
             &mut pending,
-            &mut by_name,
             &beacons,
             &ignore,
             &mut subs2,
@@ -3834,7 +3793,6 @@ mod tests {
                 bucket: Some(0),
             },
         );
-        let mut by_name: HashMap<String, u32> = std::iter::once(("dut".to_string(), 1)).collect();
         // Ids 1 and 2 declared, the body ending halfway through id 2.
         let mut frame = crate::server_native::search::build_search_response_proto(
             [0x42; 12],
@@ -3850,7 +3808,6 @@ mod tests {
         let consumed = handle_search_response(
             &frame,
             &mut pending,
-            &mut by_name,
             &BeaconTracker::new(),
             &HashSet::new(),
             &mut Vec::new(),
@@ -3904,8 +3861,6 @@ mod tests {
                     bucket: Some(0),
                 },
             );
-            let mut by_name: HashMap<String, u32> =
-                std::iter::once(("dut".to_string(), 1)).collect();
             let beacons = BeaconTracker::new();
             let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
             let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
@@ -3913,7 +3868,6 @@ mod tests {
             let consumed = handle_search_response(
                 &frame,
                 &mut pending,
-                &mut by_name,
                 &beacons,
                 &ignore,
                 &mut subs,
@@ -3939,7 +3893,6 @@ mod tests {
                 bucket: Some(0),
             },
         );
-        let mut by_name: HashMap<String, u32> = std::iter::once(("dut".to_string(), 1)).collect();
         let beacons = BeaconTracker::new();
         let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
         let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
@@ -3947,7 +3900,6 @@ mod tests {
         handle_search_response(
             &base,
             &mut pending,
-            &mut by_name,
             &beacons,
             &ignore,
             &mut subs,
@@ -3996,7 +3948,6 @@ mod tests {
                 bucket: Some(0),
             },
         );
-        let mut by_name: HashMap<String, u32> = std::iter::once(("dut".to_string(), 1)).collect();
         // Empty tracker: no beacon has ever been seen for this server.
         let beacons = BeaconTracker::new();
         assert!(
@@ -4017,7 +3968,6 @@ mod tests {
         handle_search_response(
             &frame,
             &mut pending,
-            &mut by_name,
             &beacons,
             &ignore,
             &mut subs,
@@ -4080,7 +4030,6 @@ mod tests {
                 bucket: Some(0),
             },
         );
-        let mut by_name: HashMap<String, u32> = std::iter::once(("dut".to_string(), 1)).collect();
         let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
         let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
         let mut poke = false;
@@ -4095,7 +4044,6 @@ mod tests {
         handle_search_response(
             &frame,
             &mut pending,
-            &mut by_name,
             &beacons,
             &ignore,
             &mut subs,
@@ -4157,7 +4105,6 @@ mod tests {
                     bucket: Some(0),
                 },
             );
-            let mut by_name: HashMap<String, u32> = std::iter::once((PV.to_string(), 1)).collect();
             let beacons = BeaconTracker::new();
             let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
             let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
@@ -4174,7 +4121,6 @@ mod tests {
             handle_search_response(
                 &frame,
                 &mut pending,
-                &mut by_name,
                 &beacons,
                 &ignore,
                 &mut subs,
@@ -4387,7 +4333,7 @@ mod tests {
 
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 5076);
 
-        let make_pending = || -> (HashMap<u32, Pending>, HashMap<String, u32>, oneshot::Receiver<SearchHit>) {
+        let make_pending = || -> (HashMap<u32, Pending>, oneshot::Receiver<SearchHit>) {
             let (tx, rx) = oneshot::channel::<SearchHit>();
             let mut pending: HashMap<u32, Pending> = HashMap::new();
             pending.insert(
@@ -4399,9 +4345,7 @@ mod tests {
                     bucket: Some(0),
                 },
             );
-            let mut by_name: HashMap<String, u32> = HashMap::new();
-            by_name.insert("dut".into(), 1);
-            (pending, by_name, rx)
+            (pending, rx)
         };
 
         let found_true = |proto: &str| -> Vec<u8> {
@@ -4419,7 +4363,7 @@ mod tests {
         // decoder maps a null marker to an empty protocol, which must
         // fail the exact `== "tcp"` gate just like a literal empty field.
         for proto in ["", "tls", "TCP", "udp"] {
-            let (mut pending, mut by_name, _rx) = make_pending();
+            let (mut pending, _rx) = make_pending();
             let beacons = BeaconTracker::new();
             let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
             let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
@@ -4427,7 +4371,6 @@ mod tests {
             handle_search_response(
                 &found_true(proto),
                 &mut pending,
-                &mut by_name,
                 &beacons,
                 &ignore,
                 &mut subs,
@@ -4441,7 +4384,7 @@ mod tests {
         }
 
         // Exactly "tcp" resolves the pending channel.
-        let (mut pending, mut by_name, mut rx) = make_pending();
+        let (mut pending, mut rx) = make_pending();
         let beacons = BeaconTracker::new();
         let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
         let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
@@ -4449,7 +4392,6 @@ mod tests {
         handle_search_response(
             &found_true("tcp"),
             &mut pending,
-            &mut by_name,
             &beacons,
             &ignore,
             &mut subs,
@@ -4752,7 +4694,6 @@ mod tests {
                 bucket: Some(2),
             },
         );
-        let mut by_name: HashMap<String, u32> = std::iter::once(("dut".to_string(), 1)).collect();
         let beacons = BeaconTracker::new();
         // An active discover() subscriber — required for the discovery-pong
         // branch to fire at all (pvxs `!discoverers.empty()`,
@@ -4773,7 +4714,6 @@ mod tests {
         handle_search_response(
             &pong,
             &mut pending,
-            &mut by_name,
             &beacons,
             &std::collections::HashSet::new(),
             &mut subs,
@@ -7451,6 +7391,58 @@ mod tests {
             0,
             "timers armed by nine passes that moved no deadline"
         );
+        drop(cmd_tx);
+        engine.join().unwrap();
+    }
+
+    /// A search still awaited survives another search for its name and a
+    /// cache clear or cancel of it: on the shared engine either may come from
+    /// another client. Only a dropped request is reaped.
+    #[test]
+    fn a_search_still_awaited_is_never_cancelled_by_another_command() {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let (cmd_tx, engine) = idle_engine(|| {});
+        let find = || {
+            let (responder, rx) = oneshot::channel();
+            cmd_tx
+                .blocking_send(SearchCommand::Find {
+                    pv_name: "dut".into(),
+                    responder,
+                    reason: SearchReason::Reconnect,
+                })
+                .unwrap();
+            rx
+        };
+        let round_trip = || {
+            let (responder, rx) = oneshot::channel();
+            cmd_tx
+                .blocking_send(SearchCommand::Subscribe { responder })
+                .unwrap();
+            rx.blocking_recv().unwrap();
+        };
+        let mut first = find();
+        let mut second = find();
+        let dropped = find();
+        drop(dropped);
+        cmd_tx
+            .blocking_send(SearchCommand::CacheClear {
+                pv_name: "dut".into(),
+            })
+            .unwrap();
+        cmd_tx
+            .blocking_send(SearchCommand::CacheClear {
+                pv_name: String::new(),
+            })
+            .unwrap();
+        cmd_tx
+            .blocking_send(SearchCommand::Cancel {
+                pv_name: "dut".into(),
+            })
+            .unwrap();
+        round_trip();
+        assert!(matches!(first.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(second.try_recv(), Err(TryRecvError::Empty)));
         drop(cmd_tx);
         engine.join().unwrap();
     }

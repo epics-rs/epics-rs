@@ -271,6 +271,23 @@ async fn released(_: &mut Hold) {
     std::future::pending().await
 }
 
+/// Test seam: an event a monitor reads at once, every time — a queue that is
+/// never empty.
+#[cfg(test)]
+type Flood = Option<Snapshot>;
+#[cfg(not(test))]
+type Flood = ();
+
+#[cfg(test)]
+fn flood_event(flood: &Flood) -> Option<&Snapshot> {
+    flood.as_ref()
+}
+
+#[cfg(not(test))]
+fn flood_event(_: &Flood) -> Option<&Snapshot> {
+    None
+}
+
 const MIN_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -289,6 +306,7 @@ struct Follower {
     backoff: Duration,
     retry_at: Option<epics_base_rs::runtime::task::Instant>,
     hold: Hold,
+    flood: Flood,
 }
 
 #[cfg(tokio_backend)]
@@ -301,12 +319,13 @@ impl Follower {
             backoff: MIN_BACKOFF,
             retry_at: None,
             hold,
+            flood: Flood::default(),
         }
     }
 
     /// Whether its monitor's next event is to be read.
     fn reading(&self) -> bool {
-        self.monitor.is_some() && !held(&self.hold)
+        (self.monitor.is_some() || flood_event(&self.flood).is_some()) && !held(&self.hold)
     }
 
     /// Re-subscribe after the backoff, which then doubles.
@@ -329,7 +348,13 @@ impl Follower {
 
 /// The next event of `monitor`; never, with none.
 #[cfg(tokio_backend)]
-async fn next_event(monitor: &mut Option<MonitorHandle>) -> Option<CaResult<Snapshot>> {
+async fn next_event(
+    monitor: &mut Option<MonitorHandle>,
+    flood: &Flood,
+) -> Option<CaResult<Snapshot>> {
+    if let Some(event) = flood_event(flood) {
+        return Some(Ok(event.clone()));
+    }
     match monitor {
         Some(monitor) => monitor.recv().await,
         None => std::future::pending().await,
@@ -570,6 +595,14 @@ pub struct UpstreamManagerConfig {
     pub upstream_tls_server_name: Option<String>,
 }
 
+/// The monitors of a [`PvTask`] that read an event in the current round.
+#[cfg(tokio_backend)]
+#[derive(Default)]
+struct Round {
+    value: bool,
+    property: bool,
+}
+
 /// One task per upstream PV — C `gatePvData` on its one callback thread:
 /// the one consumer of the channel's connection events (`connectCB`,
 /// `accessCB`), the only writer of the shadow PV's [`ShadowLife`], and the
@@ -621,6 +654,10 @@ struct PvTask {
 #[cfg(tokio_backend)]
 impl PvTask {
     async fn run(mut self, mut events: broadcast::Receiver<ConnectionEvent>) {
+        // A monitor's queue holding an event is ready without yielding, so
+        // each monitor reads at most one event per round, and a round ends
+        // when no other arm is ready.
+        let mut round = Round::default();
         loop {
             let retry_at = self
                 .value
@@ -638,7 +675,8 @@ impl PvTask {
                         break;
                     }
                 }
-                result = next_event(&mut self.value.monitor), if self.value.reading() => {
+                result = next_event(&mut self.value.monitor, &self.value.flood), if self.value.reading() && !round.value => {
+                    round.value = true;
                     match result {
                         Some(Ok(snapshot)) => self.value_event(snapshot).await,
                         // A CA subscription survives a disconnect: it parks
@@ -656,9 +694,10 @@ impl PvTask {
                         }
                     }
                 }
-                result = next_event(&mut self.property.monitor),
-                    if self.property.reading() && self.refresh.is_none() =>
+                result = next_event(&mut self.property.monitor, &self.property.flood),
+                    if self.property.reading() && self.refresh.is_none() && !round.property =>
                 {
+                    round.property = true;
                     self.property_event(result);
                 }
                 result = refreshed(&mut self.refresh), if self.refresh.is_some() => {
@@ -674,6 +713,9 @@ impl PvTask {
                 }
                 () = released(&mut self.property.hold), if held(&self.property.hold) => {
                     self.property.hold = Hold::default();
+                }
+                () = std::future::ready(()), if round.value || round.property => {
+                    round = Round::default();
                 }
             }
         }
@@ -4710,6 +4752,106 @@ ASG(NewGroup) {
         assert_eq!(
             pv.metadata().display.map(|d| d.units.to_string()),
             Some("cm".to_string())
+        );
+
+        task.abort();
+        mgr.shutdown().await;
+    }
+
+    /// A value monitor whose queue is never empty is ready at every poll;
+    /// the property event queued behind it is still applied.
+    // Same in-process `CaServer` gate as the tests above.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_value_flood_does_not_starve_a_property_event() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use epics_base_rs::server::snapshot::DisplayInfo;
+
+        let name = "BR3:flood-prop";
+        let server = CaServer::builder()
+            .port(0)
+            .pv(name, EpicsValue::Double(4.0))
+            .build()
+            .await
+            .expect("CA server");
+        let port = server.udp_port();
+        let upstream = server.database().clone();
+        let _upstream = tokio::spawn(async move { server.run().await });
+        let mut ctrl = Snapshot::new(
+            EpicsValue::Double(4.0),
+            0,
+            0,
+            std::time::SystemTime::UNIX_EPOCH,
+        );
+        ctrl.display = Some(DisplayInfo {
+            units: "cm".into(),
+            ..Default::default()
+        });
+        upstream
+            .set_pv_metadata(name, &ctrl)
+            .await
+            .expect("upstream metadata");
+
+        pin_env(port);
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = pinned_manager_full(
+            db.clone(),
+            cache.clone(),
+            CacheMode::Cached,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        let channel = Arc::new(mgr.client.create_channel(name));
+        channel
+            .wait_connected(Duration::from_secs(10))
+            .await
+            .expect("upstream connects");
+        cache.write().await.get_or_create(name);
+        db.add_pv(name, EpicsValue::Double(1.0))
+            .await
+            .expect("the shadow PV");
+        let property = channel
+            .subscribe_with_mask_autosize(0.0, DBE_PROPERTY)
+            .await
+            .expect("the property monitor");
+
+        let mut value = Follower::new(true, None, None);
+        value.flood = Some(Snapshot::new(
+            EpicsValue::Double(2.0),
+            0,
+            0,
+            std::time::SystemTime::UNIX_EPOCH,
+        ));
+        let mut task = played_task(
+            Arc::downgrade(&channel),
+            name,
+            cache.clone(),
+            db.clone(),
+            ShadowLife::Alive(0),
+            value,
+            Follower::new(true, Some(property), None),
+        );
+        // Its first event refreshes, as a revival's does.
+        task.initial_property = false;
+        let (_events, events_rx) = broadcast::channel(8);
+        let task = tokio::spawn(task.run(events_rx));
+
+        until(
+            "the property event is applied under the value flood",
+            || {
+                db.find_pv(name)
+                    .and_then(|pv| pv.metadata().display)
+                    .is_some_and(|d| d.units == "cm")
+            },
+        )
+        .await;
+        assert_eq!(
+            db.find_pv(name).map(|pv| pv.snapshot().value),
+            Some(EpicsValue::Double(2.0)),
+            "the flood is read"
         );
 
         task.abort();

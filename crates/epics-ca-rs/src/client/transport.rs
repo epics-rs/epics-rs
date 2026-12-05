@@ -29,6 +29,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::{Buf, Bytes, BytesMut};
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -1350,16 +1351,18 @@ impl RecvBodyPolicy {
         }
     }
 
-    /// First step of every receive iteration: consume bytes still owed to an
-    /// already-refused message from the head of `accumulated`. Returns `true`
-    /// while the refused message has bytes outstanding beyond this read — the
-    /// caller reads again instead of framing.
-    pub(super) fn drain_refused(&mut self, accumulated: &mut Vec<u8>) -> bool {
-        if self.bytes_to_drain > 0 {
-            let take = self.bytes_to_drain.min(accumulated.len());
-            accumulated.drain(..take);
-            self.bytes_to_drain -= take;
-        }
+    /// First step of every receive iteration: how many of the `present`
+    /// bytes at the head of the receive buffer are still owed to an
+    /// already-refused message. The caller drops them, then reads again
+    /// instead of framing while [`Self::draining`].
+    pub(super) fn refused_prefix(&mut self, present: usize) -> usize {
+        let take = self.bytes_to_drain.min(present);
+        self.bytes_to_drain -= take;
+        take
+    }
+
+    /// Whether the refused message has bytes outstanding beyond this read.
+    pub(super) fn draining(&self) -> bool {
         self.bytes_to_drain > 0
     }
 
@@ -1380,7 +1383,7 @@ impl RecvBodyPolicy {
     }
 
     /// Register the still-arriving tail of a refused message, to be consumed
-    /// by [`Self::drain_refused`] on subsequent reads.
+    /// by [`Self::refused_prefix`] on subsequent reads.
     pub(super) fn owe(&mut self, bytes: usize) {
         self.bytes_to_drain = bytes;
     }
@@ -3283,7 +3286,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     // message at its head still lacks once that message's header is in and
     // its body accepted; the next read gets room for all of it, so a large
     // array arrives in as few reads as the kernel queue allows.
-    let mut accumulated: Vec<u8> = Vec::new();
+    let mut accumulated = BytesMut::new();
     let mut awaiting = 0usize;
     // Every subscription update this circuit forwards, so a reply read after
     // it waits for its delivery ([`super::types::Answer`]).
@@ -3524,8 +3527,9 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
 
         // Bytes owed to an already-refused oversize message are consumed
         // before framing resumes (C `recvQue.removeBytes`, see
-        // [`RecvBodyPolicy::drain_refused`]).
-        if body_policy.drain_refused(&mut accumulated) {
+        // [`RecvBodyPolicy::refused_prefix`]).
+        accumulated.advance(body_policy.refused_prefix(accumulated.len()));
+        if body_policy.draining() {
             continue;
         }
 
@@ -3593,17 +3597,26 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 break;
             }
 
-            let data_start = offset + hdr_size;
-            let data_end = data_start + actual_post;
-
-            // Defense-in-depth: verify payload is within buffer bounds
-            // even though msg_len check above should guarantee this.
-            if data_end > accumulated.len() {
-                epics_libcom_rs::stderr_println!(
-                    "CA: {server_addr}: payload exceeds buffer bounds, skipping"
-                );
-                break;
-            }
+            // A body of at least `READ_ROOM` leaves the buffer as its own
+            // view before dispatch, and a subscription update hands that view
+            // on. A shorter one is copied out: cheaper than the fresh receive
+            // buffer the next read would need while a view of this one is held.
+            let frame = (actual_post >= READ_ROOM).then(|| {
+                accumulated.advance(offset);
+                offset = 0;
+                accumulated.split_to(msg_len).freeze()
+            });
+            let (msg, consumed) = match &frame {
+                Some(frame) => (&frame[..], 0),
+                None => (&accumulated[offset..offset + msg_len], msg_len),
+            };
+            let body = &msg[hdr_size..];
+            let body_bytes = || {
+                frame.as_ref().map_or_else(
+                    || Bytes::copy_from_slice(body),
+                    |frame| frame.slice(hdr_size..),
+                )
+            };
 
             match hdr.cmmd {
                 CA_PROTO_VERSION => {
@@ -3730,24 +3743,22 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                                 subid,
                                 data_type: hdr.data_type,
                                 count: hdr.actual_count(),
-                                data: accumulated[data_start..data_start + actual_post].to_vec(),
+                                data: body_bytes(),
                                 delivery: fence.forward(),
                             });
                         }
                         Some(ReadClaim::Get(mode, tx)) if hdr.cid == ECA_NORMAL => {
-                            let data = &accumulated[data_start..data_start + actual_post];
                             let _ = tx.send(Answer::new(
-                                make_read_reply(mode, hdr.data_type, hdr.actual_count(), data),
+                                make_read_reply(mode, hdr.data_type, hdr.actual_count(), body),
                                 fence.point(),
                             ));
                         }
                         Some(ReadClaim::Ordered(done)) if hdr.cid == ECA_NORMAL => {
-                            let data = &accumulated[data_start..data_start + actual_post];
                             let result = make_read_reply(
                                 ReadReplyMode::Raw,
                                 hdr.data_type,
                                 hdr.actual_count(),
-                                data,
+                                body,
                             );
                             let _ = event_tx.send(TransportEvent::ReadDone(Box::new(ReadDone {
                                 done,
@@ -3880,12 +3891,11 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             delivery: fence.forward(),
                         });
                     } else {
-                        let data = accumulated[data_start..data_start + actual_post].to_vec();
                         let _ = event_tx.send(TransportEvent::MonitorData {
                             subid: hdr.available,
                             data_type: hdr.data_type,
                             count: hdr.actual_count(),
-                            data,
+                            data: body_bytes(),
                             delivery: fence.forward(),
                         });
                     }
@@ -3955,13 +3965,12 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // `diagnostic_at` also settles where the message text
                     // begins: the extended echo's 8-byte annex sits between
                     // the header copy and the string.
-                    let Some(echo) = EchoedRequest::parse(&accumulated[data_start..data_end])
-                    else {
+                    let Some(echo) = EchoedRequest::parse(body) else {
                         close_circuit(server_addr, &FrameError::ShortErrorEcho(actual_post));
                         return;
                     };
                     let msg = if actual_post > echo.diagnostic_at {
-                        let msg_bytes = &accumulated[data_start + echo.diagnostic_at..data_end];
+                        let msg_bytes = &body[echo.diagnostic_at..];
                         let end = msg_bytes
                             .iter()
                             .position(|&b| b == 0)
@@ -4157,12 +4166,10 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 }
             }
 
-            offset += msg_len;
+            offset += consumed;
         }
 
-        if offset > 0 {
-            accumulated.drain(..offset);
-        }
+        accumulated.advance(offset);
 
         // libca flow control, once per received frame, after the frame's
         // messages have been processed (C `tcpiiu.cpp:543-572`).
@@ -8918,30 +8925,30 @@ mod recv_body_policy_tests {
     /// short reads keep draining, the exact read finishes clean, and an
     /// over-read leaves the surplus at the head of the buffer for framing.
     #[test]
-    fn drain_refused_accounts_exactly_at_every_boundary() {
+    fn refused_prefix_accounts_exactly_at_every_boundary() {
         // Nothing owed: a no-op that never signals "keep draining".
         let mut policy = RecvBodyPolicy::with_limit(Some(8));
-        let mut acc = vec![1u8, 2, 3];
-        assert!(!policy.drain_refused(&mut acc));
-        assert_eq!(acc, [1, 2, 3]);
+        assert_eq!(policy.refused_prefix(3), 0);
+        assert!(!policy.draining());
 
         // owed > present: everything is swallowed and more is owed.
         policy.owe(5);
-        let mut acc = vec![0u8; 3];
-        assert!(policy.drain_refused(&mut acc));
-        assert!(acc.is_empty());
+        assert_eq!(policy.refused_prefix(3), 3);
+        assert!(policy.draining());
 
         // owed == present (the 2 remaining): swallowed, drain complete.
-        let mut acc = vec![0u8; 2];
-        assert!(!policy.drain_refused(&mut acc));
-        assert!(acc.is_empty());
+        assert_eq!(policy.refused_prefix(2), 2);
+        assert!(!policy.draining());
 
         // owed < present: only the owed prefix goes; the surplus is the next
         // message's bytes and must survive for the framer.
         policy.owe(2);
-        let mut acc = vec![9u8, 9, 7, 7];
-        assert!(!policy.drain_refused(&mut acc));
-        assert_eq!(acc, [7, 7], "surplus bytes belong to the next frame");
+        assert_eq!(
+            policy.refused_prefix(4),
+            2,
+            "surplus bytes belong to the next frame"
+        );
+        assert!(!policy.draining());
     }
 }
 

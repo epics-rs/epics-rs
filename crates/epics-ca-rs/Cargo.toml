@@ -18,6 +18,7 @@ epics-libcom-rs = { workspace = true }
 # would otherwise try to cross-compile C — is closed by the shim's build
 # script, which no-ops off RTEMS.)
 epics-rtems-boot = { workspace = true }
+bytes = "1"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"

@@ -1509,7 +1509,8 @@ where
             accumulated.extend_from_slice(&buf[..n]);
             // Bytes owed to an already-refused oversize message are
             // consumed before framing resumes.
-            if body_policy.drain_refused(&mut accumulated) {
+            accumulated.drain(..body_policy.refused_prefix(accumulated.len()));
+            if body_policy.draining() {
                 continue;
             }
             // Forward only the prefix that contains complete CA

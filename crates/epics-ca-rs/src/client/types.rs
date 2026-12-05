@@ -1959,7 +1959,7 @@ pub(crate) enum TransportEvent {
         subid: u32,
         data_type: u16,
         count: u32,
-        data: Vec<u8>,
+        data: bytes::Bytes,
         delivery: Delivery,
     },
     /// Server emitted a monitor frame with a non-NORMAL `m_cid` (ECA

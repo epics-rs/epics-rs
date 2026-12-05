@@ -1606,35 +1606,43 @@ pub fn marked_wire_changed_bitset(
 /// Used by the PVA gateway to forward the upstream monitor's real changed
 /// leaves downstream (pva2pva `p2pApp/moncache.cpp:142,187` copy the
 /// upstream `changedBitSet` verbatim) instead of a synthesised full mask.
+///
+/// Only subtrees holding a set bit are visited, and a path is allocated only
+/// for a node returned, so the cost follows the bits set, not the fields.
 pub fn changed_bitset_paths(desc: &FieldDesc, changed: &crate::proto::BitSet) -> Vec<String> {
     fn walk(
         desc: &FieldDesc,
         bit_offset: usize,
-        prefix: &str,
+        path: &mut String,
         changed: &crate::proto::BitSet,
         out: &mut Vec<String>,
     ) {
-        // A node whose own bit is set contributes its whole subtree; emit
-        // its path and stop descending (pvData parent-bit compression).
-        if !prefix.is_empty() && changed.get(bit_offset) {
-            out.push(prefix.to_string());
+        let FieldDesc::Structure { fields, .. } = desc else {
             return;
-        }
-        if let FieldDesc::Structure { fields, .. } = desc {
-            let mut child_bit = bit_offset + 1;
-            for (name, child) in fields {
-                let child_path = if prefix.is_empty() {
-                    name.clone()
+        };
+        let mut child_bit = bit_offset + 1;
+        for (name, child) in fields {
+            let span = child.total_bits();
+            if changed.any_in(child_bit..child_bit + span) {
+                let len = path.len();
+                if len != 0 {
+                    path.push('.');
+                }
+                path.push_str(name);
+                // A node whose own bit is set contributes its whole subtree;
+                // emit its path and stop descending (parent-bit compression).
+                if changed.get(child_bit) {
+                    out.push(path.clone());
                 } else {
-                    format!("{prefix}.{name}")
-                };
-                walk(child, child_bit, &child_path, changed, out);
-                child_bit += child.total_bits();
+                    walk(child, child_bit, path, changed, out);
+                }
+                path.truncate(len);
             }
+            child_bit += span;
         }
     }
     let mut out = Vec::new();
-    walk(desc, 0, "", changed, &mut out);
+    walk(desc, 0, &mut String::new(), changed, &mut out);
     out
 }
 
@@ -4163,6 +4171,43 @@ mod tests {
         let mut bs_root = crate::proto::BitSet::new();
         bs_root.set(0);
         assert!(changed_bitset_paths(&desc, &bs_root).is_empty());
+    }
+
+    /// Paths three levels deep come out whole after a sibling subtree, and
+    /// bits past the descriptor name nothing. Bits: root=0, a=1, a.b=2,
+    /// a.b.c=3, a.b.d=4, a.e=5, f=6.
+    #[test]
+    fn changed_bitset_paths_names_deep_nodes_exactly() {
+        let leaf = || FieldDesc::Scalar(ScalarType::Int);
+        let s = |fields: Vec<(&str, FieldDesc)>| FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: fields
+                .into_iter()
+                .map(|(n, d)| (n.to_string(), d))
+                .collect::<Vec<_>>()
+                .into(),
+        };
+        let desc = s(vec![
+            (
+                "a",
+                s(vec![
+                    ("b", s(vec![("c", leaf()), ("d", leaf())])),
+                    ("e", leaf()),
+                ]),
+            ),
+            ("f", leaf()),
+        ]);
+        let paths = |bits: &[usize]| {
+            let mut bs = crate::proto::BitSet::new();
+            for &b in bits {
+                bs.set(b);
+            }
+            changed_bitset_paths(&desc, &bs)
+        };
+        assert_eq!(paths(&[3, 5]), ["a.b.c", "a.e"]);
+        assert_eq!(paths(&[4, 6]), ["a.b.d", "f"]);
+        assert_eq!(paths(&[2, 3]), ["a.b"]);
+        assert!(paths(&[7, 40]).is_empty());
     }
 
     /// Root bit set → the entire value (every leaf) is emitted and

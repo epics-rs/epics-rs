@@ -3907,7 +3907,7 @@ fn changed_bitset_to_marked_paths(
     fn walk(
         desc: &FieldDesc,
         bit_offset: usize,
-        prefix: &str,
+        path: &mut String,
         ancestor_marked: bool,
         bitset: &BitSet,
         out: &mut std::collections::HashSet<String>,
@@ -3917,26 +3917,32 @@ fn changed_bitset_to_marked_paths(
                 let here_marked = ancestor_marked || bitset.get(bit_offset);
                 let mut child_bit = bit_offset + 1;
                 for (name, child) in fields {
-                    let cpath = if prefix.is_empty() {
-                        name.clone()
-                    } else {
-                        format!("{prefix}.{name}")
-                    };
-                    walk(child, child_bit, &cpath, here_marked, bitset, out);
-                    child_bit += child.total_bits();
+                    let span = child.total_bits();
+                    // A subtree with no bit set and no marked ancestor
+                    // marks nothing; skip it without building its paths.
+                    if here_marked || bitset.any_in(child_bit..child_bit + span) {
+                        let len = path.len();
+                        if len != 0 {
+                            path.push('.');
+                        }
+                        path.push_str(name);
+                        walk(child, child_bit, path, here_marked, bitset, out);
+                        path.truncate(len);
+                    }
+                    child_bit += span;
                 }
             }
             // Leaf (scalar/array/union/any/struct-array): marked iff its own
             // bit or any enclosing structure bit is set.
             _ => {
-                if (ancestor_marked || bitset.get(bit_offset)) && !prefix.is_empty() {
-                    out.insert(prefix.to_string());
+                if (ancestor_marked || bitset.get(bit_offset)) && !path.is_empty() {
+                    out.insert(path.clone());
                 }
             }
         }
     }
     let mut out = std::collections::HashSet::new();
-    walk(desc, 0, "", false, bitset, &mut out);
+    walk(desc, 0, &mut String::new(), false, bitset, &mut out);
     out
 }
 

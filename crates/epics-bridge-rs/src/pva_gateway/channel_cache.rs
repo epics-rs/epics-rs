@@ -73,8 +73,9 @@ pub const DEFAULT_MAX_ENTRIES: usize = 50_000;
 // lapsed or an operator dropped the name. The
 // probe-storm DoS the LRU originally guarded is bounded instead:
 // existence probes open a connection-only `UpstreamHold`, never an
-// upstream monitor, charged against `max_entries` and aged out by the
-// cleaner, and a failed `lookup` removes its fresh monitor variant
+// upstream monitor, charged against `max_entries`, aged out by the
+// cleaner and, while it has never connected, the first to yield a full
+// cache to a new name, and a failed `lookup` removes its fresh monitor variant
 // immediately via the `CleanupGuard` rather than pinning a task.
 
 /// Per-PV upstream entry. One entry → one upstream channel → one
@@ -723,14 +724,16 @@ struct UpstreamHold {
 /// A held upstream channel's connection state.
 #[derive(Clone, Copy, Debug)]
 enum Link {
+    /// Opened at this instant and never connected since.
+    Opening(Instant),
     Up,
-    /// Not connected since this instant: opened, or last disconnected.
+    /// Disconnected at this instant.
     Down(Instant),
 }
 
 impl UpstreamHold {
     fn open(reactor: &Reactor, client: Arc<PvaClient>, pv_name: String) -> Self {
-        let (tx, link) = watch::channel(Link::Down(Instant::now()));
+        let (tx, link) = watch::channel(Link::Opening(Instant::now()));
         let task = reactor.spawn(async move {
             let up = Arc::new(tx);
             let down = up.clone();
@@ -765,6 +768,14 @@ impl UpstreamHold {
 
     fn is_connected(&self) -> bool {
         matches!(*self.link.borrow(), Link::Up)
+    }
+
+    /// When it was opened, while it has never connected.
+    fn opening_since(&self) -> Option<Instant> {
+        match *self.link.borrow() {
+            Link::Opening(since) => Some(since),
+            Link::Up | Link::Down(_) => None,
+        }
     }
 }
 
@@ -1089,22 +1100,7 @@ impl ChannelCache {
                 // `ChannelCacheEntry` count), so only a brand-new channel
                 // may be refused; adding another pvRequest variant to an
                 // already-cached channel never trips it.
-                let is_new_channel = !map.contains_key(pv_name);
-                if is_new_channel && map.len() >= self.max_entries {
-                    // spurious-reject mitigation: pre-sweep the channels the
-                    // periodic `cleanup_tick` would also evict — every
-                    // variant idle (no remaining `drop_poke` grace AND no
-                    // live downstream subscriber). Shares the `is_retained`
-                    // keep-predicate with `cleanup_tick`. (Subscribers hold a
-                    // `broadcast::Receiver`, not an `Arc<UpstreamEntry>`, so
-                    // a strong-count test would wrongly sweep live entries.)
-                    // The sweep does not consume the poke grace.
-                    map.retain(|_, ch| {
-                        ch.monitors.retain(|_, e| e.is_retained());
-                        !ch.monitors.is_empty() || ch.upstream.is_some()
-                    });
-                }
-                if is_new_channel && map.len() >= self.max_entries {
+                if !map.contains_key(pv_name) && !self.make_room(&mut map) {
                     tracing::warn!(
                         pv = %pv_name,
                         len = map.len(),
@@ -1185,30 +1181,53 @@ impl ChannelCache {
         }
     }
 
+    /// Free a slot for a new channel if the cache is full; `false` when none
+    /// can be freed. The channels the cleaner would evict go first, without
+    /// consuming any grace (subscribers hold a `broadcast::Receiver`, not an
+    /// `Arc<UpstreamEntry>`, so `is_retained` is the test, not a strong
+    /// count). Then the monitor-less channel whose held upstream has gone
+    /// longest without ever connecting yields, so names nobody serves cannot
+    /// lock out one that is served.
+    fn make_room(&self, map: &mut HashMap<String, ChannelEntry>) -> bool {
+        if map.len() < self.max_entries {
+            return true;
+        }
+        map.retain(|_, ch| {
+            ch.monitors.retain(|_, e| e.is_retained());
+            if ch.upstream.as_ref().is_some_and(|hold| !hold.poke) {
+                ch.upstream = None;
+            }
+            !ch.monitors.is_empty() || ch.upstream.is_some()
+        });
+        if map.len() < self.max_entries {
+            return true;
+        }
+        let never_connected = map
+            .iter()
+            .filter(|(_, ch)| ch.monitors.is_empty())
+            .filter_map(|(name, ch)| Some((ch.upstream.as_ref()?.opening_since()?, name)))
+            .min()
+            .map(|(_, name)| name.clone());
+        never_connected.is_some_and(|name| map.remove(&name).is_some())
+    }
+
     /// Hold `pv_name`'s upstream channel open — opening it on first ask —
     /// poke its recency, and return its connection state. Only a brand-new
-    /// channel may be refused by the admission cap (mirrors
-    /// `lookup_with_request`), after pre-sweeping the idle channels the
-    /// cleaner would also evict.
+    /// channel may be refused by the admission cap, when
+    /// [`Self::make_room`] frees no slot.
     fn hold(
         &self,
         map: &mut HashMap<String, ChannelEntry>,
         pv_name: &str,
     ) -> GwResult<watch::Receiver<Link>> {
-        if !map.contains_key(pv_name) && map.len() >= self.max_entries {
-            map.retain(|_, ch| {
-                ch.monitors.retain(|_, e| e.is_retained());
-                !ch.monitors.is_empty() || ch.upstream.is_some()
-            });
-            if map.len() >= self.max_entries {
-                tracing::warn!(
-                    pv = %pv_name,
-                    len = map.len(),
-                    cap = self.max_entries,
-                    "pva-gateway: channel cache full, refusing connection admission"
-                );
-                return Err(GwError::CacheFull(self.max_entries));
-            }
+        if !map.contains_key(pv_name) && !self.make_room(map) {
+            tracing::warn!(
+                pv = %pv_name,
+                len = map.len(),
+                cap = self.max_entries,
+                "pva-gateway: channel cache full, refusing connection admission"
+            );
+            return Err(GwError::CacheFull(self.max_entries));
         }
         let channel = map
             .entry(pv_name.to_string())
@@ -1249,7 +1268,7 @@ impl ChannelCache {
         };
         let down_since = match *link.borrow() {
             Link::Up => return Ok(()),
-            Link::Down(since) => since,
+            Link::Opening(since) | Link::Down(since) => since,
         };
         let window = (down_since + connect_timeout).saturating_duration_since(Instant::now());
         match epics_base_rs::runtime::task::timeout(
@@ -2900,6 +2919,74 @@ mod tests {
             1,
             "dropping a channel removes all its variants"
         );
+    }
+
+    /// Holds a search storm opens for names the upstream does not serve fill
+    /// the cache; a new name then takes the slot of the one that has waited
+    /// longest without connecting, so a served name still connects.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn names_nobody_serves_yield_a_full_cache_to_a_served_name() {
+        use epics_pva_rs::pvdata::PvStructure;
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+        use fact_budget::FACT_BUDGET;
+        let pv = SharedPV::new();
+        let mut value = PvStructure::new("epics:nt/NTScalar:1.0");
+        value
+            .fields
+            .push(("value".into(), PvField::Scalar(ScalarValue::Double(1.0))));
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(value),
+        )
+        .unwrap();
+        let upstream = SharedSource::new();
+        upstream.add("US:LIVE", pv);
+        let server = PvaServer::start(Arc::new(upstream), PvaServerConfig::isolated()).unwrap();
+        let client = PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(FACT_BUDGET)
+            .build();
+        let cache = ChannelCache::with_max_entries(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+            4,
+        );
+        for i in 0..4 {
+            assert!(!cache.answer_search(&format!("US:ABSENT{i}")).await);
+        }
+        assert_eq!(cache.entry_count().await, 4);
+
+        tokio::time::timeout(FACT_BUDGET, async {
+            while !cache.answer_search("US:LIVE").await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the served name connects");
+        let names = cache.names().await;
+        assert_eq!(names.len(), 4);
+        assert!(names.iter().any(|n| n == "US:LIVE"));
+    }
+
+    /// A held upstream that has connected keeps its slot in a full cache.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_connected_hold_keeps_its_slot_in_a_full_cache() {
+        let cache = ChannelCache::with_max_entries(
+            crate::test_reactor(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+            2,
+        );
+        cache.insert_test_connection("US:A").await;
+        cache.insert_test_connection("US:B").await;
+        assert!(!cache.answer_search("US:C").await);
+        assert_eq!(cache.names().await, ["US:A", "US:B"]);
     }
 
     /// A connection-only admission (`has_pv`/`pvconnect` routed through the

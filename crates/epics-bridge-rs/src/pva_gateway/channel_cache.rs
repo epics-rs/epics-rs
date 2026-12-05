@@ -328,8 +328,9 @@ struct MonitorEventOutcome {
 ///
 /// `body` is the wire `changed | value | overrun` triplet. Its changed
 /// leaves are decoded straight into the snapshot and the others keep their
-/// value, so the snapshot is never rebuilt per event. A first event or an
-/// introspection change starts a new snapshot from the type's defaults.
+/// value, so the snapshot is never rebuilt per event. A first event, an
+/// introspection change, or the first frame after one that failed to
+/// decode starts a new snapshot from the type's defaults.
 fn apply_monitor_event(
     state: &RwLock<EntryState>,
     desc: &FieldDesc,
@@ -348,31 +349,28 @@ fn apply_monitor_event(
         Introspection::Pending(cached) => (false, **cached != *desc),
         Introspection::Confirmed(_) => (false, false),
     };
+    // Every frame takes the snapshot out and only a completely decoded one
+    // puts it back, so a torn copy is never left to serve.
+    let prior = s.latest.take();
     let decoded = changed.filter(|changed| {
-        let mut decode_into = |dst: &mut PvField| {
-            decode_pv_field_with_bitset_into(
-                dst,
-                desc,
-                changed,
-                0,
-                &mut cur,
-                order,
-                &mut TypeCache::new(),
-            )
-            .is_ok()
+        let mut snapshot = match prior {
+            Some(snapshot) if !type_changed => snapshot,
+            _ => default_value_for(desc),
         };
-        match s.latest.as_mut() {
-            // A fault part-way leaves the leaves decoded before it applied.
-            Some(snapshot) if !type_changed => decode_into(snapshot),
-            _ => {
-                let mut fresh = default_value_for(desc);
-                let ok = decode_into(&mut fresh);
-                if ok {
-                    s.latest = Some(fresh);
-                }
-                ok
-            }
+        let complete = decode_pv_field_with_bitset_into(
+            &mut snapshot,
+            desc,
+            changed,
+            0,
+            &mut cur,
+            order,
+            &mut TypeCache::new(),
+        )
+        .is_ok();
+        if complete {
+            s.latest = Some(snapshot);
         }
+        complete
     });
 
     let Some(changed) = decoded else {
@@ -383,8 +381,8 @@ fn apply_monitor_event(
         // first-event/`havedata` signal does not depend on a successful
         // decode. Mirror that — report `was_first` when no prior event has
         // been seen so `raw_cb` fires `first_event` and `await_first_event`
-        // does not time out and evict a connectable PV as not-found. A new
-        // snapshot is not stored, so none is fabricated; the raw frame
+        // does not time out and evict a connectable PV as not-found. No
+        // snapshot is served until a frame decodes completely; the raw frame
         // itself is still cached and fanned out by the caller regardless of
         // this decode.
         return MonitorEventOutcome {
@@ -1935,6 +1933,53 @@ mod tests {
             latest_value(&state),
             Some(PvField::Scalar(ScalarValue::Double(7.0)))
         );
+    }
+
+    /// A frame that fails to decode part-way through a structure leaves no
+    /// snapshot for a late subscriber, as a failed first frame does, until
+    /// a frame decodes completely.
+    #[test]
+    fn a_frame_failing_mid_structure_leaves_no_snapshot_to_serve() {
+        let desc = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![
+                ("a".to_string(), FieldDesc::Scalar(ScalarType::Int)),
+                ("b".to_string(), FieldDesc::Scalar(ScalarType::String)),
+                ("c".to_string(), FieldDesc::Scalar(ScalarType::Int)),
+            ]
+            .into(),
+        };
+        let value = |a: i32, b: &str, c: i32| {
+            let mut s = epics_pva_rs::pvdata::PvStructure::new("");
+            s.fields
+                .push(("a".to_string(), PvField::Scalar(ScalarValue::Int(a))));
+            s.fields.push((
+                "b".to_string(),
+                PvField::Scalar(ScalarValue::String(b.into())),
+            ));
+            s.fields
+                .push(("c".to_string(), PvField::Scalar(ScalarValue::Int(c))));
+            PvField::Structure(s)
+        };
+        let fanout = Fanout::new(8);
+        let publish = |body: Vec<u8>| fanout.publish("X", &desc, body.into(), ByteOrder::Little);
+        let seeds = || {
+            let (seed, _) = fanout.subscribe();
+            let (raw_seed, _, _) = fanout.subscribe_raw();
+            (seed.map(|s| s.value), raw_seed.map(|s| s.value))
+        };
+
+        publish(encode_body(&desc, &value(1, "x", 3), &[1, 2, 3]));
+        assert_eq!(seeds(), (Some(value(1, "x", 3)), Some(value(1, "x", 3))));
+
+        // `a` decodes, then the body ends inside `b`'s characters.
+        let mut torn = encode_body(&desc, &value(9, "a long message", 8), &[1, 2, 3]);
+        torn.truncate(torn.len() - 4 - 3);
+        publish(torn);
+        assert_eq!(seeds(), (None, None), "no torn snapshot is served");
+
+        publish(encode_body(&desc, &value(5, "y", 6), &[1, 2, 3]));
+        assert_eq!(seeds(), (Some(value(5, "y", 6)), Some(value(5, "y", 6))));
     }
 
     /// BUG 2 / BUG 3 regression: a delta monitor event (only some

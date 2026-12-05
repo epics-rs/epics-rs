@@ -837,8 +837,16 @@ struct PutOpened {
 
 /// What a source's `open_put` answered, with the diagnostics it logged.
 struct PutOpen {
-    sink: Result<Option<Box<dyn crate::server_native::PutSink>>, OpError>,
+    sink: Result<Option<OpenedSink>, OpError>,
     log: crate::server_native::source::RemoteLog,
+}
+
+/// A sink and the op type it supplied, with the op's pvRequest mask taken
+/// against that type.
+struct OpenedSink {
+    sink: Box<dyn crate::server_native::PutSink>,
+    intro: Arc<FieldDesc>,
+    mask: BitSet,
 }
 
 impl std::fmt::Debug for PutOpen {
@@ -6949,11 +6957,15 @@ fn init_reply_frame(
 }
 
 /// A PUT op's `open_put`, access check included, as the future the read
-/// loop polls once and parks the op behind when it waits.
+/// loop polls once and parks the op behind when it waits. The op's
+/// pvRequest mask is taken against the sink's type, as pvxs takes it in
+/// `connect(prototype)` (`serverget.cpp:197-200`); a pvRequest selecting
+/// nothing of it refuses the INIT.
 async fn put_open(
     source: DynSource,
     name: RecordName,
     intro: Arc<FieldDesc>,
+    req_desc: Option<FieldDesc>,
     ctx: crate::server_native::source::ChannelContext,
 ) -> PutOpen {
     let checked = source
@@ -6971,7 +6983,16 @@ async fn put_open(
     let sink = catch_handler_panic(source.open_put(checked, intro, ctx))
         .await
         .map_err(OpError::failed)
-        .and_then(|r| r);
+        .and_then(|r| r)
+        .and_then(|sink| {
+            sink.map(|sink| {
+                let intro = sink.desc();
+                let mask = crate::pv_request::request_to_mask(&intro, req_desc.as_ref())
+                    .map_err(|e| OpError::failed(e.to_string()))?;
+                Ok(OpenedSink { sink, intro, mask })
+            })
+            .transpose()
+        });
     PutOpen { sink, log }
 }
 
@@ -7001,7 +7022,11 @@ async fn answer_put_open(
             .await
         }
         Ok(sink) => {
-            op.put_sink = sink.map(OpPutSink::new);
+            if let Some(OpenedSink { sink, intro, mask }) = sink {
+                op.intro = intro;
+                op.mask = mask;
+                op.put_sink = Some(OpPutSink::new(sink));
+            }
             let intro = op.intro.clone();
             ch.insert_op(ioid, op);
             let buf = init_reply_frame(ch, OpKind::Put, ioid, subcmd, &intro, &mut enc);
@@ -7569,7 +7594,13 @@ async fn handle_op(
                 pv_request: req_value.clone(),
                 log: Default::default(),
             };
-            let open = put_open(source.clone(), ch.name.clone(), intro.clone(), ctx);
+            let open = put_open(
+                source.clone(),
+                ch.name.clone(),
+                intro.clone(),
+                req_desc.clone(),
+                ctx,
+            );
             let (ready_tx, op_id) = (park.ready_tx.clone(), op.monitor_op_id);
             let deliver = move |opened| {
                 let _ = ready_tx.send(ParkReady::PutOpen(PutOpened {
@@ -7938,35 +7969,30 @@ async fn handle_op(
                         .await;
                     // a panic in the user GET (PUT readback)
                     // handler becomes a data-phase error reply instead of
-                    // skipping the reply below.
+                    // skipping the reply below. An op with a sink reads back
+                    // through it, in the type it gave the op.
                     let op_log = ctx.log.clone();
-                    let got = catch_handler_panic(src.read_checked(checked, ctx)).await;
+                    let got = match put_sink {
+                        Some(sink) => {
+                            let mut sink = sink.0.lock_owned().await;
+                            match catch_handler_panic(sink.get(checked, ctx)).await {
+                                Ok(Ok(v)) => Ok(v),
+                                Ok(Err(e)) => Err(e.wire_status()),
+                                Err(msg) => Err(Status::error(msg.to_string())),
+                            }
+                        }
+                        None => match catch_handler_panic(src.read_checked(checked, ctx)).await {
+                            Ok(Some(v)) => Ok(v),
+                            Ok(None) => Err(Status::error("PV not found")),
+                            Err(msg) => Err(Status::error(msg.to_string())),
+                        },
+                    };
                     flush_remote_log(&op_log, ioid, order, &tx_clone).await;
                     let read = match got {
-                        Ok(Some(v)) => v,
-                        Ok(None) => {
+                        Ok(v) => v,
+                        Err(status) => {
                             exec_fin_guard
-                                .reply_error(
-                                    &tx_clone,
-                                    OpKind::Put,
-                                    ioid,
-                                    subcmd,
-                                    Status::error("PV not found"),
-                                    order,
-                                )
-                                .await;
-                            return;
-                        }
-                        Err(msg) => {
-                            exec_fin_guard
-                                .reply_error(
-                                    &tx_clone,
-                                    OpKind::Put,
-                                    ioid,
-                                    subcmd,
-                                    Status::error(msg.to_string()),
-                                    order,
-                                )
+                                .reply_error(&tx_clone, OpKind::Put, ioid, subcmd, status, order)
                                 .await;
                             return;
                         }

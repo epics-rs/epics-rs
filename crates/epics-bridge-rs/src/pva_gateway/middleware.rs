@@ -541,6 +541,23 @@ struct AclPutSink {
 }
 
 impl PutSink for AclPutSink {
+    fn desc(&self) -> std::sync::Arc<FieldDesc> {
+        self.inner.desc()
+    }
+
+    fn get<'a>(
+        &'a mut self,
+        checked: epics_pva_rs::server_native::source::AccessChecked,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SourceRead, OpError>> + Send + 'a>>
+    {
+        if !self.config.allowed(checked.pv_name().as_bytes()) {
+            let denied = acl_denied(checked.pv_name());
+            return Box::pin(async move { Err(denied) });
+        }
+        self.inner.get(checked, ctx)
+    }
+
     fn put<'a>(
         &'a mut self,
         checked: epics_pva_rs::server_native::source::AccessChecked,
@@ -1218,13 +1235,42 @@ pub struct Audited<S, A> {
 }
 
 /// The inner source's PUT sink behind an [`Audited`]: every put records the
-/// row `put_delta_checked` records.
+/// row `put_delta_checked` records, and a readback the row `read_checked`
+/// records.
 struct AuditedPutSink<A> {
     inner: Box<dyn PutSink>,
     audit: Arc<A>,
+    audit_get: bool,
 }
 
 impl<A: AuditSink> PutSink for AuditedPutSink<A> {
+    fn desc(&self) -> std::sync::Arc<FieldDesc> {
+        self.inner.desc()
+    }
+
+    fn get<'a>(
+        &'a mut self,
+        checked: epics_pva_rs::server_native::source::AccessChecked,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SourceRead, OpError>> + Send + 'a>>
+    {
+        let pv = checked.pv_name().to_string();
+        let user = ctx.creds.account.clone();
+        let host = ctx.creds.host.clone();
+        let get = self.inner.get(checked, ctx);
+        let (audit, audit_get) = (&self.audit, self.audit_get);
+        Box::pin(async move {
+            let result = get.await;
+            if audit_get {
+                let outcome = result.as_ref().map(drop).map_err(Clone::clone);
+                let mut ev = make_audit_event(&pv, &user, &host, &outcome);
+                ev.event = AuditEventKind::Get;
+                audit.record(ev);
+            }
+            result
+        })
+    }
+
     fn put<'a>(
         &'a mut self,
         checked: epics_pva_rs::server_native::source::AccessChecked,
@@ -1365,6 +1411,7 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
             Box::new(AuditedPutSink {
                 inner,
                 audit: self.sink.clone(),
+                audit_get: self.audit_get,
             }) as Box<dyn PutSink>
         }))
     }

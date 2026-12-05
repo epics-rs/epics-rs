@@ -948,13 +948,16 @@ fn audit_line(
 /// downstream INIT until the server drops the sink, as pva2pva's
 /// `GWChannel::createChannelPut` hands the downstream op the upstream's
 /// (`p2pApp/channel.cpp:117-127`). Each put sends exactly the leaves the
-/// downstream marked, after the checks `put_value_checked` makes. A session
-/// an upstream disconnect spent, or one for a name the pvlist no longer
-/// routes to, is replaced on the next put.
+/// downstream marked, after the checks `put_value_checked` makes, and a
+/// readback reads the upstream op. A session an upstream disconnect spent,
+/// or one for a name the pvlist no longer routes to, is replaced on the
+/// next call.
 struct GatewayPutSink {
     client: Arc<PvaClient>,
     policy: Arc<SourcePolicy>,
     pv_request: Option<PvField>,
+    /// The op's type: the upstream PUT op's, as the session opened at the
+    /// downstream INIT gave it.
     desc: Arc<FieldDesc>,
     /// The upstream name the session was opened for, and the session.
     session: Option<(String, epics_pva_rs::client_native::ops_v2::PutSession)>,
@@ -981,9 +984,75 @@ impl GatewayPutSink {
         }
         Ok(session)
     }
+
+    /// The session for upstream `name`: the open one, unless it was spent or
+    /// opened for another name.
+    async fn session(
+        &mut self,
+        name: Cow<'_, str>,
+    ) -> Result<&mut epics_pva_rs::client_native::ops_v2::PutSession, OpError> {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|(open, _)| *open != *name)
+        {
+            self.session = None;
+        }
+        match &mut self.session {
+            Some((_, session)) => Ok(session),
+            slot @ None => {
+                let session =
+                    Self::open(&self.client, &name, self.pv_request.as_ref(), &self.desc).await?;
+                Ok(&mut slot.insert((name.into_owned(), session)).1)
+            }
+        }
+    }
+
+    /// A session call's result, ending the session a lost circuit spent.
+    fn settle<T>(
+        &mut self,
+        result: Result<T, epics_pva_rs::client_native::ops_v2::PutError>,
+    ) -> Result<T, OpError> {
+        use epics_pva_rs::client_native::ops_v2::PutError;
+        use epics_pva_rs::error::PvaError;
+        if let Err(
+            PutError::NotSent(PvaError::Disconnected) | PutError::Sent(PvaError::Disconnected),
+        ) = &result
+        {
+            self.session = None;
+        }
+        result.map_err(|e| upstream_op_error(e.into()))
+    }
 }
 
 impl PutSink for GatewayPutSink {
+    fn desc(&self) -> Arc<FieldDesc> {
+        self.desc.clone()
+    }
+
+    fn get<'a>(
+        &'a mut self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SourceRead, OpError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            if !checked.allows_read() {
+                return Err(OpError::denied("Get permission denied by gateway"));
+            }
+            let name = self
+                .policy
+                .upstream_of_op(checked.pv_name().as_bytes(), Some(ctx.peer))?;
+            let result = self.session(name).await?.get().await;
+            let (value, marked) = self.settle(result)?;
+            Ok(if marked.get(0) {
+                SourceRead::from(value)
+            } else {
+                SourceRead::marked_bits(value, self.desc.clone(), marked)
+            })
+        })
+    }
+
     fn put<'a>(
         &'a mut self,
         checked: AccessChecked,
@@ -1019,32 +1088,8 @@ impl PutSink for GatewayPutSink {
                     tracing::warn!(path = %putlog.path().display(), error = %e, "pva-gateway: put log write failed");
                 }
             }
-            if self
-                .session
-                .as_ref()
-                .is_some_and(|(open, _)| *open != *name)
-            {
-                self.session = None;
-            }
-            let (_, session) = match &mut self.session {
-                Some(open) => open,
-                slot @ None => {
-                    let session =
-                        Self::open(&self.client, &name, self.pv_request.as_ref(), &self.desc)
-                            .await?;
-                    slot.insert((name.into_owned(), session))
-                }
-            };
-            use epics_pva_rs::client_native::ops_v2::PutError;
-            use epics_pva_rs::error::PvaError;
-            let result = session.put(delta, &changed).await;
-            if let Err(
-                PutError::NotSent(PvaError::Disconnected) | PutError::Sent(PvaError::Disconnected),
-            ) = result
-            {
-                self.session = None;
-            }
-            result.map_err(|e| upstream_op_error(e.into()))
+            let result = self.session(name).await?.put(delta, &changed).await;
+            self.settle(result)
         })
     }
 }
@@ -1395,7 +1440,7 @@ impl ChannelSource for GatewayChannelSource {
             client,
             policy: Arc::clone(&self.policy),
             pv_request: ctx.pv_request,
-            desc,
+            desc: session.introspection().clone(),
             session: Some((name, session)),
             putlog: self.putlog.clone(),
         })))

@@ -894,13 +894,17 @@ impl From<crate::pvdata::NoConvert> for OpError {
     }
 }
 
-/// A backend that can answer pvAccess GET / PUT / MONITOR requests for a
-/// set of named PVs.
 /// The target of every PUT on one op, opened by [`ChannelSource::open_put`]
-/// at the op's INIT: pvxs's `onPut` handler, held by the op instead of
-/// resolved per PUT. The server owns it with the op and drops it when the
-/// client destroys the op or its channel, or the connection ends.
+/// at the op's INIT: pvxs's `onPut` and `onGet` handlers, held by the op
+/// instead of resolved per PUT. The server owns it with the op and drops it
+/// when the client destroys the op or its channel, or the connection ends.
 pub trait PutSink: Send {
+    /// The op's type, pvxs's `ConnectOp::connect(prototype)`: the INIT reply
+    /// carries it, the op's pvRequest mask is taken against it, and every
+    /// PUT delta and readback on the op is numbered against it. Read once,
+    /// when the sink opens.
+    fn desc(&self) -> Arc<FieldDesc>;
+
     /// One PUT on the op, under [`ChannelSource::put_delta_checked`]'s
     /// contract: only the `changed`-marked leaves of `delta` carry client
     /// data, and a `checked` that does not allow writing is refused here.
@@ -911,8 +915,19 @@ pub trait PutSink: Send {
         delta: &'a PvField,
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>>;
+
+    /// The op's readback (a PUT frame with subcmd `0x40`), a value of
+    /// [`Self::desc`]'s type, under [`ChannelSource::read_checked`]'s
+    /// contract: a `checked` that does not allow reading is refused here.
+    fn get<'a>(
+        &'a mut self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SourceRead, OpError>> + Send + 'a>>;
 }
 
+/// A backend that can answer pvAccess GET / PUT / MONITOR requests for a
+/// set of named PVs.
 pub trait ChannelSource: Send + Sync + 'static {
     /// Per-source access policy. Returns the [`AccessGate`] used by
     /// the wire layer to mint [`AccessChecked`] tokens for the typed
@@ -1351,10 +1366,11 @@ pub trait ChannelSource: Send + Sync + 'static {
     }
 
     /// Open the [`PutSink`] every PUT on one op goes to, at the op's INIT:
-    /// `desc` is the op's introspection and `ctx.pv_request` its INIT
-    /// pvRequest. `Ok(None)`, the default, sends each PUT through
-    /// [`Self::put_delta_checked`] instead; `Err` answers the INIT with that
-    /// error and creates no op. The INIT reply waits for it on the
+    /// `desc` is the channel's introspection and `ctx.pv_request` the INIT
+    /// pvRequest; the op then takes the sink's own [`PutSink::desc`].
+    /// `Ok(None)`, the default, keeps the channel's type and sends each PUT
+    /// through [`Self::put_delta_checked`] instead; `Err` answers the INIT
+    /// with that error and creates no op. The INIT reply waits for it on the
     /// connection's read loop.
     fn open_put(
         &self,

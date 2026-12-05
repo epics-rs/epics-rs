@@ -17,7 +17,7 @@ use epics_pva_rs::proto::{
     BitSet, ByteOrder, Command, PvaHeader, ReadExt, Status, WriteExt, encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
-use epics_pva_rs::server_native::source::{AccessChecked, ChannelContext, OpError};
+use epics_pva_rs::server_native::source::{AccessChecked, ChannelContext, OpError, SourceRead};
 use epics_pva_rs::server_native::{ChannelSource, MonitorStream, PutSink, PvaServer};
 use fact_budget::{FACT_BUDGET, barrier};
 
@@ -56,6 +56,19 @@ impl Drop for OnDrop {
 struct Sink(std_mpsc::Sender<Event>);
 
 impl PutSink for Sink {
+    fn desc(&self) -> Arc<FieldDesc> {
+        Arc::new(nt())
+    }
+
+    fn get<'a>(
+        &'a mut self,
+        _checked: AccessChecked,
+        _ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SourceRead, OpError>> + Send + 'a>>
+    {
+        Box::pin(async { Err(OpError::failed("no readback")) })
+    }
+
     fn put<'a>(
         &'a mut self,
         _checked: AccessChecked,

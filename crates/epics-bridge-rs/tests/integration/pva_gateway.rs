@@ -2091,12 +2091,19 @@ async fn a_pvlist_deny_from_refuses_the_named_peer() {
     ds.pvget_full("US:HOSTED")
         .await
         .expect_err("DENY FROM 127.0.0.1 must refuse the loopback peer");
-    assert!(
-        gw.source()
+    // The first search opens the upstream channel; a repeat, as a client
+    // retries, is answered once it connects.
+    tokio::time::timeout(FACT_BUDGET, async {
+        while !gw
+            .source()
             .searchable_from(b"US:HOSTED", "10.1.1.1:40000".parse().unwrap())
-            .await,
-        "a peer the rule does not name must still be answered"
-    );
+            .await
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a peer the rule does not name must still be answered");
 }
 
 /// An `ALIAS` serves the downstream name from the aliased upstream PV, and

@@ -289,9 +289,9 @@ impl<K: Eq + Hash + Clone, V> BoundedPool<K, V> {
 #[derive(Clone)]
 pub struct GatewayChannelSource {
     cache: Arc<ChannelCache>,
-    /// How long to wait for the upstream to deliver a first monitor
-    /// event when a downstream client searches for a previously
-    /// unseen PV. Pass through to `ChannelCache::lookup`.
+    /// How long a downstream channel creation or monitor waits for its
+    /// upstream channel to connect or deliver a first event. A SEARCH never
+    /// waits (see [`ChannelCache::answer_search`]).
     pub connect_timeout: Duration,
     /// Cache policy applied to every *per-credential* upstream cache
     /// built lazily in `upstream_cache_for`. The shared
@@ -1206,38 +1206,33 @@ impl ChannelSource for GatewayChannelSource {
             return false;
         };
         // Admit a channel on upstream CONNECTION, not on a first MONITOR
-        // event. pva2pva `p2pApp/server.cpp:35-57` answers `channelFind`
-        // from `ChannelCache::lookup`, which returns an entry only once
-        // `channel->isConnected()` (`chancache.cpp:166-199`) — it never
-        // creates a monitor. Gating admission on the monitor cache made a
-        // connectable PV that is slow to (or never does) produce a monitor
-        // event look "not found", and poisoned the negative cache on a slow
-        // first frame. The connect runs without a monitor (pvxs
-        // `Context::connect`); the client's pool reuses the connection for
-        // the GET/PUT/RPC that follow.
-        //
-        // Route the admission through the gateway-owned cache rather than
-        // calling the client directly, so the connected channel is counted
-        // in `cacheSize`, charged against the admission cap, and reachable
-        // by `:drop`/`:flush` — pva2pva caches the channel from
-        // `channelFind` (`chancache.cpp:166-199`) instead of leaving an
-        // untracked connection.
+        // event: pva2pva `ChannelCache::lookup` (`chancache.cpp:166-199`)
+        // never creates a monitor. Gating admission on the monitor cache made
+        // a connectable PV that is slow to (or never does) produce a monitor
+        // event look "not found". The cache holds the upstream channel, so
+        // the GET/PUT/RPC that follow reuse it.
         self.cache
             .admit_connection(&name, self.connect_timeout)
             .await
             .is_ok()
     }
 
-    /// The SEARCH half of `has_pv`, matched against the requester so a
-    /// pvlist `DENY FROM` withholds the reply (p4p `GWHandler::testChannel`).
+    /// The SEARCH half of `has_pv`: answered from the cache without waiting
+    /// on the upstream (see [`ChannelCache::answer_search`]).
+    async fn searchable(&self, name: &[u8]) -> bool {
+        let Some(name) = self.admitted(name, None).await else {
+            return false;
+        };
+        self.cache.answer_search(&name).await
+    }
+
+    /// [`Self::searchable`], matched against the requester so a pvlist
+    /// `DENY FROM` withholds the reply (p4p `GWHandler::testChannel`).
     async fn searchable_from(&self, name: &[u8], requester: SocketAddr) -> bool {
         let Some(name) = self.admitted(name, Some(requester)).await else {
             return false;
         };
-        self.cache
-            .admit_connection(&name, self.connect_timeout)
-            .await
-            .is_ok()
+        self.cache.answer_search(&name).await
     }
 
     async fn get_introspection(&self, name: &[u8]) -> Option<FieldDesc> {
@@ -2328,6 +2323,112 @@ ASG(LOCKED) {
                 .await
                 .expect("answered once the input is read")
         );
+    }
+
+    /// A source whose upstream client is pinned at `upstream`, and whose
+    /// channel admission would wait out a whole fact budget.
+    #[cfg(tokio_backend)]
+    fn source_pinned_at(upstream: SocketAddr) -> GatewayChannelSource {
+        let client = PvaClient::builder()
+            .server_addr(upstream)
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        let mut src = GatewayChannelSource::new(cache);
+        src.connect_timeout = fact_budget::FACT_BUDGET;
+        src
+    }
+
+    /// The search answer for `name`, which must come on the first poll: the
+    /// UDP responder awaits each name in turn, so any upstream wait here
+    /// stalls every other search.
+    #[cfg(tokio_backend)]
+    async fn answer_at_once(src: &GatewayChannelSource, name: &[u8]) -> bool {
+        let search = std::pin::pin!(src.searchable_from(name, "127.0.0.1:5000".parse().unwrap()));
+        tokio::select! {
+            biased;
+            found = search => found,
+            () = std::future::ready(()) => panic!(
+                "the search for {} waited on the upstream",
+                String::from_utf8_lossy(name)
+            ),
+        }
+    }
+
+    /// An upstream that accepts the TCP connection and never validates it:
+    /// the search for a name not yet held opens the upstream channel and is
+    /// answered "not found" at once.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_for_an_unheld_name_never_waits_on_the_upstream() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let src = source_pinned_at(silent.local_addr().unwrap());
+        assert!(!answer_at_once(&src, b"US:SILENT").await);
+        assert!(!answer_at_once(&src, b"US:SILENT").await);
+        assert_eq!(src.cache.entry_count().await, 1, "the channel is held");
+    }
+
+    /// A channel admission waits for the held upstream channel only until
+    /// `connect_timeout` after it was last seen down: asked again within the
+    /// same outage, as a composite asks each source in turn, it answers at
+    /// once.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_admission_waits_once_per_upstream_outage() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut src = source_pinned_at(silent.local_addr().unwrap());
+        src.connect_timeout = Duration::from_millis(200);
+        assert!(!src.has_pv(b"US:SILENT").await);
+        let again = std::pin::pin!(src.has_pv(b"US:SILENT"));
+        tokio::select! {
+            biased;
+            found = again => assert!(!found),
+            () = std::future::ready(()) => panic!("the admission waited out a window that had passed"),
+        }
+    }
+
+    /// Once the held upstream channel connects, a search is answered at once
+    /// — also after the client's idle reaper has swept twice, since the
+    /// cache, not a pending search, keeps the channel.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_channel_answers_a_search_without_waiting() {
+        use epics_pva_rs::pvdata::{PvStructure, ScalarType, ScalarValue};
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+
+        let pv = SharedPV::new();
+        let mut value = PvStructure::new("epics:nt/NTScalar:1.0");
+        value
+            .fields
+            .push(("value".into(), PvField::Scalar(ScalarValue::Double(1.0))));
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(value),
+        )
+        .unwrap();
+        let upstream = SharedSource::new();
+        upstream.add("US:HELD", pv);
+        let server = PvaServer::start(Arc::new(upstream), PvaServerConfig::isolated()).unwrap();
+        let src = source_pinned_at(server.tcp_addr());
+
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while !answer_at_once(&src, b"US:HELD").await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the held channel connects");
+        for _ in 0..2 {
+            src.cache.client().cache_clear("").await;
+        }
+        assert!(answer_at_once(&src, b"US:HELD").await);
     }
 
     /// A new ACF reaches the gate only with its inputs' first readings, so

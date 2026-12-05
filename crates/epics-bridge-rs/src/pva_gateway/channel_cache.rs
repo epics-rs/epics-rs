@@ -30,15 +30,14 @@
 // `pva-gateway`, so re-run that combo when touching this module.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
-use tokio::sync::{Mutex, Notify, broadcast};
+use tokio::sync::{Mutex, Notify, broadcast, watch};
 
 use epics_base_rs::runtime::task::{Period, Reactor};
 use epics_base_rs::types::RecordName;
@@ -72,11 +71,11 @@ pub const DEFAULT_MAX_ENTRIES: usize = 50_000;
 // re-probing for a fixed TTL. A 30 s negative LRU here made a PV that
 // appears shortly after a failed search stay "not found" until the TTL
 // lapsed or an operator dropped the name. The
-// probe-storm DoS the LRU originally guarded was structurally closed
-// separately: existence probes (`has_pv` / `get_introspection`) no
-// longer spawn upstream monitor tasks (they issue one-shot
-// `pvconnect` / `pvinfo`), and a failed `lookup` removes its fresh
-// entry immediately via the `CleanupGuard` rather than pinning a task.
+// probe-storm DoS the LRU originally guarded is bounded instead:
+// existence probes open a connection-only `UpstreamHold`, never an
+// upstream monitor, charged against `max_entries` and aged out by the
+// cleaner, and a failed `lookup` removes its fresh monitor variant
+// immediately via the `CleanupGuard` rather than pinning a task.
 
 /// Per-PV upstream entry. One entry → one upstream channel → one
 /// upstream monitor task → N downstream subscribers via broadcast.
@@ -561,24 +560,79 @@ struct ChannelEntry {
     /// downstream pvRequest bytes (see [`pv_request_key`]). pva2pva
     /// `ChannelCacheEntry::mon_entries`.
     monitors: HashMap<Vec<u8>, Arc<UpstreamEntry>>,
-    /// Connection-only admission recency for a `has_pv`/`pvconnect` channel
-    /// that connected upstream without opening a monitor. The bool is the
-    /// recency grace, lowered one cleaner tick at a time exactly like
-    /// [`UpstreamEntry::drop_poke`] (`Some(true)` → consume grace,
-    /// `Some(false)` → evict), so a connectionless-probe channel is counted
-    /// in `cacheSize`, charged against the admission cap, and reachable by
-    /// `:drop`/`:flush` until it ages out. pva2pva caches the connected
-    /// channel from `channelFind` so it lives in `entries` and the cleaner
-    /// (`chancache.cpp:166-199`); the actual upstream channel is released by
-    /// the client's own idle reaper. `None` for a pure monitor channel.
-    connection: Option<bool>,
+    /// The upstream channel a search or channel admission opened, without a
+    /// monitor — pva2pva `ChannelCacheEntry::channel`. `None` for a channel
+    /// only the MONITOR path has asked for.
+    upstream: Option<UpstreamHold>,
+}
+
+/// An upstream channel held open, connected or not, for as long as its cache
+/// entry keeps it. The held
+/// [`ConnectHandle`](epics_pva_rs::client_native::context::ConnectHandle) keeps the
+/// client's channel referenced, so the client's idle reaper cannot collect a
+/// channel the cache still counts, and `link` follows the channel's own
+/// connect/disconnect transitions.
+struct UpstreamHold {
+    link: watch::Receiver<Link>,
+    /// Recency grace, lowered one cleaner tick at a time like
+    /// [`UpstreamEntry::drop_poke`].
+    poke: bool,
+    _connect: AbortOnDrop,
+}
+
+/// A held upstream channel's connection state.
+#[derive(Clone, Copy, Debug)]
+enum Link {
+    Up,
+    /// Not connected since this instant: opened, or last disconnected.
+    Down(Instant),
+}
+
+impl UpstreamHold {
+    fn open(reactor: &Reactor, client: Arc<PvaClient>, pv_name: String) -> Self {
+        let (tx, link) = watch::channel(Link::Down(Instant::now()));
+        let task = reactor.spawn(async move {
+            let up = Arc::new(tx);
+            let down = up.clone();
+            let Ok(handle) = client
+                .connect(&pv_name)
+                .on_connect(move || {
+                    up.send_replace(Link::Up);
+                })
+                .on_disconnect(move || {
+                    down.send_if_modified(|link| {
+                        let was_up = matches!(link, Link::Up);
+                        if was_up {
+                            *link = Link::Down(Instant::now());
+                        }
+                        was_up
+                    });
+                })
+                .exec()
+                .await
+            else {
+                return;
+            };
+            std::future::pending::<()>().await;
+            drop(handle);
+        });
+        Self {
+            link,
+            poke: true,
+            _connect: AbortOnDrop(task.abort_handle()),
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        matches!(*self.link.borrow(), Link::Up)
+    }
 }
 
 impl ChannelEntry {
     fn new() -> Self {
         Self {
             monitors: HashMap::new(),
-            connection: None,
+            upstream: None,
         }
     }
 
@@ -588,11 +642,13 @@ impl ChannelEntry {
         self.monitors.values().map(|e| e.subscriber_count()).sum()
     }
 
-    /// `true` once any variant's upstream has delivered ≥1 event (its
-    /// snapshot is populated) — pva2pva per-channel `haveData` — or the
-    /// channel was admitted by a successful connection-only probe.
+    /// `true` while the held upstream channel is connected, or once any
+    /// variant's upstream has delivered ≥1 event (its snapshot is populated)
+    /// — pva2pva per-channel `haveData`.
     fn connected(&self) -> bool {
-        self.connection.is_some()
+        self.upstream
+            .as_ref()
+            .is_some_and(UpstreamHold::is_connected)
             || self
                 .monitors
                 .values()
@@ -606,13 +662,14 @@ impl ChannelEntry {
 }
 
 /// Remove the monitor variant `req_key` from `pv_name`'s channel, dropping
-/// the channel entry itself when it has no remaining variants. The single
-/// shape used by every variant-removal site (the lookup cleanup guard) so
-/// an emptied channel never lingers as a zero-variant ghost in `cacheSize`.
+/// the channel entry itself when it has no remaining variant and holds no
+/// upstream channel. The single shape used by every variant-removal site (the
+/// lookup cleanup guard) so an emptied channel never lingers as a
+/// zero-variant ghost in `cacheSize`.
 fn remove_variant(map: &mut HashMap<String, ChannelEntry>, pv_name: &str, req_key: &[u8]) {
     if let Some(channel) = map.get_mut(pv_name) {
         channel.monitors.remove(req_key);
-        if channel.monitors.is_empty() {
+        if channel.monitors.is_empty() && channel.upstream.is_none() {
             map.remove(pv_name);
         }
     }
@@ -724,8 +781,8 @@ pub struct ChannelCache {
 #[derive(Debug, Clone)]
 pub struct EntryStatus {
     pub pv_name: String,
-    /// Upstream has delivered ≥1 event (snapshot populated) on any of this
-    /// channel's monitor variants.
+    /// The held upstream channel is connected, or upstream has delivered ≥1
+    /// event (snapshot populated) on any of this channel's monitor variants.
     pub connected: bool,
     /// Live downstream subscribers across both fan-outs (decoded + raw),
     /// summed over this channel's monitor variants.
@@ -904,7 +961,7 @@ impl ChannelCache {
                     // The sweep does not consume the poke grace.
                     map.retain(|_, ch| {
                         ch.monitors.retain(|_, e| e.is_retained());
-                        !ch.monitors.is_empty() || ch.connection.is_some()
+                        !ch.monitors.is_empty() || ch.upstream.is_some()
                     });
                 }
                 if is_new_channel && map.len() >= self.max_entries {
@@ -988,36 +1045,22 @@ impl ChannelCache {
         }
     }
 
-    /// Admit a channel by upstream CONNECTION only (no monitor), routing
-    /// `has_pv` / `pvconnect` admission through the bounded gateway-owned
-    /// cache. Connects through this cache's own client — the same pool the
-    /// monitors and the follow-up GET/PUT/RPC reuse — then records a
-    /// connection admission so the channel is counted in `cacheSize`,
-    /// charged against the admission cap, surfaced in the operator status
-    /// report, and reachable by `:drop`/`:flush`, instead of being a
-    /// connectionless probe that left an untracked `client.inner.channels`
-    /// entry. pva2pva answers `channelFind` from `ChannelCache::lookup`,
-    /// which caches the connected channel (`chancache.cpp:166-199`) rather
-    /// than bypassing the cache; the actual channel lifetime is still owned
-    /// by the client's idle reaper. Returns the resolved upstream address.
-    pub async fn admit_connection(
+    /// Hold `pv_name`'s upstream channel open — opening it on first ask —
+    /// poke its recency, and return its connection state. Only a brand-new
+    /// channel may be refused by the admission cap (mirrors
+    /// `lookup_with_request`), after pre-sweeping the idle channels the
+    /// cleaner would also evict.
+    fn hold(
         &self,
+        map: &mut HashMap<String, ChannelEntry>,
         pv_name: &str,
-        connect_timeout: Duration,
-    ) -> GwResult<SocketAddr> {
-        // Channel admission cap (mirrors `lookup_with_request`): only a
-        // brand-new channel may be refused; pre-sweep idle channels the
-        // cleaner would also evict before refusing.
-        {
-            let mut map = self.entries.lock().await;
-            let is_new = !map.contains_key(pv_name);
-            if is_new && map.len() >= self.max_entries {
-                map.retain(|_, ch| {
-                    ch.monitors.retain(|_, e| e.is_retained());
-                    !ch.monitors.is_empty() || ch.connection.is_some()
-                });
-            }
-            if !map.contains_key(pv_name) && map.len() >= self.max_entries {
+    ) -> GwResult<watch::Receiver<Link>> {
+        if !map.contains_key(pv_name) && map.len() >= self.max_entries {
+            map.retain(|_, ch| {
+                ch.monitors.retain(|_, e| e.is_retained());
+                !ch.monitors.is_empty() || ch.upstream.is_some()
+            });
+            if map.len() >= self.max_entries {
                 tracing::warn!(
                     pv = %pv_name,
                     len = map.len(),
@@ -1027,22 +1070,60 @@ impl ChannelCache {
                 return Err(GwError::CacheFull(self.max_entries));
             }
         }
-        // Connect through the owned client (one-shot, bounded by the
-        // caller's connect timeout exactly as the prior direct `pvconnect`
-        // was). On failure nothing is recorded — the next probe re-resolves.
-        let addr =
-            epics_base_rs::runtime::task::timeout(connect_timeout, self.client.pvconnect(pv_name))
-                .await
-                .map_err(|_| GwError::UpstreamTimeout(pv_name.to_string()))?
-                .map_err(GwError::Upstream)?;
-        // Record / refresh the connection admission (poked recent).
-        self.entries
-            .lock()
-            .await
+        let channel = map
             .entry(pv_name.to_string())
-            .or_insert_with(ChannelEntry::new)
-            .connection = Some(true);
-        Ok(addr)
+            .or_insert_with(ChannelEntry::new);
+        let hold = channel.upstream.get_or_insert_with(|| {
+            UpstreamHold::open(&self.reactor, self.client.clone(), pv_name.to_string())
+        });
+        hold.poke = true;
+        Ok(hold.link.clone())
+    }
+
+    /// Answer a SEARCH for `pv_name` from the cache alone: `true` only when
+    /// the channel is already connected upstream. A channel not yet held is
+    /// opened and answered `false`; the client's next search finds it
+    /// connected. pva2pva `ChannelCache::lookup` (`chancache.cpp:166-206`).
+    ///
+    /// Never waits on the upstream: the UDP responder answers every name of
+    /// every datagram in turn, so one upstream round trip here stalls all of
+    /// them.
+    pub async fn answer_search(&self, pv_name: &str) -> bool {
+        let mut map = self.entries.lock().await;
+        self.hold(&mut map, pv_name).is_ok()
+            && map.get(pv_name).is_some_and(ChannelEntry::connected)
+    }
+
+    /// Admit a channel by upstream CONNECTION only (no monitor): hold it as
+    /// [`Self::answer_search`] does and wait for it to connect, until
+    /// `connect_timeout` after the upstream was last seen down. Every
+    /// admission during one outage shares that one window, so a source asked
+    /// again for a name its upstream lacks answers at once instead of waiting
+    /// it out per ask. The held channel counts in `cacheSize`, is charged
+    /// against the admission cap, is surfaced in the operator status report
+    /// and is reachable by `:drop`/`:flush`.
+    pub async fn admit_connection(&self, pv_name: &str, connect_timeout: Duration) -> GwResult<()> {
+        let mut link = {
+            let mut map = self.entries.lock().await;
+            self.hold(&mut map, pv_name)?
+        };
+        let down_since = match *link.borrow() {
+            Link::Up => return Ok(()),
+            Link::Down(since) => since,
+        };
+        let window = (down_since + connect_timeout).saturating_duration_since(Instant::now());
+        match epics_base_rs::runtime::task::timeout(
+            window,
+            link.wait_for(|l| matches!(l, Link::Up)),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => Err(GwError::Other(format!(
+                "upstream channel {pv_name:?} was dropped from the cache before it connected"
+            ))),
+            Err(_) => Err(GwError::UpstreamTimeout(pv_name.to_string())),
+        }
     }
 
     /// Spawn an upstream monitor task and return a populated
@@ -1323,22 +1404,23 @@ impl ChannelCache {
                 }
                 retained
             });
-            // Age out a connection-only admission the same one-tick way:
-            // `Some(true)` consumes its grace, `Some(false)` evicts the
-            // marker. A channel with live monitors is retained regardless;
-            // a connection-only channel survives exactly one idle tick.
-            let connection_retained = match channel.connection {
-                Some(true) => {
-                    channel.connection = Some(false);
+            // Age out the held upstream channel the same one-tick way: a
+            // poked hold consumes its grace, an idle one is dropped and
+            // releases the upstream channel. A channel with live monitors is
+            // retained regardless; a connection-only channel survives
+            // exactly one idle tick.
+            let upstream_retained = match channel.upstream.as_mut() {
+                Some(hold) if hold.poke => {
+                    hold.poke = false;
                     true
                 }
-                Some(false) => {
-                    channel.connection = None;
+                Some(_) => {
+                    channel.upstream = None;
                     false
                 }
                 None => false,
             };
-            !channel.monitors.is_empty() || connection_retained
+            !channel.monitors.is_empty() || upstream_retained
         });
         // pva2pva bumps `cleanerRuns` every sweep and `cleanerDust` by the
         // number of evicted CHANNELS (`chancache.cpp:112-124`,
@@ -1540,16 +1622,22 @@ impl ChannelCache {
             .insert(req_key, entry);
     }
 
-    /// Test-only: insert a synthetic connection-only admission (no monitor
-    /// variant) for `pv_name`, as `admit_connection` would after a
-    /// successful connect — lets accounting tests exercise cacheSize /
-    /// cleanup grace / drop without a live upstream IOC.
+    /// Test-only: insert a synthetic connected hold (no monitor variant) for
+    /// `pv_name`, as `admit_connection` leaves after a successful connect —
+    /// lets accounting tests exercise cacheSize / cleanup grace / drop
+    /// without a live upstream IOC.
     #[cfg(test)]
     pub(crate) async fn insert_test_connection(&self, pv_name: &str) {
+        let task = self.reactor.spawn(std::future::pending::<()>());
+        let hold = UpstreamHold {
+            link: watch::channel(Link::Up).1,
+            poke: true,
+            _connect: AbortOnDrop(task.abort_handle()),
+        };
         let mut map = self.entries.lock().await;
         map.entry(pv_name.to_string())
             .or_insert_with(ChannelEntry::new)
-            .connection = Some(true);
+            .upstream = Some(hold);
     }
 
     /// Test-only: run one cleanup sweep (the periodic cleaner's body) so a

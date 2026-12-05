@@ -30,7 +30,7 @@ use crate::pvdata::{FieldDesc, PvField};
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub header: PvaHeader,
-    pub payload: Vec<u8>,
+    pub payload: bytes::Bytes,
 }
 
 impl Frame {
@@ -39,7 +39,7 @@ impl Frame {
     }
 
     pub fn cursor(&self) -> Cursor<&[u8]> {
-        Cursor::new(self.payload.as_slice())
+        Cursor::new(&self.payload[..])
     }
 }
 
@@ -104,7 +104,7 @@ pub fn try_parse_frame_role(buf: &[u8], role: PeerRole) -> PvaResult<Option<(Fra
         return Ok(Some((
             Frame {
                 header,
-                payload: Vec::new(),
+                payload: bytes::Bytes::new(),
             },
             PvaHeader::SIZE,
         )));
@@ -113,7 +113,7 @@ pub fn try_parse_frame_role(buf: &[u8], role: PeerRole) -> PvaResult<Option<(Fra
     if buf.len() < needed {
         return Ok(None);
     }
-    let payload = buf[PvaHeader::SIZE..needed].to_vec();
+    let payload = bytes::Bytes::copy_from_slice(&buf[PvaHeader::SIZE..needed]);
     Ok(Some((Frame { header, payload }, needed)))
 }
 
@@ -182,7 +182,7 @@ impl SegmentAssembler {
                 command: self.cmd,
                 payload_length: payload.len() as u32,
             },
-            payload,
+            payload: payload.into(),
         }))
     }
 }
@@ -907,7 +907,7 @@ fn rewrite_after_status(
     if frame.payload.len() < prefix_len {
         return None;
     }
-    let mut cur = Cursor::new(frame.payload.as_slice());
+    let mut cur = Cursor::new(&frame.payload[..]);
     cur.set_position(prefix_len as u64);
     let status = Status::decode(&mut cur, order).ok()?;
     // A non-success status has no trailing descriptor (mirrors the
@@ -937,7 +937,7 @@ fn rewrite_after_status(
         rebuilt.extend_from_slice(&inline);
         rebuilt.extend_from_slice(&frame.payload[descs_end..]);
         frame.header.payload_length = rebuilt.len() as u32;
-        frame.payload = rebuilt;
+        frame.payload = rebuilt.into();
     }
     Some(descs)
 }
@@ -971,7 +971,7 @@ fn flatten_op_data_value(
         return;
     };
     let (value_start, changed) = {
-        let mut cur = Cursor::new(frame.payload.as_slice());
+        let mut cur = Cursor::new(&frame.payload[..]);
         cur.set_position(body_start as u64);
         let changed = match BitSet::decode(&mut cur, order) {
             Ok(b) => b,
@@ -997,7 +997,7 @@ fn flatten_op_data_value(
             rebuilt.extend_from_slice(&rewritten);
             rebuilt.extend_from_slice(&frame.payload[value_end..]);
             frame.header.payload_length = rebuilt.len() as u32;
-            frame.payload = rebuilt;
+            frame.payload = rebuilt.into();
         }
         // No marker rewritten → value already self-contained, route verbatim.
         Ok((_, None)) => {}
@@ -1028,7 +1028,7 @@ fn flatten_rpc_data_value(
     // Re-locate the value start in the (possibly rebuilt) frame: skip the
     // status and the now-inline type descriptor.
     let value_start = {
-        let mut cur = Cursor::new(frame.payload.as_slice());
+        let mut cur = Cursor::new(&frame.payload[..]);
         cur.set_position(5);
         if Status::decode(&mut cur, order).is_err() {
             return;
@@ -1054,7 +1054,7 @@ fn flatten_rpc_data_value(
             rebuilt.extend_from_slice(&rewritten);
             rebuilt.extend_from_slice(&frame.payload[value_end..]);
             frame.header.payload_length = rebuilt.len() as u32;
-            frame.payload = rebuilt;
+            frame.payload = rebuilt.into();
         }
         Ok((_, None)) => {}
         Err(_) => {}
@@ -1316,7 +1316,10 @@ mod tests {
         Status::ok().write_into(order, &mut payload);
         crate::pvdata::encode::encode_type_desc_cached(desc, order, enc_cache, &mut payload);
         let header = PvaHeader::application(true, order, Command::Get.code(), payload.len() as u32);
-        Frame { header, payload }
+        Frame {
+            header,
+            payload: payload.into(),
+        }
     }
 
     /// BUG 2 regression. A server with the type cache enabled emits the
@@ -1445,7 +1448,10 @@ mod tests {
             payload.extend_from_slice(&[0xFE, 0x05, 0x00, 0x2A, 0x00, 0x00, 0x00]);
             let header =
                 PvaHeader::application(true, order, Command::Get.code(), payload.len() as u32);
-            Frame { header, payload }
+            Frame {
+                header,
+                payload: payload.into(),
+            }
         };
 
         // Connection cache already holds slot 5 = Int (an earlier 0xFD
@@ -1527,7 +1533,7 @@ mod tests {
         crate::pvdata::encode::encode_type_desc(&intro, order, &mut init);
         let mut init_frame = Frame {
             header: PvaHeader::application(true, order, Command::Get.code(), init.len() as u32),
-            payload: init,
+            payload: init.into(),
         };
         flatten_type_cache_markers(&mut init_frame, &mut reader_cache, &reader_intro);
         assert!(
@@ -1547,7 +1553,7 @@ mod tests {
         data.extend_from_slice(&[0xFE, 0x05, 0x00, 0x2A, 0x00, 0x00, 0x00]);
         let mut data_frame = Frame {
             header: PvaHeader::application(true, order, Command::Get.code(), data.len() as u32),
-            payload: data,
+            payload: data.into(),
         };
         let pre = data_frame.payload.clone();
         flatten_type_cache_markers(&mut data_frame, &mut reader_cache, &reader_intro);
@@ -1610,7 +1616,7 @@ mod tests {
             init.extend_from_slice(desc);
             let mut init_frame = Frame {
                 header: PvaHeader::application(true, order, Command::Get.code(), init.len() as u32),
-                payload: init,
+                payload: init.into(),
             };
             flatten_type_cache_markers(&mut init_frame, &mut reader_cache, &reader_intro);
             assert!(
@@ -1628,7 +1634,7 @@ mod tests {
             data.put_u32(42, order);
             let mut data_frame = Frame {
                 header: PvaHeader::application(true, order, Command::Get.code(), data.len() as u32),
-                payload: data,
+                payload: data.into(),
             };
             let pre = data_frame.payload.clone();
             flatten_type_cache_markers(&mut data_frame, &mut reader_cache, &reader_intro);
@@ -1678,7 +1684,7 @@ mod tests {
         // Build a GET frame (server direction) with the given payload.
         let mk = |payload: Vec<u8>| Frame {
             header: PvaHeader::application(true, order, Command::Get.code(), payload.len() as u32),
-            payload,
+            payload: payload.into(),
         };
         let init_frame = |ioid: u32, desc: &FieldDesc| -> Frame {
             let mut p = Vec::new();
@@ -1775,7 +1781,10 @@ mod tests {
             payload.extend_from_slice(&overrun.encode(order));
             let header =
                 PvaHeader::application(true, order, Command::Monitor.code(), payload.len() as u32);
-            Frame { header, payload }
+            Frame {
+                header,
+                payload: payload.into(),
+            }
         };
 
         // Non-empty overrun → server squash signalled.
@@ -1824,7 +1833,10 @@ mod tests {
         // NB: trailing overrun bitset omitted → truncated frame.
         let header =
             PvaHeader::application(true, order, Command::Monitor.code(), payload.len() as u32);
-        let frame = Frame { header, payload };
+        let frame = Frame {
+            header,
+            payload: payload.into(),
+        };
         assert!(
             decode_op_response(&frame, Some(&intro)).is_err(),
             "MONITOR DATA missing the trailing overrun bitset must be a decode error"
@@ -1844,7 +1856,10 @@ mod tests {
         payload.put_u8(0x10); // subcmd = FINISH, but no Status follows
         let header =
             PvaHeader::application(true, order, Command::Monitor.code(), payload.len() as u32);
-        let frame = Frame { header, payload };
+        let frame = Frame {
+            header,
+            payload: payload.into(),
+        };
         assert!(
             decode_op_response(&frame, None).is_err(),
             "MONITOR FINISH with a truncated Status must be a decode error"
@@ -1895,7 +1910,10 @@ mod tests {
 
         let header =
             PvaHeader::application(true, order, Command::Monitor.code(), payload.len() as u32);
-        let frame = Frame { header, payload };
+        let frame = Frame {
+            header,
+            payload: payload.into(),
+        };
 
         match decode_op_response(&frame, Some(&intro)).expect("FINISH+update must decode") {
             OpResponse::Data(d) => {
@@ -1941,7 +1959,10 @@ mod tests {
         Status::error("re-init").write_into(order, &mut payload);
         let header =
             PvaHeader::application(true, order, Command::Monitor.code(), payload.len() as u32);
-        let frame = Frame { header, payload };
+        let frame = Frame {
+            header,
+            payload: payload.into(),
+        };
         assert!(
             matches!(decode_op_response(&frame, None), Ok(OpResponse::Init(_))),
             "a MONITOR INIT-bit frame must classify as OpResponse::Init"
@@ -1991,7 +2012,10 @@ mod tests {
         );
 
         let header = PvaHeader::application(true, order, Command::Get.code(), payload.len() as u32);
-        let frame = Frame { header, payload };
+        let frame = Frame {
+            header,
+            payload: payload.into(),
+        };
 
         match decode_op_response(&frame, Some(&intro)).unwrap() {
             OpResponse::Data(d) => {
@@ -2025,7 +2049,10 @@ mod tests {
         Status::ok().write_into(order, &mut payload);
         let header =
             PvaHeader::application(true, order, Command::Monitor.code(), payload.len() as u32);
-        let frame = Frame { header, payload };
+        let frame = Frame {
+            header,
+            payload: payload.into(),
+        };
 
         match decode_op_response(&frame, None).unwrap() {
             OpResponse::Status(s) => {
@@ -2093,7 +2120,7 @@ mod tests {
         let header = PvaHeader::application(true, order, Command::Get.code(), payload.len() as u32);
         let mut frame = Frame {
             header,
-            payload: payload.clone(),
+            payload: payload.clone().into(),
         };
 
         let mut reader_cache = crate::pvdata::encode::TypeCache::new();
@@ -2137,7 +2164,7 @@ mod tests {
             let header = PvaHeader::application(true, order, cmd.code(), payload.len() as u32);
             let mut frame = Frame {
                 header,
-                payload: payload.clone(),
+                payload: payload.clone().into(),
             };
             let mut reader_cache = crate::pvdata::encode::TypeCache::new();
             let reader_intro = dashmap::DashMap::new();
@@ -2173,7 +2200,10 @@ mod tests {
         crate::pvdata::encode::encode_type_desc_cached(desc, order, enc_cache, &mut payload);
         let header =
             PvaHeader::application(true, order, Command::GetField.code(), payload.len() as u32);
-        Frame { header, payload }
+        Frame {
+            header,
+            payload: payload.into(),
+        }
     }
 
     /// Regression: a GetField response carrying a `0xFE` type-cache
@@ -2284,7 +2314,7 @@ mod tests {
             PvaHeader::application(true, order, Command::GetField.code(), payload.len() as u32);
         let mut frame = Frame {
             header,
-            payload: payload.clone(),
+            payload: payload.clone().into(),
         };
 
         let mut reader_cache = crate::pvdata::encode::TypeCache::new();
@@ -2314,7 +2344,7 @@ mod tests {
         let header = PvaHeader::application(true, order, Command::Get.code(), payload.len() as u32);
         let mut frame = Frame {
             header,
-            payload: payload.clone(),
+            payload: payload.clone().into(),
         };
         let mut reader_cache = crate::pvdata::encode::TypeCache::new();
         let reader_intro = dashmap::DashMap::new();

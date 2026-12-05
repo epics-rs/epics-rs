@@ -2726,7 +2726,10 @@ pub(crate) mod tests {
             Command::DestroyChannel.code(),
             payload.len() as u32,
         );
-        let frame = Frame { header, payload };
+        let frame = Frame {
+            header,
+            payload: payload.into(),
+        };
 
         route_frame(
             frame,
@@ -2777,7 +2780,10 @@ pub(crate) mod tests {
             payload.len() as u32,
         );
         route_frame(
-            Frame { header, payload },
+            Frame {
+                header,
+                payload: payload.into(),
+            },
             ROUTER_PEER,
             &by_ioid,
             &DeliveryFence::new(),
@@ -2827,7 +2833,10 @@ pub(crate) mod tests {
             payload.len() as u32,
         );
         route_frame(
-            Frame { header, payload },
+            Frame {
+                header,
+                payload: payload.into(),
+            },
             ROUTER_PEER,
             &by_ioid,
             &DeliveryFence::new(),
@@ -2905,7 +2914,10 @@ pub(crate) mod tests {
             payload.len() as u32,
         );
         route_frame(
-            Frame { header, payload },
+            Frame {
+                header,
+                payload: payload.into(),
+            },
             ROUTER_PEER,
             &by_ioid,
             &DeliveryFence::new(),
@@ -2958,7 +2970,10 @@ pub(crate) mod tests {
                 Command::DestroyChannel.code(),
                 payload.len() as u32,
             );
-            Frame { header, payload }
+            Frame {
+                header,
+                payload: payload.into(),
+            }
         };
         for _ in 0..2 {
             route_frame(
@@ -3027,7 +3042,10 @@ pub(crate) mod tests {
             payload.len() as u32,
         );
         route_frame(
-            Frame { header, payload },
+            Frame {
+                header,
+                payload: payload.into(),
+            },
             ROUTER_PEER,
             &by_ioid,
             &DeliveryFence::new(),
@@ -3109,7 +3127,10 @@ pub(crate) mod tests {
             payload.len() as u32,
         );
         route_frame(
-            Frame { header, payload },
+            Frame {
+                header,
+                payload: payload.into(),
+            },
             ROUTER_PEER,
             &by_ioid,
             &DeliveryFence::new(),
@@ -3181,7 +3202,10 @@ pub(crate) mod tests {
         payload.put_u8(0x00); // subcmd — not used by routing
         let header = PvaHeader::application(true, order, Command::Get.code(), payload.len() as u32);
         let routed = route_frame(
-            Frame { header, payload },
+            Frame {
+                header,
+                payload: payload.into(),
+            },
             ROUTER_PEER,
             &by_ioid,
             &DeliveryFence::new(),
@@ -3249,7 +3273,7 @@ pub(crate) mod tests {
             kept &= route_frame(
                 Frame {
                     header,
-                    payload: payload.clone(),
+                    payload: payload.clone().into(),
                 },
                 PEER,
                 &by_ioid,
@@ -3299,7 +3323,10 @@ pub(crate) mod tests {
                 fresh_router();
             let header = PvaHeader::application(true, order, cmd, payload.len() as u32);
             route_frame(
-                Frame { header, payload },
+                Frame {
+                    header,
+                    payload: payload.into(),
+                },
                 ROUTER_PEER,
                 &by_ioid,
                 &DeliveryFence::new(),
@@ -3407,7 +3434,10 @@ pub(crate) mod tests {
             payload.len() as u32,
         );
         route_frame(
-            Frame { header, payload },
+            Frame {
+                header,
+                payload: payload.into(),
+            },
             ROUTER_PEER,
             &by_ioid,
             &DeliveryFence::new(),
@@ -3449,7 +3479,10 @@ pub(crate) mod tests {
         let route = |cmd: Command, payload: Vec<u8>| {
             let header = PvaHeader::application(true, order, cmd.code(), payload.len() as u32);
             route_frame(
-                Frame { header, payload },
+                Frame {
+                    header,
+                    payload: payload.into(),
+                },
                 ROUTER_PEER,
                 &by_ioid,
                 &DeliveryFence::new(),
@@ -3511,7 +3544,7 @@ pub(crate) mod tests {
         // Build an 8-byte control frame carrying `order` in its header.
         let control = |cmd: u8, order: ByteOrder| Frame {
             header: PvaHeader::control(true, order, cmd, 0),
-            payload: Vec::new(),
+            payload: bytes::Bytes::new(),
         };
         // Decode the byte order of the next frame the writer emitted.
         let sent_order = |rx: &mut mpsc::UnboundedReceiver<Vec<u8>>| -> ByteOrder {
@@ -4770,7 +4803,10 @@ pub(crate) mod tests {
             payload.put_u8(0x00);
             let header =
                 PvaHeader::application(true, order, Command::Get.code(), payload.len() as u32);
-            Frame { header, payload }
+            Frame {
+                header,
+                payload: payload.into(),
+            }
         };
         let route = |frame: Frame| {
             route_frame(
@@ -4835,7 +4871,10 @@ pub(crate) mod tests {
             payload.put_u8(0x00);
             let header = PvaHeader::application(true, order, cmd.code(), payload.len() as u32);
             route_frame(
-                Frame { header, payload },
+                Frame {
+                    header,
+                    payload: payload.into(),
+                },
                 ROUTER_PEER,
                 &by_ioid,
                 &fence,

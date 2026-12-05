@@ -15447,7 +15447,10 @@ mod tests {
 
     fn synth_frame(command: Command, order: ByteOrder, payload: Vec<u8>) -> Frame {
         let header = PvaHeader::application(false, order, command.code(), payload.len() as u32);
-        Frame { header, payload }
+        Frame {
+            header,
+            payload: payload.into(),
+        }
     }
 
     /// Build the body of a SEARCH frame (everything after the 8-byte
@@ -19074,7 +19077,10 @@ mod tests {
                 Command::ConnectionValidation.code(),
                 payload.len() as u32,
             );
-            let frame = Frame { header, payload };
+            let frame = Frame {
+                header,
+                payload: payload.into(),
+            };
 
             let creds = parse_client_credentials(&frame, &mut TypeCache::new(), TEST_PEER)
                 .expect("decode must succeed")
@@ -19163,7 +19169,10 @@ mod tests {
             Command::ConnectionValidation.code(),
             payload.len() as u32,
         );
-        let frame = Frame { header, payload };
+        let frame = Frame {
+            header,
+            payload: payload.into(),
+        };
 
         let creds = parse_client_credentials(&frame, &mut TypeCache::new(), TEST_PEER)
             .expect("decode must succeed")
@@ -19207,7 +19216,10 @@ mod tests {
             Command::ConnectionValidation.code(),
             payload.len() as u32,
         );
-        let frame = Frame { header, payload };
+        let frame = Frame {
+            header,
+            payload: payload.into(),
+        };
 
         let parsed = parse_client_credentials(&frame, &mut TypeCache::new(), TEST_PEER)
             .expect("decode must succeed");
@@ -19245,7 +19257,10 @@ mod tests {
             Command::ConnectionValidation.code(),
             payload.len() as u32,
         );
-        let frame = Frame { header, payload };
+        let frame = Frame {
+            header,
+            payload: payload.into(),
+        };
 
         let creds = parse_client_credentials(&frame, &mut TypeCache::new(), TEST_PEER)
             .expect("decode must succeed")
@@ -19288,7 +19303,10 @@ mod tests {
             Command::ConnectionValidation.code(),
             payload.len() as u32,
         );
-        let frame = Frame { header, payload };
+        let frame = Frame {
+            header,
+            payload: payload.into(),
+        };
 
         let creds = parse_client_credentials(&frame, &mut TypeCache::new(), TEST_PEER)
             .expect("decode must succeed")
@@ -19326,7 +19344,10 @@ mod tests {
             Command::ConnectionValidation.code(),
             payload.len() as u32,
         );
-        let frame = Frame { header, payload };
+        let frame = Frame {
+            header,
+            payload: payload.into(),
+        };
 
         let creds = parse_client_credentials(&frame, &mut TypeCache::new(), TEST_PEER)
             .expect("decode must succeed")
@@ -19364,7 +19385,10 @@ mod tests {
             Command::ConnectionValidation.code(),
             payload.len() as u32,
         );
-        let frame = Frame { header, payload };
+        let frame = Frame {
+            header,
+            payload: payload.into(),
+        };
 
         let creds = parse_client_credentials(&frame, &mut TypeCache::new(), TEST_PEER)
             .expect("decode must succeed")
@@ -22117,7 +22141,10 @@ mod tests {
             Command::ConnectionValidation.code(),
             payload.len() as u32,
         );
-        Frame { header, payload }
+        Frame {
+            header,
+            payload: payload.into(),
+        }
     }
 
     /// Post-handshake CONNECTION_VALIDATION must re-run the full
@@ -22254,7 +22281,10 @@ mod tests {
             Command::ConnectionValidation.code(),
             payload.len() as u32,
         );
-        Frame { header, payload }
+        Frame {
+            header,
+            payload: payload.into(),
+        }
     }
 
     /// A post-handshake CONNECTION_VALIDATION selecting an *unadvertised*
@@ -22491,7 +22521,10 @@ mod autoexec_tests {
     // sub-modules (`mod tests` keeps its copies private).
     fn synth_frame(command: Command, order: ByteOrder, payload: Vec<u8>) -> Frame {
         let header = PvaHeader::application(false, order, command.code(), payload.len() as u32);
-        Frame { header, payload }
+        Frame {
+            header,
+            payload: payload.into(),
+        }
     }
 
     fn discard_mon_fin() -> mpsc::UnboundedSender<MonitorFinished> {
@@ -22707,7 +22740,10 @@ mod r14_tests {
 
     fn synth_frame(command: Command, order: ByteOrder, payload: Vec<u8>) -> Frame {
         let header = PvaHeader::application(false, order, command.code(), payload.len() as u32);
-        Frame { header, payload }
+        Frame {
+            header,
+            payload: payload.into(),
+        }
     }
 
     /// Sets its flag once the delayed read completes.
@@ -22875,7 +22911,10 @@ mod bfr15_tests {
 
     fn synth_frame(command: Command, order: ByteOrder, payload: Vec<u8>) -> Frame {
         let header = PvaHeader::application(false, order, command.code(), payload.len() as u32);
-        Frame { header, payload }
+        Frame {
+            header,
+            payload: payload.into(),
+        }
     }
 
     /// Fired when the source future is dropped. A blocked source future is

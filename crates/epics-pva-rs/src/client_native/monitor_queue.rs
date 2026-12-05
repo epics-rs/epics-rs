@@ -131,7 +131,10 @@ impl Inner {
                     payload.len() as u32,
                 );
                 let tail = self.q.back_mut().expect("filtered on `back().is_some_and`");
-                tail.0 = Frame { header, payload };
+                tail.0 = Frame {
+                    header,
+                    payload: payload.into(),
+                };
                 self.n_squash += 1;
             }
             Err(reason) => {
@@ -504,7 +507,10 @@ mod tests {
         payload.extend_from_slice(&body);
         let header =
             PvaHeader::application(true, ORDER, Command::Monitor.code(), payload.len() as u32);
-        Frame { header, payload }
+        Frame {
+            header,
+            payload: payload.into(),
+        }
     }
 
     /// A MONITOR DATA frame marking `marked` with values `(a, b, c)`.

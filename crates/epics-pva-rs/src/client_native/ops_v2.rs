@@ -3299,9 +3299,9 @@ where
             // Invalid MONITOR frame — pvxs `bev.reset()` (clientmon.cpp:601-605).
             RawMonitorFrameKind::Invalid(e) => return Err(e),
         };
-        // Body = changed | value | overrun (raw). Wrap in `Bytes` so the
-        // broadcast fan-out shares this allocation refcount-style.
-        let body = bytes::Bytes::copy_from_slice(&frame.payload[body_start..]);
+        // Body = changed | value | overrun (raw), a view of the frame's own
+        // allocation that every downstream subscriber shares.
+        let body = frame.payload.slice(body_start..);
         (self.callback)(intro, body, order);
         // this raw forwarding path's contract is to relay
         // the body (changed | value | overrun) downstream WITHOUT an
@@ -8491,7 +8491,10 @@ mod tests {
             Command::Monitor.code(),
             payload.len() as u32,
         );
-        Frame { header, payload }
+        Frame {
+            header,
+            payload: payload.into(),
+        }
     }
 
     /// The MONITOR INIT receive is the await between `register_ioid_monitor`

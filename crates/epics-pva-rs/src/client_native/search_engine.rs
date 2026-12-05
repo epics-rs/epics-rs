@@ -2656,7 +2656,7 @@ fn handle_beacon(
         return consumed;
     }
     let order = frame.header.flags.byte_order();
-    let mut cur = Cursor::new(frame.payload.as_slice());
+    let mut cur = Cursor::new(&frame.payload[..]);
     let Ok(guid) = cur.get_bytes(12) else {
         return consumed;
     };

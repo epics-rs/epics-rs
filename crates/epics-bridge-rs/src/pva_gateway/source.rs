@@ -3204,21 +3204,64 @@ ASG(DEFAULT) {
                 .await;
         }
 
-        let mut cooked_seen = Vec::new();
-        while let Ok(Some(u)) =
-            tokio::time::timeout(Duration::from_millis(500), cooked.recv()).await
-        {
-            cooked_seen.push(value_of(&u.value));
-        }
-        let mut raw_seen = Vec::new();
-        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), raw.recv()).await
-        {
+        let raw_value = |ev: &epics_pva_rs::server_native::RawMonitorEvent| {
             let mut cur = std::io::Cursor::new(&ev.body_bytes[..]);
             let changed = BitSet::decode(&mut cur, ev.byte_order).expect("changed");
             let v = decode_pv_field_with_bitset(&desc, &changed, 0, &mut cur, ev.byte_order)
                 .expect("raw body decodes");
-            raw_seen.push(value_of(&v));
-        }
+            value_of(&v)
+        };
+        let newest = N as f64;
+        let cooked_seen = fact_budget::barrier::until_async(
+            "cooked: the newest value never arrived",
+            |_| false,
+            |v: &f64| *v == newest,
+            async |remaining| {
+                let u = tokio::time::timeout(remaining, cooked.recv())
+                    .await
+                    .ok()??;
+                Some(value_of(&u.value))
+            },
+        )
+        .await;
+        let raw_seen = fact_budget::barrier::until_async(
+            "raw: the newest value never arrived",
+            |_| false,
+            |v: &f64| *v == newest,
+            async |remaining| {
+                let ev = tokio::time::timeout(remaining, raw.recv()).await.ok()??;
+                Some(raw_value(&ev))
+            },
+        )
+        .await;
+        // One more post is the barrier for a stale update behind the newest:
+        // each stream delivers in order, so one would arrive before it.
+        let last = newest + 1.0;
+        src.cache
+            .test_publish_frame("ORD:PV", &desc, frame(last), ByteOrder::Little)
+            .await;
+        fact_budget::barrier::until_async(
+            "cooked: a stale update followed the newest",
+            |v: &f64| *v != last,
+            |v: &f64| *v == last,
+            async |remaining| {
+                let u = tokio::time::timeout(remaining, cooked.recv())
+                    .await
+                    .ok()??;
+                Some(value_of(&u.value))
+            },
+        )
+        .await;
+        fact_budget::barrier::until_async(
+            "raw: a stale update followed the newest",
+            |v: &f64| *v != last,
+            |v: &f64| *v == last,
+            async |remaining| {
+                let ev = tokio::time::timeout(remaining, raw.recv()).await.ok()??;
+                Some(raw_value(&ev))
+            },
+        )
+        .await;
         for (stream, seen) in [("cooked", &cooked_seen), ("raw", &raw_seen)] {
             assert!(
                 seen.len() < N,

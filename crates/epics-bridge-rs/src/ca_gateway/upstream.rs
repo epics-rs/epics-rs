@@ -4138,7 +4138,7 @@ ASG(NewGroup) {
 
         // Wait on the observable, not on a fixed sleep: the shadow PV is
         // gone AND the object the downstream channels hold is destroyed.
-        let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         loop {
             if db.find_pv(name).is_none() {
                 break;
@@ -4231,7 +4231,7 @@ ASG(NewGroup) {
 
         // With a monitor that is released while the PV is dead.
         mgr.ensure_monitor(name.as_bytes());
-        let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while upstream.subscriber_count() == 0 {
             assert!(std::time::Instant::now() < deadline, "value monitor");
             epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
@@ -4372,7 +4372,8 @@ ASG(NewGroup) {
         mgr.ensure_prop_monitor(name.as_bytes());
         if !start_late {
             let first = upstream_db.find_pv(name).expect("upstream PV");
-            let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
             while first.subscriber_count() < armed {
                 assert!(
                     std::time::Instant::now() < deadline,
@@ -4386,7 +4387,7 @@ ASG(NewGroup) {
             .remove_simple_pv(name)
             .await
             .expect("upstream PV");
-        let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while db.find_pv(name).is_some() {
             assert!(std::time::Instant::now() < deadline, "upstream death");
             epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
@@ -4420,7 +4421,7 @@ ASG(NewGroup) {
         );
         drop(hold);
 
-        let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while shadow_units(db.clone()).await.as_deref() != Some("cm") {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -4472,14 +4473,35 @@ ASG(NewGroup) {
         }
     }
 
-    /// Polls `done` until it holds, failing with `what` after 10 s.
+    /// Polls `done` until it holds, failing with `what` after FACT_BUDGET.
     #[cfg(tokio_backend)]
     async fn until(what: &str, mut done: impl FnMut() -> bool) {
-        let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while !done() {
             assert!(std::time::Instant::now() < deadline, "{what}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// Returns once the upstream has handled every request the gateway sent
+    /// on `name`'s channel before the call: one circuit carries them, and
+    /// the upstream answers a read on it only after the monitor adds and
+    /// cancels ahead of it.
+    #[cfg(tokio_backend)]
+    async fn upstream_caught_up(mgr: &UpstreamManager, name: &str) {
+        let channel = mgr.subs.lock()[name.as_bytes()].channel.clone();
+        let mut read = Box::pin(class_get(&channel, DbFieldType::time_dbr_type).expect("read"));
+        fact_budget::barrier::until_async(
+            "the upstream never answered the read behind the gateway's requests",
+            |_| false,
+            |_: &()| true,
+            async |remaining| {
+                let answer = tokio::time::timeout(remaining, &mut read).await.ok()?;
+                answer.expect("the read is answered");
+                Some(())
+            },
+        )
+        .await;
     }
 
     /// A revival registers its PV pending at the connect, as C `life()`
@@ -4806,7 +4828,7 @@ ASG(NewGroup) {
         .await;
         let channel = Arc::new(mgr.client.create_channel(name));
         channel
-            .wait_connected(Duration::from_secs(10))
+            .wait_connected(fact_budget::FACT_BUDGET)
             .await
             .expect("upstream connects");
         cache.write().await.get_or_create(name);
@@ -4943,7 +4965,7 @@ ASG(NewGroup) {
             .await
             .expect("upstream connects");
         assert!(db.find_pv(name).is_some());
-        let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while upstream.subscriber_count() < 2 {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -5068,20 +5090,26 @@ ASG(NewGroup) {
         tokio::time::timeout(Duration::from_secs(10), seeded)
             .await
             .expect("the initial property event seeds the missed metadata");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(pv.is_pending(), "readied by the initial property event");
+        // A GET asked before the value event is released is answered by what
+        // readies the PV: the value event, or the property event's control
+        // get, whose snapshot carries no IOC time.
+        let mut get = Box::pin(pv.read_snapshot());
+        let early = std::future::poll_fn(|cx| std::task::Poll::Ready(get.as_mut().poll(cx))).await;
+        assert!(early.is_pending(), "readied by the initial property event");
 
         let _ = release_value.send(());
-        let got = tokio::time::timeout(Duration::from_secs(10), pv.read_snapshot())
-            .await
-            .expect("answered at the value event")
-            .expect("ok");
-        assert_eq!(got.value, EpicsValue::Double(6.0));
-        assert_ne!(
-            got.timestamp,
-            std::time::SystemTime::UNIX_EPOCH.into(),
-            "IOC time"
-        );
+        let ioc_time = |got: &Snapshot| got.timestamp != std::time::SystemTime::UNIX_EPOCH.into();
+        let got = fact_budget::barrier::until_async(
+            "readied by the initial property event",
+            |got: &Snapshot| !ioc_time(got),
+            ioc_time,
+            async |remaining| {
+                let got = tokio::time::timeout(remaining, &mut get).await.ok()?;
+                Some(got.expect("ok"))
+            },
+        )
+        .await;
+        assert_eq!(got[0].value, EpicsValue::Double(6.0));
 
         mgr.shutdown().await;
     }
@@ -5313,9 +5341,8 @@ ASG(NewGroup) {
         mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
             .await
             .expect("ensure_subscribed connects");
-        let settle = Duration::from_millis(200);
 
-        tokio::time::sleep(settle).await;
+        upstream_caught_up(&mgr, name).await;
         assert_eq!(
             upstream.subscriber_count(),
             0,
@@ -5329,7 +5356,7 @@ ASG(NewGroup) {
         .await;
 
         mgr.ensure_monitor(name.as_bytes());
-        tokio::time::sleep(settle).await;
+        upstream_caught_up(&mgr, name).await;
         assert_eq!(
             upstream.subscriber_count(),
             1,
@@ -5390,7 +5417,7 @@ ASG(NewGroup) {
         mgr.ensure_monitor(name.as_bytes());
         mgr.release_monitor(name.as_bytes());
         mgr.release_prop_monitor(name.as_bytes());
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        upstream_caught_up(&mgr, name).await;
         assert_eq!(
             upstream.subscriber_count(),
             2,

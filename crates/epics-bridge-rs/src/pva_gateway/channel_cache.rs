@@ -3088,6 +3088,7 @@ mod tests {
         tokio::time::pause();
         let client = Arc::new(PvaClient::builder().timeout(FACT_BUDGET).build());
         let hold = UpstreamHold::open(&crate::test_reactor(), client.clone(), String::new());
+        // not-a-wait: virtual time that puts the hold 1.75 s into its 2 s backoff.
         tokio::time::sleep(Duration::from_secs(2)).await;
         let mut link = hold.link.clone();
         let closed_at = tokio::time::Instant::now();

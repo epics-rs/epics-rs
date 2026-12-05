@@ -17,7 +17,7 @@
 //! own task or thread, which tears down that connection and nothing else.
 //!
 //! This module is the single owner of that growth. Every circuit's receive
-//! path ([`crate::frame_rx`]) and segment reassembly go through it; a bare
+//! path (`frame_rx`) and segment reassembly go through it; a bare
 //! `extend_from_slice` on such a buffer is the defect, and the source guard
 //! below asserts it does not come back.
 

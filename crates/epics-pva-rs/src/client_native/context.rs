@@ -3222,18 +3222,37 @@ mod tests {
         let get_a = a.pvget(NAME);
         let get_b = b.pvget(NAME);
         tokio::pin!(get_a, get_b);
-        // Unserved, neither search may end.
-        let early = epics_base_rs::runtime::task::timeout(Duration::from_secs(1), async {
+        // Unserved, neither search may end: once both channels search, a
+        // round trip through the shared engine has handled both requests.
+        let searching = |c: &super::super::channel::Channel| {
+            matches!(
+                c.current_state(),
+                super::super::channel::ChannelState::Searching
+            )
+        };
+        let (chan_a, chan_b) = (
+            a.channel(NAME).await.unwrap(),
+            b.channel(NAME).await.unwrap(),
+        );
+        let engine = a.search_engine().await.expect("engine").clone();
+        epics_base_rs::runtime::task::timeout(FACT_BUDGET, async {
+            while !(searching(&chan_a) && searching(&chan_b)) {
+                tokio::select! {
+                    biased;
+                    r = &mut get_a => panic!("the first search ended unserved: {:?}", r.err()),
+                    r = &mut get_b => panic!("the second search ended unserved: {:?}", r.err()),
+                    () = epics_base_rs::runtime::task::sleep(Duration::from_millis(10)) => {}
+                }
+            }
             tokio::select! {
-                r = &mut get_a => ("first", r.err()),
-                r = &mut get_b => ("second", r.err()),
+                biased;
+                r = &mut get_a => panic!("the first search ended unserved: {:?}", r.err()),
+                r = &mut get_b => panic!("the second search ended unserved: {:?}", r.err()),
+                r = engine.discover() => drop(r.expect("engine round trip")),
             }
         })
-        .await;
-        assert!(
-            early.is_err(),
-            "a search ended before the name was served: {early:?}"
-        );
+        .await
+        .expect("both clients never searched");
 
         let pv = SharedPV::build_mailbox();
         pv.open(
@@ -3500,17 +3519,38 @@ mod tests {
     #[epics_macros_rs::epics_test]
     async fn a_connect_handle_is_closed_with_its_client() {
         use fact_budget::FACT_BUDGET;
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        // Each connect attempt is accepted and dropped, so it fails.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (attempt, attempts) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                drop(sock);
+                if attempt.send(()).is_err() {
+                    break;
+                }
+            }
+        });
         let client = PvaClient::builder()
             .server_addr(addr)
-            .timeout(Duration::from_secs(2))
+            .timeout(FACT_BUDGET)
             .build();
         let handle = client.connect("CLOSED:PV").exec().await.unwrap();
         let mut closed = std::pin::pin!(handle.closed());
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(50)).await;
+        // A second attempt is the driver retrying after a failed one.
+        let deadline = epics_libcom_rs::runtime::task::deadline_from_now(FACT_BUDGET);
+        let mut seen = 0;
+        while seen < 2 {
+            assert!(
+                epics_libcom_rs::runtime::task::Instant::now() < deadline,
+                "the driver made {seen} connect attempts"
+            );
+            if attempts.try_recv().is_ok() {
+                seen += 1;
+            } else {
+                epics_base_rs::runtime::task::sleep(Duration::from_millis(10)).await;
+            }
+        }
         tokio::select! {
             biased;
             () = &mut closed => panic!("closed while the driver still retries"),

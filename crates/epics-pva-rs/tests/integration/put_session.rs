@@ -467,12 +467,15 @@ async fn a_put_dropped_while_its_reply_settles_does_not_stall_the_next() {
     use epics_pva_rs::server_native::{PvaServer, SharedPV, SharedSource};
 
     const PV: &str = "PS:SETTLE";
+    const LATER: &str = "PS:SETTLE:LATER";
     let desc = NTScalar::new(ScalarType::Double).build();
-    let pv = SharedPV::build_mailbox();
-    pv.open(desc.clone(), default_value_for(&desc))
-        .expect("open");
     let source = SharedSource::new();
-    source.add(PV, pv.clone());
+    for name in [PV, LATER] {
+        let pv = SharedPV::build_mailbox();
+        pv.open(desc.clone(), default_value_for(&desc))
+            .expect("open");
+        source.add(name, pv);
+    }
     let server = PvaServer::isolated(Arc::new(source)).expect("isolated server");
     let client = server.client_config();
     let with_value = |x: f64| {
@@ -523,12 +526,26 @@ async fn a_put_dropped_while_its_reply_settles_does_not_stall_the_next() {
             r = put.as_mut() => panic!("the put resolved past a held callback: {r:?}"),
             () = until_entered(2) => {}
         }
-        // The reply follows its update on the wire: give the put time to
-        // take it and park on the callback ahead of it.
+        // The server answers a channel created now after the put it already
+        // ran, and no callback holds that answer back: once the channel
+        // connects, the put's reply waits on its op, and one poll takes it.
+        let (up, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        let _later = client
+            .connect(LATER)
+            .on_connect(move || {
+                let _ = up.send(());
+            })
+            .exec()
+            .await
+            .expect("connect");
+        tokio::select! {
+            r = put.as_mut() => panic!("the put resolved past a held callback: {r:?}"),
+            r = tokio::time::timeout(FACT_BUDGET, connected.recv()) => {
+                r.expect("the later channel never connected");
+            }
+        }
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(300), put.as_mut())
-                .await
-                .is_err(),
+            futures_poll_once(put.as_mut()).await.is_none(),
             "the put resolved past a held callback"
         );
     }

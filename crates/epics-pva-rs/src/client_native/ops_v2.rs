@@ -9005,7 +9005,7 @@ mod tests {
             |_| {},
         );
         let mut next = async || {
-            epics_base_rs::runtime::task::timeout(Duration::from_secs(10), rx.recv())
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, rx.recv())
                 .await
                 .expect("a frame in time")
                 .expect("the monitor runs")

@@ -1301,6 +1301,17 @@ impl Channel {
 mod tests {
     use super::*;
 
+    /// One poll of `f`: its output, or `None` while it is pending.
+    async fn futures_poll_once<F: std::future::Future + Unpin>(mut f: F) -> Option<F::Output> {
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(match std::pin::Pin::new(&mut f).poll(cx) {
+                std::task::Poll::Ready(v) => Some(v),
+                std::task::Poll::Pending => None,
+            })
+        })
+        .await
+    }
+
     /// Must be called from an async test body: a `Channel` holds the executor
     /// its search and operation tasks are spawned on, so one built off an
     /// executor is a shape `PvaClient` cannot produce.
@@ -1727,7 +1738,6 @@ mod tests {
     #[epics_macros_rs::epics_test]
     async fn a_client_close_ends_the_holdoff_wait() {
         use fact_budget::FACT_BUDGET;
-        use std::time::Duration;
 
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -1736,7 +1746,7 @@ mod tests {
             .port();
         let client = crate::client_native::context::PvaClient::builder()
             .server_addr(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)))
-            .timeout(Duration::from_secs(2))
+            .timeout(FACT_BUDGET)
             .build();
         let ch = client.channel("HOLD:PV").await.unwrap();
         assert!(ch.ensure_active().await.is_err());
@@ -1745,15 +1755,16 @@ mod tests {
             .lock()
             .expect("a refused connect arms the holdoff");
 
-        let close = async {
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(50)).await;
-            client.close();
-        };
-        let (got, ()) = epics_base_rs::runtime::task::timeout(FACT_BUDGET, async {
-            tokio::join!(ch.ensure_active(), close)
-        })
-        .await
-        .expect("the holdoff wait never ended");
+        let active = ch.ensure_active();
+        tokio::pin!(active);
+        assert!(
+            futures_poll_once(active.as_mut()).await.is_none(),
+            "a channel in its holdoff connected"
+        );
+        client.close();
+        let got = epics_base_rs::runtime::task::timeout(FACT_BUDGET, active)
+            .await
+            .expect("the holdoff wait never ended");
         assert!(
             std::time::Instant::now() < holdoff_end,
             "the wait lasted the whole holdoff"
@@ -1765,21 +1776,28 @@ mod tests {
     /// search never goes out again.
     #[epics_macros_rs::epics_test]
     async fn a_client_close_ends_an_unanswered_search() {
+        use super::super::search_engine::SearchReason;
         use fact_budget::FACT_BUDGET;
         use std::time::Duration;
 
         const NAME: &str = "QUIET:SEARCH:PV";
+        const CONTROL: &str = "QUIET:CONTROL:PV";
         let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         sink.set_nonblocking(true).unwrap();
-        let searches = || {
+        // Which of the two names the next search datagram carries.
+        let next = async |remaining: Duration| {
+            let deadline = epics_libcom_rs::runtime::task::deadline_from_now(remaining);
             let mut buf = [0u8; 2048];
-            let mut n = 0;
-            while let Ok(len) = sink.recv(&mut buf) {
-                if buf[..len].windows(NAME.len()).any(|w| w == NAME.as_bytes()) {
-                    n += 1;
+            loop {
+                if let Ok(len) = sink.recv(&mut buf) {
+                    let has = |n: &str| buf[..len].windows(n.len()).any(|w| w == n.as_bytes());
+                    return Some((has(NAME), has(CONTROL)));
                 }
+                if epics_libcom_rs::runtime::task::Instant::now() >= deadline {
+                    return None;
+                }
+                epics_base_rs::runtime::task::sleep(Duration::from_millis(10)).await;
             }
-            n
         };
         let client = crate::client_native::context::PvaClient::builder()
             .auto_addr_list(false)
@@ -1789,33 +1807,41 @@ mod tests {
             .timeout(FACT_BUDGET)
             .build();
         let ch = client.channel(NAME).await.unwrap();
+        let Resolver::Search(engine) = &ch.resolver else {
+            panic!("a searched channel");
+        };
+        let engine = engine.clone();
+        // The control search starts with the channel's, so it rides the
+        // channel's bucket: every search datagram carries both names until
+        // the engine drops the channel's.
         let active = ch.ensure_active();
         tokio::pin!(active);
-        epics_base_rs::runtime::task::timeout(FACT_BUDGET, async {
-            while searches() == 0 {
-                tokio::select! {
-                    got = &mut active => {
-                        panic!("resolved with no server: {:?}", got.map(|(_, sid)| sid))
-                    }
-                    () = epics_base_rs::runtime::task::sleep(Duration::from_millis(10)) => {}
-                }
-            }
-        })
-        .await
-        .expect("no search went out");
+        assert!(futures_poll_once(active.as_mut()).await.is_none());
+        let control = engine.find(CONTROL, SearchReason::Initial);
+        tokio::pin!(control);
+        assert!(futures_poll_once(control.as_mut()).await.is_none());
+        fact_budget::barrier::until_async(
+            "the first search",
+            |_| false,
+            |&(name, control)| name && control,
+            next,
+        )
+        .await;
 
         client.close();
-        let got = epics_base_rs::runtime::task::timeout(Duration::from_secs(1), active)
+        let got = epics_base_rs::runtime::task::timeout(FACT_BUDGET, active)
             .await
             .expect("the search outlived the close");
         assert!(got.is_err());
-
-        // One in flight at the close may still land; none may follow it,
-        // though an unanswered search is resent within 2 s.
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
-        searches();
-        epics_base_rs::runtime::task::sleep(Duration::from_secs(3)).await;
-        assert_eq!(searches(), 0, "the closed channel searched again");
+        // One in flight at the close may still carry the channel's name; a
+        // search the engine sends after it dropped the channel's does not.
+        fact_budget::barrier::until_async(
+            "the closed channel's search ending",
+            |_| false,
+            |&(name, control)| control && !name,
+            next,
+        )
+        .await;
     }
 
     /// A connect handle keeps driving a direct channel after its first
@@ -1837,7 +1863,7 @@ mod tests {
         let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
         let client = crate::client_native::context::PvaClient::builder()
             .server_addr(addr)
-            .timeout(Duration::from_secs(2))
+            .timeout(FACT_BUDGET)
             .build();
         let ch = client.channel(NAME).await.unwrap();
         let (tx, mut connected) = tokio::sync::mpsc::unbounded_channel();

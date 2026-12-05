@@ -1022,7 +1022,7 @@ fn serve(
             }
         }
         stop_tx.send_replace(true);
-        let deadline = tokio::time::Instant::now() + SHUTDOWN_BOUND;
+        let deadline = epics_base_rs::runtime::task::deadline_from_now(SHUTDOWN_BOUND);
         while !running.is_empty() {
             let Ok(Some((name, end))) = tokio::time::timeout_at(deadline, ended.recv()).await
             else {

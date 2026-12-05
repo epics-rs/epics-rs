@@ -1336,7 +1336,8 @@ impl ChannelCache {
             Link::Up => return Ok(()),
             Link::Opening(since) | Link::Down(since) => since,
         };
-        let window = (down_since + connect_timeout).saturating_duration_since(Instant::now());
+        let window = epics_base_rs::runtime::time::deadline_after(down_since, connect_timeout)
+            .saturating_duration_since(Instant::now());
         match epics_base_rs::runtime::task::timeout(
             window,
             link.wait_for(|l| matches!(l, Link::Up)),

@@ -129,8 +129,8 @@ struct EntryState {
     /// Most recent value seen on the upstream monitor: the merge of every
     /// upstream event since the snapshot began (a first event, an
     /// introspection change, or a disconnect starts a new one). A delta
-    /// event is merged onto the prior snapshot by
-    /// `fill_unmarked_from_prior`, so this is always a whole structure.
+    /// event's changed leaves are decoded into it in place
+    /// (`apply_monitor_event`), so this is always a whole structure.
     ///
     /// It carries no mark set of its own, because a monitor seed built from
     /// it does not declare one: pva2pva's seed is `elem->changedBitSet->set(0)`
@@ -296,30 +296,56 @@ struct MonitorEventOutcome {
 /// CURRENT upstream value. Pre-fix the callback decoded only the first
 /// event, freezing `state.latest` forever.
 ///
-/// `body` is the wire `changed | value | overrun` triplet. A delta
-/// event carries only the changed fields; `decode_pv_field_with_bitset`
-/// zero-fills the unmarked leaves, so when a prior snapshot exists (and
-/// the introspection is unchanged) the decoded delta is merged onto it
-/// via `fill_unmarked_from_prior` — the same merge the client-side
-/// `pvmonitor` applies. A first event or an introspection change
-/// replaces `state.latest` wholesale.
+/// `body` is the wire `changed | value | overrun` triplet. Its changed
+/// leaves are decoded straight into the snapshot and the others keep their
+/// value, so the snapshot is never rebuilt per event. A first event or an
+/// introspection change starts a new snapshot from the type's defaults.
 fn apply_monitor_event(
     state: &RwLock<EntryState>,
     desc: &FieldDesc,
     body: &[u8],
     order: epics_pva_rs::proto::ByteOrder,
 ) -> MonitorEventOutcome {
-    let decoded = (|| -> Option<(epics_pva_rs::proto::BitSet, PvField)> {
-        let mut cur = std::io::Cursor::new(body);
-        let changed = epics_pva_rs::proto::BitSet::decode(&mut cur, order).ok()?;
-        let v = epics_pva_rs::pvdata::encode::decode_pv_field_with_bitset(
-            desc, &changed, 0, &mut cur, order,
-        )
-        .ok()?;
-        Some((changed, v))
-    })();
+    use epics_pva_rs::pvdata::encode::{
+        TypeCache, decode_pv_field_with_bitset_into, default_value_for,
+    };
+    let mut cur = std::io::Cursor::new(body);
+    let changed = epics_pva_rs::proto::BitSet::decode(&mut cur, order).ok();
+    let mut s = state.write();
+    let s = &mut *s;
+    let was_first = s.introspection.is_none();
+    let type_changed = s
+        .introspection
+        .as_ref()
+        .is_some_and(|existing| existing != desc);
+    let decoded = changed.filter(|changed| {
+        let mut decode_into = |dst: &mut PvField| {
+            decode_pv_field_with_bitset_into(
+                dst,
+                desc,
+                changed,
+                0,
+                &mut cur,
+                order,
+                &mut TypeCache::new(),
+            )
+            .is_ok()
+        };
+        match s.latest.as_mut() {
+            // A fault part-way leaves the leaves decoded before it applied.
+            Some(snapshot) if !type_changed => decode_into(snapshot),
+            _ => {
+                let mut fresh = default_value_for(desc);
+                let ok = decode_into(&mut fresh);
+                if ok {
+                    s.latest = Some(fresh);
+                }
+                ok
+            }
+        }
+    });
 
-    let Some((changed, v)) = decoded else {
+    let Some(changed) = decoded else {
         // Decode failure (truncated / malformed / descriptor-inconsistent
         // frame). The event still ARRIVED: C marks `havedata = true`
         // unconditionally at the top of MonitorCacheEntry::monitorEvent
@@ -327,32 +353,17 @@ fn apply_monitor_event(
         // first-event/`havedata` signal does not depend on a successful
         // decode. Mirror that — report `was_first` when no prior event has
         // been seen so `raw_cb` fires `first_event` and `await_first_event`
-        // does not time out and evict a connectable PV as not-found. There
-        // is no decoded value to merge, so `state.latest` is left
-        // untouched; the raw frame itself is still cached and fanned out by
-        // the caller regardless of this decode.
+        // does not time out and evict a connectable PV as not-found. A new
+        // snapshot is not stored, so none is fabricated; the raw frame
+        // itself is still cached and fanned out by the caller regardless of
+        // this decode.
         return MonitorEventOutcome {
-            was_first: state.read().introspection.is_none(),
+            was_first,
             type_changed: false,
             changed: None,
         };
     };
-
-    let mut s = state.write();
-    let was_first = s.introspection.is_none();
-    let type_changed = s
-        .introspection
-        .as_ref()
-        .is_some_and(|existing| existing != desc);
     s.introspection = Some(desc.clone());
-    match s.latest.take() {
-        Some(prior) if !type_changed => {
-            s.latest = Some(epics_pva_rs::pvdata::encode::fill_unmarked_from_prior(
-                desc, &changed, 0, v, &prior,
-            ));
-        }
-        _ => s.latest = Some(v),
-    }
     MonitorEventOutcome {
         was_first,
         type_changed,

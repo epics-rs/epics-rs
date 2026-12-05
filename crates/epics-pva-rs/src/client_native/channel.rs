@@ -138,14 +138,12 @@ pub struct Channel {
     /// `(sid, server)` the channel last bound (`activate`), released
     /// (`ServerConn::release_channel`) on the way out of Active.
     last_close_registration: parking_lot::Mutex<Option<(u32, Arc<ServerConn>)>>,
-    /// Latched on the first successful Active transition. Distinguishes
-    /// a fresh `find()` from a reconnect re-search so the search engine
-    /// can pick `SearchReason::Initial` (immediate broadcast + place at
-    /// `current_bucket+1` for fast single-channel latency) vs
-    /// `SearchReason::Reconnect` (place at `current_bucket`, no
-    /// immediate fire — pvxs `Channel::disconnect` parity). pvxs /
-    /// ca-rs parity.
-    has_been_active: std::sync::atomic::AtomicBool,
+    /// Latched when a `find()` of this channel first returns. Only the first
+    /// search is `SearchReason::Initial` (immediate broadcast); every later
+    /// one, after a disconnect or a failed attempt, is
+    /// `SearchReason::Reconnect` and waits for the next ring tick, as pvxs
+    /// `Channel::disconnect` puts the channel back in the current bucket.
+    searched_before: std::sync::atomic::AtomicBool,
     /// Warm-GET fast path: cache the (sid, ioid, intro, slot) of a
     /// successfully completed default `op_get` so subsequent calls on
     /// the same channel can skip INIT and reuse the server-side
@@ -612,9 +610,8 @@ fn reconnect_holdoff(class: Option<FailureClass>, is_direct: bool) -> Option<std
         Some(FailureClass::CreateRefusal) => None,
         Some(FailureClass::CircuitLost) if is_direct => Some(DIRECT_RECONNECT_HOLDOFF),
         Some(FailureClass::CircuitLost) => None,
-        // No classified failure. Unreachable for a direct resolver, whose
-        // candidate list is never empty; an empty searched batch already
-        // returned earlier, so this is the conservative searched default.
+        // No candidate: the search engine dropped the find. Unreachable for
+        // a direct resolver, whose candidate list is never empty.
         None => Some(SEARCH_RING_HOLDOFF),
     }
 }
@@ -668,7 +665,7 @@ impl Channel {
             server_destroyed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             server_destroyed_notify: Arc::new(Notify::new()),
             last_close_registration: parking_lot::Mutex::new(None),
-            has_been_active: std::sync::atomic::AtomicBool::new(false),
+            searched_before: std::sync::atomic::AtomicBool::new(false),
             cached_get: parking_lot::Mutex::new(None),
             stats: ChanStat::new(&pv_name),
             pv_name,
@@ -704,7 +701,7 @@ impl Channel {
             server_destroyed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             server_destroyed_notify: Arc::new(Notify::new()),
             last_close_registration: parking_lot::Mutex::new(None),
-            has_been_active: std::sync::atomic::AtomicBool::new(false),
+            searched_before: std::sync::atomic::AtomicBool::new(false),
             cached_get: parking_lot::Mutex::new(None),
             stats: ChanStat::new(&pv_name),
             pv_name,
@@ -759,6 +756,13 @@ impl Channel {
         // Through `set_state`, which ends the Active binding on the server;
         // entering Closed is never refused.
         let _ = self.set_state(ChannelState::Closed);
+    }
+
+    /// The channel was closed, or its client was: a forced-server channel is
+    /// not in the client's map, so `PvaClient::close` reaches it only through
+    /// the pool, which refuses every connect from then on.
+    pub(crate) fn is_closed(&self) -> bool {
+        matches!(*self.state.read(), ChannelState::Closed) || self.pool.is_shutdown()
     }
 
     /// pvxs `Channel::disconnect` (`client.cpp:151-228`): end the binding as a
@@ -907,7 +911,7 @@ impl Channel {
                 Some(list) => list,
                 None => {
                     self.set_state(ChannelState::Searching)?;
-                    // Pick `Reconnect` once we've ever been Active so the
+                    // Pick `Reconnect` once a search has returned so the
                     // search lands in the current bucket and waits for the
                     // next 1 Hz tick (pvxs `Channel::disconnect` parity);
                     // otherwise this is a fresh resolve and `Initial`
@@ -923,7 +927,7 @@ impl Channel {
                         // re-asked about once a second, forever.
                         super::search_engine::SearchReason::CreateRefused
                     } else if self
-                        .has_been_active
+                        .searched_before
                         .load(std::sync::atomic::Ordering::Relaxed)
                     {
                         super::search_engine::SearchReason::Reconnect
@@ -994,6 +998,8 @@ impl Channel {
                             // still-wanted pending entry as a zombie the
                             // moment the outer timeout closed the responder.
                             let result = engine.find(&self.pv_name, reason).await.ok();
+                            self.searched_before
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
                             match result {
                                 Some(hit) => vec![Candidate {
                                     addr: hit.server,
@@ -1011,6 +1017,8 @@ impl Channel {
             };
 
             if candidates.is_empty() {
+                *self.holdoff_until.lock() = reconnect_holdoff(None, is_direct)
+                    .map(epics_base_rs::runtime::time::deadline_from_now);
                 return Err(PvaError::Protocol("no servers found for PV".into()));
             }
 
@@ -1174,18 +1182,11 @@ impl Channel {
         // Leaving a (server, sid) binding ends it on the server too.
         self.release_binding();
 
-        // Entering Active (from `activate`, which bound the SID): latch
-        // `has_been_active = true` so subsequent re-searches
-        // (after a Server disconnect / DESTROY_CHANNEL) tell the search
-        // engine to use `SearchReason::Reconnect` bucket spreading
-        // instead of the immediate-fire `Initial` path.
         if let ChannelState::Active {
             ref server, sid, ..
         } = new_state
         {
             *self.last_close_registration.lock() = Some((sid, server.clone()));
-            self.has_been_active
-                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
 
         *state = new_state;
@@ -1687,5 +1688,79 @@ mod tests {
             "the owning dialer must remove its gate slot after the dial \
              completes (success OR failure) — no churn-window leak"
         );
+    }
+
+    /// A connect handle keeps driving a direct channel after its first
+    /// connect is refused, so it connects once a server listens on the port;
+    /// the driver used to stop at the first failed attempt.
+    #[epics_macros_rs::epics_test]
+    async fn a_connect_handle_connects_once_a_refusing_port_starts_serving() {
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+        use fact_budget::FACT_BUDGET;
+        use std::time::Duration;
+
+        const NAME: &str = "DRV:PV";
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        let client = crate::client_native::context::PvaClient::builder()
+            .server_addr(addr)
+            .timeout(Duration::from_secs(2))
+            .build();
+        let ch = client.channel(NAME).await.unwrap();
+        let (tx, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        let handle = client
+            .connect(NAME)
+            .on_connect(move || {
+                let _ = tx.send(());
+            })
+            .exec()
+            .await
+            .unwrap();
+
+        // The driver's own attempt failed once the channel's holdoff is armed.
+        let start = std::time::Instant::now();
+        while ch.holdoff_until.lock().is_none() {
+            assert!(
+                start.elapsed() < FACT_BUDGET,
+                "the first connect never failed"
+            );
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(10)).await;
+        }
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add(NAME, pv);
+        let _server = PvaServer::start(
+            Arc::new(source),
+            PvaServerConfig {
+                tcp_port: port,
+                ..PvaServerConfig::isolated()
+            },
+        )
+        .expect("the server binds the refusing port");
+
+        assert!(
+            epics_base_rs::runtime::task::timeout(FACT_BUDGET, connected.recv())
+                .await
+                .is_ok_and(|v| v.is_some()),
+            "the connect handle stopped driving after the refused connect"
+        );
+        drop(handle);
     }
 }

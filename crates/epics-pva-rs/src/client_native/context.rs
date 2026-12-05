@@ -2644,11 +2644,11 @@ impl<'a> ConnectBuilder<'a> {
         let cancel_task = cancel.clone();
 
         // Resolution driver: start the search/connect immediately and
-        // re-drive after each disconnect, mirroring pvxs where a built
-        // channel lives in the search ring and reconnects automatically
-        // until the connector is removed. `ensure_active()` for a
-        // missing PV stays pending (no server reply) — that future is
-        // held under the cancel select, so dropping the handle stops it.
+        // re-drive after each disconnect or failed attempt until the handle
+        // is dropped or the channel can never connect again, as pvxs keeps a
+        // built channel in its search ring (or its forced server's reconnect
+        // timer) until it is closed. A failed attempt arms the channel's
+        // holdoff, which the next `ensure_active()` waits out.
         let ch_drive = ch.clone();
         let cancel_drive = cancel.clone();
         let exec_reactor = ch.reactor().clone();
@@ -2658,10 +2658,11 @@ impl<'a> ConnectBuilder<'a> {
                     biased;
                     _ = cancel_drive.cancelled() => break,
                     r = ch_drive.ensure_active() => {
-                        // Closed / fatal channel: stop driving. A pending
-                        // search (missing PV) never lands here.
                         if r.is_err() {
-                            break;
+                            if ch_drive.is_closed() {
+                                break;
+                            }
+                            continue;
                         }
                     }
                 }

@@ -19,7 +19,6 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -27,7 +26,7 @@ use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
-use epics_base_rs::runtime::task::{Period, Reactor};
+use epics_base_rs::runtime::task::Reactor;
 use epics_base_rs::server::access_security::AccessSecurityConfig;
 // `AccessLevel` is referenced only by the `#[cfg(test)]` `acl_level`
 // introspection helper, so the import is gated to match.
@@ -41,9 +40,7 @@ use epics_pva_rs::server_native::source::{
     SourceRead,
 };
 
-use super::channel_cache::{
-    CacheStatus, ChannelCache, DEFAULT_CLEANUP_INTERVAL, DEFAULT_MAX_ENTRIES,
-};
+use super::channel_cache::ChannelCache;
 use crate::acf_inp::{InpClient, PolicyPublisher};
 use crate::putlog::PutLog;
 use crate::pvlist::{PolicyHost, PvList, PvListMatch};
@@ -184,8 +181,7 @@ fn asg_asl(pvlist: Option<&PvList>, name: &[u8]) -> (String, u8) {
     (m.asg.unwrap_or_else(|| "DEFAULT".to_string()), asl)
 }
 
-/// identity key for the per-credential upstream `PvaClient`
-/// and `ChannelCache` pools.
+/// identity key for the per-credential upstream `PvaClient` pool.
 ///
 /// Every field that the gateway forwards into the asserted upstream
 /// identity must be part of this key. `upstream_client_for` builds the
@@ -193,9 +189,8 @@ fn asg_asl(pvlist: Option<&PvList>, name: &[u8]) -> (String, u8) {
 /// `authority` in the `AssertedIdentity`. Keying only on
 /// `(account, method)` let two downstream peers with the same account
 /// and method but different `host` / `authority` share the first
-/// peer's upstream client and cache — the upstream IOC would then see
-/// stale host / certificate-authority data for audit and ACF, and
-/// cached GET/MONITOR state could be reused under the wrong identity.
+/// peer's upstream client — the upstream IOC would then see stale host /
+/// certificate-authority data for audit and ACF.
 ///
 /// Invariant: a pool entry is reused for a `ChannelContext` only when
 /// every upstream-identity field matches. Adding a new identity field
@@ -246,17 +241,6 @@ impl<K: Eq + Hash + Clone, V> BoundedPool<K, V> {
         self.max
     }
 
-    /// Snapshot every live value (cloned). Used by the gateway's
-    /// all-layers cache administration so a control
-    /// flush/drop/diagnostic can reach the per-credential caches
-    /// without holding the pool lock across the async cache calls.
-    fn values(&self) -> Vec<V>
-    where
-        V: Clone,
-    {
-        self.map.values().map(|(v, _)| v.clone()).collect()
-    }
-
     /// Look up `key` and refresh its LRU timestamp on hit.
     fn get(&mut self, key: &K) -> Option<&V> {
         if let Some((v, t)) = self.map.get_mut(key) {
@@ -293,21 +277,6 @@ pub struct GatewayChannelSource {
     /// upstream channel to connect or deliver a first event. A SEARCH never
     /// waits (see [`ChannelCache::answer_search`]).
     pub connect_timeout: Duration,
-    /// Cache policy applied to every *per-credential* upstream cache
-    /// built lazily in `upstream_cache_for`. The shared
-    /// `cache` is constructed by the caller (`gateway.rs` /
-    /// `multi_gateway.rs`) with the configured policy; these fields
-    /// carry the SAME policy to credentialed caches so a site that
-    /// tunes `cleanup_interval` / `max_cache_entries` for resource
-    /// control gets one uniform policy across anonymous and
-    /// authenticated peers. pva2pva gives
-    /// each named client provider its own `ChannelCache` with the
-    /// configured bound (`p2pApp/server.h:9-16`), so `max_cache_entries`
-    /// is a per-cache cap here too — matching that one-cache-per-client
-    /// model rather than a single global ceiling.
-    pub cleanup_interval: Period,
-    /// Per-credential-cache entry ceiling — see [`Self::cleanup_interval`].
-    pub per_credential_max_entries: usize,
     /// Bridge subscriber-side mpsc capacity. Each downstream subscriber
     /// has its own bridge task that copies broadcast events into this
     /// mpsc; an overrun causes the next event to be dropped. Pick a
@@ -332,13 +301,15 @@ pub struct GatewayChannelSource {
     /// the count across the multiple `Arc<dyn ChannelSourceObj>`
     /// handles the runtime holds.
     subscriber_count: Arc<AtomicUsize>,
-    /// Per-`UpstreamIdentityKey` upstream PvaClient pool.
-    /// When the downstream peer authenticates as `(alice, ca)` from a
+    /// Per-`UpstreamIdentityKey` upstream PvaClient pool for PUTs and
+    /// RPCs. When the downstream peer authenticates as `(alice, ca)` from a
     /// given host/authority the gateway reuses (or builds) a client
     /// whose CONNECTION_VALIDATION to upstream advertises that same
     /// identity, so upstream ASG rules and audit logs see the *real*
-    /// client identity, not the gateway. Anonymous / empty-account
-    /// peers reuse the cache's shared client.
+    /// client identity on a write. Reads, introspection and monitors go
+    /// through the cache's shared client under the gateway's identity, as
+    /// p4p's do. Anonymous / empty-account peers write through the shared
+    /// client too.
     ///
     /// keyed by account, method, host, AND authority — see
     /// [`UpstreamIdentityKey`].
@@ -350,31 +321,6 @@ pub struct GatewayChannelSource {
     /// The ACF and pvlist this source enforces, shared with every source
     /// serving the same downstream ([`Self::share_policy`]).
     policy: Arc<SourcePolicy>,
-    /// per-`UpstreamIdentityKey` upstream ChannelCache pool.
-    /// When a credentialed downstream peer issues a GET/MONITOR, the
-    /// gateway routes through a cache backed by a per-credential
-    /// PvaClient — so the upstream IOC sees the real downstream
-    /// identity when evaluating its own ACF rules. Anonymous /
-    /// empty-account peers fall through to the shared `cache`.
-    /// Parallels `upstream_pool` which already provides per-credential
-    /// routing for PUT / RPC.
-    ///
-    /// keyed by account, method, host, AND authority — see
-    /// [`UpstreamIdentityKey`].
-    ///
-    /// bounded via `BoundedPool` (same cap as `upstream_pool`).
-    upstream_caches: Arc<Mutex<BoundedPool<UpstreamIdentityKey, Arc<ChannelCache>>>>,
-    /// Server-wide channel invalidator, wired once by
-    /// the native server through [`ChannelSource::set_channel_invalidator`].
-    /// Stored so it reaches not only the shared [`Self::cache`] but every
-    /// per-credential cache built lazily in `upstream_cache_for` —
-    /// each must publish onto the SAME server-wide invalidator so an operator
-    /// `<prefix>:drop` / `:flush` disconnects downstream channels regardless
-    /// of which cache held the entry. `Arc<OnceLock<…>>` so all `Clone`s of
-    /// the source share one slot, consistent with the other Arc-shared
-    /// fields. Unset until a server attaches (or never, for a source used
-    /// outside a `PvaServer`).
-    channel_invalidator: Arc<OnceLock<ChannelInvalidator>>,
 }
 
 /// The one place an upstream client-side failure becomes a downstream
@@ -404,8 +350,10 @@ fn upstream_op_error(e: epics_pva_rs::error::PvaError) -> OpError {
 /// its access engine, so one watcher and one gate version cover them all.
 struct SourcePolicy {
     /// Gateway-side ACF. When set, every downstream GET / PUT / MONITOR is
-    /// gated through it BEFORE the upstream forward; `None` is pass-through,
-    /// pvxs `pva2pva` parity for sites that delegate all ACL to upstream.
+    /// gated through it BEFORE the upstream forward. `None` gates nothing
+    /// here, and the upstream IOC's ACF sees each peer only on a PUT or
+    /// RPC: reads reach it under the gateway's identity, so it cannot
+    /// refuse one peer a read it grants the gateway.
     acf: AcfCell,
     /// The pvlist (p4p's per-server `pvlist`): which names each peer is
     /// answered for, the upstream name each forwards to, and the ASG/ASL
@@ -504,8 +452,6 @@ impl GatewayChannelSource {
         Self {
             cache,
             connect_timeout: Duration::from_secs(5),
-            cleanup_interval: DEFAULT_CLEANUP_INTERVAL,
-            per_credential_max_entries: DEFAULT_MAX_ENTRIES,
             subscriber_queue: 64,
             rpc_timeout: Duration::from_secs(30),
             max_subscribers: 100_000,
@@ -513,8 +459,6 @@ impl GatewayChannelSource {
             subscriber_count: Arc::new(AtomicUsize::new(0)),
             upstream_pool: Arc::new(Mutex::new(BoundedPool::new(256))),
             policy,
-            upstream_caches: Arc::new(Mutex::new(BoundedPool::new(256))),
-            channel_invalidator: Arc::new(OnceLock::new()),
         }
     }
 
@@ -570,9 +514,10 @@ impl GatewayChannelSource {
         })
     }
 
-    /// Install (or hot-swap) the gateway-side ACF policy. None
-    /// disables gateway-level enforcement and falls back to
-    /// pass-through (upstream IOC remains the sole authority).
+    /// Install (or hot-swap) the gateway-side ACF policy. `None` disables
+    /// gateway-level enforcement: PUTs and RPCs still reach the upstream
+    /// under the peer's own identity, but reads go under the gateway's, so
+    /// only the gateway ACF can refuse a peer a read (`SourcePolicy::acf`).
     /// The gate keeps the ACF it has until the new one's `INP*` inputs
     /// hold their first readings; see `SourcePolicy::store`.
     pub async fn set_acf(&self, cfg: Option<AccessSecurityConfig>) {
@@ -623,11 +568,12 @@ impl GatewayChannelSource {
         }
     }
 
-    /// Look up (or lazily build) the upstream client for the given
-    /// downstream credentials. Each unique (account, method)
-    /// pair gets its own connection so upstream ASG rules see the
-    /// real client identity. Empty/anonymous credentials fall through
-    /// to the cache's shared client (no new connection allocated).
+    /// Look up (or lazily build) the upstream client a PUT or RPC from
+    /// these downstream credentials goes through. Each identity gets its
+    /// own connection so the upstream ACF checks writes against the real
+    /// user; reads, GETs and monitors use the shared cache under the
+    /// gateway's own identity instead. Empty/anonymous credentials fall
+    /// through to the cache's shared client (no new connection allocated).
     ///
     /// the pvAccess CONNECTION_VALIDATION handshake carries
     /// only the `ca` / `anonymous` auth methods, and the `ca`
@@ -686,52 +632,6 @@ impl GatewayChannelSource {
         client
     }
 
-    /// look up (or lazily build) the upstream ChannelCache for
-    /// `ctx`. Credentialed peers get a per-(account, method) cache backed
-    /// by their own upstream PvaClient; anonymous peers reuse the shared
-    /// `cache`. Parallels `upstream_client_for` which does the same for
-    /// PUT/RPC.
-    fn upstream_cache_for(&self, ctx: &ChannelContext) -> Arc<ChannelCache> {
-        if ctx.creds.account.is_empty() || ctx.creds.method == "anonymous" {
-            return self.cache.clone();
-        }
-        let key = UpstreamIdentityKey::from_ctx(ctx);
-        // Fast path: already in pool.
-        if let Some(c) = self.upstream_caches.lock().get(&key) {
-            return c.clone();
-        }
-        // Build outside any lock — PvaClient::builder() is pure-Rust.
-        let client = self.upstream_client_for(ctx);
-        // Apply the SAME configured cache policy as the shared cache —
-        // not a hardcoded interval/ceiling. A site that lowers
-        // `max_cache_entries` or changes `cleanup_interval` for resource
-        // control now gets one uniform policy for anonymous AND
-        // credentialed peers. pva2pva bounds
-        // each named client's `ChannelCache` by the configured cap
-        // (`p2pApp/server.h:9-16`).
-        let new_cache = ChannelCache::with_max_entries(
-            self.cache.reactor().clone(),
-            client,
-            self.cleanup_interval,
-            self.per_credential_max_entries,
-        );
-        // Wire the server-wide channel-invalidation sender into the
-        // per-credential cache so its operator-driven `:drop`/`:flush`
-        // disconnects downstream channels too, publishing onto
-        // the same stream as the shared cache. Applied before publishing the
-        // cache below, so it is wired no matter which racing caller wins.
-        if let Some(tx) = self.channel_invalidator.get() {
-            new_cache.set_invalidator(tx.clone());
-        }
-        // Double-checked insert under lock: a racing caller may have won.
-        let mut pool = self.upstream_caches.lock();
-        if let Some(c) = pool.get(&key) {
-            return c.clone();
-        }
-        pool.insert(key, new_cache.clone());
-        new_cache
-    }
-
     /// The executor this source's subscribe-bridge tasks are spawned
     /// through. Taken from the cache the source was built over, so a
     /// source and every cache it administers share one executor.
@@ -744,24 +644,21 @@ impl GatewayChannelSource {
         &self.cache
     }
 
-    /// Update the upstream-identity pool cap on both `upstream_pool` and
-    /// `upstream_caches`. Takes effect immediately; clears both pools so
-    /// the next credential lookup builds fresh entries under the new cap.
+    /// Update the upstream-identity pool cap. Takes effect immediately;
+    /// clears the pool so the next credential lookup builds a fresh entry
+    /// under the new cap.
     /// All clones of this `GatewayChannelSource` share the same pools and
     /// will see the new cap.
     pub fn set_max_upstream_identities(&self, n: usize) {
         let n = n.max(1);
         *self.upstream_pool.lock() = BoundedPool::new(n);
-        *self.upstream_caches.lock() = BoundedPool::new(n);
     }
 
     /// current upstream-identity pool cap. Reads the live
     /// `upstream_pool` capacity directly, so this accessor can never
     /// desync from the cap actually enforced — unlike the removed
     /// `pub max_upstream_identities` field, which `set_max_upstream_identities`
-    /// did not update. `upstream_caches` is always rebuilt with the
-    /// same `n` by the setter, so the pool's cap is authoritative for
-    /// both. Default 256.
+    /// did not update. Default 256.
     pub fn max_upstream_identities(&self) -> usize {
         self.upstream_pool.lock().capacity()
     }
@@ -771,98 +668,13 @@ impl GatewayChannelSource {
         self.cache.entry_count().await
     }
 
-    /// flush the shared cache AND every per-credential
-    /// upstream cache, returning the total number of entries removed.
-    /// The control `<prefix>:flush` RPC routes through here so an
-    /// operator flush actually tears down credentialed upstream
-    /// monitors, not just the shared-identity ones. Caches are cloned
-    /// out from under the pool lock first so the async `flush()` calls
-    /// don't hold the (sync) `parking_lot::Mutex`.
-    pub async fn flush_all_caches(&self) -> usize {
-        let mut removed = self.cache.flush().await;
-        let per_cred = self.upstream_caches.lock().values();
-        for c in per_cred {
-            removed += c.flush().await;
-        }
-        removed
-    }
-
-    /// drop one entry by name from the shared cache AND
-    /// every per-credential upstream cache. Returns true if any layer
-    /// held the entry. The control `<prefix>:drop` RPC routes through
-    /// here so a credentialed upstream monitor for the named PV is also
-    /// torn down.
-    pub async fn drop_entry_all_caches(&self, name: &str) -> bool {
-        let mut dropped = self.cache.drop_entry(name).await;
-        let per_cred = self.upstream_caches.lock().values();
-        for c in per_cred {
-            dropped |= c.drop_entry(name).await;
-        }
-        dropped
-    }
-
-    /// total cached entries across the shared cache AND
-    /// every per-credential upstream cache. The control `cacheSize` /
-    /// `upstreamCount` diagnostics route through here so the operator
-    /// does not see zero while credentialed upstream monitors remain
-    /// alive.
-    pub async fn total_cached_entry_count(&self) -> usize {
-        let mut total = self.cache.entry_count().await;
-        let per_cred = self.upstream_caches.lock().values();
-        for c in per_cred {
-            total += c.entry_count().await;
-        }
-        total
-    }
-
     /// Diagnostic: live subscribe-bridge tasks.
     pub fn live_subscribers(&self) -> usize {
         self.subscriber_count.load(Ordering::Relaxed)
     }
 
-    /// number of distinct upstream cache layers this source
-    /// owns: the one shared (anonymous-identity) cache plus one per live
-    /// credential. pva2pva reports the live client/cache count separately
-    /// from the channel count (`p2pApp/server.cpp:158-175`), so the
-    /// control surface can tell "many channels on one upstream" apart from
-    /// "many credentialed upstreams" — the old single `cacheSize` counter
-    /// conflated the two.
-    pub fn upstream_cache_count(&self) -> usize {
-        1 + self.upstream_caches.lock().values().len()
-    }
-
-    /// Per-cache status snapshots across the shared cache AND every
-    /// per-credential upstream cache, for the control `<prefix>:report`
-    /// PV. `per_cache_row_limit` caps the entry rows EACH cache
-    /// contributes so a large multi-tenant gateway cannot produce an
-    /// unbounded report. Mirrors pva2pva's per-client status emission
-    /// (`p2pApp/server.cpp:158-230`), which walks every configured client
-    /// and lists its cached channels rather than collapsing to a single
-    /// global count.
-    pub async fn cache_status(&self, per_cache_row_limit: usize) -> Vec<CacheStatus> {
-        // Clone the per-credential caches out from under the (sync) pool
-        // lock before the async `entry_status` calls, same discipline as
-        // `flush_all_caches` / `total_cached_entry_count`.
-        let per_cred = self.upstream_caches.lock().values();
-        let mut out = Vec::with_capacity(1 + per_cred.len());
-        out.push(self.cache.entry_status(per_cache_row_limit).await);
-        for c in per_cred {
-            out.push(c.entry_status(per_cache_row_limit).await);
-        }
-        out
-    }
-
-    /// Test accessor: returns the upstream cache that would be
-    /// selected for `ctx`. Exposed so tests can verify per-credential
-    /// cache separation without a live upstream IOC.
-    #[cfg(test)]
-    fn upstream_cache_for_test(&self, ctx: &ChannelContext) -> Arc<ChannelCache> {
-        self.upstream_cache_for(ctx)
-    }
-
-    /// Internal raw-subscribe helper. Routes `subscribe_raw` and
-    /// `subscribe_raw_checked` through a caller-supplied cache so
-    /// credentialed peers get per-credential upstream entries.
+    /// Internal raw-subscribe helper behind `subscribe_raw` and the
+    /// `_checked` / `_seeded` raw monitors.
     async fn subscribe_raw_inner(
         &self,
         cache: Arc<ChannelCache>,
@@ -1160,25 +972,12 @@ impl ChannelSource for GatewayChannelSource {
     }
 
     fn set_channel_invalidator(&self, invalidator: ChannelInvalidator) {
-        // Keep the server-wide invalidator so every per-credential cache
-        // built later in `upstream_cache_for` publishes onto the same
-        // invalidator, and wire it into the shared cache plus any
-        // per-credential caches that already exist right now. An operator
-        // `<prefix>:drop` / `:flush` then disconnects the live downstream
-        // channels (server-initiated DESTROY_CHANNEL) instead of merely
-        // ending their monitors — the downstream effect of pva2pva dropping a
-        // `ChannelCacheEntry` (`channel->destroy()` fanout,
-        // p2pApp/server.cpp:135).
-        if self.channel_invalidator.set(invalidator.clone()).is_err() {
-            // Already wired (a second attach, e.g. the same source bound to
-            // two servers). The caches hold idempotent `OnceLock`s of their
-            // own; nothing to re-apply.
-            return;
-        }
-        self.cache.set_invalidator(invalidator.clone());
-        for c in self.upstream_caches.lock().values() {
-            c.set_invalidator(invalidator.clone());
-        }
+        // An operator `<prefix>:drop` / `:flush` then disconnects the live
+        // downstream channels (server-initiated DESTROY_CHANNEL) instead of
+        // merely ending their monitors — the downstream effect of pva2pva
+        // dropping a `ChannelCacheEntry` (`channel->destroy()` fanout,
+        // p2pApp/server.cpp:135). The cache keeps the first one it is given.
+        self.cache.set_invalidator(invalidator);
     }
 
     fn list_pvs(&self) -> Vec<epics_base_rs::types::RecordName> {
@@ -1197,7 +996,8 @@ impl ChannelSource for GatewayChannelSource {
         // The operator cache dump is still available, but through a separate
         // diagnostic surface that does not claim to be `channelList`: the
         // `<prefix>:report` control RPC (`ControlSource::build_report` →
-        // `cache_status`), with per-channel connected/subscriber detail.
+        // `ChannelCache::entry_status`), with per-channel connected/subscriber
+        // detail.
         Vec::new()
     }
 
@@ -1252,27 +1052,16 @@ impl ChannelSource for GatewayChannelSource {
         .ok()
     }
 
-    /// a credentialed downstream CREATE_CHANNEL resolves existence by
-    /// CONNECTING through THAT peer's per-credential upstream client, not
-    /// by waiting on a monitor event, so channel setup never opens upstream
-    /// monitor state under the shared identity and a connectable-but-not-
-    /// monitorable PV still resolves (see `has_pv` for the pva2pva
-    /// `p2pApp/server.cpp:35-57` / `chancache.cpp:166-199` rationale).
-    /// Anonymous peers fall back to the shared client
-    /// (`upstream_client_for` returns
-    /// `self.cache.client()`). The credential-free `has_pv` is kept for the
-    /// connectionless UDP SEARCH path, which carries no identity.
-    ///
-    /// Admission routes through THAT peer's per-credential cache
-    /// (`upstream_cache_for`, backed by `upstream_client_for`), so the
-    /// connection-only channel counts in that cache's `cacheSize` and is
-    /// reachable by the all-layers `:drop`/`:flush` — the same accounting
-    /// `has_pv` gets on the shared cache.
+    /// A downstream CREATE_CHANNEL, credentialed or not, resolves existence
+    /// on the shared cache's held upstream channel under the gateway's own
+    /// identity, as `has_pv` does (see there for the pva2pva
+    /// `p2pApp/server.cpp:35-57` / `chancache.cpp:166-199` rationale); only
+    /// the pvlist's `DENY FROM` makes the peer matter here.
     async fn has_pv_checked(&self, name: &[u8], ctx: ChannelContext) -> bool {
         let Some(name) = self.admitted(name, Some(ctx.peer)).await else {
             return false;
         };
-        self.upstream_cache_for(&ctx)
+        self.cache
             .admit_connection(&name, self.connect_timeout)
             .await
             .is_ok()
@@ -1298,12 +1087,9 @@ impl ChannelSource for GatewayChannelSource {
         checked.allows_read().then_some(checked)
     }
 
-    /// descriptor discovery for a credentialed downstream peer
-    /// (CREATE_CHANNEL GET-INIT / GET_FIELD) forwards a one-shot upstream
-    /// GET_FIELD through that peer's per-credential client — the same
-    /// identity routing `get_value_checked` uses — so the upstream audit
-    /// identity matches the operation that follows, and discovery no longer
-    /// waits on a monitor event (see `get_introspection`).
+    /// Descriptor discovery (CREATE_CHANNEL GET-INIT / GET_FIELD) forwards
+    /// a one-shot upstream GET_FIELD through the shared client, as
+    /// `get_introspection` does.
     async fn get_introspection_checked(
         &self,
         name: &[u8],
@@ -1312,7 +1098,7 @@ impl ChannelSource for GatewayChannelSource {
         let name = self.upstream_of(name, Some(ctx.peer))?;
         epics_base_rs::runtime::task::timeout(
             self.connect_timeout,
-            self.upstream_client_for(&ctx).pvinfo(&name),
+            self.cache.client().pvinfo(&name),
         )
         .await
         .ok()?
@@ -1409,7 +1195,7 @@ impl ChannelSource for GatewayChannelSource {
         // preflight warmed the wrong pool and leaked a shared-identity
         // monitor as a side effect of a credentialed write. Let the
         // per-credential client resolve existence and surface the
-        // upstream error itself, exactly as GET/MONITOR do.
+        // upstream error itself.
         let client = self.upstream_client_for(&ctx);
         tracing::debug!(
             pv = %name,
@@ -1580,8 +1366,7 @@ impl ChannelSource for GatewayChannelSource {
             .map(|(_initial, updates)| monitor_updates_to_values(self.reactor(), updates))
     }
 
-    /// route GET through the per-credential upstream client so the
-    /// upstream IOC sees the real downstream identity. Pre-fix this
+    /// Forward GET through the shared upstream client. Pre-fix this
     /// served `entry.snapshot()` from the monitor cache, which returned
     /// stale cached state instead of forwarding a real upstream ChannelGet
     /// (see `get_value` for the pva2pva `p2pApp/channel.cpp:109-115`
@@ -1607,7 +1392,7 @@ impl ChannelSource for GatewayChannelSource {
         if !checked.allows_read() {
             return None;
         }
-        let client = self.upstream_client_for(&ctx);
+        let client = self.cache.client();
         let read = match ctx.pv_request.as_ref() {
             Some(req) => {
                 client
@@ -1628,11 +1413,8 @@ impl ChannelSource for GatewayChannelSource {
         if !checked.allows_read() {
             return None;
         }
-        // Forward a real upstream ChannelGet through the per-credential
-        // client so the upstream IOC sees the real downstream identity and
-        // owns GET freshness — the same identity-preserving routing
-        // `put_value_checked` / `rpc_checked` already use.
-        // pva2pva `p2pApp/channel.cpp:109-115` forwards createChannelGet
+        // Forward a real upstream ChannelGet so the upstream IOC owns GET
+        // freshness. pva2pva `p2pApp/channel.cpp:109-115` forwards createChannelGet
         // rather than replaying the monitor cache; the snapshot path
         // returned stale cache state and never ran the upstream GET-side
         // handler.
@@ -1644,7 +1426,7 @@ impl ChannelSource for GatewayChannelSource {
         // pvRequest to the upstream `createChannelGet`
         // (epics-base/modules/pva2pva/p2pApp/channel.cpp:109-115). Falls back
         // to the default request when the downstream sent none.
-        let client = self.upstream_client_for(&ctx);
+        let client = self.cache.client();
         match ctx.pv_request.as_ref() {
             Some(req) => client
                 .pvget_pv_field_with_request_value(&name, req)
@@ -1655,7 +1437,6 @@ impl ChannelSource for GatewayChannelSource {
         }
     }
 
-    /// route MONITOR through per-credential upstream cache.
     async fn subscribe_checked(
         &self,
         checked: AccessChecked,
@@ -1665,16 +1446,11 @@ impl ChannelSource for GatewayChannelSource {
         if !checked.allows_read() {
             return None;
         }
-        self.subscribe_inner(
-            self.upstream_cache_for(&ctx),
-            &name,
-            ctx.pv_request.as_ref(),
-        )
-        .await
-        .map(|(_initial, updates)| monitor_updates_to_values(self.reactor(), updates))
+        self.subscribe_inner(self.cache.clone(), &name, ctx.pv_request.as_ref())
+            .await
+            .map(|(_initial, updates)| monitor_updates_to_values(self.reactor(), updates))
     }
 
-    /// route raw MONITOR through per-credential upstream cache.
     async fn subscribe_raw_checked(
         &self,
         checked: AccessChecked,
@@ -1684,13 +1460,9 @@ impl ChannelSource for GatewayChannelSource {
         if !checked.allows_read() {
             return None;
         }
-        self.subscribe_raw_inner(
-            self.upstream_cache_for(&ctx),
-            &name,
-            ctx.pv_request.as_ref(),
-        )
-        .await
-        .map(|(_initial, updates)| MonitorStream::Channel(updates))
+        self.subscribe_raw_inner(self.cache.clone(), &name, ctx.pv_request.as_ref())
+            .await
+            .map(|(_initial, updates)| MonitorStream::Channel(updates))
     }
 
     /// decoded MONITOR with the downstream's event-affecting
@@ -1767,11 +1539,7 @@ impl ChannelSource for GatewayChannelSource {
             return None;
         }
         let (initial, updates) = self
-            .subscribe_inner(
-                self.upstream_cache_for(&ctx),
-                &name,
-                ctx.pv_request.as_ref(),
-            )
+            .subscribe_inner(self.cache.clone(), &name, ctx.pv_request.as_ref())
             .await?;
         // `subscribe_inner` already yields a `MonitorUpdate` stream that
         // carries the `type_changed` boundary; forward it as the
@@ -1814,11 +1582,7 @@ impl ChannelSource for GatewayChannelSource {
             return None;
         }
         let (initial, updates) = self
-            .subscribe_raw_inner(
-                self.upstream_cache_for(&ctx),
-                &name,
-                ctx.pv_request.as_ref(),
-            )
+            .subscribe_raw_inner(self.cache.clone(), &name, ctx.pv_request.as_ref())
             .await?;
         Some(epics_pva_rs::server_native::source::SubscriptionSeed {
             // Same contract as `subscribe_seeded`: the seed is whole-structure
@@ -1862,6 +1626,7 @@ impl ChannelSource for GatewayChannelSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use epics_base_rs::runtime::task::Period;
     use epics_base_rs::server::access_security::parse_acf;
     use epics_pva_rs::server_native::source::OpErrorKind;
 
@@ -1921,68 +1686,22 @@ mod tests {
             .await
     }
 
-    /// operator cache administration must span the shared
-    /// cache AND every per-credential upstream cache, not just the
-    /// shared one. An entry living only in a credentialed cache must be
-    /// counted, droppable, and flushable through the gateway-level
-    /// all-layers API the control RPCs route through.
+    /// `set_channel_invalidator` wires the server-wide invalidator into the
+    /// cache, so an operator `<prefix>:drop` publishes the dropped name —
+    /// the downstream effect being a server-initiated DESTROY_CHANNEL of the
+    /// live channel, not just a silently-ended monitor.
     #[tokio::test]
-    async fn control_admin_spans_per_credential_caches() {
-        let src = make_source();
-        // One entry in the shared cache (anonymous identity).
-        src.cache.insert_test_entry("SHARED:PV").await;
-        // One entry in a per-credential cache (alice/ca) — built via the
-        // same selector the credentialed GET/MONITOR path uses.
-        let ctx = make_ctx("h", "alice", "ca");
-        let cred_cache = src.upstream_cache_for_test(&ctx);
-        cred_cache.insert_test_entry("CRED:PV").await;
-
-        // Count aggregates both layers (shared-only would report 1).
-        assert_eq!(src.total_cached_entry_count().await, 2);
-        // Drop reaches the per-credential entry (shared-only drop_entry
-        // would return false and leave the credentialed monitor alive).
-        assert!(src.drop_entry_all_caches("CRED:PV").await);
-        assert_eq!(src.total_cached_entry_count().await, 1);
-        // Flush clears the remaining shared entry too.
-        assert_eq!(src.flush_all_caches().await, 1);
-        assert_eq!(src.total_cached_entry_count().await, 0);
-    }
-
-    /// `set_channel_invalidator` wires the server-wide invalidator
-    /// into the shared cache AND every per-credential cache built afterward,
-    /// so an operator `<prefix>:drop` routed through the gateway publishes
-    /// the dropped name — the downstream effect being a server-initiated
-    /// DESTROY_CHANNEL of the live channel, not just a silently-ended
-    /// monitor. Asserts both cache layers publish onto the one invalidator.
-    #[tokio::test]
-    async fn set_channel_invalidator_wires_shared_and_per_credential_caches() {
+    async fn set_channel_invalidator_wires_the_cache() {
         let src = make_source();
         let inv = ChannelInvalidator::new();
         let mut rx = inv.subscribe();
         src.set_channel_invalidator(inv.clone());
 
-        // Shared (anonymous) cache publishes on a drop routed through the
-        // gateway-level all-caches API the control RPC uses. Each drop
-        // publishes one batch carrying the removed name(s).
         src.cache.insert_test_entry("SHARED:PV").await;
-        assert!(src.drop_entry_all_caches("SHARED:PV").await);
+        assert!(src.cache.drop_entry("SHARED:PV").await);
         assert_eq!(
-            rx.try_recv().expect("shared-cache drop published").to_vec(),
+            rx.try_recv().expect("drop published").to_vec(),
             vec!["SHARED:PV".to_string()]
-        );
-
-        // A per-credential cache built AFTER wiring inherits the SAME
-        // invalidator (upstream_cache_for applies the stored handle to fresh
-        // caches), so a credentialed drop publishes onto the same invalidator.
-        let ctx = make_ctx("h", "alice", "ca");
-        let cred_cache = src.upstream_cache_for_test(&ctx);
-        cred_cache.insert_test_entry("CRED:PV").await;
-        assert!(src.drop_entry_all_caches("CRED:PV").await);
-        assert_eq!(
-            rx.try_recv()
-                .expect("per-credential-cache drop published")
-                .to_vec(),
-            vec!["CRED:PV".to_string()]
         );
     }
 
@@ -2543,7 +2262,7 @@ ASG(LOCKED) {
             .await
             .unwrap_err();
         assert_eq!(err.kind, OpErrorKind::Denied);
-        assert_eq!(src.total_cached_entry_count().await, 0);
+        assert_eq!(src.cache.entry_count().await, 0);
     }
 
     /// `DENY FROM` refuses only the named host: the refused peer is not
@@ -2823,60 +2542,13 @@ ASG(DEFAULT) {
         );
     }
 
-    /// GET/MONITOR must route through per-credential upstream
-    /// caches so the upstream IOC's ACF sees the real downstream
-    /// identity. Pre-fix the default trait impls for `get_value_checked`,
-    /// `subscribe_checked`, and `subscribe_raw_checked` called the
-    /// ctx-less `get_value`/`subscribe`/`subscribe_raw` which all used
-    /// the single shared cache regardless of credentials.
-    ///
-    /// Upstream parity: pvxs p2pApp gateway source files (gw.cpp,
-    /// gwserver.cpp, gwprov.cpp) are not present in this pvxs checkout,
-    /// but the wire-compatible expectation is stated in the spec:
-    /// "the chosen trust boundary must be explicit" — the gateway must
-    /// not silently conflate per-client upstream authorization into a
-    /// single shared-client authorization.
-    #[tokio::test]
-    async fn br_r21_gateway_monitor_credential_scoping() {
-        let src = make_source();
-
-        let alice = make_ctx("host1", "alice", "x509");
-        let bob = make_ctx("host2", "bob", "ca");
-
-        // Two different credentials must route to SEPARATE upstream caches.
-        // Each cache is backed by its own PvaClient, so the upstream IOC
-        // sees the real downstream identity when applying ACF rules.
-        let cache_alice = src.upstream_cache_for_test(&alice);
-        let cache_bob = src.upstream_cache_for_test(&bob);
-        assert!(
-            !Arc::ptr_eq(&cache_alice, &cache_bob),
-            "alice (x509) and bob (ca) must use distinct upstream caches \
-             for per-credential upstream routing"
-        );
-
-        // Same credential must pool-share — no redundant upstream connections.
-        let cache_alice2 = src.upstream_cache_for_test(&alice);
-        assert!(
-            Arc::ptr_eq(&cache_alice, &cache_alice2),
-            "second call for same credential must reuse the existing upstream cache"
-        );
-
-        // Anonymous / empty credentials fall through to the shared gateway cache.
-        let anon = make_ctx("host3", "", "anonymous");
-        let cache_anon = src.upstream_cache_for_test(&anon);
-        assert!(
-            Arc::ptr_eq(&cache_anon, src.cache()),
-            "anonymous/empty credentials must reuse the shared upstream gateway cache"
-        );
-    }
-
-    /// Regression: the upstream-identity pools must be keyed
+    /// Regression: the upstream-identity pool must be keyed
     /// by host and authority too, not only `(account, method)`.
     /// Pre-fix two downstream peers with the same account+method but
     /// different host (or x509 certificate authority) collided on the
     /// `(account, method)` key and shared the first peer's upstream
-    /// PvaClient and ChannelCache — so the upstream IOC saw stale
-    /// host / asserted-authority data for audit and ACF.
+    /// PvaClient — so the upstream IOC saw stale host / asserted-authority
+    /// data for audit and ACF.
     #[tokio::test]
     async fn mr_r16_identity_pools_keyed_by_host_and_authority() {
         // Build a ChannelContext with an explicit authority — the
@@ -2900,13 +2572,6 @@ ASG(DEFAULT) {
             "same account/method from different hosts must get distinct \
              upstream clients"
         );
-        let cache_h1 = src.upstream_cache_for_test(&alice_h1);
-        let cache_h2 = src.upstream_cache_for_test(&alice_h2);
-        assert!(
-            !Arc::ptr_eq(&cache_h1, &cache_h2),
-            "same account/method from different hosts must get distinct \
-             upstream caches"
-        );
 
         // Same account + method + host, different x509 authority.
         let alice_ca_a = ctx_with("host-x", "alice", "x509", "Authority-A");
@@ -2919,13 +2584,6 @@ ASG(DEFAULT) {
             "same account/method/host with different certificate \
              authorities must get distinct upstream clients"
         );
-        let cache_a = src.upstream_cache_for_test(&alice_ca_a);
-        let cache_b = src.upstream_cache_for_test(&alice_ca_b);
-        assert!(
-            !Arc::ptr_eq(&cache_a, &cache_b),
-            "same account/method/host with different certificate \
-             authorities must get distinct upstream caches"
-        );
 
         // Fully identical identity must still pool-share.
         let client_h1_again = src.upstream_client_for(&alice_h1);
@@ -2934,25 +2592,20 @@ ASG(DEFAULT) {
             "an identical identity (account, method, host, authority) \
              must reuse the pooled upstream client"
         );
-        let cache_h1_again = src.upstream_cache_for_test(&alice_h1);
-        assert!(
-            Arc::ptr_eq(&cache_h1, &cache_h1_again),
-            "an identical identity must reuse the pooled upstream cache"
-        );
     }
 
-    /// the upstream identity pools must be bounded. Pre-fix
-    /// `upstream_pool` and `upstream_caches` were plain `HashMap`s;
-    /// a downstream client that varied `(account, method)` on every
-    /// connection could grow them without limit. Post-fix both pools
-    /// cap at `max_upstream_identities` and evict the LRU entry.
+    /// the upstream identity pool must be bounded. Pre-fix
+    /// `upstream_pool` was a plain `HashMap`; a downstream client that
+    /// varied `(account, method)` on every connection could grow it
+    /// without limit. Post-fix the pool caps at `max_upstream_identities`
+    /// and evicts the LRU entry.
     ///
     /// This test fails on main (pool.len() == 3 after 3 distinct
     /// identities with cap=2) and passes after fix (pool.len() == 2).
     #[tokio::test]
     async fn br_r7_gateway_credential_pool_bounded() {
         let src = make_source();
-        // Cap both pools at 2 so the third identity triggers eviction.
+        // Cap the pool at 2 so the third identity triggers eviction.
         src.set_max_upstream_identities(2);
 
         let alice = make_ctx("h1", "alice", "ca");
@@ -2997,22 +2650,10 @@ ASG(DEFAULT) {
                 "charlie (newest) must be retained"
             );
         }
-
-        // Same cap applies to upstream_caches.
-        src.upstream_cache_for_test(&alice);
-        src.upstream_cache_for_test(&bob);
-        assert_eq!(src.upstream_caches.lock().map.len(), 2);
-        src.upstream_cache_for_test(&alice); // refresh alice
-        src.upstream_cache_for_test(&charlie);
-        let cache_len = src.upstream_caches.lock().map.len();
-        assert_eq!(
-            cache_len, 2,
-            "upstream_caches must not exceed cap=2; got {cache_len}"
-        );
     }
 
     /// Regression: the reported upstream-identity cap must
-    /// always reflect the cap actually enforced by the pools.
+    /// always reflect the cap actually enforced by the pool.
     /// Pre-fix `max_upstream_identities` was a `pub` field that
     /// `set_max_upstream_identities` never updated, so the reported
     /// value desynced from the real `BoundedPool` capacity. Post-fix
@@ -3041,11 +2682,6 @@ ASG(DEFAULT) {
             src.max_upstream_identities(),
             src.upstream_pool.lock().capacity(),
             "reported cap must equal upstream_pool capacity"
-        );
-        assert_eq!(
-            src.max_upstream_identities(),
-            src.upstream_caches.lock().capacity(),
-            "reported cap must equal upstream_caches capacity"
         );
 
         // The setter floors at 1; the accessor must reflect that too.

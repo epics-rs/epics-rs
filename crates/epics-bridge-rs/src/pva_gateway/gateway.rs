@@ -311,10 +311,6 @@ impl PvaGateway {
         let mut source = config.policy.source(cache.clone(), Some(inputs));
         source.connect_timeout = config.connect_timeout;
         source.max_subscribers = config.max_subscribers;
-        // Carry the configured cache policy to per-credential caches too,
-        // not just the shared cache built above.
-        source.cleanup_interval = config.cleanup_interval;
-        source.per_credential_max_entries = config.max_cache_entries;
         source.putlog = config.putlog;
 
         // Build the middleware chain over a clone of the proxy source.

@@ -686,6 +686,87 @@ async fn critical1_read_only_gateway_rejects_put() {
     }
 }
 
+/// The upstream accounts that currently hold a validated connection.
+fn upstream_accounts(us: &PvaServer) -> Vec<(String, String, u64, u64)> {
+    us.report()
+        .peers
+        .into_iter()
+        .filter_map(|(_, p)| {
+            let (account, method) = p.credentials?;
+            Some((account.to_string(), method, p.channels_created, p.ops_init))
+        })
+        .collect()
+}
+
+/// A credentialed peer's CREATE and MONITOR ride the gateway's shared upstream
+/// connection under the gateway's own identity; only its PUT goes upstream
+/// under its own account, so the IOC checks the write against the real user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reads_use_the_gateway_identity_and_puts_the_peer_account() {
+    let (us, us_addr, _us_pv) = spawn_writable_upstream("GW:ID:PV", 1.0);
+    let upstream = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .user("gateway")
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let gw = PvaGateway::start(&test_reactor(), gateway_cfg(upstream)).expect("gateway start");
+    let alice = PvaClient::builder()
+        .server_addr(SocketAddr::from(([127, 0, 0, 1], gw.report().tcp_port)))
+        .user("alice")
+        .timeout(FACT_BUDGET)
+        .build();
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<f64>(16);
+    let monitor = alice.clone();
+    let h = tokio::spawn(async move {
+        let _ = monitor
+            .pvmonitor("GW:ID:PV", move |value| {
+                if let Some(d) = scalar_double(value) {
+                    let _ = tx.try_send(d);
+                }
+            })
+            .await;
+    });
+    assert_eq!(
+        recv_within(&mut rx, FACT_BUDGET)
+            .await
+            .expect("alice's monitor seed"),
+        1.0
+    );
+    let accounts = upstream_accounts(&us);
+    assert!(
+        accounts.iter().all(|(account, ..)| account == "gateway"),
+        "alice's create and monitor must open no upstream connection of her own: {accounts:?}"
+    );
+
+    alice.pvput("GW:ID:PV", "5").await.expect("alice's PUT");
+    fact_budget::barrier::until_async(
+        "alice's monitor never saw her PUT",
+        |_| false,
+        |v: &f64| *v == 5.0,
+        async |remaining| {
+            tokio::time::timeout(remaining, rx.recv())
+                .await
+                .ok()
+                .flatten()
+        },
+    )
+    .await;
+    let accounts = upstream_accounts(&us);
+    assert!(
+        accounts
+            .iter()
+            .any(|(account, method, created, ops)| account == "alice"
+                && method == "ca"
+                && *created >= 1
+                && *ops >= 1),
+        "alice's PUT must reach the upstream under her own account: {accounts:?}"
+    );
+    h.abort();
+}
+
 /// Regression: an ACL deny list installed on the gateway
 /// config must short-circuit a denied PV name before it reaches the
 /// upstream — `has_pv` / GET return "not found" at the `AclLayer`.
@@ -2068,11 +2149,12 @@ async fn a_pvlist_deny_refuses_the_name_and_allow_forwards_it() {
         .await
         .expect_err("a DENYed name must not be served");
     let cached: Vec<String> = gw
-        .source()
-        .cache_status(64)
+        .cache()
+        .entry_status(64)
         .await
+        .entries
         .into_iter()
-        .flat_map(|c| c.entries.into_iter().map(|e| e.pv_name))
+        .map(|e| e.pv_name)
         .collect();
     assert!(
         !cached.iter().any(|n| n.starts_with("US:SECRET")),
@@ -2119,11 +2201,12 @@ async fn a_pvlist_alias_routes_to_the_upstream_name() {
         12.25
     );
     let cached: Vec<String> = gw
-        .source()
-        .cache_status(64)
+        .cache()
+        .entry_status(64)
         .await
+        .entries
         .into_iter()
-        .flat_map(|c| c.entries.into_iter().map(|e| e.pv_name))
+        .map(|e| e.pv_name)
         .collect();
     assert!(cached.iter().any(|n| n == "US:REAL"), "{cached:?}");
     assert!(!cached.iter().any(|n| n == "GW:REAL"), "{cached:?}");

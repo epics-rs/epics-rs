@@ -2708,7 +2708,7 @@ mod tests {
 
             cache.insert_test_entry("GW:LAYERED:PV").await;
             assert!(
-                gw.drop_entry_all_caches("GW:LAYERED:PV").await,
+                gw.cache().drop_entry("GW:LAYERED:PV").await,
                 "the entry must be dropped (read_only={read_only})"
             );
             assert_eq!(

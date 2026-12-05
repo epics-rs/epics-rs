@@ -16,7 +16,7 @@
 //! | PV | Type | Description |
 //! |----|------|-------------|
 //! | `<prefix>:cacheSize` | Long | Live count of cached upstream entries |
-//! | `<prefix>:upstreamCount` | Long | Count of upstream cache layers (shared + per-credential), distinct from channel count |
+//! | `<prefix>:upstreamCount` | Long | Count of upstream caches (one per upstream tenant), distinct from channel count |
 //! | `<prefix>:liveSubscribers` | Long | Current bridge-task count (downstream sub bridges) |
 //! | `<prefix>:report` | String | Multi-line diagnostic snapshot |
 //!
@@ -257,7 +257,7 @@ impl ControlSource {
             self.gateway_sources.len()
         );
         for (ti, src) in self.gateway_sources.iter().enumerate() {
-            let caches = src.cache_status(Self::REPORT_ROWS_PER_CACHE).await;
+            let caches = [src.cache().entry_status(Self::REPORT_ROWS_PER_CACHE).await];
             out.push_str(&format!("tenant[{ti}] caches={}\n", caches.len()));
             for (ci, cache) in caches.iter().enumerate() {
                 out.push_str(&format!(
@@ -365,12 +365,11 @@ impl ControlSource {
     ) -> Result<(FieldDesc, PvField), String> {
         let names = self.control_pv_names();
         if *name == names[0] {
-            // <prefix>:flush — drop every cached upstream entry across
-            // the shared cache AND all per-credential caches, for EVERY
+            // <prefix>:flush — drop every cached upstream entry, for EVERY
             // upstream tenant of this downstream (not just the first).
             let mut removed = 0i64;
             for src in &self.gateway_sources {
-                removed += src.flush_all_caches().await as i64;
+                removed += src.cache().flush().await as i64;
             }
             tracing::info!(
                 gateway_control = %name,
@@ -389,12 +388,11 @@ impl ControlSource {
             if target.is_empty() {
                 return Err("drop RPC 'pv' argument must not be empty".to_string());
             }
-            // Drop from the shared cache AND every per-credential cache,
-            // for EVERY upstream tenant — a PV proxied through a
+            // Drop for EVERY upstream tenant — a PV proxied through a
             // non-first upstream must still be reachable by `drop`.
             let mut dropped = false;
             for src in &self.gateway_sources {
-                dropped |= src.drop_entry_all_caches(&target).await;
+                dropped |= src.cache().drop_entry(&target).await;
             }
             tracing::info!(
                 gateway_control = %name,
@@ -494,28 +492,22 @@ impl ChannelSource for ControlSource {
         // Live snapshot: pulled at every GET. Cheap — no upstream
         // round-trip, just a HashMap len() under a tokio::Mutex plus
         // an atomic load for the bridge-task count.
-        // Aggregate across EVERY upstream tenant, and within each across
-        // the shared cache AND every per-credential cache, so the
-        // operator does not see zero while a non-first tenant's
-        // credentialed upstream monitors remain alive.
+        // Aggregate across EVERY upstream tenant, so the operator does not
+        // see zero while a non-first tenant's upstream monitors remain alive.
         let mut cache_size = 0i64;
-        let mut upstream_count = 0i64;
         let mut live_subs = 0i64;
         for src in &self.gateway_sources {
-            cache_size += src.total_cached_entry_count().await as i64;
-            upstream_count += src.upstream_cache_count() as i64;
+            cache_size += src.cache().entry_count().await as i64;
             live_subs += src.live_subscribers() as i64;
         }
+        let upstream_count = self.gateway_sources.len() as i64;
 
         if name.ends_with(b":cacheSize") {
             Some(Self::nt_scalar_long(cache_size))
         } else if name.ends_with(b":upstreamCount") {
-            // Distinct from cacheSize: the count of upstream cache layers
-            // (shared + per-credential, summed over tenants), NOT the
-            // channel count. pva2pva reports these separately
-            // (`p2pApp/server.cpp:158-175`); the old alias collapsed them
-            // so an operator could not tell "many channels, one upstream"
-            // from "many credentialed upstreams".
+            // Distinct from cacheSize: the count of upstream caches (one per
+            // tenant), NOT the channel count. pva2pva reports these
+            // separately (`p2pApp/server.cpp:158-175`).
             Some(Self::nt_scalar_long(upstream_count))
         } else if name.ends_with(b":liveSubscribers") {
             Some(Self::nt_scalar_long(live_subs))
@@ -868,9 +860,8 @@ mod tests {
     async fn status_report_distinguishes_upstream_count_and_lists_channels() {
         let s0 = make_source();
         let s1 = make_source();
-        // Tenant 0 holds two channels; tenant 1 holds one. Both ride only
-        // their shared cache (no per-credential layer), so there are two
-        // upstream cache layers total but three cached channels.
+        // Tenant 0 holds two channels; tenant 1 holds one: two upstream
+        // caches, three cached channels.
         s0.cache().insert_test_entry("A:PV1").await;
         s0.cache().insert_test_entry("A:PV2").await;
         s1.cache().insert_test_entry("B:PV1").await;

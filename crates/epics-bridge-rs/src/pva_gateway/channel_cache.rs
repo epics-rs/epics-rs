@@ -1488,10 +1488,8 @@ impl ChannelCache {
         self.entries.lock().await.len()
     }
 
-    /// Configured hard cap on cached entries for this cache. Exposed so
-    /// the gateway can verify that per-credential caches inherit the
-    /// configured policy rather than a hardcoded default,
-    /// and for control-status reporting.
+    /// Configured hard cap on cached entries for this cache, for
+    /// control-status reporting.
     pub fn max_entries(&self) -> usize {
         self.max_entries
     }
@@ -1622,9 +1620,7 @@ impl ChannelCache {
 
     /// Test-only: insert a synthetic, parked entry under `pv_name` so
     /// cache-administration paths (`entry_count` / `flush` /
-    /// `drop_entry`, and the gateway's all-layers
-    /// aggregation across shared + per-credential caches) can be
-    /// exercised without a live upstream IOC.
+    /// `drop_entry`) can be exercised without a live upstream IOC.
     #[cfg(test)]
     pub(crate) async fn insert_test_entry(&self, pv_name: &str) {
         // Default-fanout variant (empty pvRequest key).

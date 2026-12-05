@@ -65,6 +65,13 @@ impl GatewayPolicy {
         cache: Arc<ChannelCache>,
         inputs: Option<Arc<dyn InpClient>>,
     ) -> GatewayChannelSource {
+        if self.acf.is_none() {
+            tracing::warn!(
+                "pva-gateway: no gateway ACF; every peer's reads reach the upstream \
+                 under the gateway's identity, so the upstream ACF cannot refuse \
+                 one peer a read"
+            );
+        }
         GatewayChannelSource::enforcing(cache, self.acf.clone(), self.pvlist.clone(), inputs)
     }
 
@@ -91,4 +98,63 @@ async fn read(path: &Path, what: &str) -> GwResult<Vec<u8>> {
     tokio::fs::read(path)
         .await
         .map_err(|e| GwError::Other(format!("{what} '{}': {e}", path.display())))
+}
+
+#[cfg(all(test, tokio_backend))]
+mod tests {
+    use super::*;
+
+    /// The log lines `run` writes on this thread.
+    fn logged(run: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<parking_lot::Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Lines::default();
+        let sink = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        String::from_utf8(lines.0.lock().clone()).unwrap()
+    }
+
+    fn cache() -> Arc<ChannelCache> {
+        ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(epics_pva_rs::client::PvaClient::builder().build()),
+            epics_base_rs::runtime::task::Period::new(std::time::Duration::from_secs(60)).unwrap(),
+        )
+    }
+
+    /// A gateway serving with no ACF says at startup that its reads pass
+    /// the upstream's ACF under its own identity; one with an ACF does not.
+    #[tokio::test]
+    async fn a_policy_without_an_acf_warns_at_startup() {
+        let open = logged(|| {
+            GatewayPolicy::default().source(cache(), None);
+        });
+        assert!(
+            open.contains("WARN") && open.contains("no gateway ACF"),
+            "{open}"
+        );
+        let gated = GatewayPolicy {
+            acf: Some(Arc::new(
+                parse_acf("ASG(DEFAULT) { RULE(1, READ) }").unwrap(),
+            )),
+            ..Default::default()
+        };
+        let quiet = logged(|| {
+            gated.source(cache(), None);
+        });
+        assert!(!quiet.contains("no gateway ACF"), "{quiet}");
+    }
 }

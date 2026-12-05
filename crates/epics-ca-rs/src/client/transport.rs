@@ -933,6 +933,11 @@ pub(super) struct CircuitWatchdog {
     idle: Duration,
     echo: Duration,
     deadline: epics_base_rs::runtime::task::Instant,
+    /// The one timer [`Self::due`] waits on, made at its first wait so it
+    /// lives on the reader's runtime. Never later than `deadline`: a deadline
+    /// moved earlier re-arms it, one moved later (every message) leaves it to
+    /// fire early and be re-armed then, once per idle period.
+    timer: Option<epics_base_rs::runtime::task::Sleep>,
     probe: Probe,
     /// C's timer armed/cancelled state, distinct from the circuit-level
     /// unresponsive flag that `read_loop` also drives from `write_loop`.
@@ -959,6 +964,7 @@ impl CircuitWatchdog {
             idle,
             echo: Duration::from_secs(ECHO_TIMEOUT_SECS),
             deadline: epics_base_rs::runtime::task::deadline_from_now(idle),
+            timer: None,
             probe: Probe::Idle,
             armed: true,
             #[cfg(ca_beacon_monitor)]
@@ -978,9 +984,30 @@ impl CircuitWatchdog {
         Duration::from_secs(echo_idle_secs(conn_tmo)) + Duration::from_secs(ECHO_TIMEOUT_SECS)
     }
 
-    /// What to `sleep_until`. Meaningful only while [`Self::is_armed`].
-    pub(super) fn deadline(&self) -> epics_base_rs::runtime::task::Instant {
-        self.deadline
+    /// Completes when the deadline is reached. Meaningful only while
+    /// [`Self::is_armed`]; dropped by a losing `select!` arm, it leaves the
+    /// timer armed.
+    pub(super) async fn due(&mut self) {
+        let deadline = self.deadline;
+        let timer = self
+            .timer
+            .get_or_insert_with(|| epics_base_rs::runtime::task::Sleep::until(deadline));
+        loop {
+            (&mut *timer).await;
+            if self.deadline <= timer.deadline() {
+                return;
+            }
+            timer.reset(self.deadline);
+        }
+    }
+
+    fn set_deadline(&mut self, deadline: epics_base_rs::runtime::task::Instant) {
+        self.deadline = deadline;
+        if let Some(timer) = &mut self.timer
+            && deadline < timer.deadline()
+        {
+            timer.reset(deadline);
+        }
     }
 
     pub(super) fn is_armed(&self) -> bool {
@@ -1000,7 +1027,7 @@ impl CircuitWatchdog {
 
     fn restart(&mut self, delay: Duration) {
         self.armed = true;
-        self.deadline = epics_base_rs::runtime::task::deadline_from_now(delay);
+        self.set_deadline(epics_base_rs::runtime::task::deadline_from_now(delay));
     }
 
     /// C `probeResponsePending = setEchoRequestPending()`.
@@ -1058,7 +1085,7 @@ impl CircuitWatchdog {
     #[cfg(ca_beacon_monitor)]
     pub(super) fn beacon_arrived(&mut self) {
         if !self.beacon_anomaly && self.probe == Probe::Idle {
-            self.deadline = epics_base_rs::runtime::task::deadline_from_now(self.idle);
+            self.set_deadline(epics_base_rs::runtime::task::deadline_from_now(self.idle));
         }
     }
 
@@ -1110,7 +1137,7 @@ impl CircuitWatchdog {
         } else {
             self.echo
         };
-        self.deadline = epics_base_rs::runtime::task::deadline_from_now(probe);
+        self.set_deadline(epics_base_rs::runtime::task::deadline_from_now(probe));
         WatchdogExpiry::SendEcho {
             suspend_wake,
             wall_skip,
@@ -3219,6 +3246,9 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     }
 }
 
+/// The least room a data circuit's read gets — C libca's `comBufSize`.
+const READ_ROOM: usize = 0x4000;
+
 #[allow(clippy::too_many_arguments)]
 async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
@@ -3249,8 +3279,12 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     }
 
     let DirectServerWriter { write_tx, io, .. } = &writer;
-    let mut buf = vec![0u8; 8192];
-    let mut accumulated = Vec::new();
+    // The socket is read straight into `accumulated`. `awaiting` is what the
+    // message at its head still lacks once that message's header is in and
+    // its body accepted; the next read gets room for all of it, so a large
+    // array arrives in as few reads as the kernel queue allows.
+    let mut accumulated: Vec<u8> = Vec::new();
+    let mut awaiting = 0usize;
     // Every subscription update this circuit forwards, so a reply read after
     // it waits for its delivery ([`super::types::Answer`]).
     let fence = super::types::DeliveryFence::new();
@@ -3318,20 +3352,14 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     // carries the running count for observability.
     let mut cap_warned = false;
 
-    // The watchdog deadline is the state; the sleep future is derived from
-    // it inside the `select!` below. This is what makes the libca model
-    // expressible: we extend the watchdog deadline on healthy beacons and on
-    // data arrival, and we leave it untouched on anomaly beacons so the timer
-    // still expires on its original schedule.
-    //
-    // An **absolute** `std::time::Instant` re-slept each iteration, not a
-    // pinned `tokio::time::Sleep` mutated by `Sleep::reset`: the seam's
-    // `sleep_until` has no `reset`, and it does not need one — re-deriving a
-    // future for the *same* absolute deadline is the same deadline. Leaving
-    // `deadline` alone is still "do not touch the watchdog". The seam is not
-    // optional here: on the RTEMS target this loop runs with no tokio reactor
-    // in the process, and `tokio::time::sleep_until` panics the task instead
-    // of firing (§11.1).
+    // The watchdog deadline is the state and the watchdog owns the one timer
+    // that waits for it ([`CircuitWatchdog::due`]). This is what makes the
+    // libca model expressible: we extend the watchdog deadline on healthy
+    // beacons and on data arrival, and we leave it untouched on anomaly
+    // beacons so the timer still expires on its original schedule. The seam is
+    // not optional here: on the RTEMS target this loop runs with no tokio
+    // reactor in the process, and `tokio::time::sleep_until` panics the task
+    // instead of firing (§11.1).
     loop {
         // Refresh the suspend-detection anchor at the top of each loop
         // iteration. When the sleep branch wakes, the wall-clock skip since
@@ -3346,7 +3374,8 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         // if a send also stalls. Set true only across message processing
         // below (after data arrives).
         unresponsive.set_recv_busy(false);
-        let n = tokio::select! {
+        accumulated.reserve(READ_ROOM.max(awaiting));
+        tokio::select! {
             // No `biased;` — let tokio randomize. With three
             // branches (watchdog notices, sleep expiry, data read)
             // a fixed priority would risk starving whichever lost
@@ -3397,7 +3426,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             }
             // Watchdog deadline expired. Disabled while the watchdog is
             // cancelled (C: unresponsive circuit, timer not restarted).
-            _ = epics_base_rs::runtime::task::sleep_until(watchdog.deadline()), if watchdog.is_armed() => {
+            () = watchdog.due(), if watchdog.is_armed() => {
                 let frame = ProbeFrame::for_minor(io.server_minor());
                 // A send timeout marked before this expiry moved the deadline.
                 if unresponsive.answer_send_timeout(&mut watchdog, frame) {
@@ -3466,20 +3495,20 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             // stall: `CA_RL_TRACE` on this loop showed it parked with zero
             // bytes arriving, because `write_loop` had not flushed and the
             // peer had been told nothing. Two facts, checked rather than
-            // assumed. `AsyncReadExt::read`'s future holds nothing but the
-            // two borrows (tokio 1.51.1 `io/util/read.rs`), so a branch that
-            // loses the race drops it with no state in it; and
+            // assumed. `AsyncReadExt::read_buf`'s future holds nothing but
+            // the two borrows (tokio 1.54.1 `io/util/read_buf.rs`), so a
+            // branch that loses the race drops it with no state in it; and
             // `tokio_rustls`'s `poll_read` consults `session.reader()` even
             // when the socket poll came back `Pending` (tokio-rustls 0.25.0
             // `common/mod.rs`), so decrypted plaintext is never stranded
             // behind a `Pending` waiting for a socket that has no more bytes.
-            read_result = reader.read(&mut buf) => {
+            read_result = reader.read_buf(&mut accumulated) => {
                 match read_result {
                     Ok(0) | Err(_) => return,
-                    Ok(n) => n,
+                    Ok(_) => {}
                 }
             }
-        };
+        }
 
         // Mark the recv thread busy across the message processing that
         // follows (C `_receiveThreadIsBusy = true`, `tcpiiu.cpp:494`);
@@ -3492,7 +3521,6 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         // Flow control is evaluated at the BOTTOM of this iteration, after the
         // frame's messages have been processed — that is where C samples
         // `bytesArePendingInOS()` (`tcpiiu.cpp:543-546`).
-        accumulated.extend_from_slice(&buf[..n]);
 
         // Bytes owed to an already-refused oversize message are consumed
         // before framing resumes (C `recvQue.removeBytes`, see
@@ -3514,6 +3542,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         }
 
         let mut offset = 0;
+        awaiting = 0;
         loop {
             // The shared framing step (`next_frame`) — "await more bytes" and
             // "this peer is definitively malformed" are its answer, not this
@@ -3560,6 +3589,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             }
 
             if offset + msg_len > accumulated.len() {
+                awaiting = offset + msg_len - accumulated.len();
                 break;
             }
 
@@ -5202,6 +5232,104 @@ mod recv_body_limit_tests {
              array must not close or desync the circuit"
         );
 
+        loop_handle.abort();
+    }
+}
+
+#[cfg(test)]
+mod split_read_tests {
+    //! Frames the socket hands over in pieces, large and small, reach the
+    //! dispatcher whole and in stream order.
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    fn event_add(subid: u32, count: u32, body: &[u8]) -> Vec<u8> {
+        let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
+        hdr.set_payload_size(body.len(), count, crate::protocol::CA_MINOR_VERSION)
+            .unwrap();
+        hdr.data_type = 6;
+        hdr.cid = ECA_NORMAL;
+        hdr.available = subid;
+        let mut frame = hdr.to_bytes_extended().to_vec();
+        frame.extend_from_slice(body);
+        frame
+    }
+
+    /// A pipe smaller than any read, and odd, so headers and bodies split at
+    /// arbitrary points; the first array needs the extended header.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn monitor_frames_split_across_reads_arrive_whole() {
+        let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
+        let (client_io, server_io) = tokio::io::duplex(997);
+        let loop_handle = tokio::spawn(read_loop(
+            server_io,
+            server_addr,
+            0,
+            event_tx,
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Default::default(),
+                io: crate::client::types::CircuitIo::new(),
+            },
+            ba_rx,
+            super::super::types::InFlightOps::new(),
+            crate::client::types::CaExceptionSlot::default(),
+            std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
+            drained_socket_probe(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
+        ));
+
+        let expected: Vec<(u32, u16, u32, Vec<u8>)> =
+            [(7u32, 70_000u32), (8, 1), (9, 1), (10, 1001)]
+                .into_iter()
+                .map(|(subid, count)| {
+                    let body = (0..count as usize * 8)
+                        .map(|i| (i * 7 + subid as usize) as u8)
+                        .collect();
+                    (subid, 6, count, body)
+                })
+                .collect();
+        let mut stream = Vec::new();
+        for (subid, _, count, body) in &expected {
+            stream.extend_from_slice(&event_add(*subid, *count, body));
+        }
+        stream.extend_from_slice(&read_barrier::frame());
+
+        let mut client = client_io;
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            client.write_all(&stream).await.expect("write frames");
+            client.flush().await.expect("flush");
+            let _ = done_rx.await;
+        });
+
+        let got = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            let mut got = Vec::new();
+            loop {
+                match event_rx.recv().await {
+                    Some(TransportEvent::MonitorData {
+                        subid,
+                        data_type,
+                        count,
+                        data,
+                        ..
+                    }) => got.push((subid, data_type, count, data.to_vec())),
+                    Some(ev) if read_barrier::is_answer(&ev) => return got,
+                    Some(TransportEvent::TcpClosed { .. }) | None => {
+                        panic!("the circuit closed before the barrier")
+                    }
+                    Some(_) => {}
+                }
+            }
+        })
+        .await
+        .expect("every frame is read");
+        assert!(got == expected, "frames arrive whole and in order");
+
+        let _ = done_tx.send(());
         loop_handle.abort();
     }
 }
@@ -8863,7 +8991,7 @@ mod runtime_seam_guard {
                 "async fn read_loop",
                 "async fn write_loop",
                 concat!("runtime::task", "::TaskSet"),
-                concat!("runtime::task", "::sleep_until("),
+                concat!("runtime::task", "::Sleep::until("),
             ],
         ),
         (

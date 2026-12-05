@@ -1452,8 +1452,7 @@ where
                     }
                     continue;
                 }
-                _ = epics_base_rs::runtime::task::sleep_until(watchdog.deadline()),
-                    if watchdog.is_armed() =>
+                () = watchdog.due(), if watchdog.is_armed() =>
                 {
                     let frame = super::transport::ProbeFrame::for_minor(circuit_minor);
                     match watchdog.expired(frame) {

@@ -2104,6 +2104,56 @@ async fn r18_28_gateway_monitor_seed_declares_whole_structure() {
     );
 }
 
+/// The first put after the upstream restarts reaches it: the upstream PUT
+/// op the downstream op held went with the old circuit, and a put that
+/// found it spent before sending anything is made once more on a reopened
+/// op.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_put_after_an_upstream_restart_succeeds() {
+    const PV: &str = "GW:RESTART:PV";
+    let (us, us_addr, _) = spawn_writable_upstream(PV, 1.0);
+    let upstream_client = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let gw =
+        PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
+    let client = gw.client_config();
+    let mut session = client.pvput_open(PV, None).await.expect("put op opens");
+    let mut changed = epics_pva_rs::proto::BitSet::new();
+    changed.set(nt_double_desc().bit_for_path("value").unwrap());
+    session
+        .put(&nt_double_value(2.0), &changed)
+        .await
+        .expect("put before the restart");
+    drop(us);
+
+    let pv = SharedPV::build_mailbox();
+    pv.open(nt_double_desc(), nt_double_value(1.0)).unwrap();
+    let source = SharedSource::new();
+    source.add(PV, pv.clone());
+    let config = PvaServerConfig {
+        tcp_port: us_addr.port(),
+        ..PvaServerConfig::isolated()
+    };
+    let _us = PvaServer::start(Arc::new(source), config).expect("upstream restarts");
+    tokio::time::timeout(FACT_BUDGET, async {
+        while client.pvget(PV).await.ok().as_ref().and_then(scalar_double) != Some(1.0) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the gateway reaches the restarted upstream");
+
+    session
+        .put(&nt_double_value(3.0), &changed)
+        .await
+        .expect("the first put after the restart");
+    assert_eq!(pv.current().as_ref().and_then(scalar_double), Some(3.0));
+}
+
 /// An upstream that answers a PUT INIT carrying a pvRequest with the type
 /// it selects, as pvDatabase does: the op is [`tagged_desc`] cut to
 /// `value`. It records each put's `value`.

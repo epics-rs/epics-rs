@@ -33,6 +33,8 @@ use epics_base_rs::server::access_security::AccessSecurityConfig;
 #[cfg(test)]
 use epics_base_rs::server::access_security::AccessLevel;
 use epics_pva_rs::client::{AssertedIdentity, MarkedRead, PvaClient};
+use epics_pva_rs::client_native::ops_v2::PutError;
+use epics_pva_rs::error::PvaError;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, RpcReply};
 use epics_pva_rs::server::native_source::AcfCell;
 use epics_pva_rs::server_native::source::{
@@ -950,8 +952,9 @@ fn audit_line(
 /// (`p2pApp/channel.cpp:117-127`). Each put sends exactly the leaves the
 /// downstream marked, after the checks `put_value_checked` makes, and a
 /// readback reads the upstream op. A session an upstream disconnect spent,
-/// or one for a name the pvlist no longer routes to, is replaced on the
-/// next call.
+/// or one for a name the pvlist no longer routes to, is replaced; a call
+/// that found its session spent before sending anything is made once more
+/// on the replacement, and one that was sent never is.
 struct GatewayPutSink {
     client: Arc<PvaClient>,
     policy: Arc<SourcePolicy>,
@@ -1004,17 +1007,10 @@ impl GatewayPutSink {
         }
     }
 
-    /// A session call's result, ending the session a lost circuit spent.
-    fn settle<T>(
-        &mut self,
-        result: Result<T, epics_pva_rs::client_native::ops_v2::PutError>,
-    ) -> Result<T, OpError> {
-        use epics_pva_rs::client_native::ops_v2::PutError;
-        use epics_pva_rs::error::PvaError;
-        if let Err(
-            PutError::NotSent(PvaError::Disconnected) | PutError::Sent(PvaError::Disconnected),
-        ) = &result
-        {
+    /// A session call's result, ending the session it found spent or whose
+    /// circuit it lost.
+    fn settle<T>(&mut self, result: Result<T, PutError>) -> Result<T, OpError> {
+        if let Err(PutError::NotSent(_) | PutError::Sent(PvaError::Disconnected)) = &result {
             self.session = None;
         }
         result.map_err(|e| upstream_op_error(e.into()))
@@ -1039,7 +1035,13 @@ impl PutSink for GatewayPutSink {
             let name = self
                 .policy
                 .upstream_of_op(checked.pv_name().as_bytes(), Some(ctx.peer))?;
-            let result = self.session(name).await?.get().await;
+            let result = match self.session(name.clone()).await?.get().await {
+                Err(PutError::NotSent(_)) => {
+                    self.session = None;
+                    self.session(name).await?.get().await
+                }
+                result => result,
+            };
             let (value, marked) = self.settle(result)?;
             Ok(if marked.get(0) {
                 SourceRead::from(value)
@@ -1084,7 +1086,13 @@ impl PutSink for GatewayPutSink {
                     tracing::warn!(path = %putlog.path().display(), error = %e, "pva-gateway: put log write failed");
                 }
             }
-            let result = self.session(name).await?.put(delta, &changed).await;
+            let result = match self.session(name.clone()).await?.put(delta, &changed).await {
+                Err(PutError::NotSent(_)) => {
+                    self.session = None;
+                    self.session(name).await?.put(delta, &changed).await
+                }
+                result => result,
+            };
             self.settle(result)
         })
     }

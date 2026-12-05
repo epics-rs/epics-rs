@@ -2315,6 +2315,52 @@ ASG(LOCKED) {
         assert!(answer_at_once(&src, b"US:HELD").await);
     }
 
+    /// A search for a name whose upstream is not listening yet holds the
+    /// channel, and the hold keeps trying: once a server starts on the
+    /// pinned port, the search is answered at once.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_hold_connects_once_its_upstream_starts_listening() {
+        use epics_pva_rs::pvdata::{PvStructure, ScalarType, ScalarValue};
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let src = source_pinned_at(addr);
+        assert!(!answer_at_once(&src, b"US:LATE").await);
+
+        let pv = SharedPV::new();
+        let mut value = PvStructure::new("epics:nt/NTScalar:1.0");
+        value
+            .fields
+            .push(("value".into(), PvField::Scalar(ScalarValue::Double(1.0))));
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(value),
+        )
+        .unwrap();
+        let upstream = SharedSource::new();
+        upstream.add("US:LATE", pv);
+        let config = PvaServerConfig {
+            tcp_port: addr.port(),
+            ..PvaServerConfig::isolated()
+        };
+        let _server = PvaServer::start(Arc::new(upstream), config).unwrap();
+
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while !answer_at_once(&src, b"US:LATE").await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the held channel connects once its upstream listens");
+    }
+
     /// A new ACF reaches the gate only with its inputs' first readings, so
     /// reloading the same rules never drops a CALC grant in between:
     /// `gateAs::reInitialize` runs `gateAsCa` before any client sees the

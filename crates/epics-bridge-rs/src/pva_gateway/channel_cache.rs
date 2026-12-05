@@ -734,30 +734,51 @@ enum Link {
 impl UpstreamHold {
     fn open(reactor: &Reactor, client: Arc<PvaClient>, pv_name: String) -> Self {
         let (tx, link) = watch::channel(Link::Opening(Instant::now()));
+        // The hold is driven for as long as it exists: a connect that fails
+        // to open, or whose driver stops, is opened again.
         let task = reactor.spawn(async move {
-            let up = Arc::new(tx);
-            let down = up.clone();
-            let Ok(handle) = client
-                .connect(&pv_name)
-                .on_connect(move || {
-                    up.send_replace(Link::Up);
-                })
-                .on_disconnect(move || {
-                    down.send_if_modified(|link| {
-                        let was_up = matches!(link, Link::Up);
-                        if was_up {
-                            *link = Link::Down(Instant::now());
-                        }
-                        was_up
-                    });
-                })
-                .exec()
-                .await
-            else {
-                return;
+            let link = Arc::new(tx);
+            let mark_down = |link: &watch::Sender<Link>| {
+                link.send_if_modified(|link| {
+                    let was_up = matches!(link, Link::Up);
+                    if was_up {
+                        *link = Link::Down(Instant::now());
+                    }
+                    was_up
+                });
             };
-            std::future::pending::<()>().await;
-            drop(handle);
+            let floor = Duration::from_millis(250);
+            let mut backoff = floor;
+            loop {
+                let connected = Arc::new(AtomicBool::new(false));
+                let (up, down, seen) = (link.clone(), link.clone(), connected.clone());
+                match client
+                    .connect(&pv_name)
+                    .on_connect(move || {
+                        seen.store(true, Ordering::Relaxed);
+                        up.send_replace(Link::Up);
+                    })
+                    .on_disconnect(move || mark_down(&down))
+                    .exec()
+                    .await
+                {
+                    Ok(handle) => handle.closed().await,
+                    Err(e) => tracing::debug!(
+                        pv = %pv_name,
+                        error = %e,
+                        "pva-gateway: upstream hold failed to open, will retry"
+                    ),
+                }
+                mark_down(&link);
+                let (delay, next) = resubscribe_backoff(
+                    connected.load(Ordering::Relaxed),
+                    backoff,
+                    floor,
+                    Duration::from_secs(30),
+                );
+                epics_base_rs::runtime::task::sleep(delay).await;
+                backoff = next;
+            }
         });
         Self {
             link,
@@ -843,7 +864,9 @@ fn pv_request_key(pv_request: Option<&PvField>) -> Vec<u8> {
 }
 
 /// Decide the re-subscribe delay for [`ChannelCache::spawn_upstream_monitor`]'s
-/// reconnect loop after an upstream monitor subscription ends.
+/// reconnect loop after an upstream monitor subscription ends. The
+/// [`UpstreamHold`] loop reopens its connect on the same rule, with
+/// `event_seen` meaning the connect reached the upstream.
 ///
 /// The returned `delay` is slept UNCONDITIONALLY before the loop re-issues
 /// the upstream monitor — on a clean `MONITOR FINISH` (the wait returned

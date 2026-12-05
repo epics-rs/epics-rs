@@ -2652,8 +2652,11 @@ impl<'a> ConnectBuilder<'a> {
         // holdoff, which the next `ensure_active()` waits out.
         let ch_drive = ch.clone();
         let cancel_drive = cancel.clone();
+        let driver_done = tokio_util::sync::CancellationToken::new();
+        let done = driver_done.clone().drop_guard();
         let exec_reactor = ch.reactor().clone();
         let driver = exec_reactor.spawn(async move {
+            let _done = done;
             loop {
                 tokio::select! {
                     biased;
@@ -2747,6 +2750,7 @@ impl<'a> ConnectBuilder<'a> {
             cancel,
             task: Some(task),
             sync_cancel,
+            driver_done,
         })
     }
 }
@@ -2787,9 +2791,18 @@ pub struct ConnectHandle {
     /// Teardown mode selected by [`ConnectBuilder::sync_cancel`]; consulted
     /// only by `Drop` (an explicit `wait()` is always synchronous).
     sync_cancel: bool,
+    /// Cancelled when the resolution driver stops.
+    driver_done: tokio_util::sync::CancellationToken,
 }
 
 impl ConnectHandle {
+    /// Resolves once the driver has stopped because the channel can never
+    /// connect again: it, or its client, was closed. Until then the driver
+    /// keeps searching and reconnecting it.
+    pub async fn closed(&self) {
+        self.driver_done.cancelled().await;
+    }
+
     /// Cancel the watcher and await its termination. This is the
     /// guaranteed-synchronous teardown — after it returns, the task has
     /// fully stopped and no further callbacks can fire (pvxs
@@ -3399,6 +3412,7 @@ mod tests {
                 }
             })),
             sync_cancel: false,
+            driver_done: CancellationToken::new(),
         };
         drop(handle);
         assert!(
@@ -3452,6 +3466,7 @@ mod tests {
                 }
             })),
             sync_cancel: true,
+            driver_done: CancellationToken::new(),
         };
         epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, parked)
             .await
@@ -3472,6 +3487,33 @@ mod tests {
             },
         )
         .await;
+    }
+
+    /// A connect handle is not closed while its driver retries a refused
+    /// channel, and is once the client closes the channel under it.
+    #[epics_macros_rs::epics_test]
+    async fn a_connect_handle_is_closed_with_its_client() {
+        use fact_budget::FACT_BUDGET;
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let client = PvaClient::builder()
+            .server_addr(addr)
+            .timeout(Duration::from_secs(2))
+            .build();
+        let handle = client.connect("CLOSED:PV").exec().await.unwrap();
+        let mut closed = std::pin::pin!(handle.closed());
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(50)).await;
+        tokio::select! {
+            biased;
+            () = &mut closed => panic!("closed while the driver still retries"),
+            () = std::future::ready(()) => {}
+        }
+        client.close();
+        epics_base_rs::runtime::task::timeout(FACT_BUDGET, closed)
+            .await
+            .expect("closed with its client");
     }
 
     /// pvxs `syncCancel(true)` blocks the destructor until any in-progress
@@ -3506,6 +3548,7 @@ mod tests {
                 }
             })),
             sync_cancel: true,
+            driver_done: CancellationToken::new(),
         };
         assert!(
             matches!(
@@ -3535,6 +3578,7 @@ mod tests {
                 }
             })),
             sync_cancel: false,
+            driver_done: CancellationToken::new(),
         };
         epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, handle2.wait())
             .await

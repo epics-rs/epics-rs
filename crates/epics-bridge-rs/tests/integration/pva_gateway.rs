@@ -2207,6 +2207,172 @@ async fn the_first_put_after_an_upstream_restart_succeeds() {
     assert_eq!(pv.current().as_ref().and_then(scalar_double), Some(3.0));
 }
 
+/// A TCP forwarder to `upstream` whose open connections the test can cut
+/// while it keeps accepting new ones.
+struct CuttableProxy {
+    addr: SocketAddr,
+    links: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    _accept: tokio::task::JoinHandle<()>,
+}
+
+impl CuttableProxy {
+    async fn start(upstream: SocketAddr) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let links = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let accept_links = links.clone();
+        let accept = tokio::spawn(async move {
+            while let Ok((mut down, _)) = listener.accept().await {
+                let link = tokio::spawn(async move {
+                    if let Ok(mut up) = tokio::net::TcpStream::connect(upstream).await {
+                        let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
+                    }
+                });
+                accept_links.lock().unwrap().push(link);
+            }
+        });
+        Self {
+            addr,
+            links,
+            _accept: accept,
+        }
+    }
+
+    fn cut(&self) {
+        for link in self.links.lock().unwrap().drain(..) {
+            link.abort();
+        }
+    }
+}
+
+/// An upstream whose first PUT is never answered; it counts every PUT and
+/// reports each on `seen`.
+struct SwallowingUpstream {
+    puts: Arc<std::sync::atomic::AtomicUsize>,
+    seen: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+impl SwallowingUpstream {
+    const PV: &'static str = "GW:SWALLOW:PV";
+}
+
+struct SwallowingPut {
+    puts: Arc<std::sync::atomic::AtomicUsize>,
+    seen: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+impl epics_pva_rs::server_native::PutSink for SwallowingPut {
+    fn desc(&self) -> Arc<FieldDesc> {
+        Arc::new(nt_double_desc())
+    }
+
+    fn put<'a>(
+        &'a mut self,
+        _checked: AccessChecked,
+        _changed: epics_pva_rs::proto::BitSet,
+        _delta: &'a PvField,
+        _ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>> {
+        let first = self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        let _ = self.seen.send(());
+        Box::pin(async move {
+            if first {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        })
+    }
+
+    fn get<'a>(
+        &'a mut self,
+        _checked: AccessChecked,
+        _ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SourceRead, OpError>> + Send + 'a>>
+    {
+        Box::pin(async { Ok(SourceRead::from(nt_double_value(1.0))) })
+    }
+}
+
+impl ChannelSource for SwallowingUpstream {
+    fn list_pvs(&self) -> Vec<RecordName> {
+        vec![Self::PV.into()]
+    }
+    fn has_pv(&self, n: &[u8]) -> impl std::future::Future<Output = bool> + Send {
+        let matches = n == Self::PV.as_bytes();
+        async move { matches }
+    }
+    async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
+        Some(nt_double_desc())
+    }
+    async fn get_value(&self, _: &[u8]) -> Option<PvField> {
+        Some(nt_double_value(1.0))
+    }
+    async fn is_writable(&self, _: &[u8]) -> bool {
+        true
+    }
+    async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
+        Err(OpError::failed("a PUT here goes through its op"))
+    }
+    async fn subscribe(
+        &self,
+        _: &[u8],
+    ) -> Option<epics_pva_rs::server_native::MonitorStream<PvField>> {
+        None
+    }
+    async fn open_put(
+        &self,
+        _checked: AccessChecked,
+        _desc: Arc<FieldDesc>,
+        _ctx: ChannelContext,
+    ) -> Result<Option<Box<dyn epics_pva_rs::server_native::PutSink>>, OpError> {
+        Ok(Some(Box::new(SwallowingPut {
+            puts: self.puts.clone(),
+            seen: self.seen.clone(),
+        })))
+    }
+}
+
+/// A put whose DATA went out is never made again: the upstream circuit
+/// drops before the upstream answers, the upstream saw exactly one DATA,
+/// and the downstream put fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_lost_after_its_data_went_out_is_not_retried() {
+    let puts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (seen, mut data) = tokio::sync::mpsc::unbounded_channel();
+    let (_us, us_addr) = spawn_upstream_source(SwallowingUpstream {
+        puts: puts.clone(),
+        seen,
+    });
+    let proxy = CuttableProxy::start(us_addr).await;
+    let upstream_client = Arc::new(
+        PvaClient::builder()
+            .server_addr(proxy.addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let gw =
+        PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
+    let client = gw.client_config();
+    let mut session = client
+        .pvput_open(SwallowingUpstream::PV, None)
+        .await
+        .expect("put op opens");
+    let mut changed = epics_pva_rs::proto::BitSet::new();
+    changed.set(nt_double_desc().bit_for_path("value").unwrap());
+    let put = tokio::spawn(async move { session.put(&nt_double_value(2.0), &changed).await });
+
+    tokio::time::timeout(FACT_BUDGET, data.recv())
+        .await
+        .expect("the DATA reaches the upstream");
+    proxy.cut();
+    let result = tokio::time::timeout(FACT_BUDGET, put)
+        .await
+        .expect("the downstream put ends")
+        .unwrap();
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 /// An upstream that answers a PUT INIT carrying a pvRequest with the type
 /// it selects, as pvDatabase does: the op is [`tagged_desc`] cut to
 /// `value`. It records each put's `value`.

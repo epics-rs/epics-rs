@@ -3,7 +3,7 @@
 //! value bytes, and pvxs keeps the decoded `Value` (`dataencode.cpp:747-752`)
 //! that `request2mask` projects (`pvrequest.cpp:13-70`).
 
-#![cfg(tokio_backend)]
+#![cfg(all(feature = "client", tokio_backend))]
 
 use std::sync::Arc;
 

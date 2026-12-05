@@ -965,28 +965,20 @@ struct GatewayPutSink {
 }
 
 impl GatewayPutSink {
-    /// The downstream's changed bits are numbered against `desc`, so they
-    /// are forwarded only to an upstream op of the same type.
     async fn open(
         client: &PvaClient,
         name: &str,
         pv_request: Option<&PvField>,
-        desc: &FieldDesc,
     ) -> Result<epics_pva_rs::client_native::ops_v2::PutSession, OpError> {
-        let session = client
+        client
             .pvput_open(name, pv_request)
             .await
-            .map_err(upstream_op_error)?;
-        if **session.introspection() != *desc {
-            return Err(OpError::failed(format!(
-                "upstream PUT type of '{name}' differs from the channel's"
-            )));
-        }
-        Ok(session)
+            .map_err(upstream_op_error)
     }
 
     /// The session for upstream `name`: the open one, unless it was spent or
-    /// opened for another name.
+    /// opened for another name. The downstream's changed bits are numbered
+    /// against the op's type, so a reopened session must have that type.
     async fn session(
         &mut self,
         name: Cow<'_, str>,
@@ -1001,8 +993,12 @@ impl GatewayPutSink {
         match &mut self.session {
             Some((_, session)) => Ok(session),
             slot @ None => {
-                let session =
-                    Self::open(&self.client, &name, self.pv_request.as_ref(), &self.desc).await?;
+                let session = Self::open(&self.client, &name, self.pv_request.as_ref()).await?;
+                if **session.introspection() != *self.desc {
+                    return Err(OpError::failed(format!(
+                        "upstream PUT type of '{name}' changed since the op opened"
+                    )));
+                }
                 Ok(&mut slot.insert((name.into_owned(), session)).1)
             }
         }
@@ -1423,19 +1419,20 @@ impl ChannelSource for GatewayChannelSource {
     }
 
     /// One upstream PUT op per downstream PUT op, under the downstream
-    /// peer's identity like `put_value_checked`; every put on it is gated
-    /// by the gateway ACF in [`GatewayPutSink::put`].
+    /// peer's identity like `put_value_checked`, whose type the downstream
+    /// op takes; every put on it is gated by the gateway ACF in
+    /// [`GatewayPutSink::put`].
     async fn open_put(
         &self,
         checked: AccessChecked,
-        desc: Arc<FieldDesc>,
+        _desc: Arc<FieldDesc>,
         ctx: ChannelContext,
     ) -> Result<Option<Box<dyn PutSink>>, OpError> {
         let name = self
             .upstream_of_op(checked.pv_name(), Some(ctx.peer))?
             .into_owned();
         let client = self.upstream_client_for(&ctx);
-        let session = GatewayPutSink::open(&client, &name, ctx.pv_request.as_ref(), &desc).await?;
+        let session = GatewayPutSink::open(&client, &name, ctx.pv_request.as_ref()).await?;
         Ok(Some(Box::new(GatewayPutSink {
             client,
             policy: Arc::clone(&self.policy),

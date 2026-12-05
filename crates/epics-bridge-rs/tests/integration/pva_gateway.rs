@@ -2104,6 +2104,134 @@ async fn r18_28_gateway_monitor_seed_declares_whole_structure() {
     );
 }
 
+/// An upstream that answers a PUT INIT carrying a pvRequest with the type
+/// it selects, as pvDatabase does: the op is [`tagged_desc`] cut to
+/// `value`. It records each put's `value`.
+struct ProjectingUpstream(Arc<std::sync::Mutex<Vec<f64>>>);
+
+impl ProjectingUpstream {
+    const PV: &'static str = "GW:PROJ:PV";
+}
+
+fn value_only_desc() -> FieldDesc {
+    FieldDesc::Structure {
+        struct_id: "test:tagged/1.0".into(),
+        fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+    }
+}
+
+fn value_only(value: f64) -> PvField {
+    let mut s = PvStructure::new("test:tagged/1.0");
+    s.set("value", PvField::Scalar(ScalarValue::Double(value)));
+    PvField::Structure(s)
+}
+
+struct ProjectedPut(Arc<std::sync::Mutex<Vec<f64>>>);
+
+impl epics_pva_rs::server_native::PutSink for ProjectedPut {
+    fn desc(&self) -> Arc<FieldDesc> {
+        Arc::new(value_only_desc())
+    }
+
+    fn put<'a>(
+        &'a mut self,
+        _checked: AccessChecked,
+        _changed: epics_pva_rs::proto::BitSet,
+        delta: &'a PvField,
+        _ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>> {
+        if let Some(v) = scalar_double(delta) {
+            self.0.lock().unwrap().push(v);
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn get<'a>(
+        &'a mut self,
+        _checked: AccessChecked,
+        _ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SourceRead, OpError>> + Send + 'a>>
+    {
+        let last = self.0.lock().unwrap().last().copied().unwrap_or(1.0);
+        Box::pin(async move { Ok(SourceRead::from(value_only(last))) })
+    }
+}
+
+impl ChannelSource for ProjectingUpstream {
+    fn list_pvs(&self) -> Vec<RecordName> {
+        vec![Self::PV.into()]
+    }
+    fn has_pv(&self, n: &[u8]) -> impl std::future::Future<Output = bool> + Send {
+        let matches = n == Self::PV.as_bytes();
+        async move { matches }
+    }
+    async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
+        Some(tagged_desc())
+    }
+    async fn get_value(&self, _: &[u8]) -> Option<PvField> {
+        Some(tagged(1.0, "a"))
+    }
+    async fn is_writable(&self, _: &[u8]) -> bool {
+        true
+    }
+    async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
+        Err(OpError::failed("a PUT here goes through its op"))
+    }
+    async fn subscribe(
+        &self,
+        _: &[u8],
+    ) -> Option<epics_pva_rs::server_native::MonitorStream<PvField>> {
+        None
+    }
+    async fn open_put(
+        &self,
+        _checked: AccessChecked,
+        _desc: Arc<FieldDesc>,
+        ctx: ChannelContext,
+    ) -> Result<Option<Box<dyn epics_pva_rs::server_native::PutSink>>, OpError> {
+        Ok(ctx
+            .pv_request
+            .is_some()
+            .then(|| Box::new(ProjectedPut(self.0.clone())) as _))
+    }
+}
+
+/// A downstream PUT op takes the type its upstream PUT op gives: with
+/// `field(value)` against an upstream that projects it, the op is the
+/// projection and its puts reach the upstream. The request carries a
+/// record option because a field-only pvRequest has no value body, and the
+/// server hands a source `pv_request: None` for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_op_takes_the_type_its_upstream_projects() {
+    let puts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (_us, us_addr) = spawn_upstream_source(ProjectingUpstream(puts.clone()));
+    let upstream_client = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let gw =
+        PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
+    let client = gw.client_config();
+    let request =
+        epics_pva_rs::pv_request::PvRequestExpr::parse("record[process=true]field(value)")
+            .unwrap()
+            .to_pv_field();
+    let mut session = client
+        .pvput_open(ProjectingUpstream::PV, Some(&request))
+        .await
+        .expect("the put op opens");
+    assert_eq!(**session.introspection(), value_only_desc());
+    let mut changed = epics_pva_rs::proto::BitSet::new();
+    changed.set(value_only_desc().bit_for_path("value").unwrap());
+    session
+        .put(&value_only(4.0), &changed)
+        .await
+        .expect("the put reaches the upstream");
+    assert_eq!(*puts.lock().unwrap(), [4.0]);
+}
+
 /// An upstream IOC that refuses the write with a `Status` of its own —
 /// `Fatal`, with a message AND a stack. Everything the downstream client is
 /// owed is in that Status; the gateway's only job is not to touch it.

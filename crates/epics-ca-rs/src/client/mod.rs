@@ -3076,20 +3076,13 @@ impl CaChannel {
     ) -> CaResult<MonitorHandle> {
         let env = epics_base_rs::runtime::env::get_lossy("EPICS_CA_MONITOR_QUEUE")
             .and_then(|s| s.parse::<usize>().ok());
-        let queue_size = resolve_monitor_queue_size(env);
-        let (callback_tx, callback_rx) = mpsc::channel(queue_size);
-        let coalesce_slot = subscription::CoalesceSlot::new();
-        let consumer = subscription::Consumer::Handle {
-            tx: callback_tx,
-            slot: coalesce_slot.clone(),
-        };
+        let (tx, queue) = subscription::MonitorQueue::pair(resolve_monitor_queue_size(env));
         let subid = self
-            .subscribe_consumer(deadband, mask, kind, consumer)
+            .subscribe_consumer(deadband, mask, kind, subscription::Consumer::Handle(tx))
             .await?;
         Ok(MonitorHandle {
             subid,
-            callback_rx,
-            coalesce_slot,
+            queue,
             coord_tx: self.coord_tx.clone(),
             channel: self.clone(),
         })
@@ -3337,11 +3330,10 @@ pub use crate::protocol::ca_version;
 /// Handle for a monitor subscription. Dropping it cancels the subscription.
 pub struct MonitorHandle {
     subid: u32,
-    callback_rx: mpsc::Receiver<CaResult<Snapshot>>,
-    /// Shared coalesce slot — drained after the bounded `callback_rx`
-    /// is empty so the latest under-pressure snapshot is always
-    /// delivered. See [`subscription::CoalesceSlot`].
-    coalesce_slot: std::sync::Arc<subscription::CoalesceSlot>,
+    /// The bounded FIFO and its coalesce cells, so the latest
+    /// under-pressure snapshot is always delivered. See
+    /// [`subscription::MonitorQueue`].
+    queue: subscription::QueueRx,
     coord_tx: mpsc::UnboundedSender<CoordRequest>,
     /// Parent channel — kept so [`MonitorHandle::channel`] can return
     /// the same handle libca's `ca_evid_to_chid(evid)` would. Cheap to
@@ -3365,56 +3357,20 @@ impl MonitorHandle {
     /// Receive the next monitor update.
     ///
     /// Order of preference:
-    /// 1. Anything buffered in the bounded channel (preserves FIFO
-    ///    under normal load).
-    /// 2. The coalesce slot, populated when the channel was full
-    ///    at delivery time (`subscription::Consumer::Handle`).
-    /// 3. Block until either a new channel item lands or the
-    ///    producer signals the slot via `Notify`.
+    /// 1. Anything buffered in the bounded queue, in arrival order.
+    /// 2. The coalesced latest error, then value, held when the queue
+    ///    was full at delivery time.
+    /// 3. Block until the producer writes either.
     ///
     /// `None` means the producer side closed (subscription cancelled
     /// or coordinator shut down).
     ///
-    /// While the subscription is [paused](Self::pause) the bounded
-    /// channel backlog (pre-pause values) and any bypassing errors
+    /// While the subscription is [paused](Self::pause) the queued
+    /// backlog (pre-pause values) and any bypassing errors
     /// (e.g. `ECA_DISCONN`) are still delivered, but the held latest
-    /// value in the coalesce slot is withheld until [`Self::resume`].
+    /// value is withheld until [`Self::resume`].
     pub async fn recv(&mut self) -> Option<CaResult<Snapshot>> {
-        use tokio::sync::mpsc::error::TryRecvError;
-        loop {
-            // 1. Drain the bounded channel first. The channel carries
-            //    pre-pause backlog (3a) and pause-bypassing errors, so
-            //    it is always readable regardless of pause state.
-            match self.callback_rx.try_recv() {
-                Ok(msg) => return Some(msg),
-                Err(TryRecvError::Disconnected) => return None,
-                Err(TryRecvError::Empty) => {}
-            }
-            // 2. Channel empty — take the coalesce slot if anything is
-            //    deliverable now. `take_deliverable` returns an `Err`
-            //    even while paused (errors bypass pause), a value when
-            //    not paused or buffered before the pause, and `None`
-            //    for a value held during pause. Atomic against `resume`.
-            //
-            if let Some(msg) = self.coalesce_slot.take_deliverable() {
-                return Some(msg);
-            }
-            // 3. Nothing deliverable — wait. `notified` fires on a
-            //    non-paused slot write, an error write, or `resume`.
-            //    On a value arriving during pause the producer holds it
-            //    in the slot WITHOUT notifying, so we correctly stay
-            //    parked until resume or an error.
-            let notified = self.coalesce_slot.notified();
-            tokio::pin!(notified);
-            tokio::select! {
-                msg = self.callback_rx.recv() => return msg,
-                _ = &mut notified => {
-                    // Loop and recheck — slot/channel/pause state may
-                    // have changed. Each subscription owns its slot, so
-                    // a spurious wake is harmless.
-                }
-            }
-        }
+        self.queue.recv().await
     }
 
     /// Pause value-monitor delivery — client-side only, **no CA wire
@@ -3422,12 +3378,12 @@ impl MonitorHandle {
     ///
     /// - new value updates coalesce into the latest slot and are NOT
     ///   yielded by [`Self::recv`] (semantic 2a);
-    /// - the bounded-channel backlog captured before the pause stays
+    /// - the queued backlog captured before the pause stays
     ///   readable and drains normally on `recv` (semantic 3a);
     /// - connection/terminal errors (`ECA_DISCONN`, monitor status
     ///   errors) bypass the pause and are delivered immediately.
     ///
-    /// On [`Self::resume`] the channel backlog drains first, then the
+    /// On [`Self::resume`] the queued backlog drains first, then the
     /// single held latest value is delivered.
     ///
     /// This is the option-1 virtual pause. A wire-level
@@ -3436,19 +3392,19 @@ impl MonitorHandle {
     /// lifecycle — and is intentionally NOT folded into this method;
     /// it would be a separate `pause_server`-style API.
     pub fn pause(&self) {
-        self.coalesce_slot.set_paused(true);
+        self.queue.set_paused(true);
     }
 
     /// Resume a [paused](Self::pause) subscription. Wakes a parked
     /// [`Self::recv`] so the held latest value is flushed after the
     /// channel backlog. No-op (and no wake) if not currently paused.
     pub fn resume(&self) {
-        self.coalesce_slot.set_paused(false);
+        self.queue.set_paused(false);
     }
 
     /// Whether the subscription is currently paused.
     pub fn is_paused(&self) -> bool {
-        self.coalesce_slot.is_paused()
+        self.queue.is_paused()
     }
 }
 
@@ -6252,27 +6208,28 @@ mod monitor_pause_tests {
     /// 3. `resume` releases the held latest, in order after the backlog.
     #[epics_macros_rs::epics_test]
     async fn pause_holds_value_resume_releases_after_backlog() {
-        let (callback_tx, callback_rx) = mpsc::channel::<CaResult<Snapshot>>(4);
+        let (tx, queue) = subscription::MonitorQueue::pair(4);
         let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
-        let coalesce_slot = subscription::CoalesceSlot::new();
         let mut handle = MonitorHandle {
             subid: 1,
-            callback_rx,
-            coalesce_slot: coalesce_slot.clone(),
+            queue,
             channel: CaChannel::for_test(coord_tx.clone()),
             coord_tx,
         };
 
-        // Pre-pause backlog: value 1 already in the channel.
-        callback_tx.try_send(Ok(snap(1))).expect("enqueue backlog");
+        // Pre-pause backlog: value 1 already in the FIFO.
+        assert!(matches!(
+            tx.value(snap(1)),
+            subscription::MonitorDeliveryOutcome::Delivered
+        ));
 
         handle.pause();
 
-        // A value arrives DURING pause → producer holds it in the slot
-        // (route_value Slotted path).
+        // A value arrives DURING pause → producer holds it in the `gated`
+        // cell.
         assert!(matches!(
-            coalesce_slot.route_value(snap(2)),
-            subscription::ValueRoute::Slotted
+            tx.value(snap(2)),
+            subscription::MonitorDeliveryOutcome::Slotted
         ));
 
         // (3a) The pre-pause backlog is still delivered while paused.
@@ -6284,9 +6241,9 @@ mod monitor_pause_tests {
         assert_eq!(v1.value, EpicsValue::Long(1), "pre-pause backlog (1)");
 
         // (2a) The held value (2) must NOT be delivered while paused.
-        // Everything `recv` does before it can park is synchronous —
-        // `try_recv` on the (now empty) channel, then `take_deliverable`,
-        // which by I3 has no `gated` branch to read — so ONE poll reaches
+        // Everything `recv` does before it can park is synchronous — one
+        // locked take of the (now empty) FIFO and the cells, which by I3
+        // has no `gated` branch to read — so ONE poll reaches
         // the `notified()` park, and `Pending` is the observation itself: a
         // leak would have completed this very poll with value 2. No real
         // time is involved, so there is no window for a slow machine to
@@ -6299,13 +6256,13 @@ mod monitor_pause_tests {
             "held value must stay withheld while paused (recv-side gate)"
         );
 
-        // resume → the held latest is released. Driven through the test's
-        // own `Arc<CoalesceSlot>` because `handle` is mutably borrowed by
+        // resume → the held latest is released. Driven through the
+        // producer end's queue because `handle` is mutably borrowed by
         // the parked `recv` above; `MonitorHandle::resume` is exactly this
         // `set_paused(false)` call. Awaiting the SAME future is what makes
         // the release observable: `set_paused` notifies the `Notified` that
         // poll registered, so the next poll returns the value with no wait.
-        coalesce_slot.set_paused(false);
+        tx.queue().set_paused(false);
         let v2 = held.await.expect("Some").expect("Ok");
         assert_eq!(v2.value, EpicsValue::Long(2), "held latest after resume");
     }
@@ -6334,24 +6291,23 @@ mod monitor_pause_tests {
     /// resume.
     #[epics_macros_rs::epics_test]
     async fn pause_does_not_hide_errors() {
-        let (callback_tx, callback_rx) = mpsc::channel::<CaResult<Snapshot>>(4);
+        let (tx, queue) = subscription::MonitorQueue::pair(4);
         let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
-        let coalesce_slot = subscription::CoalesceSlot::new();
         let mut handle = MonitorHandle {
             subid: 1,
-            callback_rx,
-            coalesce_slot,
+            queue,
             channel: CaChannel::for_test(coord_tx.clone()),
             coord_tx,
         };
 
         handle.pause();
 
-        // An error reaches the channel (errors bypass pause; they do
-        // not go through the value-only `route_value` gate).
-        callback_tx
-            .try_send(Err(CaError::ServerError(192))) // ECA_DISCONN
-            .expect("enqueue error");
+        // An error reaches the FIFO (errors bypass pause; they do not go
+        // through the value-only gate).
+        assert!(matches!(
+            tx.error(CaError::ServerError(192)), // ECA_DISCONN
+            subscription::MonitorDeliveryOutcome::Delivered
+        ));
 
         let got = epics_base_rs::runtime::task::timeout(Duration::from_millis(200), handle.recv())
             .await

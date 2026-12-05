@@ -1197,6 +1197,9 @@ pub(super) enum Frame {
         hdr: CaHeader,
         hdr_size: usize,
         body_len: usize,
+        /// `hdr_size + body_len`, formed in `u64`: a body of `0xFFFFFFE8`
+        /// bytes or more wraps the sum where `usize` is 32 bits.
+        len: u64,
     },
     /// Not enough bytes to decide yet — read more, keep what is here.
     Incomplete,
@@ -1251,6 +1254,7 @@ pub(super) fn next_frame(buf: &[u8]) -> Frame {
         hdr,
         hdr_size,
         body_len,
+        len: hdr_size as u64 + body_len as u64,
     }
 }
 
@@ -1328,11 +1332,14 @@ impl EchoedRequest {
 /// exactly the "two copies drift" failure the framing seam exists to prevent.
 pub(super) struct RecvBodyPolicy {
     limit: Option<usize>,
+    /// The longest message a receive buffer can hold: an allocation stops at
+    /// `isize::MAX` bytes.
+    hold_max: usize,
     /// C `tcpiiu.cpp:1276-1282` drains an ignored oversize body across reads
     /// with `recvQue.removeBytes` and returns to await the rest. This is that
     /// counter: while it is non-zero every byte received belongs to a message
     /// already refused, so it is consumed before framing resumes.
-    bytes_to_drain: usize,
+    bytes_to_drain: u64,
     oversize_logged: bool,
 }
 
@@ -1346,6 +1353,7 @@ impl RecvBodyPolicy {
     fn with_limit(limit: Option<usize>) -> Self {
         Self {
             limit,
+            hold_max: isize::MAX as usize,
             bytes_to_drain: 0,
             oversize_logged: false,
         }
@@ -1356,8 +1364,8 @@ impl RecvBodyPolicy {
     /// already-refused message. The caller drops them, then reads again
     /// instead of framing while [`Self::draining`].
     pub(super) fn refused_prefix(&mut self, present: usize) -> usize {
-        let take = self.bytes_to_drain.min(present);
-        self.bytes_to_drain -= take;
+        let take = usize::try_from(self.bytes_to_drain).map_or(present, |owed| owed.min(present));
+        self.bytes_to_drain -= take as u64;
         take
     }
 
@@ -1366,26 +1374,56 @@ impl RecvBodyPolicy {
         self.bytes_to_drain > 0
     }
 
-    /// Whether a message announcing `body_len` payload bytes is refused under
-    /// the operator's limit. The first refusal on a circuit logs C's one line
-    /// (`tcpiiu.cpp:1271`); the rest are silent so a misbehaving server
-    /// cannot flood the log.
-    pub(super) fn refuses(&mut self, peer: SocketAddr, body_len: usize) -> bool {
-        let over = self.limit.is_some_and(|limit| body_len > limit);
-        if over && !self.oversize_logged {
-            epics_libcom_rs::stderr_println!(
-                "CA: {peer}: response with payload size={body_len} \
-                 > EPICS_CA_MAX_ARRAY_BYTES ignored"
-            );
-            self.oversize_logged = true;
+    /// The length of a message of `len` bytes announcing `body_len` payload
+    /// bytes, or `None` when it is refused: over the operator's limit, or
+    /// longer than any receive buffer holds, the message C ignores when it
+    /// cannot allocate the body's cache (`tcpiiu.cpp:1246-1249`). The first
+    /// refusal on a circuit logs C's line (`tcpiiu.cpp:1248`, `:1271`); the
+    /// rest are silent so a misbehaving server cannot flood the log.
+    pub(super) fn admit(&mut self, peer: SocketAddr, body_len: usize, len: u64) -> Option<usize> {
+        let Some(len) = usize::try_from(len)
+            .ok()
+            .filter(|&len| len <= self.hold_max)
+        else {
+            self.log_refusal(|| {
+                format!(
+                    "CA: {peer}: not enough memory for message body cache \
+                     (ignoring response message)"
+                )
+            });
+            return None;
+        };
+        if self.limit.is_some_and(|limit| body_len > limit) {
+            self.log_refusal(|| {
+                format!(
+                    "CA: {peer}: response with payload size={body_len} \
+                     > EPICS_CA_MAX_ARRAY_BYTES ignored"
+                )
+            });
+            return None;
         }
-        over
+        Some(len)
     }
 
-    /// Register the still-arriving tail of a refused message, to be consumed
-    /// by [`Self::refused_prefix`] on subsequent reads.
-    pub(super) fn owe(&mut self, bytes: usize) {
-        self.bytes_to_drain = bytes;
+    fn log_refusal(&mut self, line: impl FnOnce() -> String) {
+        if !self.oversize_logged {
+            epics_libcom_rs::stderr_println!("{}", line());
+            self.oversize_logged = true;
+        }
+    }
+
+    /// Consume a refused message of `len` bytes from the `present` bytes at
+    /// the head of the receive buffer, owing the rest to the reads that
+    /// follow (C keeps `curDataBytes` and returns to await more); returns how
+    /// many of `present` it took.
+    pub(super) fn refuse(&mut self, len: u64, present: usize) -> usize {
+        match usize::try_from(len) {
+            Ok(len) if len <= present => len,
+            _ => {
+                self.bytes_to_drain = len - present as u64;
+                present
+            }
+        }
     }
 }
 
@@ -3553,7 +3591,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             // "this peer is definitively malformed" are its answer, not this
             // loop's, so the name-service circuit's reader cannot drift away
             // from these rules again (§6 C2).
-            let (hdr, hdr_size, actual_post) = match next_frame(&accumulated[offset..]) {
+            let (hdr, hdr_size, actual_post, frame_len) = match next_frame(&accumulated[offset..]) {
                 Frame::Incomplete => break,
                 Frame::Malformed(e) => {
                     // C `tcpiiu.cpp::processIncoming:1197-1202` closes the
@@ -3569,9 +3607,9 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     hdr,
                     hdr_size,
                     body_len,
-                } => (hdr, hdr_size, body_len),
+                    len,
+                } => (hdr, hdr_size, body_len, len),
             };
-            let msg_len = hdr_size + actual_post;
 
             // C `tcpiiu::processIncoming` (`tcpiiu.cpp:1269-1283`): a body the
             // circuit's cache cannot hold is IGNORED — logged once, drained
@@ -3579,22 +3617,17 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             // default (no limit), which is the whole point: a C client reads
             // a 33 MB waveform from a C IOC without complaint, so ours must
             // too. The rule itself lives in [`RecvBodyPolicy`].
-            if body_policy.refuses(server_addr, actual_post) {
-                let present = accumulated.len() - offset;
-                if msg_len <= present {
-                    offset += msg_len;
-                    continue;
+            let Some(msg_len) = body_policy.admit(server_addr, actual_post, frame_len) else {
+                offset += body_policy.refuse(frame_len, accumulated.len() - offset);
+                if body_policy.draining() {
+                    break;
                 }
-                // The body is still arriving: consume what is here and carry
-                // the remainder into the next reads (C keeps `curDataBytes`
-                // and returns true to await more).
-                body_policy.owe(msg_len - present);
-                offset = accumulated.len();
-                break;
-            }
+                continue;
+            };
 
-            if offset + msg_len > accumulated.len() {
-                awaiting = offset + msg_len - accumulated.len();
+            let present = accumulated.len() - offset;
+            if msg_len > present {
+                awaiting = msg_len - present;
                 break;
             }
 
@@ -8925,6 +8958,42 @@ mod framing_tests {
         assert_eq!(header_of(next_frame(&extended_header(16))), (24, 16));
     }
 
+    /// Where `usize` is 32 bits a buffer holds at most `i32::MAX` bytes, and
+    /// a body of `0xFFFFFFE8` bytes or more wraps `hdr_size + body_len`. The
+    /// length is formed in `u64`, the longest a buffer holds is admitted, and
+    /// anything longer is refused and drained whole, no byte short or over.
+    #[test]
+    fn a_message_no_buffer_holds_is_refused_and_drained_whole() {
+        let peer = "127.0.0.1:5064".parse().unwrap();
+        let mut policy = super::RecvBodyPolicy::with_limit(None);
+        policy.hold_max = i32::MAX as usize;
+        for (body, held) in [
+            (0x7FFF_FFE0u32, true),
+            (0x7FFF_FFE8, false),
+            (0xFFFF_FFE0, false),
+            (0xFFFF_FFE8, false),
+            (0xFFFF_FFF8, false),
+        ] {
+            let header = extended_header(body);
+            let Frame::Header { body_len, len, .. } = next_frame(&header) else {
+                panic!("a whole extended header announcing {body:#x} parses");
+            };
+            let want = 24 + u64::from(body);
+            assert_eq!(len, want, "the length of a {body:#x}-byte body");
+            let admitted = policy.admit(peer, body_len, len);
+            if held {
+                assert_eq!(admitted.map(|len| len as u64), Some(want));
+                continue;
+            }
+            assert_eq!(admitted, None, "a {want:#x}-byte message is held");
+            let mut drained = policy.refuse(len, header.len()) as u64;
+            while policy.draining() {
+                drained += policy.refused_prefix(1 << 30) as u64;
+            }
+            assert_eq!(drained, want, "drained of a {want:#x}-byte message");
+        }
+    }
+
     /// Walking a buffer of chained messages is what both callers actually do,
     /// and the answer must be positional: the same bytes at a different
     /// offset yield the same framing. Mixed base and extended forms, because
@@ -8981,13 +9050,14 @@ mod recv_body_policy_tests {
         "127.0.0.1:5064".parse().unwrap()
     }
 
-    /// `None` is C's default (`EPICS_CA_AUTO_ARRAY_BYTES=YES`): no body is
-    /// ever refused, whatever the header announces.
+    /// `None` is C's default (`EPICS_CA_AUTO_ARRAY_BYTES=YES`): no body a
+    /// receive buffer can hold is refused, whatever the header announces.
     #[test]
     fn no_limit_refuses_nothing() {
         let mut policy = RecvBodyPolicy::with_limit(None);
-        assert!(!policy.refuses(peer(), 0));
-        assert!(!policy.refuses(peer(), usize::MAX));
+        assert_eq!(policy.admit(peer(), 0, 16), Some(16));
+        let most = isize::MAX as usize;
+        assert_eq!(policy.admit(peer(), most - 24, most as u64), Some(most));
     }
 
     /// Boundary: `body_len == limit` is admitted, `limit + 1` is refused —
@@ -8997,15 +9067,16 @@ mod recv_body_policy_tests {
     #[test]
     fn refusal_boundary_is_strictly_over_the_limit() {
         let mut policy = RecvBodyPolicy::with_limit(Some(1024));
-        assert!(!policy.refuses(peer(), 1023));
-        assert!(!policy.refuses(peer(), 1024));
-        assert!(policy.refuses(peer(), 1025));
+        let mut refuses = |body: usize| policy.admit(peer(), body, body as u64 + 16).is_none();
+        assert!(!refuses(1023));
+        assert!(!refuses(1024));
+        assert!(refuses(1025));
         assert!(
-            !policy.refuses(peer(), 1024),
+            !refuses(1024),
             "an in-limit frame after a refused one must still be admitted"
         );
         assert!(
-            policy.refuses(peer(), 1025),
+            refuses(1025),
             "refusal must not be one-shot — every over-limit frame is dropped"
         );
     }
@@ -9020,8 +9091,12 @@ mod recv_body_policy_tests {
         assert_eq!(policy.refused_prefix(3), 0);
         assert!(!policy.draining());
 
+        // A refused message wholly present goes at once, owing nothing.
+        assert_eq!(policy.refuse(4, 6), 4);
+        assert!(!policy.draining());
+
         // owed > present: everything is swallowed and more is owed.
-        policy.owe(5);
+        assert_eq!(policy.refuse(8, 3), 3);
         assert_eq!(policy.refused_prefix(3), 3);
         assert!(policy.draining());
 
@@ -9031,7 +9106,7 @@ mod recv_body_policy_tests {
 
         // owed < present: only the owed prefix goes; the surplus is the next
         // message's bytes and must survive for the framer.
-        policy.owe(2);
+        assert_eq!(policy.refuse(4, 2), 2);
         assert_eq!(
             policy.refused_prefix(4),
             2,

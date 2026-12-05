@@ -1547,32 +1547,27 @@ where
                         break;
                     }
                     super::transport::Frame::Header {
-                        hdr,
-                        hdr_size,
-                        body_len,
+                        hdr, body_len, len, ..
                     } => {
-                        let msg_size = hdr_size + body_len;
                         // Over-limit message: ignored, never fatal —
                         // the same `RecvBodyPolicy` rule as the data
                         // circuit. Ship the clean prefix first so the
                         // refused bytes never reach the dispatcher,
                         // then drop the message (across reads if its
                         // body is still arriving).
-                        if body_policy.refuses(addr, body_len) {
+                        let Some(msg_size) = body_policy.admit(addr, body_len, len) else {
                             if consumed > 0 {
                                 let frame_bytes = accumulated[..consumed].to_vec();
                                 let _ = resp_tx.send((frame_bytes, addr, circuit_minor));
                                 accumulated.drain(..consumed);
                                 consumed = 0;
                             }
-                            if msg_size <= accumulated.len() {
-                                accumulated.drain(..msg_size);
-                                continue;
+                            accumulated.drain(..body_policy.refuse(len, accumulated.len()));
+                            if body_policy.draining() {
+                                break;
                             }
-                            body_policy.owe(msg_size - accumulated.len());
-                            accumulated.clear();
-                            break;
-                        }
+                            continue;
+                        };
                         if accumulated.len() - consumed < msg_size {
                             break;
                         }

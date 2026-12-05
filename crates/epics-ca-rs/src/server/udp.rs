@@ -882,7 +882,9 @@ pub(crate) async fn parse_search_datagram(
         if hdr.cmmd != CA_PROTO_VERSION && minor < CA_MINIMUM_SUPPORTED_VERSION {
             return;
         }
-        let msg_len = hdr_len + hdr.actual_postsize();
+        // Saturating: an extended body of `0xFFFFFFE8` bytes or more wraps
+        // the sum where `usize` is 32 bits, and is over `MAX_UDP_RECV` anyway.
+        let msg_len = hdr_len.saturating_add(hdr.actual_postsize());
         if msg_len & 0x7 != 0 {
             return;
         }

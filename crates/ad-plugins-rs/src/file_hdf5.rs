@@ -27,11 +27,13 @@ use parking_lot::Mutex;
 use rust_hdf5::H5File;
 use rust_hdf5::format::messages::datatype::DatatypeMessage;
 use rust_hdf5::format::messages::filter::{
-    FILTER_BLOSC, FILTER_BSHUF, FILTER_JPEG, FILTER_SZIP, FLAG_OPTIONAL, Filter, FilterPipeline,
+    BloscCompressor, FILTER_BLOSC, FILTER_BSHUF, FILTER_JPEG, FILTER_SZIP, FLAG_OPTIONAL, Filter,
+    FilterPipeline,
 };
 use rust_hdf5::swmr::SwmrFileWriter;
 use rust_hdf5::types::H5Type;
 
+use crate::codec::blosc_forced_blocksize;
 use crate::hdf5_layout::{Hdf5Layout, LayoutWhen, NdAttrElementAttr};
 
 /// C ADCore compression type enum values (matching NDFileHDF5.h).
@@ -991,7 +993,12 @@ impl Hdf5Settings {
     /// filter with the values C's `H5Pset_*` call passes: rust-hdf5 fills in
     /// the rest from the datatype and chunk when the dataset is created, as
     /// libhdf5's `set_local` callbacks do.
-    fn build_pipeline(&self, frame: &NDArray) -> Option<FilterPipeline> {
+    fn build_pipeline(
+        &self,
+        frame: &NDArray,
+        chunk: &[u64],
+        elem_size: usize,
+    ) -> Option<FilterPipeline> {
         let filter = |id, flags, cd_values| FilterPipeline {
             filters: vec![Filter {
                 id,
@@ -1022,20 +1029,30 @@ impl Hdf5Settings {
             // Automatic block size, LZ4 (NDFileHDF5.cpp:3412-3414).
             COMPRESS_BSHUF => Some(filter(FILTER_BSHUF, 0, vec![0, 2])),
             // C passes level, shuffle and compressor through as unsigned
-            // (NDFileHDF5.cpp:3395-3397), so a -1 is 0xFFFFFFFF.
-            COMPRESS_BLOSC => Some(filter(
-                FILTER_BLOSC,
-                0,
-                vec![
+            // (NDFileHDF5.cpp:3395-3397), so a -1 is 0xFFFFFFFF, into a
+            // mandatory filter; `FilterPipeline::blosc_with_blocksize` would
+            // refuse the one and make the other optional, so its slot 7, the
+            // forced block size, is set here.
+            COMPRESS_BLOSC => {
+                let level = self.blosc_compress_level as u32;
+                let mut cds = vec![
                     0,
                     0,
                     0,
                     0,
-                    self.blosc_compress_level as u32,
+                    level,
                     self.blosc_shuffle_type as u32,
                     self.blosc_compressor as u32,
-                ],
-            )),
+                ];
+                let chunk_bytes = chunk.iter().product::<u64>() as usize * elem_size;
+                let forced = blosc_compressor(self.blosc_compressor).map_or(0, |c| {
+                    blosc_forced_blocksize(c, level, elem_size, chunk_bytes)
+                });
+                if forced != 0 {
+                    cds.push(forced as u32);
+                }
+                Some(filter(FILTER_BLOSC, 0, cds))
+            }
             COMPRESS_ZSTD => self.zstd_level_u32().map(FilterPipeline::zstd),
             COMPRESS_BSZSTD => self.zstd_level_u32().and_then(FilterPipeline::bshuf_zstd),
             // The nbit filter travels with its narrowed datatype
@@ -2340,7 +2357,8 @@ impl Hdf5Writer {
             Some((dt, pl)) => (dt, Some(pl)),
             None => (
                 native_datatype(ds_data_type),
-                self.cfg.build_pipeline(array),
+                self.cfg
+                    .build_pipeline(array, &shape.chunk, shape.elem_size),
             ),
         };
 
@@ -2811,7 +2829,11 @@ impl Hdf5Writer {
         // nbit filter (C narrows `this->datatype` then `H5Pset_nbit`).
         let (nbit_dt, pipeline) = match self.cfg.nbit_packing(ds_data_type) {
             Some((dt, pl)) => (Some(dt), Some(pl)),
-            None => (None, self.cfg.build_pipeline(array)),
+            None => (
+                None,
+                self.cfg
+                    .build_pipeline(array, &shape.chunk, shape.elem_size),
+            ),
         };
         let stored_elem_size = shape.elem_size;
         let max_shape = self.detector_max_shape(dims, leading.is_none());
@@ -4091,6 +4113,20 @@ fn codec_chunk_bytes(codec: &Codec, uncompressed_total_bytes: usize, payload: &[
         }
         _ => payload.to_vec(),
     }
+}
+
+/// The compressor c-blosc's code `code` names, or `None` for a code it
+/// does not know.
+fn blosc_compressor(code: i32) -> Option<BloscCompressor> {
+    Some(match code {
+        0 => BloscCompressor::BloscLz,
+        1 => BloscCompressor::Lz4,
+        2 => BloscCompressor::Lz4Hc,
+        3 => BloscCompressor::Snappy,
+        4 => BloscCompressor::Zlib,
+        5 => BloscCompressor::Zstd,
+        _ => return None,
+    })
 }
 
 const LITTLE_ENDIAN: bool = cfg!(target_endian = "little");
@@ -11577,6 +11613,65 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
 
     /// Both zstd choices store chunks rust-hdf5 and h5py with hdf5plugin
     /// decode, under the filter values hdf5plugin itself writes.
+    /// A blosc zstd chunk is compressed with c-blosc 1.12's block size,
+    /// which ADSupport links, and an lz4 chunk with c-blosc's own choice, as
+    /// NDPluginCodec's lz4 frame of the same bytes is: read from each chunk's
+    /// blosc header, whose bytes 8..12 hold the block size.
+    #[test]
+    fn hdf5_blosc_zstd_chunks_carry_c_blosc_1_12s_block_size() {
+        let arr = Arc::new(NDArray::with_data(
+            vec![NDDimension::new(512), NDDimension::new(512)],
+            NDDataBuffer::from_vec::<u16>((0..1 << 18).map(|i| (i % 4093) as u16).collect()),
+        ));
+        let block_size = |chunk: &[u8]| u32::from_le_bytes(chunk[8..12].try_into().unwrap());
+        let config = crate::codec::BloscConfig {
+            compressor: 1,
+            shuffle: 1,
+            ..Default::default()
+        };
+        let lz4 = block_size(
+            crate::codec::compress_blosc(&arr, &config)
+                .unwrap()
+                .data()
+                .as_u8_slice(),
+        );
+        for swmr in [false, true] {
+            for (compressor, want) in [(5, 65536), (1, lz4)] {
+                let path = temp_path("hdf5_blosc_block_size");
+                let mut writer = Hdf5Writer::new();
+                writer.set_swmr_mode(swmr);
+                writer.set_compression_type(COMPRESS_BLOSC);
+                writer.set_blosc_compressor(compressor);
+                writer.set_blosc_compress_level(5);
+                writer.set_blosc_shuffle_type(1);
+                writer
+                    .open_file(&path, NDFileOpenMode::WRITE, &arr)
+                    .unwrap();
+                writer.write_file(&arr).unwrap();
+                writer.close_file().unwrap();
+
+                let name = if swmr {
+                    "entry/data/data"
+                } else {
+                    "entry/instrument/detector/data"
+                };
+                let file = H5File::open(&path).unwrap();
+                let ds = file.dataset(name).unwrap();
+                let rank = ds.shape().unwrap().len();
+                let (chunk, mask) = ds.read_chunk_raw_at(&vec![0; rank]).unwrap();
+                let case = format!("swmr {swmr} compressor {compressor}");
+                assert_eq!(mask, 0, "{case}: the filter ran");
+                assert_eq!(block_size(&chunk), want, "{case}");
+                drop(file);
+                if let Some(read) = h5py_read(&path, name) {
+                    assert_eq!(read, arr.data().as_u8_slice(), "{case}");
+                }
+                std::fs::remove_file(&path).ok();
+            }
+        }
+        assert_ne!(lz4, 65536, "lz4's own choice differs");
+    }
+
     #[test]
     fn zstd_choices_write_chunks_h5py_decodes() {
         use rust_hdf5::format::messages::filter::FILTER_ZSTD;
@@ -11701,7 +11796,7 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         writer.read_settings(); // as open_file does
         let pipeline = writer
             .cfg
-            .build_pipeline(&mono_frame())
+            .build_pipeline(&mono_frame(), &[4, 5], 2)
             .expect("szip pipeline");
         assert_eq!(pipeline.filters[0].cd_values[0], SZIP_NN_OPTION_MASK);
 
@@ -11738,7 +11833,7 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         writer.read_settings(); // as open_file does
         let pipeline = writer
             .cfg
-            .build_pipeline(&mono_frame())
+            .build_pipeline(&mono_frame(), &[4, 5], 2)
             .expect("blosc pipeline");
         assert_eq!(pipeline.filters[0].cd_values[5], 1);
     }
@@ -11760,7 +11855,10 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         writer.set_nbit_offset(0);
         writer.read_settings(); // as open_file does
         assert!(
-            writer.cfg.build_pipeline(&mono_frame()).is_none(),
+            writer
+                .cfg
+                .build_pipeline(&mono_frame(), &[4, 5], 2)
+                .is_none(),
             "N-bit packing is applied via a datatype override, not build_pipeline"
         );
 
@@ -14320,7 +14418,7 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         s.set_blosc_compress_level(-1);
         s.set_blosc_shuffle_type(-1);
         s.set_blosc_compressor(-1);
-        let p = s.build_pipeline(&mono_frame()).unwrap();
+        let p = s.build_pipeline(&mono_frame(), &[4, 5], 2).unwrap();
         assert_eq!(p.filters[0].cd_values[4..], [u32::MAX; 3]);
     }
 
@@ -14333,13 +14431,16 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         s.set_compression_type(COMPRESS_ZLIB);
         for level in [-1, 10] {
             s.set_z_compress_level(level);
-            assert!(s.build_pipeline(&mono_frame()).is_none(), "{level}");
+            assert!(
+                s.build_pipeline(&mono_frame(), &[4, 5], 2).is_none(),
+                "{level}"
+            );
             let c = s.dataset_codec(NDDataType::UInt16, &mono_frame()).unwrap();
             assert_eq!((c.name, c.level), (CodecName::Zlib, level));
         }
         for level in [0, 9] {
             s.set_z_compress_level(level);
-            let p = s.build_pipeline(&mono_frame()).unwrap();
+            let p = s.build_pipeline(&mono_frame(), &[4, 5], 2).unwrap();
             assert_eq!(p.filters[0].cd_values, [level as u32], "{level}");
         }
     }
@@ -14372,7 +14473,7 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         };
         let id = |name| {
             over(name)
-                .build_pipeline(&mono_frame())
+                .build_pipeline(&mono_frame(), &[4, 5], 2)
                 .map(|p| p.filters[0].id)
         };
         assert_eq!(id(CodecName::LZ4), Some(FILTER_LZ4));
@@ -14384,7 +14485,11 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         assert_eq!(id(CodecName::from_name("szip")), None);
         let blosc = over(CodecName::Blosc);
         assert_eq!(
-            blosc.build_pipeline(&mono_frame()).unwrap().filters[0].cd_values[4..],
+            blosc
+                .build_pipeline(&mono_frame(), &[4, 5], 2)
+                .unwrap()
+                .filters[0]
+                .cd_values[4..],
             [5, 1, 2]
         );
         let codec = |s: Hdf5Settings| {
@@ -14670,7 +14775,10 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         s.set_compression_type(COMPRESS_JPEG);
         let dims = |d: &[usize]| d.iter().map(|&n| NDDimension::new(n)).collect::<Vec<_>>();
         let frame = |d: &[usize]| NDArray::new(dims(d), NDDataType::UInt8);
-        let cds = |f: &NDArray| s.build_pipeline(f).map(|p| p.filters[0].cd_values.clone());
+        let cds = |f: &NDArray| {
+            s.build_pipeline(f, &[4, 5], 1)
+                .map(|p| p.filters[0].cd_values.clone())
+        };
         let codec = |f: &NDArray| s.dataset_codec(NDDataType::UInt8, f).map(|c| c.name);
 
         let mono = frame(&[4, 5]);

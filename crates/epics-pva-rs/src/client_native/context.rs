@@ -1247,6 +1247,12 @@ impl PvaClient {
         self.search_engine().await?.discover().await
     }
 
+    /// Whether [`Self::close`] has run: no channel of this client connects
+    /// again.
+    pub fn is_closed(&self) -> bool {
+        self.inner.pool.is_shutdown()
+    }
+
     /// Terminal shutdown: move the context to a Stopped state. Drops the
     /// channel cache and closes pooled connections, and — unlike the
     /// previous behavior — **refuses** all subsequent operations rather

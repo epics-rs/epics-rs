@@ -734,8 +734,9 @@ enum Link {
 impl UpstreamHold {
     fn open(reactor: &Reactor, client: Arc<PvaClient>, pv_name: String) -> Self {
         let (tx, link) = watch::channel(Link::Opening(Instant::now()));
-        // The hold is driven for as long as it exists: a connect that fails
-        // to open, or whose driver stops, is opened again.
+        // The hold is driven for as long as it exists and its client is open:
+        // a connect that fails to open, or whose driver stops, is opened
+        // again. Once the client is closed the task ends, closing `link`.
         let task = reactor.spawn(async move {
             let link = Arc::new(tx);
             let mark_down = |link: &watch::Sender<Link>| {
@@ -770,6 +771,9 @@ impl UpstreamHold {
                     ),
                 }
                 mark_down(&link);
+                if client.is_closed() {
+                    return;
+                }
                 let (delay, next) = resubscribe_backoff(
                     connected.load(Ordering::Relaxed),
                     backoff,
@@ -789,6 +793,12 @@ impl UpstreamHold {
 
     fn is_connected(&self) -> bool {
         matches!(*self.link.borrow(), Link::Up)
+    }
+
+    /// Whether its task still drives it: the task ended once its client
+    /// closed.
+    fn is_driven(&self) -> bool {
+        self.link.has_changed().is_ok()
     }
 
     /// When it was opened, while it has never connected.
@@ -1277,6 +1287,13 @@ impl ChannelCache {
         let channel = map
             .entry(pv_name.to_string())
             .or_insert_with(ChannelEntry::new);
+        if channel
+            .upstream
+            .as_ref()
+            .is_some_and(|hold| !hold.is_driven())
+        {
+            channel.upstream = None;
+        }
         let hold = channel.upstream.get_or_insert_with(|| {
             UpstreamHold::open(&self.reactor, self.client.clone(), pv_name.to_string())
         });
@@ -3001,6 +3018,63 @@ mod tests {
             1,
             "dropping a channel removes all its variants"
         );
+    }
+
+    /// Once the upstream client is closed a hold stops reopening its connect
+    /// and ends, closing its link.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hold_ends_once_its_client_is_closed() {
+        use epics_pva_rs::pvdata::PvStructure;
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+        use fact_budget::FACT_BUDGET;
+        let pv = SharedPV::new();
+        let mut value = PvStructure::new("epics:nt/NTScalar:1.0");
+        value
+            .fields
+            .push(("value".into(), PvField::Scalar(ScalarValue::Double(1.0))));
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(value),
+        )
+        .unwrap();
+        let upstream = SharedSource::new();
+        upstream.add("US:HELD", pv);
+        let server = PvaServer::start(Arc::new(upstream), PvaServerConfig::isolated()).unwrap();
+        let client = PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(FACT_BUDGET)
+            .build();
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        tokio::time::timeout(FACT_BUDGET, async {
+            while !cache.answer_search("US:HELD").await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the hold connects");
+        let link = cache.entries.lock().await["US:HELD"]
+            .upstream
+            .as_ref()
+            .expect("held")
+            .link
+            .clone();
+
+        cache.client().close();
+        tokio::time::timeout(FACT_BUDGET, async {
+            while link.has_changed().is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the hold ends with its client");
     }
 
     /// Holds a search storm opens for names the upstream does not serve fill

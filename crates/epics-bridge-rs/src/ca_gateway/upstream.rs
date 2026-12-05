@@ -145,11 +145,13 @@ fn channel_placeholder(channel: &CaChannel) -> EpicsValue {
 
 /// The C gateway's `ca_array_get_callback` of a `class` of the native type
 /// (`gatePv.cc:954`, `:979`) and its `DBE_PROPERTY` event data (`:859`): no
-/// deadline, so it ends on the answer or a disconnect.
-async fn class_get(channel: &CaChannel, class: fn(&DbFieldType) -> u16) -> CaResult<Snapshot> {
-    channel
-        .get_callback(class(&channel.native_field_type()?), 0)?
-        .await
+/// deadline, so it ends on the answer or a disconnect. The request is sent
+/// before this returns.
+fn class_get(
+    channel: &CaChannel,
+    class: fn(&DbFieldType) -> u16,
+) -> CaResult<impl std::future::Future<Output = CaResult<Snapshot>> + Send + 'static> {
+    channel.get_callback(class(&channel.native_field_type()?), 0)
 }
 
 /// The shadow metadata a `DBR_CTRL_*` get carries (C `setPvData`).
@@ -186,123 +188,183 @@ struct PvAcl {
 type PvAclCell = Arc<ArcSwap<PvAcl>>;
 
 /// One upstream subscription: the long-lived [`CaChannel`] is shared
-/// between the monitor-forwarding task and any direct
+/// between the PV's [`PvTask`] and any direct
 /// `UpstreamManager::put` / `UpstreamManager::get` calls so we
 /// don't pay a fresh CREATE_CHAN round-trip per write. Mirrors C
 /// CA-gateway behaviour (cas/io/casChannel.cc) where the upstream
 /// channel is reused across the gateway's lifetime.
 struct UpstreamSubscription {
     channel: Arc<CaChannel>,
-    /// The monitor-forwarding task. `Some` whenever an upstream
-    /// subscription is live: always in [`CacheMode::Cached`], and in
-    /// [`CacheMode::NoCache`] only while ≥1 downstream client is
-    /// monitoring (created by `UpstreamManager::ensure_monitor`, torn
-    /// down by `UpstreamManager::release_monitor`). `None` for a
-    /// no-cache PV with no current monitor interest — GETs are still
-    /// served via the shadow PV's read hook (fresh upstream fetch), no
-    /// persistent subscription needed.
-    task: Option<TaskHandle<()>>,
-    /// The property-monitor-forwarding task — the distinct upstream
-    /// `DBE_PROPERTY` subscription that refreshes the shadow PV's
-    /// display/control/enum metadata and fans `DBE_PROPERTY` events out
-    /// downstream. `Some` whenever it is live: always in
-    /// [`CacheMode::Cached`] (spawned eagerly alongside [`Self::task`]),
-    /// and in [`CacheMode::NoCache`] only while ≥1 downstream client holds
-    /// a `DBE_PROPERTY` monitor (created by
-    /// `UpstreamManager::ensure_prop_monitor`, torn down by
-    /// `UpstreamManager::release_prop_monitor`). `None` otherwise.
-    /// Mirrors C ca-gateway's separate `pv->propMonitor()`
-    /// (`gatePv.cc:1705`, `:1749-1752`).
-    prop_task: Option<TaskHandle<()>>,
-    /// Whether the connect-time DBR_CTRL metadata seed actually landed.
-    /// When `false` (the 500 ms seed timed out or errored), a
-    /// [`Self::prop_task`] spawned later (the no-cache lazy path in
-    /// `UpstreamManager::ensure_prop_monitor`) must NOT skip its first
-    /// DBE_PROPERTY event — that event carries the full metadata and seeds
-    /// what the connect-time get missed. The cached path reads this from the
-    /// local seed outcome directly; storing it here lets the lazy path honor
-    /// the same invariant. See `UpstreamManager::spawn_prop_forward_task`.
-    seed_succeeded: bool,
     /// Live `.pvlist` ASG/ASL for this shadow PV, shared by-`Arc` with
     /// the read and write hook closures so a `AS`/`PVL` reload can swap
     /// the group/level in place. Replaces the previous by-value
     /// `asg`/`asl` capture that left hooks enforcing the identity
     /// resolved at first subscription forever.
     acl: PvAclCell,
-    /// The `ChannelEventOwner` task. Aborted on drop (when the
-    /// subscription is removed via `unsubscribe`).
-    channel_events: AbortOnDrop,
-    /// The shadow PV's life, which the forwarding tasks follow.
-    life: tokio::sync::watch::Receiver<ShadowLife>,
-    /// Where a forwarding task hands a [`ShadowLife::Pending`] life's event
-    /// to the `ChannelEventOwner`.
-    first_events: FirstEventTx,
+    /// The [`PvTask`]: the shadow PV's lives and both upstream monitors.
+    /// Aborted on drop (when the subscription is removed via
+    /// `unsubscribe`).
+    task: AbortOnDrop,
+    /// [`CacheMode::NoCache`]: the upstream monitors downstream clients
+    /// hold open, which the task follows. `None` in [`CacheMode::Cached`],
+    /// where both are always armed.
+    wants: Option<Arc<Wants>>,
 }
 
-/// An event of a [`ShadowLife::Pending`] life, offered to the owner to
-/// ready the PV with (`offer_first_event`).
-struct FirstEvent {
-    life: u64,
-    snapshot: Snapshot,
-    /// From the property monitor: a control get, whose metadata the PV takes
-    /// before the value (`setPvData`, gatePv.cc:1580).
-    property: bool,
-    /// The event back when another event readied the life first, for the
-    /// sender to post.
-    returned: epics_base_rs::runtime::sync::oneshot::Sender<Option<Snapshot>>,
+/// The no-cache upstream monitors downstream clients hold open, as C
+/// no-cache `getCB` arms `monitor()` and `propMonitor()` only on
+/// `needPosting()` (gatePv.cc:1737-1753): `ensure_*` sets a bit, `release_*`
+/// clears it, and the PV's task arms or drops the monitor to match.
+#[derive(Default)]
+struct Wants {
+    bits: std::sync::atomic::AtomicU8,
+    changed: tokio::sync::Notify,
 }
 
-type FirstEventTx = tokio::sync::mpsc::UnboundedSender<FirstEvent>;
+impl Wants {
+    const VALUE: u8 = 1;
+    const PROPERTY: u8 = 2;
 
-/// Offer an event of life `lived` to the owner while that life is pending:
-/// `None` once it readied the PV with it or the life ended, else the event
-/// back to post.
-#[cfg(tokio_backend)]
-async fn offer_first_event(
-    first_events: &FirstEventTx,
-    life: &mut tokio::sync::watch::Receiver<ShadowLife>,
-    lived: Option<u64>,
-    snapshot: Snapshot,
-    property: bool,
-) -> Option<Snapshot> {
-    let Some(n) = lived.filter(|&n| *life.borrow() == ShadowLife::Pending(n)) else {
-        return Some(snapshot);
-    };
-    let (returned, back) = epics_base_rs::runtime::sync::oneshot::channel();
-    first_events
-        .send(FirstEvent {
-            life: n,
-            snapshot,
-            property,
-            returned,
-        })
-        .ok()?;
-    tokio::select! {
-        back = back => back.ok().flatten(),
-        // The follower drops a dead life's monitor without the owner.
-        _ = life.wait_for(|l| l.armed() != Some(n)) => None,
+    fn set(&self, bit: u8, on: bool) {
+        use std::sync::atomic::Ordering::AcqRel;
+        let prev = if on {
+            self.bits.fetch_or(bit, AcqRel)
+        } else {
+            self.bits.fetch_and(!bit, AcqRel)
+        };
+        if (prev & bit != 0) != on {
+            self.changed.notify_one();
+        }
+    }
+
+    fn has(&self, bit: u8) -> bool {
+        self.bits.load(std::sync::atomic::Ordering::Acquire) & bit != 0
     }
 }
 
-/// Wait for an armed life other than `lived`: `None` once the owner is gone.
-/// Life 0's `monitor` is dropped on reading any other life, in the same read
-/// that decides; held through the death it stayed on the channel and was
-/// re-installed with it, a monitor C `death` clears (gatePv.cc:658-661).
+/// Test seam: while held, a monitor's events wait unread in its queue.
+#[cfg(test)]
+type Hold = Option<epics_base_rs::runtime::sync::oneshot::Receiver<()>>;
+#[cfg(not(test))]
+type Hold = ();
+
+#[cfg(test)]
+fn held(hold: &Hold) -> bool {
+    hold.is_some()
+}
+
+#[cfg(not(test))]
+fn held(_: &Hold) -> bool {
+    false
+}
+
+/// Ends when a held monitor is released, or its releaser dropped.
+#[cfg(test)]
+async fn released(hold: &mut Hold) {
+    if let Some(release) = hold {
+        let _ = release.await;
+    }
+}
+
+#[cfg(not(test))]
+async fn released(_: &mut Hold) {
+    std::future::pending().await
+}
+
+const MIN_BACKOFF: Duration = Duration::from_millis(250);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// One upstream monitor of a PV, the value or the property one, with the
+/// exponential re-subscribe backoff that C leaves to the CA library.
 #[cfg(tokio_backend)]
-async fn next_life(
-    life: &mut tokio::sync::watch::Receiver<ShadowLife>,
-    lived: Option<u64>,
-    monitor: &mut Option<MonitorHandle>,
-) -> Option<u64> {
-    life.wait_for(|l| {
-        if l.armed() != Some(0) {
-            *monitor = None;
+struct Follower {
+    /// Armed while the PV lives: always cached; no-cache while [`Wants`]
+    /// has it.
+    wanted: bool,
+    /// Given up — the CA coordinator is gone or the cache entry was
+    /// evicted — until it is wanted anew.
+    stopped: bool,
+    /// The subscription of the current life; `None` while dead.
+    monitor: Option<MonitorHandle>,
+    backoff: Duration,
+    retry_at: Option<epics_base_rs::runtime::task::Instant>,
+    hold: Hold,
+}
+
+#[cfg(tokio_backend)]
+impl Follower {
+    fn new(wanted: bool, monitor: Option<MonitorHandle>, hold: Hold) -> Self {
+        Self {
+            wanted,
+            stopped: false,
+            monitor,
+            backoff: MIN_BACKOFF,
+            retry_at: None,
+            hold,
         }
-        l.armed().is_some_and(|n| Some(n) != lived)
-    })
-    .await
-    .ok()?
-    .armed()
+    }
+
+    /// Whether its monitor's next event is to be read.
+    fn reading(&self) -> bool {
+        self.monitor.is_some() && !held(&self.hold)
+    }
+
+    /// Re-subscribe after the backoff, which then doubles.
+    fn back_off(&mut self) {
+        self.retry_at = Some(epics_base_rs::runtime::task::deadline_from_now(
+            self.backoff,
+        ));
+        self.backoff = std::cmp::min(self.backoff * 2, MAX_BACKOFF);
+    }
+
+    /// No-cache release: nothing of the monitor outlives it.
+    fn release(&mut self) {
+        self.wanted = false;
+        self.stopped = false;
+        self.monitor = None;
+        self.backoff = MIN_BACKOFF;
+        self.retry_at = None;
+    }
+}
+
+/// The next event of `monitor`; never, with none.
+#[cfg(tokio_backend)]
+async fn next_event(monitor: &mut Option<MonitorHandle>) -> Option<CaResult<Snapshot>> {
+    match monitor {
+        Some(monitor) => monitor.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// A property event's control get in flight, and whether that event was
+/// life 0's initial one.
+type Refresh = (
+    std::pin::Pin<Box<dyn std::future::Future<Output = CaResult<Snapshot>> + Send>>,
+    bool,
+);
+
+#[cfg(tokio_backend)]
+async fn refreshed(refresh: &mut Option<Refresh>) -> (CaResult<Snapshot>, bool) {
+    match refresh {
+        Some((get, initial)) => (get.as_mut().await, *initial),
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(tokio_backend)]
+async fn sleep_until(deadline: Option<epics_base_rs::runtime::task::Instant>) {
+    match deadline {
+        Some(deadline) => epics_base_rs::runtime::task::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(tokio_backend)]
+async fn wants_changed(wants: Option<&Wants>) {
+    match wants {
+        Some(wants) => wants.changed.notified().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// One registration of the shadow PV: C `gatePvData` between `life()` and
@@ -356,7 +418,7 @@ impl ShadowLife {
     }
 }
 
-/// Aborts the channel-event owner with the subscription that owns it.
+/// Aborts the PV's task with the subscription that owns it.
 struct AbortOnDrop(TaskHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -508,17 +570,20 @@ pub struct UpstreamManagerConfig {
     pub upstream_tls_server_name: Option<String>,
 }
 
-/// C `gatePvData::connectCB` and `accessCB` for one subscription: the one
-/// consumer of the channel's connection events, and the only writer of the
-/// shadow PV's [`ShadowLife`]. Death and revival happen here and nowhere
-/// else, whatever upstream monitors are armed.
+/// One task per upstream PV — C `gatePvData` on its one callback thread:
+/// the one consumer of the channel's connection events (`connectCB`,
+/// `accessCB`), the only writer of the shadow PV's [`ShadowLife`], and the
+/// value and property monitors that follow the lives (`monitor()`,
+/// `propMonitor()`, `eventCB`, `propEventCB`). A death drops both monitors
+/// and a revival arms them in the same step, so no event of an ended life
+/// is ever read.
 #[cfg(tokio_backend)]
-struct ChannelEventOwner {
+struct PvTask {
     channel: std::sync::Weak<CaChannel>,
     name: RecordName,
     cache: Arc<RwLock<PvCache>>,
     db: Arc<PvDatabase>,
-    life: tokio::sync::watch::Sender<ShadowLife>,
+    life: ShadowLife,
     /// The shadow PV the last death removed, kept for its hooks; `Some`
     /// while dead.
     retired: Option<Arc<epics_base_rs::server::pv::ProcessVariable>>,
@@ -531,43 +596,114 @@ struct ChannelEventOwner {
     /// Cached mode: a revival registers pending and its monitors' first
     /// event readies it.
     cached: bool,
+    stats: Arc<Stats>,
+    /// Upstream monitor event mask (C `-mask`), for every value subscribe.
+    event_mask: u16,
+    value: Follower,
+    property: Follower,
+    /// The control get the last property event triggered; the property
+    /// monitor is not read again until it ends.
+    refresh: Option<Refresh>,
+    /// Life 0's initial property event has yet to pass: C's ignored first
+    /// propEvent (`prop_get_state`, gatePv.cc:203, 1564-1568), which C can
+    /// ignore because getCB seeds before propMonitor() is enabled
+    /// (gatePv.cc:1702-1705). When the connect-time get missed, the event
+    /// seeds the metadata instead, but it still never readies the PV: the
+    /// value event does, as in C. A revival's initial event refreshes,
+    /// posts and may ready, since C sets `prop_get_state` in the
+    /// constructor alone.
+    initial_property: bool,
+    /// Whether the connect-time control get seeded the metadata.
+    seed_succeeded: bool,
+    wants: Option<Arc<Wants>>,
 }
 
 #[cfg(tokio_backend)]
-impl ChannelEventOwner {
-    async fn run(
-        mut self,
-        mut events: broadcast::Receiver<ConnectionEvent>,
-        mut first_events: tokio::sync::mpsc::UnboundedReceiver<FirstEvent>,
-    ) {
+impl PvTask {
+    async fn run(mut self, mut events: broadcast::Receiver<ConnectionEvent>) {
         loop {
-            let event = tokio::select! {
-                event = events.recv() => event,
-                Some(first) = first_events.recv() => {
-                    self.first_event(first);
-                    continue;
-                }
-            };
-            let Some(channel) = self.channel.upgrade() else {
-                break;
-            };
-            match event {
-                Ok(ConnectionEvent::Disconnected) => self.death().await,
-                Ok(ConnectionEvent::Connected) => self.revive(&channel).await,
-                Ok(ConnectionEvent::AccessRightsChanged { .. }) => self.access(&channel),
-                Ok(ConnectionEvent::NativeTypeChanged { .. }) => {}
-                // The lost events may have been a death or a revival.
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if channel.info().await.is_ok() {
-                        self.revive(&channel).await;
-                    } else {
-                        self.death().await;
+            let retry_at = self
+                .value
+                .retry_at
+                .into_iter()
+                .chain(self.property.retry_at)
+                .min();
+            tokio::select! {
+                biased;
+                // The connection and refresh paths are boxed: their futures,
+                // a revival's control get above all, would otherwise size
+                // every PV's task.
+                event = events.recv() => {
+                    if !Box::pin(self.connection(event)).await {
+                        break;
                     }
-                    self.access(&channel);
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
+                result = next_event(&mut self.value.monitor), if self.value.reading() => {
+                    match result {
+                        Some(Ok(snapshot)) => self.value_event(snapshot).await,
+                        // A CA subscription survives a disconnect: it parks
+                        // one `ECA_DISCONN` here and resumes with the circuit.
+                        // That death drops the subscription, so an event the
+                        // server held across an unresponsive window lands on
+                        // a cancelled subid. Any other error is a lost update.
+                        Some(Err(_)) => {}
+                        // The subscription itself ended within this life —
+                        // cancelled, or the CA coordinator shut down:
+                        // re-subscribe after the backoff.
+                        None => {
+                            self.value.monitor = None;
+                            self.value.back_off();
+                        }
+                    }
+                }
+                result = next_event(&mut self.property.monitor),
+                    if self.property.reading() && self.refresh.is_none() =>
+                {
+                    self.property_event(result);
+                }
+                result = refreshed(&mut self.refresh), if self.refresh.is_some() => {
+                    self.refresh = None;
+                    Box::pin(self.property_refreshed(result)).await;
+                }
+                () = sleep_until(retry_at), if retry_at.is_some() => self.retry().await,
+                () = wants_changed(self.wants.as_deref()), if self.wants.is_some() => {
+                    self.follow_wants().await;
+                }
+                () = released(&mut self.value.hold), if held(&self.value.hold) => {
+                    self.value.hold = Hold::default();
+                }
+                () = released(&mut self.property.hold), if held(&self.property.hold) => {
+                    self.property.hold = Hold::default();
+                }
             }
         }
+    }
+
+    /// `false` once the channel is gone.
+    async fn connection(
+        &mut self,
+        event: Result<ConnectionEvent, broadcast::error::RecvError>,
+    ) -> bool {
+        let Some(channel) = self.channel.upgrade() else {
+            return false;
+        };
+        match event {
+            Ok(ConnectionEvent::Disconnected) => self.death().await,
+            Ok(ConnectionEvent::Connected) => self.revive(&channel).await,
+            Ok(ConnectionEvent::AccessRightsChanged { .. }) => self.access(&channel),
+            Ok(ConnectionEvent::NativeTypeChanged { .. }) => {}
+            // The lost events may have been a death or a revival.
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                if channel.info().await.is_ok() {
+                    self.revive(&channel).await;
+                } else {
+                    self.death().await;
+                }
+                self.access(&channel);
+            }
+            Err(broadcast::error::RecvError::Closed) => return false,
+        }
+        true
     }
 
     /// `gatePvData::death` (gatePv.cc:575-601): mark the cache entry
@@ -578,17 +714,20 @@ impl ChannelEventOwner {
     /// retires every downstream channel with `CA_PROTO_SERVER_DISCONN` and
     /// drops the GETs parked on a pending one unanswered; while it is gone
     /// the name answers does-not-exist, C's `pverDoesNotExistHere` (`:622`).
-    /// The followers drop their upstream monitors on the transition, as
-    /// `death` unmonitors (`:658-661`).
+    /// Both upstream monitors go with it, as `death` unmonitors
+    /// (`:658-661`).
     async fn death(&mut self) {
-        if let ShadowLife::Dead(_) = *self.life.borrow() {
+        if let ShadowLife::Dead(_) = self.life {
             return;
         }
         if let Some(entry) = self.cache.read().await.get(&self.name) {
             entry.write().await.set_state(PvState::Disconnect);
         }
         self.retired = self.db.remove_simple_pv(&self.name).await;
-        self.life.send_modify(ShadowLife::die);
+        self.life.die();
+        self.value.monitor = None;
+        self.property.monitor = None;
+        self.refresh = None;
     }
 
     /// `gatePvData::life` then `activate` → `get(ctrlType)` → `getCB` →
@@ -598,12 +737,12 @@ impl ChannelEventOwner {
     /// then refreshes. Cached, the PV is registered [`pending`] at once, as
     /// `life()` answers the exist tests at connect (`:512-518`), and the get
     /// is followed by `monitor()` + `propMonitor()` (`:1703-1705`), whose
-    /// first event readies it ([`Self::first_event`]); no-cache `activate`
+    /// first event readies it ([`Self::offer`]); no-cache `activate`
     /// adds the vc with the get's value (`:397-398`).
     ///
     /// [`pending`]: epics_base_rs::server::pv::ProcessVariable::pending
     async fn revive(&mut self, channel: &CaChannel) {
-        if !matches!(*self.life.borrow(), ShadowLife::Dead(_)) {
+        if !matches!(self.life, ShadowLife::Dead(_)) {
             return;
         }
         let Some(dead) = self.retired.clone() else {
@@ -627,56 +766,272 @@ impl ChannelEventOwner {
             if !self.register(dead.respawn(placeholder).pending()).await {
                 return;
             }
-            if let Some(snap) = self.ctrl_get(channel).await
+            if let Some(snap) = Self::ctrl_get(self.ctrl_timeout, channel).await
                 && let Some(pv) = self.db.find_pv(&self.name)
             {
                 pv.set_metadata(ctrl_metadata(&snap));
             }
-            self.life.send_modify(ShadowLife::arm);
-            return;
+            self.life.arm();
+        } else {
+            let ctrl = Self::ctrl_get(self.ctrl_timeout, channel).await;
+            if let Some(snap) = &ctrl {
+                dead.set_metadata(ctrl_metadata(snap));
+            }
+            let value = ctrl.map_or_else(|| dead.snapshot().value, |snap| snap.value);
+            if !self.register(dead.respawn(value)).await {
+                return;
+            }
+            self.life.revive();
         }
-        let ctrl = self.ctrl_get(channel).await;
-        if let Some(snap) = &ctrl {
-            dead.set_metadata(ctrl_metadata(snap));
-        }
-        let value = ctrl.map_or_else(|| dead.snapshot().value, |snap| snap.value);
-        if self.register(dead.respawn(value)).await {
-            self.life.send_modify(ShadowLife::revive);
-        }
+        self.subscribe(false).await;
+        self.subscribe(true).await;
     }
 
     /// The revival's control get, bounded by `ctrl_timeout`.
-    async fn ctrl_get(&self, channel: &CaChannel) -> Option<Snapshot> {
-        if self.ctrl_timeout.is_zero() {
+    async fn ctrl_get(ctrl_timeout: Duration, channel: &CaChannel) -> Option<Snapshot> {
+        if ctrl_timeout.is_zero() {
             return None;
         }
         channel
-            .get_with_metadata(DbrClass::Ctrl, self.ctrl_timeout)
+            .get_with_metadata(DbrClass::Ctrl, ctrl_timeout)
             .await
             .ok()
     }
 
+    /// Arm the value or the property monitor of the current life, if it is
+    /// wanted and not armed, backing off, or given up. Autosize (wire
+    /// count=0) with the configured `-mask`, or `DBE_PROPERTY`, as
+    /// ca-gateway's `ca_create_subscription(eventType(), 0, chID, mask, ...)`
+    /// (gatePv.cc:765-774).
+    async fn subscribe(&mut self, property: bool) {
+        let (follower, mask) = if property {
+            (&self.property, DBE_PROPERTY)
+        } else {
+            (&self.value, self.event_mask)
+        };
+        let due = follower.wanted
+            && !follower.stopped
+            && follower.monitor.is_none()
+            && follower.retry_at.is_none()
+            && self.life.armed().is_some();
+        if !due {
+            return;
+        }
+        let Some(channel) = self.channel.upgrade() else {
+            return;
+        };
+        let result = channel.subscribe_with_mask_autosize(0.0, mask).await;
+        // A transient failure (e.g. upstream still reconnecting) backs off,
+        // unless the cache entry was evicted meanwhile (nobody cares anymore).
+        let evicted = matches!(result, Err(ref e) if !matches!(e, CaError::Shutdown))
+            && self.cache.read().await.get(&self.name).is_none();
+        let follower = if property {
+            &mut self.property
+        } else {
+            &mut self.value
+        };
+        match result {
+            Ok(monitor) => follower.monitor = Some(monitor),
+            // Coordinator gone — retrying would spin forever.
+            Err(CaError::Shutdown) => {
+                tracing::debug!(
+                    pv = %self.name,
+                    property,
+                    "ca-gateway-rs: CA coordinator gone, stopping upstream monitor"
+                );
+                follower.stopped = true;
+            }
+            Err(_) if evicted => follower.stopped = true,
+            Err(_) => follower.back_off(),
+        }
+    }
+
+    /// A backoff ended: re-subscribe, unless the cache entry was evicted.
+    async fn retry(&mut self) {
+        let now = epics_base_rs::runtime::task::Instant::now();
+        for property in [false, true] {
+            let follower = if property {
+                &mut self.property
+            } else {
+                &mut self.value
+            };
+            if !follower.retry_at.is_some_and(|at| at <= now) {
+                continue;
+            }
+            follower.retry_at = None;
+            if self.cache.read().await.get(&self.name).is_none() {
+                if property {
+                    self.property.stopped = true;
+                } else {
+                    self.value.stopped = true;
+                }
+                continue;
+            }
+            self.subscribe(property).await;
+        }
+    }
+
+    /// No-cache: arm a monitor a downstream client now holds open, and drop
+    /// one the last such client released.
+    async fn follow_wants(&mut self) {
+        let Some(wants) = self.wants.clone() else {
+            return;
+        };
+        for property in [false, true] {
+            let on = wants.has(if property {
+                Wants::PROPERTY
+            } else {
+                Wants::VALUE
+            });
+            let follower = if property {
+                &mut self.property
+            } else {
+                &mut self.value
+            };
+            if on == follower.wanted {
+                continue;
+            }
+            if !on {
+                follower.release();
+                if property {
+                    self.refresh = None;
+                }
+                continue;
+            }
+            follower.wanted = true;
+            if property {
+                self.initial_property = true;
+            }
+            self.subscribe(property).await;
+        }
+    }
+
+    /// C `eventCB` (gatePv.cc:1432-1441): the value event goes to the
+    /// gateway cache and the shadow PV — readying a pending one.
+    async fn value_event(&mut self, snapshot: Snapshot) {
+        self.stats.record_event();
+        if let Some(entry) = self.cache.read().await.get(&self.name) {
+            entry.write().await.update(snapshot.clone());
+        }
+        // A pending life's first event readies the PV; the next ones post to
+        // it.
+        let Some(snapshot) = self.offer(snapshot, false) else {
+            return;
+        };
+        // Push upstream snapshot (value + alarm + timestamp) to shadow
+        // PvDatabase so downstream monitors see the real upstream alarm
+        // state and IOC timestamp. B5 RATE_STATS counts only a SUCCESSFUL
+        // fan-out (C++ gateServer::postEventCount), so `postEventCount`
+        // stays consistent with `clientEventCount`, which counts successes —
+        // a failed post (e.g. shadow PV missing) forwarded nothing.
+        match self.db.put_pv_and_post_snapshot(&self.name, snapshot).await {
+            Ok(()) => self.stats.record_post_event(),
+            Err(e) => tracing::debug!(
+                pv = %self.name,
+                error = %e,
+                "ca-gateway-rs: shadow put_pv_and_post_snapshot failed; \
+                 postEventCount not incremented"
+            ),
+        }
+        self.value.backoff = MIN_BACKOFF;
+    }
+
+    /// C `propEventCB` (gatePv.cc:1534-1607). The `DBE_PROPERTY`
+    /// subscription is purely a trigger: its payload is the value type and
+    /// carries no metadata, so each event drives a fresh `DBR_CTRL_*`
+    /// [`class_get`] to read the new limits/precision/enum-labels, whose
+    /// answer [`Self::property_refreshed`] posts. Life 0's initial event
+    /// (see `initial_property`) is skipped as redundant only when the
+    /// connect-time control get seeded the metadata.
+    fn property_event(&mut self, result: Option<CaResult<Snapshot>>) {
+        match result {
+            None => {
+                self.property.monitor = None;
+                self.property.back_off();
+                return;
+            }
+            // A decode error is a missed trigger, not fatal, and a disconnect
+            // is the death the connection events report.
+            Some(Err(_)) => return,
+            Some(Ok(_)) => {}
+        }
+        let initial = self.life.armed() == Some(0) && std::mem::take(&mut self.initial_property);
+        if initial && self.seed_succeeded {
+            return;
+        }
+        let Some(channel) = self.channel.upgrade() else {
+            return;
+        };
+        match class_get(&channel, DbFieldType::ctrl_dbr_type) {
+            Ok(get) => self.refresh = Some((Box::pin(get), initial)),
+            Err(e) => {
+                tracing::debug!(
+                    pv = %self.name,
+                    error = %e,
+                    "ca-gateway-rs: property-event CTRL get failed; \
+                     shadow metadata not refreshed this event"
+                );
+                self.property.backoff = MIN_BACKOFF;
+            }
+        }
+    }
+
+    /// `setPvData` and `propertyEventMask()` posting for the control get a
+    /// property event triggered. The decoded CTRL snapshot carries the
+    /// upstream status/severity and an undefined (control-DBR) timestamp;
+    /// `post_pv_property` refreshes the shadow metadata and posts it to
+    /// downstream property subscribers without inventing a wall-clock time.
+    async fn property_refreshed(&mut self, (result, initial): (CaResult<Snapshot>, bool)) {
+        match result {
+            Ok(meta) => {
+                // On a pending life it readies the PV instead, unless it is
+                // life 0's initial event: a pending PV takes that one's
+                // metadata and posts nothing.
+                let meta = if initial {
+                    Some(meta)
+                } else {
+                    self.offer(meta, true)
+                };
+                if let Some(meta) = meta
+                    && let Err(e) = self.db.post_pv_property(&self.name, meta).await
+                {
+                    tracing::debug!(
+                        pv = %self.name,
+                        error = %e,
+                        "ca-gateway-rs: shadow post_pv_property failed"
+                    );
+                }
+            }
+            Err(e) => tracing::debug!(
+                pv = %self.name,
+                error = %e,
+                "ca-gateway-rs: property-event CTRL get failed; \
+                 shadow metadata not refreshed this event"
+            ),
+        }
+        self.property.backoff = MIN_BACKOFF;
+    }
+
     /// C `eventCB` / `propEventCB` on a pending life (gatePv.cc:1432-1441,
     /// 1580-1602): its first event readies the PV — `vcAdd`, which answers
-    /// the reads queued meanwhile and gives each monitor its first event —
-    /// and one that raced it in is handed back to post.
-    fn first_event(&mut self, event: FirstEvent) {
-        let life = *self.life.borrow();
-        let back = if life == ShadowLife::Pending(event.life) {
-            if let Some(pv) = self.db.find_pv(&self.name) {
-                if event.property {
-                    pv.set_metadata(ctrl_metadata(&event.snapshot));
+    /// the reads queued meanwhile and gives each monitor its first event; a
+    /// property event's metadata goes in first (`setPvData`,
+    /// gatePv.cc:1580). On a ready life the event comes back to post.
+    fn offer(&mut self, snapshot: Snapshot, property: bool) -> Option<Snapshot> {
+        match self.life {
+            ShadowLife::Alive(_) => Some(snapshot),
+            ShadowLife::Dead(_) => None,
+            ShadowLife::Pending(_) => {
+                if let Some(pv) = self.db.find_pv(&self.name) {
+                    if property {
+                        pv.set_metadata(ctrl_metadata(&snapshot));
+                    }
+                    pv.make_ready(snapshot);
                 }
-                pv.make_ready(event.snapshot);
+                self.life.revive();
+                None
             }
-            self.life.send_modify(ShadowLife::revive);
-            None
-        } else if life == ShadowLife::Alive(event.life) {
-            Some(event.snapshot)
-        } else {
-            None
-        };
-        let _ = event.returned.send(back);
+        }
     }
 
     /// Register the revived shadow PV; `false` if it could not be.
@@ -771,11 +1126,12 @@ pub struct UpstreamManager {
     /// where a rights event must not be lost.
     #[cfg(test)]
     watch_gate: parking_lot::Mutex<Option<WatchGate>>,
-    /// Test-only hold on the next property task before it subscribes, so a
-    /// test can read the shadow before the first property event seeds it.
+    /// Test-only hold on the next PV's property monitor: its events wait
+    /// unread, so a test can read the shadow before the first property
+    /// event seeds it.
     #[cfg(test)]
     prop_gate: parking_lot::Mutex<Option<epics_base_rs::runtime::sync::oneshot::Receiver<()>>>,
-    /// Test-only hold on the next value task before it takes an event.
+    /// Test-only hold on the next PV's value monitor, likewise.
     #[cfg(test)]
     value_gate: parking_lot::Mutex<Option<epics_base_rs::runtime::sync::oneshot::Receiver<()>>>,
     /// Detachable handle that re-pushes `CA_PROTO_ACCESS_RIGHTS` to
@@ -1176,7 +1532,7 @@ impl UpstreamManager {
             let ch = channel.clone();
             pv.set_read_hook(Arc::new(move || {
                 let ch = ch.clone();
-                Box::pin(async move { class_get(&ch, DbFieldType::time_dbr_type).await })
+                Box::pin(async move { class_get(&ch, DbFieldType::time_dbr_type)?.await })
             }));
         }
 
@@ -1309,57 +1665,42 @@ impl UpstreamManager {
             let _ = gate.release.await;
         }
         // No-cache registered ready; cached waits for the first event.
-        let first_life = if self.cache_mode.is_no_cache() {
-            ShadowLife::Alive(0)
-        } else {
-            ShadowLife::Pending(0)
+        // CACHED: the monitors armed above follow life 0. NO-CACHE: none is
+        // armed until `ensure_monitor` / `ensure_prop_monitor` want it, and
+        // the release functions drop it when the last one leaves.
+        let cached = !self.cache_mode.is_no_cache();
+        let (life, value, property) = match monitors {
+            Some((value, property)) => (ShadowLife::Pending(0), Some(value), Some(property)),
+            None => (ShadowLife::Alive(0), None, None),
         };
-        let (life_tx, life) = tokio::sync::watch::channel(first_life);
-        let (first_events, first_rx) = tokio::sync::mpsc::unbounded_channel();
-        let channel_events = AbortOnDrop(
+        let wants = (!cached).then(Arc::<Wants>::default);
+        let (value_hold, property_hold) = self.holds();
+        let task = AbortOnDrop(
             self.reactor.spawn(
-                ChannelEventOwner {
+                PvTask {
                     channel: Arc::downgrade(&channel),
                     name: RecordName::from(served_name),
                     cache: self.cache.clone(),
                     db: self.shadow_db.clone(),
-                    life: life_tx,
+                    life,
                     retired: None,
                     notifier: self.access_notifier.clone(),
                     beacon_anomaly: self.write_env.beacon_anomaly.clone(),
                     ctrl_timeout: self.metadata_seed_timeout,
                     shown: initial_rights,
-                    cached: !self.cache_mode.is_no_cache(),
+                    cached,
+                    stats: self.write_env.stats.clone(),
+                    event_mask: self.event_mask,
+                    value: Follower::new(cached, value, value_hold),
+                    property: Follower::new(cached, property, property_hold),
+                    refresh: None,
+                    initial_property: true,
+                    seed_succeeded,
+                    wants: wants.clone(),
                 }
-                .run(conn_rx, first_rx),
+                .run(conn_rx),
             ),
         );
-
-        // Spawn the forwarding tasks. CACHED: spawn now, seeded with the
-        // monitors armed above. NO-CACHE: no task spawns here —
-        // `ensure_monitor` / `ensure_prop_monitor` create them
-        // (self-subscribing) on the first downstream monitor of each kind,
-        // and the release functions abort them when the last one leaves.
-        let (task, prop_task) = match monitors {
-            Some((value, property)) => (
-                Some(self.spawn_forward_task(
-                    served_name,
-                    channel.clone(),
-                    Some(value),
-                    life.clone(),
-                    first_events.clone(),
-                )),
-                Some(self.spawn_prop_forward_task(
-                    served_name,
-                    channel.clone(),
-                    Some(property),
-                    seed_succeeded,
-                    life.clone(),
-                    first_events.clone(),
-                )),
-            ),
-            None => (None, None),
-        };
 
         // subscription dedup keys on `served_name` so a
         // repeat search for the same alias is a no-op (fast path above)
@@ -1368,419 +1709,50 @@ impl UpstreamManager {
             served_name.into(),
             UpstreamSubscription {
                 channel,
-                task,
-                prop_task,
-                seed_succeeded,
                 acl,
-                channel_events,
-                life,
-                first_events,
+                task,
+                wants,
             },
         );
         Ok(())
     }
 
-    /// Spawn the upstream monitor-forwarding task for `served_name`.
-    ///
-    /// Within each shadow PV life ([`ChannelEventOwner`] owns the deaths and
-    /// revivals) it subscribes (autosize count=0 + configured `-mask` event
-    /// mask), forwards every event into the gateway cache + shadow
-    /// PvDatabase, and drops the subscription when the life ends, as C
-    /// `death` unmonitors and `getCB` re-arms (gatePv.cc:658-661, 1702).
-    /// Re-subscribes with exponential backoff. Used by `ensure_subscribed` (cached
-    /// mode, seeded with `initial_monitor`) and by `ensure_monitor`
-    /// (no-cache, `initial_monitor = None` → the task subscribes itself).
-    ///
-    /// Does NOT borrow the channel, so the direct put()/get() path uses
-    /// the same channel without contention. `release_monitor` (no-cache)
-    /// aborts the returned handle; aborting only drops the in-memory
-    /// monitor stream and stops the loop — no external truth changes and
-    /// the last cached value stays put, so no finalizer is needed.
-    fn spawn_forward_task(
-        &self,
-        served_name: &[u8],
-        channel: Arc<CaChannel>,
-        initial_monitor: Option<MonitorHandle>,
-        mut life: tokio::sync::watch::Receiver<ShadowLife>,
-        first_events: FirstEventTx,
-    ) -> TaskHandle<()> {
-        let cache_clone = self.cache.clone();
-        let db_clone = self.shadow_db.clone();
-        let stats_for_task = self.write_env.stats.clone();
-        // The reconnect / first-subscribe re-arm must use the same
-        // autosize (wire count=0) + configured `-mask` event mask as the
-        // seeded subscribe, not the DBE_LOG-bearing CaChannel default.
-        let event_mask = self.event_mask;
-        // the forwarding task addresses the cache entry, shadow PV, and
-        // alarm post by `served_name` — the same key the shadow PV and
-        // cache were registered under above.
-        let name = RecordName::from(served_name);
-        #[cfg(test)]
-        let gate = self.value_gate.lock().take();
-        self.reactor.spawn(async move {
-            #[cfg(test)]
-            if let Some(release) = gate {
-                let _ = release.await;
-            }
-            let mut backoff = Duration::from_millis(250);
-            let max_backoff = Duration::from_secs(30);
-            // The monitor the caller subscribed (cached mode) belongs to the
-            // first life; `None` (no-cache, or any later life) subscribes at
-            // the loop top, the one subscribe site. [`next_life`] drops it
-            // once life 0 ended.
-            let mut next_monitor = initial_monitor;
-            // The life the live subscription belongs to.
-            let mut lived = None;
-            loop {
-                let Some(now) = next_life(&mut life, lived, &mut next_monitor).await else {
-                    return;
-                };
-                let seeded = next_monitor.take();
-                let mut monitor = match seeded {
-                    Some(m) => m,
-                    None => match channel.subscribe_with_mask_autosize(0.0, event_mask).await {
-                        Ok(m) => m,
-                        // `CaError::Shutdown` means the CA client
-                        // coordinator is gone — `subscribe()` will never
-                        // succeed again, so retrying just spins at the
-                        // backoff cap forever. Exit cleanly.
-                        Err(CaError::Shutdown) => {
-                            tracing::debug!(
-                                pv = %name,
-                                "ca-gateway-rs: CA coordinator gone, \
-                                 stopping upstream monitor task"
-                            );
-                            return;
-                        }
-                        Err(_) => {
-                            // Transient subscribe failure (e.g. upstream
-                            // still reconnecting). Back off and retry,
-                            // unless the cache entry was evicted meanwhile
-                            // (nobody cares anymore).
-                            if cache_clone.read().await.get(&name).is_none() {
-                                return;
-                            }
-                            epics_base_rs::runtime::task::sleep(backoff).await;
-                            backoff = std::cmp::min(backoff * 2, max_backoff);
-                            continue;
-                        }
-                    },
-                };
-                lived = Some(now);
-                let ended = loop {
-                    let result = tokio::select! {
-                        biased;
-                        _ = life.wait_for(|l| l.armed() != lived) => break false,
-                        result = monitor.recv() => match result {
-                            Some(result) => result,
-                            None => break true,
-                        },
-                    };
-                    // A CA subscription survives a disconnect: it parks one
-                    // `ECA_DISCONN` here and resumes with the circuit. That
-                    // death reaches this task through `life`, which drops the
-                    // subscription, so an event the server held across an
-                    // unresponsive window lands on a cancelled subid. Any
-                    // other error is a lost update.
-                    let Ok(snapshot) = result else {
-                        continue;
-                    };
-
-                    stats_for_task.record_event();
-
-                    if let Some(entry_arc) = cache_clone.read().await.get(&name) {
-                        entry_arc.write().await.update(snapshot.clone());
-                    }
-
-                    // A pending life's first event readies the PV; the next
-                    // ones post to it.
-                    let Some(snapshot) =
-                        offer_first_event(&first_events, &mut life, lived, snapshot, false).await
-                    else {
-                        continue;
-                    };
-
-                    // Push upstream snapshot (value + alarm + timestamp) to
-                    // shadow PvDatabase so downstream monitors see the real
-                    // upstream alarm state and IOC timestamp.
-                    let post_result = db_clone
-                        .put_pv_and_post_snapshot(&name, snapshot.clone())
-                        .await;
-                    // B5 RATE_STATS: count the monitor post fanned
-                    // out downstream (C++ gateServer::postEventCount).
-                    // Count only on a SUCCESSFUL fan-out so
-                    // `postEventCount` stays consistent with
-                    // `clientEventCount`, which counts successes — a
-                    // failed post (e.g. shadow PV missing) forwarded
-                    // nothing downstream.
-                    match post_result {
-                        Ok(()) => stats_for_task.record_post_event(),
-                        Err(e) => tracing::debug!(
-                            pv = %name,
-                            error = %e,
-                            "ca-gateway-rs: shadow put_pv_and_post_snapshot failed; \
-                             postEventCount not incremented"
-                        ),
-                    }
-
-                    // Re-arm the backoff after a successful event.
-                    backoff = Duration::from_millis(250);
-                };
-                drop(monitor);
-                if ended {
-                    // The subscription itself ended within this life —
-                    // cancelled, or the CA coordinator shut down. Back off,
-                    // then the loop top re-subscribes. Bail out if the cache
-                    // entry has been evicted (nobody cares anymore).
-                    lived = None;
-                    epics_base_rs::runtime::task::sleep(backoff).await;
-                    backoff = std::cmp::min(backoff * 2, max_backoff);
-                    if cache_clone.read().await.get(&name).is_none() {
-                        return;
-                    }
-                }
-            }
-        })
+    /// The test holds on the next PV's value and property monitors.
+    #[cfg(test)]
+    fn holds(&self) -> (Hold, Hold) {
+        (self.value_gate.lock().take(), self.prop_gate.lock().take())
     }
 
-    /// Spawn the upstream property-monitor-forwarding task for
-    /// `served_name` — the distinct `DBE_PROPERTY` subscription that keeps
-    /// the shadow PV's display/control/enum metadata in step with upstream
-    /// and fans property events out to downstream DBE_PROPERTY monitors.
-    ///
-    /// The subscription requests the `DBE_PROPERTY` mask (autosize count=0)
-    /// and acts purely as a *trigger*: its delivered payload is the value
-    /// type and carries no metadata, so each event drives a fresh
-    /// `DBR_CTRL_*` [`class_get`] to read the new
-    /// limits/precision/enum-labels. DBE_PROPERTY events are rare (metadata
-    /// seldom changes), so the extra control get per event is cheap. The
-    /// decoded CTRL snapshot carries the upstream status/severity and an
-    /// undefined (control-DBR) timestamp; `post_pv_property` refreshes the
-    /// shadow metadata and posts that snapshot to downstream property
-    /// subscribers WITHOUT inventing a wall-clock time. Mirrors C
-    /// `gatePvData::propEventCB` (gatePv.cc:1534-1607): the first event is
-    /// the subscription's initial-state confirmation (C `propGetPending()` /
-    /// `markPropNoGetPending`, gatePv.cc:1564-1568). It is skipped as
-    /// redundant ONLY when `seed_succeeded` — i.e. the connect-time control
-    /// get in `ensure_subscribed` already seeded metadata. If that seed did
-    /// NOT land (slow/failed 500 ms get), the first event is instead consumed
-    /// to seed: it drives the same `DBR_CTRL_*` get the
-    /// seed would have, closing the window where a stable PV's metadata would
-    /// otherwise stay zeroed until a *second* property change that may never
-    /// come. Every later event (including a reconnect's initial event, which
-    /// may carry metadata that changed during the outage) refreshes
-    /// `setPvData` and posts `propertyEventMask()`.
-    ///
-    /// Re-subscribes with exponential backoff when its subscription ends, exits
-    /// cleanly on `CaError::Shutdown` or cache eviction, and changes no
-    /// external truth (aborting only drops the in-memory monitor stream and
-    /// leaves the last-installed metadata in place), so
-    /// `release_prop_monitor` may abort the returned handle with no
-    /// finalizer — symmetric to `spawn_forward_task`, and like it follows
-    /// the lives [`ChannelEventOwner`] owns.
-    fn spawn_prop_forward_task(
-        &self,
-        served_name: &[u8],
-        channel: Arc<CaChannel>,
-        initial_monitor: Option<MonitorHandle>,
-        seed_succeeded: bool,
-        mut life: tokio::sync::watch::Receiver<ShadowLife>,
-        first_events: FirstEventTx,
-    ) -> TaskHandle<()> {
-        let cache_clone = self.cache.clone();
-        let db_clone = self.shadow_db.clone();
-        let name = RecordName::from(served_name);
-        #[cfg(test)]
-        let gate = self.prop_gate.lock().take();
-        self.reactor.spawn(async move {
-            #[cfg(test)]
-            if let Some(release) = gate {
-                let _ = release.await;
-            }
-            let mut backoff = Duration::from_millis(250);
-            let max_backoff = Duration::from_secs(30);
-            // Life 0's initial event is C's ignored first propEvent
-            // (`prop_get_state`, gatePv.cc:203, 1564-1568), which C can ignore
-            // because getCB seeds before propMonitor() is enabled
-            // (gatePv.cc:1702-1705). When the connect-time get missed its
-            // 500 ms the event seeds the metadata instead, but it still never
-            // readies the PV: the value event does, as in C. A revival's
-            // initial event refreshes, posts and may ready, since C sets
-            // `prop_get_state` in the constructor alone. `Some(0)` until life
-            // 0's initial event has passed.
-            let mut initial = Some(0);
-            // Life 0's monitor, as in `spawn_forward_task`.
-            let mut next_monitor = initial_monitor;
-            // The life the live subscription belongs to. C `death` clears the
-            // property monitor with the PV (gatePv.cc:661) and `getCB` re-arms
-            // it with the value monitor (gatePv.cc:1703-1705); one kept across
-            // the death refreshed a shadow PV that was not there.
-            let mut lived = None;
-            loop {
-                let Some(now) = next_life(&mut life, lived, &mut next_monitor).await else {
-                    return;
-                };
-                let subscribed = match next_monitor.take() {
-                    Some(m) => Ok(m),
-                    None => {
-                        channel
-                            .subscribe_with_mask_autosize(0.0, DBE_PROPERTY)
-                            .await
-                    }
-                };
-                let mut monitor = match subscribed {
-                    Ok(m) => m,
-                    // Coordinator gone — retrying would spin forever; exit.
-                    Err(CaError::Shutdown) => {
-                        tracing::debug!(
-                            pv = %name,
-                            "ca-gateway-rs: CA coordinator gone, \
-                             stopping upstream property monitor task"
-                        );
-                        return;
-                    }
-                    Err(_) => {
-                        if cache_clone.read().await.get(&name).is_none() {
-                            return;
-                        }
-                        epics_base_rs::runtime::task::sleep(backoff).await;
-                        backoff = std::cmp::min(backoff * 2, max_backoff);
-                        continue;
-                    }
-                };
-                lived = Some(now);
-                let ended = loop {
-                    let result = tokio::select! {
-                        biased;
-                        _ = life.wait_for(|l| l.armed() != lived) => break false,
-                        result = monitor.recv() => match result {
-                            Some(result) => result,
-                            None => break true,
-                        },
-                    };
-                    // The trigger payload is discarded; a decode error is a
-                    // missed trigger, not fatal, and a disconnect is the
-                    // death the channel-event owner reports through `life`.
-                    if result.is_err() {
-                        continue;
-                    }
-                    let initial_event = initial.take_if(|&mut n| Some(n) == lived).is_some();
-                    if initial_event && seed_succeeded {
-                        continue;
-                    }
-                    // A property change fired: re-read the full control
-                    // metadata (units/precision/limits/enum-labels + upstream
-                    // status/severity) and refresh + fan out downstream.
-                    match class_get(&channel, DbFieldType::ctrl_dbr_type).await {
-                        Ok(meta_snap) => {
-                            // On a pending life it readies the PV instead,
-                            // unless it is life 0's initial event: a pending
-                            // PV takes that one's metadata and posts nothing.
-                            let meta_snap = if initial_event {
-                                Some(meta_snap)
-                            } else {
-                                offer_first_event(&first_events, &mut life, lived, meta_snap, true)
-                                    .await
-                            };
-                            let Some(meta_snap) = meta_snap else {
-                                continue;
-                            };
-                            if let Err(e) = db_clone.post_pv_property(&name, meta_snap).await {
-                                tracing::debug!(
-                                    pv = %name,
-                                    error = %e,
-                                    "ca-gateway-rs: shadow post_pv_property failed"
-                                );
-                            }
-                        }
-                        Err(e) => tracing::debug!(
-                            pv = %name,
-                            error = %e,
-                            "ca-gateway-rs: property-event CTRL get failed; \
-                             shadow metadata not refreshed this event"
-                        ),
-                    }
-                    backoff = Duration::from_millis(250);
-                };
-                drop(monitor);
-                if ended {
-                    // The subscription itself ended within this life. Back
-                    // off, then the top of the loop re-subscribes. Bail if the
-                    // cache entry was evicted (nobody cares anymore).
-                    lived = None;
-                    epics_base_rs::runtime::task::sleep(backoff).await;
-                    backoff = std::cmp::min(backoff * 2, max_backoff);
-                    if cache_clone.read().await.get(&name).is_none() {
-                        return;
-                    }
-                }
-            }
-        })
+    #[cfg(not(test))]
+    fn holds(&self) -> (Hold, Hold) {
+        ((), ())
     }
 
     /// No-cache: ensure the upstream monitor for `served_name` is live.
     ///
     /// Called by the connection-event owner when the FIRST downstream
-    /// client opens a monitor (`EVENT_ADD`) on this PV. Spawns the
-    /// forwarding task (which subscribes itself) iff no task is currently
-    /// running for the subscription. Idempotent: a second concurrent
-    /// monitor-open is a no-op because the task already exists.
+    /// client opens a monitor (`EVENT_ADD`) on this PV: the PV's task arms
+    /// the value monitor while the PV lives. Idempotent: a second
+    /// concurrent monitor-open is a no-op because it is already wanted.
     ///
     /// No-op in [`CacheMode::Cached`] — there the persistent monitor is
     /// created eagerly at `ensure_subscribed`, so it is always present.
     /// Mirrors C ca-gateway's no-cache `getCB` creating `pv->monitor()`
     /// only when `vc->needPosting()` (gatePv.cc:1737-1753).
     pub fn ensure_monitor(&self, served_name: &[u8]) {
-        if !self.cache_mode.is_no_cache() {
-            return;
-        }
-        // Take the channel under the lock, then spawn outside the lock
-        // (spawn is sync but keep the critical section minimal), then
-        // store the handle under the lock — re-checking no peer raced a
-        // task in between.
-        let (channel, life, first_events) = {
-            let subs = self.subs.lock();
-            match subs.get(served_name) {
-                Some(sub) if sub.task.is_none() => (
-                    sub.channel.clone(),
-                    sub.life.clone(),
-                    sub.first_events.clone(),
-                ),
-                // No subscription (evicted) or a task already runs.
-                _ => return,
-            }
-        };
-        let handle = self.spawn_forward_task(served_name, channel, None, life, first_events);
-        let mut subs = self.subs.lock();
-        match subs.get_mut(served_name) {
-            // Re-check: another caller may have raced a task in, or the
-            // subscription may have been evicted, while we spawned.
-            Some(sub) if sub.task.is_none() => sub.task = Some(handle),
-            _ => handle.abort(),
-        }
+        self.want(served_name, Wants::VALUE, true);
     }
 
     /// No-cache: drop the upstream monitor for `served_name`.
     ///
     /// Called by the connection-event owner when the LAST downstream
-    /// monitor on this PV closes. Aborts the forwarding task; the shadow
-    /// PV and upstream channel stay (GETs still forward fresh via the
-    /// read hook). Idempotent: a no-op if no task is running.
+    /// monitor on this PV closes. The shadow PV and upstream channel stay
+    /// (GETs still forward fresh via the read hook). Idempotent.
     ///
     /// No-op in [`CacheMode::Cached`] — the persistent monitor must
     /// outlive any single downstream subscriber.
     pub fn release_monitor(&self, served_name: &[u8]) {
-        if !self.cache_mode.is_no_cache() {
-            return;
-        }
-        let task = self
-            .subs
-            .lock()
-            .get_mut(served_name)
-            .and_then(|sub| sub.task.take());
-        if let Some(task) = task {
-            task.abort();
-        }
+        self.want(served_name, Wants::VALUE, false);
     }
 
     /// No-cache: ensure the upstream property monitor for `served_name` is
@@ -1788,65 +1760,36 @@ impl UpstreamManager {
     ///
     /// Called by the connection-event owner when the FIRST downstream
     /// client opens a `DBE_PROPERTY` monitor (`EVENT_ADD` with
-    /// `mask & DBE_PROPERTY`) on this PV. Spawns the property-forwarding
-    /// task iff none currently runs. Idempotent. No-op in
+    /// `mask & DBE_PROPERTY`) on this PV. Idempotent. No-op in
     /// [`CacheMode::Cached`] — there the property monitor is created
     /// eagerly at `ensure_subscribed`, so it is always present. Mirrors C
     /// no-cache `getCB`/`propEventCB` enabling `propMonitor()` only on
     /// `needPosting() && client_mask == DBE_PROPERTY` (gatePv.cc:1749-1752).
     pub fn ensure_prop_monitor(&self, served_name: &[u8]) {
-        if !self.cache_mode.is_no_cache() {
-            return;
-        }
-        let (channel, seed_succeeded, life, first_events) = {
-            let subs = self.subs.lock();
-            match subs.get(served_name) {
-                Some(sub) if sub.prop_task.is_none() => (
-                    sub.channel.clone(),
-                    sub.seed_succeeded,
-                    sub.life.clone(),
-                    sub.first_events.clone(),
-                ),
-                // No subscription (evicted) or a prop task already runs.
-                _ => return,
-            }
-        };
-        let handle = self.spawn_prop_forward_task(
-            served_name,
-            channel,
-            None,
-            seed_succeeded,
-            life,
-            first_events,
-        );
-        let mut subs = self.subs.lock();
-        match subs.get_mut(served_name) {
-            // Re-check: another caller may have raced a prop task in, or the
-            // subscription may have been evicted, while we spawned.
-            Some(sub) if sub.prop_task.is_none() => sub.prop_task = Some(handle),
-            _ => handle.abort(),
-        }
+        self.want(served_name, Wants::PROPERTY, true);
     }
 
     /// No-cache: drop the upstream property monitor for `served_name`.
     ///
     /// Called by the connection-event owner when the LAST downstream
-    /// `DBE_PROPERTY` monitor on this PV closes. Aborts the
-    /// property-forwarding task; the shadow PV's last-installed metadata
-    /// stays in place. Idempotent: a no-op if no prop task is running. No-op
-    /// in [`CacheMode::Cached`] — the persistent property monitor must
-    /// outlive any single downstream subscriber.
+    /// `DBE_PROPERTY` monitor on this PV closes; the shadow PV's
+    /// last-installed metadata stays in place. Idempotent. No-op in
+    /// [`CacheMode::Cached`] — the persistent property monitor must outlive
+    /// any single downstream subscriber.
     pub fn release_prop_monitor(&self, served_name: &[u8]) {
-        if !self.cache_mode.is_no_cache() {
-            return;
-        }
-        let task = self
+        self.want(served_name, Wants::PROPERTY, false);
+    }
+
+    /// No-cache: whether a downstream monitor of kind `bit` is open on
+    /// `served_name`. A no-op for a cached or evicted PV.
+    fn want(&self, served_name: &[u8], bit: u8, on: bool) {
+        if let Some(wants) = self
             .subs
             .lock()
-            .get_mut(served_name)
-            .and_then(|sub| sub.prop_task.take());
-        if let Some(task) = task {
-            task.abort();
+            .get(served_name)
+            .and_then(|sub| sub.wants.as_ref())
+        {
+            wants.set(bit, on);
         }
     }
 
@@ -1864,15 +1807,9 @@ impl UpstreamManager {
     pub async fn unsubscribe(&self, served_name: &[u8]) {
         let removed = self.subs.lock().remove(served_name);
         if let Some(mut sub) = removed {
-            if let Some(task) = sub.task {
-                task.abort();
-            }
-            if let Some(prop_task) = sub.prop_task {
-                prop_task.abort();
-            }
             // A revival in flight must not re-add the PV removed below.
-            sub.channel_events.0.abort();
-            let _ = (&mut sub.channel_events.0).await;
+            sub.task.0.abort();
+            let _ = (&mut sub.task.0).await;
         }
         // Best-effort: if the PV is gone already (concurrent reload
         // path) `remove_simple_pv` returns None; we don't care.
@@ -1993,13 +1930,10 @@ impl UpstreamManager {
 
     /// Abort all active subscriptions and shut down.
     pub async fn shutdown(&self) {
+        // Dropping a subscription aborts its task.
         let drained: Vec<UpstreamSubscription> =
             self.subs.lock().drain().map(|(_, sub)| sub).collect();
-        for sub in drained {
-            if let Some(task) = sub.task {
-                task.abort();
-            }
-        }
+        drop(drained);
         self.client.shutdown().await;
     }
 }
@@ -3955,7 +3889,7 @@ ASG(NewGroup) {
             .expect("ensure_subscribed connects to the hosted upstream");
 
         // Precondition: the seed genuinely MISSED — the shadow's units must
-        // be empty while the prop task is held before it subscribes.
+        // be empty while the property monitor is held unread.
         // Without this guard the test would pass vacuously if the seed ever
         // silently succeeded (the units would already be present).
         {
@@ -3972,12 +3906,12 @@ ASG(NewGroup) {
             );
         }
 
-        release_prop.send(()).expect("the prop task is held");
+        release_prop.send(()).expect("the property monitor is held");
 
-        // The cached property task subscribes DBE_PROPERTY, receives its
-        // initial-state event, and — because the seed missed — consumes it
-        // to seed metadata (get_with_metadata → post_pv_property). Poll the
-        // shadow until its display units appear (bounded ~2 s).
+        // The cached property monitor's initial-state event, read now,
+        // seeds the metadata because the seed missed (control get →
+        // post_pv_property). Poll the shadow until its display units appear
+        // (bounded ~2 s).
         let mut units = String::new();
         for _ in 0..40 {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -4184,7 +4118,7 @@ ASG(NewGroup) {
         );
 
         // Upstream returns. C rebuilds the virtual channel on the next
-        // exist-test after `life()`; here the channel-event owner respawns it
+        // exist-test after `life()`; here the PV's task respawns it
         // from the retired one on reconnect, so the replacement keeps this
         // subscription's write hook instead of coming back unwritable.
         upstream_db
@@ -4307,8 +4241,8 @@ ASG(NewGroup) {
     /// C `gatePvData::death` clears both monitors (gatePv.cc:658-661) and
     /// `getCB` re-arms them only after `life()` (gatePv.cc:1702-1705). A
     /// monitor kept across the death is re-installed with the channel, so
-    /// it is on the wire while the revival is held. Here the property task
-    /// is held past the first life, so it starts into a dead one.
+    /// it is on the wire while the revival is held. Here the property
+    /// monitor is held unread past the first life.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn br3_the_property_monitor_dies_with_the_pv_and_rearms_after_revival() {
@@ -4329,8 +4263,8 @@ ASG(NewGroup) {
         property_monitor_follows_the_life(CacheMode::Cached, false).await;
     }
 
-    /// No-cache, a downstream property monitor and no value task: nothing
-    /// else follows the life, so the property monitor must drop by itself.
+    /// No-cache, a downstream property monitor and no value monitor: the
+    /// property monitor must drop with the PV by itself.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn br3_no_cache_a_lone_property_monitor_dies_with_the_pv() {
@@ -4458,13 +4392,61 @@ ASG(NewGroup) {
         mgr.shutdown().await;
     }
 
+    /// A PV's task in `life`, cached, with no channel events of its own: the
+    /// test plays them.
+    #[cfg(tokio_backend)]
+    fn played_task(
+        channel: std::sync::Weak<CaChannel>,
+        name: &str,
+        cache: Arc<RwLock<PvCache>>,
+        db: Arc<PvDatabase>,
+        life: ShadowLife,
+        value: Follower,
+        property: Follower,
+    ) -> PvTask {
+        PvTask {
+            channel,
+            name: RecordName::from(name),
+            cache,
+            db,
+            life,
+            retired: None,
+            notifier: Arc::new(ArcSwapOption::empty()),
+            beacon_anomaly: Arc::new(super::super::beacon::BeaconAnomaly::new()),
+            ctrl_timeout: Duration::ZERO,
+            shown: AccessRights {
+                read: true,
+                write: true,
+            },
+            cached: true,
+            stats: Arc::new(Stats::new(String::new())),
+            event_mask: epics_ca_rs::protocol::DBE_VALUE | epics_ca_rs::protocol::DBE_ALARM,
+            value,
+            property,
+            refresh: None,
+            initial_property: true,
+            seed_succeeded: true,
+            wants: None,
+        }
+    }
+
+    /// Polls `done` until it holds, failing with `what` after 10 s.
+    #[cfg(tokio_backend)]
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// A revival registers its PV pending at the connect, as C `life()`
     /// answers the exist tests then (gatePv.cc:512-518), and a GET on it
     /// waits for the first event (gateVc.cc:1323-1326). A death while it
-    /// waits ends that life: the PV and the armed monitor go, the parked GET
-    /// is dropped, and the late first event adds nothing — C `death` deletes
-    /// the vc and unmonitors (gatePv.cc:599-601, 656-658). The next life is
-    /// readied by its own event.
+    /// waits ends that life: the PV and the armed monitor go with the first
+    /// event still unread in it, and the parked GET is dropped — C `death`
+    /// deletes the vc and unmonitors (gatePv.cc:599-601, 656-658). The next
+    /// life is readied by its own event.
     // Same in-process `CaServer` gate as the tests above.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
@@ -4485,13 +4467,7 @@ ASG(NewGroup) {
         let _upstream = tokio::spawn(async move { server.run().await });
         let monitors = |want: usize, what: &'static str| {
             let pv = upstream_pv.clone();
-            async move {
-                let deadline = epics_base_rs::runtime::time::deadline_from_now(bound);
-                while pv.subscriber_count() != want {
-                    assert!(std::time::Instant::now() < deadline, "{what}");
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }
+            until(what, move || pv.subscriber_count() == want)
         };
 
         pin_env(port);
@@ -4513,69 +4489,49 @@ ASG(NewGroup) {
         db.add_pv(name, EpicsValue::Double(1.0))
             .await
             .expect("the first life's PV");
+        let first = channel
+            .subscribe_with_mask_autosize(0.0, mgr.event_mask)
+            .await
+            .expect("the first life's monitor");
 
-        // The test plays the connection events, and stands between the value
-        // task and the owner so it decides when a first event arrives.
-        let (life_tx, mut life) = tokio::sync::watch::channel(ShadowLife::Alive(0));
+        // The test plays the connection events, and holds the value monitor
+        // so a pending life's first event waits unread.
         let (events, events_rx) = broadcast::channel(8);
-        let (to_owner, owner_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (from_task, mut first_events) = tokio::sync::mpsc::unbounded_channel();
-        let owner = tokio::spawn(
-            ChannelEventOwner {
-                channel: Arc::downgrade(&channel),
-                name: RecordName::from(name),
-                cache: cache.clone(),
-                db: db.clone(),
-                life: life_tx,
-                retired: None,
-                notifier: Arc::new(ArcSwapOption::empty()),
-                beacon_anomaly: mgr.write_env.beacon_anomaly.clone(),
-                ctrl_timeout: Duration::ZERO,
-                shown: AccessRights {
-                    read: true,
-                    write: true,
-                },
-                cached: true,
-            }
-            .run(events_rx, owner_rx),
-        );
-        let _task = mgr.spawn_forward_task(
-            name.as_bytes(),
-            channel.clone(),
-            None,
-            life.clone(),
-            from_task,
+        let (release_value, value_hold) = epics_base_rs::runtime::sync::oneshot::channel();
+        let task = tokio::spawn(
+            played_task(
+                Arc::downgrade(&channel),
+                name,
+                cache.clone(),
+                db.clone(),
+                ShadowLife::Alive(0),
+                Follower::new(true, Some(first), Some(value_hold)),
+                Follower::new(false, None, None),
+            )
+            .run(events_rx),
         );
         monitors(1, "the first life's monitor").await;
 
-        let mut reach = async |want: ShadowLife| {
-            tokio::time::timeout(bound, life.wait_for(|l| *l == want))
-                .await
-                .unwrap_or_else(|_| panic!("never reached {want:?}"))
-                .expect("the owner runs");
-        };
         let parked_get = |pv: Arc<epics_base_rs::server::pv::ProcessVariable>| {
             tokio::spawn(async move { pv.read_snapshot().await })
         };
         events.send(ConnectionEvent::Disconnected).unwrap();
-        reach(ShadowLife::Dead(0)).await;
+        until("the death removes the PV", || db.find_pv(name).is_none()).await;
         monitors(0, "the death unmonitors").await;
 
         events.send(ConnectionEvent::Connected).unwrap();
-        reach(ShadowLife::Pending(1)).await;
-        let pv = db.find_pv(name).expect("registered at the connect");
+        until("registered at the connect", || db.find_pv(name).is_some()).await;
+        let pv = db.find_pv(name).expect("registered");
         assert!(pv.is_pending(), "nothing readied it yet");
         assert!(entry.read().await.state.is_existent());
+        monitors(1, "the revival arms the value monitor").await;
         let get = parked_get(pv);
-        let late = tokio::time::timeout(bound, first_events.recv())
-            .await
-            .expect("the armed monitor's first event")
-            .expect("value task runs");
-        assert_eq!(late.life, 1);
         events.send(ConnectionEvent::Disconnected).unwrap();
-        reach(ShadowLife::Dead(1)).await;
+        until("the death removes a pending PV", || {
+            db.find_pv(name).is_none()
+        })
+        .await;
         monitors(0, "a death while pending drops the armed monitor").await;
-        assert!(db.find_pv(name).is_none(), "the death removes a pending PV");
         assert!(
             tokio::time::timeout(bound, get)
                 .await
@@ -4587,40 +4543,33 @@ ASG(NewGroup) {
         assert_eq!(entry.read().await.state, PvState::Disconnect);
 
         events.send(ConnectionEvent::Connected).unwrap();
-        reach(ShadowLife::Pending(2)).await;
-        let pv = db
-            .find_pv(name)
-            .expect("the next life registers at its connect");
+        until("the next life registers at its connect", || {
+            db.find_pv(name).is_some()
+        })
+        .await;
+        let pv = db.find_pv(name).expect("registered");
+        assert!(pv.is_pending());
         let get = parked_get(pv.clone());
-        let mut next = tokio::time::timeout(bound, first_events.recv())
-            .await
-            .expect("the next life's first event")
-            .expect("value task runs");
-        assert_eq!(next.life, 2);
-        // One queue: the ended life's event is handled first, and readying
-        // with it would serve 1.0 and swallow this one.
-        next.snapshot.value = EpicsValue::Double(9.0);
-        to_owner.send(late).unwrap();
-        to_owner.send(next).unwrap();
-        reach(ShadowLife::Alive(2)).await;
-        assert!(!pv.is_pending());
-        assert_eq!(pv.snapshot().value, EpicsValue::Double(9.0));
+        monitors(1, "the next life's monitor").await;
+        release_value
+            .send(())
+            .expect("the task holds the value monitor");
         let got = tokio::time::timeout(bound, get)
             .await
             .expect("the parked GET is answered")
             .expect("join")
             .expect("with the first event");
-        assert_eq!(got.value, EpicsValue::Double(9.0));
-        monitors(1, "the next life's monitor").await;
+        assert_eq!(got.value, EpicsValue::Double(1.0));
+        assert!(!pv.is_pending());
 
-        owner.abort();
+        task.abort();
         mgr.shutdown().await;
     }
 
-    /// The owner readies a pending life with its first event, hands back an
-    /// event of that life that a sibling monitor's beat in, to be posted as C
-    /// `vcPostEvent`s once the vc is added (gatePv.cc:1432-1441), and drops
-    /// one of a life that is over.
+    /// The task readies a pending life with its first event, hands back a
+    /// later event of that life — one a sibling monitor's beat in — to be
+    /// posted as C `vcPostEvent`s once the vc is added (gatePv.cc:1432-1441),
+    /// and drops one of a life that is over.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn the_owner_readies_a_pending_life_once() {
@@ -4632,58 +4581,50 @@ ASG(NewGroup) {
         )
         .await
         .expect("registered");
-        let (life_tx, life) = tokio::sync::watch::channel(ShadowLife::Pending(3));
-        let mut owner = ChannelEventOwner {
-            channel: std::sync::Weak::new(),
-            name: RecordName::from(name),
-            cache: Arc::new(RwLock::new(PvCache::new())),
-            db: db.clone(),
-            life: life_tx,
-            retired: None,
-            notifier: Arc::new(ArcSwapOption::empty()),
-            beacon_anomaly: Arc::new(super::super::beacon::BeaconAnomaly::new()),
-            ctrl_timeout: Duration::ZERO,
-            shown: AccessRights {
-                read: true,
-                write: true,
-            },
-            cached: true,
-        };
-        let mut offer = |life: u64, value: f64| {
-            let (returned, mut back) = epics_base_rs::runtime::sync::oneshot::channel();
-            owner.first_event(FirstEvent {
-                life,
-                snapshot: Snapshot::new(
-                    EpicsValue::Double(value),
-                    0,
-                    0,
-                    std::time::SystemTime::UNIX_EPOCH,
-                ),
-                property: false,
-                returned,
-            });
-            back.try_recv().expect("answered at once")
+        let mut task = played_task(
+            std::sync::Weak::new(),
+            name,
+            Arc::new(RwLock::new(PvCache::new())),
+            db.clone(),
+            ShadowLife::Pending(3),
+            Follower::new(true, None, None),
+            Follower::new(true, None, None),
+        );
+        let event = |value: f64| {
+            Snapshot::new(
+                EpicsValue::Double(value),
+                0,
+                0,
+                std::time::SystemTime::UNIX_EPOCH,
+            )
         };
 
-        assert!(offer(2, 1.0).is_none(), "an ended life's event is dropped");
         let pv = db.find_pv(name).expect("registered");
         assert!(pv.is_pending());
-        assert!(offer(3, 2.0).is_none(), "the first event is taken");
-        assert_eq!(*life.borrow(), ShadowLife::Alive(3));
+        assert!(
+            task.offer(event(2.0), false).is_none(),
+            "the first event is taken"
+        );
+        assert_eq!(task.life, ShadowLife::Alive(3));
         assert!(!pv.is_pending());
         assert_eq!(pv.snapshot().value, EpicsValue::Double(2.0));
         assert_eq!(
-            offer(3, 4.0).map(|s| s.value),
+            task.offer(event(4.0), false).map(|s| s.value),
             Some(EpicsValue::Double(4.0)),
             "a raced event comes back to post"
         );
         assert_eq!(pv.snapshot().value, EpicsValue::Double(2.0));
+        task.life.die();
+        assert!(
+            task.offer(event(5.0), false).is_none(),
+            "an ended life's event is dropped"
+        );
     }
 
     /// A pending revival's property event readies it as well, as C
     /// `propEventCB` `vcAdd`s on a revival's initial event (gatePv.cc:1580-
     /// 1602), with the control get's metadata in place first. Only the
-    /// property task runs, so nothing else can ready the PV.
+    /// property monitor is armed, so nothing else can ready the PV.
     // Same in-process `CaServer` gate as the tests above.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
@@ -4738,53 +4679,40 @@ ASG(NewGroup) {
         db.add_pv(name, EpicsValue::Double(1.0))
             .await
             .expect("the first life's PV");
+        let first = channel
+            .subscribe_with_mask_autosize(0.0, DBE_PROPERTY)
+            .await
+            .expect("the first life's property monitor");
 
-        let (life_tx, mut life) = tokio::sync::watch::channel(ShadowLife::Alive(0));
         let (events, events_rx) = broadcast::channel(8);
-        let (to_owner, owner_rx) = tokio::sync::mpsc::unbounded_channel();
-        let owner = tokio::spawn(
-            ChannelEventOwner {
-                channel: Arc::downgrade(&channel),
-                name: RecordName::from(name),
-                cache: cache.clone(),
-                db: db.clone(),
-                life: life_tx,
-                retired: None,
-                notifier: Arc::new(ArcSwapOption::empty()),
-                beacon_anomaly: mgr.write_env.beacon_anomaly.clone(),
-                ctrl_timeout: Duration::ZERO,
-                shown: AccessRights {
-                    read: true,
-                    write: true,
-                },
-                cached: true,
-            }
-            .run(events_rx, owner_rx),
-        );
-        let _prop = mgr.spawn_prop_forward_task(
-            name.as_bytes(),
-            channel.clone(),
-            None,
-            true,
-            life.clone(),
-            to_owner,
+        let task = tokio::spawn(
+            played_task(
+                Arc::downgrade(&channel),
+                name,
+                cache.clone(),
+                db.clone(),
+                ShadowLife::Alive(0),
+                Follower::new(false, None, None),
+                Follower::new(true, Some(first), None),
+            )
+            .run(events_rx),
         );
 
         events.send(ConnectionEvent::Disconnected).unwrap();
+        until("the death removes the PV", || db.find_pv(name).is_none()).await;
         events.send(ConnectionEvent::Connected).unwrap();
-        tokio::time::timeout(bound, life.wait_for(|l| *l == ShadowLife::Alive(1)))
-            .await
-            .expect("the property event readies the revival")
-            .expect("the owner runs");
+        until("the property event readies the revival", || {
+            db.find_pv(name).is_some_and(|pv| !pv.is_pending())
+        })
+        .await;
         let pv = db.find_pv(name).expect("registered");
-        assert!(!pv.is_pending());
         assert_eq!(pv.snapshot().value, EpicsValue::Double(4.0));
         assert_eq!(
             pv.metadata().display.map(|d| d.units.to_string()),
             Some("cm".to_string())
         );
 
-        owner.abort();
+        task.abort();
         mgr.shutdown().await;
     }
 
@@ -4843,7 +4771,7 @@ ASG(NewGroup) {
 
     /// Both upstream monitors are armed together, as C `getCB` calls
     /// `monitor()` then `propMonitor()` (gatePv.cc:1703-1705) — not the
-    /// property monitor only once the property task runs. That task is held
+    /// property monitor only once its events are read. Those are held
     /// throughout, so only a monitor armed with the value one reaches the
     /// upstream.
     // Same in-process `CaServer` gate as the tests above.
@@ -4877,7 +4805,7 @@ ASG(NewGroup) {
         while upstream.subscriber_count() < 2 {
             assert!(
                 std::time::Instant::now() < deadline,
-                "the property monitor waits for the property task"
+                "the property monitor is armed with the value monitor"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -4889,7 +4817,7 @@ ASG(NewGroup) {
     /// A GET on the cached life 0 before the value monitor's first event is
     /// answered with that event — its value, alarm and IOC time — not with
     /// the placeholder the PV advertises its native type with (gateVc.cc:
-    /// 1323-1326, 1018-1072). The value task is held, so no event lands until
+    /// 1323-1326, 1018-1072). The value monitor is held, so no event lands until
     /// the GET has parked.
     // Same in-process `CaServer` gate as the tests above.
     #[cfg(tokio_backend)]
@@ -5177,7 +5105,7 @@ ASG(NewGroup) {
         // this test is about to plant SENTINEL in. Land that write first, or
         // the two writers race and the event can overwrite the sentinel in the
         // window between the set and the read below. Upstream never changes
-        // value again and the property task writes metadata only, so no later
+        // value again and the property monitor writes metadata only, so no later
         // event can reach the value cell.
         let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
         while pv.is_pending() {
@@ -5202,9 +5130,9 @@ ASG(NewGroup) {
     }
 
     /// No-cache mode: the upstream monitor is lazy. After `ensure_subscribed`
-    /// no forwarding task runs; `ensure_monitor` (first downstream monitor)
-    /// spawns one; `release_monitor` (last downstream monitor) aborts it.
-    /// Mirrors C no-cache `getCB` creating the monitor only on
+    /// no upstream monitor is armed; `ensure_monitor` (first downstream
+    /// monitor) arms one; `release_monitor` (last downstream monitor) drops
+    /// it. Mirrors C no-cache `getCB` creating the monitor only on
     /// `needPosting()` (gatePv.cc:1737-1753).
     // Stands up an in-process async `CaServer`, whose accept/search
     // loops reach the network through the `runtime::task` seam. Under
@@ -5227,6 +5155,7 @@ ASG(NewGroup) {
             .await
             .expect("CA server");
         let port = server.udp_port();
+        let upstream = server.database().find_pv(name).expect("upstream PV");
         let _server = tokio::spawn(async move { server.run().await });
 
         pin_env(port);
@@ -5242,58 +5171,39 @@ ASG(NewGroup) {
         mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
             .await
             .expect("ensure_subscribed connects");
+        let settle = Duration::from_millis(200);
 
-        // No monitor task until a downstream client subscribes.
-        assert!(
-            mgr.subs
-                .lock()
-                .get(name.as_bytes())
-                .expect("sub tracked")
-                .task
-                .is_none(),
-            "no-cache: no forwarding task before the first downstream monitor"
+        tokio::time::sleep(settle).await;
+        assert_eq!(
+            upstream.subscriber_count(),
+            0,
+            "no-cache: no upstream monitor before the first downstream monitor"
         );
 
-        // First downstream monitor → task spawned.
         mgr.ensure_monitor(name.as_bytes());
-        assert!(
-            mgr.subs
-                .lock()
-                .get(name.as_bytes())
-                .expect("sub tracked")
-                .task
-                .is_some(),
-            "ensure_monitor must spawn the forwarding task"
-        );
+        until("ensure_monitor must arm the upstream monitor", || {
+            upstream.subscriber_count() == 1
+        })
+        .await;
 
-        // A second monitor-open is idempotent (task already present).
         mgr.ensure_monitor(name.as_bytes());
-        assert!(
-            mgr.subs
-                .lock()
-                .get(name.as_bytes())
-                .expect("sub tracked")
-                .task
-                .is_some(),
-            "second ensure_monitor is a no-op while a task runs"
+        tokio::time::sleep(settle).await;
+        assert_eq!(
+            upstream.subscriber_count(),
+            1,
+            "second ensure_monitor is a no-op while the monitor is armed"
         );
 
-        // Last downstream monitor → task aborted.
         mgr.release_monitor(name.as_bytes());
-        assert!(
-            mgr.subs
-                .lock()
-                .get(name.as_bytes())
-                .expect("sub tracked")
-                .task
-                .is_none(),
-            "release_monitor must abort the forwarding task"
-        );
+        until("release_monitor must drop the upstream monitor", || {
+            upstream.subscriber_count() == 0
+        })
+        .await;
 
         mgr.shutdown().await;
     }
 
-    /// Cached mode regression: the monitor is eager (spawned at
+    /// Cached mode regression: the monitors are eager (armed at
     /// `ensure_subscribed`) and `ensure_monitor`/`release_monitor` are
     /// no-ops — the persistent monitor must outlive any single downstream
     /// subscriber.
@@ -5318,6 +5228,7 @@ ASG(NewGroup) {
             .await
             .expect("CA server");
         let port = server.udp_port();
+        let upstream = server.database().find_pv(name).expect("upstream PV");
         let _server = tokio::spawn(async move { server.run().await });
 
         pin_env(port);
@@ -5328,37 +5239,20 @@ ASG(NewGroup) {
             .await
             .expect("ensure_subscribed connects");
 
-        // Cached: forwarding task exists immediately.
-        assert!(
-            mgr.subs
-                .lock()
-                .get(name.as_bytes())
-                .expect("sub tracked")
-                .task
-                .is_some(),
-            "cached: forwarding task is spawned eagerly at ensure_subscribed"
-        );
+        until(
+            "cached: both monitors are armed at ensure_subscribed",
+            || upstream.subscriber_count() == 2,
+        )
+        .await;
 
-        // ensure_monitor / release_monitor are no-ops in cached mode.
         mgr.ensure_monitor(name.as_bytes());
-        assert!(
-            mgr.subs
-                .lock()
-                .get(name.as_bytes())
-                .expect("sub tracked")
-                .task
-                .is_some(),
-            "cached: ensure_monitor is a no-op (task stays)"
-        );
         mgr.release_monitor(name.as_bytes());
-        assert!(
-            mgr.subs
-                .lock()
-                .get(name.as_bytes())
-                .expect("sub tracked")
-                .task
-                .is_some(),
-            "cached: release_monitor must NOT abort the persistent monitor"
+        mgr.release_prop_monitor(name.as_bytes());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            upstream.subscriber_count(),
+            2,
+            "cached: the release functions must NOT drop the persistent monitors"
         );
 
         mgr.shutdown().await;

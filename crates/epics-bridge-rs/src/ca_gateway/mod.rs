@@ -77,6 +77,8 @@ pub use putlog::{PutLog, PutLogLine, PutLogScope, PutOutcome};
 pub use pvlist::{EvaluationOrder, PvList, PvListEntry, PvListMatch};
 pub use routing::routing_env_pairs;
 #[cfg(tokio_backend)]
+pub use server::ShutdownHandle;
+#[cfg(tokio_backend)]
 pub use server::{CacheMode, GatewayConfig, GatewayServer, resolve_event_mask};
 pub use stats::{Stats, default_stats_prefix};
 #[cfg(tokio_backend)]

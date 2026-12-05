@@ -334,6 +334,19 @@ pub fn resolve_event_mask(spec: Option<&str>) -> u16 {
     }
 }
 
+/// See [`GatewayServer::shutdown_handle`].
+#[cfg(tokio_backend)]
+#[derive(Clone)]
+pub struct ShutdownHandle(Arc<tokio::sync::Notify>);
+
+#[cfg(tokio_backend)]
+impl ShutdownHandle {
+    /// A request made before `run` is awaited is kept until it is.
+    pub fn request(&self) {
+        self.0.notify_one();
+    }
+}
+
 #[cfg(tokio_backend)]
 /// The CA gateway server.
 ///
@@ -867,14 +880,28 @@ impl GatewayServer {
         &self.beacon_anomaly
     }
 
+    /// A handle that asks [`Self::run`] for the teardown SIGINT gets, for an
+    /// embedder that owns the process's signals.
+    pub fn shutdown_handle(&self) -> ShutdownHandle {
+        ShutdownHandle(self.shutdown.clone())
+    }
+
     /// Run the gateway daemon. Blocks until shutdown.
     pub async fn run(self) -> BridgeResult<()> {
-        // `gateServer::mainLoop` runs `gateAsCa` before it serves a client
-        // (gateServer.cc:226).
-        self.access.served().await;
-
-        // Pre-load configured upstream PVs
-        let preloaded = self.preload_pvs().await?;
+        let started = async {
+            // `gateServer::mainLoop` runs `gateAsCa` before it serves a
+            // client (gateServer.cc:226).
+            self.access.served().await;
+            self.preload_pvs().await
+        };
+        let preloaded = tokio::select! {
+            r = started => r?,
+            () = self.shutdown.notified() => {
+                tracing::info!("ca-gateway-rs: shutdown requested before serving");
+                self.upstream.shutdown().await;
+                return Ok(());
+            }
+        };
         tracing::info!(preloaded, "ca-gateway-rs: preloaded upstream PVs");
 
         let downstream = self.downstream.clone();

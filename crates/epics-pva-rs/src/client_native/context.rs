@@ -33,8 +33,8 @@ use crate::pvdata::{FieldDesc, PvField, RpcReply};
 
 use super::channel::{Channel, ConnectionPool};
 use super::ops_v2::{
-    MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, RpcArg, SubscriptionHandle,
-    get_exec_reply, op_get, op_monitor, op_monitor_events, op_monitor_handle,
+    MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, PutSession, RpcArg,
+    SubscriptionHandle, get_exec_reply, op_get, op_monitor, op_monitor_events, op_monitor_handle,
     op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request, op_put, op_rpc,
 };
 use super::search_engine::{ClientSearchConfig, SearchEngine};
@@ -1597,6 +1597,20 @@ impl PvaClient {
     ) -> PvaResult<PutOp> {
         let ch = self.channel(pv_name).await?;
         crate::client_native::ops_v2::op_put_begin_unbounded(&ch, request, fetch_present).await
+    }
+
+    /// Open a PUT op that stays open across puts ([`PutSession`]), pvxs's
+    /// `reExecPut`. `pv_request` is a pvRequest VALUE sent as it is — a
+    /// server forwarding its client's PUT passes the value it decoded from
+    /// that client's INIT (`ChannelContext::pv_request`); `None` selects
+    /// every field. The client's `timeout` bounds the INIT only.
+    pub async fn pvput_open(
+        &self,
+        pv_name: &str,
+        pv_request: Option<&PvField>,
+    ) -> PvaResult<PutSession> {
+        let ch = self.channel(pv_name).await?;
+        crate::client_native::ops_v2::op_put_open(&ch, pv_request, self.inner.timeout).await
     }
 
     /// PUT a pre-built [`PvField`] with a custom pvRequest. Like

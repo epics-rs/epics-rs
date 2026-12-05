@@ -1810,7 +1810,12 @@ pub async fn op_put_begin(
     op_timeout: Duration,
 ) -> PvaResult<PutOp> {
     requeue_on_disconnect(channel, op_timeout, |budget| {
-        op_put_begin_attempt(channel, request, fetch_present, Some(budget))
+        op_put_begin_attempt(
+            channel,
+            request.map(|r| r as &dyn EncodePvRequest),
+            fetch_present,
+            Some(budget),
+        )
     })
     .await
 }
@@ -1824,14 +1829,20 @@ pub(crate) async fn op_put_begin_unbounded(
     request: Option<&crate::pv_request::PvRequestExpr>,
     fetch_present: bool,
 ) -> PvaResult<PutOp> {
-    op_put_begin_attempt(channel, request, fetch_present, None).await
+    op_put_begin_attempt(
+        channel,
+        request.map(|r| r as &dyn EncodePvRequest),
+        fetch_present,
+        None,
+    )
+    .await
 }
 
 /// One attempt of [`op_put_begin`]; [`requeue_on_disconnect`] runs it again
 /// from the top when the channel is lost mid-INIT or mid-readback.
 async fn op_put_begin_attempt(
     channel: &Arc<Channel>,
-    request: Option<&crate::pv_request::PvRequestExpr>,
+    request: Option<&dyn EncodePvRequest>,
     fetch_present: bool,
     op_timeout: Option<Duration>,
 ) -> PvaResult<PutOp> {
@@ -1847,7 +1858,7 @@ async fn op_put_begin_attempt(
     // Encoded per attempt: a reconnect may land on a server of the other
     // byte order.
     let pv_req = match request {
-        Some(req) => req.encode(big_endian),
+        Some(req) => req.encode_pv_request(order),
         None => sentinel_all_fields().to_vec(),
     };
     let mut stream = server.register_ioid_stream(sid, ioid, Command::Put.code());
@@ -2007,6 +2018,101 @@ impl PutSent {
         let result = put_done_reply(&server, sid, &done_frame, &intro)?;
         drop(held);
         result
+    }
+}
+
+// ── Persistent PUT ─────────────────────────────────────────────────────
+
+/// Open a PUT op that stays open across puts: INIT with `pv_request`, a
+/// pvRequest VALUE sent as it is (a server forwarding its own client's PUT
+/// passes the value it decoded from that client's INIT; `None` selects
+/// every field), then any number of [`PutSession::put`]s on the one ioid —
+/// pvxs's `reExecPut` (`client.h:157-161`). The INIT is bounded by
+/// `op_timeout` and re-queued on a lost circuit, as [`op_put_begin`]'s is.
+pub async fn op_put_open(
+    channel: &Arc<Channel>,
+    pv_request: Option<&PvField>,
+    op_timeout: Duration,
+) -> PvaResult<PutSession> {
+    let op = requeue_on_disconnect(channel, op_timeout, |budget| {
+        op_put_begin_attempt(
+            channel,
+            pv_request.map(|r| r as &dyn EncodePvRequest),
+            false,
+            Some(budget),
+        )
+    })
+    .await?;
+    let PutOp {
+        server,
+        sid,
+        ioid,
+        stream,
+        held,
+        order,
+        intro,
+        ..
+    } = op;
+    Ok(PutSession {
+        server,
+        sid,
+        ioid,
+        stream,
+        _held: held,
+        order,
+        intro,
+        unanswered: false,
+    })
+}
+
+/// A PUT op held open for any number of puts ([`op_put_open`]). A put has
+/// no deadline and is not re-queued: a circuit lost before its completion
+/// answers [`PvaError::Disconnected`], and the session is spent. Dropping
+/// the session sends DESTROY_REQUEST and releases the ioid through its
+/// `HeldIoid`.
+pub struct PutSession {
+    server: Arc<super::server_conn::ServerConn>,
+    sid: u32,
+    ioid: u32,
+    stream: mpsc::UnboundedReceiver<Reply>,
+    _held: HeldIoid,
+    order: ByteOrder,
+    intro: Arc<FieldDesc>,
+    /// DATA went out and its completion is still on `stream`: the put that
+    /// sent it was dropped before reading it.
+    unanswered: bool,
+}
+
+impl std::fmt::Debug for PutSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PutSession")
+            .field("sid", &self.sid)
+            .field("ioid", &self.ioid)
+            .finish()
+    }
+}
+
+impl PutSession {
+    /// The server's PUT-side introspection (the INIT reply).
+    pub fn introspection(&self) -> &Arc<FieldDesc> {
+        &self.intro
+    }
+
+    /// One PUT on the session's op: `value` as the delta `changed` selects,
+    /// so exactly the marked leaves are sent; returns the completion status
+    /// and leaves the op open for the next put.
+    pub async fn put(&mut self, value: &PvField, changed: &BitSet) -> PvaResult<()> {
+        if self.unanswered {
+            let stale = await_reply(&mut self.stream).await?;
+            let _ = put_done_reply(&self.server, self.sid, &stale, &self.intro)?;
+            self.unanswered = false;
+        }
+        let frame = put_data_frame(self.sid, self.ioid, self.order, &self.intro, value, changed);
+        self.server.send_for_channel(self.sid, frame).await?;
+        self.unanswered = true;
+        let done = await_reply(&mut self.stream).await?;
+        self.unanswered = false;
+        put_done_reply(&self.server, self.sid, &done, &self.intro)?
     }
 }
 

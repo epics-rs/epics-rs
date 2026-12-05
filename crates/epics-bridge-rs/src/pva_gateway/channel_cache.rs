@@ -110,10 +110,10 @@ pub struct UpstreamEntry {
 // keeps flowing for everyone else.
 //
 // The port does the same, structurally: each downstream forwarder owns a
-// `broadcast::Receiver` and an mpsc queue, and a slow one lags its OWN
-// receiver — `RecvError::Lagged` → `pending_overrun` → the next body it
-// forwards carries the overrun mark (`subscribe_raw_inner` /
-// `subscribe_inner` in `source.rs`). That is the overflow element.
+// [`FanoutRx`] and an mpsc queue, and a slow one lags its OWN receiver,
+// which resyncs to the merged snapshot and the forwarder re-frames it with
+// every leaf marked overrun (`subscribe_raw_inner` / `subscribe_inner` in
+// `source.rs`). That is the overflow element.
 //
 // What used to be here — a `PauseControl` that reference-counted per-op
 // pipeline-window votes and drove the upstream client's `Pauser` — could not
@@ -139,6 +139,9 @@ struct EntryState {
     latest: Option<PvField>,
     /// The descriptor of `latest`.
     introspection: Introspection,
+    /// Boundaries sent so far, so a subscriber that dropped events can tell
+    /// whether one was among them (`FanoutRx::resync`).
+    boundaries: u64,
 }
 
 /// The cached descriptor, and whether the upstream monitor cycle now
@@ -187,8 +190,8 @@ impl EntryState {
 /// A `None` return means no upstream event has arrived yet (pva2pva's
 /// `!havedata`, `moncache.cpp:285` + `:304`), so there is no seed frame at
 /// all: the downstream monitor's first frame is the first upstream update.
-fn monitor_seed(state: &RwLock<EntryState>) -> Option<SourceRead> {
-    state.read().latest.clone().map(SourceRead::from)
+fn monitor_seed(state: &EntryState) -> Option<SourceRead> {
+    state.latest.clone().map(SourceRead::from)
 }
 
 /// One upstream monitor's cached value and its two downstream fan-out
@@ -245,7 +248,7 @@ impl Fanout {
             // the boundary (MONITOR FINISH downstream) replaces it, on both
             // streams.
             *self.latest_raw.write() = None;
-            broadcast_boundary(&self.tx, &self.tx_raw, order);
+            broadcast_boundary(self, order);
             return false;
         }
         // A decoded subscriber registers under `publish`, so with none now
@@ -287,23 +290,92 @@ impl Fanout {
         })
     }
 
-    /// A decoded subscriber and its seed.
-    fn subscribe(&self) -> (Option<SourceRead>, broadcast::Receiver<MonitorUpdate>) {
+    /// A decoded subscriber, its seed, and the boundary count it starts at.
+    fn subscribe(&self) -> (Option<SourceRead>, broadcast::Receiver<MonitorUpdate>, u64) {
         let _held = self.publish.lock();
-        (monitor_seed(&self.state), self.tx.subscribe())
+        let state = self.state.read();
+        (monitor_seed(&state), self.tx.subscribe(), state.boundaries)
     }
 
-    /// A raw subscriber, its seed, and the byte order of the cached frame.
+    /// A raw subscriber, its seed, the byte order of the cached frame, and
+    /// the boundary count it starts at.
     fn subscribe_raw(
         &self,
     ) -> (
         Option<SourceRead>,
         Option<epics_pva_rs::proto::ByteOrder>,
         broadcast::Receiver<crate::pva_gateway::source::RawEvent>,
+        u64,
     ) {
         let _held = self.publish.lock();
         let order = self.latest_raw.read().as_ref().map(|e| e.byte_order);
-        (monitor_seed(&self.state), order, self.tx_raw.subscribe())
+        let state = self.state.read();
+        (
+            monitor_seed(&state),
+            order,
+            self.tx_raw.subscribe(),
+            state.boundaries,
+        )
+    }
+}
+
+/// What a downstream monitor's [`FanoutRx`] yields next.
+pub enum Delivery<T> {
+    /// The next upstream event.
+    Event(T),
+    /// This subscriber was too slow and events were dropped. Its stream now
+    /// resumes after `seed`, the merged snapshot as of the drop, which the
+    /// forwarder sends whole as a re-frame.
+    Resync {
+        seed: SourceRead,
+        desc: Arc<FieldDesc>,
+        order: epics_pva_rs::proto::ByteOrder,
+    },
+    /// A boundary was among the dropped events, or there is no snapshot to
+    /// re-frame: end the downstream monitor as a boundary event does.
+    Boundary,
+    /// The upstream entry is gone.
+    Closed,
+}
+
+/// One downstream monitor's place in an entry's fan-out. It never yields an
+/// event older than, or equal to, one it already yielded: a lag moves the
+/// receiver to the ring's tail together with the snapshot the re-frame is
+/// built from, under `publish`, so the dropped events still in the ring are
+/// never read after the newer re-frame.
+pub struct FanoutRx<T> {
+    entry: Arc<UpstreamEntry>,
+    rx: broadcast::Receiver<T>,
+    boundaries: u64,
+}
+
+impl<T: Clone> FanoutRx<T> {
+    pub async fn next(&mut self) -> Delivery<T> {
+        match self.rx.recv().await {
+            Ok(ev) => Delivery::Event(ev),
+            Err(broadcast::error::RecvError::Lagged(_)) => self.resync(),
+            Err(broadcast::error::RecvError::Closed) => Delivery::Closed,
+        }
+    }
+
+    fn resync(&mut self) -> Delivery<T> {
+        let fanout = &self.entry.fanout;
+        let _held = fanout.publish.lock();
+        let state = fanout.state.read();
+        if state.boundaries != self.boundaries {
+            return Delivery::Boundary;
+        }
+        let (Some(seed), Some(desc)) = (monitor_seed(&state), state.introspection().cloned())
+        else {
+            return Delivery::Boundary;
+        };
+        let order = fanout
+            .latest_raw
+            .read()
+            .as_ref()
+            .map_or(epics_pva_rs::proto::ByteOrder::Little, |e| e.byte_order);
+        self.rx = self.rx.resubscribe();
+        Delivery::Resync { seed, desc, order }
     }
 }
 
@@ -414,18 +486,15 @@ fn apply_monitor_event(
 /// the stale INIT descriptor. Both emit sites — the
 /// descriptor-change branch of [`Fanout::publish`] and
 /// `signal_disconnect_boundary` — route through here so neither can notify
-/// one stream and silently drop the other.
-fn broadcast_boundary(
-    tx: &broadcast::Sender<MonitorUpdate>,
-    tx_raw: &broadcast::Sender<crate::pva_gateway::source::RawEvent>,
-    byte_order: epics_pva_rs::proto::ByteOrder,
-) {
-    let _ = tx_raw.send(crate::pva_gateway::source::RawEvent {
+/// one stream and silently drop the other. Called under `publish`.
+fn broadcast_boundary(fanout: &Fanout, byte_order: epics_pva_rs::proto::ByteOrder) {
+    fanout.state.write().boundaries += 1;
+    let _ = fanout.tx_raw.send(crate::pva_gateway::source::RawEvent {
         body: bytes::Bytes::new(),
         byte_order,
         type_changed: true,
     });
-    let _ = tx.send(MonitorUpdate::type_change());
+    let _ = fanout.tx.send(MonitorUpdate::type_change());
 }
 
 impl Fanout {
@@ -468,7 +537,7 @@ impl Fanout {
         };
         *self.latest_raw.write() = None;
         self.state.write().latest = None;
-        broadcast_boundary(&self.tx, &self.tx_raw, byte_order);
+        broadcast_boundary(self, byte_order);
     }
 }
 
@@ -479,7 +548,7 @@ impl UpstreamEntry {
     /// its pva2pva citation; this is a thin accessor so that rule has exactly
     /// one owner.
     pub fn snapshot(&self) -> Option<SourceRead> {
-        monitor_seed(&self.fanout.state)
+        monitor_seed(&self.fanout.state.read())
     }
 
     /// Cached introspection if known.
@@ -492,23 +561,35 @@ impl UpstreamEntry {
     /// the two (`Fanout`). The stream carries `MonitorUpdate` so an
     /// upstream descriptor change reaches decoded subscribers as a
     /// `type_changed` boundary.
-    pub fn subscribe(&self) -> (Option<SourceRead>, broadcast::Receiver<MonitorUpdate>) {
+    pub fn subscribe(self: &Arc<Self>) -> (Option<SourceRead>, FanoutRx<MonitorUpdate>) {
         self.poke();
-        self.fanout.subscribe()
+        let (seed, rx, boundaries) = self.fanout.subscribe();
+        let rx = FanoutRx {
+            entry: self.clone(),
+            rx,
+            boundaries,
+        };
+        (seed, rx)
     }
 
     /// Raw-frame counterpart of [`Self::subscribe`]: upstream MONITOR DATA
     /// bodies verbatim, so the server skips its own `encode_pv_field`, plus
     /// the byte order of the cached frame.
     pub fn subscribe_raw(
-        &self,
+        self: &Arc<Self>,
     ) -> (
         Option<SourceRead>,
         Option<epics_pva_rs::proto::ByteOrder>,
-        broadcast::Receiver<crate::pva_gateway::source::RawEvent>,
+        FanoutRx<crate::pva_gateway::source::RawEvent>,
     ) {
         self.poke();
-        self.fanout.subscribe_raw()
+        let (seed, order, rx, boundaries) = self.fanout.subscribe_raw();
+        let rx = FanoutRx {
+            entry: self.clone(),
+            rx,
+            boundaries,
+        };
+        (seed, order, rx)
     }
 
     /// Number of live downstream subscribers (broadcast receivers).
@@ -1680,6 +1761,26 @@ impl ChannelCache {
         self.cleanup_tick().await;
     }
 
+    /// Test-only: publish one wire frame on `pv_name`'s default variant
+    /// through the upstream monitor callback's own `Fanout::publish`.
+    #[cfg(test)]
+    pub(crate) async fn test_publish_frame(
+        &self,
+        pv_name: &str,
+        desc: &FieldDesc,
+        body: bytes::Bytes,
+        order: epics_pva_rs::proto::ByteOrder,
+    ) {
+        let entry = self
+            .entries
+            .lock()
+            .await
+            .get(pv_name)
+            .and_then(|ch| ch.monitors.get(&Vec::new()).cloned())
+            .expect("default test monitor variant must exist");
+        entry.fanout.publish(pv_name, desc, body, order);
+    }
+
     /// Test-only: publish one decoded value on `pv_name`'s default variant the
     /// way the upstream monitor callback does — FOLD it into the entry's
     /// `latest` (and its introspection), then fan it out. Pushing straight into
@@ -1830,7 +1931,7 @@ mod tests {
             Some(PvField::Scalar(ScalarValue::Double(v))) => *v as usize,
             Some(other) => panic!("seed {other:?}"),
         };
-        for ((seed, mut rx), (raw_seed, _, raw_rx)) in subs {
+        for ((seed, mut rx, _), (raw_seed, _, raw_rx, _)) in subs {
             let first = seq(&seed);
             assert_eq!(rx.len(), N - first, "decoded after seed {first}");
             if let Ok(u) = rx.try_recv() {
@@ -1960,8 +2061,8 @@ mod tests {
         let fanout = Fanout::new(8);
         let publish = |body: Vec<u8>| fanout.publish("X", &desc, body.into(), ByteOrder::Little);
         let seeds = || {
-            let (seed, _) = fanout.subscribe();
-            let (raw_seed, _, _) = fanout.subscribe_raw();
+            let (seed, _, _) = fanout.subscribe();
+            let (raw_seed, _, _, _) = fanout.subscribe_raw();
             (seed.map(|s| s.value), raw_seed.map(|s| s.value))
         };
 
@@ -2046,7 +2147,7 @@ mod tests {
             PvField::Structure(s)
         };
         let fanout = Fanout::new(8);
-        let (_, mut rx) = fanout.subscribe();
+        let (_, mut rx, _) = fanout.subscribe();
         let mut publish = |value: PvField, bits: &[usize]| {
             let body = encode_body(&desc, &value, bits);
             fanout.publish("X", &desc, body.into(), ByteOrder::Little);
@@ -2159,8 +2260,8 @@ mod tests {
             fanout.publish("X", desc, body.into(), ByteOrder::Little);
         };
         let assert_seeds = |want: PvField, why: &str| {
-            let (seed, _) = fanout.subscribe();
-            let (raw_seed, _, _) = fanout.subscribe_raw();
+            let (seed, _, _) = fanout.subscribe();
+            let (raw_seed, _, _, _) = fanout.subscribe_raw();
             assert_eq!(seed.map(|s| s.value).as_ref(), Some(&want), "{why}");
             assert_eq!(
                 raw_seed.map(|s| s.value).as_ref(),
@@ -2177,7 +2278,7 @@ mod tests {
         publish(&desc_a, a(0.0, 9, "minor", "zz"), &[4]);
         assert_seeds(a(2.0, 0, "minor", "t1"), "a nested-leaf frame");
 
-        let (_, mut rx) = fanout.subscribe();
+        let (_, mut rx, _) = fanout.subscribe();
         publish(&desc_a, a(0.0, 2, "major", "zz"), &[2]);
         assert_eq!(
             rx.try_recv().map(|u| u.value.into_owned()).ok(),
@@ -2290,7 +2391,7 @@ mod tests {
 
         // No upstream event yet: pva2pva's `!havedata` — no seed element at
         // all, so the downstream monitor's first frame is the first update.
-        assert!(monitor_seed(&state).is_none());
+        assert!(monitor_seed(&state.read()).is_none());
 
         // First event marks only `a`. The seed still declares the whole
         // structure: pva2pva sets the root bit on the merged element.
@@ -2300,7 +2401,7 @@ mod tests {
             &encode_body(&desc, &full(10, 0), &[1]),
             ByteOrder::Little,
         );
-        let seed = monitor_seed(&state).expect("an upstream event ⟹ a seed");
+        let seed = monitor_seed(&state.read()).expect("an upstream event ⟹ a seed");
         assert_eq!(seed.value, full(10, 0));
         assert!(
             seed.marked.is_none(),
@@ -2314,7 +2415,7 @@ mod tests {
             &encode_body(&desc, &full(0, 20), &[2]),
             ByteOrder::Little,
         );
-        let seed = monitor_seed(&state).expect("an upstream event ⟹ a seed");
+        let seed = monitor_seed(&state.read()).expect("an upstream event ⟹ a seed");
         assert_eq!(seed.value, full(10, 20));
         assert!(seed.marked.is_none());
 
@@ -2325,7 +2426,7 @@ mod tests {
             &encode_body(&desc, &full(1, 2), &[0, 1, 2]),
             ByteOrder::Little,
         );
-        let seed = monitor_seed(&state).expect("an upstream event ⟹ a seed");
+        let seed = monitor_seed(&state.read()).expect("an upstream event ⟹ a seed");
         assert_eq!(seed.value, full(1, 2));
         assert!(seed.marked.is_none());
     }
@@ -2374,6 +2475,67 @@ mod tests {
         );
     }
 
+    fn parked_entry(capacity: usize) -> Arc<UpstreamEntry> {
+        let task = crate::test_reactor().spawn(std::future::pending::<()>());
+        Arc::new(UpstreamEntry {
+            pv_name: "X".into(),
+            fanout: Arc::new(Fanout::new(capacity)),
+            first_event: Arc::new(Notify::new()),
+            _monitor_task: AbortOnDrop(task.abort_handle()),
+            drop_poke: parking_lot::Mutex::new(false),
+        })
+    }
+
+    fn publish_double(entry: &UpstreamEntry, v: f64) {
+        let desc = FieldDesc::Scalar(ScalarType::Double);
+        let value = PvField::Scalar(ScalarValue::Double(v));
+        let body = bytes::Bytes::from(encode_body(&desc, &value, &[0]));
+        entry.fanout.publish("X", &desc, body, ByteOrder::Little);
+    }
+
+    fn update_double(u: &MonitorUpdate) -> f64 {
+        match &*u.value {
+            PvField::Scalar(ScalarValue::Double(v)) => *v,
+            other => panic!("unexpected value {other:?}"),
+        }
+    }
+
+    /// A subscriber that lags resumes at the ring's tail with the snapshot
+    /// the re-frame is built from, so the dropped events still in the ring
+    /// are never yielded after the newer re-frame.
+    #[tokio::test]
+    async fn a_lagged_receiver_resumes_after_its_reframe() {
+        let entry = parked_entry(4);
+        publish_double(&entry, 0.0);
+        let (_, mut rx) = entry.subscribe();
+        for i in 1..=10 {
+            publish_double(&entry, f64::from(i));
+        }
+        let Delivery::Resync { seed, .. } = rx.next().await else {
+            panic!("a lag must resync");
+        };
+        assert_eq!(seed.value, PvField::Scalar(ScalarValue::Double(10.0)));
+        publish_double(&entry, 11.0);
+        let Delivery::Event(u) = rx.next().await else {
+            panic!("the next event follows the re-frame");
+        };
+        assert_eq!(update_double(&u), 11.0, "no event older than the re-frame");
+    }
+
+    /// A boundary among the dropped events still ends the subscriber, even
+    /// when the reconnect has refilled the snapshot since.
+    #[tokio::test]
+    async fn a_boundary_among_dropped_events_ends_the_receiver() {
+        let entry = parked_entry(4);
+        publish_double(&entry, 0.0);
+        let (_, mut rx) = entry.subscribe();
+        entry.fanout.signal_disconnect_boundary();
+        for i in 1..=10 {
+            publish_double(&entry, f64::from(i));
+        }
+        assert!(matches!(rx.next().await, Delivery::Boundary));
+    }
+
     /// Smoke test: we can build an entry standalone (no cache, no
     /// real client) and exercise the subscribe / poke counters.
     #[tokio::test]
@@ -2381,13 +2543,13 @@ mod tests {
         let task = crate::test_reactor().spawn(async {
             epics_base_rs::runtime::task::sleep(Duration::from_secs(60)).await;
         });
-        let entry = UpstreamEntry {
+        let entry = Arc::new(UpstreamEntry {
             pv_name: "X".into(),
             fanout: Arc::new(Fanout::new(4)),
             first_event: Arc::new(Notify::new()),
             _monitor_task: AbortOnDrop(task.abort_handle()),
             drop_poke: parking_lot::Mutex::new(false),
-        };
+        });
         assert_eq!(entry.subscriber_count(), 0);
         let _r1 = entry.subscribe();
         let _r2 = entry.subscribe();
@@ -2397,10 +2559,7 @@ mod tests {
 
     /// both eviction paths share `is_retained`. Boundaries — idle &
     /// unsubscribed → evictable; poked → kept (one-tick grace); subscribed
-    /// → kept even when `drop_poke == false` and `Arc::strong_count == 1`
-    /// (a subscriber holds only a `broadcast::Receiver`). The old
-    /// `strong_count > 1` sweep failed the last case and killed live
-    /// upstream monitors.
+    /// → kept even when `drop_poke == false`.
     #[tokio::test]
     async fn is_retained_keeps_subscribers_and_poked_evicts_idle() {
         fn make(drop_poke: bool) -> UpstreamEntry {
@@ -2425,10 +2584,9 @@ mod tests {
         let poked = make(true);
         assert!(poked.is_retained(), "poked entry keeps its grace");
 
-        // Subscribed via broadcast Receiver, poke cleared to isolate: the
-        // entry has strong_count == 1 (only the test holds the Arc-free
-        // value) yet must be retained because a downstream is listening.
-        let subbed = make(false);
+        // Subscribed, poke cleared to isolate: retained because a downstream
+        // is listening.
+        let subbed = Arc::new(make(false));
         let _rx = subbed.subscribe(); // subscribe() also pokes…
         *subbed.drop_poke.lock() = false; // …clear it to prove subscriber-only retention.
         assert_eq!(subbed.subscriber_count(), 1);

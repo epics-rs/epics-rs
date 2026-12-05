@@ -40,7 +40,7 @@ use epics_pva_rs::server_native::source::{
     SourceRead,
 };
 
-use super::channel_cache::ChannelCache;
+use super::channel_cache::{ChannelCache, Delivery};
 use crate::acf_inp::{InpClient, PolicyPublisher};
 use crate::putlog::PutLog;
 use crate::pvlist::{PolicyHost, PvList, PvListMatch};
@@ -720,14 +720,6 @@ impl GatewayChannelSource {
         // once on start(); `subscribe_raw` takes the seed and the receiver
         // together, so no event is in both.
         let (initial_decoded, initial_order, mut bcast) = entry.subscribe_raw();
-        // Descriptor snapshot for bridge-local overrun marking on lag. A
-        // type-change event terminates this forwarder (see the `type_changed`
-        // return below), so the descriptor is stable for the forwarder's whole
-        // life — capturing it once here is correct. `lookup()` waited for the
-        // first upstream event, so introspection is populated; `None` only on
-        // the degenerate not-yet-decoded case, where we forward unmarked.
-        let desc = entry.introspection();
-        let initial_order = initial_order.unwrap_or(epics_pva_rs::proto::ByteOrder::Little);
         let (mpsc_tx, mpsc_rx) =
             mpsc::channel::<epics_pva_rs::server_native::RawMonitorEvent>(self.subscriber_queue);
         let counter = self.subscriber_count.clone();
@@ -741,27 +733,17 @@ impl GatewayChannelSource {
             let _guard = CounterGuard(counter);
             // updates-only: the cached snapshot is delivered once via the
             // SubscriptionSeed seed, not replayed here.
-            // The byte order the re-frame after a lag is encoded in: the one
-            // the upstream is speaking. Seeded from the cached snapshot and
-            // refreshed on every event, so a synthesized frame never
-            // contradicts the bodies around it.
-            let mut order = initial_order;
+            // The byte order of a boundary marker: the one the upstream is
+            // speaking, refreshed on every event.
+            let mut order = initial_order.unwrap_or(epics_pva_rs::proto::ByteOrder::Little);
             loop {
-                match bcast.recv().await {
-                    Ok(ev) => {
-                        let type_changed = ev.type_changed;
+                let out = match bcast.next().await {
+                    Delivery::Event(ev) => {
                         order = ev.byte_order;
-                        let out = epics_pva_rs::server_native::RawMonitorEvent {
+                        epics_pva_rs::server_native::RawMonitorEvent {
                             body_bytes: ev.body,
                             byte_order: ev.byte_order,
-                            type_changed,
-                        };
-                        if mpsc_tx.send(out).await.is_err() {
-                            return;
-                        }
-                        // type-change marker is end-of-stream.
-                        if type_changed {
-                            return;
+                            type_changed: ev.type_changed,
                         }
                     }
                     // Events dropped under this receiver's own backpressure.
@@ -770,27 +752,33 @@ impl GatewayChannelSource {
                     // events' changed bits nor (on this raw path) their bytes,
                     // so forwarding it loses an alarm transition that happened
                     // only in a dropped event. See [`reframe_raw_body_after_lag`].
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let (Some(d), Some(snap)) = (desc.as_ref(), entry.snapshot()) else {
-                            // No descriptor / no value has been decoded yet ⟹
-                            // no value event has reached any subscriber, so
-                            // nothing was lost to re-frame.
+                    Delivery::Resync {
+                        seed,
+                        desc,
+                        order: resync_order,
+                    } => {
+                        order = resync_order;
+                        let Some(body) = reframe_raw_body_after_lag(&seed.value, &desc, order)
+                        else {
                             continue;
                         };
-                        let Some(body) = reframe_raw_body_after_lag(&snap.value, d, order) else {
-                            continue;
-                        };
-                        let out = epics_pva_rs::server_native::RawMonitorEvent {
+                        epics_pva_rs::server_native::RawMonitorEvent {
                             body_bytes: body,
                             byte_order: order,
                             type_changed: false,
-                        };
-                        if mpsc_tx.send(out).await.is_err() {
-                            return;
                         }
-                        continue;
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    Delivery::Boundary => epics_pva_rs::server_native::RawMonitorEvent {
+                        body_bytes: bytes::Bytes::new(),
+                        byte_order: order,
+                        type_changed: true,
+                    },
+                    Delivery::Closed => return,
+                };
+                // type-change marker is end-of-stream.
+                let end = out.type_changed;
+                if mpsc_tx.send(out).await.is_err() || end {
+                    return;
                 }
             }
         });
@@ -848,22 +836,9 @@ impl GatewayChannelSource {
             // updates-only: the connect-time `initial` snapshot is
             // returned as the SubscriptionSeed seed and emitted by the
             // server, NOT replayed into this stream (double-seed fix).
-            //
             loop {
-                match bcast_rx.recv().await {
-                    Ok(update) => {
-                        // A `type_changed` boundary is the last event
-                        // the decoded stream carries: forward it so the server
-                        // emits MONITOR FINISH, then end the forwarder —
-                        // mirroring the raw forwarder's `type_changed` return.
-                        let is_boundary = update.type_changed;
-                        if mpsc_tx.send(update).await.is_err() {
-                            return;
-                        }
-                        if is_boundary {
-                            return;
-                        }
-                    }
+                let update = match bcast_rx.next().await {
+                    Delivery::Event(update) => update,
                     // Drops under this receiver's backpressure. Close the loss
                     // HERE, by re-framing the channel's merged snapshot — the
                     // same rule as the raw path ([`reframe_raw_body_after_lag`]),
@@ -877,23 +852,21 @@ impl GatewayChannelSource {
                     // set, which stays SERVER-SIDE: the cooked DATA frame ends in
                     // pvxs's hard-empty overrun bitset (`servermon.cpp:174-176`),
                     // so only a downstream on the raw path sees overrun bits.
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let Some(snap) = entry.snapshot() else {
-                            continue;
-                        };
-                        let overrun = value_overrun_paths(&snap.value);
-                        let update = epics_pva_rs::server_native::MonitorUpdate {
-                            value: snap.value.into(),
-                            marked: None,
-                            type_changed: false,
-                            overrun,
-                        };
-                        if mpsc_tx.send(update).await.is_err() {
-                            return;
-                        }
-                        continue;
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    Delivery::Resync { seed, .. } => epics_pva_rs::server_native::MonitorUpdate {
+                        overrun: value_overrun_paths(&seed.value),
+                        value: seed.value.into(),
+                        marked: None,
+                        type_changed: false,
+                    },
+                    Delivery::Boundary => epics_pva_rs::server_native::MonitorUpdate::type_change(),
+                    Delivery::Closed => return,
+                };
+                // A `type_changed` boundary is the last event the decoded
+                // stream carries: forward it so the server emits MONITOR
+                // FINISH, then end the forwarder.
+                let end = update.type_changed;
+                if mpsc_tx.send(update).await.is_err() || end {
+                    return;
                 }
             }
         });
@@ -2785,6 +2758,90 @@ ASG(DEFAULT) {
 
         // A non-structure value reports no overrun (no gateway PV produces one).
         assert!(value_overrun_paths(&PvField::Scalar(ScalarValue::Double(1.0))).is_empty());
+    }
+
+    /// A downstream monitor never delivers an update older than, or equal
+    /// to, one it already delivered. A slow consumer stalls both forwarders
+    /// until their rings overflow; each stream must stay strictly increasing
+    /// across the lag's re-frame, and end on the newest value.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lagging_subscriber_receives_strictly_increasing_updates() {
+        const N: usize = 200;
+        let mut src = make_source();
+        src.subscriber_queue = 1;
+        src.cache.insert_test_entry("ORD:PV").await;
+        let desc = FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+        };
+        let frame = |v: f64| {
+            let mut s = epics_pva_rs::pvdata::PvStructure::new("epics:nt/NTScalar:1.0");
+            s.fields
+                .push(("value".into(), PvField::Scalar(ScalarValue::Double(v))));
+            let mut changed = BitSet::new();
+            changed.set(1);
+            let mut body = Vec::new();
+            changed.write_into(ByteOrder::Little, &mut body);
+            epics_pva_rs::pvdata::encode::encode_pv_field_with_bitset(
+                &PvField::Structure(s),
+                &desc,
+                &changed,
+                0,
+                ByteOrder::Little,
+                &mut body,
+            );
+            bytes::Bytes::from(body)
+        };
+        let value_of = |v: &PvField| match v {
+            PvField::Structure(s) => match s.get_field("value") {
+                Some(PvField::Scalar(ScalarValue::Double(d))) => *d,
+                other => panic!("unexpected value {other:?}"),
+            },
+            other => panic!("unexpected value {other:?}"),
+        };
+        src.cache
+            .test_publish_frame("ORD:PV", &desc, frame(0.0), ByteOrder::Little)
+            .await;
+        let (_, mut cooked) = src
+            .subscribe_inner(src.cache.clone(), "ORD:PV", None)
+            .await
+            .expect("cooked subscribe");
+        let (_, mut raw) = src
+            .subscribe_raw_inner(src.cache.clone(), "ORD:PV", None)
+            .await
+            .expect("raw subscribe");
+        for i in 1..=N {
+            src.cache
+                .test_publish_frame("ORD:PV", &desc, frame(i as f64), ByteOrder::Little)
+                .await;
+        }
+
+        let mut cooked_seen = Vec::new();
+        while let Ok(Some(u)) =
+            tokio::time::timeout(Duration::from_millis(500), cooked.recv()).await
+        {
+            cooked_seen.push(value_of(&u.value));
+        }
+        let mut raw_seen = Vec::new();
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), raw.recv()).await
+        {
+            let mut cur = std::io::Cursor::new(&ev.body_bytes[..]);
+            let changed = BitSet::decode(&mut cur, ev.byte_order).expect("changed");
+            let v = decode_pv_field_with_bitset(&desc, &changed, 0, &mut cur, ev.byte_order)
+                .expect("raw body decodes");
+            raw_seen.push(value_of(&v));
+        }
+        for (stream, seen) in [("cooked", &cooked_seen), ("raw", &raw_seen)] {
+            assert!(
+                seen.len() < N,
+                "{stream}: the slow consumer must have lagged: {seen:?}"
+            );
+            assert!(
+                seen.windows(2).all(|w| w[0] < w[1]),
+                "{stream}: an update older than, or equal to, one already delivered: {seen:?}"
+            );
+            assert_eq!(seen.last(), Some(&(N as f64)), "{stream}: {seen:?}");
+        }
     }
 
     /// Cooked/typed fanout loss accounting: when a subscriber's broadcast

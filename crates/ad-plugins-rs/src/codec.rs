@@ -28,7 +28,7 @@ use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
 use parking_lot::Mutex;
 use rust_hdf5::format::messages::filter::{apply_filters_masked, reverse_filters_masked_into};
 use rust_hdf5::{
-    BloscCompressor, BloscShuffle, FilterPipeline, blosc_compress_ctx, blosc_decompress_ctx,
+    BloscCompressCtx, BloscCompressor, BloscShuffle, FilterPipeline, blosc_decompress_ctx,
 };
 
 /// The original (uncompressed) element type of an NDArray.
@@ -1640,6 +1640,45 @@ impl Default for BloscConfig {
     }
 }
 
+/// The block size to force on a blosc frame of `nbytes`: for zstd the one
+/// c-blosc 1.12's `compute_blocksize` chooses (ADSupport blosc.c:909-973),
+/// which areaDetector's C plugins link; 0, c-blosc's own choice, for every
+/// other compressor. 1.21.6 gives zstd blocks 4x larger at clevel 5, whose
+/// match tables overflow L2 for 20% more CPU and no better ratio.
+pub fn blosc_forced_blocksize(
+    compressor: BloscCompressor,
+    clevel: u32,
+    typesize: usize,
+    nbytes: usize,
+) -> usize {
+    const L1: usize = 32 * 1024;
+    if compressor != BloscCompressor::Zstd {
+        return 0;
+    }
+    if nbytes < typesize {
+        return 1;
+    }
+    let mut blocksize = nbytes;
+    if nbytes >= L1 {
+        // Doubled for a high-compression-ratio codec, as zstd is.
+        let base = 2 * L1;
+        blocksize = match clevel {
+            0 => base / 4,
+            1..=3 => base / 2,
+            4 | 5 => base,
+            6 => base * 2,
+            7 => base * 4,
+            8 => base * 8,
+            _ => base * 16,
+        };
+    }
+    blocksize = blocksize.min(nbytes);
+    if blocksize > typesize {
+        blocksize = blocksize / typesize * typesize;
+    }
+    blocksize
+}
+
 /// Compress an NDArray with c-blosc's `blosc_compress_ctx`.
 pub fn compress_blosc(src: &NDArray, config: &BloscConfig) -> Result<NDArray, CodecFailure> {
     let raw = src.data().as_u8_slice();
@@ -1666,15 +1705,15 @@ pub fn compress_blosc(src: &NDArray, config: &BloscConfig) -> Result<NDArray, Co
     let destsize = raw.len() + 16;
     // C reports a failed blosc_compress_ctx as an error (NDPluginCodec.cpp:
     // 480-484), it does not hand the frame on uncompressed.
-    let compressed = blosc_compress_ctx(
-        config.clevel,
+    let compressed = BloscCompressCtx {
+        clevel: config.clevel,
         shuffle,
-        element_size,
-        raw,
-        destsize,
+        typesize: element_size,
         compressor,
-        config.num_threads,
-    )
+        blocksize: blosc_forced_blocksize(compressor, config.clevel, element_size, raw.len()),
+        numinternalthreads: config.num_threads,
+    }
+    .compress(raw, destsize)
     .map_err(|_| internal())?;
 
     let original_data_type = src.data().data_type();
@@ -2607,6 +2646,58 @@ mod tests {
             [word(4), word(8), word(12), word(16)],
             [512, 512, frame.len(), 20]
         );
+    }
+
+    /// What ADSupport's c-blosc 1.12.0 `blosc_compress_ctx` records as the
+    /// block size of a zstd frame of (clevel, typesize, nbytes).
+    #[test]
+    fn blosc_forced_blocksize_is_c_blosc_1_12s_for_zstd_only() {
+        #[rustfmt::skip]
+        let c112: [(u32, usize, usize, usize); 16] = [
+            (0, 2, 1 << 20, 16384), (3, 2, 1 << 20, 32768), (5, 2, 1 << 20, 65536),
+            (6, 2, 1 << 20, 131072), (8, 4, 1 << 20, 524288), (9, 2, 1 << 20, 1 << 20),
+            (9, 8, (4 << 20) + 6, 1 << 20), (1, 8, 65539, 32768), (5, 1, 65539, 65536),
+            (7, 3, 100000, 99999), (5, 3, 32768, 32766), (5, 3, 32767, 32766),
+            (5, 2, 1001, 1000), (0, 1, 130, 130), (5, 2, 3, 2), (5, 4, 3, 1),
+        ];
+        for (clevel, typesize, nbytes, blocksize) in c112 {
+            assert_eq!(
+                blosc_forced_blocksize(BloscCompressor::Zstd, clevel, typesize, nbytes),
+                blocksize,
+                "clevel {clevel} typesize {typesize} nbytes {nbytes}"
+            );
+        }
+        for compressor in [
+            BloscCompressor::BloscLz,
+            BloscCompressor::Lz4,
+            BloscCompressor::Lz4Hc,
+            BloscCompressor::Snappy,
+            BloscCompressor::Zlib,
+        ] {
+            assert_eq!(blosc_forced_blocksize(compressor, 5, 2, 1 << 20), 0);
+        }
+    }
+
+    /// A zstd frame carries 1.12's block size; lz4 keeps 1.21.6's.
+    #[test]
+    fn blosc_zstd_frames_carry_c_blosc_1_12s_block_size() {
+        let arr = NDArray::new(vec![NDDimension::new(1 << 19)], NDDataType::UInt16);
+        for (compressor, blocksize) in [(5, 65536), (1, 262144)] {
+            let config = BloscConfig {
+                compressor,
+                shuffle: 1,
+                ..BloscConfig::default()
+            };
+            let compressed = compress_blosc(&arr, &config).unwrap();
+            let frame = compressed.data().as_u8_slice();
+            assert_eq!(
+                frame[8..12],
+                (blocksize as u32).to_le_bytes(),
+                "{compressor}"
+            );
+            let back = decompress_blosc(&compressed, 1).unwrap();
+            assert!(back.data().as_u8_slice() == arr.data().as_u8_slice());
+        }
     }
 
     /// Records the largest allocation each thread asks for, for

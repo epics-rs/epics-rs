@@ -3284,8 +3284,9 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     let DirectServerWriter { write_tx, io, .. } = &writer;
     // The socket is read straight into `accumulated`. `awaiting` is what the
     // message at its head still lacks once that message's header is in and
-    // its body accepted; the next read gets room for all of it, so a large
-    // array arrives in as few reads as the kernel queue allows.
+    // its body accepted. Room past `READ_ROOM` is earned by bytes that
+    // arrived, never by the announced size, so the buffer at most doubles
+    // per read: a header announcing 2 GiB costs what its sender sent.
     let mut accumulated = BytesMut::new();
     let mut awaiting = 0usize;
     // Every subscription update this circuit forwards, so a reply read after
@@ -3377,7 +3378,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         // if a send also stalls. Set true only across message processing
         // below (after data arrives).
         unresponsive.set_recv_busy(false);
-        accumulated.reserve(READ_ROOM.max(awaiting));
+        accumulated.reserve(READ_ROOM.max(awaiting.min(accumulated.len())));
         tokio::select! {
             // No `biased;` — let tokio randomize. With three
             // branches (watchdog notices, sleep expiry, data read)
@@ -5109,6 +5110,44 @@ mod recv_body_limit_tests {
     /// from the parser's "payload too large" and from the accumulation cap.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn oversize_body_announcement_does_not_close_the_circuit() {
+        announced_body_keeps_the_circuit_reading(
+            (crate::protocol::max_frame_body_bytes() * 3) as u32,
+        )
+        .await;
+    }
+
+    /// The room a read gets past `READ_ROOM` follows the bytes that arrived,
+    /// not the size a header announces. Under an address-space cap 1 GiB
+    /// above what the process maps, a reservation sized from a 2 GiB
+    /// announcement aborts the process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_body_announcement_reserves_no_room_it_was_not_sent() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let statm = std::fs::read_to_string("/proc/self/statm").expect("statm");
+        let pages: u64 = statm.split_whitespace().next().unwrap().parse().unwrap();
+        // SAFETY: no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let cap = pages * page + (1 << 30);
+        let limit = libc::rlimit {
+            rlim_cur: cap,
+            rlim_max: cap,
+        };
+        // SAFETY: a valid `rlimit`; this process runs this test alone.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) }, 0);
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(announced_body_keeps_the_circuit_reading(0x7FFF_FFF8));
+    }
+
+    /// An extended header announcing `huge` body bytes, then body bytes that
+    /// only a reader still reading can absorb.
+    async fn announced_body_keeps_the_circuit_reading(huge: u32) {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -5134,11 +5173,9 @@ mod recv_body_limit_tests {
             CircuitWatchdog::new(TEST_CONN_TMO),
         ));
 
-        // Extended header announcing 3x max_frame_body_bytes() of body.
         let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
         hdr.postsize = 0xFFFF;
         let mut frame = hdr.to_bytes().to_vec();
-        let huge = (crate::protocol::max_frame_body_bytes() * 3) as u32;
         frame.extend_from_slice(&huge.to_be_bytes());
         frame.extend_from_slice(&0u32.to_be_bytes());
         assert_eq!(frame.len(), 24);

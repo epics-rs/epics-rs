@@ -788,26 +788,68 @@ impl std::fmt::Debug for ChannelState {
     }
 }
 
-/// One operation INIT held until its channel has a descriptor. See
-/// [`ChannelState::parked`].
+/// One operation INIT not yet answered because a source has yet to answer
+/// it. See [`ChannelState::parked`].
 #[derive(Debug)]
 struct ParkedOp {
-    /// The INIT frame verbatim, replayed through its own handler once the
-    /// descriptor lands — so the parked path negotiates the pvRequest,
-    /// the field mask and the op state through exactly the same code the
-    /// unparked path did, never a second transcription of it.
-    frame: Frame,
+    parked_for: ParkedFor,
     kind: OpKind,
     /// INIT subcommand, kept for the refusal reply: a source that answers
     /// "no descriptor, ever" still owes this op an error, and the reply
     /// echoes the subcommand it arrived with.
     subcmd: u8,
-    /// Aborts the descriptor wait when this entry is dropped.
+    /// Aborts the wait when this entry is dropped.
     _wait: Option<AbortOnDrop>,
 }
 
-/// A parked op's descriptor answer, sent from the waiting task back to the
-/// read loop that owns the channel table.
+/// What a parked op waits for, and what it resumes from.
+#[derive(Debug)]
+enum ParkedFor {
+    /// Its channel's descriptor. The INIT frame verbatim, replayed through
+    /// its own handler once the descriptor lands — so the parked path
+    /// negotiates the pvRequest, the field mask and the op state through
+    /// exactly the same code the unparked path did, never a second
+    /// transcription of it.
+    Intro(Frame),
+    /// Its source's `open_put`: the op the INIT built, inserted with the
+    /// sink and answered once the open finishes ([`answer_put_open`]).
+    PutOpen(Box<OpState>),
+}
+
+/// A parked op's wait finished, sent from the waiting task back to the read
+/// loop that owns the channel table.
+#[derive(Debug)]
+enum ParkReady {
+    Intro(IntroReady),
+    PutOpen(PutOpened),
+}
+
+/// A parked PUT op's `open_put` outcome. `op_id` is the parked op's
+/// [`OpState::monitor_op_id`], so an outcome that outlived its op (DESTROY,
+/// then a re-INIT of the ioid) is dropped, and its sink with it.
+#[derive(Debug)]
+struct PutOpened {
+    sid: u32,
+    ioid: u32,
+    op_id: u64,
+    opened: PutOpen,
+}
+
+/// What a source's `open_put` answered, with the diagnostics it logged.
+struct PutOpen {
+    sink: Result<Option<Box<dyn crate::server_native::PutSink>>, OpError>,
+    log: crate::server_native::source::RemoteLog,
+}
+
+impl std::fmt::Debug for PutOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PutOpen")
+            .field("sink", &self.sink.as_ref().map(|s| s.is_some()))
+            .finish()
+    }
+}
+
+/// A parked op's descriptor answer.
 #[derive(Debug)]
 struct IntroReady {
     sid: u32,
@@ -880,6 +922,29 @@ where
     }
 }
 
+/// Poll `fut` once on this thread; one that is not ready is finished on a
+/// task that hands its output to `deliver`, and `Err` is that task's abort
+/// handle. The noop-waker poll is [`poll_inline_or_spawn`]'s, for its reason.
+fn poll_once_or_spawn<F, D>(
+    reactor: &epics_base_rs::runtime::task::Reactor,
+    fut: F,
+    deliver: D,
+) -> Result<F::Output, epics_base_rs::runtime::task::TaskAbortHandle>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+    D: FnOnce(F::Output) + Send + 'static,
+{
+    let mut fut = Box::pin(fut);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(out) => Ok(out),
+        std::task::Poll::Pending => Err(reactor
+            .spawn(async move { deliver(fut.await) })
+            .abort_handle()),
+    }
+}
+
 /// An emptied box is a finished body, so `None` is `Ready`.
 fn poll_body<F: std::future::Future<Output = ()>>(
     body: &mut std::pin::Pin<Box<Option<F>>>,
@@ -932,7 +997,7 @@ fn put_inline_box<F: 'static>(body: std::pin::Pin<Box<Option<F>>>) {
 struct ParkCtx<'a> {
     peer: std::net::SocketAddr,
     cred: &'a Arc<ClientCredentials>,
-    ready_tx: &'a mpsc::UnboundedSender<IntroReady>,
+    ready_tx: &'a mpsc::UnboundedSender<ParkReady>,
 }
 
 /// Hold an operation INIT that arrived before its channel had a
@@ -975,16 +1040,16 @@ fn park_op_for_intro(
     let ready_tx = ctx.ready_tx.clone();
     let wait = poll_inline_or_spawn(reactor, async move {
         let desc = source.await_introspection(&name, wait_ctx).await;
-        let _ = ready_tx.send(IntroReady {
+        let _ = ready_tx.send(ParkReady::Intro(IntroReady {
             sid,
             ioid,
             desc: desc.map(Arc::new),
-        });
+        }));
     });
     ch.park(
         ioid,
         ParkedOp {
-            frame: frame.clone(),
+            parked_for: ParkedFor::Intro(frame.clone()),
             kind,
             subcmd,
             _wait: wait.map(AbortOnDrop),
@@ -1526,6 +1591,10 @@ mod chan_table {
             &self.ops
         }
 
+        pub(super) fn parked(&self) -> &ParkedOps {
+            &self.parked
+        }
+
         /// Edit one live op in place. Membership stays with [`ChannelMut`].
         pub(super) fn op_mut(&mut self, ioid: &u32) -> Option<&mut OpState> {
             self.ops.0.get_mut(ioid)
@@ -1914,6 +1983,12 @@ struct OpState {
 /// removal drops the last holder with it.
 #[derive(Clone)]
 struct OpPutSink(Arc<tokio::sync::Mutex<Box<dyn crate::server_native::PutSink>>>);
+
+impl OpPutSink {
+    fn new(sink: Box<dyn crate::server_native::PutSink>) -> Self {
+        Self(Arc::new(tokio::sync::Mutex::new(sink)))
+    }
+}
 
 impl std::fmt::Debug for OpPutSink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -4601,7 +4676,7 @@ enum Arm {
     Created,
     MonitorFinished,
     ExecFinished,
-    IntroReady,
+    ParkReady,
     Invalidated,
     Heartbeat,
     Deadline,
@@ -4694,7 +4769,7 @@ enum LoopWake<'a> {
     Created(Option<CreateChannelCompletion>),
     MonitorFinished(Option<MonitorFinished>),
     ExecFinished(Option<ExecFinished>),
-    IntroReady(Option<IntroReady>),
+    ParkReady(Option<ParkReady>),
     Permit(Result<mpsc::Permit<'a, CreateChannelRequest>, mpsc::error::SendError<()>>),
     Invalidated(Option<Arc<[RecordName]>>),
     Heartbeat,
@@ -5054,7 +5129,7 @@ pub(super) async fn handle_connection_io(
     // Descriptor answers for ops parked in `ChannelState::parked`, sent by
     // the waiting tasks back to this loop — the only owner of the channel
     // table, so the only place a parked INIT can be replayed or refused.
-    let (intro_ready_tx, mut intro_ready_rx) = mpsc::unbounded_channel::<IntroReady>();
+    let (park_ready_tx, mut park_ready_rx) = mpsc::unbounded_channel::<ParkReady>();
     // Drive the read loop inside a block so EVERY exit path funnels
     // through the channel-close fan-out below: the writer-died
     // `return Ok(())`, any `?`-propagated decode/IO error, and the
@@ -5161,9 +5236,9 @@ pub(super) async fn handle_connection_io(
                         return Ready(LoopWake::ExecFinished(fin));
                     }
                     if let Ready(ready) =
-                        arms.poll(Arm::IntroReady, |cx| intro_ready_rx.poll_recv(cx))
+                        arms.poll(Arm::ParkReady, |cx| park_ready_rx.poll_recv(cx))
                     {
-                        return Ready(LoopWake::IntroReady(ready));
+                        return Ready(LoopWake::ParkReady(ready));
                     }
                     // On the task's own waker: this future lives one pass only.
                     if let Some(reserve) = reserve.as_mut().as_pin_mut()
@@ -5409,16 +5484,62 @@ pub(super) async fn handle_connection_io(
                     }
                     continue;
                 }
-                LoopWake::IntroReady(ready_opt) => {
+                LoopWake::ParkReady(None) => continue,
+                LoopWake::ParkReady(Some(ParkReady::PutOpen(opened))) => {
+                    // A parked PUT op's `open_put` finished: answer its INIT,
+                    // unless the op it was opened for is gone.
+                    let Some(mut ch) = channels.get_mut(&opened.sid) else {
+                        continue;
+                    };
+                    let current = matches!(
+                        ch.parked().get(&opened.ioid).map(|p| &p.parked_for),
+                        Some(ParkedFor::PutOpen(op)) if op.monitor_op_id == opened.op_id
+                    );
+                    let parked = if current {
+                        ch.unpark(opened.ioid)
+                    } else {
+                        None
+                    };
+                    let Some(ParkedOp {
+                        parked_for: ParkedFor::PutOpen(op),
+                        subcmd,
+                        ..
+                    }) = parked
+                    else {
+                        continue;
+                    };
+                    let chan_tx = ChannelTx::new(tx.clone(), ch.stat.clone());
+                    answer_put_open(
+                        &mut ch,
+                        &chan_tx,
+                        *op,
+                        opened.ioid,
+                        subcmd,
+                        opened.opened,
+                        ReplyEncoding {
+                            order,
+                            config: &config,
+                            types: &mut encode_type_cache,
+                        },
+                    )
+                    .await?;
+                    continue;
+                }
+                LoopWake::ParkReady(Some(ParkReady::Intro(ready))) => {
                     // A descriptor wait for a parked INIT finished. This loop
                     // owns the channel table, so it is the only place the
                     // parked frame can be replayed — and replaying the frame
                     // through its own handler is what keeps the parked and
                     // unparked paths one implementation.
-                    let Some(ready) = ready_opt else { continue };
                     let Some(mut ch) = channels.get_mut(&ready.sid) else {
                         continue;
                     };
+                    if !matches!(
+                        ch.parked().get(&ready.ioid).map(|p| &p.parked_for),
+                        Some(ParkedFor::Intro(_))
+                    ) {
+                        continue;
+                    }
                     let Some(parked) = ch.unpark(ready.ioid) else {
                         continue;
                     };
@@ -5448,7 +5569,9 @@ pub(super) async fn handle_connection_io(
                     // have, so the replay — and every later op on this
                     // channel — reads a real prototype.
                     ch.introspection = Some(desc);
-                    let frame = parked.frame;
+                    let ParkedFor::Intro(frame) = parked.parked_for else {
+                        continue;
+                    };
                     handle_op(
                         &reactor,
                         &frame,
@@ -5467,7 +5590,7 @@ pub(super) async fn handle_connection_io(
                         &ParkCtx {
                             peer,
                             cred: &cred,
-                            ready_tx: &intro_ready_tx,
+                            ready_tx: &park_ready_tx,
                         },
                     )
                     .await?;
@@ -5644,7 +5767,7 @@ pub(super) async fn handle_connection_io(
             let park = ParkCtx {
                 peer,
                 cred: &cred,
-                ready_tx: &intro_ready_tx,
+                ready_tx: &park_ready_tx,
             };
             // Application messages
             match Command::from_code(frame.header.command) {
@@ -6749,6 +6872,145 @@ async fn handle_tcp_search(
     Ok(())
 }
 
+/// How a connection encodes its op replies: the outbound byte order, the
+/// server's config and the connection's type cache.
+struct ReplyEncoding<'a> {
+    order: ByteOrder,
+    config: &'a PvaServerConfig,
+    types: &'a mut EncodeTypeCache,
+}
+
+/// An op's INIT reply: ioid, subcommand, status and introspection.
+fn init_reply_frame(
+    ch: &mut ChannelState,
+    kind: OpKind,
+    ioid: u32,
+    subcmd: u8,
+    intro: &Arc<FieldDesc>,
+    enc: &mut ReplyEncoding<'_>,
+) -> Vec<u8> {
+    let ReplyEncoding {
+        order,
+        config,
+        types: encode_cache,
+    } = enc;
+    let order = *order;
+    // Build INIT response: ioid + subcmd + status + introspection
+    let cmd = kind.command();
+
+    // pvxs derives the INIT reply subcommand from operation STATE, not by
+    // echoing the request byte. GET/PUT/RPC replies echo the
+    // stored `op->subcmd` (`serverget.cpp:83`), which for an INIT request
+    // is exactly `0x08`. The MONITOR reply path differs: `doReply` sets
+    // `subcmd = 0x08` unconditionally for the Creating→Idle INIT frame
+    // (`servermon.cpp:133-135`) and NEVER sets the `0x80` pipeline bit a
+    // client put on the inbound MONITOR INIT (`0x88`). Echoing the request
+    // here would ship `0x88`, which a pvAccessCPP client decodes as a
+    // pipeline-flagged INIT reply. Mirror pvxs: a monitor INIT replies
+    // exactly `0x08`; the other op kinds echo their (already `0x08`)
+    // inbound INIT subcmd, matching the data-phase echo `send_op_error`
+    // documents (hardcoding `0x08` for those would mis-frame data-phase).
+    let reply_subcmd = if matches!(kind, OpKind::Monitor) {
+        0x08
+    } else {
+        subcmd
+    };
+
+    let mut payload = Vec::new();
+    payload.put_u32(ioid, order);
+    payload.put_u8(reply_subcmd);
+    Status::ok().write_into(order, &mut payload);
+    // RPC INIT carries no type descriptor (pvxs serverget.cpp:97 —
+    // `if (cmd != CMD_RPC) to_wire(R, type)`). GET/PUT/MONITOR INIT
+    // emits the introspection — inline by default; with
+    // `config.emit_type_cache`, repeated descriptors collapse into
+    // 3-byte 0xFE references via the per-connection TypeStore.
+    if !matches!(kind, OpKind::Rpc) {
+        if config.emit_type_cache {
+            encode_type_desc_cached(intro, order, encode_cache, &mut payload);
+        } else {
+            match &ch.intro_wire {
+                Some((d, o, bytes)) if Arc::ptr_eq(d, intro) && *o == order => {
+                    payload.extend_from_slice(bytes);
+                }
+                _ => {
+                    let start = payload.len();
+                    encode_type_desc(intro, order, &mut payload);
+                    ch.intro_wire = Some((intro.clone(), order, payload[start..].to_vec()));
+                }
+            }
+        }
+    }
+    let h = PvaHeader::application(true, order, cmd.code(), payload.len() as u32);
+    let mut buf = Vec::new();
+    h.write_into(&mut buf);
+    buf.extend_from_slice(&payload);
+    buf
+}
+
+/// A PUT op's `open_put`, access check included, as the future the read
+/// loop polls once and parks the op behind when it waits.
+async fn put_open(
+    source: DynSource,
+    name: RecordName,
+    intro: Arc<FieldDesc>,
+    ctx: crate::server_native::source::ChannelContext,
+) -> PutOpen {
+    let checked = source
+        .access_gate()
+        .check_with_roles(
+            &name,
+            &ctx.creds.host,
+            &ctx.creds.account,
+            &ctx.creds.roles,
+            &ctx.creds.method,
+            &ctx.creds.authority,
+        )
+        .await;
+    let log = ctx.log.clone();
+    let sink = catch_handler_panic(source.open_put(checked, intro, ctx))
+        .await
+        .map_err(OpError::failed)
+        .and_then(|r| r);
+    PutOpen { sink, log }
+}
+
+/// Answer a PUT INIT whose `open_put` finished: drain what the source
+/// logged, then refuse the INIT with the source's error, or create the op
+/// with its sink and send the INIT reply.
+async fn answer_put_open(
+    ch: &mut ChannelMut<'_>,
+    chan_tx: &ChannelTx,
+    mut op: OpState,
+    ioid: u32,
+    subcmd: u8,
+    opened: PutOpen,
+    mut enc: ReplyEncoding<'_>,
+) -> PvaResult<()> {
+    flush_remote_log(&opened.log, ioid, enc.order, chan_tx).await;
+    match opened.sink {
+        Err(e) => {
+            send_chan_op_error(
+                chan_tx,
+                OpKind::Put,
+                ioid,
+                subcmd,
+                e.wire_status(),
+                enc.order,
+            )
+            .await
+        }
+        Ok(sink) => {
+            op.put_sink = sink.map(OpPutSink::new);
+            let intro = op.intro.clone();
+            ch.insert_op(ioid, op);
+            let buf = init_reply_frame(ch, OpKind::Put, ioid, subcmd, &intro, &mut enc);
+            let _ = chan_tx.send(buf).await;
+            Ok(())
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_op(
     reactor: &epics_base_rs::runtime::task::Reactor,
@@ -7272,69 +7534,84 @@ async fn handle_op(
             flush_remote_log(&init_ctx.log, ioid, order, &chan_tx).await;
         }
 
-        // The source's target for every PUT on this op, opened before the
-        // INIT reply so a refusal answers the INIT and creates no op.
-        let put_sink = if kind == OpKind::Put {
-            let init_ctx = crate::server_native::source::ChannelContext {
+        let op = OpState {
+            intro: intro.clone(),
+            kind,
+            monitor_started: false,
+            monitor_abort: None,
+            mask,
+            monitor_window,
+            monitor_window_notify,
+            monitor_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            monitor_resume: Arc::new(tokio::sync::Notify::new()),
+            monitor_wm,
+            monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            monitor_op_id: next_op_id(),
+            monitor_filters,
+            pv_request: stashed_pv_request,
+            monitor_options,
+            data_task_abort: None,
+            monitor_start_ctl: None,
+            exec_state: ExecState::Idle,
+            last_request: false,
+            put_sink: None,
+        };
+
+        // A PUT's source may hold one target for every PUT of the op. Its
+        // open, access check included, runs off this loop: one that finishes
+        // on its first poll is answered here, one that waits parks the op
+        // until it finishes, so a slow source holds up no other op on the
+        // connection.
+        if kind == OpKind::Put {
+            let ctx = crate::server_native::source::ChannelContext {
                 peer,
                 creds: cred.clone(),
                 pv_request: req_value.clone(),
                 log: Default::default(),
             };
-            let checked = source
-                .access_gate()
-                .check_with_roles(
-                    &ch.name,
-                    &init_ctx.creds.host,
-                    &init_ctx.creds.account,
-                    &init_ctx.creds.roles,
-                    &init_ctx.creds.method,
-                    &init_ctx.creds.authority,
-                )
-                .await;
-            let op_log = init_ctx.log.clone();
-            let opened = catch_handler_panic(source.open_put(checked, intro.clone(), init_ctx))
-                .await
-                .map_err(OpError::failed)
-                .and_then(|r| r);
-            flush_remote_log(&op_log, ioid, order, &chan_tx).await;
-            match opened {
-                Ok(sink) => sink.map(|s| OpPutSink(Arc::new(tokio::sync::Mutex::new(s)))),
-                Err(e) => {
-                    send_chan_op_error(&chan_tx, kind, ioid, subcmd, e.wire_status(), order)
-                        .await?;
-                    return Ok(());
+            let open = put_open(source.clone(), ch.name.clone(), intro.clone(), ctx);
+            let (ready_tx, op_id) = (park.ready_tx.clone(), op.monitor_op_id);
+            let deliver = move |opened| {
+                let _ = ready_tx.send(ParkReady::PutOpen(PutOpened {
+                    sid,
+                    ioid,
+                    op_id,
+                    opened,
+                }));
+            };
+            return match poll_once_or_spawn(reactor, open, deliver) {
+                Ok(opened) => {
+                    answer_put_open(
+                        &mut ch,
+                        &chan_tx,
+                        op,
+                        ioid,
+                        subcmd,
+                        opened,
+                        ReplyEncoding {
+                            order,
+                            config,
+                            types: encode_cache,
+                        },
+                    )
+                    .await
                 }
-            }
-        } else {
-            None
-        };
+                Err(wait) => {
+                    ch.park(
+                        ioid,
+                        ParkedOp {
+                            parked_for: ParkedFor::PutOpen(Box::new(op)),
+                            kind,
+                            subcmd,
+                            _wait: Some(AbortOnDrop(wait)),
+                        },
+                    );
+                    Ok(())
+                }
+            };
+        }
 
-        ch.insert_op(
-            ioid,
-            OpState {
-                intro: intro.clone(),
-                kind,
-                monitor_started: false,
-                monitor_abort: None,
-                mask,
-                monitor_window,
-                monitor_window_notify,
-                monitor_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                monitor_resume: Arc::new(tokio::sync::Notify::new()),
-                monitor_wm,
-                monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-                monitor_op_id: next_op_id(),
-                monitor_filters,
-                pv_request: stashed_pv_request,
-                monitor_options,
-                data_task_abort: None,
-                monitor_start_ctl: None,
-                exec_state: ExecState::Idle,
-                last_request: false,
-                put_sink,
-            },
-        );
+        ch.insert_op(ioid, op);
 
         // Subscribe at INIT (pvxs `onSubscribe` registers the upstream at
         // INIT, servermon.cpp:591), so posts arriving in the INIT->START window
@@ -7393,56 +7670,18 @@ async fn handle_op(
             hosted = args;
         }
 
-        // Build INIT response: ioid + subcmd + status + introspection
-        let cmd = kind.command();
-
-        // pvxs derives the INIT reply subcommand from operation STATE, not by
-        // echoing the request byte. GET/PUT/RPC replies echo the
-        // stored `op->subcmd` (`serverget.cpp:83`), which for an INIT request
-        // is exactly `0x08`. The MONITOR reply path differs: `doReply` sets
-        // `subcmd = 0x08` unconditionally for the Creating→Idle INIT frame
-        // (`servermon.cpp:133-135`) and NEVER sets the `0x80` pipeline bit a
-        // client put on the inbound MONITOR INIT (`0x88`). Echoing the request
-        // here would ship `0x88`, which a pvAccessCPP client decodes as a
-        // pipeline-flagged INIT reply. Mirror pvxs: a monitor INIT replies
-        // exactly `0x08`; the other op kinds echo their (already `0x08`)
-        // inbound INIT subcmd, matching the data-phase echo `send_op_error`
-        // documents (hardcoding `0x08` for those would mis-frame data-phase).
-        let reply_subcmd = if matches!(kind, OpKind::Monitor) {
-            0x08
-        } else {
-            subcmd
-        };
-
-        let mut payload = Vec::new();
-        payload.put_u32(ioid, order);
-        payload.put_u8(reply_subcmd);
-        Status::ok().write_into(order, &mut payload);
-        // RPC INIT carries no type descriptor (pvxs serverget.cpp:97 —
-        // `if (cmd != CMD_RPC) to_wire(R, type)`). GET/PUT/MONITOR INIT
-        // emits the introspection — inline by default; with
-        // `config.emit_type_cache`, repeated descriptors collapse into
-        // 3-byte 0xFE references via the per-connection TypeStore.
-        if !matches!(kind, OpKind::Rpc) {
-            if config.emit_type_cache {
-                encode_type_desc_cached(&intro, order, encode_cache, &mut payload);
-            } else {
-                match &ch.intro_wire {
-                    Some((d, o, bytes)) if Arc::ptr_eq(d, &intro) && *o == order => {
-                        payload.extend_from_slice(bytes);
-                    }
-                    _ => {
-                        let start = payload.len();
-                        encode_type_desc(&intro, order, &mut payload);
-                        ch.intro_wire = Some((intro.clone(), order, payload[start..].to_vec()));
-                    }
-                }
-            }
-        }
-        let h = PvaHeader::application(true, order, cmd.code(), payload.len() as u32);
-        let mut buf = Vec::new();
-        h.write_into(&mut buf);
-        buf.extend_from_slice(&payload);
+        let buf = init_reply_frame(
+            &mut ch,
+            kind,
+            ioid,
+            subcmd,
+            &intro,
+            &mut ReplyEncoding {
+                order,
+                config,
+                types: encode_cache,
+            },
+        );
         // Attribute the op INIT reply to the channel (pvxs
         // `chan->statTx += enqueueTxBody(cmd)`, serverget.cpp:124).
         match hosted {
@@ -7490,6 +7729,15 @@ async fn handle_op(
                 )));
             }
             (o.intro, o.mask, o.pv_request, o.put_sink)
+        }
+        None if ch.parked().contains_key(&ioid) => {
+            // An op whose INIT is not answered yet: pvxs resets the circuit
+            // for an exec "before we complete creation" (serverget.cpp:
+            // 430-436, servermon.cpp:621-628).
+            return Err(PvaError::Decode(format!(
+                "data-phase {kind:?} on IOID {ioid} before its INIT reply \
+                 (pvxs serverget.cpp:430-436 protocol error)"
+            )));
         }
         None => {
             // silently drop — pvxs serverget.cpp:423-428 returns without reply here
@@ -9087,7 +9335,7 @@ mod tests {
         mpsc::unbounded_channel().0
     }
 
-    fn discard_intro_ready() -> mpsc::UnboundedSender<IntroReady> {
+    fn discard_park_ready() -> mpsc::UnboundedSender<ParkReady> {
         mpsc::unbounded_channel().0
     }
 
@@ -11058,7 +11306,7 @@ mod tests {
                 &ParkCtx {
                     peer,
                     cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                    ready_tx: &discard_intro_ready(),
+                    ready_tx: &discard_park_ready(),
                 },
             )
             .await
@@ -11158,7 +11406,7 @@ mod tests {
                 &ParkCtx {
                     peer,
                     cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                    ready_tx: &discard_intro_ready(),
+                    ready_tx: &discard_park_ready(),
                 },
             )
             .await;
@@ -11256,7 +11504,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await;
@@ -11358,7 +11606,7 @@ mod tests {
                 &ParkCtx {
                     peer,
                     cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                    ready_tx: &discard_intro_ready(),
+                    ready_tx: &discard_park_ready(),
                 },
             )
             .await
@@ -12045,7 +12293,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -12165,7 +12413,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await;
@@ -12262,7 +12510,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -12528,7 +12776,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -12560,7 +12808,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -12700,7 +12948,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -14549,7 +14797,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -14580,7 +14828,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -14689,7 +14937,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -14792,7 +15040,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -14848,7 +15096,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -14877,7 +15125,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -14906,7 +15154,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -15017,7 +15265,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -15077,7 +15325,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -15137,7 +15385,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -15334,7 +15582,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -15417,7 +15665,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -15500,7 +15748,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -17009,7 +17257,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -17527,7 +17775,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -17765,7 +18013,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -17808,7 +18056,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -17885,7 +18133,7 @@ mod tests {
         let park = ParkCtx {
             peer,
             cred: &Arc::new(ClientCredentials::anonymous(peer)),
-            ready_tx: &discard_intro_ready(),
+            ready_tx: &discard_park_ready(),
         };
 
         // The bit a single leaf path occupies in this descriptor's wire
@@ -18112,7 +18360,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -18153,7 +18401,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -18267,7 +18515,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -18334,7 +18582,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -18462,7 +18710,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -18491,7 +18739,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -18536,7 +18784,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -18963,7 +19211,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -19011,7 +19259,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -21409,7 +21657,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -21444,7 +21692,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -21641,7 +21889,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -21672,7 +21920,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -21735,7 +21983,11 @@ mod tests {
 
     fn parked_probe(ioid: u32) -> ParkedOp {
         ParkedOp {
-            frame: synth_frame(Command::Get, ByteOrder::Little, ioid.to_le_bytes().to_vec()),
+            parked_for: ParkedFor::Intro(synth_frame(
+                Command::Get,
+                ByteOrder::Little,
+                ioid.to_le_bytes().to_vec(),
+            )),
             kind: OpKind::Get,
             subcmd: 0x08,
             _wait: None,
@@ -21911,7 +22163,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -21999,7 +22251,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -22031,7 +22283,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -22110,7 +22362,7 @@ mod tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -22154,7 +22406,7 @@ mod tests {
         let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
         let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
         let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
-        let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<IntroReady>();
+        let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<ParkReady>();
 
         let mut init_payload = Vec::new();
         init_payload.put_u32(sid, order);
@@ -22200,7 +22452,9 @@ mod tests {
             "the INIT frame is held on the channel until the descriptor arrives, \
              so a re-used ioid is still refused as a duplicate"
         );
-        let ready = ready_rx.recv().await.expect("descriptor wait reports back");
+        let Some(ParkReady::Intro(ready)) = ready_rx.recv().await else {
+            panic!("descriptor wait reports back");
+        };
         assert_eq!((ready.sid, ready.ioid), (sid, ioid));
         assert!(
             ready.desc.is_some(),
@@ -22666,7 +22920,7 @@ mod autoexec_tests {
         mpsc::unbounded_channel().0
     }
 
-    fn discard_intro_ready() -> mpsc::UnboundedSender<IntroReady> {
+    fn discard_park_ready() -> mpsc::UnboundedSender<ParkReady> {
         mpsc::unbounded_channel().0
     }
 
@@ -22738,7 +22992,7 @@ mod autoexec_tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -22777,7 +23031,7 @@ mod autoexec_tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -22865,7 +23119,7 @@ mod r14_tests {
     use std::collections::HashMap;
     use std::net::SocketAddr;
 
-    fn discard_intro_ready() -> mpsc::UnboundedSender<IntroReady> {
+    fn discard_park_ready() -> mpsc::UnboundedSender<ParkReady> {
         mpsc::unbounded_channel().0
     }
 
@@ -22981,7 +23235,7 @@ mod r14_tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -23036,7 +23290,7 @@ mod bfr15_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn discard_intro_ready() -> mpsc::UnboundedSender<IntroReady> {
+    fn discard_park_ready() -> mpsc::UnboundedSender<ParkReady> {
         mpsc::unbounded_channel().0
     }
 
@@ -23257,7 +23511,7 @@ mod bfr15_tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -23285,7 +23539,7 @@ mod bfr15_tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -23353,7 +23607,7 @@ mod bfr15_tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -23380,7 +23634,7 @@ mod bfr15_tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -23445,7 +23699,7 @@ mod bfr15_tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -23509,7 +23763,7 @@ mod bfr15_tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await
@@ -23542,7 +23796,7 @@ mod bfr15_tests {
             &ParkCtx {
                 peer,
                 cred: &Arc::new(ClientCredentials::anonymous(peer)),
-                ready_tx: &discard_intro_ready(),
+                ready_tx: &discard_park_ready(),
             },
         )
         .await

@@ -47,6 +47,7 @@ mod multi_pv_streaming;
 mod put_bench;
 mod put_builder_error_counts_destroy;
 mod put_init_error_sends_destroy;
+mod put_open_off_the_read_loop;
 mod put_readback_error_fails_the_op;
 mod put_session;
 mod put_sink;

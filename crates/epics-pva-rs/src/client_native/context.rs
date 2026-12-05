@@ -3187,6 +3187,7 @@ mod tests {
 
     /// Two clients on the shared engine searching one name both resolve it:
     /// the second client's search used to cancel the first's pending one.
+    #[cfg(tokio_backend)]
     #[epics_macros_rs::epics_test]
     async fn two_clients_on_the_shared_engine_both_resolve_one_name() {
         use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};

@@ -1847,6 +1847,7 @@ mod tests {
     /// A connect handle keeps driving a direct channel after its first
     /// connect is refused, so it connects once a server listens on the port;
     /// the driver used to stop at the first failed attempt.
+    #[cfg(tokio_backend)]
     #[epics_macros_rs::epics_test]
     async fn a_connect_handle_connects_once_a_refusing_port_starts_serving() {
         use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};

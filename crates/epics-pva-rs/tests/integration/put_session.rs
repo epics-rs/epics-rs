@@ -7,7 +7,7 @@
 //! handshake.
 
 #![cfg(test)]
-#![cfg(feature = "client")]
+#![cfg(all(feature = "client", tokio_backend))]
 
 use std::io::Cursor;
 

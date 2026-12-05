@@ -137,8 +137,38 @@ struct EntryState {
     /// — the ROOT bit, "all changed" (`moncache.cpp:304-312`). See
     /// `monitor_seed`, the one owner of that rule.
     latest: Option<PvField>,
-    /// Type descriptor learned from the first INIT response.
-    introspection: Option<FieldDesc>,
+    /// The descriptor of `latest`.
+    introspection: Introspection,
+}
+
+/// The cached descriptor, and whether the upstream monitor cycle now
+/// running is known to carry it. A monitor's type is fixed at its INIT, so
+/// a frame's descriptor is compared only on the first frame of a cycle.
+#[derive(Default)]
+enum Introspection {
+    /// No frame has been decoded yet.
+    #[default]
+    Unknown,
+    /// Every frame of the current upstream cycle carries this descriptor.
+    Confirmed(Arc<FieldDesc>),
+    /// A new upstream cycle began; its first frame is compared with this.
+    Pending(Arc<FieldDesc>),
+}
+
+impl EntryState {
+    /// A new upstream monitor cycle is starting.
+    fn monitor_connected(&mut self) {
+        if let Introspection::Confirmed(desc) = &self.introspection {
+            self.introspection = Introspection::Pending(desc.clone());
+        }
+    }
+
+    fn introspection(&self) -> Option<&Arc<FieldDesc>> {
+        match &self.introspection {
+            Introspection::Unknown => None,
+            Introspection::Confirmed(desc) | Introspection::Pending(desc) => Some(desc),
+        }
+    }
 }
 
 /// The monitor seed for a cached snapshot — the ONE place the gateway
@@ -313,11 +343,11 @@ fn apply_monitor_event(
     let changed = epics_pva_rs::proto::BitSet::decode(&mut cur, order).ok();
     let mut s = state.write();
     let s = &mut *s;
-    let was_first = s.introspection.is_none();
-    let type_changed = s
-        .introspection
-        .as_ref()
-        .is_some_and(|existing| existing != desc);
+    let (was_first, type_changed) = match &s.introspection {
+        Introspection::Unknown => (true, false),
+        Introspection::Pending(cached) => (false, **cached != *desc),
+        Introspection::Confirmed(_) => (false, false),
+    };
     let decoded = changed.filter(|changed| {
         let mut decode_into = |dst: &mut PvField| {
             decode_pv_field_with_bitset_into(
@@ -363,7 +393,11 @@ fn apply_monitor_event(
             changed: None,
         };
     };
-    s.introspection = Some(desc.clone());
+    if was_first || type_changed {
+        s.introspection = Introspection::Confirmed(Arc::new(desc.clone()));
+    } else if let Introspection::Pending(cached) = &s.introspection {
+        s.introspection = Introspection::Confirmed(cached.clone());
+    }
     MonitorEventOutcome {
         was_first,
         type_changed,
@@ -397,6 +431,13 @@ fn broadcast_boundary(
 }
 
 impl Fanout {
+    /// A new upstream monitor cycle (INIT) is starting, so its first frame
+    /// may carry a new descriptor.
+    fn monitor_connected(&self) {
+        let _held = self.publish.lock();
+        self.state.write().monitor_connected();
+    }
+
     /// Surface an upstream disconnect to downstream monitors as a
     /// subscription boundary, mirroring pva2pva `moncache.cpp:212-235`
     /// (`MonitorCacheEntry`'s lost upstream → downstream *unlisten* / MONITOR
@@ -444,8 +485,8 @@ impl UpstreamEntry {
     }
 
     /// Cached introspection if known.
-    pub fn introspection(&self) -> Option<FieldDesc> {
-        self.fanout.state.read().introspection.clone()
+    pub fn introspection(&self) -> Option<Arc<FieldDesc>> {
+        self.fanout.state.read().introspection().cloned()
     }
 
     /// Subscribe to upstream events, with the seed: the cached snapshot,
@@ -1214,7 +1255,7 @@ impl ChannelCache {
                 let conn_cb = move |ev: epics_pva_rs::client_native::ops_v2::MonitorConnEvent| {
                     use epics_pva_rs::client_native::ops_v2::MonitorConnEvent;
                     match ev {
-                        MonitorConnEvent::Connected { .. } => {}
+                        MonitorConnEvent::Connected { .. } => fanout_conn.monitor_connected(),
                         MonitorConnEvent::Disconnected | MonitorConnEvent::Finished => {
                             tracing::debug!(
                                 pv = %pv_name_conn,
@@ -1664,7 +1705,7 @@ impl ChannelCache {
         let _held = entry.fanout.publish.lock();
         {
             let mut s = entry.fanout.state.write();
-            s.introspection = Some(value.descriptor());
+            s.introspection = Introspection::Confirmed(Arc::new(value.descriptor()));
             s.latest = Some(value.clone());
         }
         let _ = entry.fanout.tx.send(MonitorUpdate::from(value));
@@ -1997,8 +2038,9 @@ mod tests {
 
     /// A late subscriber's seed, decoded or raw, is the merged upstream
     /// state whichever leaves each frame carried, with or without a decoded
-    /// subscriber attached; a type change starts the merge over from the
-    /// new type's frames alone.
+    /// subscriber attached; a reconnect or a type change starts the merge
+    /// over from the new cycle's frames alone. Each cycle opens with
+    /// `monitor_connected`, as the client announces it before INIT.
     #[test]
     fn a_late_subscriber_seed_is_the_merged_upstream_state() {
         use epics_pva_rs::pvdata::PvStructure;
@@ -2086,6 +2128,7 @@ mod tests {
             );
         };
 
+        fanout.monitor_connected();
         publish(&desc_a, a(1.0, 0, "", "t1"), &[0]);
         assert_seeds(a(1.0, 0, "", "t1"), "a whole first frame");
         publish(&desc_a, a(2.0, 9, "x", "zz"), &[1]);
@@ -2108,10 +2151,70 @@ mod tests {
             "a frame with no decoded subscriber",
         );
 
+        fanout.signal_disconnect_boundary();
+        fanout.monitor_connected();
+        publish(&desc_a, a(3.0, 1, "re", "t3"), &[0]);
+        publish(&desc_a, a(4.0, 0, "", ""), &[1]);
+        assert_seeds(a(4.0, 1, "re", "t3"), "a reconnect of the same type");
+
+        fanout.signal_disconnect_boundary();
+        fanout.monitor_connected();
         publish(&desc_b, b(7, "mm"), &[0]);
         assert_seeds(b(7, "mm"), "a type change replaces the merged state");
         publish(&desc_b, b(0, "cm"), &[2]);
         assert_seeds(b(7, "cm"), "the new type merges on its own frames");
+    }
+
+    /// An upstream that reopens its PV with another type is caught on the
+    /// reconnect's first frame: the cached descriptor and the seed both
+    /// become the new type's.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upstream_retype_replaces_the_cached_descriptor() {
+        use epics_pva_rs::pvdata::PvStructure;
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+        use fact_budget::FACT_BUDGET;
+        let nt = |t: ScalarType| FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![("value".into(), FieldDesc::Scalar(t))].into(),
+        };
+        let value = |v: ScalarValue| {
+            let mut s = PvStructure::new("epics:nt/NTScalar:1.0");
+            s.fields.push(("value".into(), PvField::Scalar(v)));
+            PvField::Structure(s)
+        };
+        let pv = SharedPV::new();
+        pv.open(nt(ScalarType::Double), value(ScalarValue::Double(1.0)))
+            .unwrap();
+        let upstream = SharedSource::new();
+        upstream.add("US:RETYPE", pv.clone());
+        let server = PvaServer::start(Arc::new(upstream), PvaServerConfig::isolated()).unwrap();
+        let client = PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(FACT_BUDGET)
+            .build();
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        let entry = cache.lookup("US:RETYPE", FACT_BUDGET).await.unwrap();
+        assert_eq!(
+            entry.introspection().as_deref(),
+            Some(&nt(ScalarType::Double))
+        );
+
+        pv.close();
+        pv.open(nt(ScalarType::Int), value(ScalarValue::Int(7)))
+            .unwrap();
+        tokio::time::timeout(FACT_BUDGET, async {
+            while entry.snapshot().map(|s| s.value) != Some(value(ScalarValue::Int(7))) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the reopened PV's value reaches the cache");
+        assert_eq!(entry.introspection().as_deref(), Some(&nt(ScalarType::Int)));
     }
 
     /// R18-28 regression: the monitor SEED declares the whole structure,
@@ -2217,6 +2320,7 @@ mod tests {
         // so the gateway loop suppresses fan-out under the old INIT
         // descriptor and emits the marker event instead.
         let desc2 = FieldDesc::Scalar(ScalarType::Int);
+        state.write().monitor_connected();
         let body3 = encode_body(&desc2, &PvField::Scalar(ScalarValue::Int(42)), &[0]);
         let o3 = apply_monitor_event(&state, &desc2, &body3, ByteOrder::Little);
         assert!(

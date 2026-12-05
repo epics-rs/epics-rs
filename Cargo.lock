@@ -14,7 +14,7 @@ dependencies = [
  "epics-ca-rs",
  "epics-libcom-rs",
  "fact-budget",
- "fearless_simd 1.3.0",
+ "fearless_simd",
  "fearless_simd_macros",
  "libc",
  "own-process",
@@ -39,7 +39,7 @@ dependencies = [
  "epics-libcom-rs",
  "epics-pva-rs",
  "fact-budget",
- "fearless_simd 1.3.0",
+ "fearless_simd",
  "fearless_simd_macros",
  "flate2",
  "image",
@@ -1136,7 +1136,7 @@ dependencies = [
  "epics-macros-rs",
  "epics-rtems-boot",
  "fact-budget",
- "fearless_simd 1.3.0",
+ "fearless_simd",
  "fearless_simd_macros",
  "libc",
  "memchr",
@@ -1490,15 +1490,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
 dependencies = [
  "simd-adler32",
-]
-
-[[package]]
-name = "fearless_simd"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fb2907d1f08b2b316b9223ced5b0e89d87028ba8deae9764741dba8ff7f3903"
-dependencies = [
- "bytemuck",
 ]
 
 [[package]]
@@ -3647,12 +3638,12 @@ dependencies = [
 
 [[package]]
 name = "rust-hdf5"
-version = "0.8.3"
+version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98ce87789516e0a592a7228a8ad46504de8e8e109babc2f50d5d6aeff4c1adb4"
+checksum = "d99fbda3a08597b27aa91e5e78d6f71a7eb406263bcee3f9b5521b2a39f9f20f"
 dependencies = [
  "bzip2",
- "fearless_simd 1.3.0",
+ "fearless_simd",
  "fearless_simd_macros",
  "flate2",
  "libc",
@@ -3664,12 +3655,12 @@ dependencies = [
 
 [[package]]
 name = "rust-zstd"
-version = "0.4.2"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37cfa5ae1b38f7278845c658d2034e61bc025264987b7a589c638a8e89dd6602"
+checksum = "8ac35f794e71266ca757835db2c3acb9282f08776b0b08c7601ab17dc1d88dde"
 dependencies = [
  "bytemuck",
- "fearless_simd 0.3.0",
+ "fearless_simd",
 ]
 
 [[package]]

@@ -2101,18 +2101,50 @@ impl PutSession {
     /// One PUT on the session's op: `value` as the delta `changed` selects,
     /// so exactly the marked leaves are sent; returns the completion status
     /// and leaves the op open for the next put.
-    pub async fn put(&mut self, value: &PvField, changed: &BitSet) -> PvaResult<()> {
+    pub async fn put(&mut self, value: &PvField, changed: &BitSet) -> Result<(), PutError> {
         if self.unanswered {
-            let stale = await_reply(&mut self.stream).await?;
-            let _ = put_done_reply(&self.server, self.sid, &stale, &self.intro)?;
+            let stale = await_reply(&mut self.stream)
+                .await
+                .map_err(PutError::NotSent)?;
+            let _ = put_done_reply(&self.server, self.sid, &stale, &self.intro)
+                .map_err(PutError::NotSent)?;
             self.unanswered = false;
         }
         let frame = put_data_frame(self.sid, self.ioid, self.order, &self.intro, value, changed);
-        self.server.send_for_channel(self.sid, frame).await?;
+        self.server
+            .send_for_channel(self.sid, frame)
+            .await
+            .map_err(PutError::NotSent)?;
         self.unanswered = true;
-        let done = await_reply(&mut self.stream).await?;
+        let done = await_reply(&mut self.stream)
+            .await
+            .map_err(PutError::Sent)?;
         self.unanswered = false;
-        put_done_reply(&self.server, self.sid, &done, &self.intro)?
+        put_done_reply(&self.server, self.sid, &done, &self.intro)
+            .and_then(|r| r)
+            .map_err(PutError::Sent)
+    }
+}
+
+/// A failed [`PutSession::put`], by whether its DATA went out: one that did
+/// not can be retried on a reopened session without writing twice.
+#[derive(Debug, thiserror::Error)]
+pub enum PutError {
+    /// Nothing went out: the op ended first, with its channel or circuit,
+    /// and the session is spent.
+    #[error(transparent)]
+    NotSent(PvaError),
+    /// DATA was queued on the circuit: the server refused the put, or its
+    /// answer was lost and the put may have been applied.
+    #[error(transparent)]
+    Sent(PvaError),
+}
+
+impl From<PutError> for PvaError {
+    fn from(e: PutError) -> Self {
+        match e {
+            PutError::NotSent(e) | PutError::Sent(e) => e,
+        }
     }
 }
 

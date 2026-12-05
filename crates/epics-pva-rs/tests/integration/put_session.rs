@@ -14,8 +14,8 @@ use std::io::Cursor;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use epics_pva_rs::client_native::context::PvaClient;
-use epics_pva_rs::client_native::ops_v2::encode_pv_request_value;
+use epics_pva_rs::client_native::context::{CacheAction, PvaClient};
+use epics_pva_rs::client_native::ops_v2::{PutError, encode_pv_request_value};
 use epics_pva_rs::error::PvaError;
 use epics_pva_rs::proto::{
     BitSet, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,
@@ -289,7 +289,8 @@ async fn a_non_value_leaf_goes_out_alone() {
     drop(client);
 }
 
-/// A circuit lost before a put's completion answers `Disconnected`.
+/// A circuit lost before a put's completion answers `Disconnected`, as a
+/// put that went out: it may have been applied.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_circuit_answers_disconnected() {
     let (addr, _seen) = spawn_server(Exec::Close).await;
@@ -298,7 +299,65 @@ async fn a_lost_circuit_answers_disconnected() {
     let got = tokio::time::timeout(FACT_BUDGET, session.put(&value(1.0, 0), &bits(&[1])))
         .await
         .expect("the put hung on a closed circuit");
-    assert!(matches!(got, Err(PvaError::Disconnected)), "{got:?}");
+    assert!(
+        matches!(got, Err(PutError::Sent(PvaError::Disconnected))),
+        "{got:?}"
+    );
+    drop(client);
+}
+
+/// A refused put went out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_put_was_sent() {
+    let (addr, _seen) = spawn_server(Exec::RefuseFirst).await;
+    let client = client(addr);
+    let mut session = client.pvput_open("PS:PV", None).await.unwrap();
+    let got = session.put(&value(1.0, 0), &bits(&[1])).await;
+    assert!(
+        matches!(&got, Err(PutError::Sent(PvaError::RemoteError(s))) if s.message() == Some(REFUSAL)),
+        "{got:?}"
+    );
+    drop(client);
+}
+
+/// A put on a session whose channel ended sends nothing and says so, so
+/// the caller can carry it on a reopened session without writing twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_after_its_channel_ended_is_not_sent() {
+    let (addr, mut seen) = spawn_server(Exec::Answer).await;
+    let client = client(addr);
+    let mut session = client.pvput_open("PS:PV", None).await.unwrap();
+    let Seen::PutInit { .. } = next(&mut seen).await else {
+        panic!("expected the PUT INIT first");
+    };
+    client
+        .cache_clear_action("PS:PV", CacheAction::Disconnect)
+        .await;
+    let got = session.put(&value(1.0, 0), &bits(&[1])).await;
+    assert!(
+        matches!(got, Err(PutError::NotSent(PvaError::Disconnected))),
+        "{got:?}"
+    );
+    drop(session);
+
+    let mut again = client.pvput_open("PS:PV", None).await.unwrap();
+    again.put(&value(2.0, 0), &bits(&[1])).await.unwrap();
+    let ioid = loop {
+        match next(&mut seen).await {
+            Seen::Destroy { .. } => continue,
+            Seen::PutInit { ioid, .. } => break ioid,
+            other => panic!("the unsent put reached the server: {other:?}"),
+        }
+    };
+    assert_eq!(
+        next(&mut seen).await,
+        Seen::PutExec {
+            ioid,
+            changed: vec![1],
+            value: 2.0f64.to_le_bytes().to_vec(),
+        }
+    );
+    drop(again);
     drop(client);
 }
 

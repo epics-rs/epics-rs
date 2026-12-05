@@ -1035,11 +1035,16 @@ impl PutSink for GatewayPutSink {
                     slot.insert((name.into_owned(), session))
                 }
             };
+            use epics_pva_rs::client_native::ops_v2::PutError;
+            use epics_pva_rs::error::PvaError;
             let result = session.put(delta, &changed).await;
-            if matches!(result, Err(epics_pva_rs::error::PvaError::Disconnected)) {
+            if let Err(
+                PutError::NotSent(PvaError::Disconnected) | PutError::Sent(PvaError::Disconnected),
+            ) = result
+            {
                 self.session = None;
             }
-            result.map_err(upstream_op_error)
+            result.map_err(|e| upstream_op_error(e.into()))
         })
     }
 }

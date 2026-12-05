@@ -84,9 +84,6 @@ pub struct UpstreamEntry {
     /// The cached value and both fan-out streams, shared with the monitor
     /// task so it can publish without a reference to the entry.
     fanout: Arc<Fanout>,
-    /// Pulsed on the first successful upstream event. `lookup()` waits
-    /// on this so callers see a populated snapshot before returning.
-    first_event: Arc<Notify>,
     /// Background upstream monitor task. Aborted on entry drop.
     _monitor_task: AbortOnDrop,
     /// Sticky "recently used" bit, lowered by the cleanup tick.
@@ -144,6 +141,29 @@ struct EntryState {
     /// Boundaries sent so far, so a subscriber that dropped events can tell
     /// whether one was among them (`FanoutRx::resync`).
     boundaries: u64,
+    /// The id of the upstream subscription whose callbacks act on this
+    /// fan-out ([`Fanout::open_subscription`]). A frame that fails to decode
+    /// moves it past every id handed out, so no subscription is live until
+    /// the monitor task opens the next.
+    subscription: u64,
+}
+
+/// An upstream subscription's claim on a [`Fanout`]. Only the live one's
+/// frames and connection events act on it, so the late callbacks of a
+/// subscription torn down for a restart are inert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubscriptionId(u64);
+
+/// What [`Fanout::publish`] did with one upstream frame.
+#[derive(Debug, PartialEq, Eq)]
+enum Published {
+    /// Folded into the snapshot; fanned out unless it changed the type.
+    Folded,
+    /// It did not decode, so its subscription has ended and the snapshot is
+    /// revoked. The caller restarts the upstream monitor.
+    Undecodable,
+    /// Its subscription is no longer the live one.
+    Stale,
 }
 
 /// The monitor seed for a cached snapshot — the ONE place the gateway
@@ -175,6 +195,10 @@ fn monitor_seed(state: &EntryState) -> Option<SourceRead> {
 struct Fanout {
     publish: parking_lot::Mutex<()>,
     state: RwLock<EntryState>,
+    /// Pulsed by each frame that leaves a snapshot where there was none: the
+    /// first event, and the first after a revocation. `await_snapshot` waits
+    /// on it.
+    snapshot_ready: Notify,
     /// The latest raw upstream frame, cleared on a boundary so the old
     /// descriptor's bytes are not replayed. `moncache.cpp` `lastelem`.
     latest_raw: RwLock<Option<crate::pva_gateway::source::RawEvent>>,
@@ -189,24 +213,54 @@ impl Fanout {
         Self {
             publish: parking_lot::Mutex::new(()),
             state: RwLock::new(EntryState::default()),
+            snapshot_ready: Notify::new(),
             latest_raw: RwLock::new(None),
             tx: broadcast::channel(capacity).0,
             tx_raw: broadcast::channel(capacity).0,
         }
     }
 
-    /// Fold one upstream frame into the cache and fan it out on both
-    /// streams. `true` for the entry's first event.
+    /// Make a new upstream subscription the live one, ending the previous.
+    fn open_subscription(&self) -> SubscriptionId {
+        let _held = self.publish.lock();
+        let mut state = self.state.write();
+        state.subscription += 1;
+        SubscriptionId(state.subscription)
+    }
+
+    /// The live subscription of a fan-out that no monitor task drives.
+    #[cfg(test)]
+    fn live_subscription(&self) -> SubscriptionId {
+        SubscriptionId(self.state.read().subscription)
+    }
+
+    /// Fold one frame of subscription `sub` into the cache and fan it out on
+    /// both streams.
     fn publish(
         &self,
+        sub: SubscriptionId,
         pv_name: &str,
         desc: &Arc<FieldDesc>,
         body: bytes::Bytes,
         order: epics_pva_rs::proto::ByteOrder,
-    ) -> bool {
+    ) -> Published {
         use crate::pva_gateway::source::RawEvent;
         let _held = self.publish.lock();
-        let outcome = apply_monitor_event(&self.state, desc, &body, order);
+        if self.state.read().subscription != sub.0 {
+            return Published::Stale;
+        }
+        let Some(outcome) = apply_monitor_event(&self.state, desc, &body, order) else {
+            // pvxs resets the circuit on a MONITOR frame it cannot decode
+            // (clientmon.cpp:601-605) and the reconnect's INIT brings a
+            // complete first update. Folding this subscription's next delta
+            // frame onto no snapshot would rebuild it from type defaults.
+            self.state.write().subscription += 1;
+            self.revoke();
+            return Published::Undecodable;
+        };
+        if outcome.refilled {
+            self.snapshot_ready.notify_waiters();
+        }
         if outcome.type_changed {
             tracing::warn!(
                 pv = %pv_name,
@@ -221,13 +275,12 @@ impl Fanout {
             // streams.
             *self.latest_raw.write() = None;
             broadcast_boundary(self, order);
-            return false;
+            return Published::Folded;
         }
         // A decoded subscriber registers under `publish`, so with none now
         // no one can take this update.
-        if let Some(changed) = outcome.changed
-            && self.tx.receiver_count() > 0
-            && let Some(update) = self.decoded_update(desc, &changed)
+        if self.tx.receiver_count() > 0
+            && let Some(update) = self.decoded_update(desc, &outcome.changed)
         {
             let _ = self.tx.send(update);
         }
@@ -238,7 +291,7 @@ impl Fanout {
         };
         *self.latest_raw.write() = Some(raw_ev.clone());
         let _ = self.tx_raw.send(raw_ev);
-        outcome.was_first
+        Published::Folded
     }
 
     /// The decoded stream's update for the frame just folded in: the merged
@@ -350,19 +403,19 @@ impl<T: Clone> FanoutRx<T> {
     }
 }
 
-/// Result of folding one upstream monitor event into [`EntryState`].
-#[derive(Debug, Default, Clone)]
+/// A frame folded into [`EntryState`].
+#[derive(Debug, Clone)]
 struct MonitorEventOutcome {
-    /// This was the first event — `first_event` waiters should wake.
-    was_first: bool,
+    /// No snapshot was cached before this frame, so it starts one.
+    refilled: bool,
     /// The upstream introspection changed vs. the cached descriptor.
     type_changed: bool,
-    /// The frame's changed bitset when its body decoded and was folded into
-    /// the snapshot; `None` when it could not be decoded.
-    changed: Option<epics_pva_rs::proto::BitSet>,
+    /// The frame's changed bitset.
+    changed: epics_pva_rs::proto::BitSet,
 }
 
-/// Decode one upstream raw monitor frame and fold it into `state`.
+/// Decode one upstream raw monitor frame and fold it into `state`; `None`
+/// when it does not decode completely.
 ///
 /// BUG 2: this runs for EVERY upstream monitor event so a gateway GET
 /// (`UpstreamEntry::snapshot` → `get_value`) always returns the
@@ -371,74 +424,53 @@ struct MonitorEventOutcome {
 ///
 /// `body` is the wire `changed | value | overrun` triplet. Its changed
 /// leaves are decoded straight into the snapshot and the others keep their
-/// value, so the snapshot is never rebuilt per event. A first event, an
-/// introspection change, or the first frame after one that failed to
-/// decode starts a new snapshot from the type's defaults.
+/// value, so the snapshot is never rebuilt per event. A frame with no
+/// snapshot to fold onto, which is an INIT cycle's complete first frame,
+/// or an introspection change starts a new snapshot from the type's
+/// defaults.
 fn apply_monitor_event(
     state: &RwLock<EntryState>,
     desc: &Arc<FieldDesc>,
     body: &[u8],
     order: epics_pva_rs::proto::ByteOrder,
-) -> MonitorEventOutcome {
+) -> Option<MonitorEventOutcome> {
     use epics_pva_rs::pvdata::encode::{
         TypeCache, decode_pv_field_with_bitset_into, default_value_for,
     };
     let mut cur = std::io::Cursor::new(body);
-    let changed = epics_pva_rs::proto::BitSet::decode(&mut cur, order).ok();
+    let changed = epics_pva_rs::proto::BitSet::decode(&mut cur, order);
     let mut s = state.write();
     let s = &mut *s;
-    let (was_first, type_changed) = match &s.introspection {
-        None => (true, false),
-        Some(cached) => (false, !Arc::ptr_eq(cached, desc) && **cached != **desc),
-    };
+    let type_changed = s
+        .introspection
+        .as_ref()
+        .is_some_and(|cached| !Arc::ptr_eq(cached, desc) && **cached != **desc);
     // Every frame takes the snapshot out and only a completely decoded one
     // puts it back, so a torn copy is never left to serve.
     let prior = s.latest.take();
-    let decoded = changed.filter(|changed| {
-        let mut snapshot = match prior {
-            Some(snapshot) if !type_changed => snapshot,
-            _ => default_value_for(desc),
-        };
-        let complete = decode_pv_field_with_bitset_into(
-            &mut snapshot,
-            desc,
-            changed,
-            0,
-            &mut cur,
-            order,
-            &mut TypeCache::new(),
-        )
-        .is_ok();
-        if complete {
-            s.latest = Some(snapshot);
-        }
-        complete
-    });
-
-    let Some(changed) = decoded else {
-        // Decode failure (truncated / malformed / descriptor-inconsistent
-        // frame). The event still ARRIVED: C marks `havedata = true`
-        // unconditionally at the top of MonitorCacheEntry::monitorEvent
-        // (moncache.cpp:132-133), before its copy loop, so the
-        // first-event/`havedata` signal does not depend on a successful
-        // decode. Mirror that — report `was_first` when no prior event has
-        // been seen so `raw_cb` fires `first_event` and `await_first_event`
-        // does not time out and evict a connectable PV as not-found. No
-        // snapshot is served until a frame decodes completely; the raw frame
-        // itself is still cached and fanned out by the caller regardless of
-        // this decode.
-        return MonitorEventOutcome {
-            was_first,
-            type_changed: false,
-            changed: None,
-        };
+    let refilled = prior.is_none();
+    let changed = changed.ok()?;
+    let mut snapshot = match prior {
+        Some(snapshot) if !type_changed => snapshot,
+        _ => default_value_for(desc),
     };
+    decode_pv_field_with_bitset_into(
+        &mut snapshot,
+        desc,
+        &changed,
+        0,
+        &mut cur,
+        order,
+        &mut TypeCache::new(),
+    )
+    .ok()?;
+    s.latest = Some(snapshot);
     s.introspection = Some(desc.clone());
-    MonitorEventOutcome {
-        was_first,
+    Some(MonitorEventOutcome {
+        refilled,
         type_changed,
-        changed: Some(changed),
-    }
+        changed,
+    })
 }
 
 /// Emit a subscription-boundary marker to **both** downstream fanout
@@ -486,8 +518,17 @@ impl Fanout {
     /// while the next reconnect event repopulates `latest_raw`, re-arming the
     /// boundary for the following disconnect. This invariant replaces the
     /// former `disconnected_alarm_sent` flag.
-    fn signal_disconnect_boundary(&self) {
+    ///
+    /// A no-op unless `sub` is the live subscription.
+    fn signal_disconnect_boundary(&self, sub: SubscriptionId) {
         let _held = self.publish.lock();
+        if self.state.read().subscription == sub.0 {
+            self.revoke();
+        }
+    }
+
+    /// Revoke the cached snapshot with a boundary. Called under `publish`.
+    fn revoke(&self) {
         // No cached snapshot ⇒ nothing was delivered downstream this connection
         // cycle (or the boundary already fired and cleared it): nothing to revoke.
         let byte_order = match self.latest_raw.read().as_ref() {
@@ -1079,7 +1120,7 @@ impl ChannelCache {
                 }
                 // Remove the fresh-but-unconnected variant so a
                 // cancellation race (caller's outer timeout / abort
-                // dropping the future before await_first_event returns)
+                // dropping the future before await_snapshot returns)
                 // does not pin an upstream-monitor task. Pruning an emptied
                 // channel is the `remove_variant` owner's job. A later
                 // lookup re-probes from scratch.
@@ -1108,7 +1149,7 @@ impl ChannelCache {
             req_key: &req_key,
             armed: was_fresh,
         };
-        match self.await_first_event(entry, connect_timeout).await {
+        match self.await_snapshot(entry, connect_timeout).await {
             Ok(e) => {
                 guard.disarm();
                 Ok(e)
@@ -1205,7 +1246,7 @@ impl ChannelCache {
 
     /// Spawn an upstream monitor task and return a populated
     /// `UpstreamEntry`. The task writes directly into shared `Arc`s
-    /// (state + first_event signal + broadcast sender) so the entry
+    /// (state + snapshot signal + broadcast sender) so the entry
     /// itself doesn't have to exist before the task is spawned.
     ///
     /// **Auto-restart**: `pvmonitor_typed` returns when the upstream
@@ -1222,12 +1263,10 @@ impl ChannelCache {
         pv_request: Option<PvField>,
     ) -> Arc<UpstreamEntry> {
         let fanout = Arc::new(Fanout::new(BROADCAST_CAPACITY));
-        let first_event = Arc::new(Notify::new());
 
         let pv_name_owned = pv_name.to_string();
         let client = self.client.clone();
         let fanout_for_task = fanout.clone();
-        let first_event_for_task = first_event.clone();
         // The downstream-forwarded pvRequest (if any) is re-cloned per
         // reconnect because each `pvmonitor_raw_frames_handle_with_request`
         // call consumes it; the client re-encodes it per upstream
@@ -1238,15 +1277,18 @@ impl ChannelCache {
             let mut backoff = Duration::from_millis(250);
             let max_backoff = Duration::from_secs(30);
             // Whether the current subscription delivered any upstream event
-            // before it ended. Set by `raw_cb` on the first frame, read +
-            // reset after `handle.wait_terminal()` to decide whether to re-arm the
+            // before it ended. Set by `raw_cb` on each folded frame, read +
+            // reset after the subscription ends to decide whether to re-arm the
             // backoff floor (healthy connection that dropped) or keep the
             // grown backoff (a clean MONITOR FINISH that ended without ever
-            // delivering an event must not tight-loop).
+            // delivering an event, or a frame that never decodes, must not
+            // tight-loop).
             let event_seen = Arc::new(AtomicBool::new(false));
             loop {
+                let sub = fanout_for_task.open_subscription();
+                let restart = Arc::new(Notify::new());
+                let restart_inner = restart.clone();
                 let fanout_inner = fanout_for_task.clone();
-                let first_event_inner = first_event_for_task.clone();
 
                 // final form: TRUE wire-bytes forwarding via
                 // `pvmonitor_raw_frames_handle` — the upstream monitor
@@ -1263,13 +1305,10 @@ impl ChannelCache {
                     move |desc: &Arc<FieldDesc>,
                           body: bytes::Bytes,
                           order: epics_pva_rs::proto::ByteOrder| {
-                        // An upstream frame arrived: this subscription is
-                        // delivering events, so the reconnect loop may re-arm
-                        // its backoff floor when it ends (vs. a clean FINISH
-                        // that returns without ever delivering one).
-                        event_seen_inner.store(true, Ordering::Relaxed);
-                        if fanout_inner.publish(&pv_clone, desc, body, order) {
-                            first_event_inner.notify_waiters();
+                        match fanout_inner.publish(sub, &pv_clone, desc, body, order) {
+                            Published::Folded => event_seen_inner.store(true, Ordering::Relaxed),
+                            Published::Undecodable => restart_inner.notify_one(),
+                            Published::Stale => {}
                         }
                     };
                 // The upstream monitor's CONNECTION-STATE stream — where
@@ -1300,7 +1339,7 @@ impl ChannelCache {
                                 "pva-gateway: upstream monitor left the connected state — \
                                  revoking the cached value with a monitor-unlisten boundary"
                             );
-                            fanout_conn.signal_disconnect_boundary();
+                            fanout_conn.signal_disconnect_boundary(sub);
                         }
                     }
                 };
@@ -1350,7 +1389,7 @@ impl ChannelCache {
                         // reopen instead of observing stale data at NoAlarm.
                         // Idempotent per outage (clears the snapshot), so a
                         // backoff retry storm emits FINISH at most once.
-                        fanout_for_task.signal_disconnect_boundary();
+                        fanout_for_task.signal_disconnect_boundary(sub);
                         // guard removed — cleanup_tick aborts via AbortOnDrop.
                         epics_base_rs::runtime::task::sleep(backoff).await;
                         backoff = std::cmp::min(backoff * 2, max_backoff);
@@ -1360,8 +1399,17 @@ impl ChannelCache {
                 // Why the subscription ENDED — never why it disconnected.
                 // `MonitorTermination` carries no connection state by
                 // construction; the disconnect already reached `conn_cb`
-                // above, whether or not the loop ended.
-                let raw_result = handle.wait_terminal().await;
+                // above, whether or not the loop ended. `None` is a restart
+                // for an undecodable frame: dropping the handle tears the
+                // subscription down.
+                let raw_result = {
+                    let terminal = handle.wait_terminal();
+                    tokio::pin!(terminal);
+                    tokio::select! {
+                        r = &mut terminal => Some(r),
+                        () = restart.notified() => None,
+                    }
+                };
                 // The subscription ended for good, which is also a departure
                 // from the connected state: surface it to downstream PVA
                 // monitors as a subscription boundary (MONITOR FINISH →
@@ -1371,16 +1419,23 @@ impl ChannelCache {
                 // outage. The gateway's own loop re-subscribes; the first real
                 // upstream event after reconnect repopulates the snapshot via
                 // the normal monitor callback path.
-                fanout_for_task.signal_disconnect_boundary();
-                if let epics_pva_rs::client_native::ops_v2::MonitorTermination::Failed(e) =
-                    raw_result
-                {
-                    tracing::warn!(
+                fanout_for_task.signal_disconnect_boundary(sub);
+                match raw_result {
+                    Some(epics_pva_rs::client_native::ops_v2::MonitorTermination::Failed(e)) => {
+                        tracing::warn!(
+                            pv = %pv_name_owned,
+                            error = %e,
+                            backoff_ms = backoff.as_millis() as u64,
+                            "pva-gateway: raw upstream monitor failed, will retry"
+                        );
+                    }
+                    None => tracing::warn!(
                         pv = %pv_name_owned,
-                        error = %e,
                         backoff_ms = backoff.as_millis() as u64,
-                        "pva-gateway: raw upstream monitor failed, will retry"
-                    );
+                        "pva-gateway: upstream monitor frame did not decode, \
+                         restarting the upstream monitor"
+                    ),
+                    Some(_) => {}
                 }
                 // Unconditional re-subscribe delay. The loop top re-issues
                 // the upstream monitor; sleeping on EVERY iteration — clean
@@ -1422,29 +1477,29 @@ impl ChannelCache {
         Arc::new(UpstreamEntry {
             pv_name: pv_name.to_string(),
             fanout,
-            first_event,
             _monitor_task: AbortOnDrop(join.abort_handle()),
             drop_poke: parking_lot::Mutex::new(true),
         })
     }
 
-    /// Wait on `entry.first_event` (with `connect_timeout`) for the
-    /// upstream monitor to deliver its first frame. Returns the entry
-    /// once populated, or `GwError::UpstreamTimeout` on deadline.
+    /// Wait up to `connect_timeout` for `entry` to hold a snapshot: the
+    /// upstream monitor's first frame, or after a revocation the next INIT's
+    /// first frame. Returns the entry once populated, or
+    /// `GwError::UpstreamTimeout` on deadline.
     ///
     /// Race-safe: pins `notified()` before checking the snapshot,
     /// so a value that lands between the snapshot check and the
     /// await is still observed. (`tokio::sync::Notify` only delivers
     /// to waiters created before `notify_waiters`.)
-    async fn await_first_event(
+    async fn await_snapshot(
         &self,
         entry: Arc<UpstreamEntry>,
         connect_timeout: Duration,
     ) -> GwResult<Arc<UpstreamEntry>> {
-        // Hold the Notify Arc separately so we can `notified()` it
+        // Hold the fan-out Arc separately so we can `notified()` it
         // without borrowing `entry` (which we'd return below).
-        let notify = entry.first_event.clone();
-        let notified = notify.notified();
+        let fanout = entry.fanout.clone();
+        let notified = fanout.snapshot_ready.notified();
         // Pin so subsequent notify_waiters() wakes us.
         tokio::pin!(notified);
         if entry.snapshot().is_some() {
@@ -1677,15 +1732,14 @@ impl ChannelCache {
         let entry = Arc::new(UpstreamEntry {
             pv_name: pv_name.to_string(),
             fanout: Arc::new(Fanout::new(4)),
-            first_event: Arc::new(Notify::new()),
             _monitor_task: AbortOnDrop(task.abort_handle()),
             drop_poke: parking_lot::Mutex::new(false),
         });
-        // Pre-mark the parked variant connected: store a `first_event`
+        // Pre-mark the parked variant connected: store a `snapshot_ready`
         // permit so a `lookup_with_request` resolves it immediately
-        // (`await_first_event` consumes the permit) without a live upstream
+        // (`await_snapshot` consumes the permit) without a live upstream
         // IOC ever firing the signal.
-        entry.first_event.notify_one();
+        entry.fanout.snapshot_ready.notify_one();
         self.entries
             .lock()
             .await
@@ -1737,7 +1791,8 @@ impl ChannelCache {
             .get(pv_name)
             .and_then(|ch| ch.monitors.get(&Vec::new()).cloned())
             .expect("default test monitor variant must exist");
-        entry.fanout.publish(pv_name, desc, body, order);
+        let sub = entry.fanout.live_subscription();
+        entry.fanout.publish(sub, pv_name, desc, body, order);
     }
 
     /// Test-only: publish one decoded value on `pv_name`'s default variant the
@@ -1870,6 +1925,7 @@ mod tests {
         let desc = FieldDesc::Scalar(ScalarType::Double);
         let desc = Arc::new(desc);
         let fanout = Arc::new(Fanout::new(N + 1));
+        let sub = fanout.open_subscription();
         let publisher = {
             let fanout = fanout.clone();
             let desc = desc.clone();
@@ -1877,7 +1933,7 @@ mod tests {
                 for i in 1..=N {
                     let v = PvField::Scalar(ScalarValue::Double(i as f64));
                     let body = bytes::Bytes::from(encode_body(&desc, &v, &[0]));
-                    fanout.publish("X", &desc, body, ByteOrder::Little);
+                    fanout.publish(sub, "X", &desc, body, ByteOrder::Little);
                 }
             })
         };
@@ -1919,8 +1975,8 @@ mod tests {
 
         // First event: value = 1.0.
         let body1 = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(1.0)), &[0]);
-        let o1 = apply_monitor_event(&state, &desc, &body1, ByteOrder::Little);
-        assert!(o1.was_first && o1.changed.is_some() && !o1.type_changed);
+        let o1 = apply_monitor_event(&state, &desc, &body1, ByteOrder::Little).expect("decodes");
+        assert!(o1.refilled && !o1.type_changed);
         assert_eq!(
             latest_value(&state),
             Some(PvField::Scalar(ScalarValue::Double(1.0)))
@@ -1946,60 +2002,24 @@ mod tests {
         );
     }
 
-    /// BRPVAGW-4 regression: a monitor event whose body fails to decode
-    /// still counts as "first event arrived". C marks `havedata = true`
-    /// unconditionally at the top of `MonitorCacheEntry::monitorEvent`
-    /// (moncache.cpp:132-133), before any value copy, so the
-    /// first-event/`havedata` signal does not depend on a successful decode.
-    /// Pre-fix the decode-failure path returned `MonitorEventOutcome::
-    /// default()` (was_first=false), so a malformed FIRST frame never fired
-    /// `first_event` and `await_first_event` timed out and evicted a
-    /// connectable PV as not-found.
-    #[test]
-    fn brpvagw4_decode_failure_first_event_still_signals_arrival() {
-        let desc = FieldDesc::Scalar(ScalarType::Double);
-        let desc = Arc::new(desc);
-        let state = RwLock::new(EntryState::default());
-
-        // An empty body fails `BitSet::decode` (size byte short-reads) →
-        // the decode-failure path.
-        let outcome = apply_monitor_event(&state, &desc, &[], ByteOrder::Little);
-        assert!(
-            outcome.was_first,
-            "a decode failure on the FIRST event must still report was_first \
-             (C havedata=true) so first_event fires and the entry is not evicted"
-        );
-        assert!(
-            outcome.changed.is_none(),
-            "nothing decoded to fan out on failure"
-        );
-        assert!(!outcome.type_changed, "decode failure is not a type change");
-        assert!(
-            state.read().latest.is_none(),
-            "decode failure must not fabricate a snapshot value"
-        );
-
-        // The failure path does NOT set introspection, so the first
-        // DECODABLE event is still treated as the first and establishes the
-        // real snapshot.
-        let body = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(7.0)), &[0]);
-        let o2 = apply_monitor_event(&state, &desc, &body, ByteOrder::Little);
-        assert!(
-            o2.was_first,
-            "the first successfully-decoded event after a failed one is still first"
-        );
-        assert_eq!(
-            latest_value(&state),
-            Some(PvField::Scalar(ScalarValue::Double(7.0)))
-        );
+    async fn still_pending<F: std::future::Future + Unpin>(fut: &mut F) -> bool {
+        tokio::select! {
+            biased;
+            _ = fut => false,
+            () = std::future::ready(()) => true,
+        }
     }
 
-    /// A frame that fails to decode part-way through a structure leaves no
-    /// snapshot for a late subscriber, as a failed first frame does, until
-    /// a frame decodes completely.
-    #[test]
-    fn a_frame_failing_mid_structure_leaves_no_snapshot_to_serve() {
-        let desc = FieldDesc::Structure {
+    /// pvxs resets the circuit on a MONITOR frame it cannot decode and gets
+    /// a complete first update on the reconnect. A frame failing part-way
+    /// ends its subscription, so the delta frame after it is not folded onto
+    /// type defaults, and a subscriber waiting for a snapshot gets the next
+    /// subscription's first frame.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_undecodable_frame_serves_nothing_until_a_complete_first_frame() {
+        use fact_budget::FACT_BUDGET;
+        let desc = Arc::new(FieldDesc::Structure {
             struct_id: String::new(),
             fields: vec![
                 ("a".to_string(), FieldDesc::Scalar(ScalarType::Int)),
@@ -2007,8 +2027,7 @@ mod tests {
                 ("c".to_string(), FieldDesc::Scalar(ScalarType::Int)),
             ]
             .into(),
-        };
-        let desc = Arc::new(desc);
+        });
         let value = |a: i32, b: &str, c: i32| {
             let mut s = epics_pva_rs::pvdata::PvStructure::new("");
             s.fields
@@ -2021,25 +2040,67 @@ mod tests {
                 .push(("c".to_string(), PvField::Scalar(ScalarValue::Int(c))));
             PvField::Structure(s)
         };
-        let fanout = Fanout::new(8);
-        let publish = |body: Vec<u8>| fanout.publish("X", &desc, body.into(), ByteOrder::Little);
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        let entry = parked_entry(8);
+        let publish = |sub, body: Vec<u8>| {
+            entry
+                .fanout
+                .publish(sub, "X", &desc, body.into(), ByteOrder::Little)
+        };
         let seeds = || {
-            let (seed, _, _) = fanout.subscribe();
-            let (raw_seed, _, _, _) = fanout.subscribe_raw();
+            let (seed, _, _) = entry.fanout.subscribe();
+            let (raw_seed, _, _, _) = entry.fanout.subscribe_raw();
             (seed.map(|s| s.value), raw_seed.map(|s| s.value))
         };
-
-        publish(encode_body(&desc, &value(1, "x", 3), &[1, 2, 3]));
-        assert_eq!(seeds(), (Some(value(1, "x", 3)), Some(value(1, "x", 3))));
+        let sub = entry.fanout.open_subscription();
+        let whole = encode_body(&desc, &value(1, "x", 3), &[0]);
+        assert_eq!(publish(sub, whole), Published::Folded);
+        let (_, mut before) = entry.subscribe();
 
         // `a` decodes, then the body ends inside `b`'s characters.
         let mut torn = encode_body(&desc, &value(9, "a long message", 8), &[1, 2, 3]);
         torn.truncate(torn.len() - 4 - 3);
-        publish(torn);
+        assert_eq!(publish(sub, torn), Published::Undecodable);
         assert_eq!(seeds(), (None, None), "no torn snapshot is served");
+        assert!(
+            matches!(before.next().await, Delivery::Event(u) if u.type_changed),
+            "a subscriber that had the snapshot gets the boundary"
+        );
 
-        publish(encode_body(&desc, &value(5, "y", 6), &[1, 2, 3]));
+        let (_, mut after) = entry.subscribe();
+        let mut waiter = std::pin::pin!(cache.await_snapshot(entry.clone(), FACT_BUDGET));
+        assert!(still_pending(&mut waiter).await, "no snapshot to wake on");
+
+        let delta = encode_body(&desc, &value(5, "y", 7), &[1]);
+        assert_eq!(publish(sub, delta), Published::Stale);
+        assert_eq!(
+            seeds(),
+            (None, None),
+            "the delta is not folded onto defaults"
+        );
+        assert!(still_pending(&mut waiter).await, "still no snapshot");
+
+        let next = entry.fanout.open_subscription();
+        let first = encode_body(&desc, &value(5, "y", 6), &[0]);
+        assert_eq!(publish(next, first), Published::Folded);
+        let woken = tokio::time::timeout(FACT_BUDGET, waiter)
+            .await
+            .expect("the waiter wakes on the complete first frame")
+            .expect("a snapshot");
+        assert_eq!(woken.snapshot().map(|s| s.value), Some(value(5, "y", 6)));
         assert_eq!(seeds(), (Some(value(5, "y", 6)), Some(value(5, "y", 6))));
+        let Delivery::Event(u) = after.next().await else {
+            panic!("an update follows");
+        };
+        assert_eq!(
+            u.value.into_owned(),
+            value(5, "y", 6),
+            "the first update is the complete frame"
+        );
     }
 
     /// BUG 2 / BUG 3 regression: a delta monitor event (only some
@@ -2112,10 +2173,11 @@ mod tests {
             PvField::Structure(s)
         };
         let fanout = Fanout::new(8);
+        let sub = fanout.open_subscription();
         let (_, mut rx, _) = fanout.subscribe();
         let mut publish = |value: PvField, bits: &[usize]| {
             let body = encode_body(&desc, &value, bits);
-            fanout.publish("X", &desc, body.into(), ByteOrder::Little);
+            fanout.publish(sub, "X", &desc, body.into(), ByteOrder::Little);
             rx.try_recv()
                 .expect("a decoded subscriber gets every event")
         };
@@ -2220,9 +2282,10 @@ mod tests {
         };
 
         let fanout = Fanout::new(8);
+        let sub = fanout.open_subscription();
         let publish = |desc: &Arc<FieldDesc>, value: PvField, bits: &[usize]| {
             let body = encode_body(desc, &value, bits);
-            fanout.publish("X", desc, body.into(), ByteOrder::Little);
+            fanout.publish(sub, "X", desc, body.into(), ByteOrder::Little);
         };
         let assert_seeds = |want: PvField, why: &str| {
             let (seed, _, _) = fanout.subscribe();
@@ -2258,13 +2321,13 @@ mod tests {
             "a frame with no decoded subscriber",
         );
 
-        fanout.signal_disconnect_boundary();
+        fanout.signal_disconnect_boundary(sub);
         let cycle = Arc::new(desc_a);
         publish(&cycle, a(3.0, 1, "re", "t3"), &[0]);
         publish(&cycle, a(4.0, 0, "", ""), &[1]);
         assert_seeds(a(4.0, 1, "re", "t3"), "a reconnect of the same type");
 
-        fanout.signal_disconnect_boundary();
+        fanout.signal_disconnect_boundary(sub);
         let cycle = Arc::new(desc_b);
         publish(&cycle, b(7, "mm"), &[0]);
         assert_seeds(b(7, "mm"), "a type change replaces the merged state");
@@ -2408,17 +2471,17 @@ mod tests {
         let desc1 = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         let state = RwLock::new(EntryState::default());
         let body1 = encode_body(&desc1, &PvField::Scalar(ScalarValue::Double(1.0)), &[0]);
-        let o1 = apply_monitor_event(&state, &desc1, &body1, ByteOrder::Little);
+        let o1 = apply_monitor_event(&state, &desc1, &body1, ByteOrder::Little).expect("decodes");
         assert!(
-            o1.was_first && !o1.type_changed,
+            o1.refilled && !o1.type_changed,
             "first event must NOT report type_changed (no prior descriptor to compare)"
         );
 
         // Same descriptor, new value — type_changed must stay false.
         let body2 = encode_body(&desc1, &PvField::Scalar(ScalarValue::Double(2.0)), &[0]);
-        let o2 = apply_monitor_event(&state, &desc1, &body2, ByteOrder::Little);
+        let o2 = apply_monitor_event(&state, &desc1, &body2, ByteOrder::Little).expect("decodes");
         assert!(
-            !o2.was_first && !o2.type_changed,
+            !o2.refilled && !o2.type_changed,
             "same-descriptor event must NOT flag type_changed"
         );
 
@@ -2429,14 +2492,11 @@ mod tests {
         // descriptor and emits the marker event instead.
         let desc2 = Arc::new(FieldDesc::Scalar(ScalarType::Int));
         let body3 = encode_body(&desc2, &PvField::Scalar(ScalarValue::Int(42)), &[0]);
-        let o3 = apply_monitor_event(&state, &desc2, &body3, ByteOrder::Little);
+        let o3 = apply_monitor_event(&state, &desc2, &body3, ByteOrder::Little)
+            .expect("the new-descriptor body still decodes cleanly");
         assert!(
             o3.type_changed,
             "introspection change must be flagged for the marker path"
-        );
-        assert!(
-            o3.changed.is_some(),
-            "the new-descriptor body still decodes cleanly"
         );
     }
 
@@ -2445,7 +2505,6 @@ mod tests {
         Arc::new(UpstreamEntry {
             pv_name: "X".into(),
             fanout: Arc::new(Fanout::new(capacity)),
-            first_event: Arc::new(Notify::new()),
             _monitor_task: AbortOnDrop(task.abort_handle()),
             drop_poke: parking_lot::Mutex::new(false),
         })
@@ -2454,7 +2513,10 @@ mod tests {
     fn publish_double(entry: &UpstreamEntry, cycle: &Arc<FieldDesc>, v: f64) {
         let value = PvField::Scalar(ScalarValue::Double(v));
         let body = bytes::Bytes::from(encode_body(cycle, &value, &[0]));
-        entry.fanout.publish("X", cycle, body, ByteOrder::Little);
+        let sub = entry.fanout.live_subscription();
+        entry
+            .fanout
+            .publish(sub, "X", cycle, body, ByteOrder::Little);
     }
 
     fn update_double(u: &MonitorUpdate) -> f64 {
@@ -2495,7 +2557,9 @@ mod tests {
         let cycle = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         publish_double(&entry, &cycle, 0.0);
         let (_, mut rx) = entry.subscribe();
-        entry.fanout.signal_disconnect_boundary();
+        entry
+            .fanout
+            .signal_disconnect_boundary(entry.fanout.live_subscription());
         for i in 1..=10 {
             publish_double(&entry, &cycle, f64::from(i));
         }
@@ -2512,7 +2576,6 @@ mod tests {
         let entry = Arc::new(UpstreamEntry {
             pv_name: "X".into(),
             fanout: Arc::new(Fanout::new(4)),
-            first_event: Arc::new(Notify::new()),
             _monitor_task: AbortOnDrop(task.abort_handle()),
             drop_poke: parking_lot::Mutex::new(false),
         });
@@ -2533,7 +2596,6 @@ mod tests {
             UpstreamEntry {
                 pv_name: "X".into(),
                 fanout: Arc::new(Fanout::new(4)),
-                first_event: Arc::new(Notify::new()),
                 _monitor_task: AbortOnDrop(task.abort_handle()),
                 drop_poke: parking_lot::Mutex::new(drop_poke),
             }
@@ -2583,7 +2645,7 @@ mod tests {
         let mut rx = fanout.tx.subscribe();
         let mut rx_raw = fanout.tx_raw.subscribe();
 
-        fanout.signal_disconnect_boundary();
+        fanout.signal_disconnect_boundary(fanout.live_subscription());
 
         let ev = rx_raw.try_recv().expect("raw boundary event emitted");
         assert!(ev.type_changed, "must be a subscription-boundary marker");
@@ -2615,7 +2677,7 @@ mod tests {
         let mut rx_raw = fanout.tx_raw.subscribe();
 
         // No cached snapshot ⇒ nothing to revoke ⇒ no emission on either stream.
-        fanout.signal_disconnect_boundary();
+        fanout.signal_disconnect_boundary(fanout.live_subscription());
         assert!(
             rx_raw.try_recv().is_err(),
             "no raw boundary without a prior snapshot"
@@ -2631,7 +2693,7 @@ mod tests {
             byte_order: ByteOrder::Little,
             type_changed: false,
         });
-        fanout.signal_disconnect_boundary();
+        fanout.signal_disconnect_boundary(fanout.live_subscription());
         assert!(
             rx_raw.try_recv().is_ok(),
             "first disconnect emits a raw boundary"
@@ -2642,7 +2704,7 @@ mod tests {
         );
 
         // Second call within one outage: snapshot already cleared, no-op on both.
-        fanout.signal_disconnect_boundary();
+        fanout.signal_disconnect_boundary(fanout.live_subscription());
         assert!(
             rx_raw.try_recv().is_err(),
             "second call within one outage must not re-emit raw"

@@ -1,5 +1,4 @@
 use std::sync::mpsc;
-use std::time::Duration;
 
 use parking_lot::Mutex;
 
@@ -37,7 +36,7 @@ pub(crate) fn returns_while_busy<W>(writer: &Mutex<W>, write: impl FnOnce() + Se
             write();
             tx.send(()).unwrap();
         });
-        let returned = rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        let returned = rx.recv_timeout(fact_budget::FACT_BUDGET).is_ok();
         drop(busy);
         returned
     })
@@ -63,7 +62,7 @@ pub(crate) fn with_attributes_file<P: ad_core_rs::plugin::runtime::NDPluginProce
         asyn_rs::user::AsynUser::new(handle.ndarray_params.attributes_file),
     )
     .unwrap();
-    assert!(handle.wait_params_applied(Duration::from_secs(10)));
+    assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
     (handle, rx, jh)
 }
 
@@ -112,7 +111,7 @@ pub(crate) fn auto_save_to(
         .unwrap();
     }
     port.write_int32_blocking(params.auto_save, 0, 1).unwrap();
-    assert!(handle.wait_params_applied(Duration::from_secs(10)));
+    assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
 }
 
 /// Wait until a file plugin has taken `n` frames and finished writing them.
@@ -121,7 +120,7 @@ pub(crate) fn auto_save_to(
 /// ended.
 pub(crate) fn wait_saved(handle: &ad_core_rs::plugin::runtime::PluginRuntimeHandle, n: i32) {
     let port = handle.port_runtime().port_handle();
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while port
         .read_int32_blocking(handle.ndarray_params.array_counter, 0)
         .unwrap()
@@ -130,7 +129,7 @@ pub(crate) fn wait_saved(handle: &ad_core_rs::plugin::runtime::PluginRuntimeHand
         assert!(std::time::Instant::now() < deadline, "frame {n} not saved");
         std::thread::yield_now();
     }
-    assert!(handle.wait_params_applied(Duration::from_secs(10)));
+    assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
 }
 
 /// A running `processor` with callbacks on: the handle, what its address-0
@@ -261,7 +260,7 @@ fn start<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
     let port = handle.port_runtime().port_handle();
     port.write_int32_blocking(handle.plugin_params.enable_callbacks, 0, 1)
         .unwrap();
-    assert!(handle.wait_params_applied(Duration::from_secs(10)));
+    assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
     (handle, rx, jh)
 }
 
@@ -288,7 +287,7 @@ pub(crate) fn begin_params<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
     publish(&handle, input);
     // One batch carries ArrayCounter and the rest.
     let p = &handle.ndarray_params;
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while port.read_int32_blocking(p.array_counter, 0).ok() != Some(1) {
         assert!(std::time::Instant::now() < deadline, "frame not posted");
         std::thread::yield_now();
@@ -325,7 +324,7 @@ pub(crate) fn array_sizes<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
     let mut sizes = Vec::new();
     for (n, input) in (1..).zip(inputs) {
         publish(&handle, input);
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while port.read_int32_blocking(p.array_counter, 0).ok() != Some(n) {
             assert!(std::time::Instant::now() < deadline, "frame {n} not posted");
             std::thread::yield_now();
@@ -389,7 +388,7 @@ pub(crate) fn gated<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
         .port_handle()
         .write_int32_blocking(down.plugin_params.blocking_callbacks, 0, 1)
         .unwrap();
-    assert!(down.wait_params_applied(Duration::from_secs(10)));
+    assert!(down.wait_params_applied(fact_budget::FACT_BUDGET));
     let xml = r#"<Attributes>
         <Attribute name="Counter" type="PARAM" source="ARRAY_COUNTER" datatype="INT"/>
     </Attributes>"#;
@@ -412,7 +411,7 @@ pub(crate) fn gated<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
 }
 
 /// Write WriteFile 1 on its own thread and run `while_running`; true if the
-/// write returned in 10 s.
+/// write returned within the fact budget.
 pub(crate) fn write_file_returns(
     handle: &ad_core_rs::plugin::runtime::PluginRuntimeHandle,
     while_running: impl FnOnce(),
@@ -425,7 +424,7 @@ pub(crate) fn write_file_returns(
         let _ = done.send(());
     });
     while_running();
-    returned.recv_timeout(Duration::from_secs(10)).is_ok()
+    returned.recv_timeout(fact_budget::FACT_BUDGET).is_ok()
 }
 
 /// A four-byte UInt8 frame with `id` as its uniqueId.

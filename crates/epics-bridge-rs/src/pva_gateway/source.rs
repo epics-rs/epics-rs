@@ -1429,7 +1429,7 @@ impl ChannelSource for GatewayChannelSource {
     /// One upstream PUT op per downstream PUT op, under the downstream
     /// peer's identity like `put_value_checked`, whose type the downstream
     /// op takes; every put on it is gated by the gateway ACF in
-    /// [`GatewayPutSink::put`].
+    /// `GatewayPutSink::put`.
     async fn open_put(
         &self,
         checked: AccessChecked,

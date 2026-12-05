@@ -227,8 +227,7 @@ async fn next(rx: &mut mpsc::UnboundedReceiver<Event>) -> Event {
         .expect("source gone")
 }
 
-/// A pvRequest carrying a value (the server keeps an all-empty one as
-/// `None`): `record._options.process = "true"`.
+/// A pvRequest with an option: `record._options.process = "true"`.
 fn request() -> PvField {
     let mut options = PvStructure::new("");
     options.fields.push((
@@ -316,7 +315,7 @@ async fn the_sinks_type_is_the_ops_type() {
 async fn a_destroyed_channel_drops_its_ops_sink() {
     let (_server, client, mut rx) = sink_server(false);
     let mut session = client.pvput_open(NAME, None).await.unwrap();
-    assert!(matches!(next(&mut rx).await, Event::Opened(None)));
+    assert!(matches!(next(&mut rx).await, Event::Opened(Some(_))));
     session.put(&value(1.0, 0), &bits(&[1])).await.unwrap();
     assert!(matches!(next(&mut rx).await, Event::Put(..)));
     client
@@ -335,7 +334,7 @@ async fn a_refused_open_answers_the_init() {
         matches!(&got, Err(PvaError::RemoteError(s)) if s.message() == Some("no PUT here")),
         "{got:?}"
     );
-    assert!(matches!(next(&mut rx).await, Event::Opened(None)));
+    assert!(matches!(next(&mut rx).await, Event::Opened(Some(_))));
 }
 
 /// A source that opens no sink takes each PUT of a held-open op through

@@ -6000,40 +6000,20 @@ pub(super) async fn handle_connection_io(
 ///
 /// pvxs `from_wire_type_value` (`dataencode.cpp:747-752`): once the
 /// descriptor yields a non-null `Value`, it ALWAYS runs `from_wire_full`
-/// to read the value body; a wire fault there leaves the buffer bad and
+/// to read the value body, and the decoded `Value` is the request, however
+/// few bytes its body took; a wire fault there leaves the buffer bad and
 /// the caller `bev.reset()`s the connection (`serverget.cpp:371-375`,
-/// `servermon.cpp:489-501`). A descriptor whose sub-structures are all
-/// empty — the default `field(...)` selector — needs zero value bytes and
-/// `from_wire_full` stays good, so an exhausted buffer is legal only when
-/// the descriptor requires no bytes. There is no "absent value body"
-/// concept: a present non-null descriptor that ends before its required
-/// value bytes is the same `!M.good()` fault as a truncated one.
-///
-/// So decode unconditionally (no cursor short-circuit): a descriptor with
-/// scalar/array leaves whose values were truncated or omitted faults here
-/// instead of silently dropping the create-time `record._options`
-/// (`pipeline` / `_filter` / `process` / `block` / `atomic`) and
-/// registering an OK op. The previous cursor-exhausted short-circuit to
-/// `Ok(None)` swallowed exactly that descriptor-only case.
-///
-/// The `Option` contract the create-time-option consumers rely on is
-/// preserved: a content-less value body (zero bytes consumed because the
-/// frame is exhausted) stays `None`; a value that actually carried bytes
-/// becomes `Some`. `exhausted && Ok` implies `from_wire_full` consumed
-/// nothing (only all-empty structures decode from an empty buffer), so the
-/// `None` here is byte-identical to the prior contract on every path that
-/// previously succeeded — only the malformed descriptor-only path flips
-/// from `Ok(None)` to a connection-fatal `Err`.
+/// `servermon.cpp:489-501`). A request made only of empty structures, such
+/// as `field(value)`, takes zero value bytes and still selects: its
+/// meaning is in the descriptor.
 fn decode_init_pv_request_value(
     cur: &mut std::io::Cursor<&[u8]>,
     req_desc: &FieldDesc,
     order: ByteOrder,
     decode_cache: &mut TypeCache,
-) -> Result<Option<PvField>, String> {
-    let exhausted = cur.position() as usize >= cur.get_ref().len();
-    let value = decode_pv_field_cached(req_desc, cur, order, decode_cache)
-        .map_err(|e| format!("invalid pvRequest value: {e}"))?;
-    Ok(if exhausted { None } else { Some(value) })
+) -> Result<PvField, String> {
+    decode_pv_field_cached(req_desc, cur, order, decode_cache)
+        .map_err(|e| format!("invalid pvRequest value: {e}"))
 }
 
 /// Decode an INIT pvRequest (`type + full value`) — the single owner of the
@@ -6076,7 +6056,7 @@ fn decode_init_pv_request(
         return Ok((None, None));
     };
     let req_value = decode_init_pv_request_value(cur, &req_desc, order, decode_cache)?;
-    Ok((Some(req_desc), req_value))
+    Ok((Some(req_desc), Some(req_value)))
 }
 
 /// Decode an RPC EXEC argument body (`type + full value`), keeping the
@@ -7450,19 +7430,16 @@ async fn handle_op(
 
         // Stash the INIT pvRequest so the data-phase
         // dispatch can forward it through `ChannelContext.pv_request`.
-        // PUT needs `record._options.process|block`; MONITOR needs
-        // `record._options.DBE` (and other per-op stream tuning that
-        // wasn't already consumed for mask/pipeline/filter parsing).
-        // RPC needs the create-time pvRequest preserved separately from
-        // the EXEC argument (pvxs serverget.cpp:388-391 stores the INIT
-        // pvRequest and hands it to the operation controller) so a source
-        // — and a gateway forwarding `createChannelRPC(..., pvRequest)` —
-        // can inspect it. GET doesn't read per-op options from this value
-        // beyond what was already extracted, so we don't pay the clone.
-        let stashed_pv_request = match kind {
-            OpKind::Put | OpKind::Monitor | OpKind::Rpc => req_value.clone(),
-            _ => None,
-        };
+        // GET needs `record._options.atomic` and the field selection a
+        // gateway forwards upstream; PUT needs `record._options.process|
+        // block`; MONITOR needs `record._options.DBE` (and other per-op
+        // stream tuning that wasn't already consumed for mask/pipeline/
+        // filter parsing). RPC needs the create-time pvRequest preserved
+        // separately from the EXEC argument (pvxs serverget.cpp:388-391
+        // stores the INIT pvRequest and hands it to the operation
+        // controller) so a source — and a gateway forwarding
+        // `createChannelRPC(..., pvRequest)` — can inspect it.
+        let stashed_pv_request = req_value.clone();
 
         // capture the event-affecting MONITOR pvRequest
         // options so the START path can hand them to the source's
@@ -11178,13 +11155,12 @@ mod tests {
             );
         }
 
-        /// The default `field(...)` selector: a descriptor whose
-        /// sub-structures are all empty consumes zero value bytes and
-        /// `from_wire_full` stays good. With the buffer exhausted this
-        /// carries no create-time options, so it stays `None` — the
-        /// content-less contract the option consumers rely on.
+        /// The `field(...)` selector: a descriptor whose sub-structures
+        /// are all empty consumes zero value bytes and `from_wire_full`
+        /// stays good. It is still the request: its selection lives in the
+        /// descriptor.
         #[test]
-        fn absent_body_for_empty_struct_descriptor_is_none() {
+        fn absent_body_for_empty_struct_descriptor_is_the_request() {
             // `structure { structure field { structure value {} } }` —
             // the shape `pv_request::build(&["value"])` emits.
             let desc = FieldDesc::Structure {
@@ -11207,15 +11183,14 @@ mod tests {
             };
             let buf: &[u8] = &[];
             let mut cur = std::io::Cursor::new(buf);
-            assert!(matches!(
-                decode_init_pv_request_value(
-                    &mut cur,
-                    &desc,
-                    ByteOrder::Little,
-                    &mut TypeCache::new()
-                ),
-                Ok(None)
-            ));
+            let got = decode_init_pv_request_value(
+                &mut cur,
+                &desc,
+                ByteOrder::Little,
+                &mut TypeCache::new(),
+            )
+            .expect("an all-empty request decodes from no bytes");
+            assert_eq!(got.descriptor(), desc);
         }
 
         /// Present, well-formed value body: decoded to `Some`.
@@ -11231,7 +11206,7 @@ mod tests {
                     ByteOrder::Little,
                     &mut TypeCache::new()
                 ),
-                Ok(Some(PvField::Scalar(ScalarValue::Int(42)))),
+                Ok(PvField::Scalar(ScalarValue::Int(42))),
             );
         }
 

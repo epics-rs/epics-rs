@@ -1553,6 +1553,12 @@ impl ChannelSource for GatewayChannelSource {
     /// (`p2pApp/channel.cpp:109-115`), which is what the upstream marks
     /// carried here reproduce. A root-bit reply (upstream said "whole
     /// structure") arrives as `None` and stays `None`.
+    ///
+    /// The upstream GET carries the default request, as p4p's cached GET
+    /// does (`pvxs_gw.cpp` `onGetCached`): the op has the channel's whole
+    /// type and the server applies the downstream selection to it. A
+    /// pvDatabase upstream answers a forwarded `field(...)` with a narrower
+    /// structure than that type.
     async fn read_checked(
         &self,
         checked: AccessChecked,
@@ -1562,16 +1568,12 @@ impl ChannelSource for GatewayChannelSource {
         if !checked.allows_read() {
             return None;
         }
-        let client = self.cache.client();
-        let read = match ctx.pv_request.as_ref() {
-            Some(req) => {
-                client
-                    .pvget_pv_field_with_request_value_marked(&name, req)
-                    .await
-            }
-            None => client.pvget_marked(&name).await,
-        };
-        read.ok().map(upstream_read)
+        self.cache
+            .client()
+            .pvget_marked(&name)
+            .await
+            .ok()
+            .map(upstream_read)
     }
 
     async fn get_value_checked(
@@ -1587,24 +1589,8 @@ impl ChannelSource for GatewayChannelSource {
         // freshness. pva2pva `p2pApp/channel.cpp:109-115` forwards createChannelGet
         // rather than replaying the monitor cache; the snapshot path
         // returned stale cache state and never ran the upstream GET-side
-        // handler.
-        //
-        // Carry the downstream's preserved pvRequest upstream when one was
-        // sent, so a `field(...)` projection or `record._options` set on the
-        // downstream GET reaches the upstream IOC verbatim — exactly what
-        // `GWChannel::createChannelGet` does, forwarding the requester's
-        // pvRequest to the upstream `createChannelGet`
-        // (epics-base/modules/pva2pva/p2pApp/channel.cpp:109-115). Falls back
-        // to the default request when the downstream sent none.
-        let client = self.cache.client();
-        match ctx.pv_request.as_ref() {
-            Some(req) => client
-                .pvget_pv_field_with_request_value(&name, req)
-                .await
-                .map(|(_desc, value)| value)
-                .ok(),
-            None => client.pvget(&name).await.ok(),
-        }
+        // handler. The request is the default one: see `read_checked`.
+        self.cache.client().pvget(&name).await.ok()
     }
 
     async fn subscribe_checked(
@@ -2230,6 +2216,164 @@ ASG(LOCKED) {
         let mut src = GatewayChannelSource::new(cache);
         src.connect_timeout = fact_budget::FACT_BUDGET;
         src
+    }
+
+    /// An upstream that types a GET as pvDatabase's PVCopy does: a request
+    /// naming fields gets a structure of only those fields, the default
+    /// request the whole record, which is also what GET_FIELD gives.
+    #[cfg(tokio_backend)]
+    async fn pvdatabase_upstream() -> SocketAddr {
+        use epics_pva_rs::proto::{
+            ByteOrder, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,
+            encode_string_into,
+        };
+        use epics_pva_rs::pvdata::ScalarType;
+        use epics_pva_rs::pvdata::encode::{decode_type_desc, encode_type_desc};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const LE: ByteOrder = ByteOrder::Little;
+        fn frame(cmd: Command, payload: Vec<u8>) -> Vec<u8> {
+            let mut out = Vec::new();
+            PvaHeader::application(true, LE, cmd.code(), payload.len() as u32).write_into(&mut out);
+            out.extend_from_slice(&payload);
+            out
+        }
+        fn u32_at(p: &[u8], at: usize) -> u32 {
+            u32::from_le_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]])
+        }
+        fn names_fields(request: &[u8]) -> bool {
+            let Ok(FieldDesc::Structure { fields, .. }) =
+                decode_type_desc(&mut std::io::Cursor::new(request), LE)
+            else {
+                return false;
+            };
+            fields.iter().any(|(name, desc)| {
+                name == "field"
+                    && matches!(desc, FieldDesc::Structure { fields, .. } if !fields.is_empty())
+            })
+        }
+        let record = FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![
+                ("value".into(), FieldDesc::Scalar(ScalarType::Double)),
+                ("count".into(), FieldDesc::Scalar(ScalarType::Int)),
+            ]
+            .into(),
+        };
+        let copy = FieldDesc::Structure {
+            struct_id: "structure".into(),
+            fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (record, copy) = (record.clone(), copy.clone());
+                tokio::spawn(async move {
+                    let mut hello = Vec::new();
+                    PvaHeader::control(true, LE, ControlCommand::SetByteOrder.code(), 0)
+                        .write_into(&mut hello);
+                    let mut p = Vec::new();
+                    p.put_u32(0x10000, LE);
+                    p.put_u16(32_767, LE);
+                    encode_size_into(1, LE, &mut p);
+                    encode_string_into("anonymous", LE, &mut p);
+                    hello.extend_from_slice(&frame(Command::ConnectionValidation, p));
+                    if sock.write_all(&hello).await.is_err() {
+                        return;
+                    }
+                    let mut copied = HashMap::new();
+                    let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                    while let Ok(got @ 1..) = sock.read(&mut chunk).await {
+                        buf.extend_from_slice(&chunk[..got]);
+                        while buf.len() >= 8 && buf.len() >= 8 + u32_at(&buf, 4) as usize {
+                            let len = u32_at(&buf, 4) as usize;
+                            let (cmd, payload) = (buf[3], buf[8..8 + len].to_vec());
+                            buf.drain(..8 + len);
+                            let reply = match Command::from_code(cmd) {
+                                Some(Command::ConnectionValidation) => {
+                                    frame(Command::ConnectionValidated, vec![0xFF])
+                                }
+                                Some(Command::CreateChannel) => {
+                                    let mut p = Vec::new();
+                                    p.put_u32(u32_at(&payload, 2), LE);
+                                    p.put_u32(1, LE);
+                                    Status::ok().write_into(LE, &mut p);
+                                    frame(Command::CreateChannel, p)
+                                }
+                                Some(Command::GetField) => {
+                                    let mut p = Vec::new();
+                                    p.put_u32(u32_at(&payload, 4), LE);
+                                    Status::ok().write_into(LE, &mut p);
+                                    encode_type_desc(&record, LE, &mut p);
+                                    frame(Command::GetField, p)
+                                }
+                                Some(Command::Get) => {
+                                    let (ioid, subcmd) = (u32_at(&payload, 4), payload[8]);
+                                    let mut p = Vec::new();
+                                    p.put_u32(ioid, LE);
+                                    p.put_u8(subcmd);
+                                    Status::ok().write_into(LE, &mut p);
+                                    if subcmd & 0x08 != 0 {
+                                        let narrowed = names_fields(&payload[9..]);
+                                        copied.insert(ioid, narrowed);
+                                        let op = if narrowed { &copy } else { &record };
+                                        encode_type_desc(op, LE, &mut p);
+                                    } else if copied.get(&ioid) == Some(&true) {
+                                        p.extend_from_slice(&[0x01, 0x02]);
+                                        p.extend_from_slice(&2.5f64.to_le_bytes());
+                                    } else {
+                                        p.extend_from_slice(&[0x01, 0x06]);
+                                        p.extend_from_slice(&2.5f64.to_le_bytes());
+                                        p.extend_from_slice(&7i32.to_le_bytes());
+                                    }
+                                    frame(Command::Get, p)
+                                }
+                                _ => continue,
+                            };
+                            if sock.write_all(&reply).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// A downstream GET that selects fields reads a pvDatabase upstream
+    /// through the gateway. p4p sends a cached GET upstream with the
+    /// default request and its server applies the downstream selection
+    /// (`pvxs_gw.cpp` `onGetCached`), so the op keeps the record's type.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_field_get_reads_a_pvdatabase_upstream() {
+        let src = source_pinned_at(pvdatabase_upstream().await);
+        let server = epics_pva_rs::server_native::PvaServer::start(
+            Arc::new(src),
+            epics_pva_rs::server_native::PvaServerConfig::isolated(),
+        )
+        .unwrap();
+        let ds = PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let request = epics_pva_rs::pv_request::PvRequestExpr::parse("field(value)")
+            .unwrap()
+            .to_pv_field();
+        let (_, value) = ds
+            .pvget_pv_field_with_request_value("US:REC", &request)
+            .await
+            .expect("a field GET through the gateway");
+        let PvField::Structure(s) = value else {
+            panic!("not a structure: {value:?}");
+        };
+        assert_eq!(
+            s.get_value(),
+            Some(&epics_pva_rs::pvdata::ScalarValue::Double(2.5))
+        );
     }
 
     /// The search answer for `name`, which must come on the first poll: the

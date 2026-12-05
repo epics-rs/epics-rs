@@ -53,6 +53,7 @@ mod put_session;
 mod put_sink;
 mod put_two_phase;
 mod pv_request_follows_reconnect_order;
+mod pv_request_reaches_the_source;
 mod pva_server_builder_resolves_a_pva_link;
 mod pvget_many_counts_each_warm_get;
 mod pvget_many_send_requeues;

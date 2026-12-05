@@ -218,15 +218,13 @@ impl Fanout {
             broadcast_boundary(&self.tx, &self.tx_raw, order);
             return false;
         }
-        if let Some(val) = outcome.value {
-            // The upstream event's own changed leaves, as pva2pva copies its
-            // changedBitSet (moncache.cpp:142,187).
-            let _ = self.tx.send(MonitorUpdate {
-                value: val.into(),
-                marked: outcome.marked.map(Into::into),
-                type_changed: false,
-                overrun: Vec::new(),
-            });
+        // A decoded subscriber registers under `publish`, so with none now
+        // no one can take this update.
+        if let Some(changed) = outcome.changed
+            && self.tx.receiver_count() > 0
+            && let Some(update) = self.decoded_update(desc, &changed)
+        {
+            let _ = self.tx.send(update);
         }
         let raw_ev = RawEvent {
             body,
@@ -236,6 +234,27 @@ impl Fanout {
         *self.latest_raw.write() = Some(raw_ev.clone());
         let _ = self.tx_raw.send(raw_ev);
         outcome.was_first
+    }
+
+    /// The decoded stream's update for the frame just folded in: the merged
+    /// snapshot, marked with that frame's own changed leaves, as pva2pva
+    /// copies the upstream changedBitSet onto each element
+    /// (`moncache.cpp:142,187`). A set root bit is the whole structure,
+    /// which has no path: `marked: None`.
+    fn decoded_update(
+        &self,
+        desc: &FieldDesc,
+        changed: &epics_pva_rs::proto::BitSet,
+    ) -> Option<MonitorUpdate> {
+        let value = self.state.read().latest.clone()?;
+        let marked = (!changed.get(0))
+            .then(|| epics_pva_rs::pvdata::encode::changed_bitset_paths(desc, changed).into());
+        Some(MonitorUpdate {
+            value: value.into(),
+            marked,
+            type_changed: false,
+            overrun: Vec::new(),
+        })
     }
 
     /// A decoded subscriber and its seed.
@@ -265,22 +284,9 @@ struct MonitorEventOutcome {
     was_first: bool,
     /// The upstream introspection changed vs. the cached descriptor.
     type_changed: bool,
-    /// The merged value after decode+merge, read under the state write lock.
-    /// `None` when the body could not be decoded.
-    value: Option<PvField>,
-    /// The upstream event's changed-leaf field paths, decoded from the
-    /// frame's `changed` bitset. `None` means "let the server derive the
-    /// changed-bitset" — used for a whole-structure (root-bit) event and
-    /// when the body could not be decoded. `Some(paths)` carries the real
-    /// changed leaves so the downstream cooked monitor advertises the
-    /// upstream's actual changed-bitset, not a synthesised full mask.
-    ///
-    /// This is the UPDATE path, and only the update path: pva2pva copies the
-    /// upstream event's changed bitset onto each downstream element
-    /// (`moncache.cpp:142` `*lastelem->changedBitSet = *update->changedBitSet`,
-    /// `:187` the per-user copy). The SEED is a different rule entirely — the
-    /// root bit, see `monitor_seed`.
-    marked: Option<Vec<String>>,
+    /// The frame's changed bitset when its body decoded and was folded into
+    /// the snapshot; `None` when it could not be decoded.
+    changed: Option<epics_pva_rs::proto::BitSet>,
 }
 
 /// Decode one upstream raw monitor frame and fold it into `state`.
@@ -322,29 +328,14 @@ fn apply_monitor_event(
         // decode. Mirror that — report `was_first` when no prior event has
         // been seen so `raw_cb` fires `first_event` and `await_first_event`
         // does not time out and evict a connectable PV as not-found. There
-        // is no decoded value to merge, so `value` stays `None` and
-        // `state.latest` is left untouched; the raw frame itself is still
-        // cached and fanned out by the caller regardless of this decode.
+        // is no decoded value to merge, so `state.latest` is left
+        // untouched; the raw frame itself is still cached and fanned out by
+        // the caller regardless of this decode.
         return MonitorEventOutcome {
             was_first: state.read().introspection.is_none(),
             type_changed: false,
-            value: None,
-            marked: None,
+            changed: None,
         };
-    };
-
-    // Translate the upstream event's `changed` bitset into the changed-leaf
-    // field paths so the downstream cooked monitor advertises the real
-    // changed-bitset (pva2pva copies `*update->changedBitSet` verbatim,
-    // moncache.cpp:142,187) rather than a synthesised full mask. A set root
-    // bit (0) means the whole structure changed — represented as `None`
-    // (full mask) since the root has no path.
-    let marked = if changed.get(0) {
-        None
-    } else {
-        Some(epics_pva_rs::pvdata::encode::changed_bitset_paths(
-            desc, &changed,
-        ))
     };
 
     let mut s = state.write();
@@ -362,14 +353,10 @@ fn apply_monitor_event(
         }
         _ => s.latest = Some(v),
     }
-    // Read merged value while still holding the write lock so callers
-    // receive the exact value that was stored — no separate re-acquisition.
-    let value = s.latest.clone();
     MonitorEventOutcome {
         was_first,
         type_changed,
-        value,
-        marked,
+        changed: Some(changed),
     }
 }
 
@@ -1825,7 +1812,7 @@ mod tests {
         // First event: value = 1.0.
         let body1 = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(1.0)), &[0]);
         let o1 = apply_monitor_event(&state, &desc, &body1, ByteOrder::Little);
-        assert!(o1.was_first && o1.value.is_some() && !o1.type_changed);
+        assert!(o1.was_first && o1.changed.is_some() && !o1.type_changed);
         assert_eq!(
             latest_value(&state),
             Some(PvField::Scalar(ScalarValue::Double(1.0)))
@@ -1874,8 +1861,8 @@ mod tests {
              (C havedata=true) so first_event fires and the entry is not evicted"
         );
         assert!(
-            outcome.value.is_none(),
-            "no decoded value to report on failure"
+            outcome.changed.is_none(),
+            "nothing decoded to fan out on failure"
         );
         assert!(!outcome.type_changed, "decode failure is not a type change");
         assert!(
@@ -1941,15 +1928,14 @@ mod tests {
         );
     }
 
-    /// BR-2 regression: `apply_monitor_event` must report the upstream
-    /// event's real changed-leaf paths in `outcome.marked`, so the
-    /// downstream cooked monitor advertises the upstream changedBitSet
-    /// (pva2pva `p2pApp/moncache.cpp:142,187` copy it verbatim) instead of
-    /// a full mask of every requested leaf. A whole-structure (root-bit)
-    /// event reports `None` (= full mask); a delta reports exactly its
-    /// changed leaves.
+    /// BR-2 regression: a decoded subscriber's update carries the upstream
+    /// event's real changed-leaf paths, so the downstream cooked monitor
+    /// advertises the upstream changedBitSet (pva2pva
+    /// `p2pApp/moncache.cpp:142,187` copy it verbatim) instead of a full mask
+    /// of every requested leaf. A whole-structure (root-bit) event marks
+    /// `None` (= full mask); a delta marks exactly its changed leaves.
     #[test]
-    fn br2_apply_monitor_event_reports_upstream_changed_leaves() {
+    fn br2_decoded_update_carries_upstream_changed_leaves() {
         let desc = FieldDesc::Structure {
             struct_id: String::new(),
             fields: vec![
@@ -1966,33 +1952,155 @@ mod tests {
                 .push(("b".to_string(), PvField::Scalar(ScalarValue::Int(b))));
             PvField::Structure(s)
         };
-        let state = RwLock::new(EntryState::default());
+        let fanout = Fanout::new(8);
+        let (_, mut rx) = fanout.subscribe();
+        let mut publish = |value: PvField, bits: &[usize]| {
+            let body = encode_body(&desc, &value, bits);
+            fanout.publish("X", &desc, body.into(), ByteOrder::Little);
+            rx.try_recv()
+                .expect("a decoded subscriber gets every event")
+        };
 
-        // First event: whole struct (root bit 0). The whole structure
-        // changed → `marked` None (full mask), matching pva2pva's first
-        // element carrying the full changedBitSet.
-        let body1 = encode_body(&desc, &full(10, 20), &[0, 1, 2]);
-        let o1 = apply_monitor_event(&state, &desc, &body1, ByteOrder::Little);
+        // Whole struct (root bit 0) → `marked` None (full mask).
+        let u1 = publish(full(10, 20), &[0, 1, 2]);
         assert!(
-            o1.marked.is_none(),
+            u1.marked.is_none(),
             "root-bit event reports the whole structure as a full mask"
         );
 
         // Delta: only `a` changed (bit 1) → marks exactly `a`, NOT a full
         // mask. This is the BR-2 fix: pre-fix every delta fanned out
         // marked:None and the server synthesised an all-leaves bitset.
-        let body2 = encode_body(&desc, &full(99, 0), &[1]);
-        let o2 = apply_monitor_event(&state, &desc, &body2, ByteOrder::Little);
+        let u2 = publish(full(99, 0), &[1]);
         assert_eq!(
-            o2.marked,
+            u2.marked.map(|m| m.into_vec()),
             Some(vec!["a".to_string()]),
             "a single-leaf delta marks only the leaf the upstream changed"
         );
+        assert_eq!(u2.value.into_owned(), full(99, 20));
 
         // Delta: only `b` changed (bit 2) → marks exactly `b`.
-        let body3 = encode_body(&desc, &full(0, 77), &[2]);
-        let o3 = apply_monitor_event(&state, &desc, &body3, ByteOrder::Little);
-        assert_eq!(o3.marked, Some(vec!["b".to_string()]));
+        let u3 = publish(full(0, 77), &[2]);
+        assert_eq!(u3.marked.map(|m| m.into_vec()), Some(vec!["b".to_string()]));
+    }
+
+    /// A late subscriber's seed, decoded or raw, is the merged upstream
+    /// state whichever leaves each frame carried, with or without a decoded
+    /// subscriber attached; a type change starts the merge over from the
+    /// new type's frames alone.
+    #[test]
+    fn a_late_subscriber_seed_is_the_merged_upstream_state() {
+        use epics_pva_rs::pvdata::PvStructure;
+        fn st(id: &str, fields: Vec<(&str, PvField)>) -> PvField {
+            let mut s = PvStructure::new(id);
+            s.fields = fields
+                .into_iter()
+                .map(|(n, v)| (n.to_string(), v))
+                .collect();
+            PvField::Structure(s)
+        }
+        let string = |v: &str| PvField::Scalar(ScalarValue::String(v.into()));
+        // Bits: 0 root, 1 value, 2 alarm, 3 alarm.severity,
+        // 4 alarm.message, 5 tag.
+        let desc_a = FieldDesc::Structure {
+            struct_id: "a_t".into(),
+            fields: vec![
+                ("value".to_string(), FieldDesc::Scalar(ScalarType::Double)),
+                (
+                    "alarm".to_string(),
+                    FieldDesc::Structure {
+                        struct_id: "alarm_t".into(),
+                        fields: vec![
+                            ("severity".to_string(), FieldDesc::Scalar(ScalarType::Int)),
+                            ("message".to_string(), FieldDesc::Scalar(ScalarType::String)),
+                        ]
+                        .into(),
+                    },
+                ),
+                ("tag".to_string(), FieldDesc::Scalar(ScalarType::String)),
+            ]
+            .into(),
+        };
+        let a = |value: f64, severity: i32, message: &str, tag: &str| {
+            st(
+                "a_t",
+                vec![
+                    ("value", PvField::Scalar(ScalarValue::Double(value))),
+                    (
+                        "alarm",
+                        st(
+                            "alarm_t",
+                            vec![
+                                ("severity", PvField::Scalar(ScalarValue::Int(severity))),
+                                ("message", string(message)),
+                            ],
+                        ),
+                    ),
+                    ("tag", string(tag)),
+                ],
+            )
+        };
+        // Bits: 0 root, 1 value, 2 units.
+        let desc_b = FieldDesc::Structure {
+            struct_id: "b_t".into(),
+            fields: vec![
+                ("value".to_string(), FieldDesc::Scalar(ScalarType::Int)),
+                ("units".to_string(), FieldDesc::Scalar(ScalarType::String)),
+            ]
+            .into(),
+        };
+        let b = |value: i32, units: &str| {
+            st(
+                "b_t",
+                vec![
+                    ("value", PvField::Scalar(ScalarValue::Int(value))),
+                    ("units", string(units)),
+                ],
+            )
+        };
+
+        let fanout = Fanout::new(8);
+        let publish = |desc: &FieldDesc, value: PvField, bits: &[usize]| {
+            let body = encode_body(desc, &value, bits);
+            fanout.publish("X", desc, body.into(), ByteOrder::Little);
+        };
+        let assert_seeds = |want: PvField, why: &str| {
+            let (seed, _) = fanout.subscribe();
+            let (raw_seed, _, _) = fanout.subscribe_raw();
+            assert_eq!(seed.map(|s| s.value).as_ref(), Some(&want), "{why}");
+            assert_eq!(
+                raw_seed.map(|s| s.value).as_ref(),
+                Some(&want),
+                "{why} (raw)"
+            );
+        };
+
+        publish(&desc_a, a(1.0, 0, "", "t1"), &[0]);
+        assert_seeds(a(1.0, 0, "", "t1"), "a whole first frame");
+        publish(&desc_a, a(2.0, 9, "x", "zz"), &[1]);
+        assert_seeds(a(2.0, 0, "", "t1"), "a value-only frame");
+        publish(&desc_a, a(0.0, 9, "minor", "zz"), &[4]);
+        assert_seeds(a(2.0, 0, "minor", "t1"), "a nested-leaf frame");
+
+        let (_, mut rx) = fanout.subscribe();
+        publish(&desc_a, a(0.0, 2, "major", "zz"), &[2]);
+        assert_eq!(
+            rx.try_recv().map(|u| u.value.into_owned()).ok(),
+            Some(a(2.0, 2, "major", "t1")),
+            "the decoded update is the merged state"
+        );
+        assert_seeds(a(2.0, 2, "major", "t1"), "a whole-subtree frame");
+        drop(rx);
+        publish(&desc_a, a(0.0, 0, "", "t2"), &[5]);
+        assert_seeds(
+            a(2.0, 2, "major", "t2"),
+            "a frame with no decoded subscriber",
+        );
+
+        publish(&desc_b, b(7, "mm"), &[0]);
+        assert_seeds(b(7, "mm"), "a type change replaces the merged state");
+        publish(&desc_b, b(0, "cm"), &[2]);
+        assert_seeds(b(7, "cm"), "the new type merges on its own frames");
     }
 
     /// R18-28 regression: the monitor SEED declares the whole structure,
@@ -2105,7 +2213,7 @@ mod tests {
             "introspection change must be flagged for the marker path"
         );
         assert!(
-            o3.value.is_some(),
+            o3.changed.is_some(),
             "the new-descriptor body still decodes cleanly"
         );
     }

@@ -2150,6 +2150,7 @@ mod tests {
         );
     }
 
+    #[cfg(tokio_backend)]
     async fn still_pending<F: std::future::Future + Unpin>(fut: &mut F) -> bool {
         tokio::select! {
             biased;

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
+use epics_base_rs::server::access_security::{AccessGate, AsgAslResolver, new_acf_cell, parse_acf};
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::proto::{
     BitSet, ByteOrder, Command, PvaHeader, ReadExt, Status, WriteExt, encode_string_into,
@@ -28,6 +29,8 @@ const STALL: &str = "OPEN:STALL";
 const GATED: &str = "OPEN:GATED";
 /// Opens no sink; serves GET.
 const OTHER: &str = "OPEN:OTHER";
+/// Its access check panics once it has waited.
+const PANIC: &str = "OPEN:PANIC";
 const PUT_IOID: u32 = 0x10;
 const GET_IOID: u32 = 0x20;
 
@@ -84,14 +87,35 @@ impl PutSink for Sink {
 struct Source {
     events: std_mpsc::Sender<Event>,
     gate: Arc<tokio::sync::Notify>,
+    access: AccessGate,
+}
+
+/// Grants everything, except that resolving [`PANIC`] panics after a yield.
+fn access() -> AccessGate {
+    let acf = parse_acf("ASG(DEFAULT) {\n    RULE(1, WRITE)\n}\n").expect("acf");
+    let resolver: AsgAslResolver = Arc::new(|name: RecordName| {
+        Box::pin(async move {
+            if name.as_bytes() == PANIC.as_bytes() {
+                tokio::task::yield_now().await;
+                panic!("the access gate failed");
+            }
+            ("DEFAULT".to_string(), 0u8)
+        })
+    });
+    AccessGate::required(new_acf_cell(Some(acf)), resolver)
 }
 
 impl ChannelSource for Source {
     fn list_pvs(&self) -> Vec<RecordName> {
-        vec![STALL.into(), GATED.into(), OTHER.into()]
+        vec![STALL.into(), GATED.into(), OTHER.into(), PANIC.into()]
     }
     async fn has_pv(&self, name: &[u8]) -> bool {
-        [STALL, GATED, OTHER].iter().any(|n| n.as_bytes() == name)
+        [STALL, GATED, OTHER, PANIC]
+            .iter()
+            .any(|n| n.as_bytes() == name)
+    }
+    fn access(&self) -> &AccessGate {
+        &self.access
     }
     async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
         Some(nt())
@@ -294,6 +318,7 @@ where
     let server = PvaServer::isolated(Arc::new(Source {
         events,
         gate: gate.clone(),
+        access: access(),
     }))
     .expect("isolated test server must start");
     let addr = SocketAddr::from(([127, 0, 0, 1], server.report().tcp_port));
@@ -363,6 +388,27 @@ async fn a_late_open_answers_the_init_when_it_finishes() {
         let reply = next_of_reply(&mut sock, Command::Put, PUT_IOID);
         assert_ok_reply(&reply, 0x00, "PUT EXEC");
         assert_eq!(event(&events), Event::Put(vec![1]));
+    })
+    .await;
+}
+
+/// A panic in the op's access check after its open left the read loop
+/// refuses the INIT, and the circuit keeps serving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panicking_access_check_refuses_the_pending_init() {
+    run(|addr, _events, _gate| {
+        let mut sock = TcpStream::connect(addr).expect("connect");
+        validate(&mut sock);
+        let panics = create_channel(&mut sock, 1, PANIC);
+        let other = create_channel(&mut sock, 2, OTHER);
+        init(&mut sock, Command::Put, panics, PUT_IOID);
+        let reply = next_of_reply(&mut sock, Command::Put, PUT_IOID);
+        let mut cur = Cursor::new(&reply[..]);
+        cur.get_u32(ORDER).expect("ioid");
+        assert_eq!(cur.get_u8().expect("subcmd"), 0x08);
+        let status = Status::decode(&mut cur, ORDER).expect("a status");
+        assert!(!status.is_success(), "{status:?}");
+        get_while_pending(&mut sock, other, GET_IOID);
     })
     .await;
 }

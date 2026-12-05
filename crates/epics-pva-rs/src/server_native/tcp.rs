@@ -849,6 +849,16 @@ struct OpenedSink {
     mask: BitSet,
 }
 
+impl PutOpen {
+    /// The answer for an open that ended without one.
+    fn unanswered() -> Self {
+        Self {
+            sink: Err(OpError::failed("PUT open ended without an answer")),
+            log: Default::default(),
+        }
+    }
+}
+
 impl std::fmt::Debug for PutOpen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PutOpen")
@@ -932,7 +942,9 @@ where
 
 /// Poll `fut` once on this thread; one that is not ready is finished on a
 /// task that hands its output to `deliver`, and `Err` is that task's abort
-/// handle. The noop-waker poll is [`poll_inline_or_spawn`]'s, for its reason.
+/// handle. The task calls `deliver` on every exit, with `None` when it ends
+/// without an output: a panic or an abort. The noop-waker poll is
+/// [`poll_inline_or_spawn`]'s, for its reason.
 fn poll_once_or_spawn<F, D>(
     reactor: &epics_base_rs::runtime::task::Reactor,
     fut: F,
@@ -941,15 +953,38 @@ fn poll_once_or_spawn<F, D>(
 where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,
-    D: FnOnce(F::Output) + Send + 'static,
+    D: FnOnce(Option<F::Output>) + Send + 'static,
 {
     let mut fut = Box::pin(fut);
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     match fut.as_mut().poll(&mut cx) {
         std::task::Poll::Ready(out) => Ok(out),
-        std::task::Poll::Pending => Err(reactor
-            .spawn(async move { deliver(fut.await) })
-            .abort_handle()),
+        std::task::Poll::Pending => {
+            let deliver = DeliverOnce(Some(deliver), std::marker::PhantomData);
+            Err(reactor
+                .spawn(async move { deliver.output(fut.await) })
+                .abort_handle())
+        }
+    }
+}
+
+/// [`poll_once_or_spawn`]'s `deliver`, called with the output or, when it is
+/// dropped first, with `None`.
+struct DeliverOnce<T, D: FnOnce(Option<T>)>(Option<D>, std::marker::PhantomData<fn(T)>);
+
+impl<T, D: FnOnce(Option<T>)> DeliverOnce<T, D> {
+    fn output(mut self, out: T) {
+        if let Some(deliver) = self.0.take() {
+            deliver(Some(out));
+        }
+    }
+}
+
+impl<T, D: FnOnce(Option<T>)> Drop for DeliverOnce<T, D> {
+    fn drop(&mut self) {
+        if let Some(deliver) = self.0.take() {
+            deliver(None);
+        }
     }
 }
 
@@ -7579,12 +7614,12 @@ async fn handle_op(
                 ctx,
             );
             let (ready_tx, op_id) = (park.ready_tx.clone(), op.monitor_op_id);
-            let deliver = move |opened| {
+            let deliver = move |opened: Option<PutOpen>| {
                 let _ = ready_tx.send(ParkReady::PutOpen(PutOpened {
                     sid,
                     ioid,
                     op_id,
-                    opened,
+                    opened: opened.unwrap_or_else(PutOpen::unanswered),
                 }));
             };
             return match poll_once_or_spawn(reactor, open, deliver) {

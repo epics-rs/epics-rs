@@ -283,15 +283,14 @@ pub(crate) type DynRead = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
 /// Type-erased write half.
 pub(crate) type DynWrite = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
 
-/// The EPICS priority a client connection's two pump threads run at.
+/// The EPICS priority of the threads a client does its work on: circuit pumps,
+/// dials, the task and callback threads, the search sockets.
 ///
-/// pvxs gives its client reactor thread `epicsThreadPriorityCAServerLow-2`
-/// (`pvxs/src/client.cpp`, the same `PVXTCP` band the server's acceptor takes),
-/// and the server driver in this crate takes 18 for exactly that reason. A
-/// client pump does the same job — move bytes between a socket and a frame
-/// pipeline — so it takes the same number rather than a new one: splitting how
-/// work is scheduled *internally* must not change how it is scheduled relative
-/// to everything else.
+/// pvxs does all of it on the context's one worker, `PVXCTCP` at
+/// `epicsThreadPriorityCAServerLow` (`client.cpp:1386`); `CAServerLow-2` is the
+/// server acceptor's (`PVXTCP`, `server.cpp:388`). Splitting how the work is
+/// scheduled internally must not change how it is scheduled relative to
+/// everything else, so each of these threads takes the worker's band.
 ///
 /// Passed to `drive_socket_blocking` for **both** pumps. That primitive takes a
 /// reader and a writer band separately because libca derives two for a CA
@@ -299,7 +298,7 @@ pub(crate) type DynWrite = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
 /// how this side states that its two pumps are one band by intent rather than
 /// by an API that could not express the difference.
 pub(super) const PVA_CLIENT_PRIORITY: epics_base_rs::runtime::task::ThreadPriority =
-    epics_base_rs::runtime::task::ThreadPriority::Custom(18);
+    epics_base_rs::runtime::task::ThreadPriority::CaServerLow;
 
 /// Every TCP dial this client makes, on a bounded set of permanent threads.
 ///

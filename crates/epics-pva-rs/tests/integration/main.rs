@@ -31,6 +31,7 @@ mod channel_counts_its_traffic;
 mod cli_missing_pv_name_exit;
 mod cli_timeout_text;
 mod cli_unknown_iface;
+mod client_threads_take_pvxs_bands;
 mod create_channel_backpressure;
 mod destroy_channel;
 mod get_destroy_request;

@@ -428,21 +428,16 @@ static SHARED_SEARCH_ENGINE: tokio::sync::OnceCell<SearchEngine> =
     tokio::sync::OnceCell::const_new();
 
 /// `reactor`, spawning onto the shared engine's own thread: the engine serves
-/// every sharing client, so it runs on none of theirs, as pvxs's shared
-/// `UDPManager` runs on its own `PVXUDP` worker (`udp_collector.cpp:93`).
+/// every sharing client, so it runs on none of theirs. Its work is the search
+/// each pvxs context does on its own worker, so it takes that worker's band.
 #[cfg(exec_backend)]
 fn shared_engine_reactor(
     reactor: epics_base_rs::runtime::task::Reactor,
 ) -> epics_base_rs::runtime::task::Reactor {
     use epics_base_rs::runtime::background::DedicatedExecutor;
-    use epics_base_rs::runtime::task::ThreadPriority;
     static THREAD: std::sync::LazyLock<DedicatedExecutor> = std::sync::LazyLock::new(|| {
-        DedicatedExecutor::new(
-            "PVACSEARCH",
-            ThreadPriority::Custom(ThreadPriority::CaServerLow.value() - 4),
-            1,
-        )
-        .expect("start the shared PVA search thread")
+        DedicatedExecutor::new("PVACSEARCH", super::server_conn::PVA_CLIENT_PRIORITY, 1)
+            .expect("start the shared PVA search thread")
     });
     reactor.with_executor(&THREAD)
 }

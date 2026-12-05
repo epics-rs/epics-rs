@@ -356,7 +356,7 @@ impl ConnectionPool {
         reactor.with_executor(self.tasks.get_or_init(|| {
             epics_base_rs::runtime::background::DedicatedExecutor::new(
                 "PVACTASK",
-                epics_base_rs::runtime::task::ThreadPriority::CaServerLow,
+                super::server_conn::PVA_CLIENT_PRIORITY,
                 1,
             )
             .expect("start the PVA client task thread")

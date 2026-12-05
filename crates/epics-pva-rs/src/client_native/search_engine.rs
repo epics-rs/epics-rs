@@ -1031,7 +1031,7 @@ fn bind_search_udp_v6() -> Option<SearchUdpSocketV6> {
 /// Best-effort, as the v4 beacon listener is: a failed bind leaves
 /// fast-reconnect to the v4 socket.
 fn bind_beacon_udp_v6(port: u16, joins: &[(Ipv6Addr, u32)]) -> Option<SearchUdpSocketV6> {
-    match SearchUdpSocketV6::bind_beacon(port, "PVAC-BEACON6", PVA_SEARCH_UDP_PRIORITY) {
+    match SearchUdpSocketV6::bind_beacon(port, "PVAC-BEACON6", PVA_BEACON_UDP_PRIORITY) {
         Ok(s) => {
             for &(group, index) in joins {
                 match s.join_multicast_v6(group, index) {
@@ -1058,14 +1058,19 @@ fn local_port_v6(sock: &SearchUdpSocketV6) -> Option<u16> {
 
 /// The band the `exec_backend` SEARCH-receive pump runs at.
 ///
-/// pvxs receives SEARCH replies, beacons and client TCP traffic on one
-/// libevent loop thread (`client.cpp`), so upstream derives no separate UDP
-/// band for the client at all. Taking the TCP pumps' own band is therefore the
-/// parity answer rather than a number invented here: splitting how the work is
-/// scheduled *internally* must not change how it is scheduled relative to
-/// everything else. The host arm receives on the reactor and ignores it.
+/// pvxs receives SEARCH replies on the context's worker, with its TCP traffic
+/// (`client.cpp:552-555`), so the pump takes that worker's band. The host arm
+/// receives on the reactor and ignores it.
 const PVA_SEARCH_UDP_PRIORITY: epics_base_rs::runtime::task::ThreadPriority =
     super::server_conn::PVA_CLIENT_PRIORITY;
+
+/// The band the `exec_backend` beacon-receive pump runs at: pvxs receives
+/// beacons on its UDP manager's worker, `PVXUDP` at `CAServerLow-4`
+/// (`udp_collector.cpp:93`), not on the context's.
+const PVA_BEACON_UDP_PRIORITY: epics_base_rs::runtime::task::ThreadPriority =
+    epics_base_rs::runtime::task::ThreadPriority::Custom(
+        epics_base_rs::runtime::task::ThreadPriority::CaServerLow.value() - 4,
+    );
 
 fn bind_ephemeral_udp() -> PvaResult<SearchUdpSocket> {
     // SEARCH packets embed a `response_port` that IOCs reply unicast
@@ -1199,7 +1204,7 @@ fn bind_lo_forward() -> Option<LoForward> {
 }
 
 fn bind_beacon_udp(port: u16, joins: &[(Ipv4Addr, Ipv4Addr)]) -> Option<BeaconListener> {
-    let sock = match BeaconUdpSocket::bind(port, "PVAC-beacon", PVA_SEARCH_UDP_PRIORITY) {
+    let sock = match BeaconUdpSocket::bind(port, "PVAC-beacon", PVA_BEACON_UDP_PRIORITY) {
         Ok(s) => s,
         Err(e) => {
             debug!("beacon socket bind to {port} failed: {e}; fast-reconnect disabled");

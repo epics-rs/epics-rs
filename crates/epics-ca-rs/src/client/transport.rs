@@ -4,7 +4,7 @@
 // the runtime seam and `start_paused` cannot advance the seam's clock.
 // Ratcheted DOWN, never up, without running the survivors on that backend.
 
-// RTEMS-EXEC-MODEL-ALLOW(18): the flavored tests drive the TCP transport
+// RTEMS-EXEC-MODEL-ALLOW(19): the flavored tests drive the TCP transport
 // over tokio::net, which needs the reactor. These run and pass in the
 // exec-backend suite on the tokio driver.
 //
@@ -28,6 +28,10 @@
 // `monitor_frames_split_across_reads_arrive_whole` and
 // `events_off_trips_at_one_byte_backlog_whatever_the_read_size`, run and
 // passing under `EPICS_RS_BUILD_EXEC_BACKEND=thread` before this count moved.
+//
+// 18 -> 19 for `the_reads_draining_a_refused_body_count_toward_events_off`,
+// run and passing under `EPICS_RS_BUILD_EXEC_BACKEND=thread` before this
+// count moved.
 use std::collections::HashMap;
 use std::net::SocketAddr;
 #[cfg(feature = "experimental-rust-tls")]
@@ -3361,6 +3365,11 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     let max_contig_frames = crate::protocol::max_contiguous_frames();
     let mut contig_recv_msg_count: usize = 0;
     let mut flow_control_active = false;
+    // The size of the read whose flow-control sample is owed. It is paid at
+    // the loop top, which every `continue` reaches, so no path through a
+    // read's messages skips it: C samples every buffer `processIncoming`
+    // accepted, the bytes it drained with `removeBytes` included.
+    let mut owed_sample: Option<usize> = None;
     let mut notices_open = true;
     // C `claim_ciu_reply` (`rsrv/camessage.c:1149-1172`) emits the
     // CA_PROTO_ACCESS_RIGHTS frame BEFORE the CA_PROTO_CREATE_CHAN
@@ -3421,6 +3430,46 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         // if a send also stalls. Set true only across message processing
         // below (after data arrives).
         unresponsive.set_recv_busy(false);
+        // libca flow control, once per received frame, after the frame's
+        // messages have been processed (C `tcpiiu.cpp:543-572`). C receives
+        // into `comBufSize` buffers, one frame each, and its trigger is scaled
+        // in them (`cac.cpp:233-237`), so a read counts one frame per buffer
+        // it would have filled.
+        //
+        // Key on the OS socket buffer, never on how far behind the
+        // application is. A consumer that stops polling its `MonitorHandle`
+        // must not be able to hold `EVENTS_OFF` down for every *other*
+        // subscription on the circuit — and it cannot, because the moment
+        // this socket reads clean, flow control lifts.
+        if let Some(read) = owed_sample.take() {
+            let want_flow_control = if bytes_pending_in_os() {
+                if !flow_control_active {
+                    contig_recv_msg_count =
+                        contig_recv_msg_count.saturating_add(read.div_ceil(READ_ROOM));
+                }
+                contig_recv_msg_count >= max_contig_frames
+            } else {
+                // "if no bytes are pending then we must immediately switch off
+                // flow control w/o waiting for more data to arrive"
+                // (`tcpiiu.cpp:559-561`).
+                contig_recv_msg_count = 0;
+                false
+            };
+            if want_flow_control != flow_control_active {
+                let cmd = if want_flow_control {
+                    CA_PROTO_EVENTS_OFF
+                } else {
+                    CA_PROTO_EVENTS_ON
+                };
+                if write_tx
+                    .send(CaHeader::new(cmd).to_bytes().to_vec())
+                    .is_err()
+                {
+                    return;
+                }
+                flow_control_active = want_flow_control;
+            }
+        }
         accumulated.reserve(READ_ROOM.max(awaiting.min(accumulated.len())));
         let read = tokio::select! {
             // No `biased;` — let tokio randomize. With three
@@ -3564,10 +3613,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         // watchdog rather than marking this live circuit unresponsive.
         unresponsive.set_recv_busy(true);
         watchdog.message_arrived();
-
-        // Flow control is evaluated at the BOTTOM of this iteration, after the
-        // frame's messages have been processed — that is where C samples
-        // `bytesArePendingInOS()` (`tcpiiu.cpp:543-546`).
+        owed_sample = Some(read);
 
         // Bytes owed to an already-refused oversize message are consumed
         // before framing resumes (C `recvQue.removeBytes`, see
@@ -4209,45 +4255,6 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         }
 
         accumulated.advance(offset);
-
-        // libca flow control, once per received frame, after the frame's
-        // messages have been processed (C `tcpiiu.cpp:543-572`). C receives
-        // into `comBufSize` buffers, one frame each, and its trigger is scaled
-        // in them (`cac.cpp:233-237`), so a read counts one frame per buffer
-        // it would have filled.
-        //
-        // Key on the OS socket buffer, never on how far behind the
-        // application is. A consumer that stops polling its `MonitorHandle`
-        // must not be able to hold `EVENTS_OFF` down for every *other*
-        // subscription on the circuit — and it cannot, because the moment
-        // this socket reads clean, flow control lifts.
-        let want_flow_control = if bytes_pending_in_os() {
-            if !flow_control_active {
-                contig_recv_msg_count =
-                    contig_recv_msg_count.saturating_add(read.div_ceil(READ_ROOM));
-            }
-            contig_recv_msg_count >= max_contig_frames
-        } else {
-            // "if no bytes are pending then we must immediately switch off
-            // flow control w/o waiting for more data to arrive"
-            // (`tcpiiu.cpp:559-561`).
-            contig_recv_msg_count = 0;
-            false
-        };
-        if want_flow_control != flow_control_active {
-            let cmd = if want_flow_control {
-                CA_PROTO_EVENTS_OFF
-            } else {
-                CA_PROTO_EVENTS_ON
-            };
-            if write_tx
-                .send(CaHeader::new(cmd).to_bytes().to_vec())
-                .is_err()
-            {
-                return;
-            }
-            flow_control_active = want_flow_control;
-        }
     }
 }
 
@@ -6322,6 +6329,47 @@ mod flow_control_tests {
             sent_by_last_frame(&mut h).await,
             CA_PROTO_EVENTS_OFF,
             "{total} busy bytes are {trigger} buffers and must trip EVENTS_OFF"
+        );
+
+        h.task.abort();
+    }
+
+    /// The reads that drain a refused oversize body count toward
+    /// EVENTS_OFF like any other, as C samples every buffer `processIncoming`
+    /// accepted, the bytes `removeBytes` drained included (`tcpiiu.cpp:543`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_reads_draining_a_refused_body_count_toward_events_off() {
+        if own_process::rerun_with_env(&[("EPICS_CA_AUTO_ARRAY_BYTES", "NO")]) {
+            return;
+        }
+        use crate::protocol::COM_BUF_SIZE;
+        let trigger = crate::protocol::max_contiguous_frames();
+        let body = trigger * COM_BUF_SIZE;
+        assert!(body > crate::protocol::max_recv_body_bytes().expect("a limit"));
+        let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
+        hdr.set_payload_size(body, 1, crate::protocol::CA_MINOR_VERSION)
+            .unwrap();
+
+        let mut h = harness();
+        h.busy.store(true, Ordering::SeqCst);
+        assert_eq!(
+            read(&mut h, &hdr.to_bytes_extended()).await,
+            Vec::<u16>::new()
+        );
+        let piece = vec![0u8; COM_BUF_SIZE];
+        for drained in 1..trigger - 1 {
+            assert_eq!(
+                read(&mut h, &piece).await,
+                Vec::<u16>::new(),
+                "{drained} drained buffers after the header must not trip EVENTS_OFF"
+            );
+        }
+        assert_eq!(read(&mut h, &piece).await, Vec::<u16>::new());
+        assert_eq!(
+            sent_by_last_frame(&mut h).await,
+            CA_PROTO_EVENTS_OFF,
+            "the header and {} drained buffers are {trigger} busy frames",
+            trigger - 1
         );
 
         h.task.abort();

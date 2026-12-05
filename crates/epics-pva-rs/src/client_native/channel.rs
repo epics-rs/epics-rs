@@ -291,6 +291,11 @@ pub struct ConnectionPool {
     /// an in-flight operation tearing down can spawn fresh
     /// connections during shutdown and leak the search-engine task.
     shutdown: tokio_util::sync::CancellationToken,
+    /// The thread this client's monitor drains, and so its users' callbacks,
+    /// run on, started by the first drain. One per client, as pvxs runs a
+    /// context's callbacks on that context's worker: a callback that blocks
+    /// stalls its own client's delivery, never another client's.
+    callbacks: std::sync::OnceLock<epics_base_rs::runtime::background::DedicatedExecutor>,
 }
 
 /// RAII guard for the single-flight gate slot in
@@ -325,6 +330,17 @@ impl Drop for RemoveSlotOnDrop<'_> {
 impl ConnectionPool {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    fn callbacks(&self) -> &epics_base_rs::runtime::background::DedicatedExecutor {
+        self.callbacks.get_or_init(|| {
+            epics_base_rs::runtime::background::DedicatedExecutor::new(
+                "PVAC-cb",
+                super::server_conn::PVA_CLIENT_PRIORITY,
+                1,
+            )
+            .expect("start the PVA client callback thread")
+        })
     }
 
     /// Enable TLS for every subsequent connect call.
@@ -748,6 +764,11 @@ impl Channel {
     /// The reactor this channel's tasks are spawned through.
     pub fn reactor(&self) -> &Reactor {
         &self.reactor
+    }
+
+    /// The executor this channel's client runs its monitor drains on.
+    pub(crate) fn callbacks(&self) -> &epics_base_rs::runtime::background::DedicatedExecutor {
+        self.pool.callbacks()
     }
 
     pub fn current_state(&self) -> ChannelState {

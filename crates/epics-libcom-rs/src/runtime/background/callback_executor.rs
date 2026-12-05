@@ -1622,9 +1622,17 @@ impl DedicatedExecutor {
         }
     }
 
-    /// Stop the workers and join them. Idempotent; [`Drop`] calls it.
+    /// Stop the workers and join them. Idempotent; [`Drop`] calls it. On one
+    /// of its own workers, from a task whose owner held it, it joins none:
+    /// each exits when its task returns, and a sibling's task may be waiting
+    /// on this one.
     pub fn shutdown(&mut self) {
         self.queue.request_shutdown();
+        let me = std::thread::current().id();
+        if self.workers.iter().any(|w| w.thread().id() == me) {
+            self.workers.clear();
+            return;
+        }
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
@@ -1792,6 +1800,64 @@ mod tests {
                 .request(CallbackPriority::Medium, Box::new(|| {}))
                 .is_ok()
         );
+    }
+
+    /// An executor whose last owner is one of its own callbacks is dropped
+    /// on its own worker, which must not join itself.
+    #[test]
+    fn an_executor_dropped_on_its_own_worker_does_not_join_itself() {
+        let exec = DedicatedExecutor::new("SELFEXEC", ThreadPriority::Custom(18), 1)
+            .expect("executor starts");
+        let handle = exec.handle();
+        let (tx, rx) = std::sync::mpsc::channel();
+        handle
+            .request(
+                CallbackPriority::Medium,
+                Box::new(move || {
+                    drop(exec);
+                    let _ = tx.send(());
+                }),
+            )
+            .expect("request queued");
+        rx.recv_timeout(T)
+            .expect("the callback that dropped its own executor did not return");
+    }
+
+    /// The same drop beside a sibling worker whose callback waits on the
+    /// dropping one: joining that sibling from there deadlocks both.
+    #[test]
+    fn an_executor_dropped_on_its_own_worker_joins_no_sibling() {
+        let exec = DedicatedExecutor::new("SIBEXEC", ThreadPriority::Custom(18), 2)
+            .expect("executor starts");
+        let handle = exec.handle();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        handle
+            .request(
+                CallbackPriority::Medium,
+                Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    let _ = release_rx.recv();
+                }),
+            )
+            .expect("request queued");
+        entered_rx
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the sibling's callback started");
+        let (done_tx, done_rx) = mpsc::channel();
+        handle
+            .request(
+                CallbackPriority::Medium,
+                Box::new(move || {
+                    drop(exec);
+                    let _ = release_tx.send(());
+                    let _ = done_tx.send(());
+                }),
+            )
+            .expect("request queued");
+        done_rx
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the worker that dropped its executor joined a sibling waiting on it");
     }
 
     /// Boundary: a callback that panics. It runs on the band's own worker, so

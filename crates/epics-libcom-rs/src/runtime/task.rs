@@ -995,6 +995,57 @@ impl Reactor {
     pub fn with_executor(&self, _exec: &crate::runtime::background::DedicatedExecutor) -> Self {
         self.clone()
     }
+
+    /// Run `future` on `exec`'s threads, not the runtime's workers, with this
+    /// reactor's runtime entered whenever it is polled or dropped, so its
+    /// timers, sockets and spawns still land on this reactor. For a future
+    /// that may block its thread: on a worker it would leave the runtime's
+    /// I/O and time drivers unturned while other workers sleep.
+    pub fn spawn_on<F>(
+        &self,
+        exec: &crate::runtime::background::DedicatedExecutor,
+        future: F,
+    ) -> crate::runtime::background::JoinFuture<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        crate::runtime::background::spawn_future(
+            &exec.handle(),
+            CallbackPriority::Medium,
+            InRuntime {
+                handle: self.handle.clone(),
+                future: Some(Box::pin(future)),
+            },
+        )
+    }
+}
+
+/// [`Reactor::spawn_on`]'s future: polled and dropped inside its runtime.
+#[cfg(tokio_backend)]
+struct InRuntime<F> {
+    handle: tokio::runtime::Handle,
+    future: Option<std::pin::Pin<Box<F>>>,
+}
+
+#[cfg(tokio_backend)]
+impl<F: Future> Future for InRuntime<F> {
+    type Output = F::Output;
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let this = self.get_mut();
+        let _entered = this.handle.enter();
+        let future = this.future.as_mut().expect("only Drop empties it");
+        future.as_mut().poll(cx)
+    }
+}
+
+#[cfg(tokio_backend)]
+impl<F> Drop for InRuntime<F> {
+    fn drop(&mut self) {
+        let _entered = self.handle.enter();
+        self.future = None;
+    }
 }
 
 #[cfg(exec_backend)]
@@ -1020,6 +1071,20 @@ impl Reactor {
         Self {
             exec: Some(exec.handle()),
         }
+    }
+
+    /// See the `tokio_backend` copy. There is no runtime to enter here, so
+    /// this is [`Self::with_executor`]'s spawn.
+    pub fn spawn_on<F>(
+        &self,
+        exec: &crate::runtime::background::DedicatedExecutor,
+        future: F,
+    ) -> crate::runtime::background::JoinFuture<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.with_executor(exec).spawn(future)
     }
 
     /// Spawn on this reactor's executor, or — with none bound —

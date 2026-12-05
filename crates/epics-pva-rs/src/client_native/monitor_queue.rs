@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::task::{Poll, Waker};
 
-use epics_base_rs::runtime::task::{Reactor, TaskHandle};
+use epics_base_rs::runtime::background::JoinFuture;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -46,6 +46,8 @@ use crate::decode::Frame;
 use crate::proto::PvaHeader;
 use crate::pvdata::FieldDesc;
 use crate::pvdata::monitor_squash::{MonitorBody, Squashed, squash_monitor_bodies};
+
+use super::channel::Channel;
 
 /// Offset of the MONITOR body (`changed | value | overrun`) inside an
 /// application frame payload: `ioid` (4) + `subcmd` (1).
@@ -309,39 +311,22 @@ impl Drop for MonitorStream {
 pub(crate) struct DeliveryTask(());
 
 impl DeliveryTask {
-    /// Spawn `drain` on the client's callback executor, handing it the proof.
-    pub(crate) fn spawn<D, Fut>(reactor: Reactor, drain: D) -> TaskHandle<Fut::Output>
+    /// Spawn `drain` on `channel`'s client callback thread, handing it the
+    /// proof, with the channel's reactor still the one its timers and sockets
+    /// use. That thread is neither a runtime worker nor one a circuit's
+    /// reader, writer or heartbeat runs on, so a callback that blocks stalls
+    /// its client's other deliveries but no circuit's I/O nor the runtime's
+    /// I/O and time drivers.
+    pub(crate) fn spawn<D, Fut>(channel: &Channel, drain: D) -> JoinFuture<Fut::Output>
     where
         D: FnOnce(DeliveryTask) -> Fut,
         Fut: std::future::Future + Send + 'static,
         Fut::Output: Send + 'static,
     {
-        callback_reactor(reactor).spawn(drain(DeliveryTask(())))
+        channel
+            .reactor()
+            .spawn_on(channel.callbacks(), drain(DeliveryTask(())))
     }
-}
-
-/// `reactor` bound to the thread every drain, and so every user callback,
-/// runs on. It is not the band the circuits' reader, writer and heartbeat
-/// run on, so a callback that blocks stalls other subscriptions' delivery
-/// but never a circuit's I/O nor the rest of that band's work.
-#[cfg(exec_backend)]
-fn callback_reactor(reactor: Reactor) -> Reactor {
-    use epics_base_rs::runtime::background::DedicatedExecutor;
-    static CALLBACKS: std::sync::LazyLock<Arc<DedicatedExecutor>> =
-        std::sync::LazyLock::new(|| {
-            Arc::new(
-                DedicatedExecutor::new("PVAC-cb", super::server_conn::PVA_CLIENT_PRIORITY, 1)
-                    .expect("start the PVA client callback thread"),
-            )
-        });
-    reactor.with_executor(&CALLBACKS)
-}
-
-/// The runtime is the executor here, and which worker runs a drain is the
-/// runtime's to choose.
-#[cfg(tokio_backend)]
-fn callback_reactor(reactor: Reactor) -> Reactor {
-    reactor
 }
 
 /// A connection's monitor frames, as tickets the reader issues when it

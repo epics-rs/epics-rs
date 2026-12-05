@@ -2517,7 +2517,7 @@ impl SubscriptionState {
 /// level.
 pub struct SubscriptionHandle {
     state: Arc<SubscriptionState>,
-    task: Option<epics_base_rs::runtime::task::TaskHandle<PvaResult<()>>>,
+    task: Option<epics_base_rs::runtime::background::JoinFuture<PvaResult<()>>>,
 }
 
 impl SubscriptionHandle {
@@ -2903,13 +2903,13 @@ where
     D: FnOnce(DeliveryTask) -> Fut,
     Fut: std::future::Future<Output = PvaResult<()>> + Send + 'static,
 {
-    struct AbortOnDrop(epics_base_rs::runtime::task::TaskHandle<PvaResult<()>>);
+    struct AbortOnDrop(epics_base_rs::runtime::background::JoinFuture<PvaResult<()>>);
     impl Drop for AbortOnDrop {
         fn drop(&mut self) {
             self.0.abort();
         }
     }
-    let mut task = AbortOnDrop(DeliveryTask::spawn(channel.reactor().clone(), drain));
+    let mut task = AbortOnDrop(DeliveryTask::spawn(channel, drain));
     match (&mut task.0).await {
         Ok(end) => end,
         Err(e) if e.is_cancelled() => Err(PvaError::Protocol("monitor task cancelled".into())),
@@ -3355,7 +3355,7 @@ where
     });
     let state_for_task = state.clone();
 
-    let task = DeliveryTask::spawn(channel.reactor().clone(), move |on| {
+    let task = DeliveryTask::spawn(&Arc::clone(&channel), move |on| {
         run_monitor_session(
             channel,
             Some(state_for_task),
@@ -3934,7 +3934,7 @@ where
     });
     let state_for_task = state.clone();
 
-    let task = DeliveryTask::spawn(channel.reactor().clone(), move |on| {
+    let task = DeliveryTask::spawn(&Arc::clone(&channel), move |on| {
         run_monitor_session(
             channel,
             Some(state_for_task),

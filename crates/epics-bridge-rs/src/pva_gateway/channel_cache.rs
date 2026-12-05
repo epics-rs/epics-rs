@@ -23,10 +23,10 @@
 //! entry. See `UpstreamEntry::is_retained` for the full rationale and
 //! the (Low) cost of the narrowing.
 
-// RTEMS-EXEC-MODEL-ALLOW(7): checked to pass on the exec backend under
+// RTEMS-EXEC-MODEL-ALLOW(9): checked to pass on the exec backend under
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
 // --features pva-gateway` (the gateway's spawns/timers ride the runtime::task
-// seam; 739 run, 739 passed on this tree). The default exec-backend gate omits
+// seam; 672 run, 672 passed on this tree). The default exec-backend gate omits
 // `pva-gateway`, so re-run that combo when touching this module.
 
 use std::collections::HashMap;

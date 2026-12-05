@@ -4,7 +4,7 @@
 // the runtime seam and `start_paused` cannot advance the seam's clock.
 // Ratcheted DOWN, never up, without running the survivors on that backend.
 
-// RTEMS-EXEC-MODEL-ALLOW(15): the flavored tests drive the TCP transport
+// RTEMS-EXEC-MODEL-ALLOW(18): the flavored tests drive the TCP transport
 // over tokio::net, which needs the reactor. These run and pass in the
 // exec-backend suite on the tokio driver.
 //
@@ -23,6 +23,11 @@
 // 14 -> 15 for `error_echoing_a_recovery_re_read_reaches_its_subscription`,
 // run and passing under `EPICS_RS_BUILD_EXEC_BACKEND=thread` before this
 // count moved.
+//
+// 15 -> 18 for `a_body_announcement_reserves_no_room_it_was_not_sent`,
+// `monitor_frames_split_across_reads_arrive_whole` and
+// `events_off_trips_at_one_byte_backlog_whatever_the_read_size`, run and
+// passing under `EPICS_RS_BUILD_EXEC_BACKEND=thread` before this count moved.
 use std::collections::HashMap;
 use std::net::SocketAddr;
 #[cfg(feature = "experimental-rust-tls")]

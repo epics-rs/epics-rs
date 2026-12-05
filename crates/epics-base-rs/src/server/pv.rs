@@ -1222,6 +1222,8 @@ pub struct ProcessVariable {
     /// The writes held, the put callbacks in flight, and the writes
     /// postponed on them.
     writes: Arc<WriteIo>,
+    /// The element count the PV was declared with; see [`Self::no_elements`].
+    declared_elements: u32,
 }
 
 /// A write a pending PV holds until [`ProcessVariable::make_ready`] sends it.
@@ -1253,6 +1255,7 @@ impl DeferredWrite {
 impl ProcessVariable {
     pub fn new(name: impl Into<RecordName>, initial: EpicsValue) -> Self {
         Self {
+            declared_elements: initial.count() as u32,
             name: name.into(),
             value: parking_lot::RwLock::new(initial),
             subscribers: SubscriberList::default(),
@@ -1269,6 +1272,21 @@ impl ProcessVariable {
                 unblocked: tokio::sync::watch::Sender::new(()),
             }),
         }
+    }
+
+    /// This PV declaring `n` elements, where the value it starts with holds
+    /// fewer: a ca-gateway shadow of a waveform whose `NORD` is below `NELM`.
+    pub fn with_no_elements(mut self, n: u32) -> Self {
+        self.declared_elements = n;
+        self
+    }
+
+    /// C `dbAddr.no_elements`: what a channel to this PV advertises at create
+    /// and clamps a request's count to. A shorter value does not lower it, so
+    /// a fixed-count reply is zero-filled past the value as rsrv pads past
+    /// `NORD` (camessage.c:563-567); a longer value raises it.
+    pub fn no_elements(&self) -> u32 {
+        self.declared_elements.max(self.value.read().count() as u32)
     }
 
     /// This PV with no value to serve yet: a GET parks and a monitor gets its
@@ -2947,6 +2965,19 @@ mod destruction_tests {
                 .is_err(),
             "a CREATE_CHAN + EVENT_ADD racing the removal must not re-attach"
         );
+    }
+
+    /// A shorter value keeps the declared count, from `new` or
+    /// `with_no_elements`; a longer one raises it.
+    #[test]
+    fn no_elements_is_the_declared_count_unless_the_value_holds_more() {
+        let pv = ProcessVariable::new("D:ne", EpicsValue::DoubleArray(vec![1.0; 4].into()));
+        pv.set(EpicsValue::DoubleArray(Vec::<f64>::new().into()));
+        assert_eq!(pv.no_elements(), 4);
+        let pv = pv.with_no_elements(8);
+        assert_eq!(pv.no_elements(), 8);
+        pv.set(EpicsValue::DoubleArray(vec![1.0; 12].into()));
+        assert_eq!(pv.no_elements(), 12);
     }
 
     #[epics_macros_rs::epics_test]

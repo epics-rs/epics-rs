@@ -83,9 +83,9 @@ use super::stats::Stats;
 /// connection metadata (gatePv.cc:1241-1314, gatePv.h:139-142),
 /// independent of any value GET succeeding. A connected upstream whose
 /// first read is slow or denied must not be exposed downstream as
-/// `DBF_DOUBLE/1`; the create-channel reply derives its type and count
-/// from `value.dbr_type()` / `value.count()`, so giving the placeholder
-/// the right variant and length makes both correct by construction. The
+/// `DBF_DOUBLE/1`; the create-channel reply derives its type from
+/// `value.dbr_type()`, so giving the placeholder the right variant makes it
+/// correct by construction, and its count from [`channel_elements`]. The
 /// first monitor event overwrites the value, but a client that sizes its
 /// buffer from the create reply in that window now sees the real type.
 fn native_placeholder(native_type: DbFieldType, element_count: u32) -> EpicsValue {
@@ -141,6 +141,14 @@ fn channel_placeholder(channel: &CaChannel) -> EpicsValue {
         // Keep the scalar-double fallback rather than failing outright.
         _ => EpicsValue::Double(0.0),
     }
+}
+
+/// The element count a shadow PV declares: the upstream's
+/// `ca_element_count`, which the C vc serves as its `maxBound` whatever its
+/// cached value holds (gatePv.cc:1313, gateVc.cc:1565-1577). The value is
+/// the autosized monitor event, `NORD` elements long.
+fn channel_elements(channel: &CaChannel) -> u32 {
+    channel.element_count().unwrap_or(0)
 }
 
 /// The C gateway's `ca_array_get_callback` of a `class` of the native type
@@ -805,7 +813,11 @@ impl PvTask {
         }
         if self.cached {
             let placeholder = channel_placeholder(channel);
-            if !self.register(dead.respawn(placeholder).pending()).await {
+            let shadow = dead
+                .respawn(placeholder)
+                .with_no_elements(channel_elements(channel))
+                .pending();
+            if !self.register(shadow).await {
                 return;
             }
             if let Some(snap) = Self::ctrl_get(self.ctrl_timeout, channel).await
@@ -820,7 +832,10 @@ impl PvTask {
                 dead.set_metadata(ctrl_metadata(snap));
             }
             let value = ctrl.map_or_else(|| dead.snapshot().value, |snap| snap.value);
-            if !self.register(dead.respawn(value)).await {
+            let shadow = dead
+                .respawn(value)
+                .with_no_elements(channel_elements(channel));
+            if !self.register(shadow).await {
                 return;
             }
             self.life.revive();
@@ -1547,7 +1562,8 @@ impl UpstreamManager {
         // registered under `served_name` (the alias) so a
         // downstream lookup of the alias resolves; the hook above still
         // forwards puts to `upstream_name` (the real PV).
-        let pv = epics_base_rs::server::pv::ProcessVariable::new(served_name, initial_value);
+        let pv = epics_base_rs::server::pv::ProcessVariable::new(served_name, initial_value)
+            .with_no_elements(channel_elements(&channel));
         let pv = if self.cache_mode.is_no_cache() {
             pv
         } else {
@@ -3617,6 +3633,87 @@ ASG(NewGroup) {
             (true, false),
             "the reload pushed a transient change before the put's"
         );
+
+        mgr.shutdown().await;
+    }
+
+    /// A fixed-count monitor of a shadow whose waveform holds fewer than
+    /// `NELM` elements gets `NELM` of them, zero-filled past `NORD` as rsrv
+    /// pads them (camessage.c:563-567), even when its channel opens after the
+    /// shadow took the upstream's autosized `NORD`-0 event.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fixed_count_monitor_of_an_unwritten_waveform_gets_every_element() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let bound = Duration::from_secs(5);
+        let name = "GW:wf";
+        let upstream = Arc::new(
+            CaServer::builder()
+                .port(0)
+                .record(
+                    name,
+                    epics_base_rs::server::records::waveform::WaveformRecord::new(
+                        8,
+                        DbFieldType::Double,
+                    ),
+                )
+                .build()
+                .await
+                .expect("upstream CA server"),
+        );
+        pin_env(upstream.udp_port());
+        let _upstream = tokio::spawn({
+            let server = upstream.clone();
+            async move { server.run().await }
+        });
+        let db = Arc::new(PvDatabase::new());
+        let mgr = pinned_manager(db.clone()).await;
+        tokio::time::timeout(
+            bound,
+            mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0),
+        )
+        .await
+        .expect("ensure_subscribed returns")
+        .expect("ensure_subscribed connects to the hosted upstream");
+        let shadow = db.find_pv(name).expect("shadow PV registered");
+        let held = tokio::time::timeout(bound, shadow.read_snapshot())
+            .await
+            .expect("the first upstream event readies the shadow")
+            .expect("shadow alive");
+        assert_eq!(held.value.count(), 0, "the shadow holds the NORD-0 event");
+
+        let downstream = Arc::new(
+            CaServer::from_parts(db.clone(), 0, None, None, None)
+                .await
+                .expect("downstream CA server"),
+        );
+        pin_env(downstream.udp_port());
+        let _downstream = tokio::spawn({
+            let server = downstream.clone();
+            async move { server.run().await }
+        });
+        let client = CaClient::new().await.expect("downstream client");
+        let ch = client.create_channel(name);
+        ch.wait_connected(bound).await.expect("downstream connects");
+        assert_eq!(ch.element_count().expect("connected"), 8);
+        let mut monitor = ch
+            .subscribe_with_mask_readback_count(
+                0.0,
+                crate::ca_gateway::server::DEFAULT_EVENT_MASK,
+                epics_ca_rs::client::EnumReadback::Native,
+                false,
+                Some(8),
+            )
+            .await
+            .expect("subscribe");
+        let first = tokio::time::timeout(bound, monitor.recv())
+            .await
+            .expect("first event inside the bound")
+            .expect("monitor open")
+            .expect("first event is a value");
+        assert_eq!(first.value, EpicsValue::DoubleArray(vec![0.0; 8].into()));
 
         mgr.shutdown().await;
     }

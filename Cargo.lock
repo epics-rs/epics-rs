@@ -1136,6 +1136,8 @@ dependencies = [
  "epics-macros-rs",
  "epics-rtems-boot",
  "fact-budget",
+ "fearless_simd 1.3.0",
+ "fearless_simd_macros",
  "libc",
  "memchr",
  "own-process",

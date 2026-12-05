@@ -8,6 +8,7 @@ mod interop_helpers_pv_builders;
 
 mod a_blocked_connect_callback_leaves_another_client_answering;
 mod a_blocked_monitor_callback_leaves_other_circuits_answering;
+mod a_held_medium_callback_leaves_a_pva_client_answering;
 mod a_put_resolves_after_its_monitor_callback;
 mod a_put_resolves_beside_its_own_monitor_future;
 mod a_ready_put_reply_is_not_held_behind_a_slow_put;

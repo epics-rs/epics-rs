@@ -296,6 +296,13 @@ pub struct ConnectionPool {
     /// context's callbacks on that context's worker: a callback that blocks
     /// stalls its own client's delivery, never another client's.
     callbacks: std::sync::OnceLock<epics_base_rs::runtime::background::DedicatedExecutor>,
+    /// The thread the rest of this client's tasks run on (circuits,
+    /// heartbeats, search, reconnects), as pvxs runs a context's I/O and
+    /// timers on its own `PVXCTCP` worker (`client.cpp:1386`); unbound they
+    /// would share the callback pool's Medium band with the IOC's callbacks.
+    /// On tokio the runtime is the executor.
+    #[cfg(exec_backend)]
+    tasks: std::sync::OnceLock<epics_base_rs::runtime::background::DedicatedExecutor>,
 }
 
 /// RAII guard for the single-flight gate slot in
@@ -341,6 +348,25 @@ impl ConnectionPool {
             )
             .expect("start the PVA client callback thread")
         })
+    }
+
+    /// `reactor`, spawning onto this client's task thread.
+    #[cfg(exec_backend)]
+    pub(crate) fn bind(&self, reactor: Reactor) -> Reactor {
+        reactor.with_executor(self.tasks.get_or_init(|| {
+            epics_base_rs::runtime::background::DedicatedExecutor::new(
+                "PVACTASK",
+                epics_base_rs::runtime::task::ThreadPriority::CaServerLow,
+                1,
+            )
+            .expect("start the PVA client task thread")
+        }))
+    }
+
+    /// See the `exec_backend` twin: the runtime is the executor here.
+    #[cfg(tokio_backend)]
+    pub(crate) fn bind(&self, reactor: Reactor) -> Reactor {
+        reactor
     }
 
     /// Enable TLS for every subsequent connect call.

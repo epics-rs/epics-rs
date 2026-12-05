@@ -427,6 +427,34 @@ struct ClientInner {
 static SHARED_SEARCH_ENGINE: tokio::sync::OnceCell<SearchEngine> =
     tokio::sync::OnceCell::const_new();
 
+/// `reactor`, spawning onto the shared engine's own thread: the engine serves
+/// every sharing client, so it runs on none of theirs, as pvxs's shared
+/// `UDPManager` runs on its own `PVXUDP` worker (`udp_collector.cpp:93`).
+#[cfg(exec_backend)]
+fn shared_engine_reactor(
+    reactor: epics_base_rs::runtime::task::Reactor,
+) -> epics_base_rs::runtime::task::Reactor {
+    use epics_base_rs::runtime::background::DedicatedExecutor;
+    use epics_base_rs::runtime::task::ThreadPriority;
+    static THREAD: std::sync::LazyLock<DedicatedExecutor> = std::sync::LazyLock::new(|| {
+        DedicatedExecutor::new(
+            "PVACSEARCH",
+            ThreadPriority::Custom(ThreadPriority::CaServerLow.value() - 4),
+            1,
+        )
+        .expect("start the shared PVA search thread")
+    });
+    reactor.with_executor(&THREAD)
+}
+
+/// See the `exec_backend` twin: the runtime is the executor here.
+#[cfg(tokio_backend)]
+fn shared_engine_reactor(
+    reactor: epics_base_rs::runtime::task::Reactor,
+) -> epics_base_rs::runtime::task::Reactor {
+    reactor
+}
+
 /// Interval between automatic channel-cache sweeps. pvxs enables a
 /// per-`ContextImpl` `cacheCleaner` timer at `channelCacheCleanInterval{10,0}`
 /// (src/client.cpp:57, 666) that runs `cacheClean("", Context::Clean)` over the
@@ -717,6 +745,7 @@ impl PvaClient {
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("the search engine is built on the client's executor");
         if self.uses_shared_search_engine() {
+            let reactor = shared_engine_reactor(reactor);
             let engine = SHARED_SEARCH_ENGINE
                 // The first sharing client's config is the environment's
                 // (an overridden one never shares), so it is not read again.
@@ -742,6 +771,7 @@ impl PvaClient {
         // shared engine above never has either, so it needs neither. One
         // spawn per client, as pvxs's one `ContextImpl`: concurrent first
         // callers wait on it rather than each binding sockets.
+        let reactor = self.inner.pool.bind(reactor);
         self.inner
             .search
             .get_or_try_init(|| {
@@ -788,8 +818,10 @@ impl PvaClient {
         // plain `fn` that may run before any executor exists, so the client
         // cannot hold the capability; every channel is built from here,
         // inside `async`, and carries it from then on.
-        let reactor = epics_base_rs::runtime::task::Reactor::current()
-            .expect("channel construction is awaited on the client's executor");
+        let reactor = self.inner.pool.bind(
+            epics_base_rs::runtime::task::Reactor::current()
+                .expect("channel construction is awaited on the client's executor"),
+        );
         // Forced-server channels skip the cache entirely — pinning is a
         // per-call request, not a global property of the PV name.
         if forced.is_none() {
@@ -2370,11 +2402,13 @@ impl PvaClient {
     {
         // The fan-out goes through the executor seam, not `tokio::task`. Every
         // future below is a wait on the client's own channels — the sockets
-        // belong to the connection tasks — so it is placeable on whichever
-        // executor is polling this call, and `JoinSet::spawn` would instead
+        // belong to the connection tasks — so it is placeable on any executor
+        // and goes on the client's own, as its other tasks do; `JoinSet::spawn` would instead
         // reach for a tokio runtime that a callback-band caller does not have.
-        let reactor = epics_base_rs::runtime::task::Reactor::current()
-            .expect("pvget_many_full_streaming is awaited on an executor");
+        let reactor = self.inner.pool.bind(
+            epics_base_rs::runtime::task::Reactor::current()
+                .expect("pvget_many_full_streaming is awaited on an executor"),
+        );
         let mut set = epics_base_rs::runtime::task::TaskSet::new();
         for (idx, name) in pv_names.iter().enumerate() {
             let client = self.clone();
@@ -2440,8 +2474,10 @@ impl PvaClient {
         F: FnMut(usize, PvaResult<PvInfoResult>),
     {
         // Same seam as `pvget_many_full_streaming`, for the same reason.
-        let reactor = epics_base_rs::runtime::task::Reactor::current()
-            .expect("pvinfo_many_full_streaming is awaited on an executor");
+        let reactor = self.inner.pool.bind(
+            epics_base_rs::runtime::task::Reactor::current()
+                .expect("pvinfo_many_full_streaming is awaited on an executor"),
+        );
         let mut set = epics_base_rs::runtime::task::TaskSet::new();
         for (idx, name) in pv_names.iter().enumerate() {
             let client = self.clone();

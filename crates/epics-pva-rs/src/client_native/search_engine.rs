@@ -7856,11 +7856,14 @@ mod tests {
     fn search_targets_auto_on_is_expand_addr_list_and_extras() {
         let extra: SocketAddr = "10.0.0.5:5076".parse().unwrap();
         let targets = targets_on_this_host(5076, true, &[extra.into()], &[]);
+        // pvxs `removeDups` (`config.cpp:636`): two addresses in one subnet
+        // give one broadcast address twice.
         let mut want = vec![extra];
-        want.extend(crate::config::env::expand_addr_list(
-            &[Ipv4Addr::UNSPECIFIED],
-            5076,
-        ));
+        for addr in crate::config::env::expand_addr_list(&[Ipv4Addr::UNSPECIFIED], 5076) {
+            if !want.contains(&addr) {
+                want.push(addr);
+            }
+        }
         assert_eq!(target_addrs(&targets), want);
         assert!(
             targets.iter().all(|t| t.unicast == (t.ep.addr == extra)),

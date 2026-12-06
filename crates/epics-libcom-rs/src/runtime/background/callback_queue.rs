@@ -480,8 +480,9 @@ pub(super) struct BandQueue<T> {
     nodes: Pool<T>,
 }
 
-/// How long a batch may wait for a lone running worker to take it before a
-/// requester wakes another — #996's `CB_STALE_US`.
+/// How long a batch may wait for a lone running worker to take it, and how
+/// long a woken worker may go without running, before a requester wakes
+/// another — #996's `CB_STALE_US`.
 const STALE_US: u64 = 20;
 
 /// What a push's linking CAS found in the inbox ([`BandQueue::publish`]).
@@ -1037,11 +1038,15 @@ impl<T> Drop for Returns<'_, T> {
 /// callback returns. So a joining push counts the workers that will take the
 /// batch, out of their park and not inside a callback ([`Parking::recruit`]):
 ///
-/// - none: the push wakes a spare, unless two are woken and not yet run;
+/// - none: the push wakes a spare, unless two were woken less than
+///   [`STALE_US`] ago and have not run yet. A worker woken longer ago that
+///   still has not run is held off its CPU, and stops counting — #996 ages
+///   each claim the same way (`claimedAt` in `anyReady`);
 /// - one: trusted while the inbox keeps being taken, and distrusted once a
-///   batch has waited [`STALE_US`] for it. #996 measures that progress in
-///   callbacks run; here it is the inbox being taken, which is what a joining
-///   entry waits for;
+///   batch has waited [`STALE_US`] for it. #996 trusts a lone running worker
+///   outright; the clock stays here because a worker preempted outside a
+///   callback is held off its CPU as surely as a woken one, and the inbox
+///   being taken is what a joining entry waits for;
 /// - two or more: trusted, which keeps the clock off a busy band's pushes.
 ///
 /// Spreading a batch once it is taken belongs to the workers — each pop that
@@ -1072,14 +1077,32 @@ pub(super) struct Parking {
     /// slot with another, which would turn one worker's "I am awake" into the
     /// other's lost wake-up.
     slots: Box<[Event]>,
-    /// Per worker, whether it is inside a callback ([`Parking::in_callback`]).
-    /// Each has a 128-byte block of its own, as C aligns `cbWorker` for its
-    /// `busy` flag: its worker writes it twice per callback.
-    in_callback: Box<[InCallback]>,
+    /// Per worker, what a requester reads of it besides its slot.
+    marks: Box<[Mark]>,
+    /// What [`Mark::claimed_at`] is measured from.
+    epoch: Instant,
 }
 
+/// One worker's marks, in a 128-byte block of its own as C aligns `cbWorker`
+/// for its `busy` flag: its worker writes `in_callback` twice per callback. A
+/// band of one never reads them, so it never writes them.
 #[repr(align(128))]
-struct InCallback(AtomicBool);
+struct Mark {
+    /// Inside a callback ([`Parking::in_callback`]).
+    in_callback: AtomicBool,
+    /// Microseconds past [`Parking::epoch`], odd so never 0, at which a waker
+    /// last claimed this worker's slot — #996's `claimedAt`. Written before
+    /// the claim, so a requester that finds the slot woken reads this claim's
+    /// time or a later one.
+    claimed_at: AtomicU64,
+}
+
+/// Whether a claim made at `at` is a wake-up still on its way at `now`, which
+/// is read only for a claim. 0 is no claim; a claim stamped after `now` was
+/// read is as fresh as one made at it.
+fn fresh(at: u64, now: impl FnOnce() -> u64) -> bool {
+    at != 0 && now().saturating_sub(at) < STALE_US
+}
 
 impl Parking {
     pub(super) fn new(workers: usize) -> Self {
@@ -1087,18 +1110,28 @@ impl Parking {
         Parking {
             sleepers: AtomicUsize::new(0),
             slots: (0..workers).map(|_| Event::new()).collect(),
-            in_callback: (0..workers)
-                .map(|_| InCallback(AtomicBool::new(false)))
+            marks: (0..workers)
+                .map(|_| Mark {
+                    in_callback: AtomicBool::new(false),
+                    claimed_at: AtomicU64::new(0),
+                })
                 .collect(),
+            epoch: Instant::now(),
         }
     }
 
-    /// Mark worker `slot` inside a callback or out of it. A band of one never
-    /// reads the mark, so it never writes it.
+    /// Mark worker `slot` inside a callback or out of it.
     pub(super) fn in_callback(&self, slot: usize, inside: bool) {
-        if self.in_callback.len() > 1 {
-            self.in_callback[slot].0.store(inside, Ordering::Relaxed);
+        if self.marks.len() > 1 {
+            self.marks[slot]
+                .in_callback
+                .store(inside, Ordering::Relaxed);
         }
+    }
+
+    /// Microseconds past `epoch`, odd so never 0.
+    fn now(&self) -> u64 {
+        self.epoch.elapsed().as_micros() as u64 | 1
     }
 
     /// The band's width — how many workers share this queue.
@@ -1166,7 +1199,7 @@ impl Parking {
         if self.sleepers.load(Ordering::SeqCst) == 0 {
             return;
         }
-        self.claim_one();
+        self.claim_one(|| self.now());
     }
 
     /// A requester's wake decision once its push has landed — see *Who wakes
@@ -1179,18 +1212,25 @@ impl Parking {
     /// trusts a worker that has just entered its callback. Neither touches
     /// the wake the batch's first push made.
     pub(super) fn recruit(&self, push: Push, inbox_stalled: impl FnOnce() -> bool) {
+        self.recruit_at(push, inbox_stalled, || self.now());
+    }
+
+    /// [`Parking::recruit`] with the clock it reads, when it reads one.
+    fn recruit_at(&self, push: Push, inbox_stalled: impl FnOnce() -> bool, now: impl Fn() -> u64) {
         if self.sleepers.load(Ordering::SeqCst) == 0 {
             return;
         }
         if push == Push::Joined {
-            let (observers, woken, asleep) = self.observers();
+            let (observers, claims, asleep) = self.observers();
             match observers {
                 0 => {
                     // A claim lost to a race is a worker another signaller
                     // woke or one that woke by itself: the batch has its
                     // second worker either way.
-                    if let (0 | 1, Some(slot)) = (woken, asleep) {
-                        slot.signal_if_parked();
+                    if let Some(j) = asleep
+                        && !fresh(claims[1], &now)
+                    {
+                        self.claim(j, &now);
                     }
                     return;
                 }
@@ -1198,43 +1238,68 @@ impl Parking {
                 _ => return,
             }
         }
-        self.claim_one();
+        self.claim_one(now);
     }
 
     /// The workers that will take a joined batch — out of their park and not
-    /// inside a callback — counted up to two; how many are woken and not yet
-    /// run; and the first one asleep.
+    /// inside a callback — counted up to two; the two latest claims on
+    /// workers woken and not yet run, latest first and 0 for none; and the
+    /// first worker asleep. Two woken workers are trusted exactly when the
+    /// older of the two latest claims is [`fresh`].
     ///
     /// The scan only reads, because every push of a burst lands here until a
     /// worker runs: claiming through [`Parking::wake_one`]'s scan would
     /// re-unpark the woken workers on each of those pushes.
-    fn observers(&self) -> (usize, usize, Option<&Event>) {
-        let (mut observers, mut woken, mut asleep) = (0, 0, None);
-        for (slot, inside) in self.slots.iter().zip(&self.in_callback) {
+    fn observers(&self) -> (usize, [u64; 2], Option<usize>) {
+        let (mut observers, mut claims, mut asleep) = (0, [0u64; 2], None);
+        for (j, (slot, mark)) in self.slots.iter().zip(&self.marks).enumerate() {
             match slot.peek() {
-                Waiter::Running if !inside.0.load(Ordering::Relaxed) => {
+                Waiter::Running if !mark.in_callback.load(Ordering::Relaxed) => {
                     observers += 1;
                     if observers == 2 {
                         break;
                     }
                 }
                 Waiter::Running => {}
-                Waiter::Woken => woken += 1,
+                Waiter::Woken => {
+                    let at = mark.claimed_at.load(Ordering::Relaxed);
+                    if at > claims[0] {
+                        claims = [at, claims[0]];
+                    } else if at > claims[1] {
+                        claims[1] = at;
+                    }
+                }
                 Waiter::Asleep => {
-                    asleep.get_or_insert(slot);
+                    asleep.get_or_insert(j);
                 }
             }
         }
-        (observers, woken, asleep)
+        (observers, claims, asleep)
     }
 
-    /// Claim one parked worker — the scan [`Parking::wake_one`] describes.
-    fn claim_one(&self) {
-        for slot in &self.slots {
-            if slot.signal_if_parked() == Signalled::Claimed {
+    /// Claim one parked worker — the scan [`Parking::wake_one`] describes. A
+    /// slot another signaller holds is signalled too and passed over.
+    fn claim_one(&self, now: impl Fn() -> u64) {
+        for (j, slot) in self.slots.iter().enumerate() {
+            let signalled = match slot.peek() {
+                Waiter::Running => continue,
+                Waiter::Asleep => self.claim(j, &now),
+                Waiter::Woken => slot.signal(),
+            };
+            if signalled == Signalled::Claimed {
                 return;
             }
         }
+    }
+
+    /// Claim worker `j`'s slot, its claim time stamped first. Every claim
+    /// [`Parking`] makes comes through here, which is what lets a requester
+    /// age every woken worker it finds.
+    fn claim(&self, j: usize, now: impl Fn() -> u64) -> Signalled {
+        if self.marks.len() > 1 {
+            self.marks[j].claimed_at.store(now(), Ordering::Relaxed);
+        }
+        self.slots[j].signal()
     }
 
     /// Wake every parked worker — the shutdown path, where each has to re-test
@@ -1613,15 +1678,17 @@ mod tests {
         band(3, 0).recruit(Push::Joined, || stalled(true));
         assert_eq!(asked.get(), 0, "nobody parked, nothing to decide");
 
+        // A clock that stands still: every claim below is fresh.
+        let t = || 1000;
         let p = band(3, 3);
-        assert_eq!(p.slots[0].signal(), Signalled::Claimed, "the batch's wakee");
-        p.recruit(Push::Joined, || stalled(false));
+        p.recruit_at(Push::Began, || stalled(false), t);
+        p.recruit_at(Push::Joined, || stalled(false), t);
         assert_eq!(
             asleep(&p),
             1,
             "the wakee has not run, so a spare is woken beside it"
         );
-        p.recruit(Push::Joined, || stalled(false));
+        p.recruit_at(Push::Joined, || stalled(false), t);
         assert_eq!(asleep(&p), 1, "two woken are trusted");
         assert_eq!(asked.get(), 0, "and no clock was read for either");
 
@@ -1640,8 +1707,8 @@ mod tests {
         let p = band(4, 2);
         p.in_callback(0, true);
         p.in_callback(1, true);
-        assert_eq!(p.slots[2].signal(), Signalled::Claimed, "the batch's wakee");
-        p.recruit(Push::Joined, || stalled(false));
+        p.recruit_at(Push::Began, || stalled(false), t);
+        p.recruit_at(Push::Joined, || stalled(false), t);
         assert_eq!(
             asleep(&p),
             0,
@@ -1669,6 +1736,36 @@ mod tests {
             "a worker out of its callback is trusted again"
         );
         assert_eq!(asked.get(), 3);
+    }
+
+    /// A woken worker counts toward the two a joining push trusts only for
+    /// `STALE_US` after its claim; past that it is held off its CPU, and a
+    /// spare is woken beside it. One case per boundary: a microsecond short of
+    /// the interval, at it, and one fresh claim beside stale ones.
+    #[test]
+    fn a_wake_up_stops_counting_once_it_is_the_stale_interval_old() {
+        let t0 = 1001;
+        let p = band(4, 4);
+        p.recruit_at(Push::Began, || false, || t0);
+        p.recruit_at(Push::Joined, || false, || t0);
+        assert_eq!(asleep(&p), 2, "a lone wake-up gets a second beside it");
+
+        p.recruit_at(Push::Joined, || false, || t0 + STALE_US - 1);
+        assert_eq!(asleep(&p), 2, "two wake-ups under the interval are trusted");
+
+        p.recruit_at(Push::Joined, || false, || t0 + STALE_US);
+        assert_eq!(
+            asleep(&p),
+            1,
+            "two wake-ups the interval old are held off their CPUs"
+        );
+
+        p.recruit_at(Push::Joined, || false, || t0 + STALE_US);
+        assert_eq!(
+            asleep(&p),
+            0,
+            "one fresh wake-up beside stale ones gets a second"
+        );
     }
 
     /// The stall clock's boundaries: the first request to ask starts it, one

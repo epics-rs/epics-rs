@@ -2117,6 +2117,11 @@ impl PvSubscription {
     pub fn try_recv_event(&mut self) -> Result<MonitorEvent, TryRecvError> {
         self.reader.try_recv()
     }
+
+    /// C `npend`: the events queued for this subscription.
+    pub fn npend(&self) -> usize {
+        self.reader.npend()
+    }
 }
 
 impl Drop for PvSubscription {

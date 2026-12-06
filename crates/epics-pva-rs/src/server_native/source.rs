@@ -2190,8 +2190,12 @@ pub fn plain_monitor_updates(rx: MonitorStream<PvField>) -> MonitorStream<Monito
 /// without a reactor and park only when all are empty.
 pub enum MonitorStream<T> {
     /// A source that pushes into a channel: the PVA gateway's fanout, the
-    /// service framework, and every test source. Unchanged behaviour — this
-    /// is what the trait used to return unconditionally.
+    /// service framework, and every test source. A channel does not squash,
+    /// so the server keeps this op's queue itself: it moves what the channel
+    /// holds into a queue of `queueSize` that squashes into its tail (pvxs
+    /// `doPost`) whether or not the client can take a frame, so a client that
+    /// stopped the monitor never holds the producer up and gets the newest
+    /// value.
     Channel(mpsc::Receiver<T>),
     /// A `SharedPV` monitor ring, consumed directly. Squash-to-tail
     /// (pvxs `servermon.cpp:283-286`) lives in the ring itself, so serving it
@@ -2200,7 +2204,9 @@ pub enum MonitorStream<T> {
     Ring(crate::server_native::shared_pv::MonitorRing<T>),
     /// A database/PV subscription owned by this stream, with the source's
     /// per-event transform applied on pull. Replaces the three
-    /// `server/native_source` bridge tasks.
+    /// `server/native_source` bridge tasks. Its event queue is C's
+    /// `dbEvent` queue, not the op's, so the server drains it into the op's
+    /// queue as it does a [`Self::Channel`].
     Upstream(UpstreamMonitor<T>),
     /// A `PvField` producer served through an infallible per-item map. Only
     /// ever `PvField -> MonitorUpdate` ([`plain_monitor_updates`]).
@@ -2267,6 +2273,14 @@ impl PlainMonitor {
             PlainMonitorKind::Upstream(_) => false,
         }
     }
+
+    fn drain_bound(&self) -> Option<usize> {
+        match &self.0 {
+            PlainMonitorKind::Channel(rx) => Some(rx.len()),
+            PlainMonitorKind::Ring(_) => None,
+            PlainMonitorKind::Upstream(up) => Some(up.held()),
+        }
+    }
 }
 
 impl<T> MonitorStream<T> {
@@ -2318,6 +2332,20 @@ impl<T> MonitorStream<T> {
             Self::Upstream(_) => false,
         }
     }
+
+    /// `None` for a [`MonitorStream::Ring`], which is the op's queue: the
+    /// server takes from it only the frame it sends next. Otherwise the
+    /// stream's queue is not the op's and the server drains it into its own,
+    /// taking per pass at most this, what the stream holds now, so that a
+    /// producer outrunning the drain cannot keep the pass from its send.
+    pub(crate) fn drain_bound(&self) -> Option<usize> {
+        match self {
+            Self::Channel(rx) => Some(rx.len()),
+            Self::Ring(_) => None,
+            Self::Upstream(up) => Some(up.held()),
+            Self::Mapped { inner, .. } => inner.drain_bound(),
+        }
+    }
 }
 
 impl MonitorStream<PvField> {
@@ -2351,8 +2379,9 @@ impl MonitorStream<PvField> {
     }
 }
 
-/// A source that already produces `T` on a channel keeps working untouched —
-/// this is what turns the ~60 existing `Some(rx)` returns into `Some(rx.into())`.
+/// A source that produces `T` on a channel serves it as is, and the server
+/// keeps the op's squashing queue for it ([`MonitorStream::Channel`]) — this
+/// is what turns the ~60 existing `Some(rx)` returns into `Some(rx.into())`.
 impl<T> From<mpsc::Receiver<T>> for MonitorStream<T> {
     fn from(rx: mpsc::Receiver<T>) -> Self {
         Self::Channel(rx)
@@ -2446,6 +2475,15 @@ impl<T> UpstreamMonitor<T> {
     pub fn with_seed(mut self, value: T) -> Self {
         self.seed = Some(value);
         self
+    }
+
+    /// The seed still to hand out and the events queued behind it.
+    fn held(&self) -> usize {
+        usize::from(self.seed.is_some())
+            + match &self.upstream {
+                UpstreamSub::Db(s, _) => s.npend(),
+                UpstreamSub::Pv(s, _) => s.npend(),
+            }
     }
 
     async fn recv(&mut self) -> Option<T> {

@@ -49,7 +49,7 @@ use crate::pvdata::encode::{
 use crate::pvdata::{FieldDesc, NoConvert, PvField, RpcReply};
 
 use super::config::PvaServerConfig;
-use super::source::{ChannelInvalidator, DynSource, OpError};
+use super::source::{ChannelInvalidator, DynSource, MonitorStream, OpError};
 use crate::liveness_clock::LivenessClock;
 
 // The accept loop moved to `super::accept` (RTEMS phase 6 item 7 stage A);
@@ -2532,10 +2532,87 @@ struct QueuedUpdate {
     changed: Arc<BitSet>,
 }
 
-/// The decoded update a monitor's next frame carries, and the SINGLE owner of
+impl crate::server_native::shared_pv::SquashTail for QueuedUpdate {
+    /// The update's own squash. The wire bitset of the unioned marked sets is
+    /// the union of the two wire bitsets: a marked path selects a subtree,
+    /// the request mask intersects, and
+    /// [`crate::pvdata::encode::canonical_changed_bitset`] keeps leaves —
+    /// each step distributes over union — and a `marked: None` side already
+    /// frames every selected leaf, which contains any marked subset.
+    fn squash(&mut self, newer: Self) {
+        self.update.squash(newer.update);
+        if self.update.type_changed {
+            self.changed = Arc::new(BitSet::new());
+        } else if !Arc::ptr_eq(&self.changed, &newer.changed) {
+            Arc::make_mut(&mut self.changed).union_with(&newer.changed);
+        }
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.update.type_changed
+    }
+}
+
+/// The op's queue (pvxs `MonitorOp::queue`) as the server holds it. For a
+/// [`MonitorStream::Ring`], which is the op's queue itself, it holds only the
+/// element taken for the frame sent next. For a stream the server drains
+/// ([`MonitorStream::drain_bound`]) it is the op's queue: everything drained,
+/// squashed at the negotiated limit and counted in the op's report.
+struct OpQueue<T> {
+    items: VecDeque<T>,
+    limit: usize,
+    /// The op's report, when this is the op's queue.
+    stat: Option<Arc<crate::server_native::peers::MonitorStat>>,
+}
+
+impl<T: crate::server_native::shared_pv::SquashTail> OpQueue<T> {
+    fn new(limit: usize, stat: Option<Arc<crate::server_native::peers::MonitorStat>>) -> Self {
+        Self {
+            items: VecDeque::new(),
+            limit,
+            stat,
+        }
+    }
+
+    fn push(&mut self, ev: T) {
+        let posted =
+            crate::server_native::shared_pv::post_to_queue(&mut self.items, self.limit, ev, false);
+        if let Some(stat) = &self.stat {
+            posted.count_into(stat);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        self.items.pop_front()
+    }
+}
+
+/// Hand `accrue` what a stream the server drains holds as the pass begins,
+/// and no more, so a producer outrunning the drain cannot keep the pass from
+/// its send. A [`MonitorStream::Ring`] is not drained.
+fn drain_pass<T>(rx: &mut MonitorStream<T>, source_open: &mut bool, mut accrue: impl FnMut(T)) {
+    let Some(held) = rx.drain_bound().filter(|_| *source_open) else {
+        return;
+    };
+    for _ in 0..held {
+        match rx.try_recv() {
+            Ok(ev) => accrue(ev),
+            Err(mpsc::error::TryRecvError::Empty) => return,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                *source_open = false;
+                return;
+            }
+        }
+    }
+}
+
+/// The decoded updates a monitor's next frames carry, and the SINGLE owner of
 /// the admission test pvxs `ServerMonitorControl::doPost` applies
-/// (`servermon.cpp:239-289`). The queue and its squash are the source's; this
-/// holds the seed or the one update taken for the frame being sent.
+/// (`servermon.cpp:239-289`): the seed, then the [`OpQueue`].
 ///
 /// Invariant: **an update is admitted only if it would produce a
 /// non-empty wire changed-bitset** (or it is the first post, or a terminal).
@@ -2560,7 +2637,9 @@ struct QueuedUpdate {
 /// with no seed leaves `first` set, so ITS first stream event is the exempt
 /// one — exactly `MonitorOp::first` ("set until first update queued").
 struct MonitorQueue<'a> {
-    pending: Option<QueuedUpdate>,
+    /// The connect-time seed, sent ahead of `queue` and outside its limit.
+    seed: Option<QueuedUpdate>,
+    queue: OpQueue<QueuedUpdate>,
     /// pvxs `MonitorOp::first` — set until the first update is queued.
     first: bool,
     intro: &'a FieldDesc,
@@ -2583,9 +2662,10 @@ struct MonitorQueue<'a> {
 const SHARED_CHANGED_CAP: usize = 8;
 
 impl<'a> MonitorQueue<'a> {
-    fn new(intro: &'a FieldDesc, mask: &'a BitSet) -> Self {
+    fn new(intro: &'a FieldDesc, mask: &'a BitSet, queue: OpQueue<QueuedUpdate>) -> Self {
         Self {
-            pending: None,
+            seed: None,
+            queue,
             first: true,
             intro,
             mask,
@@ -2605,10 +2685,10 @@ impl<'a> MonitorQueue<'a> {
         self.first = false;
         let update = crate::server_native::MonitorUpdate::from(initial);
         let changed = self.wire_changed(&update);
-        self.pending = Some(QueuedUpdate { update, changed });
+        self.seed = Some(QueuedUpdate { update, changed });
     }
 
-    /// pvxs `doPost`'s admission, on an empty slot. Returns whether the
+    /// pvxs `doPost`: the admission, then the queue step. Returns whether the
     /// update was taken (`false` = dropped by the mask test, i.e.
     /// `real == false`).
     ///
@@ -2622,11 +2702,7 @@ impl<'a> MonitorQueue<'a> {
             return false;
         }
         self.first = false;
-        debug_assert!(
-            self.pending.is_none(),
-            "an update is taken only into an empty slot"
-        );
-        self.pending = Some(QueuedUpdate {
+        self.queue.push(QueuedUpdate {
             update: ev,
             changed,
         });
@@ -2681,11 +2757,11 @@ impl<'a> MonitorQueue<'a> {
     }
 
     fn is_empty(&self) -> bool {
-        self.pending.is_none()
+        self.seed.is_none() && self.queue.is_empty()
     }
 
     fn pop(&mut self) -> Option<QueuedUpdate> {
-        self.pending.take()
+        self.seed.take().or_else(|| self.queue.pop())
     }
 }
 
@@ -2721,13 +2797,17 @@ struct MonitorSubscriberArgs {
 /// abort handle + the Executing<->Idle edge owner so the INIT branch can
 /// install them into the op's `OpState`.
 ///
-/// Invariant — one bounded FIFO per monitor, and it is the source's
-/// (`updates`, sized by the negotiated `queueSize`): pvxs's `MonitorOp::queue`,
-/// whose producer squashes into the tail once it is full (`doPost`). The
-/// subscriber takes an update from it only for the frame it sends next, ONLY
-/// while Executing (after a MONITOR START, not STOPped) and holding pipeline
-/// credit, so INIT->START and STOP->START accrue in the source, and a monitor
-/// that cannot send does no work however fast the source posts.
+/// Invariant — one bounded FIFO per monitor, sized by the negotiated
+/// `queueSize` and squashing into its tail once full: pvxs's `MonitorOp::queue`
+/// (`doPost`). A source's ring is that queue, and the subscriber takes an
+/// update from it only for the frame it sends next, ONLY while Executing
+/// (after a MONITOR START, not STOPped) and holding pipeline credit, so
+/// INIT->START and STOP->START accrue in the ring and a monitor that cannot
+/// send does no work however fast the source posts. Any other stream (a
+/// channel, a database subscription) is not that queue: the subscriber drains
+/// it into an [`OpQueue`] in every state, at most what it holds per pass, so
+/// its producer never waits on a client that has stopped the monitor or holds
+/// no credit, and every pass still reaches a send.
 ///
 /// Executing state is read from the op's `monitor_exec` watch (set by
 /// [`MonitorStartControl`] on every START/STOP edge). Teardown: the returned
@@ -2897,21 +2977,26 @@ fn monitor_subscriber(
                 // emitted first, ahead of the backlog.
                 let mut seed_cooked: Option<crate::server_native::source::SourceRead> =
                     seed_raw_initial;
-                let mut pending: Option<crate::server_native::RawMonitorEvent> = None;
+                let drains = rx_raw.drain_bound().is_some();
+                let mut pending = OpQueue::new(
+                    monitor_options.queue_size as usize,
+                    drains.then(|| mon_stat.clone()),
+                );
                 let mut source_open = true;
                 rx_raw.report_into(&mon_stat);
                 loop {
                     let executing = exec.executing();
-                    // Taken only for the frame sent next (see `monitor_subscriber`):
-                    // the seed first, then one raw event.
-                    if executing && seed_cooked.is_none() && pending.is_none() && source_open {
+                    drain_pass(&mut rx_raw, &mut source_open, |e| pending.push(e));
+                    // A ring is taken from only for the frame sent next (see
+                    // `monitor_subscriber`): the seed first, then one raw event.
+                    if executing && seed_cooked.is_none() && pending.is_empty() && source_open {
                         match rx_raw.try_recv() {
-                            Ok(e) => pending = Some(e),
+                            Ok(e) => pending.push(e),
                             Err(mpsc::error::TryRecvError::Empty) => {}
                             Err(mpsc::error::TryRecvError::Disconnected) => source_open = false,
                         }
                     }
-                    let has_work = seed_cooked.is_some() || pending.is_some();
+                    let has_work = seed_cooked.is_some() || !pending.is_empty();
                     // Executing-gated terminal FINISH (see the decoded path): an
                     // Idle/never-STARTed monitor holds the backlog and the finish
                     // until a later START rather than emitting FINISH on source-close,
@@ -2964,7 +3049,7 @@ fn monitor_subscriber(
                             continue;
                         }
                         let ev = pending
-                            .take()
+                            .pop()
                             .expect("has_work && no seed => pending is set");
                         if ev.type_changed {
                             let finish = build_monitor_finish(ioid, order_now());
@@ -3008,12 +3093,12 @@ fn monitor_subscriber(
                     }
                     tokio::select! {
                         biased;
-                        r = rx_raw.recv(), if source_open && executing => match r {
-                            Some(ev) => pending = Some(ev),
-                            None => source_open = false,
-                        },
                         open = exec.edge() => if !open {
                             return;
+                        },
+                        r = rx_raw.recv(), if source_open && (executing || drains) => match r {
+                            Some(ev) => pending.push(ev),
+                            None => source_open = false,
                         },
                     }
                 }
@@ -3102,7 +3187,15 @@ fn monitor_subscriber(
             // exactly once, like epics-base `dbChannelRunPreChain`; a gating filter
             // that drops it suppresses the initial frame, a transform mismatch
             // tears the monitor down with an error).
-            let mut pending = MonitorQueue::new(&intro_clone, &mask_clone);
+            let drains = rx.drain_bound().is_some();
+            let mut pending = MonitorQueue::new(
+                &intro_clone,
+                &mask_clone,
+                OpQueue::new(
+                    monitor_options.queue_size as usize,
+                    drains.then(|| mon_stat.clone()),
+                ),
+            );
             if let Some(initial) = seed_initial {
                 pending.seed(initial);
             }
@@ -3119,6 +3212,10 @@ fn monitor_subscriber(
                 // task did — including while the loop is parked waiting for an
                 // update that a suspended upstream will never send.
                 gate_driver.apply(executing).await;
+                // pvxs `post` reaches the op's queue whatever the client's state.
+                drain_pass(&mut rx, &mut source_open, |e| {
+                    pending.push(e);
+                });
                 // pvxs's `finished`: the source has closed, so what it queued is
                 // all that will come. The terminal FINISH follows the rest of the
                 // queue, gated like every DATA frame: pvxs holds the backlog and
@@ -3243,14 +3340,14 @@ fn monitor_subscriber(
                 chained = false;
                 tokio::select! {
                     biased;
-                    r = rx.recv(), if take => match r {
+                    open = exec.edge() => if !open {
+                        return;
+                    },
+                    r = rx.recv(), if source_open && (take || drains) => match r {
                         Some(ev) => {
                             pending.push(ev);
                         }
                         None => source_open = false,
-                    },
-                    open = exec.edge() => if !open {
-                        return;
                     },
                     _ = wait_credit_refill(refill) => {}
                 }
@@ -9646,7 +9743,7 @@ mod tests {
 
         // No seed: `first` is still set, so the FIRST post is exempt from the
         // mask test even though `alarm.severity` lies outside `field(value)`.
-        let mut q = MonitorQueue::new(&intro, &mask);
+        let mut q = MonitorQueue::new(&intro, &mask, OpQueue::new(4, None));
         assert!(
             q.push(upd(1, &["alarm.severity"])),
             "the first post is always taken (MonitorOp::first)"
@@ -9666,7 +9763,7 @@ mod tests {
 
         // A seeded op consumes the `first` exemption, so its very first stream
         // event is already mask-tested.
-        let mut q = MonitorQueue::new(&intro, &mask);
+        let mut q = MonitorQueue::new(&intro, &mask, OpQueue::new(4, None));
         q.seed(tag(0).into());
         assert_eq!(tags(&mut q), Some(tag(0)), "the seed is sent first");
         assert!(
@@ -9677,7 +9774,7 @@ mod tests {
         // A source that marks nothing posts a wholly-changed value — pvxs's
         // fully-marked Value — so it passes `testmask` for any mask that
         // selects at least one LEAF. `field(value)` does.
-        let mut q = MonitorQueue::new(&intro, &mask);
+        let mut q = MonitorQueue::new(&intro, &mask, OpQueue::new(4, None));
         q.seed(tag(0).into());
         q.pop();
         assert!(
@@ -9692,7 +9789,7 @@ mod tests {
 
         // The terminal boundary is pvxs's null Value (`if(real || !val)`): it
         // must be taken regardless of the mask, or the MONITOR FINISH is lost.
-        let mut q = MonitorQueue::new(&intro, &mask);
+        let mut q = MonitorQueue::new(&intro, &mask, OpQueue::new(4, None));
         q.seed(tag(0).into());
         q.pop();
         assert!(
@@ -9787,7 +9884,7 @@ mod tests {
             "no leaf below it is selected"
         );
 
-        let mut q = MonitorQueue::new(&intro, &bogus);
+        let mut q = MonitorQueue::new(&intro, &bogus, OpQueue::new(4, None));
         q.seed(seed.clone().into());
         q.pop();
         assert!(
@@ -9809,7 +9906,7 @@ mod tests {
         // the wire bitset is exactly that leaf.
         let real = crate::pv_request::request_to_mask(&intro, Some(&request("secondsPastEpoch")))
             .expect("a matched leaf selects it");
-        let mut q = MonitorQueue::new(&intro, &real);
+        let mut q = MonitorQueue::new(&intro, &real, OpQueue::new(4, None));
         q.seed(seed.clone().into());
         q.pop();
         assert!(
@@ -9839,7 +9936,7 @@ mod tests {
             type_changed: false,
             overrun: Vec::new(),
         };
-        let mut q = MonitorQueue::new(&intro, &bogus);
+        let mut q = MonitorQueue::new(&intro, &bogus, OpQueue::new(4, None));
         q.seed(seed.clone().into());
         q.pop();
         assert!(
@@ -9853,7 +9950,7 @@ mod tests {
 
         // A mask that selects a leaf admits the same unmarked post, and the
         // frame carries that leaf — gate and wire stay one computation.
-        let mut q = MonitorQueue::new(&intro, &real);
+        let mut q = MonitorQueue::new(&intro, &real, OpQueue::new(4, None));
         q.seed(seed.into());
         q.pop();
         assert!(
@@ -9931,7 +10028,7 @@ mod tests {
         let value: Arc<[String]> = vec!["value".to_string()].into();
         let alarm: Arc<[String]> = vec!["alarm".to_string()].into();
         let all = BitSet::all_set(intro.total_bits());
-        let mut q = MonitorQueue::new(&intro, &all);
+        let mut q = MonitorQueue::new(&intro, &all, OpQueue::new(4, None));
         let bits: Vec<_> = [
             upd(Arc::clone(&value).into()),
             upd(Arc::clone(&alarm).into()),
@@ -13112,11 +13209,23 @@ mod tests {
         );
     }
 
-    /// Raw fast path: an Idle monitor takes nothing from its source, so the
-    /// INIT->START backlog is the source's to bound. A source channel of two
-    /// is full after two events, and START delivers the seed and then both.
+    /// `send` into a source channel, which must not wait on a client that
+    /// cannot take a frame: the server drains a channel whatever its state.
+    #[cfg(test)]
+    async fn pvx61_send_unblocked<T>(tx: &mpsc::Sender<T>, value: T) {
+        let sent = epics_base_rs::runtime::task::timeout(PVX61_WAIT, tx.send(value)).await;
+        assert!(
+            matches!(sent, Ok(Ok(()))),
+            "a producer must never wait on a client that cannot take a frame"
+        );
+    }
+
+    /// Raw fast path: an Idle monitor drains its channel into the op's queue
+    /// of queueSize, which squashes into its tail (pvxs `doPost`), so a
+    /// 2-deep channel takes five events and START delivers the seed, the
+    /// first event and the newest.
     #[epics_macros_rs::epics_test]
-    async fn pvx61_raw_idle_monitor_leaves_its_backlog_in_the_source() {
+    async fn pvx61_raw_idle_monitor_squashes_its_channel_to_queue_size() {
         let order = ByteOrder::Little;
         let (sid, ioid) = (9u32, 708u32);
         let intro = three_field_intro();
@@ -13142,17 +13251,9 @@ mod tests {
         .expect("MONITOR INIT ok");
         let _ = rx.recv().await.expect("INIT introspection reply");
 
-        for i in 1..=2 {
-            raw_tx
-                .try_send(pvx61_raw_event(i, order))
-                .expect("raw event queued");
+        for i in 1..=5 {
+            pvx61_send_unblocked(&raw_tx, pvx61_raw_event(i, order)).await;
         }
-        // absence-window: an Idle monitor emits nothing, so no frame can follow the take it must not make
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
-        assert!(
-            raw_tx.try_send(pvx61_raw_event(3, order)).is_err(),
-            "an Idle monitor must leave its backlog in the source"
-        );
 
         pvx61_drive(
             &pvx61_ctrl_frame(sid, ioid, 0x44, order),
@@ -13174,19 +13275,23 @@ mod tests {
                 .expect("end marker queued");
         })
         .await;
-        assert_eq!(seq, vec![0, 1, 2], "the seed, then the source's backlog");
+        assert_eq!(
+            seq,
+            vec![0, 1, 5],
+            "the seed, then the op's queue of 2 with the newest squashed into its tail"
+        );
     }
 
-    /// Raw fast path, Executing: while a send is blocked the monitor takes
-    /// nothing more from its source, so a burst behind it fills the source's
-    /// queue (where a squashing source would squash it) and then follows in
-    /// order.
+    /// Raw fast path, Executing: a burst that arrives while a send is blocked
+    /// waits in the channel, and the pass after the send drains it into the
+    /// op's queue, which squashes it to queueSize (pvxs `doPost` coalescing at
+    /// `limit`) rather than forwarding it event by event.
     #[epics_macros_rs::epics_test]
-    async fn pvx61_raw_burst_behind_blocked_send_stays_in_the_source() {
+    async fn pvx61_raw_burst_behind_blocked_send_squashes_to_queue_size() {
         let order = ByteOrder::Little;
         let (sid, ioid) = (9u32, 711u32);
         let intro = three_field_intro();
-        let (mut channels, _source, raw_tx) = pvx61_raw_channels_holding(sid, &intro, 2);
+        let (mut channels, _source, raw_tx) = pvx61_raw_channels(sid, &intro);
         // One slot: the seed fills it, so the send of post 1 blocks.
         let (tx, mut rx) = test_srv_tx(1);
         let config = PvaServerConfig::default();
@@ -13221,20 +13326,15 @@ mod tests {
         }
         pvx61_until("the seed is queued", || rx.len() == 1).await;
         pvx61_until("post 1 is taken for the blocked send", || {
-            raw_tx.capacity() == 2
+            raw_tx.capacity() == raw_tx.max_capacity()
         })
         .await;
-        for i in 2..=3 {
+        for i in 2..=6 {
             raw_tx
-                .try_send(pvx61_raw_event(i, order))
+                .send(pvx61_raw_event(i, order))
+                .await
                 .expect("raw event queued");
         }
-        // absence-window: a monitor parked in a send emits nothing until it completes, so no frame can follow the take it must not make
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
-        assert!(
-            raw_tx.try_send(pvx61_raw_event(4, order)).is_err(),
-            "a monitor blocked on a send must take nothing more from its source"
-        );
 
         let seq = pvx61_take_data_a(&mut rx, &intro, order, 4, || {
             raw_tx
@@ -13242,7 +13342,11 @@ mod tests {
                 .expect("end marker queued");
         })
         .await;
-        assert_eq!(seq, vec![0, 1, 2, 3], "the burst follows in order");
+        assert_eq!(
+            seq,
+            vec![0, 1, 2, 6],
+            "posts 2..6 behind the blocked send squash to queueSize=2"
+        );
     }
 
     /// A decoded-path source over whatever stream a test hands it: a
@@ -13358,6 +13462,221 @@ mod tests {
             seq,
             vec![0, 1, 2, 6],
             "posts 2..6 queued behind the blocked send squash to queueSize=2"
+        );
+    }
+
+    /// A 4-deep channel source refreshed while the peer has the monitor
+    /// STOPped: the server drains it into the op's queue of queueSize, so the
+    /// producer never waits, and START delivers the first post and then the
+    /// newest squashed into the tail (pvxs `doPost`), not the channel's four
+    /// oldest.
+    #[epics_macros_rs::epics_test]
+    async fn pvx61_stopped_peer_gets_the_newest_of_a_refreshed_channel() {
+        let order = ByteOrder::Little;
+        let (sid, ioid) = (9u32, 713u32);
+        let intro = three_field_intro();
+        let (post, updates) = mpsc::channel::<PvField>(4);
+        let source: DynSource = Arc::new(ChanSeedSource {
+            intro: intro.clone(),
+            seed: three_field_value(0, 0, 0),
+            rx: std::sync::Mutex::new(Some(updates.into())),
+        });
+        let mut channels = ChannelTable::new();
+        channels.insert(
+            sid,
+            ChannelState::new(ChannelOpen {
+                name: "dut".into(),
+                cid: 0,
+                sid,
+                introspection: Some(std::sync::Arc::new(intro.clone())),
+                source,
+                stat: crate::server_native::peers::ChannelStat::new(String::new()),
+                open_cred: Arc::new(ClientCredentials::anonymous(TEST_PEER)),
+            }),
+        );
+        let (tx, mut rx) = test_srv_tx(64);
+        let config = PvaServerConfig::default();
+        let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
+        let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
+        let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
+
+        for (frame, what) in [
+            (pvx61_init_frame(sid, ioid, 2, order), "MONITOR INIT"),
+            (pvx61_ctrl_frame(sid, ioid, 0x44, order), "MONITOR START"),
+        ] {
+            pvx61_drive(
+                &frame,
+                &tx,
+                &mut channels,
+                order,
+                &config,
+                &mut encode_cache,
+                peer,
+                &cred,
+                &discard_mon_fin(),
+            )
+            .await
+            .expect(what);
+            if what == "MONITOR INIT" {
+                let _ = rx.recv().await.expect("INIT introspection reply");
+            }
+        }
+        let seed = epics_base_rs::runtime::task::timeout(PVX61_WAIT, rx.recv())
+            .await
+            .expect("the seed frame")
+            .expect("the writer queue is open");
+        assert_eq!(pvx61_decode_data_a(&seed, &intro, order), Some(0));
+
+        pvx61_drive(
+            &pvx61_ctrl_frame(sid, ioid, 0x04, order),
+            &tx,
+            &mut channels,
+            order,
+            &config,
+            &mut encode_cache,
+            peer,
+            &cred,
+            &discard_mon_fin(),
+        )
+        .await
+        .expect("MONITOR STOP ok");
+        for i in 1..=8 {
+            pvx61_send_unblocked(&post, three_field_value(i, 0, 0)).await;
+        }
+        pvx61_drive(
+            &pvx61_ctrl_frame(sid, ioid, 0x44, order),
+            &tx,
+            &mut channels,
+            order,
+            &config,
+            &mut encode_cache,
+            peer,
+            &cred,
+            &discard_mon_fin(),
+        )
+        .await
+        .expect("MONITOR START ok");
+
+        let seq = pvx61_take_data_a(&mut rx, &intro, order, 2, || {
+            post.try_send(three_field_value(PVX61_END, 0, 0))
+                .expect("end marker queued");
+        })
+        .await;
+        assert_eq!(
+            seq,
+            vec![1, 8],
+            "the first post, then the newest squashed into the op's queue of 2"
+        );
+    }
+
+    /// A simple PV's subscription refreshed while the peer has the monitor
+    /// STOPped: its event queue is C's `dbEvent` queue, not the op's, so the
+    /// server drains it into the op's queue of queueSize and START delivers the
+    /// first post and then the newest, not every refresh.
+    #[epics_macros_rs::epics_test]
+    async fn pvx61_stopped_peer_gets_the_newest_of_a_refreshed_pv_subscription() {
+        use epics_base_rs::types::EpicsValue;
+        let order = ByteOrder::Little;
+        let (sid, ioid) = (9u32, 715u32);
+        let intro = three_field_intro();
+        let pv = Arc::new(epics_base_rs::server::pv::ProcessVariable::new(
+            "dut",
+            EpicsValue::Long(0),
+        ));
+        let sub = epics_base_rs::server::pv::PvSubscription::subscribe(pv.clone())
+            .await
+            .expect("subscribed");
+        let updates =
+            crate::server_native::UpstreamMonitor::from_pv(sub, |snap| match snap.value {
+                EpicsValue::Long(a) => Some(three_field_value(a, 0, 0)),
+                _ => None,
+            });
+        let source: DynSource = Arc::new(ChanSeedSource {
+            intro: intro.clone(),
+            seed: three_field_value(0, 0, 0),
+            rx: std::sync::Mutex::new(Some(MonitorStream::Upstream(updates))),
+        });
+        let mut channels = ChannelTable::new();
+        channels.insert(
+            sid,
+            ChannelState::new(ChannelOpen {
+                name: "dut".into(),
+                cid: 0,
+                sid,
+                introspection: Some(std::sync::Arc::new(intro.clone())),
+                source,
+                stat: crate::server_native::peers::ChannelStat::new(String::new()),
+                open_cred: Arc::new(ClientCredentials::anonymous(TEST_PEER)),
+            }),
+        );
+        let (tx, mut rx) = test_srv_tx(64);
+        let config = PvaServerConfig::default();
+        let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
+        let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
+        let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
+        let drive = |subcmd| (pvx61_ctrl_frame(sid, ioid, subcmd, order), subcmd);
+
+        pvx61_drive(
+            &pvx61_init_frame(sid, ioid, 2, order),
+            &tx,
+            &mut channels,
+            order,
+            &config,
+            &mut encode_cache,
+            peer,
+            &cred,
+            &discard_mon_fin(),
+        )
+        .await
+        .expect("MONITOR INIT ok");
+        let _ = rx.recv().await.expect("INIT introspection reply");
+        for (frame, subcmd) in [drive(0x44), drive(0x04)] {
+            if subcmd == 0x04 {
+                let seed = epics_base_rs::runtime::task::timeout(PVX61_WAIT, rx.recv())
+                    .await
+                    .expect("the seed frame")
+                    .expect("the writer queue is open");
+                assert_eq!(pvx61_decode_data_a(&seed, &intro, order), Some(0));
+            }
+            pvx61_drive(
+                &frame,
+                &tx,
+                &mut channels,
+                order,
+                &config,
+                &mut encode_cache,
+                peer,
+                &cred,
+                &discard_mon_fin(),
+            )
+            .await
+            .expect("MONITOR START/STOP ok");
+        }
+        for a in 1..=8 {
+            pv.set(EpicsValue::Long(a));
+        }
+        pvx61_drive(
+            &pvx61_ctrl_frame(sid, ioid, 0x44, order),
+            &tx,
+            &mut channels,
+            order,
+            &config,
+            &mut encode_cache,
+            peer,
+            &cred,
+            &discard_mon_fin(),
+        )
+        .await
+        .expect("MONITOR START ok");
+
+        let seq = pvx61_take_data_a(&mut rx, &intro, order, 2, || {
+            pv.set(EpicsValue::Long(PVX61_END));
+        })
+        .await;
+        assert_eq!(
+            seq,
+            vec![1, 8],
+            "the first post, then the newest squashed into the op's queue of 2"
         );
     }
 
@@ -16205,7 +16524,7 @@ mod tests {
         let mask = BitSet::all_set(intro.total_bits());
         // The seed goes through the FIFO as `marked: None`, which the
         // emitter dispatches to `build_monitor_payload`.
-        let mut q = MonitorQueue::new(&intro, &mask);
+        let mut q = MonitorQueue::new(&intro, &mask, OpQueue::new(4, None));
         q.seed(seed.clone().into());
         let ev = q.pop().expect("seed queued");
         assert!(

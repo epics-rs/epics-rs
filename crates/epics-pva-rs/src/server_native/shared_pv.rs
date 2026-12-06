@@ -288,6 +288,52 @@ fn make_monitor_queue<T>(limit: usize) -> (MonitorOutbox<T>, MonitorRing<T>) {
     )
 }
 
+/// What [`post_to_queue`] did with a value.
+pub(crate) enum Posted {
+    /// Appended; the queue now holds this many.
+    Queued(usize),
+    /// Folded into the tail.
+    Squashed,
+    /// Dropped: full, and the post was a `maybe`.
+    Dropped,
+}
+
+impl Posted {
+    /// Count this post in the op's report (pvxs `maxQueue`/`nSquash`).
+    pub(crate) fn count_into(&self, stat: &super::peers::MonitorStat) {
+        match *self {
+            Self::Queued(len) => stat.queued(len),
+            Self::Squashed => stat.squashed(),
+            Self::Dropped => {}
+        }
+    }
+}
+
+/// pvxs `doPost`'s queue step (`servermon.cpp:273-287`), applied by every
+/// monitor queue: a source's ring, and the server's own queue for a stream
+/// that has none. A terminal is always appended; anything else is appended
+/// below `limit` and, at it, folded into the tail ([`SquashTail`],
+/// `queue.back().assign(val)`) or, for a `maybe` post, dropped.
+pub(crate) fn post_to_queue<T: SquashTail>(
+    items: &mut VecDeque<T>,
+    limit: usize,
+    value: T,
+    maybe: bool,
+) -> Posted {
+    if items.len() < limit.max(1) || value.is_terminal() {
+        items.push_back(value);
+        return Posted::Queued(items.len());
+    }
+    if maybe {
+        return Posted::Dropped;
+    }
+    items
+        .back_mut()
+        .expect("a queue at its limit of at least one has a tail")
+        .squash(value);
+    Posted::Squashed
+}
+
 impl<T: SquashTail> MonitorOutbox<T> {
     /// Post a value. `maybe=false`: full queue → squash tail (pvxs servermon.cpp:283-286,
     /// the element's [`SquashTail`] rule). `maybe=true`: full queue → drop silently.
@@ -301,22 +347,11 @@ impl<T: SquashTail> MonitorOutbox<T> {
             // Producer already closed; keep outbox alive so Drop delivers the signal.
             return true;
         }
-        let stat = self.shared.stat.get();
-        if inner.items.len() < inner.limit || value.is_terminal() {
-            inner.items.push_back(value);
-            if let Some(stat) = stat {
-                stat.queued(inner.items.len());
-            }
-        } else if !maybe {
-            // pvxs servermon.cpp:283-286: queue.back().assign(val) — squash tail
-            if let Some(tail) = inner.items.back_mut() {
-                tail.squash(value);
-                if let Some(stat) = stat {
-                    stat.squashed();
-                }
-            }
+        let limit = inner.limit;
+        let posted = post_to_queue(&mut inner.items, limit, value, maybe);
+        if let Some(stat) = self.shared.stat.get() {
+            posted.count_into(stat);
         }
-        // maybe+full: drop silently — same as pvxs "nope" branch (servermon.cpp:287)
         drop(inner);
         self.shared.notify.notify_one();
         !self.shared.receiver_dropped.load(Ordering::Relaxed)

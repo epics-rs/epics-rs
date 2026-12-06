@@ -4,7 +4,7 @@
 // the runtime seam and `start_paused` cannot advance the seam's clock.
 // Ratcheted DOWN, never up, without running the survivors on that backend.
 
-// RTEMS-EXEC-MODEL-ALLOW(20): the flavored tests drive the TCP transport
+// RTEMS-EXEC-MODEL-ALLOW(22): the flavored tests drive the TCP transport
 // over tokio::net, which needs the reactor. These run and pass in the
 // exec-backend suite on the tokio driver.
 //
@@ -1359,6 +1359,8 @@ pub(super) struct RecvBodyPolicy {
     /// already refused, so it is consumed before framing resumes.
     bytes_to_drain: u64,
     oversize_logged: bool,
+    /// The most bytes the receive buffer has held at once.
+    earned: usize,
 }
 
 impl RecvBodyPolicy {
@@ -1374,14 +1376,17 @@ impl RecvBodyPolicy {
             hold_max: isize::MAX as usize,
             bytes_to_drain: 0,
             oversize_logged: false,
+            earned: 0,
         }
     }
 
-    /// First step of every receive iteration: how many of the `present`
-    /// bytes at the head of the receive buffer are still owed to an
-    /// already-refused message. The caller drops them, then reads again
-    /// instead of framing while [`Self::draining`].
-    pub(super) fn refused_prefix(&mut self, present: usize) -> usize {
+    /// First step of every receive iteration, with the `present` bytes the
+    /// receive buffer holds after the read: they arrived, which earns room
+    /// ([`Self::make_room`]). Returns how many of them at its head are still
+    /// owed to an already-refused message. The caller drops them, then reads
+    /// again instead of framing while [`Self::draining`].
+    pub(super) fn arrived(&mut self, present: usize) -> usize {
+        self.earned = self.earned.max(present);
         let take = usize::try_from(self.bytes_to_drain).map_or(present, |owed| owed.min(present));
         self.bytes_to_drain -= take as u64;
         take
@@ -1403,12 +1408,7 @@ impl RecvBodyPolicy {
             .ok()
             .filter(|&len| len <= self.hold_max)
         else {
-            self.log_refusal(|| {
-                format!(
-                    "CA: {peer}: not enough memory for message body cache \
-                     (ignoring response message)"
-                )
-            });
+            self.log_no_body_cache(peer);
             return None;
         };
         if self.limit.is_some_and(|limit| body_len > limit) {
@@ -1421,6 +1421,47 @@ impl RecvBodyPolicy {
             return None;
         }
         Some(len)
+    }
+
+    /// Room in `buf` for the next read, the message at its head still lacking
+    /// `awaiting` bytes, `0` while none is admitted: `READ_ROOM`, and as much
+    /// of that message's rest as bytes that arrived have earned, never what
+    /// its header announces, so a 2 GiB announcement costs what its sender
+    /// sent. The circuit keeps what it earned, so a body after a large one
+    /// gets its rest in one step, not a doubling per read. The `READ_ROOM`
+    /// past the body's end takes the next header into the same buffer, which
+    /// is then reclaimed for that header's body once the body before it is
+    /// released, instead of allocated again. The room is allocated at its size
+    /// and fallibly: `BytesMut::reserve` doubles, which on 32-bit passes
+    /// `isize::MAX` for a 1-2 GiB message, and aborts when the allocation
+    /// fails. A message the allocator cannot hold is ignored as C
+    /// ignores one whose body cache it cannot allocate (`tcpiiu.cpp:1246-1249`):
+    /// its bytes held dropped, the rest drained.
+    pub(super) fn make_room(&mut self, peer: SocketAddr, buf: &mut BytesMut, awaiting: &mut usize) {
+        let additional = READ_ROOM + (*awaiting).min(buf.len().max(self.earned));
+        if buf.try_reclaim(additional) {
+            return;
+        }
+        let mut grown = Vec::from(std::mem::take(buf));
+        if grown.try_reserve_exact(additional).is_err() {
+            if *awaiting > 0 {
+                self.log_no_body_cache(peer);
+                self.bytes_to_drain = *awaiting as u64;
+                *awaiting = 0;
+                grown = Vec::new();
+            }
+            grown.reserve(READ_ROOM);
+        }
+        *buf = BytesMut::from(Bytes::from(grown));
+    }
+
+    fn log_no_body_cache(&mut self, peer: SocketAddr) {
+        self.log_refusal(|| {
+            format!(
+                "CA: {peer}: not enough memory for message body cache \
+                 (ignoring response message)"
+            )
+        });
     }
 
     fn log_refusal(&mut self, line: impl FnOnce() -> String) {
@@ -3408,9 +3449,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     let io = &writer.io;
     // The socket is read straight into `accumulated`. `awaiting` is what the
     // message at its head still lacks once that message's header is in and
-    // its body accepted. Room past `READ_ROOM` is earned by bytes that
-    // arrived, never by the announced size, so the buffer at most doubles
-    // per read: a header announcing 2 GiB costs what its sender sent.
+    // its body accepted, which sizes the room ([`RecvBodyPolicy::make_room`]).
     let mut accumulated = BytesMut::new();
     let mut awaiting = 0usize;
     // Every subscription update this circuit forwards, so a reply read after
@@ -3547,7 +3586,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 flow_control_active = want_flow_control;
             }
         }
-        accumulated.reserve(READ_ROOM.max(awaiting.min(accumulated.len())));
+        body_policy.make_room(server_addr, &mut accumulated, &mut awaiting);
         let read = tokio::select! {
             // No `biased;` — let tokio randomize. With three
             // branches (watchdog notices, sleep expiry, data read)
@@ -3694,8 +3733,8 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
 
         // Bytes owed to an already-refused oversize message are consumed
         // before framing resumes (C `recvQue.removeBytes`, see
-        // [`RecvBodyPolicy::refused_prefix`]).
-        accumulated.advance(body_policy.refused_prefix(accumulated.len()));
+        // [`RecvBodyPolicy::arrived`]).
+        accumulated.advance(body_policy.arrived(accumulated.len()));
         if body_policy.draining() {
             continue;
         }
@@ -5537,6 +5576,194 @@ mod recv_body_limit_tests {
             .build()
             .unwrap()
             .block_on(announced_body_keeps_the_circuit_reading(0x7FFF_FFF8));
+    }
+
+    /// One malloc arena, and every block from 128 KiB mapped on its own and
+    /// grown in place, so an address-space cap counts the receive buffer's
+    /// allocation and nothing beside it.
+    #[cfg(target_os = "linux")]
+    const MALLOC_TUNABLES: &str = "glibc.malloc.arena_max=1:glibc.malloc.mmap_threshold=131072";
+
+    /// A body grows its receive buffer to its own length, not to the next
+    /// doubling: under a cap 112 MiB above what the process maps, a 96 MiB
+    /// body fits, and a doubling to 128 MiB aborts the process. On 32-bit the
+    /// doubling is what passes `isize::MAX` for a 1-2 GiB body.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_body_grows_its_buffer_to_its_own_length() {
+        if own_process::rerun_with_env(&[("GLIBC_TUNABLES", MALLOC_TUNABLES)]) {
+            return;
+        }
+        assert!(barrier_answered_under_cap(112 << 20, 96 << 20));
+    }
+
+    /// A body the allocator cannot hold is ignored and drained, and the
+    /// circuit reads on, as C ignores a message whose body cache it cannot
+    /// allocate (`tcpiiu.cpp:1246-1249`); a failed allocation must not abort
+    /// the process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_body_the_allocator_cannot_hold_is_ignored() {
+        if own_process::rerun_with_env(&[("GLIBC_TUNABLES", MALLOC_TUNABLES)]) {
+            return;
+        }
+        assert!(barrier_answered_under_cap(48 << 20, 128 << 20));
+    }
+
+    /// Caps the address space `room` bytes above what the process maps, then
+    /// sends one `body`-byte EVENT_ADD message for nobody and the read
+    /// barrier after it: whether the barrier is answered, the circuit open.
+    #[cfg(target_os = "linux")]
+    fn barrier_answered_under_cap(room: u64, body: usize) -> bool {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (mut client, server_io) = tokio::io::duplex(1 << 20);
+                let mut event_rx = spawn_reader(server_io);
+
+                let statm = std::fs::read_to_string("/proc/self/statm").expect("statm");
+                let pages: u64 = statm.split_whitespace().next().unwrap().parse().unwrap();
+                // SAFETY: no preconditions.
+                let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+                let cap = pages * page + room;
+                let limit = libc::rlimit {
+                    rlim_cur: cap,
+                    rlim_max: cap,
+                };
+                // SAFETY: a valid `rlimit`; this process runs this test alone.
+                assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) }, 0);
+
+                tokio::spawn(async move {
+                    let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
+                    hdr.postsize = 0xFFFF;
+                    let mut head = hdr.to_bytes().to_vec();
+                    head.extend_from_slice(&(body as u32).to_be_bytes());
+                    head.extend_from_slice(&1u32.to_be_bytes());
+                    let chunk = vec![0u8; 1 << 20];
+                    let mut sent = client.write_all(&head).await;
+                    for _ in 0..body / chunk.len() {
+                        sent = sent.and(client.write_all(&chunk).await);
+                    }
+                    if sent
+                        .and(client.write_all(&read_barrier::frame()).await)
+                        .is_ok()
+                    {
+                        std::future::pending::<()>().await;
+                    }
+                });
+
+                tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+                    loop {
+                        match event_rx.recv().await {
+                            Some(ev) if read_barrier::is_answer(&ev) => return true,
+                            Some(TransportEvent::TcpClosed { .. }) | None => return false,
+                            Some(_) => {}
+                        }
+                    }
+                })
+                .await
+                .unwrap_or(false)
+            })
+    }
+
+    /// A data circuit's `read_loop` over `reader`, and its events.
+    fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(
+        reader: R,
+    ) -> mpsc::UnboundedReceiver<TransportEvent> {
+        let (event_tx, event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
+        tokio::spawn(async move {
+            let _notices = ba_tx;
+            read_loop(
+                reader,
+                "127.0.0.1:5064".parse().unwrap(),
+                0,
+                event_tx,
+                DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
+                ba_rx,
+                super::super::types::InFlightOps::new(),
+                crate::client::types::CaExceptionSlot::default(),
+                std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
+                drained_socket_probe(),
+                CircuitWatchdog::new(TEST_CONN_TMO),
+            )
+            .await
+        });
+        event_rx
+    }
+
+    /// Serves its bytes as fast as each read's room takes them, noting where
+    /// each read starts, then leaves the circuit open.
+    struct Paced {
+        bytes: Bytes,
+        at: usize,
+        reads: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+
+    impl AsyncRead for Paced {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.bytes.is_empty() {
+                return std::task::Poll::Pending;
+            }
+            let n = buf.remaining().min(self.bytes.len());
+            let at = self.at;
+            self.reads.lock().unwrap().push(at);
+            buf.put_slice(&self.bytes.split_to(n));
+            self.at += n;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Each 1 MiB body after the first is read in at most two calls, its
+    /// header's and the rest, while every body before it is still held, as a
+    /// subscriber holds the updates it has not yet handled. Re-earning the
+    /// room from `READ_ROOM` on every body took seven.
+    #[tokio::test(flavor = "current_thread")]
+    async fn bodies_after_the_first_read_in_two_calls_while_held() {
+        const BODIES: usize = 4;
+        let mut bytes = Vec::new();
+        for _ in 0..BODIES {
+            let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
+            hdr.postsize = 0xFFFF;
+            hdr.cid = ECA_NORMAL;
+            bytes.extend_from_slice(&hdr.to_bytes());
+            bytes.extend_from_slice(&(1u32 << 20).to_be_bytes());
+            bytes.extend_from_slice(&1u32.to_be_bytes());
+            bytes.resize(bytes.len() + (1 << 20), 0);
+        }
+        let message = bytes.len() / BODIES;
+        bytes.extend_from_slice(&read_barrier::frame());
+        let reads = std::sync::Arc::default();
+        let mut event_rx = spawn_reader(Paced {
+            bytes: bytes.into(),
+            at: 0,
+            reads: std::sync::Arc::clone(&reads),
+        });
+
+        let mut held = Vec::new();
+        let answered = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while let Some(ev) = event_rx.recv().await {
+                if read_barrier::is_answer(&ev) {
+                    return true;
+                }
+                held.push(ev);
+            }
+            false
+        })
+        .await;
+        assert_eq!(answered, Ok(true), "the circuit read the stream through");
+        let reads = reads.lock().unwrap();
+        for body in 1..BODIES {
+            let calls = reads.iter().filter(|&&at| at / message == body).count();
+            assert!(calls <= 2, "body {body} took {calls} reads, from {reads:?}");
+        }
     }
 
     /// An extended header announcing `huge` body bytes, then body bytes that
@@ -9470,7 +9697,7 @@ mod framing_tests {
             assert_eq!(admitted, None, "a {want:#x}-byte message is held");
             let mut drained = policy.refuse(len, header.len()) as u64;
             while policy.draining() {
-                drained += policy.refused_prefix(1 << 30) as u64;
+                drained += policy.arrived(1 << 30) as u64;
             }
             assert_eq!(drained, want, "drained of a {want:#x}-byte message");
         }
@@ -9570,7 +9797,7 @@ mod recv_body_policy_tests {
     fn refused_prefix_accounts_exactly_at_every_boundary() {
         // Nothing owed: a no-op that never signals "keep draining".
         let mut policy = RecvBodyPolicy::with_limit(Some(8));
-        assert_eq!(policy.refused_prefix(3), 0);
+        assert_eq!(policy.arrived(3), 0);
         assert!(!policy.draining());
 
         // A refused message wholly present goes at once, owing nothing.
@@ -9579,18 +9806,18 @@ mod recv_body_policy_tests {
 
         // owed > present: everything is swallowed and more is owed.
         assert_eq!(policy.refuse(8, 3), 3);
-        assert_eq!(policy.refused_prefix(3), 3);
+        assert_eq!(policy.arrived(3), 3);
         assert!(policy.draining());
 
         // owed == present (the 2 remaining): swallowed, drain complete.
-        assert_eq!(policy.refused_prefix(2), 2);
+        assert_eq!(policy.arrived(2), 2);
         assert!(!policy.draining());
 
         // owed < present: only the owed prefix goes; the surplus is the next
         // message's bytes and must survive for the framer.
         assert_eq!(policy.refuse(4, 2), 2);
         assert_eq!(
-            policy.refused_prefix(4),
+            policy.arrived(4),
             2,
             "surplus bytes belong to the next frame"
         );

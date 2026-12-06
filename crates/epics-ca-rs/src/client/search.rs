@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 // nothing here needs a reactor and nothing here needs a gate.
 // `SearchTransport::NameServersOnly` remains for C's documented UDP-free mode
 // (design §4.2, §4.5); it is no longer the only mode the target has.
+use bytes::{Buf, BytesMut};
 use epics_base_rs::net::search_udp::{SearchDatagram, SearchUdpSocket};
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::time::deadline_after;
@@ -1822,8 +1823,10 @@ where
     let (reader_alive, mut reader_gone) = tokio::sync::oneshot::channel::<()>();
     let read_task = reactor.spawn(async move {
         let _reader_alive = reader_alive;
-        let mut buf = vec![0u8; 8192];
-        let mut accumulated: Vec<u8> = Vec::new();
+        let mut accumulated = BytesMut::new();
+        // What the message at the head of `accumulated` still lacks, as on
+        // the data circuit.
+        let mut awaiting = 0usize;
         // The client's one receive-side body limit
         // (`transport::RecvBodyPolicy`), shared with the upstream
         // circuit's `read_loop`. C applies `processIncoming`'s
@@ -1842,7 +1845,8 @@ where
         let mut circuit_minor: u16 = 11;
         loop {
             watchdog.note_iteration();
-            let n = tokio::select! {
+            body_policy.make_room(addr, &mut accumulated, &mut awaiting);
+            tokio::select! {
                 // C `recvDog.sendTimeoutNotify` (`tcpRecvWatchdog.cpp:
                 // 200-214`), as on the data circuit, but without the
                 // transition's cancel: this circuit is retired on the
@@ -1908,19 +1912,20 @@ where
                 // between polls, and rustls hands back buffered plaintext
                 // even when the socket poll is `Pending`. See the matching
                 // note in `transport.rs::read_loop` for the two sources.
-                read_result = reader.read(&mut buf) => match read_result {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
-                },
-            };
+                read_result = reader.read_buf(&mut accumulated) => {
+                    if let Ok(0) | Err(_) = read_result {
+                        break;
+                    }
+                }
+            }
             watchdog.message_arrived();
-            accumulated.extend_from_slice(&buf[..n]);
             // Bytes owed to an already-refused oversize message are
             // consumed before framing resumes.
-            accumulated.drain(..body_policy.refused_prefix(accumulated.len()));
+            accumulated.advance(body_policy.arrived(accumulated.len()));
             if body_policy.draining() {
                 continue;
             }
+            awaiting = 0;
             // Forward only the prefix that contains complete CA
             // messages. Without this framing, the kernel splitting a
             // server response across read syscalls causes the
@@ -1967,16 +1972,17 @@ where
                             if consumed > 0 {
                                 let frame_bytes = accumulated[..consumed].to_vec();
                                 let _ = resp_tx.send((frame_bytes, addr, circuit_minor));
-                                accumulated.drain(..consumed);
+                                accumulated.advance(consumed);
                                 consumed = 0;
                             }
-                            accumulated.drain(..body_policy.refuse(len, accumulated.len()));
+                            accumulated.advance(body_policy.refuse(len, accumulated.len()));
                             if body_policy.draining() {
                                 break;
                             }
                             continue;
                         };
                         if accumulated.len() - consumed < msg_size {
+                            awaiting = msg_size - (accumulated.len() - consumed);
                             break;
                         }
                         // As on the data circuit, only the ECHO reply (or a
@@ -1997,7 +2003,7 @@ where
                             if consumed > 0 {
                                 let frame_bytes = accumulated[..consumed].to_vec();
                                 let _ = resp_tx.send((frame_bytes, addr, circuit_minor));
-                                accumulated.drain(..consumed);
+                                accumulated.advance(consumed);
                                 consumed = 0;
                             }
                             circuit_minor = declared_minor(&hdr);
@@ -2009,7 +2015,7 @@ where
             if consumed > 0 {
                 let frame_bytes = accumulated[..consumed].to_vec();
                 let _ = resp_tx.send((frame_bytes, addr, circuit_minor));
-                accumulated.drain(..consumed);
+                accumulated.advance(consumed);
             }
             if let Some(frame) = reprobe
                 && echo_tx.send(frame).is_err()

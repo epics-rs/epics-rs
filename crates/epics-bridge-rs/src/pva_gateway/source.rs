@@ -8,10 +8,10 @@
 //! through a per-entry tokio broadcast channel so multiple downstream
 //! clients share one upstream subscription.
 
-// RTEMS-EXEC-MODEL-ALLOW(21): checked to pass on the exec backend under
+// RTEMS-EXEC-MODEL-ALLOW(25): checked to pass on the exec backend under
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
 // --features pva-gateway` (the gateway's spawns/timers ride the runtime::task
-// seam; 674 run, 674 passed on this tree). The default exec-backend gate omits
+// seam; 678 run, 678 passed on this tree). The default exec-backend gate omits
 // `pva-gateway`, so re-run that combo when touching this module.
 
 use std::borrow::Cow;
@@ -218,93 +218,133 @@ impl UpstreamIdentityKey {
     }
 }
 
-/// Capacity-bounded map with LRU eviction.
+/// One identity's upstream client, and the token each lease of it holds.
+struct IdentitySlot {
+    client: Arc<PvaClient>,
+    in_flight: Arc<()>,
+    used: Instant,
+}
+
+impl IdentitySlot {
+    fn idle(&self) -> bool {
+        Arc::strong_count(&self.in_flight) == 1
+    }
+}
+
+/// At most `max` identity clients. A new identity takes the slot of the
+/// least recently used idle one; a slot with a lease alive is never
+/// evicted, so a pool whose every slot is leased admits no new identity.
 ///
 /// Bounds remote-controllable resource growth: a downstream client that
-/// presents distinct identity keys on every connection can force at
-/// most `max` upstream connections rather than an unlimited number.
-/// When a new key would exceed the cap, the least-recently-used entry is
-/// evicted first.
-struct BoundedPool<K, V> {
-    map: HashMap<K, (V, Instant)>,
+/// presents distinct identity keys on every connection can force at most
+/// `max` upstream connections rather than an unlimited number.
+struct IdentityPool {
+    slots: HashMap<UpstreamIdentityKey, IdentitySlot>,
     max: usize,
 }
 
-impl<K: Eq + Hash + Clone, V> BoundedPool<K, V> {
+impl IdentityPool {
     fn new(max: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            slots: HashMap::new(),
             max: max.max(1),
         }
     }
 
-    /// Current cap. Authoritative — there is no separate copy of this
-    /// value elsewhere, so a diagnostic accessor that reads this can
-    /// never desync from the pool's actual eviction bound.
-    fn capacity(&self) -> usize {
-        self.max
-    }
-
-    /// Look up `key` and refresh its LRU timestamp on hit.
-    fn get(&mut self, key: &K) -> Option<&V> {
-        if let Some((v, t)) = self.map.get_mut(key) {
-            *t = Instant::now();
-            Some(v)
-        } else {
-            None
-        }
-    }
-
-    /// Insert `key → value`. If the pool is at capacity and `key` is new,
-    /// evict the least-recently-used entry first and return its value.
-    fn insert(&mut self, key: K, value: V) -> Option<V> {
-        let mut evicted = None;
-        if !self.map.contains_key(&key) && self.map.len() >= self.max {
-            if let Some(lru) = self
-                .map
+    /// Evict idle slots, least recently used first, until fewer than
+    /// `below` remain, moving their clients to `evicted`. False when the
+    /// leased slots alone are that many.
+    fn evict_idle(&mut self, below: usize, evicted: &mut Vec<Arc<PvaClient>>) -> bool {
+        while self.slots.len() >= below {
+            let Some(lru) = self
+                .slots
                 .iter()
-                .min_by_key(|(_, (_, t))| *t)
-                .map(|(k, _)| k.clone())
-            {
-                evicted = self.map.remove(&lru).map(|(v, _)| v);
-            }
+                .filter(|(_, slot)| slot.idle())
+                .min_by_key(|(_, slot)| slot.used)
+                .map(|(key, _)| key.clone())
+            else {
+                return false;
+            };
+            evicted.extend(self.slots.remove(&lru).map(|slot| slot.client));
         }
-        self.map.insert(key, (value, Instant::now()));
+        true
+    }
+
+    /// The idle slots over `max`.
+    fn trim(&mut self) -> Vec<Arc<PvaClient>> {
+        let mut evicted = Vec::new();
+        self.evict_idle(self.max + 1, &mut evicted);
         evicted
     }
 }
 
+fn close_evicted(evicted: Vec<Arc<PvaClient>>) {
+    for client in evicted {
+        client.close();
+    }
+}
+
+/// One request's use of an upstream client, held while the request is in
+/// flight. A lease of a pooled identity keeps that identity's slot from
+/// eviction, so no request is ended by another identity's arrival.
+struct UpstreamLease {
+    client: Arc<PvaClient>,
+    /// The slot's token and its pool; `None` for the gateway's own client.
+    slot: Option<(Arc<()>, Arc<Mutex<IdentityPool>>)>,
+}
+
+impl std::ops::Deref for UpstreamLease {
+    type Target = PvaClient;
+
+    fn deref(&self) -> &PvaClient {
+        &self.client
+    }
+}
+
+impl Drop for UpstreamLease {
+    /// A slot left over `max` by a shrink goes when its last lease ends.
+    fn drop(&mut self) {
+        if let Some((in_flight, pool)) = self.slot.take() {
+            drop(in_flight);
+            let evicted = pool.lock().trim();
+            close_evicted(evicted);
+        }
+    }
+}
+
 /// The per-identity upstream clients PUTs and RPCs go through, at most the
-/// pool's capacity of them. The pool is their only owner: a client it lets
-/// go is closed, so an op still holding it keeps no circuit open past the
-/// bound, and a PUT op whose session that ends reopens through the pool.
+/// pool's capacity of them. The pool is their only owner and closes a
+/// client only once it evicts it, which it does only to an idle one: a
+/// PUT op whose session that ends reopens through the pool.
 #[derive(Clone)]
 struct UpstreamIdentities {
     /// The gateway's own client, which every identity client derives from
     /// and which anonymous peers use.
     base: Arc<PvaClient>,
-    pool: Arc<Mutex<BoundedPool<UpstreamIdentityKey, Arc<PvaClient>>>>,
+    pool: Arc<Mutex<IdentityPool>>,
 }
 
 impl UpstreamIdentities {
     fn new(base: Arc<PvaClient>) -> Self {
         Self {
             base,
-            pool: Arc::new(Mutex::new(BoundedPool::new(256))),
+            pool: Arc::new(Mutex::new(IdentityPool::new(256))),
         }
     }
 
-    /// Replace the pool with an empty one of capacity `n`, closing every
-    /// client the old one held.
+    /// Set the cap to `n`: identities over it are evicted, idle ones at
+    /// once and a leased one when its last lease ends.
     fn set_capacity(&self, n: usize) {
-        let old = std::mem::replace(&mut *self.pool.lock(), BoundedPool::new(n));
-        for (client, _) in old.map.into_values() {
-            client.close();
-        }
+        let evicted = {
+            let mut pool = self.pool.lock();
+            pool.max = n.max(1);
+            pool.trim()
+        };
+        close_evicted(evicted);
     }
 
     fn capacity(&self) -> usize {
-        self.pool.lock().capacity()
+        self.pool.lock().max
     }
 
     /// Look up (or lazily build) the upstream client a PUT or RPC from
@@ -331,48 +371,75 @@ impl UpstreamIdentities {
     /// downstream `method` + certificate `authority`, and a non-`ca`
     /// downstream method is logged at `info` so the gateway's
     /// identity-assertion trust boundary is visible in audit output.
-    fn client_for(&self, ctx: &ChannelContext) -> Arc<PvaClient> {
+    ///
+    /// A new identity at a full pool whose every identity has a request in
+    /// flight is refused at once.
+    fn client_for(&self, ctx: &ChannelContext) -> Result<UpstreamLease, OpError> {
         if ctx.creds.account.is_empty() || ctx.creds.method == "anonymous" {
-            return self.base.clone();
+            return Ok(UpstreamLease {
+                client: self.base.clone(),
+                slot: None,
+            });
         }
         let key = UpstreamIdentityKey::from_ctx(ctx);
-        let mut pool = self.pool.lock();
-        if let Some(c) = pool.get(&key) {
-            return c.clone();
-        }
-        // a downstream method other than `ca` cannot be
-        // forwarded verbatim — the upstream `ca` credential is a
-        // gateway assertion. Make that explicit in audit output.
-        if ctx.creds.method != "ca" {
-            tracing::info!(
-                downstream_account = %ctx.creds.account,
-                downstream_method = %ctx.creds.method,
-                downstream_authority = %ctx.creds.authority,
-                downstream_host = %ctx.creds.host,
-                "PVA gateway asserting downstream identity upstream as CA-style \
-                 credentials: the pvAccess wire cannot forward this auth method/authority",
-            );
-        }
-        // Derive the per-credential client from the gateway's base
-        // upstream client so it reaches the SAME upstream server /
-        // transport — only the asserted identity differs. Building a
-        // bare `PvaClient::builder()` here would drop the gateway's
-        // `server_addr` and the client would fall back to UDP search,
-        // never reaching a pinned or discovery-isolated upstream.
-        let client = Arc::new(self.base.with_asserted_identity(
-            ctx.creds.account.clone(),
-            ctx.creds.host.clone(),
-            AssertedIdentity {
-                downstream_method: ctx.creds.method.clone(),
-                downstream_authority: ctx.creds.authority.clone(),
-            },
-        ));
-        let evicted = pool.insert(key, client.clone());
-        drop(pool);
-        if let Some(evicted) = evicted {
-            evicted.close();
-        }
-        client
+        let mut evicted = Vec::new();
+        let leased = {
+            let mut pool = self.pool.lock();
+            let max = pool.max;
+            if let Some(slot) = pool.slots.get_mut(&key) {
+                slot.used = Instant::now();
+                Ok((slot.client.clone(), slot.in_flight.clone()))
+            } else if !pool.evict_idle(max, &mut evicted) {
+                Err(OpError::failed(format!(
+                    "upstream identity pool full: each of its {max} identities has a \
+                     request in flight"
+                )))
+            } else {
+                // a downstream method other than `ca` cannot be
+                // forwarded verbatim — the upstream `ca` credential is a
+                // gateway assertion. Make that explicit in audit output.
+                if ctx.creds.method != "ca" {
+                    tracing::info!(
+                        downstream_account = %ctx.creds.account,
+                        downstream_method = %ctx.creds.method,
+                        downstream_authority = %ctx.creds.authority,
+                        downstream_host = %ctx.creds.host,
+                        "PVA gateway asserting downstream identity upstream as CA-style \
+                         credentials: the pvAccess wire cannot forward this auth method/authority",
+                    );
+                }
+                // Derive the per-credential client from the gateway's base
+                // upstream client so it reaches the SAME upstream server /
+                // transport — only the asserted identity differs. Building a
+                // bare `PvaClient::builder()` here would drop the gateway's
+                // `server_addr` and the client would fall back to UDP search,
+                // never reaching a pinned or discovery-isolated upstream.
+                let client = Arc::new(self.base.with_asserted_identity(
+                    ctx.creds.account.clone(),
+                    ctx.creds.host.clone(),
+                    AssertedIdentity {
+                        downstream_method: ctx.creds.method.clone(),
+                        downstream_authority: ctx.creds.authority.clone(),
+                    },
+                ));
+                let in_flight = Arc::new(());
+                pool.slots.insert(
+                    key,
+                    IdentitySlot {
+                        client: client.clone(),
+                        in_flight: in_flight.clone(),
+                        used: Instant::now(),
+                    },
+                );
+                Ok((client, in_flight))
+            }
+        };
+        close_evicted(evicted);
+        let (client, in_flight) = leased?;
+        Ok(UpstreamLease {
+            client,
+            slot: Some((in_flight, self.pool.clone())),
+        })
     }
 }
 
@@ -417,9 +484,9 @@ pub struct GatewayChannelSource {
     /// keyed by account, method, host, AND authority — see
     /// [`UpstreamIdentityKey`].
     ///
-    /// bounded via `BoundedPool` — evicts LRU entry when
-    /// `max_upstream_identities` is reached, so a downstream client
-    /// that presents unbounded distinct accounts cannot exhaust memory.
+    /// bounded via `IdentityPool` at `max_upstream_identities`, so a
+    /// downstream client that presents unbounded distinct accounts cannot
+    /// exhaust memory.
     identities: UpstreamIdentities,
     /// The ACF and pvlist this source enforces, shared with every source
     /// serving the same downstream ([`Self::share_policy`]).
@@ -696,9 +763,9 @@ impl GatewayChannelSource {
         &self.cache
     }
 
-    /// Update the upstream-identity pool cap. Takes effect immediately;
-    /// clears the pool so the next credential lookup builds a fresh entry
-    /// under the new cap.
+    /// Update the upstream-identity pool cap. Takes effect immediately:
+    /// identities over it are evicted, idle ones at once and one with a
+    /// request in flight when that request ends.
     /// All clones of this `GatewayChannelSource` share the same pools and
     /// will see the new cap.
     pub fn set_max_upstream_identities(&self, n: usize) {
@@ -1029,7 +1096,7 @@ impl GatewayPutSink {
     async fn session(
         &mut self,
         name: Cow<'_, str>,
-        ctx: &ChannelContext,
+        client: &PvaClient,
     ) -> Result<&mut epics_pva_rs::client_native::ops_v2::PutSession, OpError> {
         if self
             .session
@@ -1041,8 +1108,7 @@ impl GatewayPutSink {
         match &mut self.session {
             Some((_, session)) => Ok(session),
             slot @ None => {
-                let client = self.identities.client_for(ctx);
-                let session = Self::open(&client, &name, self.pv_request.as_ref()).await?;
+                let session = Self::open(client, &name, self.pv_request.as_ref()).await?;
                 if **session.introspection() != *self.desc {
                     return Err(OpError::failed(format!(
                         "upstream PUT type of '{name}' changed since the op opened"
@@ -1081,10 +1147,11 @@ impl PutSink for GatewayPutSink {
             let name = self
                 .policy
                 .upstream_of_op(checked.pv_name().as_bytes(), Some(ctx.peer))?;
-            let result = match self.session(name.clone(), &ctx).await?.get().await {
+            let lease = self.identities.client_for(&ctx)?;
+            let result = match self.session(name.clone(), &lease).await?.get().await {
                 Err(PutError::NotSent(_)) => {
                     self.session = None;
-                    self.session(name, &ctx).await?.get().await
+                    self.session(name, &lease).await?.get().await
                 }
                 result => result,
             };
@@ -1109,6 +1176,7 @@ impl PutSink for GatewayPutSink {
             let name = self
                 .policy
                 .upstream_of_op(checked.pv_name().as_bytes(), Some(ctx.peer))?;
+            let lease = self.identities.client_for(&ctx)?;
             if let Some(putlog) = self.putlog.as_ref().filter(|_| checked.rule_was_trap()) {
                 let value_marked = self
                     .desc
@@ -1125,14 +1193,14 @@ impl PutSink for GatewayPutSink {
                 }
             }
             let result = match self
-                .session(name.clone(), &ctx)
+                .session(name.clone(), &lease)
                 .await?
                 .put(delta, &changed)
                 .await
             {
                 Err(PutError::NotSent(_)) => {
                     self.session = None;
-                    self.session(name, &ctx).await?.put(delta, &changed).await
+                    self.session(name, &lease).await?.put(delta, &changed).await
                 }
                 result => result,
             };
@@ -1378,13 +1446,6 @@ impl ChannelSource for GatewayChannelSource {
     ) -> Result<(), OpError> {
         refuse_unwritable(&checked, &ctx)?;
         let name = self.upstream_of_op(checked.pv_name(), Some(ctx.peer))?;
-        if let Some(putlog) = self.putlog.as_ref().filter(|_| checked.rule_was_trap())
-            && let Err(e) = putlog
-                .write_record(audit_line(checked.pv_name(), &name, Some(&value), &ctx).as_bytes())
-                .await
-        {
-            tracing::warn!(path = %putlog.path().display(), error = %e, "pva-gateway: put log write failed");
-        }
         // no shared-cache preflight. The earlier
         // `self.cache.lookup(...)` confirmed existence but warmed the
         // *shared* client's pool and opened an upstream monitor under
@@ -1394,7 +1455,14 @@ impl ChannelSource for GatewayChannelSource {
         // monitor as a side effect of a credentialed write. Let the
         // per-credential client resolve existence and surface the
         // upstream error itself.
-        let client = self.identities.client_for(&ctx);
+        let client = self.identities.client_for(&ctx)?;
+        if let Some(putlog) = self.putlog.as_ref().filter(|_| checked.rule_was_trap())
+            && let Err(e) = putlog
+                .write_record(audit_line(checked.pv_name(), &name, Some(&value), &ctx).as_bytes())
+                .await
+        {
+            tracing::warn!(path = %putlog.path().display(), error = %e, "pva-gateway: put log write failed");
+        }
         tracing::debug!(
             pv = %name,
             account = %ctx.creds.account,
@@ -1523,7 +1591,7 @@ impl ChannelSource for GatewayChannelSource {
         if !checked.allows_write() {
             return Ok(None);
         }
-        let client = self.identities.client_for(&ctx);
+        let client = self.identities.client_for(&ctx)?;
         let session = GatewayPutSink::open(&client, &name, ctx.pv_request.as_ref()).await?;
         Ok(Some(Box::new(GatewayPutSink {
             identities: self.identities.clone(),
@@ -1568,7 +1636,7 @@ impl ChannelSource for GatewayChannelSource {
         // no shared-cache preflight (see put_value_checked).
         // The RPC runs through the per-credential client, which resolves
         // existence and returns the upstream error itself.
-        let client = self.identities.client_for(&ctx);
+        let client = self.identities.client_for(&ctx)?;
         // Forward the downstream RPC INIT pvRequest — captured into
         // `ctx.pv_request` at RPC INIT — as the upstream
         // create-time pvRequest, distinct from the EXEC argument
@@ -2723,6 +2791,51 @@ ASG(LOCKED) {
         );
     }
 
+    /// A request in flight on one identity outlives a new identity's
+    /// arrival at a full pool: with room for one identity, alice's RPC
+    /// waits on the upstream while carol's comes, and carol's is refused
+    /// rather than alice's client closed under it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_full_pool_refuses_a_new_identity_rather_than_end_a_request_in_flight() {
+        let (us, pv) = writable_upstream("US:W");
+        let (started_tx, started) = tokio::sync::oneshot::channel::<()>();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let held = Arc::new(Mutex::new(Some((started_tx, released))));
+        pv.on_rpc_async(move |_pv, desc, value| {
+            let held = held.lock().take();
+            async move {
+                if let Some((started, released)) = held {
+                    let _ = started.send(());
+                    let _ = released.await;
+                }
+                Ok((desc, value))
+            }
+        });
+        let src = source_pinned_at(us.tcp_addr());
+        src.set_max_upstream_identities(1);
+        let (_ds, client) = serve_downstream(src);
+        let (alice, carol) = (client("alice"), client("carol"));
+        let (value, _) = nt_double(1.0);
+        let desc = value.descriptor();
+        let alices = {
+            let (desc, value) = (desc.clone(), value.clone());
+            tokio::spawn(async move { alice.pvrpc("US:W", &desc, &value).await })
+        };
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, started)
+            .await
+            .expect("alice's RPC never reached the upstream")
+            .unwrap();
+        let carols = carol.pvrpc("US:W", &desc, &value).await;
+        let _ = release.send(());
+        alices
+            .await
+            .unwrap()
+            .expect("alice's RPC, in flight when carol's came, completes");
+        let refused = carols.expect_err("carol's RPC is refused while every identity is busy");
+        assert!(refused.to_string().contains("in flight"), "{refused}");
+    }
+
     /// The search answer for `name`, which must come on the first poll: the
     /// UDP responder awaits each name in turn, so any upstream wait here
     /// stalls every other search.
@@ -3197,7 +3310,7 @@ ASG(DEFAULT) {
             pv_request: None,
             log: Default::default(),
         };
-        let client = src.identities.client_for(&ctx);
+        let client = src.identities.client_for(&ctx).unwrap();
         let asserted = client
             .asserted_identity()
             .expect("x509 downstream must be recorded as a gateway-asserted identity");
@@ -3220,7 +3333,7 @@ ASG(DEFAULT) {
     async fn br_r8_ca_downstream_records_ca_method() {
         let src = make_source();
         let ctx = make_ctx("ws02.lab", "bob", "ca");
-        let client = src.identities.client_for(&ctx);
+        let client = src.identities.client_for(&ctx).unwrap();
         let asserted = client
             .asserted_identity()
             .expect("per-credential upstream client must record the downstream identity");
@@ -3272,10 +3385,10 @@ ASG(DEFAULT) {
         let alice_h1 = ctx_with("host-1", "alice", "ca", "");
         let alice_h2 = ctx_with("host-2", "alice", "ca", "");
 
-        let client_h1 = src.identities.client_for(&alice_h1);
-        let client_h2 = src.identities.client_for(&alice_h2);
+        let client_h1 = src.identities.client_for(&alice_h1).unwrap();
+        let client_h2 = src.identities.client_for(&alice_h2).unwrap();
         assert!(
-            !Arc::ptr_eq(&client_h1, &client_h2),
+            !Arc::ptr_eq(&client_h1.client, &client_h2.client),
             "same account/method from different hosts must get distinct \
              upstream clients"
         );
@@ -3284,18 +3397,18 @@ ASG(DEFAULT) {
         let alice_ca_a = ctx_with("host-x", "alice", "x509", "Authority-A");
         let alice_ca_b = ctx_with("host-x", "alice", "x509", "Authority-B");
 
-        let client_a = src.identities.client_for(&alice_ca_a);
-        let client_b = src.identities.client_for(&alice_ca_b);
+        let client_a = src.identities.client_for(&alice_ca_a).unwrap();
+        let client_b = src.identities.client_for(&alice_ca_b).unwrap();
         assert!(
-            !Arc::ptr_eq(&client_a, &client_b),
+            !Arc::ptr_eq(&client_a.client, &client_b.client),
             "same account/method/host with different certificate \
              authorities must get distinct upstream clients"
         );
 
         // Fully identical identity must still pool-share.
-        let client_h1_again = src.identities.client_for(&alice_h1);
+        let client_h1_again = src.identities.client_for(&alice_h1).unwrap();
         assert!(
-            Arc::ptr_eq(&client_h1, &client_h1_again),
+            Arc::ptr_eq(&client_h1.client, &client_h1_again.client),
             "an identical identity (account, method, host, authority) \
              must reuse the pooled upstream client"
         );
@@ -3319,21 +3432,21 @@ ASG(DEFAULT) {
         let bob = make_ctx("h2", "bob", "ca");
         let charlie = make_ctx("h3", "charlie", "ca");
 
-        // Fill pool to cap.
-        src.identities.client_for(&alice);
-        src.identities.client_for(&bob);
+        // Fill pool to cap; each lease ends at once, leaving both idle.
+        drop(src.identities.client_for(&alice));
+        drop(src.identities.client_for(&bob));
         assert_eq!(
-            src.identities.pool.lock().map.len(),
+            src.identities.pool.lock().slots.len(),
             2,
             "pool must hold exactly 2 entries after 2 distinct identities"
         );
 
         // Access alice to make it the most-recently used.
-        src.identities.client_for(&alice);
+        drop(src.identities.client_for(&alice));
 
         // Third distinct identity: must evict LRU (bob), keeping alice + charlie.
-        src.identities.client_for(&charlie);
-        let pool_len = src.identities.pool.lock().map.len();
+        drop(src.identities.client_for(&charlie));
+        let pool_len = src.identities.pool.lock().slots.len();
         assert_eq!(
             pool_len, 2,
             "pool must not exceed cap=2 after a third distinct identity; got {pool_len}"
@@ -3343,16 +3456,18 @@ ASG(DEFAULT) {
         {
             let pool = src.identities.pool.lock();
             assert!(
-                !pool.map.contains_key(&UpstreamIdentityKey::from_ctx(&bob)),
+                !pool
+                    .slots
+                    .contains_key(&UpstreamIdentityKey::from_ctx(&bob)),
                 "bob (LRU) must be evicted"
             );
             assert!(
-                pool.map
+                pool.slots
                     .contains_key(&UpstreamIdentityKey::from_ctx(&alice)),
                 "alice (MRU) must be retained"
             );
             assert!(
-                pool.map
+                pool.slots
                     .contains_key(&UpstreamIdentityKey::from_ctx(&charlie)),
                 "charlie (newest) must be retained"
             );
@@ -3363,7 +3478,7 @@ ASG(DEFAULT) {
     /// always reflect the cap actually enforced by the pool.
     /// Pre-fix `max_upstream_identities` was a `pub` field that
     /// `set_max_upstream_identities` never updated, so the reported
-    /// value desynced from the real `BoundedPool` capacity. Post-fix
+    /// value desynced from the real pool capacity. Post-fix
     /// the accessor reads the live pool cap directly.
     #[tokio::test]
     async fn mr_r6_max_upstream_identities_tracks_setter() {
@@ -3387,7 +3502,7 @@ ASG(DEFAULT) {
         // The accessor must agree with the actual pool eviction bound.
         assert_eq!(
             src.max_upstream_identities(),
-            src.identities.pool.lock().capacity(),
+            src.identities.pool.lock().max,
             "reported cap must equal upstream_pool capacity"
         );
 
@@ -3398,6 +3513,125 @@ ASG(DEFAULT) {
             1,
             "accessor must report the floored cap of 1"
         );
+    }
+
+    /// The identities the pool holds.
+    fn pooled(src: &GatewayChannelSource) -> Vec<String> {
+        let mut held: Vec<String> = src
+            .identities
+            .pool
+            .lock()
+            .slots
+            .keys()
+            .map(|key| key.account.to_string())
+            .collect();
+        held.sort();
+        held
+    }
+
+    /// A new identity at a full pool takes the slot of the least recently
+    /// used idle identity, passing over an older one with a lease alive.
+    #[tokio::test]
+    async fn a_new_identity_evicts_the_least_recent_idle_identity_only() {
+        let src = make_source();
+        src.set_max_upstream_identities(2);
+        let alice = src
+            .identities
+            .client_for(&make_ctx("h", "alice", "ca"))
+            .unwrap();
+        drop(src.identities.client_for(&make_ctx("h", "bob", "ca")));
+        drop(
+            src.identities
+                .client_for(&make_ctx("h", "carol", "ca"))
+                .unwrap(),
+        );
+        assert_eq!(pooled(&src), ["alice", "carol"]);
+        let again = src
+            .identities
+            .client_for(&make_ctx("h", "alice", "ca"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&alice.client, &again.client));
+    }
+
+    /// A full pool whose every identity has a lease alive refuses a new
+    /// identity at once and keeps the busy ones; an anonymous peer, which
+    /// takes no slot, is still served.
+    #[tokio::test]
+    async fn a_full_pool_of_leased_identities_refuses_a_new_one_at_once() {
+        let src = make_source();
+        src.set_max_upstream_identities(1);
+        let _alice = src
+            .identities
+            .client_for(&make_ctx("h", "alice", "ca"))
+            .unwrap();
+        let refused = src
+            .identities
+            .client_for(&make_ctx("h", "carol", "ca"))
+            .err()
+            .expect("carol is refused");
+        assert!(refused.to_string().contains("in flight"), "{refused}");
+        assert_eq!(pooled(&src), ["alice"]);
+        let anonymous = src
+            .identities
+            .client_for(&make_ctx("h", "", "anonymous"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&anonymous.client, &src.identities.base));
+    }
+
+    /// An identity whose last lease ends is idle, and the next new identity
+    /// takes its slot.
+    #[tokio::test]
+    async fn an_identity_whose_last_lease_ends_frees_its_slot() {
+        let src = make_source();
+        src.set_max_upstream_identities(1);
+        let first = src
+            .identities
+            .client_for(&make_ctx("h", "alice", "ca"))
+            .unwrap();
+        let second = src
+            .identities
+            .client_for(&make_ctx("h", "alice", "ca"))
+            .unwrap();
+        drop(first);
+        assert!(
+            src.identities
+                .client_for(&make_ctx("h", "carol", "ca"))
+                .is_err()
+        );
+        drop(second);
+        drop(
+            src.identities
+                .client_for(&make_ctx("h", "carol", "ca"))
+                .unwrap(),
+        );
+        assert_eq!(pooled(&src), ["carol"]);
+    }
+
+    /// A pool shrunk below the identities with a lease alive keeps them
+    /// until each one's last lease ends, then evicts it.
+    #[tokio::test]
+    async fn a_shrunk_pool_evicts_a_leased_identity_when_its_lease_ends() {
+        let src = make_source();
+        src.set_max_upstream_identities(3);
+        let alice = src
+            .identities
+            .client_for(&make_ctx("h", "alice", "ca"))
+            .unwrap();
+        let bob = src
+            .identities
+            .client_for(&make_ctx("h", "bob", "ca"))
+            .unwrap();
+        drop(
+            src.identities
+                .client_for(&make_ctx("h", "carol", "ca"))
+                .unwrap(),
+        );
+        src.set_max_upstream_identities(1);
+        assert_eq!(pooled(&src), ["alice", "bob"]);
+        drop(bob);
+        assert_eq!(pooled(&src), ["alice"]);
+        drop(alice);
+        assert_eq!(pooled(&src), ["alice"]);
     }
 
     // ---- re-framing a lagged subscriber from the merged snapshot -------

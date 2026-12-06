@@ -785,8 +785,20 @@ pub(crate) trait SearchWaiter: Send + Sync {
 pub(crate) struct Watch {
     pv_name: String,
     waiter: std::sync::Weak<dyn SearchWaiter>,
-    reason: SearchReason,
+    entry: Entry,
 }
+
+/// Where a search enters the ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Entry {
+    Reason(SearchReason),
+    /// [`HOLDOFF_BUCKETS`] on, after a connect failure.
+    Holdoff,
+}
+
+/// pvxs `Channel::disconnect` puts a channel whose connect failed this many
+/// buckets on, to slow its reconnect loop (`client.cpp:156-165`, `:213`).
+const HOLDOFF_BUCKETS: usize = 10;
 
 impl SearchEngine {
     /// Spawn the engine. Returns a handle that channels use to issue
@@ -984,20 +996,20 @@ impl SearchEngine {
             .map_err(|_| PvaError::Protocol("search request cancelled".into()))
     }
 
-    /// Puts `pv_name` in the search ring, its answer going to `waiter`. The
-    /// search and its backoff last as long as the waiter, whether or not
-    /// anyone waits on it. False once the engine is gone.
+    /// Puts `pv_name` in the search ring at `entry`, its answer going to
+    /// `waiter`. The search and its backoff last as long as the waiter,
+    /// whether or not anyone waits on it. False once the engine is gone.
     pub(crate) fn watch(
         &self,
         pv_name: &str,
         waiter: std::sync::Weak<dyn SearchWaiter>,
-        reason: SearchReason,
+        entry: Entry,
     ) -> bool {
         self.watch_tx
             .send(Watch {
                 pv_name: pv_name.to_string(),
                 waiter,
-                reason,
+                entry,
             })
             .is_ok()
     }
@@ -1404,28 +1416,30 @@ impl From<oneshot::Sender<SearchHit>> for Once {
     }
 }
 
-/// Puts search `sid` where `reason` places it, returning its ring bucket, or
-/// `None` while it waits in the initial-search window.
+/// Puts search `sid` at `entry`, returning its ring bucket, or `None` while
+/// it waits in the initial-search window.
 fn enter_ring(
     sid: u32,
-    reason: SearchReason,
+    entry: Entry,
     current_bucket: usize,
     search_buckets: &mut [Vec<u32>],
     initial_pending: &mut Vec<u32>,
     initial_deadline: &mut Option<Instant>,
 ) -> Option<usize> {
-    if reason == SearchReason::Initial {
-        // Defer the first broadcast into the coalescing window instead of
-        // sending one datagram now — a burst of channel creation is packed
-        // into one batched SEARCH on flush (pvxs initialSearcher).
-        initial_pending.push(sid);
-        initial_deadline.get_or_insert_with(|| deadline_from_now(INITIAL_SEARCH_DELAY));
-        None
-    } else {
-        let b = placement_bucket(current_bucket, reason);
-        search_buckets[b].push(sid);
-        Some(b)
-    }
+    let b = match entry {
+        Entry::Reason(SearchReason::Initial) => {
+            // Defer the first broadcast into the coalescing window instead of
+            // sending one datagram now — a burst of channel creation is
+            // packed into one batched SEARCH on flush (pvxs initialSearcher).
+            initial_pending.push(sid);
+            initial_deadline.get_or_insert_with(|| deadline_from_now(INITIAL_SEARCH_DELAY));
+            return None;
+        }
+        Entry::Reason(reason) => placement_bucket(current_bucket, reason),
+        Entry::Holdoff => (current_bucket + HOLDOFF_BUCKETS) % N_SEARCH_BUCKETS,
+    };
+    search_buckets[b].push(sid);
+    Some(b)
 }
 
 /// Ends the pending searches for `pv_name` (every name when `None`) whose
@@ -1777,7 +1791,7 @@ async fn run_engine(
                     let sid = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
                     let bucket = enter_ring(
                         sid,
-                        reason,
+                        Entry::Reason(reason),
                         current_bucket,
                         &mut search_buckets,
                         &mut initial_pending,
@@ -1796,7 +1810,7 @@ async fn run_engine(
                     let sid = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
                     let bucket = enter_ring(
                         sid,
-                        reason,
+                        Entry::Reason(reason),
                         current_bucket,
                         &mut search_buckets,
                         &mut initial_pending,
@@ -1901,12 +1915,12 @@ async fn run_engine(
                 None => break,
             },
 
-            Some(Watch { pv_name, waiter, reason }) = watch_rx.recv() => {
+            Some(Watch { pv_name, waiter, entry }) = watch_rx.recv() => {
                 // A search of its own, as for Find.
                 let sid = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
                 let bucket = enter_ring(
                     sid,
-                    reason,
+                    entry,
                     current_bucket,
                     &mut search_buckets,
                     &mut initial_pending,
@@ -4741,6 +4755,28 @@ mod tests {
                 current - 1,
                 "CreateRefused must park one full revolution out (got {current})"
             );
+        }
+    }
+
+    /// A search after a connect failure waits ten buckets, wrapping past the
+    /// ring's end, as pvxs `Channel::disconnect` places it
+    /// (`client.cpp:156-165`, `:213`).
+    #[test]
+    fn a_holdoff_search_enters_ten_buckets_on() {
+        for (current, expected) in [(0, 10), (19, 29), (20, 0), (29, 9)] {
+            let mut buckets = vec![Vec::new(); N_SEARCH_BUCKETS];
+            let (mut initial, mut deadline) = (Vec::new(), None);
+            let got = enter_ring(
+                7,
+                Entry::Holdoff,
+                current,
+                &mut buckets,
+                &mut initial,
+                &mut deadline,
+            );
+            assert_eq!(got, Some(expected), "from bucket {current}");
+            assert_eq!(buckets[expected], [7]);
+            assert!(initial.is_empty() && deadline.is_none());
         }
     }
 

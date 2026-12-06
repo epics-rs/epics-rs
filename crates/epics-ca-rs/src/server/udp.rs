@@ -851,7 +851,7 @@ fn one_search_reply(tcp_port: u16, cid: u32, last_version: Option<(u16, u32)>) -
 
 /// The lookup's answer when it gives one without waiting. Unconstrained,
 /// since tokio's task budget would make a free lock look held to it.
-fn answer_now(lookup: impl std::future::Future<Output = bool>) -> Option<bool> {
+pub(crate) fn answer_now(lookup: impl std::future::Future<Output = bool>) -> Option<bool> {
     let mut lookup = std::pin::pin!(tokio::task::unconstrained(lookup));
     match lookup
         .as_mut()

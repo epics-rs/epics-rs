@@ -1927,6 +1927,32 @@ mod tests {
         .expect("gateway")
     }
 
+    /// A CA server over `gw`'s database, as its downstream: its UDP and TCP
+    /// ports.
+    #[cfg(tokio_backend)]
+    async fn serve_downstream(gw: &GatewayServer) -> (u16, u16) {
+        let downstream =
+            epics_ca_rs::server::CaServer::from_parts(gw.shadow_db.clone(), 0, None, None, None)
+                .await
+                .expect("downstream CA server");
+        let ports = (downstream.udp_port(), downstream.tcp_port());
+        tokio::spawn(async move { downstream.run().await });
+        ports
+    }
+
+    /// A SEARCH asking for an answer either way.
+    #[cfg(tokio_backend)]
+    fn search_frame(cid: u32, name: &[u8; 16]) -> Vec<u8> {
+        use epics_ca_rs::protocol::{CA_DO_REPLY, CA_MINOR_VERSION, CA_PROTO_SEARCH, CaHeader};
+        let mut h = CaHeader::new(CA_PROTO_SEARCH);
+        h.postsize = 16;
+        h.data_type = CA_DO_REPLY;
+        h.count = CA_MINOR_VERSION;
+        h.cid = cid;
+        h.available = cid;
+        [h.to_bytes().as_slice(), name].concat()
+    }
+
     /// One datagram searching a name upstream lacks, then one it has: the
     /// present name is answered while the missing one is still connecting,
     /// as C ca-gateway's `pverAsyncCompletion` lets cas answer each name on
@@ -1941,28 +1967,14 @@ mod tests {
             return;
         }
         let gw = gateway_over_upstream_hosting_present().await;
-        let downstream =
-            epics_ca_rs::server::CaServer::from_parts(gw.shadow_db.clone(), 0, None, None, None)
-                .await
-                .expect("downstream CA server");
-        let search_port = downstream.udp_port();
-        tokio::spawn(async move { downstream.run().await });
+        let (search_port, _) = serve_downstream(&gw).await;
 
-        let search = |cid: u32, name: &[u8; 16]| {
-            let mut h = CaHeader::new(CA_PROTO_SEARCH);
-            h.postsize = 16;
-            h.data_type = 10;
-            h.count = CA_MINOR_VERSION;
-            h.cid = cid;
-            h.available = cid;
-            [h.to_bytes().as_slice(), name].concat()
-        };
         let mut version = CaHeader::new(CA_PROTO_VERSION);
         version.count = CA_MINOR_VERSION;
         let datagram = [
             version.to_bytes().to_vec(),
-            search(1, b"GW:missing\0\0\0\0\0\0"),
-            search(2, b"GW:present\0\0\0\0\0\0"),
+            search_frame(1, b"GW:missing\0\0\0\0\0\0"),
+            search_frame(2, b"GW:present\0\0\0\0\0\0"),
         ]
         .concat();
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1983,6 +1995,60 @@ mod tests {
             messages,
             [(CA_PROTO_VERSION, None), (CA_PROTO_SEARCH, Some(2))],
             "the present name's own reply, under the client's VERSION"
+        );
+        assert!(
+            !gw.upstream.is_subscribed("GW:missing"),
+            "answered while the missing name still connects"
+        );
+    }
+
+    /// The same on a TCP circuit: a SEARCH for a name upstream lacks holds up
+    /// no later SEARCH on it, as pcas answers each when its exist test
+    /// completes (`casStrmClient.cc:1257-1263`).
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_upstream_lacks_delays_no_other_search_on_its_circuit() {
+        use epics_ca_rs::protocol::{
+            CA_MINOR_VERSION, CA_PROTO_SEARCH, CA_PROTO_VERSION, CaHeader,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let gw = gateway_over_upstream_hosting_present().await;
+        let (_, circuit_port) = serve_downstream(&gw).await;
+
+        let mut version = CaHeader::new(CA_PROTO_VERSION);
+        version.count = CA_MINOR_VERSION;
+        let mut circuit = tokio::net::TcpStream::connect(("127.0.0.1", circuit_port))
+            .await
+            .unwrap();
+        circuit
+            .write_all(
+                &[
+                    version.to_bytes().to_vec(),
+                    search_frame(1, b"GW:missing\0\0\0\0\0\0"),
+                    search_frame(2, b"GW:present\0\0\0\0\0\0"),
+                ]
+                .concat(),
+            )
+            .await
+            .unwrap();
+
+        let mut header = [0u8; CaHeader::SIZE];
+        let reply = loop {
+            circuit.read_exact(&mut header).await.unwrap();
+            let h = CaHeader::from_bytes(&header).expect("a reply header");
+            let mut payload = vec![0u8; usize::from(h.postsize)];
+            circuit.read_exact(&mut payload).await.unwrap();
+            if h.cmmd != CA_PROTO_VERSION {
+                break h;
+            }
+        };
+        assert_eq!(
+            (reply.cmmd, reply.available),
+            (CA_PROTO_SEARCH, 2),
+            "the present name's reply is the circuit's first"
         );
         assert!(
             !gw.upstream.is_subscribed("GW:missing"),

@@ -237,7 +237,7 @@ struct Connectors {
     /// `Active`, cleared as its SID ends, whether or not any is registered.
     /// pvxs reads `state==Active` on the worker that runs both edges.
     bound: bool,
-    list: Vec<Arc<ConnectorCell>>,
+    list: Vec<Arc<Connector>>,
     /// Set by the first registration, so an end can resolve the channel again.
     channel: std::sync::Weak<Channel>,
     /// [`reconnect_forced`] while it runs, with its number: an aborted one
@@ -268,7 +268,7 @@ impl Binding {
                 && let Some(ch) = c.channel.upgrade()
             {
                 for k in &c.list {
-                    if k.body().edge(false) {
+                    if k.edge(false) {
                         ch.deliver(k);
                     }
                 }
@@ -289,7 +289,7 @@ impl Binding {
         }
         c.bound = true;
         for k in &c.list {
-            if k.body().edge(true) {
+            if k.edge(true) {
                 ch.deliver(k);
             }
         }
@@ -352,8 +352,6 @@ pub(crate) type ConnectCb = Box<dyn Fn() + Send + Sync + 'static>;
 /// A `connect()` registration, pvxs `ConnectImpl` (`clientimpl.h:160-178`):
 /// its callbacks run on the client's callback thread, one edge at a time in
 /// the order the channel made them.
-pub(crate) type ConnectorCell = epics_base_rs::runtime::background::CallbackCell<Connector>;
-
 pub(crate) struct Connector {
     on_connect: Option<ConnectCb>,
     on_disconnect: Option<ConnectCb>,
@@ -399,7 +397,7 @@ impl Connector {
     }
 }
 
-impl epics_base_rs::runtime::background::CallbackBody for Connector {
+impl Connector {
     fn run(&self) {
         let e = self.edges.load(Ordering::Acquire);
         let (recorded, last_up) = (e >> 1, e & 1 == 1);
@@ -1779,10 +1777,10 @@ impl Channel {
     /// `client.cpp:268-283`): it is told the channel's state now and then each
     /// edge, and the channel resolves itself while it is unbound and has
     /// connectors.
-    pub(crate) fn add_connector(self: &Arc<Self>, connector: &Arc<ConnectorCell>) {
+    pub(crate) fn add_connector(self: &Arc<Self>, connector: &Arc<Connector>) {
         let mut c = self.binding.connectors.lock();
         c.channel = Arc::downgrade(self);
-        connector.body().first(c.bound);
+        connector.first(c.bound);
         c.list.push(Arc::clone(connector));
         self.deliver(connector);
         if !c.bound {
@@ -1793,7 +1791,7 @@ impl Channel {
     /// pvxs `~ConnectImpl` (`client.cpp:255-267`): no edge is recorded for
     /// `connector` after this, and the channel stops resolving itself once its
     /// last connector goes.
-    pub(crate) fn remove_connector(&self, connector: &Arc<ConnectorCell>) {
+    pub(crate) fn remove_connector(&self, connector: &Arc<Connector>) {
         let mut c = self.binding.connectors.lock();
         c.list.retain(|k| !Arc::ptr_eq(k, connector));
         if c.list.is_empty()
@@ -1803,11 +1801,13 @@ impl Channel {
         }
     }
 
-    fn deliver(&self, connector: &Arc<ConnectorCell>) {
-        // `Err` only once the client's callback thread is gone.
-        let _ = self.callbacks().handle().request_cell(
-            epics_base_rs::runtime::background::CallbackPriority::Medium,
-            connector,
+    /// Runs `connector` on the client's callback thread with the client's
+    /// runtime entered, as its monitor drains run, so a callback can use it.
+    fn deliver(&self, connector: &Arc<Connector>) {
+        let connector = Arc::clone(connector);
+        drop(
+            self.reactor
+                .spawn_on(self.callbacks(), async move { connector.run() }),
         );
     }
 
@@ -2720,6 +2720,34 @@ mod tests {
         }
     }
 
+    /// A connect callback runs inside the client's runtime, as its monitor
+    /// callbacks do, so it can spawn or time on it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_connect_callback_runs_in_the_clients_runtime() {
+        const NAME: &str = "RUNTIME:CALLBACK:PV";
+        let (_server, hit) = serve_one(NAME);
+        let client = crate::client_native::context::PvaClient::builder()
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let (tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+        let _handle = client
+            .connect(NAME)
+            .server(hit.server)
+            .on_connect(move || {
+                let _ = tx.send(tokio::runtime::Handle::try_current().is_ok());
+            })
+            .exec()
+            .await
+            .unwrap();
+        let in_runtime =
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, entered.recv())
+                .await
+                .expect("on_connect never ran")
+                .unwrap();
+        assert!(in_runtime, "on_connect ran outside the client's runtime");
+    }
+
     /// The last handle of a dropped client drops at once while its connect
     /// callback still runs, as the `ConnectHandle` doc promises.
     #[cfg(tokio_backend)]
@@ -2841,7 +2869,6 @@ mod tests {
     /// one run finds, and none once it is stopped.
     #[test]
     fn a_connector_delivers_each_edge_in_order() {
-        use epics_base_rs::runtime::background::CallbackBody;
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let (up, down) = (seen.clone(), seen.clone());
         let k = Connector::new(

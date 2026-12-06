@@ -31,7 +31,7 @@ use parking_lot::RwLock;
 use crate::error::{PvaError, PvaResult};
 use crate::pvdata::{FieldDesc, PvField, RpcReply};
 
-use super::channel::{Channel, ConnectCb, ConnectionPool, Connector, ConnectorCell};
+use super::channel::{Channel, ConnectCb, ConnectionPool, Connector};
 use super::ops_v2::{
     MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, PutSession, RpcArg,
     SubscriptionHandle, get_exec_reply, monitor_values, op_get, op_monitor_events,
@@ -2583,10 +2583,7 @@ impl<'a> ConnectBuilder<'a> {
             }
             None => self.client.channel(&self.pv_name).await?,
         };
-        let connector = epics_base_rs::runtime::background::CallbackCell::new(Connector::new(
-            self.on_connect,
-            self.on_disconnect,
-        ));
+        let connector = Arc::new(Connector::new(self.on_connect, self.on_disconnect));
         ch.add_connector(&connector);
         Ok(ConnectHandle {
             ch,
@@ -2616,7 +2613,7 @@ impl<'a> ConnectBuilder<'a> {
 /// - `sync_cancel(false)`: they are still delivered.
 pub struct ConnectHandle {
     ch: Arc<Channel>,
-    connector: Arc<ConnectorCell>,
+    connector: Arc<Connector>,
     sync_cancel: bool,
 }
 
@@ -2633,7 +2630,7 @@ impl ConnectHandle {
     /// `syncCancel(true)` semantics, exposed explicitly so the caller chooses
     /// when to await). Independent of the builder flag.
     pub async fn wait(self) {
-        self.connector.body().stop();
+        self.connector.stop();
         self.ch.remove_connector(&self.connector);
         // One worker runs the callback thread's queue in order, so this runs
         // after any run of the connector queued before it.
@@ -2648,7 +2645,7 @@ impl ConnectHandle {
 impl Drop for ConnectHandle {
     fn drop(&mut self) {
         if self.sync_cancel {
-            self.connector.body().stop();
+            self.connector.stop();
         }
         self.ch.remove_connector(&self.connector);
     }

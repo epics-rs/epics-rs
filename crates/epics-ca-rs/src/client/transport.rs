@@ -924,7 +924,7 @@ fn connect_event(
 /// watchdog's verdict until **both** halves are dropped, and the watchdog only
 /// ends the reader:
 ///
-/// * data circuit — [`close::store`]'s pumps' [`CircuitDeathGuard`] reports
+/// * data circuit — [`close::store`]'s pumps' [`close::CircuitDeathGuard`] reports
 ///   whichever pump exits first, and `run_transport_manager` drops the
 ///   `ServerConnection`, whose `Drop` aborts the sibling task.
 /// * name-service circuit — `search::serve_nameserver_circuit` *is* the
@@ -1798,7 +1798,7 @@ struct ServerConnection {
     _write_task: epics_base_rs::runtime::task::TaskHandle<()>,
     /// The entry's share of the circuit's close: held until the circuit
     /// leaves the map, so no close is reported while it can still be found.
-    _close: std::sync::Arc<close::Report>,
+    close: std::sync::Arc<close::Report>,
 }
 
 /// Hard-stop on drop: abort both the per-server read and write tasks.
@@ -1830,54 +1830,21 @@ struct DialedCircuit {
     pumps: close::Pumps,
 }
 
-/// Reports a circuit pump's exit to its single owner, [`run_transport_manager`].
-///
-/// A circuit dies when either of its pumps stops running: `read_loop` returning
-/// on an EOF / read error / malformed frame, `write_loop` returning on a send
-/// error, or either task being aborted or unwinding on panic. Every one of
-/// those is an exit of the pump future, so a guard whose `Drop` fires the
-/// circuit key covers them all — there is no way to run a pump without also
-/// holding the guard that reports its exit, which is what makes "a pump exited
-/// but the manager still holds a live-looking circuit" unrepresentable.
-///
-/// The manager retiring the circuit on this signal is what frees a reader pump
-/// still parked in a blocking `read` that a peer RST never woke (RTEMS libbsd,
-/// measured): removing the `ServerConnection` runs its `Drop`, which aborts the
-/// sibling task and drops the
-/// [`GuardedReader`](epics_base_rs::runtime::blocking_io::GuardedReader)/[`GuardedWriter`](epics_base_rs::runtime::blocking_io::GuardedWriter)
-/// guards, and
-/// those `shutdown(Both)` the socket — the only thing that returns that read.
-/// Before this signal the circuit was retired only lazily, at the next
-/// `CreateChannel`; during a prolonged upstream outage that reconnect never
-/// arrives (its search is blocked on the also-down name-service circuit), so
-/// the dead circuit — socket and all — leaked for the whole outage.
-struct CircuitDeathGuard {
-    dead_tx: mpsc::UnboundedSender<DeadCircuit>,
-    /// The pump's share of its circuit's close, let go as the pump exits.
-    close: std::sync::Arc<close::Report>,
-}
-
 /// A dead pump's circuit: its key, and the circuit itself, since the key may
 /// have passed to a newer circuit by the time the manager reads the report.
 type DeadCircuit = (CircuitKey, std::sync::Arc<CircuitIo>);
 
-impl Drop for CircuitDeathGuard {
-    fn drop(&mut self) {
-        // The manager may already be gone (shutdown); a failed send is then
-        // the correct no-op — there is no circuit registry left to retire.
-        let _ = self.dead_tx.send(self.close.circuit());
-    }
-}
-
 /// The close owner of every circuit the transport manager dials: only this
 /// module can make a [`TransportEvent::TcpClosed`], as the field of
 /// [`close::Owner`] is private to it. A pump, however it ends, only reports
-/// through its [`CircuitDeathGuard`].
+/// through its [`close::CircuitDeathGuard`], and only this module decides
+/// whether a circuit's end is a close ([`close::Report`]).
 pub(super) mod close {
     use super::{
-        CircuitDeathGuard, CircuitIo, CircuitKey, DeadCircuit, DialedCircuit, ServerConnection,
-        TransportEvent, mpsc, rides,
+        CircuitIo, CircuitKey, DeadCircuit, DialedCircuit, ServerConnection, TransportEvent, mpsc,
+        rides,
     };
+    use epics_base_rs::runtime::background::facility::{contain, contain_future};
     use epics_base_rs::runtime::task::{Reactor, TaskHandle};
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -1901,6 +1868,19 @@ pub(super) mod close {
         }
     }
 
+    /// The table goes whole only as its client is torn down, which abandons
+    /// its circuits: C `ca_context_destroy` detaches every channel before
+    /// any circuit goes (`cac.cpp:293-311`), so the disconnect it raises
+    /// for a circuit still carrying channels (`cac.cpp:1236-1240`) never
+    /// fires then.
+    impl Drop for Circuits {
+        fn drop(&mut self) {
+            for conn in self.0.values() {
+                conn.close.end(End::Abandoned);
+            }
+        }
+    }
+
     impl std::ops::Index<&CircuitKey> for Circuits {
         type Output = ServerConnection;
 
@@ -1909,41 +1889,58 @@ pub(super) mod close {
         }
     }
 
-    /// Marks a close event as made by the circuit's close owner.
-    pub(crate) struct Owner(());
+    /// A closed circuit, as its close owner hands it on: only this module
+    /// makes one, and it fails the circuit's IO as it goes, whether the
+    /// coordinator read it or not.
+    pub(crate) struct Owner(Arc<CircuitIo>);
+
+    impl Owner {
+        pub(crate) fn io(&self) -> &Arc<CircuitIo> {
+            &self.0
+        }
+    }
+
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
 
     #[cfg(test)]
     impl Owner {
         /// For a coordinator test standing in for the transport.
-        pub(crate) fn forged() -> Self {
-            Owner(())
+        pub(crate) fn forged(io: Arc<CircuitIo>) -> Self {
+            Owner(io)
         }
     }
 
-    fn emit(
-        event_tx: &mpsc::UnboundedSender<TransportEvent>,
-        (server_addr, priority): CircuitKey,
-        circuit: Arc<CircuitIo>,
-    ) {
-        let _ = event_tx.send(TransportEvent::TcpClosed {
-            server_addr,
-            priority,
-            circuit,
-            _owner: Owner(()),
-        });
+    /// How a circuit ended; the first end it reaches is the one it keeps.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum End {
+        Live,
+        /// The server, the socket or the dial ended it: a pump returned or
+        /// panicked, the manager retired it, or the dial failed.
+        Closed,
+        /// Its client let go of it while it was live: a pump cancelled, or
+        /// the circuit table dropped whole. It differs from a close only in
+        /// raising no [`TransportEvent::TcpClosed`].
+        Abandoned,
     }
 
     /// A dialed circuit's close, made before the dial, so a dial that fails or
     /// panics closes through it too. Once stored it is shared by the
     /// circuit's map entry and its two pumps, and sent as the last of them
-    /// lets go. C's send thread joins the receive thread (`tcpiiu.cpp:205`)
-    /// before `cac::destroyIIU` disconnects the circuit's channels
-    /// (`tcpiiu.cpp:229`), so nothing the circuit reads reaches the
-    /// coordinator after its close.
+    /// lets go if the circuit ended [`End::Closed`]. C's send thread joins
+    /// the receive thread (`tcpiiu.cpp:205`) before `cac::destroyIIU`
+    /// disconnects the circuit's channels (`tcpiiu.cpp:229`), so nothing the
+    /// circuit reads reaches the coordinator after its close. The coordinator
+    /// fails a closed circuit's IO after the disconnect exception, as
+    /// `destroyIIU` does; the [`Owner`] fails it however the circuit ended.
     pub(super) struct Report {
         event_tx: mpsc::UnboundedSender<TransportEvent>,
         key: CircuitKey,
         io: Arc<CircuitIo>,
+        end: parking_lot::Mutex<End>,
     }
 
     impl Report {
@@ -1952,27 +1949,68 @@ pub(super) mod close {
             key: CircuitKey,
             io: Arc<CircuitIo>,
         ) -> Arc<Self> {
-            Arc::new(Report { event_tx, key, io })
+            Arc::new(Report {
+                event_tx,
+                key,
+                io,
+                end: parking_lot::Mutex::new(End::Live),
+            })
         }
 
-        pub(super) fn circuit(&self) -> DeadCircuit {
+        fn circuit(&self) -> DeadCircuit {
             (self.key, self.io.clone())
+        }
+
+        fn end(&self, end: End) {
+            let mut current = self.end.lock();
+            if *current == End::Live {
+                *current = end;
+            }
         }
     }
 
     impl Drop for Report {
         fn drop(&mut self) {
-            emit(&self.event_tx, self.key, self.io.clone());
+            let circuit = Owner(self.io.clone());
+            if *self.end.get_mut() == End::Closed {
+                let (server_addr, priority) = self.key;
+                let _ = self.event_tx.send(TransportEvent::TcpClosed {
+                    server_addr,
+                    priority,
+                    circuit,
+                });
+            }
         }
     }
 
-    /// Retire `io`, if it still rides `key`. A circuit enters the map once,
-    /// so it leaves once: both pumps report, and the second report finds the
-    /// key empty or dialed again. Its close follows once its pumps are gone.
+    /// Retire `io`, if it still rides `key`, closing it. A circuit enters the
+    /// map once, so it leaves once: the second report of a circuit whose
+    /// pumps both ended finds the key empty or dialed again. Its close
+    /// follows once its pumps are gone.
     pub(super) fn retire(connections: &mut Circuits, (key, io): DeadCircuit) {
         if rides(connections, key, &io) {
+            connections.0[&key].close.end(End::Closed);
             connections.0.remove(&key);
         }
+    }
+
+    /// Dial `report`'s circuit. A dial that fails or panics closes it, as
+    /// C's receive thread runs `cac::destroyIIU` on a failed connect
+    /// (`tcpiiu.cpp:436-450`). C leaks a circuit whose dial panics: an
+    /// exception in connect (`tcpiiu.cpp:444`) precedes the send thread
+    /// (`:458`), so the shutdown ends at `initiateAbortShutdown`
+    /// (`:847-849`) and `destroyIIU` (`:229`) never runs.
+    pub(super) async fn dial<F>(report: Arc<Report>, dial: F) -> Option<DialedCircuit>
+    where
+        F: Future<Output = Option<DialedCircuit>>,
+    {
+        let dialed = contain_future(std::panic::AssertUnwindSafe(dial))
+            .await
+            .unwrap_or(None);
+        if dialed.is_none() {
+            report.end(End::Closed);
+        }
+        dialed
     }
 
     type Tasks = (TaskHandle<()>, TaskHandle<()>);
@@ -2018,13 +2056,89 @@ pub(super) mod close {
                 beacon_arrival_tx: dialed.beacon_arrival_tx,
                 _read_task,
                 _write_task,
-                _close: dialed.close,
+                close: dialed.close,
             },
         );
     }
 
-    /// Spawn a circuit pump future under a [`CircuitDeathGuard`], so its exit —
-    /// however it exits — retires the circuit through the transport manager.
+    /// Reports a circuit pump's exit to its single owner,
+    /// [`super::run_transport_manager`].
+    ///
+    /// A circuit dies when either of its pumps stops running: `read_loop`
+    /// returning on an EOF / read error / malformed frame, `write_loop`
+    /// returning on a send error, or either unwinding on panic. Every one of
+    /// those is an end of the pump future, so a guard told of it covers them
+    /// all — there is no way to run a pump without also holding the guard
+    /// that reports its exit, which is what makes "a pump exited but the
+    /// manager still holds a live-looking circuit" unrepresentable. A pump
+    /// cancelled is not an exit: only the client's teardown cancels the pump
+    /// of a live circuit, which abandons the circuit rather than closing it.
+    ///
+    /// The manager retiring the circuit on this signal is what frees a reader
+    /// pump still parked in a blocking `read` that a peer RST never woke
+    /// (RTEMS libbsd, measured): removing the `ServerConnection` runs its
+    /// `Drop`, which aborts the sibling task and drops the
+    /// [`GuardedReader`](epics_base_rs::runtime::blocking_io::GuardedReader)/[`GuardedWriter`](epics_base_rs::runtime::blocking_io::GuardedWriter)
+    /// guards, and those `shutdown(Both)` the socket — the only thing that
+    /// returns that read. Before this signal the circuit was retired only
+    /// lazily, at the next `CreateChannel`; during a prolonged upstream
+    /// outage that reconnect never arrives (its search is blocked on the
+    /// also-down name-service circuit), so the dead circuit — socket and all
+    /// — leaked for the whole outage.
+    pub(super) struct CircuitDeathGuard {
+        dead_tx: mpsc::UnboundedSender<DeadCircuit>,
+        /// The pump's share of its circuit's close, let go as the pump exits.
+        close: Arc<Report>,
+        /// The pump's future returned or panicked; a guard dropped without
+        /// it was cancelled.
+        ended: bool,
+    }
+
+    impl Drop for CircuitDeathGuard {
+        fn drop(&mut self) {
+            if !self.ended {
+                self.close.end(End::Abandoned);
+                return;
+            }
+            self.close.end(End::Closed);
+            // The manager may already be gone (shutdown); a failed send is then
+            // the correct no-op — there is no circuit registry left to retire.
+            let _ = self.dead_tx.send(self.close.circuit());
+        }
+    }
+
+    /// A pump under its [`CircuitDeathGuard`]. The guard is the first field,
+    /// so a cancelled pump abandons its circuit before the pump's socket
+    /// halves drop: their shutdown ends the sibling pump, whose close would
+    /// otherwise come first.
+    struct GuardedPump<F> {
+        death: CircuitDeathGuard,
+        pump: std::pin::Pin<Box<F>>,
+    }
+
+    impl<F: Future<Output = ()>> Future for GuardedPump<F> {
+        type Output = ();
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<()> {
+            let this = &mut *self;
+            // A panic ends the pump as a return does; the hook announced it.
+            match contain(std::panic::AssertUnwindSafe(|| this.pump.as_mut().poll(cx))) {
+                Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+                Ok(std::task::Poll::Ready(())) | Err(_) => {
+                    this.death.ended = true;
+                    std::task::Poll::Ready(())
+                }
+            }
+        }
+    }
+
+    /// Spawn a circuit pump future under a [`CircuitDeathGuard`], so its
+    /// return or panic retires the circuit through the transport manager.
+    /// The guard is made before the task, so a task cancelled before its
+    /// first poll still drops it.
     fn spawn_guarded_pump<F>(
         reactor: &Reactor,
         dead_tx: mpsc::UnboundedSender<DeadCircuit>,
@@ -2034,9 +2148,13 @@ pub(super) mod close {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        reactor.spawn(async move {
-            let _death = CircuitDeathGuard { dead_tx, close };
-            fut.await;
+        reactor.spawn(GuardedPump {
+            death: CircuitDeathGuard {
+                dead_tx,
+                close,
+                ended: false,
+            },
+            pump: Box::pin(fut),
         })
     }
 }
@@ -2111,8 +2229,9 @@ pub(crate) async fn run_transport_manager(
     > = HashMap::new();
 
     // Circuit death funnel: every established circuit's pumps hold a
-    // `CircuitDeathGuard` that fires this channel on exit (return, `?`, panic,
-    // or abort). This is the ONLY circuit-death signal the manager acts on for
+    // `CircuitDeathGuard` that fires this channel on exit (return, `?` or
+    // panic; a cancelled pump abandons its circuit and reports nothing). This
+    // is the ONLY circuit-death signal the manager acts on for
     // retirement, so a dead circuit is retired the moment a pump stops — not
     // deferred to the next `CreateChannel`. Retiring a circuit leads to its
     // one `TransportEvent::TcpClosed`, sent once its pumps are gone
@@ -2189,6 +2308,7 @@ pub(crate) async fn run_transport_manager(
                         // Made before the dial so a dial that fails still
                         // reports the circuit it was for.
                         let io = CircuitIo::with_minor(set_up.minor);
+                        let report = close::Report::new(event_tx.clone(), circuit, io.clone());
                         note_create_queued(&event_tx, &cmd, &io);
                         let queued_io = io.clone();
                         let exception_slot_clone = exception_slot.clone();
@@ -2201,6 +2321,7 @@ pub(crate) async fn run_transport_manager(
                                 event_tx_clone,
                                 in_flight_clone,
                                 io.clone(),
+                                report.clone(),
                                 exception_slot_clone,
                                 identity_clone,
                                 conn_tmo,
@@ -2215,21 +2336,14 @@ pub(crate) async fn run_transport_manager(
                                 event_tx_clone,
                                 in_flight_clone,
                                 io.clone(),
+                                report.clone(),
                                 exception_slot_clone,
                                 identity_clone,
                                 conn_tmo,
                             );
                             // A dial that panics has failed, and still hands
-                            // its key back. C leaks this circuit: an exception
-                            // in connect (`tcpiiu.cpp:444`) precedes the send
-                            // thread (`:458`), so the shutdown ends at
-                            // `initiateAbortShutdown` (`:847-849`) and
-                            // `destroyIIU` (`:229`) never runs.
-                            let conn = epics_base_rs::runtime::background::facility::contain_future(
-                                std::panic::AssertUnwindSafe(dial),
-                            )
-                            .await
-                            .unwrap_or(None);
+                            // its key back.
+                            let conn = close::dial(report, dial).await;
                             (circuit, io, conn)
                         });
                         // Queue this CreateChannel so its
@@ -2303,10 +2417,10 @@ pub(crate) async fn run_transport_manager(
                 // the sibling pump and drops the reader/writer guards; those
                 // `shutdown(Both)` the socket, which is the only thing that
                 // frees a reader pump still parked in a blocking `read` that
-                // the RST never woke (RTEMS libbsd). Idempotent: the sibling
-                // pump's guard fires a second `dead`, which finds the key
-                // empty or held by a newer circuit — so exactly one retirement
-                // runs per circuit, a panicking pump's included.
+                // the RST never woke (RTEMS libbsd). Idempotent: a sibling pump
+                // that ended on its own too fires a second `dead`, which finds
+                // the key empty or held by a newer circuit — so exactly one
+                // retirement runs per circuit, a panicking pump's included.
                 close::retire(&mut connections, dead);
             }
         }
@@ -2754,6 +2868,8 @@ async fn connect_server(
     event_tx: mpsc::UnboundedSender<TransportEvent>,
     in_flight: super::types::InFlightOps,
     io: std::sync::Arc<CircuitIo>,
+    // The circuit's one close, which [`close::dial`] ends if this fails.
+    report: std::sync::Arc<close::Report>,
     // The client's exception handler, raised on THIS thread. C ref:
     // `cac::exceptionRespAction` (`cac.cpp:1079-1117`) runs inside
     // `executeResponse` on the circuit's receive thread, so an exception is
@@ -2769,8 +2885,6 @@ async fn connect_server(
 ) -> Option<DialedCircuit> {
     let circuit: CircuitKey = (server_addr, priority);
     tracing::debug!(server = %server_addr, "establishing TCP virtual circuit");
-    // The circuit's one close, whichever way this returns or unwinds.
-    let report = close::Report::new(event_tx.clone(), circuit, io.clone());
     #[cfg(all(test, feature = "client"))]
     dial_hold::wait(server_addr, dial_hold::At::Start).await;
     #[cfg(all(test, feature = "client"))]
@@ -4657,7 +4771,7 @@ mod server_connection_drop_tests {
             beacon_arrival_tx,
             _read_task: read_task,
             _write_task: write_task,
-            _close: close::Report::new(
+            close: close::Report::new(
                 mpsc::unbounded_channel().0,
                 ("127.0.0.1:5064".parse().unwrap(), 0),
                 io,
@@ -4848,45 +4962,318 @@ mod circuit_bound_command_tests {
         );
     }
 
+    /// Every close `events` carries until its last sender, the circuit's
+    /// report, is gone.
+    async fn closes(
+        mut events: mpsc::UnboundedReceiver<TransportEvent>,
+        io: &Arc<CircuitIo>,
+    ) -> usize {
+        let mut closes = 0;
+        let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while let Some(ev) = events.recv().await {
+                if let TransportEvent::TcpClosed { circuit, .. } = ev {
+                    assert!(Arc::ptr_eq(circuit.io(), io), "the close names its circuit");
+                    closes += 1;
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the circuit's report outlived its circuit");
+        closes
+    }
+
+    /// A circuit stored as the manager stores one, with `write` and `read`
+    /// for its pumps, its close going to the returned events and its pumps'
+    /// death reports to the returned receiver, whose only senders they hold.
+    fn stored_with<W, R>(
+        writer: DirectServerWriter,
+        write: W,
+        read: R,
+    ) -> (
+        close::Circuits,
+        mpsc::UnboundedReceiver<TransportEvent>,
+        mpsc::UnboundedReceiver<DeadCircuit>,
+    )
+    where
+        W: Future<Output = ()> + Send + 'static,
+        R: Future<Output = ()> + Send + 'static,
+    {
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("the test driver enters an executor");
+        let (dead_tx, dead_rx) = mpsc::unbounded_channel();
+        let (event_tx, events) = mpsc::unbounded_channel();
+        let report = close::Report::new(event_tx, key(), writer.io.clone());
+        let dialed = DialedCircuit {
+            writer,
+            #[cfg(ca_beacon_monitor)]
+            beacon_arrival_tx: mpsc::unbounded_channel().0,
+            pumps: close::Pumps::new(report.clone(), write, read),
+            close: report,
+        };
+        let mut connections = close::Circuits::new();
+        close::store(&mut connections, &reactor, &dead_tx, dialed);
+        (connections, events, dead_rx)
+    }
+
+    /// A pump that ended on its own reports once, its circuit closes once,
+    /// and the sibling its retirement cancels reports nothing.
+    async fn a_pump_that_ends_closes_its_circuit_once(
+        read: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let io = CircuitIo::new();
+        let writer = DirectServerWriter::new(mpsc::unbounded_channel().0, io.clone());
+        let (mut connections, events, mut dead_rx) =
+            stored_with(writer, std::future::pending(), read);
+
+        // The manager's death arm, for the pump that ended.
+        let dead = dead_rx
+            .recv()
+            .await
+            .expect("a pump that ends reports its exit");
+        close::retire(&mut connections, dead);
+        assert_eq!(closes(events, &io).await, 1, "its circuit closes once");
+        // Gone with the report, the pumps' guards sent whatever they sent.
+        assert!(
+            dead_rx.recv().await.is_none(),
+            "the sibling the retirement cancelled reported an exit"
+        );
+    }
+
     /// A pump that panics never reaches a close of its own, so while the
     /// pumps emitted their circuit's close, a panic left the coordinator
     /// with a dead circuit it was never told about.
     #[tokio::test]
     async fn a_panicking_pump_closes_its_circuit_once() {
-        let reactor = epics_base_rs::runtime::task::Reactor::current()
-            .expect("the test driver enters an executor");
-        let (dead_tx, mut dead_rx) = mpsc::unbounded_channel();
-        let io = CircuitIo::new();
-        let (event_tx, mut events) = mpsc::unbounded_channel();
-        let report = close::Report::new(event_tx, key(), io.clone());
-        let (write_tx, _frames) = mpsc::unbounded_channel();
-        let dialed = DialedCircuit {
-            writer: DirectServerWriter::new(write_tx, io.clone()),
-            #[cfg(ca_beacon_monitor)]
-            beacon_arrival_tx: mpsc::unbounded_channel().0,
-            pumps: close::Pumps::new(report.clone(), std::future::pending(), async {
-                panic!("a deliberate read pump panic")
-            }),
-            close: report,
-        };
-        let mut connections = close::Circuits::new();
-        close::store(&mut connections, &reactor, &dead_tx, dialed);
+        a_pump_that_ends_closes_its_circuit_once(async { panic!("a deliberate read pump panic") })
+            .await;
+    }
 
-        // The manager's death arm, for the panicked pump's report and then
-        // its sibling's, which the retirement aborts.
-        for _ in 0..2 {
-            let dead = dead_rx.recv().await.expect("each pump reports its exit");
-            close::retire(&mut connections, dead);
+    #[tokio::test]
+    async fn a_returning_pump_closes_its_circuit_once() {
+        a_pump_that_ends_closes_its_circuit_once(async {}).await;
+    }
+
+    /// The table goes whole only as the client is torn down, which C does
+    /// with every channel detached from its circuit (`cac.cpp:293-311`), so
+    /// no disconnect follows (`cac.cpp:1236-1240`).
+    #[tokio::test]
+    async fn a_circuit_table_dropped_whole_closes_nothing() {
+        let io = CircuitIo::new();
+        let writer = DirectServerWriter::new(mpsc::unbounded_channel().0, io.clone());
+        let (connections, events, mut dead_rx) =
+            stored_with(writer, std::future::pending(), std::future::pending());
+
+        drop(connections);
+        assert_eq!(
+            closes(events, &io).await,
+            0,
+            "a dropped table closed its circuit"
+        );
+        assert!(
+            dead_rx.recv().await.is_none(),
+            "a cancelled pump reported an exit"
+        );
+    }
+
+    /// A request parked on the send backlog of a circuit its client lets
+    /// go of fails, as on a closed one: abandoning withholds only the close
+    /// event.
+    #[tokio::test]
+    async fn a_circuit_table_dropped_whole_fails_its_waiters() {
+        let io = CircuitIo::new();
+        let (write_tx, _frames) = mpsc::unbounded_channel();
+        let writer = DirectServerWriter::new(write_tx, io.clone());
+        writer
+            .send_frame(vec![0; 1 << 20])
+            .expect("the writer takes the frame");
+        let (connections, events, _dead_rx) =
+            stored_with(writer, std::future::pending(), std::future::pending());
+        let mut wait = Box::pin(io.send_backlog_drained());
+        assert!(
+            futures_util::poll!(wait.as_mut()).is_pending(),
+            "the request waits on the backlog"
+        );
+
+        drop(connections);
+        assert_eq!(closes(events, &io).await, 0);
+        let waited = tokio::time::timeout(fact_budget::FACT_BUDGET, wait).await;
+        assert!(
+            matches!(waited, Ok(Err(epics_base_rs::error::CaError::Disconnected))),
+            "the abandoned circuit's waiter: {waited:?}"
+        );
+    }
+
+    /// The runtime's teardown cancels a live circuit's pumps while the
+    /// manager still runs, and the manager's next frame for it finds its
+    /// writer gone and retires it. A pump is cancelled parked at an await,
+    /// or before it ever ran.
+    #[tokio::test]
+    async fn a_cancelled_circuit_a_failed_send_retires_closes_nothing() {
+        for ran in [true, false] {
+            let io = CircuitIo::new();
+            let (write_tx, frames) = mpsc::unbounded_channel();
+            let writer = DirectServerWriter::new(write_tx, io.clone());
+            let (write_ran, write_running) = tokio::sync::oneshot::channel();
+            let (read_ran, read_running) = tokio::sync::oneshot::channel();
+            let write = async move {
+                let _frames = frames;
+                let _ = write_ran.send(());
+                std::future::pending::<()>().await
+            };
+            let read = async move {
+                let _ = read_ran.send(());
+                std::future::pending::<()>().await
+            };
+            let (mut connections, events, _dead_rx) = stored_with(writer, write, read);
+            if ran {
+                write_running.await.expect("the write pump runs");
+                read_running.await.expect("the read pump runs");
+            }
+
+            let conn = &connections[&key()];
+            conn._read_task.abort();
+            conn._write_task.abort();
+            let deadline =
+                epics_base_rs::runtime::task::deadline_from_now(fact_budget::FACT_BUDGET);
+            while !(conn._read_task.is_finished() && conn._write_task.is_finished()) {
+                assert!(
+                    epics_base_rs::runtime::task::Instant::now() < deadline,
+                    "the pumps outlived their cancellation"
+                );
+                tokio::task::yield_now().await;
+            }
+
+            send_frame(&mut connections, key(), vec![0; CaHeader::SIZE]);
+            assert!(
+                connections.get(&key()).is_none(),
+                "the failed send retires the circuit (ran: {ran})"
+            );
+            assert_eq!(
+                closes(events, &io).await,
+                0,
+                "a cancelled circuit closed when retired (ran: {ran})"
+            );
+            assert!(
+                !io.is_open(),
+                "a cancelled circuit kept its IO (ran: {ran})"
+            );
         }
-        let mut closes = 0;
-        // The close holds the last sender, so the stream ends once it is sent.
-        while let Some(ev) = events.recv().await {
-            if let TransportEvent::TcpClosed { circuit, .. } = ev {
-                assert!(Arc::ptr_eq(&circuit, &io), "the close names its circuit");
-                closes += 1;
+    }
+
+    /// A cancelled pump's socket halves shut its socket as they drop, which
+    /// ends the sibling pump and retires the circuit. Here the pump's drop
+    /// retires the circuit itself; the cancellation still comes first.
+    #[tokio::test]
+    async fn a_cancelled_pump_abandons_its_circuit_before_its_drop_ends_it() {
+        struct RetireOnDrop {
+            connections: Arc<parking_lot::Mutex<close::Circuits>>,
+            circuit: DeadCircuit,
+        }
+        impl Drop for RetireOnDrop {
+            fn drop(&mut self) {
+                close::retire(&mut self.connections.lock(), self.circuit.clone());
             }
         }
-        assert_eq!(closes, 1, "a panicking pump's circuit closes once");
+
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("the test driver enters an executor");
+        let io = CircuitIo::new();
+        let (event_tx, events) = mpsc::unbounded_channel();
+        let connections = Arc::new(parking_lot::Mutex::new(close::Circuits::new()));
+        let retire = RetireOnDrop {
+            connections: connections.clone(),
+            circuit: (key(), io.clone()),
+        };
+        let report = close::Report::new(event_tx, key(), io.clone());
+        let dialed = DialedCircuit {
+            writer: DirectServerWriter::new(mpsc::unbounded_channel().0, io.clone()),
+            #[cfg(ca_beacon_monitor)]
+            beacon_arrival_tx: mpsc::unbounded_channel().0,
+            pumps: close::Pumps::new(
+                report.clone(),
+                async move {
+                    let _retire = retire;
+                    std::future::pending::<()>().await
+                },
+                std::future::pending(),
+            ),
+            close: report,
+        };
+        close::store(
+            &mut connections.lock(),
+            &reactor,
+            &mpsc::unbounded_channel().0,
+            dialed,
+        );
+
+        connections.lock()[&key()]._write_task.abort();
+        assert_eq!(
+            closes(events, &io).await,
+            0,
+            "a cancelled pump's drop closed its circuit"
+        );
+        assert!(!io.is_open(), "a cancelled pump's circuit kept its IO");
+        assert!(
+            connections.lock().get(&key()).is_none(),
+            "the pump's drop retired the circuit"
+        );
+    }
+
+    /// A dial that fails or panics closes its circuit once, before the
+    /// manager fails the creates queued on it; a dial its client let go of
+    /// closes nothing.
+    #[tokio::test]
+    async fn a_failed_dial_closes_its_circuit_once() {
+        for panics in [false, true] {
+            let io = CircuitIo::new();
+            let (event_tx, events) = mpsc::unbounded_channel();
+            let report = close::Report::new(event_tx, key(), io.clone());
+            let dialed = close::dial(report, async move {
+                if panics {
+                    panic!("a deliberate dial panic");
+                }
+                None
+            })
+            .await;
+            assert!(dialed.is_none());
+            assert_eq!(closes(events, &io).await, 1, "panics: {panics}");
+        }
+
+        let io = CircuitIo::new();
+        let (event_tx, events) = mpsc::unbounded_channel();
+        let report = close::Report::new(event_tx, key(), io.clone());
+        let mut dial = Box::pin(close::dial(report, std::future::pending()));
+        assert!(futures_util::poll!(dial.as_mut()).is_pending());
+        drop(dial);
+        assert_eq!(
+            closes(events, &io).await,
+            0,
+            "a dropped dial closed its circuit"
+        );
+        assert!(!io.is_open(), "a dropped dial kept its IO");
+    }
+
+    /// A close no coordinator takes fails the circuit's IO itself.
+    #[tokio::test]
+    async fn a_close_no_coordinator_takes_fails_its_circuits_io() {
+        let io = CircuitIo::new();
+        let report = close::Report::new(mpsc::unbounded_channel().0, key(), io.clone());
+        let dialed = close::dial(report, async { None }).await;
+        assert!(dialed.is_none());
+        assert!(!io.is_open());
+    }
+
+    /// A close the coordinator was sent but never read fails the circuit's IO
+    /// as its queue goes.
+    #[tokio::test]
+    async fn a_close_left_unread_fails_its_circuits_io() {
+        let io = CircuitIo::new();
+        let (event_tx, events) = mpsc::unbounded_channel();
+        let report = close::Report::new(event_tx, key(), io.clone());
+        assert!(close::dial(report, async { None }).await.is_none());
+        assert!(io.is_open(), "the coordinator fails what it reads itself");
+        drop(events);
+        assert!(!io.is_open());
     }
 }
 
@@ -5083,7 +5470,7 @@ mod close_order_tests {
             seen.push(match ev {
                 TransportEvent::MonitorData { subid: 4, .. } => "update",
                 TransportEvent::TcpClosed { circuit, .. }
-                    if std::sync::Arc::ptr_eq(&circuit, &io) =>
+                    if std::sync::Arc::ptr_eq(circuit.io(), &io) =>
                 {
                     "close"
                 }
@@ -7531,12 +7918,15 @@ mod connect_deadline_tests {
         let identity = Arc::new(parking_lot::RwLock::new(
             crate::client::types::ClientIdentity::from_os(),
         ));
+        let io = crate::client::types::CircuitIo::new();
+        let report = close::Report::new(event_tx.clone(), (addr, 0), io.clone());
         let connect = connect_server(
             addr,
             0,
             event_tx,
             InFlightOps::new(),
-            crate::client::types::CircuitIo::new(),
+            io,
+            report,
             crate::client::types::CaExceptionSlot::default(),
             identity,
             TEST_CONN_TMO,
@@ -8701,7 +9091,7 @@ mod circuit_retirement_tests {
             [(1, 1), (2, 1)],
             "both queued creates fail, after the close"
         );
-        assert!(failed.iter().all(|f| Arc::ptr_eq(&f.1, &closed[0])));
+        assert!(failed.iter().all(|f| Arc::ptr_eq(&f.1, closed[0].io())));
 
         cmd_tx.send(create(3)).unwrap();
         let redialed = loop {
@@ -8802,7 +9192,7 @@ mod circuit_retirement_tests {
             [(1, 1), (2, 1)],
             "both queued creates fail, after the close"
         );
-        assert!(failed.iter().all(|f| Arc::ptr_eq(&f.1, &closed[0])));
+        assert!(failed.iter().all(|f| Arc::ptr_eq(&f.1, closed[0].io())));
     }
 }
 

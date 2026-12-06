@@ -4331,10 +4331,10 @@ async fn run_coordinator(
                             }
                         }
                     }
-                    TransportEvent::TcpClosed { server_addr, priority, circuit: io, .. } => {
+                    TransportEvent::TcpClosed { server_addr, priority, circuit: closed } => {
                         let circuit = (server_addr, priority);
                         metrics::counter!("ca_client_tcp_closed_total", "server" => server_addr.to_string()).increment(1);
-                        handle_disconnect(&mut channels, &mut subscriptions, &search_tx, circuit, &io, &diag, &snapshots, &exception_slot);
+                        handle_disconnect(&mut channels, &mut subscriptions, &search_tx, circuit, closed.io(), &diag, &snapshots, &exception_slot);
                     }
                     TransportEvent::ServerDisconnect { cid, server_addr, circuit } => {
                         handle_server_disconnect(
@@ -6559,8 +6559,7 @@ mod receive_watchdog_delay_tests {
             .send(TransportEvent::TcpClosed {
                 server_addr: addr,
                 priority: 0,
-                circuit,
-                _owner: transport::close::Owner::forged(),
+                circuit: transport::close::Owner::forged(circuit),
             })
             .unwrap();
         while conn_rx.recv().await.expect("connection events") != ConnectionEvent::Disconnected {}
@@ -6863,8 +6862,7 @@ mod disconnect_transition_tests {
             .send(TransportEvent::TcpClosed {
                 server_addr: addr(),
                 priority: 0,
-                circuit: a.clone(),
-                _owner: transport::close::Owner::forged(),
+                circuit: transport::close::Owner::forged(a.clone()),
             })
             .unwrap();
         event_tx.send(created(&a)).unwrap();
@@ -8038,8 +8036,7 @@ mod review_race_tests {
         TransportEvent::TcpClosed {
             server_addr: addr(),
             priority: 0,
-            circuit: io.clone(),
-            _owner: transport::close::Owner::forged(),
+            circuit: transport::close::Owner::forged(io.clone()),
         }
     }
 

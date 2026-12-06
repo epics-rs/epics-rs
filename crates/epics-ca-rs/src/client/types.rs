@@ -2192,11 +2192,10 @@ pub(crate) enum TransportEvent {
         /// `(server_addr, priority)` are torn down; sibling circuits to
         /// the same server at other priorities are untouched.
         priority: u8,
-        /// The circuit that closed. The coordinator closes its IO table
-        /// before any channel on it hears `Disconnected`.
-        circuit: Arc<CircuitIo>,
-        /// Only the circuit's close owner makes this event, once per circuit.
-        _owner: super::transport::close::Owner,
+        /// The circuit that closed, from its close owner, once per circuit.
+        /// The coordinator closes its IO table before any channel on it
+        /// hears `Disconnected`.
+        circuit: super::transport::close::Owner,
     },
     ServerDisconnect {
         cid: u32,

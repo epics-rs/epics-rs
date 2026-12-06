@@ -310,7 +310,10 @@ Drains outgoing frames from mpsc, batches them into a single
 any I/O error it returns. However a pump ends,
 returning or panicking, its death guard reports the circuit to the
 transport manager, which retires it and emits its one `TcpClosed`
-(`close::retire`); only that module can make the event.
+(`close::retire`); only that module can make the event. A circuit ends
+once, closed or abandoned, whichever comes first: a pump cancelled while
+the circuit is live, or the circuit table dropped whole, is the client's
+teardown and abandons it, and an abandoned circuit emits no `TcpClosed`.
 
 ### Backpressure
 

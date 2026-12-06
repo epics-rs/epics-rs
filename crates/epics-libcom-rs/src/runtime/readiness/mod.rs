@@ -99,7 +99,7 @@
 //!
 //! New registrations arriving while the thread is blocked in the syscall are
 //! what `Backend::interrupt` is for; it is the only reason this module needs
-//! a self-pipe (`select`) or a user event (`kqueue`).
+//! a self-pipe (`select`, `poll`) or a user event (`kqueue`).
 
 // RTEMS-EXEC-MODEL-ALLOW(8): the eight poller tests park a `tokio::spawn`ed
 // task on a `ReadyStream` half or a `ReadyDatagram`, so the property under test is that the poller
@@ -119,7 +119,11 @@ use std::task::Waker;
 
 #[cfg(target_os = "rtems")]
 mod kqueue;
+#[cfg(not(target_os = "rtems"))]
+mod poll;
+#[cfg(any(target_os = "rtems", test))]
 mod select;
+mod wake_pipe;
 
 /// Which backend a poller waits on, decided once at construction.
 ///
@@ -128,9 +132,12 @@ mod select;
 /// because the fact it turns on — the BSP's own RTEMS version — is only
 /// knowable at runtime. See `rtems_kqueue_usable`.
 enum ActiveBackend {
+    #[cfg(target_os = "rtems")]
     Select(select::SelectBackend),
     #[cfg(target_os = "rtems")]
     Kqueue(kqueue::KqueueBackend),
+    #[cfg(not(target_os = "rtems"))]
+    Poll(poll::PollBackend),
 }
 
 impl ActiveBackend {
@@ -159,10 +166,10 @@ impl ActiveBackend {
         Ok(backend)
     }
 
-    /// No choice to report: `select` is the only backend off RTEMS.
+    /// No choice to report: `poll` is the only backend off RTEMS.
     #[cfg(not(target_os = "rtems"))]
     fn new(_poller: &str) -> io::Result<Self> {
-        Ok(Self::Select(select::SelectBackend::new()?))
+        Ok(Self::Poll(poll::PollBackend::new()?))
     }
 }
 
@@ -174,17 +181,23 @@ impl Backend for ActiveBackend {
         ready: &mut Vec<(RawFd, Interest)>,
     ) -> io::Result<()> {
         match self {
+            #[cfg(target_os = "rtems")]
             Self::Select(b) => b.wait(changes, closing, ready),
             #[cfg(target_os = "rtems")]
             Self::Kqueue(b) => b.wait(changes, closing, ready),
+            #[cfg(not(target_os = "rtems"))]
+            Self::Poll(b) => b.wait(changes, closing, ready),
         }
     }
 
     fn interrupt(&self) -> io::Result<()> {
         match self {
+            #[cfg(target_os = "rtems")]
             Self::Select(b) => b.interrupt(),
             #[cfg(target_os = "rtems")]
             Self::Kqueue(b) => b.interrupt(),
+            #[cfg(not(target_os = "rtems"))]
+            Self::Poll(b) => b.interrupt(),
         }
     }
 }
@@ -261,14 +274,14 @@ pub enum Interest {
     Write,
 }
 
-/// The largest fd this module can wait on, as a bit index into the `select`
-/// fd set.
+/// The largest fd the RTEMS backends can wait on, as a bit index into the
+/// `select` fd set; the hosts' `poll` backend has no such bound.
 ///
 /// `select` addresses fds by bit position, so the cost of a high fd is a larger
 /// bitmap and nothing else. 4096 covers the embedded triple with room: RTEMS
 /// sizes its own set from `CONFIGURE_MAXIMUM_FILE_DESCRIPTORS`. An fd at or
-/// above this is refused at registration with `EMFILE` rather than silently
-/// dropped, because a dropped interest is a connection that hangs forever.
+/// above this is refused at registration rather than silently dropped,
+/// because a dropped interest is a connection that hangs forever.
 pub const FD_CAPACITY: usize = 4096;
 
 /// One thing to tell the kernel about one direction on one fd — libevent's
@@ -291,10 +304,11 @@ enum Action {
 
 /// Refuse an fd this module cannot address, rather than dropping it silently.
 ///
-/// Shared by both backends because both have the same limit for the same
-/// reason: [`FD_CAPACITY`] is the `select` bitmap's width, and a poller whose
-/// two backends disagreed about which fds it accepts would fail differently
-/// depending on which one the target picked.
+/// Shared by both RTEMS backends because both have the same limit for the
+/// same reason: [`FD_CAPACITY`] is the `select` bitmap's width, and a poller
+/// whose two backends disagreed about which fds it accepts would fail
+/// differently depending on which one the target picked.
+#[cfg(any(target_os = "rtems", test))]
 fn check_fd(fd: RawFd) -> io::Result<()> {
     if fd < 0 || (fd as usize) >= FD_CAPACITY {
         return Err(io::Error::new(
@@ -302,6 +316,20 @@ fn check_fd(fd: RawFd) -> io::Result<()> {
             format!("fd {fd} is beyond the readiness poller's {FD_CAPACITY}-fd capacity"),
         ));
     }
+    Ok(())
+}
+
+/// Refuse at registration an fd the backend could not wait on, so the
+/// refusal reaches that socket's owner instead of failing the poll thread's
+/// next wait.
+#[cfg(target_os = "rtems")]
+fn admit(fd: RawFd) -> io::Result<()> {
+    check_fd(fd)
+}
+
+/// The hosts' `poll` waits on any fd a socket can have.
+#[cfg(not(target_os = "rtems"))]
+fn admit(_fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
@@ -645,13 +673,7 @@ impl Poller {
     /// through this poller.
     pub fn stream(self: &Arc<Self>, stream: std::net::TcpStream) -> io::Result<ReadyStream> {
         stream.set_nonblocking(true)?;
-        let fd = stream.as_raw_fd();
-        if fd < 0 || fd as usize >= FD_CAPACITY {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("fd {fd} is beyond the readiness poller's {FD_CAPACITY}-fd capacity"),
-            ));
-        }
+        admit(stream.as_raw_fd())?;
         Ok(ReadyStream {
             inner: Arc::new(StreamInner {
                 poller: Arc::clone(self),
@@ -664,7 +686,7 @@ impl Poller {
     /// this poller, with no thread of its own.
     pub fn datagram(self: &Arc<Self>, socket: std::net::UdpSocket) -> io::Result<ReadyDatagram> {
         socket.set_nonblocking(true)?;
-        check_fd(socket.as_raw_fd())?;
+        admit(socket.as_raw_fd())?;
         Ok(ReadyDatagram {
             poller: Arc::clone(self),
             socket: ManuallyDrop::new(socket),
@@ -1246,29 +1268,80 @@ mod tests {
         }
     }
 
+    /// `fd`'s socket moved to the lowest free number at or above `floor`,
+    /// raising the soft fd limit to reach it.
+    fn moved_above<S: std::os::fd::IntoRawFd + std::os::fd::FromRawFd>(fd: S, floor: RawFd) -> S {
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `lim` backs the pointer for the whole call.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0);
+        let want = floor as libc::rlim_t + 64;
+        if lim.rlim_cur < want {
+            assert!(lim.rlim_max >= want, "the hard fd limit is below {want}");
+            lim.rlim_cur = want;
+            // SAFETY: as above.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) }, 0);
+        }
+        let low = fd.into_raw_fd();
+        // SAFETY: `low` is an open fd this function owns; the duplicate is
+        // owned by the value returned, and `low` is closed here.
+        unsafe {
+            let high = libc::fcntl(low, libc::F_DUPFD_CLOEXEC, floor);
+            assert!(high >= floor, "{}", io::Error::last_os_error());
+            libc::close(low);
+            S::from_raw_fd(high)
+        }
+    }
+
+    /// A process holding [`FD_CAPACITY`] fds still gets its connections and
+    /// datagram sockets served: an fd past the `select` bitmap's width is
+    /// admitted and its parked reads wake.
     #[tokio::test]
-    async fn d_an_fd_past_capacity_is_refused_rather_than_dropped() {
+    async fn d_an_fd_past_the_select_width_is_served() {
         let poller = Poller::new("RDT4", ThreadPriority::CaServerHigh).expect("poller");
-        let (server, _client) = pair();
-        // The real guard is in `Poller::stream`; drive it by asking about a
-        // number no process will hand out, which is the same branch.
-        let too_high = FD_CAPACITY as RawFd + 1;
-        assert!(too_high as usize >= FD_CAPACITY);
-        drop(server);
-        let err = poller
-            .inner
-            .backend
-            .wait(
-                &[Change {
-                    fd: too_high,
-                    interest: Interest::Read,
-                    action: Action::Arm,
-                }],
-                &mut Vec::new(),
-                &mut Vec::new(),
-            )
-            .expect_err("a fd past capacity must be an error, not a silent skip");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let floor = FD_CAPACITY as RawFd + 8;
+
+        let (server, mut client) = pair();
+        let mut stream = poller
+            .stream(moved_above(server, floor))
+            .expect("a stream past the select width is admitted");
+        let read = tokio::spawn(async move {
+            let mut buf = [0u8; 4];
+            stream.read_exact(&mut buf).await.map(|_| buf)
+        });
+
+        let udp = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = udp.local_addr().expect("addr");
+        let datagram = poller
+            .datagram(moved_above(udp, floor))
+            .expect("a datagram socket past the select width is admitted");
+        let recv = tokio::spawn(async move {
+            let mut buf = [0u8; 8];
+            datagram
+                .io(Interest::Read, |s| s.recv(&mut buf))
+                .await
+                .map(|n| buf[..n].to_vec())
+        });
+
+        client.write_all(b"ping").expect("peer write");
+        std::net::UdpSocket::bind(("127.0.0.1", 0))
+            .expect("peer bind")
+            .send_to(b"beacon", addr)
+            .expect("peer send");
+        let got = tokio::time::timeout(fact_budget::FACT_BUDGET, read)
+            .await
+            .expect("the parked read wakes")
+            .expect("join")
+            .expect("read");
+        assert_eq!(&got, b"ping");
+        let got = tokio::time::timeout(fact_budget::FACT_BUDGET, recv)
+            .await
+            .expect("the parked receive wakes")
+            .expect("join")
+            .expect("recv");
+        assert_eq!(got, b"beacon");
     }
 
     #[tokio::test]
@@ -1332,9 +1405,9 @@ mod tests {
     /// The fatal path must shut the poller first, so the re-arm is refused
     /// and the read completes with an error the connection can act on.
     ///
-    /// The backend is made to fail through the one input it refuses: a
-    /// change naming an fd past capacity, which `Inner::arm` does not check
-    /// (`Poller::stream` does) and `Backend::wait` does.
+    /// The backend is made to fail through the one input every backend
+    /// refuses: a change naming a negative fd, which `Inner::arm` does not
+    /// check and `Backend::wait` does.
     #[tokio::test]
     async fn l_a_poller_that_cannot_wait_fails_its_parked_reads() {
         let poller = Poller::new("RDT7", ThreadPriority::CaServerHigh).expect("poller");
@@ -1350,11 +1423,7 @@ mod tests {
 
         poller
             .inner
-            .arm(
-                FD_CAPACITY as RawFd + 1,
-                Interest::Read,
-                std::task::Waker::noop(),
-            )
+            .arm(-1, Interest::Read, std::task::Waker::noop())
             .expect("the armed set takes it; the backend is what refuses");
 
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), read)

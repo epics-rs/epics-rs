@@ -4083,12 +4083,13 @@ impl From<ADError> for FrameError {
     }
 }
 
-/// Whether two NDArray codecs are equal for the purpose of C
+/// Whether a frame's codec is the dataset's, for C
 /// `NDFileHDF5Dataset::verifyChunking` (NDFileHDF5Dataset.cpp:194-200), which
-/// compares `pArray->codec != this->codec`. C `Codec_t::operator!=` (Codec.h)
-/// equates name, level, shuffle and compressor; `original_data_type` is not part
-/// of the codec identity (it travels with the array's element type). Two absent
-/// codecs (an uncompressed file) also match.
+/// compares `pArray->codec != this->codec`: name, level, shuffle and
+/// compressor (NDCodec.h:55-67). The original type's element size is compared
+/// too, as C's `isFrameValid` holds a frame to the first frame's
+/// (NDPluginFile.cpp:688-693), so no chunk of another width is stored as the
+/// dataset's. Two absent codecs (an uncompressed file) also match.
 fn codecs_match(a: Option<&Codec>, b: Option<&Codec>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -4097,6 +4098,7 @@ fn codecs_match(a: Option<&Codec>, b: Option<&Codec>) -> bool {
                 && x.level == y.level
                 && x.shuffle == y.shuffle
                 && x.compressor == y.compressor
+                && x.original_data_type.element_size() == y.original_data_type.element_size()
         }
         _ => false,
     }
@@ -14498,10 +14500,70 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
         let mut diff = a.clone();
         diff.compressor = 1;
         assert!(!codecs_match(Some(&a), Some(&diff)));
-        // original_data_type is NOT part of codec identity (C Codec_t::operator!=).
-        let mut other_type = a.clone();
-        other_type.original_data_type = NDDataType::Float64;
-        assert!(codecs_match(Some(&a), Some(&other_type)));
+        let mut signed = a.clone();
+        signed.original_data_type = NDDataType::Int8;
+        assert!(codecs_match(Some(&a), Some(&signed)));
+        let mut wide = a.clone();
+        wide.original_data_type = NDDataType::UInt16;
+        assert!(!codecs_match(Some(&a), Some(&wide)));
+    }
+
+    /// C `isFrameValid` holds a frame to the first frame's `getInfo`, which
+    /// for a compressed frame is its original type's (NDPluginFile.cpp:
+    /// 688-693): an uncompressed frame of that type follows a compressed
+    /// one, and a compressed frame of a wider type is refused.
+    #[test]
+    fn a_compressed_frame_is_valid_by_its_original_type() {
+        let frame = ramp_u16(16, 16);
+        let mut base = ad_core_rs::plugin::file_base::NDPluginFileBase::new();
+        base.register_init_frame(Some(&crate::codec::compress_lz4(&frame).unwrap()));
+        assert_eq!(base.frame_valid(&frame), Ok(()));
+        let wide = NDArray::new(
+            vec![NDDimension::new(16), NDDimension::new(16)],
+            NDDataType::UInt32,
+        );
+        assert_eq!(
+            base.frame_valid(&crate::codec::compress_lz4(&wide).unwrap()),
+            Err(vec![
+                "NDPluginFile::isFrameValid: WARNING: Datatype bit-width has changed. \
+                 Was: 2bytes now: 4bytes\n"
+                    .to_owned()
+            ])
+        );
+    }
+
+    /// A compressed frame whose original type is not as wide as the dataset's
+    /// is not stored as one of its chunks; one of the same width is, as C
+    /// stores it.
+    #[test]
+    fn a_compressed_frame_of_another_width_is_not_direct_written() {
+        let path = temp_path("hdf5_dcw_other_type");
+        let first = Arc::new(crate::codec::compress_lz4(&ramp_u16(16, 16)).unwrap());
+        let mut writer = Hdf5Writer::new();
+        writer.set_num_capture(0);
+        writer
+            .open_file(
+                &path,
+                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                &first,
+            )
+            .unwrap();
+        writer.write_file(&first).unwrap();
+        let compressed = |data_type| {
+            let frame = NDArray::new(vec![NDDimension::new(16), NDDimension::new(16)], data_type);
+            Arc::new(crate::codec::compress_lz4(&frame).unwrap())
+        };
+        writer.write_file(&compressed(NDDataType::Int16)).unwrap();
+        let err = writer
+            .write_file(&compressed(NDDataType::UInt32))
+            .unwrap_err();
+        assert!(err.is_aborted(), "{err:?}");
+        assert_eq!(
+            err.lines()[0],
+            "NDFileHDF5Dataset::writeFile ERROR Unable to write pre-compressed data - \
+             mismatched chunk definition\n"
+        );
+        std::fs::remove_file(&path).ok();
     }
 
     /// An override's -1 blosc params reach the filter as C's unsigned cds.

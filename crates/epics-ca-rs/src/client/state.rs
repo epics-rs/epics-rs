@@ -7,6 +7,7 @@ use std::time::Instant;
 use epics_base_rs::runtime::sync::broadcast;
 
 use crate::channel::AccessRights;
+use crate::client::callbacks::CallbackLane;
 use crate::client::types::{ChannelSnapshots, CircuitIo};
 use epics_base_rs::types::{DbFieldType, PvString};
 
@@ -178,7 +179,8 @@ impl ChannelInner {
 
     /// The only way a connection event leaves the coordinator. The snapshot
     /// `CaChannel` reads takes this channel's state and rights first, so a
-    /// receiver woken by `evt`, on any thread, reads what it announces.
+    /// receiver woken by `evt`, on any thread, reads what it announces or
+    /// newer; the event itself goes out on the client's lane.
     pub fn announce(&mut self, snapshots: &ChannelSnapshots, evt: ConnectionEvent) {
         if self.state().is_installed() {
             if let Some(mut snap) = snapshots.get_mut(&self.cid) {
@@ -216,12 +218,19 @@ impl ChannelInner {
 /// receiver that lagged can take the state it would hold had it lost
 /// nothing — an outage it never saw included — rather than a guess from the
 /// channel's current state, which cannot show an outage that is over.
+///
+/// Events are sent on the client's [`CallbackLane`], after the callbacks
+/// queued before them, as libca runs the connection handler under the
+/// callback lock with the subscription and get callbacks
+/// (`nciu.cpp:168-177`): a callback still running the disconnect it was
+/// handed sees no reconnect announced ahead of it.
 pub(crate) struct ConnEvents {
     tx: broadcast::Sender<ConnectionEvent>,
     fold: Arc<AtomicU64>,
     /// `wait_connected` callers, woken by the next `Connected` sent — so,
     /// like a receiver, only after [`ChannelInner::announce`] published it.
     waiters: Vec<epics_base_rs::runtime::sync::oneshot::Sender<()>>,
+    lane: CallbackLane,
 }
 
 /// The receiving side of [`ConnEvents`], held by every `CaChannel`.
@@ -286,7 +295,10 @@ impl ConnFold {
 }
 
 impl ConnEvents {
-    pub fn new(capacity: usize) -> (Self, broadcast::Receiver<ConnectionEvent>) {
+    pub fn new(
+        capacity: usize,
+        lane: CallbackLane,
+    ) -> (Self, broadcast::Receiver<ConnectionEvent>) {
         let (tx, rx) = broadcast::channel(capacity);
         let fold = ConnFold {
             connected: false,
@@ -300,6 +312,7 @@ impl ConnEvents {
                 tx,
                 fold,
                 waiters: Vec::new(),
+                lane,
             },
             rx,
         )
@@ -321,15 +334,20 @@ impl ConnEvents {
     /// already includes it. Private: the coordinator sends through
     /// [`ChannelInner::announce`].
     fn send(&mut self, evt: ConnectionEvent) {
-        let now = ConnFold::unpack(self.fold.load(Ordering::Relaxed)).after(&evt);
-        self.fold.store(now.pack(), Ordering::Release);
-        let connected = evt == ConnectionEvent::Connected;
-        let _ = self.tx.send(evt);
-        if connected {
-            for waiter in self.waiters.drain(..) {
+        let waiters = if evt == ConnectionEvent::Connected {
+            std::mem::take(&mut self.waiters)
+        } else {
+            Vec::new()
+        };
+        let (tx, fold) = (self.tx.clone(), self.fold.clone());
+        self.lane.run(move || {
+            let now = ConnFold::unpack(fold.load(Ordering::Relaxed)).after(&evt);
+            fold.store(now.pack(), Ordering::Release);
+            let _ = tx.send(evt);
+            for waiter in waiters {
                 let _ = waiter.send(());
             }
-        }
+        });
     }
 }
 
@@ -384,7 +402,7 @@ mod conn_fold_tests {
     /// connected fold are the ones its connect sent ahead of `Connected`.
     #[test]
     fn the_fold_counts_edges_and_connected_rights() {
-        let (mut tx, _rx) = ConnEvents::new(4);
+        let (mut tx, _rx) = ConnEvents::new(4, CallbackLane::inline());
         let view = tx.view();
         let at = |connected, read, write, outages| ConnFold {
             connected,
@@ -443,7 +461,7 @@ mod announce_tests {
             element_count: 1,
             server_addr: Some("127.0.0.1:5064".parse().unwrap()),
             access_rights,
-            conn_tx: ConnEvents::new(4).0,
+            conn_tx: ConnEvents::new(4, CallbackLane::inline()).0,
             last_connected_at: None,
         }
     }

@@ -2198,6 +2198,91 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
+    /// A disconnect's connection events follow the callbacks queued before
+    /// them and the `Disconnected` it hands each callback, as libca runs
+    /// them all under its callback lock (`nciu.cpp:168-177`): a callback
+    /// still busy sees no event announced ahead of its own.
+    #[epics_macros_rs::epics_test]
+    async fn a_disconnect_is_announced_after_its_callbacks() {
+        use crate::channel::AccessRights;
+        use crate::client::callbacks::CallbackThread;
+        use crate::client::state::{ChannelInner, ConnEvents, ConnectionEvent, Link};
+        use fact_budget::FACT_BUDGET;
+
+        let reactor = epics_base_rs::runtime::task::Reactor::current().expect("reactor");
+        let thread = CallbackThread::start(&reactor).expect("lane");
+        let lane = thread.lane().clone();
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        let calls = log.clone();
+        let mut reg = SubscriptionRegistry::new();
+        reg.add(long_record(
+            1,
+            Consumer::Callback {
+                callback: Arc::new(parking_lot::Mutex::new(Box::new(
+                    move |msg: CaResult<Snapshot>| {
+                        if msg.is_ok() {
+                            let _ = gate.recv_timeout(FACT_BUDGET);
+                        }
+                        calls.lock().unwrap().push(msg.map(|snap| snap.value));
+                    },
+                ))),
+                gone: Arc::default(),
+                lane: lane.clone(),
+            },
+        ));
+        let (conn_tx, mut conn_rx) = ConnEvents::new(16, lane);
+        let mut channels = HashMap::from([(
+            100,
+            ChannelInner {
+                cid: 100,
+                pv_name: "TEST:PV".into(),
+                priority: 0,
+                link: Link::Connected(DbFieldType::Double, CircuitIo::new()),
+                sid: 7,
+                last_native: Some(DbFieldType::Double),
+                element_count: 1,
+                server_addr: Some(addr()),
+                access_rights: AccessRights {
+                    read: true,
+                    write: true,
+                },
+                conn_tx,
+                last_connected_at: None,
+            },
+        )]);
+        let snapshots: crate::client::types::ChannelSnapshots = Arc::new(dashmap::DashMap::new());
+
+        post_long(&mut reg, 1);
+        crate::client::disconnect_channels(
+            &mut channels,
+            &mut reg,
+            &snapshots,
+            crate::client::DisconnectKind::CircuitGone,
+            |_| true,
+            |_| {},
+        );
+        assert!(
+            conn_rx.try_recv().is_err(),
+            "announced while the callback of the update before it ran"
+        );
+
+        open.send(()).unwrap();
+        let event = epics_base_rs::runtime::task::timeout(FACT_BUDGET, conn_rx.recv())
+            .await
+            .expect("announced")
+            .expect("event");
+        assert_eq!(event, ConnectionEvent::Disconnected);
+        let log = log.lock().unwrap();
+        assert!(
+            matches!(
+                log.as_slice(),
+                [Ok(EpicsValue::Long(1)), Err(CaError::Disconnected)]
+            ),
+            "announced before the callback had its disconnect: {log:?}"
+        );
+    }
+
     /// A disconnect calls a live callback with `Disconnected`, as libca's
     /// `disconnectAllIO` calls the subscription's exception path.
     #[test]

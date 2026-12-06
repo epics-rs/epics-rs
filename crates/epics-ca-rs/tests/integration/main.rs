@@ -2,6 +2,7 @@
 //! as one binary: test `t` of the former binary `X` is `X::t` here, and
 //! `binary(integration) & test(/^X::/)` selects what `X` ran.
 
+mod a_bad_channel_name_is_refused_at_create;
 mod a_bad_native_type_refuses_only_its_channel;
 mod a_blocked_user_callback_leaves_other_clients_answering;
 mod a_c_repeater_finds_a_live_client_alive;

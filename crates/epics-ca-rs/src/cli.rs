@@ -8,7 +8,7 @@ use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString, WallTime};
 use epics_libcom_rs::cfmt::CFloat;
 
-use crate::client::{CaChannel, CaClient, ConnectionEvent};
+use crate::client::{CaChannel, CaClient, ConnectionEvent, channel_name_is_creatable};
 use epics_base_rs::runtime::sync::broadcast;
 
 /// Default CA CLI timeout in seconds when neither `-w` nor a usable
@@ -286,17 +286,6 @@ fn uncreatable_names_message(names: &[PvString]) -> Option<Vec<u8>> {
         })
         .collect();
     (!rejected.is_empty()).then(|| rejected.join(b"\n".as_slice()))
-}
-
-/// C `MAX_UDP_SEND - sizeof(caHdr)` (`caProto.h:66` = 1024, minus the
-/// 16-byte header): the largest `strlen(name) + 1` a search datagram can
-/// carry, and the bound `nciu`'s constructor tests (`nciu.cpp:56`).
-const MAX_CHANNEL_NAME_BYTES: usize = 1024 - 16;
-
-fn channel_name_is_creatable(name: &[u8]) -> bool {
-    // C tests `strlen(name) + 1 > bound` because the NUL travels on the
-    // wire with the name; the same bound without the NUL is `len < bound`.
-    !name.is_empty() && name.len() < MAX_CHANNEL_NAME_BYTES
 }
 
 /// Field width the C tools (`caget` / `camonitor` / `caput -l`) use

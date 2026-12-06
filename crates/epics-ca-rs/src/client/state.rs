@@ -23,7 +23,8 @@ pub enum ChannelState {
     Unresponsive,
     /// Connection lost, automatic re-search triggered
     Disconnected,
-    /// User dropped channel, no more reconnection
+    /// User dropped channel, or its name was refused at create: never
+    /// searched or connected again
     Shutdown,
 }
 
@@ -64,6 +65,9 @@ impl fmt::Display for ChannelState {
 /// is without either.
 #[derive(Clone)]
 pub(crate) enum Link {
+    /// A name `ca_create_channel` refuses, for which libca creates no
+    /// channel (`cac.cpp:523-525`): no search, rescan or reply moves it.
+    Refused,
     Searching,
     /// Its CreateChannel went to the transport, which has not yet said
     /// which circuit carries it.
@@ -80,6 +84,7 @@ pub(crate) enum Link {
 impl Link {
     pub fn state(&self) -> ChannelState {
         match self {
+            Self::Refused => ChannelState::Shutdown,
             Self::Searching => ChannelState::Searching,
             Self::Creating | Self::Connecting(_) => ChannelState::Connecting,
             Self::Connected(..) => ChannelState::Connected,
@@ -99,7 +104,11 @@ impl Link {
             Self::Connected(native, circuit) | Self::Unresponsive(native, circuit) => {
                 Some((*native, circuit))
             }
-            Self::Searching | Self::Creating | Self::Connecting(_) | Self::Disconnected => None,
+            Self::Refused
+            | Self::Searching
+            | Self::Creating
+            | Self::Connecting(_)
+            | Self::Disconnected => None,
         }
     }
 

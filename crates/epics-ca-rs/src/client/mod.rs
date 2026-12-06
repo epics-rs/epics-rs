@@ -1227,31 +1227,16 @@ impl CaClient {
         let (conn_tx, conn_rx) = state::ConnEvents::new(16);
         let conn_view = conn_tx.view();
 
-        // C `cac::createChannel` rejects empty names with
-        // ECA_BADSTR, and `tcpiiu::createChannelRequest` rejects
-        // padded postCnt >= 0xffff with ECA_UNAVAILINSERV before
-        // anything reaches the wire. Pre-fix Rust truncated postsize
-        // via `as u16` and still emitted the full body, producing
-        // malformed UDP SEARCH and TCP CREATE_CHAN frames that could
-        // desynchronise the peer's CA parser. Validate up front; for
-        // invalid inputs register the channel locally (so subscribe /
-        // get / drop don't panic on a missing entry) but skip the
-        // search schedule so nothing reaches the wire. The returned
-        // CaChannel sits in Disconnected and times out naturally
-        // when callers await connect, matching libca's client-side
-        // reject semantic.
-        let padded_len = crate::protocol::pad_bytes(pv_name.as_bytes()).len();
-        let name_empty = pv_name.is_empty();
-        let name_too_long = padded_len >= 0xFFFF;
-        let valid = !name_empty && !name_too_long;
-        if !valid {
+        // A name `ca_create_channel` refuses never reaches the wire. The
+        // channel is still registered, as `Link::Refused`, so its drop
+        // releases the cid, and it answers every request with the refusal.
+        let refused = !channel_name_is_creatable(pv_name.as_bytes());
+        if refused {
             tracing::warn!(
                 cid,
                 pv_name = %pv_name,
                 len = pv_name.len(),
-                padded_len,
-                reason = if name_empty { "empty" } else { "too long" },
-                "create_channel: invalid PV name rejected (libca ECA_BADSTR / ECA_UNAVAILINSERV parity); channel will not connect"
+                "create_channel: invalid PV name refused (ECA_BADSTR)"
             );
             metrics::counter!("ca_client_create_channel_rejects_total").increment(1);
         }
@@ -1263,7 +1248,7 @@ impl CaClient {
             conn_tx,
         });
 
-        if valid {
+        if !refused {
             let _ = self.search_tx.send(SearchRequest::Schedule {
                 cid,
                 pv_name: pv_name.clone(),
@@ -1289,6 +1274,7 @@ impl CaClient {
             _lifecycle: lifecycle,
             reactor: self.reactor.clone(),
             callbacks: self.callbacks.clone(),
+            refused,
         };
         (channel, conn_rx)
     }
@@ -1896,6 +1882,9 @@ pub struct CaChannel {
     reactor: epics_base_rs::runtime::task::Reactor,
     /// The owning client's lane, where this channel's callbacks run.
     callbacks: callbacks::CallbackLane,
+    /// Its name is one `ca_create_channel` refuses: every request answers
+    /// ECA_BADSTR at once.
+    refused: bool,
 }
 
 /// The value C `caput` puts for one scalar token (`caput.c:455-552`): every
@@ -1977,6 +1966,7 @@ impl CaChannel {
             reactor: epics_base_rs::runtime::task::Reactor::current()
                 .expect("`CaChannel::for_test` must be called from an async test body"),
             callbacks: callbacks::CallbackLane::inline(),
+            refused: false,
         }
     }
 }
@@ -2057,6 +2047,9 @@ impl DbrType {
 
 impl CaChannel {
     pub async fn wait_connected(&self, timeout: Duration) -> CaResult<()> {
+        if self.refused {
+            return Err(self.not_connected());
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self.coord_tx.send(CoordRequest::WaitConnected {
             cid: self.cid,
@@ -2120,8 +2113,17 @@ impl CaChannel {
             .snapshots
             .get(&self.cid)
             .filter(|s| s.state.is_operational())
-            .ok_or(CaError::Disconnected)?;
+            .ok_or_else(|| self.not_connected())?;
         f(&snap)
+    }
+
+    /// What a request finds on a channel that is not connected.
+    fn not_connected(&self) -> CaError {
+        if self.refused {
+            CaError::ServerError(epics_base_rs::error::eca::ECA_BADSTR)
+        } else {
+            CaError::Disconnected
+        }
     }
 
     /// [`Self::with_snapshot`] for what a channel installed in its server
@@ -2131,7 +2133,10 @@ impl CaChannel {
         &self,
         f: impl FnOnce(&ChannelSnapshotPublic) -> CaResult<R>,
     ) -> CaResult<R> {
-        let snap = self.snapshots.get(&self.cid).ok_or(CaError::Disconnected)?;
+        let snap = self
+            .snapshots
+            .get(&self.cid)
+            .ok_or_else(|| self.not_connected())?;
         f(&snap)
     }
 
@@ -3273,6 +3278,9 @@ impl CaChannel {
         kind: subscription::SubscribeType,
         consumer: subscription::Consumer,
     ) -> CaResult<u32> {
+        if self.refused {
+            return Err(self.not_connected());
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self.coord_tx.send(CoordRequest::Subscribe {
             cid: self.cid,
@@ -3574,11 +3582,16 @@ async fn run_coordinator(
                         for waiter in pending_wait_connected.remove(&cid).unwrap_or_default() {
                             conn_tx.add_waiter(waiter);
                         }
+                        let link = if channel_name_is_creatable(pv_name.as_bytes()) {
+                            Link::Searching
+                        } else {
+                            Link::Refused
+                        };
                         channels.insert(cid, ChannelInner {
                             cid,
-                            pv_name: pv_name.clone(),
+                            pv_name,
                             priority,
-                            link: Link::Searching,
+                            link,
                             sid: 0,
                             last_native: None,
                             element_count: 0,
@@ -3588,18 +3601,10 @@ async fn run_coordinator(
                             last_connected_at: None,
                         });
                         // Process any Found response that arrived before registration.
-                        if let Some((server_addr, set_up)) = pending_found.remove(&cid) {
-                            let ch = channels.get_mut(&cid).unwrap();
-                            ch.link = Link::Creating;
-                            ch.server_addr = Some(server_addr);
-                            ch.sid = set_up.sid;
-                            let _ = transport_tx.send(TransportCommand::CreateChannel {
-                                cid,
-                                pv_name,
-                                server_addr,
-                                priority,
-                                set_up,
-                            });
+                        if let Some((server_addr, set_up)) = pending_found.remove(&cid)
+                            && let Some(ch) = channels.get_mut(&cid)
+                        {
+                            create_found(ch, server_addr, set_up, &transport_tx);
                         }
                     }
                     CoordRequest::WaitConnected { cid, reply } => {
@@ -3915,19 +3920,7 @@ async fn run_coordinator(
                 match resp {
                     SearchResponse::Found { cid, server_addr, set_up } => {
                         if let Some(ch) = channels.get_mut(&cid) {
-                            if ch.state() == ChannelState::Searching || ch.state() == ChannelState::Disconnected {
-                                let priority = ch.priority;
-                                ch.link = Link::Creating;
-                                ch.server_addr = Some(server_addr);
-                                ch.sid = set_up.sid;
-                                let _ = transport_tx.send(TransportCommand::CreateChannel {
-                                    cid,
-                                    pv_name: ch.pv_name.clone(),
-                                    server_addr,
-                                    priority,
-                                    set_up,
-                                });
-                            }
+                            create_found(ch, server_addr, set_up, &transport_tx);
                         } else {
                             // Channel not registered yet — stash the Found
                             // response so RegisterChannel can process it.
@@ -4671,6 +4664,32 @@ fn handle_server_disconnect(
             source: types::ExceptionSite::NullFile,
         },
     );
+}
+
+/// The search found `ch`'s server: its CREATE_CHAN goes to the transport,
+/// if the search is for it.
+fn create_found(
+    ch: &mut ChannelInner,
+    server_addr: SocketAddr,
+    set_up: types::ReplySetUp,
+    transport_tx: &mpsc::UnboundedSender<TransportCommand>,
+) {
+    if !matches!(
+        ch.state(),
+        ChannelState::Searching | ChannelState::Disconnected
+    ) {
+        return;
+    }
+    ch.link = Link::Creating;
+    ch.server_addr = Some(server_addr);
+    ch.sid = set_up.sid;
+    let _ = transport_tx.send(TransportCommand::CreateChannel {
+        cid: ch.cid,
+        pv_name: ch.pv_name.clone(),
+        server_addr,
+        priority: ch.priority,
+        set_up,
+    });
 }
 
 /// Back to search with no callback, as C's `tcpiiu::disconnectAllChannels`
@@ -5438,6 +5457,20 @@ mod addr_entry_tests {
         let refreshed = entry.refresh_dns().expect("noop refresh succeeds");
         assert_eq!(refreshed, original_sock);
     }
+}
+
+/// C `MAX_UDP_SEND - sizeof(caHdr)` (`caProto.h:66` = 1024, minus the
+/// 16-byte header): the largest `strlen(name) + 1` a search datagram can
+/// carry, and the bound `nciu`'s constructor tests (`nciu.cpp:56`).
+const MAX_CHANNEL_NAME_BYTES: usize = 1024 - 16;
+
+/// Whether `ca_create_channel` takes `name`: not empty (`cac.cpp:523-525`)
+/// and, with its NUL, within a search datagram's room (`nciu.cpp:53-58`).
+/// C refuses either with ECA_BADSTR.
+pub(crate) fn channel_name_is_creatable(name: &[u8]) -> bool {
+    // C tests `strlen(name) + 1 > bound` because the NUL travels on the
+    // wire with the name; the same bound without the NUL is `len < bound`.
+    !name.is_empty() && name.len() < MAX_CHANNEL_NAME_BYTES
 }
 
 /// Apply PV-name expansion when `EPICS_CA_USE_SHELL_VARS=YES`. libca has no
@@ -8600,5 +8633,123 @@ mod review_race_tests {
             .unwrap();
         r.settle_reader(&mut on_a).await;
         assert_eq!(updates.lock().clone(), ["Double(3.0)"]);
+    }
+
+    /// A request the coordinator sent the search engine; `SearchRequest`
+    /// has no `Debug`.
+    #[cfg(ca_beacon_monitor)]
+    struct Searched(SearchRequest);
+
+    #[cfg(ca_beacon_monitor)]
+    impl std::fmt::Debug for Searched {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match &self.0 {
+                SearchRequest::Schedule { cid, .. } => write!(f, "Schedule({cid})"),
+                SearchRequest::Cancel { cid } => write!(f, "Cancel({cid})"),
+                other => std::mem::discriminant(other).fmt(f),
+            }
+        }
+    }
+
+    fn register(r: &Rig, cid: u32, name: &str) {
+        let (conn_tx, conn_rx) = state::ConnEvents::new(16);
+        std::mem::forget(conn_rx);
+        r.coord_tx
+            .send(CoordRequest::RegisterChannel {
+                cid,
+                pv_name: name.into(),
+                priority: 0,
+                conn_tx,
+            })
+            .unwrap();
+    }
+
+    fn found(cid: u32) -> SearchResponse {
+        SearchResponse::Found {
+            cid,
+            server_addr: addr(),
+            set_up: types::ReplySetUp::CURRENT,
+        }
+    }
+
+    /// The coordinator answers this after everything the `coord_tx` sends
+    /// before it caused.
+    async fn settle_requests(r: &Rig) {
+        let (reply, answered) = oneshot::channel();
+        r.coord_tx
+            .send(CoordRequest::GetIocConnectionCount { reply })
+            .unwrap();
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, answered)
+            .await
+            .expect("the coordinator answers")
+            .unwrap();
+    }
+
+    /// A beacon's first sighting rescans the channels waiting on the
+    /// search, and a name `create_channel` refuses is none of them.
+    #[cfg(ca_beacon_monitor)]
+    #[epics_macros_rs::epics_test]
+    async fn a_first_sighting_rescan_searches_no_refused_name() {
+        let mut r = rig();
+        register(&r, 10, "");
+        register(&r, 11, &"L".repeat(2000));
+        register(&r, 12, "RESCAN:SENTINEL");
+        r.coord_tx
+            .send(CoordRequest::ForceRescanServer {
+                server_addr: addr(),
+                kind: beacon_monitor::BeaconAnomalyKind::FirstSighting,
+            })
+            .unwrap();
+        // Its drop cancels the sentinel's search after all the rescan sent.
+        r.coord_tx
+            .send(CoordRequest::DropChannel { cid: 12 })
+            .unwrap();
+        let search_rx = &mut r.search_rx;
+        let seen = fact_budget::barrier::until_async(
+            "a rescan searches no refused name",
+            |s: &Searched| matches!(s.0, SearchRequest::Schedule { cid: 10 | 11, .. }),
+            |s: &Searched| matches!(s.0, SearchRequest::Cancel { cid: 12 }),
+            async |remaining| {
+                epics_base_rs::runtime::task::timeout(remaining, search_rx.recv())
+                    .await
+                    .ok()?
+                    .map(Searched)
+            },
+        )
+        .await;
+        assert!(
+            seen.iter().any(|s| matches!(
+                s.0,
+                SearchRequest::Schedule {
+                    cid: 12,
+                    reason: SearchReason::BeaconAnomaly,
+                    ..
+                }
+            )),
+            "the rescan ran: {seen:?}"
+        );
+    }
+
+    /// No search reply moves a refused channel toward its server: one
+    /// stashed before it registers and one read after send no CREATE_CHAN.
+    #[epics_macros_rs::epics_test]
+    async fn a_found_reply_creates_no_refused_channel() {
+        let mut r = rig();
+        r.found_tx.send(found(20)).unwrap();
+        r.settle().await;
+        register(&r, 20, "");
+        register(&r, 21, &"L".repeat(2000));
+        register(&r, 22, "FOUND:SENTINEL");
+        settle_requests(&r).await;
+        r.found_tx.send(found(21)).unwrap();
+        r.found_tx.send(found(22)).unwrap();
+        r.settle().await;
+        let mut created = Vec::new();
+        while let Some(sent) = r.try_command() {
+            if let TransportCommand::CreateChannel { cid, .. } = sent {
+                created.push(cid);
+            }
+        }
+        assert_eq!(created, [22]);
     }
 }

@@ -1035,7 +1035,8 @@ async fn owner_loop(
                             init
                         };
                         let q2 = q.clone();
-                        reactor.spawn(async move {
+                        let net = on_link_reactor(reactor, lset.as_deref(), key.link_ref());
+                        net.spawn(async move {
                             match lset {
                                 Some(lset) if !key.link.is_removed() => {
                                     lset.connect_link(key.link_ref(), init).await
@@ -1055,7 +1056,8 @@ async fn owner_loop(
                             .map(|cell| cell.name().clone());
                         drop(inner);
                         let q2 = q.clone();
-                        reactor.spawn(async move {
+                        let net = on_link_reactor(reactor, lset.as_deref(), key.channel.link_ref());
+                        net.spawn(async move {
                             let holder = holder.as_ref().map(|name| name.as_bytes());
                             let written = run_put(lset.as_ref(), &key, holder, write).await;
                             q2.finish(key, written);
@@ -1216,6 +1218,17 @@ pub(super) fn find_lset<T>(
     f: impl FnOnce(&DynLinkSet) -> Option<T>,
 ) -> Option<T> {
     inner.link_sets.load().get_ref(scheme).and_then(f)
+}
+
+/// Where a link action on `link` of `lset` runs: the lset's own reactor,
+/// else the database's.
+fn on_link_reactor(
+    bridge: &crate::runtime::task::BlockingBridge,
+    lset: Option<&dyn super::LinkSet>,
+    link: LinkRef<'_>,
+) -> crate::runtime::task::Reactor {
+    lset.and_then(|lset| lset.network_reactor(link))
+        .unwrap_or_else(|| bridge.reactor())
 }
 
 /// [`find_lset`]'s lset, held past the registry snapshot for an await.

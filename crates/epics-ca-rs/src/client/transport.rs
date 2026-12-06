@@ -9209,7 +9209,8 @@ mod runtime_seam_guard {
     const TARGET_LIVE: [(&str, &str, &[&str]); 2] = [
         (
             // The transport manager plus both circuit pumps: one instance of
-            // each per virtual circuit, all on `cbMedium` on the target.
+            // each per virtual circuit, all on the client's `CAC-timer` on the
+            // target.
             "client/transport.rs",
             include_str!("transport.rs"),
             &[

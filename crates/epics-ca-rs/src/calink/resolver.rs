@@ -749,9 +749,15 @@ pub struct CaLinkResolver {
     /// attached after construction — the same shape as `pvalink`'s
     /// `PvaLinkResolver::db`.
     db: Arc<RwLock<Option<PvDatabase>>>,
-    /// Where every link task is spawned. Handed in by the owner rather
-    /// than taken from the client, which is created lazily.
+    /// Where every link task is spawned on tokio; on the exec backend, what
+    /// the client's context thread is bound to. Handed in by the owner
+    /// rather than taken from the client, which is created lazily.
     reactor: task::Reactor,
+    /// The client's context thread, started once by the first link work that
+    /// needs it, as `dbCaTask` makes its one `ca_context_create`
+    /// (`dbCa.c:1162`): a start that failed stays failed.
+    #[cfg(exec_backend)]
+    context: Arc<std::sync::OnceLock<Result<Arc<crate::client::context::ContextThread>, String>>>,
 }
 
 impl CaLinkResolver {
@@ -766,6 +772,8 @@ impl CaLinkResolver {
             links: Arc::new(RwLock::new(HashMap::new())),
             db: Arc::new(RwLock::new(None)),
             reactor,
+            #[cfg(exec_backend)]
+            context: Arc::default(),
         }
     }
 
@@ -776,21 +784,48 @@ impl CaLinkResolver {
     pub fn with_client(client: Arc<CaClient>) -> Self {
         Self {
             reactor: client.reactor().clone(),
+            #[cfg(exec_backend)]
+            context: Arc::new(match client.context_thread() {
+                Some(context) => std::sync::OnceLock::from(Ok(context.clone())),
+                None => std::sync::OnceLock::new(),
+            }),
             client: Arc::new(tokio::sync::OnceCell::new_with(Some(client))),
             links: Arc::new(RwLock::new(HashMap::new())),
             db: Arc::new(RwLock::new(None)),
         }
     }
 
+    /// The client's context thread, started here on first need: where on the
+    /// exec backend the client, a link's tasks, opens and puts run.
+    #[cfg(exec_backend)]
+    fn context_thread(&self) -> Result<&Arc<crate::client::context::ContextThread>, &str> {
+        self.context
+            .get_or_init(|| {
+                crate::client::context::ContextThread::start(&self.reactor).map_err(|e| {
+                    tracing::warn!(error = %e, "calink: cannot start the CA context thread");
+                    e.to_string()
+                })
+            })
+            .as_ref()
+            .map_err(String::as_str)
+    }
+
     /// Get the shared [`CaClient`], creating it on first call. The
     /// `OnceCell` guarantees exactly one client even under concurrent
     /// first opens. A client-init failure is returned (not cached), so a
-    /// later open retries — matching C `dbCa`'s deferred channel setup.
+    /// later open retries — matching C `dbCa`'s deferred channel setup. On
+    /// the exec backend it is built only on the CA context thread.
     pub(super) async fn client(&self) -> Result<&Arc<CaClient>, CaLinkError> {
         self.client
             .get_or_try_init(|| async {
-                CaClient::new()
-                    .await
+                #[cfg(exec_backend)]
+                let client = match self.context_thread() {
+                    Ok(context) => CaClient::new_in(context.clone()).await,
+                    Err(e) => return Err(CaLinkError::ClientInit(e.to_owned())),
+                };
+                #[cfg(not(exec_backend))]
+                let client = CaClient::new().await;
+                client
                     .map(Arc::new)
                     .map_err(|e| CaLinkError::ClientInit(e.to_string()))
             })
@@ -851,6 +886,11 @@ impl CaLinkResolver {
         // real circuit state so `is_connected()` reflects upstream
         // disconnects (mirrors `pvalink`'s `monitor_connected` flag), and
         // fetches each connect's remote CTRL attributes.
+        // On the exec backend the link's tasks are the client's, as C dbCa's
+        // callbacks run on libca's threads.
+        #[cfg(exec_backend)]
+        let reactor = client.reactor();
+        #[cfg(not(exec_backend))]
         let reactor = &self.reactor;
         let conn_task = reactor.spawn(run_connection_watcher(
             reactor.clone(),
@@ -1241,6 +1281,16 @@ impl LinkSet for CaLinkResolver {
         &self,
     ) -> Option<Arc<dyn epics_base_rs::server::database::CaClientService>> {
         Some(Arc::new(self.clone()))
+    }
+
+    fn network_reactor(&self, _link: LinkRef<'_>) -> Option<task::Reactor> {
+        #[cfg(exec_backend)]
+        return self
+            .context_thread()
+            .ok()
+            .map(|context| context.reactor().clone());
+        #[cfg(not(exec_backend))]
+        None
     }
 
     fn is_connected(&self, link: LinkRef<'_>) -> bool {
@@ -1798,6 +1848,49 @@ mod tests {
         let process = ExternalCpProcess::new(LinkRef::new(ext.name, ext.open));
         process.request();
         run_to_wait(process.run_worker(|| Some(db.clone())));
+    }
+
+    /// A context thread that could not start stays unstarted, as C's one
+    /// `ca_context_create` does (`dbCa.c:1162`): link work neither starts
+    /// another nor builds the client on a thread of its own.
+    #[cfg(all(exec_backend, target_os = "linux"))]
+    #[epics_macros_rs::epics_test]
+    async fn a_context_thread_that_did_not_start_stays_unstarted() {
+        // The thread limit is the process's.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        // SAFETY: no pointer outlives the call.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root is exempt from RLIMIT_NPROC: no start can be refused.
+            return;
+        }
+        let resolver = CaLinkResolver::new(task::Reactor::current().expect("test runtime"));
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limit` is a valid rlimit for both calls.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut limit) },
+            0
+        );
+        let refusing = libc::rlimit {
+            rlim_cur: 1,
+            ..limit
+        };
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &refusing) }, 0);
+        let first = resolver.context_thread().is_ok();
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &limit) }, 0);
+        assert!(!first, "the start was refused");
+
+        assert!(resolver.context_thread().is_err(), "no second start");
+        assert!(matches!(
+            resolver.client().await,
+            Err(CaLinkError::ClientInit(_))
+        ));
     }
 
     /// An open the link's removal overtook starts no channel and no task:

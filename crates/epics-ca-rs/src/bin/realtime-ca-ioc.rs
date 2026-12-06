@@ -788,8 +788,8 @@ mod ioc {
         // The ` CA` record-link resolver, installed by the build at
         // C `dbCaLinkInit` so the link passes and PINI that follow it see the
         // link set. The CA client it builds lazily reads the `EPICS_CA_*`
-        // variables `main` set before this call; its tasks land on the
-        // callback pool, never a tokio runtime. Kept for the link report.
+        // variables `main` set before this call; its tasks land on its own
+        // `CAC-timer` thread, never a tokio runtime. Kept for the link report.
         let resolver = Arc::new(std::sync::OnceLock::new());
         let installed = Arc::clone(&resolver);
         let mut builder = IocBuilder::new().register_link_type("ca", move |db| async move {
@@ -1131,8 +1131,8 @@ mod ioc {
         //
         // (a) The band-occupancy tick. A `runtime::task::spawn` +
         //     `runtime::task::sleep` loop, which on this target IS a
-        //     `cbMedium` band task — the same band `run_monitor` runs on
-        //     (§5.4); the link's `run_processor` runs on `dbCaLink`. Each
+        //     `cbMedium` band task; the link's `run_monitor` runs on the CA
+        //     client's `CAC-timer` and its `run_processor` on `dbCaLink`. Each
         //     wake writes an incrementing count to `RTEMS:CA:TICK`, so a
         //     host `camonitor` on that record measures the band's timer
         //     jitter directly: `Instant` is 1-second-quantized on target

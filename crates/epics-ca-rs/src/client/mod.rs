@@ -25,6 +25,8 @@
 mod beacon_monitor;
 mod callbacks;
 mod circuit_breaker;
+#[cfg(exec_backend)]
+pub(crate) mod context;
 mod search;
 mod state;
 mod subscription;
@@ -458,7 +460,8 @@ pub struct CaClient {
     /// [`types::dispatch_exception`] for OOB / unrecoverable errors;
     /// callers register via [`CaClient::set_exception_handler`].
     exception_slot: types::CaExceptionSlot,
-    /// The reactor this client was created on.
+    /// The reactor this client was created on, bound on the exec backend to
+    /// its context's thread.
     ///
     /// Every task the client owns — search engine, transport manager,
     /// coordinator, beacon monitor, the graceful drain in `Drop` — opens a
@@ -468,6 +471,11 @@ pub struct CaClient {
     /// legal by construction instead of by the caller happening to be on a
     /// runtime thread.
     reactor: epics_base_rs::runtime::task::Reactor,
+    /// The thread `reactor` runs this client's tasks on (exec backend).
+    /// `Drop` hands it to its drain, which drops it on that thread once the
+    /// tasks are stopped.
+    #[cfg(exec_backend)]
+    context_thread: Option<Arc<context::ContextThread>>,
     /// Runtime-mutable client identity (user + host) advertised on every
     /// CA virtual-circuit handshake. Cloned into the transport manager so
     /// new circuits handshake with the current value;
@@ -634,6 +642,16 @@ pub struct CaClientConfig {
 
 impl CaClient {
     pub async fn new() -> CaResult<Self> {
+        Self::new_with_config(Self::env_config()).await
+    }
+
+    /// [`Self::new`] on `context`'s thread rather than one of its own.
+    #[cfg(exec_backend)]
+    pub(crate) async fn new_in(context: Arc<context::ContextThread>) -> CaResult<Self> {
+        Self::start(Self::env_config(), Some(context)).await
+    }
+
+    fn env_config() -> CaClientConfig {
         // Default constructor: pick up TLS config from environment when
         // `EPICS_CA_TLS_ROOTS_FILE` etc. are set, otherwise plaintext.
         // `new_with_config(CaClientConfig::default())` skips this.
@@ -657,12 +675,24 @@ impl CaClient {
         };
         #[cfg(not(feature = "experimental-rust-tls"))]
         let cfg = CaClientConfig::default();
-        Self::new_with_config(cfg).await
+        cfg
     }
 
     /// Create a client with explicit configuration. Currently the only
     /// knob is `tls`; future fields will follow the same pattern.
     pub async fn new_with_config(config: CaClientConfig) -> CaResult<Self> {
+        Self::start(
+            config,
+            #[cfg(exec_backend)]
+            None,
+        )
+        .await
+    }
+
+    async fn start(
+        config: CaClientConfig,
+        #[cfg(exec_backend)] context: Option<Arc<context::ContextThread>>,
+    ) -> CaResult<Self> {
         // Every field of this struct belongs to a configuration (the
         // discovery pair, which needs `client` AND a reactor to await its
         // backends on; `experimental-rust-tls`'s two), so a `client-core`
@@ -699,6 +729,15 @@ impl CaClient {
         // below needs; from here the capability is carried, not re-read.
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("CaClient::new_with_config is awaited on the runtime its sockets bind to");
+        // On the exec backend every task below runs on the context's thread
+        // (`context`), none on the IOC's callback bands.
+        #[cfg(exec_backend)]
+        let context_thread = match context {
+            Some(context) => context,
+            None => context::ContextThread::start(&reactor)?,
+        };
+        #[cfg(exec_backend)]
+        let reactor = context_thread.reactor().clone();
 
         // C `udpiiu` resolves EPICS_CA_REPEATER_PORT once, in its constructor
         // (`udpiiu.cpp:168`), and hands the stored `repeaterPort` to every
@@ -1027,6 +1066,8 @@ impl CaClient {
             exception_slot,
             client_identity,
             reactor,
+            #[cfg(exec_backend)]
+            context_thread: Some(context_thread),
             callbacks: lane,
             _coordinator: coordinator,
             _search_task: search_task,
@@ -1259,10 +1300,16 @@ impl CaClient {
 
     // --- Legacy one-shot API (backwards-compatible) ---
 
-    /// The reactor this client was created on — the capability every task
-    /// the client or one of its channels starts is spawned through.
+    /// The capability every task the client or one of its channels starts
+    /// is spawned through: on the exec backend, its context's thread.
     pub(crate) fn reactor(&self) -> &epics_base_rs::runtime::task::Reactor {
         &self.reactor
+    }
+
+    /// The thread this client's tasks run on; `None` only once dropping.
+    #[cfg(exec_backend)]
+    pub(crate) fn context_thread(&self) -> Option<&Arc<context::ContextThread>> {
+        self.context_thread.as_ref()
     }
 
     /// Append `addr` to the search engine's working address list at
@@ -1544,6 +1591,8 @@ impl Drop for CaClient {
             return;
         }
 
+        #[cfg(exec_backend)]
+        let context_thread = self.context_thread.take();
         // Spawn the graceful drain through the `runtime::task` seam so it
         // runs on the RTEMS exec backend too — a bare `tokio::spawn`
         // behind a `Handle::try_current()` guard silently skipped it on
@@ -1563,6 +1612,10 @@ impl Drop for CaClient {
             search_abort.abort();
             #[cfg(ca_beacon_monitor)]
             beacon_abort.abort();
+            // Dropped on its own thread, which it does not join; when this is
+            // its last owner, the tasks still parked on it are cancelled here.
+            #[cfg(exec_backend)]
+            drop(context_thread);
         });
     }
 }
@@ -3248,7 +3301,7 @@ impl CaChannel {
         self.conn_tx.fold()
     }
 
-    /// The reactor the owning client was created on.
+    /// The owning client's reactor.
     pub(crate) fn reactor(&self) -> &epics_base_rs::runtime::task::Reactor {
         &self.reactor
     }

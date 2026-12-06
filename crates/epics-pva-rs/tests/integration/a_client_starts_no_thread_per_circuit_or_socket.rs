@@ -7,11 +7,10 @@
 // thread structure is the subject; tokio runs circuits as runtime tasks.
 #![cfg(test)]
 #![cfg(feature = "client")]
-#![cfg(exec_backend)]
+#![cfg(all(exec_backend, unix))]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -124,6 +123,23 @@ async fn spawn_server() -> std::net::SocketAddr {
     addr
 }
 
+/// Blocks until a SEARCH naming `pv` reaches `sink`, up to FACT_BUDGET.
+fn await_search(sink: &std::net::UdpSocket, pv: &str) {
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+    let mut buf = [0u8; 2048];
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!remaining.is_zero(), "no SEARCH for {pv} went out");
+        sink.set_read_timeout(Some(remaining))
+            .expect("read timeout");
+        if let Ok(n) = sink.recv(&mut buf)
+            && buf[..n].windows(pv.len()).any(|w| w == pv.as_bytes())
+        {
+            return;
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_starts_no_thread_per_circuit_or_socket() {
     const DIRECT: usize = 3;
@@ -136,21 +152,32 @@ async fn a_client_starts_no_thread_per_circuit_or_socket() {
         client.pvget(PV).await.expect("GET");
         clients.push(client);
     }
-    // Nothing answers on this port, so the GET only runs the search; one
-    // client on the shared engine, one on its own.
+    // Nothing answers the search, so the GET only runs it, and ends once its
+    // SEARCH is out; one client on the shared beacon collectors, one on its
+    // own sockets.
     let port = std::net::UdpSocket::bind("0.0.0.0:0")
         .and_then(|s| s.local_addr())
         .expect("a free UDP port")
         .port();
     for share in [true, false] {
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind the sink");
         let client = PvaClient::builder()
             .share_udp(share)
-            .addr_list(vec![Endpoint::parse("127.0.0.1", port).expect("endpoint")])
+            .addr_list(vec![Endpoint::from(sink.local_addr().expect("sink addr"))])
             .auto_addr_list(false)
             .broadcast_port(port)
-            .timeout(Duration::from_millis(300))
+            .timeout(FACT_BUDGET)
             .build();
-        let _ = client.pvget("NO:SUCH:PV").await;
+        let get = tokio::spawn({
+            let client = client.clone();
+            async move {
+                let _ = client.pvget("NO:SUCH:PV").await;
+            }
+        });
+        tokio::task::spawn_blocking(move || await_search(&sink, "NO:SUCH:PV"))
+            .await
+            .expect("join");
+        get.abort();
         clients.push(client);
     }
 
@@ -160,13 +187,7 @@ async fn a_client_starts_no_thread_per_circuit_or_socket() {
         .filter(|n| n.starts_with("PVAC"))
         .collect();
     let count = |prefix: &str| names.iter().filter(|n| n.starts_with(prefix)).count();
-    for per_socket in [
-        "PVAC-reader",
-        "PVAC-writer",
-        "PVAC-UDP",
-        "PVAC-beacon",
-        "PVAC-BEACON6",
-    ] {
+    for per_socket in ["PVAC-reader", "PVAC-writer", "PVAC-UDP", "PVAC-BEACON6"] {
         assert_eq!(count(per_socket), 0, "{per_socket} threads in {names:?}");
     }
     assert_eq!(
@@ -180,8 +201,8 @@ async fn a_client_starts_no_thread_per_circuit_or_socket() {
         "one poller for the process: {names:?}"
     );
     assert_eq!(
-        count("PVACSEARCH"),
+        count("PVAC-beacon"),
         1,
-        "one shared engine thread: {names:?}"
+        "one shared beacon thread: {names:?}"
     );
 }

@@ -10,7 +10,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -123,6 +122,23 @@ async fn spawn_server() -> std::net::SocketAddr {
     addr
 }
 
+/// Blocks until a SEARCH naming `pv` reaches `sink`, up to FACT_BUDGET.
+fn await_search(sink: &std::net::UdpSocket, pv: &str) {
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+    let mut buf = [0u8; 2048];
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!remaining.is_zero(), "no SEARCH for {pv} went out");
+        sink.set_read_timeout(Some(remaining))
+            .expect("read timeout");
+        if let Ok(n) = sink.recv(&mut buf)
+            && buf[..n].windows(pv.len()).any(|w| w == pv.as_bytes())
+        {
+            return;
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_client_thread_takes_its_pvxs_band() {
     let direct = PvaClient::builder()
@@ -137,18 +153,30 @@ async fn every_client_thread_takes_its_pvxs_band() {
         .await
         .expect("connect");
 
-    // Nothing answers on this port, so the GET only runs the search.
+    // Nothing answers the search, so the GET only runs it, and ends once its
+    // SEARCH is out.
     let port = std::net::UdpSocket::bind("0.0.0.0:0")
         .and_then(|s| s.local_addr())
         .expect("a free UDP port")
         .port();
+    let sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind the sink");
     let searching = PvaClient::builder()
-        .addr_list(vec![Endpoint::parse("127.0.0.1", port).expect("endpoint")])
+        .share_udp(true)
+        .addr_list(vec![Endpoint::from(sink.local_addr().expect("sink addr"))])
         .auto_addr_list(false)
         .broadcast_port(port)
-        .timeout(Duration::from_millis(300))
+        .timeout(FACT_BUDGET)
         .build();
-    let _ = searching.pvget("NO:SUCH:PV").await;
+    let get = tokio::spawn({
+        let searching = searching.clone();
+        async move {
+            let _ = searching.pvget("NO:SUCH:PV").await;
+        }
+    });
+    tokio::task::spawn_blocking(move || await_search(&sink, "NO:SUCH:PV"))
+        .await
+        .expect("join");
+    get.abort();
 
     let worker = ThreadPriority::CaServerLow.value();
     let udp_manager = worker - 4;
@@ -175,9 +203,15 @@ async fn every_client_thread_takes_its_pvxs_band() {
 
     // The thread backend's executors and poller; tokio runs those as tasks.
     let expected: &[&str] = if cfg!(exec_backend) {
-        &["PVAC-cb", "PVACTASK", "PVACPOLL", "PVAC-dial"]
+        &[
+            "PVAC-cb",
+            "PVACTASK",
+            "PVACPOLL",
+            "PVAC-dial",
+            "PVAC-beacon",
+        ]
     } else {
-        &["PVAC-cb"]
+        &["PVAC-cb", "PVAC-beacon"]
     };
     for name in expected {
         assert!(

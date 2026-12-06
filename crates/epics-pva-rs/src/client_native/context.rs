@@ -129,11 +129,6 @@ pub struct PvaClientBuilder {
     /// without traffic the client closes the virtual circuit. pvxs
     /// `Config::tcpTimeout = 40s` (client.h:1040).
     tcp_timeout: Duration,
-    /// Share a single SearchEngine across all `PvaClient` instances
-    /// in this process. pvxs `Config::overrideShareUDP(true)`. Avoids
-    /// holding multiple UDP search sockets when the user wires up
-    /// per-purpose Contexts.
-    share_udp: bool,
     /// set by a gateway when this client's `user`/`host`
     /// credentials are an assertion derived from a downstream peer
     /// whose auth method (e.g. `x509`) cannot be forwarded verbatim
@@ -145,17 +140,12 @@ pub struct PvaClientBuilder {
     /// drops any connection whose server announces a payload over `n`.
     max_message_size: Option<usize>,
     /// Per-client UDP SEARCH config (address list / auto-addr-list /
-    /// broadcast & server ports). Defaults to the `EPICS_PVA_*`
-    /// environment (pvxs `Config::fromEnv`); a caller can override any
-    /// field via [`PvaClientBuilder::addr_list`] et al. pva2pva treats
-    /// these as UDP SEARCH targets on the broadcast port, distinct from
-    /// the TCP [`Self::name_servers`].
+    /// broadcast & server ports, beacon sharing). Defaults to the
+    /// `EPICS_PVA_*` environment (pvxs `Config::fromEnv`); a caller can
+    /// override any field via [`PvaClientBuilder::addr_list`] et al. pva2pva
+    /// treats these as UDP SEARCH targets on the broadcast port, distinct
+    /// from the TCP [`Self::name_servers`].
     search_config: ClientSearchConfig,
-    /// True once any UDP-search knob was overridden programmatically.
-    /// Forces a per-client engine even under `share_udp(true)`, since
-    /// the process-wide engine reads the environment and cannot carry a
-    /// caller's per-client address list.
-    search_config_overridden: bool,
 }
 
 impl PvaClientBuilder {
@@ -175,11 +165,9 @@ impl PvaClientBuilder {
             name_servers: env.name_servers.clone(),
             priority: 0,
             tcp_timeout: env.enforced_tcp_timeout(),
-            share_udp: false,
             asserted_identity: None,
             max_message_size: None,
             search_config: ClientSearchConfig::from_config(&env),
-            search_config_overridden: false,
         }
     }
 
@@ -210,13 +198,12 @@ impl PvaClientBuilder {
         self
     }
 
-    /// Share a single process-wide [`SearchEngine`] across every
-    /// `PvaClient` in this process. Mirrors pvxs
-    /// `Config::overrideShareUDP(true)`. Saves one UDP socket per
-    /// client when a single process opens multiple Contexts (e.g.,
-    /// observability + control planes coexisting).
+    /// Receive beacons through the process's shared collectors, pvxs
+    /// `Config::overrideShareUDP` (client.h:1085), which shares the UDP
+    /// manager (`udp_collector.cpp:618-637`) and nothing else: the client
+    /// keeps its own search sockets, search ring and name servers.
     pub fn share_udp(mut self, share: bool) -> Self {
-        self.share_udp = share;
+        self.search_config.share_udp = share;
         self
     }
 
@@ -238,11 +225,9 @@ impl PvaClientBuilder {
     /// separate `Config::nameServers`, client.h:1024-1027 → [`Self::name_servers`]).
     /// Each [`crate::config::Endpoint`] keeps any `@iface` multicast modifier
     /// so a `224.0.2.3@eth0` group is joined on the right interface. Replaces
-    /// the list parsed from `EPICS_PVA_ADDR_LIST` at `new()` and pins this
-    /// client to its own search engine even under [`Self::share_udp`].
+    /// the list parsed from `EPICS_PVA_ADDR_LIST` at `new()`.
     pub fn addr_list(mut self, addr_list: Vec<crate::config::Endpoint>) -> Self {
         self.search_config.addr_list = addr_list;
-        self.search_config_overridden = true;
         self
     }
 
@@ -250,31 +235,25 @@ impl PvaClientBuilder {
     /// (client.h:1035-1036, "extend the addressList with local interface
     /// broadcast addresses"). When true (the default from
     /// `EPICS_PVA_AUTO_ADDR_LIST`), per-NIC directed broadcasts are added to
-    /// the SEARCH targets. Pins this client to its own search engine even
-    /// under [`Self::share_udp`].
+    /// the SEARCH targets.
     pub fn auto_addr_list(mut self, enabled: bool) -> Self {
         self.search_config.auto_addr_list = enabled;
-        self.search_config_overridden = true;
         self
     }
 
     /// UDP SEARCH / beacon port — pvxs `Config::udp_port` (client.h:1029-1030,
     /// `EPICS_PVA_BROADCAST_PORT`, default 5076). The port SEARCH datagrams are
-    /// sent to and beacons received on. Pins this client to its own search
-    /// engine even under [`Self::share_udp`].
+    /// sent to and beacons received on.
     pub fn broadcast_port(mut self, port: u16) -> Self {
         self.search_config.broadcast_port = port;
-        self.search_config_overridden = true;
         self
     }
 
     /// Default server TCP port — pvxs `Config::tcp_port` (client.h:1031-1033,
     /// `EPICS_PVA_SERVER_PORT`, default 5075). The connect port for an
-    /// advertised server endpoint that omits a port. Pins this client to its
-    /// own search engine even under [`Self::share_udp`].
+    /// advertised server endpoint that omits a port.
     pub fn server_port(mut self, port: u16) -> Self {
         self.search_config.server_port = port;
-        self.search_config_overridden = true;
         self
     }
 
@@ -357,11 +336,9 @@ impl PvaClientBuilder {
                 name_servers: self.name_servers,
                 priority: self.priority,
                 tcp_timeout: self.tcp_timeout,
-                share_udp: self.share_udp,
                 asserted_identity: self.asserted_identity,
                 max_message_size: self.max_message_size,
                 search_config: self.search_config,
-                search_config_overridden: self.search_config_overridden,
             }),
         }
     }
@@ -401,10 +378,6 @@ struct ClientInner {
     /// task's inactivity threshold. pvxs `Config::tcpTimeout`
     /// (clientconn.cpp:71-72).
     tcp_timeout: Duration,
-    /// True when `build()` was told to share the process-wide search
-    /// engine. Routes [`PvaClient::search_engine`] through the static
-    /// `SHARED_SEARCH_ENGINE` instead of spawning per-client.
-    share_udp: bool,
     /// present when this client's credentials are a gateway
     /// assertion of a downstream identity. Surfaced through
     /// [`PvaClient::asserted_identity`].
@@ -414,40 +387,9 @@ struct ClientInner {
     /// client's fresh pool. Set on the pool at `build()` time.
     max_message_size: Option<usize>,
     /// Per-client UDP SEARCH config. Passed to
-    /// [`SearchEngine::spawn_with_config`] when a per-client engine is
-    /// spawned (pvxs `Config` UDP-discovery fields).
+    /// [`SearchEngine::spawn_with_config`] (pvxs `Config` UDP-discovery
+    /// fields).
     search_config: ClientSearchConfig,
-    /// True when a UDP-search knob was overridden programmatically, so the
-    /// shared engine (which reads the environment) must not be used.
-    search_config_overridden: bool,
-}
-
-/// Process-wide singleton SearchEngine for `share_udp(true)` clients.
-/// Lazily initialized on first use.
-static SHARED_SEARCH_ENGINE: tokio::sync::OnceCell<SearchEngine> =
-    tokio::sync::OnceCell::const_new();
-
-/// `reactor`, spawning onto the shared engine's own thread: the engine serves
-/// every sharing client, so it runs on none of theirs. Its work is the search
-/// each pvxs context does on its own worker, so it takes that worker's band.
-#[cfg(exec_backend)]
-fn shared_engine_reactor(
-    reactor: epics_base_rs::runtime::task::Reactor,
-) -> epics_base_rs::runtime::task::Reactor {
-    use epics_base_rs::runtime::background::DedicatedExecutor;
-    static THREAD: std::sync::LazyLock<DedicatedExecutor> = std::sync::LazyLock::new(|| {
-        DedicatedExecutor::new("PVACSEARCH", super::server_conn::PVA_CLIENT_PRIORITY, 1)
-            .expect("start the shared PVA search thread")
-    });
-    reactor.with_executor(&THREAD)
-}
-
-/// See the `exec_backend` twin: the runtime is the executor here.
-#[cfg(tokio_backend)]
-fn shared_engine_reactor(
-    reactor: epics_base_rs::runtime::task::Reactor,
-) -> epics_base_rs::runtime::task::Reactor {
-    reactor
 }
 
 /// Interval between automatic channel-cache sweeps. pvxs enables a
@@ -665,7 +607,7 @@ impl PvaClient {
             .pipeline_size(self.inner.pipeline_size)
             .priority(self.inner.priority)
             .tcp_timeout(self.inner.tcp_timeout)
-            .share_udp(self.inner.share_udp)
+            .share_udp(self.inner.search_config.share_udp)
             .name_servers(self.inner.name_servers.clone())
             .asserted_identity(asserted);
         if let Some(cap) = self.inner.max_message_size {
@@ -712,25 +654,6 @@ impl PvaClient {
         cfg
     }
 
-    /// True when [`Self::search_engine`] resolves to the process-wide
-    /// `SHARED_SEARCH_ENGINE` instead of spawning a per-client engine.
-    ///
-    /// The shared engine is a single `OnceCell` and cannot carry per-client
-    /// name_servers (different clients may have different lists) NOR a
-    /// per-client UDP-search config (address list / ports / auto-addr-list).
-    /// pvxs keeps `nameServers` per-Context regardless of `overrideShareUDP`
-    /// — shareUDP only shares the UDP socket. To match that and avoid
-    /// silently dropping configured TCP name servers or a programmatic
-    /// addr_list, a client that has name servers OR an overridden search
-    /// config always uses its own per-client engine, even when
-    /// `share_udp(true)` was requested. share_udp still saves the UDP
-    /// socket for clients that have neither.
-    fn uses_shared_search_engine(&self) -> bool {
-        self.inner.share_udp
-            && self.inner.name_servers.is_empty()
-            && !self.inner.search_config_overridden
-    }
-
     async fn search_engine(&self) -> PvaResult<&SearchEngine> {
         // The second owner-creation point on the client path, and for the same
         // reason as `channel_with_forced`: the engine's ring, its UDP receive
@@ -739,31 +662,11 @@ impl PvaClient {
         // plain `fn` with no executor to take the capability from.
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("the search engine is built on the client's executor");
-        if self.uses_shared_search_engine() {
-            let reactor = shared_engine_reactor(reactor);
-            let engine = SHARED_SEARCH_ENGINE
-                // The first sharing client's config is the environment's
-                // (an overridden one never shares), so it is not read again.
-                .get_or_try_init(|| {
-                    SearchEngine::spawn_with_config(
-                        &reactor,
-                        self.inner.search_config.clone(),
-                        Vec::new(),
-                        Vec::new(),
-                        Default::default(),
-                        Default::default(),
-                        self.inner.tcp_timeout,
-                    )
-                })
-                .await?;
-            return Ok(engine);
-        }
         // Per-client engine carries the CA credentials so TCP name-server
         // handshakes authenticate as this client's user/host (pvxs has no
         // name-server auth exception, clientconn.cpp:215-263) and the
         // per-client UDP-search config so a caller's `addr_list` / ports
-        // drive the SEARCH path instead of the process environment. The
-        // shared engine above never has either, so it needs neither. One
+        // drive the SEARCH path instead of the process environment. One
         // spawn per client, as pvxs's one `ContextImpl`: concurrent first
         // callers wait on it rather than each binding sockets.
         let reactor = self.inner.pool.bind(reactor);
@@ -3133,18 +3036,8 @@ mod tests {
     }
 
     // Regression: a client built with both `share_udp(true)` and a
-    // non-empty `name_servers` list must NOT be routed through the
-    // process-wide `SHARED_SEARCH_ENGINE` singleton — that singleton is
-    // spawned with an empty name-server list and would silently drop the
-    // configured TCP name servers. Such a client must fall back to its
-    // own per-client engine, which carries the name-server list.
-    //
-    // The assertions are the client-local observables only: the singleton
-    // itself is process-wide and populated by whichever concurrently
-    // running test resolves the shared path first, so its emptiness is not
-    // observable soundly here. `search_engine()`'s early return makes the
-    // two paths mutually exclusive by construction, so the routing decision
-    // plus this client's engine cell fully pin the behavior.
+    // non-empty `name_servers` list must keep its name servers, which only
+    // its own engine carries.
     #[epics_macros_rs::epics_test]
     async fn mr_r9_share_udp_with_name_servers_uses_per_client_engine() {
         let ns: SocketAddr = "127.0.0.1:5099".parse().unwrap();
@@ -3152,12 +3045,6 @@ mod tests {
             .share_udp(true)
             .name_servers(vec![ns])
             .build();
-
-        assert!(
-            !client.uses_shared_search_engine(),
-            "share_udp(true) + name_servers must route to the per-client \
-             engine, not the shared singleton that drops name servers"
-        );
 
         // Resolving the engine must spawn a per-client engine.
         let _engine = client.search_engine().await.expect("engine spawn");
@@ -3209,116 +3096,69 @@ mod tests {
         assert_eq!(heard, 1);
     }
 
-    // Control: `share_udp(true)` with no name servers still shares the
-    // process-wide engine — share_udp continues to save the UDP socket.
+    /// `share_udp` shares beacon receive and nothing else, as pvxs's
+    /// `shareUDP` shares only the UDP manager: each sharing client runs its
+    /// own engine, and one beacon on the shared port reaches every one.
     #[epics_macros_rs::epics_test]
-    async fn mr_r9_share_udp_without_name_servers_uses_shared_engine() {
-        let client = PvaClient::builder().share_udp(true).build();
-        assert!(
-            client.uses_shared_search_engine(),
-            "share_udp(true) with no name servers must use the shared engine"
-        );
-        let _engine = client.search_engine().await.expect("engine spawn");
-        assert!(
-            client.inner.search.get().is_none(),
-            "shared-engine path must not spawn a per-client engine"
-        );
-    }
-
-    /// Two clients on the shared engine searching one name both resolve it:
-    /// the second client's search used to cancel the first's pending one.
-    #[cfg(tokio_backend)]
-    #[epics_macros_rs::epics_test]
-    async fn two_clients_on_the_shared_engine_both_resolve_one_name() {
-        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
-        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+    async fn sharing_clients_run_their_own_engines_and_all_hear_one_beacon() {
+        use crate::proto::{ByteOrder, Command, PvaHeader, WriteExt};
         use fact_budget::FACT_BUDGET;
 
-        if own_process::rerun_with_env(&[
-            ("EPICS_PVA_ADDR_LIST", "127.0.0.1"),
-            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
-        ]) {
-            return;
-        }
-        const NAME: &str = "SHARED:PV";
-        let source = Arc::new(SharedSource::new());
-        let server = PvaServer::isolated(source.clone()).expect("server");
-        // SAFETY: no other thread reads the environment; clients read it at
-        // build, below.
-        unsafe {
-            own_process::set_in_own_process(
-                "EPICS_PVA_BROADCAST_PORT",
-                server.report().udp_port.to_string(),
-            );
-        }
+        let port = std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|s| s.local_addr())
+            .expect("a free UDP port")
+            .port();
         let client = || {
             PvaClient::builder()
                 .share_udp(true)
-                .timeout(FACT_BUDGET)
+                .addr_list(Vec::new())
+                .auto_addr_list(false)
+                .broadcast_port(port)
+                .name_servers(Vec::new())
                 .build()
         };
         let (a, b) = (client(), client());
-        assert!(a.uses_shared_search_engine() && b.uses_shared_search_engine());
-
-        let get_a = a.pvget(NAME);
-        let get_b = b.pvget(NAME);
-        tokio::pin!(get_a, get_b);
-        // Unserved, neither search may end: once both channels search, a
-        // round trip through the shared engine has handled both requests.
-        let searching = |c: &super::super::channel::Channel| {
-            matches!(
-                c.current_state(),
-                super::super::channel::ChannelState::Searching
-            )
-        };
-        let (chan_a, chan_b) = (
-            a.channel(NAME).await.unwrap(),
-            b.channel(NAME).await.unwrap(),
+        let (ea, eb) = (
+            a.search_engine().await.expect("engine"),
+            b.search_engine().await.expect("engine"),
         );
-        let engine = a.search_engine().await.expect("engine").clone();
-        epics_base_rs::runtime::task::timeout(FACT_BUDGET, async {
-            while !(searching(&chan_a) && searching(&chan_b)) {
-                tokio::select! {
-                    biased;
-                    r = &mut get_a => panic!("the first search ended unserved: {:?}", r.err()),
-                    r = &mut get_b => panic!("the second search ended unserved: {:?}", r.err()),
-                    () = epics_base_rs::runtime::task::sleep(Duration::from_millis(10)) => {}
-                }
-            }
-            tokio::select! {
-                biased;
-                r = &mut get_a => panic!("the first search ended unserved: {:?}", r.err()),
-                r = &mut get_b => panic!("the second search ended unserved: {:?}", r.err()),
-                r = engine.discover() => drop(r.expect("engine round trip")),
-            }
-        })
-        .await
-        .expect("both clients never searched");
-
-        let pv = SharedPV::build_mailbox();
-        pv.open(
-            FieldDesc::Structure {
-                struct_id: "epics:nt/NTScalar:1.0".into(),
-                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
-            },
-            PvField::Structure(PvStructure {
-                struct_id: "epics:nt/NTScalar:1.0".into(),
-                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
-            }),
-        )
-        .unwrap();
-        source.add(NAME, pv);
-        let (ra, rb) = epics_base_rs::runtime::task::timeout(FACT_BUDGET, async {
-            tokio::join!(get_a, get_b)
-        })
-        .await
-        .expect("both gets end once the name is served");
         assert!(
-            ra.is_ok() && rb.is_ok(),
-            "first: {:?}, second: {:?}",
-            ra.err(),
-            rb.err()
+            !std::ptr::eq(ea, eb),
+            "each sharing client has its own engine"
         );
+
+        let guid = [0x5au8; 12];
+        let tcp_port = 5098u16;
+        let order = ByteOrder::Little;
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&guid);
+        payload.put_u8(0); // flags
+        payload.put_u8(1); // seq
+        payload.put_u16(0, order); // change count
+        payload.extend_from_slice(&[0u8; 16]); // wildcard: the source stands in
+        payload.put_u16(tcp_port, order);
+        crate::proto::encode_string_into("tcp", order, &mut payload);
+        payload.put_u8(0xFF); // no server status
+        let mut frame = Vec::new();
+        PvaHeader::application(true, order, Command::Beacon.code(), payload.len() as u32)
+            .write_into(&mut frame);
+        frame.extend_from_slice(&payload);
+
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").expect("tx bind");
+        let server = SocketAddr::from(([127, 0, 0, 1], tcp_port));
+        let deadline = epics_base_rs::runtime::task::deadline_from_now(FACT_BUDGET);
+        // Re-sent each round: one loopback datagram may be dropped.
+        while ea.beacon_guid_for(server) != Some(guid) || eb.beacon_guid_for(server) != Some(guid) {
+            assert!(
+                epics_base_rs::runtime::task::Instant::now() < deadline,
+                "one beacon must reach every sharing client: a={:?} b={:?}",
+                ea.beacon_guid_for(server),
+                eb.beacon_guid_for(server)
+            );
+            tx.send_to(&frame, ("127.0.0.1", port))
+                .expect("send beacon");
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// Regression at the *context* layer: a one-shot client op

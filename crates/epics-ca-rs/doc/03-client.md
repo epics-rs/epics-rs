@@ -52,8 +52,10 @@ state lives behind `CaChannel::wait_connected(timeout)`.
 - `get_with_timeout(timeout)`, `get_callback(dbr_type, count)` — READ_NOTIFY
   under the caller's bound, or with no deadline (`ca_array_get_callback`)
 - `put_with_timeout(value, timeout)`, `put_callback(value)`,
-  `put_nowait(value)` — WRITE_NOTIFY under the caller's bound, WRITE_NOTIFY
-  with no deadline (`ca_array_put_callback`), or WRITE
+  `put_with_completion(value)`, `put_nowait(value)` — WRITE_NOTIFY under
+  the caller's bound, WRITE_NOTIFY with no deadline
+  (`ca_array_put_callback`) sent at once or once the send backlog allows,
+  or WRITE
 - `subscribe()`, `subscribe_with_deadband(f64)` — EVENT_ADD
 
 Drop semantics: `CaChannel::drop` sends `CoordRequest::DropChannel`,

@@ -292,8 +292,17 @@ impl Circuit {
                         reply.extend_from_slice(&h.to_bytes());
                         reply.extend_from_slice(&SCALAR_VALUE.to_be_bytes());
                     }
-                    CA_PROTO_WRITE | CA_PROTO_WRITE_NOTIFY => {
+                    CA_PROTO_WRITE => {
                         self.writes.fetch_add(1, Ordering::SeqCst);
+                    }
+                    CA_PROTO_WRITE_NOTIFY => {
+                        self.writes.fetch_add(1, Ordering::SeqCst);
+                        let mut done = CaHeader::new(CA_PROTO_WRITE_NOTIFY);
+                        done.data_type = req.data_type;
+                        done.count = req.count;
+                        done.cid = ECA_NORMAL;
+                        done.available = req.available;
+                        reply.extend_from_slice(&done.to_bytes());
                     }
                     _ => {}
                 }
@@ -524,6 +533,51 @@ async fn a_put_from_a_callback_does_not_wait_for_the_backlog() {
     );
     assert!(matches!(drained, Ok(Ok(()))), "{drained:?}");
     assert_eq!(written, queued + 2, "every put reaches the server");
+}
+
+#[epics_macros_rs::epics_test]
+async fn an_async_put_callback_waits_for_the_backlog_and_completes_when_it_lands() {
+    if rerun() {
+        return;
+    }
+    let mock = Mock::start();
+    let (client, ch) = connected(&mock).await;
+    mock.answering.store(false, Ordering::SeqCst);
+    let _ = mock.unread().await;
+
+    let value = array();
+    let queued = overfill(&ch, &value);
+    let mut put = Box::pin(ch.put_with_completion(&value));
+    let first_poll = poll_once(put.as_mut());
+    let waits = first_poll.is_none();
+
+    mock.answering.store(true, Ordering::SeqCst);
+    let sent = match first_poll {
+        Some(sent) => Ok(sent),
+        None => timeout(FACT_BUDGET, put.as_mut()).await,
+    };
+    let completed = match sent {
+        Ok(Ok(done)) => Ok(timeout(FACT_BUDGET, done).await),
+        Ok(Err(e)) => Err(format!("refused: {e:?}")),
+        Err(_) => Err("still waiting at the budget".to_string()),
+    };
+    let written = mock.writes.load(Ordering::SeqCst);
+
+    drop(put);
+    drop(ch);
+    client.shutdown().await;
+    mock.stop();
+
+    assert!(waits, "the put waits while the backlog is past its bound");
+    assert!(
+        matches!(completed, Ok(Ok(Ok(())))),
+        "the put once the server reads: {completed:?}"
+    );
+    assert_eq!(
+        written,
+        queued + 1,
+        "the completion resolves once the server has read the put"
+    );
 }
 
 type Call<'a> = Pin<Box<dyn Future<Output = CaResult<()>> + 'a>>;

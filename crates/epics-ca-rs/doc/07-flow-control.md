@@ -144,8 +144,8 @@ waits in `tcpiiu::flush`.
 Every frame a circuit sends is queued through
 `DirectServerWriter::send_frame`, which counts its bytes in the
 circuit's `CircuitIo`; `write_loop` subtracts each batch once it is on
-the wire. An async request (`get_with_timeout`, `put_nowait`,
-`subscribe`, ...) that finds more than `0x58000` bytes queued
+the wire. An async request (`get_with_timeout`, `put_with_completion`,
+`put_nowait`, `subscribe`, ...) that finds more than `0x58000` bytes queued
 (`ca_client_context::flushBlockThreshold`) waits until the queue is
 back at 256 KiB (`comQueSend::flushBlockThreshold`), and fails with
 `Disconnected` only if the circuit turns unresponsive or closes, or with

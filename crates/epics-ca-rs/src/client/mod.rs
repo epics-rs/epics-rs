@@ -2746,7 +2746,10 @@ impl CaChannel {
     /// [`Self::get_with_dbr_type`] sends it: the request is sent when this
     /// returns, and the returned future resolves with the server's answer —
     /// with no deadline, as libca has none; a disconnect resolves it with
-    /// `CaError::Disconnected`.
+    /// `CaError::Disconnected`. For client callbacks and sync code, it never
+    /// waits for the circuit's send backlog, so a hung IOC grows the queue
+    /// of a caller sending only these until the circuit goes unresponsive;
+    /// [`Self::get_with_dbr_type`] waits as libca's `ca_get_callback` does.
     pub fn get_callback(
         &self,
         dbr_type: u16,
@@ -2846,8 +2849,9 @@ impl CaChannel {
 
     /// `ca_array_put_callback` of the native type, its completion awaited
     /// under the caller's `timeout` as C `caput -c` awaits it under
-    /// `caTimeout` (`caput.c:546`, `:565`). Every awaitable put takes its
-    /// bound; [`Self::put_callback`] is the one without.
+    /// `caTimeout` (`caput.c:546`, `:565`). [`Self::put_callback`] and
+    /// [`Self::put_with_completion`] hand over the completion with no
+    /// deadline.
     pub async fn put_with_timeout(&self, value: &EpicsValue, timeout: Duration) -> CaResult<()> {
         self.within(timeout, || Ok(self.issue_write_notify(value)?.reply()))
             .await
@@ -2856,13 +2860,27 @@ impl CaChannel {
     /// `ca_array_put_callback`: the request is sent when this returns, and
     /// the returned future resolves with the server's completion — with no
     /// deadline, as libca has none; a disconnect resolves it with
-    /// `CaError::Disconnected`. It never waits for the circuit's send
-    /// backlog to drain, as [`Self::put_with_timeout`] does.
+    /// `CaError::Disconnected`. For client callbacks and sync code, it never
+    /// waits for the circuit's send backlog, so a hung IOC grows the queue
+    /// of a caller sending only these until the circuit goes unresponsive;
+    /// [`Self::put_with_completion`] waits as libca's `ca_put_callback` does.
     pub fn put_callback(
         &self,
         value: &EpicsValue,
     ) -> CaResult<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
         Ok(self.issue_write_notify(value)?.reply())
+    }
+
+    /// [`Self::put_callback`] for a caller that can await: it waits for the
+    /// circuit's send backlog, as libca's `ca_put_callback` does
+    /// (`ca_client_context.cpp:798-820`), then sends, and the returned
+    /// future resolves with the server's completion, with no deadline.
+    pub async fn put_with_completion(
+        &self,
+        value: &EpicsValue,
+    ) -> CaResult<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
+        self.send_backlog_drained().await?;
+        self.put_callback(value)
     }
 
     /// [`Self::put_callback`] under an explicit DBR wire type, as
@@ -2949,8 +2967,10 @@ impl CaChannel {
     }
 
     /// `ca_array_put`: the request is sent when this returns, and nothing
-    /// reports its completion. It never waits for the circuit's send
-    /// backlog to drain, as [`Self::put_nowait`] does.
+    /// reports its completion. For client callbacks and sync code, it never
+    /// waits for the circuit's send backlog, so a hung IOC grows the queue
+    /// of a caller sending only these until the circuit goes unresponsive;
+    /// [`Self::put_nowait`] waits as libca's `ca_put` does.
     pub fn put_no_callback(&self, value: &EpicsValue) -> CaResult<()> {
         self.with_snapshot(|snap| {
             // Native encoding to match the native-typed header; see

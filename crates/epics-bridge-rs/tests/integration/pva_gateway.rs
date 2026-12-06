@@ -1654,8 +1654,8 @@ async fn gw_plain_upstream_loss_fires_the_disconnect_boundary() {
 ///
 /// This drives the FULL pipeline into the exact GW-60 condition: a slow,
 /// pipelined downstream consumer against a fast upstream burst. The slow
-/// consumer stops ACKing, the credit window closes, the forwarder's queue
-/// fills, and the gateway source's broadcast ring laps behind it. The client
+/// consumer stops ACKing, the credit window closes, and the forwarder's queue
+/// fills and squashes into its tail. The client
 /// must still converge to the FINAL posted value, and coalescing must actually
 /// have happened (fewer deliveries than posts). If the squash regressed to
 /// drop-oldest, or a stale trailing frame leaked as the final delivery,
@@ -1760,6 +1760,136 @@ async fn gw60_slow_pipelined_downstream_converges_to_latest_under_overflow() {
         seen_final.len() < (N as usize),
         "overflow must coalesce, not deliver every post: {} deliveries for {N} posts",
         seen_final.len()
+    );
+}
+
+/// A gateway peer's monitor queues no more than the queueSize it negotiated,
+/// as a pvxs server monitor does (`servermon.cpp:270-287`): with the peer's
+/// window closed, a flood of upstream updates squashes into the queue's tail
+/// rather than queueing behind it, and the op counts each squash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_peer_queues_no_more_than_its_queue_size() {
+    use epics_pva_rs::pv_request::PvRequestExpr;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const PV: &str = "GW:QSIZE:PV";
+    const QUEUE_SIZE: usize = 4;
+    const FLOOD: i64 = 150;
+    fn value_of(v: &PvField) -> Option<f64> {
+        let PvField::Structure(s) = v else {
+            return None;
+        };
+        match s.get_field("value") {
+            Some(PvField::Scalar(ScalarValue::Double(d))) => Some(*d),
+            _ => None,
+        }
+    }
+    fn watch(
+        client: PvaClient,
+        req: PvRequestExpr,
+        seen: Arc<Mutex<Vec<f64>>>,
+        held: Arc<AtomicBool>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let _ = client
+                .pvmonitor_events(PV, Some(&req), MonitorEventMask::default(), move |ev| {
+                    if let MonitorEvent::Data { value, .. } = ev
+                        && let Some(v) = value_of(&value)
+                    {
+                        seen.lock().unwrap().push(v);
+                        while held.load(Ordering::Relaxed) {
+                            // not-a-wait: a consumer that takes nothing, so it acks nothing
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                })
+                .await;
+        })
+    }
+    let last = |seen: &Arc<Mutex<Vec<f64>>>| seen.lock().unwrap().last().copied();
+
+    let (_us, us_addr, us_pv) = spawn_upstream(PV, 0.0);
+    let upstream_client = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let gw =
+        PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
+    let req = PvRequestExpr::parse("record[pipeline=true,queueSize=4]").expect("parse pvRequest");
+    let held = Arc::new(AtomicBool::new(true));
+    let held_seen = Arc::new(Mutex::new(Vec::new()));
+    let held_peer = watch(
+        gw.client_config(),
+        req.clone(),
+        held_seen.clone(),
+        held.clone(),
+    );
+    // A peer that keeps up, on the same upstream monitor: once it has a post,
+    // the held peer's queue has had it too.
+    let probe_seen = Arc::new(Mutex::new(Vec::new()));
+    let probe = watch(
+        gw.client_config(),
+        req,
+        probe_seen.clone(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    wait_until("both peers get the seed", || {
+        last(&held_seen).is_some() && last(&probe_seen).is_some()
+    })
+    .await;
+
+    // More posts than the window holds, one at a time: the held peer's
+    // window closes, so all that follows waits in its queue.
+    for i in 1..=2 * QUEUE_SIZE {
+        let v = -(i as f64);
+        us_pv.try_post(nt_double_value(v));
+        wait_until("the probe gets a window post", || {
+            last(&probe_seen) == Some(v)
+        })
+        .await;
+    }
+    for i in 1..=FLOOD {
+        us_pv.try_post(nt_double_value(i as f64));
+        // not-a-wait: spaces the posts so each is its own upstream update
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    wait_until("the probe gets the last post", || {
+        last(&probe_seen) == Some(FLOOD as f64)
+    })
+    .await;
+    held.store(false, Ordering::Relaxed);
+    wait_until("the held peer gets the last post", || {
+        last(&held_seen) == Some(FLOOD as f64)
+    })
+    .await;
+
+    let report = gw.report();
+    held_peer.abort();
+    probe.abort();
+    let ops: Vec<_> = report
+        .peers
+        .iter()
+        .flat_map(|(_, p)| &p.channels_detail)
+        .filter(|c| c.name == PV)
+        .flat_map(|c| c.monitors.clone())
+        .collect();
+    let seen = held_seen.lock().unwrap().clone();
+    let flooded = seen.iter().filter(|v| **v > 0.0).count();
+    assert!(
+        flooded <= QUEUE_SIZE,
+        "{flooded} flood updates reached the held peer, more than its queueSize \
+         of {QUEUE_SIZE}: {seen:?}"
+    );
+    assert!(
+        ops.iter().all(|m| m.max_queue <= QUEUE_SIZE),
+        "an op queued deeper than its queueSize: {ops:?}"
+    );
+    assert!(
+        ops.iter().map(|m| m.n_squash).sum::<u64>() > 0,
+        "the flood squashed in the held peer's queue, and its op counts it: {ops:?}"
     );
 }
 

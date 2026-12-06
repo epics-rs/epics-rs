@@ -49,10 +49,11 @@ use epics_pva_rs::server_native::source::{ChannelInvalidator, SourceRead};
 
 use super::error::{GwError, GwResult};
 
-/// Default broadcast channel capacity. Matches the pvxs default
-/// downstream queueSize of 16. A slow downstream subscriber that
-/// can't keep up will see lagged events; the next successful
-/// upstream tick brings it back into sync.
+/// Default broadcast channel capacity. Each downstream monitor's forwarder
+/// moves events from here into its own queue, sized by the monitor's
+/// queueSize, without waiting on the downstream; a forwarder that still
+/// falls this far behind resumes from the merged snapshot
+/// ([`Delivery::Resync`]).
 pub const BROADCAST_CAPACITY: usize = 16;
 
 /// Default cache cleanup period — matches p2pApp `cacheClean` 30 s.
@@ -109,10 +110,11 @@ pub struct UpstreamEntry {
 // keeps flowing for everyone else.
 //
 // The port does the same, structurally: each downstream forwarder owns a
-// [`FanoutRx`] and an mpsc queue, and a slow one lags its OWN receiver,
-// which resyncs to the merged snapshot and the forwarder re-frames it with
-// every leaf marked overrun (`subscribe_raw_inner` / `subscribe_inner` in
-// `source.rs`). That is the overflow element.
+// [`FanoutRx`] and its monitor's queue, sized by the monitor's queueSize, and
+// a slow downstream squashes into that queue's tail (`subscribe_raw_inner` /
+// `subscribe_inner` in `source.rs`). That is the overflow element. A
+// forwarder that itself falls behind lags its OWN receiver, which resyncs to
+// the merged snapshot, re-framed with every leaf marked overrun.
 //
 // What used to be here — a `PauseControl` that reference-counted per-op
 // pipeline-window votes and drove the upstream client's `Pauser` — could not
@@ -310,6 +312,7 @@ impl Fanout {
             body,
             byte_order: order,
             type_changed: false,
+            intro: Some(desc.clone()),
         });
         Published::Folded
     }
@@ -518,6 +521,7 @@ fn broadcast_boundary(fanout: &Fanout, byte_order: epics_pva_rs::proto::ByteOrde
         body: bytes::Bytes::new(),
         byte_order,
         type_changed: true,
+        intro: None,
     });
     let _ = fanout.tx.send(MonitorUpdate::type_change());
 }

@@ -2498,6 +2498,55 @@ pub struct RawMonitorEvent {
     /// type-change as a subscription boundary (pvxs/ioc/pvalink_channel.cpp:
     /// 342-351 `onTypeChange()`); the gateway mirrors that here.
     pub type_changed: bool,
+    /// The introspection `body_bytes` is encoded against; `None` on a
+    /// boundary. A full monitor queue merges the next body into this one by
+    /// it, as pvxs assigns the newer value into its queue's tail
+    /// (`servermon.cpp:283-286`).
+    pub intro: Option<Arc<FieldDesc>>,
+}
+
+impl crate::server_native::shared_pv::SquashTail for RawMonitorEvent {
+    /// `monitor_squash::squash_monitor_bodies`: the changed
+    /// sets union and the newer value wins on a leaf both marked. A body that
+    /// does not merge, malformed or with no introspection to read it by,
+    /// leaves the newer one verbatim, so the downstream's malformed-raw
+    /// policy still applies to it rather than to a frame made out of it.
+    fn squash(&mut self, newer: Self) {
+        use crate::pvdata::monitor_squash::{MonitorBody, Squashed, squash_monitor_bodies};
+        if self.type_changed {
+            return;
+        }
+        let merged = match newer.intro.as_ref().or(self.intro.as_ref()) {
+            Some(intro) => squash_monitor_bodies(
+                intro,
+                MonitorBody {
+                    bytes: &self.body_bytes,
+                    order: self.byte_order,
+                },
+                MonitorBody {
+                    bytes: &newer.body_bytes,
+                    order: newer.byte_order,
+                },
+                newer.byte_order,
+            ),
+            None => Err("no introspection".into()),
+        };
+        *self = match merged {
+            Ok(Squashed::Newer) => newer,
+            Ok(Squashed::Body(body)) => RawMonitorEvent {
+                body_bytes: crate::peer_buf::into_exact_bytes(body),
+                ..newer
+            },
+            Err(reason) => {
+                tracing::debug!(%reason, "raw monitor squash fell back to last-wins");
+                newer
+            }
+        };
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.type_changed
+    }
 }
 
 /// The single MONITOR seeding contract for [`ChannelSource`]. A
@@ -3392,6 +3441,81 @@ mod tests {
         drop(ring);
         assert!(outbox.is_closed());
         assert!(!outbox.post(marked(4, &["value"]), false));
+    }
+
+    /// A raw-forwarding ring folds at its limit as the decoded one does: the
+    /// third post into a two-deep ring merges into the tail, keeping the
+    /// leaf only the folded-away body changed. Without an introspection to
+    /// read the bodies by, the newer body stands.
+    #[epics_macros_rs::epics_test]
+    async fn bounded_raw_ring_merges_bodies_at_its_limit() {
+        use crate::proto::{BitSet, ByteOrder};
+        use crate::pvdata::ScalarType;
+        let desc = Arc::new(FieldDesc::Structure {
+            struct_id: "t".into(),
+            fields: vec![
+                ("a".into(), FieldDesc::Scalar(ScalarType::Int)),
+                ("b".into(), FieldDesc::Scalar(ScalarType::Int)),
+            ]
+            .into(),
+        });
+        let value = |a: i32, b: i32| {
+            let mut s = PvStructure::new("t");
+            s.fields
+                .push(("a".into(), PvField::Scalar(ScalarValue::Int(a))));
+            s.fields
+                .push(("b".into(), PvField::Scalar(ScalarValue::Int(b))));
+            PvField::Structure(s)
+        };
+        let raw = |a: i32, b: i32, bits: &[usize], intro: bool| {
+            let mut changed = BitSet::new();
+            bits.iter().for_each(|&b| changed.set(b));
+            let mut body = Vec::new();
+            changed.write_into(ByteOrder::Little, &mut body);
+            crate::pvdata::encode::encode_pv_field_with_bitset(
+                &value(a, b),
+                &desc,
+                &changed,
+                0,
+                ByteOrder::Little,
+                &mut body,
+            );
+            BitSet::new().write_into(ByteOrder::Little, &mut body);
+            RawMonitorEvent {
+                body_bytes: body.into(),
+                byte_order: ByteOrder::Little,
+                type_changed: false,
+                intro: intro.then(|| desc.clone()),
+            }
+        };
+        let decoded = |ev: &RawMonitorEvent| {
+            let mut cur = std::io::Cursor::new(&ev.body_bytes[..]);
+            let changed = BitSet::decode(&mut cur, ev.byte_order).unwrap();
+            let v = crate::pvdata::encode::decode_pv_field_with_bitset(
+                &desc,
+                &changed,
+                0,
+                &mut cur,
+                ev.byte_order,
+            )
+            .unwrap();
+            (changed.iter().collect::<Vec<_>>(), v)
+        };
+
+        let (outbox, mut ring) = MonitorRing::<RawMonitorEvent>::bounded(2);
+        assert!(outbox.post(raw(1, 0, &[1, 2], true), false));
+        assert!(outbox.post(raw(2, 7, &[2], true), false));
+        assert!(outbox.post(raw(3, 0, &[1], true), false));
+        assert_eq!(decoded(&ring.recv().await.unwrap()).1, value(1, 0));
+        assert_eq!(
+            decoded(&ring.recv().await.unwrap()),
+            (vec![1, 2], value(3, 7))
+        );
+
+        let (outbox, mut ring) = MonitorRing::<RawMonitorEvent>::bounded(1);
+        assert!(outbox.post(raw(2, 7, &[2], false), false));
+        assert!(outbox.post(raw(3, 0, &[1], false), false));
+        assert_eq!(decoded(&ring.recv().await.unwrap()).0, vec![1]);
     }
 
     /// The channel invalidator must be lossless under backlog: a connection

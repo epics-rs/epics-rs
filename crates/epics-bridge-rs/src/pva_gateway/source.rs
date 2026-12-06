@@ -24,7 +24,6 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
 
 use epics_base_rs::runtime::task::Reactor;
 use epics_base_rs::server::access_security::AccessSecurityConfig;
@@ -46,6 +45,7 @@ use super::channel_cache::{ChannelCache, Delivery};
 use crate::acf_inp::{InpClient, PolicyPublisher};
 use crate::putlog::PutLog;
 use crate::pvlist::{PolicyHost, PvList, PvListMatch};
+use epics_pva_rs::server_native::{MonitorRing, SquashTail};
 
 /// An upstream GET as the downstream framing
 /// contract sees it: the value plus the leaves the UPSTREAM marked.
@@ -77,6 +77,8 @@ pub struct RawEvent {
     /// because they were encoded for the new (incompatible)
     /// upstream descriptor.
     pub type_changed: bool,
+    /// The introspection `body` is encoded against; `None` on a boundary.
+    pub intro: Option<Arc<FieldDesc>>,
 }
 
 /// The frame a subscriber gets after the gateway fanout dropped events under
@@ -279,11 +281,6 @@ pub struct GatewayChannelSource {
     /// upstream channel to connect or deliver a first event. A SEARCH never
     /// waits (see [`ChannelCache::answer_search`]).
     pub connect_timeout: Duration,
-    /// Bridge subscriber-side mpsc capacity. Each downstream subscriber
-    /// has its own bridge task that copies broadcast events into this
-    /// mpsc; an overrun causes the next event to be dropped. Pick a
-    /// generous default (matches pvxs queue size 64).
-    pub subscriber_queue: usize,
     /// Per-call timeout for forwarded RPC requests. Configurable so
     /// long-running channelArchiver-style RPCs don't get cut off at
     /// an arbitrary 30 s ceiling. Default 30 s (matches pvxs).
@@ -483,7 +480,6 @@ impl GatewayChannelSource {
         Self {
             cache,
             connect_timeout: Duration::from_secs(5),
-            subscriber_queue: 64,
             rpc_timeout: Duration::from_secs(30),
             max_subscribers: 100_000,
             putlog: None,
@@ -695,9 +691,10 @@ impl GatewayChannelSource {
         cache: Arc<ChannelCache>,
         name: &str,
         pv_request: Option<&PvField>,
+        queue_size: u32,
     ) -> Option<(
         Option<SourceRead>,
-        mpsc::Receiver<epics_pva_rs::server_native::RawMonitorEvent>,
+        MonitorRing<epics_pva_rs::server_native::RawMonitorEvent>,
     )> {
         // default ON — opt out via EPICS_PVA_GW_RAW_FRAMES=NO.
         if let Some(v) = epics_base_rs::runtime::env::get_lossy("EPICS_PVA_GW_RAW_FRAMES") {
@@ -735,8 +732,10 @@ impl GatewayChannelSource {
         // once on start(); `subscribe_raw` takes the seed and the receiver
         // together, so no event is in both.
         let (initial_decoded, initial_order, mut bcast) = entry.subscribe_raw();
-        let (mpsc_tx, mpsc_rx) =
-            mpsc::channel::<epics_pva_rs::server_native::RawMonitorEvent>(self.subscriber_queue);
+        // The monitor's own queue, as pvxs sizes one by its queueSize
+        // (`servermon.cpp:533-543`): the forwarder never waits on the
+        // downstream, so an overload squashes here and nowhere behind it.
+        let (outbox, ring) = MonitorRing::bounded(queue_size as usize);
         let counter = self.subscriber_count.clone();
         cache.reactor().spawn(async move {
             struct CounterGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -759,6 +758,7 @@ impl GatewayChannelSource {
                             body_bytes: ev.body,
                             byte_order: ev.byte_order,
                             type_changed: ev.type_changed,
+                            intro: ev.intro,
                         }
                     }
                     // Events dropped under this receiver's own backpressure.
@@ -781,23 +781,25 @@ impl GatewayChannelSource {
                             body_bytes: body,
                             byte_order: order,
                             type_changed: false,
+                            intro: Some(desc),
                         }
                     }
                     Delivery::Boundary => epics_pva_rs::server_native::RawMonitorEvent {
                         body_bytes: bytes::Bytes::new(),
                         byte_order: order,
                         type_changed: true,
+                        intro: None,
                     },
                     Delivery::Closed => return,
                 };
                 // type-change marker is end-of-stream.
                 let end = out.type_changed;
-                if mpsc_tx.send(out).await.is_err() || end {
+                if !outbox.post(out, false) || end {
                     return;
                 }
             }
         });
-        Some((initial_decoded, mpsc_rx))
+        Some((initial_decoded, ring))
     }
 
     /// Internal typed-subscribe helper. Routes `subscribe`,
@@ -805,16 +807,16 @@ impl GatewayChannelSource {
     /// caller-supplied cache. Returns the connect-time `snapshot` seed
     /// alongside an **updates-only** stream (the snapshot is NOT replayed
     /// into the stream); single-seed callers emit the seed themselves,
-    /// legacy callers discard it.
-    async fn subscribe_inner(
+    /// legacy callers discard it. `item` is what the stream carries of an
+    /// update, `None` for one it leaves out.
+    async fn subscribe_inner<T: SquashTail + Send + 'static>(
         &self,
         cache: Arc<ChannelCache>,
         name: &str,
         pv_request: Option<&PvField>,
-    ) -> Option<(
-        Option<SourceRead>,
-        mpsc::Receiver<epics_pva_rs::server_native::MonitorUpdate>,
-    )> {
+        queue_size: u32,
+        item: fn(epics_pva_rs::server_native::MonitorUpdate) -> Option<T>,
+    ) -> Option<(Option<SourceRead>, MonitorRing<T>)> {
         // Gateway-wide subscriber cap.
         let prev = self.subscriber_count.fetch_add(1, Ordering::Relaxed);
         if prev >= self.max_subscribers {
@@ -838,7 +840,8 @@ impl GatewayChannelSource {
             }
         };
         let (initial, mut bcast_rx) = entry.subscribe();
-        let (mpsc_tx, mpsc_rx) = mpsc::channel(self.subscriber_queue);
+        // The monitor's own queue: see `subscribe_raw_inner`.
+        let (outbox, ring) = MonitorRing::bounded(queue_size as usize);
         let counter = self.subscriber_count.clone();
         cache.reactor().spawn(async move {
             struct CounterGuard(Arc<AtomicUsize>);
@@ -867,12 +870,7 @@ impl GatewayChannelSource {
                     // set, which stays SERVER-SIDE: the cooked DATA frame ends in
                     // pvxs's hard-empty overrun bitset (`servermon.cpp:174-176`),
                     // so only a downstream on the raw path sees overrun bits.
-                    Delivery::Resync { seed, .. } => epics_pva_rs::server_native::MonitorUpdate {
-                        overrun: value_overrun_paths(&seed.value),
-                        value: seed.value.into(),
-                        marked: None,
-                        type_changed: false,
-                    },
+                    Delivery::Resync { seed, .. } => resynced_update(seed),
                     Delivery::Boundary => epics_pva_rs::server_native::MonitorUpdate::type_change(),
                     Delivery::Closed => return,
                 };
@@ -880,38 +878,39 @@ impl GatewayChannelSource {
                 // stream carries: forward it so the server emits MONITOR
                 // FINISH, then end the forwarder.
                 let end = update.type_changed;
-                if mpsc_tx.send(update).await.is_err() || end {
+                if let Some(item) = item(update)
+                    && !outbox.post(item, false)
+                {
+                    return;
+                }
+                if end {
                     return;
                 }
             }
         });
-        Some((initial, mpsc_rx))
+        Some((initial, ring))
     }
 }
 
-/// Adapt the internal `MonitorUpdate` fanout into a bare `PvField` stream
-/// for the legacy ctx-less `subscribe` / `subscribe_checked` trait methods
-/// (direct/test callers, NOT the server's wire-dispatch path). A
-/// `type_changed` boundary has no representation in a bare `PvField`
-/// stream, so it is dropped here — only the server's `subscribe_seeded`
-/// path keeps the `MonitorUpdate` stream and turns the boundary into
-/// MONITOR FINISH.
-fn monitor_updates_to_values(
-    reactor: &Reactor,
-    mut rx: mpsc::Receiver<epics_pva_rs::server_native::MonitorUpdate>,
-) -> MonitorStream<PvField> {
-    let (tx, out) = mpsc::channel(64);
-    reactor.spawn(async move {
-        while let Some(update) = rx.recv().await {
-            if update.type_changed {
-                continue;
-            }
-            if tx.send(update.value.into_owned()).await.is_err() {
-                break;
-            }
-        }
-    });
-    MonitorStream::Channel(out)
+/// The decoded stream's re-frame of `seed`, the merged snapshot a lagging
+/// forwarder resumes from (see the cooked forwarder in `subscribe_inner`).
+fn resynced_update(seed: SourceRead) -> epics_pva_rs::server_native::MonitorUpdate {
+    epics_pva_rs::server_native::MonitorUpdate {
+        overrun: value_overrun_paths(&seed.value),
+        value: seed.value.into(),
+        marked: None,
+        type_changed: false,
+    }
+}
+
+/// A decoded update as the legacy ctx-less `subscribe` / `subscribe_checked`
+/// trait methods carry it (direct/test callers, NOT the server's
+/// wire-dispatch path): a bare `PvField`. A `type_changed` boundary has no
+/// representation there, so it is left out; only the server's
+/// `subscribe_seeded` path keeps the `MonitorUpdate` stream and turns the
+/// boundary into MONITOR FINISH.
+fn plain_value(update: epics_pva_rs::server_native::MonitorUpdate) -> Option<PvField> {
+    (!update.type_changed).then(|| update.value.into_owned())
 }
 
 /// Upstream `PvaClient` names are text: a downstream name that is not UTF-8
@@ -1520,9 +1519,14 @@ impl ChannelSource for GatewayChannelSource {
         let name = self.upstream_of(name, None)?;
         // legacy ctx-less path: updates-only, seed discarded (the
         // single-seed server path uses `subscribe_raw_seeded`).
-        self.subscribe_raw_inner(self.cache.clone(), &name, None)
-            .await
-            .map(|(_initial, updates)| MonitorStream::Channel(updates))
+        self.subscribe_raw_inner(
+            self.cache.clone(),
+            &name,
+            None,
+            epics_pva_rs::server_native::source::DEFAULT_MONITOR_QUEUE_LIMIT,
+        )
+        .await
+        .map(|(_initial, updates)| MonitorStream::Ring(updates))
     }
 
     async fn subscribe(&self, name: &[u8]) -> Option<MonitorStream<PvField>> {
@@ -1531,9 +1535,15 @@ impl ChannelSource for GatewayChannelSource {
         // single-seed server path uses `subscribe_seeded`). The internal
         // stream is `MonitorUpdate`; adapt to bare `PvField` for this
         // legacy signature (boundary dropped — not a wire-dispatch path).
-        self.subscribe_inner(self.cache.clone(), &name, None)
-            .await
-            .map(|(_initial, updates)| monitor_updates_to_values(self.reactor(), updates))
+        self.subscribe_inner(
+            self.cache.clone(),
+            &name,
+            None,
+            epics_pva_rs::server_native::source::DEFAULT_MONITOR_QUEUE_LIMIT,
+            plain_value,
+        )
+        .await
+        .map(|(_initial, updates)| MonitorStream::Ring(updates))
     }
 
     /// Forward GET through the shared upstream client. Pre-fix this
@@ -1598,13 +1608,8 @@ impl ChannelSource for GatewayChannelSource {
         checked: AccessChecked,
         ctx: ChannelContext,
     ) -> Option<MonitorStream<PvField>> {
-        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
-        if !checked.allows_read() {
-            return None;
-        }
-        self.subscribe_inner(self.cache.clone(), &name, ctx.pv_request.as_ref())
+        self.subscribe_checked_opts(checked, ctx, Default::default())
             .await
-            .map(|(_initial, updates)| monitor_updates_to_values(self.reactor(), updates))
     }
 
     async fn subscribe_raw_checked(
@@ -1612,13 +1617,8 @@ impl ChannelSource for GatewayChannelSource {
         checked: AccessChecked,
         ctx: ChannelContext,
     ) -> Option<MonitorStream<epics_pva_rs::server_native::RawMonitorEvent>> {
-        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
-        if !checked.allows_read() {
-            return None;
-        }
-        self.subscribe_raw_inner(self.cache.clone(), &name, ctx.pv_request.as_ref())
+        self.subscribe_raw_checked_opts(checked, ctx, Default::default())
             .await
-            .map(|(_initial, updates)| MonitorStream::Channel(updates))
     }
 
     /// decoded MONITOR with the downstream's event-affecting
@@ -1639,23 +1639,29 @@ impl ChannelSource for GatewayChannelSource {
     /// Carrying the request upstream removes the dual meaning that forced
     /// the old reject-gate: there is no longer a "default fanout" stream
     /// whose events diverge from what an event-affecting option demands,
-    /// so nothing has to be rejected. `opts` is therefore redundant here —
-    /// the full request is forwarded structurally via `ctx.pv_request`
-    /// (threaded through `subscribe_checked` → `subscribe_inner` →
-    /// `ChannelCache::lookup_with_request`).
+    /// so nothing has to be rejected. The full request is forwarded
+    /// structurally via `ctx.pv_request` (threaded through
+    /// `subscribe_inner` → `ChannelCache::lookup_with_request`); of `opts`
+    /// only `queue_size` is read, which sizes this monitor's own queue.
     async fn subscribe_checked_opts(
         &self,
         checked: AccessChecked,
         ctx: ChannelContext,
-        _opts: epics_pva_rs::server_native::MonitorOptions,
+        opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> Option<MonitorStream<PvField>> {
-        // Delegate to the ACF-gated `subscribe_checked` path, which
-        // forwards `ctx.pv_request` to a per-pvRequest upstream monitor.
-        // The cooked `subscribe_checked_opts_marked` variant the server
-        // dispatches on routes through this method via the trait default
-        // and wraps each value with `marked: None`, like every non-group
-        // source.
-        self.subscribe_checked(checked, ctx).await
+        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
+        if !checked.allows_read() {
+            return None;
+        }
+        self.subscribe_inner(
+            self.cache.clone(),
+            &name,
+            ctx.pv_request.as_ref(),
+            opts.queue_size,
+            plain_value,
+        )
+        .await
+        .map(|(_initial, updates)| MonitorStream::Ring(updates))
     }
 
     /// Raw-path counterpart of [`Self::subscribe_checked_opts`]. Same
@@ -1664,9 +1670,20 @@ impl ChannelSource for GatewayChannelSource {
         &self,
         checked: AccessChecked,
         ctx: ChannelContext,
-        _opts: epics_pva_rs::server_native::MonitorOptions,
+        opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> Option<MonitorStream<epics_pva_rs::server_native::RawMonitorEvent>> {
-        self.subscribe_raw_checked(checked, ctx).await
+        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
+        if !checked.allows_read() {
+            return None;
+        }
+        self.subscribe_raw_inner(
+            self.cache.clone(),
+            &name,
+            ctx.pv_request.as_ref(),
+            opts.queue_size,
+        )
+        .await
+        .map(|(_initial, updates)| MonitorStream::Ring(updates))
     }
 
     /// Single-seed MONITOR (the server's monitor START dispatch path).
@@ -1677,14 +1694,14 @@ impl ChannelSource for GatewayChannelSource {
     /// trait default would instead seed via `read_checked`, which for the
     /// gateway forwards a FRESH upstream ChannelGet (like its
     /// `get_value_checked` — correct for a standalone GET, wrong for a
-    /// monitor seed) AND would double-seed against this stream. `_opts`
-    /// is redundant: the full request travels upstream via
-    /// `ctx.pv_request`.
+    /// monitor seed) AND would double-seed against this stream. The full
+    /// request travels upstream via `ctx.pv_request`; `opts.queue_size`
+    /// sizes this monitor's own queue.
     async fn subscribe_seeded(
         &self,
         checked: AccessChecked,
         ctx: ChannelContext,
-        _opts: epics_pva_rs::server_native::MonitorOptions,
+        opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> Option<
         epics_pva_rs::server_native::source::SubscriptionSeed<
             epics_pva_rs::server_native::source::MonitorUpdate,
@@ -1695,7 +1712,13 @@ impl ChannelSource for GatewayChannelSource {
             return None;
         }
         let (initial, updates) = self
-            .subscribe_inner(self.cache.clone(), &name, ctx.pv_request.as_ref())
+            .subscribe_inner(
+                self.cache.clone(),
+                &name,
+                ctx.pv_request.as_ref(),
+                opts.queue_size,
+                Some,
+            )
             .await?;
         // `subscribe_inner` already yields a `MonitorUpdate` stream that
         // carries the `type_changed` boundary; forward it as the
@@ -1714,7 +1737,7 @@ impl ChannelSource for GatewayChannelSource {
             // other rule — they carry the upstream event's own changed bitset
             // through `MonitorUpdate::marked` (`moncache.cpp:142`).
             initial,
-            updates: MonitorStream::Channel(updates),
+            updates: MonitorStream::Ring(updates),
             on_start: None,
         })
     }
@@ -1727,7 +1750,7 @@ impl ChannelSource for GatewayChannelSource {
         &self,
         checked: AccessChecked,
         ctx: ChannelContext,
-        _opts: epics_pva_rs::server_native::MonitorOptions,
+        opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> Option<
         epics_pva_rs::server_native::source::SubscriptionSeed<
             epics_pva_rs::server_native::RawMonitorEvent,
@@ -1738,7 +1761,12 @@ impl ChannelSource for GatewayChannelSource {
             return None;
         }
         let (initial, updates) = self
-            .subscribe_raw_inner(self.cache.clone(), &name, ctx.pv_request.as_ref())
+            .subscribe_raw_inner(
+                self.cache.clone(),
+                &name,
+                ctx.pv_request.as_ref(),
+                opts.queue_size,
+            )
             .await?;
         Some(epics_pva_rs::server_native::source::SubscriptionSeed {
             // Same contract as `subscribe_seeded`: the seed is whole-structure
@@ -1746,7 +1774,7 @@ impl ChannelSource for GatewayChannelSource {
             // through the decoded path, so it goes on the wire with exactly
             // that bitset.
             initial,
-            updates: MonitorStream::Channel(updates),
+            updates: MonitorStream::Ring(updates),
             on_start: None,
         })
     }
@@ -3148,14 +3176,14 @@ ASG(DEFAULT) {
     }
 
     /// A downstream monitor never delivers an update older than, or equal
-    /// to, one it already delivered. A slow consumer stalls both forwarders
-    /// until their rings overflow; each stream must stay strictly increasing
-    /// across the lag's re-frame, and end on the newest value.
+    /// to, one it already delivered. A slow consumer leaves both monitors'
+    /// one-deep queues squashing, and their forwarders lagging when they fall
+    /// behind; each stream must stay strictly increasing across a squash or
+    /// a lag's re-frame, and end on the newest value.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lagging_subscriber_receives_strictly_increasing_updates() {
         const N: usize = 200;
-        let mut src = make_source();
-        src.subscriber_queue = 1;
+        let src = make_source();
         src.cache.insert_test_entry("ORD:PV").await;
         let desc = FieldDesc::Structure {
             struct_id: "epics:nt/NTScalar:1.0".into(),
@@ -3191,11 +3219,11 @@ ASG(DEFAULT) {
             .test_publish_frame("ORD:PV", &desc, frame(0.0), ByteOrder::Little)
             .await;
         let (_, mut cooked) = src
-            .subscribe_inner(src.cache.clone(), "ORD:PV", None)
+            .subscribe_inner(src.cache.clone(), "ORD:PV", None, 1, Some)
             .await
             .expect("cooked subscribe");
         let (_, mut raw) = src
-            .subscribe_raw_inner(src.cache.clone(), "ORD:PV", None)
+            .subscribe_raw_inner(src.cache.clone(), "ORD:PV", None, 1)
             .await
             .expect("raw subscribe");
         for i in 1..=N {
@@ -3276,32 +3304,27 @@ ASG(DEFAULT) {
     }
 
     /// Cooked/typed fanout loss accounting: when a subscriber's broadcast
-    /// receiver lags (its single-slot mpsc backpressure stalls the forwarder
-    /// while the upstream keeps producing), the next delivered `MonitorUpdate`
-    /// must carry the lost leaves in its `overrun` set (pva2pva
-    /// moncache.cpp:160-168). Server-side accounting: the cooked DATA frame's
-    /// trailing overrun bitset stays hard-empty, as pvxs's is
-    /// (servermon.cpp:174-176) — only the raw forwarder puts overrun bits on
-    /// the wire.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// receiver lags (its forwarder fell behind while the upstream kept
+    /// producing), the update its forwarder sends next must carry the lost
+    /// leaves in its `overrun` set (pva2pva moncache.cpp:160-168).
+    /// Server-side accounting: the cooked DATA frame's trailing overrun bitset
+    /// stays hard-empty, as pvxs's is (servermon.cpp:174-176) — only the raw
+    /// forwarder puts overrun bits on the wire.
+    #[tokio::test]
     async fn cooked_fanout_reframes_the_snapshot_on_subscriber_lag() {
-        let mut src = make_source();
-        // Single-slot subscriber queue: the forwarder buffers one update then
-        // blocks on the second send, so it cannot drain the broadcast and a
-        // burst overflows the entry's broadcast buffer deterministically.
-        src.subscriber_queue = 1;
+        let src = make_source();
         src.cache.insert_test_entry("OV:PV").await;
-
-        let (_seed, mut rx) = src
-            .subscribe_inner(src.cache.clone(), "OV:PV", None)
+        let entry = src
+            .cache
+            .lookup_with_request("OV:PV", None, Duration::from_secs(2))
             .await
-            .expect("subscribe to parked test entry");
+            .expect("the parked test entry");
+        let (_seed, mut rx) = entry.subscribe();
 
-        // Burst far past the broadcast buffer capacity BEFORE draining, so the
-        // stalled forwarder lags and drops intermediate updates. Each value is
-        // FOLDED into the entry, so `latest` is the merged snapshot a live
-        // upstream would leave behind — 63.0, the value of the last event, most
-        // of which this subscriber never saw.
+        // Burst far past the broadcast buffer capacity with nothing reading,
+        // so the receiver lags. Each value is FOLDED into the entry, so
+        // `latest` is the merged snapshot a live upstream would leave behind —
+        // 63.0, the value of the last event, which this subscriber never saw.
         let mk = |v: f64| {
             let mut s = epics_pva_rs::pvdata::PvStructure::new("epics:nt/NTScalar:1.0");
             s.fields
@@ -3311,35 +3334,16 @@ ASG(DEFAULT) {
         for i in 0..64 {
             src.cache.test_publish("OV:PV", mk(i as f64)).await;
         }
+        let Delivery::Resync { seed, .. } = rx.next().await else {
+            panic!("a lagging receiver resumes from the merged snapshot");
+        };
 
         // R19-44: the post-lag update is a RE-FRAME of the merged snapshot —
         // whole structure (`marked: None`), carrying the value of an event the
         // subscriber never received — and it names the lost leaves in `overrun`.
         // Forwarding the next delta instead would have shipped only that
         // event's own leaves, losing every transition inside the dropped range.
-        let val = |u: &epics_pva_rs::server_native::MonitorUpdate| match &*u.value {
-            PvField::Structure(s) => match &s.fields[0].1 {
-                PvField::Scalar(ScalarValue::Double(v)) => *v,
-                other => panic!("unexpected value shape: {other:?}"),
-            },
-            other => panic!("unexpected value shape: {other:?}"),
-        };
-        let mut last_before = None;
-        let mut reframed = None;
-        for _ in 0..8 {
-            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
-                Ok(Some(u)) if !u.overrun.is_empty() => {
-                    reframed = Some(u);
-                    break;
-                }
-                Ok(Some(u)) => {
-                    last_before = Some(val(&u));
-                    continue;
-                }
-                Ok(None) | Err(_) => break,
-            }
-        }
-        let u = reframed.expect("a post-lag cooked update must be delivered");
+        let u = resynced_update(seed);
         assert!(
             u.overrun.iter().any(|p| p == "value"),
             "overrun must name the lost leaf, got {:?}",
@@ -3349,17 +3353,10 @@ ASG(DEFAULT) {
             u.marked.is_none(),
             "a re-frame declares the WHOLE structure, not the last delta's leaves"
         );
-        // The forwarder may lag before OR after delivering the first event, so
-        // the baseline is "the newest value this subscriber could have seen" —
-        // 0.0 when the lag beat every delivery. A lag means the 4-slot broadcast
-        // overflowed, so the merged snapshot is several events ahead of it
-        // either way.
-        let before = last_before.unwrap_or(0.0);
-        assert!(
-            val(&u) > before + 1.0,
-            "the re-frame must carry the snapshot AS OF THE LAG — a value from an event this \
-             subscriber never received (last seen {before}, re-framed {})",
-            val(&u)
+        assert_eq!(
+            *u.value,
+            mk(63.0),
+            "the re-frame must carry the snapshot AS OF THE LAG"
         );
     }
 }

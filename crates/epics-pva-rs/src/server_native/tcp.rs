@@ -12949,6 +12949,7 @@ mod tests {
             body_bytes: bytes::Bytes::from(body),
             byte_order: order,
             type_changed: false,
+            intro: None,
         }
     }
 
@@ -19760,6 +19761,7 @@ mod tests {
             body_bytes: bfr9_raw_body(ByteOrder::Little, false),
             byte_order: ByteOrder::Little,
             type_changed: false,
+            intro: None,
         };
         // Downstream negotiated the opposite order → re-encode path.
         let result = reencode_raw_monitor(7, &intro, &ev, ByteOrder::Big);
@@ -19781,6 +19783,7 @@ mod tests {
             body_bytes: bfr9_raw_body(ByteOrder::Little, true),
             byte_order: ByteOrder::Little,
             type_changed: false,
+            intro: None,
         };
         let down = ByteOrder::Big;
         let frame_bytes =
@@ -19825,6 +19828,7 @@ mod tests {
             body_bytes: body.clone(),
             byte_order: order,
             type_changed: false,
+            intro: None,
         };
         let frame_bytes = build_monitor_payload_raw(7, &ev, order).into_vec();
         // Layout: [8-byte PVA header][4-byte ioid][1-byte subcmd][body].
@@ -19880,6 +19884,7 @@ mod tests {
             body_bytes: bytes::Bytes::from_static(&[0x05]),
             byte_order: ByteOrder::Little,
             type_changed: false,
+            intro: None,
         };
         match raw_monitor_frame(7, &intro, &ev, ByteOrder::Big) {
             RawMonitorFrame::Terminate { frame, reason } => {
@@ -19910,6 +19915,7 @@ mod tests {
             body_bytes: bytes::Bytes::from(body),
             byte_order: ByteOrder::Little,
             type_changed: false,
+            intro: None,
         };
         match raw_monitor_frame(7, &intro, &ev, ByteOrder::Big) {
             RawMonitorFrame::Terminate { frame, reason } => {
@@ -19937,6 +19943,7 @@ mod tests {
             body_bytes: body.clone(),
             byte_order: ByteOrder::Little,
             type_changed: false,
+            intro: None,
         };
         // Same-endian → forward the malformed body verbatim.
         match raw_monitor_frame(7, &intro, &ev, ByteOrder::Little) {
@@ -23691,6 +23698,7 @@ mod tx_byte_budget_tests {
             body_bytes: bytes::Bytes::from(body.clone()),
             byte_order: order,
             type_changed: false,
+            intro: None,
         };
         let RawMonitorFrame::Forward(frame) = raw_monitor_frame(
             9,

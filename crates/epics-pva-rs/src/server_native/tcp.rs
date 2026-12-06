@@ -49,7 +49,7 @@ use crate::pvdata::encode::{
 use crate::pvdata::{FieldDesc, NoConvert, PvField, RpcReply};
 
 use super::config::PvaServerConfig;
-use super::source::{ChannelInvalidator, DynSource, MonitorStream, OpError};
+use super::source::{ChannelControl, ChannelInvalidator, DynSource, MonitorStream, OpError};
 use crate::liveness_clock::LivenessClock;
 
 // The accept loop moved to `super::accept` (RTEMS phase 6 item 7 stage A);
@@ -1501,8 +1501,8 @@ mod chan_table {
     use std::ops::{Deref, DerefMut};
 
     use super::{
-        Arc, ByteOrder, ClientCredentials, DynSource, FieldDesc, OpState, ParkedOp, PvField,
-        RecordName,
+        Arc, ByteOrder, ChannelControl, ClientCredentials, DynSource, FieldDesc, OpState, ParkedOp,
+        PvField, RecordName,
     };
 
     // Not `Clone`: `parked` owns the abort handles for the descriptor waits
@@ -1544,6 +1544,9 @@ mod chan_table {
         /// credential (pvxs builds each `ConnectOp`/`ExecOp` from `conn->cred`),
         /// so only the open/close edges are pinned here.
         pub(super) open_cred: Arc<ClientCredentials>,
+        /// The channel's identity for its source's lifecycle callbacks, and
+        /// the handle that source closes it with out of band.
+        pub(super) control: ChannelControl,
         /// ioid → (introspection negotiated for this op, kind)
         ops: ChannelOps,
         /// ioid → an operation INIT held because the channel has no
@@ -1597,7 +1600,7 @@ mod chan_table {
     }
 
     impl ChannelState {
-        pub(super) fn new(open: ChannelOpen) -> Self {
+        pub(super) fn new(open: ChannelOpen, control: ChannelControl) -> Self {
             let ChannelOpen {
                 name,
                 cid,
@@ -1615,11 +1618,20 @@ mod chan_table {
                 source,
                 stat,
                 open_cred,
+                control,
                 ops: ChannelOps::default(),
                 parked: ParkedOps::default(),
                 put_scratch: None,
                 intro_wire: None,
             }
+        }
+
+        /// A test fixture's channel, on no connection: its control's close
+        /// requests go nowhere.
+        #[cfg(test)]
+        pub(super) fn detached(open: ChannelOpen) -> Self {
+            let control = ChannelControl::new(open.sid, tokio::sync::mpsc::unbounded_channel().0);
+            Self::new(open, control)
         }
 
         /// Test fixtures open a channel with operations already live; the
@@ -1648,18 +1660,26 @@ mod chan_table {
         /// pvxs's `conn->onClose` erases them from `pending` / `mpending`
         /// (`sharedpv.cpp:231-237`, `:263-270`); the callback then runs
         /// with what it needs.
-        pub(super) fn into_close(self) -> (RecordName, DynSource, Arc<ClientCredentials>) {
+        pub(super) fn into_close(
+            self,
+        ) -> (
+            RecordName,
+            DynSource,
+            Arc<ClientCredentials>,
+            ChannelControl,
+        ) {
             let Self {
                 name,
                 source,
                 open_cred,
+                control,
                 ops,
                 parked,
                 ..
             } = self;
             drop(parked);
             drop(ops);
-            (name, source, open_cred)
+            (name, source, open_cred, control)
         }
     }
 
@@ -4803,6 +4823,7 @@ enum Arm {
     ExecFinished,
     ParkReady,
     Invalidated,
+    Closed,
     Heartbeat,
     Deadline,
     Read,
@@ -4897,6 +4918,7 @@ enum LoopWake<'a> {
     ParkReady(Option<ParkReady>),
     Permit(Result<mpsc::Permit<'a, CreateChannelRequest>, mpsc::error::SendError<()>>),
     Invalidated(Option<Arc<[RecordName]>>),
+    Closed(Option<ChannelControl>),
     Heartbeat,
     Deadline,
     Frame(PvaResult<Frame>),
@@ -5184,6 +5206,10 @@ pub(super) async fn handle_connection_io(
     // (server shutdown). Without the guard a closed mpsc `recv()` resolves
     // `None` immediately and forever, busy-looping the read loop.
     let mut inv_closed = false;
+    // Out-of-band closes of one channel each, from its `ChannelControl`.
+    // This connection keeps a sender to mint controls with, so the arm
+    // never sees the queue end.
+    let (close_tx, mut close_rx) = mpsc::unbounded_channel::<ChannelControl>();
     let mut handshake_complete = false;
     // Client identity carried for the rest of the connection lifetime.
     //
@@ -5376,6 +5402,9 @@ pub(super) async fn handle_connection_io(
                     {
                         return Ready(LoopWake::Invalidated(batch));
                     }
+                    if let Ready(control) = arms.poll(Arm::Closed, |cx| close_rx.poll_recv(cx)) {
+                        return Ready(LoopWake::Closed(control));
+                    }
                     if hb_live
                         && arms
                             .poll(Arm::Heartbeat, |cx| hb_ticks.as_mut().poll_next(cx))
@@ -5465,15 +5494,18 @@ pub(super) async fn handle_connection_io(
                             reply_stat = Some(stat.clone());
                             channels.insert(
                                 sid,
-                                ChannelState::new(ChannelOpen {
-                                    name: cc.name,
-                                    cid: cc.cid,
-                                    sid,
-                                    introspection: resolved.intro,
-                                    source: resolved.owner,
-                                    stat: stat.clone(),
-                                    open_cred: cc.open_cred,
-                                }),
+                                ChannelState::new(
+                                    ChannelOpen {
+                                        name: cc.name,
+                                        cid: cc.cid,
+                                        sid,
+                                        introspection: resolved.intro,
+                                        source: resolved.owner,
+                                        stat: stat.clone(),
+                                        open_cred: cc.open_cred,
+                                    },
+                                    ChannelControl::new(sid, close_tx.clone()),
+                                ),
                             );
                             // Register the channel (live + lifetime counts and
                             // the per-channel report entry) in one owner call.
@@ -5491,7 +5523,7 @@ pub(super) async fn handle_connection_io(
                                 // CREATE dispatch and this completion must not change
                                 // which identity the source sees the channel open under.
                                 let ctx = channel_lifecycle_ctx(peer, &ch.open_cred);
-                                ch.source.notify_channel_open(&ch.name, &ctx);
+                                ch.source.notify_channel_open(&ch.name, &ctx, &ch.control);
                             }
                             // The attach hook above can lazily open a SharedPV that
                             // was still closed when the resolver snapshotted its
@@ -5778,6 +5810,33 @@ pub(super) async fn handle_connection_io(
                             // connection keeps serving until its own teardown.
                             inv_closed = true;
                         }
+                    }
+                    continue;
+                }
+                LoopWake::Closed(control) => {
+                    // A source closed one channel through its control (pvxs
+                    // `ServerChannelControl::close`, serverchan.cpp:130-157).
+                    // A control outliving its channel matches nothing here.
+                    if let Some(control) = control
+                        && let Some(cid) = channels
+                            .get(&control.sid())
+                            .filter(|ch| ch.control == control)
+                            .map(|ch| ch.cid)
+                    {
+                        let teardown = ChannelTeardownCtx {
+                            tx: &tx,
+                            order,
+                            peer,
+                            peer_entry: &peer_entry,
+                        };
+                        finalize_channel_destroy(
+                            control.sid(),
+                            cid,
+                            DestroyCause::ServerInitiated,
+                            &mut channels,
+                            &teardown,
+                        )
+                        .await;
                     }
                     continue;
                 }
@@ -6487,9 +6546,9 @@ fn channel_lifecycle_ctx(
 /// (`serverchan.cpp:62`), so a re-auth between open and teardown must not
 /// change the close identity.
 fn close_channel(ch: ChannelState, peer: SocketAddr) {
-    let (name, source, open_cred) = ch.into_close();
+    let (name, source, open_cred, control) = ch.into_close();
     let ctx = channel_lifecycle_ctx(peer, &open_cred);
-    source.notify_channel_close(&name, &ctx);
+    source.notify_channel_close(&name, &ctx, &control);
 }
 
 /// Connection-scoped context for a channel teardown that emits a
@@ -10774,7 +10833,7 @@ mod tests {
             let mut channels = ChannelTable::new();
             channels.insert(
                 sid,
-                ChannelState::new(ChannelOpen {
+                ChannelState::detached(ChannelOpen {
                     name: "dut".into(),
                     cid: 0,
                     sid,
@@ -10875,7 +10934,7 @@ mod tests {
             let mut channels = ChannelTable::new();
             channels.insert(
                 sid,
-                ChannelState::new(ChannelOpen {
+                ChannelState::detached(ChannelOpen {
                     name: "dut".into(),
                     cid: 0,
                     sid,
@@ -10975,7 +11034,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -11076,7 +11135,7 @@ mod tests {
             let mut channels = ChannelTable::new();
             channels.insert(
                 sid,
-                ChannelState::new(ChannelOpen {
+                ChannelState::detached(ChannelOpen {
                     name: "dut".into(),
                     cid: 0,
                     sid,
@@ -11760,7 +11819,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -11876,7 +11935,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -11975,7 +12034,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -12239,7 +12298,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -12418,7 +12477,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -13236,7 +13295,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -13510,7 +13569,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -13594,7 +13653,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -13709,7 +13768,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -13807,7 +13866,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -14022,7 +14081,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "lateack".into(),
                 cid: 0,
                 sid,
@@ -14111,7 +14170,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -14270,7 +14329,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -14428,7 +14487,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -14594,7 +14653,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -14732,7 +14791,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -14839,7 +14898,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -15052,7 +15111,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -15351,7 +15410,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -15822,7 +15881,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             1,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut:pv".into(),
                 cid: 0,
                 sid: 1,
@@ -15867,7 +15926,7 @@ mod tests {
                     BitSet::new(),
                 ),
             );
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: format!("dut:pv{sid}").into(),
                 cid: 0,
                 sid,
@@ -15955,7 +16014,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             1,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut:pv".into(),
                 cid: 0,
                 sid: 1,
@@ -16064,7 +16123,7 @@ mod tests {
         );
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 1,
                 sid,
@@ -16182,7 +16241,7 @@ mod tests {
         ops.insert(ioid, op);
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -16273,7 +16332,7 @@ mod tests {
         ops.insert(ioid, op);
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -16962,7 +17021,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid,
                 sid,
@@ -17019,7 +17078,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid,
                 sid,
@@ -17162,6 +17221,7 @@ mod tests {
                 &self,
                 name: &[u8],
                 _ctx: &crate::server_native::source::ChannelContext,
+                _channel: &ChannelControl,
             ) {
                 self.closed
                     .lock()
@@ -17179,7 +17239,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid,
                 sid,
@@ -17293,6 +17353,7 @@ mod tests {
             &self,
             _name: &[u8],
             ctx: &crate::server_native::source::ChannelContext,
+            _channel: &ChannelControl,
         ) {
             self.opened
                 .lock()
@@ -17302,6 +17363,7 @@ mod tests {
             &self,
             _name: &[u8],
             ctx: &crate::server_native::source::ChannelContext,
+            _channel: &ChannelControl,
         ) {
             self.closed
                 .lock()
@@ -17389,7 +17451,7 @@ mod tests {
         let sid = alloc_sid(&mut next_sid, &channels).expect("an empty table has a free SID");
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: completion.name.clone(),
                 cid: completion.cid,
                 sid,
@@ -17401,7 +17463,7 @@ mod tests {
         );
         let ch = channels.get(&sid).unwrap();
         let ctx = channel_lifecycle_ctx(peer, &ch.open_cred);
-        ch.source.notify_channel_open(&ch.name, &ctx);
+        ch.source.notify_channel_open(&ch.name, &ctx, &ch.control);
 
         assert_eq!(
             *opened.lock(),
@@ -17447,7 +17509,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid,
                 sid,
@@ -17509,7 +17571,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid,
                 sid,
@@ -17581,7 +17643,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -17661,7 +17723,7 @@ mod tests {
             let stat = crate::server_native::peers::ChannelStat::new(name.into());
             channels.insert(
                 sid,
-                ChannelState::new(ChannelOpen {
+                ChannelState::detached(ChannelOpen {
                     name: name.into(),
                     cid,
                     sid,
@@ -17734,7 +17796,7 @@ mod tests {
         let stat = crate::server_native::peers::ChannelStat::new("X".into());
         channels.insert(
             1,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "X".into(),
                 cid: 10,
                 sid: 1,
@@ -17814,7 +17876,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -17964,7 +18026,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "P:AI".into(),
                 cid: 0,
                 sid,
@@ -18163,7 +18225,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -18320,7 +18382,7 @@ mod tests {
             let mut channels = ChannelTable::new();
             channels.insert(
                 sid,
-                ChannelState::new(ChannelOpen {
+                ChannelState::detached(ChannelOpen {
                     name: "dut".into(),
                     cid: 0,
                     sid,
@@ -18491,7 +18553,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -18605,7 +18667,7 @@ mod tests {
         let mut empty_channels = ChannelTable::new();
         empty_channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -19013,7 +19075,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -19683,7 +19745,7 @@ mod tests {
         );
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -19744,7 +19806,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -19811,7 +19873,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -19916,7 +19978,7 @@ mod tests {
             let mut channels = ChannelTable::new();
             channels.insert(
                 sid,
-                ChannelState::new(ChannelOpen {
+                ChannelState::detached(ChannelOpen {
                     name: "dut".into(),
                     cid,
                     sid,
@@ -19991,7 +20053,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -20075,7 +20137,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -20181,7 +20243,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -20671,7 +20733,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -21464,7 +21526,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -21658,7 +21720,7 @@ mod tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             1,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid: 1,
@@ -21802,7 +21864,7 @@ mod tests {
         for sid in [1u32, 2u32] {
             channels.insert(
                 sid,
-                ChannelState::new(ChannelOpen {
+                ChannelState::detached(ChannelOpen {
                     name: format!("dut{sid}").into(),
                     cid: sid - 1,
                     sid,
@@ -21919,7 +21981,7 @@ mod tests {
         ops.insert(9, op_probe());
         channels.insert(
             3,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut3".into(),
                 cid: 2,
                 sid: 3,
@@ -22805,7 +22867,7 @@ mod autoexec_tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -23045,7 +23107,7 @@ mod r14_tests {
         );
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "slow".into(),
                 cid: 1,
                 sid,
@@ -23245,7 +23307,7 @@ mod bfr15_tests {
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 1,
                 sid,
@@ -23848,7 +23910,7 @@ mod bfr15_tests {
         ops.insert(ioid, op);
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -23924,7 +23986,7 @@ mod bfr15_tests {
         ops.insert(ioid, op);
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,
@@ -24007,7 +24069,7 @@ mod bfr15_tests {
         ops.insert(ioid, op);
         channels.insert(
             sid,
-            ChannelState::new(ChannelOpen {
+            ChannelState::detached(ChannelOpen {
                 name: "dut".into(),
                 cid: 0,
                 sid,

@@ -868,6 +868,63 @@ impl ChannelInvalidator {
     }
 }
 
+/// One open channel of a connection, as pvxs `ServerChannelControl`: equal
+/// only to itself and its clones, so a source can keep the channels it
+/// serves, as p4p's `GWUpstream::dschans` does, and force-disconnect exactly
+/// one with [`Self::close`] (`pvxs_gw.cpp:111-123`). The server hands the
+/// same one to [`ChannelSource::notify_channel_open`] and
+/// [`ChannelSource::notify_channel_close`].
+#[derive(Clone)]
+pub struct ChannelControl(Arc<ChannelControlInner>);
+
+struct ChannelControlInner {
+    sid: u32,
+    close: mpsc::UnboundedSender<ChannelControl>,
+}
+
+impl ChannelControl {
+    /// Channel `sid` of a connection that takes its [`Self::close`]
+    /// requests from `close`.
+    pub fn new(sid: u32, close: mpsc::UnboundedSender<ChannelControl>) -> Self {
+        Self(Arc::new(ChannelControlInner { sid, close }))
+    }
+
+    /// The channel's server id on its connection.
+    pub fn sid(&self) -> u32 {
+        self.0.sid
+    }
+
+    /// Force-disconnects the channel with a server-initiated
+    /// `DESTROY_CHANNEL`, as pvxs `ServerChannelControl::close`
+    /// (`serverchan.cpp:130-157`); a no-op once the channel or its
+    /// connection has closed.
+    pub fn close(&self) {
+        let _ = self.0.close.send(self.clone());
+    }
+}
+
+impl PartialEq for ChannelControl {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ChannelControl {}
+
+impl std::hash::Hash for ChannelControl {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(Arc::as_ptr(&self.0), state);
+    }
+}
+
+impl std::fmt::Debug for ChannelControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelControl")
+            .field("sid", &self.0.sid)
+            .finish()
+    }
+}
+
 /// `serverget.cpp:486` — the text pvxs sends when an RPC EXEC lands on a
 /// channel whose source installed no `onRPC` handler.
 pub const RPC_NOT_IMPLEMENTED: &str = "RPC Not Implemented";
@@ -1718,10 +1775,11 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// traffic and never opens a monitor, which is exactly the
     /// lazy-resource pattern pvxs tests (`testget.cpp:204-234`). A source
     /// uses it to acquire per-channel leases or open lazily on first
-    /// attach. `ctx` is credential-scoped (no `pv_request`). Paired with
-    /// [`Self::notify_channel_close`]. Default impl ignores it.
-    fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext) {
-        let _ = (name, ctx);
+    /// attach. `ctx` is credential-scoped (no `pv_request`). `channel` is
+    /// the channel itself, which [`Self::notify_channel_close`] is handed
+    /// again. Default impl ignores it.
+    fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl) {
+        let _ = (name, ctx, channel);
     }
 
     /// A peer channel to `name` has closed — the client sent
@@ -1736,10 +1794,11 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// carried GET/PUT/RPC traffic and never had a monitor. A source uses
     /// it to release per-channel leases, upstream identities, diagnostics,
     /// or credential-scoped caches. `ctx` is credential-scoped (no
-    /// `pv_request`) like [`Self::notify_monitor_start`]. Default impl
-    /// ignores it.
-    fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext) {
-        let _ = (name, ctx);
+    /// `pv_request`) like [`Self::notify_monitor_start`]; `channel` is the
+    /// one [`Self::notify_channel_open`] was handed. Default impl ignores
+    /// it.
+    fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl) {
+        let _ = (name, ctx, channel);
     }
 
     /// Register the server's [`ChannelInvalidator`] with this source. The
@@ -2973,8 +3032,8 @@ pub trait ChannelSourceObj: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<RpcReply, OpError>> + Send + 'a>>;
     fn notify_watermark(&self, name: &[u8], ctx: &ChannelContext, ev: WatermarkEvent);
     fn notify_monitor_start(&self, name: &[u8], ctx: &ChannelContext, start: bool);
-    fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext);
-    fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext);
+    fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl);
+    fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl);
     fn set_channel_invalidator(&self, invalidator: ChannelInvalidator);
     fn monitor_watermarks<'a>(
         &'a self,
@@ -3292,14 +3351,14 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
             <Self as ChannelSource>::notify_monitor_start(self, name, ctx, start)
         });
     }
-    fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext) {
+    fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl) {
         contain_callback_panic("notify_channel_open", name, || {
-            <Self as ChannelSource>::notify_channel_open(self, name, ctx)
+            <Self as ChannelSource>::notify_channel_open(self, name, ctx, channel)
         });
     }
-    fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext) {
+    fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl) {
         contain_callback_panic("notify_channel_close", name, || {
-            <Self as ChannelSource>::notify_channel_close(self, name, ctx)
+            <Self as ChannelSource>::notify_channel_close(self, name, ctx, channel)
         });
     }
     fn set_channel_invalidator(&self, invalidator: ChannelInvalidator) {
@@ -3366,11 +3425,11 @@ mod tests {
                 self.seen.lock().expect("seen").push("notify_monitor_start");
                 panic!("notify_monitor_start");
             }
-            fn notify_channel_open(&self, _n: &[u8], _c: &ChannelContext) {
+            fn notify_channel_open(&self, _n: &[u8], _c: &ChannelContext, _ch: &ChannelControl) {
                 self.seen.lock().expect("seen").push("notify_channel_open");
                 panic!("notify_channel_open");
             }
-            fn notify_channel_close(&self, _n: &[u8], _c: &ChannelContext) {
+            fn notify_channel_close(&self, _n: &[u8], _c: &ChannelContext, _ch: &ChannelControl) {
                 self.seen.lock().expect("seen").push("notify_channel_close");
                 panic!("notify_channel_close");
             }
@@ -3391,8 +3450,9 @@ mod tests {
             log: Default::default(),
         };
 
+        let channel = ChannelControl::new(1, mpsc::unbounded_channel().0);
         // Each call must return; reaching the line after it IS the assertion.
-        dyn_src.notify_channel_open(b"dut", &ctx);
+        dyn_src.notify_channel_open(b"dut", &ctx, &channel);
         dyn_src.notify_monitor_start(b"dut", &ctx, true);
         dyn_src.notify_watermark(
             b"dut",
@@ -3403,7 +3463,7 @@ mod tests {
                 kind: WatermarkKind::Pause,
             },
         );
-        dyn_src.notify_channel_close(b"dut", &ctx);
+        dyn_src.notify_channel_close(b"dut", &ctx, &channel);
 
         assert_eq!(
             *src.seen.lock().expect("seen"),

@@ -1261,7 +1261,12 @@ impl ChannelSource for PvDatabaseSource {
     /// with the channel exactly as `dbChannelDelete` frees the filter pvt
     /// (`dbChannel.c:714-725`). The wire layer fires this once per opened
     /// channel, for explicit DESTROY_CHANNEL and connection teardown alike.
-    fn notify_channel_close(&self, name: &[u8], ctx: &crate::server_native::ChannelContext) {
+    fn notify_channel_close(
+        &self,
+        name: &[u8],
+        ctx: &crate::server_native::ChannelContext,
+        _channel: &crate::server_native::ChannelControl,
+    ) {
         let mut cache = self.channels.lock();
         if let Some(by_name) = cache.get_mut(&ctx.peer) {
             by_name.remove(name);
@@ -4828,7 +4833,9 @@ ASG(LOCKED) {
             "a second peer's channel owns its own filter state"
         );
 
-        source.notify_channel_close(name.as_bytes(), &ctx_a);
+        let channel =
+            crate::server_native::ChannelControl::new(1, tokio::sync::mpsc::unbounded_channel().0);
+        source.notify_channel_close(name.as_bytes(), &ctx_a, &channel);
         assert!(
             source.channels.lock().get(&ctx_a.peer).is_none(),
             "closing the channel drops the peer's map entirely once empty"

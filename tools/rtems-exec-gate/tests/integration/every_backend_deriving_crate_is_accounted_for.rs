@@ -191,6 +191,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ("epics-bridge-rs", "tests/integration/pva_gateway.rs"),
     (
         "epics-bridge-rs",
+        "tests/integration/pva_gateway_hold_downstream.rs",
+    ),
+    (
+        "epics-bridge-rs",
         "tests/integration/pva_link_empty_name_processes_invalid.rs",
     ),
     (

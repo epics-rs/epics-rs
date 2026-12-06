@@ -23,16 +23,15 @@
 //! entry. See `UpstreamEntry::is_retained` for the full rationale and
 //! the (Low) cost of the narrowing.
 
-// RTEMS-EXEC-MODEL-ALLOW(9): checked to pass on the exec backend under
+// RTEMS-EXEC-MODEL-ALLOW(8): checked to pass on the exec backend under
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
 // --features pva-gateway` (the gateway's spawns/timers ride the runtime::task
 // seam; 672 run, 672 passed on this tree). The default exec-backend gate omits
 // `pva-gateway`, so re-run that combo when touching this module.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -40,12 +39,11 @@ use parking_lot::RwLock;
 use tokio::sync::{Mutex, Notify, broadcast};
 
 use epics_base_rs::runtime::task::{Period, Reactor};
-use epics_base_rs::types::RecordName;
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::client_native::context::ConnectHandle;
 use epics_pva_rs::pvdata::{FieldDesc, PvField};
 use epics_pva_rs::server_native::MonitorUpdate;
-use epics_pva_rs::server_native::source::{ChannelInvalidator, SourceRead};
+use epics_pva_rs::server_native::source::{ChannelControl, SourceRead};
 
 use super::error::{GwError, GwResult};
 
@@ -716,9 +714,14 @@ struct ChannelEntry {
 /// entry keeps it. The held [`ConnectHandle`] keeps the client's channel
 /// referenced, so the client's idle reaper cannot collect a channel the cache
 /// still counts; the channel searches and reconnects itself until the client
-/// closes, and the connect's callbacks move `link`.
+/// closes, and the connect's callbacks move `link` and close the
+/// [`Downstream`] channels open on it when it disconnects.
 struct UpstreamHold {
     link: Arc<HoldLink>,
+    /// Where `link` is registered under `upstream`, for a channel attaching
+    /// to read.
+    downstream: Arc<Downstream>,
+    upstream: String,
     /// Recency grace, lowered one cleaner tick at a time like
     /// [`UpstreamEntry::drop_poke`].
     poke: bool,
@@ -759,8 +762,8 @@ impl HoldLink {
     }
 
     /// `to` applied to the link unless the hold has ended, which no later
-    /// callback leaves.
-    fn update(&self, to: impl FnOnce(Link) -> Option<Link>) {
+    /// callback leaves; whether it changed.
+    fn update(&self, to: impl FnOnce(Link) -> Option<Link>) -> bool {
         let changed = {
             let mut link = self.link.lock();
             match to(*link) {
@@ -774,6 +777,7 @@ impl HoldLink {
         if changed {
             self.changed.notify_waiters();
         }
+        changed
     }
 
     /// The first link `done` accepts.
@@ -791,16 +795,131 @@ impl HoldLink {
     }
 }
 
+/// The downstream channels open on each upstream channel: p4p
+/// `GWUpstream::dschans` (`pvxs_gw.h:83`), which its upstream's disconnect
+/// closes and for which its sweep keeps the upstream (`pvxs_gw.cpp:111-123`,
+/// `:919`). Kept by upstream name and shared with each hold of that name, not
+/// in one hold: the server reports a channel's open and close synchronously,
+/// while holds sit behind the cache's async lock, and an operator drop may
+/// replace a hold under open channels. Each live hold's link is here too, so
+/// a channel attaching reads its upstream's connection as p4p reads
+/// `connector->connected()` (`pvxs_gw.cpp:818-823`).
+#[derive(Default)]
+struct Downstream(parking_lot::Mutex<DownstreamChannels>);
+
+#[derive(Default)]
+struct DownstreamChannels {
+    /// Each upstream's open downstream channels; an upstream is listed only
+    /// while one is open.
+    by_upstream: HashMap<String, HashSet<ChannelControl>>,
+    /// The upstream each open downstream channel attached to, so its close
+    /// detaches from that one whatever the pvlist maps its name to by then.
+    attached: HashMap<ChannelControl, String>,
+    /// The link of each upstream's live hold.
+    links: HashMap<String, Arc<HoldLink>>,
+}
+
+impl Downstream {
+    /// Attaches `channel` to `upstream`, and closes it unless `upstream`'s
+    /// hold is connected: a loss or drop before the attach closed nothing.
+    /// Read after the insert, the link misses no loss: one landing later
+    /// closes the channel through [`Self::close_on`].
+    fn attach(&self, upstream: &str, channel: &ChannelControl) {
+        let up = {
+            let c = &mut *self.0.lock();
+            c.by_upstream
+                .entry(upstream.to_owned())
+                .or_default()
+                .insert(channel.clone());
+            c.attached.insert(channel.clone(), upstream.to_owned());
+            c.links
+                .get(upstream)
+                .is_some_and(|link| matches!(link.get(), Link::Up))
+        };
+        if !up {
+            channel.close();
+        }
+    }
+
+    fn register(&self, upstream: &str, link: &Arc<HoldLink>) {
+        self.0
+            .lock()
+            .links
+            .insert(upstream.to_owned(), Arc::clone(link));
+    }
+
+    /// Unregisters `link` unless a newer hold of `upstream` replaced it.
+    fn unregister(&self, upstream: &str, link: &Arc<HoldLink>) {
+        let c = &mut *self.0.lock();
+        if c.links.get(upstream).is_some_and(|l| Arc::ptr_eq(l, link)) {
+            c.links.remove(upstream);
+        }
+    }
+
+    /// `link` went from connected to disconnected: close what is open on
+    /// `upstream`.
+    fn lose(&self, upstream: &str, link: &HoldLink) {
+        if link.update(|link| matches!(link, Link::Up).then(|| Link::Down(Instant::now()))) {
+            self.close_on(upstream);
+        }
+    }
+
+    fn detach(&self, channel: &ChannelControl) {
+        let c = &mut *self.0.lock();
+        let Some(upstream) = c.attached.remove(channel) else {
+            return;
+        };
+        if let Some(open) = c.by_upstream.get_mut(&upstream) {
+            open.remove(channel);
+            if open.is_empty() {
+                c.by_upstream.remove(&upstream);
+            }
+        }
+    }
+
+    fn in_use(&self, upstream: &str) -> bool {
+        self.0.lock().by_upstream.contains_key(upstream)
+    }
+
+    /// Closes the downstream channels open on `upstream`.
+    fn close_on(&self, upstream: &str) {
+        let open: Vec<ChannelControl> = match self.0.lock().by_upstream.get(upstream) {
+            Some(open) => open.iter().cloned().collect(),
+            None => return,
+        };
+        for channel in open {
+            channel.close();
+        }
+    }
+}
+
 impl UpstreamHold {
-    async fn open(client: &PvaClient, pv_name: &str) -> Self {
+    fn new(
+        link: Arc<HoldLink>,
+        connect: Option<ConnectHandle>,
+        upstream: &str,
+        downstream: &Arc<Downstream>,
+    ) -> Self {
+        downstream.register(upstream, &link);
+        Self {
+            link,
+            downstream: Arc::clone(downstream),
+            upstream: upstream.to_owned(),
+            poke: true,
+            connect,
+        }
+    }
+
+    async fn open(client: &PvaClient, pv_name: &str, downstream: &Arc<Downstream>) -> Self {
         let link = HoldLink::new(Link::Opening(Instant::now()));
         let (up, down) = (link.clone(), link.clone());
+        let (lost, upstream) = (Arc::clone(downstream), pv_name.to_owned());
         let connect = client
             .connect(pv_name)
-            .on_connect(move || up.update(|_| Some(Link::Up)))
-            .on_disconnect(move || {
-                down.update(|link| matches!(link, Link::Up).then(|| Link::Down(Instant::now())))
+            .on_connect(move || {
+                up.update(|_| Some(Link::Up));
             })
+            .on_disconnect(move || lost.lose(&upstream, &down))
             .exec()
             .await
             .inspect_err(|e| {
@@ -811,11 +930,7 @@ impl UpstreamHold {
                 )
             })
             .ok();
-        Self {
-            link,
-            poke: true,
-            connect,
-        }
+        Self::new(link, connect, pv_name, downstream)
     }
 
     fn is_connected(&self) -> bool {
@@ -845,6 +960,7 @@ impl UpstreamHold {
 impl Drop for UpstreamHold {
     fn drop(&mut self) {
         self.link.update(|_| Some(Link::Ended));
+        self.downstream.unregister(&self.upstream, &self.link);
     }
 }
 
@@ -1003,19 +1119,11 @@ pub struct ChannelCache {
     /// `cleanerDust`, same path). Distinguishes "cache shrank because
     /// idle entries aged out" from "downstream dropped its interest".
     cleaner_removed: AtomicU64,
-    /// Server-wide channel invalidator, wired once by the bound
-    /// `GatewayChannelSource` from the native server (see
-    /// `ChannelSource::set_channel_invalidator`). An operator
-    /// `<prefix>:drop` / `:flush` removes cache entries through [`Self::flush`]
-    /// / [`Self::drop_entry`] — the single removal owner — which then
-    /// publishes the removed PV names here (one batch per command) so every
-    /// connection task force-disconnects the matching downstream channel. This
-    /// is the downstream effect of pva2pva dropping a `ChannelCacheEntry`
-    /// (`channel->destroy()` → `channelStateChange(DESTROYED)` fanout,
-    /// chancache.cpp:34-99). Delivery is lossless by construction, so even a
-    /// full-cache `:flush` cannot drop a name. Unset
-    /// until wired (standalone caches in tests, or before the server attaches).
-    invalidator: OnceLock<ChannelInvalidator>,
+    /// The downstream channels open on each upstream, closed when its hold
+    /// disconnects or an operator `<prefix>:drop` / `:flush` removes its
+    /// entry through [`Self::drop_entry`] / [`Self::flush`], the single
+    /// removal owner.
+    downstream: Arc<Downstream>,
 }
 
 /// One cached channel's status row for the control report.
@@ -1076,7 +1184,7 @@ impl ChannelCache {
             max_entries,
             cleaner_runs: AtomicU64::new(0),
             cleaner_removed: AtomicU64::new(0),
-            invalidator: OnceLock::new(),
+            downstream: Arc::default(),
         });
         let weak = Arc::downgrade(&cache);
         let task = cache.reactor.spawn(async move {
@@ -1278,14 +1386,16 @@ impl ChannelCache {
     /// `Arc<UpstreamEntry>`, so `is_retained` is the test, not a strong
     /// count). Then the monitor-less channel whose held upstream has gone
     /// longest without ever connecting yields, so names nobody serves cannot
-    /// lock out one that is served.
+    /// lock out one that is served. A hold a downstream channel is open on
+    /// never yields.
     fn make_room(&self, map: &mut HashMap<String, ChannelEntry>) -> bool {
         if map.len() < self.max_entries {
             return true;
         }
-        map.retain(|_, ch| {
+        map.retain(|name, ch| {
             ch.monitors.retain(|_, e| e.is_retained());
-            if ch.upstream.as_ref().is_some_and(|hold| !hold.poke) {
+            if ch.upstream.as_ref().is_some_and(|hold| !hold.poke) && !self.downstream.in_use(name)
+            {
                 ch.upstream = None;
             }
             !ch.monitors.is_empty() || ch.upstream.is_some()
@@ -1295,7 +1405,7 @@ impl ChannelCache {
         }
         let never_connected = map
             .iter()
-            .filter(|(_, ch)| ch.monitors.is_empty())
+            .filter(|(name, ch)| ch.monitors.is_empty() && !self.downstream.in_use(name))
             .filter_map(|(name, ch)| Some((ch.upstream.as_ref()?.opening_since()?, name)))
             .min()
             .map(|(_, name)| name.clone());
@@ -1325,7 +1435,9 @@ impl ChannelCache {
             .or_insert_with(ChannelEntry::new);
         let hold = match &mut channel.upstream {
             Some(hold) if hold.is_driven() => hold,
-            ended => ended.insert(UpstreamHold::open(&self.client, pv_name).await),
+            ended => {
+                ended.insert(UpstreamHold::open(&self.client, pv_name, &self.downstream).await)
+            }
         };
         hold.poke = true;
         Ok(hold.link.clone())
@@ -1656,12 +1768,12 @@ impl ChannelCache {
     }
 
     /// Remove every entry that hasn't been touched since the previous
-    /// cleanup tick AND has zero downstream subscribers. Mirrors p2pApp
-    /// `cacheClean::expire`.
+    /// cleanup tick AND has zero downstream subscribers and no downstream
+    /// channel open on its upstream. Mirrors p2pApp `cacheClean::expire`.
     async fn cleanup_tick(&self) {
         let mut map = self.entries.lock().await;
         let before = map.len();
-        map.retain(|_, channel| {
+        map.retain(|name, channel| {
             // Evict idle monitor variants within the channel, then drop the
             // channel itself once it holds no variant. cacheSize / the
             // cleaner counter are channel-level, so an evicted variant of a
@@ -1683,8 +1795,11 @@ impl ChannelCache {
             // poked hold consumes its grace, an idle one is dropped and
             // releases the upstream channel. A channel with live monitors is
             // retained regardless; a connection-only channel survives
-            // exactly one idle tick.
+            // exactly one idle tick, unless a downstream channel is open on
+            // it, as p4p's sweep skips an upstream a downstream channel
+            // holds (pvxs_gw.cpp:919).
             let upstream_retained = match channel.upstream.as_mut() {
+                Some(_) if self.downstream.in_use(name) => true,
                 Some(hold) if hold.poke => {
                     hold.poke = false;
                     true
@@ -1777,34 +1892,18 @@ impl ChannelCache {
         }
     }
 
-    /// Wire the server-wide channel invalidator (see the
-    /// `invalidator` field). Called by the bound
-    /// `GatewayChannelSource` when the native server hands it the handle.
-    /// Idempotent — a second set is ignored (`OnceLock`), so
-    /// re-registration of the shared cache on `<prefix>:reload` is
-    /// harmless.
-    pub fn set_invalidator(&self, invalidator: ChannelInvalidator) {
-        let _ = self.invalidator.set(invalidator);
+    /// Downstream `channel` opened on `upstream`'s channel: until it
+    /// closes, the upstream's hold is kept and the upstream's loss or
+    /// removal closes it, as p4p's `GWChan` joins its upstream's `dschans`
+    /// (`pvxs_gw.cpp:139-152`). Closed at once when that hold is not
+    /// connected.
+    pub(crate) fn attach_downstream(&self, upstream: &str, channel: &ChannelControl) {
+        self.downstream.attach(upstream, channel);
     }
 
-    /// Publish the PV names removed by an operator-driven [`Self::flush`] /
-    /// [`Self::drop_entry`] onto the server-wide invalidator as ONE batch, so
-    /// every per-connection task force-disconnects the matching downstream
-    /// channels (the downstream effect of dropping the cache entry, pva2pva
-    /// `channel->destroy()` fanout). One command = one batch regardless of how
-    /// many entries it removed, and the per-connection queues are unbounded,
-    /// so no name is ever dropped even on a full-cache `:flush`.
-    /// No-op when the cache is not wired to a server
-    /// (standalone caches in tests) or when the batch is empty. Only
-    /// operator-driven removal publishes: the idle cleanup tick evicts entries
-    /// that have no downstream interest, so disconnecting on eviction would
-    /// needlessly kill idle-but-open channels and defeat the cache.
-    fn publish_invalidation(&self, names: impl IntoIterator<Item = String>) {
-        let Some(inv) = self.invalidator.get() else {
-            return;
-        };
-        let batch: Arc<[RecordName]> = names.into_iter().map(RecordName::from).collect();
-        inv.publish(batch);
+    /// Downstream `channel` closed.
+    pub(crate) fn detach_downstream(&self, channel: &ChannelControl) {
+        self.downstream.detach(channel);
     }
 
     /// B6: operator-driven cache flush. Drops every cached channel (and
@@ -1818,26 +1917,24 @@ impl ChannelCache {
     /// fresh upstream monitor). This mirrors `pva2pva`'s manual
     /// channel-cache drop.
     ///
-    /// As the single removal owner, flush also publishes each
-    /// dropped PV name on the channel-invalidation stream so every
-    /// downstream channel bound to a dropped entry is force-disconnected,
-    /// not merely starved of events. pva2pva drops the `ChannelCacheEntry`
-    /// and `channel->destroy()` fans `DESTROYED` to every `GWChannel`
-    /// (chancache.cpp:76-99); previously a Rust downstream channel stayed
-    /// open and silently bound to a re-created entry on the next event.
+    /// As the single removal owner, flush also closes every downstream
+    /// channel open on a dropped entry, not merely starving it of events.
+    /// pva2pva drops the `ChannelCacheEntry` and `channel->destroy()` fans
+    /// `DESTROYED` to every `GWChannel` (chancache.cpp:76-99), so no
+    /// downstream channel outlives its entry to bind to the one the next
+    /// search creates.
     pub async fn flush(&self) -> usize {
-        let (removed, names) = {
-            let mut map = self.entries.lock().await;
-            let removed = map.len();
-            // The cache is keyed by channel name, so the keys are already
-            // one invalidation per downstream channel.
-            let names: Vec<String> = map.keys().cloned().collect();
-            map.clear();
-            (removed, names)
-        };
-        // Publish after releasing the entries lock.
-        self.publish_invalidation(names);
-        removed
+        let names: Vec<String> = self
+            .entries
+            .lock()
+            .await
+            .drain()
+            .map(|(name, _)| name)
+            .collect();
+        for name in &names {
+            self.downstream.close_on(name);
+        }
+        names.len()
     }
 
     /// B6: drop the cached channel for an exact PV name, taking all its
@@ -1845,13 +1942,12 @@ impl ChannelCache {
     /// the channel, so every variant under it goes). Returns `true` if the
     /// channel was present and removed.
     ///
-    /// On a removal, also publishes the name on the
-    /// channel-invalidation stream so the matching downstream channel is
-    /// force-disconnected (same rationale as [`Self::flush`]).
+    /// On a removal, also closes the downstream channels open on it (same
+    /// rationale as [`Self::flush`]).
     pub async fn drop_entry(&self, pv_name: &str) -> bool {
         let removed = self.entries.lock().await.remove(pv_name).is_some();
         if removed {
-            self.publish_invalidation(std::iter::once(pv_name.to_string()));
+            self.downstream.close_on(pv_name);
         }
         removed
     }
@@ -1898,15 +1994,19 @@ impl ChannelCache {
     /// without a live upstream IOC.
     #[cfg(test)]
     pub(crate) async fn insert_test_connection(&self, pv_name: &str) {
-        let hold = UpstreamHold {
-            link: HoldLink::new(Link::Up),
-            poke: true,
-            connect: None,
-        };
+        let hold = UpstreamHold::new(HoldLink::new(Link::Up), None, pv_name, &self.downstream);
         let mut map = self.entries.lock().await;
         map.entry(pv_name.to_string())
             .or_insert_with(ChannelEntry::new)
             .upstream = Some(hold);
+    }
+
+    /// Test-only: `pv_name`'s held upstream disconnects.
+    #[cfg(all(test, tokio_backend))]
+    pub(crate) async fn lose_test_connection(&self, pv_name: &str) {
+        let map = self.entries.lock().await;
+        let hold = map[pv_name].upstream.as_ref().expect("a held upstream");
+        self.downstream.lose(pv_name, &hold.link);
     }
 
     /// Test-only: run one cleanup sweep (the periodic cleaner's body) so a
@@ -2936,69 +3036,65 @@ mod tests {
         );
     }
 
-    /// As the single removal owner, `drop_entry` publishes the
-    /// removed PV name on the wired channel invalidator so the
-    /// native server force-disconnects the downstream channel (the
-    /// downstream effect of dropping the cache entry). A drop publishes one
-    /// batch carrying the removed name; a drop that removes nothing publishes
-    /// nothing.
+    /// As the single removal owner, `drop_entry` closes the downstream
+    /// channels open on the removed upstream and no other; a drop that
+    /// removes nothing closes nothing.
     #[tokio::test]
-    async fn drop_entry_publishes_removed_name_on_invalidator() {
+    async fn drop_entry_closes_the_channels_open_on_the_removed_upstream() {
         let client = Arc::new(PvaClient::builder().build());
         let cache = ChannelCache::new(
             crate::test_reactor(),
             client,
             Period::new(Duration::from_secs(60)).unwrap(),
         );
-        let inv = ChannelInvalidator::new();
-        let mut rx = inv.subscribe();
-        cache.set_invalidator(inv.clone());
-        cache.insert_test_entry("WM:PV").await;
+        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        let (a, b, other) = (
+            ChannelControl::new(1, tx.clone()),
+            ChannelControl::new(2, tx.clone()),
+            ChannelControl::new(3, tx),
+        );
+        cache.insert_test_connection("WM:PV").await;
+        cache.insert_test_connection("WM:OTHER").await;
+        cache.attach_downstream("WM:PV", &a);
+        cache.attach_downstream("WM:PV", &b);
+        cache.attach_downstream("WM:OTHER", &other);
 
         assert!(cache.drop_entry("WM:PV").await, "entry was present");
-        assert_eq!(
-            rx.try_recv().expect("name published on drop").to_vec(),
-            vec!["WM:PV".to_string()]
-        );
+        let mut got = vec![closed.try_recv().unwrap(), closed.try_recv().unwrap()];
+        got.sort_by_key(ChannelControl::sid);
+        assert_eq!(got, [a.clone(), b.clone()]);
+        assert!(closed.try_recv().is_err(), "closed a channel of WM:OTHER");
 
-        // A drop that matches no entry removes nothing and publishes nothing.
+        cache.detach_downstream(&a);
+        cache.detach_downstream(&b);
         assert!(!cache.drop_entry("WM:PV").await, "already gone");
-        assert!(
-            rx.try_recv().is_err(),
-            "a no-op drop must not publish an invalidation"
-        );
+        assert!(closed.try_recv().is_err(), "a no-op drop closed a channel");
     }
 
-    /// `flush` publishes every distinct removed name so all downstream
-    /// channels bound to dropped entries are force-disconnected, not merely
-    /// starved of events — and it does so as ONE batch, not one message per
-    /// name. The per-name fan-out (the pre-fix shape) could overflow a bounded
-    /// broadcast on a large `:flush`; a single batch over an unbounded
-    /// per-connection queue cannot.
+    /// `flush` closes every downstream channel open on a removed upstream.
     #[tokio::test]
-    async fn flush_publishes_all_removed_names_in_one_batch() {
+    async fn flush_closes_every_channel_open_on_a_removed_upstream() {
         let client = Arc::new(PvaClient::builder().build());
         let cache = ChannelCache::new(
             crate::test_reactor(),
             client,
             Period::new(Duration::from_secs(60)).unwrap(),
         );
-        let inv = ChannelInvalidator::new();
-        let mut rx = inv.subscribe();
-        cache.set_invalidator(inv.clone());
-        cache.insert_test_entry("A:PV").await;
-        cache.insert_test_entry("B:PV").await;
+        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        let (a, b) = (
+            ChannelControl::new(1, tx.clone()),
+            ChannelControl::new(2, tx),
+        );
+        cache.insert_test_connection("A:PV").await;
+        cache.insert_test_connection("B:PV").await;
+        cache.attach_downstream("A:PV", &a);
+        cache.attach_downstream("B:PV", &b);
 
         assert_eq!(cache.flush().await, 2, "both channels removed");
-        // One flush = one batch carrying both names. HashMap iteration order
-        // is unspecified, so sort the batch before comparing.
-        let mut got = rx.try_recv().expect("flush published one batch").to_vec();
-        got.sort();
-        assert_eq!(got, vec!["A:PV".to_string(), "B:PV".to_string()]);
-        assert!(
-            rx.try_recv().is_err(),
-            "a flush publishes exactly one batch, not one message per name"
-        );
+        let mut got = vec![closed.try_recv().unwrap(), closed.try_recv().unwrap()];
+        got.sort_by_key(ChannelControl::sid);
+        assert_eq!(got, [a, b]);
+        assert!(closed.try_recv().is_err());
     }
 
     /// One PV asked for under several distinct pvRequests is ONE cached
@@ -3259,6 +3355,82 @@ mod tests {
         assert_eq!(cache.names().await, ["US:A", "US:B"]);
     }
 
+    fn channel(sid: u32) -> ChannelControl {
+        ChannelControl::new(sid, tokio::sync::mpsc::unbounded_channel().0)
+    }
+
+    /// A downstream channel's close detaches it from the upstream it opened
+    /// on; the upstream stays in use until its last channel closes.
+    #[test]
+    fn an_upstream_is_in_use_until_its_last_downstream_channel_closes() {
+        let downstream = Downstream::default();
+        let (a, b) = (channel(1), channel(1));
+        downstream.attach("US:A", &a);
+        downstream.attach("US:A", &b);
+        downstream.detach(&a);
+        assert!(downstream.in_use("US:A"));
+        downstream.detach(&b);
+        assert!(!downstream.in_use("US:A"));
+    }
+
+    /// The cleaner keeps a hold while a downstream channel is open on it,
+    /// and ages it out as usual once the channel closes.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn the_cleaner_keeps_a_hold_a_downstream_channel_is_open_on() {
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        cache.insert_test_connection("US:A").await;
+        let open = channel(1);
+        cache.attach_downstream("US:A", &open);
+        for _ in 0..3 {
+            cache.cleanup_tick_for_test().await;
+        }
+        assert_eq!(cache.names().await, ["US:A"]);
+        cache.detach_downstream(&open);
+        cache.cleanup_tick_for_test().await;
+        cache.cleanup_tick_for_test().await;
+        assert_eq!(cache.entry_count().await, 0);
+    }
+
+    /// A full cache's sweep of idle holds and its yield of the hold waiting
+    /// longest to connect both pass over a hold a downstream channel is
+    /// open on.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_hold_a_downstream_channel_is_open_on_keeps_its_slot_in_a_full_cache() {
+        for poke in [false, true] {
+            let cache = ChannelCache::with_max_entries(
+                crate::test_reactor(),
+                Arc::new(PvaClient::builder().build()),
+                Period::new(Duration::from_secs(60)).unwrap(),
+                2,
+            );
+            for name in ["US:A", "US:B"] {
+                let mut hold = UpstreamHold::new(
+                    HoldLink::new(Link::Opening(Instant::now())),
+                    None,
+                    name,
+                    &cache.downstream,
+                );
+                hold.poke = poke;
+                cache.entries.lock().await.insert(
+                    name.to_string(),
+                    ChannelEntry {
+                        upstream: Some(hold),
+                        ..ChannelEntry::new()
+                    },
+                );
+            }
+            cache.attach_downstream("US:A", &channel(1));
+            assert!(!cache.answer_search("US:C").await);
+            assert_eq!(cache.names().await, ["US:A", "US:C"], "poke {poke}");
+        }
+    }
+
     /// A connection-only admission (`has_pv`/`pvconnect` routed through the
     /// cache) is counted in `cacheSize`, survives exactly one idle cleanup
     /// tick of grace before ageing out, and is reachable by `drop`/`flush`
@@ -3320,22 +3492,5 @@ mod tests {
             "flush removes connection-only admissions"
         );
         assert_eq!(cache.entry_count().await, 0);
-    }
-
-    /// A cache with no invalidator wired (standalone, outside a server)
-    /// still flushes / drops correctly and publishes nothing — the
-    /// `OnceLock`-guarded publish path is a clean no-op rather than a panic.
-    #[tokio::test]
-    async fn unwired_cache_drop_and_flush_are_silent() {
-        let client = Arc::new(PvaClient::builder().build());
-        let cache = ChannelCache::new(
-            crate::test_reactor(),
-            client,
-            Period::new(Duration::from_secs(60)).unwrap(),
-        );
-        cache.insert_test_entry("WM:PV").await;
-        assert!(cache.drop_entry("WM:PV").await);
-        cache.insert_test_entry("WM:PV2").await;
-        assert_eq!(cache.flush().await, 1);
     }
 }

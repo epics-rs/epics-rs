@@ -306,21 +306,29 @@ impl<S: ChannelSource> ChannelSource for ReadOnly<S> {
     async fn channel_report_info(&self, name: &[u8], ctx: ChannelContext) -> Option<String> {
         self.inner.channel_report_info(name, ctx).await
     }
-    fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext) {
-        self.inner.notify_channel_open(name, ctx);
+    fn notify_channel_open(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        channel: &epics_pva_rs::server_native::ChannelControl,
+    ) {
+        self.inner.notify_channel_open(name, ctx, channel);
     }
-    fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext) {
-        self.inner.notify_channel_close(name, ctx);
+    fn notify_channel_close(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        channel: &epics_pva_rs::server_native::ChannelControl,
+    ) {
+        self.inner.notify_channel_close(name, ctx, channel);
     }
     // R17-33: the delegation contract of a transparent layer — EVERY
     // trait method whose behaviour an inner source can override must be
     // forwarded, or the trait default silently replaces the inner's
     // implementation. The server hands its ChannelInvalidator to the BOUND
     // source (`runtime.rs`), which in a real gateway is this wrapper stack;
-    // the trait default drops it, so the gateway's cache never got a handle
-    // and an operator `<prefix>:drop` / `:flush` could not send
-    // DESTROY_CHANNEL to the live downstream channels (pva2pva
-    // `p2pApp/server.cpp:130-135`). Same class: `revalidate_read` (the
+    // the trait default drops it, so an inner source that invalidates
+    // channels out of band never got a handle. Same class: `revalidate_read` (the
     // per-event ACL re-check on policy reload), `check_monitor_request`
     // (the INIT-time `record._options` validation a source may reject the
     // circuit on), and `subscribe_checked_opts` (the negotiated
@@ -922,11 +930,21 @@ impl<S: ChannelSource> ChannelSource for Acl<S> {
     async fn channel_report_info(&self, name: &[u8], ctx: ChannelContext) -> Option<String> {
         self.inner.channel_report_info(name, ctx).await
     }
-    fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext) {
-        self.inner.notify_channel_open(name, ctx);
+    fn notify_channel_open(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        channel: &epics_pva_rs::server_native::ChannelControl,
+    ) {
+        self.inner.notify_channel_open(name, ctx, channel);
     }
-    fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext) {
-        self.inner.notify_channel_close(name, ctx);
+    fn notify_channel_close(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        channel: &epics_pva_rs::server_native::ChannelControl,
+    ) {
+        self.inner.notify_channel_close(name, ctx, channel);
     }
     // R17-33 (see `ReadOnly`): forward every method whose inner override
     // the trait default would mask — applying this layer's deny-list where
@@ -1756,11 +1774,21 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
     async fn channel_report_info(&self, name: &[u8], ctx: ChannelContext) -> Option<String> {
         self.inner.channel_report_info(name, ctx).await
     }
-    fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext) {
-        self.inner.notify_channel_open(name, ctx);
+    fn notify_channel_open(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        channel: &epics_pva_rs::server_native::ChannelControl,
+    ) {
+        self.inner.notify_channel_open(name, ctx, channel);
     }
-    fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext) {
-        self.inner.notify_channel_close(name, ctx);
+    fn notify_channel_close(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        channel: &epics_pva_rs::server_native::ChannelControl,
+    ) {
+        self.inner.notify_channel_close(name, ctx, channel);
     }
     // R17-33 (see `ReadOnly`): forward every method whose inner override
     // the trait default would mask; the subscribe path keeps recording its
@@ -2607,10 +2635,20 @@ mod tests {
         fn beacon_change(&self) -> u64 {
             7
         }
-        fn notify_channel_open(&self, _name: &[u8], _ctx: &ChannelContext) {
+        fn notify_channel_open(
+            &self,
+            _name: &[u8],
+            _ctx: &ChannelContext,
+            _channel: &epics_pva_rs::server_native::ChannelControl,
+        ) {
             self.opened.store(true, Ordering::SeqCst);
         }
-        fn notify_channel_close(&self, _name: &[u8], _ctx: &ChannelContext) {
+        fn notify_channel_close(
+            &self,
+            _name: &[u8],
+            _ctx: &ChannelContext,
+            _channel: &epics_pva_rs::server_native::ChannelControl,
+        ) {
             self.closed.store(true, Ordering::SeqCst);
         }
     }
@@ -2650,8 +2688,12 @@ mod tests {
             7,
             "beacon_change must forward through every wrapper, not collapse to 0"
         );
-        stack.notify_channel_open(b"X", &test_ctx());
-        stack.notify_channel_close(b"X", &test_ctx());
+        let channel = epics_pva_rs::server_native::ChannelControl::new(
+            1,
+            tokio::sync::mpsc::unbounded_channel().0,
+        );
+        stack.notify_channel_open(b"X", &test_ctx(), &channel);
+        stack.notify_channel_close(b"X", &test_ctx(), &channel);
         assert!(
             opened.load(Ordering::SeqCst),
             "notify_channel_open must reach the inner through every wrapper"
@@ -2799,23 +2841,18 @@ mod tests {
 
     /// R17-33 regression: the REAL downstream stack is
     /// `Audit(ReadOnly(Acl(GatewayChannelSource)))`, and the server hands
-    /// its `ChannelInvalidator` to that stack — not to the bare gateway
-    /// source. Every layer must forward `set_channel_invalidator`, or the
-    /// handle stops at the outermost wrapper (trait default = drop it) and
-    /// the gateway's caches publish nothing: an operator `<prefix>:drop` /
-    /// `:flush` then ends the upstream entry while the live downstream
-    /// channels stay bound, never receiving the server-initiated
+    /// each channel's open to that stack — not to the bare gateway source.
+    /// Every layer must forward `notify_channel_open`, or the channel stops
+    /// at the outermost wrapper (trait default = drop it) and an operator
+    /// `<prefix>:drop` / `:flush` ends the upstream entry while the live
+    /// downstream channels stay bound, never receiving the server-initiated
     /// DESTROY_CHANNEL pva2pva sends (`p2pApp/server.cpp:130-135`).
-    ///
-    /// Pre-fix this fails at the first `try_recv` (no invalidator ever
-    /// reached the cache); the existing coverage passed only because it
-    /// wired the UNLAYERED source.
     #[tokio::test]
-    async fn r17_33_layered_stack_forwards_set_channel_invalidator() {
+    async fn r17_33_layered_stack_routes_a_drop_to_the_open_channel() {
         use crate::pva_gateway::{ChannelCache, GatewayChannelSource};
         use epics_base_rs::runtime::task::Period;
         use epics_pva_rs::client::PvaClient;
-        use epics_pva_rs::server_native::source::ChannelInvalidator;
+        use epics_pva_rs::server_native::ChannelControl;
         use std::time::Duration;
 
         // Both production chain shapes: read_only adds the ReadOnly layer,
@@ -2835,10 +2872,10 @@ mod tests {
                 Arc::new(NoopAudit) as Arc<dyn AuditSink>,
             );
 
-            let inv = ChannelInvalidator::new();
-            let mut rx = inv.subscribe();
+            let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+            let channel = ChannelControl::new(1, tx);
             // The server calls this on the BOUND source — the layered stack.
-            layered.set_channel_invalidator(inv.clone());
+            layered.notify_channel_open(b"GW:LAYERED:PV", &test_ctx(), &channel);
 
             cache.insert_test_entry("GW:LAYERED:PV").await;
             assert!(
@@ -2846,12 +2883,10 @@ mod tests {
                 "the entry must be dropped (read_only={read_only})"
             );
             assert_eq!(
-                rx.try_recv()
-                    .expect("the layered stack must forward the invalidator to the gateway cache")
-                    .to_vec(),
-                vec!["GW:LAYERED:PV".to_string()],
-                "an operator drop through a LAYERED gateway must publish the \
-                 invalidation (read_only={read_only})"
+                closed.try_recv().ok(),
+                Some(channel),
+                "an operator drop through a LAYERED gateway must close the \
+                 open channel (read_only={read_only})"
             );
         }
     }

@@ -2007,7 +2007,12 @@ impl super::source::ChannelSource for SharedSource {
     /// `SharedPV::attach` (`sharedpv.cpp:299-313`), kept separate from
     /// monitor subscription. A GET/PUT/RPC/GET_FIELD-only channel opens
     /// the producer here, not only a monitoring one.
-    fn notify_channel_open(&self, name: &[u8], _ctx: &super::source::ChannelContext) {
+    fn notify_channel_open(
+        &self,
+        name: &[u8],
+        _ctx: &super::source::ChannelContext,
+        _channel: &super::source::ChannelControl,
+    ) {
         let pv = self.pvs.lock().get(name).cloned();
         if let Some(p) = pv {
             p.attach_channel();
@@ -2018,7 +2023,12 @@ impl super::source::ChannelSource for SharedSource {
     /// `SharedPV` so it can fire `on_last_disconnect` on the last channel
     /// leaving (pvxs `sharedpv.cpp:278-296`). Mirror of
     /// [`super::source::ChannelSource::notify_channel_open`].
-    fn notify_channel_close(&self, name: &[u8], _ctx: &super::source::ChannelContext) {
+    fn notify_channel_close(
+        &self,
+        name: &[u8],
+        _ctx: &super::source::ChannelContext,
+        _channel: &super::source::ChannelControl,
+    ) {
         let pv = self.pvs.lock().get(name).cloned();
         if let Some(p) = pv {
             p.detach_channel();
@@ -2473,7 +2483,9 @@ mod tests {
 
         // Channel attach (the CREATE_CHANNEL owner's hook) drives lazy
         // open — no monitor subscription involved.
-        src.notify_channel_open(b"dut", &ctx);
+        let channel =
+            super::super::source::ChannelControl::new(1, tokio::sync::mpsc::unbounded_channel().0);
+        src.notify_channel_open(b"dut", &ctx, &channel);
         assert_eq!(opened.load(Ordering::SeqCst), 1);
         assert!(
             src.get_value(b"dut").await.is_some(),
@@ -2481,7 +2493,7 @@ mod tests {
         );
 
         // Channel close drives onLastDisconnect → PV closes again.
-        src.notify_channel_close(b"dut", &ctx);
+        src.notify_channel_close(b"dut", &ctx, &channel);
         assert!(
             src.get_value(b"dut").await.is_none(),
             "PV closed after last channel detaches"

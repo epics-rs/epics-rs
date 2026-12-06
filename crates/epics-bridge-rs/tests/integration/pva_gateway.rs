@@ -2326,12 +2326,13 @@ async fn r18_28_gateway_monitor_seed_declares_whole_structure() {
     );
 }
 
-/// The first put after the upstream restarts reaches it: the upstream PUT
-/// op the downstream op held went with the old circuit, and a put that
-/// found it spent before sending anything is made once more on a reopened
-/// op.
+/// An upstream restart closes a put session's downstream channel, as p4p
+/// closes every downstream channel of a lost upstream (pvxs_gw.cpp:111-123)
+/// and pvAccess destroys the one pva2pva tells DISCONNECTED
+/// (responseHandlers.cpp:879-905): the session's next put is not sent, and a
+/// reopened session's first put reaches the restarted upstream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_first_put_after_an_upstream_restart_succeeds() {
+async fn an_upstream_restart_closes_a_put_session_and_a_reopened_one_reaches_it() {
     const PV: &str = "GW:RESTART:PV";
     let (us, us_addr, _) = spawn_writable_upstream(PV, 1.0);
     let upstream_client = Arc::new(
@@ -2343,6 +2344,19 @@ async fn the_first_put_after_an_upstream_restart_succeeds() {
     let gw =
         PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
     let client = gw.client_config();
+    let (tx, mut edges) = tokio::sync::mpsc::unbounded_channel();
+    let (up, down) = (tx.clone(), tx);
+    let _watch = client
+        .connect(PV)
+        .on_connect(move || {
+            let _ = up.send(true);
+        })
+        .on_disconnect(move || {
+            let _ = down.send(false);
+        })
+        .exec()
+        .await
+        .expect("connect");
     let mut session = client.pvput_open(PV, None).await.expect("put op opens");
     let mut changed = epics_pva_rs::proto::BitSet::new();
     changed.set(nt_double_desc().bit_for_path("value").unwrap());
@@ -2350,7 +2364,20 @@ async fn the_first_put_after_an_upstream_restart_succeeds() {
         .put(&nt_double_value(2.0), &changed)
         .await
         .expect("put before the restart");
+    let mut edge = async |want: bool, what: &str| {
+        tokio::time::timeout(FACT_BUDGET, async {
+            while edges.recv().await != Some(want) {}
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    };
+    edge(true, "the downstream channel never connected").await;
     drop(us);
+    edge(
+        false,
+        "the upstream loss never closed the downstream channel",
+    )
+    .await;
 
     let pv = SharedPV::build_mailbox();
     pv.open(nt_double_desc(), nt_double_value(1.0)).unwrap();
@@ -2361,18 +2388,21 @@ async fn the_first_put_after_an_upstream_restart_succeeds() {
         ..PvaServerConfig::isolated()
     };
     let _us = PvaServer::start(Arc::new(source), config).expect("upstream restarts");
-    tokio::time::timeout(FACT_BUDGET, async {
-        while client.pvget(PV).await.ok().as_ref().and_then(scalar_double) != Some(1.0) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the gateway reaches the restarted upstream");
+    edge(true, "the downstream channel never reconnected").await;
 
+    let closed = session.put(&nt_double_value(4.0), &changed).await;
+    assert!(
+        matches!(
+            closed,
+            Err(epics_pva_rs::client_native::ops_v2::PutError::NotSent(_))
+        ),
+        "the closed session's put: {closed:?}"
+    );
+    let mut session = client.pvput_open(PV, None).await.expect("put op reopens");
     session
         .put(&nt_double_value(3.0), &changed)
         .await
-        .expect("the first put after the restart");
+        .expect("the first put of a reopened session");
     assert_eq!(pv.current().as_ref().and_then(scalar_double), Some(3.0));
 }
 

@@ -347,6 +347,7 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
         &self,
         name: &[u8],
         ctx: &epics_pva_rs::server_native::source::ChannelContext,
+        _channel: &epics_pva_rs::server_native::ChannelControl,
     ) {
         let mut cache = self.channel_cache.lock();
         if let Some(by_name) = cache.get_mut(&ctx.peer) {

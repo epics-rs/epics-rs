@@ -8,7 +8,7 @@
 //! through a per-entry tokio broadcast channel so multiple downstream
 //! clients share one upstream subscription.
 
-// RTEMS-EXEC-MODEL-ALLOW(21): checked to pass on the exec backend under
+// RTEMS-EXEC-MODEL-ALLOW(20): checked to pass on the exec backend under
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
 // --features pva-gateway` (the gateway's spawns/timers ride the runtime::task
 // seam; 672 run, 672 passed on this tree). The default exec-backend gate omits
@@ -37,8 +37,8 @@ use epics_pva_rs::error::PvaError;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, RpcReply};
 use epics_pva_rs::server::native_source::AcfCell;
 use epics_pva_rs::server_native::source::{
-    AccessChecked, ChannelContext, ChannelInvalidator, ChannelSource, MonitorStream, OpError,
-    PutSink, SourceRead,
+    AccessChecked, ChannelContext, ChannelControl, ChannelSource, MonitorStream, OpError, PutSink,
+    SourceRead,
 };
 
 use super::channel_cache::{ChannelCache, Delivery};
@@ -1115,13 +1115,17 @@ impl ChannelSource for GatewayChannelSource {
         &self.policy.gate
     }
 
-    fn set_channel_invalidator(&self, invalidator: ChannelInvalidator) {
-        // An operator `<prefix>:drop` / `:flush` then disconnects the live
-        // downstream channels (server-initiated DESTROY_CHANNEL) instead of
-        // merely ending their monitors — the downstream effect of pva2pva
-        // dropping a `ChannelCacheEntry` (`channel->destroy()` fanout,
-        // p2pApp/server.cpp:135). The cache keeps the first one it is given.
-        self.cache.set_invalidator(invalidator);
+    /// A channel the pvlist no longer serves to its peer, after a reload
+    /// since its admission, is closed instead of attached.
+    fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl) {
+        match self.upstream_of(name, Some(ctx.peer)) {
+            Some(upstream) => self.cache.attach_downstream(&upstream, channel),
+            None => channel.close(),
+        }
+    }
+
+    fn notify_channel_close(&self, _name: &[u8], _ctx: &ChannelContext, channel: &ChannelControl) {
+        self.cache.detach_downstream(channel);
     }
 
     fn list_pvs(&self) -> Vec<epics_base_rs::types::RecordName> {
@@ -1870,23 +1874,65 @@ mod tests {
             .await
     }
 
-    /// `set_channel_invalidator` wires the server-wide invalidator into the
-    /// cache, so an operator `<prefix>:drop` publishes the dropped name —
-    /// the downstream effect being a server-initiated DESTROY_CHANNEL of the
-    /// live channel, not just a silently-ended monitor.
+    /// One peer opens a name twice across a pvlist reload that remaps it: each
+    /// channel stays credited to the upstream it opened on, so closing the
+    /// first frees only the first upstream's hold, and a drop of the second
+    /// upstream closes only the second channel.
+    #[cfg(tokio_backend)]
     #[tokio::test]
-    async fn set_channel_invalidator_wires_the_cache() {
+    async fn a_channel_reopened_across_a_reload_is_credited_to_its_own_upstream() {
         let src = make_source();
-        let inv = ChannelInvalidator::new();
-        let mut rx = inv.subscribe();
-        src.set_channel_invalidator(inv.clone());
-
-        src.cache.insert_test_entry("SHARED:PV").await;
-        assert!(src.cache.drop_entry("SHARED:PV").await);
-        assert_eq!(
-            rx.try_recv().expect("drop published").to_vec(),
-            vec!["SHARED:PV".to_string()]
+        let ctx = make_ctx("", "", "anonymous");
+        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        let (first, second) = (
+            ChannelControl::new(1, tx.clone()),
+            ChannelControl::new(2, tx),
         );
+        src.cache.insert_test_connection("US:A").await;
+        src.cache.insert_test_connection("US:B").await;
+        src.set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:A\n"));
+        src.notify_channel_open(b"GW:N", &ctx, &first);
+        src.set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:B\n"));
+        src.notify_channel_open(b"GW:N", &ctx, &second);
+
+        src.notify_channel_close(b"GW:N", &ctx, &first);
+        src.cache.cleanup_tick_for_test().await;
+        src.cache.cleanup_tick_for_test().await;
+        assert_eq!(src.cache.names().await, ["US:B"]);
+        assert!(src.cache.drop_entry("US:B").await);
+        assert_eq!(closed.try_recv().ok(), Some(second));
+        assert!(closed.try_recv().is_err());
+    }
+
+    /// A channel opening on an upstream that is not connected by then is
+    /// closed, as p4p closes one whose `connector->connected()` is false
+    /// (`pvxs_gw.cpp:818-823`): the upstream was lost, or dropped, after
+    /// the channel's admission, or the pvlist stopped serving its name.
+    /// One on a connected upstream stays open.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_channel_opening_on_an_unconnected_upstream_is_closed() {
+        let src = make_source();
+        let ctx = make_ctx("", "", "anonymous");
+        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        src.cache.insert_test_connection("US:LOST").await;
+        src.cache.lose_test_connection("US:LOST").await;
+        src.cache.insert_test_connection("US:DROPPED").await;
+        assert!(src.cache.drop_entry("US:DROPPED").await);
+        src.cache.insert_test_connection("US:UP").await;
+        src.set_pvlist(pvlist(".* ALLOW\nUS:DENIED DENY\n"));
+        for (sid, name) in [
+            (1, "US:LOST"),
+            (2, "US:DROPPED"),
+            (3, "US:DENIED"),
+            (4, "US:UP"),
+        ] {
+            let channel = ChannelControl::new(sid, tx.clone());
+            src.notify_channel_open(name.as_bytes(), &ctx, &channel);
+            let close = closed.try_recv().ok().map(|c| c.sid());
+            let want = (name != "US:UP").then_some(sid);
+            assert_eq!(close, want, "{name}");
+        }
     }
 
     /// pva2pva exposes no `channelList`, so a gateway's `server`

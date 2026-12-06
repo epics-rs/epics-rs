@@ -22,7 +22,7 @@
 // (1 search-timeout test gated out on the exec backend below; §4.2 UDP search,
 // stage 3.)
 
-// RTEMS-EXEC-MODEL-ALLOW(2): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(3): checked - these run and pass in the exec-backend
 // suite.
 use epics_base_rs::runtime::task::Reactor;
 use std::net::SocketAddr;
@@ -144,11 +144,13 @@ pub struct Channel {
     /// `SearchReason::Reconnect` and waits for the next ring tick, as pvxs
     /// `Channel::disconnect` puts the channel back in the current bucket.
     searched_before: std::sync::atomic::AtomicBool,
-    /// The channel's place in the search ring while it searches, pvxs's
-    /// `searchBuckets` entry (`client.cpp:209-214`). It outlives the op that
-    /// started it, so an op that gives up leaves the search and its backoff to
-    /// the next op; only its hit, closing the channel or dropping it ends it.
-    search: parking_lot::Mutex<Option<tokio::sync::oneshot::Receiver<SearchHit>>>,
+    /// The channel's search, pvxs's `searchBuckets` entry
+    /// (`client.cpp:209-214`). It outlives the op that started it, so an op
+    /// that gives up leaves the search and its backoff to the next op; only
+    /// its answer, closing the channel or dropping it ends it.
+    search: parking_lot::Mutex<Option<ChannelSearch>>,
+    /// Pulsed when `search` is answered or ends.
+    search_changed: Notify,
     /// Warm-GET fast path: the ops of successfully completed GETs, one per
     /// INIT pvRequest, so a later GET on the same channel with the same
     /// request can skip INIT and reuse the server-side binding. Lazily
@@ -223,6 +225,59 @@ impl Drop for CachedGet {
 impl Drop for Channel {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// What a channel's search holds.
+enum ChannelSearch {
+    /// In the ring; dropping this ends the search and its watcher.
+    Pending(tokio_util::sync::DropGuard),
+    /// Answered, for whoever holds the transition lock to act on.
+    Found(SearchHit),
+}
+
+/// How one pass over a channel's candidates ended.
+enum Attempt {
+    Bound(Arc<ServerConn>, u32),
+    /// A searched channel every candidate refused: back to searching.
+    Refused,
+    /// Its failure class's holdoff is armed.
+    Failed(PvaError),
+}
+
+/// A channel's search, from the ring to its answer, and the answer acted on:
+/// the channel connects to the server that answered whether or not an op
+/// waits, as pvxs moves a channel to connecting on the reply
+/// (`client.cpp:926-936`). It holds the channel weakly, so an unanswered
+/// search keeps no unused channel alive.
+async fn watch_search(
+    me: std::sync::Weak<Channel>,
+    rx: tokio::sync::oneshot::Receiver<SearchHit>,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    let hit = tokio::select! {
+        biased;
+        () = stop.cancelled() => return,
+        hit = rx => hit.ok(),
+    };
+    let Some(ch) = me.upgrade() else {
+        return;
+    };
+    ch.searched_before.store(true, Ordering::Relaxed);
+    {
+        let mut slot = ch.search.lock();
+        // A close since took it.
+        let Some(ChannelSearch::Pending(guard)) = slot.take() else {
+            return;
+        };
+        guard.disarm();
+        *slot = hit.map(ChannelSearch::Found);
+    }
+    ch.search_changed.notify_waiters();
+    tokio::select! {
+        biased;
+        () = ch.until_closed() => {}
+        () = ch.act_on_found() => {}
     }
 }
 
@@ -781,6 +836,7 @@ impl Channel {
             last_close_registration: parking_lot::Mutex::new(None),
             searched_before: std::sync::atomic::AtomicBool::new(false),
             search: parking_lot::Mutex::new(None),
+            search_changed: Notify::new(),
             cached_get: parking_lot::Mutex::new(WarmGets::default()),
             stats: ChanStat::new(&pv_name),
             pv_name,
@@ -818,6 +874,7 @@ impl Channel {
             last_close_registration: parking_lot::Mutex::new(None),
             searched_before: std::sync::atomic::AtomicBool::new(false),
             search: parking_lot::Mutex::new(None),
+            search_changed: Notify::new(),
             cached_get: parking_lot::Mutex::new(WarmGets::default()),
             stats: ChanStat::new(&pv_name),
             pv_name,
@@ -913,7 +970,7 @@ impl Channel {
     /// Ensure the channel is in `Active` state, transitioning through
     /// Searching → Connecting as needed. Returns the live `(ServerConn, sid)`
     /// pair.
-    pub async fn ensure_active(&self) -> PvaResult<(Arc<ServerConn>, u32)> {
+    pub async fn ensure_active(self: &Arc<Self>) -> PvaResult<(Arc<ServerConn>, u32)> {
         // Quick happy-path check. also verify that the
         // current server's GUID still matches the GUID we expected
         // for its address. If beacons report a different GUID at the
@@ -990,7 +1047,7 @@ impl Channel {
     }
 
     /// [`Self::ensure_active`] past its quick path.
-    async fn resolve(&self) -> PvaResult<(Arc<ServerConn>, u32)> {
+    async fn resolve(self: &Arc<Self>) -> PvaResult<(Arc<ServerConn>, u32)> {
         // Serialize transitions across concurrent callers.
         let _guard = self.transition_lock.lock().await;
 
@@ -1091,18 +1148,13 @@ impl Channel {
                     // The first SEARCH_RESPONSE resolves it, rather than
                     // `find_all`'s reply window.
                     match &self.resolver {
-                        Resolver::Search(engine) => {
-                            let result = self.searched(engine, reason).await;
-                            self.searched_before
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                            match result {
-                                Some(hit) => vec![Candidate {
-                                    addr: hit.server,
-                                    guid: Some(hit.guid),
-                                }],
-                                None => Vec::new(),
-                            }
-                        }
+                        Resolver::Search(engine) => match self.searched(engine, reason).await {
+                            Some(hit) => vec![Candidate {
+                                addr: hit.server,
+                                guid: Some(hit.guid),
+                            }],
+                            None => Vec::new(),
+                        },
                         Resolver::Direct(addr) => vec![Candidate {
                             addr: *addr,
                             guid: None,
@@ -1110,127 +1162,208 @@ impl Channel {
                     }
                 }
             };
-
-            if candidates.is_empty() {
-                *self.holdoff_until.lock() = reconnect_holdoff(None, is_direct)
-                    .map(epics_base_rs::runtime::time::deadline_from_now);
-                return Err(PvaError::Protocol("no servers found for PV".into()));
+            match self.attempt(&candidates, is_direct).await? {
+                Attempt::Bound(server, sid) => return Ok((server, sid)),
+                // A searched CREATE_CHANNEL refusal re-enters the search ring
+                // and keeps the waiting operation pending (pvxs
+                // clientconn.cpp:368-381); the next pass issues a
+                // CreateRefused search parked one ring revolution out (pvxs
+                // 084336bb).
+                Attempt::Refused => researched_after_refusal = true,
+                Attempt::Failed(e) => return Err(e),
             }
+        }
+    }
 
-            // Try each candidate in order; stash the rest as alternatives.
-            let mut last_err: Option<PvaError> = None;
-            let mut last_failure: Option<FailureClass> = None;
-            let mut saw_connect_failure = false;
-            for (idx, cand) in candidates.iter().enumerate() {
-                self.set_state(ChannelState::Connecting)?;
-                match self
-                    .pool
-                    .get_or_connect(
-                        self.reactor(),
-                        cand.addr,
-                        self.user.as_bytes(),
-                        self.host.as_bytes(),
-                        self.tcp_timeout,
-                    )
-                    .await
-                {
-                    Err(e) => {
-                        last_err = Some(e);
-                        last_failure = Some(FailureClass::Connect);
-                        saw_connect_failure = true;
-                        continue;
-                    }
-                    Ok(server) => {
-                        let bound = match self.do_create_channel(&server).await {
-                            // A channel closed meanwhile ends the connect (`?`),
-                            // as every other refused transition here does.
-                            Ok(created) => self
-                                .activate(
-                                    created,
-                                    &server,
-                                    // Capture the GUID the resolving
-                                    // SEARCH_RESPONSE carried for this PV
-                                    // (`cand.guid`), so the stored
-                                    // `expected_guid` is the identity of the
-                                    // server that actually claimed the name —
-                                    // pvxs `procSearchReply` parity, where
-                                    // `chan->guid` is set from the reply, not
-                                    // from a beacon. For a `Direct` resolver
-                                    // (no search) fall back to the beacon
-                                    // tracker's last GUID for the address. If a
-                                    // future reconnect observes a different
-                                    // GUID, the ensure_active path detects it.
-                                    cand.guid
-                                        .or_else(|| self.resolver.last_guid_for(server.addr)),
-                                )?
-                                .ok_or(PvaError::Disconnected),
-                            Err(e) => Err(e),
-                        };
-                        match bound {
-                            Ok(sid) => {
-                                // Stash remaining candidates as alternatives.
-                                let leftovers: Vec<_> =
-                                    candidates.iter().skip(idx + 1).copied().collect();
-                                *self.alternatives.lock() = leftovers;
-                                // Successful Active — clear any pending reconnect
-                                // holdoff; the next disconnect re-derives its pacing
-                                // from its own failure class.
-                                *self.holdoff_until.lock() = None;
-                                return Ok((server, sid));
-                            }
-                            Err(e) => {
-                                last_failure = Some(match e {
-                                    PvaError::Disconnected => FailureClass::CircuitLost,
-                                    _ => FailureClass::CreateRefusal,
-                                });
-                                last_err = Some(e);
-                                continue;
-                            }
+    /// One pass over `candidates`: connect, create, bind. A searched channel
+    /// that every candidate refused goes back to searching; any other failure
+    /// arms the holdoff its class calls for.
+    async fn attempt(&self, candidates: &[Candidate], is_direct: bool) -> PvaResult<Attempt> {
+        if candidates.is_empty() {
+            *self.holdoff_until.lock() = reconnect_holdoff(None, is_direct)
+                .map(epics_base_rs::runtime::time::deadline_from_now);
+            return Ok(Attempt::Failed(PvaError::Protocol(
+                "no servers found for PV".into(),
+            )));
+        }
+        // Try each candidate in order; stash the rest as alternatives.
+        let mut last_err: Option<PvaError> = None;
+        let mut last_failure: Option<FailureClass> = None;
+        let mut saw_connect_failure = false;
+        for (idx, cand) in candidates.iter().enumerate() {
+            self.set_state(ChannelState::Connecting)?;
+            match self
+                .pool
+                .get_or_connect(
+                    self.reactor(),
+                    cand.addr,
+                    self.user.as_bytes(),
+                    self.host.as_bytes(),
+                    self.tcp_timeout,
+                )
+                .await
+            {
+                Err(e) => {
+                    last_err = Some(e);
+                    last_failure = Some(FailureClass::Connect);
+                    saw_connect_failure = true;
+                    continue;
+                }
+                Ok(server) => {
+                    let bound = match self.do_create_channel(&server).await {
+                        // A channel closed meanwhile ends the connect (`?`),
+                        // as every other refused transition here does.
+                        Ok(created) => self
+                            .activate(
+                                created,
+                                &server,
+                                // Capture the GUID the resolving
+                                // SEARCH_RESPONSE carried for this PV
+                                // (`cand.guid`), so the stored
+                                // `expected_guid` is the identity of the
+                                // server that actually claimed the name —
+                                // pvxs `procSearchReply` parity, where
+                                // `chan->guid` is set from the reply, not
+                                // from a beacon. For a `Direct` resolver
+                                // (no search) fall back to the beacon
+                                // tracker's last GUID for the address. If a
+                                // future reconnect observes a different
+                                // GUID, the ensure_active path detects it.
+                                cand.guid
+                                    .or_else(|| self.resolver.last_guid_for(server.addr)),
+                            )?
+                            .ok_or(PvaError::Disconnected),
+                        Err(e) => Err(e),
+                    };
+                    match bound {
+                        Ok(sid) => {
+                            // Stash remaining candidates as alternatives.
+                            let leftovers: Vec<_> =
+                                candidates.iter().skip(idx + 1).copied().collect();
+                            *self.alternatives.lock() = leftovers;
+                            // Successful Active — clear any pending reconnect
+                            // holdoff; the next disconnect re-derives its pacing
+                            // from its own failure class.
+                            *self.holdoff_until.lock() = None;
+                            return Ok(Attempt::Bound(server, sid));
+                        }
+                        Err(e) => {
+                            last_failure = Some(match e {
+                                PvaError::Disconnected => FailureClass::CircuitLost,
+                                _ => FailureClass::CreateRefusal,
+                            });
+                            last_err = Some(e);
+                            continue;
                         }
                     }
                 }
             }
-            // Every candidate failed. A searched CREATE_CHANNEL refusal is a
-            // channel-state transition back to Searching, not a terminal op error:
-            // re-enter the search ring and keep the waiting operation pending
-            // (pvxs clientconn.cpp:368-381). The next pass clears nothing extra —
-            // `alternatives` is already drained — and issues a CreateRefused
-            // search parked one full ring revolution out (pvxs 084336bb).
-            if refusal_reenters_search(last_failure, saw_connect_failure, is_direct) {
-                researched_after_refusal = true;
-                continue;
+        }
+        // Otherwise pace the next attempt by the pvxs failure class *and*
+        // the resolver kind (see `reconnect_holdoff`): pvxs paces the two
+        // through different machinery — the search ring for a searched
+        // channel, the circuit's own reconnect timer for a forced one.
+        if refusal_reenters_search(last_failure, saw_connect_failure, is_direct) {
+            return Ok(Attempt::Refused);
+        }
+        *self.holdoff_until.lock() = reconnect_holdoff(last_failure, is_direct)
+            .map(epics_base_rs::runtime::time::deadline_from_now);
+        Ok(Attempt::Failed(last_err.unwrap_or_else(|| {
+            PvaError::Protocol("connect failed".into())
+        })))
+    }
+
+    /// Waits for the channel's search to be answered, first starting one for
+    /// `reason` if it has none. `None` once the engine is gone or the channel
+    /// closed.
+    async fn searched(
+        self: &Arc<Self>,
+        engine: &SearchEngine,
+        reason: SearchReason,
+    ) -> Option<SearchHit> {
+        let mut started = false;
+        loop {
+            let changed = self.search_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let pending = {
+                let mut slot = self.search.lock();
+                match slot.take() {
+                    Some(ChannelSearch::Found(hit)) => return Some(hit),
+                    Some(pending) => {
+                        *slot = Some(pending);
+                        true
+                    }
+                    None => false,
+                }
+            };
+            if pending {
+                changed.await;
+            } else if started || !self.start_search(engine, reason).await {
+                return None;
+            } else {
+                started = true;
             }
-            // Otherwise pace the next attempt by the pvxs failure class *and*
-            // the resolver kind (see `reconnect_holdoff`), then surface the
-            // error. The resolver kind matters because pvxs paces the two
-            // through different machinery — the search ring for a searched
-            // channel, the circuit's own reconnect timer for a forced one.
-            *self.holdoff_until.lock() = reconnect_holdoff(last_failure, is_direct)
-                .map(epics_base_rs::runtime::time::deadline_from_now);
-            return Err(last_err.unwrap_or_else(|| PvaError::Protocol("connect failed".into())));
         }
     }
 
-    /// Waits on the channel's search, first starting one for `reason` if it
-    /// has none. `None` once the engine is gone or the channel closed.
-    async fn searched(&self, engine: &SearchEngine, reason: SearchReason) -> Option<SearchHit> {
-        if self.search.lock().is_none() {
-            let rx = engine.start(&self.pv_name, reason).await.ok()?;
-            // Under the state lock, so a close either finds it to drop or
-            // is seen here.
+    /// Puts the channel in the search ring for `reason`, watched by
+    /// [`watch_search`]. False if the engine is gone or the channel closed.
+    async fn start_search(self: &Arc<Self>, engine: &SearchEngine, reason: SearchReason) -> bool {
+        let Ok(rx) = engine.start(&self.pv_name, reason).await else {
+            return false;
+        };
+        let stop = tokio_util::sync::CancellationToken::new();
+        {
+            // Under the state lock, so a close either finds it to drop or is
+            // seen here.
             let state = self.state.read();
             if matches!(*state, ChannelState::Closed) {
-                return None;
+                return false;
             }
-            *self.search.lock() = Some(rx);
+            *self.search.lock() = Some(ChannelSearch::Pending(stop.clone().drop_guard()));
         }
-        let hit = std::future::poll_fn(|cx| match self.search.lock().as_mut() {
-            Some(rx) => std::pin::Pin::new(rx).poll(cx).map(Result::ok),
-            None => std::task::Poll::Ready(None),
-        })
-        .await;
-        self.search.lock().take();
-        hit
+        self.spawn_watch(rx, stop);
+        true
+    }
+
+    /// Not `async`: a watcher can start the next search, so the `Send` proof
+    /// for [`watch_search`] must not run through [`Self::start_search`]'s body.
+    fn spawn_watch(
+        self: &Arc<Self>,
+        rx: tokio::sync::oneshot::Receiver<SearchHit>,
+        stop: tokio_util::sync::CancellationToken,
+    ) {
+        self.reactor
+            .spawn(watch_search(Arc::downgrade(self), rx, stop));
+    }
+
+    /// Acts on an answer no op took, as the op's own pass would have: an op
+    /// waiting holds the transition lock and takes the answer itself.
+    async fn act_on_found(self: &Arc<Self>) {
+        let _guard = self.transition_lock.lock().await;
+        let hit = {
+            let mut slot = self.search.lock();
+            match slot.take() {
+                Some(ChannelSearch::Found(hit)) => hit,
+                other => {
+                    *slot = other;
+                    return;
+                }
+            }
+        };
+        let Resolver::Search(engine) = &self.resolver else {
+            return;
+        };
+        let candidate = Candidate {
+            addr: hit.server,
+            guid: Some(hit.guid),
+        };
+        if let Ok(Attempt::Refused) = self.attempt(&[candidate], false).await
+            && self.set_state(ChannelState::Searching).is_ok()
+        {
+            self.start_search(engine, SearchReason::CreateRefused).await;
+        }
     }
 
     fn set_state(&self, new_state: ChannelState) -> PvaResult<()> {
@@ -1507,7 +1640,7 @@ mod tests {
     // build for the one `ensure_active().await`.
     #[epics_macros_rs::epics_test]
     async fn close_transitions_to_closed_via_set_state() {
-        let ch = make_channel();
+        let ch = Arc::new(make_channel());
         assert!(matches!(*ch.state.read(), ChannelState::Idle));
         ch.close();
         assert!(matches!(*ch.state.read(), ChannelState::Closed));
@@ -1603,7 +1736,7 @@ mod tests {
         .expect("spawn engine");
 
         let op_timeout = Duration::from_millis(600);
-        let ch = Channel::new(
+        let ch = Arc::new(Channel::new(
             crate::test_reactor(),
             "PVAFR12:MISSING:PV".into(),
             "u".into(),
@@ -1612,7 +1745,7 @@ mod tests {
             Duration::from_secs(40),
             ConnectionPool::new(),
             engine,
-        );
+        ));
 
         // Drive ensure_active under the operation-level timeout, exactly
         // as `ops_v2::ensure_active_with_op_timeout` does for one-shot ops.
@@ -1906,6 +2039,128 @@ mod tests {
             next,
         )
         .await;
+    }
+
+    /// A search answer that arrives with no op waiting moves the channel on
+    /// at once, as pvxs connects on the reply (`client.cpp:926-936`): the
+    /// channel connects by itself, and when that server dies the next op
+    /// searches again within a tick, not after the holdoff a stale address
+    /// would cost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_no_op_waits_for_connects_the_channel() {
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::blocking::{BlockingPvaServer, bind_udp_search};
+        use crate::server_native::{PvaServerConfig, SharedPV, SharedSource};
+        use fact_budget::FACT_BUDGET;
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        use std::time::Duration;
+
+        const NAME: &str = "LATE:ANSWER:PV";
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add(NAME, pv);
+        let config = PvaServerConfig::isolated();
+        // Bound now, served only once the first op has given up: its SEARCH
+        // waits in the socket, and the answer comes with no op waiting.
+        let search = bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), &config).unwrap();
+        let search_port = search.local_addr().unwrap().port();
+        let server = Arc::new(
+            BlockingPvaServer::bind((Ipv4Addr::LOCALHOST, 0), Arc::new(source), config).unwrap(),
+        );
+        let reactor = Reactor::current().unwrap();
+        let serving = server.clone();
+        std::thread::spawn(move || serving.serve(&reactor, || true));
+        // A second search destination, to see when the channel searches.
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        // How long until the channel's next SEARCH reaches the sink.
+        let next_search = |sink: std::net::UdpSocket| {
+            tokio::task::spawn_blocking(move || {
+                let start = std::time::Instant::now();
+                let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+                let mut buf = [0u8; 2048];
+                loop {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    assert!(!remaining.is_zero(), "the channel never searched");
+                    sink.set_read_timeout(Some(remaining)).unwrap();
+                    if let Ok(n) = sink.recv(&mut buf)
+                        && buf[..n].windows(NAME.len()).any(|w| w == NAME.as_bytes())
+                    {
+                        return start.elapsed();
+                    }
+                }
+            })
+        };
+        let client = crate::client_native::context::PvaClient::builder()
+            .auto_addr_list(false)
+            .addr_list(vec![
+                crate::config::Endpoint::parse("127.0.0.1", search_port).unwrap(),
+                crate::config::Endpoint::from(sink.local_addr().unwrap()),
+            ])
+            .broadcast_port(
+                std::net::UdpSocket::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port(),
+            )
+            .timeout(FACT_BUDGET)
+            .build();
+        let ch = client.channel(NAME).await.unwrap();
+
+        // The first op gives up once its SEARCH is out, unanswered.
+        let first = tokio::spawn({
+            let ch = ch.clone();
+            async move { ch.ensure_active().await }
+        });
+        next_search(sink.try_clone().unwrap()).await.unwrap();
+        first.abort();
+        let _ = first.await;
+        assert!(!ch.is_active(), "connected with nothing answering");
+        let answering = server.clone();
+        std::thread::spawn(move || answering.serve_udp_search(search));
+        let start = std::time::Instant::now();
+        while !ch.is_active() {
+            assert!(
+                start.elapsed() < FACT_BUDGET,
+                "the answer was left for a later op"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        server.shutdown();
+        while ch.is_active() {
+            assert!(
+                start.elapsed() < FACT_BUDGET,
+                "the circuit outlived its server"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The SEARCHes the channel sent before its answer, all queued by now.
+        sink.set_nonblocking(true).unwrap();
+        while sink.recv(&mut [0u8; 2048]).is_ok() {}
+        sink.set_nonblocking(false).unwrap();
+        let next = tokio::spawn({
+            let ch = ch.clone();
+            async move { ch.ensure_active().await }
+        });
+        let after = next_search(sink).await.unwrap();
+        next.abort();
+        assert!(
+            after < Duration::from_secs(3),
+            "the next op searched again only after {after:?}, not before the \
+             {SEARCH_RING_HOLDOFF:?} holdoff"
+        );
     }
 
     /// A connect handle keeps driving a direct channel after its first

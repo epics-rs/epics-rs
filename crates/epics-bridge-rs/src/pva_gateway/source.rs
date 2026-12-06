@@ -1105,15 +1105,7 @@ impl PutSink for GatewayPutSink {
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>> {
         Box::pin(async move {
-            if !checked.allows_write() {
-                tracing::debug!(
-                    pv = %checked.pv_name(),
-                    account = %ctx.creds.account,
-                    method = %ctx.creds.method,
-                    "pva-gateway: PUT denied by gateway ACF"
-                );
-                return Err(super::error::put_denied());
-            }
+            refuse_unwritable(&checked, &ctx)?;
             let name = self
                 .policy
                 .upstream_of_op(checked.pv_name().as_bytes(), Some(ctx.peer))?;
@@ -1147,6 +1139,21 @@ impl PutSink for GatewayPutSink {
             self.settle(result)
         })
     }
+}
+
+/// The gateway ACF's write gate, which every PUT passes before anything of
+/// it goes upstream.
+fn refuse_unwritable(checked: &AccessChecked, ctx: &ChannelContext) -> Result<(), OpError> {
+    if checked.allows_write() {
+        return Ok(());
+    }
+    tracing::debug!(
+        pv = %checked.pv_name(),
+        account = %ctx.creds.account,
+        method = %ctx.creds.method,
+        "pva-gateway: PUT denied by gateway ACF"
+    );
+    Err(super::error::put_denied())
 }
 
 fn upstream_name(name: &[u8]) -> Option<&str> {
@@ -1369,16 +1376,7 @@ impl ChannelSource for GatewayChannelSource {
         value: PvField,
         ctx: ChannelContext,
     ) -> Result<(), OpError> {
-        if !checked.allows_write() {
-            tracing::debug!(
-                pv = %checked.pv_name(),
-                account = %ctx.creds.account,
-                method = %ctx.creds.method,
-                "pva-gateway: PUT denied by gateway ACF"
-            );
-            return Err(super::error::put_denied());
-        }
-
+        refuse_unwritable(&checked, &ctx)?;
         let name = self.upstream_of_op(checked.pv_name(), Some(ctx.peer))?;
         if let Some(putlog) = self.putlog.as_ref().filter(|_| checked.rule_was_trap())
             && let Err(e) = putlog
@@ -1420,6 +1418,32 @@ impl ChannelSource for GatewayChannelSource {
             None => client.pvput_pv_field(&name, &value).await,
         };
         result.map_err(upstream_op_error)
+    }
+
+    /// A put on an op `open_put` opened nothing upstream for. The write gate
+    /// comes before the trait default's read of the prior, so a peer the
+    /// ACF does not let write reaches nothing upstream; one a rule has
+    /// granted since merges and writes as that default does.
+    async fn put_delta_checked(
+        &self,
+        checked: AccessChecked,
+        desc: Arc<FieldDesc>,
+        changed: epics_pva_rs::proto::BitSet,
+        delta: &PvField,
+        ctx: ChannelContext,
+    ) -> Result<(), OpError> {
+        refuse_unwritable(&checked, &ctx)?;
+        let merged = match self.get_value_checked(checked.clone(), ctx.clone()).await {
+            Some(prior) => epics_pva_rs::pvdata::encode::fill_unmarked_from_prior(
+                &desc,
+                &changed,
+                0,
+                delta.clone(),
+                &prior,
+            ),
+            None => delta.clone(),
+        };
+        self.put_value_checked(checked, merged, ctx).await
     }
 
     async fn is_writable(&self, name: &[u8]) -> bool {
@@ -2572,6 +2596,12 @@ ASG(LOCKED) {
             .collect()
     }
 
+    /// The GET, PUT, MONITOR and RPC frames the upstream has received.
+    #[cfg(tokio_backend)]
+    fn upstream_ops(us: &epics_pva_rs::server_native::PvaServer) -> u64 {
+        us.report().peers.iter().map(|(_, p)| p.ops_init).sum()
+    }
+
     /// A downstream server over `src`, and a client of it for `account`.
     #[cfg(tokio_backend)]
     fn serve_downstream(
@@ -2609,8 +2639,8 @@ ASG(LOCKED) {
     }
 
     /// A peer the gateway ACF does not let write opens a PUT op, as p4p
-    /// lets it, and its put is refused; nothing reaches the upstream under
-    /// its account, at the op's INIT or at the put.
+    /// lets it, and its put is refused; nothing reaches the upstream, under
+    /// its account at the op's INIT or under any at the put.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_peer_denied_write_opens_nothing_upstream() {
@@ -2629,6 +2659,7 @@ ASG(LOCKED) {
             .pvput_open("US:W", None)
             .await
             .expect("bob's PUT op opens");
+        let ops = upstream_ops(&us);
         let (value, changed) = nt_double(5.0);
         let refused = op
             .put(&value, &changed)
@@ -2639,6 +2670,11 @@ ASG(LOCKED) {
                 .to_string()
                 .contains("Put permission denied by gateway"),
             "{refused}"
+        );
+        assert_eq!(
+            upstream_ops(&us),
+            ops,
+            "bob's refused put reached the upstream"
         );
         assert!(
             !upstream_accounts(&us).iter().any(|a| a == "bob"),

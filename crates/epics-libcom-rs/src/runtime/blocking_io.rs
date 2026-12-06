@@ -1174,27 +1174,8 @@ impl Drop for WriterPumpGuard {
 /// producer that emits one frame at a time and waits for it gets, at depth 1,
 /// the same backpressure a blocking socket write would.
 ///
-/// `send_timeout` bounds one whole frame and needs no cooperation from the
-/// caller: [`write_frame_deadline`] owns the wait it is enforced by. The pump
-/// owns the stall verdict ([`SendStallOwner::Pump`]).
+/// `send_timeout` bounds a write as `stall` applies it.
 pub fn spawn_writer_pump(
-    worker: Worker,
-    sock: Arc<TcpStream>,
-    label: &str,
-    send_timeout: Duration,
-    queue_depth: usize,
-) -> (ChannelWriter, WriterPumpGuard) {
-    spawn_writer_pump_with_stall(
-        worker,
-        sock,
-        label,
-        send_timeout,
-        SendStallOwner::Pump,
-        queue_depth,
-    )
-}
-
-fn spawn_writer_pump_with_stall(
     worker: Worker,
     sock: Arc<TcpStream>,
     label: &str,
@@ -1381,7 +1362,7 @@ pub fn drive_socket_blocking(
         config.queue_depth,
         Some(config.read_timeout),
     );
-    let (writer, writer_guard) = spawn_writer_pump_with_stall(
+    let (writer, writer_guard) = spawn_writer_pump(
         writer_worker,
         stream,
         label,
@@ -1843,6 +1824,7 @@ mod tests {
             Arc::new(client),
             "sender-order",
             Duration::from_secs(5),
+            SendStallOwner::Pump,
             1,
         );
         let started = Instant::now();

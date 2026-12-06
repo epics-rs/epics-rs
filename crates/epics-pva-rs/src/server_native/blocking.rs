@@ -169,7 +169,7 @@ use std::time::Duration;
 use epics_base_rs::net::{PortOrigin, bind_fanout};
 use epics_base_rs::runtime::accept::AcceptBackoff;
 use epics_base_rs::runtime::blocking_io::{
-    DEFAULT_READ_CHUNK, is_socket_timeout, spawn_reader_pump, spawn_writer_pump,
+    DEFAULT_READ_CHUNK, SendStallOwner, is_socket_timeout, spawn_reader_pump, spawn_writer_pump,
 };
 use epics_base_rs::runtime::task::{
     ParkToken, StackSizeClass, ThreadPriority, block_on_sync, enter_ioc_thread,
@@ -552,10 +552,10 @@ pub(super) fn serve_connection_blocking(
     // resolver pause holds reads off by choice. `handle_connection_io`'s
     // `op_timeout` watchdog, which skips the pause, alone judges a stall.
     let send_timeout = config.send_timeout;
-    // No SO_SNDTIMEO: it is not needed on any target:
-    // `blocking_io::write_frame_deadline` waits for writability against
-    // `send_timeout` itself, so the per-frame bound is the same here as it is
-    // for the blocking clients, and `handle_connection_io`'s
+    // No SO_SNDTIMEO: it is not needed on any target: the writer pump waits
+    // for writability against `send_timeout` itself, run from the last byte
+    // that left as pvxs's bufferevent write timeout is (serverconn.cpp:85),
+    // and `handle_connection_io`'s
     // `runtime::task::timeout(send_timeout)` around every `write_all` sits
     // above it as a second, async-side bound rather than as the only one.
 
@@ -600,6 +600,7 @@ pub(super) fn serve_connection_blocking(
         write_sock,
         &label,
         send_timeout,
+        SendStallOwner::PumpSinceProgress,
         FRAME_QUEUE_DEPTH,
     );
 
@@ -2410,6 +2411,7 @@ pub(super) mod tests {
             write_sock,
             &label,
             DEADLINE,
+            SendStallOwner::PumpSinceProgress,
             FRAME_QUEUE_DEPTH,
         );
 
@@ -2943,6 +2945,7 @@ pub(super) mod tests {
             server.clone(),
             &label,
             Duration::from_secs(5),
+            SendStallOwner::PumpSinceProgress,
             FRAME_QUEUE_DEPTH,
         );
 
@@ -4588,5 +4591,120 @@ pub(super) mod tests {
             "server_native/blocking.rs: duplicated descriptors cannot work on RTEMS/libbsd (lines {offenders:?}); \
              share one `Arc<TcpStream>` and use `impl Read/Write for &TcpStream`"
         );
+    }
+
+    /// The writer keeps a reply that is still moving after `send_timeout`, as
+    /// pvxs's bufferevent write timeout (serverconn.cpp:85) runs only while no
+    /// byte leaves.
+    ///
+    /// Linux only: Windows and macOS refuse writes for longer than
+    /// `send_timeout` while a reader that keeps pace still gets bytes.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, the same `Harness` as the 22 above).
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_writer_keeps_a_reply_that_keeps_moving() {
+        use crate::pvdata::TypedScalarArray;
+        // Several times what the socket buffers hold, and drained at a pace
+        // that takes several `send_timeout`s for the whole of it.
+        const LEN: usize = 24 * 1024 * 1024;
+        let order = ByteOrder::Little;
+        let id = "epics:nt/NTScalarArray:1.0";
+        let pv = SharedPV::new();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: id.into(),
+                fields: vec![("value".into(), FieldDesc::ScalarArray(ScalarType::UByte))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: id.into(),
+                fields: vec![(
+                    "value".into(),
+                    PvField::ScalarArrayTyped(TypedScalarArray::UByte(vec![7u8; LEN].into())),
+                )],
+            }),
+        )
+        .expect("open pv");
+        let source = SharedSource::new();
+        source.add("dut", pv);
+        let config = PvaServerConfig {
+            send_timeout: Duration::from_millis(500),
+            ..isolated_config()
+        };
+        let mut h = Harness::start_with_clock(
+            config,
+            Arc::new(ConnRegistry::new()),
+            LivenessClock::System,
+            Arc::new(source),
+            PeerEntry::new(false),
+        );
+
+        h.client.send(&app_frame(
+            Command::CreateChannel,
+            order,
+            create_channel_payload(1, "dut", order),
+        ));
+        let body = h.client.read_until(Command::CreateChannel);
+        let mut cur = Cursor::new(&body[..]);
+        let _cid = cur.get_u32(order).expect("cid");
+        let sid = cur.get_u32(order).expect("sid");
+        assert_eq!(cur.get_u8().expect("status"), 0xFF, "channel created");
+
+        let mut init = Vec::new();
+        init.put_u32(sid, order);
+        init.put_u32(901, order);
+        init.put_u8(0x08);
+        encode_type_desc(
+            &FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: Vec::new().into(),
+            },
+            order,
+            &mut init,
+        );
+        h.client.send(&app_frame(Command::Get, order, init));
+        let reply = h.client.read_until(Command::Get);
+        assert_eq!(reply[5], 0xFF, "GET INIT succeeds");
+
+        let mut exec = Vec::new();
+        exec.put_u32(sid, order);
+        exec.put_u32(901, order);
+        exec.put_u8(0x00);
+        h.client.send(&app_frame(Command::Get, order, exec));
+        let len = loop {
+            let mut head = [0u8; PvaHeader::SIZE];
+            h.client.0.read_exact(&mut head).expect("frame header");
+            let header =
+                PvaHeader::decode(&mut Cursor::new(&head[..])).expect("decode frame header");
+            let len = header.payload_length as usize;
+            if !header.flags.is_control() && header.command == Command::Get.code() && len > LEN {
+                break len;
+            }
+            let mut skip = vec![0u8; len];
+            h.client.0.read_exact(&mut skip).expect("frame body");
+        };
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut got = 0;
+        // The reader's own longest pause: the pump is right to stall once it
+        // reaches `send_timeout`.
+        let mut last = Instant::now();
+        let mut longest = Duration::ZERO;
+        while got < len {
+            thread::sleep(Duration::from_millis(10)); // not-a-wait: paces the drain
+            let read = h.client.0.read(&mut buf[..(len - got).min(64 * 1024)]);
+            longest = longest.max(last.elapsed());
+            last = Instant::now();
+            match read {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got += n,
+            }
+        }
+        assert_eq!(
+            got, len,
+            "the writer gave up on a reply that kept moving; the reader's longest \
+             pause was {longest:?}"
+        );
+
+        let _ = h.finish().await;
     }
 }

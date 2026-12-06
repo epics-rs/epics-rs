@@ -2279,6 +2279,11 @@ pub enum MonitorStream<T> {
     Mapped {
         inner: PlainMonitor,
         map: fn(PvField) -> T,
+        /// The op's first post, which `seat_first` seated ahead of a
+        /// ring `inner`, with its element type's fold: it holds one of the
+        /// ring's slots until taken, and what the ring folded into it
+        /// meanwhile is folded in then.
+        seated: Option<(T, fn(&mut T, T))>,
     },
 }
 
@@ -2346,6 +2351,22 @@ impl PlainMonitor {
             ring.admit_only(first, Box::new(move |_| wholly));
         }
     }
+
+    /// The seed `seated` with what the ring folded into it, giving its slot
+    /// back.
+    fn take_seated<T>(
+        &self,
+        map: fn(PvField) -> T,
+        seated: &mut Option<(T, fn(&mut T, T))>,
+    ) -> Option<T> {
+        let (mut seed, fold) = seated.take()?;
+        if let PlainMonitorKind::Ring(ring) = &self.0
+            && let Some(folded) = ring.release_first()
+        {
+            fold(&mut seed, map(folded));
+        }
+        Some(seed)
+    }
 }
 
 impl<T> MonitorStream<T> {
@@ -2356,7 +2377,10 @@ impl<T> MonitorStream<T> {
             Self::Channel(rx) => rx.recv().await,
             Self::Ring(ring) => ring.recv().await,
             Self::Upstream(up) => up.recv().await,
-            Self::Mapped { inner, map } => inner.recv().await.map(*map),
+            Self::Mapped { inner, map, seated } => match inner.take_seated(*map, seated) {
+                Some(seed) => Some(seed),
+                None => inner.recv().await.map(*map),
+            },
         }
     }
 
@@ -2372,7 +2396,10 @@ impl<T> MonitorStream<T> {
             Self::Channel(rx) => rx.try_recv(),
             Self::Ring(ring) => ring.try_recv(),
             Self::Upstream(up) => up.try_recv(),
-            Self::Mapped { inner, map } => inner.try_recv().map(*map),
+            Self::Mapped { inner, map, seated } => match inner.take_seated(*map, seated) {
+                Some(seed) => Ok(seed),
+                None => inner.try_recv().map(*map),
+            },
         }
     }
 
@@ -2431,6 +2458,30 @@ impl<T> MonitorStream<T> {
             Self::Channel(_) | Self::Upstream(_) => {}
         }
     }
+
+    /// Post the connect-time `seed` as the op's first, into the op's queue:
+    /// pvxs's initial post takes one of its `queueSize` slots
+    /// (`servermon.cpp:273`). A ring is the op's queue and takes the seed at
+    /// its head; a mapped ring holds its slot while this stream keeps it.
+    /// `Err(seed)`: this stream's queue is not the op's, the server's is.
+    pub(crate) fn seat_first(&mut self, seed: T) -> Result<(), T>
+    where
+        T: crate::server_native::shared_pv::SquashTail,
+    {
+        match self {
+            Self::Ring(ring) => ring.put_first(seed),
+            Self::Mapped {
+                inner: PlainMonitor(PlainMonitorKind::Ring(ring)),
+                seated,
+                ..
+            } => {
+                ring.hold_first();
+                *seated = Some((seed, T::squash));
+            }
+            _ => return Err(seed),
+        }
+        Ok(())
+    }
 }
 
 impl MonitorStream<PvField> {
@@ -2451,16 +2502,21 @@ impl MonitorStream<PvField> {
             Self::Mapped {
                 inner,
                 map: identity,
+                seated,
             } => {
                 // Collapsing rather than nesting keeps the "at most one map"
                 // property total: apply the existing map into a channel-free
                 // producer is impossible without a closure, so this arm simply
                 // cannot arise — see the doc comment above.
-                let _ = identity;
+                let _ = (identity, seated);
                 inner
             }
         };
-        MonitorStream::Mapped { inner, map }
+        MonitorStream::Mapped {
+            inner,
+            map,
+            seated: None,
+        }
     }
 }
 

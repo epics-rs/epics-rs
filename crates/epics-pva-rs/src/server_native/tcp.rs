@@ -2728,7 +2728,7 @@ impl RequestMask {
 
 /// The decoded updates a monitor's next frames carry, and the SINGLE owner of
 /// the admission test pvxs `ServerMonitorControl::doPost` applies
-/// (`servermon.cpp:239-289`): the seed, then the [`OpQueue`].
+/// (`servermon.cpp:239-289`), over the [`OpQueue`] that holds the seed too.
 ///
 /// Invariant: **an update enters the op's queue only if it would produce a
 /// non-empty wire changed-bitset** (or it is the first post, or a terminal).
@@ -2754,8 +2754,6 @@ impl RequestMask {
 /// with no seed leaves `first` set, so ITS first stream event is the exempt
 /// one — exactly `MonitorOp::first` ("set until first update queued").
 struct MonitorQueue {
-    /// The connect-time seed, sent ahead of `queue` and outside its limit.
-    seed: Option<QueuedUpdate>,
     queue: OpQueue<QueuedUpdate>,
     /// pvxs `MonitorOp::first` — set until the first update is queued.
     first: bool,
@@ -2765,7 +2763,6 @@ struct MonitorQueue {
 impl MonitorQueue {
     fn new(request: RequestMask, queue: OpQueue<QueuedUpdate>) -> Self {
         Self {
-            seed: None,
             queue,
             first: true,
             request,
@@ -2773,15 +2770,14 @@ impl MonitorQueue {
     }
 
     /// Queue the connect-time seed as pvxs's first post: exempt from the mask
-    /// test, and it clears `first` so every later arrival is tested. The seed
-    /// carries the leaves the source declared it assigned
-    /// ([`crate::server_native::source::SourceRead`]), so the START frame is
-    /// framed by the same rule as every update.
-    fn seed(&mut self, initial: crate::server_native::source::SourceRead) {
+    /// test, it clears `first` so every later arrival is tested, and it takes
+    /// one of the queue's slots. It carries the leaves the source declared it
+    /// assigned ([`crate::server_native::source::SourceRead`]), so the START
+    /// frame is framed by the same rule as every update.
+    fn seed(&mut self, update: crate::server_native::MonitorUpdate) {
         self.first = false;
-        let update = crate::server_native::MonitorUpdate::from(initial);
         let changed = self.request.wire_changed(&update);
-        self.seed = Some(QueuedUpdate { update, changed });
+        self.queue.push(QueuedUpdate { update, changed });
     }
 
     /// pvxs `doPost`: the admission, then the queue step. Returns whether the
@@ -2806,11 +2802,11 @@ impl MonitorQueue {
     }
 
     fn is_empty(&self) -> bool {
-        self.seed.is_none() && self.queue.is_empty()
+        self.queue.is_empty()
     }
 
     fn pop(&mut self) -> Option<QueuedUpdate> {
-        self.seed.take().or_else(|| self.queue.pop())
+        self.queue.pop()
     }
 }
 
@@ -2838,6 +2834,12 @@ struct RawMonitorQueue {
 }
 
 impl RawMonitorQueue {
+    /// [`MonitorQueue::seed`]: the first post, untested, in one of the slots.
+    fn seed(&mut self, ev: crate::server_native::RawMonitorEvent) {
+        self.first = false;
+        self.queue.push(ev);
+    }
+
     fn push(&mut self, ev: crate::server_native::RawMonitorEvent) {
         if std::mem::take(&mut self.first) || ev.type_changed || raw_marks_something(&ev) {
             self.queue.push(ev);
@@ -3064,14 +3066,9 @@ fn monitor_subscriber(
                     mon_acl_version_at_subscribe_cell
                         .store(live_v0, std::sync::atomic::Ordering::Release);
                 }
-                // The connect-time seed (a decoded snapshot, emitted cooked)
-                // and the accrued raw window are both Executing-gated; the seed is
-                // emitted first, ahead of the backlog.
-                let mut seed_cooked: Option<crate::server_native::source::SourceRead> =
-                    seed_raw_initial;
                 let drains = rx_raw.drain_bound().is_some();
                 let mut pending = RawMonitorQueue {
-                    first: seed_cooked.is_none(),
+                    first: true,
                     queue: OpQueue::new(
                         monitor_options.queue_size as usize,
                         drains.then(|| mon_stat.clone()),
@@ -3079,19 +3076,27 @@ fn monitor_subscriber(
                 };
                 let mut source_open = true;
                 rx_raw.report_into(&mon_stat);
+                // The connect-time seed is a decoded snapshot; encoded once
+                // here, it is the op's first raw event like any other.
+                if let Some(initial) = seed_raw_initial {
+                    let seed = raw_seed_event(&intro_clone, &mask_clone, &initial, order_now());
+                    if let Err(seed) = rx_raw.seat_first(seed) {
+                        pending.seed(seed);
+                    }
+                }
                 loop {
                     let executing = exec.executing();
                     drain_pass(&mut rx_raw, &mut source_open, |e| pending.push(e));
                     // A ring is taken from only for the frame sent next (see
-                    // `monitor_subscriber`): the seed first, then one raw event.
-                    if executing && seed_cooked.is_none() && pending.is_empty() && source_open {
+                    // `monitor_subscriber`).
+                    if executing && pending.is_empty() && source_open {
                         match rx_raw.try_recv() {
                             Ok(e) => pending.push(e),
                             Err(mpsc::error::TryRecvError::Empty) => {}
                             Err(mpsc::error::TryRecvError::Disconnected) => source_open = false,
                         }
                     }
-                    let has_work = seed_cooked.is_some() || !pending.is_empty();
+                    let has_work = !pending.is_empty();
                     // Executing-gated terminal FINISH (see the decoded path): an
                     // Idle/never-STARTed monitor holds the backlog and the finish
                     // until a later START rather than emitting FINISH on source-close,
@@ -3101,51 +3106,7 @@ fn monitor_subscriber(
                         break;
                     }
                     if executing && has_work {
-                        if let Some(initial) = seed_cooked.take() {
-                            // Per-event ACL recheck on policy reload — the seed is
-                            // emitted through the same gate as every backlog event
-                            // (below), so an ACL reload during the idle window that
-                            // revokes read suppresses the raw seed too, symmetric
-                            // with the decoded path, whose seed is rechecked when
-                            // sent.
-                            let live_v = src.access_gate().acl_version();
-                            if live_v
-                                != mon_acl_version_at_subscribe_cell
-                                    .load(std::sync::atomic::Ordering::Acquire)
-                            {
-                                if src
-                                    .revalidate_read(&pv_name, mon_ctx.clone())
-                                    .await
-                                    .is_none()
-                                {
-                                    let finish = build_monitor_finish(ioid, order_now());
-                                    fin.reply(&tx_clone, finish).await;
-                                    return;
-                                }
-                                mon_acl_version_at_subscribe_cell
-                                    .store(live_v, std::sync::atomic::Ordering::Release);
-                            }
-                            let changed = source_read_changed_bitset(
-                                &intro_clone,
-                                &mask_clone,
-                                initial.marked.as_ref(),
-                            );
-                            let payload = build_monitor_payload(
-                                ioid,
-                                &intro_clone,
-                                &initial.value,
-                                &changed,
-                                order_now(),
-                                &mut 0,
-                            );
-                            if tx_clone.send(payload).await.is_err() {
-                                return;
-                            }
-                            continue;
-                        }
-                        let ev = pending
-                            .pop()
-                            .expect("has_work && no seed => pending is set");
+                        let ev = pending.pop().expect("has_work => pending is set");
                         if ev.type_changed {
                             let finish = build_monitor_finish(ioid, order_now());
                             fin.reply(&tx_clone, finish).await;
@@ -3284,7 +3245,7 @@ fn monitor_subscriber(
                         .store(live_v0, std::sync::atomic::Ordering::Release);
                 }
             }
-            // The connect-time seed is the first frame [`MonitorQueue`] holds
+            // The connect-time seed is the first frame the op's queue holds
             // (emitted at START, ahead of the source's backlog) rather than an
             // unconditional pre-loop send. The seed is pushed RAW — the consumer runs the
             // `_filter` chain on every pending item (so the seed is filtered
@@ -3300,7 +3261,9 @@ fn monitor_subscriber(
                 ),
             );
             if let Some(initial) = seed_initial {
-                pending.seed(initial);
+                if let Err(seed) = rx.seat_first(initial.into()) {
+                    pending.seed(seed);
+                }
             }
 
             let mut source_open = true;
@@ -8962,28 +8925,50 @@ fn build_monitor_payload(
     payload.resize(PvaHeader::SIZE, 0);
     payload.put_u32(ioid, order);
     payload.put_u8(0x00);
-    // PVA monitor data: changed bitset + partial value + overrun bitset.
-    changed.write_into(order, &mut payload);
-    crate::pvdata::encode::encode_pv_field_with_bitset(
-        value,
-        intro,
-        changed,
-        0,
-        order,
-        &mut payload,
-    );
+    encode_monitor_body(intro, value, changed, order, &mut payload);
+    let len = (payload.len() - PvaHeader::SIZE) as u32;
+    let h = PvaHeader::application(true, order, Command::Monitor.code(), len);
+    payload[..PvaHeader::SIZE].copy_from_slice(&h.encode());
+    *size_hint = payload.len();
+    payload
+}
+
+/// A MONITOR DATA body: changed bitset, the partial value, overrun bitset.
+fn encode_monitor_body(
+    intro: &FieldDesc,
+    value: &PvField,
+    changed: &BitSet,
+    order: ByteOrder,
+    out: &mut Vec<u8>,
+) {
+    changed.write_into(order, out);
+    crate::pvdata::encode::encode_pv_field_with_bitset(value, intro, changed, 0, order, out);
     // pvxs `servermon.cpp:174-176` always writes a single 0x00 (empty
     // BitSet) for the trailing overrun mask — `// TODO: placeholder for
     // overrun mask` — regardless of any server-side squash. Emit that
     // exact wire form: a server-computed overrun set makes a pvxs client
     // set `servSquash=true` and bump `nSrvSquash` (clientmon.cpp:554-564),
     // a counter that stays 0 against a real pvxs server.
-    BitSet::new().write_into(order, &mut payload);
-    let len = (payload.len() - PvaHeader::SIZE) as u32;
-    let h = PvaHeader::application(true, order, Command::Monitor.code(), len);
-    payload[..PvaHeader::SIZE].copy_from_slice(&h.encode());
-    *size_hint = payload.len();
-    payload
+    BitSet::new().write_into(order, out);
+}
+
+/// The raw path's connect-time seed: the decoded snapshot as the raw event
+/// its START frame forwards, framed by the leaves the source declared.
+fn raw_seed_event(
+    intro: &Arc<FieldDesc>,
+    mask: &BitSet,
+    initial: &crate::server_native::source::SourceRead,
+    order: ByteOrder,
+) -> crate::server_native::RawMonitorEvent {
+    let changed = source_read_changed_bitset(intro, mask, initial.marked.as_ref());
+    let mut body = Vec::new();
+    encode_monitor_body(intro, &initial.value, &changed, order, &mut body);
+    crate::server_native::RawMonitorEvent {
+        body_bytes: body.into(),
+        byte_order: order,
+        type_changed: false,
+        intro: Some(Arc::clone(intro)),
+    }
 }
 
 /// outcome of turning one [`crate::server_native::RawMonitorEvent`]
@@ -12727,10 +12712,10 @@ mod tests {
         );
     }
 
-    /// Backlog > queueSize bounds to the source's queue of queueSize. With
-    /// queueSize 2, five posts in the INIT->START window leave the first and
-    /// the latest (squashed into the tail) behind the seed, which the server
-    /// holds: START delivers 3 frames.
+    /// Backlog > queueSize bounds to queueSize, the seed included: pvxs posts
+    /// the connect-time value into the op's queue (`servermon.cpp:273`), so
+    /// with queueSize 2 five posts in the INIT->START window squash into the
+    /// one slot behind the seed and START delivers 2 frames.
     #[epics_macros_rs::epics_test]
     async fn pvx61_backlog_bounds_to_queue_size() {
         let order = ByteOrder::Little;
@@ -12778,15 +12763,14 @@ mod tests {
         .await
         .expect("MONITOR START ok");
 
-        let seq = pvx61_take_data_a(&mut rx, &intro, order, 3, || {
+        let seq = pvx61_take_data_a(&mut rx, &intro, order, 2, || {
             pusher.try_post(three_field_value(PVX61_END, 0, 0));
         })
         .await;
         assert_eq!(
             seq,
-            vec![0, 1, 5],
-            "the seed, then the source's queue of 2 with the latest squashed \
-             into its tail"
+            vec![0, 5],
+            "the seed and the latest post squashed behind it fill queueSize=2"
         );
     }
 
@@ -13390,9 +13374,9 @@ mod tests {
     }
 
     /// Raw fast path: an Idle monitor drains its channel into the op's queue
-    /// of queueSize, which squashes into its tail (pvxs `doPost`), so a
-    /// 2-deep channel takes five events and START delivers the seed, the
-    /// first event and the newest.
+    /// of queueSize, which holds the seed and squashes into its tail (pvxs
+    /// `doPost`), so a 2-deep channel takes five events and START delivers
+    /// the seed and the newest.
     #[epics_macros_rs::epics_test]
     async fn pvx61_raw_idle_monitor_squashes_its_channel_to_queue_size() {
         let order = ByteOrder::Little;
@@ -13438,7 +13422,7 @@ mod tests {
         .await
         .expect("MONITOR START ok");
 
-        let seq = pvx61_take_data_a(&mut rx, &intro, order, 3, || {
+        let seq = pvx61_take_data_a(&mut rx, &intro, order, 2, || {
             raw_tx
                 .try_send(pvx61_raw_event(PVX61_END, order))
                 .expect("end marker queued");
@@ -13446,8 +13430,183 @@ mod tests {
         .await;
         assert_eq!(
             seq,
-            vec![0, 1, 5],
-            "the seed, then the op's queue of 2 with the newest squashed into its tail"
+            vec![0, 5],
+            "the seed and the newest squashed behind it fill queueSize=2"
+        );
+    }
+
+    /// The seed takes a queueSize slot on the two paths the restored tests
+    /// above do not reach: a decoded source whose channel the server drains,
+    /// and a raw source that rings its events. queueSize 2, five posts while
+    /// Idle, START: the seed and the newest.
+    #[epics_macros_rs::epics_test]
+    async fn pvx61_seed_counts_in_queue_size_for_a_channel_and_a_raw_ring() {
+        let order = ByteOrder::Little;
+        let intro = three_field_intro();
+        let ioid = 714u32;
+        let (post, updates) = mpsc::channel::<PvField>(8);
+        let chan: DynSource = Arc::new(ChanSeedSource {
+            intro: intro.clone(),
+            seed: three_field_value(0, 0, 0),
+            rx: std::sync::Mutex::new(Some(updates.into())),
+        });
+        let (ring_post, ring) =
+            crate::server_native::MonitorRing::<crate::server_native::RawMonitorEvent>::bounded(2);
+        let raw: DynSource = Arc::new(RawSeedSource {
+            intro: intro.clone(),
+            seed: three_field_value(0, 0, 0),
+            raw_rx: std::sync::Mutex::new(Some(MonitorStream::Ring(ring))),
+        });
+        let posts: [(DynSource, Box<dyn Fn(i32)>); 2] = [
+            (
+                chan,
+                Box::new(move |a| {
+                    post.try_send(three_field_value(a, 0, 0))
+                        .expect("the channel has room")
+                }),
+            ),
+            (
+                raw,
+                Box::new(move |a| {
+                    ring_post.post(pvx61_raw_event(a, order), false);
+                }),
+            ),
+        ];
+        let mut got = Vec::new();
+        for (sid, (source, post)) in (1u32..).zip(posts) {
+            let mut channels = ChannelTable::new();
+            channels.insert(
+                sid,
+                ChannelState::detached(ChannelOpen {
+                    name: "dut".into(),
+                    cid: 0,
+                    sid,
+                    introspection: Some(std::sync::Arc::new(intro.clone())),
+                    source,
+                    stat: crate::server_native::peers::ChannelStat::new(String::new()),
+                    open_cred: Arc::new(ClientCredentials::anonymous(TEST_PEER)),
+                }),
+            );
+            let (tx, mut rx) = test_srv_tx(64);
+            let config = PvaServerConfig::default();
+            let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
+            let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
+            let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
+            pvx61_drive(
+                &pvx61_init_frame(sid, ioid, 2, order),
+                &tx,
+                &mut channels,
+                order,
+                &config,
+                &mut encode_cache,
+                peer,
+                &cred,
+                &discard_mon_fin(),
+            )
+            .await
+            .expect("MONITOR INIT ok");
+            let _ = rx.recv().await.expect("INIT introspection reply");
+            for a in 1..=5 {
+                post(a);
+            }
+            pvx61_drive(
+                &pvx61_ctrl_frame(sid, ioid, 0x44, order),
+                &tx,
+                &mut channels,
+                order,
+                &config,
+                &mut encode_cache,
+                peer,
+                &cred,
+                &discard_mon_fin(),
+            )
+            .await
+            .expect("MONITOR START ok");
+            got.push(pvx61_take_data_a(&mut rx, &intro, order, 2, || post(PVX61_END)).await);
+        }
+        assert_eq!(
+            got,
+            [[0, 5], [0, 5]],
+            "the channel's and the raw ring's: the seed and the newest"
+        );
+    }
+
+    /// The seed takes a queueSize slot of a `PvField` ring a source serves
+    /// through the default `subscribe_seeded`, whose stream maps the ring's
+    /// values: five posts while Idle, START. At queueSize 2 the seed and the
+    /// newest; at 1 the posts fold into the seed (pvxs `queue.back().assign`).
+    #[epics_macros_rs::epics_test]
+    async fn pvx61_seed_counts_in_queue_size_for_a_mapped_ring() {
+        let order = ByteOrder::Little;
+        let intro = three_field_intro();
+        let ioid = 715u32;
+        let mut got = Vec::new();
+        for (sid, queue_size) in [(1u32, 2usize), (2, 1)] {
+            let (post, ring) = crate::server_native::MonitorRing::<PvField>::bounded(queue_size);
+            let source: DynSource = Arc::new(ChanSeedSource {
+                intro: intro.clone(),
+                seed: three_field_value(0, 0, 0),
+                rx: std::sync::Mutex::new(Some(MonitorStream::Ring(ring))),
+            });
+            let mut channels = ChannelTable::new();
+            channels.insert(
+                sid,
+                ChannelState::detached(ChannelOpen {
+                    name: "dut".into(),
+                    cid: 0,
+                    sid,
+                    introspection: Some(std::sync::Arc::new(intro.clone())),
+                    source,
+                    stat: crate::server_native::peers::ChannelStat::new(String::new()),
+                    open_cred: Arc::new(ClientCredentials::anonymous(TEST_PEER)),
+                }),
+            );
+            let (tx, mut rx) = test_srv_tx(64);
+            let config = PvaServerConfig::default();
+            let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
+            let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
+            let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
+            pvx61_drive(
+                &pvx61_init_frame(sid, ioid, queue_size as i32, order),
+                &tx,
+                &mut channels,
+                order,
+                &config,
+                &mut encode_cache,
+                peer,
+                &cred,
+                &discard_mon_fin(),
+            )
+            .await
+            .expect("MONITOR INIT ok");
+            let _ = rx.recv().await.expect("INIT introspection reply");
+            for a in 1..=5 {
+                assert!(post.post(three_field_value(a, 0, 0), false));
+            }
+            pvx61_drive(
+                &pvx61_ctrl_frame(sid, ioid, 0x44, order),
+                &tx,
+                &mut channels,
+                order,
+                &config,
+                &mut encode_cache,
+                peer,
+                &cred,
+                &discard_mon_fin(),
+            )
+            .await
+            .expect("MONITOR START ok");
+            got.push(
+                pvx61_take_data_a(&mut rx, &intro, order, queue_size, || {
+                    assert!(post.post(three_field_value(PVX61_END, 0, 0), false));
+                })
+                .await,
+            );
+        }
+        assert_eq!(
+            got,
+            [vec![0, 5], vec![5]],
+            "queueSize 2: the seed and the newest; queueSize 1: the seed with the newest folded in"
         );
     }
 
@@ -14300,9 +14459,7 @@ mod tests {
     /// The raw seed honors the per-event ACL recheck. An ACL reload that
     /// revokes READ during the idle window must suppress the raw seed
     /// (MONITOR FINISH, no seed DATA), symmetric with the decoded path where
-    /// the seed is rechecked when sent. Pre-fix the raw seed
-    /// was emitted via `seed_cooked.take()` without the recheck, so a client
-    /// that lost read access still received it.
+    /// the seed is rechecked when sent.
     #[epics_macros_rs::epics_test]
     async fn pvx61_raw_seed_rechecks_acl_on_reload() {
         use epics_base_rs::server::access_security::{AccessGate, AsgAslResolver, parse_acf};

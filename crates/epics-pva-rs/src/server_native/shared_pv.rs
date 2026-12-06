@@ -149,6 +149,41 @@ struct MonitorQueueInner<T> {
     producer_done: bool,
     /// The op's request mask, once the server adopted this queue.
     admission: Option<Admission<T>>,
+    seat: Seat<T>,
+}
+
+/// Where the op's first post is when the ring's reader keeps it as another
+/// element type ([`MonitorRing::hold_first`]).
+enum Seat<T> {
+    /// Not held: every slot is `items`'.
+    Free,
+    /// The reader holds it, and it takes one of `limit`'s slots ahead of
+    /// `items`. At `limit` 1 it is the tail too, so a post folds into it
+    /// (`queue.back().assign(val)`): `fold` is what did, for the reader to
+    /// apply as it takes the seed.
+    Held { fold: Option<T> },
+}
+
+impl<T: SquashTail> MonitorQueueInner<T> {
+    /// [`post_to_queue`] on this ring, past a seat the reader holds.
+    fn post(&mut self, value: T, maybe: bool) -> Posted {
+        let limit = self.limit;
+        match &mut self.seat {
+            Seat::Free => post_to_queue(&mut self.items, limit, value, maybe),
+            Seat::Held { .. } if limit > 1 || value.is_terminal() => {
+                post_to_queue(&mut self.items, limit - 1, value, maybe)
+            }
+            Seat::Held { .. } if maybe => Posted::Dropped,
+            Seat::Held { fold: Some(tail) } => {
+                tail.squash(value);
+                Posted::Squashed
+            }
+            Seat::Held { fold } => {
+                *fold = Some(value);
+                Posted::Squashed
+            }
+        }
+    }
 }
 
 /// pvxs `doPost`'s `real = first || testmask(val, pvMask)`
@@ -284,6 +319,47 @@ impl<T: SquashTail> MonitorRing<T> {
         inner.items.retain(|v| admission.admits(v));
         inner.admission = Some(admission);
     }
+
+    /// Make `seed` the op's first post, ahead of what was posted since the
+    /// ring was handed out. pvxs posts the connect-time value into the op's
+    /// queue like any update (`servermon.cpp:273`), so it takes one of the
+    /// `queueSize` slots, and what follows it queues and squashes behind it.
+    pub(crate) fn put_first(&self, seed: T) {
+        let mut inner = self.shared.inner.lock();
+        let behind = std::mem::replace(&mut inner.items, VecDeque::from([seed]));
+        self.requeue(&mut inner, behind);
+        drop(inner);
+        self.shared.notify.notify_one();
+    }
+
+    /// [`Self::put_first`] for a seed the reader keeps as another element
+    /// type, a mapped ring's: the ring holds its slot until
+    /// [`Self::release_first`].
+    pub(crate) fn hold_first(&self) {
+        let mut inner = self.shared.inner.lock();
+        inner.seat = Seat::Held { fold: None };
+        let behind = std::mem::take(&mut inner.items);
+        self.requeue(&mut inner, behind);
+    }
+
+    /// Give back the slot [`Self::hold_first`] took, as the reader takes the
+    /// seed, with what folded into it meanwhile.
+    pub(crate) fn release_first(&self) -> Option<T> {
+        match std::mem::replace(&mut self.shared.inner.lock().seat, Seat::Free) {
+            Seat::Held { fold } => fold,
+            Seat::Free => None,
+        }
+    }
+
+    /// Post `behind` again, after the seed, as if posted after it.
+    fn requeue(&self, inner: &mut MonitorQueueInner<T>, behind: VecDeque<T>) {
+        for value in behind {
+            let posted = inner.post(value, false);
+            if let Some(stat) = self.shared.stat.get() {
+                posted.count_into(stat);
+            }
+        }
+    }
 }
 
 fn make_monitor_queue<T>(limit: usize) -> (MonitorOutbox<T>, MonitorRing<T>) {
@@ -300,6 +376,7 @@ fn make_monitor_queue<T>(limit: usize) -> (MonitorOutbox<T>, MonitorRing<T>) {
             limit,
             producer_done: false,
             admission: None,
+            seat: Seat::Free,
         }),
         notify: tokio::sync::Notify::new(),
         receiver_dropped: AtomicBool::new(false),
@@ -382,8 +459,7 @@ impl<T: SquashTail> MonitorOutbox<T> {
         {
             return true;
         }
-        let limit = inner.limit;
-        let posted = post_to_queue(&mut inner.items, limit, value, maybe);
+        let posted = inner.post(value, maybe);
         if let Some(stat) = self.shared.stat.get() {
             posted.count_into(stat);
         }
@@ -3426,6 +3502,28 @@ mod tests {
         assert!(!sets[1].same_set(&sets[2]));
         assert_eq!(sets[1], vec!["value".to_string()]);
         assert_eq!(sets[2], vec!["timeStamp.secondsPastEpoch".to_string()]);
+    }
+
+    /// The seed put first takes a slot, and what was posted before it queues
+    /// and squashes behind it as if posted after it; a terminal stays last.
+    #[test]
+    fn a_seed_put_first_takes_a_slot_ahead_of_the_backlog() {
+        let (post, mut rx) = MonitorRing::<MonitorUpdate>::bounded(2);
+        let update = |v: i32| MonitorUpdate::from(PvField::Scalar(ScalarValue::Int(v)));
+        post.post(update(1), false);
+        post.post(update(2), false);
+        post.post(update(3), false);
+        post.post(MonitorUpdate::type_change(), false);
+        rx.put_first(update(0));
+        let mut got = Vec::new();
+        while let Ok(u) = rx.try_recv() {
+            got.push(match &*u.value {
+                _ if u.type_changed => -1,
+                PvField::Scalar(ScalarValue::Int(v)) => *v,
+                other => panic!("not an int: {other:?}"),
+            });
+        }
+        assert_eq!(got, [0, 3, -1]);
     }
 
     /// A ring the server adopts with a request mask drops what the mask

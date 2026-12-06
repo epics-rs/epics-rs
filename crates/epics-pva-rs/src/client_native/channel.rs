@@ -831,13 +831,15 @@ impl ConnectionPool {
                 tcp_timeout,
                 max_message_size: *self.max_message_size.lock(),
             };
+            // Boxed: the dial is most of this future, which every channel's
+            // resolution holds, and only the dialing owner gets this far.
             let connect_result = match tls {
                 // Without the `tls` feature `TlsClientConfig` is uninhabited,
                 // so this arm cannot be reached — and is not compiled. The
                 // `None` arm below is then already exhaustive.
                 #[cfg(feature = "tls")]
                 Some(cfg) => {
-                    ServerConn::connect_tls(
+                    Box::pin(ServerConn::connect_tls(
                         reactor,
                         addr,
                         &addr.ip().to_string(),
@@ -845,12 +847,12 @@ impl ConnectionPool {
                         user,
                         host,
                         conn_config,
-                    )
+                    ))
                     .await
                 }
                 #[cfg(not(feature = "tls"))]
                 Some(cfg) => match *cfg {},
-                None => ServerConn::connect(reactor, addr, user, host, conn_config).await,
+                None => Box::pin(ServerConn::connect(reactor, addr, user, host, conn_config)).await,
             };
             let fresh = match connect_result {
                 Ok(fresh) => fresh,

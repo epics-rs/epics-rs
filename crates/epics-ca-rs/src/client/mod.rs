@@ -5106,9 +5106,8 @@ pub(crate) fn parse_addr_list_with_hostnames() -> CaResult<Vec<AddrEntry>> {
     Ok(crate::iocinf::remove_duplicate_addresses(addrs, |e| e.sock))
 }
 
-/// AUTO_ADDR_LIST=YES expansion: append broadcast NICs, then a C-parity
-/// loopback fallback (when bcast enumeration is empty), then the
-/// Rust-only limited-broadcast safety net. Extracted from
+/// AUTO_ADDR_LIST=YES expansion: append broadcast NICs, or the C-parity
+/// loopback fallback when bcast enumeration is empty. Extracted from
 /// `parse_addr_list_with_hostnames` so the bcast list can be injected
 /// in unit tests (real-NIC enumeration is environment-dependent).
 fn append_auto_addr_entries(addrs: &mut Vec<AddrEntry>, bcasts: &[Ipv4Addr], server_port: u16) {
@@ -5122,10 +5121,7 @@ fn append_auto_addr_entries(addrs: &mut Vec<AddrEntry>, bcasts: &[Ipv4Addr], ser
     // lines 199-223): when AUTO=YES AND broadcast-interface
     // enumeration returns nothing, add `INADDR_LOOPBACK` so a
     // pure-localhost setup (CI container, single-NIC dev box, host
-    // with only `lo`) still surfaces an in-host IOC. Without this,
-    // the only fallback below (`255.255.255.255`) reaches no
-    // interface on a host without a routable subnet, and
-    // localhost-only IOCs become invisible. Distinct from the
+    // with only `lo`) still surfaces an in-host IOC. Distinct from the
     // explicit `EPICS_CA_ADDR_LIST` path above — that one already
     // handles operators who name their loopback IOC explicitly.
     if bcasts.is_empty() {
@@ -5133,17 +5129,6 @@ fn append_auto_addr_entries(addrs: &mut Vec<AddrEntry>, bcasts: &[Ipv4Addr], ser
         if !addrs.iter().any(|e| e.sock == loopback) {
             addrs.push(AddrEntry::new(loopback, None, server_port));
         }
-    }
-    // Rust-only safety net (no C analogue): limited broadcast as a
-    // last-resort fallback. Multi-NIC enumeration may return only
-    // unusable broadcasts (point-to-point, IPv6-only), and
-    // `255.255.255.255` is the kernel's degenerate destination that
-    // the routing table usually pins to the default-route NIC.
-    // Cheap to include — `removeDuplicateAddresses` upstream is the
-    // CA-side dedupe, ours is the `!any` guard above.
-    let fallback = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, server_port));
-    if !addrs.iter().any(|e| e.sock == fallback) {
-        addrs.push(AddrEntry::new(fallback, None, server_port));
     }
 }
 
@@ -5391,48 +5376,35 @@ mod auto_addr_list_tests {
         SocketAddr::V4(SocketAddrV4::new(ip, port))
     }
 
+    fn socks(addrs: &[AddrEntry]) -> Vec<SocketAddr> {
+        addrs.iter().map(|e| e.sock).collect()
+    }
+
     /// C parity — `iocinf.cpp::configureChannelAccessAddressList`
-    /// lines 199-223 add INADDR_LOOPBACK when broadcast enumeration
-    /// returns nothing. Without this, a pure-localhost host hits the
-    /// 255.255.255.255 path only and loopback IOCs are invisible.
+    /// lines 199-223 add INADDR_LOOPBACK, and only it, when broadcast
+    /// enumeration returns nothing.
     #[test]
     fn loopback_added_when_no_broadcasts() {
         let mut addrs: Vec<AddrEntry> = Vec::new();
         append_auto_addr_entries(&mut addrs, &[], 5064);
-        assert!(
-            addrs
-                .iter()
-                .any(|e| e.sock == sock(Ipv4Addr::LOCALHOST, 5064))
-        );
-        assert!(
-            addrs
-                .iter()
-                .any(|e| e.sock == sock(Ipv4Addr::BROADCAST, 5064))
-        );
+        assert_eq!(socks(&addrs), [sock(Ipv4Addr::LOCALHOST, 5064)]);
     }
 
-    /// When real broadcast NICs exist, loopback is NOT injected
-    /// (matches C: `if ellCount(&tmpList) == 0` gate).
+    /// When real broadcast NICs exist, the auto list is exactly their
+    /// broadcasts: no loopback (C's `if ellCount(&tmpList) == 0` gate) and
+    /// no limited broadcast, which C never adds and which would reach an
+    /// IOC on one of those subnets a second time.
     #[test]
     fn loopback_not_added_when_broadcasts_present() {
         let mut addrs: Vec<AddrEntry> = Vec::new();
-        let bcasts = vec![Ipv4Addr::new(192, 168, 1, 255)];
+        let bcasts = [
+            Ipv4Addr::new(192, 168, 1, 255),
+            Ipv4Addr::new(10, 0, 0, 255),
+        ];
         append_auto_addr_entries(&mut addrs, &bcasts, 5064);
-        assert!(
-            addrs
-                .iter()
-                .any(|e| e.sock == sock(Ipv4Addr::new(192, 168, 1, 255), 5064))
-        );
-        assert!(
-            !addrs
-                .iter()
-                .any(|e| e.sock == sock(Ipv4Addr::LOCALHOST, 5064))
-        );
-        // Rust-only safety net still added.
-        assert!(
-            addrs
-                .iter()
-                .any(|e| e.sock == sock(Ipv4Addr::BROADCAST, 5064))
+        assert_eq!(
+            socks(&addrs),
+            [sock(bcasts[0], 5064), sock(bcasts[1], 5064)]
         );
     }
 
@@ -5450,22 +5422,15 @@ mod auto_addr_list_tests {
         assert_eq!(count, 1, "loopback must not be duplicated");
     }
 
-    /// Custom EPICS_CA_SERVER_PORT carries into all synthesized
-    /// entries (loopback + safety-net broadcast).
+    /// Custom EPICS_CA_SERVER_PORT carries into the synthesized entries.
     #[test]
     fn respects_custom_server_port() {
         let mut addrs: Vec<AddrEntry> = Vec::new();
         append_auto_addr_entries(&mut addrs, &[], 5066);
-        assert!(
-            addrs
-                .iter()
-                .any(|e| e.sock == sock(Ipv4Addr::LOCALHOST, 5066))
-        );
-        assert!(
-            addrs
-                .iter()
-                .any(|e| e.sock == sock(Ipv4Addr::BROADCAST, 5066))
-        );
+        assert_eq!(socks(&addrs), [sock(Ipv4Addr::LOCALHOST, 5066)]);
+        let mut addrs: Vec<AddrEntry> = Vec::new();
+        append_auto_addr_entries(&mut addrs, &[Ipv4Addr::new(192, 168, 1, 255)], 5066);
+        assert_eq!(socks(&addrs), [sock(Ipv4Addr::new(192, 168, 1, 255), 5066)]);
     }
 }
 

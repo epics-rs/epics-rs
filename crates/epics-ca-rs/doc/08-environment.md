@@ -26,8 +26,8 @@ EPICS_CA_ADDR_LIST="10.0.0.1 10.0.0.2:5064 ioc.example.com"
 ### `EPICS_CA_AUTO_ADDR_LIST` (libca)
 
 `YES` (default) → also include the broadcast address of every up,
-non-loopback IPv4 interface, plus the limited broadcast
-`255.255.255.255` as a final fallback.
+non-loopback IPv4 interface, or the loopback address when there is
+none, as libca does.
 
 `NO` → use **only** what's in `EPICS_CA_ADDR_LIST` (which must be
 non-empty, otherwise the search engine will silently send no traffic).

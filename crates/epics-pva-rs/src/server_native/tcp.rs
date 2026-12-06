@@ -6100,7 +6100,7 @@ async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
         // churn on a hot circuit. The read-stall bound (`op_timeout`)
         // is enforced coarsely by the connection loop's deadline tick,
         // which checks the age of the last completed frame.
-        if rx.read_from(reader).await? == 0 {
+        if rx.read_from(reader).await?.is_none() {
             return Err(PvaError::Protocol("client closed".into()));
         }
     }

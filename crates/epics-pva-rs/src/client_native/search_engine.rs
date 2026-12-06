@@ -3237,8 +3237,7 @@ async fn ns_run_once(
                 }
             }
             res = rx.read_from(&mut reader) => {
-                let n = res.map_err(std::io::Error::other)?;
-                if n == 0 {
+                if res.map_err(std::io::Error::other)?.is_none() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "NS closed",
@@ -6563,6 +6562,94 @@ mod tests {
         })
         .await
         .expect("neither the name server script nor the circuit finished")
+    }
+
+    /// Frames that come in the read that brings CONNECTION_VALIDATED are
+    /// handled with the name server silent after them: here a staging
+    /// buffer's worth of frames ending in a SEARCH_RESPONSE, which reaches
+    /// the engine while the circuit stays open.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn frames_read_with_connection_validated_reach_the_engine_at_once() {
+        use crate::client_native::server_conn::tests::{
+            read_validation_reply, validated, validation_request,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ns_addr = listener.local_addr().unwrap();
+        let guid = [0x42u8; 12];
+        let resp = crate::server_native::search::build_search_response_proto(
+            guid,
+            0,
+            ns_addr.port(),
+            &[7],
+            ByteOrder::Little,
+            "tcp",
+        );
+        let mut tail = validated(&[0xFF]);
+        let rest = crate::frame_rx::STAGING - tail.len() - PvaHeader::SIZE - resp.len();
+        let pad = rest % PvaHeader::SIZE;
+        // An application ECHO, which the circuit ignores, pads the write to
+        // the buffer's size.
+        PvaHeader::application(true, ByteOrder::Little, Command::Echo.code(), pad as u32)
+            .write_into(&mut tail);
+        tail.resize(tail.len() + pad, 0);
+        for _ in 0..rest / PvaHeader::SIZE {
+            PvaHeader::control(
+                true,
+                ByteOrder::Little,
+                ControlCommand::SetByteOrder.code(),
+                0,
+            )
+            .write_into(&mut tail);
+        }
+        tail.extend_from_slice(&resp);
+        assert_eq!(tail.len(), crate::frame_rx::STAGING);
+
+        let (_search_tx, mut search_rx) = mpsc::channel(4);
+        let (response_tx, mut response_rx) = mpsc::channel(4);
+        let (ready_tx, _ready_rx) = mpsc::channel(1);
+        let (ready, queued) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let params = NsConnParams {
+            user: "op".into(),
+            host: "box".into(),
+            tcp_timeout: Duration::from_secs(30),
+            ignore_guids: Arc::default(),
+        };
+        let client = ns_run_once(
+            ns_addr,
+            &mut search_rx,
+            &response_tx,
+            &ready_tx,
+            &ready,
+            &queued,
+            &params,
+        );
+        let server = async {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut first = Vec::new();
+            PvaHeader::control(
+                true,
+                ByteOrder::Little,
+                ControlCommand::SetByteOrder.code(),
+                0,
+            )
+            .write_into(&mut first);
+            first.extend_from_slice(&validation_request(&["anonymous"]));
+            sock.write_all(&first).await.unwrap();
+            read_validation_reply(&mut sock).await;
+            sock.write_all(&tail).await.unwrap();
+            let reply = response_rx.recv().await.expect("the engine's receiver");
+            (sock, reply)
+        };
+        let (_sock, reply) = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            tokio::select! {
+                r = server => r,
+                r = client => panic!("the name-server circuit ended: {r:?}"),
+            }
+        })
+        .await
+        .expect("the SEARCH_RESPONSE read with CONNECTION_VALIDATED never reached the engine");
+        assert_eq!(reply.resp.guid, guid);
     }
 
     /// `frame` (one whole LE application frame) re-cut into a FIRST and a

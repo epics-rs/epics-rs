@@ -18,7 +18,7 @@ use crate::proto::PvaHeader;
 
 /// Capacity of the staging buffer. It never grows: what stays in it between
 /// reads is at most a partial header.
-const STAGING: usize = 16 * 1024;
+pub(crate) const STAGING: usize = 16 * 1024;
 
 pub(crate) struct FrameRx {
     role: PeerRole,
@@ -89,13 +89,19 @@ impl FrameRx {
         Ok(None)
     }
 
-    /// One read from `reader` into where the next bytes belong; `Ok(0)` is the
-    /// peer closing. Call only after [`Self::next_frame`] returned `None`.
-    /// Cancel-safe: a read that does not complete consumes nothing.
-    pub(crate) async fn read_from<R>(&mut self, reader: &mut R) -> PvaResult<usize>
+    /// One read from `reader` into where the next bytes belong: the bytes
+    /// read, or `None` once the peer closed. While the bytes received may
+    /// still hold a frame it reads nothing and returns `Some(0)` at once, so
+    /// no read waits on the peer for a frame [`Self::next_frame`] can return
+    /// now, and every read it makes has room. Cancel-safe: a read that does
+    /// not complete consumes nothing.
+    pub(crate) async fn read_from<R>(&mut self, reader: &mut R) -> PvaResult<Option<usize>>
     where
         R: AsyncRead + Unpin + ?Sized,
     {
+        if self.may_frame() {
+            return Ok(Some(0));
+        }
         let n = if let Some((header, payload)) = &mut self.partial {
             let len = header.payload_length as usize;
             if payload.len() == payload.capacity() {
@@ -112,7 +118,16 @@ impl FrameRx {
                 .read_buf(&mut (&mut self.staging).limit(room))
                 .await?
         };
-        Ok(n)
+        Ok((n > 0).then_some(n))
+    }
+
+    /// Whether [`Self::next_frame`] has something to act on: a whole payload,
+    /// or a whole header.
+    fn may_frame(&self) -> bool {
+        match &self.partial {
+            Some((header, payload)) => payload.len() >= header.payload_length as usize,
+            None => self.staging.len() - self.start >= PvaHeader::SIZE,
+        }
     }
 
     /// Bytes received and not yet returned as a frame.
@@ -188,7 +203,7 @@ mod tests {
                 out.push(f);
             }
             reads += 1;
-            if rx.read_from(&mut reader).await.unwrap() == 0 {
+            if rx.read_from(&mut reader).await.unwrap().is_none() {
                 assert_eq!(rx.buffered(), 0, "a frame was left half-read");
                 return (out, reads);
             }
@@ -199,6 +214,98 @@ mod tests {
         (0..len)
             .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
             .collect()
+    }
+
+    /// Hands out each chunk in one read, then never completes another.
+    struct ThenSilent(std::collections::VecDeque<Vec<u8>>);
+
+    impl AsyncRead for ThenSilent {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            match self.0.pop_front() {
+                Some(chunk) => {
+                    buf.put_slice(&chunk);
+                    std::task::Poll::Ready(Ok(()))
+                }
+                None => std::task::Poll::Pending,
+            }
+        }
+    }
+
+    /// The read's outcome if it completes at once, `None` if it waits.
+    fn read_now(rx: &mut FrameRx, reader: &mut ThenSilent) -> Option<Option<usize>> {
+        use futures_util::FutureExt;
+        rx.read_from(reader).now_or_never().map(Result::unwrap)
+    }
+
+    /// A read while the bytes received may still hold a frame reads nothing
+    /// and completes at once: it neither waits on a silent peer with a frame
+    /// in hand nor reads a staging buffer full of frames as the peer closing.
+    /// One case per boundary of what may frame.
+    #[test]
+    fn a_read_with_a_frame_in_hand_reads_nothing() {
+        let head = app_frame(Command::Echo.code(), b"a");
+        let fill = pattern(STAGING - head.len() - PvaHeader::SIZE, 5);
+        let wire = [head, app_frame(Command::Echo.code(), &fill)].concat();
+        let mut rx = FrameRx::new(PeerRole::Client, None);
+        let mut reader = ThenSilent([wire].into());
+        assert_eq!(read_now(&mut rx, &mut reader), Some(Some(STAGING)));
+        assert_eq!(
+            read_now(&mut rx, &mut reader),
+            Some(Some(0)),
+            "a staging buffer full of frames"
+        );
+        assert!(rx.next_frame().unwrap().is_some());
+        assert_eq!(
+            read_now(&mut rx, &mut reader),
+            Some(Some(0)),
+            "a frame in hand"
+        );
+        assert!(rx.next_frame().unwrap().is_some());
+        assert_eq!(read_now(&mut rx, &mut reader), None, "nothing in hand");
+
+        // A whole header frames, its body short; a partial one does not.
+        let short = app_frame(Command::Get.code(), &[1, 2]);
+        let mut rx = FrameRx::new(PeerRole::Client, None);
+        let mut reader = ThenSilent(
+            [
+                short[..PvaHeader::SIZE - 1].to_vec(),
+                short[PvaHeader::SIZE - 1..PvaHeader::SIZE].to_vec(),
+            ]
+            .into(),
+        );
+        assert_eq!(
+            read_now(&mut rx, &mut reader),
+            Some(Some(PvaHeader::SIZE - 1))
+        );
+        assert_eq!(
+            read_now(&mut rx, &mut reader),
+            Some(Some(1)),
+            "a partial header"
+        );
+        assert_eq!(
+            read_now(&mut rx, &mut reader),
+            Some(Some(0)),
+            "a whole header"
+        );
+
+        // A payload read in place, whole and not yet taken.
+        let big = app_frame(Command::Get.code(), &pattern(STAGING + 100, 6));
+        let mut rx = FrameRx::new(PeerRole::Client, None);
+        let mut reader = ThenSilent([big[..STAGING].to_vec(), big[STAGING..].to_vec()].into());
+        assert_eq!(read_now(&mut rx, &mut reader), Some(Some(STAGING)));
+        assert!(rx.next_frame().unwrap().is_none());
+        assert_eq!(read_now(&mut rx, &mut reader), Some(Some(108)));
+        assert_eq!(
+            read_now(&mut rx, &mut reader),
+            Some(Some(0)),
+            "a whole payload read in place"
+        );
+        assert!(rx.next_frame().unwrap().is_some());
+        assert_eq!(read_now(&mut rx, &mut reader), None, "nothing in hand");
     }
 
     /// A 1 MiB MONITOR and GET reply between small frames arrive byte-exact
@@ -279,7 +386,7 @@ mod tests {
             .write_into(&mut wire);
         wire.extend(pattern(64 << 10, 4));
         let mut reader = std::io::Cursor::new(wire);
-        while rx.read_from(&mut reader).await.unwrap() > 0 {
+        while rx.read_from(&mut reader).await.unwrap().is_some() {
             assert!(rx.next_frame().unwrap().is_none());
         }
         let (_, payload) = rx.partial.as_ref().expect("frame in progress");
@@ -303,7 +410,7 @@ mod tests {
         let mut reader = std::io::Cursor::new(wire);
         assert_eq!(
             rx.read_from(&mut reader).await.unwrap(),
-            PvaHeader::SIZE + 1
+            Some(PvaHeader::SIZE + 1)
         );
         assert!(rx.next_frame().unwrap().is_none());
         let (_, payload) = rx.partial.as_ref().expect("frame in progress");

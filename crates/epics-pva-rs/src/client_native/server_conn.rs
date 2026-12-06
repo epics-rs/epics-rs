@@ -1015,11 +1015,11 @@ impl ServerConn {
                     biased;
                     _ = circuit.cancel.cancelled() => break,
                     res = rx.read_from(&mut reader) => match res {
-                        Ok(0) => {
+                        Ok(None) => {
                             debug!("server closed");
                             break;
                         }
-                        Ok(n) => {
+                        Ok(Some(n)) => {
                             // pvxs runs `cleanup` and `bevRead` on one loop
                             // thread: a read is routed before `close`
                             // returns or not at all.
@@ -1808,7 +1808,7 @@ async fn read_one_frame<R: tokio::io::AsyncRead + Unpin>(
             n = rx.read_from(reader) => n?,
             () = clock.sleep(tcp_timeout) => return Err(PvaError::Timeout),
         };
-        if n == 0 {
+        if n.is_none() {
             return Err(PvaError::Protocol("server closed during handshake".into()));
         }
     }
@@ -2679,6 +2679,88 @@ pub(crate) mod tests {
             res.is_ok(),
             "non-success CONNECTION_VALIDATED must proceed anonymously (pvxs parity), got {res:?}"
         );
+    }
+
+    /// Frames that come in the read that brings CONNECTION_VALIDATED are
+    /// routed with the server silent after them: here a staging buffer's
+    /// worth of control echo requests, each answered in order, the circuit
+    /// left open.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn frames_read_with_connection_validated_are_routed_at_once() {
+        use fact_budget::FACT_BUDGET;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut tail = validated(&[0xFF]);
+        let rest = crate::frame_rx::STAGING - tail.len() - PvaHeader::SIZE;
+        let (pings, pad) = ((rest / PvaHeader::SIZE) as u32, rest % PvaHeader::SIZE);
+        // An application ECHO, which the client ignores, pads the write to
+        // the buffer's size.
+        PvaHeader::application(true, ByteOrder::Little, Command::Echo.code(), pad as u32)
+            .write_into(&mut tail);
+        tail.resize(tail.len() + pad, 0);
+        for i in 0..pings {
+            PvaHeader::control(
+                true,
+                ByteOrder::Little,
+                ControlCommand::EchoRequest.code(),
+                i,
+            )
+            .write_into(&mut tail);
+        }
+        assert_eq!(tail.len(), crate::frame_rx::STAGING);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut first = Vec::new();
+            PvaHeader::control(
+                true,
+                ByteOrder::Little,
+                ControlCommand::SetByteOrder.code(),
+                0,
+            )
+            .write_into(&mut first);
+            first.extend_from_slice(&validation_request(&["anonymous"]));
+            sock.write_all(&first).await.unwrap();
+            read_validation_reply(&mut sock).await;
+            sock.write_all(&tail).await.unwrap();
+            let (mut answered, mut hdr) = (0, [0u8; PvaHeader::SIZE]);
+            while answered < pings {
+                sock.read_exact(&mut hdr)
+                    .await
+                    .expect("the client closed the circuit");
+                let h = PvaHeader::decode(&mut std::io::Cursor::new(&hdr[..])).unwrap();
+                if !h.flags.is_control() {
+                    let mut body = vec![0; h.payload_length as usize];
+                    sock.read_exact(&mut body).await.unwrap();
+                } else if h.command == ControlCommand::EchoResponse.code() {
+                    assert_eq!(h.payload_length, answered, "answered out of order");
+                    answered += 1;
+                }
+            }
+            sock
+        });
+        let conn = ServerConn::connect_on(
+            &crate::test_reactor(),
+            addr,
+            b"testuser",
+            b"testhost",
+            ConnConfig {
+                tcp_timeout: FACT_BUDGET,
+                max_message_size: None,
+            },
+            // Never advanced: no heartbeat or read deadline moves the circuit.
+            LivenessClock::Manual(Arc::new(crate::liveness_clock::ManualClock::default())),
+        )
+        .await
+        .expect("handshake must succeed");
+        let _sock = tokio::time::timeout(FACT_BUDGET, server)
+            .await
+            .expect("the echo requests read with CONNECTION_VALIDATED were never answered")
+            .unwrap();
+        assert!(conn.is_alive(), "the circuit closed");
     }
 
     #[test]

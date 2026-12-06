@@ -323,13 +323,14 @@ impl Link {
         self.ended.notify_waiters();
     }
 
-    /// The channel entered `Active` on `binding`, under its state lock so no
-    /// resolver sees it active before its connectors are told.
-    fn entered(&self, ch: &Channel, binding: &Arc<Binding>) {
+    /// The channel enters `Active` on `binding`, under its state lock so no
+    /// resolver sees it active before its connectors are told. False if the
+    /// SID ended since the bind: that end found it unbound and told no one,
+    /// and an end after this tells the connectors itself.
+    fn entered(&self, ch: &Channel, binding: &Arc<Binding>) -> bool {
         let mut c = self.connectors.lock();
-        // An end since the bind found it unbound, and told no one.
         if binding.is_destroyed() {
-            return;
+            return false;
         }
         c.bound = Some(Arc::downgrade(binding));
         for k in &c.list {
@@ -337,6 +338,7 @@ impl Link {
                 ch.deliver(k);
             }
         }
+        true
     }
 
     /// Whether resolver `id` goes on after an attempt.
@@ -1765,8 +1767,9 @@ impl Channel {
 
     /// Binds the SID the router registered on this channel's CREATE_CHANNEL
     /// reply, with `binding`, and enters `Active`, the only way in, returning
-    /// the SID. It refuses a closed channel, and the channel is not created (`None`) if
-    /// its circuit died or the server destroyed the SID since the reply;
+    /// the SID. It refuses a closed channel, and the channel is not created
+    /// (`None`) if its circuit died or the SID ended since the reply, its bind
+    /// included;
     /// `created` dropped unbound ends the SID on the server if it is still
     /// registered, as pvxs answers a reply for a channel no one holds
     /// (`clientconn.cpp:341-362`).
@@ -1788,8 +1791,12 @@ impl Channel {
             return Ok(None);
         }
         // A bound channel leaves the ring, as pvxs drops one that is not
-        // searching from its bucket (`client.cpp:1109-1112`).
+        // searching from its bucket (`client.cpp:1109-1112`). Before
+        // `entered`, so the resolve of an end after it is not undone.
         *self.search.lock() = Search::None;
+        if !self.link.entered(self, &binding) {
+            return Ok(None);
+        }
         *self.last_close_registration.lock() = Some(Bound {
             sid,
             server: server.clone(),
@@ -1800,7 +1807,6 @@ impl Channel {
             sid,
             expected_guid,
         };
-        self.link.entered(self, &binding);
         drop(state);
         self.state_changed.notify_waiters();
         Ok(Some(sid))
@@ -2904,8 +2910,9 @@ mod tests {
     }
 
     /// A SID that ends after the bind found its registration but before the
-    /// channel entered `Active` was never told to the connectors, which still
-    /// hold the channel unbound: it goes back in the ring and binds again.
+    /// channel entered `Active` is not handed to the attempt's op, and the
+    /// connectors, never told of it, still hold the channel unbound: it goes
+    /// back in the ring and binds again.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "current_thread")]
     async fn a_sid_that_ends_before_the_channel_enters_active_is_resolved_again() {
@@ -2937,8 +2944,10 @@ mod tests {
                 .unwrap();
             let (created, binding) = ch.do_create_channel(&server).await.unwrap();
             binding.end(|| ());
-            ch.activate(created, binding, &server, Some(hit.guid))
+            let handed = ch
+                .activate(created, binding, &server, Some(hit.guid))
                 .unwrap();
+            assert_eq!(handed, None, "the op was handed the ended SID");
         }
         assert!(!ch.is_active(), "an ended SID read as active");
         pending_ticket(&ch).found(hit);

@@ -459,7 +459,8 @@ pub(crate) struct SubscriptionRecord {
     pub needs_restore: bool,
     /// Client-side deadband: suppress callback if |new - old| < deadband.
     pub deadband: f64,
-    /// Last delivered scalar value (for deadband filtering).
+    /// Last delivered scalar value (for deadband filtering) on the current
+    /// connection.
     pub last_value: Option<f64>,
     /// Diagnostic counter — number of overflow-coalesce events for
     /// this subscription. Mirrors `dbEvent.c::pevent->nreplace`.
@@ -717,6 +718,7 @@ impl SubscriptionRegistry {
         for rec in self.subscriptions.values_mut() {
             if cids.contains(&rec.cid) {
                 rec.needs_restore = true;
+                rec.last_value = None;
                 rec.consumer.error(CaError::Disconnected);
             }
         }
@@ -1597,6 +1599,39 @@ mod tests {
             let len = rx.lock().items.len();
             assert!(len <= CAPACITY + 3, "{len} queued after arrival {v}");
         }
+    }
+
+    /// The deadband compares within one connection: the first update after
+    /// an outage passes it, as rsrv sends the current value on every
+    /// `EVENT_ADD` (`camessage.c:1907`), however close it is to the last
+    /// one before.
+    #[test]
+    fn the_first_update_after_an_outage_passes_the_deadband() {
+        let mut reg = SubscriptionRegistry::new();
+        let (tx, rx) = MonitorQueue::pair(4);
+        let mut rec = slotted_record(tx);
+        rec.deadband = 5.0;
+        reg.add(rec);
+        post_long(&mut reg, 10);
+        assert!(matches!(
+            post_long(&mut reg, 12),
+            MonitorDeliveryOutcome::Filtered
+        ));
+
+        reg.mark_disconnected(&[100]);
+        assert!(matches!(
+            post_long(&mut reg, 11),
+            MonitorDeliveryOutcome::Delivered
+        ));
+
+        assert_eq!(
+            drain(&rx),
+            [
+                Ok(EpicsValue::Long(10)),
+                Err(ECA_DISCONN),
+                Ok(EpicsValue::Long(11)),
+            ]
+        );
     }
 
     /// A′ (2a): while paused, a value is held in the `gated` cell

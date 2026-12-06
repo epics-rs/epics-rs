@@ -228,8 +228,11 @@ fn signal(pid: u32, sig: &str) {
 /// rights. libca keeps the permits on an unresponsive circuit (only
 /// `setServerAddressUnknown`, `nciu.cpp:184-195`, clears them, and
 /// `tcpiiu::unresponsiveCircuitNotify` never calls it), so the rights
-/// softIoc granted at connect are what the channel holds through the outage
-/// and what the receiver is told after `Connected` on recovery.
+/// softIoc granted at connect are what the receiver is told before
+/// `Connected` on recovery. Through the outage the channel answers the
+/// no-rights its down edge reported, which deliberately differs from libca's
+/// `ca_read_access` and `ca_write_access`: those answer the kept permits, and
+/// the client's polled rights agree with its last event.
 async fn rights_survive_an_unresponsive_circuit(acf: &str) {
     use epics_ca_rs::client::ConnectionEvent;
     require_tool("softIoc");
@@ -262,7 +265,7 @@ async fn rights_survive_an_unresponsive_circuit(acf: &str) {
             .ok()
             .map(|i| (i.access_rights.read, i.access_rights.write))
     };
-    let held = rights().await;
+    let outage = rights().await;
     signal(ioc.pid(), "-CONT");
     assert_eq!(
         down,
@@ -276,9 +279,9 @@ async fn rights_survive_an_unresponsive_circuit(acf: &str) {
         "C: disconnectNotify then accessRightsNotify(noRights), nciu.cpp:170-177"
     );
     assert_eq!(
-        held,
-        Some(granted),
-        "ca_write_access answers the held permits while the circuit is unresponsive"
+        outage,
+        Some((false, false)),
+        "the rights read in the outage are the down edge's"
     );
 
     assert_eq!(

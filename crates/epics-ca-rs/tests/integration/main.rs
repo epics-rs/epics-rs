@@ -36,6 +36,7 @@ mod an_in_put_refusal_is_putfail;
 mod an_initial_monitor_value_waits_for_events_on;
 mod an_io_intr_record_served_without_a_build_processes;
 mod an_out_ca_link_sends_no_event_add;
+mod an_unresponsive_circuit_refuses_gets_and_puts;
 mod asg_inp_change_reevaluates_access;
 mod async_write_notify_rtems_exec;
 mod b114_pre_v43_probe;

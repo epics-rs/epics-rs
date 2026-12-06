@@ -2075,7 +2075,7 @@ impl CaChannel {
     /// Get channel-level metadata (native type, element count, host, access rights)
     /// without performing a CA read.
     pub async fn info(&self) -> CaResult<ChannelInfo> {
-        self.with_snapshot(|snap| {
+        self.with_installed(|snap| {
             Ok(ChannelInfo {
                 pv_name: PvString::from(&*self.pv_name),
                 server_addr: snap.server_addr,
@@ -2106,8 +2106,8 @@ impl CaChannel {
     /// Phase B fast-path: run `f` on the channel's published snapshot
     /// without touching the coordinator. Returns `Disconnected` if either
     /// no snapshot is published yet (channel is searching/connecting/
-    /// failed-to-resolve native type) or the snapshot reflects a
-    /// non-operational state.
+    /// failed-to-resolve native type) or the channel's circuit is
+    /// unresponsive.
     ///
     /// `f` reads the entry in place, under its shard's read lock, and
     /// cannot await, so the coordinator's next write to the entry waits
@@ -2121,6 +2121,17 @@ impl CaChannel {
             .get(&self.cid)
             .filter(|s| s.state.is_operational())
             .ok_or(CaError::Disconnected)?;
+        f(&snap)
+    }
+
+    /// [`Self::with_snapshot`] for what a channel installed in its server
+    /// answers on an unresponsive circuit too, as `ca_field_type` and
+    /// `ca_element_count` do.
+    fn with_installed<R>(
+        &self,
+        f: impl FnOnce(&ChannelSnapshotPublic) -> CaResult<R>,
+    ) -> CaResult<R> {
+        let snap = self.snapshots.get(&self.cid).ok_or(CaError::Disconnected)?;
         f(&snap)
     }
 
@@ -2539,28 +2550,27 @@ impl CaChannel {
     /// rights before it dispatches the frames after it, so a monitor event
     /// never sees older rights here than the stream carried ahead of it.
     pub fn access_rights(&self) -> AccessRights {
-        match self.snapshots.get(&self.cid) {
-            Some(s) if s.state == ChannelState::Connected => s.access_rights,
-            _ => AccessRights::from_u32(0),
-        }
+        self.snapshots
+            .get(&self.cid)
+            .map_or(AccessRights::from_u32(0), |s| s.access_rights)
     }
 
     /// The channel's native field type, known once connected. Mirrors
     /// libca `ca_field_type(chid)` — the CLI tools read it after connect
     /// to decide the readback DBR type (e.g. ENUM → STRING by default,
     /// see [`enum_string_readback_dbr`]). Returns `Err(Disconnected)`
-    /// before the channel is operational.
+    /// unless the channel is installed in its server.
     pub fn native_field_type(&self) -> CaResult<DbFieldType> {
-        self.with_snapshot(|s| Ok(s.native_type))
+        self.with_installed(|s| Ok(s.native_type))
     }
 
     /// The channel's native element count, known once connected. Mirrors
     /// libca `ca_element_count(chid)` — the CLI tools read it after connect
     /// to clamp a `-#` requested element count to the array bound before
     /// issuing the request (C `caget.c:200` / `camonitor.c:169`). Returns
-    /// `Err(Disconnected)` before the channel is operational.
+    /// `Err(Disconnected)` unless the channel is installed in its server.
     pub fn element_count(&self) -> CaResult<u32> {
-        self.with_snapshot(|s| Ok(s.element_count))
+        self.with_installed(|s| Ok(s.element_count))
     }
 
     /// `ca_array_get` of the native type under `ca_pend_io(timeout)`: an
@@ -4579,8 +4589,9 @@ fn disconnect_channels(
         // clears both permits as the channel leaves the circuit, before any
         // callback runs, so a handler that reads the rights sees no-rights.
         // An unresponsive channel stays on its circuit
-        // (`tcpiiu.cpp:929-937` only moves it to `unrespCircuit`), so its
-        // permits are held and `ca_write_access` keeps answering them.
+        // (`tcpiiu.cpp:929-937` only moves it to `unrespCircuit`), so the
+        // permits its server granted are held for the recovery; callers read
+        // none meanwhile, as the event below tells them.
         ch.link = kind.leave(std::mem::replace(&mut ch.link, Link::Disconnected));
         if kind == DisconnectKind::CircuitGone {
             ch.access_rights = NO_RIGHTS;
@@ -4792,7 +4803,7 @@ where
     let mut port_targets: HashSet<SocketAddr> = HashSet::new();
 
     for (state, addr_opt) in channel_states {
-        if !state.is_operational() {
+        if !state.is_installed() {
             continue;
         }
         let Some(addr) = addr_opt else { continue };
@@ -4834,7 +4845,7 @@ where
 {
     let mut circuits = HashSet::<types::CircuitKey>::new();
     for (state, addr_opt, priority) in channel_states {
-        if !state.is_operational() {
+        if !state.is_installed() {
             continue;
         }
         let Some(addr) = addr_opt else { continue };

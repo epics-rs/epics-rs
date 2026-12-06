@@ -28,8 +28,19 @@ pub enum ChannelState {
 }
 
 impl ChannelState {
-    /// Whether the channel can accept read/write/subscribe operations.
+    /// Whether the channel accepts reads and writes: C
+    /// `channelNode::isConnected` (`nciu.h:362-368`). A channel on an
+    /// unresponsive circuit is not, so `nciu::read` and `nciu::write` refuse
+    /// it with ECA_DISCONN (`nciu.cpp:279,326,348`) rather than queue a
+    /// request the server applies when it resumes.
     pub fn is_operational(self) -> bool {
+        matches!(self, Self::Connected)
+    }
+
+    /// Whether the channel is installed in its server, on a live or an
+    /// unresponsive circuit (`channelNode::isInstalledInServer`,
+    /// `nciu.h:370-377`): it keeps its sid, native type and count.
+    pub(crate) fn is_installed(self) -> bool {
         matches!(self, Self::Connected | Self::Unresponsive)
     }
 }
@@ -141,7 +152,9 @@ pub(crate) struct ChannelInner {
     pub element_count: u32,
     /// Server address (known after search)
     pub server_addr: Option<SocketAddr>,
-    /// Access rights
+    /// The rights the server granted on the circuit the channel is
+    /// installed on. Callers read the snapshot's, which are none while that
+    /// circuit is unresponsive.
     pub access_rights: AccessRights,
     /// Connection event broadcaster
     pub conn_tx: ConnEvents,
@@ -158,10 +171,16 @@ impl ChannelInner {
     /// `CaChannel` reads takes this channel's state and rights first, so a
     /// receiver woken by `evt`, on any thread, reads what it announces.
     pub fn announce(&mut self, snapshots: &ChannelSnapshots, evt: ConnectionEvent) {
-        if self.state().is_operational() {
+        if self.state().is_installed() {
             if let Some(mut snap) = snapshots.get_mut(&self.cid) {
                 snap.state = self.state();
-                snap.access_rights = self.access_rights;
+                // The down edge tells callers no rights (`nciu.cpp:170-177`),
+                // so the rights they read agree until the circuit recovers.
+                snap.access_rights = if self.state().is_operational() {
+                    self.access_rights
+                } else {
+                    AccessRights::from_u32(0)
+                };
             }
         } else {
             snapshots.remove(&self.cid);
@@ -514,7 +533,8 @@ mod announce_tests {
         assert_eq!(seen.after, Some((ChannelState::Connected, true, false)));
     }
 
-    /// An unresponsive circuit keeps the channel's snapshot and permits.
+    /// An unresponsive circuit keeps the channel's snapshot, with the
+    /// no-rights its down edge reports.
     #[test]
     fn an_unresponsive_edge_is_published_before_it_is_announced() {
         let seen = announce_under_a_held_snapshot(
@@ -529,7 +549,7 @@ mod announce_tests {
             seen.event, None,
             "announced while the channel read connected"
         );
-        assert_eq!(seen.after, Some((ChannelState::Unresponsive, true, true)));
+        assert_eq!(seen.after, Some((ChannelState::Unresponsive, false, false)));
     }
 
     /// A circuit that is gone takes the snapshot with it.

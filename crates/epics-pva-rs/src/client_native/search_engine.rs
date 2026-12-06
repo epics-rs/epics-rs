@@ -338,7 +338,8 @@ pub struct ClientSearchConfig {
     pub interfaces: Vec<crate::config::Endpoint>,
     /// Receive beacons through the process's shared collectors instead of
     /// sockets of this engine's own, pvxs `Config::overrideShareUDP`
-    /// (client.h:1085). Only beacon receive is shared.
+    /// (client.h:1085). Only beacon receive is shared. On by default, as
+    /// pvxs's `Config::UDP` (client.h:1044).
     pub share_udp: bool,
 }
 
@@ -358,7 +359,7 @@ impl ClientSearchConfig {
             broadcast_port: cfg.udp_port,
             server_port: cfg.tcp_port,
             interfaces: cfg.interfaces.clone(),
-            share_udp: false,
+            share_udp: true,
         }
     }
 }

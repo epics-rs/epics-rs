@@ -3101,6 +3101,16 @@ mod tests {
     /// own engine, and one beacon on the shared port reaches every one.
     #[epics_macros_rs::epics_test]
     async fn sharing_clients_run_their_own_engines_and_all_hear_one_beacon() {
+        two_clients_hear_one_beacon(|b| b.share_udp(true)).await;
+    }
+
+    /// pvxs shares by default (`Config::UDP = true`, client.h:1044).
+    #[epics_macros_rs::epics_test]
+    async fn default_clients_share_beacon_receive() {
+        two_clients_hear_one_beacon(|b| b).await;
+    }
+
+    async fn two_clients_hear_one_beacon(share: fn(PvaClientBuilder) -> PvaClientBuilder) {
         use crate::proto::{ByteOrder, Command, PvaHeader, WriteExt};
         use fact_budget::FACT_BUDGET;
 
@@ -3109,8 +3119,7 @@ mod tests {
             .expect("a free UDP port")
             .port();
         let client = || {
-            PvaClient::builder()
-                .share_udp(true)
+            share(PvaClient::builder())
                 .addr_list(Vec::new())
                 .auto_addr_list(false)
                 .broadcast_port(port)
@@ -3194,8 +3203,8 @@ mod tests {
             return;
         }
         let op_timeout = Duration::from_millis(400);
-        // share_udp default false → per-client engine spawned with no
-        // broadcast targets (AUTO_ADDR_LIST=NO), so searches never resolve.
+        // The client's own engine has no broadcast targets
+        // (AUTO_ADDR_LIST=NO), so searches never resolve.
         let client = PvaClient::builder().timeout(op_timeout).build();
 
         // 20 s outer guard: if the one-shot op hangs (bypass reintroduced)

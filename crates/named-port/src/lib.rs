@@ -221,9 +221,10 @@ fn draw_dynamic() -> u16 {
     49152 + (random() % 16384) as u16
 }
 
-/// Whether another socket holds `port` on TCP now: the kernel's own answer,
-/// which is the evidence a test needs before it calls a missing bind a lost
-/// race and not a regression. On every interface, as [`udp_port_is_held`].
+/// Whether another socket holds `port` on TCP now, or on Windows an excluded
+/// port range covers it ([`port_held`]): the kernel's own answer, which is
+/// the evidence a test needs before it calls a missing bind a lost race and
+/// not a regression. On every interface, as [`udp_port_is_held`].
 pub fn tcp_port_is_held(port: u16) -> bool {
     port_is_held(Type::STREAM, port)
 }
@@ -234,7 +235,8 @@ pub fn udp_port_is_held(port: u16) -> bool {
     port_is_held(Type::DGRAM, port)
 }
 
-/// A wildcard bind of `port` that only another socket on the number refuses.
+/// A wildcard bind of `port` that only another socket on the number, or on
+/// Windows an excluded port range, refuses.
 fn port_is_held(ty: Type, port: u16) -> bool {
     matches!(probe_bind(ty, port), Err(e) if port_held(&e))
 }

@@ -224,9 +224,9 @@ impl AsyncUdpV4 {
     ) -> io::Result<Self> {
         let ifaces = select_ifaces(map, only);
         let mut sockets = Vec::with_capacity(ifaces.len() * 2);
-        for info in ifaces {
+        for (info, bcast) in ifaces.iter().zip(bcast_rx_addrs(&ifaces)) {
             sockets.push(bind_one_at(
-                &info,
+                info,
                 info.ip,
                 port,
                 port_use,
@@ -235,7 +235,8 @@ impl AsyncUdpV4 {
                 false,
             )?);
             sockets.extend(bind_bcast_rx(
-                &info,
+                info,
+                bcast,
                 port,
                 port_use,
                 PortOrigin::Configured,
@@ -356,12 +357,13 @@ impl AsyncUdpV4 {
         // colliding port is what stops the next `bind(0)` handing the same
         // number straight back.
         let origin = PortOrigin::Chosen;
+        let bcasts = bcast_rx_addrs(&up_first);
         let mut attempts: Vec<(Vec<NicSocket>, usize)> = Vec::new();
         let mut last_drop: Option<(Ipv4Addr, io::Error)> = None;
 
         for _ in 0..Self::BUNDLE_ATTEMPTS {
-            let mut iter = up_first.iter();
-            let first_info = iter.next().expect("checked non-empty");
+            let mut iter = up_first.iter().zip(bcasts.iter().copied());
+            let (first_info, first_bcast) = iter.next().expect("checked non-empty");
             let first = bind_one_at(
                 first_info,
                 first_info.ip,
@@ -395,11 +397,18 @@ impl AsyncUdpV4 {
                 );
                 last_drop = Some((info.ip, e));
             };
-            match bind_bcast_rx(first_info, chosen_port, port_use, origin, broadcast) {
+            match bind_bcast_rx(
+                first_info,
+                first_bcast,
+                chosen_port,
+                port_use,
+                origin,
+                broadcast,
+            ) {
                 Ok(rx) => sockets.extend(rx),
                 Err(e) => drop_nic(first_info, e),
             }
-            for info in iter {
+            for (info, bcast) in iter {
                 // The caller's role, not the number: an `Exclusive` bundle's
                 // port is ephemeral however non-zero it looks, so a holder is
                 // EADDRINUSE here rather than a silent join of its fanout group.
@@ -416,6 +425,7 @@ impl AsyncUdpV4 {
                     sockets.push(nic);
                     sockets.extend(bind_bcast_rx(
                         info,
+                        bcast,
                         chosen_port,
                         port_use,
                         origin,
@@ -1267,20 +1277,39 @@ fn select_ifaces(map: &IfaceMap, only: Option<&[Ipv4Addr]>) -> Vec<IfaceInfo> {
 #[cfg(not(target_os = "windows"))]
 fn bind_bcast_rx(
     info: &IfaceInfo,
+    bcast: Option<Ipv4Addr>,
     port: u16,
     port_use: PortUse,
     origin: PortOrigin,
     broadcast: bool,
 ) -> io::Result<Option<NicSocket>> {
-    let Some(bcast) = info.rx_broadcast() else {
-        return Ok(None);
-    };
-    bind_one_at(info, bcast, port, port_use, origin, broadcast, true).map(Some)
+    bcast
+        .map(|bcast| bind_one_at(info, bcast, port, port_use, origin, broadcast, true))
+        .transpose()
+}
+
+/// The broadcast address each of `ifaces` binds for receive. Two addresses
+/// in one subnet share theirs, which one bundle can bind only once per port:
+/// the second bind is `EADDRINUSE` against the bundle's own socket.
+fn bcast_rx_addrs(ifaces: &[IfaceInfo]) -> Vec<Option<Ipv4Addr>> {
+    let mut bound = Vec::new();
+    ifaces
+        .iter()
+        .map(|info| {
+            let bcast = info.rx_broadcast()?;
+            if bound.contains(&bcast) {
+                return None;
+            }
+            bound.push(bcast);
+            Some(bcast)
+        })
+        .collect()
 }
 
 #[cfg(target_os = "windows")]
 fn bind_bcast_rx(
     _info: &IfaceInfo,
+    _bcast: Option<Ipv4Addr>,
     _port: u16,
     _port_use: PortUse,
     _origin: PortOrigin,
@@ -1389,16 +1418,40 @@ mod tests {
     // broadcasts to the unicast socket and rsrv binds no broadcast socket on
     // WIN32 (caservertask.c:670-710), so there is no such bind to hold.
 
-    /// The broadcast-capable NICs, in the order the ephemeral bundle binds them.
+    /// The broadcast addresses the ephemeral bundle binds, in its order.
     #[cfg(not(windows))]
     fn bcast_nics() -> Vec<Ipv4Addr> {
         let map = IfaceMap::new().expect("iface map");
         let mut ifaces = select_ifaces(&map, None);
         ifaces.sort_by_key(|i| !i.up_non_loopback);
-        ifaces
-            .into_iter()
-            .filter_map(|i| i.rx_broadcast())
-            .collect()
+        bcast_rx_addrs(&ifaces).into_iter().flatten().collect()
+    }
+
+    /// Two addresses in one subnet, as `ip addr add` twice on one NIC gives.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_broadcast_address_two_nics_share_is_bound_for_the_first_only() {
+        let nic = |ip: [u8; 4], broadcast: [u8; 4]| IfaceInfo {
+            index: 2,
+            name: "d0".to_string(),
+            ip: ip.into(),
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+            broadcast: Some(broadcast.into()),
+            up_non_loopback: true,
+        };
+        let ifaces = [
+            nic([10, 0, 0, 5], [10, 0, 0, 255]),
+            nic([10, 0, 0, 6], [10, 0, 0, 255]),
+            nic([10, 0, 1, 5], [10, 0, 1, 255]),
+        ];
+        assert_eq!(
+            bcast_rx_addrs(&ifaces),
+            [
+                Some(Ipv4Addr::new(10, 0, 0, 255)),
+                None,
+                Some(Ipv4Addr::new(10, 0, 1, 255))
+            ]
+        );
     }
 
     /// A held NIC address fails a fixed-port bind rather than leaving that

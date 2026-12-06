@@ -91,12 +91,15 @@ pub fn try_parse_frame_role(buf: &[u8], role: PeerRole) -> PvaResult<Option<(Fra
             PvaHeader::SIZE,
         )));
     }
-    let needed = PvaHeader::SIZE + header.payload_length as usize;
-    if buf.len() < needed {
+    // Compared against what follows the header, never added to it: on a
+    // 32-bit target `SIZE + len` wraps for a length near `u32::MAX`.
+    let len = header.payload_length as usize;
+    let body = &buf[PvaHeader::SIZE..];
+    if body.len() < len {
         return Ok(None);
     }
-    let payload = bytes::Bytes::copy_from_slice(&buf[PvaHeader::SIZE..needed]);
-    Ok(Some((Frame { header, payload }, needed)))
+    let payload = bytes::Bytes::copy_from_slice(&body[..len]);
+    Ok(Some((Frame { header, payload }, PvaHeader::SIZE + len)))
 }
 
 /// The header at the start of `buf`, with the direction bit checked against
@@ -1167,6 +1170,21 @@ mod tests {
             panic!("a second view of the message is alive");
         };
         assert_eq!(tail.capacity(), 2001 - 5);
+    }
+
+    /// A length near `u32::MAX` from an unauthenticated datagram is a frame
+    /// that has not arrived, not a slice past the buffer.
+    #[test]
+    fn a_length_near_u32_max_waits_for_bytes_that_never_come() {
+        for len in [0xFFFF_FFF8u32, 0xFFFF_FFFF] {
+            let mut wire = vec![0xCA, 0x02, 0x40, 0x00];
+            wire.extend_from_slice(&len.to_le_bytes());
+            wire.extend_from_slice(&[0; 8]);
+            assert!(
+                matches!(try_parse_frame(&wire), Ok(None)),
+                "length {len:#x}"
+            );
+        }
     }
 
     #[test]

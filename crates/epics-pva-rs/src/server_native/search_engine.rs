@@ -499,9 +499,14 @@ pub(crate) async fn process_search_datagram(
                 }
                 consumed
             }
+            // A message longer than what is left of the datagram ends it;
+            // compared, not added, so a length near `u32::MAX` cannot wrap
+            // on a 32-bit target into a short step.
             None => match PvaHeader::decode(&mut Cursor::new(chunk)) {
-                Ok(h) => PvaHeader::SIZE + h.payload_length as usize,
-                Err(_) => break,
+                Ok(h) if h.payload_length as usize <= chunk.len() - PvaHeader::SIZE => {
+                    PvaHeader::SIZE + h.payload_length as usize
+                }
+                _ => break,
             },
         };
         if consumed == 0 {
@@ -1218,6 +1223,28 @@ mod tests {
     use crate::config::IfaceMap;
     use source_guard::{Comments, production};
     use std::collections::HashSet;
+
+    /// A message claiming more than the datagram holds ends the datagram,
+    /// however close to `u32::MAX` its length is.
+    #[epics_macros_rs::epics_test]
+    async fn a_message_longer_than_its_datagram_ends_it() {
+        for len in [0xFFFF_FFF8u32, 0xFFFF_FFFF] {
+            let mut wire = vec![0xCA, 0x02, 0x00, 0x00];
+            wire.extend_from_slice(&len.to_le_bytes());
+            wire.extend_from_slice(&[0; 16]);
+            let out = process_search_datagram(
+                None,
+                false,
+                5076,
+                &wire,
+                "127.0.0.1:5076".parse().unwrap(),
+                Ipv4Addr::LOCALHOST,
+                Origin::Direct,
+            )
+            .await;
+            assert!(out.is_empty(), "length {len:#x}");
+        }
+    }
 
     /// The GUID is drawn, not defaulted. `[0u8; 12]` is what
     /// `PvaServerConfig::default()` carries, so a `random_guid` that silently

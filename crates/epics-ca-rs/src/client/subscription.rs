@@ -44,11 +44,11 @@ use super::types::{CircuitIo, TransportCommand};
 ///   consumer that stops polling can freeze sibling subscriptions.
 /// - **I2 — arrival order, drained before queueing resumes.** The consumer
 ///   takes `items` front to back through [`QueueInner::pop`], and
-///   [`QueueInner::push`] and [`QueueInner::push_disconnect`] are their
-///   only writers. Outside coalescing an arrival is appended. While
-///   coalescing, the newest entry is the merge slot: a value or an error
-///   takes its place, so the latest state wins whichever kind it is; a
-///   disconnect is appended and closes the slot, and the arrival after it
+///   [`QueueInner::push`] is their only writer. Outside coalescing an
+///   arrival is appended. While coalescing, the newest entry is the merge
+///   slot: a value or an error takes its place, so the latest state wins
+///   whichever kind it is; a disconnect, the client's or a server's, is
+///   appended and closes the slot, and the arrival after it
 ///   is appended and opens the next one. Entries queued before coalescing
 ///   are never replaced, and the queue holds at most `capacity + 1`
 ///   entries plus two for each disconnect queued while the consumer is
@@ -111,8 +111,12 @@ impl QueueInner {
     }
 
     /// A value or an error (I2). `Delivered` outside coalescing, `Slotted`
-    /// while coalescing.
+    /// while coalescing. A disconnect, the client's or a server's, is never
+    /// merged.
     fn push(&mut self, entry: CaResult<Snapshot>) -> MonitorDeliveryOutcome {
+        if matches!(entry, Err(CaError::Disconnected)) {
+            return self.push_disconnect();
+        }
         if self.has_room() {
             self.items.push_back(Box::new(entry));
             return MonitorDeliveryOutcome::Delivered;
@@ -127,11 +131,15 @@ impl QueueInner {
 
     /// The disconnect error (I2): always appended, and it closes the merge
     /// slot.
-    fn push_disconnect(&mut self) {
-        if !self.has_room() {
+    fn push_disconnect(&mut self) -> MonitorDeliveryOutcome {
+        let outcome = if self.has_room() {
+            MonitorDeliveryOutcome::Delivered
+        } else {
             self.merge = Merge::Closed;
-        }
+            MonitorDeliveryOutcome::Slotted
+        };
         self.items.push_back(Box::new(Err(CaError::Disconnected)));
+        outcome
     }
 
     /// The SOLE taker from `items` (I2); the take that empties it ends
@@ -240,9 +248,9 @@ impl QueueTx {
         outcome
     }
 
-    /// Errors bypass pause and are queued as values are (I2). A value held
-    /// by a pause is dropped: released at resume it would follow the error
-    /// that arrived after it.
+    /// Errors bypass pause and are queued as values are (I2), a disconnect
+    /// never merged. A value held by a pause is dropped: released at resume
+    /// it would follow the error that arrived after it.
     pub(super) fn error(&self, err: CaError) -> MonitorDeliveryOutcome {
         let mut g = self.0.lock();
         if g.rx_gone {
@@ -253,19 +261,6 @@ impl QueueTx {
         drop(g);
         self.0.notify.notify_one();
         outcome
-    }
-
-    /// The disconnect error, never replaced (I2). A value held by a pause
-    /// is dropped, as by any error.
-    fn disconnected(&self) {
-        let mut g = self.0.lock();
-        if g.rx_gone {
-            return;
-        }
-        g.gated = None;
-        g.push_disconnect();
-        drop(g);
-        self.0.notify.notify_one();
     }
 
     /// Test-only: the shared queue, for the pause calls a test makes while
@@ -398,19 +393,6 @@ impl Consumer {
                 gone,
                 lane,
             } => call(callback, gone, lane, Err(err)),
-        }
-    }
-
-    fn disconnected(&mut self) {
-        match self {
-            Consumer::Handle(queue) => queue.disconnected(),
-            Consumer::Callback {
-                callback,
-                gone,
-                lane,
-            } => {
-                call(callback, gone, lane, Err(CaError::Disconnected));
-            }
         }
     }
 }
@@ -716,7 +698,7 @@ impl SubscriptionRegistry {
         for rec in self.subscriptions.values_mut() {
             if cids.contains(&rec.cid) {
                 rec.needs_restore = true;
-                rec.consumer.disconnected();
+                rec.consumer.error(CaError::Disconnected);
             }
         }
     }
@@ -1495,6 +1477,34 @@ mod tests {
         );
     }
 
+    /// A server's `ECA_DISCONN` is a disconnect like the client's own: while
+    /// coalescing it is not replaced by the values after it.
+    #[test]
+    fn a_server_disconnect_while_coalescing_follows_the_values_before_it() {
+        let mut reg = SubscriptionRegistry::new();
+        let (tx, rx) = MonitorQueue::pair(2);
+        reg.add(slotted_record(tx));
+        for v in [1, 2, 3] {
+            post_long(&mut reg, v);
+        }
+
+        reg.on_monitor_error(1, ECA_DISCONN);
+        for v in [4, 5] {
+            post_long(&mut reg, v);
+        }
+
+        assert_eq!(
+            drain(&rx),
+            [
+                Ok(EpicsValue::Long(1)),
+                Ok(EpicsValue::Long(2)),
+                Ok(EpicsValue::Long(3)),
+                Err(ECA_DISCONN),
+                Ok(EpicsValue::Long(5)),
+            ]
+        );
+    }
+
     /// A′ (2a): while paused, a value is held in the `gated` cell
     /// (Slotted) and the recv-side gate (`take_deliverable`) withholds
     /// it until resume.
@@ -1804,8 +1814,8 @@ mod tests {
     fn a_disconnect_queues_nothing_once_the_handle_is_gone() {
         let (tx, rx) = MonitorQueue::pair(4);
         drop(rx);
-        tx.disconnected();
-        tx.disconnected();
+        tx.error(CaError::Disconnected);
+        tx.error(CaError::Disconnected);
         assert!(tx.queue().lock().items.is_empty());
     }
 

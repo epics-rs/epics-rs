@@ -147,6 +147,22 @@ struct MonitorQueueInner<T> {
     limit: usize,
     /// True once the producer side (SharedPV) signals no more data.
     producer_done: bool,
+    /// The op's request mask, once the server adopted this queue.
+    admission: Option<Admission<T>>,
+}
+
+/// pvxs `doPost`'s `real = first || testmask(val, pvMask)`
+/// (`servermon.cpp:261-265`), decided before the queue is touched.
+struct Admission<T> {
+    /// pvxs `MonitorOp::first`: the op's first post is exempt.
+    first: bool,
+    selects: Box<dyn FnMut(&T) -> bool + Send>,
+}
+
+impl<T: SquashTail> Admission<T> {
+    fn admits(&mut self, value: &T) -> bool {
+        std::mem::take(&mut self.first) || value.is_terminal() || (self.selects)(value)
+    }
 }
 
 struct MonitorQueueShared<T> {
@@ -257,6 +273,19 @@ impl<T> MonitorRing<T> {
     }
 }
 
+impl<T: SquashTail> MonitorRing<T> {
+    /// Queue only what the op's request mask `selects`, from now on and out of
+    /// what is queued already, so an update outside the mask never takes a
+    /// slot or squashes a real one (pvxs `servermon.cpp:261-265`). `first`:
+    /// the ring's first element is the op's first post, exempt from the test.
+    pub(crate) fn admit_only(&self, first: bool, selects: Box<dyn FnMut(&T) -> bool + Send>) {
+        let mut inner = self.shared.inner.lock();
+        let mut admission = Admission { first, selects };
+        inner.items.retain(|v| admission.admits(v));
+        inner.admission = Some(admission);
+    }
+}
+
 fn make_monitor_queue<T>(limit: usize) -> (MonitorOutbox<T>, MonitorRing<T>) {
     let limit = limit.max(1);
     let shared = Arc::new(MonitorQueueShared {
@@ -270,6 +299,7 @@ fn make_monitor_queue<T>(limit: usize) -> (MonitorOutbox<T>, MonitorRing<T>) {
             items: VecDeque::new(),
             limit,
             producer_done: false,
+            admission: None,
         }),
         notify: tokio::sync::Notify::new(),
         receiver_dropped: AtomicBool::new(false),
@@ -345,6 +375,11 @@ impl<T: SquashTail> MonitorOutbox<T> {
         let mut inner = self.shared.inner.lock();
         if inner.producer_done {
             // Producer already closed; keep outbox alive so Drop delivers the signal.
+            return true;
+        }
+        if let Some(admission) = inner.admission.as_mut()
+            && !admission.admits(&value)
+        {
             return true;
         }
         let limit = inner.limit;
@@ -3379,6 +3414,50 @@ mod tests {
         assert!(!sets[1].same_set(&sets[2]));
         assert_eq!(sets[1], vec!["value".to_string()]);
         assert_eq!(sets[2], vec!["timeStamp.secondsPastEpoch".to_string()]);
+    }
+
+    /// A ring the server adopts with a request mask drops what the mask
+    /// rejects, out of its backlog and as it is posted, so a rejected post
+    /// takes no slot and squashes nothing (pvxs `servermon.cpp:261-265`).
+    #[test]
+    fn an_adopted_ring_queues_only_what_the_request_mask_selects() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_ts_desc(), nt_scalar_ts_value(0, 0, 0))
+            .unwrap();
+        let (_, mut rx) = pv.subscribe_seeded(2).unwrap();
+        let stamp = |v: i32, secs: i64| {
+            pv.post_delta(&bits(&[3]), &nt_scalar_ts_value(v, secs, 0))
+                .unwrap();
+        };
+        let value = |v: i32, secs: i64| {
+            pv.post_delta(&bits(&[1]), &nt_scalar_ts_value(v, secs, 0))
+                .unwrap();
+        };
+        stamp(0, 1);
+        rx.admit_only(
+            false,
+            Box::new(|u: &MonitorUpdate| {
+                u.marked
+                    .as_ref()
+                    .is_none_or(|m| m.iter().any(|p| p == "value"))
+            }),
+        );
+        value(5, 1);
+        stamp(5, 2);
+        value(6, 2);
+        value(7, 2);
+        let mut got = Vec::new();
+        while let Ok(u) = rx.try_recv() {
+            let PvField::Structure(s) = &*u.value else {
+                panic!("not a structure");
+            };
+            got.push(s.fields[0].1.clone());
+        }
+        assert_eq!(
+            got,
+            [5, 7].map(|v| PvField::Scalar(ScalarValue::Int(v))),
+            "the stamp-only posts take no slot; 7 squashes into 6"
+        );
     }
 
     /// A mailbox PUT posts the client's value (`sharedpv.cpp:116-140`): what

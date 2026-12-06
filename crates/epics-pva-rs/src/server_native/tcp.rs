@@ -2610,41 +2610,13 @@ fn drain_pass<T>(rx: &mut MonitorStream<T>, source_open: &mut bool, mut accrue: 
     }
 }
 
-/// The decoded updates a monitor's next frames carry, and the SINGLE owner of
-/// the admission test pvxs `ServerMonitorControl::doPost` applies
-/// (`servermon.cpp:239-289`): the seed, then the [`OpQueue`].
-///
-/// Invariant: **an update is admitted only if it would produce a
-/// non-empty wire changed-bitset** (or it is the first post, or a terminal).
-/// pvxs decides that BEFORE touching the queue:
-///
-/// ```text
-/// bool real = mon->first;                       // always post the first update
-/// if(real) mon->first = false;
-/// else     real = testmask(val, mon->pvMask);   // else consider the mask
-/// if(real || !val) { ...queue or squash...; maybeReply(); }
-/// ```
-///
-/// A masked-out update is DROPPED, never queued: it neither occupies a slot
-/// in the negotiated FIFO nor coalesces a real update out of the tail. The
-/// port used to push every arrival straight into the FIFO, so an update whose
-/// marked leaves lay entirely outside the client's pvRequest mask both framed
-/// an empty-bitset frame and evicted a real update under back-pressure — the
-/// squash CONTENTS differed, not just the frame count.
-///
-/// [`Self::seed`] carries pvxs's `first`: the connect-time seed IS the first
-/// post, so it is exempt from the mask test (and clears `first`). A source
-/// with no seed leaves `first` set, so ITS first stream event is the exempt
-/// one — exactly `MonitorOp::first` ("set until first update queued").
-struct MonitorQueue<'a> {
-    /// The connect-time seed, sent ahead of `queue` and outside its limit.
-    seed: Option<QueuedUpdate>,
-    queue: OpQueue<QueuedUpdate>,
-    /// pvxs `MonitorOp::first` — set until the first update is queued.
-    first: bool,
-    intro: &'a FieldDesc,
-    /// The op's pvRequest selection mask (`MonitorOp::pvMask`).
-    mask: &'a BitSet,
+/// The op's request mask (`MonitorOp::pvMask`) as pvxs `testmask` applies it
+/// (`pvrequest.cpp:73-92`), and the wire changed-bitset an update frames
+/// under it: one computation, so `gate == wire`.
+#[derive(Clone)]
+struct RequestMask {
+    intro: Arc<FieldDesc>,
+    mask: Arc<BitSet>,
     /// The wire changed-bitset a `marked: None` post frames — pvxs's
     /// fully-marked `Value` intersected with `pvMask`. It depends only on
     /// `(intro, mask)`, so it is computed once here rather than per post.
@@ -2661,56 +2633,31 @@ struct MonitorQueue<'a> {
 /// past it the oldest entry is evicted.
 const SHARED_CHANGED_CAP: usize = 8;
 
-impl<'a> MonitorQueue<'a> {
-    fn new(intro: &'a FieldDesc, mask: &'a BitSet, queue: OpQueue<QueuedUpdate>) -> Self {
+impl RequestMask {
+    fn new(intro: Arc<FieldDesc>, mask: Arc<BitSet>) -> Self {
+        let unmarked_changed = Arc::new(crate::pvdata::encode::canonical_changed_bitset(
+            &intro, &mask,
+        ));
         Self {
-            seed: None,
-            queue,
-            first: true,
             intro,
             mask,
-            unmarked_changed: Arc::new(crate::pvdata::encode::canonical_changed_bitset(
-                intro, mask,
-            )),
+            unmarked_changed,
             shared_changed: Vec::new(),
         }
     }
 
-    /// Queue the connect-time seed as pvxs's first post: exempt from the mask
-    /// test, and it clears `first` so every later arrival is tested. The seed
-    /// carries the leaves the source declared it assigned
-    /// ([`crate::server_native::source::SourceRead`]), so the START frame is
-    /// framed by the same rule as every update.
-    fn seed(&mut self, initial: crate::server_native::source::SourceRead) {
-        self.first = false;
-        let update = crate::server_native::MonitorUpdate::from(initial);
-        let changed = self.wire_changed(&update);
-        self.seed = Some(QueuedUpdate { update, changed });
+    /// `testmask`: the update marks a leaf the request selected.
+    fn selects(&mut self, ev: &crate::server_native::MonitorUpdate) -> bool {
+        !self.wire_changed(ev).is_empty()
     }
 
-    /// pvxs `doPost`: the admission, then the queue step. Returns whether the
-    /// update was taken (`false` = dropped by the mask test, i.e.
-    /// `real == false`).
-    ///
-    /// pvxs's `real || !val`: the first post and a terminal (pvxs's null Value
-    /// — here the `type_changed` boundary, which MUST survive to become the
-    /// MONITOR FINISH) always queue; anything else must pass `testmask`
-    /// (`pvrequest.cpp:73-92`) — at least one marked bit inside `pvMask`.
-    fn push(&mut self, ev: crate::server_native::MonitorUpdate) -> bool {
-        let changed = self.wire_changed(&ev);
-        if !(self.first || ev.type_changed || !changed.is_empty()) {
-            return false;
-        }
-        self.first = false;
-        self.queue.push(QueuedUpdate {
-            update: ev,
-            changed,
-        });
-        true
+    /// `testmask` of a wholly-changed post.
+    fn selects_wholly(&self) -> bool {
+        !self.unmarked_changed.is_empty()
     }
 
     /// The wire changed-bitset `ev`'s frame carries — and the `testmask`
-    /// gate [`Self::push`] applies, so the two are one computation.
+    /// gate, so the two are one computation.
     ///
     /// `testmask` is a LEAF test, on both arms. It scans `store[idx].valid`,
     /// and `Value::mark` (`data.cpp:256-270`) sets `valid` on the marked field
@@ -2739,7 +2686,9 @@ impl<'a> MonitorQueue<'a> {
         };
         let resolve = |paths: &[String]| {
             Arc::new(crate::pvdata::encode::marked_wire_changed_bitset(
-                self.intro, paths, self.mask,
+                &self.intro,
+                paths,
+                &self.mask,
             ))
         };
         if let Marks::Owned(paths) = marks {
@@ -2755,6 +2704,86 @@ impl<'a> MonitorQueue<'a> {
         self.shared_changed.push((marks.clone(), Arc::clone(&bits)));
         bits
     }
+}
+
+/// The decoded updates a monitor's next frames carry, and the SINGLE owner of
+/// the admission test pvxs `ServerMonitorControl::doPost` applies
+/// (`servermon.cpp:239-289`): the seed, then the [`OpQueue`].
+///
+/// Invariant: **an update enters the op's queue only if it would produce a
+/// non-empty wire changed-bitset** (or it is the first post, or a terminal).
+/// pvxs decides that BEFORE touching the queue:
+///
+/// ```text
+/// bool real = mon->first;                       // always post the first update
+/// if(real) mon->first = false;
+/// else     real = testmask(val, mon->pvMask);   // else consider the mask
+/// if(real || !val) { ...queue or squash...; maybeReply(); }
+/// ```
+///
+/// A masked-out update is DROPPED, never queued: it neither occupies a slot
+/// in the negotiated FIFO nor coalesces a real update out of the tail. For a
+/// stream the server drains, [`Self::push`] is that test. A ring is the op's
+/// queue itself, so the server hands it the same [`RequestMask`] as it adopts
+/// the ring ([`MonitorStream::admit_only`]), which tests each post and drops
+/// what the mask rejects of what was posted before; [`Self::push`] then sees
+/// only admitted updates and computes their frame's bitset.
+///
+/// [`Self::seed`] carries pvxs's `first`: the connect-time seed IS the first
+/// post, so it is exempt from the mask test (and clears `first`). A source
+/// with no seed leaves `first` set, so ITS first stream event is the exempt
+/// one — exactly `MonitorOp::first` ("set until first update queued").
+struct MonitorQueue {
+    /// The connect-time seed, sent ahead of `queue` and outside its limit.
+    seed: Option<QueuedUpdate>,
+    queue: OpQueue<QueuedUpdate>,
+    /// pvxs `MonitorOp::first` — set until the first update is queued.
+    first: bool,
+    request: RequestMask,
+}
+
+impl MonitorQueue {
+    fn new(request: RequestMask, queue: OpQueue<QueuedUpdate>) -> Self {
+        Self {
+            seed: None,
+            queue,
+            first: true,
+            request,
+        }
+    }
+
+    /// Queue the connect-time seed as pvxs's first post: exempt from the mask
+    /// test, and it clears `first` so every later arrival is tested. The seed
+    /// carries the leaves the source declared it assigned
+    /// ([`crate::server_native::source::SourceRead`]), so the START frame is
+    /// framed by the same rule as every update.
+    fn seed(&mut self, initial: crate::server_native::source::SourceRead) {
+        self.first = false;
+        let update = crate::server_native::MonitorUpdate::from(initial);
+        let changed = self.request.wire_changed(&update);
+        self.seed = Some(QueuedUpdate { update, changed });
+    }
+
+    /// pvxs `doPost`: the admission, then the queue step. Returns whether the
+    /// update was taken (`false` = dropped by the mask test, i.e.
+    /// `real == false`).
+    ///
+    /// pvxs's `real || !val`: the first post and a terminal (pvxs's null Value
+    /// — here the `type_changed` boundary, which MUST survive to become the
+    /// MONITOR FINISH) always queue; anything else must pass `testmask`
+    /// (`pvrequest.cpp:73-92`) — at least one marked bit inside `pvMask`.
+    fn push(&mut self, ev: crate::server_native::MonitorUpdate) -> bool {
+        let changed = self.request.wire_changed(&ev);
+        if !(self.first || ev.type_changed || !changed.is_empty()) {
+            return false;
+        }
+        self.first = false;
+        self.queue.push(QueuedUpdate {
+            update: ev,
+            changed,
+        });
+        true
+    }
 
     fn is_empty(&self) -> bool {
         self.seed.is_none() && self.queue.is_empty()
@@ -2762,6 +2791,45 @@ impl<'a> MonitorQueue<'a> {
 
     fn pop(&mut self) -> Option<QueuedUpdate> {
         self.seed.take().or_else(|| self.queue.pop())
+    }
+}
+
+/// pvxs `testmask` under the full mask the raw path runs with: the body's
+/// changed bitset marks something. A body too short to tell passes, for the
+/// downstream's malformed-raw policy to judge.
+fn raw_marks_something(ev: &crate::server_native::RawMonitorEvent) -> bool {
+    let body: &[u8] = &ev.body_bytes;
+    let mut cur = std::io::Cursor::new(body);
+    let Ok(n) = crate::proto::size::decode_size_nonnull(&mut cur, ev.byte_order, "changed bitset")
+    else {
+        return true;
+    };
+    let at = cur.position() as usize;
+    body.get(at..at.saturating_add(n as usize))
+        .is_none_or(|bits| bits.iter().any(|b| *b != 0))
+}
+
+/// The raw path's [`MonitorQueue`]: pvxs `doPost`'s admission under the full
+/// mask ([`raw_marks_something`]), then the queue step.
+struct RawMonitorQueue {
+    /// pvxs `MonitorOp::first` — set until the first update is queued.
+    first: bool,
+    queue: OpQueue<crate::server_native::RawMonitorEvent>,
+}
+
+impl RawMonitorQueue {
+    fn push(&mut self, ev: crate::server_native::RawMonitorEvent) {
+        if std::mem::take(&mut self.first) || ev.type_changed || raw_marks_something(&ev) {
+            self.queue.push(ev);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    fn pop(&mut self) -> Option<crate::server_native::RawMonitorEvent> {
+        self.queue.pop()
     }
 }
 
@@ -2932,6 +3000,10 @@ fn monitor_subscriber(
             } else {
                 None
             };
+            if let Some(seed) = &raw_seed {
+                seed.updates
+                    .admit_only(seed.initial.is_none(), true, raw_marks_something);
+            }
             // Emit whatever the source recorded while opening the subscription
             // (pvxs `singlesource.cpp:129` — `record._options.DBE` selecting an
             // empty mask), whether or not it produced a seed. pvxs logs from
@@ -2978,10 +3050,13 @@ fn monitor_subscriber(
                 let mut seed_cooked: Option<crate::server_native::source::SourceRead> =
                     seed_raw_initial;
                 let drains = rx_raw.drain_bound().is_some();
-                let mut pending = OpQueue::new(
-                    monitor_options.queue_size as usize,
-                    drains.then(|| mon_stat.clone()),
-                );
+                let mut pending = RawMonitorQueue {
+                    first: seed_cooked.is_none(),
+                    queue: OpQueue::new(
+                        monitor_options.queue_size as usize,
+                        drains.then(|| mon_stat.clone()),
+                    ),
+                };
                 let mut source_open = true;
                 rx_raw.report_into(&mon_stat);
                 loop {
@@ -3115,6 +3190,15 @@ fn monitor_subscriber(
                     monitor_options.clone(),
                 )
                 .await;
+            let request = RequestMask::new(intro_clone.clone(), Arc::new(mask_clone.clone()));
+            if let Some(seed) = &seed {
+                let mut ring_mask = request.clone();
+                seed.updates.admit_only(
+                    seed.initial.is_none(),
+                    request.selects_wholly(),
+                    move |u| ring_mask.selects(u),
+                );
+            }
             // Same source-diagnostic drain as the raw path above: the source may
             // have recorded a `record._options` warning while opening this
             // subscription, and it must reach the client even when the
@@ -3189,8 +3273,7 @@ fn monitor_subscriber(
             // tears the monitor down with an error).
             let drains = rx.drain_bound().is_some();
             let mut pending = MonitorQueue::new(
-                &intro_clone,
-                &mask_clone,
+                request,
                 OpQueue::new(
                     monitor_options.queue_size as usize,
                     drains.then(|| mon_stat.clone()),
@@ -9743,7 +9826,10 @@ mod tests {
 
         // No seed: `first` is still set, so the FIRST post is exempt from the
         // mask test even though `alarm.severity` lies outside `field(value)`.
-        let mut q = MonitorQueue::new(&intro, &mask, OpQueue::new(4, None));
+        let mut q = MonitorQueue::new(
+            RequestMask::new(Arc::new(intro.clone()), Arc::new(mask.clone())),
+            OpQueue::new(4, None),
+        );
         assert!(
             q.push(upd(1, &["alarm.severity"])),
             "the first post is always taken (MonitorOp::first)"
@@ -9763,7 +9849,10 @@ mod tests {
 
         // A seeded op consumes the `first` exemption, so its very first stream
         // event is already mask-tested.
-        let mut q = MonitorQueue::new(&intro, &mask, OpQueue::new(4, None));
+        let mut q = MonitorQueue::new(
+            RequestMask::new(Arc::new(intro.clone()), Arc::new(mask.clone())),
+            OpQueue::new(4, None),
+        );
         q.seed(tag(0).into());
         assert_eq!(tags(&mut q), Some(tag(0)), "the seed is sent first");
         assert!(
@@ -9774,7 +9863,10 @@ mod tests {
         // A source that marks nothing posts a wholly-changed value — pvxs's
         // fully-marked Value — so it passes `testmask` for any mask that
         // selects at least one LEAF. `field(value)` does.
-        let mut q = MonitorQueue::new(&intro, &mask, OpQueue::new(4, None));
+        let mut q = MonitorQueue::new(
+            RequestMask::new(Arc::new(intro.clone()), Arc::new(mask.clone())),
+            OpQueue::new(4, None),
+        );
         q.seed(tag(0).into());
         q.pop();
         assert!(
@@ -9789,7 +9881,10 @@ mod tests {
 
         // The terminal boundary is pvxs's null Value (`if(real || !val)`): it
         // must be taken regardless of the mask, or the MONITOR FINISH is lost.
-        let mut q = MonitorQueue::new(&intro, &mask, OpQueue::new(4, None));
+        let mut q = MonitorQueue::new(
+            RequestMask::new(Arc::new(intro.clone()), Arc::new(mask.clone())),
+            OpQueue::new(4, None),
+        );
         q.seed(tag(0).into());
         q.pop();
         assert!(
@@ -9884,7 +9979,10 @@ mod tests {
             "no leaf below it is selected"
         );
 
-        let mut q = MonitorQueue::new(&intro, &bogus, OpQueue::new(4, None));
+        let mut q = MonitorQueue::new(
+            RequestMask::new(Arc::new(intro.clone()), Arc::new(bogus.clone())),
+            OpQueue::new(4, None),
+        );
         q.seed(seed.clone().into());
         q.pop();
         assert!(
@@ -9906,7 +10004,10 @@ mod tests {
         // the wire bitset is exactly that leaf.
         let real = crate::pv_request::request_to_mask(&intro, Some(&request("secondsPastEpoch")))
             .expect("a matched leaf selects it");
-        let mut q = MonitorQueue::new(&intro, &real, OpQueue::new(4, None));
+        let mut q = MonitorQueue::new(
+            RequestMask::new(Arc::new(intro.clone()), Arc::new(real.clone())),
+            OpQueue::new(4, None),
+        );
         q.seed(seed.clone().into());
         q.pop();
         assert!(
@@ -9936,7 +10037,10 @@ mod tests {
             type_changed: false,
             overrun: Vec::new(),
         };
-        let mut q = MonitorQueue::new(&intro, &bogus, OpQueue::new(4, None));
+        let mut q = MonitorQueue::new(
+            RequestMask::new(Arc::new(intro.clone()), Arc::new(bogus.clone())),
+            OpQueue::new(4, None),
+        );
         q.seed(seed.clone().into());
         q.pop();
         assert!(
@@ -9950,7 +10054,10 @@ mod tests {
 
         // A mask that selects a leaf admits the same unmarked post, and the
         // frame carries that leaf — gate and wire stay one computation.
-        let mut q = MonitorQueue::new(&intro, &real, OpQueue::new(4, None));
+        let mut q = MonitorQueue::new(
+            RequestMask::new(Arc::new(intro.clone()), Arc::new(real.clone())),
+            OpQueue::new(4, None),
+        );
         q.seed(seed.into());
         q.pop();
         assert!(
@@ -10028,7 +10135,10 @@ mod tests {
         let value: Arc<[String]> = vec!["value".to_string()].into();
         let alarm: Arc<[String]> = vec!["alarm".to_string()].into();
         let all = BitSet::all_set(intro.total_bits());
-        let mut q = MonitorQueue::new(&intro, &all, OpQueue::new(4, None));
+        let mut q = MonitorQueue::new(
+            RequestMask::new(Arc::new(intro.clone()), Arc::new(all.clone())),
+            OpQueue::new(4, None),
+        );
         let bits: Vec<_> = [
             upd(Arc::clone(&value).into()),
             upd(Arc::clone(&alarm).into()),
@@ -13787,6 +13897,115 @@ mod tests {
         );
     }
 
+    /// pvxs tests the request mask before the queue (`servermon.cpp:261-265`):
+    /// with `field(a)`, queueSize 3 and the only credit spent on the seed, an
+    /// update marking only `b` takes no slot in the source's ring, so V1 A1
+    /// V2 V3 leave V1 V2 V3 for the next credit instead of squashing V2.
+    #[epics_macros_rs::epics_test]
+    async fn pipeline_update_outside_the_mask_takes_no_slot_in_the_ring() {
+        let order = ByteOrder::Little;
+        let (sid, ioid) = (9u32, 717u32);
+        let intro = three_field_intro();
+        let (mut channels, _source, pusher) = pvx61_channels(sid, &intro);
+        let (tx, mut rx) = test_srv_tx(64);
+        let config = PvaServerConfig::default();
+        let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
+        let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
+        let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
+        let op_frame = |tail: &[u8]| {
+            let mut payload = Vec::new();
+            payload.put_u32(sid, order);
+            payload.put_u32(ioid, order);
+            payload.extend_from_slice(tail);
+            synth_frame(Command::Monitor, order, payload)
+        };
+        let structure = |fields: Vec<(String, PvField)>| {
+            PvField::Structure(PvStructure {
+                struct_id: String::new(),
+                fields,
+            })
+        };
+        let req_val = structure(vec![
+            (
+                "field".into(),
+                structure(vec![("a".into(), structure(Vec::new()))]),
+            ),
+            (
+                "record".into(),
+                structure(vec![(
+                    "_options".into(),
+                    structure(vec![
+                        (
+                            "pipeline".into(),
+                            PvField::Scalar(ScalarValue::Boolean(true)),
+                        ),
+                        ("queueSize".into(), PvField::Scalar(ScalarValue::Int(3))),
+                    ]),
+                )]),
+            ),
+        ]);
+        let req_desc = req_val.descriptor();
+        let mut init = vec![0x88];
+        crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init);
+        init.put_u32(1, order);
+        let mut ack = vec![0x80];
+        ack.put_u32(8, order);
+        for frame in [op_frame(&init), op_frame(&[0x44])] {
+            pvx61_drive(
+                &frame,
+                &tx,
+                &mut channels,
+                order,
+                &config,
+                &mut encode_cache,
+                peer,
+                &cred,
+                &discard_mon_fin(),
+            )
+            .await
+            .expect("MONITOR op ok");
+        }
+        let _ = rx.recv().await.expect("INIT introspection reply");
+        let seed = epics_base_rs::runtime::task::timeout(PVX61_WAIT, rx.recv())
+            .await
+            .expect("the seed takes the credit")
+            .expect("reply channel open");
+        assert_eq!(pvx61_decode_data_a(&seed, &intro, order), Some(0));
+
+        let post = |bit: usize, a: i32, b: i32| {
+            let mut marks = BitSet::new();
+            marks.set(bit);
+            pusher
+                .post_delta(&marks, &three_field_value(a, b, 0))
+                .expect("delta fits");
+        };
+        post(1, 1, 0);
+        post(2, 1, 9);
+        post(1, 2, 9);
+        post(1, 3, 9);
+        pvx61_drive(
+            &op_frame(&ack),
+            &tx,
+            &mut channels,
+            order,
+            &config,
+            &mut encode_cache,
+            peer,
+            &cred,
+            &discard_mon_fin(),
+        )
+        .await
+        .expect("MONITOR ACK ok");
+
+        let seq = pvx61_take_data_a(&mut rx, &intro, order, 3, || post(1, PVX61_END, 9)).await;
+        assert_eq!(
+            seq,
+            vec![1, 2, 3],
+            "the b-only update must neither take a slot nor squash V2"
+        );
+    }
+
     /// An ACK landing between the emit gate's window read and the park still
     /// wakes the credit-parked monitor: the refill is armed before the read.
     #[epics_macros_rs::epics_test]
@@ -16524,7 +16743,10 @@ mod tests {
         let mask = BitSet::all_set(intro.total_bits());
         // The seed goes through the FIFO as `marked: None`, which the
         // emitter dispatches to `build_monitor_payload`.
-        let mut q = MonitorQueue::new(&intro, &mask, OpQueue::new(4, None));
+        let mut q = MonitorQueue::new(
+            RequestMask::new(Arc::new(intro.clone()), Arc::new(mask.clone())),
+            OpQueue::new(4, None),
+        );
         q.seed(seed.clone().into());
         let ev = q.pop().expect("seed queued");
         assert!(

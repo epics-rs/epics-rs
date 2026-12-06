@@ -2281,6 +2281,12 @@ impl PlainMonitor {
             PlainMonitorKind::Upstream(up) => Some(up.held()),
         }
     }
+
+    fn admit_only(&self, first: bool, wholly: bool) {
+        if let PlainMonitorKind::Ring(ring) = &self.0 {
+            ring.admit_only(first, Box::new(move |_| wholly));
+        }
+    }
 }
 
 impl<T> MonitorStream<T> {
@@ -2344,6 +2350,26 @@ impl<T> MonitorStream<T> {
             Self::Ring(_) => None,
             Self::Upstream(up) => Some(up.held()),
             Self::Mapped { inner, .. } => inner.drain_bound(),
+        }
+    }
+
+    /// Have a [`MonitorStream::Ring`], the op's queue, take only what the op's
+    /// request mask `selects` (pvxs `doPost`, `servermon.cpp:261-265`); a
+    /// mapped ring holds wholly-changed values, which the mask takes iff
+    /// `wholly`. A stream the server drains is tested as it enters the
+    /// server's queue instead. `first`: no seed was the op's first post.
+    pub(crate) fn admit_only(
+        &self,
+        first: bool,
+        wholly: bool,
+        selects: impl FnMut(&T) -> bool + Send + 'static,
+    ) where
+        T: crate::server_native::shared_pv::SquashTail,
+    {
+        match self {
+            Self::Ring(ring) => ring.admit_only(first, Box::new(selects)),
+            Self::Mapped { inner, .. } => inner.admit_only(first, wholly),
+            Self::Channel(_) | Self::Upstream(_) => {}
         }
     }
 }

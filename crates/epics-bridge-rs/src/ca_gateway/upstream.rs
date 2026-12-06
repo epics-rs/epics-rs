@@ -61,7 +61,7 @@ use epics_ca_rs::client::{AccessRights, CaChannel, CaClient, ConnectionEvent, Mo
 use epics_ca_rs::protocol::{DBE_PROPERTY, ECA_DISCONN, ECA_DISCONNCHID};
 #[cfg(tokio_backend)]
 use epics_ca_rs::server::AccessRightsNotifier;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 
 use crate::error::{BridgeError, BridgeResult};
 
@@ -1126,6 +1126,63 @@ impl PvTask {
     }
 }
 
+/// The first creates of names still running, by served name.
+#[cfg(tokio_backend)]
+#[derive(Default)]
+struct PendingCreates(parking_lot::Mutex<HashMap<RecordName, watch::Receiver<()>>>);
+
+/// A create's place among [`PendingCreates`].
+#[cfg(tokio_backend)]
+enum Claim<'a> {
+    /// The name's first create, which ends when this does.
+    Owner(CreateEnd<'a>),
+    /// The running first create of the name, never sent to: its sender
+    /// closes as it ends, and a closed channel answers at once, so an end
+    /// that comes before the wait does is not missed.
+    Joined(watch::Receiver<()>),
+}
+
+#[cfg(tokio_backend)]
+impl PendingCreates {
+    fn claim<'a>(&'a self, name: &'a [u8]) -> Claim<'a> {
+        let mut pending = self.0.lock();
+        if let Some(running) = pending.get(name) {
+            return Claim::Joined(running.clone());
+        }
+        let (end, running) = watch::channel(());
+        pending.insert(name.into(), running);
+        Claim::Owner(CreateEnd {
+            creates: self,
+            name,
+            _end: end,
+        })
+    }
+}
+
+/// A first create's end, however it ends: dropped, it frees the name, then
+/// its sender closes and every create that joined it goes on.
+#[cfg(tokio_backend)]
+struct CreateEnd<'a> {
+    creates: &'a PendingCreates,
+    name: &'a [u8],
+    _end: watch::Sender<()>,
+}
+
+#[cfg(all(test, tokio_backend))]
+impl CreateEnd<'_> {
+    /// How many creates have joined this one.
+    fn joined(&self) -> usize {
+        self._end.receiver_count() - 1
+    }
+}
+
+#[cfg(tokio_backend)]
+impl Drop for CreateEnd<'_> {
+    fn drop(&mut self) {
+        self.creates.0.lock().remove(self.name);
+    }
+}
+
 /// Manages upstream CA client connections for the gateway.
 ///
 /// Holds a single shared `CaClient` and tracks per-PV channel +
@@ -1151,9 +1208,9 @@ pub struct UpstreamManager {
     /// a single tokio RwLock write held across ~500 ms of network IO.
     subs: parking_lot::Mutex<HashMap<RecordName, UpstreamSubscription>>,
     /// In-flight first-create dedupe. A second concurrent caller for
-    /// the same PV awaits the Notify instead of duplicating the
+    /// the same PV awaits the first's end instead of duplicating the
     /// upstream channel + subscribe + spawn work.
-    pending: parking_lot::Mutex<HashMap<RecordName, Arc<tokio::sync::Notify>>>,
+    pending: PendingCreates,
     /// Budget for the lazy-resolution `wait_connected` gate in
     /// `ensure_subscribed`. Sourced from `CacheTimeouts::connect_timeout`
     /// so the connect-timeout policy has ONE owner shared with the cache
@@ -1279,7 +1336,7 @@ impl UpstreamManager {
                 beacon_anomaly: cfg.beacon_anomaly,
             },
             subs: parking_lot::Mutex::new(HashMap::new()),
-            pending: parking_lot::Mutex::new(HashMap::new()),
+            pending: PendingCreates::default(),
             connect_timeout: cfg.connect_timeout,
             metadata_seed_timeout: Duration::from_millis(500),
             cache_mode: cfg.cache_mode,
@@ -1375,26 +1432,11 @@ impl UpstreamManager {
             return Ok(());
         }
         // Concurrent first-create dedupe. If another task is already
-        // wiring this PV up, await its completion instead of running
-        // the create_channel/get/subscribe work twice. The Notify is
-        // pulsed in the success and error paths below.
-        enum Decision {
-            WaitFor(Arc<tokio::sync::Notify>),
-            Owner(Arc<tokio::sync::Notify>),
-        }
-        let decision = {
-            let mut pending = self.pending.lock();
-            if let Some(existing) = pending.get(served_name) {
-                Decision::WaitFor(existing.clone())
-            } else {
-                let n = Arc::new(tokio::sync::Notify::new());
-                pending.insert(served_name.into(), n.clone());
-                Decision::Owner(n)
-            }
-        };
-        let dedup_notify = match decision {
-            Decision::WaitFor(n) => {
-                n.notified().await;
+        // wiring this PV up, await its end instead of running the
+        // create_channel/get/subscribe work twice.
+        let _end = match self.pending.claim(served_name) {
+            Claim::Joined(mut running) => {
+                let _ = running.changed().await;
                 let already = self.subs.lock().contains_key(served_name);
                 return if already {
                     Ok(())
@@ -1404,25 +1446,7 @@ impl UpstreamManager {
                     )))
                 };
             }
-            Decision::Owner(n) => n,
-        };
-        // Ensure the pending entry is removed + Notify pulsed even
-        // on error / panic paths.
-        struct PendingGuard<'a> {
-            owner: &'a UpstreamManager,
-            key: &'a [u8],
-            notify: Arc<tokio::sync::Notify>,
-        }
-        impl Drop for PendingGuard<'_> {
-            fn drop(&mut self) {
-                self.owner.pending.lock().remove(self.key);
-                self.notify.notify_waiters();
-            }
-        }
-        let _guard = PendingGuard {
-            owner: self,
-            key: served_name,
-            notify: dedup_notify.clone(),
+            Claim::Owner(end) => end,
         };
 
         // Add entry to cache (or get existing) and reset to Connecting
@@ -1469,7 +1493,7 @@ impl UpstreamManager {
             Err(e) => {
                 // Drop the Connecting cache entry created above; no shadow PV
                 // is registered, so the resolver answers does-not-exist. The
-                // dedup PendingGuard notifies waiters, who then see no live
+                // dedup CreateEnd ends the joined creates, who then see no live
                 // subscription and propagate the same miss.
                 self.cache.write().await.remove(served_name);
                 tracing::info!(
@@ -5649,5 +5673,56 @@ ASG(NewGroup) {
         );
 
         mgr.shutdown().await;
+    }
+
+    /// A create that joins a running first create of its name, as a search
+    /// joins a preload's, goes on when that one ends, even when the end
+    /// comes the moment it has joined: racing rounds put it there, where a
+    /// wake-up sent as a pulse was missed by a create not yet waiting.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn a_create_joining_one_as_it_ends_sees_it_end() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (_dead, port) = dead_upstream();
+        pin_env(port);
+        let mgr = Arc::new(pinned_manager(Arc::new(PvDatabase::new())).await);
+        let rt = tokio::runtime::Handle::current();
+        let racers: Vec<_> = (0..8)
+            .map(|racer| {
+                let (mgr, rt) = (mgr.clone(), rt.clone());
+                std::thread::spawn(move || {
+                    for round in 0..25_000 {
+                        let name: RecordName = format!("R{racer}:{round}").as_bytes().into();
+                        let Claim::Owner(end) = mgr.pending.claim(&name) else {
+                            unreachable!("a fresh name has no create running");
+                        };
+                        let mut joined = {
+                            let (mgr, name) = (mgr.clone(), name.clone());
+                            rt.spawn(
+                                async move { mgr.ensure_subscribed(&name, &name, None, 0).await },
+                            )
+                        };
+                        while end.joined() == 0 {
+                            std::hint::spin_loop();
+                        }
+                        drop(end);
+                        let joined = rt
+                            .block_on(async {
+                                tokio::time::timeout(fact_budget::FACT_BUDGET, &mut joined).await
+                            })
+                            .unwrap_or_else(|_| {
+                                panic!("round {round}: the joined create missed its end")
+                            })
+                            .expect("the joined create returns");
+                        assert!(joined.is_err(), "its owner subscribed nothing");
+                    }
+                })
+            })
+            .collect();
+        for racer in racers {
+            tokio::task::block_in_place(|| racer.join()).expect("a racer");
+        }
     }
 }

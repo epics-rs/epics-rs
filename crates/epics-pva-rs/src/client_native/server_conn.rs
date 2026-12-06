@@ -22,7 +22,7 @@
 //! holding an `Arc<ServerConn>` observe the closed state via [`ServerConn::is_alive`]
 //! and transition to "Reconnecting".
 
-// RTEMS-EXEC-MODEL-ALLOW(11): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(12): checked - these run and pass in the exec-backend
 // suite.
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -1878,14 +1878,30 @@ impl Drop for ReaderCircuit {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::SeqCst);
         self.cancel.cancel();
-        // Dropping the per-ioid and per-cid senders wakes every waiter with
-        // a lost connection. No DESTROY_CHANNEL will follow on a dead
-        // circuit, so the sid signals and captured introspection go with it,
-        // and `chan_stats` empties as pvxs empties `chanBySID`; each channel
-        // keeps its own counters for the next circuit.
+        // Each channel's SID ends here as at any other end, so its waiters
+        // wake once, as pvxs runs every channel of a lost circuit through
+        // `Channel::disconnect` (clientconn.cpp:186-203). Nothing goes out.
+        let sids: Vec<u32> = self.by_sid_close.iter().map(|e| *e.key()).collect();
+        for taken in sids
+            .into_iter()
+            .filter_map(|sid| self.by_sid_close.remove(&sid))
+        {
+            end_sid(
+                taken,
+                Vec::new(),
+                |_| false,
+                &self.by_ioid,
+                &self.ioid_to_sid,
+                &self.ioid_to_cmd,
+                &self.chan_stats,
+            );
+        }
+        // Dropping the per-ioid and per-cid senders wakes every other waiter
+        // with a lost connection. Captured introspection goes with the
+        // circuit, and `chan_stats` empties as pvxs empties `chanBySID`; each
+        // channel keeps its own counters for the next circuit.
         self.by_ioid.clear();
         self.by_cid.clear();
-        self.by_sid_close.clear();
         self.ioid_to_sid.clear();
         self.ioid_to_cmd.clear();
         self.op_introspection.clear();
@@ -2284,11 +2300,12 @@ fn register_channel(
 }
 
 /// End `sid` for whoever took its close registration `(destroyed, notify)`
-/// from `by_sid_close`: the client's release and the server's
-/// CMD_DESTROY_CHANNEL alike. The channel reads as destroyed and the SID's
-/// sends are refused (`chan_stats` is the gate) before any op of the SID is
-/// woken, the order pvxs `Channel::disconnect` keeps (`client.cpp:188-203`),
-/// so a woken op runs again on the channel's next binding. An op so unbound
+/// from `by_sid_close`: the client's release, the server's
+/// CMD_DESTROY_CHANNEL and the circuit's teardown alike. The channel reads as
+/// destroyed and the SID's sends are refused (`chan_stats` is the gate)
+/// before any op of the SID is woken, the order pvxs `Channel::disconnect`
+/// keeps (`client.cpp:188-203`), so a woken op runs again on the channel's
+/// next binding. An op so unbound
 /// sends no DESTROY_REQUEST (`take_binding` finds nothing). `destroy_channel`
 /// goes out through the caller's `send` behind the SID's last op frame, as
 /// pvxs sends it for every end of an `Active` channel on a live circuit
@@ -4396,11 +4413,28 @@ pub(crate) mod tests {
     /// holds exactly what it was given.
     #[tokio::test]
     async fn a_server_that_stops_reading_is_dropped_tcp_timeout_after_the_last_write() {
-        use tokio::io::AsyncWriteExt;
         let clock = Arc::new(crate::liveness_clock::ManualClock::default());
+        let (conn, mut server_io) = duplex_circuit(&clock).await;
+        stall_the_writer(&conn, &mut server_io, &clock).await;
+        assert!(conn.is_alive(), "dropped before tcpTimeout");
+
+        // tcpTimeout after the last write progress, 10 s after the last read.
+        clock.advance(Duration::from_secs(10));
+        within_budget(
+            "a write stalled for tcpTimeout did not drop the server",
+            || !conn.is_alive(),
+        )
+        .await;
+    }
+
+    /// A circuit on `clock` over a duplex, plus the server's end.
+    async fn duplex_circuit(
+        clock: &Arc<crate::liveness_clock::ManualClock>,
+    ) -> (Arc<ServerConn>, tokio::io::DuplexStream) {
+        use tokio::io::AsyncWriteExt;
         let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
         // The whole handshake waits in the duplex, so none of its reads parks
-        // and the only deadlines armed below are the circuit's own.
+        // and the only deadlines armed after are the circuit's own.
         let hello = [
             set_byte_order(),
             validation_request(&["anonymous"]),
@@ -4425,29 +4459,114 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
+        (conn, server_io)
+    }
 
+    /// Stalls `conn`'s writer at 0 s, then has the server send at 30 s, so
+    /// the write deadline falls 10 s before the read deadline.
+    async fn stall_the_writer(
+        conn: &ServerConn,
+        server_io: &mut tokio::io::DuplexStream,
+        clock: &crate::liveness_clock::ManualClock,
+    ) {
+        use tokio::io::AsyncWriteExt;
         // More than the duplex holds, to a server that reads no more.
         conn.send_sync(vec![0; 1 << 20]).unwrap();
         within_budget("the stalled write armed no deadline", || {
             clock.armed().len() == 2
         })
         .await;
-
         clock.advance(Duration::from_secs(30));
         server_io.write_all(&set_byte_order()).await.unwrap();
         within_budget("the bytes sent at 30 s were never read", || {
             conn.idle_for().is_zero()
         })
         .await;
-        assert!(conn.is_alive(), "dropped before tcpTimeout");
+    }
 
-        // tcpTimeout after the last write progress, 10 s after the last read.
-        clock.advance(Duration::from_secs(10));
-        within_budget(
-            "a write stalled for tcpTimeout did not drop the server",
-            || !conn.is_alive(),
-        )
-        .await;
+    /// A channel's close registration on `conn` for `sid`, as the router
+    /// makes it from a CREATE_CHANNEL reply.
+    fn registered(conn: &ServerConn, sid: u32) -> CloseEntry {
+        let close: CloseEntry = Default::default();
+        register_channel(
+            sid,
+            &ChanStat::new("CLOSE:PV"),
+            close.clone(),
+            &conn.by_sid_close,
+            &conn.chan_stats,
+        );
+        close
+    }
+
+    /// Every way a circuit ends, whichever of its tasks sees it first, ends
+    /// each channel's SID on it as a server's DESTROY_CHANNEL would: the
+    /// channel reads as destroyed and its waiters wake, once. A channel's
+    /// connect watcher has nothing else to wake it.
+    #[tokio::test]
+    async fn every_circuit_end_wakes_each_channel_once() {
+        use futures_util::FutureExt;
+        #[derive(Debug)]
+        enum End {
+            PeerEof,
+            ReadTimeout,
+            WriteStall,
+            Close,
+        }
+        const CID: u32 = 9;
+        for end in [End::PeerEof, End::ReadTimeout, End::WriteStall, End::Close] {
+            let clock = Arc::new(crate::liveness_clock::ManualClock::default());
+            let (conn, mut server_io) = duplex_circuit(&clock).await;
+            let (flag, notify) = registered(&conn, 7);
+            let woken = notify.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+
+            match end {
+                End::PeerEof => drop(server_io),
+                End::ReadTimeout => clock.advance(TCP_TIMEOUT),
+                End::WriteStall => {
+                    stall_the_writer(&conn, &mut server_io, &clock).await;
+                    clock.advance(Duration::from_secs(10));
+                }
+                End::Close => conn.close(),
+            }
+            tokio::time::timeout(fact_budget::FACT_BUDGET, woken)
+                .await
+                .unwrap_or_else(|_| panic!("{end:?}: the channel was never woken"));
+            assert!(flag.load(Ordering::Relaxed), "{end:?}: not destroyed");
+            assert!(!conn.is_alive(), "{end:?}: woken on a live circuit");
+
+            // The SID ended with the circuit: the channel's release after it
+            // ends nothing more.
+            let again = notify.notified();
+            tokio::pin!(again);
+            again.as_mut().enable();
+            conn.release_channel(7, CID, &flag);
+            assert!(again.now_or_never().is_none(), "{end:?}: woken twice");
+        }
+
+        // Released before the circuit ends: the release ends the SID and the
+        // teardown, seen through a channel never released, does not again.
+        let clock = Arc::new(crate::liveness_clock::ManualClock::default());
+        let (conn, _server_io) = duplex_circuit(&clock).await;
+        let (flag, notify) = registered(&conn, 7);
+        let (_, other) = registered(&conn, 8);
+        conn.release_channel(7, CID, &flag);
+        assert!(
+            flag.load(Ordering::Relaxed),
+            "the release did not end the SID"
+        );
+        let again = notify.notified();
+        tokio::pin!(again);
+        again.as_mut().enable();
+        let torn_down = other.notified();
+        tokio::pin!(torn_down);
+        torn_down.as_mut().enable();
+        conn.close();
+        tokio::time::timeout(fact_budget::FACT_BUDGET, torn_down)
+            .await
+            .expect("the teardown never woke the other channel");
+        assert!(again.now_or_never().is_none(), "released, then woken again");
     }
 
     /// The handshake is bounded by `tcpTimeout` from the server's last byte,

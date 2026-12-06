@@ -123,8 +123,8 @@ pub struct Channel {
     /// across these pvxs-distinct transitions.
     holdoff_until: parking_lot::Mutex<Option<std::time::Instant>>,
     /// Set when this channel's SID ends on its circuit — a server-initiated
-    /// `CMD_DESTROY_CHANNEL` or the channel's own release — before any op
-    /// of the SID is woken (`server_conn::end_sid`).
+    /// `CMD_DESTROY_CHANNEL`, the channel's own release or the circuit's
+    /// loss — before any op of the SID is woken (`server_conn::end_sid`).
     /// `is_active` consults the flag so the next `ensure_active` falls
     /// through to a fresh search even though the cached
     /// `ChannelState::Active` says otherwise. Reset by `activate` before it
@@ -864,10 +864,10 @@ impl Channel {
         None
     }
 
-    /// Notify pulsed by `route_frame` on server-initiated
-    /// `CMD_DESTROY_CHANNEL`. External watchers (e.g. the
-    /// `connect()` on-connect callback driver) await this alongside
-    /// `state_changed` so they observe destroy events even when no
+    /// Notify pulsed at each end of the channel's SID: a server-initiated
+    /// `CMD_DESTROY_CHANNEL`, its release or its circuit's loss. External
+    /// watchers (e.g. the `connect()` on-connect callback driver) await this
+    /// alongside `state_changed` so they observe destroy events even when no
     /// other state transition fires.
     pub fn server_destroyed_notify(&self) -> &Notify {
         &self.server_destroyed_notify

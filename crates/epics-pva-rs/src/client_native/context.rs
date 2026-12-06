@@ -2680,9 +2680,8 @@ impl<'a> ConnectBuilder<'a> {
 
                     tokio::select! {
                         _ = state_n => {}
-                        // server_destroyed_notify is the explicit DESTROY
-                        // signal; without this arm the watcher stays blocked
-                        // on state_changed even after the flag flips.
+                        // server_destroyed_notify fires at each end of the
+                        // SID (DESTROY, circuit loss), which changes no state.
                         _ = destroyed_n => {}
                         _ = cancel.cancelled() => break,
                     }

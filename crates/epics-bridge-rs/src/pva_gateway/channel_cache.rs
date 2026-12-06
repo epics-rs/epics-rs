@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
-use tokio::sync::{Mutex, Notify, broadcast, watch};
+use tokio::sync::{Mutex, Notify, broadcast};
 
 use epics_base_rs::runtime::task::{Period, Reactor};
 use epics_base_rs::types::RecordName;
@@ -715,10 +715,10 @@ struct ChannelEntry {
 /// An upstream channel held open, connected or not, for as long as its cache
 /// entry keeps it. The held [`ConnectHandle`] keeps the client's channel
 /// referenced, so the client's idle reaper cannot collect a channel the cache
-/// still counts; its driver searches and reconnects the channel until the
-/// client closes, and its callbacks move `link`.
+/// still counts; the channel searches and reconnects itself until the client
+/// closes, and the connect's callbacks move `link`.
 struct UpstreamHold {
-    link: watch::Receiver<Link>,
+    link: Arc<HoldLink>,
     /// Recency grace, lowered one cleaner tick at a time like
     /// [`UpstreamEntry::drop_poke`].
     poke: bool,
@@ -734,26 +734,72 @@ enum Link {
     Up,
     /// Disconnected at this instant.
     Down(Instant),
+    /// The hold was dropped.
+    Ended,
+}
+
+/// A hold's [`Link`], which its connect's callbacks move and admission waits
+/// on.
+struct HoldLink {
+    link: parking_lot::Mutex<Link>,
+    /// Pulsed at each change of `link`.
+    changed: Notify,
+}
+
+impl HoldLink {
+    fn new(link: Link) -> Arc<Self> {
+        Arc::new(Self {
+            link: parking_lot::Mutex::new(link),
+            changed: Notify::new(),
+        })
+    }
+
+    fn get(&self) -> Link {
+        *self.link.lock()
+    }
+
+    /// `to` applied to the link unless the hold has ended, which no later
+    /// callback leaves.
+    fn update(&self, to: impl FnOnce(Link) -> Option<Link>) {
+        let changed = {
+            let mut link = self.link.lock();
+            match to(*link) {
+                Some(next) if !matches!(*link, Link::Ended) => {
+                    *link = next;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.changed.notify_waiters();
+        }
+    }
+
+    /// The first link `done` accepts.
+    async fn wait_for(&self, done: impl Fn(Link) -> bool) -> Link {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let link = self.get();
+            if done(link) {
+                return link;
+            }
+            changed.await;
+        }
+    }
 }
 
 impl UpstreamHold {
     async fn open(client: &PvaClient, pv_name: &str) -> Self {
-        let (tx, link) = watch::channel(Link::Opening(Instant::now()));
-        let up = Arc::new(tx);
-        let down = up.clone();
+        let link = HoldLink::new(Link::Opening(Instant::now()));
+        let (up, down) = (link.clone(), link.clone());
         let connect = client
             .connect(pv_name)
-            .on_connect(move || {
-                up.send_replace(Link::Up);
-            })
+            .on_connect(move || up.update(|_| Some(Link::Up)))
             .on_disconnect(move || {
-                down.send_if_modified(|link| {
-                    let was_up = matches!(link, Link::Up);
-                    if was_up {
-                        *link = Link::Down(Instant::now());
-                    }
-                    was_up
-                });
+                down.update(|link| matches!(link, Link::Up).then(|| Link::Down(Instant::now())))
             })
             .exec()
             .await
@@ -773,10 +819,10 @@ impl UpstreamHold {
     }
 
     fn is_connected(&self) -> bool {
-        matches!(*self.link.borrow(), Link::Up)
+        matches!(self.link.get(), Link::Up)
     }
 
-    /// Whether its driver still searches and reconnects it: not once the
+    /// Whether its channel still searches and reconnects itself: not once the
     /// connect failed to open, nor once its client closed.
     fn is_driven(&self) -> bool {
         self.connect.as_ref().is_some_and(|connect| {
@@ -788,10 +834,17 @@ impl UpstreamHold {
 
     /// When it was opened, while it has never connected.
     fn opening_since(&self) -> Option<Instant> {
-        match *self.link.borrow() {
+        match self.link.get() {
             Link::Opening(since) => Some(since),
-            Link::Up | Link::Down(_) => None,
+            Link::Up | Link::Down(_) | Link::Ended => None,
         }
+    }
+}
+
+/// An admission waiting on the link returns once the hold is gone.
+impl Drop for UpstreamHold {
+    fn drop(&mut self) {
+        self.link.update(|_| Some(Link::Ended));
     }
 }
 
@@ -1257,7 +1310,7 @@ impl ChannelCache {
         &self,
         map: &mut HashMap<String, ChannelEntry>,
         pv_name: &str,
-    ) -> GwResult<watch::Receiver<Link>> {
+    ) -> GwResult<Arc<HoldLink>> {
         if !map.contains_key(pv_name) && !self.make_room(map) {
             tracing::warn!(
                 pv = %pv_name,
@@ -1301,29 +1354,35 @@ impl ChannelCache {
     /// against the admission cap, is surfaced in the operator status report
     /// and is reachable by `:drop`/`:flush`.
     pub async fn admit_connection(&self, pv_name: &str, connect_timeout: Duration) -> GwResult<()> {
-        let mut link = {
+        let link = {
             let mut map = self.entries.lock().await;
             self.hold(&mut map, pv_name).await?
         };
-        let down_since = match *link.borrow() {
+        let closed = || {
+            Err(GwError::Other(format!(
+                "upstream channel {pv_name:?} closed before it connected"
+            )))
+        };
+        let down_since = match link.get() {
             Link::Up => return Ok(()),
             Link::Opening(since) | Link::Down(since) => since,
+            Link::Ended => return closed(),
         };
         let window = epics_base_rs::runtime::time::deadline_after(down_since, connect_timeout)
             .saturating_duration_since(Instant::now());
-        // A closed client stops the hold's driver but not its callbacks, which
-        // keep `link` open until the hold is dropped.
+        // A closed client stops its channels resolving but not the hold, which
+        // keeps `link` until it is dropped.
         let connected = async {
             tokio::select! {
-                up = link.wait_for(|l| matches!(l, Link::Up)) => up.is_ok(),
+                link = link.wait_for(|l| matches!(l, Link::Up | Link::Ended)) => {
+                    matches!(link, Link::Up)
+                }
                 () = self.client.closed() => false,
             }
         };
         match epics_base_rs::runtime::task::timeout(window, connected).await {
             Ok(true) => Ok(()),
-            Ok(false) => Err(GwError::Other(format!(
-                "upstream channel {pv_name:?} closed before it connected"
-            ))),
+            Ok(false) => closed(),
             Err(_) => Err(GwError::UpstreamTimeout(pv_name.to_string())),
         }
     }
@@ -1840,7 +1899,7 @@ impl ChannelCache {
     #[cfg(test)]
     pub(crate) async fn insert_test_connection(&self, pv_name: &str) {
         let hold = UpstreamHold {
-            link: watch::channel(Link::Up).1,
+            link: HoldLink::new(Link::Up),
             poke: true,
             connect: None,
         };
@@ -3002,7 +3061,7 @@ mod tests {
     }
 
     /// Closing the upstream client ends a hold, whether it is connected or
-    /// still retrying a refused upstream: its driver stops, the next ask
+    /// still retrying a refused upstream: its channel stops, the next ask
     /// replaces it, and an admission waiting on it returns at once instead of
     /// waiting out its window.
     #[cfg(tokio_backend)]
@@ -3011,7 +3070,7 @@ mod tests {
         use epics_pva_rs::pvdata::PvStructure;
         use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
         use fact_budget::FACT_BUDGET;
-        async fn ends(cache: &ChannelCache, pv_name: &str) -> watch::Receiver<Link> {
+        async fn ends(cache: &ChannelCache, pv_name: &str) -> Arc<HoldLink> {
             let map = cache.entries.lock().await;
             let hold = map[pv_name].upstream.as_ref().expect("held");
             let connect = hold.connect.as_ref().expect("opened");
@@ -3021,11 +3080,11 @@ mod tests {
             assert!(!hold.is_driven());
             hold.link.clone()
         }
-        async fn replaced(cache: &ChannelCache, pv_name: &str, ended: &watch::Receiver<Link>) {
+        async fn replaced(cache: &ChannelCache, pv_name: &str, ended: &Arc<HoldLink>) {
             assert!(!cache.answer_search(pv_name).await);
             let map = cache.entries.lock().await;
             let hold = map[pv_name].upstream.as_ref().expect("held");
-            assert!(!hold.link.same_channel(ended), "the ended hold was kept");
+            assert!(!Arc::ptr_eq(&hold.link, ended), "the ended hold was kept");
         }
 
         let pv = SharedPV::new();
@@ -3061,11 +3120,14 @@ mod tests {
         .await
         .expect("the hold connects");
         cache.client().close();
-        let mut link = ends(&cache, "US:HELD").await;
-        tokio::time::timeout(FACT_BUDGET, link.wait_for(|l| !matches!(l, Link::Up)))
+        let link = ends(&cache, "US:HELD").await;
+        let down = tokio::time::timeout(FACT_BUDGET, link.wait_for(|l| !matches!(l, Link::Up)))
             .await
-            .expect("the connected hold goes down with its client")
-            .expect("its link stays open while it is held");
+            .expect("the connected hold goes down with its client");
+        assert!(
+            !matches!(down, Link::Ended),
+            "its link stays open while it is held"
+        );
         replaced(&cache, "US:HELD", &link).await;
         drop((cache, server));
 
@@ -3095,6 +3157,38 @@ mod tests {
         );
         let link = ends(&cache, "US:REFUSED").await;
         replaced(&cache, "US:REFUSED", &link).await;
+    }
+
+    /// An admission waiting on a hold returns once the hold is dropped, rather
+    /// than waiting out its window on a link nothing moves any more.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_admission_returns_once_its_hold_is_dropped() {
+        use fact_budget::FACT_BUDGET;
+        let refused = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let client = PvaClient::builder()
+            .server_addr(refused)
+            .timeout(FACT_BUDGET)
+            .build();
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        let mut admission = std::pin::pin!(cache.admit_connection("US:DROPPED", 2 * FACT_BUDGET));
+        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(admission.as_mut().poll(cx)));
+        assert!(first.await.is_pending(), "admitted a refused upstream");
+        assert!(cache.drop_entry("US:DROPPED").await, "the hold was cached");
+        let admitted = tokio::time::timeout(FACT_BUDGET, admission)
+            .await
+            .expect("the admission returns once its hold is dropped");
+        assert!(
+            matches!(admitted, Err(GwError::Other(_))),
+            "admitted {admitted:?}"
+        );
     }
 
     /// Holds a search storm opens for names the upstream does not serve fill

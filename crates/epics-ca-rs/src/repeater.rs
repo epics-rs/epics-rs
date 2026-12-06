@@ -272,24 +272,40 @@ pub async fn run_repeater_with_debug(debug: u8) -> io::Result<()> {
     }
 }
 
-/// Try to register with an existing repeater. If none is running, spawn one
-/// as a background process using the current executable's `ca-repeater` binary,
-/// then register again.
-/// `repeater_port` is the client's single resolution of
-/// `EPICS_CA_REPEATER_PORT` (C `udpiiu::repeaterPort`, `udpiiu.cpp:168`) —
-/// both the pre-spawn and the post-spawn attempt reuse it.
+/// Register with the repeater, first starting one as a background process,
+/// the `ca-repeater-rs` beside the executable or on `PATH` (`spawn_daemon`),
+/// when nothing holds its port (C `caStartRepeaterIfNotInstalled`,
+/// `udpiiu.cpp:590-645`). A port held by anything, answering or not, starts
+/// nothing. `repeater_port` is the client's single resolution of
+/// `EPICS_CA_REPEATER_PORT` (C `udpiiu::repeaterPort`, `udpiiu.cpp:168`).
 pub async fn ensure_repeater(repeater_port: u16) {
-    if try_register(repeater_port).await.is_ok() {
-        return;
+    if !repeater_installed(repeater_port) {
+        // Off the reactor: the spawn waits out the child's O(OPEN_MAX)
+        // descriptor loop, 128 ms at OPEN_MAX 2^20.
+        let _ = epics_base_rs::runtime::task::spawn_blocking(spawn_repeater).await;
+        // Give it a moment to start, then register
+        epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(50)).await;
     }
-
-    // No repeater running — spawn one. Off the reactor: the spawn waits out
-    // the child's O(OPEN_MAX) descriptor loop, 128 ms at OPEN_MAX 2^20.
-    let _ = epics_base_rs::runtime::task::spawn_blocking(spawn_repeater).await;
-
-    // Give it a moment to start, then register
-    epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(50)).await;
     let _ = try_register(repeater_port).await;
+}
+
+/// C's bind test (`udpiiu.cpp:600-615`): the port is taken only when a bind
+/// to it fails with EADDRINUSE. A socket that cannot be made says nothing,
+/// another bind failure is reported, and neither is a repeater.
+fn repeater_installed(port: u16) -> bool {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let Ok(sock) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) else {
+        return false;
+    };
+    let any: socket2::SockAddr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into();
+    match sock.bind(&any) {
+        Ok(()) => false,
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => true,
+        Err(_) => {
+            epics_base_rs::stderr_println!("caStartRepeaterIfNotInstalled () : bind failed");
+            false
+        }
+    }
 }
 
 /// Send a REPEATER_REGISTER to localhost:5065 and wait for CONFIRM.
@@ -345,25 +361,12 @@ async fn try_register(repeater_port: u16) -> Result<(), ()> {
     }
 }
 
-/// Spawn the repeater as a detached background process.
-/// Falls back to an in-process repeater thread if the binary is not found.
+/// Spawn the repeater as a detached background process (C
+/// `caStartRepeaterIfNotInstalled`, `udpiiu.cpp:634-645`), falling back to an
+/// in-process repeater thread only when no daemon could be started.
 fn spawn_repeater() {
-    let exe = std::env::current_exe().unwrap_or_default();
-    // The sibling binary carries the platform executable suffix: on Windows
-    // it is `ca-repeater-rs.exe`. Joining the bare stem made `bin.exists()`
-    // always false there, so every client fell through to the in-process
-    // repeater fallback — which re-resolves `EPICS_CA_REPEATER_PORT` (and
-    // re-prints its diagnostics into the client's own stderr) instead of
-    // spawning the shared daemon C `caStartRepeaterIfNotInstalled` starts.
-    let repeater_bin = exe
-        .parent()
-        .map(|p| p.join(format!("ca-repeater-rs{}", std::env::consts::EXE_SUFFIX)));
-
-    // Try external binary first
-    if let Some(ref bin) = repeater_bin {
-        if bin.exists() && spawn_detached(bin) {
-            return;
-        }
+    if spawn_daemon() {
+        return;
     }
 
     // Fallback: run repeater in-process on a background thread.
@@ -396,6 +399,36 @@ fn spawn_repeater() {
             "caStartRepeaterIfNotInstalled : unable to create CA repeater daemon thread"
         );
     }
+}
+
+/// Start the first [`repeater_candidates`] daemon that starts; false when
+/// none does.
+fn spawn_daemon() -> bool {
+    let exe = std::env::current_exe().unwrap_or_default();
+    repeater_candidates(&exe, std::env::var_os("PATH").as_deref())
+        .iter()
+        .any(|bin| spawn_detached(bin))
+}
+
+/// The `ca-repeater-rs` daemons a client tries, in order: the one beside its
+/// executable, then each on `path`, as C's `osiSpawnDetachedProcess` runs
+/// `caRepeater` from `PATH` (`execlp`, posix/osdProcess.c:143). The name
+/// carries the platform executable suffix, `ca-repeater-rs.exe` on Windows.
+fn repeater_candidates(
+    exe: &std::path::Path,
+    path: Option<&std::ffi::OsStr>,
+) -> Vec<std::path::PathBuf> {
+    let name = format!("ca-repeater-rs{}", std::env::consts::EXE_SUFFIX);
+    exe.parent()
+        .map(|dir| dir.join(&name))
+        .into_iter()
+        .chain(
+            path.into_iter()
+                .flat_map(std::env::split_paths)
+                .map(|dir| dir.join(&name)),
+        )
+        .filter(|bin| bin.is_file())
+        .collect()
 }
 
 /// The daemon `osiSpawnDetachedProcess` starts, with null stdio. It outlives
@@ -460,6 +493,11 @@ fn spawn_detached(bin: &std::path::Path) -> bool {
 /// parent left us. Marked rather than closed, so std's exec-error pipe works.
 /// On Linux the daemon starts on SCHED_OTHER, as C drops a client's
 /// SCHED_FIFO before exec (posix/osdProcess.c:128-137).
+///
+/// The daemon is a grandchild: the child forks it and exits, and is reaped
+/// here, so one that exits, as a daemon that loses the race for the port
+/// does, is never left a zombie of ours. C forks once (posix/osdProcess.c:78)
+/// and never waits.
 #[cfg(not(windows))]
 fn spawn_detached(bin: &std::path::Path) -> bool {
     use std::os::unix::process::CommandExt;
@@ -470,12 +508,18 @@ fn spawn_detached(bin: &std::path::Path) -> bool {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // SAFETY: the hook only calls fcntl and sched_setscheduler, plain
-    // syscalls that take no lock, on a parameter built before the fork.
+    // SAFETY: the hook runs in the single-threaded child and calls only
+    // fork, _exit, fcntl and sched_setscheduler, on a parameter built
+    // before the fork.
     unsafe {
         #[cfg(target_os = "linux")]
         let other: libc::sched_param = std::mem::zeroed();
         cmd.pre_exec(move || {
+            match libc::fork() {
+                -1 => return Err(io::Error::last_os_error()),
+                0 => {}
+                _ => libc::_exit(0),
+            }
             for fd in 3..open_max as libc::c_int {
                 libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
             }
@@ -484,7 +528,13 @@ fn spawn_detached(bin: &std::path::Path) -> bool {
             Ok(())
         });
     }
-    cmd.spawn().is_ok()
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let _ = child.wait();
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// C reports a bind-test socket it cannot create exactly once
@@ -851,9 +901,96 @@ mod tests {
         assert_eq!(ready, 1, "the daemon holds the write end");
     }
 
-    /// With no daemon binary to spawn, C starts the repeater on a thread
+    /// A daemon that exits at once, as one that loses the race for a free
+    /// port does, leaves no child of ours to reap once `spawn_detached`
+    /// returns. In a process of its own, where no other test has a child.
+    #[test]
+    fn a_detached_daemon_leaves_no_child_to_reap() {
+        use std::os::unix::fs::PermissionsExt;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = dir.path().join("daemon");
+        std::fs::write(&daemon, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(spawn_detached(&daemon));
+        // SAFETY: waitpid accepts a null status pointer.
+        let left = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+        assert!(
+            left == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD),
+            "spawn_detached left a child to reap ({left})"
+        );
+    }
+
+    /// A repeater port something holds starts no daemon, though nothing there
+    /// confirms a registration: C's bind test finds it taken
+    /// (`udpiiu.cpp:600-626`). A daemon `ensure_repeater` starts has been
+    /// exec'd when it returns, so its command line is listed by then; it
+    /// stays, reading a FIFO this process holds open, until the test ends.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_held_repeater_port_starts_no_daemon() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        assert!(
+            !exe.with_file_name("ca-repeater-rs").exists(),
+            "a sibling would take the daemon arm"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("hold");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+        let daemon = dir.path().join("ca-repeater-rs");
+        std::fs::write(
+            &daemon,
+            format!("#!/bin/sh\nread _ < '{}'\n", fifo.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // SAFETY: the process reads its environment only through `std::env`.
+        unsafe { own_process::set_in_own_process("PATH", dir.path()) };
+
+        let held = StdUdpSocket::bind("127.0.0.1:0").expect("hold a port");
+        let port = held.local_addr().unwrap().port();
+        // RTEMS-EXEC-MODEL-ALLOW(1): the module is tokio_backend-only
+        // (lib.rs), so it never builds on the exec backend.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("client runtime");
+        rt.block_on(ensure_repeater(port));
+
+        let started: Vec<_> = std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
+                cmdline
+                    .split(|&b| b == 0)
+                    .any(|arg| arg == daemon.as_os_str().as_bytes())
+                    .then(|| entry.file_name())
+            })
+            .collect();
+        drop(hold);
+        assert!(started.is_empty(), "a held port started daemon {started:?}");
+    }
+
+    /// With no daemon binary that starts, C starts the repeater on a thread
     /// `epicsThreadShowAll` lists as `CAC-repeater` at `epicsThreadPriorityLow`,
-    /// 10 (`udpiiu.cpp:639`), whatever thread the client called from.
+    /// 10 (`udpiiu.cpp:639`), whatever thread the client called from. The
+    /// `ca-repeater-rs` on `PATH` here is one that cannot start.
     #[test]
     fn the_in_process_repeater_is_listed_as_cac_repeater_at_low() {
         if own_process::rerun_with_env::<&str>(&[]) {
@@ -865,6 +1002,14 @@ mod tests {
         assert!(
             !daemon.exists(),
             "a sibling {daemon:?} would take the daemon arm"
+        );
+        let path = tempfile::tempdir().unwrap();
+        std::fs::write(path.path().join("ca-repeater-rs"), "#!/bin/sh\n").unwrap();
+        // SAFETY: the process reads its environment only through `std::env`.
+        unsafe { own_process::set_in_own_process("PATH", path.path()) };
+        assert_eq!(
+            repeater_candidates(&exe, Some(path.path().as_os_str())).len(),
+            1
         );
         // RTEMS-EXEC-MODEL-ALLOW(1): the module is tokio_backend-only
         // (lib.rs), so it never builds on the exec backend.
@@ -899,6 +1044,67 @@ mod tests {
             }
         }
         panic!("no CAC-repeater thread is listed and serving registrations");
+    }
+
+    /// The daemons tried are the one beside the executable, then each on
+    /// `PATH` in order, skipping a directory without one.
+    #[test]
+    fn the_sibling_daemon_comes_before_the_ones_on_path() {
+        let root = tempfile::tempdir().unwrap();
+        let [bin, empty, first, second] =
+            ["bin", "empty", "first", "second"].map(|d| root.path().join(d));
+        for dir in [&bin, &empty, &first, &second] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        for dir in [&bin, &first, &second] {
+            std::fs::write(dir.join("ca-repeater-rs"), "").unwrap();
+        }
+        let exe = bin.join("client");
+        let path = std::env::join_paths([&empty, &first, &second]).unwrap();
+        let daemon = |dir: &std::path::Path| dir.join("ca-repeater-rs");
+        assert_eq!(
+            repeater_candidates(&exe, Some(&path)),
+            [daemon(&bin), daemon(&first), daemon(&second)]
+        );
+        assert_eq!(
+            repeater_candidates(&empty.join("client"), Some(&path)),
+            [daemon(&first), daemon(&second)]
+        );
+        assert!(repeater_candidates(&empty.join("client"), None).is_empty());
+    }
+
+    /// C runs `caRepeater` from `PATH`: with none beside the executable, the
+    /// client starts the `ca-repeater-rs` on `PATH`, not its thread.
+    #[test]
+    fn a_client_starts_the_daemon_on_path() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let exe = std::env::current_exe().unwrap();
+        assert!(
+            !exe.with_file_name("ca-repeater-rs").exists(),
+            "a sibling would take the daemon arm"
+        );
+        let empty = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let daemon = dir.path().join("ca-repeater-rs");
+        std::fs::write(&daemon, format!("#!/bin/sh\n: > '{}'\n", started.display())).unwrap();
+        std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([empty.path(), dir.path()]).unwrap();
+        // SAFETY: the process reads its environment only through `std::env`.
+        unsafe { own_process::set_in_own_process("PATH", &path) };
+
+        assert!(spawn_daemon(), "the daemon on PATH did not start");
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !started.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the daemon on PATH never ran"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// A client thread on SCHED_FIFO starts the daemon on SCHED_OTHER.

@@ -4267,23 +4267,17 @@ ASG(NewGroup) {
             .await
             .expect("upstream PV was registered");
 
-        // Wait on the observable, not on a fixed sleep: the shadow PV is
-        // gone AND the object the downstream channels hold is destroyed.
-        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-        loop {
-            if db.find_pv(name).is_none() {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "upstream death must remove the shadow PV"
-            );
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(
-            shadow.is_destroyed(),
+        // `remove_simple_pv` takes the PV out of the directory before it
+        // destroys it, so the destroy is what ends the death.
+        until(
             "the PV object downstream channels still hold must be destroyed, \
-             which is what retires them with CA_PROTO_SERVER_DISCONN"
+             which is what retires them with CA_PROTO_SERVER_DISCONN",
+            || shadow.is_destroyed(),
+        )
+        .await;
+        assert!(
+            db.find_pv(name).is_none(),
+            "upstream death must remove the shadow PV"
         );
         assert!(
             shadow.subscriber_count() == 0,
@@ -4619,7 +4613,12 @@ ASG(NewGroup) {
             );
             epics_base_rs::runtime::task::sleep(Duration::from_millis(50)).await;
         }
-        assert_eq!(returned.subscriber_count(), armed);
+        // The revival's control get lands the metadata before it arms the
+        // monitors, so the units say nothing about them.
+        until("the revival re-arms the upstream monitors", || {
+            returned.subscriber_count() == armed
+        })
+        .await;
 
         mgr.shutdown().await;
     }

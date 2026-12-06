@@ -622,8 +622,8 @@ async fn a_timeout_bounds_the_backlog_wait_and_what_outlasts_it_is_never_sent() 
 
     let value = array();
     let queued = overfill(&ch, &value).await;
-    // The free circuit's read is ready to go when the other's wait outlasts
-    // the bound.
+    // The free circuit's read goes out though the other's wait outlasts the
+    // bound; the stopped server leaves it unanswered.
     let scalars = [free.clone(), scalar.clone()];
     let one = ["1".to_string()];
     let calls: Vec<(&str, Call<'_>)> = vec![
@@ -724,8 +724,8 @@ async fn a_timeout_bounds_the_backlog_wait_and_what_outlasts_it_is_never_sent() 
     );
     assert_eq!(
         (writes, reads),
-        (queued, 2),
-        "the server read only the queued puts and the reads after them"
+        (queued, 3),
+        "the server read only the queued puts, the free circuit's read and the reads after them"
     );
 }
 

@@ -2346,6 +2346,102 @@ impl CaChannel {
             pending: Vec<Pending>,
         }
 
+        /// The answer to the sent read `p`, by `deadline`; a warm read's cache
+        /// is restored or evicted, and a cold one's first success fills it.
+        async fn settle(
+            p: Pending,
+            deadline: epics_base_rs::runtime::task::Instant,
+        ) -> CaResult<(DbFieldType, EpicsValue)> {
+            let Pending { reply_rx, kind, .. } = p;
+            let result = epics_base_rs::runtime::task::timeout_at(deadline, async {
+                match reply_rx.await {
+                    Ok(answer) => Some(answer.settle().await),
+                    Err(_) => None,
+                }
+            })
+            .await;
+            let decoded: CaResult<(DbFieldType, EpicsValue)> = match result {
+                Ok(Some(Ok(reply))) => CaChannel::decode_plain_read_reply(reply),
+                Ok(Some(Err(e))) => Err(e),
+                Ok(None) => Err(CaError::Shutdown),
+                Err(_) => Err(CaError::Timeout),
+            };
+            let is_local_error = matches!(decoded, Err(CaError::Timeout) | Err(CaError::Shutdown));
+
+            if is_local_error {
+                // The reply never came: the waiter is swept now. A warm
+                // entry here might still receive a late server response,
+                // which the dispatcher will discard.
+                kind.evict();
+            } else {
+                match kind {
+                    PendingKind::Cold {
+                        io,
+                        in_flight,
+                        cid,
+                        cached_read_slot,
+                        sid,
+                        data_type,
+                        element_count,
+                        ..
+                    } => {
+                        if decoded.is_ok() {
+                            // First successful default GET ⇒ install warm
+                            // cache. Register a fresh, persistent Warm
+                            // waiter (separate from the cold one which
+                            // read_loop already removed) on the circuit
+                            // that answered. Loser of any concurrent
+                            // install race drops its entry to avoid a
+                            // leaked table row.
+                            let registered = io.register_read(
+                                &in_flight,
+                                ReadWaiter::Warm {
+                                    cid,
+                                    mode: ReadReplyMode::Plain,
+                                    reply_tx: None,
+                                },
+                            );
+                            if let Ok(warm_ioid) = registered {
+                                let cached = CachedRead {
+                                    ioid: warm_ioid,
+                                    io,
+                                    sid,
+                                    data_type,
+                                    element_count,
+                                };
+                                let mut guard = cached_read_slot.lock();
+                                if guard.is_none() {
+                                    *guard = Some(cached);
+                                } else {
+                                    drop(guard);
+                                    cached.io.remove_read(cached.ioid);
+                                }
+                            }
+                        }
+                    }
+                    PendingKind::Warm {
+                        cached_read_slot,
+                        cached,
+                    } => {
+                        // Success or server-side error: keep the cache.
+                        // Restore the borrowed CachedRead. If a racing
+                        // install already populated the slot (e.g.,
+                        // duplicate channel in input list), drop ours
+                        // and evict its table entry.
+                        let mut guard = cached_read_slot.lock();
+                        if guard.is_none() {
+                            *guard = Some(cached);
+                        } else {
+                            drop(guard);
+                            cached.io.remove_read(cached.ioid);
+                        }
+                    }
+                }
+            }
+
+            decoded
+        }
+
         let deadline = epics_base_rs::runtime::task::deadline_from_now(timeout);
         // `None` is a read not sent before the bound ran out.
         let mut results: Vec<Option<CaResult<(DbFieldType, EpicsValue)>>> =
@@ -2356,25 +2452,8 @@ impl CaChannel {
         // be coalesced onto one. A group holds its circuit's `Arc`, so the
         // address keying it cannot be reused while the map lives.
         let mut groups: HashMap<usize, BulkReadGroup> = HashMap::new();
-        let mut pending: Vec<Pending> = Vec::new();
 
-        // A channel's wait for its circuit's send backlog counts against the
-        // bound, and nothing is sent once it has run out.
-        let mut expired = false;
         for (index, ch) in channels.iter().enumerate() {
-            match epics_base_rs::runtime::task::timeout_at(deadline, ch.send_backlog_drained())
-                .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    results[index] = Some(Err(e));
-                    continue;
-                }
-                Err(_) => {
-                    expired = true;
-                    break;
-                }
-            }
             let queued = ch.with_snapshot(|snap| {
                 let admit = admit_read(snap, snap.native_type as u16, snap.element_count)?;
 
@@ -2468,129 +2547,57 @@ impl CaChannel {
             }
         }
 
-        for (_, group) in groups {
-            if expired {
-                for p in group.pending {
-                    p.kind.evict();
-                }
-                continue;
+        // Each circuit waits for its own send backlog, under the bound, and
+        // sends its reads the moment that wait ends: a congested circuit
+        // holds up only its own reads, which are never sent once the bound
+        // has run out.
+        let circuits = groups.into_values().map(|group| async move {
+            let BulkReadGroup {
+                writer,
+                frame,
+                pending,
+            } = group;
+            let unsent =
+                |pending: Vec<Pending>,
+                 result: fn() -> Option<CaResult<(DbFieldType, EpicsValue)>>| {
+                    pending
+                        .into_iter()
+                        .map(|p| {
+                            p.kind.evict();
+                            (p.index, result())
+                        })
+                        .collect::<Vec<_>>()
+                };
+            match epics_base_rs::runtime::task::timeout_at(
+                deadline,
+                writer.io.send_backlog_drained(),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return unsent(pending, || Some(Err(CaError::Disconnected))),
+                Err(_) => return unsent(pending, || None),
             }
-            match group.writer.send_frame(group.frame) {
-                Ok(()) => pending.extend(group.pending),
-                Err(_) => {
-                    for p in group.pending {
-                        p.kind.evict();
-                        results[p.index] = Some(Err(CaError::Disconnected));
-                    }
-                }
+            if writer.send_frame(frame).is_err() {
+                return unsent(pending, || Some(Err(CaError::Disconnected)));
             }
-        }
-
-        // Sequential drain (mirrors PVA `pvget_many`): the read_loop
-        // dispatches all per-server responses back-to-back as the burst
-        // arrives, so most rx's are already ready by the time we reach
-        // them. Sequential await over ready oneshots is cheap (poll
-        // returns immediately, no scheduler hop) and avoids the
-        // FuturesUnordered bookkeeping (~50ns per item × 100 items
-        // ≈ 5µs). Out-of-order arrival is rare on a single TCP circuit
-        // because CA responses are emitted in request order.
-        //
-        // Phase 2: scalar plain reads are decoded in the read loop, so
-        // the hot path avoids allocating/copying one payload Vec per PV.
-
-        for p in pending {
-            let Pending {
-                index,
-                reply_rx,
-                kind,
-            } = p;
-            let result = epics_base_rs::runtime::task::timeout_at(deadline, async {
-                match reply_rx.await {
-                    Ok(answer) => Some(answer.settle().await),
-                    Err(_) => None,
-                }
-            })
-            .await;
-            let decoded: CaResult<(DbFieldType, EpicsValue)> = match result {
-                Ok(Some(Ok(reply))) => Self::decode_plain_read_reply(reply),
-                Ok(Some(Err(e))) => Err(e),
-                Ok(None) => Err(CaError::Shutdown),
-                Err(_) => Err(CaError::Timeout),
-            };
-            let is_local_error = matches!(decoded, Err(CaError::Timeout) | Err(CaError::Shutdown));
-
-            if is_local_error {
-                // The reply never came: the waiter is swept now. A warm
-                // entry here might still receive a late server response,
-                // which the dispatcher will discard.
-                kind.evict();
-            } else {
-                match kind {
-                    PendingKind::Cold {
-                        io,
-                        in_flight,
-                        cid,
-                        cached_read_slot,
-                        sid,
-                        data_type,
-                        element_count,
-                        ..
-                    } => {
-                        if decoded.is_ok() {
-                            // First successful default GET ⇒ install warm
-                            // cache. Register a fresh, persistent Warm
-                            // waiter (separate from the cold one which
-                            // read_loop already removed) on the circuit
-                            // that answered. Loser of any concurrent
-                            // install race drops its entry to avoid a
-                            // leaked table row.
-                            let registered = io.register_read(
-                                &in_flight,
-                                ReadWaiter::Warm {
-                                    cid,
-                                    mode: ReadReplyMode::Plain,
-                                    reply_tx: None,
-                                },
-                            );
-                            if let Ok(warm_ioid) = registered {
-                                let cached = CachedRead {
-                                    ioid: warm_ioid,
-                                    io,
-                                    sid,
-                                    data_type,
-                                    element_count,
-                                };
-                                let mut guard = cached_read_slot.lock();
-                                if guard.is_none() {
-                                    *guard = Some(cached);
-                                } else {
-                                    drop(guard);
-                                    cached.io.remove_read(cached.ioid);
-                                }
-                            }
-                        }
-                    }
-                    PendingKind::Warm {
-                        cached_read_slot,
-                        cached,
-                    } => {
-                        // Success or server-side error: keep the cache.
-                        // Restore the borrowed CachedRead. If a racing
-                        // install already populated the slot (e.g.,
-                        // duplicate channel in input list), drop ours
-                        // and evict its table entry.
-                        let mut guard = cached_read_slot.lock();
-                        if guard.is_none() {
-                            *guard = Some(cached);
-                        } else {
-                            drop(guard);
-                            cached.io.remove_read(cached.ioid);
-                        }
-                    }
-                }
+            // Sequential drain (mirrors PVA `pvget_many`): the read_loop
+            // dispatches the circuit's responses back-to-back as the burst
+            // arrives, so most rx's are already ready by the time we reach
+            // them, and CA answers a circuit's requests in order.
+            let mut settled = Vec::with_capacity(pending.len());
+            for p in pending {
+                let index = p.index;
+                settled.push((index, Some(settle(p, deadline).await)));
             }
-
-            results[index] = Some(decoded);
+            settled
+        });
+        for (index, result) in futures_util::future::join_all(circuits)
+            .await
+            .into_iter()
+            .flatten()
+        {
+            results[index] = result;
         }
 
         results
@@ -7335,6 +7342,52 @@ mod deadline_tests {
         .await
         .expect("get_many_with_timeout ended");
         assert!(matches!(many[..], [Err(CaError::Disconnected)]), "{many:?}");
+    }
+
+    /// One circuit's send backlog holds up only its own reads: a read on a
+    /// free circuit is sent and answered while a congested circuit's wait
+    /// outlasts the bound, and only the congested read ends `Timeout`, unsent.
+    #[tokio::test(start_paused = true)]
+    async fn a_congested_circuit_holds_up_only_its_own_reads_in_get_many() {
+        let (congested, mut congested_frames) = connected();
+        congested
+            .with_snapshot(|s| {
+                s.writer
+                    .send_frame(vec![0; types::SEND_BACKLOG_WAIT_ABOVE + 1])
+            })
+            .expect("the backlog");
+        congested_frames.try_recv().expect("the backlog");
+        let (free, mut free_frames) = connected();
+
+        let channels = [congested.clone(), free.clone()];
+        let many =
+            tokio::spawn(async move { CaChannel::get_many_with_timeout(&channels, BOUND).await });
+        let sent = task::timeout(AN_HOUR, free_frames.recv()).await;
+        assert!(
+            matches!(sent, Ok(Some(_))),
+            "the free circuit's read is sent before the bound"
+        );
+        let reply = ReadReply::Plain {
+            dbr_type: DbFieldType::Double,
+            value: EpicsValue::Double(4.5),
+        };
+        assert!(
+            take_waiter(&free)
+                .send(types::Answer::local(Ok(reply)))
+                .is_ok(),
+            "the free read waits for its answer"
+        );
+        let got = many.await.expect("get_many_with_timeout ran");
+        assert!(matches!(got[0], Err(CaError::Timeout)), "{got:?}");
+        assert!(
+            matches!(&got[1], Ok((DbFieldType::Double, EpicsValue::Double(v))) if *v == 4.5),
+            "{got:?}"
+        );
+        assert!(
+            congested_frames.try_recv().is_err(),
+            "the congested read is never sent"
+        );
+        assert!(circuit(&congested).pending_reads().is_empty());
     }
 
     /// The put-callback counterpart: no completion can come on a dead

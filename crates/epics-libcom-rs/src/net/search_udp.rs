@@ -94,6 +94,17 @@ impl SearchUdpSocket {
         sys::Sock::bind_ephemeral(broadcast, pump_name, pump_priority).map(Self)
     }
 
+    /// [`Self::bind_ephemeral`] with no receive thread: `recv` parks on
+    /// `poller`, so it is the awaiting task that reads, as pvxs reads from
+    /// its event loop.
+    #[cfg(all(exec_backend, unix))]
+    pub fn bind_ephemeral_on(
+        broadcast: bool,
+        poller: &std::sync::Arc<crate::runtime::readiness::Poller>,
+    ) -> io::Result<Self> {
+        sys::Sock::bind_ephemeral_on(broadcast, poller).map(Self)
+    }
+
     /// `SO_RCVBUF`. Best-effort on every platform: a kernel is free to clamp.
     pub fn set_recv_buffer_size(&self, size: usize) -> io::Result<()> {
         self.0.set_recv_buffer_size(size)
@@ -185,6 +196,16 @@ impl BeaconUdpSocket {
         sys::Beacon::bind(port, pump_name, pump_priority).map(Self)
     }
 
+    /// [`Self::bind`] with no receive thread, as on
+    /// [`SearchUdpSocket::bind_ephemeral_on`].
+    #[cfg(all(exec_backend, unix))]
+    pub fn bind_on(
+        port: u16,
+        poller: &std::sync::Arc<crate::runtime::readiness::Poller>,
+    ) -> io::Result<Self> {
+        sys::Beacon::bind_on(port, poller).map(Self)
+    }
+
     /// Join an IPv4 multicast group on the interface whose address is
     /// `iface` (`IP_ADD_MEMBERSHIP`); `0.0.0.0` lets the routing table
     /// choose, as pvxs's `INADDR_ANY` join does.
@@ -239,6 +260,15 @@ impl SearchUdpSocketV6 {
         sys::SockV6::bind_search(pump_name, pump_priority).map(Self)
     }
 
+    /// [`Self::bind_search`] with no receive thread, as on
+    /// [`SearchUdpSocket::bind_ephemeral_on`].
+    #[cfg(all(exec_backend, unix))]
+    pub fn bind_search_on(
+        poller: &std::sync::Arc<crate::runtime::readiness::Poller>,
+    ) -> io::Result<Self> {
+        sys::SockV6::bind_search_on(poller).map(Self)
+    }
+
     /// Bind a v6 beacon listener on `[::]:port`, sharing the port with
     /// whatever server already holds it (`SO_REUSEADDR` + `SO_REUSEPORT`).
     ///
@@ -252,6 +282,16 @@ impl SearchUdpSocketV6 {
         pump_priority: crate::runtime::task::ThreadPriority,
     ) -> io::Result<Self> {
         sys::SockV6::bind_beacon(port, pump_name, pump_priority).map(Self)
+    }
+
+    /// [`Self::bind_beacon`] with no receive thread, as on
+    /// [`SearchUdpSocket::bind_ephemeral_on`].
+    #[cfg(all(exec_backend, unix))]
+    pub fn bind_beacon_on(
+        port: u16,
+        poller: &std::sync::Arc<crate::runtime::readiness::Poller>,
+    ) -> io::Result<Self> {
+        sys::SockV6::bind_beacon_on(port, poller).map(Self)
     }
 
     /// Join an IPv6 multicast group (`IPV6_JOIN_GROUP`).
@@ -620,7 +660,46 @@ mod sys {
     /// One datagram the pump read: bytes, source, `IP_PKTINFO`.
     type Pumped = (Vec<u8>, SocketAddr, Option<PktInfo>);
 
-    pub(super) struct Sock {
+    /// A socket and what receives on it.
+    pub(super) enum Sock {
+        /// A thread of its own reads it, as libca's `CAC-UDP` thread does.
+        Pump(Pump),
+        /// The owner's tasks read it, parked on a readiness poller, as pvxs
+        /// reads its sockets from its event loop.
+        #[cfg(unix)]
+        Ready(Ready),
+    }
+
+    /// The poller keeps one waker per direction, so each direction takes
+    /// turns: a second task parked there would leave the first unwoken.
+    #[cfg(unix)]
+    pub(super) struct Ready {
+        socket: crate::runtime::readiness::ReadyDatagram,
+        recv_turn: tokio::sync::Mutex<()>,
+        send_turn: tokio::sync::Mutex<()>,
+    }
+
+    #[cfg(unix)]
+    impl Ready {
+        fn socket(&self) -> &UdpSocket {
+            self.socket.socket()
+        }
+
+        async fn io<T>(
+            &self,
+            interest: crate::runtime::readiness::Interest,
+            op: impl FnMut(&UdpSocket) -> io::Result<T>,
+        ) -> io::Result<T> {
+            let turn = match interest {
+                crate::runtime::readiness::Interest::Read => &self.recv_turn,
+                crate::runtime::readiness::Interest::Write => &self.send_turn,
+            };
+            let _turn = turn.lock().await;
+            self.socket.io(interest, op).await
+        }
+    }
+
+    pub(super) struct Pump {
         /// Shared with the pump thread. `Arc`, not `try_clone`: a `dup(2)` on
         /// a libbsd socket fails `ENXIO` on `armv7-rtems-eabihf`.
         socket: Arc<UdpSocket>,
@@ -639,11 +718,41 @@ mod sys {
             pump_name: &str,
             pump_priority: ThreadPriority,
         ) -> io::Result<Self> {
-            let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-            if broadcast {
-                socket.set_broadcast(true)?;
+            Self::with_pump(ephemeral_v4(broadcast)?, pump_name, pump_priority)
+        }
+
+        #[cfg(unix)]
+        pub(super) fn bind_ephemeral_on(
+            broadcast: bool,
+            poller: &std::sync::Arc<crate::runtime::readiness::Poller>,
+        ) -> io::Result<Self> {
+            Self::on_poller(ephemeral_v4(broadcast)?, poller)
+        }
+
+        /// The other half every constructor shares: no thread, the socket
+        /// registered with `poller` for its owner's tasks to read.
+        #[cfg(unix)]
+        fn on_poller(
+            socket: UdpSocket,
+            poller: &std::sync::Arc<crate::runtime::readiness::Poller>,
+        ) -> io::Result<Self> {
+            #[cfg(not(epics_embedded_target))]
+            crate::net::udp_rx::enable(&socket, socket.local_addr()?.is_ipv6())?;
+            poller.datagram(socket).map(|socket| {
+                Self::Ready(Ready {
+                    socket,
+                    recv_turn: tokio::sync::Mutex::new(()),
+                    send_turn: tokio::sync::Mutex::new(()),
+                })
+            })
+        }
+
+        fn socket(&self) -> &UdpSocket {
+            match self {
+                Self::Pump(p) => &p.socket,
+                #[cfg(unix)]
+                Self::Ready(r) => r.socket(),
             }
-            Self::with_pump(socket, pump_name, pump_priority)
         }
 
         /// The half every constructor shares: give the socket its stop-poll
@@ -680,17 +789,17 @@ mod sys {
                 move || pump(&pump_socket, &pump_stop, &tx),
             )?;
 
-            Ok(Self {
+            Ok(Self::Pump(Pump {
                 socket,
                 rx: tokio::sync::Mutex::new(rx),
                 stop,
                 pump: Some(pump),
-            })
+            }))
         }
 
         pub(super) fn set_recv_buffer_size(&self, size: usize) -> io::Result<()> {
             set_int_opt(
-                &self.socket,
+                self.socket(),
                 sockopt::SOL_SOCKET,
                 sockopt::SO_RCVBUF,
                 size as _,
@@ -699,7 +808,7 @@ mod sys {
 
         pub(super) fn set_multicast_ttl_v4(&self, ttl: u32) -> io::Result<()> {
             set_int_opt(
-                &self.socket,
+                self.socket(),
                 sockopt::IPPROTO_IP,
                 sockopt::IP_MULTICAST_TTL,
                 ttl as _,
@@ -720,11 +829,29 @@ mod sys {
         }
 
         pub(super) fn local_addrs(&self) -> Vec<SocketAddr> {
-            self.socket.local_addr().into_iter().collect()
+            self.socket().local_addr().into_iter().collect()
         }
 
         pub(super) async fn recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
-            let Some((bytes, src, pktinfo)) = self.rx.lock().await.recv().await else {
+            let p = match self {
+                Self::Pump(p) => p,
+                #[cfg(unix)]
+                Self::Ready(r) => {
+                    let (n, src, pktinfo) = r
+                        .io(crate::runtime::readiness::Interest::Read, |s| {
+                            recv_with_pktinfo(s, buf)
+                        })
+                        .await?;
+                    return Ok(SearchDatagram {
+                        n,
+                        src,
+                        iface_ip: None,
+                        pktinfo,
+                        drops: 0,
+                    });
+                }
+            };
+            let Some((bytes, src, pktinfo)) = p.rx.lock().await.recv().await else {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "SEARCH receive pump stopped",
@@ -742,8 +869,24 @@ mod sys {
             })
         }
 
+        /// Every send on either arm. The Ready arm's socket is non-blocking,
+        /// so a full send buffer parks on write readiness, as the Pump arm's
+        /// blocking socket waits for room, instead of failing the datagram.
         pub(super) async fn send_to(&self, buf: &[u8], dest: SocketAddr) -> io::Result<usize> {
-            self.socket.send_to(buf, dest)
+            match self {
+                Self::Pump(p) => p.socket.send_to(buf, dest),
+                #[cfg(unix)]
+                Self::Ready(r) => {
+                    r.io(crate::runtime::readiness::Interest::Write, |s| {
+                        #[cfg(test)]
+                        if full_send_buffer::take_one() {
+                            return Err(io::ErrorKind::WouldBlock.into());
+                        }
+                        s.send_to(buf, dest)
+                    })
+                    .await
+                }
+            }
         }
 
         pub(super) async fn fanout_to(
@@ -775,7 +918,7 @@ mod sys {
             let mut ok = 0usize;
             let mut last_err: Option<io::Error> = None;
             for d in dests {
-                match self.socket.send_to(buf, d) {
+                match self.send_to(buf, d).await {
                     Ok(_) => ok += 1,
                     Err(e) => {
                         tracing::debug!(
@@ -806,14 +949,54 @@ mod sys {
             ttl: u32,
             iface: Ipv4Addr,
         ) -> io::Result<usize> {
-            if let Err(e) = crate::net::mcast_prep_v4(&*self.socket, ttl, iface) {
+            if let Err(e) = crate::net::mcast_prep_v4(self.socket(), ttl, iface) {
                 super::prep_failed(&e, SocketAddr::V4(dest));
             }
-            self.socket.send_to(buf, dest)
+            self.send_to(buf, SocketAddr::V4(dest)).await
         }
     }
 
-    impl Drop for Sock {
+    /// Test-only: how many of this thread's next Ready-arm send attempts find
+    /// the send buffer full. Linux loopback frees a UDP send's buffer as it
+    /// transmits, so a test cannot fill one there.
+    #[cfg(all(test, unix))]
+    pub(super) mod full_send_buffer {
+        use std::cell::Cell;
+
+        thread_local! {
+            static LEFT: Cell<u32> = const { Cell::new(0) };
+        }
+
+        pub(in crate::net::search_udp) fn set(attempts: u32) {
+            LEFT.set(attempts);
+        }
+
+        pub(in crate::net::search_udp) fn left() -> u32 {
+            LEFT.get()
+        }
+
+        pub(super) fn take_one() -> bool {
+            let left = LEFT.get();
+            LEFT.set(left.saturating_sub(1));
+            left > 0
+        }
+    }
+
+    fn ephemeral_v4(broadcast: bool) -> io::Result<UdpSocket> {
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        if broadcast {
+            socket.set_broadcast(true)?;
+        }
+        Ok(socket)
+    }
+
+    fn beacon_v4(port: u16) -> io::Result<UdpSocket> {
+        let socket = bind_shared_port(port)?;
+        socket.set_broadcast(true)?;
+        Ok(socket)
+    }
+
+    impl Drop for Pump {
         /// Stop the pump and **wait for it**, so that the socket is closed
         /// before `drop` returns.
         ///
@@ -852,13 +1035,19 @@ mod sys {
             pump_name: &str,
             pump_priority: ThreadPriority,
         ) -> io::Result<Self> {
-            let socket = bind_shared_port(port)?;
-            socket.set_broadcast(true)?;
-            Sock::with_pump(socket, pump_name, pump_priority).map(Self)
+            Sock::with_pump(beacon_v4(port)?, pump_name, pump_priority).map(Self)
+        }
+
+        #[cfg(unix)]
+        pub(super) fn bind_on(
+            port: u16,
+            poller: &std::sync::Arc<crate::runtime::readiness::Poller>,
+        ) -> io::Result<Self> {
+            Sock::on_poller(beacon_v4(port)?, poller).map(Self)
         }
 
         pub(super) fn join_multicast_v4(&self, group: Ipv4Addr, iface: Ipv4Addr) -> io::Result<()> {
-            self.0.socket.join_multicast_v4(&group, &iface)
+            self.0.socket().join_multicast_v4(&group, &iface)
         }
 
         pub(super) fn local_addrs(&self) -> Vec<SocketAddr> {
@@ -884,8 +1073,21 @@ mod sys {
             pump_name: &str,
             pump_priority: ThreadPriority,
         ) -> io::Result<Self> {
-            let socket = bind_v6(0, false)?;
-            let sock = Sock::with_pump(socket, pump_name, pump_priority)?;
+            Self::search(Sock::with_pump(
+                bind_v6(0, false)?,
+                pump_name,
+                pump_priority,
+            )?)
+        }
+
+        #[cfg(unix)]
+        pub(super) fn bind_search_on(
+            poller: &std::sync::Arc<crate::runtime::readiness::Poller>,
+        ) -> io::Result<Self> {
+            Self::search(Sock::on_poller(bind_v6(0, false)?, poller)?)
+        }
+
+        fn search(sock: Sock) -> io::Result<Self> {
             let this = Self(sock);
             // Link-local hop limit, as pvxs sends v6 multicast. Best-effort:
             // a stack that refuses the option still reaches the link.
@@ -898,8 +1100,15 @@ mod sys {
             pump_name: &str,
             pump_priority: ThreadPriority,
         ) -> io::Result<Self> {
-            let socket = bind_v6(port, true)?;
-            Sock::with_pump(socket, pump_name, pump_priority).map(Self)
+            Sock::with_pump(bind_v6(port, true)?, pump_name, pump_priority).map(Self)
+        }
+
+        #[cfg(unix)]
+        pub(super) fn bind_beacon_on(
+            port: u16,
+            poller: &std::sync::Arc<crate::runtime::readiness::Poller>,
+        ) -> io::Result<Self> {
+            Sock::on_poller(bind_v6(port, true)?, poller).map(Self)
         }
 
         pub(super) fn join_multicast_v6(
@@ -907,12 +1116,12 @@ mod sys {
             group: std::net::Ipv6Addr,
             iface: u32,
         ) -> io::Result<()> {
-            self.0.socket.join_multicast_v6(&group, iface)
+            self.0.socket().join_multicast_v6(&group, iface)
         }
 
         pub(super) fn set_multicast_hops_v6(&self, hops: u32) -> io::Result<()> {
             set_int_opt(
-                &self.0.socket,
+                self.0.socket(),
                 sockopt::IPPROTO_IPV6,
                 sockopt::IPV6_MULTICAST_HOPS,
                 hops as _,
@@ -920,7 +1129,7 @@ mod sys {
         }
 
         pub(super) fn prep_v6(&self, hops: u32, index: u32) -> io::Result<()> {
-            crate::net::mcast_prep_v6(&*self.0.socket, hops, index)
+            crate::net::mcast_prep_v6(self.0.socket(), hops, index)
         }
 
         pub(super) fn local_addrs(&self) -> Vec<SocketAddr> {
@@ -1326,6 +1535,159 @@ mod tests {
             Some(group),
             "IP_PKTINFO destination"
         );
+    }
+
+    /// A Ready-arm send that finds the send buffer full waits for room, as
+    /// the Pump arm's blocking socket does, on each send path, and the burst
+    /// arrives whole. Revert-verify: a raw `send_to` on the Ready arm's
+    /// socket fails each send that finds the buffer full.
+    #[cfg(all(exec_backend, unix))]
+    #[epics_macros_rs::epics_test]
+    async fn a_ready_arm_send_waits_for_room_in_the_send_buffer() {
+        const BURST: u32 = 60;
+        let poller = crate::runtime::readiness::Poller::new("TSRCH", ThreadPriority::Medium)
+            .expect("poller");
+        let sock = SearchUdpSocket::bind_ephemeral_on(false, &poller).expect("Ready-arm socket");
+        let group = Ipv4Addr::new(224, 0, 9, 42);
+        let rx = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("receiver");
+        rx.join_multicast_v4(&group, &Ipv4Addr::LOCALHOST)
+            .expect("join on loopback");
+        rx.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("receiver timeout");
+        let port = rx.local_addr().expect("receiver address").port();
+        let unicast = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+
+        for n in 0..BURST {
+            sys::full_send_buffer::set(2);
+            let datagram = n.to_be_bytes();
+            let sent = match n % 3 {
+                0 => sock.send_to(&datagram, unicast).await,
+                1 => sock.fanout_to(&datagram, unicast, &[]).await,
+                _ => {
+                    let to = std::net::SocketAddrV4::new(group, port);
+                    sock.send_multicast_v4(&datagram, to, 1, Ipv4Addr::LOCALHOST)
+                        .await
+                }
+            };
+            if let Err(e) = sent {
+                panic!("send {n} found the buffer full and failed: {e}");
+            }
+            assert_eq!(
+                sys::full_send_buffer::left(),
+                0,
+                "send {n} went around the Ready arm's send"
+            );
+        }
+
+        let mut seen = vec![false; BURST as usize];
+        let mut buf = [0u8; 16];
+        for _ in 0..BURST {
+            let (len, _) = rx.recv_from(&mut buf).expect("every datagram arrives");
+            let n = u32::from_be_bytes(buf[..len].try_into().expect("a 4-byte datagram"));
+            seen[n as usize] = true;
+        }
+        assert!(seen.iter().all(|&s| s), "missing: {seen:?}");
+    }
+
+    /// Park both `tasks`, each under a waker of its own, run `then`, and
+    /// drive each to completion as it is woken. Panics if a parked task is
+    /// never woken.
+    #[cfg(all(exec_backend, unix))]
+    fn two_parked_tasks_complete<F: std::future::Future>(
+        mut tasks: [std::pin::Pin<Box<F>>; 2],
+        then: impl FnOnce(),
+    ) -> Vec<F::Output> {
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct Woken(std::sync::mpsc::Sender<usize>, usize);
+        impl Wake for Woken {
+            fn wake(self: std::sync::Arc<Self>) {
+                let _ = self.0.send(self.1);
+            }
+        }
+
+        let (woken_tx, woken) = std::sync::mpsc::channel();
+        let wakers: Vec<Waker> = (0..2)
+            .map(|i| std::sync::Arc::new(Woken(woken_tx.clone(), i)).into())
+            .collect();
+        for (i, t) in tasks.iter_mut().enumerate() {
+            assert!(
+                t.as_mut()
+                    .poll(&mut Context::from_waker(&wakers[i]))
+                    .is_pending(),
+                "task {i} parks"
+            );
+        }
+        then();
+        let mut done: [Option<F::Output>; 2] = [None, None];
+        while done.iter().any(Option::is_none) {
+            let i = woken
+                .recv_timeout(fact_budget::FACT_BUDGET)
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "done {:?}; a parked task is never woken",
+                        done.each_ref().map(Option::is_some)
+                    )
+                });
+            if done[i].is_none()
+                && let Poll::Ready(out) =
+                    tasks[i].as_mut().poll(&mut Context::from_waker(&wakers[i]))
+            {
+                done[i] = Some(out);
+            }
+        }
+        done.into_iter().flatten().collect()
+    }
+
+    /// Two receivers parked in `recv` on one Ready-arm socket each take a
+    /// datagram, as on the Pump arm: the second to park does not leave the
+    /// first unwoken.
+    #[cfg(all(exec_backend, unix))]
+    #[test]
+    fn two_parked_ready_arm_receivers_each_take_a_datagram() {
+        let poller = crate::runtime::readiness::Poller::new("TSRCH", ThreadPriority::Medium)
+            .expect("poller");
+        let sock = SearchUdpSocket::bind_ephemeral_on(false, &poller).expect("Ready-arm socket");
+        let port = sock.local_addrs()[0].port();
+        let [mut buf0, mut buf1] = [[0u8; 4]; 2];
+        let got = two_parked_tasks_complete(
+            [
+                Box::pin(sock.recv(&mut buf0)),
+                Box::pin(sock.recv(&mut buf1)),
+            ],
+            || {
+                let tx = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("sender");
+                for n in 0..2u8 {
+                    tx.send_to(&[n], (Ipv4Addr::LOCALHOST, port)).expect("send");
+                }
+            },
+        );
+        for d in got {
+            assert_eq!(d.expect("recv").n, 1);
+        }
+    }
+
+    /// The send direction of the same: two senders that both found the send
+    /// buffer full each send once there is room.
+    #[cfg(all(exec_backend, unix))]
+    #[test]
+    fn two_parked_ready_arm_senders_each_send() {
+        let poller = crate::runtime::readiness::Poller::new("TSRCH", ThreadPriority::Medium)
+            .expect("poller");
+        let sock = SearchUdpSocket::bind_ephemeral_on(false, &poller).expect("Ready-arm socket");
+        let rx = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("receiver");
+        let to = rx.local_addr().expect("receiver address");
+        sys::full_send_buffer::set(2);
+        let sent = two_parked_tasks_complete(
+            [
+                Box::pin(sock.send_to(&[0], to)),
+                Box::pin(sock.send_to(&[1], to)),
+            ],
+            || {},
+        );
+        for s in sent {
+            assert_eq!(s.expect("send"), 1);
+        }
     }
 
     /// The search socket sets no reuse option, as pvxs `searchTx4` and libca

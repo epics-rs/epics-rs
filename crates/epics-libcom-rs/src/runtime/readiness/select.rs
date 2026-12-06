@@ -56,7 +56,7 @@
 //! see.
 
 use std::io;
-use std::net::TcpStream;
+use std::os::fd::OwnedFd;
 use std::os::fd::RawFd;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -265,7 +265,7 @@ impl Backend for SelectBackend {
     fn wait(
         &self,
         changes: &[Change],
-        closing: &mut Vec<TcpStream>,
+        closing: &mut Vec<OwnedFd>,
         ready: &mut Vec<(RawFd, Interest)>,
     ) -> io::Result<()> {
         // Checked before anything is applied: a half-applied changelist would
@@ -587,7 +587,7 @@ mod tests {
             interest: Interest::Read,
             action: Action::Disarm,
         };
-        let mut closing = vec![server];
+        let mut closing = vec![std::os::fd::OwnedFd::from(server)];
         ready.clear();
         backend.interrupt().expect("interrupt");
         backend

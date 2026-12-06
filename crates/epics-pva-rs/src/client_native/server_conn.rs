@@ -338,6 +338,20 @@ static PVA_CIRCUIT_POOL: std::sync::LazyLock<epics_base_rs::runtime::worker_pool
         )
     });
 
+/// The readiness poller every client's sockets park on, one thread for the
+/// process. It only wakes the task that owns a ready socket, and that task
+/// runs on its client's own thread, so the socket work stays there as pvxs
+/// keeps it on the context's worker (`client.cpp:1386`).
+#[cfg(all(exec_backend, unix))]
+pub(super) fn client_poller() -> &'static Arc<epics_base_rs::runtime::readiness::Poller> {
+    static POLLER: std::sync::LazyLock<Arc<epics_base_rs::runtime::readiness::Poller>> =
+        std::sync::LazyLock::new(|| {
+            epics_base_rs::runtime::readiness::Poller::new("PVACPOLL", PVA_CLIENT_PRIORITY)
+                .expect("start the PVA client readiness poller")
+        });
+    &POLLER
+}
+
 /// BRING-UP PROBE: dial attempts submitted to [`PVA_DIAL_POOL`] since boot.
 ///
 /// The denominator of the on-target bound measurement. `worker_count()` alone
@@ -430,13 +444,10 @@ pub fn dial_pool_probe() -> (usize, usize) {
 /// (`MAX_DIAL_WORKERS` for the whole process, and past that dials queue and
 /// still fail at their own bound) and only occurs on a blackholed peer — a
 /// refused or reachable peer resolves the connect promptly.
-async fn dial_blocking(
+async fn dial_stream(
     target: SocketAddr,
     connect_timeout: Duration,
-    write_deadline: Duration,
-) -> PvaResult<(DynRead, DynWrite)> {
-    use epics_base_rs::runtime::blocking_io::{PumpConfig, drive_socket_blocking};
-
+) -> PvaResult<std::net::TcpStream> {
     // Plain blocking `connect` on a pooled worker; the application bound is
     // applied by the awaiting side below. See "Why the thread's connect is
     // plain-blocking" above.
@@ -461,6 +472,34 @@ async fn dial_blocking(
             )));
         }
     };
+    Ok(stream)
+}
+
+/// The circuit's two halves on [`client_poller`]: no thread of its own, its
+/// reader and writer tasks park there between reads and writes.
+#[cfg(all(exec_backend, unix))]
+async fn dial_ready(
+    target: SocketAddr,
+    connect_timeout: Duration,
+) -> PvaResult<(DynRead, DynWrite)> {
+    let stream = dial_stream(target, connect_timeout).await?;
+    stream.set_nodelay(true).ok();
+    let (reader, writer) = client_poller()
+        .stream(stream)
+        .map_err(PvaError::Io)?
+        .split();
+    Ok((Box::new(reader), Box::new(writer)))
+}
+
+/// The circuit's two halves on two blocking pump threads.
+async fn dial_blocking(
+    target: SocketAddr,
+    connect_timeout: Duration,
+    write_deadline: Duration,
+) -> PvaResult<(DynRead, DynWrite)> {
+    use epics_base_rs::runtime::blocking_io::{PumpConfig, drive_socket_blocking};
+
+    let stream = dial_stream(target, connect_timeout).await?;
     // `read_timeout` keeps `PumpConfig`'s effectively-infinite default, and
     // that is load-bearing rather than a default taken for lack of a better
     // value. `reader_pump` ends the connection when its `SO_RCVTIMEO` expires,
@@ -492,13 +531,15 @@ async fn dial_blocking(
 /// one place where "how does this client get bytes onto a socket" is decided
 /// and one place a new transport would have to be added.
 ///
-/// Two implementations, selected at compile time and never at runtime:
+/// Three implementations, selected at compile time and never at runtime:
 ///
 /// * `tokio_backend` — `tokio::net::TcpStream`, split into its two owned
 ///   halves. What shipped before this seam existed, unchanged.
-/// * `exec_backend` or `--cfg pva_blocking_client` —
-///   `runtime::blocking_io`'s two blocking pump threads over one
-///   `Arc<TcpStream>`.
+/// * `exec_backend` on unix — the two halves of a `readiness::ReadyStream`
+///   on `client_poller`, as the reactor server's connections are.
+/// * `--cfg pva_blocking_client` on `tokio_backend`, or `exec_backend` off
+///   unix — `runtime::blocking_io`'s two blocking pump threads over one
+///   `Arc<TcpStream>`. The cfg does not reach an `exec_backend` build on unix.
 ///
 /// The arm is chosen by the *backend*, not by the target. `exec_backend` is
 /// `epics_embedded_target` (`target_os = "rtems"`) **or**
@@ -526,8 +567,8 @@ async fn dial_blocking(
 /// * `write_deadline` — how long **one whole frame** may take to reach the
 ///   wire. It exists only on the blocking side, because only there is a write
 ///   a parked thread that something has to be entitled to reclaim
-///   (`blocking_io::write_frame_deadline`); the hosted writer task has no such
-///   bound and needs none. Callers pass the connection's own liveness bound —
+///   (`blocking_io::write_frame_deadline`); a writer task parked on tokio or
+///   on [`client_poller`] has no such bound and needs none. Callers pass the connection's own liveness bound —
 ///   `ConnConfig::tcp_timeout` — so the pump can never end a circuit the
 ///   protocol would still consider alive.
 pub(crate) async fn dial_pva(
@@ -547,7 +588,13 @@ pub(crate) async fn dial_pva(
         let (reader, writer) = stream.into_split();
         Ok((Box::new(reader), Box::new(writer)))
     }
-    #[cfg(any(exec_backend, pva_blocking_client))]
+    #[cfg(all(exec_backend, unix))]
+    {
+        // As on tokio: a parked write holds no thread to reclaim.
+        let _ = write_deadline;
+        dial_ready(target, connect_timeout).await
+    }
+    #[cfg(all(any(exec_backend, pva_blocking_client), not(all(exec_backend, unix))))]
     {
         dial_blocking(target, connect_timeout, write_deadline).await
     }
@@ -612,10 +659,12 @@ impl ServerConn {
     /// are owned by the adapters, so they retire when the reader and writer
     /// tasks let go of them — the same lifecycle the hosted socket halves have.
     ///
-    /// [`connect`](Self::connect) already selects this transport on RTEMS and
-    /// under `--cfg pva_blocking_client`. This entry point exists for a caller
-    /// that wants it explicitly, and for tests that want both transports in one
-    /// binary.
+    /// [`connect`](Self::connect) already selects this transport on an
+    /// `exec_backend` build off unix, and on a `tokio_backend` build under
+    /// `--cfg pva_blocking_client`; on unix, RTEMS included, an `exec_backend`
+    /// build dials through the readiness poller whatever the cfg. This entry
+    /// point exists for a caller that wants it explicitly, and for tests that
+    /// want both transports in one binary.
     pub async fn connect_blocking(
         reactor: &epics_base_rs::runtime::task::Reactor,
         target: SocketAddr,
@@ -4266,8 +4315,8 @@ pub(crate) mod tests {
     /// occupant on a band = broad delivery starvation).
     ///
     /// Exec-backend-only: the callback band being pinned is the exec
-    /// executor's. The `--cfg pva_blocking_client` tokio build shares the
-    /// same `dial_blocking` code path, so this coverage carries to it.
+    /// executor's. The `--cfg pva_blocking_client` tokio build dials through
+    /// the same `dial_stream`, so this coverage carries to it.
     /// Linux-only for the same reason as `epics-ca-rs`'s
     /// `connect_deadline_tests`: the blackhole below relies on Linux
     /// answering an accept-queue-overflowing SYN with silence

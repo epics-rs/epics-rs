@@ -1017,7 +1017,11 @@ impl SearchEngine {
 /// receives on the same pump thread the v4 SEARCH socket already uses — so
 /// the embedded targets reach this path like any other.
 fn bind_search_udp_v6() -> Option<SearchUdpSocketV6> {
-    match SearchUdpSocketV6::bind_search("PVAC-UDP6", PVA_SEARCH_UDP_PRIORITY) {
+    #[cfg(all(exec_backend, unix))]
+    let bound = SearchUdpSocketV6::bind_search_on(super::server_conn::client_poller());
+    #[cfg(not(all(exec_backend, unix)))]
+    let bound = SearchUdpSocketV6::bind_search("PVAC-UDP6", PVA_SEARCH_UDP_PRIORITY);
+    match bound {
         Ok(s) => Some(s),
         Err(e) => {
             debug!("IPv6 SEARCH socket: {e}; v6 disabled");
@@ -1031,7 +1035,11 @@ fn bind_search_udp_v6() -> Option<SearchUdpSocketV6> {
 /// Best-effort, as the v4 beacon listener is: a failed bind leaves
 /// fast-reconnect to the v4 socket.
 fn bind_beacon_udp_v6(port: u16, joins: &[(Ipv6Addr, u32)]) -> Option<SearchUdpSocketV6> {
-    match SearchUdpSocketV6::bind_beacon(port, "PVAC-BEACON6", PVA_BEACON_UDP_PRIORITY) {
+    #[cfg(all(exec_backend, unix))]
+    let bound = SearchUdpSocketV6::bind_beacon_on(port, super::server_conn::client_poller());
+    #[cfg(not(all(exec_backend, unix)))]
+    let bound = SearchUdpSocketV6::bind_beacon(port, "PVAC-BEACON6", PVA_BEACON_UDP_PRIORITY);
+    match bound {
         Ok(s) => {
             for &(group, index) in joins {
                 match s.join_multicast_v6(group, index) {
@@ -1056,17 +1064,19 @@ fn local_port_v6(sock: &SearchUdpSocketV6) -> Option<u16> {
 
 // ── UDP socket helpers ──────────────────────────────────────────────────
 
-/// The band the `exec_backend` SEARCH-receive pump runs at.
+/// The band a SEARCH-receive pump runs at, where the build still has one
+/// (`exec_backend` off unix; the host arm ignores it).
 ///
 /// pvxs receives SEARCH replies on the context's worker, with its TCP traffic
-/// (`client.cpp:552-555`), so the pump takes that worker's band. The host arm
-/// receives on the reactor and ignores it.
+/// (`client.cpp:552-555`), so the pump takes that worker's band.
+#[cfg(not(all(exec_backend, unix)))]
 const PVA_SEARCH_UDP_PRIORITY: epics_base_rs::runtime::task::ThreadPriority =
     super::server_conn::PVA_CLIENT_PRIORITY;
 
-/// The band the `exec_backend` beacon-receive pump runs at: pvxs receives
-/// beacons on its UDP manager's worker, `PVXUDP` at `CAServerLow-4`
-/// (`udp_collector.cpp:93`), not on the context's.
+/// The band a beacon-receive pump runs at, where the build still has one:
+/// pvxs receives beacons on its UDP manager's worker, `PVXUDP` at
+/// `CAServerLow-4` (`udp_collector.cpp:93`), not on the context's.
+#[cfg(not(all(exec_backend, unix)))]
 const PVA_BEACON_UDP_PRIORITY: epics_base_rs::runtime::task::ThreadPriority =
     epics_base_rs::runtime::task::ThreadPriority::Custom(
         epics_base_rs::runtime::task::ThreadPriority::CaServerLow.value() - 4,
@@ -1089,7 +1099,11 @@ fn bind_ephemeral_udp() -> PvaResult<SearchUdpSocket> {
     // `INTF_ADDR_LIST=127.0.0.1`; the interface constraint now lives only
     // in `search_targets` (auto-broadcast generation) and `broadcast`'s
     // limited-broadcast / multicast fanout egress.
-    SearchUdpSocket::bind_ephemeral(true, "PVAC-UDP", PVA_SEARCH_UDP_PRIORITY).map_err(PvaError::Io)
+    #[cfg(all(exec_backend, unix))]
+    let bound = SearchUdpSocket::bind_ephemeral_on(true, super::server_conn::client_poller());
+    #[cfg(not(all(exec_backend, unix)))]
+    let bound = SearchUdpSocket::bind_ephemeral(true, "PVAC-UDP", PVA_SEARCH_UDP_PRIORITY);
+    bound.map_err(PvaError::Io)
 }
 
 /// `select!`-friendly recv helper: yields the next datagram from the
@@ -1204,7 +1218,11 @@ fn bind_lo_forward() -> Option<LoForward> {
 }
 
 fn bind_beacon_udp(port: u16, joins: &[(Ipv4Addr, Ipv4Addr)]) -> Option<BeaconListener> {
-    let sock = match BeaconUdpSocket::bind(port, "PVAC-beacon", PVA_BEACON_UDP_PRIORITY) {
+    #[cfg(all(exec_backend, unix))]
+    let bound = BeaconUdpSocket::bind_on(port, super::server_conn::client_poller());
+    #[cfg(not(all(exec_backend, unix)))]
+    let bound = BeaconUdpSocket::bind(port, "PVAC-beacon", PVA_BEACON_UDP_PRIORITY);
+    let sock = match bound {
         Ok(s) => s,
         Err(e) => {
             debug!("beacon socket bind to {port} failed: {e}; fast-reconnect disabled");

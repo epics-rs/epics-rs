@@ -5634,21 +5634,12 @@ mod tests {
         drop(held);
     }
 
-    /// The median lateness of `n` waits of `period`.
+    /// How late `wait` ends, past `period`.
     #[cfg(tokio_backend)]
-    async fn median_lateness(
-        n: usize,
-        period: Duration,
-        mut wait: impl std::ops::AsyncFnMut(),
-    ) -> Duration {
-        let mut late = Vec::with_capacity(n);
-        for _ in 0..n {
-            let started = std::time::Instant::now();
-            wait().await;
-            late.push(started.elapsed().saturating_sub(period));
-        }
-        late.sort();
-        late[n / 2]
+    async fn lateness(period: Duration, wait: impl AsyncFnOnce()) -> Duration {
+        let started = std::time::Instant::now();
+        wait().await;
+        started.elapsed().saturating_sub(period)
     }
 
     /// The wall-clock timer waking a thread blocked on a condvar, the shape
@@ -5656,74 +5647,87 @@ mod tests {
     /// thread costs on this host, 0.66 ms on one macOS arm64 runner and
     /// 0.15 ms on another.
     #[cfg(tokio_backend)]
-    fn condvar_lateness(n: usize, period: Duration) -> Duration {
-        let timer = background().timer().handle();
+    fn condvar_wake(timer: &crate::runtime::background::TimerHandle, period: Duration) {
         let event = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let mut late = Vec::with_capacity(n);
-        for _ in 0..n {
-            let started = std::time::Instant::now();
-            let signal = Arc::clone(&event);
-            let _key = timer
-                .schedule_wake(
-                    period,
-                    Box::new(move || {
-                        *signal.0.lock().unwrap() = true;
-                        signal.1.notify_one();
-                    }),
-                )
-                .expect("the wall-clock timer runs");
-            let mut full = event.0.lock().unwrap();
-            while !*full {
-                full = event.1.wait(full).unwrap();
-            }
-            *full = false;
-            late.push(started.elapsed().saturating_sub(period));
+        let signal = Arc::clone(&event);
+        let _key = timer
+            .schedule_wake(
+                period,
+                Box::new(move || {
+                    *signal.0.lock().unwrap() = true;
+                    signal.1.notify_one();
+                }),
+            )
+            .expect("the wall-clock timer runs");
+        let mut full = event.0.lock().unwrap();
+        while !*full {
+            full = event.1.wait(full).unwrap();
         }
-        late.sort();
-        late[n / 2]
     }
 
     /// A runtime thread wakes at its deadline, not at the wheel's next whole
     /// millisecond: a 0.93 ms wait on the wheel alone lasted 2.0 ms, where C's
     /// `epicsEventWaitWithTimeout` waits on the OS clock. Both holders of the
     /// wheel, the one-shot `sleep` and the re-armable `Sleep`, and a wait the
-    /// wheel paces first, each nearer [`condvar_lateness`], which C's
-    /// hand-off pays too, than the wheel alone for the same wait. Not within
-    /// a fixed margin of the condvar: waking tokio's parked thread costs more
-    /// than waking a condvar waiter, 0.19 ms more on one Linux host and
-    /// 0.5 ms through Windows' IOCP, where the wheel alone ends on the
-    /// 15.6 ms tick.
+    /// wheel paces first, each nearer [`condvar_wake`], which C's hand-off
+    /// pays too, than the wheel alone for the same wait. Not within a fixed
+    /// margin of the condvar: waking tokio's parked thread costs more than
+    /// waking a condvar waiter, 0.19 ms more on one Linux host and 0.5 ms
+    /// through Windows' IOCP, where the wheel alone ends on the 15.6 ms tick.
+    ///
+    /// Judged round by round, a round taking one sample of each arm back to
+    /// back, so load on a shared runner lands on every arm of a comparison:
+    /// medians taken one arm after another failed a macOS arm64 runner, the
+    /// long sleep 2.47 ms late against a condvar measured 0.67 ms before it.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn a_runtime_thread_s_wait_wakes_at_its_deadline() {
-        let short = Duration::from_micros(930);
-        let floor = condvar_lateness(21, short);
-        // Long enough for the wheel to pace it first, and, where the lead is
-        // whole ms, as far into its last millisecond as `short`, which the
-        // wheel's rounding makes the latest.
+        let timer = background().timer().handle();
+        // Whole ms: the wheel parks whole ms counted from the tick before now
+        // to the tick after the deadline (tokio `runtime/time/mod.rs:227-233`,
+        // `source.rs:17-38`), so this wait lasts one ms more from any start,
+        // where 0.93 ms lasted 1 or 2 by where in a millisecond it started.
+        let short = Duration::from_millis(1);
+        // Long enough for the wheel to pace it first, and whole ms where the
+        // lead is.
         let long = HANDOFF_LEAD + Duration::from_millis(3) + short;
-        let wheel_alone = async |n, period| {
-            // not-a-wait: how late the wheel alone wakes is the measure.
-            median_lateness(n, period, async || tokio::time::sleep(period).await).await
-        };
-        let wheel_short = wheel_alone(21, short).await;
-        let wheel_long = wheel_alone(11, long).await;
         let mut rearmed = Sleep::until(Instant::now());
-        let one_shot = median_lateness(21, short, async || sleep(short).await).await;
-        let re_armed = median_lateness(21, short, async || {
-            rearmed.reset(deadline_from_now(short));
-            (&mut rearmed).await;
-        })
-        .await;
-        let paced = median_lateness(11, long, async || sleep(long).await).await;
-        for (what, late, wheel) in [
-            ("sleep", one_shot, wheel_short),
-            ("Sleep", re_armed, wheel_short),
-            ("long sleep", paced, wheel_long),
-        ] {
+        let mut rounds = Vec::new();
+        for _ in 0..21 {
+            let floor = lateness(short, async || condvar_wake(&timer, short)).await;
+            // Ahead of `rearmed`, whose wheel entry stays armed past its wait
+            // and would wake this thread inside the wheel's next one.
+            // not-a-wait: how late the wheel alone wakes is the measure.
+            let wheel_short = lateness(short, async || tokio::time::sleep(short).await).await;
+            // not-a-wait: how late the wheel alone wakes is the measure.
+            let wheel_long = lateness(long, async || tokio::time::sleep(long).await).await;
+            let one_shot = lateness(short, async || sleep(short).await).await;
+            let re_armed = lateness(short, async || {
+                rearmed.reset(deadline_from_now(short));
+                (&mut rearmed).await;
+            })
+            .await;
+            let paced = lateness(long, async || sleep(long).await).await;
+            rounds.push(
+                [
+                    (one_shot, wheel_short),
+                    (re_armed, wheel_short),
+                    (paced, wheel_long),
+                ]
+                .map(|(late, wheel)| (floor, late, wheel)),
+            );
+        }
+        for (arm, what) in ["sleep", "Sleep", "long sleep"].into_iter().enumerate() {
+            let samples: Vec<_> = rounds.iter().map(|round| round[arm]).collect();
+            let nearer = samples
+                .iter()
+                .filter(|&&(floor, late, wheel)| late < (floor + wheel) / 2)
+                .count();
             assert!(
-                late < (floor + wheel) / 2,
-                "{what}: median {late:?} late, a condvar waiter {floor:?}, the wheel {wheel:?}"
+                nearer > samples.len() / 2,
+                "{what}: nearer a condvar waiter than the wheel in {nearer} of {} rounds \
+                 (condvar, {what}, wheel): {samples:?}",
+                samples.len()
             );
         }
     }

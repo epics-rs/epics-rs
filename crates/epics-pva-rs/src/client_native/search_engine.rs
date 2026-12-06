@@ -3403,11 +3403,19 @@ async fn ns_run_once(
                             Ok(resp) if ignore_guids.read().contains(&resp.guid) => None,
                             Ok(resp) => {
                                 let cut_short = resp.ids_cut_short();
-                                let _ = response_tx.try_send(NsReply {
+                                // Waited for, not tried: a full queue would
+                                // drop the reply and leave its channel to its
+                                // next bucket. The engine never waits on this
+                                // circuit, so the wait always ends.
+                                let reply = NsReply {
                                     resp,
                                     version: frame.header.version,
                                     from: ns_addr,
-                                });
+                                };
+                                if response_tx.send(reply).await.is_err() {
+                                    // The engine is gone.
+                                    return Ok(());
+                                }
                                 cut_short.then(|| {
                                     PvaError::Decode("channel id list cut short".into())
                                 })
@@ -6960,6 +6968,40 @@ mod tests {
             (resp.guid, resp.seq, resp.found, resp.cids, version),
             ([0x42; 12], 7, true, vec![1, 2], response[1])
         );
+    }
+
+    /// More SEARCH_RESPONSEs in one read than the engine's queue holds all
+    /// reach the engine, as pvxs handles each one as it reads it
+    /// (client.cpp:1007-1018); the circuit waits for room rather than
+    /// dropping them.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP name server).
+    #[tokio::test]
+    async fn a_name_server_burst_past_the_reply_queue_reaches_the_engine_whole() {
+        const BURST: u32 = 16;
+        let burst: Vec<u8> = (0..BURST)
+            .flat_map(|seq| {
+                crate::server_native::search::build_search_response_proto(
+                    [0x42; 12],
+                    seq,
+                    5075,
+                    &[seq],
+                    ByteOrder::Little,
+                    "tcp",
+                )
+            })
+            .collect();
+        let seqs = drive_ns_circuit(|mut sock, mut response_rx| async move {
+            sock.write_all(&burst).await.unwrap();
+            let mut seqs = Vec::new();
+            while seqs.len() < BURST as usize {
+                seqs.push(response_rx.recv().await.unwrap().resp.seq);
+            }
+            seqs
+        })
+        .await
+        .expect("the name-server circuit ended");
+        assert_eq!(seqs, (0..BURST).collect::<Vec<_>>());
     }
 
     /// Every fault pvxs answers with a forced disconnect (conn.cpp:157-165,

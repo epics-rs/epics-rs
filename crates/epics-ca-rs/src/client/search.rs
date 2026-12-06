@@ -625,13 +625,30 @@ struct SearchEngineState {
     /// IOC replying after the connect handshake completed). Now
     /// `Cancel`-only clears. Bounded at
     /// `MULTIPLY_DEFINED_RESOLVED_CAP` to cap memory.
-    resolved: HashMap<u32, (PvString, SocketAddr)>,
+    resolved: HashMap<u32, Resolved>,
     /// EPICS_CA_SERVER_PORT at engine start (C `udpiiu::serverPort`): the
     /// port a reply older than CA 4.5 is dialled at.
     server_port: u16,
 }
 
 const MULTIPLY_DEFINED_RESOLVED_CAP: usize = 1024;
+
+/// libca keeps a multiply-defined report only while its host-name lookup is
+/// queued, and queues at most 16 (`ipAddrToAsciiAsynchronous.cpp:434`); a
+/// report past them still goes out, at once.
+const MULTIPLY_DEFINED_REPORTED_CAP: usize = 16;
+
+/// The server a channel's search resolved to, and each other server whose
+/// reply for it was reported multiply defined.
+struct Resolved {
+    pv_name: PvString,
+    server: SocketAddr,
+    /// One IOC on several interfaces answers one search once per path;
+    /// libca warns once for it, so each server is reported once. A server
+    /// past [`MULTIPLY_DEFINED_REPORTED_CAP`] is reported on every reply,
+    /// as libca reports them all.
+    reported: Vec<SocketAddr>,
+}
 
 impl SearchEngineState {
     #[cfg(test)]
@@ -2443,10 +2460,13 @@ fn handle_search_response(
                 // fire even on stale/penalized datagrams. Note:
                 // resolved entries live past `ConnectResult{success}`
                 // for the channel's connected lifetime.
-                if let Some((pv_name, prev_addr)) = state.resolved.get(&cid) {
-                    if *prev_addr != server_addr {
-                        let pv_name = pv_name.clone();
-                        let prev_addr = *prev_addr;
+                if let Some(resolved) = state.resolved.get_mut(&cid) {
+                    if resolved.server != server_addr && !resolved.reported.contains(&server_addr) {
+                        if resolved.reported.len() < MULTIPLY_DEFINED_REPORTED_CAP {
+                            resolved.reported.push(server_addr);
+                        }
+                        let pv_name = resolved.pv_name.clone();
+                        let prev_addr = resolved.server;
                         tracing::warn!(
                             target: "epics_ca_rs::client::search",
                             pv = %pv_name,
@@ -2536,7 +2556,14 @@ fn handle_search_response(
                             state.resolved.remove(&victim);
                         }
                     }
-                    state.resolved.insert(cid, (pv_name, server_addr));
+                    state.resolved.insert(
+                        cid,
+                        Resolved {
+                            pv_name,
+                            server: server_addr,
+                            reported: Vec::new(),
+                        },
+                    );
                     let _ = response_tx.send(SearchResponse::Found {
                         cid,
                         server_addr,
@@ -5138,6 +5165,81 @@ mod tests {
             resp_rx.try_recv().is_err(),
             "no further responses expected after the single Found"
         );
+    }
+
+    /// Every reply of a second server for a resolved channel is the same
+    /// warning: one IOC reached on two interfaces answers one search once
+    /// per path, and libca warns once. A third server is a new warning.
+    #[test]
+    fn each_other_server_is_reported_once_per_channel() {
+        let server_a: SocketAddr = "10.0.0.1:5064".parse().unwrap();
+        let server_b: SocketAddr = "10.0.0.2:5064".parse().unwrap();
+        let server_c: SocketAddr = "10.0.0.3:5064".parse().unwrap();
+        let cid = 1u32;
+        let mut state = SearchEngineState::new();
+        let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<SearchResponse>();
+        schedule_initial(&mut state, cid, "DBL:PV");
+        for server in [server_a, server_b, server_b, server_c, server_c, server_b] {
+            handle_tcp_response(
+                &mut state,
+                &search_reply(cid, server),
+                server,
+                CA_MINOR_VERSION,
+                &resp_tx,
+            );
+        }
+        let mut reported = Vec::new();
+        while let Ok(response) = resp_rx.try_recv() {
+            match response {
+                SearchResponse::Found { server_addr, .. } => assert_eq!(server_addr, server_a),
+                SearchResponse::MultiplyDefined {
+                    prev_addr,
+                    new_addr,
+                    ..
+                } => {
+                    assert_eq!(prev_addr, server_a);
+                    reported.push(new_addr);
+                }
+            }
+        }
+        assert_eq!(reported, vec![server_b, server_c]);
+    }
+
+    /// Replies for a resolved channel, each from a fresh server, keep only
+    /// libca's 16 on record; every server past them is reported on each of
+    /// its replies, so one a flood got in ahead of is never hidden.
+    #[test]
+    fn a_channel_records_at_most_sixteen_other_servers() {
+        let server_a: SocketAddr = "10.0.0.1:5064".parse().unwrap();
+        let other = |i: u16| SocketAddr::from(([10, 1, (i >> 8) as u8, i as u8], 5064));
+        let cid = 1u32;
+        let mut state = SearchEngineState::new();
+        let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<SearchResponse>();
+        schedule_initial(&mut state, cid, "DBL:PV");
+        let replies = std::iter::once(server_a)
+            .chain((0..1000).map(other))
+            .chain([other(0), other(999)]);
+        for server in replies {
+            handle_tcp_response(
+                &mut state,
+                &search_reply(cid, server),
+                server,
+                CA_MINOR_VERSION,
+                &resp_tx,
+            );
+        }
+        assert_eq!(
+            state.resolved[&cid].reported.len(),
+            MULTIPLY_DEFINED_REPORTED_CAP
+        );
+        let mut reported = Vec::new();
+        while let Ok(response) = resp_rx.try_recv() {
+            if let SearchResponse::MultiplyDefined { new_addr, .. } = response {
+                reported.push(new_addr);
+            }
+        }
+        let expected: Vec<_> = (0..1000).map(other).chain([other(999)]).collect();
+        assert_eq!(reported, expected);
     }
 
     /// R2-26 regression: a UDP SEARCH reply that arrives WITHOUT a

@@ -1014,17 +1014,18 @@ pub fn write_frame_deadline(
     frame: &[u8],
     send_timeout: Duration,
 ) -> io::Result<()> {
-    write_frame(sock, frame, send_timeout, || false)
+    write_frame(sock, frame, send_timeout, SendStallOwner::Pump, || false)
 }
 
-/// [`write_frame_deadline`], except that when `send_timeout` passes with the
-/// frame incomplete, `rearm` decides: `true` waits another `send_timeout` for
-/// the rest of the frame, `false` fails as [`write_frame_deadline`] does.
+/// [`write_frame_deadline`] under `stall`'s rule for `send_timeout`; `held`
+/// says whether the guard still holds its sender, which is all
+/// [`SendStallOwner::Caller`] asks.
 fn write_frame(
     sock: &TcpStream,
     frame: &[u8],
     send_timeout: Duration,
-    mut rearm: impl FnMut() -> bool,
+    stall: SendStallOwner,
+    held: impl Fn() -> bool,
 ) -> io::Result<()> {
     // Here, not at the call sites, so that no caller can be the one that forgot
     // — including a caller that reached this socket without going through
@@ -1041,7 +1042,7 @@ fn write_frame(
         // bounded — a stalled peer, a trickling one, and an `Interrupted`
         // storm alike.
         if !wait_writable(sock, deadline)? {
-            if rearm() {
+            if stall == SendStallOwner::Caller && held() {
                 deadline = deadline_from_now(send_timeout);
                 continue;
             }
@@ -1057,7 +1058,12 @@ fn write_frame(
                     "peer accepted no bytes",
                 ));
             }
-            Ok(n) => off += n,
+            Ok(n) => {
+                off += n;
+                if stall == SendStallOwner::PumpSinceProgress {
+                    deadline = deadline_from_now(send_timeout);
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             // `EAGAIN` from the non-blocking send, or the non-Unix arm's socket
             // timeout: no progress, back round to the gate above.
@@ -1074,6 +1080,11 @@ pub enum SendStallOwner {
     /// The writer pump: a frame that misses `send_timeout` ends the
     /// connection, as the hosted writer's bounded `write_all` does.
     Pump,
+    /// The writer pump, with `send_timeout` running from the last byte that
+    /// left rather than from the frame's start: pvxs's bufferevent write
+    /// timeout, which a peer that keeps draining does not trip however long
+    /// its frame takes.
+    PumpSinceProgress,
     /// The protocol above, which watches its own sends and may keep a stalled
     /// connection open while it probes (CA's `send_on_circuit`, C's
     /// `tcpSendWatchdog`). While the guard holds its sender the pump only
@@ -1108,8 +1119,7 @@ fn writer_pump(
         room.wake();
         // `is_closed` counts strong senders only, so [`ChannelWriter`]'s weak
         // one does not hold it open: it turns when the guard lets go.
-        let rearm = || stall == SendStallOwner::Caller && !rx.is_closed();
-        if let Err(e) = write_frame(&sock, &frame, send_timeout, rearm) {
+        if let Err(e) = write_frame(&sock, &frame, send_timeout, stall, || !rx.is_closed()) {
             debug!(label, error = %e, "blocking writer: send failed, ending connection");
             break;
         }
@@ -1277,7 +1287,8 @@ pub struct PumpConfig {
     /// `SO_RCVTIMEO`. NOT a shutdown mechanism — a protocol's idle timeout is
     /// typically hours, so what ends a parked reader is the guard's `shutdown`.
     pub read_timeout: Duration,
-    /// The bound on writing one whole frame; see [`write_frame_deadline`].
+    /// The bound on writing a frame, as `stall_owner` applies it; see
+    /// [`write_frame_deadline`].
     pub send_timeout: Duration,
     /// Whether missing `send_timeout` ends the connection while the writer
     /// is held; see [`SendStallOwner`].
@@ -1682,6 +1693,36 @@ mod tests {
             started.elapsed() < send_timeout * 20,
             "the deadline bounded the whole frame: {:?}",
             started.elapsed()
+        );
+        drop(server);
+    }
+
+    /// Run from the last progress, the deadline still ends a peer that stops
+    /// reading.
+    #[cfg(unix)]
+    #[test]
+    fn a_progress_deadline_ends_a_peer_that_stops_reading() {
+        let (client, server) = socket_pair();
+        let send_timeout = Duration::from_millis(200);
+        // Never read from `server`, so the socket buffers fill and stay full.
+        let big = vec![0u8; 8 * 1024 * 1024];
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let outcome = write_frame(
+                &client,
+                &big,
+                send_timeout,
+                SendStallOwner::PumpSinceProgress,
+                || false,
+            );
+            let _ = tx.send(outcome.map_err(|e| e.kind()));
+        });
+        let outcome = rx
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the deadline ends the write");
+        assert_eq!(
+            outcome.expect_err("a peer that stopped reading trips the deadline"),
+            io::ErrorKind::TimedOut
         );
         drop(server);
     }

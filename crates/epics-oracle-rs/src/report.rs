@@ -296,6 +296,8 @@ pub struct StaleRow {
     /// The `--phase` values that can actually drive this row, derived from the
     /// row's own `surface` list. See [`StaleRow::of`].
     pub driven_by: Vec<&'static str>,
+    /// The row's `requires`: setups no phase stages, so no run drives it.
+    pub unstaged: Vec<String>,
 }
 
 impl StaleRow {
@@ -335,16 +337,30 @@ impl StaleRow {
                 push(PHASE_PVA_MONITOR);
             }
         }
+        if !d.requires.is_empty() {
+            driven_by.clear();
+        }
         Self {
             id: d.id.clone(),
             why: d.why.trim().to_string(),
             driven_by,
+            unstaged: d.requires.clone(),
         }
     }
 
     /// How to name the driving phase in a human line. A row whose surfaces
     /// match no known vocabulary gets no invented advice.
     pub fn driven_by_phrase(&self) -> String {
+        if !self.unstaged.is_empty() {
+            return format!(
+                "No phase stages its setup {}, so no run can drive it",
+                self.unstaged
+                    .iter()
+                    .map(|r| format!("`{r}`"))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            );
+        }
         match self.driven_by.as_slice() {
             [] => "No phase in this harness drives its surfaces — check the row's \
                    `surface` list against the three surface vocabularies"
@@ -1033,6 +1049,7 @@ mod tests {
                 id: "CBUG-E1".into(),
                 why: "compress FIFO".into(),
                 driven_by: vec![PHASE_ALL],
+                unstaged: vec![],
             }],
             unexercised_allowlist_rows: vec![],
             partially_exercised_allowlist_rows: vec![],
@@ -1274,6 +1291,15 @@ record_types = ["waveform"]
 fields = []
 surface = ["value_string", "value_marking"]
 why = "One row, both lanes."
+
+[[deviation]]
+id = "CBUG-SETUP1"
+bucket = "NOT-REPRODUCED"
+record_types = ["asyn"]
+fields = ["ENBL"]
+surface = ["value_string"]
+requires = ["multidevice-asyn-port-shutdown"]
+why = "A CA surface behind a setup no phase stages."
 "#;
         let al = crate::allowlist::Allowlist::parse(ROWS).expect("fixture parses");
         let rows: Vec<StaleRow> = al
@@ -1292,6 +1318,7 @@ why = "One row, both lanes."
         assert_eq!(by("CBUG-MON1").driven_by, [PHASE_PVA_MONITOR]);
         assert_eq!(by("CBUG-CA1").driven_by, [PHASE_ALL]);
         assert_eq!(by("CBUG-BOTH1").driven_by, [PHASE_ALL, PHASE_PVA_READ]);
+        assert!(by("CBUG-SETUP1").driven_by.is_empty());
 
         let rep = Report {
             denominator: Denominator {
@@ -1330,6 +1357,12 @@ why = "One row, both lanes."
         );
         assert!(line("CBUG-MON1").contains("`--phase pva-monitor`"), "{h}");
         assert!(line("CBUG-CA1").contains("`--phase all`"), "{h}");
+        assert!(
+            line("CBUG-SETUP1")
+                .contains("No phase stages its setup `multidevice-asyn-port-shutdown`"),
+            "{h}"
+        );
+        assert!(!line("CBUG-SETUP1").contains("--phase"), "{h}");
     }
 
     /// The pre-existing half of the rule, kept asserted at the new owner: an

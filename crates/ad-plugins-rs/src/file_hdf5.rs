@@ -3963,7 +3963,17 @@ impl Hdf5Writer {
         // Periodic flush
         let count = self.frame_count + 1; // will be incremented after return
         if self.cfg.flush_nth_frame > 0 && count % self.cfg.flush_nth_frame == 0 {
-            flush_swmr_writer(&mut self.attr_datasets, writer).map_err(FrameError::Before)?;
+            // C `NDFileHDF5Dataset::flushDataset` (NDFileHDF5Dataset.cpp:395-400).
+            flush_swmr_writer(&mut self.attr_datasets, writer).map_err(|e| {
+                let name = self.resolved_dataset_path.rsplit('/').next();
+                FrameError::Flush(ADError::Reported {
+                    lines: vec![format!(
+                        "NDFileHDF5Dataset::flushDataset ERROR Unable to flush the dataset [{}]\n",
+                        name.unwrap_or_default()
+                    )],
+                    message: e.to_string(),
+                })
+            })?;
         }
         Ok(())
     }
@@ -3977,15 +3987,19 @@ impl Hdf5Writer {
     fn abort(&mut self, failure: ADError) -> ADError {
         let mut lines = failure.lines().to_vec();
         lines.push("NDFileHDF5::writeFile ERROR: could not write to dataset. Aborting\n".into());
+        self.close_failed(lines, failure.to_string())
+    }
+
+    /// The close C makes after a frame's dataset step or its SWMR flush
+    /// failed (NDFileHDF5.cpp:1543-1552, :1603-1613): `lines`, then one more
+    /// if the file did not close cleanly, and the capture dropped.
+    fn close_failed(&mut self, mut lines: Vec<String>, message: String) -> ADError {
         if self.close_aborted().is_err() {
             lines.push("NDFileHDF5::writeFile ERROR: File did not close cleanly.\n".into());
         }
         self.handle = None;
         self.current_path = None;
-        ADError::Aborted(Box::new(ADError::Reported {
-            lines,
-            message: failure.to_string(),
-        }))
+        ADError::Aborted(Box::new(ADError::Reported { lines, message }))
     }
 
     fn close_aborted(&mut self) -> Result<(), String> {
@@ -4055,10 +4069,12 @@ enum CompressionParam {
 
 /// How a frame write failed: `Dataset` is C's dataset step
 /// (`extendDataSet` or the dataset's `writeFile`), which aborts the file;
-/// `Before` is anything that returns ahead of it.
+/// `Flush` is the SWMR flush after the frame, which closes the file without
+/// the abort's line; `Before` is anything that returns ahead of them.
 enum FrameError {
     Before(ADError),
     Dataset(ADError),
+    Flush(ADError),
 }
 
 impl From<ADError> for FrameError {
@@ -5013,6 +5029,9 @@ impl NDFileWriter for Hdf5Writer {
             Ok(()) => {}
             Err(FrameError::Before(e)) => return Err(e),
             Err(FrameError::Dataset(e)) => return Err(self.abort(e)),
+            Err(FrameError::Flush(e)) => {
+                return Err(self.close_failed(e.lines().to_vec(), e.to_string()));
+            }
         }
         // Track the latest NDAttribute values for `when="OnFileClose"`
         // element-attrs (ADP-79); no-op unless the layout declares any.
@@ -7225,6 +7244,65 @@ mod tests {
             assert_eq!(ds.read_raw::<u16>().unwrap(), u16_pixels(&arr), "{mode:?}");
             std::fs::remove_file(&path).ok();
         }
+    }
+
+    /// C closes the file and drops the capture when the SWMR flush after a
+    /// frame fails (NDFileHDF5.cpp:1596-1616), printing `flushDataset`'s line
+    /// and not the dataset write's Aborting one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_swmr_flush_closes_the_file() {
+        use std::os::fd::AsRawFd;
+        let path = temp_path("hdf5_swmr_flush_fails");
+        let mut writer = Hdf5Writer::new();
+        writer.set_swmr_mode(true);
+        writer.set_num_capture(0);
+        writer.set_n_frames_chunks(2);
+        writer.set_flush_nth_frame(3);
+        let arr = Arc::new(ramp_u16(4, 5));
+        writer
+            .open_file(
+                &path,
+                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                &arr,
+            )
+            .unwrap();
+        writer.write_file(&arr).unwrap();
+        writer.write_file(&arr).unwrap();
+        // From here every write to the file fails, as on a full disk; the
+        // third frame starts a band rust-hdf5 holds until the flush.
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let file = std::fs::canonicalize(&path).unwrap();
+        let fds: Vec<i32> = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|e| {
+                let e = e.ok()?;
+                (std::fs::read_link(e.path()).ok()? == file)
+                    .then(|| e.file_name().to_str()?.parse().ok())?
+            })
+            .collect();
+        assert!(!fds.is_empty(), "the writer holds the file open");
+        for fd in fds {
+            // SAFETY: both are open descriptors of this process; `fd` stays
+            // owned by the writer, now naming /dev/full.
+            assert_eq!(unsafe { libc::dup2(full.as_raw_fd(), fd) }, fd);
+        }
+
+        let err = writer.write_file(&arr).unwrap_err();
+        assert!(err.is_aborted(), "{err:?}");
+        assert_eq!(
+            err.lines(),
+            [
+                "NDFileHDF5Dataset::flushDataset ERROR Unable to flush the dataset [data]\n",
+                "NDFileHDF5::writeFile ERROR: File did not close cleanly.\n",
+            ]
+        );
+        assert!(writer.handle.is_none());
+        assert!(writer.current_path.is_none());
+        std::fs::remove_file(&path).ok();
     }
 
     /// C `openFile` runs `configureCompression` for a SWMR file as well

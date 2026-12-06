@@ -464,6 +464,108 @@ fn start_on_named_ports(source: &Arc<MemSource>, config: &PvaServerConfig) -> Op
     Some(server)
 }
 
+/// A `pvmonitor_events` subscription opened with a pvRequest, at pvxs's
+/// default mask, reports `Disconnected` when its server stops, and its next
+/// event is the value the server restarted on the same numbers holds.
+#[cfg(tokio_backend)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn monitor_events_with_a_request_report_a_server_restart() {
+    let source = Arc::new(MemSource::new());
+    source.add_pv("STAB:EVRESTART", 1.0).await;
+
+    let mut lost = Vec::new();
+    for _ in 0..named_port::ATTEMPTS {
+        let held = (
+            named_port::HeldPort::tcp_for_wildcard(),
+            named_port::HeldPort::udp(),
+        );
+        if monitor_events_across_a_restart(&source, &held)
+            .await
+            .is_some()
+        {
+            return;
+        }
+        lost.push((held.0.port, held.1.port));
+    }
+    panic!("a server start lost its TCP/UDP numbers on every attempt: {lost:?}");
+}
+
+/// `None` only when a server start lost a number.
+#[cfg(tokio_backend)]
+async fn monitor_events_across_a_restart(
+    source: &Arc<MemSource>,
+    (tcp, udp): &(named_port::HeldPort, named_port::HeldPort),
+) -> Option<()> {
+    use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
+    use epics_pva_rs::pv_request::PvRequestExpr;
+    use fact_budget::FACT_BUDGET;
+
+    const PV: &str = "STAB:EVRESTART";
+    let config = PvaServerConfig {
+        tcp_port: tcp.port,
+        udp_port: udp.port,
+        idle_timeout: Duration::from_secs(60),
+        max_connections: 16,
+        monitor_queue_depth: 8,
+        ..Default::default()
+    };
+    let server1 = start_on_named_ports(source, &config)?;
+    let client = client_for(config.tcp_port);
+
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let monitor = tokio::spawn(async move {
+        let request = PvRequestExpr::parse("field(value)").expect("parse pvRequest");
+        client
+            .pvmonitor_events(PV, Some(&request), MonitorEventMask::default(), move |e| {
+                let _ = tx.send(e);
+            })
+            .await
+    });
+    let mut next = async || {
+        tokio::time::timeout(FACT_BUDGET, events.recv())
+            .await
+            .expect("no monitor event")
+            .expect("the monitor ended")
+    };
+    let value_of = |event: &MonitorEvent| match event {
+        MonitorEvent::Data {
+            value: PvField::Structure(s),
+            ..
+        } => match s.get_value() {
+            Some(ScalarValue::Double(v)) => Some(*v),
+            _ => None,
+        },
+        _ => None,
+    };
+
+    let first = next().await;
+    assert_eq!(value_of(&first), Some(1.0), "{first:?}");
+
+    server1.stop();
+    tokio::time::timeout(FACT_BUDGET, server1.wait())
+        .await
+        .expect("server1.wait() timed out")
+        .expect("server1.wait() returned Err");
+    let gone = next().await;
+    assert!(matches!(gone, MonitorEvent::Disconnected), "{gone:?}");
+
+    source
+        .put_value(PV.as_bytes(), make_nt_scalar(2.0))
+        .await
+        .expect("set the value while the server is down");
+    let Some(server2) = start_on_named_ports(source, &config) else {
+        monitor.abort();
+        return None;
+    };
+    let back = next().await;
+    assert_eq!(value_of(&back), Some(2.0), "{back:?}");
+
+    monitor.abort();
+    server2.stop();
+    let _ = tokio::time::timeout(FACT_BUDGET, server2.wait()).await;
+    Some(())
+}
+
 #[cfg(tokio_backend)]
 /// the default client is **unbounded** (pvxs parity — no
 /// RX message-size cap), while a client that opts into a tiny cap drops

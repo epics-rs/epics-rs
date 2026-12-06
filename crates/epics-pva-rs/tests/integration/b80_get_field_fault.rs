@@ -18,6 +18,7 @@
 #![cfg(test)]
 #![cfg(feature = "client")]
 
+use epics_pva_rs::client_native::ops_v2::MonitorEventMask;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -317,8 +318,11 @@ async fn a_two_phase_put_whose_init_type_is_null_fails_only_the_op() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_monitor_whose_init_type_is_null_ends_alone() {
     let (client, circuits, destroyed) = server(Fault::InitNullType, Fault::InitNullType).await;
-    let got = tokio::time::timeout(FACT_BUDGET, client.pvmonitor("N:PV", |_| {}))
-        .await
-        .expect("the MONITOR neither ended nor delivered");
+    let got = tokio::time::timeout(
+        FACT_BUDGET,
+        client.pvmonitor_events("N:PV", None, MonitorEventMask::default(), |_| {}),
+    )
+    .await
+    .expect("the MONITOR neither ended nor delivered");
     assert_failed_alone("MONITOR", got, &client, &circuits, &destroyed, 1).await;
 }

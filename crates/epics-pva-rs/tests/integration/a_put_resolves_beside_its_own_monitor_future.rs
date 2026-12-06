@@ -1,5 +1,5 @@
 //! A PUT resolves while the awaiting task holds, but does not poll, its own
-//! `pvmonitor` future.
+//! `pvmonitor_events` future.
 //!
 //! The put's reply settles only after the monitor callback for the update the
 //! server sent first has run. That callback ran inside the caller's
@@ -8,6 +8,7 @@
 //! the op timeout before failing.
 #![cfg(all(feature = "client", tokio_backend))]
 
+use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
 use std::sync::Arc;
 
 use epics_pva_rs::nt::NTScalar;
@@ -43,7 +44,11 @@ async fn a_put_resolves_beside_its_own_monitor_future() {
 
     let latest = Arc::new(Mutex::new(None));
     let seen = latest.clone();
-    let monitor = client.pvmonitor(PV, move |value| *seen.lock() = value_of(value));
+    let monitor = client.pvmonitor_events(PV, None, MonitorEventMask::default(), move |event| {
+        if let MonitorEvent::Data { value, .. } = &event {
+            *seen.lock() = value_of(value);
+        }
+    });
     tokio::pin!(monitor);
     tokio::time::timeout(fact_budget::FACT_BUDGET, async {
         tokio::select! {

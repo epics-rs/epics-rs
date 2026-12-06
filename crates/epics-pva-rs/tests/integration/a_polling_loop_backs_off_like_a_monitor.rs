@@ -11,6 +11,7 @@
 use std::time::{Duration, Instant};
 
 use epics_pva_rs::client_native::context::PvaClient;
+use epics_pva_rs::client_native::ops_v2::MonitorEventMask;
 use epics_pva_rs::config::Endpoint;
 
 const MONITORED: &[u8] = b"BACKOFF:MONITORED";
@@ -59,7 +60,11 @@ async fn a_polling_loop_on_a_missing_pv_backs_off_like_a_monitor() {
     let monitor = {
         let client = client.clone();
         let name = std::str::from_utf8(MONITORED).unwrap();
-        tokio::spawn(async move { client.pvmonitor(name, |_| {}).await })
+        tokio::spawn(async move {
+            client
+                .pvmonitor_events(name, None, MonitorEventMask::default(), |_| {})
+                .await
+        })
     };
     let poller = {
         let client = client.clone();

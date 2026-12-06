@@ -34,9 +34,9 @@ use crate::pvdata::{FieldDesc, PvField, RpcReply};
 use super::channel::{Channel, ConnectionPool};
 use super::ops_v2::{
     MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, PutSession, RpcArg,
-    SubscriptionHandle, get_exec_reply, op_get, op_monitor, op_monitor_events, op_monitor_handle,
-    op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request, op_put, op_rpc,
-    sentinel_all_fields, take_cached_get,
+    SubscriptionHandle, get_exec_reply, monitor_values, op_get, op_monitor_events,
+    op_monitor_handle, op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request,
+    op_put, op_rpc, sentinel_all_fields, take_cached_get,
 };
 use super::search_engine::{ClientSearchConfig, SearchEngine};
 
@@ -923,16 +923,20 @@ impl PvaClient {
     /// Typed `pvmonitor` — every wire event is decoded into `T`
     /// before the callback fires. Decode failures surface as
     /// [`crate::error::PvaError::InvalidValue`] and end the monitor.
+    #[deprecated(
+        note = "reports no disconnect, so a server that goes away leaves its last value standing; use `pvmonitor_events` and decode `MonitorEvent::Data`'s value with `T::from_pv_field`"
+    )]
     pub async fn pvmonitor_typed<T, F>(&self, pv_name: &str, mut callback: F) -> PvaResult<()>
     where
         T: crate::nt::TypedNT,
         F: FnMut(T) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_monitor(
+        monitor_values(
             &ch,
-            &[],
-            self.inner.config.pipeline_size,
+            Vec::new(),
+            None,
+            crate::client_native::ops_v2::MonitorFlow::window(self.inner.config.pipeline_size),
             move |_desc, value| {
                 if let Ok(typed) = T::from_pv_field(value) {
                     callback(typed);
@@ -1607,15 +1611,19 @@ impl PvaClient {
         .await
     }
 
+    #[deprecated(
+        note = "reports no disconnect, so a server that goes away leaves its last value standing; use `pvmonitor_events`, whose `MonitorEvent::Data` carries the value"
+    )]
     pub async fn pvmonitor<F>(&self, pv_name: &str, mut callback: F) -> PvaResult<()>
     where
         F: FnMut(&PvField) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        op_monitor(
+        monitor_values(
             &ch,
-            &[],
-            self.inner.config.pipeline_size,
+            Vec::new(),
+            None,
+            crate::client_native::ops_v2::MonitorFlow::window(self.inner.config.pipeline_size),
             move |_desc, value| callback(value),
         )
         .await
@@ -1629,12 +1637,15 @@ impl PvaClient {
     ///
     /// Every frame of one INIT cycle carries the same descriptor `Arc`,
     /// and each INIT (the first and every reopen) allocates a new one.
+    #[deprecated(
+        note = "reports no disconnect, so a server that goes away leaves its last value standing; use `pvmonitor_raw_frames_handle`, whose `on_conn` reports it"
+    )]
     pub async fn pvmonitor_raw_frames<F>(&self, pv_name: &str, mut callback: F) -> PvaResult<()>
     where
         F: FnMut(&Arc<FieldDesc>, bytes::Bytes, crate::proto::ByteOrder) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_monitor_raw_frames(
+        crate::client_native::ops_v2::monitor_raw_frame_values(
             &ch,
             &[],
             self.inner.config.pipeline_size,
@@ -1717,6 +1728,9 @@ impl PvaClient {
     /// The custom request is reused on every reconnect cycle, so the
     /// queueSize / pipeline negotiation is preserved across server
     /// restarts. pvxs `Context::monitor(name).pvRequest(...)` parity.
+    #[deprecated(
+        note = "reports no disconnect, so a server that goes away leaves its last value standing; use `pvmonitor_events` with `Some(request)`"
+    )]
     pub async fn pvmonitor_with_request<F>(
         &self,
         pv_name: &str,
@@ -1738,9 +1752,10 @@ impl PvaClient {
             &request.record_options,
             self.inner.config.pipeline_size,
         );
-        crate::client_native::ops_v2::op_monitor_raw(
+        monitor_values(
             &ch,
-            Box::new(request.clone()),
+            Vec::new(),
+            Some(Box::new(request.clone())),
             flow,
             move |_desc, value| callback(value),
         )
@@ -1753,12 +1768,22 @@ impl PvaClient {
     /// access against a known `T: TypedNT` shape, prefer
     /// [`Self::pvmonitor_typed`] which decodes into the Rust type
     /// directly.
+    #[deprecated(
+        note = "reports no disconnect, so a server that goes away leaves its last value standing; use `pvmonitor_events`, whose `MonitorEvent::Data` carries the descriptor and the value"
+    )]
     pub async fn pvmonitor_with_descriptor<F>(&self, pv_name: &str, callback: F) -> PvaResult<()>
     where
         F: FnMut(&FieldDesc, &PvField) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        op_monitor(&ch, &[], self.inner.config.pipeline_size, callback).await
+        monitor_values(
+            &ch,
+            Vec::new(),
+            None,
+            crate::client_native::ops_v2::MonitorFlow::window(self.inner.config.pipeline_size),
+            callback,
+        )
+        .await
     }
 
     /// Begin a pausable monitor that can be paused/resumed and queried

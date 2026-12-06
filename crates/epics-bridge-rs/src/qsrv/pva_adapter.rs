@@ -1541,10 +1541,18 @@ mod tests {
             .expect("pvput G2 timed out")
             .expect_err("pvput G2");
         assert!(err.to_string().contains("Op Create implied error"), "{err}");
-        let err = tokio::time::timeout(within, client.pvmonitor("G2", |_| {}))
-            .await
-            .expect("pvmonitor G2 timed out")
-            .expect_err("pvmonitor G2");
+        let err = tokio::time::timeout(
+            within,
+            client.pvmonitor_events(
+                "G2",
+                None,
+                epics_pva_rs::client_native::ops_v2::MonitorEventMask::default(),
+                |_| {},
+            ),
+        )
+        .await
+        .expect("pvmonitor G2 timed out")
+        .expect_err("pvmonitor G2");
         assert!(
             err.to_string().contains("Monitor Create implied error"),
             "{err}"

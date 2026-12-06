@@ -26,6 +26,7 @@
 // stage 3.)
 
 use epics_base_rs::types::RecordName;
+use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
 use epics_pva_rs::server_native::MonitorStream;
 use std::sync::Arc;
 use std::time::Duration;
@@ -642,13 +643,21 @@ async fn p5_monitor_pipeline_does_not_drop() {
         let client = client.clone();
         async move {
             let _ = client
-                .pvmonitor("STAB:MON", move |value| {
-                    if let PvField::Structure(s) = value
-                        && let Some(ScalarValue::Double(v)) = s.get_value()
-                    {
-                        received_cb.lock().push(*v);
-                    }
-                })
+                .pvmonitor_events(
+                    "STAB:MON",
+                    None,
+                    MonitorEventMask::default(),
+                    move |event| {
+                        let MonitorEvent::Data { value, .. } = &event else {
+                            return;
+                        };
+                        if let PvField::Structure(s) = value
+                            && let Some(ScalarValue::Double(v)) = s.get_value()
+                        {
+                            received_cb.lock().push(*v);
+                        }
+                    },
+                )
                 .await;
         }
     });
@@ -1145,13 +1154,21 @@ async fn p5_monitor_default_pvrequest_streams_freely() {
         let client = client.clone();
         async move {
             let _ = client
-                .pvmonitor("STAB:MON:LONG", move |value| {
-                    if let PvField::Structure(s) = value
-                        && let Some(ScalarValue::Double(v)) = s.get_value()
-                    {
-                        *last_seen_cb.lock() = Some(*v);
-                    }
-                })
+                .pvmonitor_events(
+                    "STAB:MON:LONG",
+                    None,
+                    MonitorEventMask::default(),
+                    move |event| {
+                        let MonitorEvent::Data { value, .. } = &event else {
+                            return;
+                        };
+                        if let PvField::Structure(s) = value
+                            && let Some(ScalarValue::Double(v)) = s.get_value()
+                        {
+                            *last_seen_cb.lock() = Some(*v);
+                        }
+                    },
+                )
                 .await;
         }
     });
@@ -1202,13 +1219,21 @@ async fn p5_monitor_explicit_pipeline_window_works() {
             let req =
                 PvRequestExpr::parse("record[pipeline=true,queueSize=4]").expect("parse pvRequest");
             let _ = client
-                .pvmonitor_with_request("STAB:MON:PIPE", &req, move |value| {
-                    if let PvField::Structure(s) = value
-                        && let Some(ScalarValue::Double(v)) = s.get_value()
-                    {
-                        *last_seen_cb.lock() = Some(*v);
-                    }
-                })
+                .pvmonitor_events(
+                    "STAB:MON:PIPE",
+                    Some(&req),
+                    MonitorEventMask::default(),
+                    move |event| {
+                        let MonitorEvent::Data { value, .. } = &event else {
+                            return;
+                        };
+                        if let PvField::Structure(s) = value
+                            && let Some(ScalarValue::Double(v)) = s.get_value()
+                        {
+                            *last_seen_cb.lock() = Some(*v);
+                        }
+                    },
+                )
                 .await;
         }
     });
@@ -1252,7 +1277,12 @@ async fn pipeline_invalid_queue_size_rejects_monitor_init() {
     let req = PvRequestExpr::parse("record[pipeline=true,queueSize=1]").expect("parse pvRequest");
     let result = tokio::time::timeout(
         Duration::from_secs(3),
-        client.pvmonitor_with_request("STAB:MON:BADQ", &req, |_| {}),
+        client.pvmonitor_events(
+            "STAB:MON:BADQ",
+            Some(&req),
+            MonitorEventMask::default(),
+            |_| {},
+        ),
     )
     .await
     .expect("MONITOR INIT must resolve (reject), not hang");
@@ -1320,13 +1350,21 @@ async fn server_side_filter_pva_dec_wire_through() {
         let client = client.clone();
         async move {
             let _ = client
-                .pvmonitor_with_request("STAB:FILT:DEC", &req, move |value| {
-                    if let PvField::Structure(s) = value
-                        && let Some(ScalarValue::Double(v)) = s.get_value()
-                    {
-                        seen_cb.lock().push(*v);
-                    }
-                })
+                .pvmonitor_events(
+                    "STAB:FILT:DEC",
+                    Some(&req),
+                    MonitorEventMask::default(),
+                    move |event| {
+                        let MonitorEvent::Data { value, .. } = &event else {
+                            return;
+                        };
+                        if let PvField::Structure(s) = value
+                            && let Some(ScalarValue::Double(v)) = s.get_value()
+                        {
+                            seen_cb.lock().push(*v);
+                        }
+                    },
+                )
                 .await;
         }
     });
@@ -1400,36 +1438,44 @@ async fn ex_r12_server_side_arr_filter_slices_monitor_value() {
         let client = client.clone();
         async move {
             let _ = client
-                .pvmonitor_with_request("STAB:EXR12:ARR", &req, move |value| {
-                    // The wire decoder delivers arrays as the typed
-                    // refcount-shared variant.
-                    if let PvField::Structure(s) = value
-                        && let Some(arr_field) = s
-                            .fields
-                            .iter()
-                            .find_map(|(k, v)| (k == "value").then_some(v))
-                    {
-                        let arr: Vec<f64> = match arr_field {
-                            PvField::ScalarArrayTyped(t) => t
-                                .to_scalar_values()
-                                .iter()
-                                .map(|sv| match sv {
-                                    ScalarValue::Double(d) => *d,
-                                    _ => f64::NAN,
-                                })
-                                .collect(),
-                            PvField::ScalarArray(items) => items
-                                .iter()
-                                .map(|sv| match sv {
-                                    ScalarValue::Double(d) => *d,
-                                    _ => f64::NAN,
-                                })
-                                .collect(),
-                            _ => return,
+                .pvmonitor_events(
+                    "STAB:EXR12:ARR",
+                    Some(&req),
+                    MonitorEventMask::default(),
+                    move |event| {
+                        let MonitorEvent::Data { value, .. } = &event else {
+                            return;
                         };
-                        seen_cb.lock().push(arr);
-                    }
-                })
+                        // The wire decoder delivers arrays as the typed
+                        // refcount-shared variant.
+                        if let PvField::Structure(s) = value
+                            && let Some(arr_field) = s
+                                .fields
+                                .iter()
+                                .find_map(|(k, v)| (k == "value").then_some(v))
+                        {
+                            let arr: Vec<f64> = match arr_field {
+                                PvField::ScalarArrayTyped(t) => t
+                                    .to_scalar_values()
+                                    .iter()
+                                    .map(|sv| match sv {
+                                        ScalarValue::Double(d) => *d,
+                                        _ => f64::NAN,
+                                    })
+                                    .collect(),
+                                PvField::ScalarArray(items) => items
+                                    .iter()
+                                    .map(|sv| match sv {
+                                        ScalarValue::Double(d) => *d,
+                                        _ => f64::NAN,
+                                    })
+                                    .collect(),
+                                _ => return,
+                            };
+                            seen_cb.lock().push(arr);
+                        }
+                    },
+                )
                 .await;
         }
     });
@@ -1528,14 +1574,22 @@ async fn ex_r1_pipeline_credit_not_consumed_by_filtered_events() {
         let client = client.clone();
         async move {
             let _ = client
-                .pvmonitor_with_request("STAB:EXR1:PIPE", &req, move |value| {
-                    if let PvField::Structure(s) = value
-                        && let Some(ScalarValue::Double(v)) = s.get_value()
-                    {
-                        *last_cb.lock() = Some(*v);
-                        *count_cb.lock() += 1;
-                    }
-                })
+                .pvmonitor_events(
+                    "STAB:EXR1:PIPE",
+                    Some(&req),
+                    MonitorEventMask::default(),
+                    move |event| {
+                        let MonitorEvent::Data { value, .. } = &event else {
+                            return;
+                        };
+                        if let PvField::Structure(s) = value
+                            && let Some(ScalarValue::Double(v)) = s.get_value()
+                        {
+                            *last_cb.lock() = Some(*v);
+                            *count_cb.lock() += 1;
+                        }
+                    },
+                )
                 .await;
         }
     });
@@ -2966,9 +3020,17 @@ async fn monitors_on_one_channel_are_not_capped() {
             let failures = failures.clone();
             tokio::spawn(async move {
                 let ended = client
-                    .pvmonitor("STAB:MANYMON", move |_value| {
-                        delivered[i].store(true, Ordering::SeqCst);
-                    })
+                    .pvmonitor_events(
+                        "STAB:MANYMON",
+                        None,
+                        MonitorEventMask::default(),
+                        move |event| {
+                            if !matches!(event, MonitorEvent::Data { .. }) {
+                                return;
+                            }
+                            delivered[i].store(true, Ordering::SeqCst);
+                        },
+                    )
                     .await;
                 if let Err(e) = ended {
                     failures.lock().await.push(format!("monitor {i}: {e}"));

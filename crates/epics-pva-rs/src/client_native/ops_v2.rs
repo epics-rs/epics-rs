@@ -3217,7 +3217,24 @@ where
 /// frame of one INIT cycle carries the same `intro` Arc, and each INIT
 /// (the first and every reopen) allocates a new one, so `Arc::ptr_eq`
 /// tells whether two frames were described by the same INIT.
+#[deprecated(
+    note = "reports no disconnect, so a server that goes away leaves its last value standing; use `op_monitor_raw_frames_handle`, whose `on_conn` reports it"
+)]
 pub async fn op_monitor_raw_frames<F>(
+    channel: &Arc<Channel>,
+    fields: &[&str],
+    pipeline_size: u32,
+    callback: F,
+) -> PvaResult<()>
+where
+    F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send + 'static,
+{
+    monitor_raw_frame_values(channel, fields, pipeline_size, callback).await
+}
+
+/// The value-only raw-frames monitor behind the deprecated
+/// [`op_monitor_raw_frames`] and `PvaClient::pvmonitor_raw_frames`.
+pub(crate) async fn monitor_raw_frame_values<F>(
     channel: &Arc<Channel>,
     fields: &[&str],
     pipeline_size: u32,
@@ -3839,6 +3856,9 @@ where
     }
 }
 
+#[deprecated(
+    note = "reports no disconnect, so a server that goes away leaves its last value standing; use `op_monitor_events`, whose `MonitorEvent::Data` carries the descriptor and the value"
+)]
 pub async fn op_monitor<F>(
     channel: &Arc<Channel>,
     fields: &[&str],
@@ -3848,22 +3868,14 @@ pub async fn op_monitor<F>(
 where
     F: FnMut(&FieldDesc, &PvField) + Send + 'static,
 {
-    let fields_owned: Vec<String> = fields.iter().map(|s| s.to_string()).collect();
-    let ch = channel.clone();
-    drain_on_client_task(channel, move |on| {
-        run_monitor_session(
-            ch,
-            None,
-            on,
-            TypedCycle {
-                fields: fields_owned,
-                request: None,
-                flow: MonitorFlow::window(pipeline_size),
-                callback,
-                conn: ConnEventOwner::unobserved(),
-            },
-        )
-    })
+    let fields = fields.iter().map(|s| s.to_string()).collect();
+    monitor_values(
+        channel,
+        fields,
+        None,
+        MonitorFlow::window(pipeline_size),
+        callback,
+    )
     .await
 }
 
@@ -3872,9 +3884,27 @@ where
 /// selections through to MONITOR INIT. pvxs
 /// `Context::monitor(name).pvRequest(...)` parity. Every reconnect cycle
 /// encodes the request again for the new connection's byte order.
+#[deprecated(
+    note = "reports no disconnect, so a server that goes away leaves its last value standing; use `op_monitor_events` with `Some(request)`"
+)]
 pub async fn op_monitor_raw<F>(
     channel: &Arc<Channel>,
     pv_req: Box<dyn EncodePvRequest>,
+    flow: MonitorFlow,
+    callback: F,
+) -> PvaResult<()>
+where
+    F: FnMut(&FieldDesc, &PvField) + Send + 'static,
+{
+    monitor_values(channel, Vec::new(), Some(pv_req), flow, callback).await
+}
+
+/// The value-only monitor behind the deprecated [`op_monitor`],
+/// [`op_monitor_raw`] and their `PvaClient` wrappers.
+pub(crate) async fn monitor_values<F>(
+    channel: &Arc<Channel>,
+    fields: Vec<String>,
+    request: Option<Box<dyn EncodePvRequest>>,
     flow: MonitorFlow,
     callback: F,
 ) -> PvaResult<()>
@@ -3888,8 +3918,8 @@ where
             None,
             on,
             TypedCycle {
-                fields: Vec::new(),
-                request: Some(pv_req),
+                fields,
+                request,
                 flow,
                 callback,
                 conn: ConnEventOwner::unobserved(),

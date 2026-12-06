@@ -27,6 +27,7 @@
 // coverage they gave that combination is gone with it, not merely unaccounted
 // for.
 
+use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -187,20 +188,36 @@ async fn gateway_monitor_fans_out_to_two_clients() {
 
     let h1 = tokio::spawn(async move {
         let _ = c1
-            .pvmonitor("GW:MON:PV", move |value| {
-                if let Some(d) = scalar_double(value) {
-                    let _ = tx1.try_send(d);
-                }
-            })
+            .pvmonitor_events(
+                "GW:MON:PV",
+                None,
+                MonitorEventMask::default(),
+                move |event| {
+                    let MonitorEvent::Data { value, .. } = &event else {
+                        return;
+                    };
+                    if let Some(d) = scalar_double(value) {
+                        let _ = tx1.try_send(d);
+                    }
+                },
+            )
             .await;
     });
     let h2 = tokio::spawn(async move {
         let _ = c2
-            .pvmonitor("GW:MON:PV", move |value| {
-                if let Some(d) = scalar_double(value) {
-                    let _ = tx2.try_send(d);
-                }
-            })
+            .pvmonitor_events(
+                "GW:MON:PV",
+                None,
+                MonitorEventMask::default(),
+                move |event| {
+                    let MonitorEvent::Data { value, .. } = &event else {
+                        return;
+                    };
+                    if let Some(d) = scalar_double(value) {
+                        let _ = tx2.try_send(d);
+                    }
+                },
+            )
             .await;
     });
 
@@ -294,11 +311,19 @@ async fn gateway_155_monitor_seeds_current_value_once() {
     let cb = received.clone();
     let h = tokio::spawn(async move {
         let _ = client
-            .pvmonitor("GW:SEED155:PV", move |value| {
-                if let Some(d) = scalar_double(value) {
-                    cb.lock().unwrap().push(d);
-                }
-            })
+            .pvmonitor_events(
+                "GW:SEED155:PV",
+                None,
+                MonitorEventMask::default(),
+                move |event| {
+                    let MonitorEvent::Data { value, .. } = &event else {
+                        return;
+                    };
+                    if let Some(d) = scalar_double(value) {
+                        cb.lock().unwrap().push(d);
+                    }
+                },
+            )
             .await;
     });
 
@@ -415,11 +440,19 @@ async fn gateway_control_prefix_cache_size() {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<f64>(8);
     let mon_task = tokio::spawn(async move {
         let _ = mon
-            .pvmonitor("GW:CTRL:PV", move |value| {
-                if let Some(d) = scalar_double(value) {
-                    let _ = tx.try_send(d);
-                }
-            })
+            .pvmonitor_events(
+                "GW:CTRL:PV",
+                None,
+                MonitorEventMask::default(),
+                move |event| {
+                    let MonitorEvent::Data { value, .. } = &event else {
+                        return;
+                    };
+                    if let Some(d) = scalar_double(value) {
+                        let _ = tx.try_send(d);
+                    }
+                },
+            )
             .await;
     });
 
@@ -775,11 +808,19 @@ async fn reads_use_the_gateway_identity_and_puts_the_peer_account() {
     let monitor = alice.clone();
     let h = tokio::spawn(async move {
         let _ = monitor
-            .pvmonitor("GW:ID:PV", move |value| {
-                if let Some(d) = scalar_double(value) {
-                    let _ = tx.try_send(d);
-                }
-            })
+            .pvmonitor_events(
+                "GW:ID:PV",
+                None,
+                MonitorEventMask::default(),
+                move |event| {
+                    let MonitorEvent::Data { value, .. } = &event else {
+                        return;
+                    };
+                    if let Some(d) = scalar_double(value) {
+                        let _ = tx.try_send(d);
+                    }
+                },
+            )
             .await;
     });
     assert_eq!(

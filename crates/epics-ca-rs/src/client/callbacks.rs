@@ -127,7 +127,9 @@ async fn drain(mut rx: mpsc::UnboundedReceiver<Msg>, shared: Arc<Shared>) {
     // thread runs after the jobs already queued.
     shared.tail.lock().running = true;
     rx.close();
-    while let Ok(msg) = rx.try_recv() {
+    // Not `try_recv`: it finds the channel empty while a send the channel
+    // took is still claiming its slot.
+    while let Some(msg) = rx.recv().await {
         if let Msg::Run(job) = msg {
             shared.run(job);
         }
@@ -244,6 +246,103 @@ mod tests {
         timeout(FACT_BUDGET, lane.run_and_wait(|| {}))
             .await
             .expect("a job awaited behind the panics never returned");
+    }
+
+    /// Every job queued while the lane ends runs: a send the channel took
+    /// before it closed is received even when it lands after the drain
+    /// found the channel empty.
+    #[epics_macros_rs::epics_test]
+    #[ignore = "stress: 512 spinning threads for about 40 s; run with --run-ignored only"]
+    async fn every_job_queued_while_the_lane_ends_runs() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        const ROUNDS: usize = 3000;
+        // Many more than the cores, slower together than the lane, so the
+        // lane keeps up and many senders sit preempted at any instant.
+        const SENDERS: usize = 512;
+        const PACE: Duration = Duration::from_micros(100);
+
+        struct Ticket {
+            ran: bool,
+            dropped: Arc<AtomicUsize>,
+            lost: Arc<AtomicUsize>,
+        }
+        impl Drop for Ticket {
+            fn drop(&mut self) {
+                if !self.ran {
+                    self.lost.fetch_add(1, Ordering::SeqCst);
+                }
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let reactor = Reactor::current().expect("reactor");
+        let made = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let lost = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let mut thread = CallbackThread::start(&reactor).expect("lane");
+        let current = Arc::new(parking_lot::RwLock::new(thread.lane().clone()));
+        let senders: Vec<_> = (0..SENDERS)
+            .map(|_| {
+                let (current, done, made) = (current.clone(), done.clone(), made.clone());
+                let (dropped, lost) = (dropped.clone(), lost.clone());
+                std::thread::spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        let paced = Instant::now();
+                        while paced.elapsed() < PACE {
+                            std::hint::spin_loop();
+                        }
+                        let lane = current.read().clone();
+                        made.fetch_add(1, Ordering::SeqCst);
+                        let ticket = Ticket {
+                            ran: false,
+                            dropped: dropped.clone(),
+                            lost: lost.clone(),
+                        };
+                        lane.run(move || {
+                            let mut ticket = ticket;
+                            ticket.ran = true;
+                        });
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..ROUNDS {
+            // not-a-wait: pacing, so the senders queue jobs before the end.
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(1)).await;
+            let ending = current.read().clone();
+            let next = CallbackThread::start(&reactor).expect("lane");
+            *current.write() = next.lane().clone();
+            drop(std::mem::replace(&mut thread, next));
+            timeout(FACT_BUDGET, async {
+                while !ending.tx.is_closed() {
+                    epics_base_rs::runtime::task::sleep(Duration::from_micros(100)).await;
+                }
+            })
+            .await
+            .expect("the lane ended");
+        }
+        done.store(true, Ordering::Relaxed);
+        drop(thread);
+        drop(current);
+        for sender in senders {
+            sender.join().expect("sender");
+        }
+        timeout(FACT_BUDGET, async {
+            while dropped.load(Ordering::SeqCst) < made.load(Ordering::SeqCst) {
+                epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("every ticket ran or was dropped");
+        assert_eq!(
+            lost.load(Ordering::SeqCst),
+            0,
+            "jobs dropped unrun of {}",
+            made.load(Ordering::SeqCst)
+        );
     }
 
     /// A job the ended lane refuses while it still runs a job queued before

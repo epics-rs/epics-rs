@@ -2118,13 +2118,27 @@ impl CaChannel {
         io.send_backlog_drained().await
     }
 
+    /// [`Self::send_backlog_drained`] when a request made now would wait in
+    /// it; `None`, at no cost, while the circuit's send queue is under the
+    /// limit or the channel is down, whose verdict the request's own call
+    /// gives.
+    pub fn send_backlog(
+        &self,
+    ) -> Option<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
+        let io = self.waiting_circuit().ok().flatten()?;
+        Some(async move { io.send_backlog_drained().await })
+    }
+
     /// The same wait for a request its caller cannot await, which blocks the
     /// calling thread as libca's does ([`CircuitIo::send_backlog_drained_blocking`]).
     fn send_backlog_drained_blocking(&self) -> CaResult<()> {
-        let backlogged = self.with_snapshot(|snap| {
-            Ok(snap.writer.io.backlogged().then(|| snap.writer.io.clone()))
-        })?;
-        backlogged.map_or(Ok(()), |io| io.send_backlog_drained_blocking())
+        self.waiting_circuit()?
+            .map_or(Ok(()), |io| io.send_backlog_drained_blocking())
+    }
+
+    /// The circuit, when a request made now waits for its send queue.
+    fn waiting_circuit(&self) -> CaResult<Option<Arc<CircuitIo>>> {
+        self.with_snapshot(|snap| Ok(snap.writer.io.must_wait().then(|| snap.writer.io.clone())))
     }
 
     /// The request `issue` sends, and its answer, under
@@ -8078,6 +8092,25 @@ mod blocking_backlog_tests {
             assert!(got.is_ok(), "{what}: {got:?}");
             assert!(frames.try_recv().is_ok(), "{what} is sent");
         }
+    }
+
+    /// What an async caller awaits before such a request: nothing at the
+    /// limit, and past it a wait that ends once the circuit drains to
+    /// `SEND_BACKLOG_RESUME_AT`.
+    #[epics_macros_rs::epics_test]
+    async fn send_backlog_is_a_wait_only_past_the_limit() {
+        let (ch, _io, _frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE);
+        assert!(ch.send_backlog().is_none(), "a wait at the limit");
+
+        let (ch, io, _frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE + 1);
+        let mut wait = std::pin::pin!(ch.send_backlog().expect("a wait past the limit"));
+        let cx = &mut std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(wait.as_mut().poll(cx).is_pending());
+        io.sent(SEND_BACKLOG_WAIT_ABOVE + 1 - SEND_BACKLOG_RESUME_AT);
+        assert!(matches!(
+            wait.as_mut().poll(cx),
+            std::task::Poll::Ready(Ok(()))
+        ));
     }
 
     /// A client callback never waits, as on libca's callback thread: its

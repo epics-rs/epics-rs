@@ -160,10 +160,10 @@ impl ClientChannel for NetChannel {
     }
 
     fn send_backlog(&self) -> Option<ClientFuture<()>> {
-        let channel = self.channel.clone();
+        let wait = self.channel.send_backlog()?;
         Some(Box::pin(async move {
             // The request's own wait gives the verdict on a lost circuit.
-            let _ = channel.send_backlog_drained().await;
+            let _ = wait.await;
         }))
     }
 

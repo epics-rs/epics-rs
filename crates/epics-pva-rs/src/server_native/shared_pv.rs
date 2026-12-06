@@ -459,7 +459,32 @@ enum PvState {
         desc: FieldDesc,
         value: PvField,
         marks: BitSet,
+        posted: PostedMarks,
     },
+}
+
+/// The last [`SharedPV::post_delta`]'s marks and the set it handed its
+/// monitors. A post that repeats them hands over that same set, so each
+/// monitor's changed-bitset, keyed on the set's identity ([`Marks`]), is
+/// resolved once for the run of posts instead of once per post.
+#[derive(Default)]
+struct PostedMarks(Option<(BitSet, Arc<[String]>)>);
+
+impl PostedMarks {
+    /// `marks` as the set a monitor gets: `None` for every field.
+    fn marks(&mut self, desc: &FieldDesc, marks: &BitSet) -> Option<Marks> {
+        if marks.get(0) {
+            return None;
+        }
+        if let Some((bits, set)) = &self.0
+            && bits == marks
+        {
+            return Some(Marks::Shared(Arc::clone(set)));
+        }
+        let set: Arc<[String]> = crate::pvdata::encode::changed_bitset_paths(desc, marks).into();
+        self.0 = Some((marks.clone(), Arc::clone(&set)));
+        Some(Marks::Shared(set))
+    }
 }
 
 /// The marks of a wholly-assigned value: the root bit.
@@ -511,8 +536,7 @@ impl Subscriber {
 /// Queue a post of `value`, which assigned `marked` (`None`: all of it), on
 /// every subscriber, dropping those whose reader is gone. A full queue
 /// squashes its tail (pvxs `servermon.cpp:283-286`).
-fn deliver(subscribers: &mut Vec<Subscriber>, value: &PvField, marked: Option<Vec<String>>) {
-    let marked = marked.map(|m| Marks::Shared(m.into()));
+fn deliver(subscribers: &mut Vec<Subscriber>, value: &PvField, marked: Option<Marks>) {
     subscribers.retain(|s| s.post(value, marked.as_ref()));
 }
 
@@ -710,6 +734,7 @@ impl SharedPV {
             desc,
             value: initial,
             marks,
+            posted: PostedMarks::default(),
         };
         drop(g);
         // Release every op parked on the closed PV. pvxs moves `pending`
@@ -845,6 +870,7 @@ impl SharedPV {
             desc,
             value: cur,
             marks,
+            ..
         } = &mut inner.state
         else {
             return Err(crate::error::PvaError::Protocol(
@@ -886,6 +912,7 @@ impl SharedPV {
             desc,
             value: cur,
             marks: assigned,
+            posted,
         } = &mut inner.state
         else {
             return Err(crate::error::PvaError::Protocol(
@@ -898,7 +925,8 @@ impl SharedPV {
             ))
         })?;
         assigned.union_with(marks);
-        deliver(&mut inner.subscribers, cur, marked_paths(desc, marks));
+        let marked = posted.marks(desc, marks);
+        deliver(&mut inner.subscribers, cur, marked);
         Ok(inner.subscribers.len())
     }
 
@@ -966,7 +994,10 @@ impl SharedPV {
     }
 
     fn read_open(state: &PvState) -> Option<SourceRead> {
-        let PvState::Open { desc, value, marks } = state else {
+        let PvState::Open {
+            desc, value, marks, ..
+        } = state
+        else {
             return None;
         };
         Some(SourceRead {
@@ -1071,6 +1102,7 @@ impl SharedPV {
                         desc: opened,
                         value: prior,
                         marks,
+                        ..
                     } = &mut inner.state
                     else {
                         return Err("SharedPV not open".into());
@@ -1099,7 +1131,8 @@ impl SharedPV {
                     // close-race fix. pvxs servermon.cpp:283-286:
                     // squash-to-tail for a normal post; retain drops
                     // receivers that have closed.
-                    deliver(&mut inner.subscribers, &merged, marked_paths(desc, &posted));
+                    let marked = marked_paths(desc, &posted).map(|m| Marks::Shared(m.into()));
+                    deliver(&mut inner.subscribers, &merged, marked);
                     *prior = merged;
                     marks.union_with(&posted);
                     return Ok(());
@@ -3288,6 +3321,29 @@ mod tests {
                 n_squash: 1,
             }
         );
+    }
+
+    /// Posts that repeat their marks hand a monitor one set, so it resolves
+    /// the changed-bitset once for the run; new marks get a set of their own.
+    #[test]
+    fn posts_with_the_same_marks_share_one_set() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_ts_desc(), nt_scalar_ts_value(0, 0, 0))
+            .unwrap();
+        let (_, mut rx) = pv.subscribe_seeded(4).unwrap();
+        pv.post_delta(&bits(&[1]), &nt_scalar_ts_value(5, 0, 0))
+            .unwrap();
+        pv.post_delta(&bits(&[1]), &nt_scalar_ts_value(6, 0, 0))
+            .unwrap();
+        pv.post_delta(&bits(&[3]), &nt_scalar_ts_value(6, 9, 0))
+            .unwrap();
+        let sets: Vec<Marks> = (0..3)
+            .map(|_| rx.try_recv().unwrap().marked.unwrap())
+            .collect();
+        assert!(sets[0].same_set(&sets[1]));
+        assert!(!sets[1].same_set(&sets[2]));
+        assert_eq!(sets[1], vec!["value".to_string()]);
+        assert_eq!(sets[2], vec!["timeStamp.secondsPastEpoch".to_string()]);
     }
 
     /// A mailbox PUT posts the client's value (`sharedpv.cpp:116-140`): what

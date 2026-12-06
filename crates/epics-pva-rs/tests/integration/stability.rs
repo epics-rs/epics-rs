@@ -27,7 +27,7 @@
 
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
-use epics_pva_rs::server_native::MonitorStream;
+use epics_pva_rs::server_native::{MonitorOutbox, MonitorRing, MonitorStream};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,7 +52,7 @@ struct MemSource {
 struct MemSourceInner {
     state: parking_lot::Mutex<MemState>,
     /// Subscribers per PV — every push fans out to all of them.
-    subs: Mutex<std::collections::HashMap<RecordName, Vec<mpsc::Sender<PvField>>>>,
+    subs: Mutex<std::collections::HashMap<RecordName, Vec<MonitorOutbox<PvField>>>>,
     /// ordered log of every `notify_monitor_start(name, start)`
     /// the server fires, so a test can assert the Executing<->Idle edges.
     /// Sync mutex because `notify_monitor_start` is a sync trait method.
@@ -65,31 +65,32 @@ struct MemState {
 
 /// Fan a value out to one PV's monitor subscribers, reaping only the dead.
 ///
-/// A bounded `try_send` fails for two reasons and they are NOT the same:
-/// `Closed` (the receiver is gone — reap it) and `Full` (the subscriber is
-/// alive, it just has not drained yet). A source that treats `Full` as death
-/// — `list.retain(|tx| tx.try_send(v).is_ok())` — silently unsubscribes a
-/// live monitor the first time its channel backs up, and every later value
-/// goes nowhere.
-///
-/// So this awaits room instead of dropping, which also keeps the source
-/// LOSSLESS: the only place a value may be squashed is the server's
-/// negotiated monitor queue. That cannot deadlock, because the server's
-/// monitor pump drains this channel unconditionally — an exhausted credit
-/// window gates the EMIT, never the DRAIN (`server_native/tcp.rs`: "`rx.recv()`
-/// stays polled ... a stalled pipelined client coalesces at `limit`").
-async fn fan_out(list: &mut Vec<mpsc::Sender<PvField>>, value: &PvField) {
-    let mut live = Vec::with_capacity(list.len());
-    for tx in list.drain(..) {
-        // Err <=> receiver dropped. A full queue merely awaits room.
-        if tx.send(value.clone()).await.is_ok() {
-            live.push(tx);
-        }
-    }
-    *list = live;
+/// Each subscriber's queue is a ring of the op's queueSize that squashes into
+/// its tail once full, as every source's queue must: the server takes an
+/// update only for the frame it sends next. A full ring is a live subscriber
+/// that has not drained yet, never a dead one.
+fn fan_out(list: &mut Vec<MonitorOutbox<PvField>>, value: &PvField) {
+    list.retain(|out| out.post(value.clone(), false));
 }
 
 impl MemSource {
+    fn subscribe_ring(
+        &self,
+        name: &[u8],
+        limit: usize,
+    ) -> impl std::future::Future<Output = Option<MonitorStream<PvField>>> + Send + use<> {
+        let inner = self.inner.clone();
+        let name = RecordName::from(name);
+        async move {
+            if !inner.state.lock().values.contains_key(&name) {
+                return None;
+            }
+            let (out, ring) = MonitorRing::bounded(limit);
+            inner.subs.lock().await.entry(name).or_default().push(out);
+            Some(MonitorStream::Ring(ring))
+        }
+    }
+
     fn new() -> Self {
         Self {
             inner: Arc::new(MemSourceInner {
@@ -146,7 +147,7 @@ impl MemSource {
             .insert(RecordName::from(name), pv.clone());
         let mut subs = self.inner.subs.lock().await;
         if let Some(list) = subs.get_mut(name.as_bytes()) {
-            fan_out(list, &pv).await;
+            fan_out(list, &pv);
         }
     }
 
@@ -160,7 +161,7 @@ impl MemSource {
         // Notify subscribers (reap only the dead — see `fan_out`).
         let mut subs = self.inner.subs.lock().await;
         if let Some(list) = subs.get_mut(name.as_bytes()) {
-            fan_out(list, &pv).await;
+            fan_out(list, &pv);
         }
     }
 }
@@ -253,7 +254,7 @@ impl ChannelSource for MemSource {
                 .insert(name.clone(), value.clone());
             let mut subs = inner.subs.lock().await;
             if let Some(list) = subs.get_mut(&name) {
-                fan_out(list, &value).await;
+                fan_out(list, &value);
             }
             Ok(())
         }
@@ -265,15 +266,22 @@ impl ChannelSource for MemSource {
         &self,
         name: &[u8],
     ) -> impl std::future::Future<Output = Option<MonitorStream<PvField>>> + Send {
-        let inner = self.inner.clone();
-        let name = RecordName::from(name);
+        // pvxs servermon.cpp:66: default queue limit = 4.
+        self.subscribe_ring(name, 4)
+    }
+    fn subscribe_checked_opts(
+        &self,
+        checked: epics_pva_rs::server_native::source::AccessChecked,
+        _ctx: epics_pva_rs::server_native::source::ChannelContext,
+        opts: epics_pva_rs::server_native::MonitorOptions,
+    ) -> impl std::future::Future<Output = Option<MonitorStream<PvField>>> + Send {
+        let allowed = checked.allows_read();
+        let stream = self.subscribe_ring(checked.pv_name(), opts.queue_size as usize);
         async move {
-            if !inner.state.lock().values.contains_key(&name) {
+            if !allowed {
                 return None;
             }
-            let (tx, rx) = mpsc::channel::<PvField>(64);
-            inner.subs.lock().await.entry(name).or_default().push(tx);
-            Some(rx.into())
+            stream.await
         }
     }
     fn notify_monitor_start(
@@ -2618,10 +2626,8 @@ async fn pva_rs_155_shared_pv_monitor_seeds_current_value_once() {
 /// ACKing sees, on resume, at most `queueSize` frames whose tail carries the
 /// LATEST value — everything past the limit coalesced into the queue tail.
 ///
-/// The port used to `await` the credit INSIDE the event loop's `select!`, so
-/// while the window was empty `rx.recv()` was never polled: the source backed
-/// up in the mpsc (capacity 64) instead of squashing, and on resume the client
-/// was handed ~`64 + limit` distinct historical updates.
+/// Here the queue is the source's, of the negotiated `queueSize`, and the
+/// server takes nothing from it while the window is empty.
 ///
 /// Drives it raw: pipeline with `queueSize=4`, initial nack 1 (so exactly one
 /// DATA frame is emitted and the window then sits at 0), push 40 updates with
@@ -2710,8 +2716,7 @@ async fn r12_33_stalled_pipeline_squashes_at_the_negotiated_limit() {
     let seed = reader.read(&mut sock);
     assert_eq!(seed.header.command, CMD_MONITOR, "START yields the seed");
 
-    // Burst well past both the queue limit and the source channel capacity
-    // (64) while the client owes credit.
+    // Burst well past the queue limit while the client owes credit.
     for i in 1..=BURST {
         source.push("MON:PIPE:STALL", i as f64).await;
     }

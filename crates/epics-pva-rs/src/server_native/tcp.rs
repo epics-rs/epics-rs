@@ -2523,34 +2523,6 @@ impl Drop for MonitorStartControl {
     }
 }
 
-/// A monitor post that may be pvxs's **terminal** — its null `Value`.
-///
-/// pvxs's `doPost` (`servermon.cpp:270-283`) gates the append on
-/// `(mon->queue.size() < mon->limit) || force || !val`, so a terminal is
-/// ALWAYS `push_back`'d and grows the queue past `limit`; only a
-/// non-terminal post can reach the squash branch. Both FIFOs the port
-/// runs — the decoded [`crate::server_native::MonitorUpdate`] queue and
-/// the raw-forward [`crate::server_native::RawMonitorEvent`] queue —
-/// carry that boundary as `type_changed`, so the rule lives in
-/// [`push_squash_monitor`] behind this trait rather than at each call
-/// site: a caller cannot forget it.
-trait MonitorPost {
-    /// pvxs's `!val`.
-    fn is_terminal(&self) -> bool;
-}
-
-impl MonitorPost for crate::server_native::MonitorUpdate {
-    fn is_terminal(&self) -> bool {
-        self.type_changed
-    }
-}
-
-impl MonitorPost for crate::server_native::RawMonitorEvent {
-    fn is_terminal(&self) -> bool {
-        self.type_changed
-    }
-}
-
 /// A decoded update in [`MonitorQueue`], paired with the wire changed-bitset
 /// its frame carries. The bitset is computed ONCE, at enqueue, where it is
 /// also the `testmask` gate; the payload builder takes it as is instead of
@@ -2560,73 +2532,12 @@ struct QueuedUpdate {
     changed: Arc<BitSet>,
 }
 
-impl MonitorPost for QueuedUpdate {
-    fn is_terminal(&self) -> bool {
-        self.update.type_changed
-    }
-}
-
-/// [`coalesce_monitor_update`] on the queued pair. The wire bitset of the
-/// unioned marked sets is the union of the two wire bitsets: a marked path
-/// selects a subtree, the request mask intersects, and
-/// [`crate::pvdata::encode::canonical_changed_bitset`] keeps leaves — each
-/// step distributes over union — and a `marked: None` side already frames
-/// every selected leaf, which contains any marked subset.
-fn coalesce_queued_update(older: QueuedUpdate, newer: QueuedUpdate) -> QueuedUpdate {
-    let update = coalesce_monitor_update(older.update, newer.update);
-    let changed = if update.type_changed {
-        Arc::new(BitSet::new())
-    } else if Arc::ptr_eq(&older.changed, &newer.changed) {
-        older.changed
-    } else {
-        let mut changed = Arc::unwrap_or_clone(older.changed);
-        changed.union_with(&newer.changed);
-        Arc::new(changed)
-    };
-    QueuedUpdate { update, changed }
-}
-
-/// Push one monitor event into the bounded FIFO, squashing the newest into the
-/// tail once the queue is full — the single producer rule covering both the
-/// INIT->START and STOP->START "Idle, accruing" windows AND the Executing
-/// burst. Models pvxs `servermon.cpp:270-287`:
+/// The decoded update a monitor's next frame carries, and the SINGLE owner of
+/// the admission test pvxs `ServerMonitorControl::doPost` applies
+/// (`servermon.cpp:239-289`). The queue and its squash are the source's; this
+/// holds the seed or the one update taken for the frame being sent.
 ///
-/// * a **terminal** post ([`MonitorPost::is_terminal`], pvxs's `!val`) is
-///   always appended, even past `limit` — pvxs delivers every queued update
-///   and *then* the FINISH, so the terminal must never destroy a real one;
-/// * otherwise a post is appended as a DISTINCT queue entry while the queue
-///   holds fewer than `limit` entries;
-/// * once full, a non-terminal post is coalesced into the queue tail,
-///   unioning marked-leaf sets — [`coalesce_monitor_update`] on the
-///   decoded path, [`coalesce_raw_monitor_event`] on the raw-forward one.
-///   Both are pvxs's `queue.back().assign(val)`; neither may degrade to
-///   last-wins, which discards the leaves only the older post changed.
-///
-/// `limit` must be >= 1 so a tail always exists to squash into. Each
-/// append and squash is counted in `stat` (pvxs `maxQueue`/`nSquash`).
-fn push_squash_monitor<T: MonitorPost>(
-    pending: &mut std::collections::VecDeque<T>,
-    ev: T,
-    limit: usize,
-    stat: &crate::server_native::peers::MonitorStat,
-    coalesce: impl Fn(T, T) -> T,
-) {
-    if ev.is_terminal() || pending.len() < limit {
-        pending.push_back(ev);
-        stat.queued(pending.len());
-    } else {
-        let tail = pending
-            .pop_back()
-            .expect("len >= limit >= 1 guarantees a tail to squash into");
-        pending.push_back(coalesce(tail, ev));
-        stat.squashed();
-    }
-}
-
-/// The decoded monitor's bounded FIFO and the SINGLE owner of the enqueue
-/// transition — pvxs `ServerMonitorControl::doPost` (`servermon.cpp:239-289`).
-///
-/// Invariant: **an update reaches the queue only if it would produce a
+/// Invariant: **an update is admitted only if it would produce a
 /// non-empty wire changed-bitset** (or it is the first post, or a terminal).
 /// pvxs decides that BEFORE touching the queue:
 ///
@@ -2649,9 +2560,7 @@ fn push_squash_monitor<T: MonitorPost>(
 /// with no seed leaves `first` set, so ITS first stream event is the exempt
 /// one — exactly `MonitorOp::first` ("set until first update queued").
 struct MonitorQueue<'a> {
-    pending: std::collections::VecDeque<QueuedUpdate>,
-    /// The ONE negotiated squash limit (`MonitorOp::limit`).
-    limit: usize,
+    pending: Option<QueuedUpdate>,
     /// pvxs `MonitorOp::first` — set until the first update is queued.
     first: bool,
     intro: &'a FieldDesc,
@@ -2667,8 +2576,6 @@ struct MonitorQueue<'a> {
     /// source fixed at subscribe is resolved against `(intro, mask)` once.
     /// Holding the set keeps its address from being reused by another.
     shared_changed: Vec<(crate::server_native::Marks, Arc<BitSet>)>,
-    /// The op's report counters.
-    stat: Arc<crate::server_native::peers::MonitorStat>,
 }
 
 /// More distinct shared mark sets than one subscription's event classes;
@@ -2676,15 +2583,9 @@ struct MonitorQueue<'a> {
 const SHARED_CHANGED_CAP: usize = 8;
 
 impl<'a> MonitorQueue<'a> {
-    fn new(
-        limit: usize,
-        intro: &'a FieldDesc,
-        mask: &'a BitSet,
-        stat: Arc<crate::server_native::peers::MonitorStat>,
-    ) -> Self {
+    fn new(intro: &'a FieldDesc, mask: &'a BitSet) -> Self {
         Self {
-            pending: std::collections::VecDeque::new(),
-            limit: limit.max(1),
+            pending: None,
             first: true,
             intro,
             mask,
@@ -2692,7 +2593,6 @@ impl<'a> MonitorQueue<'a> {
                 intro, mask,
             )),
             shared_changed: Vec::new(),
-            stat,
         }
     }
 
@@ -2705,12 +2605,12 @@ impl<'a> MonitorQueue<'a> {
         self.first = false;
         let update = crate::server_native::MonitorUpdate::from(initial);
         let changed = self.wire_changed(&update);
-        self.pending.push_back(QueuedUpdate { update, changed });
-        self.stat.queued(self.pending.len());
+        self.pending = Some(QueuedUpdate { update, changed });
     }
 
-    /// pvxs `doPost`. Returns whether the update was queued (`false` = dropped
-    /// by the mask test, i.e. `real == false`).
+    /// pvxs `doPost`'s admission, on an empty slot. Returns whether the
+    /// update was taken (`false` = dropped by the mask test, i.e.
+    /// `real == false`).
     ///
     /// pvxs's `real || !val`: the first post and a terminal (pvxs's null Value
     /// — here the `type_changed` boundary, which MUST survive to become the
@@ -2722,16 +2622,14 @@ impl<'a> MonitorQueue<'a> {
             return false;
         }
         self.first = false;
-        push_squash_monitor(
-            &mut self.pending,
-            QueuedUpdate {
-                update: ev,
-                changed,
-            },
-            self.limit,
-            &self.stat,
-            coalesce_queued_update,
+        debug_assert!(
+            self.pending.is_none(),
+            "an update is taken only into an empty slot"
         );
+        self.pending = Some(QueuedUpdate {
+            update: ev,
+            changed,
+        });
         true
     }
 
@@ -2783,11 +2681,11 @@ impl<'a> MonitorQueue<'a> {
     }
 
     fn is_empty(&self) -> bool {
-        self.pending.is_empty()
+        self.pending.is_none()
     }
 
     fn pop(&mut self) -> Option<QueuedUpdate> {
-        self.pending.pop_front()
+        self.pending.take()
     }
 }
 
@@ -2804,9 +2702,6 @@ struct MonitorSubscriberArgs {
     /// Per-channel writer (clone of the connection `ChannelTx`).
     tx: ChannelTx,
     src: DynSource,
-    /// Per-op squash threshold (client `record._options.queueSize` or the
-    /// server default), computed at INIT.
-    queue_depth: usize,
     /// Credential + INIT-pvRequest context for subscribe / get / ACL.
     mon_ctx: crate::server_native::source::ChannelContext,
     window: Option<Arc<std::sync::atomic::AtomicU32>>,
@@ -2826,14 +2721,13 @@ struct MonitorSubscriberArgs {
 /// abort handle + the Executing<->Idle edge owner so the INIT branch can
 /// install them into the op's `OpState`.
 ///
-/// Invariant — one bounded FIFO per monitor. The PRODUCER drains the
-/// source `updates` channel into `pending` (squash-to-`queue_limit`) from the
-/// moment of subscribe, i.e. from INIT, so posts arriving in the INIT->START
-/// window are accrued, not lost. The CONSUMER emits `pending` to the wire one
-/// frame per pipeline credit, but ONLY while Executing (after a MONITOR START,
-/// not STOPped). INIT->START and STOP->START are the same "Idle, accruing"
-/// state. This retires the old `held` single-cell pause buffer: a STOP->START
-/// now delivers up to `queueSize` (was: latest only).
+/// Invariant — one bounded FIFO per monitor, and it is the source's
+/// (`updates`, sized by the negotiated `queueSize`): pvxs's `MonitorOp::queue`,
+/// whose producer squashes into the tail once it is full (`doPost`). The
+/// subscriber takes an update from it only for the frame it sends next, ONLY
+/// while Executing (after a MONITOR START, not STOPped) and holding pipeline
+/// credit, so INIT->START and STOP->START accrue in the source, and a monitor
+/// that cannot send does no work however fast the source posts.
 ///
 /// Executing state is read from the op's `monitor_exec` watch (set by
 /// [`MonitorStartControl`] on every START/STOP edge). Teardown: the returned
@@ -2857,7 +2751,6 @@ fn monitor_subscriber(
         mask: mask_clone,
         tx: tx_clone,
         src,
-        queue_depth,
         mon_ctx,
         window,
         window_notify,
@@ -2930,7 +2823,6 @@ fn monitor_subscriber(
                 }
             };
             let mut exec = ExecWatch::new(loop_exec_rx);
-            let queue_limit = queue_depth.max(1);
 
             // Version capture must precede the check (an older-or-equal captured
             // version => loop re-checks on the next event after a reload).
@@ -3005,40 +2897,21 @@ fn monitor_subscriber(
                 // emitted first, ahead of the backlog.
                 let mut seed_cooked: Option<crate::server_native::source::SourceRead> =
                     seed_raw_initial;
-                let mut pending: std::collections::VecDeque<crate::server_native::RawMonitorEvent> =
-                    std::collections::VecDeque::new();
+                let mut pending: Option<crate::server_native::RawMonitorEvent> = None;
                 let mut source_open = true;
+                rx_raw.report_into(&mon_stat);
                 loop {
                     let executing = exec.executing();
-                    // The cooked seed occupies one FIFO slot until the consumer
-                    // emits it, so while it is pending the raw backlog is bounded
-                    // to queue_limit-1 — keeping the total (seed + raw) at
-                    // queueSize, matching the decoded path where the seed IS
-                    // pending[0]. Once the seed is emitted the raw bound relaxes
-                    // to queue_limit.
-                    //
-                    // Exception at queue_limit == 1: the `.max(1)` floor keeps one
-                    // raw slot even while the seed is pending, so the seed plus one
-                    // raw event briefly coexist (a transient +1 that relaxes the
-                    // moment the seed emits). The raw seed is a decoded snapshot and
-                    // cannot coalesce into a raw event, so unlike the decoded path it
-                    // cannot share pending[0]. This is not client-reachable — a
-                    // client queueSize < 2 is rejected at INIT, so queue_limit == 1
-                    // requires a non-default monitor_queue_depth == 1.
-                    let raw_cap = queue_limit
-                        .saturating_sub(seed_cooked.is_some() as usize)
-                        .max(1);
-                    let squash = |old, new| coalesce_raw_monitor_event(&intro_clone, old, new);
-                    while source_open {
+                    // Taken only for the frame sent next (see `monitor_subscriber`):
+                    // the seed first, then one raw event.
+                    if executing && seed_cooked.is_none() && pending.is_none() && source_open {
                         match rx_raw.try_recv() {
-                            Ok(e) => {
-                                push_squash_monitor(&mut pending, e, raw_cap, &mon_stat, squash)
-                            }
-                            Err(mpsc::error::TryRecvError::Empty) => break,
+                            Ok(e) => pending = Some(e),
+                            Err(mpsc::error::TryRecvError::Empty) => {}
                             Err(mpsc::error::TryRecvError::Disconnected) => source_open = false,
                         }
                     }
-                    let has_work = seed_cooked.is_some() || !pending.is_empty();
+                    let has_work = seed_cooked.is_some() || pending.is_some();
                     // Executing-gated terminal FINISH (see the decoded path): an
                     // Idle/never-STARTed monitor holds the backlog and the finish
                     // until a later START rather than emitting FINISH on source-close,
@@ -3053,8 +2926,8 @@ fn monitor_subscriber(
                             // emitted through the same gate as every backlog event
                             // (below), so an ACL reload during the idle window that
                             // revokes read suppresses the raw seed too, symmetric
-                            // with the decoded path where the seed is pending[0] and
-                            // is rechecked when popped.
+                            // with the decoded path, whose seed is rechecked when
+                            // sent.
                             let live_v = src.access_gate().acl_version();
                             if live_v
                                 != mon_acl_version_at_subscribe_cell
@@ -3091,8 +2964,8 @@ fn monitor_subscriber(
                             continue;
                         }
                         let ev = pending
-                            .pop_front()
-                            .expect("has_work && no seed => pending non-empty");
+                            .take()
+                            .expect("has_work && no seed => pending is set");
                         if ev.type_changed {
                             let finish = build_monitor_finish(ioid, order_now());
                             fin.reply(&tx_clone, finish).await;
@@ -3135,8 +3008,8 @@ fn monitor_subscriber(
                     }
                     tokio::select! {
                         biased;
-                        r = rx_raw.recv(), if source_open => match r {
-                            Some(ev) => push_squash_monitor(&mut pending, ev, raw_cap, &mon_stat, squash),
+                        r = rx_raw.recv(), if source_open && executing => match r {
+                            Some(ev) => pending = Some(ev),
                             None => source_open = false,
                         },
                         open = exec.edge() => if !open {
@@ -3170,6 +3043,7 @@ fn monitor_subscriber(
                 updates: mut rx,
                 on_start: seed_on_start,
             } = seed;
+            rx.report_into(&mon_stat);
             // Owned by this loop rather than a task of its own; the
             // unconditional first application happens here, where the spawn
             // used to be, so a STOP that fired before the subscription opened
@@ -3221,16 +3095,14 @@ fn monitor_subscriber(
                         .store(live_v0, std::sync::atomic::Ordering::Release);
                 }
             }
-            // Bounded FIFO, owned by [`MonitorQueue`] (pvxs `doPost`): the
-            // connect-time seed is `pending[0]` (the consumer emits it first at
-            // START, ahead of the accrued backlog) rather than an unconditional
-            // pre-loop send. The seed is pushed RAW — the consumer runs the
+            // The connect-time seed is the first frame [`MonitorQueue`] holds
+            // (emitted at START, ahead of the source's backlog) rather than an
+            // unconditional pre-loop send. The seed is pushed RAW — the consumer runs the
             // `_filter` chain on every pending item (so the seed is filtered
             // exactly once, like epics-base `dbChannelRunPreChain`; a gating filter
             // that drops it suppresses the initial frame, a transform mismatch
             // tears the monitor down with an error).
-            let mut pending =
-                MonitorQueue::new(queue_limit, &intro_clone, &mask_clone, mon_stat.clone());
+            let mut pending = MonitorQueue::new(&intro_clone, &mask_clone);
             if let Some(initial) = seed_initial {
                 pending.seed(initial);
             }
@@ -3247,124 +3119,131 @@ fn monitor_subscriber(
                 // task did — including while the loop is parked waiting for an
                 // update that a suspended upstream will never send.
                 gate_driver.apply(executing).await;
-                while source_open {
-                    match rx.try_recv() {
-                        Ok(e) => {
-                            pending.push(e);
-                        }
-                        Err(mpsc::error::TryRecvError::Empty) => break,
-                        Err(mpsc::error::TryRecvError::Disconnected) => source_open = false,
-                    }
-                }
-                // The terminal FINISH is the last queue entry once the source has
-                // closed (pvxs posts an empty `Value`), gated like every DATA frame:
-                // pvxs holds the backlog and the finish until the client is
-                // Executing (servermon.cpp:82,142-154). An Idle or never-STARTed
-                // monitor whose PV closes therefore accrues the finish instead of
-                // emitting FINISH and abandoning `pending`; a later START flushes the
-                // backlog then finishes. Teardown (DESTROY / disconnect) still aborts
-                // the task via `monitor_abort` while it waits for that START.
-                let finished = !source_open;
+                // pvxs's `finished`: the source has closed, so what it queued is
+                // all that will come. The terminal FINISH follows the rest of the
+                // queue, gated like every DATA frame: pvxs holds the backlog and
+                // the finish until the client is Executing
+                // (servermon.cpp:82,142-154), so an Idle or never-STARTed monitor
+                // whose PV closes keeps both until a later START. Teardown
+                // (DESTROY / disconnect) still aborts the task via
+                // `monitor_abort` while it waits for that START.
+                let finished = !source_open || rx.producer_done();
                 // pvxs `maybeReply`/`doReply`: an exhausted pipeline window
-                // suppresses the REPLY only (`servermon.cpp:79-83,143`), never the
-                // drain above, so a stalled pipelined client coalesces at `limit`.
-                // Starting a reply takes credit; once finished, a reply already in
-                // progress sends the rest of the queue and the FINISH without it
-                // (`servermon.cpp:143,212`).
+                // suppresses the REPLY (`servermon.cpp:79-83,143`) and the queue
+                // keeps squashing in the source. Starting a reply takes credit;
+                // once finished, a reply already in progress sends the rest of
+                // the queue and the FINISH without it (`servermon.cpp:143,212`).
                 let free = finished && chained;
                 let mut refill = None;
-                if executing && (finished || !pending.is_empty()) {
+                let mut take = false;
+                if executing {
                     if !free && !credit.available() {
                         // Armed before the window is read again (see `arm_refill`).
                         refill = credit.arm_refill();
                     }
                     if free || credit.available() {
+                        while source_open && pending.is_empty() {
+                            match rx.try_recv() {
+                                Ok(e) => {
+                                    pending.push(e);
+                                }
+                                Err(mpsc::error::TryRecvError::Empty) => break,
+                                Err(mpsc::error::TryRecvError::Disconnected) => source_open = false,
+                            }
+                        }
                         if pending.is_empty() {
-                            break;
-                        }
-                        let QueuedUpdate {
-                            update: value,
-                            changed,
-                        } = pending.pop().expect("guarded non-empty");
-                        // Subscription boundary (upstream descriptor change): emit
-                        // MONITOR FINISH and end — the decoded counterpart of the raw
-                        // path's `type_changed` branch.
-                        if value.type_changed {
-                            let finish = build_monitor_finish(ioid, order_now());
-                            fin.reply(&tx_clone, finish).await;
-                            return;
-                        }
-                        // Per-event ACL recheck on policy reload, routed through
-                        // `revalidate_read` for composite-source correctness.
-                        let live_v = src.access_gate().acl_version();
-                        if live_v
-                            != mon_acl_version_at_subscribe_cell
-                                .load(std::sync::atomic::Ordering::Acquire)
-                        {
-                            if src
-                                .revalidate_read(&pv_name, mon_ctx.clone())
-                                .await
-                                .is_none()
-                            {
+                            if !source_open {
+                                break;
+                            }
+                            take = true;
+                        } else {
+                            let QueuedUpdate {
+                                update: value,
+                                changed,
+                            } = pending.pop().expect("guarded non-empty");
+                            // Subscription boundary (upstream descriptor change): emit
+                            // MONITOR FINISH and end — the decoded counterpart of the raw
+                            // path's `type_changed` branch.
+                            if value.type_changed {
                                 let finish = build_monitor_finish(ioid, order_now());
                                 fin.reply(&tx_clone, finish).await;
                                 return;
                             }
-                            mon_acl_version_at_subscribe_cell
-                                .store(live_v, std::sync::atomic::Ordering::Release);
-                        }
-                        let value = value.value;
-                        // Server-side channel filters: skip when the chain drops this
-                        // event (no wire frame => no credit consumed).
-                        let value = match apply_monitor_filter_chain(&filters, &value, &intro_clone)
-                        {
-                            MonitorFilterOutcome::Pass => value,
-                            MonitorFilterOutcome::Drop => continue,
-                            MonitorFilterOutcome::Transformed(tv) => tv.into(),
-                            MonitorFilterOutcome::DescriptorMismatch => {
-                                let err = build_monitor_error(
-                                    ioid,
-                                    "server-side filter transform does not fit the monitor descriptor",
-                                    order_now(),
-                                );
-                                fin.reply(&tx_clone, err).await;
+                            // Per-event ACL recheck on policy reload, routed through
+                            // `revalidate_read` for composite-source correctness.
+                            let live_v = src.access_gate().acl_version();
+                            if live_v
+                                != mon_acl_version_at_subscribe_cell
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                if src
+                                    .revalidate_read(&pv_name, mon_ctx.clone())
+                                    .await
+                                    .is_none()
+                                {
+                                    let finish = build_monitor_finish(ioid, order_now());
+                                    fin.reply(&tx_clone, finish).await;
+                                    return;
+                                }
+                                mon_acl_version_at_subscribe_cell
+                                    .store(live_v, std::sync::atomic::Ordering::Release);
+                            }
+                            let value = value.value;
+                            // Server-side channel filters: skip when the chain drops this
+                            // event (no wire frame => no credit consumed).
+                            let value = match apply_monitor_filter_chain(
+                                &filters,
+                                &value,
+                                &intro_clone,
+                            ) {
+                                MonitorFilterOutcome::Pass => value,
+                                MonitorFilterOutcome::Drop => continue,
+                                MonitorFilterOutcome::Transformed(tv) => tv.into(),
+                                MonitorFilterOutcome::DescriptorMismatch => {
+                                    let err = build_monitor_error(
+                                        ioid,
+                                        "server-side filter transform does not fit the monitor descriptor",
+                                        order_now(),
+                                    );
+                                    fin.reply(&tx_clone, err).await;
+                                    return;
+                                }
+                            };
+                            // Pipeline window: consume one credit AFTER the pause/filter
+                            // gates (pvxs `servermon.cpp:192`) — a held or filtered event
+                            // produces no wire frame, so it must not consume a slot. The
+                            // credit was checked by `credit.available()` above and this
+                            // is the only decrementer, so it is still there — unless the
+                            // frame goes `free` (see `take`). No-op for a non-pipeline
+                            // monitor.
+                            credit.take();
+                            // A source that declares its marked leaves frames exactly
+                            // those (pvxs `to_wire_valid(R, ent, &pvMask)`); one that
+                            // declares none posts a wholly-changed value, which is
+                            // pvxs's fully-marked `Value` — the full request mask.
+                            // There is no third form: the port does not reconstruct a
+                            // marked set by diffing snapshots, which pvxs never does.
+                            // `changed` is that bitset, computed at enqueue.
+                            let payload = build_monitor_payload(
+                                ioid,
+                                &intro_clone,
+                                &value,
+                                &changed,
+                                order_now(),
+                                &mut frame_size,
+                            );
+                            if tx_clone.send(payload).await.is_err() {
                                 return;
                             }
-                        };
-                        // Pipeline window: consume one credit AFTER the pause/filter
-                        // gates (pvxs `servermon.cpp:192`) — a held or filtered event
-                        // produces no wire frame, so it must not consume a slot. The
-                        // credit was checked by `credit.available()` above and this
-                        // is the only decrementer, so it is still there — unless the
-                        // frame goes `free` (see `take`). No-op for a non-pipeline
-                        // monitor.
-                        credit.take();
-                        // A source that declares its marked leaves frames exactly
-                        // those (pvxs `to_wire_valid(R, ent, &pvMask)`); one that
-                        // declares none posts a wholly-changed value, which is
-                        // pvxs's fully-marked `Value` — the full request mask.
-                        // There is no third form: the port does not reconstruct a
-                        // marked set by diffing snapshots, which pvxs never does.
-                        // `changed` is that bitset, computed at enqueue.
-                        let payload = build_monitor_payload(
-                            ioid,
-                            &intro_clone,
-                            &value,
-                            &changed,
-                            order_now(),
-                            &mut frame_size,
-                        );
-                        if tx_clone.send(payload).await.is_err() {
-                            return;
+                            chained = true;
+                            continue;
                         }
-                        chained = true;
-                        continue;
                     }
                 }
                 chained = false;
                 tokio::select! {
                     biased;
-                    r = rx.recv(), if source_open => match r {
+                    r = rx.recv(), if take => match r {
                         Some(ev) => {
                             pending.push(ev);
                         }
@@ -4126,10 +4005,14 @@ impl SrvTx {
     /// has already dropped the task's `AbortOnDrop`.
     ///
     /// A hosted producer takes no queue slot: its frames are written
-    /// before the writer polls anything else, so they never accumulate.
+    /// before the writer polls anything else, and one writer pass holds at
+    /// most one write of them ([`HostQueue::room`]).
     async fn reserve(&self, len: usize) -> Result<TxPermit<'_>, ()> {
         Ok(match self.sink {
-            TxSink::Hosted => TxPermit::Hosted(&self.host, self.budget.acquire(len).await?),
+            TxSink::Hosted => {
+                self.host.room().await;
+                TxPermit::Hosted(&self.host, self.budget.acquire(len).await?)
+            }
             TxSink::Writer => TxPermit::Writer(self.reserve_rx(len).await?),
         })
     }
@@ -4226,6 +4109,27 @@ impl HostQueue {
 
     fn push(&self, frame: Queued) {
         self.frames().push_back(frame);
+    }
+
+    /// Ready while this writer pass's frames fit one write, by the bounds the
+    /// writer takes `rx` entries with; otherwise yields, and the writer takes
+    /// and writes them before it polls the subscriber again. A subscriber is
+    /// polled outside the coop budget ([`poll_unbudgeted`]), so without this a
+    /// source that refills faster than the subscriber encodes ran one poll to
+    /// the whole [`TxBudget`], seconds of frames held off the wire while every
+    /// other task on the worker waited.
+    async fn room(&self) {
+        std::future::poll_fn(|cx| {
+            let frames = self.frames();
+            let bytes: usize = frames.iter().map(|Queued(frame, _)| frame.len()).sum();
+            if frames.len() < WRITER_PASS_FRAMES && bytes < WRITER_COALESCE_BYTES {
+                std::task::Poll::Ready(())
+            } else {
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+        })
+        .await
     }
 }
 
@@ -7663,16 +7567,6 @@ async fn handle_op(
         let mut hosted = None;
         if kind == OpKind::Monitor {
             let pv_name = ch.name.clone();
-            // Per-op squash threshold: the negotiated limit resolved at INIT
-            // (`monitor_options.queue_size` — the server's per-op default
-            // unless a valid `record._options.queueSize` replaced it). pvxs
-            // squashes against that one `op->limit` for pipeline and plain
-            // monitors alike (`queue.size() < limit`, servermon.cpp:273).
-            let queue_depth = ch
-                .ops()
-                .get(&ioid)
-                .map(|s| s.monitor_options.queue_size as usize)
-                .unwrap_or(config.monitor_queue_depth);
             // Read the per-op state back out of the just-inserted `OpState`
             // (its construction consumed the `mask`/window/filter locals) into
             // a self-contained args bundle, so the spawn holds no `ch` borrow.
@@ -7695,7 +7589,6 @@ async fn handle_op(
                     mask: s.mask.clone(),
                     tx: chan_tx.clone(),
                     src: source.clone(),
-                    queue_depth,
                     mon_ctx,
                     window: s.monitor_window.clone(),
                     window_notify: s.monitor_window_notify.clone(),
@@ -8854,148 +8747,6 @@ fn build_monitor_payload(
     payload
 }
 
-/// coalesce two cooked monitor updates when the server
-/// squashes events under back-pressure or pause. The newer value wins;
-/// the marked-leaf sets union so the emitted frame still marks every
-/// field that changed across the coalesced burst. A `None` on either
-/// side means "wholly assigned — every leaf the request selected", which
-/// over-marks safely, so the union of `None` with anything stays `None`.
-///
-/// The squash also records OVERRUN in [`crate::server_native::MonitorUpdate`]:
-/// the dropped intermediate's distinct values are lost, so every leaf changed
-/// in BOTH the dropped older and the surviving newer update is added to the
-/// result's overrun set, and the two updates' own overrun sets union forward —
-/// pva2pva `moncache.cpp:160-168`.
-///
-/// That set does NOT reach the cooked wire, and must not: pvxs's server writes
-/// a hard-empty overrun bitset on every MONITOR data frame
-/// (`servermon.cpp:174-176`, `// TODO: placeholder for overrun mask`), so every
-/// cooked builder here writes one too — a server-computed overrun set makes a
-/// pvxs client set `servSquash` and bump `nSrvSquash` (`clientmon.cpp:554-564`),
-/// a counter that stays 0 against a real pvxs server. The only overrun bits the
-/// port puts on the wire are the ones the RAW forwarder decoded from an
-/// UPSTREAM server's frame (`build_raw_monitor_frame`), which it must carry
-/// through unchanged.
-///
-/// A `type_changed` boundary must SURVIVE the squash: once the upstream
-/// descriptor changed, no value (squashed-old or post-boundary-new) may
-/// be delivered under the negotiated descriptor, so if either side is a
-/// boundary the result is the boundary — the dispatch loop then emits
-/// MONITOR FINISH instead of encoding a stale-descriptor value. This is
-/// what keeps the decoded type-change marker from being lost when the
-/// bounded FIFO overflow ([`push_squash_monitor`]) coalesces a burst.
-fn coalesce_monitor_update(
-    older: crate::server_native::MonitorUpdate,
-    newer: crate::server_native::MonitorUpdate,
-) -> crate::server_native::MonitorUpdate {
-    if older.type_changed || newer.type_changed {
-        return crate::server_native::MonitorUpdate::type_change();
-    }
-    // pva2pva moncache.cpp:160-168 squash-into-overflow accounting:
-    //   overrun |= older.overrun | newer.overrun   (carry both forward)
-    //   overrun |= older.changed & newer.changed    (lost intermediate)
-    //   changed |= older.changed | newer.changed    (accumulate, below)
-    // A leaf is overrun when a distinct value for it was overwritten:
-    // it is marked changed in BOTH the dropped `older` update and the
-    // surviving `newer` one, so the downstream missed a transition.
-    // Computed from the explicit marked sets BEFORE they are moved into
-    // the union below; when either side lacks an explicit set the
-    // intersection contributes nothing (the leaves cannot be named), but
-    // any overrun the producers already recorded still carries forward.
-    let mut overrun = older.overrun;
-    for p in newer.overrun {
-        if !overrun.contains(&p) {
-            overrun.push(p);
-        }
-    }
-    if let (Some(a), Some(b)) = (older.marked.as_ref(), newer.marked.as_ref()) {
-        for p in a.iter() {
-            if b.contains(p) && !overrun.contains(p) {
-                overrun.push(p.clone());
-            }
-        }
-    }
-    let marked = match (older.marked, newer.marked) {
-        (Some(a), Some(b)) if a.same_set(&b) => Some(a),
-        (Some(a), Some(b)) => {
-            let mut a = a.into_vec();
-            for p in b.iter() {
-                if !a.contains(p) {
-                    a.push(p.clone());
-                }
-            }
-            Some(a.into())
-        }
-        _ => None,
-    };
-    crate::server_native::MonitorUpdate {
-        value: newer.value,
-        marked,
-        type_changed: false,
-        overrun,
-    }
-}
-
-/// [`coalesce_monitor_update`]'s raw-forward twin: pvxs
-/// `queue.back().assign(val)` on a pre-encoded body.
-///
-/// The raw FIFO used to squash with `|_old, new| new`, which is not
-/// `assign` — it DISCARDS every leaf the older frame changed and the newer
-/// one did not. An upstream source posts deltas, so that leaf's transition
-/// is gone for good: the downstream client's cached `Value` never sees it
-/// and no later frame repeats it. It also let a later post overwrite a
-/// `type_changed` boundary sitting in the tail, after which the forwarder
-/// keeps shipping bodies under a descriptor the upstream has already
-/// abandoned.
-///
-/// Both are closed here by the same rule the decoded path uses: a boundary
-/// on either side wins outright, otherwise the two bodies are merged
-/// ([`crate::pvdata::monitor_squash::squash_monitor_bodies`]).
-fn coalesce_raw_monitor_event(
-    intro: &FieldDesc,
-    older: crate::server_native::RawMonitorEvent,
-    newer: crate::server_native::RawMonitorEvent,
-) -> crate::server_native::RawMonitorEvent {
-    if older.type_changed || newer.type_changed {
-        return crate::server_native::RawMonitorEvent {
-            body_bytes: bytes::Bytes::new(),
-            byte_order: newer.byte_order,
-            type_changed: true,
-        };
-    }
-    match crate::pvdata::monitor_squash::squash_monitor_bodies(
-        intro,
-        crate::pvdata::monitor_squash::MonitorBody {
-            bytes: &older.body_bytes,
-            order: older.byte_order,
-        },
-        crate::pvdata::monitor_squash::MonitorBody {
-            bytes: &newer.body_bytes,
-            order: newer.byte_order,
-        },
-        newer.byte_order,
-    ) {
-        Ok(crate::pvdata::monitor_squash::Squashed::Newer) => newer,
-        Ok(crate::pvdata::monitor_squash::Squashed::Body(body)) => {
-            crate::server_native::RawMonitorEvent {
-                body_bytes: crate::peer_buf::into_exact_bytes(body),
-                byte_order: newer.byte_order,
-                type_changed: false,
-            }
-        }
-        Err(reason) => {
-            // A malformed upstream body cannot be merged. Keep the newest
-            // verbatim so the existing malformed-raw policy still applies to
-            // it downstream ([`raw_monitor_frame`]: forwarded same-endian so
-            // the client faults it, terminated cross-endian); fabricating a
-            // well-formed frame out of a corrupt one here would hide the
-            // upstream fault.
-            debug!(%reason, "raw monitor squash fell back to last-wins");
-            newer
-        }
-    }
-}
-
 /// outcome of turning one [`crate::server_native::RawMonitorEvent`]
 /// into a downstream wire frame. Carries the single malformed-raw policy
 /// so the same-endian forward and the cross-endian re-encode cannot
@@ -9853,142 +9604,14 @@ mod tests {
         }
     }
 
-    /// coalescing two cooked updates under pause/squash.
-    /// Tested by the marked-set boundaries, not by narrative: the newer
-    /// value always wins; `Some+Some` unions (so a coalesced burst still
-    /// marks every field that changed across it, deduped), and any
-    /// `None` side collapses to `None` (a server-derived diff over-marks
-    /// safely, so it must not be narrowed by a stale explicit set).
-    #[test]
-    fn br_fr12_coalesce_monitor_update_marked_boundaries() {
-        let val = |tag: i32| PvField::Scalar(ScalarValue::Int(tag));
-        let upd = |tag: i32, marked: Option<Vec<&str>>| crate::server_native::MonitorUpdate {
-            value: val(tag).into(),
-            marked: marked.map(|v| v.into_iter().map(str::to_string).collect()),
-            type_changed: false,
-            overrun: Vec::new(),
-        };
-
-        // Some + Some → union of paths, deduped; newer value wins.
-        let merged =
-            coalesce_monitor_update(upd(1, Some(vec!["a", "b"])), upd(2, Some(vec!["b", "c"])));
-        assert_eq!(merged.value, val(2), "newer value must win");
-        assert_eq!(
-            merged.marked.map(crate::server_native::Marks::into_vec),
-            Some(vec!["a".to_string(), "b".to_string(), "c".to_string()]),
-            "Some+Some must union marked paths without duplicating `b`"
-        );
-
-        // Some(old) + None(new) → None (derive a full/diff bitset).
-        let merged = coalesce_monitor_update(upd(1, Some(vec!["a"])), upd(2, None));
-        assert_eq!(merged.value, val(2));
-        assert!(
-            merged.marked.is_none(),
-            "a None side must collapse the coalesced set to None"
-        );
-
-        // None(old) + Some(new) → None as well.
-        let merged = coalesce_monitor_update(upd(1, None), upd(2, Some(vec!["a"])));
-        assert_eq!(merged.value, val(2));
-        assert!(
-            merged.marked.is_none(),
-            "a None side must collapse the coalesced set to None (either order)"
-        );
-    }
-
-    /// Boundary test for the overrun accumulation a squash performs —
-    /// pva2pva `moncache.cpp:160-168`:
-    ///   overrun |= older.overrun | newer.overrun   (carry forward)
-    ///   overrun |= older.changed & newer.changed    (lost intermediate)
-    /// A leaf is overrun iff a distinct value for it was overwritten by
-    /// the coalesce, i.e. it is marked changed in BOTH the dropped older
-    /// update and the surviving newer one. Tested per invariant boundary
-    /// (intersection non-empty / disjoint / None side / explicit carry /
-    /// dedup), not by a narrative burst.
-    #[test]
-    fn coalesce_monitor_update_accumulates_overrun() {
-        let val = |tag: i32| PvField::Scalar(ScalarValue::Int(tag));
-        let s = |v: &[&str]| v.iter().map(|p| p.to_string()).collect::<Vec<_>>();
-        let mk = |tag: i32, marked: Option<&[&str]>, overrun: &[&str]| {
-            crate::server_native::MonitorUpdate {
-                value: val(tag).into(),
-                marked: marked.map(|m| s(m).into()),
-                type_changed: false,
-                overrun: s(overrun),
-            }
-        };
-        let sorted = |mut v: Vec<String>| {
-            v.sort();
-            v
-        };
-
-        // Intersection non-empty: `b` changed in both → overrun {b}; the
-        // value and the changed-union still resolve as before.
-        let m =
-            coalesce_monitor_update(mk(1, Some(&["a", "b"]), &[]), mk(2, Some(&["b", "c"]), &[]));
-        assert_eq!(m.value, val(2), "newer value wins");
-        assert_eq!(
-            sorted(m.overrun),
-            s(&["b"]),
-            "only the leaf marked in BOTH updates is overrun"
-        );
-
-        // Disjoint marked: no leaf was overwritten → no overrun.
-        let m = coalesce_monitor_update(mk(1, Some(&["a"]), &[]), mk(2, Some(&["b"]), &[]));
-        assert!(
-            m.overrun.is_empty(),
-            "disjoint changed sets lose no intermediate — empty overrun"
-        );
-
-        // Explicit overrun from either side carries forward (union),
-        // even when no fresh intersection arises.
-        let m = coalesce_monitor_update(mk(1, Some(&["a"]), &["x"]), mk(2, Some(&["b"]), &["y"]));
-        assert_eq!(
-            sorted(m.overrun),
-            s(&["x", "y"]),
-            "producer-recorded overrun on both sides must survive the squash"
-        );
-
-        // A None marked side contributes no intersection term, but an
-        // explicit overrun it already carried still propagates.
-        let m = coalesce_monitor_update(mk(1, None, &["x"]), mk(2, Some(&["b"]), &[]));
-        assert_eq!(
-            m.overrun,
-            s(&["x"]),
-            "None side names no leaves, but its recorded overrun carries"
-        );
-        assert!(m.marked.is_none(), "None side still collapses marked");
-
-        // Dedup: a leaf that is both already-overrun and freshly
-        // intersected appears once.
-        let m = coalesce_monitor_update(mk(1, Some(&["b"]), &["b"]), mk(2, Some(&["b"]), &[]));
-        assert_eq!(
-            m.overrun,
-            s(&["b"]),
-            "overrun must not duplicate a leaf present via both carry and intersection"
-        );
-
-        // A type-change boundary discards value/marked/overrun — the
-        // squash must surface the boundary, not a stale overrun.
-        let m = coalesce_monitor_update(
-            mk(1, Some(&["b"]), &["b"]),
-            crate::server_native::MonitorUpdate::type_change(),
-        );
-        assert!(m.type_changed, "boundary survives the squash");
-        assert!(m.overrun.is_empty(), "boundary carries no overrun");
-    }
-
     /// R12-32 — the `testmask` gate. pvxs `doPost` decides `real` BEFORE
     /// touching the queue (`servermon.cpp:252-268`): the first post always
     /// goes through, every later one must have a marked leaf inside `pvMask`
-    /// (`testmask`, `pvrequest.cpp:73-92`), and a masked-out post is dropped
-    /// — it does NOT occupy a FIFO slot and so cannot coalesce a real update
-    /// out of the tail.
+    /// (`testmask`, `pvrequest.cpp:73-92`), and a masked-out post is dropped.
     ///
     /// Tested by invariant boundary: first-post exemption, marked-inside-mask,
     /// marked-outside-mask, the unmarked (`marked: None`) post that pvxs sees
-    /// as fully marked, the terminal boundary, and the squash-contents case
-    /// where the drop is what keeps a real update alive.
+    /// as fully marked, and the terminal boundary.
     #[test]
     fn monitor_queue_drops_updates_outside_the_request_mask() {
         // { value, alarm { severity } } — bits: 0 root, 1 value, 2 alarm,
@@ -10018,51 +9641,45 @@ mod tests {
             type_changed: false,
             overrun: Vec::new(),
         };
-        let tags = |q: &MonitorQueue| {
-            q.pending
-                .iter()
-                .map(|u| (*u.update.value).clone())
-                .collect::<Vec<PvField>>()
-        };
+        let tags = |q: &mut MonitorQueue| q.pop().map(|u| (*u.update.value).clone());
         let tag = |t: i32| PvField::Scalar(ScalarValue::Int(t));
 
         // No seed: `first` is still set, so the FIRST post is exempt from the
         // mask test even though `alarm.severity` lies outside `field(value)`.
-        let mut q = MonitorQueue::new(4, &intro, &mask, Default::default());
+        let mut q = MonitorQueue::new(&intro, &mask);
         assert!(
             q.push(upd(1, &["alarm.severity"])),
-            "the first post is always queued (MonitorOp::first)"
+            "the first post is always taken (MonitorOp::first)"
         );
+        assert_eq!(tags(&mut q), Some(tag(1)));
         // ...and every later masked-out post is dropped.
         assert!(
             !q.push(upd(2, &["alarm.severity"])),
             "a post whose marked leaves lie outside pvMask must be dropped"
         );
+        assert!(q.is_empty(), "the masked-out post was never taken");
         assert!(
             q.push(upd(3, &["value"])),
-            "a post marking a selected leaf is queued"
+            "a post marking a selected leaf is taken"
         );
-        assert_eq!(
-            tags(&q),
-            vec![tag(1), tag(3)],
-            "the masked-out post never entered the FIFO"
-        );
+        assert_eq!(tags(&mut q), Some(tag(3)));
 
         // A seeded op consumes the `first` exemption, so its very first stream
         // event is already mask-tested.
-        let mut q = MonitorQueue::new(4, &intro, &mask, Default::default());
+        let mut q = MonitorQueue::new(&intro, &mask);
         q.seed(tag(0).into());
+        assert_eq!(tags(&mut q), Some(tag(0)), "the seed is sent first");
         assert!(
             !q.push(upd(1, &["alarm.severity"])),
             "the seed IS pvxs's first post; the next event is mask-tested"
         );
-        assert_eq!(tags(&q), vec![tag(0)], "only the seed is queued");
 
         // A source that marks nothing posts a wholly-changed value — pvxs's
         // fully-marked Value — so it passes `testmask` for any mask that
         // selects at least one LEAF. `field(value)` does.
-        let mut q = MonitorQueue::new(4, &intro, &mask, Default::default());
+        let mut q = MonitorQueue::new(&intro, &mask);
         q.seed(tag(0).into());
+        q.pop();
         assert!(
             q.push(crate::server_native::MonitorUpdate {
                 value: tag(1).into(),
@@ -10074,59 +9691,13 @@ mod tests {
         );
 
         // The terminal boundary is pvxs's null Value (`if(real || !val)`): it
-        // must queue regardless of the mask, or the MONITOR FINISH is lost.
-        let mut q = MonitorQueue::new(4, &intro, &mask, Default::default());
+        // must be taken regardless of the mask, or the MONITOR FINISH is lost.
+        let mut q = MonitorQueue::new(&intro, &mask);
         q.seed(tag(0).into());
+        q.pop();
         assert!(
             q.push(crate::server_native::MonitorUpdate::type_change()),
-            "a descriptor boundary always queues"
-        );
-
-        // R13-34: the terminal on a FULL FIFO. pvxs's append gate is
-        // `(mon->queue.size() < mon->limit) || force || !val`
-        // (servermon.cpp:270-283) — a terminal is ALWAYS push_back'd and
-        // grows the queue PAST `limit`. It must never reach the squash
-        // branch, which would pop the newest real update and coalesce the
-        // terminal over it (`coalesce_monitor_update` returns a bare
-        // `type_change()` whenever either side is `type_changed`).
-        //
-        // pvxs delivers all `limit` queued updates and THEN the FINISH;
-        // pre-fix the port delivered `limit - 1` and the FINISH.
-        let mut q = MonitorQueue::new(2, &intro, &mask, Default::default());
-        q.seed(tag(0).into());
-        assert!(q.push(upd(1, &["value"])), "fills the FIFO to limit=2");
-        assert_eq!(tags(&q), vec![tag(0), tag(1)], "FIFO is full");
-        assert!(
-            q.push(crate::server_native::MonitorUpdate::type_change()),
-            "a terminal always queues, even on a full FIFO"
-        );
-        assert_eq!(
-            q.pending.len(),
-            3,
-            "the terminal grows the queue past limit=2 (pvxs push_back)"
-        );
-        assert_eq!(
-            tags(&q),
-            vec![tag(0), tag(1), PvField::Null],
-            "both real updates survive and the terminal trails them — it must \
-             not squash the newest one out of the tail"
-        );
-        assert!(
-            q.pending[2].update.type_changed,
-            "the terminal is the last entry, delivered after every real update"
-        );
-
-        // Squash CONTENTS: with limit 2 and the FIFO already full, a
-        // masked-out post must not coalesce the real tail. Pre-fix it took a
-        // slot and overwrote `value=3` with `value=4`.
-        let mut q = MonitorQueue::new(2, &intro, &mask, Default::default());
-        q.seed(tag(0).into());
-        q.push(upd(3, &["value"]));
-        assert!(!q.push(upd(4, &["alarm.severity"])), "masked out → dropped");
-        assert_eq!(
-            tags(&q),
-            vec![tag(0), tag(3)],
-            "a masked-out post must not squash a real update out of the tail"
+            "a descriptor boundary is always taken"
         );
     }
 
@@ -10216,8 +9787,9 @@ mod tests {
             "no leaf below it is selected"
         );
 
-        let mut q = MonitorQueue::new(4, &intro, &bogus, Default::default());
+        let mut q = MonitorQueue::new(&intro, &bogus);
         q.seed(seed.clone().into());
+        q.pop();
         assert!(
             !q.push(post()),
             "a post marking only a structure bit inside pvMask carries no wire \
@@ -10237,8 +9809,9 @@ mod tests {
         // the wire bitset is exactly that leaf.
         let real = crate::pv_request::request_to_mask(&intro, Some(&request("secondsPastEpoch")))
             .expect("a matched leaf selects it");
-        let mut q = MonitorQueue::new(4, &intro, &real, Default::default());
+        let mut q = MonitorQueue::new(&intro, &real);
         q.seed(seed.clone().into());
+        q.pop();
         assert!(
             q.push(post()),
             "a marked subtree with a selected leaf posts"
@@ -10266,8 +9839,9 @@ mod tests {
             type_changed: false,
             overrun: Vec::new(),
         };
-        let mut q = MonitorQueue::new(4, &intro, &bogus, Default::default());
+        let mut q = MonitorQueue::new(&intro, &bogus);
         q.seed(seed.clone().into());
+        q.pop();
         assert!(
             !q.push(unmarked()),
             "an unmarked post under a leafless mask frames no leaf — dropped"
@@ -10279,8 +9853,9 @@ mod tests {
 
         // A mask that selects a leaf admits the same unmarked post, and the
         // frame carries that leaf — gate and wire stay one computation.
-        let mut q = MonitorQueue::new(4, &intro, &real, Default::default());
+        let mut q = MonitorQueue::new(&intro, &real);
         q.seed(seed.into());
+        q.pop();
         assert!(
             q.push(unmarked()),
             "an unmarked post under a leafful mask is real"
@@ -10356,12 +9931,19 @@ mod tests {
         let value: Arc<[String]> = vec!["value".to_string()].into();
         let alarm: Arc<[String]> = vec!["alarm".to_string()].into();
         let all = BitSet::all_set(intro.total_bits());
-        let mut q = MonitorQueue::new(8, &intro, &all, Default::default());
-        assert!(q.push(upd(Arc::clone(&value).into())));
-        assert!(q.push(upd(Arc::clone(&alarm).into())));
-        assert!(q.push(upd(Arc::clone(&value).into())));
-        assert!(q.push(upd(vec!["value".to_string()].into())));
-        let bits: Vec<_> = q.pending.iter().map(|u| Arc::clone(&u.changed)).collect();
+        let mut q = MonitorQueue::new(&intro, &all);
+        let bits: Vec<_> = [
+            upd(Arc::clone(&value).into()),
+            upd(Arc::clone(&alarm).into()),
+            upd(Arc::clone(&value).into()),
+            upd(vec!["value".to_string()].into()),
+        ]
+        .into_iter()
+        .map(|u| {
+            assert!(q.push(u));
+            q.pop().expect("taken").changed
+        })
+        .collect();
         let want = |paths: &[String]| {
             crate::pvdata::encode::marked_wire_changed_bitset(&intro, paths, &all)
         };
@@ -10370,322 +9952,6 @@ mod tests {
         assert_eq!(*bits[1], want(&alarm));
         assert_eq!(*bits[3], want(&value));
         assert!(!Arc::ptr_eq(&bits[0], &bits[3]), "an owned set is its own");
-    }
-
-    /// [`coalesce_queued_update`] must leave `changed` equal to what the
-    /// enqueue gate computes for the coalesced marked set, on every arm the
-    /// union can take: two declared sets, a declared set against a wholly
-    /// changed side (either order), a mask that excludes part of a marked
-    /// subtree, and a terminal in the tail.
-    #[test]
-    fn coalesce_queued_update_keeps_changed_equal_to_the_gate() {
-        // { value, alarm { severity, status } } — bits: 0 root, 1 value,
-        // 2 alarm, 3 severity, 4 status.
-        let intro = FieldDesc::Structure {
-            struct_id: "epics:nt/NTScalar:1.0".into(),
-            fields: vec![
-                ("value".into(), FieldDesc::Scalar(ScalarType::Int)),
-                (
-                    "alarm".into(),
-                    FieldDesc::Structure {
-                        struct_id: "alarm_t".into(),
-                        fields: vec![
-                            ("severity".into(), FieldDesc::Scalar(ScalarType::Int)),
-                            ("status".into(), FieldDesc::Scalar(ScalarType::Int)),
-                        ]
-                        .into(),
-                    },
-                ),
-            ]
-            .into(),
-        };
-        let upd = |tag: i32, marked: Option<&[&str]>| crate::server_native::MonitorUpdate {
-            value: PvField::Scalar(ScalarValue::Int(tag)).into(),
-            marked: marked.map(|m| m.iter().map(|s| s.to_string()).collect()),
-            type_changed: false,
-            overrun: Vec::new(),
-        };
-        let tail_bits = |q: &MonitorQueue| {
-            q.pending
-                .back()
-                .expect("a tail")
-                .changed
-                .iter()
-                .collect::<Vec<usize>>()
-        };
-        let gate_bits = |q: &MonitorQueue| {
-            let tail = &q.pending.back().expect("a tail").update;
-            read_changed_bitset(&intro, q.mask, tail.marked.as_deref())
-                .iter()
-                .collect::<Vec<usize>>()
-        };
-
-        // limit 1: every push after the first coalesces into the tail.
-        let all = BitSet::all_set(intro.total_bits());
-        let mut q = MonitorQueue::new(1, &intro, &all, Default::default());
-        assert!(q.push(upd(1, Some(&["value"]))));
-        assert!(q.push(upd(2, Some(&["alarm.status"]))));
-        assert_eq!(tail_bits(&q), vec![1, 4], "two declared sets union");
-        assert_eq!(tail_bits(&q), gate_bits(&q));
-        assert!(q.push(upd(3, None)));
-        assert_eq!(
-            tail_bits(&q),
-            vec![1, 3, 4],
-            "a wholly changed side frames every selected leaf"
-        );
-        assert_eq!(tail_bits(&q), gate_bits(&q));
-
-        let mut q = MonitorQueue::new(1, &intro, &all, Default::default());
-        assert!(q.push(upd(1, None)));
-        assert!(q.push(upd(2, Some(&["alarm.severity"]))));
-        assert_eq!(tail_bits(&q), vec![1, 3, 4], "same with the sides swapped");
-        assert_eq!(tail_bits(&q), gate_bits(&q));
-
-        // field(value, alarm.severity): the marked `alarm` subtree loses
-        // `status` to the mask, in the union as at the gate.
-        let mut mask = BitSet::new();
-        mask.set(1);
-        mask.set(3);
-        let mut q = MonitorQueue::new(1, &intro, &mask, Default::default());
-        assert!(q.push(upd(1, Some(&["value"]))));
-        assert!(q.push(upd(2, Some(&["alarm"]))));
-        assert_eq!(tail_bits(&q), vec![1, 3]);
-        assert_eq!(tail_bits(&q), gate_bits(&q));
-
-        // A terminal is appended past the limit and then wins the next
-        // squash; the coalesced entry carries no bits.
-        assert!(q.push(crate::server_native::MonitorUpdate::type_change()));
-        assert_eq!(q.pending.len(), 2);
-        assert!(q.push(upd(4, Some(&["value"]))));
-        assert_eq!(q.pending.len(), 2, "squashed into the terminal tail");
-        let tail = q.pending.back().expect("a tail");
-        assert!(tail.update.type_changed, "the boundary survives the squash");
-        assert!(tail.changed.is_empty());
-    }
-
-    /// Boundary test for the bounded server-side monitor FIFO
-    /// ([`push_squash_monitor`], pvxs servermon.cpp:271-287). The producer
-    /// appends each post as a DISTINCT entry while the FIFO holds fewer than
-    /// `limit`; once full, the newest post coalesces into the tail (unioning
-    /// marked-leaf sets via [`coalesce_monitor_update`]). This single
-    /// rule governs both the Idle-accrual windows (INIT->START, STOP->START)
-    /// and the Executing burst, so a `record[queueSize=N]` monitor never holds
-    /// more than `N` unsent posts. Tested by invariant boundary — below limit,
-    /// at limit, the `limit == 1` collapse, and a sticky descriptor boundary —
-    /// not by a narrative burst.
-    #[test]
-    fn push_squash_monitor_bounds_fifo_to_queue_size() {
-        use std::collections::VecDeque;
-        let val = |tag: i32| PvField::Scalar(ScalarValue::Int(tag));
-        let upd = |tag: i32| crate::server_native::MonitorUpdate {
-            value: val(tag).into(),
-            marked: None,
-            type_changed: false,
-            overrun: Vec::new(),
-        };
-        let values = |pending: &VecDeque<crate::server_native::MonitorUpdate>| {
-            pending.iter().map(|u| u.value.clone()).collect::<Vec<_>>()
-        };
-
-        use crate::server_native::peers::MonitorStat;
-        let counts = |stat: &MonitorStat| {
-            let r = stat.report(0, false);
-            (r.max_queue, r.n_squash)
-        };
-
-        // Below the limit: three posts into limit 4 stay distinct, in order.
-        let mut pending: VecDeque<crate::server_native::MonitorUpdate> = VecDeque::new();
-        let stat = MonitorStat::default();
-        for tag in [1, 2, 3] {
-            push_squash_monitor(&mut pending, upd(tag), 4, &stat, coalesce_monitor_update);
-        }
-        assert_eq!(
-            counts(&stat),
-            (3, 0),
-            "three posts below limit 4 queue three deep and squash none"
-        );
-        assert_eq!(
-            values(&pending),
-            vec![val(1), val(2), val(3)],
-            "posts stay distinct and ordered below the limit"
-        );
-
-        // At the limit: three posts into limit 2 leave [1, 3] — the newest
-        // coalesced into the tail, never queue_limit + 1 distinct posts.
-        let mut pending: VecDeque<crate::server_native::MonitorUpdate> = VecDeque::new();
-        let stat = MonitorStat::default();
-        for tag in [1, 2, 3] {
-            push_squash_monitor(&mut pending, upd(tag), 2, &stat, coalesce_monitor_update);
-        }
-        assert_eq!(
-            counts(&stat),
-            (2, 1),
-            "the 3rd post into limit 2 squashes the tail"
-        );
-        assert_eq!(
-            values(&pending),
-            vec![val(1), val(3)],
-            "queueSize=2 holds the head plus one tail, squashing the newest into it"
-        );
-
-        // limit == 1: every later post collapses into the single entry
-        // (latest value wins).
-        let mut pending: VecDeque<crate::server_native::MonitorUpdate> = VecDeque::new();
-        for tag in [1, 2, 3] {
-            push_squash_monitor(&mut pending, upd(tag), 1, &stat, coalesce_monitor_update);
-        }
-        assert_eq!(
-            values(&pending),
-            vec![val(3)],
-            "limit 1 collapses the burst to the single newest value"
-        );
-
-        // R13-34: a descriptor-change boundary (pvxs's terminal, `!val`)
-        // never squashes. pvxs's append gate is
-        // `(mon->queue.size() < mon->limit) || force || !val`
-        // (servermon.cpp:270-283), so the terminal is push_back'd PAST the
-        // limit. Pushed into a FULL limit-1 FIFO it must NOT pop the real
-        // update and coalesce over it — the real value survives and the
-        // terminal trails it, exactly as pvxs delivers every queued update
-        // and then the FINISH.
-        let mut pending: VecDeque<crate::server_native::MonitorUpdate> = VecDeque::new();
-        let stat = MonitorStat::default();
-        push_squash_monitor(&mut pending, upd(2), 1, &stat, coalesce_monitor_update);
-        push_squash_monitor(
-            &mut pending,
-            crate::server_native::MonitorUpdate::type_change(),
-            1,
-            &stat,
-            coalesce_monitor_update,
-        );
-        assert_eq!(
-            counts(&stat),
-            (2, 0),
-            "a terminal never reaches the squash branch"
-        );
-        assert_eq!(
-            pending.len(),
-            2,
-            "the terminal grows the queue past limit=1 (pvxs push_back)"
-        );
-        assert_eq!(
-            pending[0].value,
-            val(2),
-            "the newest real update survives the terminal"
-        );
-        assert!(pending[1].type_changed, "the terminal trails it");
-
-        // Same rule on the RAW-forward FIFO: `RawMonitorEvent` carries the
-        // same `type_changed` boundary, so a terminal on a full raw queue
-        // must not replace the newest raw frame. A last-wins closure stands
-        // in for the coalesce here — this case never reaches it.
-        let raw = |body: &[u8], terminal: bool| crate::server_native::RawMonitorEvent {
-            body_bytes: bytes::Bytes::copy_from_slice(body),
-            byte_order: ByteOrder::Little,
-            type_changed: terminal,
-        };
-        let mut raw_pending: VecDeque<crate::server_native::RawMonitorEvent> = VecDeque::new();
-        push_squash_monitor(&mut raw_pending, raw(b"a", false), 1, &stat, |_old, new| {
-            new
-        });
-        push_squash_monitor(&mut raw_pending, raw(b"", true), 1, &stat, |_old, new| new);
-        assert_eq!(
-            raw_pending.len(),
-            2,
-            "the raw terminal is push_back'd past limit=1 too"
-        );
-        assert_eq!(
-            raw_pending[0].body_bytes.as_ref(),
-            b"a",
-            "the newest raw frame is not destroyed by the terminal"
-        );
-        assert!(raw_pending[1].type_changed, "the raw terminal trails it");
-    }
-
-    /// PVA-3's live residual: the RAW-forward FIFO squashed with
-    /// `|_old, new| new`, which is not pvxs `queue.back().assign(val)`.
-    /// It discarded every leaf the older frame changed and the newer one
-    /// did not — a delta the upstream will never repeat — and it let a
-    /// later post overwrite a `type_changed` boundary sitting in the tail.
-    #[test]
-    fn coalesce_raw_monitor_event_merges_leaves_and_keeps_the_boundary() {
-        use crate::pvdata::encode::{
-            changed_bitset_paths, decode_pv_field_with_bitset, encode_pv_field_with_bitset,
-            marked_changed_bitset,
-        };
-        let order = ByteOrder::Little;
-        let intro = three_field_intro();
-        let ev = |marked: &[&str], v: (i32, i32, i32), terminal: bool| {
-            let paths: Vec<String> = marked.iter().map(|s| (*s).to_string()).collect();
-            let changed = marked_changed_bitset(&intro, &paths);
-            let mut body = Vec::new();
-            changed.write_into(order, &mut body);
-            encode_pv_field_with_bitset(
-                &three_field_value(v.0, v.1, v.2),
-                &intro,
-                &changed,
-                0,
-                order,
-                &mut body,
-            );
-            BitSet::new().write_into(order, &mut body);
-            crate::server_native::RawMonitorEvent {
-                body_bytes: bytes::Bytes::from(body),
-                byte_order: order,
-                type_changed: terminal,
-            }
-        };
-
-        // Merge: `a` is marked only by the older post and must survive.
-        let merged = coalesce_raw_monitor_event(
-            &intro,
-            ev(&["a"], (1, 0, 0), false),
-            ev(&["b"], (0, 2, 0), false),
-        );
-        assert!(!merged.type_changed);
-        let mut cur = std::io::Cursor::new(&merged.body_bytes[..]);
-        let changed = BitSet::decode(&mut cur, order).expect("changed");
-        let v = decode_pv_field_with_bitset(&intro, &changed, 0, &mut cur, order).expect("value");
-        assert_eq!(
-            changed_bitset_paths(&intro, &changed),
-            vec!["a".to_string(), "b".to_string()],
-            "a last-wins squash drops `a` here"
-        );
-        assert_eq!(v, three_field_value(1, 2, 0));
-        // The merged body is held in the queue: it owns its bytes and no more.
-        let len = merged.body_bytes.len();
-        let Ok(held) = merged.body_bytes.try_into_mut() else {
-            panic!("a second view of the merged body is alive");
-        };
-        assert_eq!(held.capacity(), len);
-
-        // Boundary: a descriptor change on EITHER side wins outright, so a
-        // later post cannot overwrite a terminal held in the tail.
-        assert!(
-            coalesce_raw_monitor_event(
-                &intro,
-                ev(&[], (0, 0, 0), true),
-                ev(&["a"], (5, 0, 0), false)
-            )
-            .type_changed,
-            "a post squashed onto a terminal must not erase the boundary"
-        );
-        assert!(
-            coalesce_raw_monitor_event(
-                &intro,
-                ev(&["a"], (5, 0, 0), false),
-                ev(&[], (0, 0, 0), true)
-            )
-            .type_changed
-        );
-
-        // A malformed upstream body cannot be merged: keep the newest
-        // verbatim so the existing malformed-raw policy still applies.
-        let mut bad = ev(&["a"], (1, 0, 0), false);
-        bad.body_bytes = bytes::Bytes::from_static(b"\xff");
-        let newest = ev(&["b"], (0, 2, 0), false);
-        let fallback = coalesce_raw_monitor_event(&intro, bad, newest.clone());
-        assert_eq!(fallback.body_bytes, newest.body_bytes);
     }
 
     /// server pipeline parser accepts the typed-bool /
@@ -13195,10 +12461,10 @@ mod tests {
         );
     }
 
-    /// Backlog > queueSize bounds to queueSize. With queueSize 2,
-    /// five posts in the INIT->START window squash to the seed + the
-    /// latest, so START delivers exactly 2 frames (bounded FIFO, newest
-    /// tail wins).
+    /// Backlog > queueSize bounds to the source's queue of queueSize. With
+    /// queueSize 2, five posts in the INIT->START window leave the first and
+    /// the latest (squashed into the tail) behind the seed, which the server
+    /// holds: START delivers 3 frames.
     #[epics_macros_rs::epics_test]
     async fn pvx61_backlog_bounds_to_queue_size() {
         let order = ByteOrder::Little;
@@ -13227,8 +12493,7 @@ mod tests {
         let _ = rx.recv().await.expect("INIT introspection reply");
         pvx61_until("the monitor subscribes", || pusher.subscriber_count() == 1).await;
 
-        // Five posts while Idle — the FIFO (seed + queueSize-1 tail) must
-        // bound them to 2 total.
+        // Five posts while Idle.
         for i in 1..=5 {
             pusher.try_post(three_field_value(i, 0, 0));
         }
@@ -13247,21 +12512,15 @@ mod tests {
         .await
         .expect("MONITOR START ok");
 
-        let seq = pvx61_take_data_a(&mut rx, &intro, order, 2, || {
+        let seq = pvx61_take_data_a(&mut rx, &intro, order, 3, || {
             pusher.try_post(three_field_value(PVX61_END, 0, 0));
         })
         .await;
         assert_eq!(
-            seq.len(),
-            2,
-            "queueSize=2 must bound the INIT->START backlog to exactly 2 \
-             frames; got {seq:?}"
-        );
-        assert_eq!(seq[0], 0, "first frame is the connect-time seed");
-        assert_eq!(
-            *seq.last().unwrap(),
-            5,
-            "the squashed tail must carry the latest post"
+            seq,
+            vec![0, 1, 5],
+            "the seed, then the source's queue of 2 with the latest squashed \
+             into its tail"
         );
     }
 
@@ -13747,7 +13006,20 @@ mod tests {
         DynSource,
         mpsc::Sender<crate::server_native::RawMonitorEvent>,
     ) {
-        let (raw_tx, raw_rx) = mpsc::channel::<crate::server_native::RawMonitorEvent>(64);
+        pvx61_raw_channels_holding(sid, intro, 64)
+    }
+
+    /// [`pvx61_raw_channels`] over a source channel of `cap` events.
+    fn pvx61_raw_channels_holding(
+        sid: u32,
+        intro: &FieldDesc,
+        cap: usize,
+    ) -> (
+        ChannelTable,
+        DynSource,
+        mpsc::Sender<crate::server_native::RawMonitorEvent>,
+    ) {
+        let (raw_tx, raw_rx) = mpsc::channel::<crate::server_native::RawMonitorEvent>(cap);
         let source: DynSource = Arc::new(RawSeedSource {
             intro: intro.clone(),
             seed: three_field_value(0, 0, 0),
@@ -13839,16 +13111,15 @@ mod tests {
         );
     }
 
-    /// Raw fast path: backlog > queueSize bounds to queueSize (the
-    /// raw counterpart of T2). Five events with queueSize 2 flush to
-    /// exactly 2 frames (seed + latest), the same total the decoded path
-    /// yields — the cooked seed counts against queueSize on both paths.
+    /// Raw fast path: an Idle monitor takes nothing from its source, so the
+    /// INIT->START backlog is the source's to bound. A source channel of two
+    /// is full after two events, and START delivers the seed and then both.
     #[epics_macros_rs::epics_test]
-    async fn pvx61_raw_path_bounds_to_queue_size() {
+    async fn pvx61_raw_idle_monitor_leaves_its_backlog_in_the_source() {
         let order = ByteOrder::Little;
         let (sid, ioid) = (9u32, 708u32);
         let intro = three_field_intro();
-        let (mut channels, _source, raw_tx) = pvx61_raw_channels(sid, &intro);
+        let (mut channels, _source, raw_tx) = pvx61_raw_channels_holding(sid, &intro, 2);
         let (tx, mut rx) = test_srv_tx(64);
         let config = PvaServerConfig::default();
         let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
@@ -13870,12 +13141,17 @@ mod tests {
         .expect("MONITOR INIT ok");
         let _ = rx.recv().await.expect("INIT introspection reply");
 
-        for i in 1..=5 {
+        for i in 1..=2 {
             raw_tx
-                .send(pvx61_raw_event(i, order))
-                .await
+                .try_send(pvx61_raw_event(i, order))
                 .expect("raw event queued");
         }
+        // absence-window: an Idle monitor emits nothing, so no frame can follow the take it must not make
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
+        assert!(
+            raw_tx.try_send(pvx61_raw_event(3, order)).is_err(),
+            "an Idle monitor must leave its backlog in the source"
+        );
 
         pvx61_drive(
             &pvx61_ctrl_frame(sid, ioid, 0x44, order),
@@ -13891,37 +13167,25 @@ mod tests {
         .await
         .expect("MONITOR START ok");
 
-        let seq = pvx61_take_data_a(&mut rx, &intro, order, 2, || {
+        let seq = pvx61_take_data_a(&mut rx, &intro, order, 3, || {
             raw_tx
                 .try_send(pvx61_raw_event(PVX61_END, order))
                 .expect("end marker queued");
         })
         .await;
-        assert_eq!(
-            seq.len(),
-            2,
-            "queueSize=2 must bound the raw INIT->START backlog to exactly 2 \
-             frames (seed counts against the bound); got {seq:?}"
-        );
-        assert_eq!(seq[0], 0, "first frame is the cooked seed");
-        assert_eq!(
-            *seq.last().unwrap(),
-            5,
-            "the squashed raw tail must carry the latest event"
-        );
+        assert_eq!(seq, vec![0, 1, 2], "the seed, then the source's backlog");
     }
 
-    /// Raw fast path, Executing: a burst that arrives while a send is
-    /// blocked is squashed to queueSize before the next emit (pvxs `doPost`
-    /// coalescing at `limit`), not forwarded event by event. The loop's
-    /// `try_recv` drain is the only place that happens once the send
-    /// returns.
+    /// Raw fast path, Executing: while a send is blocked the monitor takes
+    /// nothing more from its source, so a burst behind it fills the source's
+    /// queue (where a squashing source would squash it) and then follows in
+    /// order.
     #[epics_macros_rs::epics_test]
-    async fn pvx61_raw_burst_behind_blocked_send_squashes_to_queue_size() {
+    async fn pvx61_raw_burst_behind_blocked_send_stays_in_the_source() {
         let order = ByteOrder::Little;
         let (sid, ioid) = (9u32, 711u32);
         let intro = three_field_intro();
-        let (mut channels, _source, raw_tx) = pvx61_raw_channels(sid, &intro);
+        let (mut channels, _source, raw_tx) = pvx61_raw_channels_holding(sid, &intro, 2);
         // One slot: the seed fills it, so the send of post 1 blocks.
         let (tx, mut rx) = test_srv_tx(1);
         let config = PvaServerConfig::default();
@@ -13954,15 +13218,22 @@ mod tests {
                     .expect("raw event queued");
             }
         }
-        // The seed and post 1 leave in one pass, so the seed in the slot
-        // means post 1's send is blocked behind it until the test reads.
         pvx61_until("the seed is queued", || rx.len() == 1).await;
-        for i in 2..=6 {
+        pvx61_until("post 1 is taken for the blocked send", || {
+            raw_tx.capacity() == 2
+        })
+        .await;
+        for i in 2..=3 {
             raw_tx
-                .send(pvx61_raw_event(i, order))
-                .await
+                .try_send(pvx61_raw_event(i, order))
                 .expect("raw event queued");
         }
+        // absence-window: a monitor parked in a send emits nothing until it completes, so no frame can follow the take it must not make
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
+        assert!(
+            raw_tx.try_send(pvx61_raw_event(4, order)).is_err(),
+            "a monitor blocked on a send must take nothing more from its source"
+        );
 
         let seq = pvx61_take_data_a(&mut rx, &intro, order, 4, || {
             raw_tx
@@ -13970,17 +13241,11 @@ mod tests {
                 .expect("end marker queued");
         })
         .await;
-        assert_eq!(
-            seq,
-            vec![0, 1, 2, 6],
-            "posts 2..6 queued behind the blocked send squash to queueSize=2"
-        );
+        assert_eq!(seq, vec![0, 1, 2, 3], "the burst follows in order");
     }
 
-    /// A decoded-path source over a plain channel: unlike a `SharedPV`
-    /// ring it does not squash, so the subscriber's own queue is the only
-    /// bound (the PVA gateway fanout and the service framework serve this
-    /// shape).
+    /// A decoded-path source over whatever stream a test hands it: a
+    /// plain channel, which does not squash, or a ring, which does.
     #[cfg(test)]
     struct ChanSeedSource {
         intro: FieldDesc,
@@ -14013,20 +13278,19 @@ mod tests {
         }
     }
 
-    /// The decoded counterpart of
-    /// `pvx61_raw_burst_behind_blocked_send_squashes_to_queue_size`: the
-    /// `try_recv` drain at the top of the decoded loop squashes a burst
-    /// from a non-squashing source to queueSize.
+    /// A burst that arrives while a send is blocked squashes in the source's
+    /// queue of queueSize (pvxs `doPost` coalescing at `limit`): the monitor
+    /// takes nothing more while it cannot send.
     #[epics_macros_rs::epics_test]
     async fn pvx61_decoded_burst_behind_blocked_send_squashes_to_queue_size() {
         let order = ByteOrder::Little;
         let (sid, ioid) = (9u32, 712u32);
         let intro = three_field_intro();
-        let (post, updates) = mpsc::channel::<PvField>(64);
+        let (post, updates) = crate::server_native::MonitorRing::<PvField>::bounded(2);
         let source: DynSource = Arc::new(ChanSeedSource {
             intro: intro.clone(),
             seed: three_field_value(0, 0, 0),
-            rx: std::sync::Mutex::new(Some(updates.into())),
+            rx: std::sync::Mutex::new(Some(MonitorStream::Ring(updates))),
         });
         let mut channels = ChannelTable::new();
         channels.insert(
@@ -14062,9 +13326,7 @@ mod tests {
         .await
         .expect("MONITOR INIT ok");
         let _ = rx.recv().await.expect("INIT introspection reply");
-        post.send(three_field_value(1, 0, 0))
-            .await
-            .expect("update queued");
+        assert!(post.post(three_field_value(1, 0, 0), false));
         pvx61_drive(
             &pvx61_ctrl_frame(sid, ioid, 0x44, order),
             &tx,
@@ -14079,15 +13341,16 @@ mod tests {
         .await
         .expect("MONITOR START ok");
         pvx61_until("the seed is queued", || rx.len() == 1).await;
+        pvx61_until("post 1 is taken for the blocked send", || {
+            post.queued() == 0
+        })
+        .await;
         for i in 2..=6 {
-            post.send(three_field_value(i, 0, 0))
-                .await
-                .expect("update queued");
+            assert!(post.post(three_field_value(i, 0, 0), false));
         }
 
         let seq = pvx61_take_data_a(&mut rx, &intro, order, 4, || {
-            post.try_send(three_field_value(PVX61_END, 0, 0))
-                .expect("end marker queued");
+            assert!(post.post(three_field_value(PVX61_END, 0, 0), false));
         })
         .await;
         assert_eq!(
@@ -14252,6 +13515,12 @@ mod tests {
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init);
         crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init);
         init.put_u32(1, order);
+        // The seed takes the only credit; the next pass reads an empty window
+        // with update 1 waiting, and the ACK lands right after that read.
+        *ACK_AFTER_WINDOW_READ.lock().unwrap() = Some(("lateack", 1));
+        post.send(three_field_value(1, 0, 0))
+            .await
+            .expect("update queued");
         for frame in [op_frame(&init), op_frame(&[0x44])] {
             pvx61_drive(
                 &frame,
@@ -14274,10 +13543,6 @@ mod tests {
             .expect("reply channel open");
         assert_eq!(pvx61_decode_data_a(&seed, &intro, order), Some(0));
 
-        *ACK_AFTER_WINDOW_READ.lock().unwrap() = Some(("lateack", 1));
-        post.send(three_field_value(1, 0, 0))
-            .await
-            .expect("update queued");
         let buf = epics_base_rs::runtime::task::timeout(PVX61_WAIT, rx.recv())
             .await
             .expect("the ACK in the window wakes the parked monitor")
@@ -14437,7 +13702,7 @@ mod tests {
     /// The raw seed honors the per-event ACL recheck. An ACL reload that
     /// revokes READ during the idle window must suppress the raw seed
     /// (MONITOR FINISH, no seed DATA), symmetric with the decoded path where
-    /// the seed is pending[0] and is rechecked on pop. Pre-fix the raw seed
+    /// the seed is rechecked when sent. Pre-fix the raw seed
     /// was emitted via `seed_cooked.take()` without the recheck, so a client
     /// that lost read access still received it.
     #[epics_macros_rs::epics_test]
@@ -16592,7 +15857,7 @@ mod tests {
     /// overrun bitset, matching pvxs `servermon.cpp:174-176`, which
     /// hardcodes `to_wire(R, uint8_t(0u))` with `// TODO: placeholder for
     /// overrun mask` for every MONITOR DATA frame. Even on the marked
-    /// (typed gateway / `+trigger`) path — where the server squashed a
+    /// (typed gateway / `+trigger`) path — where a source squashed a
     /// distinct intermediate value — the wire overrun bitset stays empty,
     /// so a pvxs client never sets `servSquash` / bumps `nSrvSquash`
     /// (`clientmon.cpp:554-564`) against this server. The decoded MONITOR
@@ -16939,7 +16204,7 @@ mod tests {
         let mask = BitSet::all_set(intro.total_bits());
         // The seed goes through the FIFO as `marked: None`, which the
         // emitter dispatches to `build_monitor_payload`.
-        let mut q = MonitorQueue::new(4, &intro, &mask, Default::default());
+        let mut q = MonitorQueue::new(&intro, &mask);
         q.seed(seed.clone().into());
         let ev = q.pop().expect("seed queued");
         assert!(
@@ -20982,9 +20247,9 @@ mod tests {
     struct GatedQuietSource {
         intro: FieldDesc,
         gate_log: Arc<parking_lot::Mutex<Vec<bool>>>,
-        /// Keeps the updates channel open; dropping it would end the loop.
-        _keepalive: Arc<mpsc::Sender<crate::server_native::MonitorUpdate>>,
-        keep: Arc<parking_lot::Mutex<Option<mpsc::Receiver<crate::server_native::MonitorUpdate>>>>,
+        /// Keeps the updates stream open; dropping it would end the loop.
+        _keepalive: Arc<dyn Send + Sync>,
+        keep: Arc<parking_lot::Mutex<Option<MonitorStream<crate::server_native::MonitorUpdate>>>>,
     }
     impl crate::server_native::source::ChannelSource for GatedQuietSource {
         fn list_pvs(&self) -> Vec<RecordName> {
@@ -21019,7 +20284,7 @@ mod tests {
             let log = self.gate_log.clone();
             Some(crate::server_native::source::SubscriptionSeed {
                 initial: None,
-                updates: self.keep.lock().take()?.into(),
+                updates: self.keep.lock().take()?,
                 on_start: Some(crate::server_native::source::MonitorGate::new(
                     move |active| {
                         let log = log.clone();
@@ -21052,7 +20317,7 @@ mod tests {
             intro: intro.clone(),
             gate_log: gate_log.clone(),
             _keepalive: Arc::new(keep_tx),
-            keep: Arc::new(parking_lot::Mutex::new(Some(keep_rx))),
+            keep: Arc::new(parking_lot::Mutex::new(Some(keep_rx.into()))),
         });
 
         let (wire_tx, _wire_rx) = test_srv_tx(64);
@@ -21070,7 +20335,6 @@ mod tests {
                     crate::server_native::peers::ChannelStat::new("dut".into()),
                 ),
                 src: src.clone(),
-                queue_depth: 4,
                 mon_ctx: bfr12_anon_ctx(),
                 window: None,
                 window_notify: None,
@@ -21181,7 +20445,6 @@ mod tests {
                     crate::server_native::peers::ChannelStat::new("dut".into()),
                 ),
                 src,
-                queue_depth: 4,
                 mon_ctx: bfr12_anon_ctx(),
                 window: None,
                 window_notify: None,
@@ -21213,7 +20476,7 @@ mod tests {
             intro: three_field_intro(),
             gate_log: Arc::new(parking_lot::Mutex::new(Vec::new())),
             _keepalive: Arc::new(keep_tx),
-            keep: Arc::new(parking_lot::Mutex::new(Some(keep_rx))),
+            keep: Arc::new(parking_lot::Mutex::new(Some(keep_rx.into()))),
         });
         a_closed_exec_watch_ends_the_subscriber(src, false).await;
     }
@@ -21227,7 +20490,7 @@ mod tests {
                 intro: three_field_intro(),
                 gate_log: Arc::new(parking_lot::Mutex::new(Vec::new())),
                 _keepalive: Arc::new(keep_tx),
-                keep: Arc::new(parking_lot::Mutex::new(Some(keep_rx))),
+                keep: Arc::new(parking_lot::Mutex::new(Some(keep_rx.into()))),
             },
             _raw_keepalive: Arc::new(raw_tx),
             raw: Arc::new(parking_lot::Mutex::new(Some(raw_rx))),
@@ -21243,12 +20506,14 @@ mod tests {
     async fn a_monitor_reports_its_queue_depth_and_squashes() {
         use crate::server_native::MonitorReport;
         let intro = three_field_intro();
-        let (keep_tx, keep_rx) = mpsc::channel::<crate::server_native::MonitorUpdate>(16);
+        let (keep_tx, keep_rx) =
+            crate::server_native::MonitorRing::<crate::server_native::MonitorUpdate>::bounded(2);
+        let gate_log = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let src: DynSource = Arc::new(GatedQuietSource {
             intro: intro.clone(),
-            gate_log: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            gate_log: gate_log.clone(),
             _keepalive: Arc::new(keep_tx.clone()),
-            keep: Arc::new(parking_lot::Mutex::new(Some(keep_rx))),
+            keep: Arc::new(parking_lot::Mutex::new(Some(MonitorStream::Ring(keep_rx)))),
         });
         // The three leaves: a structure-only mask passes no post after the
         // first (`testmask`).
@@ -21267,7 +20532,6 @@ mod tests {
                 mask,
                 tx: ChannelTx::new(wire_tx, chan.clone()),
                 src: src.clone(),
-                queue_depth: 2,
                 mon_ctx: bfr12_anon_ctx(),
                 window: None,
                 window_notify: None,
@@ -21280,17 +20544,6 @@ mod tests {
                 out_order: fixed_out_order(ByteOrder::Little),
             },
         );
-        for n in 0..5 {
-            keep_tx
-                .send(three_field_value(n, n, n).into())
-                .await
-                .expect("the subscriber holds the stream");
-        }
-        let want = vec![MonitorReport {
-            ioid: 2,
-            max_queue: 2,
-            n_squash: 3,
-        }];
         async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
             for _ in 0..400 {
                 if f() {
@@ -21300,6 +20553,19 @@ mod tests {
             }
             panic!("{what} never happened");
         }
+        // The op counts its source's queue from before its gate is applied.
+        eventually("the gate's first application", || {
+            !gate_log.lock().is_empty()
+        })
+        .await;
+        for n in 0..5 {
+            assert!(keep_tx.post(three_field_value(n, n, n).into(), false));
+        }
+        let want = vec![MonitorReport {
+            ioid: 2,
+            max_queue: 2,
+            n_squash: 3,
+        }];
         eventually("five posts into a queue of two", || {
             chan.report(false).monitors == want
         })
@@ -21342,7 +20608,7 @@ mod tests {
             intro: intro.clone(),
             gate_log: Arc::new(parking_lot::Mutex::new(Vec::new())),
             _keepalive: Arc::new(keep_tx.clone()),
-            keep: Arc::new(parking_lot::Mutex::new(Some(keep_rx))),
+            keep: Arc::new(parking_lot::Mutex::new(Some(keep_rx.into()))),
         });
         // The three leaves: a structure-only mask passes no post after the
         // first (`testmask`).
@@ -21362,7 +20628,6 @@ mod tests {
                 crate::server_native::peers::ChannelStat::new("dut".into()),
             ),
             src: src.clone(),
-            queue_depth: 4,
             mon_ctx: bfr12_anon_ctx(),
             window: None,
             window_notify: None,
@@ -25012,6 +24277,58 @@ mod hosted_subscriber_tests {
         let mut frame = vec![0u8; super::WRITER_COALESCE_BYTES / 8];
         frame[0] = b'r';
         assert_eq!(longest_rx_run(frame).await, 8);
+    }
+
+    /// The sizes of the frames one writer pass takes from a hosted
+    /// subscriber that has `frames` frames of `len` bytes ready.
+    async fn one_hosted_pass(len: usize, frames: usize) -> Vec<usize> {
+        use super::{Outbound, SrvTx, TxBudget};
+
+        let (tx, mut rx, _budget, mut subscribers) = SrvTx::channel(4, TxBudget::MAX_CHARGE);
+        let (_abort, ()) = tx
+            .send_hosting(Vec::new(), |tx| {
+                let task = async move {
+                    for _ in 0..frames {
+                        if tx.send(vec![0u8; len]).await.is_err() {
+                            return;
+                        }
+                    }
+                    std::future::pending::<()>().await
+                };
+                (task, ())
+            })
+            .await;
+        let Ok(Outbound::Hosting(_, task)) = rx.try_recv() else {
+            panic!("the INIT reply carries its subscriber");
+        };
+        subscribers.adopt(task);
+        std::future::poll_fn(|cx| {
+            let _ = subscribers.poll_drive(cx);
+            std::task::Poll::Ready(())
+        })
+        .await;
+        std::iter::from_fn(|| subscribers.take_frame())
+            .map(|super::Queued(frame, _)| frame.len())
+            .collect()
+    }
+
+    /// A pass of small frames ends at [`WRITER_PASS_FRAMES`]. Revert-verify:
+    /// with [`super::HostQueue::room`] always ready the pass takes all four
+    /// passes' worth.
+    #[epics_macros_rs::epics_test]
+    async fn a_hosted_pass_stops_at_the_frame_limit() {
+        let pass = one_hosted_pass(16, 4 * super::WRITER_PASS_FRAMES).await;
+        assert_eq!(pass.len(), super::WRITER_PASS_FRAMES);
+    }
+
+    /// A pass of large frames ends at [`WRITER_COALESCE_BYTES`], short of
+    /// [`WRITER_PASS_FRAMES`]. Revert-verify: with
+    /// [`super::HostQueue::room`] always ready the pass takes all 32 frames.
+    #[epics_macros_rs::epics_test]
+    async fn a_hosted_pass_stops_at_the_byte_limit() {
+        let len = super::WRITER_COALESCE_BYTES / 8;
+        let pass = one_hosted_pass(len, 32).await;
+        assert_eq!(pass, [len; 8]);
     }
 
     /// The connection loop polls a wake source only after its waker fires,

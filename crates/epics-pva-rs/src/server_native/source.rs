@@ -2048,6 +2048,10 @@ impl crate::server_native::shared_pv::SquashTail for MonitorUpdate {
         self.value = newer.value;
         self.type_changed |= newer.type_changed;
     }
+
+    fn is_terminal(&self) -> bool {
+        self.type_changed
+    }
 }
 
 /// A value the server is about to FRAME with a changed-bitset — a GET
@@ -2249,6 +2253,20 @@ impl PlainMonitor {
             PlainMonitorKind::Upstream(up) => up.try_recv(),
         }
     }
+
+    fn report_into(&self, stat: &Arc<super::peers::MonitorStat>) {
+        if let PlainMonitorKind::Ring(ring) = &self.0 {
+            ring.report_into(stat);
+        }
+    }
+
+    fn producer_done(&self) -> bool {
+        match &self.0 {
+            PlainMonitorKind::Channel(rx) => rx.is_closed(),
+            PlainMonitorKind::Ring(ring) => ring.producer_done(),
+            PlainMonitorKind::Upstream(_) => false,
+        }
+    }
 }
 
 impl<T> MonitorStream<T> {
@@ -2276,6 +2294,28 @@ impl<T> MonitorStream<T> {
             Self::Ring(ring) => ring.try_recv(),
             Self::Upstream(up) => up.try_recv(),
             Self::Mapped { inner, map } => inner.try_recv().map(*map),
+        }
+    }
+
+    /// Count this stream's queue depth and squashes into the op's `stat`: a
+    /// [`MonitorStream::Ring`]'s, the queue a source keeps per op. Another
+    /// stream's queue is not the op's and reports nothing.
+    pub(crate) fn report_into(&self, stat: &Arc<super::peers::MonitorStat>) {
+        match self {
+            Self::Ring(ring) => ring.report_into(stat),
+            Self::Mapped { inner, .. } => inner.report_into(stat),
+            Self::Channel(_) | Self::Upstream(_) => {}
+        }
+    }
+
+    /// Whether the producer has closed, so what is queued is all that will
+    /// come. `false` when the stream cannot tell before it drains.
+    pub(crate) fn producer_done(&self) -> bool {
+        match self {
+            Self::Channel(rx) => rx.is_closed(),
+            Self::Ring(ring) => ring.producer_done(),
+            Self::Mapped { inner, .. } => inner.producer_done(),
+            Self::Upstream(_) => false,
         }
     }
 }

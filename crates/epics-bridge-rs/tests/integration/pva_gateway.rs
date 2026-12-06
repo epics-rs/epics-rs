@@ -1647,21 +1647,19 @@ async fn gw_plain_upstream_loss_fires_the_disconnect_boundary() {
 /// (`channel_cache.rs` `BROADCAST_CAPACITY`) that, read in isolation, drops
 /// the OLDEST frame when a downstream forwarder lags — which a parity review
 /// graded a wrong-data divergence from pvxs's coalesce-to-latest server queue.
-/// But every wire-facing gateway monitor flows through the `epics-pva-rs`
-/// server monitor queue (`tcp.rs` `push_squash_monitor`), which is sized to the
-/// client's `queueSize` and SQUASHES to the tail (newest) on overflow while
-/// eagerly draining the gateway source. End-to-end the client therefore
-/// converges to the latest value, matching pvxs.
+/// But a lagging forwarder never resumes from a dropped frame: it re-frames the
+/// merged snapshot as of the drop (`Delivery::Resync`), and the server takes
+/// from the forwarder's queue only the frame it sends next. End-to-end the
+/// client therefore converges to the latest value, matching pvxs.
 ///
 /// This drives the FULL pipeline into the exact GW-60 condition: a slow,
 /// pipelined downstream consumer against a fast upstream burst. The slow
-/// consumer stops ACKing, the credit window closes, the server's `queueSize`
-/// `pending` fills and squashes, and the gateway source's broadcast ring laps
-/// behind it. The client must still converge to the FINAL posted value, and
-/// coalescing must actually have happened (fewer deliveries than posts). If the
-/// server squash regressed to drop-oldest, or a stale trailing frame leaked as
-/// the final delivery, `seen.last()` would not be the final post and this
-/// fails.
+/// consumer stops ACKing, the credit window closes, the forwarder's queue
+/// fills, and the gateway source's broadcast ring laps behind it. The client
+/// must still converge to the FINAL posted value, and coalescing must actually
+/// have happened (fewer deliveries than posts). If the squash regressed to
+/// drop-oldest, or a stale trailing frame leaked as the final delivery,
+/// `seen.last()` would not be the final post and this fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gw60_slow_pipelined_downstream_converges_to_latest_under_overflow() {
     use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
@@ -1756,11 +1754,11 @@ async fn gw60_slow_pipelined_downstream_converges_to_latest_under_overflow() {
         "slow pipelined downstream must converge to the latest posted value \
          (GW-60): saw {seen_final:?}"
     );
-    // Coalescing actually happened — the server squashed under overflow rather
-    // than delivering every post (seed 0.0 + coalesced updates ⟹ < N + 1).
+    // Coalescing actually happened under overflow rather than every post being
+    // delivered (seed 0.0 + coalesced updates ⟹ < N + 1).
     assert!(
         seen_final.len() < (N as usize),
-        "server must coalesce under overflow, not deliver every post: {} deliveries for {N} posts",
+        "overflow must coalesce, not deliver every post: {} deliveries for {N} posts",
         seen_final.len()
     );
 }

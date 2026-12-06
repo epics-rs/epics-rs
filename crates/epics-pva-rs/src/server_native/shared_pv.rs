@@ -162,6 +162,9 @@ struct MonitorQueueShared<T> {
     /// `g.subscribers.clone()`) keeps this count above 1 while the
     /// canonical outbox lives, so its drop never closes the inbox.
     producer_count: AtomicUsize,
+    /// The MONITOR op this queue serves, which reports its depth and
+    /// squashes (pvxs `maxQueue`/`nSquash`).
+    stat: std::sync::OnceLock<Arc<super::peers::MonitorStat>>,
 }
 
 /// Sender half of a per-subscriber queue. Held by `SharedPV::subscribers`.
@@ -209,6 +212,13 @@ pub type MonitorInbox = MonitorRing<PvField>;
 pub trait SquashTail {
     /// Fold `newer` into `self`, the ring's tail.
     fn squash(&mut self, newer: Self);
+
+    /// pvxs's null `Value`, the end of the stream: appended even to a full
+    /// ring (`servermon.cpp:273`, `|| !val`), so it never replaces the
+    /// newest real update.
+    fn is_terminal(&self) -> bool {
+        false
+    }
 }
 
 impl SquashTail for PvField {
@@ -234,6 +244,17 @@ impl<T> MonitorRing<T> {
         self._producers = Some(Box::new(producers));
         self
     }
+
+    /// Count this queue's depth and squashes into the op's `stat` from now on.
+    pub(crate) fn report_into(&self, stat: &Arc<super::peers::MonitorStat>) {
+        let _ = self.shared.stat.set(Arc::clone(stat));
+    }
+
+    /// Whether the producer has closed, so what is queued is all that will
+    /// come.
+    pub(crate) fn producer_done(&self) -> bool {
+        self.shared.inner.lock().producer_done
+    }
 }
 
 fn make_monitor_queue<T>(limit: usize) -> (MonitorOutbox<T>, MonitorRing<T>) {
@@ -254,6 +275,7 @@ fn make_monitor_queue<T>(limit: usize) -> (MonitorOutbox<T>, MonitorRing<T>) {
         receiver_dropped: AtomicBool::new(false),
         // Exactly one producer endpoint exists at creation.
         producer_count: AtomicUsize::new(1),
+        stat: std::sync::OnceLock::new(),
     });
     (
         MonitorOutbox {
@@ -279,12 +301,19 @@ impl<T: SquashTail> MonitorOutbox<T> {
             // Producer already closed; keep outbox alive so Drop delivers the signal.
             return true;
         }
-        if inner.items.len() < inner.limit {
+        let stat = self.shared.stat.get();
+        if inner.items.len() < inner.limit || value.is_terminal() {
             inner.items.push_back(value);
+            if let Some(stat) = stat {
+                stat.queued(inner.items.len());
+            }
         } else if !maybe {
             // pvxs servermon.cpp:283-286: queue.back().assign(val) — squash tail
             if let Some(tail) = inner.items.back_mut() {
                 tail.squash(value);
+                if let Some(stat) = stat {
+                    stat.squashed();
+                }
             }
         }
         // maybe+full: drop silently — same as pvxs "nope" branch (servermon.cpp:287)
@@ -299,6 +328,11 @@ impl<T> MonitorOutbox<T> {
     /// be delivered any more, so the holder should drop this endpoint.
     pub fn is_closed(&self) -> bool {
         self.shared.receiver_dropped.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.shared.inner.lock().items.len()
     }
 }
 
@@ -3227,6 +3261,33 @@ mod tests {
             paths(&["value", "timeStamp.secondsPastEpoch"])
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    /// A post folded into a full ring's tail over a leaf the tail also
+    /// changed reports that leaf as overrun (pva2pva `moncache.cpp:160-168`),
+    /// and the op the ring reports into counts the squash.
+    #[test]
+    fn a_squash_over_a_changed_leaf_reports_overrun() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_ts_desc(), nt_scalar_ts_value(0, 0, 0))
+            .unwrap();
+        let (_, mut rx) = pv.subscribe_seeded(1).unwrap();
+        let stat = Arc::new(super::super::peers::MonitorStat::default());
+        rx.report_into(&stat);
+        pv.post_delta(&bits(&[1]), &nt_scalar_ts_value(5, 0, 0))
+            .unwrap();
+        pv.post_delta(&bits(&[1, 3]), &nt_scalar_ts_value(6, 9, 0))
+            .unwrap();
+        let u = rx.try_recv().unwrap();
+        assert_eq!(u.overrun, ["value"]);
+        assert_eq!(
+            stat.report(0, false),
+            super::super::peers::MonitorReport {
+                ioid: 0,
+                max_queue: 1,
+                n_squash: 1,
+            }
+        );
     }
 
     /// A mailbox PUT posts the client's value (`sharedpv.cpp:116-140`): what

@@ -282,6 +282,12 @@ pub fn exit_status(failures: &[String]) -> u8 {
     u8::from(!failures.is_empty())
 }
 
+/// The `--phase` values a hint can name. The `oracle` binary's `Phase` takes
+/// them as its value names, so a hint names a phase the command line accepts.
+pub const PHASE_ALL: &str = "all";
+pub const PHASE_PVA_READ: &str = "pva-read";
+pub const PHASE_PVA_MONITOR: &str = "pva-monitor";
+
 /// A stale allowlist row: a justified deviation that stopped happening.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct StaleRow {
@@ -298,8 +304,8 @@ impl StaleRow {
     ///
     /// The three surface vocabularies are disjoint and belong to different
     /// lanes: [`crate::diff::Surface`] is CA, [`crate::pvaread::PvaSurface`] is
-    /// `--phase pvaread`, [`crate::pvamonitor::MonSurface`] is
-    /// `--phase pvamonitor`. `Phase::PvaRead` and `Phase::PvaMonitor` are
+    /// `--phase pva-read`, [`crate::pvamonitor::MonSurface`] is
+    /// `--phase pva-monitor`. `Phase::PvaRead` and `Phase::PvaMonitor` are
     /// deliberately OUTSIDE `Phase::All` (different ground truth, different
     /// instrument, no allowlist), so a row whose every surface is a PVA one is
     /// unreachable from `--phase all` no matter how wide the record-type set
@@ -316,17 +322,17 @@ impl StaleRow {
         for name in &d.surface {
             let name = name.as_str();
             if crate::diff::Surface::ALL.iter().any(|s| s.as_str() == name) {
-                push("--phase all");
+                push(PHASE_ALL);
             } else if crate::pvaread::PvaSurface::ALL
                 .iter()
                 .any(|s| s.as_str() == name)
             {
-                push("--phase pvaread");
+                push(PHASE_PVA_READ);
             } else if crate::pvamonitor::MonSurface::ALL
                 .iter()
                 .any(|s| s.as_str() == name)
             {
-                push("--phase pvamonitor");
+                push(PHASE_PVA_MONITOR);
             }
         }
         Self {
@@ -343,11 +349,11 @@ impl StaleRow {
             [] => "No phase in this harness drives its surfaces — check the row's \
                    `surface` list against the three surface vocabularies"
                 .to_string(),
-            [one] => format!("Drive it with `{one}`"),
+            [one] => format!("Drive it with `--phase {one}`"),
             many => format!(
                 "Drive it with {}",
                 many.iter()
-                    .map(|p| format!("`{p}`"))
+                    .map(|p| format!("`--phase {p}`"))
                     .collect::<Vec<_>>()
                     .join(" and ")
             ),
@@ -1026,7 +1032,7 @@ mod tests {
             stale_allowlist_rows: vec![StaleRow {
                 id: "CBUG-E1".into(),
                 why: "compress FIFO".into(),
-                driven_by: vec!["--phase all"],
+                driven_by: vec![PHASE_ALL],
             }],
             unexercised_allowlist_rows: vec![],
             partially_exercised_allowlist_rows: vec![],
@@ -1282,13 +1288,10 @@ why = "One row, both lanes."
                 .clone()
         };
 
-        assert_eq!(by("CBUG-PVA1").driven_by, ["--phase pvaread"]);
-        assert_eq!(by("CBUG-MON1").driven_by, ["--phase pvamonitor"]);
-        assert_eq!(by("CBUG-CA1").driven_by, ["--phase all"]);
-        assert_eq!(
-            by("CBUG-BOTH1").driven_by,
-            ["--phase all", "--phase pvaread"]
-        );
+        assert_eq!(by("CBUG-PVA1").driven_by, [PHASE_PVA_READ]);
+        assert_eq!(by("CBUG-MON1").driven_by, [PHASE_PVA_MONITOR]);
+        assert_eq!(by("CBUG-CA1").driven_by, [PHASE_ALL]);
+        assert_eq!(by("CBUG-BOTH1").driven_by, [PHASE_ALL, PHASE_PVA_READ]);
 
         let rep = Report {
             denominator: Denominator {
@@ -1320,12 +1323,12 @@ why = "One row, both lanes."
                 .unwrap_or_default()
                 .to_string()
         };
-        assert!(line("CBUG-PVA1").contains("`--phase pvaread`"), "{h}");
+        assert!(line("CBUG-PVA1").contains("`--phase pva-read`"), "{h}");
         assert!(
             !line("CBUG-PVA1").contains("--phase all"),
             "a PVA-only row must never be sent to --phase all: {h}"
         );
-        assert!(line("CBUG-MON1").contains("`--phase pvamonitor`"), "{h}");
+        assert!(line("CBUG-MON1").contains("`--phase pva-monitor`"), "{h}");
         assert!(line("CBUG-CA1").contains("`--phase all`"), "{h}");
     }
 

@@ -57,6 +57,9 @@ const COMPRESS_LZ4HDF5: i32 = 8;
 const COMPRESS_ZSTD: i32 = 9;
 const COMPRESS_BSZSTD: i32 = 10;
 
+/// zstd's `ZSTD_CLEVEL_DEFAULT`.
+const ZSTD_DEFAULT_LEVEL: i32 = 3;
+
 /// SZIP nearest-neighbor coding option mask (`H5_SZIP_NN_OPTION_MASK`,
 /// H5Zpublic.h); C passes this to `H5Pset_szip` (NDFileHDF5.cpp:3372).
 const SZIP_NN_OPTION_MASK: u32 = 32;
@@ -970,7 +973,7 @@ impl Default for Hdf5Settings {
             blosc_shuffle_type: 1,
             blosc_compressor: 0,
             blosc_compress_level: 5,
-            zstd_level: 3,
+            zstd_level: ZSTD_DEFAULT_LEVEL,
             chunk: ChunkConfig::default(),
             n_extra_dims: 0,
             extra_dims: Default::default(),
@@ -1053,8 +1056,10 @@ impl Hdf5Settings {
                 }
                 Some(filter(FILTER_BLOSC, 0, cds))
             }
-            COMPRESS_ZSTD => self.zstd_level_u32().map(FilterPipeline::zstd),
-            COMPRESS_BSZSTD => self.zstd_level_u32().and_then(FilterPipeline::bshuf_zstd),
+            COMPRESS_ZSTD => self.zstd_filter_level(frame).map(FilterPipeline::zstd),
+            COMPRESS_BSZSTD => self
+                .zstd_filter_level(frame)
+                .and_then(FilterPipeline::bshuf_zstd),
             // The nbit filter travels with its narrowed datatype
             // (NDFileHDF5.cpp:3362-3364), so `nbit_packing` builds both.
             COMPRESS_NBIT => None,
@@ -1074,10 +1079,23 @@ impl Hdf5Settings {
         }
     }
 
-    /// The zstd level both zstd choices take, `None` outside 0-22 as for a
-    /// zlib level `H5Pset_deflate` refuses: no filter, the codec kept.
-    fn zstd_level_u32(&self) -> Option<u32> {
-        u32::try_from(self.zstd_level).ok().filter(|&l| l <= 22)
+    /// The zstd level the dataset `frame` opens takes: a zstd frame's own,
+    /// which `codec_override` does not store as ZstdLevel, else ZstdLevel.
+    fn zstd_level(&self, frame: &NDArray) -> i32 {
+        match &frame.codec {
+            Some(c) if matches!(c.name, CodecName::Zstd | CodecName::BSZstd) => c.level,
+            _ => self.zstd_level,
+        }
+    }
+
+    /// The level the zstd filter records: the default for an unset one, as a
+    /// handed-on frame's is (`Codec::copied`); `None` past 22, as for a zlib
+    /// level `H5Pset_deflate` refuses: no filter, the codec kept.
+    fn zstd_filter_level(&self, frame: &NDArray) -> Option<u32> {
+        match self.zstd_level(frame) {
+            Codec::UNSET => Some(ZSTD_DEFAULT_LEVEL as u32),
+            level => u32::try_from(level).ok().filter(|&l| l <= 22),
+        }
     }
 
     /// C's JPEG `cds[1..4]`, `[ncols, nrows, rgb]`, for the frame
@@ -1159,7 +1177,8 @@ impl Hdf5Settings {
 
     /// The params C `configureCompression` sets from a pre-compressed frame
     /// whose codec it names (NDFileHDF5.cpp:3316-3337), before it reads them
-    /// back to build the dataset.
+    /// back to build the dataset. zstd is not in C: its frame sets the scheme
+    /// only, and its level stays the frame's (`zstd_level`).
     fn codec_override(codec: Option<&Codec>) -> Vec<(CompressionParam, i32)> {
         use CompressionParam::*;
         let Some(c) = codec else {
@@ -1177,8 +1196,8 @@ impl Hdf5Settings {
             CodecName::LZ4 => vec![(Type, COMPRESS_LZ4)],
             CodecName::LZ4HDF5 => vec![(Type, COMPRESS_LZ4HDF5)],
             CodecName::JPEG => vec![(Type, COMPRESS_JPEG)],
-            CodecName::Zstd => vec![(Type, COMPRESS_ZSTD), (ZstdLevel, c.level)],
-            CodecName::BSZstd => vec![(Type, COMPRESS_BSZSTD), (ZstdLevel, c.level)],
+            CodecName::Zstd => vec![(Type, COMPRESS_ZSTD)],
+            CodecName::BSZstd => vec![(Type, COMPRESS_BSZSTD)],
             CodecName::None | CodecName::Other(_) => Vec::new(),
         }
     }
@@ -1221,7 +1240,6 @@ impl Hdf5Settings {
                 CompressionParam::BloscLevel => self.blosc_compress_level = v,
                 CompressionParam::BloscShuffle => self.blosc_shuffle_type = v,
                 CompressionParam::BloscCompressor => self.blosc_compressor = v,
-                CompressionParam::ZstdLevel => self.zstd_level = v,
                 CompressionParam::NbitOffset => self.nbit_offset = v as u32,
                 CompressionParam::NbitPrecision => self.nbit_precision = v as u32,
             }
@@ -1245,8 +1263,8 @@ impl Hdf5Settings {
             COMPRESS_BSHUF => (CodecName::BSLZ4, unset, unset, unset),
             COMPRESS_LZ4 => (CodecName::LZ4, unset, unset, unset),
             COMPRESS_LZ4HDF5 => (CodecName::LZ4HDF5, unset, unset, unset),
-            COMPRESS_ZSTD => (CodecName::Zstd, self.zstd_level, unset, unset),
-            COMPRESS_BSZSTD => (CodecName::BSZstd, self.zstd_level, unset, unset),
+            COMPRESS_ZSTD => (CodecName::Zstd, self.zstd_level(frame), unset, unset),
+            COMPRESS_BSZSTD => (CodecName::BSZstd, self.zstd_level(frame), unset, unset),
             COMPRESS_JPEG => {
                 Self::jpeg_geometry(frame)?;
                 (CodecName::JPEG, unset, unset, unset)
@@ -4031,7 +4049,6 @@ enum CompressionParam {
     BloscLevel,
     BloscShuffle,
     BloscCompressor,
-    ZstdLevel,
     NbitOffset,
     NbitPrecision,
 }
@@ -5316,7 +5333,6 @@ impl Hdf5FileProcessor {
                             CompressionParam::BloscLevel => p.blosc_compress_level,
                             CompressionParam::BloscShuffle => p.blosc_shuffle_type,
                             CompressionParam::BloscCompressor => p.blosc_compressor,
-                            CompressionParam::ZstdLevel => p.zstd_level,
                             CompressionParam::NbitOffset => p.nbit_offset,
                             CompressionParam::NbitPrecision => p.nbit_precision,
                         };
@@ -14595,8 +14611,8 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
     }
 
     /// A frame the codec compressed as zstd or bitshuffle+zstd sets the
-    /// scheme and level, and its chunk is stored as the filter stores the
-    /// frame.
+    /// scheme, its level is the dataset's but not ZstdLevel, and its chunk is
+    /// stored as the filter stores the frame.
     #[test]
     fn a_zstd_codec_frame_is_stored_as_the_filter_stores_it() {
         const DATA: &str = "entry/instrument/detector/data";
@@ -14641,7 +14657,7 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
                 writer
                     .settings()
                     .get(|s| (s.compression_type, s.zstd_level)),
-                (scheme, 7),
+                (scheme, ZSTD_DEFAULT_LEVEL),
                 "{name}"
             );
 
@@ -14652,6 +14668,109 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
             assert_eq!(ds.read_raw::<u16>().unwrap(), u16_pixels(&orig), "{name}");
             if let Some(read) = h5py_read(&path, DATA) {
                 assert_eq!(read, le, "{name}");
+            }
+            std::fs::remove_file(&filtered).ok();
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
+    /// CODEC1 -> PVA1 -> HDF5: PVA1 hands its input on as a pool copy, whose
+    /// codec level is unset, so the zstd filter takes the default level and
+    /// the frame's chunk is stored as it is; the plugin's ZstdLevel stays its
+    /// own.
+    #[cfg(feature = "pva")]
+    #[test]
+    fn a_zstd_frame_handed_on_by_pva_is_stored_at_the_default_level() {
+        use ad_core_rs::plugin::channel::NDArrayOutput;
+        use ad_core_rs::plugin::runtime::{
+            DEFAULT_PLUGIN_THREADS, create_plugin_runtime_with_output,
+        };
+        const DATA: &str = "entry/instrument/detector/data";
+        let orig = Arc::new(ramp_u16(128, 128));
+        let le: Vec<u8> = u16_pixels(&orig)
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        for (scheme, compressor) in [(COMPRESS_ZSTD, 7), (COMPRESS_BSZSTD, 8)] {
+            let (pva, mut rx, _pva) = crate::test_util::running(
+                &format!("HDF5_PVA_ZSTD{compressor}"),
+                crate::pva::PvaProcessor::new(format!("TEST:Hdf5PvaZstd{compressor}:Image")),
+            );
+            // The HDF5 plugin takes compressed frames.
+            rx.admission().set_compression_aware(true);
+            let mut to_pva = NDArrayOutput::new();
+            to_pva.add(pva.array_sender().clone());
+            let (codec, _codec) = create_plugin_runtime_with_output(
+                &asyn_rs::asyn_record::claim_port(&format!("HDF5_CODEC_ZSTD{compressor}")).unwrap(),
+                crate::codec::CodecProcessor::new(crate::codec::CodecMode::Compress {
+                    codec: CodecName::None,
+                    quality: 85,
+                }),
+                10_000_000,
+                10,
+                0,
+                to_pva,
+                "",
+                Arc::new(ad_core_rs::plugin::wiring::WiringRegistry::new()),
+                DEFAULT_PLUGIN_THREADS,
+            );
+            let port = codec.port_runtime().port_handle();
+            let reason = |name| {
+                port.drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new(name, 0))
+                    .unwrap()
+                    .reason
+            };
+            port.write_int32_blocking(codec.plugin_params.enable_callbacks, 0, 1)
+                .unwrap();
+            port.write_int32_blocking(reason("COMPRESSOR"), 0, compressor)
+                .unwrap();
+            port.write_int32_blocking(reason("ZSTD_CLEVEL"), 0, 7)
+                .unwrap();
+            assert!(codec.wait_params_applied(fact_budget::FACT_BUDGET));
+            crate::test_util::publish(&codec, &orig);
+            let frame = rx.blocking_recv().unwrap();
+            assert_eq!(frame.codec.as_ref().unwrap().level, Codec::UNSET);
+
+            let filtered = temp_path("hdf5_pva_zstd_filtered");
+            let mut w = Hdf5Writer::new();
+            w.set_compression_type(scheme);
+            w.open_file(&filtered, NDFileOpenMode::WRITE, &orig)
+                .unwrap();
+            w.write_file(&orig).unwrap();
+            w.close_file().unwrap();
+            let want = H5File::open(&filtered).unwrap().dataset(DATA).unwrap();
+
+            let path = temp_path("hdf5_pva_zstd");
+            let mut writer = Hdf5Writer::new();
+            writer.set_zstd_level(5);
+            writer
+                .open_file(&path, NDFileOpenMode::WRITE, &frame)
+                .unwrap();
+            writer.write_file(&frame).unwrap();
+            writer.close_file().unwrap();
+            assert_eq!(
+                writer
+                    .settings()
+                    .get(|s| (s.compression_type, s.zstd_level)),
+                (scheme, 5),
+                "{scheme}"
+            );
+            let compression: Vec<OpenPost> = (writer.open_posts.lock().posts.iter())
+                .filter(|p| matches!(p, OpenPost::Compression(..)))
+                .copied()
+                .collect();
+            assert_eq!(
+                compression,
+                [OpenPost::Compression(CompressionParam::Type, scheme)],
+                "{scheme}"
+            );
+
+            let h5 = H5File::open(&path).unwrap();
+            let ds = h5.dataset(DATA).unwrap();
+            assert_eq!(ds.filters().unwrap(), want.filters().unwrap(), "{scheme}");
+            assert_eq!(ds.read_raw::<u16>().unwrap(), u16_pixels(&orig), "{scheme}");
+            if let Some(read) = h5py_read(&path, DATA) {
+                assert_eq!(read, le, "{scheme}");
             }
             std::fs::remove_file(&filtered).ok();
             std::fs::remove_file(&path).ok();

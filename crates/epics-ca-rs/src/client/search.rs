@@ -4,7 +4,7 @@
 // (stage_c1_name_servers_only_resolves_without_binding_udp) cannot run on the
 // exec backend until Stage C2/C3.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
@@ -607,7 +607,9 @@ struct SearchEngineState {
     /// sorts after every key in its list and one taken at a head before.
     tail_key: i64,
     head_key: i64,
-    buckets: Vec<Vec<u32>>,
+    /// Sets, so a beacon anomaly that takes every channel out of the ring
+    /// does not scan a bucket per channel.
+    buckets: Vec<BTreeSet<u32>>,
     current_bucket: usize,
     /// The ring's last tick: every tick opens a window, as C
     /// `searchTimer::expire` does whether or not it sends.
@@ -703,7 +705,7 @@ impl SearchEngineState {
             tick,
             tail_key: 1,
             head_key: 0,
-            buckets: (0..N_SEARCH_BUCKETS).map(|_| Vec::new()).collect(),
+            buckets: (0..N_SEARCH_BUCKETS).map(|_| BTreeSet::new()).collect(),
             current_bucket: 0,
             ring_last: SendRound::new(now),
             attempts,
@@ -732,7 +734,9 @@ impl SearchEngineState {
             Slot::EarlyResp { rung, key } => {
                 self.rungs[rung].resp.remove(&key);
             }
-            Slot::Bucket(b) => self.buckets[b].retain(|x| *x != cid),
+            Slot::Bucket(b) => {
+                self.buckets[b].remove(&cid);
+            }
             Slot::Governed => {}
         }
     }
@@ -756,7 +760,7 @@ impl SearchEngineState {
         } else {
             let slot = placement(self.current_bucket, SearchReason::Reconnect);
             if let Slot::Bucket(b) = slot {
-                self.buckets[b].push(cid);
+                self.buckets[b].insert(cid);
             }
             slot
         }
@@ -2710,7 +2714,7 @@ async fn process_bucket(
             if let Some(p) = pending.get_mut(&sid) {
                 p.slot = Slot::Bucket(next);
             }
-            buckets[next].push(sid);
+            buckets[next].insert(sid);
         }
     }
 
@@ -3160,7 +3164,7 @@ mod tests {
             state.next_due(),
             Some(deadline_after(t0, rung_period(0, &state.rtte, state.tick)))
         );
-        assert!(state.buckets.iter().all(Vec::is_empty));
+        assert!(state.buckets.iter().all(BTreeSet::is_empty));
     }
 
     #[test]
@@ -3209,7 +3213,7 @@ mod tests {
             matches!(state.pending[&1].slot, Slot::Bucket(_))
         });
         assert_eq!(state.pending[&1].slot, Slot::Bucket(7));
-        assert_eq!(state.buckets[7], vec![1]);
+        assert_eq!(state.buckets[7], BTreeSet::from([1]));
         assert_eq!(state.pending[&1].attempt, 0);
         assert!(state.rungs.iter().all(EarlyRung::is_idle));
         assert_eq!(state.next_due(), None);
@@ -3488,18 +3492,50 @@ mod tests {
                 last_attempt: None,
             },
         );
-        state.buckets[5].push(2);
+        state.buckets[5].insert(2);
         schedule(&mut state, 2, SearchReason::BeaconAnomaly, due);
         assert!(matches!(
             state.pending[&2].slot,
             Slot::EarlyReq { rung: 0, .. }
         ));
-        assert!(state.buckets.iter().all(Vec::is_empty));
+        assert!(state.buckets.iter().all(BTreeSet::is_empty));
         assert_eq!(state.pending[&2].attempt, 0);
 
         schedule(&mut state, 3, SearchReason::Refused, due);
         schedule(&mut state, 3, SearchReason::BeaconAnomaly, due);
         assert_eq!(state.pending[&3].slot, Slot::Governed);
+    }
+
+    /// A beacon anomaly takes every search out of the ring, one request per
+    /// channel in one drain; with the ring in one bucket, a scan of the
+    /// bucket per channel does not finish within the budget.
+    #[test]
+    fn a_beacon_anomaly_over_a_full_ring_is_not_quadratic() {
+        const N: u32 = 300_000;
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        for cid in 0..N {
+            state.pending.insert(
+                cid,
+                PendingSearch {
+                    cid,
+                    pv_name: "PV".into(),
+                    search_payload: Vec::new(),
+                    slot: Slot::Bucket(5),
+                    attempt: 4,
+                    last_attempt: None,
+                },
+            );
+            state.buckets[5].insert(cid);
+        }
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for cid in 0..N {
+                schedule(&mut state, cid, SearchReason::BeaconAnomaly, t0);
+            }
+            let _ = done_tx.send(state.buckets[5].len());
+        });
+        assert_eq!(done.recv_timeout(fact_budget::FACT_BUDGET), Ok(0));
     }
 
     /// One server's beacon ramp raises an anomaly every few seconds, each
@@ -3538,7 +3574,7 @@ mod tests {
         }
         assert!(next_anomaly.peek().is_none());
         assert!(
-            state.buckets.iter().all(Vec::is_empty),
+            state.buckets.iter().all(BTreeSet::is_empty),
             "every resend went through an early rung"
         );
         let bound: usize = (0..state.rungs.len())
@@ -3734,7 +3770,7 @@ mod tests {
                 Instant::now(),
             );
             assert_eq!(state.pending[&3].slot, Slot::Governed, "{reason:?}");
-            assert!(state.buckets.iter().all(Vec::is_empty), "{reason:?}");
+            assert!(state.buckets.iter().all(BTreeSet::is_empty), "{reason:?}");
             assert!(state.rungs.iter().all(EarlyRung::is_idle), "{reason:?}");
         }
         release_governed(&mut state, Instant::now());
@@ -3743,7 +3779,7 @@ mod tests {
         assert_eq!(state.rungs[0].req.values().collect::<Vec<_>>(), [&3]);
         release_governed(&mut state, Instant::now());
         assert_eq!(state.pending[&3].slot, slot);
-        assert!(state.buckets.iter().all(Vec::is_empty));
+        assert!(state.buckets.iter().all(BTreeSet::is_empty));
     }
 
     /// pvxs `tickSearch` line 1193-1196 escalates the retry bucket

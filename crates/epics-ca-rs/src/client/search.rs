@@ -468,9 +468,12 @@ impl SendRound {
     }
 }
 
-/// C `searchTimer::period` (`searchTimer.cpp:391-395`).
-fn rung_period(index: usize, rtte: &RoundTripEstimate) -> Duration {
-    crate::estdlib::duration_from_secs(f64::from(1u32 << index) * rtte.get())
+/// C `searchTimer::period` (`searchTimer.cpp:391-395`), at most the ring's
+/// `tick`: a channel joins an early rung only while the rung is faster than
+/// the ring, and a later rise in the round-trip estimate must not hold it
+/// past a tick, where C's uncapped period can hold it for minutes.
+fn rung_period(index: usize, rtte: &RoundTripEstimate, tick: Duration) -> Duration {
+    crate::estdlib::duration_from_secs(f64::from(1u32 << index) * rtte.get()).min(tick)
 }
 
 /// One of libca's search timers (`searchTimer.cpp`) below the ring's tick.
@@ -491,11 +494,11 @@ struct EarlyRung {
 }
 
 impl EarlyRung {
-    fn new(index: usize, rtte: &RoundTripEstimate, now: Instant) -> Self {
+    fn new(index: usize, rtte: &RoundTripEstimate, tick: Duration, now: Instant) -> Self {
         Self {
             req: BTreeMap::new(),
             resp: BTreeMap::new(),
-            next_expiry: deadline_after(now, rung_period(index, rtte)),
+            next_expiry: deadline_after(now, rung_period(index, rtte, tick)),
             last: SendRound::new(now),
             frames_per_try: INITIAL_TRIES_PER_FRAME,
             frames_per_try_congest_thresh: f64::MAX,
@@ -691,7 +694,7 @@ impl SearchEngineState {
     fn with_attempts(attempts: SearchAttempts, tick: Duration, now: Instant) -> Self {
         let rtte = RoundTripEstimate::new();
         let rungs = (0..early_rung_count(tick))
-            .map(|i| EarlyRung::new(i, &rtte, now))
+            .map(|i| EarlyRung::new(i, &rtte, tick, now))
             .collect();
         Self {
             pending: HashMap::new(),
@@ -748,7 +751,7 @@ impl SearchEngineState {
     /// rung is past the top or as slow as the ring's tick, which then sends
     /// the search no later than the rung would.
     fn enlist_from(&mut self, rung: usize, cid: u32, now: Instant) -> Slot {
-        if rung < self.rungs.len() && rung_period(rung, &self.rtte) < self.tick {
+        if rung < self.rungs.len() && rung_period(rung, &self.rtte, self.tick) < self.tick {
             self.install_early(rung, cid, now)
         } else {
             let slot = placement(self.current_bucket, SearchReason::Reconnect);
@@ -795,7 +798,7 @@ impl SearchEngineState {
     /// each moves its schedule on by a period. Run before a channel joins an
     /// idle rung, so the channel waits for the rung's next expiry as in C.
     fn catch_up(&mut self, rung: usize, now: Instant) {
-        let period = rung_period(rung, &self.rtte);
+        let period = rung_period(rung, &self.rtte, self.tick);
         let first_unused = self.dgram_seq.wrapping_add(1);
         let r = &mut self.rungs[rung];
         if !r.is_idle() || r.next_expiry > now {
@@ -842,7 +845,8 @@ impl SearchEngineState {
     /// `frames_per_try` datagrams, the rest staying first in line. Returns
     /// the datagrams to send.
     fn expire(&mut self, rung: usize, now: Instant) -> Vec<Vec<u8>> {
-        self.rungs[rung].next_expiry = deadline_after(now, rung_period(rung, &self.rtte));
+        self.rungs[rung].next_expiry =
+            deadline_after(now, rung_period(rung, &self.rtte, self.tick));
         // C `udpiiu::noSearchRespNotify`.
         for cid in std::mem::take(&mut self.rungs[rung].resp).into_values() {
             self.climb_to(rung + 1, cid, now);
@@ -3131,7 +3135,10 @@ mod tests {
         assert_eq!(early_rung_count(Duration::from_secs(100)), 9);
         let state = engine(Instant::now());
         for i in 0..state.rungs.len() {
-            assert_eq!(rung_period(i, &state.rtte), Duration::from_millis(32 << i));
+            assert_eq!(
+                rung_period(i, &state.rtte, state.tick),
+                Duration::from_millis(32 << i)
+            );
         }
     }
 
@@ -3151,7 +3158,7 @@ mod tests {
         }
         assert_eq!(
             state.next_due(),
-            Some(deadline_after(t0, rung_period(0, &state.rtte)))
+            Some(deadline_after(t0, rung_period(0, &state.rtte, state.tick)))
         );
         assert!(state.buckets.iter().all(Vec::is_empty));
     }
@@ -3177,7 +3184,7 @@ mod tests {
         let mut state = engine(t0);
         schedule(&mut state, 1, SearchReason::Initial, t0);
         let sent = send_times(&mut state, 1, t0, 6);
-        let period = |i: usize| rung_period(i, &state.rtte);
+        let period = |i: usize| rung_period(i, &state.rtte, state.tick);
         assert!(sent[0] <= period(0), "first search at {:?}", sent[0]);
         for k in 1..sent.len() {
             let gap = sent[k] - sent[k - 1];
@@ -3207,9 +3214,48 @@ mod tests {
         assert!(state.rungs.iter().all(EarlyRung::is_idle));
         assert_eq!(state.next_due(), None);
         assert!(
-            handed_over - t0 > rung_period(top, &state.rtte),
+            handed_over - t0 > rung_period(top, &state.rtte, state.tick),
             "handed over at {:?}",
             handed_over - t0
+        );
+    }
+
+    /// A channel on the top early rung, admitted at the round-trip floor, is
+    /// searched again within a tick after one slow reply lifts the estimate,
+    /// not after 2^8 times the new estimate.
+    #[test]
+    fn a_rise_in_the_round_trip_holds_no_early_rung_past_a_tick() {
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        let top = state.rungs.len() - 1;
+        schedule(&mut state, 1, SearchReason::Initial, t0);
+        let climbed = step_until(
+            &mut state,
+            1,
+            |state, _| matches!(state.pending[&1].slot, Slot::EarlyReq { rung, .. } if rung == top),
+        );
+
+        schedule(&mut state, 2, SearchReason::Initial, climbed);
+        let sent_at = state.next_due().unwrap();
+        let frames = state.expire_due(sent_at);
+        let (seq, _) = frames
+            .iter()
+            .map(|f| searches(f))
+            .find(|(_, cids)| cids.contains(&2))
+            .expect("the first rung sends the new search");
+        state.take_found(
+            2,
+            Some(seq),
+            deadline_after(sent_at, Duration::from_secs(2)),
+        );
+        assert!(state.rtte.get() > 2.0, "{} s", state.rtte.get());
+
+        let due = step_until(&mut state, 1, |_, sent| sent);
+        let next = state.next_due().expect("the top rung awaits its reply");
+        assert!(
+            next - due <= state.tick,
+            "the top rung next acts {:?} after it sent",
+            next - due
         );
     }
 
@@ -3223,7 +3269,7 @@ mod tests {
         for cid in 0..10_000 {
             schedule(&mut state, cid, SearchReason::Initial, t0);
         }
-        let now = deadline_after(t0, rung_period(0, &state.rtte));
+        let now = deadline_after(t0, rung_period(0, &state.rtte, state.tick));
         let mut per_expiry = Vec::new();
         let mut searched = 0;
         while !state.pending.is_empty() {
@@ -3249,7 +3295,7 @@ mod tests {
         for cid in 0..10_000 {
             schedule(&mut state, cid, SearchReason::Initial, t0);
         }
-        let now = deadline_after(t0, rung_period(0, &state.rtte));
+        let now = deadline_after(t0, rung_period(0, &state.rtte, state.tick));
         for datagrams in [1, 2, 4] {
             let frames = state.expire_due(now);
             assert_eq!(frames.len(), datagrams);
@@ -3266,7 +3312,10 @@ mod tests {
         }
 
         let next = state.next_due().unwrap();
-        assert_eq!(next, deadline_after(now, rung_period(0, &state.rtte)));
+        assert_eq!(
+            next,
+            deadline_after(now, rung_period(0, &state.rtte, state.tick))
+        );
         assert_eq!(state.expire_due(next).len(), 1);
         assert_eq!(state.rungs[0].frames_per_try_congest_thresh, 4.0);
         assert!(matches!(
@@ -3284,7 +3333,7 @@ mod tests {
         let mut state = engine(t0);
         schedule(&mut state, 1, SearchReason::Initial, t0);
         schedule(&mut state, 2, SearchReason::Initial, t0);
-        let sent_at = deadline_after(t0, rung_period(0, &state.rtte));
+        let sent_at = deadline_after(t0, rung_period(0, &state.rtte, state.tick));
         let frames = state.expire_due(sent_at);
         let (seq, _) = searches(&frames[0]);
         let replied_at = deadline_after(sent_at, Duration::from_millis(100));
@@ -3300,7 +3349,7 @@ mod tests {
             "{} s, not {expected} s",
             state.rtte.get()
         );
-        assert!(rung_period(0, &state.rtte) > Duration::from_millis(100));
+        assert!(rung_period(0, &state.rtte, state.tick) > Duration::from_millis(100));
     }
 
     /// Three slow replies push the round-trip estimate to the ring's tick, so
@@ -3325,7 +3374,7 @@ mod tests {
                     let frames = state.expire_due(due);
                     let answerable = matches!(
                         state.pending[&cid].slot,
-                        Slot::EarlyResp { rung, .. } if rung_period(rung, &state.rtte) > slow
+                        Slot::EarlyResp { rung, .. } if rung_period(rung, &state.rtte, state.tick) > slow
                     );
                     frames
                         .iter()
@@ -3338,7 +3387,7 @@ mod tests {
             state.take_found(cid, Some(seq), now);
         }
         assert!(
-            rung_period(0, &state.rtte) >= tick,
+            rung_period(0, &state.rtte, state.tick) >= tick,
             "{} s",
             state.rtte.get()
         );
@@ -3413,7 +3462,7 @@ mod tests {
         assert_eq!(state.rungs[7].search_attempts, 1);
         let due = state.next_due().unwrap();
         assert!(
-            due <= deadline_after(now, rung_period(0, &state.rtte)),
+            due <= deadline_after(now, rung_period(0, &state.rtte, state.tick)),
             "{:?}",
             due - now
         );
@@ -3494,8 +3543,9 @@ mod tests {
         );
         let bound: usize = (0..state.rungs.len())
             .map(|i| {
-                (Duration::from_secs(1).as_secs_f64() / rung_period(i, &state.rtte).as_secs_f64())
-                    .ceil() as usize
+                (Duration::from_secs(1).as_secs_f64()
+                    / rung_period(i, &state.rtte, state.tick).as_secs_f64())
+                .ceil() as usize
             })
             .sum();
         for &(from, _) in &sends {

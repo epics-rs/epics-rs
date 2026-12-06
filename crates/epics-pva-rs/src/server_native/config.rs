@@ -130,6 +130,8 @@ pub struct PvaServerConfig {
     pub max_connections: usize,
     /// Idle timeout — server closes connections that haven't received
     /// anything in this window. Applied even if `op_timeout` is longer.
+    /// pvxs's `tcpTimeout`: 40 s, or the effective `EPICS_PVA_CONN_TMO`
+    /// under `with_env`.
     pub idle_timeout: Duration,
     /// The queue limit each MONITOR operation STARTS with, before the
     /// client's `record._options.queueSize` gets a say. When the queue is
@@ -244,14 +246,13 @@ pub struct PvaServerConfig {
     /// monitor subscribers / read loop instead of letting memory grow
     /// unbounded for slow clients. Default: 1024.
     pub write_queue_depth: usize,
-    /// Per-write timeout enforced by the dedicated writer task. A
-    /// stuck client (kernel send buffer full because the peer
-    /// stopped reading) would otherwise leave `write_all` Pending
-    /// forever on a non-blocking tokio socket, blocking the
-    /// heartbeat task and back-pressuring the read-side dispatcher.
-    /// On expiry the writer task exits, closing the outbound mpsc
-    /// so subsequent producers fail fast. Default: 5 s, override
-    /// via `EPICS_PVAS_SEND_TMO`.
+    /// The write timeout: a connection ends once a write takes no byte
+    /// for this long, so a peer that stopped reading cannot hold the
+    /// heartbeat and the read-side dispatcher behind it. pvxs arms its
+    /// bufferevent write timeout with the same `tcpTimeout` as the read
+    /// one (serverconn.cpp:84-85), so this defaults to `idle_timeout`'s
+    /// 40 s and `with_env` takes it from `EPICS_PVA_CONN_TMO` with it;
+    /// `EPICS_PVAS_SEND_TMO` overrides it alone.
     pub send_timeout: Duration,
     /// Cap on the TLS handshake duration. Without this the
     /// `TlsAcceptor::accept` future is awaited bare, so a peer that
@@ -350,6 +351,7 @@ impl PvaServerConfig {
 
 impl Default for PvaServerConfig {
     fn default() -> Self {
+        let tcp_timeout = crate::config::env::default_tcp_timeout();
         Self {
             tcp_port: 5075,
             udp_port: 5076,
@@ -358,7 +360,7 @@ impl Default for PvaServerConfig {
             op_timeout: Duration::from_secs(64_000),
             bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             max_connections: 1024,
-            idle_timeout: Duration::from_secs(45),
+            idle_timeout: tcp_timeout,
             monitor_queue_depth: super::source::DEFAULT_MONITOR_QUEUE_LIMIT as usize,
             disable_plaintext: false,
             tls: None,
@@ -375,7 +377,7 @@ impl Default for PvaServerConfig {
             ignore_addrs: Vec::new(),
             monitor_low_watermark: 0,
             auth_complete: None,
-            send_timeout: Duration::from_secs(5),
+            send_timeout: tcp_timeout,
             tls_handshake_timeout: Duration::from_secs(10),
             max_message_size: Some(DEFAULT_MAX_MESSAGE_SIZE),
         }
@@ -485,9 +487,6 @@ impl PvaServerConfig {
         if let Some(v) = env::auto_beacon_addr_list_enabled_opt() {
             self.auto_beacon = v;
         }
-        if let Some(v) = env::send_timeout_secs_opt() {
-            self.send_timeout = epics_base_rs::runtime::time::duration_from_secs(v);
-        }
         if let Some(v) = env::tls_handshake_timeout_secs_opt() {
             self.tls_handshake_timeout = epics_base_rs::runtime::time::duration_from_secs(v);
         }
@@ -498,10 +497,19 @@ impl PvaServerConfig {
         // against scheduling jitter; the 2 s floor and the
         // `>= double(time_t::max)` → 40 s reset are the `enforceTimeout`
         // halves the server must not reproduce partially.
+        //
+        // That one timeout bounds the write too, as pvxs arms both
+        // bufferevent timeouts with it (serverconn.cpp:84-85);
+        // `EPICS_PVAS_SEND_TMO`, read after it, overrides the write alone.
         if let Some(c) = env::conn_timeout_secs_opt() {
-            self.idle_timeout = epics_base_rs::runtime::time::duration_from_secs(
+            let tcp_timeout = epics_base_rs::runtime::time::duration_from_secs(
                 env::effective_tcp_timeout_secs(c),
             );
+            self.idle_timeout = tcp_timeout;
+            self.send_timeout = tcp_timeout;
+        }
+        if let Some(v) = env::send_timeout_secs_opt() {
+            self.send_timeout = epics_base_rs::runtime::time::duration_from_secs(v);
         }
         Ok(self)
     }

@@ -1911,6 +1911,43 @@ mod with_env_preserve_tests {
         idle_timeout_is(Some("7e18"), Duration::from_secs(40));
     }
 
+    /// The write timeout is pvxs's one `tcpTimeout` (serverconn.cpp:84-85),
+    /// as the idle timeout is: 40 s by default, the effective
+    /// `EPICS_PVA_CONN_TMO` under it, and `EPICS_PVAS_SEND_TMO` over both.
+    fn timeouts_are(conn_tmo: Option<&str>, send_tmo: Option<&str>, idle: u64, send: f64) {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_CONN_TMO", conn_tmo),
+            ("EPICS_PVAS_SEND_TMO", send_tmo),
+        ]) {
+            return;
+        }
+        let cfg = PvaServerConfig::default().with_env().unwrap();
+        let env = format!("EPICS_PVA_CONN_TMO={conn_tmo:?} EPICS_PVAS_SEND_TMO={send_tmo:?}");
+        assert_eq!(cfg.idle_timeout, Duration::from_secs(idle), "{env}");
+        assert_eq!(cfg.send_timeout, Duration::from_secs_f64(send), "{env}");
+    }
+
+    #[test]
+    fn the_write_timeout_defaults_to_the_tcp_timeout() {
+        timeouts_are(None, None, 40, 40.0);
+    }
+
+    /// 60 × 4/3 = 80 s, for both.
+    #[test]
+    fn conn_tmo_sets_the_write_timeout_too() {
+        timeouts_are(Some("60"), None, 80, 80.0);
+    }
+
+    #[test]
+    fn send_tmo_overrides_the_conn_tmo_write_timeout() {
+        timeouts_are(Some("60"), Some("2.5"), 80, 2.5);
+    }
+
+    #[test]
+    fn send_tmo_overrides_the_default_write_timeout() {
+        timeouts_are(None, Some("2.5"), 40, 2.5);
+    }
+
     /// `EPICS_PVAS_TLS_PORT` overrides `tls_port`; with only the shared
     /// `EPICS_PVA_TLS_PORT` set that form wins (pvxs `config.cpp:495`, `tls`
     /// `b3a10bf0`, `PickOne{EPICS_PVAS_TLS_PORT, EPICS_PVA_TLS_PORT}`); an

@@ -5179,7 +5179,7 @@ pub(super) async fn handle_connection_io(
         }
     });
     // abort the writer task the moment the read loop returns.
-    // Without this it lingers up to `idle_timeout` (default 45s) holding
+    // Without this it lingers up to `idle_timeout` (default 40 s) holding
     // the writer half of the (now-disconnected) socket.
     // pvxs uses libevent-driven cleanup that shuts everything in one
     // pass; we rely on the spawn seam's handle `abort()` via AbortOnDrop.
@@ -5413,11 +5413,11 @@ pub(super) async fn handle_connection_io(
             // discards its frame and the client never sees the response,
             // but the read loop would otherwise keep accumulating
             // per-IOID state until `op_timeout` (default 64,000 s) or
-            // `idle_timeout` (45 s) tore the connection down. Detect
+            // `idle_timeout` (40 s) tore the connection down. Detect
             // the writer death here and unwind immediately so the
             // channels HashMap drop fires its AbortOnDrop chain and the
             // peer's connection slot is released within ms instead of
-            // ~30-45 s.
+            // ~40 s.
             //
             // This covers a writer that died while this loop was running —
             // a dispatch path's own `tx.send` failing. A writer that dies

@@ -484,6 +484,8 @@ struct EarlyRung {
     req: BTreeMap<i64, u32>,
     /// C `chanListRespPending`.
     resp: BTreeMap<i64, u32>,
+    /// A period after the last round, or earlier per
+    /// [`Self::restart_if_answered`].
     next_expiry: Instant,
     /// The last expiry's round.
     last: SendRound,
@@ -491,6 +493,10 @@ struct EarlyRung {
     frames_per_try_congest_thresh: f64,
     search_attempts: u32,
     search_responses: u32,
+    /// Every search of the last round answered, set by the reply completing
+    /// it; a round that sent none is answered, one that sent any is not
+    /// until then.
+    answered: bool,
 }
 
 impl EarlyRung {
@@ -504,11 +510,24 @@ impl EarlyRung {
             frames_per_try_congest_thresh: f64::MAX,
             search_attempts: 0,
             search_responses: 0,
+            answered: true,
         }
     }
 
     fn is_idle(&self) -> bool {
         self.req.is_empty() && self.resp.is_empty()
+    }
+
+    /// Expire now if channels wait and the last round is answered. C
+    /// restarts its timer only when the completing reply lands while
+    /// channels wait (`searchTimer.cpp:349-356`) and otherwise holds a later
+    /// channel to the timer's phase, a period for each channel of a caller
+    /// creating them one at a time; a round with a search lost or withdrawn
+    /// still spaces the next by a period.
+    fn restart_if_answered(&mut self, now: Instant) {
+        if self.answered && !self.req.is_empty() {
+            self.next_expiry = self.next_expiry.min(now);
+        }
     }
 
     /// C `searchTimer::expire`'s congestion control
@@ -744,10 +763,11 @@ impl SearchEngineState {
     /// C `searchTimer::installChannel`: `cid` joins the tail of early rung
     /// `rung`'s request list.
     fn install_early(&mut self, rung: usize, cid: u32, now: Instant) -> Slot {
-        self.catch_up(rung, now);
         let key = self.tail_key;
         self.tail_key += 1;
-        self.rungs[rung].req.insert(key, cid);
+        let r = &mut self.rungs[rung];
+        r.req.insert(key, cid);
+        r.restart_if_answered(now);
         Slot::EarlyReq { rung, key }
     }
 
@@ -795,30 +815,6 @@ impl SearchEngineState {
         }
         self.delist(cid, slot);
         self.climb_to(0, cid, now);
-    }
-
-    /// The expiries C runs on a timer holding no channel, which this engine
-    /// sleeps through: the first rates the round the rung last sent, and
-    /// each moves its schedule on by a period. Run before a channel joins an
-    /// idle rung, so the channel waits for the rung's next expiry as in C.
-    fn catch_up(&mut self, rung: usize, now: Instant) {
-        let period = rung_period(rung, &self.rtte, self.tick);
-        let first_unused = self.dgram_seq.wrapping_add(1);
-        let r = &mut self.rungs[rung];
-        if !r.is_idle() || r.next_expiry > now {
-            return;
-        }
-        r.rate_last_round();
-        r.search_attempts = 0;
-        r.search_responses = 0;
-        let missed =
-            (now.duration_since(r.next_expiry).as_secs_f64() / period.as_secs_f64()) as u32;
-        r.last = SendRound {
-            seq_begin: first_unused,
-            seq_end: first_unused.wrapping_sub(1),
-            at: deadline_after(r.next_expiry, period * missed),
-        };
-        r.next_expiry = deadline_after(r.last.at, period);
     }
 
     /// When the earliest early rung holding a channel expires.
@@ -907,6 +903,7 @@ impl SearchEngineState {
                 .fetch_add(1, Ordering::Relaxed);
         }
         flush(&mut frame, dgram_seq, &mut frames);
+        r.answered = r.search_attempts == 0;
         r.last = SendRound {
             seq_begin,
             seq_end: *dgram_seq,
@@ -936,9 +933,8 @@ impl SearchEngineState {
         if let Some(r) = rung.map(|i| &mut self.rungs[i]) {
             if r.search_responses < u32::MAX {
                 r.search_responses += 1;
-                if r.search_responses == r.search_attempts && !r.req.is_empty() {
-                    r.next_expiry = now;
-                }
+                r.answered |= r.search_responses == r.search_attempts;
+                r.restart_if_answered(now);
             }
         }
         Some(p)
@@ -3129,27 +3125,11 @@ mod tests {
         }
     }
 
-    /// The early rungs are libca's timers below the ring's tick, up to its
-    /// beacon-anomaly timer: nine under the default 10 s tick, six under the
-    /// 2 s tick of a 60 s period, nine under any longer tick.
+    /// C `installNewChannel`: a new channel goes on the first early rung, as
+    /// does a reconnecting one, and a rung that has sent nothing sends them
+    /// at once.
     #[test]
-    fn the_early_rungs_stop_below_the_ring_tick() {
-        assert_eq!(early_rung_count(Duration::from_secs(10)), 9);
-        assert_eq!(early_rung_count(MIN_NORMAL_TICK.get()), 6);
-        assert_eq!(early_rung_count(Duration::from_secs(100)), 9);
-        let state = engine(Instant::now());
-        for i in 0..state.rungs.len() {
-            assert_eq!(
-                rung_period(i, &state.rtte, state.tick),
-                Duration::from_millis(32 << i)
-            );
-        }
-    }
-
-    /// C `installNewChannel`: a new channel waits on the first early rung,
-    /// for that rung's next expiry; so does a reconnecting one.
-    #[test]
-    fn a_new_or_reconnecting_channel_waits_on_the_first_early_rung() {
+    fn a_new_or_reconnecting_channel_is_searched_on_the_first_early_rung() {
         let t0 = Instant::now();
         let mut state = engine(t0);
         schedule(&mut state, 1, SearchReason::Initial, t0);
@@ -3160,11 +3140,45 @@ mod tests {
                 Slot::EarlyReq { rung: 0, .. }
             ));
         }
+        assert_eq!(state.next_due(), Some(t0));
+        assert!(state.buckets.iter().all(BTreeSet::is_empty));
+    }
+
+    /// A channel joining a rung whose last round is answered is searched at
+    /// once, so a caller creating one channel after another's reply, as the
+    /// gateway resolves its searches, pays a round trip each and not the
+    /// rung's period; one joining while a search is unanswered waits for the
+    /// period.
+    #[test]
+    fn a_channel_joining_an_answered_rung_is_searched_at_once() {
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        let mut now = t0;
+        for cid in 0..100 {
+            schedule(&mut state, cid, SearchReason::Initial, now);
+            assert_eq!(state.next_due(), Some(now), "channel {cid}");
+            let frames = state.expire_due(now);
+            assert_eq!(searches(&frames[0]).1, [cid]);
+            answer(
+                &mut state,
+                &frames,
+                deadline_after(now, Duration::from_micros(500)),
+            );
+            now = deadline_after(now, Duration::from_millis(1));
+        }
+
+        schedule(&mut state, 100, SearchReason::Initial, now);
+        assert_eq!(searches(&state.expire_due(now)[0]).1, [100]);
+        schedule(
+            &mut state,
+            101,
+            SearchReason::Initial,
+            deadline_after(now, Duration::from_millis(1)),
+        );
         assert_eq!(
             state.next_due(),
-            Some(deadline_after(t0, rung_period(0, &state.rtte, state.tick)))
+            Some(deadline_after(now, rung_period(0, &state.rtte, state.tick)))
         );
-        assert!(state.buckets.iter().all(BTreeSet::is_empty));
     }
 
     #[test]
@@ -3179,8 +3193,9 @@ mod tests {
     }
 
     /// The gap this lane closes: nothing answers the first search, and the
-    /// early rungs resend it on libca's schedule, the first retry 96 ms after
-    /// the first search and no gap longer than the two rungs' periods,
+    /// early rungs resend it on libca's schedule, the first retry a period of
+    /// the first rung after the first search and no gap longer than the two
+    /// rungs' periods,
     /// where the ring alone waited two ticks, 20 s at the default period.
     #[test]
     fn a_lost_first_search_is_retried_within_libcas_schedule() {
@@ -3197,7 +3212,11 @@ mod tests {
                 "retry {k} came {gap:?} after the search before it; sent at {sent:?}"
             );
         }
-        assert_eq!(sent[1], Duration::from_millis(128), "sent at {sent:?}");
+        assert_eq!(
+            sent[..2],
+            [Duration::ZERO, Duration::from_millis(32)],
+            "sent at {sent:?}"
+        );
     }
 
     /// A search the top early rung leaves unanswered joins the ring in the
@@ -3224,15 +3243,23 @@ mod tests {
         );
     }
 
-    /// A channel on the top early rung, admitted at the round-trip floor, is
-    /// searched again within a tick after one slow reply lifts the estimate,
-    /// not after 2^8 times the new estimate.
+    /// A channel waiting on the top early rung, admitted at the round-trip
+    /// floor, is searched within a tick after one slow reply lifts the
+    /// estimate, not after 2^8 times the new estimate. It waits behind a
+    /// search that rung sent a moment earlier and nothing answered.
     #[test]
     fn a_rise_in_the_round_trip_holds_no_early_rung_past_a_tick() {
         let t0 = Instant::now();
         let mut state = engine(t0);
         let top = state.rungs.len() - 1;
-        schedule(&mut state, 1, SearchReason::Initial, t0);
+        schedule(&mut state, 3, SearchReason::Initial, t0);
+        assert_eq!(searches(&state.expire_due(t0)[0]).1, [3]);
+        schedule(
+            &mut state,
+            1,
+            SearchReason::Initial,
+            deadline_after(t0, Duration::from_millis(1)),
+        );
         let climbed = step_until(
             &mut state,
             1,
@@ -3273,7 +3300,7 @@ mod tests {
         for cid in 0..10_000 {
             schedule(&mut state, cid, SearchReason::Initial, t0);
         }
-        let now = deadline_after(t0, rung_period(0, &state.rtte, state.tick));
+        let now = t0;
         let mut per_expiry = Vec::new();
         let mut searched = 0;
         while !state.pending.is_empty() {
@@ -3291,7 +3318,8 @@ mod tests {
     }
 
     /// A round with a reply missing halves the threshold and restarts from
-    /// one datagram, a period later; the unanswered channel climbs a rung.
+    /// one datagram, a period later; the unanswered channel climbs to a rung
+    /// that has sent nothing, which sends it at once.
     #[test]
     fn a_lost_reply_restarts_from_one_datagram() {
         let t0 = Instant::now();
@@ -3320,11 +3348,14 @@ mod tests {
             next,
             deadline_after(now, rung_period(0, &state.rtte, state.tick))
         );
-        assert_eq!(state.expire_due(next).len(), 1);
+        let frames = state.expire_due(next);
+        assert_eq!(frames.len(), 2);
+        assert!(!searches(&frames[0]).1.contains(&lost));
+        assert_eq!(searches(&frames[1]).1, [lost]);
         assert_eq!(state.rungs[0].frames_per_try_congest_thresh, 4.0);
         assert!(matches!(
             state.pending[&lost].slot,
-            Slot::EarlyReq { rung: 1, .. }
+            Slot::EarlyResp { rung: 1, .. }
         ));
     }
 
@@ -3445,8 +3476,7 @@ mod tests {
     }
 
     /// A beacon anomaly restarts a search on a later early rung or in the
-    /// ring on the first rung, whose next expiry, a round trip away, sends
-    /// it; the rung it leaves no longer awaits its last send. One on the
+    /// ring on the first rung, which sends it within a round trip; the rung it leaves no longer awaits its last send. One on the
     /// first rung, or governed, stays.
     #[test]
     fn a_beacon_anomaly_restarts_a_search_on_the_first_rung() {

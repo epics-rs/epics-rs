@@ -32,7 +32,7 @@ use crate::error::{PvaError, PvaResult};
 use super::peers::ConnSlot;
 use super::runtime::PvaServerConfig;
 use super::source::{ChannelInvalidator, DynSource};
-use super::tcp::{ConnInit, handle_connection_io};
+use super::tcp::{ConnInit, ConnWriter, SendStall, handle_connection_io};
 use crate::liveness_clock::LivenessClock;
 
 /// Run the TCP listener forever. Backwards-compat wrapper that
@@ -320,7 +320,10 @@ pub async fn run_tcp_server_on_listener(
                                         conn_reactor,
                                         src,
                                         Box::new(r),
-                                        Box::new(w),
+                                        ConnWriter {
+                                            write: Box::new(w),
+                                            stall: SendStall::Writer,
+                                        },
                                         peer,
                                         cfg,
                                         ConnInit {
@@ -357,7 +360,10 @@ pub async fn run_tcp_server_on_listener(
                                 conn_reactor,
                                 src,
                                 Box::new(r),
-                                Box::new(w),
+                                ConnWriter {
+                                    write: Box::new(w),
+                                    stall: SendStall::Writer,
+                                },
                                 peer,
                                 cfg,
                                 ConnInit {

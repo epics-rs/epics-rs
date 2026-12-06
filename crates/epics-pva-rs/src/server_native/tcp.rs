@@ -3903,6 +3903,22 @@ fn parse_client_credentials(
 /// and TLS-wrapped streams.
 type SrvRead = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
 type SrvWrite = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
+
+/// Who ends a connection whose peer stops taking bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SendStall {
+    /// The writer task, which writes the socket itself.
+    Writer,
+    /// The driver's writer pump, which writes the socket and ends the
+    /// connection on a stall; the writer task only queues frames to it.
+    Pump,
+}
+
+/// A connection's write half and the owner of its send stall.
+pub(super) struct ConnWriter {
+    pub(super) write: SrvWrite,
+    pub(super) stall: SendStall,
+}
 /// pvxs bounds a connection's queued TX by *bytes*, not frames:
 /// `tcp_tx_limit = SO_SNDBUF × tcp_tx_limit_mult` with
 /// `tcp_tx_limit_mult = 2` (`serverconn.cpp:20,61`), and monitor
@@ -4519,18 +4535,35 @@ impl WriteBatch {
         self.wire.len()
     }
 
-    /// Write the frames to `w` within `send_tmo`; once they have left for
-    /// the socket buffer, and not before, return their bytes.
+    /// Write the frames to `w`, giving up once `stall_after`, when given,
+    /// passes with no byte taken; once they have left for the socket
+    /// buffer, and not before, return their bytes.
     async fn write_to(
         &mut self,
         w: &mut (impl tokio::io::AsyncWrite + Unpin),
-        send_tmo: Duration,
-    ) -> Result<std::io::Result<()>, epics_base_rs::runtime::task::Elapsed> {
-        let res = epics_base_rs::runtime::task::timeout(send_tmo, self.wire.write_to(w)).await;
-        if matches!(res, Ok(Ok(()))) {
+        stall_after: Option<Duration>,
+    ) -> Result<std::io::Result<()>, Stalled> {
+        let res = match stall_after {
+            None => self.wire.write_to(w).await,
+            Some(after) => {
+                let mut w = SinceProgress {
+                    w,
+                    after,
+                    stall: None,
+                    armed: false,
+                    stalled: false,
+                };
+                let res = self.wire.write_to(&mut w).await;
+                if w.stalled {
+                    return Err(Stalled);
+                }
+                res
+            }
+        };
+        if res.is_ok() {
             self.held = None;
         }
-        res
+        Ok(res)
     }
 
     fn push(&mut self, Queued(frame, bytes): Queued) {
@@ -4553,6 +4586,93 @@ impl WriteBatch {
                 wire[at - len..at].to_vec()
             })
             .collect()
+    }
+}
+
+/// A write that took no byte for its whole `stall_after`.
+#[derive(Debug)]
+struct Stalled;
+
+/// `w`, whose writes fail once `after` passes with none of them taking a
+/// byte: pvxs's bufferevent write timeout (`serverconn.cpp:85`) runs only
+/// while nothing leaves.
+struct SinceProgress<'a, W> {
+    w: &'a mut W,
+    after: Duration,
+    stall: Option<epics_base_rs::runtime::task::Sleep>,
+    /// Whether `stall` runs from the write that last found no room; a write
+    /// that takes bytes stops it.
+    armed: bool,
+    stalled: bool,
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> SinceProgress<'_, W> {
+    fn judge(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        polled: std::task::Poll<std::io::Result<usize>>,
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::task::Poll;
+        match polled {
+            Poll::Ready(Ok(n)) if n > 0 => self.armed = false,
+            Poll::Pending => {
+                if !self.armed {
+                    let at = epics_base_rs::runtime::task::deadline_from_now(self.after);
+                    match &mut self.stall {
+                        Some(stall) => stall.reset(at),
+                        None => self.stall = Some(epics_base_rs::runtime::task::Sleep::until(at)),
+                    }
+                    self.armed = true;
+                }
+                let stall = self.stall.as_mut().expect("armed above");
+                if std::pin::Pin::new(stall).poll(cx).is_ready() {
+                    self.stalled = true;
+                    return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+                }
+            }
+            Poll::Ready(_) => {}
+        }
+        polled
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for SinceProgress<'_, W> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let polled = std::pin::Pin::new(&mut *this.w).poll_write(cx, buf);
+        this.judge(cx, polled)
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let polled = std::pin::Pin::new(&mut *this.w).poll_write_vectored(cx, bufs);
+        this.judge(cx, polled)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.w.is_write_vectored()
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.get_mut().w).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.get_mut().w).poll_shutdown(cx)
     }
 }
 
@@ -4900,7 +5020,7 @@ pub(super) async fn handle_connection_io(
     reactor: epics_base_rs::runtime::task::Reactor,
     source: DynSource,
     mut reader: SrvRead,
-    mut writer_raw: SrvWrite,
+    writer: ConnWriter,
     peer: SocketAddr,
     config: PvaServerConfig,
     init: ConnInit,
@@ -4916,6 +5036,10 @@ pub(super) async fn handle_connection_io(
     } = init;
     let op_timeout = config.op_timeout;
     let idle_timeout = config.idle_timeout;
+    let ConnWriter {
+        write: mut writer_raw,
+        stall,
+    } = writer;
 
     // Peer liveness, shared because the deadline and the stamp have
     // different owners: the read loop stamps it on every completed frame,
@@ -4948,11 +5072,12 @@ pub(super) async fn handle_connection_io(
     //    on a non-blocking socket; without a guard the writer task
     //    would hang and back-pressure both the heartbeat and the
     //    read-side dispatcher (since both push into the same mpsc).
-    //    We wrap `write_all` in `runtime::task::timeout(send_timeout)`
-    //    so a stalled write breaks the task, closes the mpsc, and
-    //    fails fast. Mirrors the parallel guard in `epics-ca-rs`'s
-    //    server-side dispatch wrap (the CA G1 audit fix).
+    //    Where this task writes the socket itself, a write that takes no
+    //    byte for `send_timeout` breaks the task, closes the mpsc, and
+    //    fails fast; a reply that keeps moving is never cut off. Where a
+    //    driver's pump writes the socket, the pump judges the stall.
     let send_tmo = config.send_timeout;
+    let stall_after = (stall == SendStall::Writer).then_some(send_tmo);
     let (tx, rx, writer_budget, subscribers) =
         SrvTx::channel(config.write_queue_depth, tx_limit_bytes);
     let mut queues = WriterQueues::new(rx, subscribers);
@@ -4973,8 +5098,8 @@ pub(super) async fn handle_connection_io(
         // so a silent peer is reaped whatever the protocol code is waiting
         // on. This task is the only part of a connection that can make that
         // promise — it is the queue's consumer, so it never waits on the
-        // queue, and its one blocking call is already bounded by
-        // `send_timeout`.
+        // queue, and its one blocking call ends on a send stall, its own or
+        // the pump's.
         //
         // Reaping is a `break`: dropping `_budget_guard` closes the byte
         // budget and `rx`, so every producer parked in `reserve` — the
@@ -5032,7 +5157,7 @@ pub(super) async fn handle_connection_io(
                 if batch.lens.is_empty() {
                     break;
                 }
-                match batch.write_to(&mut writer_raw, send_tmo).await {
+                match batch.write_to(&mut writer_raw, stall_after).await {
                     Ok(Ok(())) => {
                         // bytes_out counter for PvaServer::report().
                         peer_entry_writer.touch_tx(batch.len());
@@ -24523,7 +24648,7 @@ mod tx_byte_budget_tests {
                 let first = queues.rx.try_recv().ok();
                 queues.fill(first, &mut batch).await;
                 batch
-                    .write_to(&mut sock, Duration::from_secs(10))
+                    .write_to(&mut sock, Some(Duration::from_secs(10)))
                     .await
                     .expect("in time")
                     .expect("written");
@@ -24566,7 +24691,7 @@ mod tx_byte_budget_tests {
 
         // A socket that takes 16 bytes until the peer reads.
         let (mut sock, mut peer) = tokio::io::duplex(16);
-        let mut write = Box::pin(batch.write_to(&mut sock, Duration::from_secs(10)));
+        let mut write = Box::pin(batch.write_to(&mut sock, Some(Duration::from_secs(10))));
         assert!(
             futures_util::future::poll_immediate(write.as_mut())
                 .await
@@ -24579,6 +24704,68 @@ mod tx_byte_budget_tests {
         assert!(matches!(done, Ok(Ok(()))));
         read.expect("the peer reads every frame");
         assert_eq!(budget.sem.available_permits(), LIMIT);
+    }
+
+    /// A write that keeps taking bytes is never stalled however long it
+    /// takes, and one that takes none for `stall_after` is, on a paused
+    /// clock and an in-process socket so the peer's pace is the test's
+    /// alone. Revert-verify: time the whole write and the first one stalls.
+    #[cfg(tokio_backend)]
+    #[tokio::test(start_paused = true)]
+    async fn a_write_stalls_only_while_it_takes_nothing() {
+        use tokio::io::AsyncReadExt;
+        const STALL: Duration = Duration::from_millis(500);
+        const CAP: usize = 64;
+        // Taken CAP bytes per 10 ms, the frame takes twice STALL.
+        const LEN: usize = 100 * CAP;
+        async fn batch_of(len: usize) -> WriteBatch {
+            let (tx, rx, _budget, subscribers) = SrvTx::channel(8, len);
+            tx.send(vec![7u8; len]).await.expect("a frame");
+            let mut queues = WriterQueues::new(rx, subscribers);
+            let mut batch = WriteBatch::default();
+            let first = queues.rx.try_recv().ok();
+            queues.fill(first, &mut batch).await;
+            batch
+        }
+
+        let mut batch = batch_of(LEN).await;
+        let (mut sock, mut peer) = tokio::io::duplex(CAP);
+        let started = tokio::time::Instant::now();
+        // The socket goes with the write, so a write that ends early ends the
+        // reader too.
+        let write = async move { batch.write_to(&mut sock, Some(STALL)).await };
+        let reader = async {
+            let mut buf = [0u8; CAP];
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                if peer.read(&mut buf).await.expect("read") == 0 {
+                    break;
+                }
+            }
+        };
+        let (done, ()) = tokio::join!(write, reader);
+        assert!(
+            matches!(done, Ok(Ok(()))),
+            "a write that kept moving stalled"
+        );
+        assert!(
+            started.elapsed() > 2 * STALL - Duration::from_millis(20),
+            "the write outlasts STALL, or it proves nothing"
+        );
+
+        let mut batch = batch_of(2 * CAP).await;
+        let (mut sock, _peer) = tokio::io::duplex(CAP);
+        let started = tokio::time::Instant::now();
+        let done = tokio::time::timeout(4 * STALL, batch.write_to(&mut sock, Some(STALL))).await;
+        assert!(
+            matches!(done, Ok(Err(Stalled))),
+            "a write nobody reads went on"
+        );
+        let waited = started.elapsed();
+        assert!(
+            (STALL..STALL + Duration::from_millis(20)).contains(&waited),
+            "stalled after {waited:?}"
+        );
     }
 
     /// The writer-death path: closing the budget (what
@@ -24643,9 +24830,15 @@ mod hosted_subscriber_tests {
     }
 
     fn serve(source: DynSource) -> (Served, TcpStream) {
+        serve_with(source, isolated_config())
+    }
+
+    fn serve_with(
+        source: DynSource,
+        config: crate::server_native::PvaServerConfig,
+    ) -> (Served, TcpStream) {
         let server = Arc::new(
-            BlockingPvaServer::bind((Ipv4Addr::LOCALHOST, 0), source, isolated_config())
-                .expect("bind"),
+            BlockingPvaServer::bind((Ipv4Addr::LOCALHOST, 0), source, config).expect("bind"),
         );
         let serving = server.clone();
         spawn_dedicated_thread(
@@ -25204,7 +25397,10 @@ mod hosted_subscriber_tests {
         }
 
         #[cfg(tokio_backend)]
-        fn tokio_serve(source: Arc<LoopDut>, config: PvaServerConfig) -> (Server, TcpStream) {
+        fn tokio_serve<S: ChannelSource + 'static>(
+            source: Arc<S>,
+            config: PvaServerConfig,
+        ) -> (Server, TcpStream) {
             let server = crate::server_native::PvaServer::start(source, config).expect("start");
             let stream = connect(server.tcp_addr());
             (Box::new(server), stream)
@@ -25231,7 +25427,10 @@ mod hosted_subscriber_tests {
         }
 
         #[cfg(unix)]
-        fn reactor_serve(source: Arc<LoopDut>, config: PvaServerConfig) -> (Server, TcpStream) {
+        fn reactor_serve<S: ChannelSource + 'static>(
+            source: Arc<S>,
+            config: PvaServerConfig,
+        ) -> (Server, TcpStream) {
             let server = Arc::new(
                 crate::server_native::reactor::ReactorPvaServer::bind(
                     (Ipv4Addr::LOCALHOST, 0),
@@ -25415,6 +25614,163 @@ mod hosted_subscriber_tests {
             assert_eq!(source.1.load(Ordering::SeqCst), 1);
         }
 
+        #[cfg(target_os = "linux")]
+        fn blocking_serve<S: ChannelSource + 'static>(
+            source: Arc<S>,
+            config: PvaServerConfig,
+        ) -> (Server, TcpStream) {
+            let (served, stream) = serve_with(source, config);
+            (Box::new(served), stream)
+        }
+
+        /// The value of `big`'s one PV, several times what the socket buffers
+        /// hold.
+        const BIG: usize = 24 * 1024 * 1024;
+
+        /// A server for `big`, a [`BIG`]-byte array, under a 500 ms
+        /// `send_timeout`, with its GET reply begun: returns the server, the
+        /// stream positioned at the reply's body, and the body's length.
+        fn big_get_begun(
+            serve: fn(
+                Arc<crate::server_native::SharedSource>,
+                PvaServerConfig,
+            ) -> (Server, TcpStream),
+        ) -> (Server, TcpStream, usize) {
+            use crate::pvdata::TypedScalarArray;
+            use crate::server_native::{SharedPV, SharedSource};
+            let id = "epics:nt/NTScalarArray:1.0";
+            let pv = SharedPV::new();
+            pv.open(
+                FieldDesc::Structure {
+                    struct_id: id.into(),
+                    fields: vec![("value".into(), FieldDesc::ScalarArray(ScalarType::UByte))]
+                        .into(),
+                },
+                PvField::Structure(PvStructure {
+                    struct_id: id.into(),
+                    fields: vec![(
+                        "value".into(),
+                        PvField::ScalarArrayTyped(TypedScalarArray::UByte(vec![7u8; BIG].into())),
+                    )],
+                }),
+            )
+            .expect("open pv");
+            let source = SharedSource::new();
+            source.add("dut", pv);
+            let config = PvaServerConfig {
+                send_timeout: Duration::from_millis(500),
+                ..isolated_config()
+            };
+            let (server, mut stream) = serve(Arc::new(source), config);
+            let sid = create_channel(&mut stream);
+            let codec = PvaCodec::new();
+            stream
+                .write_all(&codec.build_get_init(sid, 1, &build_pv_request_value_only(false)))
+                .unwrap();
+            let (hdr, body) = next(&mut stream, Command::Get);
+            assert_eq!(op_reply(&hdr, &body), (Command::Get.code(), 1, 0x08, true));
+            stream.write_all(&codec.build_get(sid, 1)).unwrap();
+            let len = loop {
+                let mut head = [0u8; PvaHeader::SIZE];
+                stream.read_exact(&mut head).expect("frame header");
+                let hdr = PvaHeader::decode(&mut Cursor::new(&head[..])).expect("header");
+                let len = hdr.payload_length as usize;
+                if hdr.flags.is_control() {
+                    continue;
+                }
+                if hdr.command == Command::Get.code() && len > BIG {
+                    break len;
+                }
+                let mut skip = vec![0u8; len];
+                stream.read_exact(&mut skip).expect("frame body");
+            };
+            (server, stream, len)
+        }
+
+        /// A reply still moving after `send_timeout` keeps its connection, as
+        /// pvxs's bufferevent write timeout (`serverconn.cpp:85`) runs only
+        /// while no byte leaves, and an echo after it is answered.
+        ///
+        /// Nothing is queued behind the reply while it moves: the kernel may
+        /// take the reply's tail seconds before the reader does (Windows
+        /// grows its send backlog with a reader that keeps up), and a frame
+        /// behind it then waits that long with no byte leaving, which is a
+        /// stall by the rule.
+        ///
+        /// Linux only: macOS refused writes for 500 ms while the reader still
+        /// got bytes every 100 ms, as Windows does, so only Linux stalls the
+        /// writer solely for a reader that pauses.
+        #[cfg(target_os = "linux")]
+        fn a_reply_that_keeps_moving_keeps_its_connection(
+            serve: fn(
+                Arc<crate::server_native::SharedSource>,
+                PvaServerConfig,
+            ) -> (Server, TcpStream),
+        ) {
+            let (_server, mut stream, len) = big_get_begun(serve);
+            let mut echo = Vec::new();
+            PvaHeader::control(
+                false,
+                ByteOrder::Little,
+                crate::proto::ControlCommand::EchoRequest.code(),
+                0,
+            )
+            .write_into(&mut echo);
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut got = 0;
+            // The reader's own longest pause: the server is right to stall
+            // once it reaches `send_timeout`.
+            let mut last = std::time::Instant::now();
+            let mut longest = Duration::ZERO;
+            while got < len {
+                std::thread::sleep(Duration::from_millis(10)); // not-a-wait: paces the drain
+                let read = stream.read(&mut buf[..(len - got).min(64 * 1024)]);
+                longest = longest.max(last.elapsed());
+                last = std::time::Instant::now();
+                match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got += n,
+                }
+            }
+            assert_eq!(
+                got, len,
+                "the server gave up on a reply that kept moving; the reader's \
+                 longest pause was {longest:?}"
+            );
+            stream.write_all(&echo).unwrap();
+            loop {
+                let (hdr, _) = read_frame(&mut stream);
+                // A drain past the server's 15 s echo period puts its own
+                // ECHO_REQUEST ahead of the reply.
+                assert!(hdr.flags.is_control(), "a control frame: {hdr:?}");
+                if hdr.command == crate::proto::ControlCommand::EchoResponse.code() {
+                    break;
+                }
+            }
+        }
+
+        /// A reply nobody reads still ends its connection once `send_timeout`
+        /// passes with no byte taken. Revert-verify: never arm the stall in
+        /// `SinceProgress::judge` and the connection outlives the budget.
+        fn a_reply_nobody_reads_ends_its_connection(
+            serve: fn(
+                Arc<crate::server_native::SharedSource>,
+                PvaServerConfig,
+            ) -> (Server, TcpStream),
+            live: fn(&Server) -> usize,
+        ) {
+            let (server, _stream, _len) = big_get_begun(serve);
+            let deadline =
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while live(&server) != 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "a peer that stopped reading kept its connection"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
         #[test]
         fn gets_written_together_are_each_answered_on_the_blocking_driver() {
             gets_written_together(blocking_driver);
@@ -25470,6 +25826,37 @@ mod hosted_subscriber_tests {
         #[test]
         fn a_stop_closes_the_open_channels_on_the_reactor_driver() {
             a_stop_closes_the_open_channels(reactor_serve);
+        }
+
+        #[cfg(tokio_backend)]
+        #[cfg(target_os = "linux")]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reply_that_keeps_moving_keeps_its_connection_on_the_tokio_driver() {
+            a_reply_that_keeps_moving_keeps_its_connection(tokio_serve);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_reply_that_keeps_moving_keeps_its_connection_on_the_reactor_driver() {
+            a_reply_that_keeps_moving_keeps_its_connection(reactor_serve);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_reply_that_keeps_moving_keeps_its_connection_on_the_blocking_driver() {
+            a_reply_that_keeps_moving_keeps_its_connection(blocking_serve);
+        }
+
+        #[cfg(tokio_backend)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reply_nobody_reads_ends_its_connection_on_the_tokio_driver() {
+            a_reply_nobody_reads_ends_its_connection(tokio_serve, tokio_live);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_reply_nobody_reads_ends_its_connection_on_the_reactor_driver() {
+            a_reply_nobody_reads_ends_its_connection(reactor_serve, reactor_live);
         }
     }
 }

@@ -678,6 +678,14 @@ pub fn background_timer_scheduled_total() -> u64 {
         .map_or(0, |exec| exec.timer().handle().scheduled_total())
 }
 
+/// How many entries the background timer holds now, 0 before it starts —
+/// see [`TimerHandle::scheduled_count`](crate::runtime::background::TimerHandle::scheduled_count).
+pub fn background_timer_scheduled_count() -> usize {
+    BACKGROUND
+        .get()
+        .map_or(0, |exec| exec.timer().handle().scheduled_count())
+}
+
 /// Create the process-global `scanOnce` worker thread now — C `initOnce`
 /// (`dbScan.c:768-780`), called from the port's `scanInit` equivalent so the
 /// thread exists from IOC init rather than from the first one-shot. Idempotent.

@@ -116,8 +116,9 @@ const REARMS: usize = 1000;
 
 /// C `callbackRequestDelayed` on a pending `CALLBACK` restarts its one timer
 /// (`timer.cpp:65-126`), so re-arming a delayed callback N times leaves one
-/// pending entry, not N: neither the heap nor the database's references grow
-/// with the re-arms.
+/// pending entry, not N: neither the heap nor the timer's queue grows with the
+/// re-arms. The queue is counted, not the database's strong count, which any
+/// other thread's passing upgrade of a weak handle also moves.
 #[test]
 fn delayed_callback_rearms_keep_one_timer_entry() {
     crate::runtime::task::test_ioc_thread(|| {
@@ -151,7 +152,7 @@ async fn delayed_callback_rearms_keep_one_timer_entry_body() {
         rearm(field, value).await;
     }
     for (field, value) in arms {
-        let refs = std::sync::Arc::strong_count(&db.inner);
+        let entries = crate::runtime::task::background_timer_scheduled_count();
         let before = LIVE.with(Cell::get);
         for _ in 0..REARMS {
             rearm(field, value.clone()).await;
@@ -162,9 +163,9 @@ async fn delayed_callback_rearms_keep_one_timer_entry_body() {
             "{field}: {grown} B of heap grown over {REARMS} re-arms"
         );
         assert_eq!(
-            std::sync::Arc::strong_count(&db.inner),
-            refs,
-            "{field}: the re-arms left pending timers holding the database"
+            crate::runtime::task::background_timer_scheduled_count(),
+            entries,
+            "{field}: the re-arms left superseded entries on the timer"
         );
     }
 }

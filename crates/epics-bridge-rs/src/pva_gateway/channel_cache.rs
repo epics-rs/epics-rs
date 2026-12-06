@@ -668,8 +668,8 @@ impl UpstreamEntry {
     }
 }
 
-/// Drop guard that aborts a spawned task when the entry is dropped.
-struct AbortOnDrop(epics_base_rs::runtime::task::TaskAbortHandle);
+/// Drop guard that aborts a spawned task when its owner is dropped.
+pub(super) struct AbortOnDrop(pub(super) epics_base_rs::runtime::task::TaskAbortHandle);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

@@ -8,10 +8,10 @@
 //! through a per-entry tokio broadcast channel so multiple downstream
 //! clients share one upstream subscription.
 
-// RTEMS-EXEC-MODEL-ALLOW(20): checked to pass on the exec backend under
+// RTEMS-EXEC-MODEL-ALLOW(21): checked to pass on the exec backend under
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
 // --features pva-gateway` (the gateway's spawns/timers ride the runtime::task
-// seam; 672 run, 672 passed on this tree). The default exec-backend gate omits
+// seam; 673 run, 673 passed on this tree). The default exec-backend gate omits
 // `pva-gateway`, so re-run that combo when touching this module.
 
 use std::borrow::Cow;
@@ -41,7 +41,7 @@ use epics_pva_rs::server_native::source::{
     SourceRead,
 };
 
-use super::channel_cache::{ChannelCache, Delivery};
+use super::channel_cache::{AbortOnDrop, ChannelCache, Delivery};
 use crate::acf_inp::{InpClient, PolicyPublisher};
 use crate::putlog::PutLog;
 use crate::pvlist::{PolicyHost, PvList, PvListMatch};
@@ -776,15 +776,9 @@ impl GatewayChannelSource {
         // (`servermon.cpp:533-543`): the forwarder never waits on the
         // downstream, so an overload squashes here and nowhere behind it.
         let (outbox, ring) = MonitorRing::bounded(queue_size as usize);
-        let counter = self.subscriber_count.clone();
-        cache.reactor().spawn(async move {
-            struct CounterGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-            impl Drop for CounterGuard {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            let _guard = CounterGuard(counter);
+        let slot = SubscriberSlot(self.subscriber_count.clone());
+        let forwarder = cache.reactor().spawn(async move {
+            let _slot = slot;
             // updates-only: the cached snapshot is delivered once via the
             // SubscriptionSeed seed, not replayed here.
             // The byte order of a boundary marker: the one the upstream is
@@ -839,6 +833,9 @@ impl GatewayChannelSource {
                 }
             }
         });
+        // The ring owns its forwarder, which otherwise learns the monitor
+        // closed only at its next post, never for a PV that stops posting.
+        let ring = ring.holding(AbortOnDrop(forwarder.abort_handle()));
         Some((initial_decoded, ring))
     }
 
@@ -882,15 +879,9 @@ impl GatewayChannelSource {
         let (initial, mut bcast_rx) = entry.subscribe();
         // The monitor's own queue: see `subscribe_raw_inner`.
         let (outbox, ring) = MonitorRing::bounded(queue_size as usize);
-        let counter = self.subscriber_count.clone();
-        cache.reactor().spawn(async move {
-            struct CounterGuard(Arc<AtomicUsize>);
-            impl Drop for CounterGuard {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::Relaxed);
-                }
-            }
-            let _guard = CounterGuard(counter);
+        let slot = SubscriberSlot(self.subscriber_count.clone());
+        let forwarder = cache.reactor().spawn(async move {
+            let _slot = slot;
             // updates-only: the connect-time `initial` snapshot is
             // returned as the SubscriptionSeed seed and emitted by the
             // server, NOT replayed into this stream (double-seed fix).
@@ -928,7 +919,19 @@ impl GatewayChannelSource {
                 }
             }
         });
+        let ring = ring.holding(AbortOnDrop(forwarder.abort_handle()));
         Some((initial, ring))
+    }
+}
+
+/// A forwarder's place in `max_subscribers`, given back when its task's
+/// future drops, whether it ran to an end or was aborted before its first
+/// poll.
+struct SubscriberSlot(Arc<AtomicUsize>);
+
+impl Drop for SubscriberSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1986,6 +1989,32 @@ mod tests {
             let close = closed.try_recv().ok().map(|c| c.sid());
             let want = (name != "US:UP").then_some(sid);
             assert_eq!(close, want, "{name}");
+        }
+    }
+
+    /// A monitor closed on a PV that never posts again ends its forwarder:
+    /// its subscriber slot frees and the cache entry stops being retained
+    /// by it, on the decoded and the raw path alike.
+    #[tokio::test]
+    async fn closing_a_monitor_on_a_quiet_pv_ends_its_forwarder() {
+        let src = make_source();
+        for raw in [false, true] {
+            src.cache.insert_test_entry("Q:PV").await;
+            let stream = if raw {
+                src.subscribe_raw(b"Q:PV").await.map(drop)
+            } else {
+                src.subscribe(b"Q:PV").await.map(drop)
+            };
+            assert!(stream.is_some(), "raw {raw}");
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while src.live_subscribers() > 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "a closed monitor's forwarder kept its slot (raw {raw})"
+                );
+                epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
+            }
         }
     }
 

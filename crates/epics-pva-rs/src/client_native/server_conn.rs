@@ -53,6 +53,7 @@ use crate::proto::{
     WriteExt, decode_string, encode_string_into,
 };
 
+use super::channel::Binding;
 use super::decode::{
     Frame, PeerRole, decode_connection_validated, decode_connection_validation_request,
 };
@@ -198,9 +199,9 @@ pub struct ServerConn {
     by_ioid: Arc<DashMap<u32, IoidSlot>>,
     /// CREATE_CHANNEL response routing by CID.
     by_cid: Arc<DashMap<u32, CidWaiter>>,
-    /// Each live SID's close registration: the channel's destroyed flag and
-    /// its notify, which [`end_sid`] fires for whoever takes the entry.
-    by_sid_close: Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
+    /// Each live SID's close registration: the channel's [`Binding`], which
+    /// [`end_sid`] ends for whoever takes the entry.
+    by_sid_close: Arc<DashMap<u32, CloseEntry>>,
     /// Each op's channel, both ways, for a channel's end.
     ioid_to_sid: Arc<IoidBindings>,
     /// command (`Command` code) the IOID was opened with.
@@ -891,8 +892,7 @@ impl ServerConn {
         // The reader alone issues tickets and points, so only it holds this.
         let fence_reader = DeliveryFence::new();
         let by_cid: Arc<DashMap<u32, CidWaiter>> = Arc::new(DashMap::new());
-        let by_sid_close: Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>> =
-            Arc::new(DashMap::new());
+        let by_sid_close: Arc<DashMap<u32, CloseEntry>> = Arc::new(DashMap::new());
         let ioid_to_sid: Arc<IoidBindings> = Arc::default();
         let ioid_to_cmd: Arc<DashMap<u32, u8>> = Arc::new(DashMap::new());
         let op_introspection: Arc<DashMap<u32, crate::pvdata::FieldDesc>> =
@@ -1373,8 +1373,7 @@ impl ServerConn {
         &self,
         cid: u32,
         stats: &Arc<ChanStat>,
-        destroyed: Arc<AtomicBool>,
-        notify: Arc<tokio::sync::Notify>,
+        binding: &Arc<Binding>,
     ) -> oneshot::Receiver<CreateReply> {
         let (reply, rx) = oneshot::channel();
         self.by_cid.insert(
@@ -1382,7 +1381,7 @@ impl ServerConn {
             CidWaiter {
                 reply,
                 stats: Arc::clone(stats),
-                close: (destroyed, notify),
+                close: Arc::clone(binding),
             },
         );
         rx
@@ -1559,13 +1558,13 @@ impl ServerConn {
     /// send CMD_DESTROY_CHANNEL, as pvxs `Channel::disconnect` does for an
     /// `Active` channel (`client.cpp:176-203`). Whoever takes the SID's
     /// close registration owns the end, so a channel the server destroyed,
-    /// or whose circuit died, sends nothing here. `flag` is the one the
+    /// or whose circuit died, sends nothing here. `binding` is the one the
     /// channel registered: a SID the server destroyed may since name
     /// another channel's registration.
-    pub(crate) fn release_channel(&self, sid: u32, cid: u32, flag: &Arc<AtomicBool>) {
+    pub(crate) fn release_channel(&self, sid: u32, cid: u32, binding: &Arc<Binding>) {
         let Some(taken) = self
             .by_sid_close
-            .remove_if(&sid, |_, (f, _)| Arc::ptr_eq(f, flag))
+            .remove_if(&sid, |_, b| Arc::ptr_eq(b, binding))
         else {
             return;
         };
@@ -1867,7 +1866,7 @@ struct ReaderCircuit {
     route_gate: Arc<Mutex<()>>,
     by_ioid: Arc<DashMap<u32, IoidSlot>>,
     by_cid: Arc<DashMap<u32, CidWaiter>>,
-    by_sid_close: Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
+    by_sid_close: Arc<DashMap<u32, CloseEntry>>,
     ioid_to_sid: Arc<IoidBindings>,
     ioid_to_cmd: Arc<DashMap<u32, u8>>,
     op_introspection: Arc<DashMap<u32, crate::pvdata::FieldDesc>>,
@@ -1932,7 +1931,7 @@ fn route_frame(
     by_ioid: &Arc<DashMap<u32, IoidSlot>>,
     fence: &Arc<DeliveryFence>,
     by_cid: &Arc<DashMap<u32, CidWaiter>>,
-    by_sid_close: &Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
+    by_sid_close: &Arc<DashMap<u32, CloseEntry>>,
     ioid_to_sid: &Arc<IoidBindings>,
     ioid_to_cmd: &Arc<DashMap<u32, u8>>,
     chan_stats: &Arc<DashMap<u32, Arc<ChanStat>>>,
@@ -2019,7 +2018,7 @@ fn route_frame(
             // Registered before the channel wakes, as pvxs fills
             // `chanBySID` before it notifies (clientconn.cpp:399), so a
             // DESTROY_CHANNEL read after this reply finds the SID.
-            let flag = Arc::clone(&waiter.close.0);
+            let binding = Arc::clone(&waiter.close);
             register_channel(
                 resp.sid,
                 &waiter.stats,
@@ -2031,7 +2030,7 @@ fn route_frame(
                 sid: resp.sid,
                 cid,
                 big_endian,
-                flag,
+                binding,
                 unbound: Some(SidOwner {
                     by_sid_close: Arc::clone(by_sid_close),
                     chan_stats: Arc::clone(chan_stats),
@@ -2202,9 +2201,8 @@ fn peek_u32(payload: &[u8], offset: usize, order: ByteOrder) -> Option<u32> {
     })
 }
 
-/// A channel's close registration in `by_sid_close`: its `destroyed` flag
-/// and the notify its ops wait on.
-type CloseEntry = (Arc<AtomicBool>, Arc<tokio::sync::Notify>);
+/// A channel's close registration in `by_sid_close`.
+type CloseEntry = Arc<Binding>;
 
 /// A channel waiting for its CREATE_CHANNEL reply, with what the router
 /// registers on the SID a successful reply gives it.
@@ -2227,7 +2225,7 @@ pub(crate) struct CreatedSid {
     sid: u32,
     cid: u32,
     big_endian: bool,
-    flag: Arc<AtomicBool>,
+    binding: Arc<Binding>,
     unbound: Option<SidOwner>,
 }
 
@@ -2244,13 +2242,13 @@ impl CreatedSid {
 
     /// Hands the SID to the channel, which is created only if its
     /// registration is still there: a server DESTROY_CHANNEL routed since
-    /// the reply took it. The caller resets its `destroyed` flag first.
+    /// the reply took it. The caller re-arms its binding first.
     pub(crate) fn bind(mut self) -> bool {
         self.unbound.take().is_some_and(|owner| {
             owner
                 .by_sid_close
                 .get(&self.sid)
-                .is_some_and(|e| Arc::ptr_eq(&e.0, &self.flag))
+                .is_some_and(|e| Arc::ptr_eq(&e, &self.binding))
         })
     }
 }
@@ -2260,11 +2258,10 @@ impl Drop for CreatedSid {
         let Some(owner) = self.unbound.take() else {
             return;
         };
-        // The flag and notify stay untouched: the channel shares them with
-        // whatever binding it has made since.
+        // The binding stays untouched: the channel's next SID shares it.
         if owner
             .by_sid_close
-            .remove_if(&self.sid, |_, e| Arc::ptr_eq(&e.0, &self.flag))
+            .remove_if(&self.sid, |_, e| Arc::ptr_eq(e, &self.binding))
             .is_none()
         {
             return;
@@ -2299,13 +2296,12 @@ fn register_channel(
     by_sid_close.insert(sid, close);
 }
 
-/// End `sid` for whoever took its close registration `(destroyed, notify)`
-/// from `by_sid_close`: the client's release, the server's
-/// CMD_DESTROY_CHANNEL and the circuit's teardown alike. The channel reads as
-/// destroyed and the SID's sends are refused (`chan_stats` is the gate)
-/// before any op of the SID is woken, the order pvxs `Channel::disconnect`
-/// keeps (`client.cpp:188-203`), so a woken op runs again on the channel's
-/// next binding. An op so unbound
+/// End `sid` for whoever took its close registration from `by_sid_close`:
+/// the client's release, the server's CMD_DESTROY_CHANNEL and the circuit's
+/// teardown alike. The channel reads as destroyed and the SID's sends are
+/// refused (`chan_stats` is the gate) before any op of the SID is woken, the
+/// order pvxs `Channel::disconnect` keeps (`client.cpp:188-203`), so a woken
+/// op runs again on the channel's next binding. An op so unbound
 /// sends no DESTROY_REQUEST (`take_binding` finds nothing). `destroy_channel`
 /// goes out through the caller's `send` behind the SID's last op frame, as
 /// pvxs sends it for every end of an `Active` channel on a live circuit
@@ -2313,7 +2309,7 @@ fn register_channel(
 /// (`client.cpp:185`); the writer drops it if the circuit is closed by then.
 /// Returns how many ops it unbound.
 fn end_sid(
-    (sid, (destroyed, notify)): (u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)),
+    (sid, binding): (u32, CloseEntry),
     destroy_channel: Vec<u8>,
     send: impl FnOnce(Vec<u8>) -> bool,
     by_ioid: &DashMap<u32, IoidSlot>,
@@ -2321,23 +2317,23 @@ fn end_sid(
     ioid_to_cmd: &DashMap<u32, u8>,
     chan_stats: &DashMap<u32, Arc<ChanStat>>,
 ) -> usize {
-    destroyed.store(true, Ordering::Relaxed);
-    let chan = chan_stats.remove(&sid);
-    let len = destroy_channel.len() as u64;
-    if send(destroy_channel)
-        && let Some((_, chan)) = chan
-    {
-        chan.count_tx(len);
-    }
-    let detached = ioid_to_sid.detach(sid);
-    for ioid in &detached {
-        // A stale `ioid_to_cmd` entry would make a late frame on the IOID
-        // trip the command-mismatch gate and cancel the circuit.
-        by_ioid.remove(ioid);
-        ioid_to_cmd.remove(ioid);
-    }
-    notify.notify_waiters();
-    detached.len()
+    binding.end(|| {
+        let chan = chan_stats.remove(&sid);
+        let len = destroy_channel.len() as u64;
+        if send(destroy_channel)
+            && let Some((_, chan)) = chan
+        {
+            chan.count_tx(len);
+        }
+        let detached = ioid_to_sid.detach(sid);
+        for ioid in &detached {
+            // A stale `ioid_to_cmd` entry would make a late frame on the IOID
+            // trip the command-mismatch gate and cancel the circuit.
+            by_ioid.remove(ioid);
+            ioid_to_cmd.remove(ioid);
+        }
+        detached.len()
+    })
 }
 
 /// Each op's channel, both ways: the SID an IOID is bound to, and the IOIDs
@@ -2804,12 +2800,10 @@ pub(crate) mod tests {
 
     #[test]
     fn destroy_channel_fires_registered_close_signal() {
-        use std::sync::atomic::Ordering as AtoOrd;
         let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx) = fresh_router();
-        let flag = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(tokio::sync::Notify::new());
+        let flag = Arc::new(Binding::default());
         let sid = 0xDEADBEEFu32;
-        by_sid_close.insert(sid, (flag.clone(), notify.clone()));
+        by_sid_close.insert(sid, flag.clone());
 
         let order = ByteOrder::Little;
         let mut payload = Vec::new();
@@ -2839,7 +2833,7 @@ pub(crate) mod tests {
             &writer_tx,
         )
         .expect("a well-formed frame routes");
-        assert!(flag.load(AtoOrd::Relaxed));
+        assert!(flag.is_destroyed());
         assert!(!by_sid_close.contains_key(&sid));
     }
 
@@ -2860,9 +2854,8 @@ pub(crate) mod tests {
         old.count_rx(123);
         old.count_tx(456);
         chan_stats.insert(sid, old);
-        let flag = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(tokio::sync::Notify::new());
-        by_sid_close.insert(sid, (flag.clone(), notify.clone()));
+        let flag = Arc::new(Binding::default());
+        by_sid_close.insert(sid, flag.clone());
 
         let order = ByteOrder::Little;
         let mut payload = Vec::new();
@@ -2914,10 +2907,9 @@ pub(crate) mod tests {
     #[test]
     fn destroy_critical_section_completes_before_route_frame_returns() {
         let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx) = fresh_router();
-        let flag = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(tokio::sync::Notify::new());
+        let flag = Arc::new(Binding::default());
         let sid = 7u32;
-        by_sid_close.insert(sid, (flag.clone(), notify.clone()));
+        by_sid_close.insert(sid, flag.clone());
         let mut payload = Vec::new();
         payload.put_u32(sid, ByteOrder::Little);
         payload.put_u32(0x1234, ByteOrder::Little); // cid
@@ -2944,7 +2936,7 @@ pub(crate) mod tests {
         )
         .expect("a well-formed frame routes");
         assert!(!by_sid_close.contains_key(&sid));
-        assert!(flag.load(Ordering::Relaxed));
+        assert!(flag.is_destroyed());
     }
 
     /// When a destroyed SID's op is woken, its channel already reads as
@@ -2957,7 +2949,7 @@ pub(crate) mod tests {
         use std::future::Future;
         use std::task::{Context, Poll, Wake, Waker};
         struct AtWake {
-            destroyed: Arc<AtomicBool>,
+            destroyed: Arc<Binding>,
             chan_stats: Arc<DashMap<u32, Arc<ChanStat>>>,
             sid: u32,
             seen: Mutex<Option<(bool, bool)>>,
@@ -2968,7 +2960,7 @@ pub(crate) mod tests {
             }
             fn wake_by_ref(self: &Arc<Self>) {
                 *self.seen.lock() = Some((
-                    self.destroyed.load(Ordering::Relaxed),
+                    self.destroyed.is_destroyed(),
                     self.chan_stats.contains_key(&self.sid),
                 ));
             }
@@ -2978,11 +2970,8 @@ pub(crate) mod tests {
         let (sid, ioid) = (11u32, 1100u32);
         let chan_stats: Arc<DashMap<u32, Arc<ChanStat>>> = Arc::new(DashMap::new());
         chan_stats.insert(sid, ChanStat::new("B78:PV"));
-        let destroyed = Arc::new(AtomicBool::new(false));
-        by_sid_close.insert(
-            sid,
-            (destroyed.clone(), Arc::new(tokio::sync::Notify::new())),
-        );
+        let destroyed = Arc::new(Binding::default());
+        by_sid_close.insert(sid, destroyed.clone());
         let (tx, mut rx) = oneshot::channel::<Reply>();
         by_ioid.insert(ioid, IoidSlot::TwoShot(VecDeque::from([tx])));
         ioid_to_sid.bind(ioid, sid);
@@ -3048,13 +3037,7 @@ pub(crate) mod tests {
         let stats = ChanStat::new("B76:PV");
         let chan_stats = Arc::new(DashMap::new());
         chan_stats.insert(sid, stats.clone());
-        by_sid_close.insert(
-            sid,
-            (
-                Arc::new(AtomicBool::new(false)),
-                Arc::new(tokio::sync::Notify::new()),
-            ),
-        );
+        by_sid_close.insert(sid, Arc::new(Binding::default()));
         let destroy = || {
             let mut payload = Vec::new();
             payload.put_u32(sid, ByteOrder::Little);
@@ -3119,13 +3102,7 @@ pub(crate) mod tests {
         ioid_to_sid.bind(1002, sid);
         by_ioid.insert(1003, IoidSlot::Stream(tx_c));
         ioid_to_sid.bind(1003, other_sid);
-        by_sid_close.insert(
-            sid,
-            (
-                Arc::new(AtomicBool::new(false)),
-                Arc::new(tokio::sync::Notify::new()),
-            ),
-        );
+        by_sid_close.insert(sid, Arc::new(Binding::default()));
 
         let mut payload = Vec::new();
         payload.put_u32(sid, ByteOrder::Little);
@@ -3204,13 +3181,7 @@ pub(crate) mod tests {
         by_ioid.insert(2003, IoidSlot::Stream(tx_c));
         ioid_to_sid.bind(2003, other_sid);
         ioid_to_cmd.insert(2003, Command::Get.code());
-        by_sid_close.insert(
-            sid,
-            (
-                Arc::new(AtomicBool::new(false)),
-                Arc::new(tokio::sync::Notify::new()),
-            ),
-        );
+        by_sid_close.insert(sid, Arc::new(Binding::default()));
 
         let mut payload = Vec::new();
         payload.put_u32(sid, ByteOrder::Little);
@@ -3510,10 +3481,7 @@ pub(crate) mod tests {
             CidWaiter {
                 reply,
                 stats: ChanStat::new("X"),
-                close: (
-                    Arc::new(AtomicBool::new(false)),
-                    Arc::new(tokio::sync::Notify::new()),
-                ),
+                close: Arc::new(Binding::default()),
             },
         );
 
@@ -3560,14 +3528,14 @@ pub(crate) mod tests {
         let (writer_tx, mut wire) = mpsc::unbounded_channel();
         let chan_stats: Arc<DashMap<u32, Arc<ChanStat>>> = Arc::new(DashMap::new());
         let (cid, sid) = (0x11u32, 0x22u32);
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::new(Binding::default());
         let (reply, mut rx) = oneshot::channel::<CreateReply>();
         by_cid.insert(
             cid,
             CidWaiter {
                 reply,
                 stats: ChanStat::new("X"),
-                close: (flag.clone(), Arc::new(tokio::sync::Notify::new())),
+                close: flag.clone(),
             },
         );
         let order = ByteOrder::Little;
@@ -3605,7 +3573,7 @@ pub(crate) mod tests {
         destroy.put_u32(sid, order);
         destroy.put_u32(cid, order);
         route(Command::DestroyChannel, destroy);
-        assert!(flag.load(Ordering::Relaxed));
+        assert!(flag.is_destroyed());
         assert!(!by_sid_close.contains_key(&sid) && !chan_stats.contains_key(&sid));
         let answer = wire
             .try_recv()
@@ -3759,13 +3727,13 @@ pub(crate) mod tests {
     }
 
     /// Registers a channel on `sid` as the router does on its CREATE_CHANNEL
-    /// reply, returning its destroyed flag.
-    fn register(conn: &ServerConn, sid: u32, stats: &Arc<ChanStat>) -> Arc<AtomicBool> {
-        let destroyed = Arc::new(AtomicBool::new(false));
+    /// reply, returning its binding.
+    fn register(conn: &ServerConn, sid: u32, stats: &Arc<ChanStat>) -> Arc<Binding> {
+        let destroyed = Arc::new(Binding::default());
         register_channel(
             sid,
             stats,
-            (destroyed.clone(), Arc::new(tokio::sync::Notify::new())),
+            destroyed.clone(),
             &conn.by_sid_close,
             &conn.chan_stats,
         );
@@ -4500,8 +4468,8 @@ pub(crate) mod tests {
 
     /// Every way a circuit ends, whichever of its tasks sees it first, ends
     /// each channel's SID on it as a server's DESTROY_CHANNEL would: the
-    /// channel reads as destroyed and its waiters wake, once. A channel's
-    /// connect watcher has nothing else to wake it.
+    /// channel reads as destroyed and its waiters wake, once. A channel only
+    /// a connect holds has nothing else to wake it.
     #[tokio::test]
     async fn every_circuit_end_wakes_each_channel_once() {
         use futures_util::FutureExt;
@@ -4516,8 +4484,8 @@ pub(crate) mod tests {
         for end in [End::PeerEof, End::ReadTimeout, End::WriteStall, End::Close] {
             let clock = Arc::new(crate::liveness_clock::ManualClock::default());
             let (conn, mut server_io) = duplex_circuit(&clock).await;
-            let (flag, notify) = registered(&conn, 7);
-            let woken = notify.notified();
+            let flag = registered(&conn, 7);
+            let woken = flag.ended().notified();
             tokio::pin!(woken);
             woken.as_mut().enable();
 
@@ -4533,12 +4501,12 @@ pub(crate) mod tests {
             tokio::time::timeout(fact_budget::FACT_BUDGET, woken)
                 .await
                 .unwrap_or_else(|_| panic!("{end:?}: the channel was never woken"));
-            assert!(flag.load(Ordering::Relaxed), "{end:?}: not destroyed");
+            assert!(flag.is_destroyed(), "{end:?}: not destroyed");
             assert!(!conn.is_alive(), "{end:?}: woken on a live circuit");
 
             // The SID ended with the circuit: the channel's release after it
             // ends nothing more.
-            let again = notify.notified();
+            let again = flag.ended().notified();
             tokio::pin!(again);
             again.as_mut().enable();
             conn.release_channel(7, CID, &flag);
@@ -4549,17 +4517,14 @@ pub(crate) mod tests {
         // teardown, seen through a channel never released, does not again.
         let clock = Arc::new(crate::liveness_clock::ManualClock::default());
         let (conn, _server_io) = duplex_circuit(&clock).await;
-        let (flag, notify) = registered(&conn, 7);
-        let (_, other) = registered(&conn, 8);
+        let flag = registered(&conn, 7);
+        let other = registered(&conn, 8);
         conn.release_channel(7, CID, &flag);
-        assert!(
-            flag.load(Ordering::Relaxed),
-            "the release did not end the SID"
-        );
-        let again = notify.notified();
+        assert!(flag.is_destroyed(), "the release did not end the SID");
+        let again = flag.ended().notified();
         tokio::pin!(again);
         again.as_mut().enable();
-        let torn_down = other.notified();
+        let torn_down = other.ended().notified();
         tokio::pin!(torn_down);
         torn_down.as_mut().enable();
         conn.close();
@@ -5482,7 +5447,7 @@ pub(crate) mod tests {
             .expect("a live SID takes frames");
 
         conn.release_channel(sid, cid, &destroyed);
-        assert!(destroyed.load(Ordering::Relaxed));
+        assert!(destroyed.is_destroyed());
         assert!(matches!(
             conn.send_for_channel_sync(sid, get(2)),
             Err(PvaError::Disconnected)
@@ -5582,7 +5547,7 @@ pub(crate) mod tests {
         frame.extend_from_slice(&payload);
         sock.write_all(&frame).await.unwrap();
         tokio::time::timeout(fact_budget::FACT_BUDGET, async {
-            while !destroyed.load(Ordering::Acquire) {
+            while !destroyed.is_destroyed() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })

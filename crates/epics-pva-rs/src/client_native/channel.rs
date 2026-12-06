@@ -27,7 +27,7 @@
 use epics_base_rs::runtime::task::Reactor;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use parking_lot::RwLock;
 use tokio::sync::{Mutex, Notify};
@@ -122,19 +122,9 @@ pub struct Channel {
     /// (clientconn.cpp:379-385). No Rust-only exponential counter is carried
     /// across these pvxs-distinct transitions.
     holdoff_until: parking_lot::Mutex<Option<std::time::Instant>>,
-    /// Set when this channel's SID ends on its circuit — a server-initiated
-    /// `CMD_DESTROY_CHANNEL`, the channel's own release or the circuit's
-    /// loss — before any op of the SID is woken (`server_conn::end_sid`).
-    /// `is_active` consults the flag so the next `ensure_active` falls
-    /// through to a fresh search even though the cached
-    /// `ChannelState::Active` says otherwise. Reset by `activate` before it
-    /// binds a SID. pvxs e668038 "client track opByIOID per
-    /// channel" parity — without it monitor streams silently hang
-    /// after a server-side SharedPV close.
-    server_destroyed: Arc<std::sync::atomic::AtomicBool>,
-    /// Pulsed alongside `server_destroyed` to wake `wait_until_inactive`
-    /// even when no other state transition has occurred.
-    server_destroyed_notify: Arc<Notify>,
+    /// What each of the channel's SIDs ends through, shared with the
+    /// circuit's registration of it.
+    binding: Arc<Binding>,
     /// `(sid, server)` the channel last bound (`activate`), released
     /// (`ServerConn::release_channel`) on the way out of Active.
     last_close_registration: parking_lot::Mutex<Option<(u32, Arc<ServerConn>)>>,
@@ -225,6 +215,205 @@ impl Drop for CachedGet {
 impl Drop for Channel {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// The channel's side of each SID it binds, which the circuit's close
+/// registration of the SID holds: whoever ends the SID ends it through here.
+#[derive(Default)]
+pub(crate) struct Binding {
+    /// Set when the bound SID ends on its circuit — a server-initiated
+    /// `CMD_DESTROY_CHANNEL`, the channel's own release or the circuit's
+    /// loss — before any op of the SID is woken. `is_active` consults it so
+    /// the next `ensure_active` falls through to a fresh search even though
+    /// the cached `ChannelState::Active` says otherwise; `activate` re-arms
+    /// it before it binds a SID. Without it monitor streams silently hang
+    /// after a server-side SharedPV close (pvxs e668038).
+    destroyed: AtomicBool,
+    /// Pulsed at each end, after `destroyed`, even when no state transition
+    /// occurs.
+    ended: Notify,
+    connectors: parking_lot::Mutex<Connectors>,
+}
+
+/// The channel's `connect()` registrations, pvxs `Channel::connectors`
+/// (`clientimpl.h:206`).
+#[derive(Default)]
+struct Connectors {
+    /// What the connectors were last told: set as the channel enters
+    /// `Active`, cleared as its SID ends, whether or not any is registered.
+    /// pvxs reads `state==Active` on the worker that runs both edges.
+    bound: bool,
+    list: Vec<Arc<ConnectorCell>>,
+    /// Set by the first registration, so an end can resolve the channel again.
+    channel: std::sync::Weak<Channel>,
+    /// [`resolve_for_connectors`] while it runs, with its number: an aborted
+    /// one may still finish an attempt after another has replaced it.
+    resolving: Option<(u64, epics_base_rs::runtime::task::TaskHandle<()>)>,
+    spawned: u64,
+}
+
+impl Binding {
+    pub(crate) fn is_destroyed(&self) -> bool {
+        self.destroyed.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn ended(&self) -> &Notify {
+        &self.ended
+    }
+
+    /// Ends the bound SID: marks it destroyed, runs `teardown`, tells each
+    /// connector, resolves a channel connectors hold again, then wakes the
+    /// SID's waiters. Whoever took the SID's close registration calls it.
+    pub(crate) fn end<R>(&self, teardown: impl FnOnce() -> R) -> R {
+        self.destroyed.store(true, Ordering::Relaxed);
+        let r = teardown();
+        {
+            let mut c = self.connectors.lock();
+            c.bound = false;
+            if !c.list.is_empty()
+                && let Some(ch) = c.channel.upgrade()
+            {
+                for k in &c.list {
+                    if k.body().edge(false) {
+                        ch.deliver(k);
+                    }
+                }
+                c.resolve(&ch);
+            }
+        }
+        self.ended.notify_waiters();
+        r
+    }
+
+    /// The channel entered `Active`, under its state lock so no resolver sees
+    /// it active before its connectors are told.
+    fn entered(&self, ch: &Channel) {
+        let mut c = self.connectors.lock();
+        // An end since the bind told the connectors already, if anything.
+        if self.is_destroyed() {
+            return;
+        }
+        c.bound = true;
+        for k in &c.list {
+            if k.body().edge(true) {
+                ch.deliver(k);
+            }
+        }
+    }
+
+    /// Whether resolver `id` goes on after an attempt.
+    fn keep_resolving(&self, id: u64, closed: bool) -> bool {
+        let mut c = self.connectors.lock();
+        if !matches!(c.resolving, Some((n, _)) if n == id) {
+            return false;
+        }
+        if closed || c.bound || c.list.is_empty() {
+            c.resolving = None;
+            return false;
+        }
+        true
+    }
+}
+
+impl Connectors {
+    fn resolve(&mut self, ch: &Arc<Channel>) {
+        if self.resolving.is_none() && !self.list.is_empty() {
+            self.spawned += 1;
+            let id = self.spawned;
+            self.resolving = Some((
+                id,
+                ch.reactor()
+                    .spawn(resolve_for_connectors(Arc::clone(ch), id)),
+            ));
+        }
+    }
+}
+
+/// Resolves a channel its connectors hold until it binds, as pvxs keeps a
+/// built channel in its search ring, or its forced server's reconnect timer,
+/// until it connects (`client.cpp:206-224`). It ends once the channel binds or
+/// closes, or its last connector goes; the end of the next SID starts it again.
+async fn resolve_for_connectors(ch: Arc<Channel>, id: u64) {
+    loop {
+        let failed = ch.ensure_active().await.is_err();
+        if !ch.binding.keep_resolving(id, failed && ch.is_closed()) {
+            return;
+        }
+    }
+}
+
+/// Callback type for `ConnectBuilder::on_connect` / `on_disconnect`.
+pub(crate) type ConnectCb = Box<dyn Fn() + Send + Sync + 'static>;
+
+/// A `connect()` registration, pvxs `ConnectImpl` (`clientimpl.h:160-178`):
+/// its callbacks run on the client's callback thread, one edge at a time in
+/// the order the channel made them.
+pub(crate) type ConnectorCell = epics_base_rs::runtime::background::CallbackCell<Connector>;
+
+pub(crate) struct Connector {
+    on_connect: Option<ConnectCb>,
+    on_disconnect: Option<ConnectCb>,
+    /// The edges recorded under the channel's connector lock, shifted left of
+    /// the state the last one left (pvxs `_connected`).
+    edges: AtomicU64,
+    /// The edges its runs have delivered; only its runs touch it.
+    delivered: AtomicU64,
+    /// Its runs deliver nothing more.
+    stopped: AtomicBool,
+}
+
+impl Connector {
+    pub(crate) fn new(on_connect: Option<ConnectCb>, on_disconnect: Option<ConnectCb>) -> Self {
+        Self {
+            on_connect,
+            on_disconnect,
+            edges: AtomicU64::new(0),
+            delivered: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
+        }
+    }
+
+    /// Records the initial edge, pvxs's callback for the state the channel is
+    /// in when the connector is added (`client.cpp:274-282`).
+    fn first(&self, up: bool) {
+        self.edges.store(2 | u64::from(up), Ordering::Release);
+    }
+
+    /// Records the edge to `up`: false if the last one left it there.
+    fn edge(&self, up: bool) -> bool {
+        let e = self.edges.load(Ordering::Relaxed);
+        if (e & 1 == 1) == up {
+            return false;
+        }
+        self.edges
+            .store((((e >> 1) + 1) << 1) | u64::from(up), Ordering::Release);
+        true
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+}
+
+impl epics_base_rs::runtime::background::CallbackBody for Connector {
+    fn run(&self) {
+        let e = self.edges.load(Ordering::Acquire);
+        let (recorded, last_up) = (e >> 1, e & 1 == 1);
+        let mut done = self.delivered.load(Ordering::Relaxed);
+        while done < recorded && !self.stopped.load(Ordering::Acquire) {
+            done += 1;
+            self.delivered.store(done, Ordering::Relaxed);
+            // Each later edge flipped the state once.
+            let cb = if last_up ^ ((recorded - done) & 1 == 1) {
+                &self.on_connect
+            } else {
+                &self.on_disconnect
+            };
+            if let Some(cb) = cb {
+                cb();
+            }
+        }
     }
 }
 
@@ -831,8 +1020,7 @@ impl Channel {
             resolver: Resolver::Search(search),
             alternatives: parking_lot::Mutex::new(Vec::new()),
             holdoff_until: parking_lot::Mutex::new(None),
-            server_destroyed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            server_destroyed_notify: Arc::new(Notify::new()),
+            binding: Arc::default(),
             last_close_registration: parking_lot::Mutex::new(None),
             searched_before: std::sync::atomic::AtomicBool::new(false),
             search: parking_lot::Mutex::new(None),
@@ -869,8 +1057,7 @@ impl Channel {
             resolver: Resolver::Direct(addr),
             alternatives: parking_lot::Mutex::new(Vec::new()),
             holdoff_until: parking_lot::Mutex::new(None),
-            server_destroyed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            server_destroyed_notify: Arc::new(Notify::new()),
+            binding: Arc::default(),
             last_close_registration: parking_lot::Mutex::new(None),
             searched_before: std::sync::atomic::AtomicBool::new(false),
             search: parking_lot::Mutex::new(None),
@@ -896,10 +1083,7 @@ impl Channel {
     }
 
     pub fn is_active(&self) -> bool {
-        if self
-            .server_destroyed
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if self.binding.is_destroyed() {
             return false;
         }
         matches!(*self.state.read(), ChannelState::Active { ref server, .. } if server.is_alive())
@@ -910,24 +1094,20 @@ impl Channel {
     /// overhead when the channel is already active.
     pub fn try_get_active(&self) -> Option<(Arc<ServerConn>, u32)> {
         let s = self.state.read();
-        if let ChannelState::Active { server, sid, .. } = &*s {
-            let destroyed = self
-                .server_destroyed
-                .load(std::sync::atomic::Ordering::Relaxed);
-            if !destroyed && server.is_alive() {
-                return Some((server.clone(), *sid));
-            }
+        if let ChannelState::Active { server, sid, .. } = &*s
+            && !self.binding.is_destroyed()
+            && server.is_alive()
+        {
+            return Some((server.clone(), *sid));
         }
         None
     }
 
     /// Notify pulsed at each end of the channel's SID: a server-initiated
-    /// `CMD_DESTROY_CHANNEL`, its release or its circuit's loss. External
-    /// watchers (e.g. the `connect()` on-connect callback driver) await this
-    /// alongside `state_changed` so they observe destroy events even when no
-    /// other state transition fires.
+    /// `CMD_DESTROY_CHANNEL`, its release or its circuit's loss. Await it
+    /// alongside `state_changed` to observe an end that changes no state.
     pub fn server_destroyed_notify(&self) -> &Notify {
-        &self.server_destroyed_notify
+        self.binding.ended()
     }
 
     pub fn close(&self) {
@@ -944,7 +1124,7 @@ impl Channel {
     }
 
     /// Resolves once [`Self::is_closed`] holds.
-    async fn until_closed(&self) {
+    pub(crate) async fn until_closed(&self) {
         loop {
             let changed = self.state_changed.notified();
             tokio::pin!(changed);
@@ -992,9 +1172,7 @@ impl Channel {
                 expected_guid,
             } = &*s
             {
-                let destroyed = self
-                    .server_destroyed
-                    .load(std::sync::atomic::Ordering::Relaxed);
+                let destroyed = self.binding.is_destroyed();
                 if !destroyed && server.is_alive() {
                     let mismatched = match (
                         expected_guid.as_ref(),
@@ -1077,13 +1255,11 @@ impl Channel {
         // Re-check after acquiring the lock.
         {
             let s = self.state.read();
-            if let ChannelState::Active { server, sid, .. } = &*s {
-                let destroyed = self
-                    .server_destroyed
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                if !destroyed && server.is_alive() {
-                    return Ok((server.clone(), *sid));
-                }
+            if let ChannelState::Active { server, sid, .. } = &*s
+                && !self.binding.is_destroyed()
+                && server.is_alive()
+            {
+                return Ok((server.clone(), *sid));
             }
             if let ChannelState::Closed = &*s {
                 return Err(PvaError::Protocol("channel closed".into()));
@@ -1391,7 +1567,7 @@ impl Channel {
         // reset, and the reset precedes the bind check: a server destroy of
         // the new SID either fails the check or sets the flag after it.
         self.release_binding();
-        self.server_destroyed.store(false, Ordering::Relaxed);
+        self.binding.destroyed.store(false, Ordering::Relaxed);
         let sid = created.sid();
         if !server.is_alive() || !created.bind() {
             return Ok(None);
@@ -1411,7 +1587,7 @@ impl Channel {
     fn release_binding(&self) {
         let prev_reg = self.last_close_registration.lock().take();
         if let Some((old_sid, old_server)) = prev_reg {
-            old_server.release_channel(old_sid, self.cid, &self.server_destroyed);
+            old_server.release_channel(old_sid, self.cid, &self.binding);
         }
     }
 
@@ -1434,14 +1610,20 @@ impl Channel {
             self.search.lock().take();
         }
 
-        if let ChannelState::Active {
+        let entered = if let ChannelState::Active {
             ref server, sid, ..
         } = new_state
         {
             *self.last_close_registration.lock() = Some((sid, server.clone()));
-        }
+            true
+        } else {
+            false
+        };
 
         *state = new_state;
+        if entered {
+            self.binding.entered(self);
+        }
         drop(state);
         self.state_changed.notify_waiters();
         Ok(())
@@ -1455,12 +1637,7 @@ impl Channel {
         let req = codec.build_create_channel(self.cid, &self.pv_name);
 
         // The router decodes the reply, counts it and registers its SID.
-        let waiter = server.register_cid_waiter(
-            self.cid,
-            &self.stats,
-            Arc::clone(&self.server_destroyed),
-            Arc::clone(&self.server_destroyed_notify),
-        );
+        let waiter = server.register_cid_waiter(self.cid, &self.stats, &self.binding);
         // pvxs counts the request and its reply against the channel before
         // it has a SID (clientconn.cpp:113, :366).
         let req_len = req.len() as u64;
@@ -1481,13 +1658,49 @@ impl Channel {
         }
     }
 
+    /// Registers `connector` (pvxs `ConnectBuilder::exec`,
+    /// `client.cpp:268-283`): it is told the channel's state now and then each
+    /// edge, and the channel resolves itself while it is unbound and has
+    /// connectors.
+    pub(crate) fn add_connector(self: &Arc<Self>, connector: &Arc<ConnectorCell>) {
+        let mut c = self.binding.connectors.lock();
+        c.channel = Arc::downgrade(self);
+        connector.body().first(c.bound);
+        c.list.push(Arc::clone(connector));
+        self.deliver(connector);
+        if !c.bound {
+            c.resolve(self);
+        }
+    }
+
+    /// pvxs `~ConnectImpl` (`client.cpp:255-267`): no edge is recorded for
+    /// `connector` after this, and the channel stops resolving itself once its
+    /// last connector goes.
+    pub(crate) fn remove_connector(&self, connector: &Arc<ConnectorCell>) {
+        let mut c = self.binding.connectors.lock();
+        c.list.retain(|k| !Arc::ptr_eq(k, connector));
+        if c.list.is_empty()
+            && let Some((_, resolving)) = c.resolving.take()
+        {
+            resolving.abort();
+        }
+    }
+
+    fn deliver(&self, connector: &Arc<ConnectorCell>) {
+        // `Err` only once the client's callback thread is gone.
+        let _ = self.callbacks().handle().request_cell(
+            epics_base_rs::runtime::background::CallbackPriority::Medium,
+            connector,
+        );
+    }
+
     /// Wait until the channel transitions out of its current `Active` state
     /// (i.e. the `ServerConn` died OR the server sent CMD_DESTROY_CHANNEL
     /// for our SID). Used by monitor loops to drive reconnect.
     pub async fn wait_until_inactive(&self) {
         loop {
             let state_n = self.state_changed.notified();
-            let destroyed_n = self.server_destroyed_notify.notified();
+            let destroyed_n = self.binding.ended().notified();
             tokio::pin!(state_n);
             tokio::pin!(destroyed_n);
             // enable() registers the waiter eagerly, so a notify_waiters
@@ -1504,6 +1717,13 @@ impl Channel {
                 _ = destroyed_n => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl Channel {
+    pub(crate) fn holdoff_armed(&self) -> bool {
+        self.holdoff_until.lock().is_some()
     }
 }
 
@@ -1680,21 +1900,19 @@ mod tests {
         assert!(!pool.is_shutdown());
     }
 
-    /// `is_active()` must return `false` whenever `server_destroyed`
-    /// is set, regardless of the cached `ChannelState::Active` —
-    /// otherwise the quick path in `ensure_active` hands stale
-    /// (server, sid) pairs back to the next op (review finding #1).
+    /// `is_active()` must return `false` whenever the binding is destroyed,
+    /// regardless of the cached `ChannelState::Active` — otherwise the quick
+    /// path in `ensure_active` hands stale (server, sid) pairs back to the
+    /// next op (review finding #1).
     // `async` only for `make_channel`'s executor; the flag itself is sync.
     #[epics_macros_rs::epics_test]
     async fn is_active_observes_server_destroyed_flag() {
         let ch = make_channel();
         // Idle → not active regardless of flag.
         assert!(!ch.is_active());
-        ch.server_destroyed
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        ch.binding.destroyed.store(true, Ordering::Relaxed);
         assert!(!ch.is_active(), "destroyed flag must keep is_active false");
-        ch.server_destroyed
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        ch.binding.destroyed.store(false, Ordering::Relaxed);
         assert!(!ch.is_active(), "still Idle, still not active");
     }
 
@@ -2163,9 +2381,8 @@ mod tests {
         );
     }
 
-    /// A connect handle keeps driving a direct channel after its first
-    /// connect is refused, so it connects once a server listens on the port;
-    /// the driver used to stop at the first failed attempt.
+    /// A connect handle keeps a direct channel resolving after its first
+    /// connect is refused, so it connects once a server listens on the port.
     #[cfg(tokio_backend)]
     #[epics_macros_rs::epics_test]
     async fn a_connect_handle_connects_once_a_refusing_port_starts_serving() {
@@ -2196,7 +2413,7 @@ mod tests {
             .await
             .unwrap();
 
-        // The driver's own attempt failed once the channel's holdoff is armed.
+        // The channel's own attempt failed once its holdoff is armed.
         let start = std::time::Instant::now();
         while ch.holdoff_until.lock().is_none() {
             assert!(
@@ -2236,5 +2453,83 @@ mod tests {
             "the connect handle stopped driving after the refused connect"
         );
         drop(handle);
+    }
+
+    /// A connector's runs deliver every recorded edge, in order, however many
+    /// one run finds, and none once it is stopped.
+    #[test]
+    fn a_connector_delivers_each_edge_in_order() {
+        use epics_base_rs::runtime::background::CallbackBody;
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (up, down) = (seen.clone(), seen.clone());
+        let k = Connector::new(
+            Some(Box::new(move || up.lock().push(true))),
+            Some(Box::new(move || down.lock().push(false))),
+        );
+        k.first(false);
+        k.run();
+        assert!(k.edge(true));
+        assert!(!k.edge(true), "an edge to the state it is in");
+        assert!(k.edge(false));
+        assert!(k.edge(true));
+        k.run();
+        assert_eq!(*seen.lock(), [false, true, false, true]);
+        assert!(k.edge(false));
+        k.stop();
+        k.run();
+        assert_eq!(seen.lock().len(), 4, "a stopped connector delivered");
+    }
+
+    /// Once a connect's channel is bound, nothing runs for the connect: the
+    /// channel's own resolution ended with the bind.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_bound_connect_runs_no_task() {
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+        use fact_budget::FACT_BUDGET;
+
+        const NAME: &str = "BOUND:PV";
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add(NAME, pv);
+        let server = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+        let client = crate::client_native::context::PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(FACT_BUDGET)
+            .build();
+        let ch = client.channel(NAME).await.unwrap();
+        let (tx, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        let _handle = client
+            .connect(NAME)
+            .on_connect(move || {
+                let _ = tx.send(());
+            })
+            .exec()
+            .await
+            .unwrap();
+        epics_base_rs::runtime::task::timeout(FACT_BUDGET, connected.recv())
+            .await
+            .expect("the connect never connected");
+        let bound = std::time::Instant::now();
+        while ch.binding.connectors.lock().resolving.is_some() {
+            assert!(
+                bound.elapsed() < FACT_BUDGET,
+                "the channel still resolves itself once bound"
+            );
+            epics_base_rs::runtime::task::yield_now().await;
+        }
+        assert!(ch.binding.connectors.lock().bound);
     }
 }

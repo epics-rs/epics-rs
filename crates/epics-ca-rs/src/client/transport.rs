@@ -4,7 +4,7 @@
 // the runtime seam and `start_paused` cannot advance the seam's clock.
 // Ratcheted DOWN, never up, without running the survivors on that backend.
 
-// RTEMS-EXEC-MODEL-ALLOW(19): the flavored tests drive the TCP transport
+// RTEMS-EXEC-MODEL-ALLOW(20): the flavored tests drive the TCP transport
 // over tokio::net, which needs the reactor. These run and pass in the
 // exec-backend suite on the tokio driver.
 //
@@ -32,6 +32,9 @@
 // 18 -> 19 for `the_reads_draining_a_refused_body_count_toward_events_off`,
 // run and passing under `EPICS_RS_BUILD_EXEC_BACKEND=thread` before this
 // count moved.
+//
+// 19 -> 20 for `a_servers_eca_disconn_is_disconnected`, run and passing
+// under `EPICS_RS_BUILD_EXEC_BACKEND=thread` before this count moved.
 use std::collections::HashMap;
 use std::net::SocketAddr;
 #[cfg(feature = "experimental-rust-tls")]
@@ -96,7 +99,10 @@ fn fail_read(
     match claim {
         Some(ReadClaim::Get(_, tx)) => {
             let _ = tx.send(Answer::new(
-                Err(epics_base_rs::error::CaError::ServerError(eca_status)),
+                Err(super::types::server_failure(
+                    eca_status,
+                    epics_base_rs::error::CaError::ServerError,
+                )),
                 fence.point(),
             ));
         }
@@ -110,7 +116,10 @@ fn fail_read(
         Some(ReadClaim::Ordered(done)) => {
             let _ = event_tx.send(TransportEvent::ReadDone(Box::new(ReadDone {
                 done,
-                result: Err(epics_base_rs::error::CaError::ServerError(eca_status)),
+                result: Err(super::types::server_failure(
+                    eca_status,
+                    epics_base_rs::error::CaError::ServerError,
+                )),
                 delivery: fence.forward(),
             })));
         }
@@ -3856,7 +3865,10 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         let result = if status == ECA_NORMAL {
                             Ok(())
                         } else {
-                            Err(epics_base_rs::error::CaError::WriteFailed(status))
+                            Err(super::types::server_failure(
+                                status,
+                                epics_base_rs::error::CaError::WriteFailed,
+                            ))
                         };
                         let _ = reply_tx.send(Answer::new(result, fence.point()));
                     }
@@ -4038,7 +4050,10 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         CA_PROTO_WRITE_NOTIFY => {
                             if let Some(reply_tx) = io.claim_write(ioid) {
                                 let _ = reply_tx.send(Answer::new(
-                                    Err(epics_base_rs::error::CaError::ServerError(eca_status)),
+                                    Err(super::types::server_failure(
+                                        eca_status,
+                                        epics_base_rs::error::CaError::ServerError,
+                                    )),
                                     fence.point(),
                                 ));
                             }
@@ -5906,6 +5921,100 @@ mod error_echo_dispatch_tests {
 
         drop(client);
         let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, loop_handle).await;
+    }
+    /// A server's ECA_DISCONN, as a gateway relays its upstream's, is the
+    /// same `Disconnected` a lost circuit gives, on a read reply, a put
+    /// reply and a put's ERROR echo alike.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_servers_eca_disconn_is_disconnected() {
+        use crate::protocol::ECA_DISCONN;
+        use epics_base_rs::error::CaError;
+        let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
+        let (client_io, server_io) = tokio::io::duplex(256);
+
+        const READ: u32 = 7;
+        const PUT: u32 = 8;
+        const ECHOED_PUT: u32 = 9;
+        let io = crate::client::types::CircuitIo::new();
+        let (read_tx, read_rx) = tokio::sync::oneshot::channel();
+        io.insert_read(
+            READ,
+            super::super::types::ReadWaiter::OneShot {
+                cid: 0x2A,
+                mode: super::super::types::ReadReplyMode::Plain,
+                reply_tx: read_tx,
+            },
+        );
+        let (put_tx, put_rx) = tokio::sync::oneshot::channel();
+        io.insert_write(PUT, 0x2A, put_tx);
+        let (echoed_tx, echoed_rx) = tokio::sync::oneshot::channel();
+        io.insert_write(ECHOED_PUT, 0x2A, echoed_tx);
+
+        let loop_handle = tokio::spawn(read_loop(
+            server_io,
+            server_addr,
+            0,
+            event_tx,
+            DirectServerWriter::new(write_tx, io.clone()),
+            ba_rx,
+            super::super::types::InFlightOps::new(),
+            crate::client::types::CaExceptionSlot::default(),
+            std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
+            drained_socket_probe(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
+        ));
+
+        let reply = |cmmd, ioid, postsize: u16| {
+            let mut h = CaHeader::new(cmmd);
+            h.data_type = 6;
+            h.count = 1;
+            h.postsize = postsize;
+            h.cid = ECA_DISCONN;
+            h.available = ioid;
+            let mut frame = h.to_bytes().to_vec();
+            frame.resize(CaHeader::SIZE + postsize as usize, 0);
+            frame
+        };
+        let mut client = client_io;
+        for frame in [
+            reply(CA_PROTO_READ_NOTIFY, READ, 8),
+            reply(CA_PROTO_WRITE_NOTIFY, PUT, 0),
+            error_frame(CA_PROTO_WRITE_NOTIFY, ECHOED_PUT, ECA_DISCONN, 0x2A),
+        ] {
+            client.write_all(&frame).await.expect("write a reply");
+        }
+        client.flush().await.expect("flush");
+
+        async fn answered<T>(
+            rx: tokio::sync::oneshot::Receiver<Answer<T>>,
+        ) -> epics_base_rs::error::CaResult<T> {
+            tokio::time::timeout(fact_budget::FACT_BUDGET, rx)
+                .await
+                .expect("answered inside the budget")
+                .expect("answered, not dropped")
+                .settle()
+                .await
+        }
+        let read = answered(read_rx).await;
+        let put = answered(put_rx).await;
+        let echoed = answered(echoed_rx).await;
+
+        drop(client);
+        let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, loop_handle).await;
+
+        assert!(
+            matches!(read, Err(CaError::Disconnected)),
+            "read: {:?}",
+            read.err()
+        );
+        assert!(matches!(put, Err(CaError::Disconnected)), "put: {put:?}");
+        assert!(
+            matches!(echoed, Err(CaError::Disconnected)),
+            "echoed put: {echoed:?}"
+        );
     }
 }
 

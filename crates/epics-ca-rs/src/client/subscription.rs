@@ -129,8 +129,7 @@ impl QueueInner {
         if !self.has_room() {
             self.merge = Merge::Closed;
         }
-        self.items
-            .push_back(Box::new(Err(CaError::ServerError(ECA_DISCONN))));
+        self.items.push_back(Box::new(Err(CaError::Disconnected)));
     }
 
     /// The SOLE taker from `items` (I2); the take that empties it ends
@@ -351,8 +350,6 @@ pub(crate) enum MonitorDeliveryOutcome {
     NotFound,
 }
 
-const ECA_DISCONN: u32 = 192; // protocol::ECA_DISCONN
-
 /// Where a subscription's updates go.
 pub(crate) enum Consumer {
     /// A [`super::MonitorHandle`]: its [`MonitorQueue`].
@@ -405,7 +402,7 @@ impl Consumer {
                 gone,
                 lane,
             } => {
-                call(callback, gone, lane, Err(CaError::ServerError(ECA_DISCONN)));
+                call(callback, gone, lane, Err(CaError::Disconnected));
             }
         }
     }
@@ -624,7 +621,7 @@ impl SubscriptionRegistry {
 
     /// Deliver a non-NORMAL monitor status (libca `pmiu->exception`
     /// path, `cac.cpp:971-975`) to the per-subscription consumer as
-    /// an `Err(CaError::ServerError(eca_status))`.
+    /// [`super::types::server_failure`] reads it.
     pub fn on_monitor_error(&mut self, subid: u32, eca_status: u32) -> MonitorDeliveryOutcome {
         let Some(rec) = self.subscriptions.get_mut(&subid) else {
             return MonitorDeliveryOutcome::NotFound;
@@ -632,7 +629,10 @@ impl SubscriptionRegistry {
         if rec.consumer.is_gone() {
             return MonitorDeliveryOutcome::ConsumerGone;
         }
-        rec.consumer.error(CaError::ServerError(eca_status))
+        rec.consumer.error(super::types::server_failure(
+            eca_status,
+            CaError::ServerError,
+        ))
     }
 
     pub fn on_monitor_data(
@@ -697,7 +697,7 @@ impl SubscriptionRegistry {
     /// Mark all subscriptions for a given server's channels as needing restore.
     /// Returns the cids that were affected.
     ///
-    /// also deliver one `Err(CaError::ServerError(ECA_DISCONN))`
+    /// also deliver one `Err(CaError::Disconnected)`
     /// per affected subscription's callback channel — libca
     /// `cac::disconnectAllIO()` (`modules/ca/src/client/cac.cpp:676-696`)
     /// iterates every in-flight IO on the channel (including
@@ -849,6 +849,7 @@ impl SubscriptionRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use epics_base_rs::error::eca::ECA_DISCONN;
 
     fn addr() -> SocketAddr {
         "127.0.0.1:5064".parse().unwrap()
@@ -1358,7 +1359,8 @@ mod tests {
         std::iter::from_fn(|| rx.take_raw())
             .map(|msg| match msg {
                 Ok(snap) => Ok(snap.value),
-                Err(CaError::ServerError(code)) => Err(code),
+                Err(CaError::Disconnected) => Err(ECA_DISCONN),
+                Err(CaError::ServerError(code)) if code != ECA_DISCONN => Err(code),
                 Err(other) => panic!("unexpected error {other:?}"),
             })
             .collect()
@@ -1514,7 +1516,7 @@ mod tests {
     fn paused_value_does_not_clobber_pending_error() {
         let (tx, slot) = MonitorQueue::pair(0);
         // An error parks in the error slot (FIFO-full path).
-        tx.error(CaError::ServerError(192)); // ECA_DISCONN
+        tx.error(CaError::Disconnected);
         slot.set_paused(true);
         // A value arrives during pause → `gated` cell (separate from error).
         assert!(matches!(
@@ -1524,8 +1526,8 @@ mod tests {
 
         // Error is delivered first, even while paused.
         match slot.take_deliverable().expect("error bypasses pause") {
-            Err(CaError::ServerError(192)) => {}
-            other => panic!("expected ECA_DISCONN first, got {other:?}"),
+            Err(CaError::Disconnected) => {}
+            other => panic!("expected the disconnect first, got {other:?}"),
         }
         // The held value is still withheld (paused) — not lost, not
         // delivered yet.
@@ -1615,8 +1617,8 @@ mod tests {
 
         reg.mark_disconnected(&[100]);
         match rx.take_deliverable().expect("DISCONN") {
-            Err(CaError::ServerError(192)) => {}
-            other => panic!("expected ECA_DISCONN, got {other:?}"),
+            Err(CaError::Disconnected) => {}
+            other => panic!("expected the disconnect, got {other:?}"),
         }
         assert!(rx.take_raw().is_none());
     }
@@ -1806,11 +1808,11 @@ mod tests {
     fn paused_error_bypasses_gate() {
         let (tx, slot) = MonitorQueue::pair(0);
         slot.set_paused(true);
-        tx.error(CaError::ServerError(192)); // ECA_DISCONN
+        tx.error(CaError::Disconnected);
         let got = slot.take_deliverable().expect("error must bypass pause");
         assert!(
-            matches!(got, Err(CaError::ServerError(192))),
-            "ECA_DISCONN delivered while paused"
+            matches!(got, Err(CaError::Disconnected)),
+            "the disconnect delivered while paused"
         );
     }
 
@@ -2037,19 +2039,16 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
-    /// A disconnect calls a live callback with ECA_DISCONN, as libca's
+    /// A disconnect calls a live callback with `Disconnected`, as libca's
     /// `disconnectAllIO` calls the subscription's exception path.
     #[test]
-    fn disconnect_calls_the_callback_with_eca_disconn() {
+    fn disconnect_calls_the_callback_with_disconnected() {
         let mut reg = SubscriptionRegistry::new();
         let log = CallLog::default();
         let (rec, _gone) = callback_record(1, &log);
         reg.add(rec);
         reg.mark_disconnected(&[100]);
         let log = log.lock().unwrap();
-        assert!(matches!(
-            log.as_slice(),
-            [(1, Err(CaError::ServerError(192)))]
-        ));
+        assert!(matches!(log.as_slice(), [(1, Err(CaError::Disconnected))]));
     }
 }

@@ -171,7 +171,8 @@ ch.get_with_timeout returns Ok((dtype, value))
 
 On an error path the server answers `READ_NOTIFY` with the ECA status
 in `cid`. The read loop claims the ioid the same way and `fail_read`
-hands the waiter `Err(CaError::ServerError(eca_status))`.
+hands the waiter `Err(CaError::ServerError(eca_status))`, or
+`Err(CaError::Disconnected)` for ECA_DISCONN.
 
 ## Write sequence
 

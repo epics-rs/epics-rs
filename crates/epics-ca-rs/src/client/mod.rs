@@ -3201,7 +3201,7 @@ impl CaChannel {
     }
 
     /// Subscribe with `callback` called for each update, error and
-    /// disconnect (`Err` with ECA_DISCONN) of the native type at CA
+    /// disconnect (`Err(CaError::Disconnected)`) of the native type at CA
     /// autosize, as `ca_create_subscription` calls its handler.
     ///
     /// The callback runs on the client's own callback thread, where its
@@ -3479,7 +3479,9 @@ impl MonitorHandle {
     ///
     /// Values and errors come in arrival order. Once the queue is full,
     /// values and errors merge into the newest entry until the queue has
-    /// drained, so the latest state wins; a disconnect is never merged.
+    /// drained, so the latest state wins; a lost circuit's disconnect is
+    /// never merged. A disconnect is [`CaError::Disconnected`], and the
+    /// subscription resumes with the channel.
     /// With nothing queued this blocks until the producer writes.
     ///
     /// `None` means the producer side closed (subscription cancelled
@@ -3487,7 +3489,7 @@ impl MonitorHandle {
     ///
     /// While the subscription is [paused](Self::pause) the queued
     /// backlog (pre-pause values) and any bypassing errors
-    /// (e.g. `ECA_DISCONN`) are still delivered, but the held latest
+    /// (e.g. [`CaError::Disconnected`]) are still delivered, but the held latest
     /// value is withheld until [`Self::resume`].
     pub async fn recv(&mut self) -> Option<CaResult<Snapshot>> {
         self.queue.recv().await
@@ -6452,7 +6454,7 @@ mod monitor_pause_tests {
         // An error reaches the FIFO (errors bypass pause; they do not go
         // through the value-only gate).
         assert!(matches!(
-            tx.error(CaError::ServerError(192)), // ECA_DISCONN
+            tx.error(CaError::Disconnected),
             subscription::MonitorDeliveryOutcome::Delivered
         ));
 
@@ -6461,8 +6463,8 @@ mod monitor_pause_tests {
             .expect("error must deliver while paused")
             .expect("Some");
         assert!(
-            matches!(got, Err(CaError::ServerError(192))),
-            "ECA_DISCONN must bypass pause"
+            matches!(got, Err(CaError::Disconnected)),
+            "the disconnect must bypass pause"
         );
     }
 }
@@ -8577,7 +8579,7 @@ mod review_race_tests {
     /// subscription ahead of the disconnect, never on its successor.
     #[epics_macros_rs::epics_test]
     async fn a_closed_circuits_monitor_update_does_not_reach_the_subscription_on_its_successor() {
-        use epics_base_rs::error::eca::{ECA_DISCONN, ECA_NORMAL};
+        use epics_base_rs::error::eca::ECA_NORMAL;
         use tokio::io::AsyncWriteExt;
         let mut r = rig();
         let (updates, subid, b) = subscribed_on_b_after_a(&mut r, ECA_NORMAL, 1.0).await;
@@ -8590,7 +8592,7 @@ mod review_race_tests {
             updates.lock().clone(),
             [
                 "Double(1.0)".to_string(),
-                format!("{:?}", CaError::ServerError(ECA_DISCONN)),
+                format!("{:?}", CaError::Disconnected),
                 "Double(2.0)".to_string(),
             ],
             "A's update reached the subscription after A's close"
@@ -8601,7 +8603,7 @@ mod review_race_tests {
     /// update to the subscription's exception callback (`cac.cpp:971-975`).
     #[epics_macros_rs::epics_test]
     async fn a_closed_circuits_monitor_status_does_not_reach_the_subscription_on_its_successor() {
-        use epics_base_rs::error::eca::{ECA_DISCONN, ECA_NORDACCESS};
+        use epics_base_rs::error::eca::ECA_NORDACCESS;
         use tokio::io::AsyncWriteExt;
         let mut r = rig();
         let (updates, subid, b) = subscribed_on_b_after_a(&mut r, ECA_NORDACCESS, 0.0).await;
@@ -8615,7 +8617,7 @@ mod review_race_tests {
             updates.lock().clone(),
             [
                 denied.clone(),
-                format!("{:?}", CaError::ServerError(ECA_DISCONN)),
+                format!("{:?}", CaError::Disconnected),
                 denied,
             ],
             "A's status reached the subscription after A's close"

@@ -688,7 +688,7 @@ impl PvTask {
                     match result {
                         Some(Ok(snapshot)) => self.value_event(snapshot).await,
                         // A CA subscription survives a disconnect: it parks
-                        // one `ECA_DISCONN` here and resumes with the circuit.
+                        // one `Disconnected` here and resumes with the circuit.
                         // That death drops the subscription, so an event the
                         // server held across an unresponsive window lands on
                         // a cancelled subid. Any other error is a lost update.

@@ -213,6 +213,61 @@ async fn rust_client_handles_softioc_restart() {
     );
 }
 
+/// A monitor lives across an IOC restart: the first IOC's death reaches it
+/// as `Disconnected`, the error a get or put gives, and the second IOC's
+/// value follows, as libca calls the subscription's handler with ECA_DISCONN
+/// and keeps it installed (`cac.cpp:676-696`).
+#[epics_macros_rs::epics_test]
+#[ignore = "spawns external libca softIoc; run with --include-ignored"]
+async fn rust_client_monitor_survives_softioc_restart() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    require_tool("softIoc");
+    let held = named_port::HeldPort::tcp_and_udp();
+    let port = held.port;
+    let ioc1 = spawn_softioc_on(TEST_DB, port);
+    set_client_env(&ioc1.ca_addr_list(), port);
+
+    let client = epics_ca_rs::client::CaClient::new()
+        .await
+        .expect("CaClient");
+    let ch = client.create_channel("TEST:AI");
+    ch.wait_connected(fact_budget::FACT_BUDGET)
+        .await
+        .expect("first connect");
+    let mut monitor = ch.subscribe().await.expect("subscribe");
+    let mut next = async || {
+        epics_libcom_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, monitor.recv())
+            .await
+            .expect("a monitor event inside the budget")
+            .expect("the subscription outlives the restart")
+    };
+
+    let first = next().await.map(|s| s.value);
+    drop(ioc1);
+    let lost = next().await.map(|s| s.value);
+    let ioc2 = spawn_softioc_on(TEST_DB, port);
+    let back = next().await.map(|s| s.value);
+
+    let console = ioc2.console();
+    drop((monitor, ch));
+    client.shutdown().await;
+    drop(ioc2);
+
+    let is_42 =
+        |v: &epics_ca_rs::CaResult<EpicsValue>| matches!(v, Ok(v) if v.to_f64() == Some(42.0));
+    assert!(is_42(&first), "the first IOC's value: {first:?}");
+    assert!(
+        matches!(lost, Err(epics_ca_rs::CaError::Disconnected)),
+        "the first IOC's death: {lost:?}"
+    );
+    assert!(
+        is_42(&back),
+        "the second IOC's value: {back:?}; the second IOC said:\n{console}"
+    );
+}
+
 /// Stop or continue the IOC process; a stopped softIoc keeps its socket and
 /// answers nothing, which is the echo-timeout path, not a circuit close.
 fn signal(pid: u32, sig: &str) {

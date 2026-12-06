@@ -251,7 +251,7 @@ impl ClientChannel for NetChannel {
     }
 }
 
-/// Each event of `handle`, its disconnect's `ECA_DISCONN` among them.
+/// Each event of `handle`, its disconnect's `Disconnected` among them.
 fn values(handle: MonitorHandle) -> impl futures_util::Stream<Item = CaResult<Snapshot>> + Send {
     futures_util::stream::unfold(handle, |mut handle| async move {
         handle.recv().await.map(|event| (event, handle))

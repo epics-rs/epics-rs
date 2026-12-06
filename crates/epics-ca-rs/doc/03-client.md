@@ -295,7 +295,7 @@ the circuit's `CircuitIo`; the rest go to the coordinator as a
 | VERSION | (sets the circuit's minor, `CircuitIo::set_server_minor`, read by every request framed for it and by ECHO vs READ_SYNC) |
 | ACCESS_RIGHTS | `AccessRightsChanged` |
 | CREATE_CHAN | `ChannelCreated` |
-| READ_NOTIFY | Completes the get `io.claim_read(ioid)` returns, with the value or `CaError::ServerError(cid)`; a subscription's recovery re-read becomes `MonitorData` or `MonitorStatusError` |
+| READ_NOTIFY | Completes the get `io.claim_read(ioid)` returns, with the value or `CaError::ServerError(cid)` (`Disconnected` for ECA_DISCONN); a subscription's recovery re-read becomes `MonitorData` or `MonitorStatusError` |
 | WRITE_NOTIFY | Completes the put-callback `io.claim_write(ioid)` returns |
 | EVENT_ADD | `MonitorData` |
 | ECHO / READ_SYNC | (just resets liveness, no event) |

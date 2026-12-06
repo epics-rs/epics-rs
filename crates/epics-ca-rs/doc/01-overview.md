@@ -191,7 +191,8 @@ when `postsize == 0xFFFF` (large arrays). See `02-wire-protocol.md`.
 type.
 Wire-level errors carry an ECA code (61 codes total, see
 `protocol.rs::ECA_*`). `CaError::WriteFailed(eca)` is the common
-"server replied with an ECA error" case.
+"server replied with an ECA error" case. A disconnect is
+`CaError::Disconnected` on every path, a server's ECA_DISCONN included.
 
 ### Diagnostics
 

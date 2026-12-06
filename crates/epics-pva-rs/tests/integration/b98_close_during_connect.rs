@@ -147,7 +147,6 @@ async fn a_close_during_create_channel_keeps_the_channel_closed() {
         "B98:PV".into(),
         "u".into(),
         "h".into(),
-        Duration::from_secs(5),
         Duration::from_secs(40),
         pool.clone(),
         addr,

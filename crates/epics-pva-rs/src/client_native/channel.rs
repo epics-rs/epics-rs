@@ -95,7 +95,6 @@ pub struct Channel {
     pub state_changed: Notify,
     user: epics_base_rs::types::PvString,
     host: epics_base_rs::types::PvString,
-    op_timeout: std::time::Duration,
     /// The circuit bound threaded through `ConnectionPool::get_or_connect`
     /// into each `ServerConn`: pvxs `effective.tcpTimeout`
     /// (clientconn.cpp:71-72).
@@ -1103,13 +1102,11 @@ fn refusal_reenters_search(
 }
 
 impl Channel {
-    #[allow(clippy::too_many_arguments)] // the `reactor` capability is the 8th
     pub fn new(
         reactor: Reactor,
         pv_name: String,
         user: epics_base_rs::types::PvString,
         host: epics_base_rs::types::PvString,
-        op_timeout: std::time::Duration,
         tcp_timeout: std::time::Duration,
         pool: Arc<ConnectionPool>,
         search: SearchEngine,
@@ -1122,7 +1119,6 @@ impl Channel {
             state_changed: Notify::new(),
             user,
             host,
-            op_timeout,
             tcp_timeout,
             pool,
             resolver: Resolver::Search(search),
@@ -1140,13 +1136,11 @@ impl Channel {
     }
 
     /// Construct a channel that targets a fixed server address (no UDP search).
-    #[allow(clippy::too_many_arguments)] // the `reactor` capability is the 8th
     pub fn new_direct(
         reactor: Reactor,
         pv_name: String,
         user: epics_base_rs::types::PvString,
         host: epics_base_rs::types::PvString,
-        op_timeout: std::time::Duration,
         tcp_timeout: std::time::Duration,
         pool: Arc<ConnectionPool>,
         addr: std::net::SocketAddr,
@@ -1159,7 +1153,6 @@ impl Channel {
             state_changed: Notify::new(),
             user,
             host,
-            op_timeout,
             tcp_timeout,
             pool,
             resolver: Resolver::Direct(addr),
@@ -1876,11 +1869,11 @@ impl Channel {
         server.send(req).await?;
         self.stats.count_tx(req_len);
 
-        // A dropped waiter means the circuit went down mid-create.
-        let reply = epics_base_rs::runtime::task::timeout(self.op_timeout, waiter)
-            .await
-            .map_err(|_| PvaError::Timeout)?
-            .map_err(|_| PvaError::Disconnected)?;
+        // The channel creates until the reply comes, as in pvxs
+        // (`clientconn.cpp:341-400`); only an op's deadline or the channel's
+        // close ends the wait early. A dropped waiter means the circuit went
+        // down mid-create.
+        let reply = waiter.await.map_err(|_| PvaError::Disconnected)?;
         match reply {
             CreateReply::Created(created) => Ok((created, binding)),
             CreateReply::Refused(status) => Err(PvaError::Protocol(format!(
@@ -2057,7 +2050,6 @@ mod tests {
             "TEST:PV".into(),
             "u".into(),
             "h".into(),
-            std::time::Duration::from_secs(1),
             std::time::Duration::from_secs(40),
             pool,
             addr,
@@ -2237,7 +2229,6 @@ mod tests {
             "PVAFR12:MISSING:PV".into(),
             "u".into(),
             "h".into(),
-            op_timeout,
             Duration::from_secs(40),
             ConnectionPool::new(),
             engine,
@@ -2866,6 +2857,39 @@ mod tests {
         ch.disconnect();
         assert_eq!(alive_tasks(), before, "the ended SID started a task");
         pending_ticket(&ch);
+    }
+
+    /// A CREATE_CHANNEL waits for its reply, as pvxs leaves the channel
+    /// creating until it comes (`clientconn.cpp:341-400`): a reply slower
+    /// than the client's operation timeout still binds the channel.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_create_reply_slower_than_the_op_timeout_binds_the_channel() {
+        const NAME: &str = "SLOW:CREATE:PV";
+        let (_server, hit) = serve_one(NAME);
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = crate::client_native::context::PvaClient::builder()
+            .auto_addr_list(false)
+            .addr_list(vec![crate::config::Endpoint::from(
+                sink.local_addr().unwrap(),
+            )])
+            // not-a-wait: the value under test, which no reply beats.
+            .timeout(std::time::Duration::from_nanos(1))
+            .build();
+        let ch = client.channel(NAME).await.unwrap();
+        let (tx, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        let _handle = client
+            .connect(NAME)
+            .on_connect(move || {
+                let _ = tx.send(());
+            })
+            .exec()
+            .await
+            .unwrap();
+        pending_ticket(&ch).found(hit);
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, connected.recv())
+            .await
+            .expect("the create gave up on its reply");
     }
 
     /// A connect handle's channel whose connect fails goes back in the ring,

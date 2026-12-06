@@ -3359,11 +3359,14 @@ impl CaChannel {
             coord_tx: self.coord_tx.clone(),
             _channel: self.clone(),
         };
-        let consumer = subscription::Consumer::Callback {
-            callback: Arc::new(Mutex::new(callback)),
-            gone: monitor.gone.clone(),
-            lane: self.callbacks.clone(),
-        };
+        let env = epics_base_rs::runtime::env::get_lossy("EPICS_CA_MONITOR_QUEUE")
+            .and_then(|s| s.parse::<usize>().ok());
+        let consumer = subscription::Consumer::callback(
+            callback,
+            monitor.gone.clone(),
+            self.callbacks.clone(),
+            resolve_monitor_queue_size(env),
+        );
         monitor.subid = self.subscribe_consumer(0.0, mask, kind, consumer).await?;
         Ok(monitor)
     }
@@ -8755,16 +8758,17 @@ mod review_race_tests {
                 cid: 1,
                 mask: DBE_VALUE,
                 deadband: 0.0,
-                consumer: subscription::Consumer::Callback {
-                    callback: Arc::new(Mutex::new(Box::new(move |update: CaResult<Snapshot>| {
+                consumer: subscription::Consumer::callback(
+                    Box::new(move |update: CaResult<Snapshot>| {
                         sink.lock().push(match update {
                             Ok(s) => format!("{:?}", s.value),
                             Err(e) => format!("{e:?}"),
                         })
-                    }))),
-                    gone: Arc::default(),
-                    lane: callbacks::CallbackLane::inline(),
-                },
+                    }),
+                    Arc::default(),
+                    callbacks::CallbackLane::inline(),
+                    4,
+                ),
                 kind: subscription::SubscribeType::Fixed {
                     dbr_type: DbrType::new(epics_base_rs::types::DBR_DOUBLE).unwrap(),
                     count: 1,

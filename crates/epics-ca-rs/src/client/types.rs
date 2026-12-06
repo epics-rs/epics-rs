@@ -790,7 +790,10 @@ impl DeliveryFence {
     /// One more update leaving the read loop; the ticket rides its event.
     pub(crate) fn forward(self: &Arc<Self>) -> Delivery {
         self.forwarded.fetch_add(1, Ordering::Relaxed);
-        Delivery(self.clone())
+        Delivery {
+            fence: self.clone(),
+            updates: 1,
+        }
     }
 
     /// The position of a reply the read loop reads now: behind every update
@@ -806,12 +809,33 @@ impl DeliveryFence {
 
 /// An update's place in its circuit's [`DeliveryFence`], dropped once the
 /// update is in its subscription's queue or slot.
-pub(crate) struct Delivery(Arc<DeliveryFence>);
+pub(crate) struct Delivery {
+    fence: Arc<DeliveryFence>,
+    /// The updates it stands for: its own and those merged into it.
+    updates: u64,
+}
+
+impl Delivery {
+    /// Stand for `other` too when it is of the same circuit, so the two
+    /// are counted delivered together; `other` is handed back otherwise.
+    pub(crate) fn merge(&mut self, mut other: Delivery) -> Option<Delivery> {
+        if !Arc::ptr_eq(&self.fence, &other.fence) {
+            return Some(other);
+        }
+        self.updates += std::mem::take(&mut other.updates);
+        None
+    }
+}
 
 impl Drop for Delivery {
     fn drop(&mut self) {
-        self.0.delivered.fetch_add(1, Ordering::Release);
-        self.0.progressed.notify_waiters();
+        if self.updates == 0 {
+            return;
+        }
+        self.fence
+            .delivered
+            .fetch_add(self.updates, Ordering::Release);
+        self.fence.progressed.notify_waiters();
     }
 }
 

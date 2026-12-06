@@ -11,7 +11,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use epics_base_rs::runtime::background::{DedicatedExecutor, facility};
 use epics_base_rs::runtime::sync::{mpsc, oneshot};
@@ -69,9 +69,18 @@ pub(crate) struct CallbackLane {
 struct Shared {
     /// Jobs queued and not yet returned.
     queued: AtomicUsize,
+    /// Jobs ever queued: the number of the newest.
+    sent: AtomicU64,
+    /// The release job queued last, by number, with the deliveries it
+    /// holds until it runs.
+    releasing: parking_lot::Mutex<Option<(u64, Arc<Releases>)>>,
     /// The jobs the closed channel refuses.
     tail: parking_lot::Mutex<Tail>,
 }
+
+/// The deliveries a release job drops, at most one per circuit; `None` once
+/// the job has taken them.
+type Releases = parking_lot::Mutex<Option<Vec<Delivery>>>;
 
 #[derive(Default)]
 struct Tail {
@@ -163,8 +172,14 @@ impl Shared {
 impl CallbackLane {
     /// Run `job` after every job queued before it.
     pub(crate) fn run(&self, job: impl FnOnce() + Send + 'static) {
+        self.queue(Box::new(job));
+    }
+
+    /// [`Self::run`], returning the job's number.
+    fn queue(&self, job: Job) -> u64 {
         self.shared.queued.fetch_add(1, Ordering::SeqCst);
-        if let Err(mpsc::error::SendError(Msg::Run(job))) = self.tx.send(Msg::Run(Box::new(job))) {
+        let number = self.shared.sent.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Err(mpsc::error::SendError(Msg::Run(job))) = self.tx.send(Msg::Run(job)) {
             let mut tail = self.shared.tail.lock();
             tail.jobs.push_back(job);
             if !std::mem::replace(&mut tail.running, true) {
@@ -172,6 +187,7 @@ impl CallbackLane {
                 self.shared.run_tail();
             }
         }
+        number
     }
 
     /// [`Self::run`], resolved once `job` has returned.
@@ -186,13 +202,32 @@ impl CallbackLane {
 
     /// Drop `delivery` once every job queued before it has returned, so the
     /// replies it fences settle after the callbacks of the updates before
-    /// them. With none queued that is now.
+    /// them. With none queued that is now. A release job no other job has
+    /// been queued behind takes it in, so releases add at most one job for
+    /// each job they wait on.
     pub(crate) fn release(&self, delivery: Delivery) {
         if self.shared.queued.load(Ordering::SeqCst) == 0 {
-            drop(delivery);
-        } else {
-            self.run(move || drop(delivery));
+            return;
         }
+        let mut releasing = self.shared.releasing.lock();
+        if let Some((number, releases)) = releasing.as_ref()
+            && *number == self.shared.sent.load(Ordering::SeqCst)
+            && let Some(held) = releases.lock().as_mut()
+        {
+            let mut delivery = delivery;
+            for same_circuit in held.iter_mut() {
+                match same_circuit.merge(delivery) {
+                    None => return,
+                    Some(other) => delivery = other,
+                }
+            }
+            held.push(delivery);
+            return;
+        }
+        let releases = Arc::new(parking_lot::Mutex::new(Some(vec![delivery])));
+        let taken = releases.clone();
+        let number = self.queue(Box::new(move || drop(taken.lock().take())));
+        *releasing = Some((number, releases));
     }
 
     /// A lane with no thread: each job runs where it is queued.
@@ -246,6 +281,45 @@ mod tests {
         timeout(FACT_BUDGET, lane.run_and_wait(|| {}))
             .await
             .expect("a job awaited behind the panics never returned");
+    }
+
+    /// Releases behind a busy job are held together: they queue one job, not
+    /// one each, and none settles before the busy job returns.
+    #[epics_macros_rs::epics_test]
+    async fn releases_behind_a_busy_job_are_held_together() {
+        use crate::client::types::{Answer, DeliveryFence};
+
+        let reactor = Reactor::current().expect("reactor");
+        let thread = CallbackThread::start(&reactor).expect("lane");
+        let lane = thread.lane().clone();
+        let (entered_tx, entered) = oneshot::channel();
+        let (open, gate) = std_mpsc::channel::<()>();
+        lane.run(move || {
+            let _ = entered_tx.send(());
+            let _ = gate.recv_timeout(FACT_BUDGET);
+        });
+        timeout(FACT_BUDGET, entered).await.unwrap().unwrap();
+
+        let fence = DeliveryFence::new();
+        for _ in 0..1000 {
+            lane.release(fence.forward());
+        }
+        assert_eq!(
+            lane.shared.queued.load(Ordering::SeqCst),
+            2,
+            "the busy job and one release"
+        );
+        let mut settled = std::pin::pin!(Answer::new(Ok(()), fence.point()).settle());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            std::future::Future::poll(settled.as_mut(), &mut cx).is_pending(),
+            "settled before the job ahead of the releases returned"
+        );
+        open.send(()).unwrap();
+        timeout(FACT_BUDGET, settled)
+            .await
+            .expect("settled once the job returned")
+            .unwrap();
     }
 
     /// Every job queued while the lane ends runs: a send the channel took

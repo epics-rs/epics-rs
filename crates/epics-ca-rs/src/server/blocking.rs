@@ -95,7 +95,7 @@
 //! the async put-callback (`dbNotify.c` callDone fires later on a background
 //! thread), so when a record's process cycle goes async the head returns the
 //! completion receiver and the shared core hands it to the event thread
-//! (`SubscriptionDelivery::HandOff`, `EventTaskControl::WriteComplete`); the
+//! (`SubscriptionDelivery::HandOff`, the circuit's `WriteEnds`); the
 //! event thread awaits it in its `select` and writes the deferred WRITE_NOTIFY
 //! reply under the SAME send lock, so the dispatch thread stays responsive and
 //! there is ONE owner of async socket writes. The one thing that does park the
@@ -160,7 +160,7 @@ use crate::server::tcp::{
     ReadStep, Resume, ServerCaps, SubscriptionDelivery, dispatch_message, finish_write,
     is_peer_disconnect, log_circuit, on_event_add, on_event_cancel, on_read,
     print_forcing_disconnect, report_gate_error, resume_write, run_event_task, serve_write_head,
-    start_reply_owner,
+    start_reply_owner, write_end_queue,
 };
 use crate::server::udp::{self, SearchReplyBatch};
 
@@ -1645,6 +1645,7 @@ fn handle_client_blocking(
     // silence — and it is gone rather than handled: admission moved up to the
     // accept loop's one `acquire`, which refuses *before* any of this runs.
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<EventTaskControl>();
+    let (write_ends, ended_writes) = write_end_queue();
     let event_send_lock = send_lock.clone();
     let event_user = state.event_user();
     let event_minor = state.circuit_minor();
@@ -1672,7 +1673,8 @@ fn handle_client_blocking(
             None,
         );
         let sink = EventSendBuf(event_send_lock);
-        if block_on_sync(run_event_task(event_user, ev_rx, table, sink, event_minor)).is_err() {
+        let task = run_event_task(event_user, ev_rx, ended_writes, table, sink, event_minor);
+        if block_on_sync(task).is_err() {
             tracing::error!(
                 target: "epics_ca_rs::server::blocking",
                 %peer,
@@ -1814,7 +1816,7 @@ fn handle_client_blocking(
                         Err(e) => Err(e),
                     }
                 } else if hdr.cmmd == CA_PROTO_EVENT_ADD {
-                    let delivery = SubscriptionDelivery::HandOff(&ev_tx);
+                    let delivery = SubscriptionDelivery::HandOff(&write_ends);
                     on_event_add(&hdr, &payload, &mut c.state, &outbox, peer, None, &delivery)
                 } else if hdr.cmmd == CA_PROTO_EVENT_CANCEL {
                     on_event_cancel(&hdr, &mut c.state, &outbox, peer, None)
@@ -1848,7 +1850,7 @@ fn handle_client_blocking(
                             }
                         }
                         let c = &mut *guard;
-                        let delivery = SubscriptionDelivery::HandOff(&ev_tx);
+                        let delivery = SubscriptionDelivery::HandOff(&write_ends);
                         // Each branch matches its own result in place: merged
                         // into one before the match, the outcome is copied
                         // twice more on every WRITE.

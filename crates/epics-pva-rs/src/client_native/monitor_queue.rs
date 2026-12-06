@@ -316,16 +316,19 @@ impl DeliveryTask {
     /// use. That thread is neither a runtime worker nor one a circuit's
     /// reader, writer or heartbeat runs on, so a callback that blocks stalls
     /// its client's other deliveries but no circuit's I/O nor the runtime's
-    /// I/O and time drivers.
-    pub(crate) fn spawn<D, Fut>(channel: &Channel, drain: D) -> JoinFuture<Fut::Output>
+    /// I/O and time drivers. Fails if that thread cannot start.
+    pub(crate) fn spawn<D, Fut>(
+        channel: &Channel,
+        drain: D,
+    ) -> std::io::Result<JoinFuture<Fut::Output>>
     where
         D: FnOnce(DeliveryTask) -> Fut,
         Fut: std::future::Future + Send + 'static,
         Fut::Output: Send + 'static,
     {
-        channel
+        Ok(channel
             .reactor()
-            .spawn_on(channel.callbacks(), drain(DeliveryTask(())))
+            .spawn_on(channel.callbacks()?, drain(DeliveryTask(()))))
     }
 }
 

@@ -718,10 +718,9 @@ impl ConnectionPool {
 
     /// The client's callback thread, which [`Self::bind`] starts before the
     /// client builds a channel. A pool a channel was built on without `bind`
-    /// starts it here, with no caller to fail.
-    fn callbacks(&self) -> &epics_base_rs::runtime::background::DedicatedExecutor {
+    /// starts it here, failing the caller that needed it.
+    fn callbacks(&self) -> std::io::Result<&epics_base_rs::runtime::background::DedicatedExecutor> {
         start_once(&self.callbacks, "PVAC-cb")
-            .unwrap_or_else(|e| panic!("start the PVA client callback thread: {e}"))
     }
 
     /// Starts the client's threads, if they are not yet, and returns
@@ -1175,7 +1174,9 @@ impl Channel {
     }
 
     /// The executor this channel's client runs its monitor drains on.
-    pub(crate) fn callbacks(&self) -> &epics_base_rs::runtime::background::DedicatedExecutor {
+    pub(crate) fn callbacks(
+        &self,
+    ) -> std::io::Result<&epics_base_rs::runtime::background::DedicatedExecutor> {
         self.pool.callbacks()
     }
 
@@ -1886,8 +1887,12 @@ impl Channel {
     /// Registers `connector` (pvxs `ConnectBuilder::exec`,
     /// `client.cpp:268-283`): it is told the channel's state now and then each
     /// edge, and the channel resolves itself while it is unbound and has
-    /// connectors.
-    pub(crate) fn add_connector(self: &Arc<Self>, connector: &Arc<Connector>) {
+    /// connectors. Fails if the callback thread its edges run on cannot start.
+    pub(crate) fn add_connector(
+        self: &Arc<Self>,
+        connector: &Arc<Connector>,
+    ) -> std::io::Result<()> {
+        self.callbacks()?;
         let mut c = self.link.connectors.lock();
         c.channel = Arc::downgrade(self);
         connector.first(c.bound.is_some());
@@ -1896,6 +1901,7 @@ impl Channel {
         if c.bound.is_none() {
             c.resolve(self);
         }
+        Ok(())
     }
 
     /// pvxs `~ConnectImpl` (`client.cpp:255-267`): no edge is recorded for
@@ -1914,10 +1920,15 @@ impl Channel {
     /// Runs `connector` on the client's callback thread with the client's
     /// runtime entered, as its monitor drains run, so a callback can use it.
     fn deliver(&self, connector: &Arc<Connector>) {
+        let callbacks = self
+            .pool
+            .callbacks
+            .get()
+            .expect("add_connector started the callback thread");
         let connector = Arc::clone(connector);
         drop(
             self.reactor
-                .spawn_on(self.callbacks(), async move { connector.run() }),
+                .spawn_on(callbacks, async move { connector.run() }),
         );
     }
 
@@ -3089,6 +3100,46 @@ mod tests {
                         .exec()
                         .await
                         .expect("the client's threads never started once free");
+                });
+            },
+        );
+    }
+
+    /// A monitor on a channel built over a pool no client bound fails when
+    /// the callback thread it needs cannot start, and starts it once free.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_monitor_on_an_unbound_pool_fails_while_its_callback_thread_cannot_start() {
+        use super::thread_limit::{NoThreads, in_own_process};
+        in_own_process(
+            "client_native::channel::tests::\
+             a_monitor_on_an_unbound_pool_fails_while_its_callback_thread_cannot_start",
+            || {
+                epics_base_rs::runtime::task::test_block_on(async {
+                    let ch = Arc::new(Channel::new_direct(
+                        crate::test_reactor(),
+                        "NOTHREAD:MONITOR:PV".into(),
+                        "u".into(),
+                        "h".into(),
+                        std::time::Duration::from_secs(40),
+                        ConnectionPool::new(),
+                        "127.0.0.1:1".parse().unwrap(),
+                    ));
+                    let monitor = |ch: &Arc<Channel>| {
+                        super::super::ops_v2::op_monitor_handle(
+                            Arc::clone(ch),
+                            &[],
+                            0,
+                            |_, _| (),
+                            |_| (),
+                        )
+                    };
+                    let refused = {
+                        let _none = NoThreads::new();
+                        monitor(&ch)
+                    };
+                    assert!(refused.is_err(), "a monitor ran with no callback thread");
+                    monitor(&ch).expect("the callback thread never started once free");
                 });
             },
         );

@@ -1703,13 +1703,7 @@ impl PvaClient {
         C: FnMut(MonitorConnEvent) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        Ok(op_monitor_raw_frames_handle(
-            ch,
-            &[],
-            self.inner.config.pipeline_size,
-            callback,
-            on_conn,
-        ))
+        op_monitor_raw_frames_handle(ch, &[], self.inner.config.pipeline_size, callback, on_conn)
     }
 
     /// Like [`Self::pvmonitor_raw_frames_handle`] but opens the upstream
@@ -1738,13 +1732,13 @@ impl PvaClient {
         C: FnMut(MonitorConnEvent) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        Ok(op_monitor_raw_frames_handle_with_request(
+        op_monitor_raw_frames_handle_with_request(
             ch,
             pv_request,
             self.inner.config.pipeline_size,
             callback,
             on_conn,
-        ))
+        )
     }
 
     /// `pvmonitor` with a custom pvRequest. Common uses:
@@ -1831,13 +1825,7 @@ impl PvaClient {
         C: FnMut(MonitorConnEvent) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        Ok(op_monitor_handle(
-            ch,
-            &[],
-            self.inner.config.pipeline_size,
-            callback,
-            on_conn,
-        ))
+        op_monitor_handle(ch, &[], self.inner.config.pipeline_size, callback, on_conn)
     }
 
     /// Like [`Self::pvmonitor_handle`] but pinned to `server`. Mirrors
@@ -1856,13 +1844,7 @@ impl PvaClient {
         C: FnMut(MonitorConnEvent) + Send + 'static,
     {
         let ch = self.channel_with_forced(pv_name, Some(server)).await?;
-        Ok(op_monitor_handle(
-            ch,
-            &[],
-            self.inner.config.pipeline_size,
-            callback,
-            on_conn,
-        ))
+        op_monitor_handle(ch, &[], self.inner.config.pipeline_size, callback, on_conn)
     }
 
     /// Monitor with typed events (`Connected`/`Data`/`Disconnected`/
@@ -2632,7 +2614,7 @@ impl<'a> ConnectBuilder<'a> {
             None => self.client.channel(&self.pv_name).await?,
         };
         let connector = Arc::new(Connector::new(self.on_connect, self.on_disconnect));
-        ch.add_connector(&connector);
+        ch.add_connector(&connector)?;
         Ok(ConnectHandle {
             ch,
             connector,
@@ -2681,12 +2663,11 @@ impl ConnectHandle {
         self.connector.stop();
         self.ch.remove_connector(&self.connector);
         // One worker runs the callback thread's queue in order, so this runs
-        // after any run of the connector queued before it.
-        let _ = self
-            .ch
-            .reactor()
-            .spawn_on(self.ch.callbacks(), async {})
-            .await;
+        // after any run of the connector queued before it; with no thread
+        // nothing is queued.
+        if let Ok(callbacks) = self.ch.callbacks() {
+            let _ = self.ch.reactor().spawn_on(callbacks, async {}).await;
+        }
     }
 }
 
@@ -3286,7 +3267,7 @@ mod tests {
     async fn hold_callback_thread(ch: &Arc<Channel>) -> std::sync::mpsc::Sender<()> {
         let (release, held) = std::sync::mpsc::channel::<()>();
         let (started, running) = tokio::sync::oneshot::channel();
-        drop(ch.reactor().spawn_on(ch.callbacks(), async move {
+        drop(ch.reactor().spawn_on(ch.callbacks().unwrap(), async move {
             let _ = started.send(());
             let _ = held.recv();
         }));
@@ -3301,7 +3282,7 @@ mod tests {
     async fn callback_thread_drained(ch: &Arc<Channel>) {
         epics_base_rs::runtime::task::timeout(
             fact_budget::FACT_BUDGET,
-            ch.reactor().spawn_on(ch.callbacks(), async {}),
+            ch.reactor().spawn_on(ch.callbacks().unwrap(), async {}),
         )
         .await
         .expect("the callback thread never drained")

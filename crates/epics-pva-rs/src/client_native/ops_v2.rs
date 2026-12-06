@@ -2909,7 +2909,7 @@ where
             self.0.abort();
         }
     }
-    let mut task = AbortOnDrop(DeliveryTask::spawn(channel, drain));
+    let mut task = AbortOnDrop(DeliveryTask::spawn(channel, drain)?);
     match (&mut task.0).await {
         Ok(end) => end,
         Err(e) if e.is_cancelled() => Err(PvaError::Protocol("monitor task cancelled".into())),
@@ -3270,14 +3270,15 @@ where
 /// (the shape that produced the §12.8 defect family).
 ///
 /// Every frame of one INIT cycle carries the same descriptor `Arc`, and
-/// each INIT (the first and every reopen) allocates a new one.
+/// each INIT (the first and every reopen) allocates a new one. Fails if the
+/// client's callback thread cannot start.
 pub fn op_monitor_raw_frames_handle<F, C>(
     channel: Arc<Channel>,
     fields: &[&str],
     pipeline_size: u32,
     callback: F,
     on_conn: C,
-) -> SubscriptionHandle
+) -> PvaResult<SubscriptionHandle>
 where
     F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send + 'static,
     C: FnMut(MonitorConnEvent) + Send + 'static,
@@ -3305,14 +3306,15 @@ where
 /// request.
 ///
 /// Every frame of one INIT cycle carries the same descriptor `Arc`, and
-/// each INIT (the first and every reopen) allocates a new one.
+/// each INIT (the first and every reopen) allocates a new one. Fails if the
+/// client's callback thread cannot start.
 pub fn op_monitor_raw_frames_handle_with_request<F, C>(
     channel: Arc<Channel>,
     pv_request: PvField,
     pipeline_size: u32,
     callback: F,
     on_conn: C,
-) -> SubscriptionHandle
+) -> PvaResult<SubscriptionHandle>
 where
     F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send + 'static,
     C: FnMut(MonitorConnEvent) + Send + 'static,
@@ -3334,7 +3336,7 @@ fn spawn_raw_frames_handle<F, C>(
     pipeline_size: u32,
     callback: F,
     on_conn: C,
-) -> SubscriptionHandle
+) -> PvaResult<SubscriptionHandle>
 where
     F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send + 'static,
     C: FnMut(MonitorConnEvent) + Send + 'static,
@@ -3381,12 +3383,12 @@ where
                 conn: ConnEventOwner::new(on_conn),
             },
         )
-    });
+    })?;
 
-    SubscriptionHandle {
+    Ok(SubscriptionHandle {
         state,
         task: Some(task),
-    }
+    })
 }
 
 /// A drain loop's callback, with the proof that it runs on a client-owned
@@ -3933,14 +3935,15 @@ where
 /// ([`MonitorConnEvent`]) — the ONLY place a consumer may learn that the
 /// upstream came or went. It is a required parameter, not an option, so no
 /// call site can open a handle monitor with no way to observe a disconnect
-/// (the shape that produced the §12.8 defect family).
+/// (the shape that produced the §12.8 defect family). Fails if the client's
+/// callback thread cannot start.
 pub fn op_monitor_handle<F, C>(
     channel: Arc<Channel>,
     fields: &[&str],
     pipeline_size: u32,
     callback: F,
     on_conn: C,
-) -> SubscriptionHandle
+) -> PvaResult<SubscriptionHandle>
 where
     F: FnMut(&FieldDesc, &PvField) + Send + 'static,
     C: FnMut(MonitorConnEvent) + Send + 'static,
@@ -3973,12 +3976,12 @@ where
                 conn: ConnEventOwner::new(on_conn),
             },
         )
-    });
+    })?;
 
-    SubscriptionHandle {
+    Ok(SubscriptionHandle {
         state,
         task: Some(task),
-    }
+    })
 }
 
 /// Run a monitor and deliver [`MonitorEvent`] values to `callback`.
@@ -9091,7 +9094,8 @@ mod tests {
                 let _ = tx.send(intro.clone());
             },
             |_| {},
-        );
+        )
+        .unwrap();
         let mut next = async || {
             epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, rx.recv())
                 .await

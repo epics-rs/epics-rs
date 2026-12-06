@@ -106,9 +106,10 @@
 //! (`a_blocked_callback_does_not_strand_its_neighbours`).
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
-use crate::runtime::sync::{Event, EventWaiter, Signalled};
+use crate::runtime::sync::{Event, EventWaiter, Signalled, Waiter};
 
 /// The empty-stack index. No arena can hold this many elements — [`MAX_CHUNKS`]
 /// stops 64 short of it — so it cannot collide with a real node.
@@ -471,7 +472,25 @@ struct Root(AtomicU64);
 pub(super) struct BandQueue<T> {
     inbox: Root,
     ready: Root,
+    /// Microseconds past `epoch` (odd, so never 0) at which a requester first
+    /// found the inbox's batch waiting on a lone running worker, or 0. The
+    /// worker that takes the inbox clears it — see [`BandQueue::inbox_stalled`].
+    stalled_since: Root,
+    epoch: Instant,
     nodes: Pool<T>,
+}
+
+/// How long a batch may wait for a lone running worker to take it before a
+/// requester wakes another — #996's `CB_STALE_US`.
+const STALE_US: u64 = 20;
+
+/// What a push's linking CAS found in the inbox ([`BandQueue::publish`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Push {
+    /// The inbox was empty: this entry began a batch.
+    Began,
+    /// The inbox held a batch no worker had taken yet.
+    Joined,
 }
 
 // SAFETY: every field is reached through atomics, and the one piece of
@@ -487,6 +506,8 @@ impl<T> BandQueue<T> {
         BandQueue {
             inbox: Root(AtomicU64::new(pack(IDX_NONE, 0))),
             ready: Root(AtomicU64::new(pack(IDX_NONE, 0))),
+            stalled_since: Root(AtomicU64::new(0)),
+            epoch: Instant::now(),
             nodes: Pool::new(capacity),
         }
     }
@@ -502,9 +523,9 @@ impl<T> BandQueue<T> {
     /// from it, and a load afterwards would read a depth a worker has already
     /// lowered.
     ///
-    /// `recruit` is called by the push that *began* a batch — see
-    /// [`BandQueue::publish`].
-    pub(super) fn push_ring(&self, v: T, recruit: impl FnOnce()) -> Result<usize, T> {
+    /// `recruit` is told whether this push began the batch or joined one —
+    /// see [`BandQueue::publish`].
+    pub(super) fn push_ring(&self, v: T, recruit: impl FnOnce(Push)) -> Result<usize, T> {
         match self.nodes.alloc_ring() {
             Some((i, depth)) => {
                 self.publish(i, v, recruit);
@@ -524,7 +545,7 @@ impl<T> BandQueue<T> {
     /// Submit `v` without taking a ring slot — the run-queue entries that
     /// share the band's FIFO but not its bound. `Err(v)` only when the arena's
     /// index space is exhausted, which is 4 G entries on one band.
-    pub(super) fn push_task(&self, v: T, recruit: impl FnOnce()) -> Result<(), T> {
+    pub(super) fn push_task(&self, v: T, recruit: impl FnOnce(Push)) -> Result<(), T> {
         match self.nodes.alloc_task() {
             Some(i) => {
                 self.publish(i, v, recruit);
@@ -534,18 +555,15 @@ impl<T> BandQueue<T> {
         }
     }
 
-    /// Put `v` in node `i`, link it into the inbox, and call `recruit` when
-    /// this entry *began* the batch the inbox is accumulating.
+    /// Put `v` in node `i`, link it into the inbox, and tell `recruit` whether
+    /// this entry began the batch the inbox is accumulating or joined it.
     ///
-    /// Only the CAS that links the node can answer that, which is why the
-    /// recruitment decision lives here rather than in the requester: an empty
-    /// inbox read before the push is a different claim, and a batch taken
-    /// between that read and this CAS turns it into the wrong one — the
-    /// requester declines to recruit for a batch that has nobody coming, and
-    /// a worker already inside a callback never looks again. An inbox that is
-    /// *not* empty at this CAS is a batch no worker has taken yet, because a
-    /// refill takes the whole chain in one CAS; whoever answers that batch's
-    /// recruitment therefore answers for this entry too.
+    /// Only the CAS that links the node can answer that: an empty inbox read
+    /// before the push is a different claim, and a batch taken between that
+    /// read and this CAS turns it into the wrong one. An inbox that is *not*
+    /// empty at this CAS is a batch no worker has taken yet, because a refill
+    /// takes the whole chain in one CAS. What the requester does with the
+    /// answer is [`Parking::recruit`].
     ///
     /// The CAS is sequentially consistent, not merely release: `recruit` goes
     /// on to test whether a worker is parked, and a store followed by a load
@@ -554,7 +572,7 @@ impl<T> BandQueue<T> {
     /// sits in the store buffer, and the pusher decides not to wake the worker
     /// that is deciding not to see the entry. Lock `cmpxchg` already carries
     /// this on x86.
-    fn publish(&self, i: u32, v: T, recruit: impl FnOnce()) {
+    fn publish(&self, i: u32, v: T, recruit: impl FnOnce(Push)) {
         let node = unsafe { self.nodes.get(i) };
         // Ours until the CAS below links it.
         unsafe { *node.value.get() = Some(v) };
@@ -568,9 +586,11 @@ impl<T> BandQueue<T> {
                 .compare_exchange_weak(head, bump(head, i), Ordering::SeqCst, Ordering::Acquire)
                 .is_ok()
             {
-                if idx_of(head) == IDX_NONE {
-                    recruit();
-                }
+                recruit(if idx_of(head) == IDX_NONE {
+                    Push::Began
+                } else {
+                    Push::Joined
+                });
                 return;
             }
         }
@@ -699,6 +719,10 @@ impl<T> BandQueue<T> {
             // Another worker took the chain this one had seen.
             return None;
         }
+        // The batch is moving: a requester's stall clock on it stops here.
+        if self.stalled_since.0.load(Ordering::Relaxed) != 0 {
+            self.stalled_since.0.store(0, Ordering::Relaxed);
+        }
         // Reverse in place: the inbox is newest-first, submission order is the
         // other way round. Every node in the chain is this thread's.
         let mut oldest = IDX_NONE;
@@ -776,6 +800,39 @@ impl<T> BandQueue<T> {
         idx_of(self.ready.0.load(Ordering::SeqCst)) == IDX_NONE
             && idx_of(self.inbox.0.load(Ordering::SeqCst)) == IDX_NONE
     }
+
+    /// Asked by a push that joined a batch while one worker of the band is
+    /// running: whether no worker has taken the inbox for [`STALE_US`] since a
+    /// requester first asked, in which case this call — and no other in the
+    /// next interval — answers yes.
+    ///
+    /// The first asker starts the clock, so the interval is measured from
+    /// the first request that saw the batch waiting, as #996 measures it
+    /// (`callback.c:808-822`). Every write is a hint: a refill racing a
+    /// requester can erase a clock just started or leave an old one for the
+    /// next batch, which delays a rescue by one request or spends one wake.
+    pub(super) fn inbox_stalled(&self) -> bool {
+        self.inbox_stalled_at(self.epoch.elapsed().as_micros() as u64 | 1)
+    }
+
+    /// [`BandQueue::inbox_stalled`] asked at `now`, microseconds past `epoch`;
+    /// `now` is never 0, which is the stopped clock.
+    fn inbox_stalled_at(&self, now: u64) -> bool {
+        let since = self.stalled_since.0.load(Ordering::Relaxed);
+        if since == 0 {
+            let _ =
+                self.stalled_since
+                    .0
+                    .compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+            return false;
+        }
+        now.saturating_sub(since) >= STALE_US
+            && self
+                .stalled_since
+                .0
+                .compare_exchange(since, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
 }
 
 /// The `ready` root as one worker last left it — C's `*ph`
@@ -814,11 +871,8 @@ impl ReadyCursor {
 ///
 /// A worker recruits another on `more` and nothing else. It is the pop's own
 /// CAS speaking, so it can be behind the queue by the time it is read: a batch
-/// that arrived since is one whose own first push already answered for it (see
-/// [`Parking`]), and an entry this worker drained in the meantime needs no
-/// second worker. What the band must never do is let a published entry wait
-/// for a *later* push to be noticed, and that is the requester's rule, not
-/// this one.
+/// that arrived since is its requesters' to recruit for (see [`Parking`]), and
+/// an entry this worker drained in the meantime needs no second worker.
 pub(super) struct Popped<T> {
     pub(super) value: T,
     pub(super) more: bool,
@@ -964,44 +1018,36 @@ impl<T> Drop for Returns<'_, T> {
 ///
 /// ## Who wakes a worker
 ///
-/// **Every published entry has a committed observer** — a worker that reads the
-/// queue after the entry is visible and before it next sleeps. One rule gives
-/// every entry one: *the push that begins a batch wakes a sleeper, if any
-/// worker is asleep*. Whether a push began a batch is not an opinion about the
-/// band's state but a property of the push's own linking CAS — the inbox head
-/// it displaced ([`BandQueue::publish`]) — and a refill takes the whole inbox
-/// chain in one CAS, so a push that joined a batch is taken by whoever takes
-/// that batch, whose own starter already answered for it.
+/// The push that begins a batch wakes a sleeper, if any worker is asleep;
+/// whether a push began one is a property of its own linking CAS
+/// ([`Push`], [`BandQueue::publish`]). A requester must not infer an observer
+/// from a worker being awake: a worker inside a callback that blocks never
+/// reads the queue again. The wake therefore has to come out of a worker's
+/// sleep ([`Parking::wake_one`], which is why a claim another signaller holds
+/// does not end its scan), and the `sleepers` load that gates it is paired
+/// with the SeqCst push: either the parked worker's poll sees the entry or the
+/// requester's load sees it parked. That pair is why [`BandQueue::publish`]
+/// and [`BandQueue::is_empty`] are both SeqCst.
 ///
-/// What a requester must *not* do is infer an observer from a worker being
-/// awake. An awake worker's last queue read may already be behind it, and a
-/// worker inside a callback that blocks never reads again — so an entry
-/// credited to it waits for the next push. The wake therefore has to come out
-/// of a worker's sleep ([`Parking::wake_one`], which is why a claim another
-/// signaller holds does not end its scan), and the `sleepers` load that gates
-/// it is paired with the SeqCst push: either the parked worker's poll sees the
-/// entry or the requester's load sees it parked. That pair is why
-/// [`BandQueue::publish`] and [`BandQueue::is_empty`] are both SeqCst.
+/// A push that joins a batch cannot leave it to the wake its first push made:
+/// the worker that wake chose can be held off its CPU before it reaches the
+/// inbox, preempted where it cannot migrate, and every request behind it then
+/// waits out the preemption while the band's other workers sleep. Nor can it
+/// count on a worker inside a callback, which reads the inbox only once the
+/// callback returns. So a joining push counts the workers that will take the
+/// batch, out of their park and not inside a callback ([`Parking::recruit`]):
 ///
-/// Spreading the batch over more workers belongs to the workers — each pop
-/// that leaves work behind wakes another ([`Parking::wake_one`] in the band's
-/// loop), so the cascade is paid for on the band's threads and not on the
-/// requester's. A scan thread pushing into a band that is keeping up issues no
-/// syscall at all.
+/// - none: the push wakes a spare, unless two are woken and not yet run;
+/// - one: trusted while the inbox keeps being taken, and distrusted once a
+///   batch has waited [`STALE_US`] for it. #996 measures that progress in
+///   callbacks run; here it is the inbox being taken, which is what a joining
+///   entry waits for;
+/// - two or more: trusted, which keeps the clock off a busy band's pushes.
 ///
-/// #996 declines the recruiting wake on exactly the inference above: it skips
-/// it while some awake worker sits between callbacks and so will read the
-/// inbox next (`anyReady`, `callback.c:519`). That worker is trusted without
-/// being verified, which is why #996 then needs `CB_STALE_US` — no worker
-/// finishing a batch for 20 µs is read as the trusted worker having been
-/// preempted, and the requester wakes a sleeper after all
-/// (`callback.c:808-822`). Neither is here. The window `anyReady` reports is
-/// the few instructions between a worker's `busy = 0` and its next queue read,
-/// so what the rule saves is a wake the band almost never needed to skip, and
-/// declining on it is precisely what made a timeout necessary to get liveness
-/// back. One wake per batch, decided by the batch's own first push, needs no
-/// clock on the request path, no progress counter and no per-worker `busy`
-/// flag.
+/// Spreading a batch once it is taken belongs to the workers — each pop that
+/// leaves work behind wakes another ([`Parking::wake_one`] in the band's
+/// loop), so that cascade is paid for on the band's threads. A scan thread
+/// pushing into a band whose workers are all running issues no syscall.
 ///
 /// Given its own cache-line block, for the same reason [`Root`] has one:
 /// `sleepers` is written by a worker on every park and unpark, while the band's
@@ -1026,13 +1072,32 @@ pub(super) struct Parking {
     /// slot with another, which would turn one worker's "I am awake" into the
     /// other's lost wake-up.
     slots: Box<[Event]>,
+    /// Per worker, whether it is inside a callback ([`Parking::in_callback`]).
+    /// Each has a 128-byte block of its own, as C aligns `cbWorker` for its
+    /// `busy` flag: its worker writes it twice per callback.
+    in_callback: Box<[InCallback]>,
 }
+
+#[repr(align(128))]
+struct InCallback(AtomicBool);
 
 impl Parking {
     pub(super) fn new(workers: usize) -> Self {
+        let workers = workers.max(1);
         Parking {
             sleepers: AtomicUsize::new(0),
-            slots: (0..workers.max(1)).map(|_| Event::new()).collect(),
+            slots: (0..workers).map(|_| Event::new()).collect(),
+            in_callback: (0..workers)
+                .map(|_| InCallback(AtomicBool::new(false)))
+                .collect(),
+        }
+    }
+
+    /// Mark worker `slot` inside a callback or out of it. A band of one never
+    /// reads the mark, so it never writes it.
+    pub(super) fn in_callback(&self, slot: usize, inside: bool) {
+        if self.in_callback.len() > 1 {
+            self.in_callback[slot].0.store(inside, Ordering::Relaxed);
         }
     }
 
@@ -1047,6 +1112,19 @@ impl Parking {
     #[cfg(test)]
     pub(super) fn sleepers(&self) -> usize {
         self.sleepers.load(Ordering::SeqCst)
+    }
+
+    /// Every worker is parked and no wake is on its way to any of them, so
+    /// the next wake goes to slot 0.
+    #[cfg(test)]
+    pub(super) fn every_slot_asleep(&self) -> bool {
+        self.slots.iter().all(|s| s.announced_for_test())
+    }
+
+    /// Worker `slot` is parked and no wake is on its way to it.
+    #[cfg(test)]
+    pub(super) fn slot_asleep(&self, slot: usize) -> bool {
+        self.slots[slot].announced_for_test()
     }
 
     /// Claim worker `slot`'s park slot for as long as the worker runs. Holding
@@ -1088,6 +1166,70 @@ impl Parking {
         if self.sleepers.load(Ordering::SeqCst) == 0 {
             return;
         }
+        self.claim_one();
+    }
+
+    /// A requester's wake decision once its push has landed — see *Who wakes
+    /// a worker* above. `inbox_stalled` is asked only of a push that joined a
+    /// batch while exactly one worker will take it and another is parked, so
+    /// a band with one worker never reads the clock.
+    ///
+    /// The in-callback mark is read Relaxed: it only decides whether a
+    /// joining push adds a wake. A stale `true` spends one; a stale `false`
+    /// trusts a worker that has just entered its callback. Neither touches
+    /// the wake the batch's first push made.
+    pub(super) fn recruit(&self, push: Push, inbox_stalled: impl FnOnce() -> bool) {
+        if self.sleepers.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        if push == Push::Joined {
+            let (observers, woken, asleep) = self.observers();
+            match observers {
+                0 => {
+                    // A claim lost to a race is a worker another signaller
+                    // woke or one that woke by itself: the batch has its
+                    // second worker either way.
+                    if let (0 | 1, Some(slot)) = (woken, asleep) {
+                        slot.signal_if_parked();
+                    }
+                    return;
+                }
+                1 if inbox_stalled() => {}
+                _ => return,
+            }
+        }
+        self.claim_one();
+    }
+
+    /// The workers that will take a joined batch — out of their park and not
+    /// inside a callback — counted up to two; how many are woken and not yet
+    /// run; and the first one asleep.
+    ///
+    /// The scan only reads, because every push of a burst lands here until a
+    /// worker runs: claiming through [`Parking::wake_one`]'s scan would
+    /// re-unpark the woken workers on each of those pushes.
+    fn observers(&self) -> (usize, usize, Option<&Event>) {
+        let (mut observers, mut woken, mut asleep) = (0, 0, None);
+        for (slot, inside) in self.slots.iter().zip(&self.in_callback) {
+            match slot.peek() {
+                Waiter::Running if !inside.0.load(Ordering::Relaxed) => {
+                    observers += 1;
+                    if observers == 2 {
+                        break;
+                    }
+                }
+                Waiter::Running => {}
+                Waiter::Woken => woken += 1,
+                Waiter::Asleep => {
+                    asleep.get_or_insert(slot);
+                }
+            }
+        }
+        (observers, woken, asleep)
+    }
+
+    /// Claim one parked worker — the scan [`Parking::wake_one`] describes.
+    fn claim_one(&self) {
         for slot in &self.slots {
             if slot.signal_if_parked() == Signalled::Claimed {
                 return;
@@ -1143,11 +1285,11 @@ mod tests {
         assert!(q.is_empty());
         assert_eq!(pop1(&q), None);
         assert!(q.is_empty());
-        q.push_ring(7, || {}).unwrap();
+        q.push_ring(7, |_| {}).unwrap();
         assert!(!q.is_empty());
         assert_eq!(pop1(&q), Some(7));
         assert!(q.is_empty());
-        q.push_ring(8, || {}).unwrap();
+        q.push_ring(8, |_| {}).unwrap();
         assert_eq!(pop1(&q), Some(8));
     }
 
@@ -1194,7 +1336,7 @@ mod tests {
         let n = if cfg!(miri) { CHUNK0 * 3 } else { CHUNK0 * 40 };
         let q = BandQueue::<usize>::with_capacity(n);
         for i in 0..n {
-            q.push_ring(i, || {}).unwrap();
+            q.push_ring(i, |_| {}).unwrap();
         }
         for i in 0..n {
             assert_eq!(pop1(&q), Some(i), "entry {i} came back out of order");
@@ -1211,8 +1353,8 @@ mod tests {
         let q = BandQueue::<usize>::with_capacity(2);
         let rounds = if cfg!(miri) { 40usize } else { 2000 };
         for round in 0..rounds {
-            q.push_ring(round, || {}).unwrap();
-            q.push_ring(round + 1_000_000, || {}).unwrap();
+            q.push_ring(round, |_| {}).unwrap();
+            q.push_ring(round + 1_000_000, |_| {}).unwrap();
             assert_eq!(pop1(&q), Some(round));
             assert_eq!(pop1(&q), Some(round + 1_000_000));
         }
@@ -1238,7 +1380,7 @@ mod tests {
                 let finished = Arc::clone(&finished);
                 s.spawn(move || {
                     for i in 0..per {
-                        q.push_ring((p, i), || {}).unwrap();
+                        q.push_ring((p, i), |_| {}).unwrap();
                     }
                     finished.fetch_add(1, Ordering::SeqCst);
                 });
@@ -1302,7 +1444,7 @@ mod tests {
         {
             let q = BandQueue::<Arc<()>>::with_capacity(5);
             for _ in 0..5 {
-                q.push_ring(Arc::clone(&live), || {}).unwrap();
+                q.push_ring(Arc::clone(&live), |_| {}).unwrap();
             }
             assert_eq!(Arc::strong_count(&live), 6);
             assert!(pop1(&q).is_some());
@@ -1358,10 +1500,6 @@ mod tests {
         );
     }
 
-    /// The requester's two rules over every boundary of the count they turn
-    /// on: nothing parked owes nothing, every worker parked owes a wake
-    /// whatever the push found, and in between only a push that begins a batch
-    /// owes one — spreading that batch is the workers' cascade.
     /// Every boundary of the chain size the band derives: a single worker
     /// returns each node as it dequeues it, and no wider band may chain more
     /// than half its ring between them.
@@ -1411,29 +1549,160 @@ mod tests {
         );
     }
 
-    /// The push that begins a batch is the one that recruits a worker for it,
-    /// and only the linking CAS can say which push that was: the second of
-    /// two pushes joins a batch no worker has taken yet, and a push that
-    /// lands after a worker's take-all begins one of its own. Run-queue
-    /// entries share the inbox, so they share the rule.
+    /// Only the linking CAS can say whether a push began its batch: the
+    /// second of two pushes joins a batch no worker has taken yet, and a push
+    /// that lands after a worker's take-all begins one of its own. Run-queue
+    /// entries share the inbox, so they share the answer.
     #[test]
-    fn only_the_push_that_begins_a_batch_recruits_for_it() {
+    fn the_linking_cas_says_whether_a_push_began_its_batch() {
         let q = BandQueue::<u32>::with_capacity(4);
-        let mut recruited = 0usize;
+        let mut seen = Vec::new();
 
-        q.push_ring(1, || recruited += 1).unwrap();
-        assert_eq!(recruited, 1, "a fresh band's push has nobody coming");
-        q.push_ring(2, || recruited += 1).unwrap();
-        assert_eq!(recruited, 1, "this one joined the batch the first began");
+        q.push_ring(1, |p| seen.push(p)).unwrap();
+        q.push_ring(2, |p| seen.push(p)).unwrap();
+        assert_eq!(seen, [Push::Began, Push::Joined], "into a fresh band");
 
         assert_eq!(pop1(&q), Some(1), "one pop takes the whole inbox");
-        q.push_ring(3, || recruited += 1).unwrap();
+        seen.clear();
+        q.push_ring(3, |p| seen.push(p)).unwrap();
+        q.push_task(4, |p| seen.push(p)).unwrap();
         assert_eq!(
-            recruited, 2,
-            "a worker holds the last batch, so this push begins one of its own"
+            seen,
+            [Push::Began, Push::Joined],
+            "a worker holds the last batch, so the next push begins one"
         );
-        q.push_task(4, || recruited += 1).unwrap();
-        assert_eq!(recruited, 2, "a task entry joins the batch in the inbox");
+    }
+
+    /// A band of `of` workers with the last `parked` of them parked, as the
+    /// requester reads it.
+    fn band(of: usize, parked: usize) -> Parking {
+        let parking = Parking::new(of);
+        for slot in &parking.slots[of - parked..] {
+            slot.announce_for_test();
+        }
+        parking.sleepers.store(parked, Ordering::SeqCst);
+        parking
+    }
+
+    /// Parked workers no wake has reached.
+    fn asleep(parking: &Parking) -> usize {
+        parking
+            .slots
+            .iter()
+            .filter(|s| s.announced_for_test())
+            .count()
+    }
+
+    /// The requester's rule over every boundary of who will take a batch: a
+    /// push that begins one wakes a sleeper whoever runs; one that joins a
+    /// batch wakes a spare when no worker out of its park is outside a
+    /// callback, asks the clock when one is, and trusts two. The clock is
+    /// asked of the one-observer case alone.
+    #[test]
+    fn a_joining_push_wakes_a_spare_unless_it_sees_workers_running() {
+        let asked = std::cell::Cell::new(0);
+        let stalled = |answer| {
+            asked.set(asked.get() + 1);
+            answer
+        };
+
+        let p = band(3, 1);
+        p.recruit(Push::Began, || stalled(false));
+        assert_eq!(asleep(&p), 0, "a batch's first push wakes a sleeper");
+
+        band(3, 0).recruit(Push::Joined, || stalled(true));
+        assert_eq!(asked.get(), 0, "nobody parked, nothing to decide");
+
+        let p = band(3, 3);
+        assert_eq!(p.slots[0].signal(), Signalled::Claimed, "the batch's wakee");
+        p.recruit(Push::Joined, || stalled(false));
+        assert_eq!(
+            asleep(&p),
+            1,
+            "the wakee has not run, so a spare is woken beside it"
+        );
+        p.recruit(Push::Joined, || stalled(false));
+        assert_eq!(asleep(&p), 1, "two woken are trusted");
+        assert_eq!(asked.get(), 0, "and no clock was read for either");
+
+        let p = band(3, 2);
+        p.recruit(Push::Joined, || stalled(false));
+        assert_eq!(asleep(&p), 2, "one running and the inbox moving");
+        p.recruit(Push::Joined, || stalled(true));
+        assert_eq!(asleep(&p), 1, "one running and the inbox stalled");
+        assert_eq!(asked.get(), 2);
+
+        let p = band(3, 1);
+        p.recruit(Push::Joined, || stalled(true));
+        assert_eq!(asleep(&p), 1, "two running are trusted");
+        assert_eq!(asked.get(), 2, "without a clock read");
+
+        let p = band(4, 2);
+        p.in_callback(0, true);
+        p.in_callback(1, true);
+        assert_eq!(p.slots[2].signal(), Signalled::Claimed, "the batch's wakee");
+        p.recruit(Push::Joined, || stalled(false));
+        assert_eq!(
+            asleep(&p),
+            0,
+            "two inside callbacks will not take the batch, so a spare is woken"
+        );
+        assert_eq!(asked.get(), 2, "and no clock was read for it");
+
+        let p = band(3, 1);
+        p.in_callback(0, true);
+        p.recruit(Push::Joined, || stalled(true));
+        assert_eq!(
+            asleep(&p),
+            0,
+            "one inside a callback leaves one to take it, on the clock"
+        );
+        assert_eq!(asked.get(), 3);
+
+        let p = band(3, 1);
+        p.in_callback(0, true);
+        p.in_callback(0, false);
+        p.recruit(Push::Joined, || stalled(true));
+        assert_eq!(
+            asleep(&p),
+            1,
+            "a worker out of its callback is trusted again"
+        );
+        assert_eq!(asked.get(), 3);
+    }
+
+    /// The stall clock's boundaries: the first request to ask starts it, one
+    /// asking a microsecond short of the interval is answered no and one at
+    /// it yes, the yes restarts the interval, and the take that moves the
+    /// batch stops it.
+    #[test]
+    fn a_batch_is_stalled_once_it_waits_the_interval_after_the_first_ask() {
+        let q = BandQueue::<u32>::with_capacity(4);
+        q.push_ring(1, |_| {}).unwrap();
+        q.push_ring(2, |_| {}).unwrap();
+
+        let t0 = 1000;
+        assert!(
+            !q.inbox_stalled_at(t0),
+            "the first ask only starts the clock"
+        );
+        assert!(!q.inbox_stalled_at(t0 + STALE_US - 1));
+        assert!(
+            q.inbox_stalled_at(t0 + STALE_US),
+            "the batch waited the interval"
+        );
+        let t1 = t0 + STALE_US;
+        assert!(
+            !q.inbox_stalled_at(t1 + STALE_US - 1),
+            "the yes restarts the interval"
+        );
+        assert!(q.inbox_stalled_at(t1 + STALE_US));
+
+        assert_eq!(pop1(&q), Some(1));
+        assert!(
+            !q.inbox_stalled_at(t1 + 10 * STALE_US),
+            "the take stopped the clock, so this ask starts it again"
+        );
     }
 
     /// `wake_one` with nobody parked is a load and nothing else — the
@@ -1459,7 +1728,7 @@ mod tests {
         let mut popped = 0usize;
         for round in 0..200usize {
             for _ in 0..=(round % 5) {
-                q.push_ring(pushed, || {}).unwrap();
+                q.push_ring(pushed, |_| {}).unwrap();
                 pushed += 1;
             }
             for _ in 0..=(round % 3) {
@@ -1486,16 +1755,16 @@ mod tests {
     fn the_ring_supply_is_the_bound_and_a_task_entry_sits_outside_it() {
         let q = BandQueue::<usize>::with_capacity(3);
         for v in 0..3 {
-            q.push_ring(v, || {}).unwrap();
+            q.push_ring(v, |_| {}).unwrap();
         }
         assert_eq!(
-            q.push_ring(99, || {}),
+            q.push_ring(99, |_| {}),
             Err(99),
             "a fourth entry fit a ring of three"
         );
-        q.push_task(7, || {}).unwrap();
+        q.push_task(7, |_| {}).unwrap();
         assert_eq!(pop1(&q), Some(0));
-        q.push_ring(100, || {}).unwrap();
+        q.push_ring(100, |_| {}).unwrap();
         assert_eq!(pop1(&q), Some(1));
         assert_eq!(pop1(&q), Some(2));
         assert_eq!(pop1(&q), Some(7));
@@ -1512,12 +1781,12 @@ mod tests {
     fn a_batch_published_onto_a_non_empty_ready_keeps_every_entry() {
         let q = BandQueue::<usize>::with_capacity(8);
         for v in 0..3 {
-            q.push_ring(v, || {}).unwrap();
+            q.push_ring(v, |_| {}).unwrap();
         }
         // Refills, hands back the oldest and leaves 1 and 2 in `ready`.
         assert_eq!(pop1(&q), Some(0));
         for v in 3..6 {
-            q.push_ring(v, || {}).unwrap();
+            q.push_ring(v, |_| {}).unwrap();
         }
         assert_eq!(
             q.refill::<true>(&mut q.returns(1), &mut ReadyCursor::new())
@@ -1547,7 +1816,7 @@ mod tests {
         let mut returns = q.returns(1);
         let mut at = ReadyCursor::new();
         for v in 0..3 {
-            q.push_ring(v, || {}).unwrap();
+            q.push_ring(v, |_| {}).unwrap();
         }
         for expect in 0..3 {
             let p = q.pop_into::<true>(&mut returns, &mut at).unwrap();
@@ -1555,7 +1824,7 @@ mod tests {
         }
         assert!(q.pop_into::<true>(&mut returns, &mut at).is_none());
 
-        q.push_ring(10, || {}).unwrap();
+        q.push_ring(10, |_| {}).unwrap();
         let p = q.pop_into::<true>(&mut returns, &mut at).unwrap();
         assert_eq!(p.value, 10, "an empty cursor is not an empty band");
     }
@@ -1568,7 +1837,7 @@ mod tests {
         let mut mine = q.returns(1);
         let mut at = ReadyCursor::new();
         for v in 0..3 {
-            q.push_ring(v, || {}).unwrap();
+            q.push_ring(v, |_| {}).unwrap();
         }
         // Leaves 1 and 2 on `ready`, and this cursor holding that root.
         assert_eq!(q.pop_into::<true>(&mut mine, &mut at).unwrap().value, 0);
@@ -1576,7 +1845,7 @@ mod tests {
         // Another worker takes the next batch and publishes its remainder,
         // which bumps the root's tag past the one this cursor holds.
         for v in 10..12 {
-            q.push_ring(v, || {}).unwrap();
+            q.push_ring(v, |_| {}).unwrap();
         }
         let mut theirs = q.returns(1);
         let mut theirs_at = ReadyCursor::new();
@@ -1608,7 +1877,7 @@ mod tests {
         let q = BandQueue::<usize>::with_capacity(8);
 
         // A one-entry batch: the refill publishes nothing.
-        q.push_ring(10, || {}).unwrap();
+        q.push_ring(10, |_| {}).unwrap();
         let p = q
             .pop_into::<true>(&mut q.returns(1), &mut ReadyCursor::new())
             .unwrap();
@@ -1616,7 +1885,7 @@ mod tests {
 
         // A three-entry batch: the refill publishes two.
         for v in 20..23 {
-            q.push_ring(v, || {}).unwrap();
+            q.push_ring(v, |_| {}).unwrap();
         }
         let p = q
             .pop_into::<true>(&mut q.returns(1), &mut ReadyCursor::new())
@@ -1628,7 +1897,7 @@ mod tests {
         assert_eq!((p.value, p.more), (21, true), "one left on ready");
 
         // The last of the batch, with a fresh batch sitting in the inbox.
-        q.push_ring(30, || {}).unwrap();
+        q.push_ring(30, |_| {}).unwrap();
         let p = q
             .pop_into::<true>(&mut q.returns(1), &mut ReadyCursor::new())
             .unwrap();

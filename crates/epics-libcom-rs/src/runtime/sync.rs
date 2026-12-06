@@ -1358,6 +1358,17 @@ pub enum Signalled {
     Running,
 }
 
+/// An [`Event`]'s waiter as [`Event::peek`] finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Waiter {
+    /// Not parked.
+    Running,
+    /// Parked, and no signaller has claimed it.
+    Asleep,
+    /// Claimed by a signaller, and not yet run since.
+    Woken,
+}
+
 impl Event {
     pub const fn new() -> Self {
         Event {
@@ -1406,6 +1417,17 @@ impl Event {
     #[cfg(test)]
     pub(crate) fn announced_for_test(&self) -> bool {
         self.state.load(std::sync::atomic::Ordering::SeqCst) == EVENT_SLEEPING
+    }
+
+    /// What a [`signal`](Self::signal) would find right now, claiming
+    /// nothing. SeqCst for the reason [`signal_if_parked`](Self::signal_if_parked)
+    /// gives.
+    pub(crate) fn peek(&self) -> Waiter {
+        match self.state.load(std::sync::atomic::Ordering::SeqCst) {
+            EVENT_SLEEPING => Waiter::Asleep,
+            EVENT_CLAIMED => Waiter::Woken,
+            _ => Waiter::Running,
+        }
     }
 
     /// Release the waiter if it is parked, and cost one atomic if it is not.

@@ -74,7 +74,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize,
 use std::sync::{Arc, LazyLock};
 use std::thread::JoinHandle;
 
-use super::callback_queue::{BandQueue, Parking, ReadyCursor, Returns};
+use super::callback_queue::{BandQueue, Parking, Push, ReadyCursor, Returns};
 use super::delayed_timer::{CellTimer, TimerHandle};
 use super::facility::{run_facility_loop, run_isolated};
 use super::future_exec::OwnedTasks;
@@ -595,15 +595,16 @@ impl Drop for CellEntry {
     }
 }
 
-/// A [`CallbackCell`] request a run will take. The push that began a batch
-/// owes its band a worker, and dropping this recruits it: the holder drops it
-/// once it holds no lock the run takes, or the woken worker blocks on that.
-pub(super) struct Taken<'a>(Option<&'a Parking>);
+/// A [`CallbackCell`] request a run will take. A push owes its band the
+/// requester's wake decision (`Parking::recruit`), and dropping this makes it:
+/// the holder drops it once it holds no lock the run takes, or the woken
+/// worker blocks on that.
+pub(super) struct Taken<'a>(Option<(&'a PriorityQueue, Push)>);
 
 impl Drop for Taken<'_> {
     fn drop(&mut self) {
-        if let Some(parking) = self.0 {
-            parking.wake_one();
+        if let Some((pq, push)) = self.0 {
+            pq.recruit(push);
         }
     }
 }
@@ -849,6 +850,11 @@ impl PriorityQueue {
         CallbackError::QueueFull
     }
 
+    /// The wake decision a landed push owes the band — `Parking::recruit`.
+    fn recruit(&self, push: Push) {
+        self.parking.recruit(push, || self.queue.inbox_stalled());
+    }
+
     /// Port of `callbackRequest` for a single band (`callback.c:341-377`).
     fn request(&self, name: &str, cb: Callback) -> Result<(), CallbackError> {
         if !self.admit(name)? {
@@ -857,11 +863,11 @@ impl PriorityQueue {
         }
         #[cfg(test)]
         admit_hook::fire();
-        // callback.c:789-824 — the push that begins a batch recruits a worker
-        // for it, and only that push can know (`BandQueue::publish`).
+        // callback.c:786-824 — the push's own CAS says whether it began the
+        // batch or joined one (`BandQueue::publish`).
         let depth = match self
             .queue
-            .push_ring(Queued::Ring(cb), || self.parking.wake_one())
+            .push_ring(Queued::Ring(cb), |push| self.recruit(push))
         {
             Ok(depth) => depth,
             // No ring slot was free: the band is full, the one place that
@@ -897,8 +903,8 @@ impl PriorityQueue {
             return Ok(Some(Taken(None)));
         }
         let entry = Queued::Cell(CellEntry(Some(entry())));
-        let mut owed = false;
-        if let Err(entry) = self.queue.push_task(entry, || owed = true) {
+        let mut owed = None;
+        if let Err(entry) = self.queue.push_task(entry, |push| owed = Some(push)) {
             // Only reachable with the whole 4 G index space queued; dropping
             // the entry idles the cell.
             drop(entry);
@@ -910,7 +916,7 @@ impl PriorityQueue {
             );
             return Ok(None);
         }
-        Ok(Some(Taken(owed.then_some(&self.parking))))
+        Ok(Some(Taken(owed.map(|push| (self, push)))))
     }
 
     /// Queue a spawned future's run-queue entry. Never refused for capacity —
@@ -927,7 +933,7 @@ impl PriorityQueue {
         admit_hook::fire();
         if let Err(entry) = self
             .queue
-            .push_task(Queued::Task(entry), || self.parking.wake_one())
+            .push_task(Queued::Task(entry), |push| self.recruit(push))
         {
             // Only reachable with the whole 4 G index space queued; dropping
             // the entry finalizes its task rather than stranding it.
@@ -1100,14 +1106,14 @@ fn drain_band<const BATCHED: bool>(
         };
         // callback.c:558-560 — a pop that leaves work behind wakes a sleeper,
         // so a second worker is not left asleep beside a queue that is not
-        // empty. Recruiting the band is the workers' job, not the requester's
-        // (see `Parking`), and this is where they do it. The answer comes out
-        // of the pop's own CAS (`Popped::more`): reading the roots again here
-        // instead costs a drain 7% at four workers and 11% at two.
+        // empty. Spreading a taken batch is the workers' job (see `Parking`),
+        // and this is where they do it. The answer comes out of the pop's own
+        // CAS (`Popped::more`): reading the roots again here instead costs a
+        // drain 7% at four workers and 11% at two.
         //
         // rt43 asks a wider question here, `sleepers && (more || !readyEmpty()
         // || inbox)`, because its requester declines the recruiting wake
-        // whenever a worker looks ready (`Parking`). `more` already answers
+        // whenever a worker looks ready (`anyReady`). `more` already answers
         // its first two terms, from the CAS instead of a fresh load. Its third
         // is an entry pushed after this worker took the inbox — and an inbox
         // this worker emptied makes that push a batch starter, which recruits
@@ -1116,20 +1122,14 @@ fn drain_band<const BATCHED: bool>(
             pq.parking.wake_one();
         }
         // callback.c:228 — run the callback owning no band state.
+        pq.parking.in_callback(slot, true);
         match popped.value {
-            Queued::Ring(cb) => {
-                run_isolated(FACILITY, cb);
-                pq.finish(slot);
-            }
-            Queued::Task(entry) => {
-                run_isolated(FACILITY, move || entry.run());
-                pq.finish(slot);
-            }
-            Queued::Cell(entry) => {
-                run_isolated(FACILITY, move || entry.run());
-                pq.finish(slot);
-            }
+            Queued::Ring(cb) => run_isolated(FACILITY, cb),
+            Queued::Task(entry) => run_isolated(FACILITY, move || entry.run()),
+            Queued::Cell(entry) => run_isolated(FACILITY, move || entry.run()),
         };
+        pq.parking.in_callback(slot, false);
+        pq.finish(slot);
     }
 }
 
@@ -2676,6 +2676,279 @@ mod tests {
         second.expect(
             "the second entry never ran while the first callback was blocked \
              and a worker of the band was idle",
+        );
+    }
+
+    /// The CPUs the calling thread may run on.
+    #[cfg(target_os = "linux")]
+    fn allowed_cpus() -> Vec<usize> {
+        // SAFETY: reads this thread's mask into a `cpu_set_t` this frame owns.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+                return Vec::new();
+            }
+            (0..libc::CPU_SETSIZE as usize)
+                .filter(|&c| libc::CPU_ISSET(c, &set))
+                .collect()
+        }
+    }
+
+    /// Pin thread `tid` (0: the caller) to `cpu`.
+    #[cfg(target_os = "linux")]
+    fn pin(tid: libc::pid_t, cpu: usize) -> Result<(), String> {
+        // SAFETY: writes the mask of one thread of this process from a
+        // `cpu_set_t` this frame owns.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(cpu, &mut set);
+            if libc::sched_setaffinity(tid, size_of::<libc::cpu_set_t>(), &set) != 0 {
+                return Err(format!(
+                    "pinning thread {tid} to CPU {cpu}: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The thread of this process named `name`.
+    #[cfg(target_os = "linux")]
+    fn thread_named(name: &str) -> Option<libc::pid_t> {
+        std::fs::read_dir("/proc/self/task").ok()?.find_map(|t| {
+            let t = t.ok()?;
+            let comm = std::fs::read_to_string(t.path().join("comm")).ok()?;
+            if comm.trim_end() != name {
+                return None;
+            }
+            t.file_name().to_str()?.parse().ok()
+        })
+    }
+
+    /// A SCHED_FIFO spinner holding `cpu` for `len` at the highest priority
+    /// this process may take, returned once it holds the CPU. `Err` names
+    /// why it could not, which is the caller's reason to skip.
+    #[cfg(target_os = "linux")]
+    fn fifo_hog(cpu: usize, len: Duration) -> Result<(std::thread::JoinHandle<()>, i32), String> {
+        let (tx, rx) = mpsc::channel();
+        let hog = std::thread::spawn(move || {
+            let held = pin(0, cpu).and_then(|()| {
+                // SAFETY: plain scheduler calls on the calling thread.
+                let prio = unsafe { libc::sched_get_priority_max(libc::SCHED_FIFO) };
+                let param = libc::sched_param {
+                    sched_priority: prio,
+                };
+                match unsafe {
+                    libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param)
+                } {
+                    0 => Ok(prio),
+                    rc => Err(format!(
+                        "SCHED_FIFO {prio} refused ({}); `ulimit -r` must allow it",
+                        std::io::Error::from_raw_os_error(rc)
+                    )),
+                }
+            });
+            let held_ok = held.is_ok();
+            let until = crate::runtime::time::deadline_from_now(len);
+            let _ = tx.send(held);
+            while held_ok && Instant::now() < until {
+                std::hint::spin_loop();
+            }
+        });
+        match rx.recv().expect("the hog thread reports") {
+            Ok(prio) => Ok((hog, prio)),
+            Err(why) => {
+                hog.join().unwrap();
+                Err(why)
+            }
+        }
+    }
+
+    /// The rescue case: a band of `WORKERS`, one per CPU, `busy` of them held
+    /// inside callbacks and the rest parked, and a SCHED_FIFO hog holding the
+    /// CPU of the worker the next wake goes to for `HOG`. Then `requests`
+    /// requests, `pace` apart, from a thread on another CPU. Returns the worst
+    /// request-to-run latency, or `None` with the reason printed when this
+    /// machine cannot pin threads or enter SCHED_FIFO.
+    #[cfg(target_os = "linux")]
+    fn worst_latency_behind_a_preempted_wakee(
+        name: &str,
+        busy: usize,
+        requests: usize,
+        pace: Duration,
+    ) -> Option<Duration> {
+        const WORKERS: usize = 4;
+        const HOG: Duration = Duration::from_millis(100);
+        let skip = |why: String| {
+            eprintln!("SKIPPED: {name}: {why}");
+            None
+        };
+        let cpus = allowed_cpus();
+        if cpus.len() < WORKERS + 1 {
+            return skip(format!(
+                "needs {} CPUs, this thread may use {cpus:?}",
+                WORKERS + 1
+            ));
+        }
+        if let Err(why) = pin(0, cpus[WORKERS]) {
+            return skip(why);
+        }
+        let exec = DedicatedExecutor::new(name, ThreadPriority::Custom(18), WORKERS)
+            .expect("executor starts");
+        // Parked, so each has named itself; a parked worker takes the new
+        // mask when it is next woken.
+        let parked = Instant::now();
+        while !(exec.queue.is_idle() && exec.queue.parking.every_slot_asleep()) {
+            assert!(
+                parked.elapsed() < fact_budget::FACT_BUDGET,
+                "the band's workers never parked"
+            );
+            std::thread::yield_now();
+        }
+        for (j, &cpu) in cpus.iter().take(WORKERS).enumerate() {
+            let Some(tid) = thread_named(&format!("{name}-{j}")) else {
+                return skip(format!("worker {name}-{j} not found under /proc/self/task"));
+            };
+            if let Err(why) = pin(tid, cpu) {
+                return skip(why);
+            }
+        }
+
+        let handle = exec.handle();
+        // Each held callback is entered before the next is pushed, so each
+        // holds a worker of its own: slots 0 to `busy`, the lowest asleep
+        // first, as every wake scan goes.
+        let mut held = Vec::new();
+        for j in 0..busy {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            held.push(release_tx);
+            handle
+                .request(
+                    CallbackPriority::Low,
+                    Box::new(move || {
+                        entered_tx.send(()).unwrap();
+                        let _ = release_rx.recv();
+                    }),
+                )
+                .unwrap();
+            entered_rx
+                .recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("the held callback started");
+            assert!(!exec.queue.parking.slot_asleep(j), "held on worker {j}");
+        }
+        let settled = Instant::now();
+        while !(exec.queue.queue.is_empty()
+            && (busy..WORKERS).all(|j| exec.queue.parking.slot_asleep(j)))
+        {
+            assert!(
+                settled.elapsed() < fact_budget::FACT_BUDGET,
+                "the free workers never parked"
+            );
+            std::thread::yield_now();
+        }
+        let (hog, hog_prio) = match fifo_hog(cpus[busy], HOG) {
+            Ok(h) => h,
+            Err(why) => return skip(why),
+        };
+        let wakee = thread_named(&format!("{name}-{busy}")).expect("the wakee is alive");
+        // SAFETY: reads the scheduling class of a thread of this process.
+        let (policy, prio) = unsafe {
+            let mut param: libc::sched_param = std::mem::zeroed();
+            libc::sched_getparam(wakee, &mut param);
+            (libc::sched_getscheduler(wakee), param.sched_priority)
+        };
+        if (policy == libc::SCHED_FIFO || policy == libc::SCHED_RR) && prio >= hog_prio {
+            hog.join().unwrap();
+            return skip(format!(
+                "worker {busy} runs at real-time priority {prio}, which a hog at \
+                 {hog_prio} does not preempt"
+            ));
+        }
+
+        let worst_us = Arc::new(AtomicU64::new(0));
+        let (ran_tx, ran_rx) = mpsc::channel();
+        for i in 0..requests {
+            if i > 0 {
+                // not-a-wait: the spacing between requests is the stimulus; a
+                // longer gap adds to no request's latency.
+                std::thread::sleep(pace);
+            }
+            let (worst_us, ran_tx) = (Arc::clone(&worst_us), ran_tx.clone());
+            let asked = Instant::now();
+            handle
+                .request(
+                    CallbackPriority::Low,
+                    Box::new(move || {
+                        worst_us.fetch_max(asked.elapsed().as_micros() as u64, Ordering::SeqCst);
+                        ran_tx.send(()).unwrap();
+                    }),
+                )
+                .unwrap();
+        }
+        for i in 0..requests {
+            ran_rx
+                .recv_timeout(fact_budget::FACT_BUDGET)
+                .unwrap_or_else(|_| panic!("only {i} of {requests} requests ran"));
+        }
+        hog.join().unwrap();
+        drop(held);
+        let worst = Duration::from_micros(worst_us.load(Ordering::SeqCst));
+        eprintln!("{name}: worst latency {worst:?} behind a {HOG:?} hog");
+        Some(worst)
+    }
+
+    /// The bound both rescue cases are held to: well clear of the 1 ms pace
+    /// and of scheduling noise on a loaded host, well short of the 100 ms
+    /// the hog holds a stranded batch for.
+    #[cfg(target_os = "linux")]
+    const RESCUED_WITHIN: Duration = Duration::from_millis(25);
+
+    /// Requests 1 ms apart: the request after the one whose wakee is held off
+    /// its CPU must bring another worker, not join the stranded batch.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_preempted_wakee_does_not_strand_requests_a_millisecond_apart() {
+        let Some(worst) =
+            worst_latency_behind_a_preempted_wakee("cbpaced", 0, 20, Duration::from_millis(1))
+        else {
+            return;
+        };
+        assert!(
+            worst < RESCUED_WITHIN,
+            "worst latency {worst:?} behind a preempted wakee"
+        );
+    }
+
+    /// 21 requests at once: every request after the first lands in the batch
+    /// the preempted wakee was woken for, so no later request comes to
+    /// notice that it stalled.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_preempted_wakee_does_not_strand_a_burst() {
+        let Some(worst) = worst_latency_behind_a_preempted_wakee("cbburst", 0, 21, Duration::ZERO)
+        else {
+            return;
+        };
+        assert!(
+            worst < RESCUED_WITHIN,
+            "worst latency {worst:?} behind a preempted wakee"
+        );
+    }
+
+    /// Two workers held inside callbacks and the wakee held off its CPU: the
+    /// requests joining its batch must wake the fourth, not trust the two
+    /// that will not read the inbox until their callbacks return.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_preempted_wakee_beside_busy_workers_does_not_strand_a_burst() {
+        let Some(worst) = worst_latency_behind_a_preempted_wakee("cbheld", 2, 21, Duration::ZERO)
+        else {
+            return;
+        };
+        assert!(
+            worst < RESCUED_WITHIN,
+            "worst latency {worst:?} behind a preempted wakee beside two busy workers"
         );
     }
 

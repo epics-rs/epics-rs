@@ -861,12 +861,12 @@ impl ServerConn {
         // Step 3: send our CONNECTION_VALIDATION reply on the (still-not-spawned) writer.
         let (mut writer_owned, written) = Progress::new(writer);
         let reply = answer_connection_validation(target, &validation, byte_order, user, host)?;
-        within_progress(
-            &liveness_clock,
-            &written,
-            tcp_timeout,
-            writer_owned.write_all(&reply),
-        )
+        // Flushed, as every write here is: a TLS stream may keep ciphertext
+        // its write accepted the plaintext for until a flush sends it.
+        within_progress(&liveness_clock, &written, tcp_timeout, async {
+            writer_owned.write_all(&reply).await?;
+            writer_owned.flush().await
+        })
         .await
         .map_err(|Stalled| PvaError::Timeout)?
         .map_err(PvaError::Io)?;
@@ -933,7 +933,10 @@ impl ServerConn {
                                     &writer_clock,
                                     &written,
                                     tcp_timeout,
-                                    batch.write_to(&mut writer_owned),
+                                    async {
+                                        batch.write_to(&mut writer_owned).await?;
+                                        writer_owned.flush().await
+                                    },
                                 ) => res,
                             };
                             match res {
@@ -4048,6 +4051,104 @@ pub(crate) mod tests {
             Ok(Ok(_)) => panic!("a closed circuit routed a reply it read before close"),
             Err(_) => panic!("the closed circuit kept the waiter"),
         }
+    }
+
+    /// Each write a circuit makes reaches the wire without a later one
+    /// behind it: a TLS stream takes plaintext before its ciphertext has
+    /// left, and only a flush sends what it holds.
+    #[epics_macros_rs::epics_test]
+    async fn a_circuit_flushes_what_it_writes() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll, ready};
+        use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+        struct HeldUntilFlush {
+            inner: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            held: Vec<u8>,
+        }
+        impl AsyncWrite for HeldUntilFlush {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.held.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let this = &mut *self;
+                while !this.held.is_empty() {
+                    let n = ready!(Pin::new(&mut this.inner).poll_write(cx, &this.held))?;
+                    this.held.drain(..n);
+                }
+                Pin::new(&mut this.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                ready!(self.as_mut().poll_flush(cx))?;
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let order = ByteOrder::Little;
+        let (client, mut server) = tokio::io::duplex(1 << 16);
+        let mut hello = Vec::new();
+        PvaHeader::control(true, order, ControlCommand::SetByteOrder.code(), 0)
+            .write_into(&mut hello);
+        hello.extend_from_slice(&validation_request(&["anonymous"]));
+        server.write_all(&hello).await.unwrap();
+        let (rd, wr) = tokio::io::split(client);
+        // VALIDATED goes out only once the client's reply has arrived.
+        let reactor = crate::test_reactor();
+        let server = reactor.spawn(async move {
+            let mut buf = [0u8; 4096];
+            let n = server.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0, "the client closed before replying");
+            server.write_all(&validated(&[0xFF])).await.unwrap();
+            server
+        });
+        // The manual clock holds the heartbeat, the write that would
+        // otherwise come later and push a held frame out.
+        let connect = ServerConn::run_handshake_and_spawn(
+            &reactor,
+            ROUTER_PEER,
+            Box::new(rd),
+            Box::new(HeldUntilFlush {
+                inner: wr,
+                held: Vec::new(),
+            }),
+            None,
+            b"op",
+            b"box",
+            ConnConfig {
+                tcp_timeout: Duration::from_secs(30),
+                max_message_size: None,
+            },
+            LivenessClock::Manual(Arc::new(crate::liveness_clock::ManualClock::default())),
+        );
+        let conn = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, connect)
+            .await
+            .expect("the validation reply reaches the server")
+            .unwrap();
+        let mut server = server.await.unwrap();
+        let frame = b"one frame".to_vec();
+        conn.send(frame.clone()).await.unwrap();
+        let mut wire = Vec::new();
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            let mut buf = [0u8; 4096];
+            while !wire.ends_with(&frame) {
+                let n = server.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0, "the circuit closed");
+                wire.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("held: the wire has {} bytes", wire.len()));
     }
 
     /// An undecodable frame ends the reader where it stands, as pvxs's

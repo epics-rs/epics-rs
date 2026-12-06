@@ -220,6 +220,11 @@ struct Pool<T> {
     /// visible to a worker from the moment it is linked: the band then reads
     /// one below zero, which is `usize::MAX`.
     ring_used: AtomicUsize,
+    /// A refusal was reported and no ring slot has come back since — #996's
+    /// `queueOverflow`. It gates the report and nothing else: a push is always
+    /// attempted, so a latch raised after the slot it waited for came back
+    /// silences one episode's report and refuses nothing.
+    full_reported: AtomicBool,
     /// Tagged head of the run-queue nodes given back. With `fresh` it is the
     /// run-queue supply, grown on demand: a run-queue entry is never refused
     /// for capacity.
@@ -244,6 +249,7 @@ impl<T> Pool<T> {
             chunks: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
             free_ring: AtomicU64::new(pack(IDX_NONE, 0)),
             ring_used: AtomicUsize::new(0),
+            full_reported: AtomicBool::new(false),
             free_task: AtomicU64::new(pack(IDX_NONE, 0)),
             fresh: AtomicUsize::new(ring_slots),
             ring_slots,
@@ -343,6 +349,24 @@ impl<T> Pool<T> {
         self.ring_used.load(Ordering::Acquire)
     }
 
+    /// Latch a refusal: true for the first since a ring slot last came back,
+    /// the one the band reports.
+    fn latch_full(&self) -> bool {
+        !self.full_reported.load(Ordering::Relaxed)
+            && self
+                .full_reported
+                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
+
+    /// A ring slot is back in the supply, so the next refusal is a new
+    /// episode — #996's `nodesRan` clearing `queueOverflow`.
+    fn rearm_full(&self) {
+        if self.full_reported.load(Ordering::Relaxed) {
+            self.full_reported.store(false, Ordering::Relaxed);
+        }
+    }
+
     /// Take one run-queue node: a given-back one, else the next never-used
     /// index, its chunk published first if nobody has. `None` only when the
     /// index space itself is exhausted.
@@ -419,13 +443,15 @@ impl<T> Pool<T> {
                 .compare_exchange_weak(old, bump(old, head), Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                self.rearm_full();
                 return before;
             }
         }
     }
 
     fn dealloc(&self, i: u32) {
-        let list = if (i as usize) < self.ring_slots {
+        let ring = (i as usize) < self.ring_slots;
+        let list = if ring {
             self.ring_used.fetch_sub(1, Ordering::AcqRel);
             &self.free_ring
         } else {
@@ -440,6 +466,9 @@ impl<T> Pool<T> {
                 .compare_exchange_weak(head, bump(head, i), Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                if ring {
+                    self.rearm_full();
+                }
                 return;
             }
         }
@@ -492,6 +521,18 @@ pub(super) struct BandQueue<T> {
 /// another — #996's `CB_STALE_US`.
 const STALE_US: u64 = 20;
 
+/// A ring push the band had no slot for, even after taking back the nodes a
+/// worker holds.
+#[derive(Debug)]
+pub(super) struct Refused<T> {
+    /// The value, handed back.
+    pub(super) value: T,
+    /// Whether this is the first refusal since a ring slot last came back —
+    /// the one the band counts and reports, as #996 does
+    /// (`callback.c:855-863`).
+    pub(super) first: bool,
+}
+
 /// What a push's linking CAS found in the inbox ([`BandQueue::publish`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Push {
@@ -526,7 +567,7 @@ impl<T> BandQueue<T> {
 
     /// Submit `v` into one of the band's `capacity` ring slots, answering with
     /// the ring's depth including this entry. Two CAS — one takes the slot,
-    /// one publishes it — and the requester owns nothing in between. `Err(v)`
+    /// one publishes it — and the requester owns nothing in between. `Err`
     /// hands the value back when no slot is free, which is the band being
     /// full.
     ///
@@ -537,13 +578,16 @@ impl<T> BandQueue<T> {
     ///
     /// `recruit` is told whether this push began the batch or joined one —
     /// see [`BandQueue::publish`].
-    pub(super) fn push_ring(&self, v: T, recruit: impl FnOnce(Push)) -> Result<usize, T> {
+    pub(super) fn push_ring(&self, v: T, recruit: impl FnOnce(Push)) -> Result<usize, Refused<T>> {
         match self.nodes.alloc_ring().or_else(|| self.reclaim()) {
             Some((i, depth)) => {
                 self.publish(i, v, recruit);
                 Ok(depth)
             }
-            None => Err(v),
+            None => Err(Refused {
+                value: v,
+                first: self.nodes.latch_full(),
+            }),
         }
     }
 
@@ -1683,14 +1727,14 @@ mod tests {
         assert_eq!(q.ring_used(), CAP, "the worker holds the three it ran");
 
         assert_eq!(
-            q.push_ring(CAP, |_| {}),
+            q.push_ring(CAP, |_| {}).map_err(|r| r.value),
             Ok(CAP - 2),
             "refused with three slots held by a worker"
         );
-        assert_eq!(q.push_ring(CAP + 1, |_| {}), Ok(CAP - 1));
-        assert_eq!(q.push_ring(CAP + 2, |_| {}), Ok(CAP));
+        assert_eq!(q.push_ring(CAP + 1, |_| {}).ok(), Some(CAP - 1));
+        assert_eq!(q.push_ring(CAP + 2, |_| {}).ok(), Some(CAP));
         assert_eq!(
-            q.push_ring(CAP + 3, |_| {}),
+            q.push_ring(CAP + 3, |_| {}).map_err(|r| r.value),
             Err(CAP + 3),
             "the band took a request with all its entries waiting"
         );
@@ -1972,7 +2016,7 @@ mod tests {
             q.push_ring(v, |_| {}).unwrap();
         }
         assert_eq!(
-            q.push_ring(99, |_| {}),
+            q.push_ring(99, |_| {}).map_err(|r| r.value),
             Err(99),
             "a fourth entry fit a ring of three"
         );

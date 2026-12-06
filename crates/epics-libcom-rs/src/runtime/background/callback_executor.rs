@@ -52,23 +52,27 @@
 //! worker pops from, so an entry becomes a worker's property only as that
 //! worker takes it.
 //!
-//! ## A full band (`callback.c:874-877` as of epics-base PR #996)
+//! ## A full band (`callback.c:855-863` as of epics-base PR #996)
 //!
 //! Whether a band is full is the slot supply's answer and nothing else's
-//! (`callback_queue::Pool`): a request that gets no slot is refused, counted
-//! against `queueOverflows` and named on the log, and the next request is
-//! accepted the moment a slot comes back. There is no second cell recording
-//! that the band *was* full.
+//! (`callback_queue::Pool`): a request that gets no slot, even after taking
+//! back the nodes a worker holds, is refused, and the next request is
+//! accepted the moment a slot comes back. Only the report is latched: the
+//! first refusal since a slot last came back is counted against
+//! `queueOverflows` and named on the log, and the rest of that episode are
+//! not (`callback_queue::Refused::first`).
 //!
-//! Older base keeps one, `cbQueueSet.queueOverflow`, and turns the next
-//! `callbackRequest` away on it without attempting a push (`callback.c:365`
-//! pre-#996), until a worker pops an entry and clears it (`:227`). That flag
-//! is raised *after* the push it failed, so a worker draining the ring in
-//! between clears it first and the raise lands on an empty ring — from then
-//! on every `callbackRequest` is refused with every slot free, the only
-//! writer of the clear is a pop, and a pop needs a push. The band never
-//! recovers, and it goes quiet while dead, because the message sits past the
-//! gate too. PR #996 drops the flag along with the ring; so does this.
+//! Older base latches the refusal itself, `cbQueueSet.queueOverflow`, and
+//! turns the next `callbackRequest` away on it without attempting a push
+//! (`callback.c:365` pre-#996), until a worker pops an entry and clears it
+//! (`:227`). That flag is raised *after* the push it failed, so a worker
+//! draining the ring in between clears it first and the raise lands on an
+//! empty ring — from then on every `callbackRequest` is refused with every
+//! slot free, the only writer of the clear is a pop, and a pop needs a push.
+//! The band never recovers, and it goes quiet while dead, because the message
+//! sits past the gate too. PR #996's latch gates the report alone, and so
+//! does this one: raised that late, it silences the next episode's report
+//! until a slot comes back, and refuses nothing.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -833,12 +837,12 @@ impl PriorityQueue {
         }
     }
 
-    /// Count the refused request and name it — C `callback.c:874-877` as of
-    /// PR #996, which counts and prints once per refusal rather than once per
-    /// episode. A band saturated for a second by a 1 kHz producer therefore
-    /// reports a thousand, and says so a thousand times: the count is the
-    /// requests that were lost, and no cell is kept to suppress the rest.
-    fn report_full(&self, name: &str) -> CallbackError {
+    /// Count the full band and name it, once per episode: only for the
+    /// first refusal since a ring slot last came back (`Refused::first`), as
+    /// PR #996 reports it (`callback.c:855-863`) and the ring buffer code did
+    /// before it. A band saturated for a second by a 1 kHz producer reports
+    /// once, not a thousand times: `numOverflow` counts the times it filled.
+    fn report_full(&self, name: &str) {
         self.overflows.fetch_add(1, Ordering::Relaxed);
         // `fullMessage[priority]`.
         tracing::error!(
@@ -847,7 +851,6 @@ impl PriorityQueue {
             "callbackRequest: ERROR {} ring buffer full",
             name
         );
-        CallbackError::QueueFull
     }
 
     /// The wake decision a landed push owes the band — `Parking::recruit`.
@@ -873,10 +876,13 @@ impl PriorityQueue {
             // No ring slot was free: the band is full, the one place that
             // decides it. Dropping the entry deallocates the callback that
             // was never queued.
-            Err(entry) => {
-                drop(entry);
+            Err(refused) => {
+                drop(refused.value);
                 self.unadmit();
-                return Err(self.report_full(name));
+                if refused.first {
+                    self.report_full(name);
+                }
+                return Err(CallbackError::QueueFull);
             }
         };
         self.deepen_high_water(depth);
@@ -1984,7 +1990,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_ring_refuses_and_counts_every_request() {
+    fn a_full_ring_refuses_every_request_and_counts_the_episode_once() {
         // Boundary: capacity-1 ring, worker pinned busy → the second live
         // entry fills the ring and every request after it is refused.
         let mut pool = CallbackPool::with_config(1, 1);
@@ -2005,14 +2011,14 @@ mod tests {
         // Fill the single ring slot (worker is busy, cannot drain).
         pool.request(CallbackPriority::Low, Box::new(|| {}))
             .unwrap();
-        // Every push now finds the ring full, and each one is its own loss.
+        // Every push now finds the ring full, and they are one episode.
         for _ in 0..2 {
             assert_eq!(
                 pool.request(CallbackPriority::Low, Box::new(|| {})),
                 Err(CallbackError::QueueFull)
             );
         }
-        assert_eq!(pool.overflow_count(CallbackPriority::Low), 2);
+        assert_eq!(pool.overflow_count(CallbackPriority::Low), 1);
 
         gate_tx.send(()).unwrap(); // release the worker so it drains.
         pool.shutdown();
@@ -2150,7 +2156,7 @@ mod tests {
 
     /// One entry out of the ring is one slot back, and the next request takes
     /// it — the recovery half of
-    /// [`a_full_ring_refuses_and_counts_every_request`].
+    /// [`a_full_ring_refuses_every_request_and_counts_the_episode_once`].
     #[test]
     fn one_drained_entry_frees_one_slot() {
         let mut pool = CallbackPool::with_config(1, 1);
@@ -2196,10 +2202,10 @@ mod tests {
         pool.shutdown();
     }
 
-    /// Every refused request is counted, however many threads are refused at
-    /// once — `queueOverflows` is the requests the band lost.
+    /// One episode is counted once, however many threads are refused in it at
+    /// once: the latch has one winner.
     #[test]
-    fn every_refused_push_counts_its_own_overflow() {
+    fn refusals_racing_in_one_episode_count_one_overflow() {
         let mut pool = CallbackPool::with_config(1, 1);
         let (started_tx, started_rx) = mpsc::channel();
         let (gate_tx, gate_rx) = mpsc::channel::<()>();
@@ -2231,8 +2237,8 @@ mod tests {
         }
         assert_eq!(
             pool.overflow_count(CallbackPriority::Low),
-            512,
-            "every one of the 512 pushes was refused by a full ring"
+            1,
+            "512 pushes refused by one full ring"
         );
         gate_tx.send(()).unwrap();
         pool.shutdown();
@@ -3042,8 +3048,8 @@ mod tests {
     }
 
     /// The ring's capacity boundary, on the band itself: `capacity` pushes go
-    /// in and every one after that is refused by the slot supply and counted
-    /// on its own.
+    /// in and every one after that is refused by the slot supply, the episode
+    /// counted once.
     #[test]
     fn the_capacity_boundary_refuses_every_push_past_it() {
         let pq = PriorityQueue::new(2, 1, armed());
@@ -3057,8 +3063,30 @@ mod tests {
             pq.request("cbLow", Box::new(|| {})),
             Err(CallbackError::QueueFull)
         );
-        assert_eq!(pq.overflow_count(), 2);
+        assert_eq!(pq.overflow_count(), 1);
         assert_eq!(pq.stats(false).num_used, 2, "a refused push took no slot");
+    }
+
+    /// A full band is counted and reported once per episode: the first
+    /// refusal since a ring slot last came back, none of the rest, and the
+    /// first again once a slot is back — #996's `queueOverflow`, which
+    /// `nodesRan` clears.
+    #[test]
+    fn a_full_band_reports_once_until_a_slot_comes_back() {
+        let pq = PriorityQueue::new(1, 1, armed());
+        let refused = || pq.request("cbLow", Box::new(|| {})) == Err(CallbackError::QueueFull);
+        pq.request("cbLow", Box::new(|| {})).unwrap();
+        assert!((0..3).all(|_| refused()));
+        assert_eq!(pq.overflow_count(), 1, "three refusals in one episode");
+
+        assert!(
+            pq.queue
+                .pop_into::<false>(&mut pq.queue.returns(0), &mut ReadyCursor::new())
+                .is_some()
+        );
+        pq.request("cbLow", Box::new(|| {})).unwrap();
+        assert!(refused());
+        assert_eq!(pq.overflow_count(), 2, "a slot came back between the two");
     }
 
     /// A task entry takes no ring slot, so a full band still accepts one —
@@ -3231,7 +3259,8 @@ mod tests {
     }
 
     /// The ring stays bounded beside the cells: an ad-hoc request on a full
-    /// band is refused, counted, and never run, with a cell queued or not.
+    /// band is refused and never run, with a cell queued or not, and a cell
+    /// entry returns no ring slot, so the episode is counted once.
     #[test]
     fn an_ad_hoc_request_on_a_full_band_is_still_refused() {
         let mut pool = CallbackPool::with_config(1, 1);
@@ -3254,7 +3283,7 @@ mod tests {
             ),
             Err(CallbackError::QueueFull)
         );
-        assert_eq!(pool.overflow_count(CallbackPriority::Low), 2);
+        assert_eq!(pool.overflow_count(CallbackPriority::Low), 1);
         drop(gate);
         pool.stop();
         assert_eq!(cell_rx.try_iter().collect::<Vec<_>>(), [1]);

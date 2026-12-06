@@ -31,6 +31,8 @@ const GATED: &str = "OPEN:GATED";
 const OTHER: &str = "OPEN:OTHER";
 /// Its access check panics once it has waited.
 const PANIC: &str = "OPEN:PANIC";
+/// Its access check panics on its first poll.
+const PANIC_NOW: &str = "OPEN:PANIC_NOW";
 const PUT_IOID: u32 = 0x10;
 const GET_IOID: u32 = 0x20;
 
@@ -90,11 +92,15 @@ struct Source {
     access: AccessGate,
 }
 
-/// Grants everything, except that resolving [`PANIC`] panics after a yield.
+/// Grants everything, except that resolving [`PANIC`] panics after a yield
+/// and resolving [`PANIC_NOW`] panics at once.
 fn access() -> AccessGate {
     let acf = parse_acf("ASG(DEFAULT) {\n    RULE(1, WRITE)\n}\n").expect("acf");
     let resolver: AsgAslResolver = Arc::new(|name: RecordName| {
         Box::pin(async move {
+            if name.as_bytes() == PANIC_NOW.as_bytes() {
+                panic!("the access gate failed at once");
+            }
             if name.as_bytes() == PANIC.as_bytes() {
                 tokio::task::yield_now().await;
                 panic!("the access gate failed");
@@ -107,10 +113,16 @@ fn access() -> AccessGate {
 
 impl ChannelSource for Source {
     fn list_pvs(&self) -> Vec<RecordName> {
-        vec![STALL.into(), GATED.into(), OTHER.into(), PANIC.into()]
+        vec![
+            STALL.into(),
+            GATED.into(),
+            OTHER.into(),
+            PANIC.into(),
+            PANIC_NOW.into(),
+        ]
     }
     async fn has_pv(&self, name: &[u8]) -> bool {
-        [STALL, GATED, OTHER, PANIC]
+        [STALL, GATED, OTHER, PANIC, PANIC_NOW]
             .iter()
             .any(|n| n.as_bytes() == name)
     }
@@ -409,6 +421,38 @@ async fn a_panicking_access_check_refuses_the_pending_init() {
         let status = Status::decode(&mut cur, ORDER).expect("a status");
         assert!(!status.is_success(), "{status:?}");
         get_while_pending(&mut sock, other, GET_IOID);
+    })
+    .await;
+}
+
+/// An access check that panics on the read loop's first poll ends only the
+/// op it ran for: a PUT INIT is refused and a GET EXEC goes unanswered, and
+/// the circuit keeps serving, as when the panic comes after a wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_access_check_panicking_at_once_ends_only_its_op() {
+    run(|addr, _events, _gate| {
+        let mut sock = TcpStream::connect(addr).expect("connect");
+        validate(&mut sock);
+        let panics = create_channel(&mut sock, 1, PANIC_NOW);
+        let other = create_channel(&mut sock, 2, OTHER);
+        init(&mut sock, Command::Put, panics, PUT_IOID);
+        let reply = next_of_reply(&mut sock, Command::Put, PUT_IOID);
+        let mut cur = Cursor::new(&reply[..]);
+        cur.get_u32(ORDER).expect("ioid");
+        assert_eq!(cur.get_u8().expect("subcmd"), 0x08);
+        let status = Status::decode(&mut cur, ORDER).expect("a status");
+        assert!(!status.is_success(), "{status:?}");
+        get_while_pending(&mut sock, other, GET_IOID);
+
+        init(&mut sock, Command::Get, panics, GET_IOID + 1);
+        let reply = next_of_reply(&mut sock, Command::Get, GET_IOID + 1);
+        assert_ok_reply(&reply, 0x08, "GET INIT");
+        send(
+            &mut sock,
+            Command::Get,
+            &exec(Command::Get, panics, GET_IOID + 1),
+        );
+        get_while_pending(&mut sock, other, GET_IOID + 2);
     })
     .await;
 }

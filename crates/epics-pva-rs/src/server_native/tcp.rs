@@ -926,30 +926,37 @@ where
         None => Box::pin(Some(fut)),
     };
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    match poll_body(&mut body, &mut cx) {
-        std::task::Poll::Ready(()) => {
+    // A panic on this poll ends the body as it would end its task: the body
+    // drops with its guards, and the read loop goes on with the connection.
+    let polled = contain(std::panic::AssertUnwindSafe(|| {
+        poll_body(&mut body, &mut cx)
+    }));
+    match polled {
+        Ok(std::task::Poll::Ready(())) => {
             body.set(None);
             put_inline_box(body);
             None
         }
-        std::task::Poll::Pending => Some(
+        Ok(std::task::Poll::Pending) => Some(
             reactor
                 .spawn(std::future::poll_fn(move |cx| poll_body(&mut body, cx)))
                 .abort_handle(),
         ),
+        Err(_) => None,
     }
 }
 
 /// Poll `fut` once on this thread; one that is not ready is finished on a
 /// task that hands its output to `deliver`, and `Err` is that task's abort
 /// handle. The task calls `deliver` on every exit, with `None` when it ends
-/// without an output: a panic or an abort. The noop-waker poll is
-/// [`poll_inline_or_spawn`]'s, for its reason.
+/// without an output: a panic or an abort; a panic on this first poll is
+/// `Ok(None)`. The noop-waker poll is [`poll_inline_or_spawn`]'s, for its
+/// reason.
 fn poll_once_or_spawn<F, D>(
     reactor: &epics_base_rs::runtime::task::Reactor,
     fut: F,
     deliver: D,
-) -> Result<F::Output, epics_base_rs::runtime::task::TaskAbortHandle>
+) -> Result<Option<F::Output>, epics_base_rs::runtime::task::TaskAbortHandle>
 where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,
@@ -957,9 +964,11 @@ where
 {
     let mut fut = Box::pin(fut);
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    match fut.as_mut().poll(&mut cx) {
-        std::task::Poll::Ready(out) => Ok(out),
-        std::task::Poll::Pending => {
+    let polled = contain(std::panic::AssertUnwindSafe(|| fut.as_mut().poll(&mut cx)));
+    match polled {
+        Err(_) => Ok(None),
+        Ok(std::task::Poll::Ready(out)) => Ok(Some(out)),
+        Ok(std::task::Poll::Pending) => {
             let deliver = DeliverOnce(Some(deliver), std::marker::PhantomData);
             Err(reactor
                 .spawn(async move { deliver.output(fut.await) })
@@ -7734,7 +7743,7 @@ async fn handle_op(
                         op,
                         ioid,
                         subcmd,
-                        opened,
+                        opened.unwrap_or_else(PutOpen::unanswered),
                         ReplyEncoding {
                             order,
                             config,

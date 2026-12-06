@@ -2242,7 +2242,7 @@ pub enum MonitorEvent {
     /// the update's own marked set (`Value::imarked()`, datafmt.cpp:112-120;
     /// the first monitor post is a full value).
     Data {
-        intro: FieldDesc,
+        intro: Arc<FieldDesc>,
         value: PvField,
         marked: Option<std::collections::HashSet<String>>,
     },
@@ -3101,7 +3101,7 @@ where
         // monitor APIs deliver the merged value and do not surface the
         // changed set.
         let adapter =
-            move |intro: &FieldDesc,
+            move |intro: &Arc<FieldDesc>,
                   value: PvField,
                   _marked: Option<std::collections::HashSet<String>>| {
                 callback(intro, &value)
@@ -3161,11 +3161,11 @@ where
         state: Option<Arc<SubscriptionState>>,
     ) -> impl std::future::Future<Output = Result<(), MonitorEnd>> + Send + 'a {
         let callback = &mut self.callback;
-        let data = move |intro: &FieldDesc,
+        let data = move |intro: &Arc<FieldDesc>,
                          value: PvField,
                          marked: Option<std::collections::HashSet<String>>| {
             callback(MonitorEvent::Data {
-                intro: intro.clone(),
+                intro: Arc::clone(intro),
                 value,
                 marked,
             });
@@ -3566,17 +3566,17 @@ struct TypedFrameSink<F> {
 
 impl<F> FrameSink for TypedFrameSink<F>
 where
-    F: FnMut(&FieldDesc, PvField, Option<std::collections::HashSet<String>>) + Send,
+    F: FnMut(&Arc<FieldDesc>, PvField, Option<std::collections::HashSet<String>>) + Send,
 {
     #[inline]
     fn on_frame(
         &mut self,
         frame: &Frame,
-        intro: &Arc<FieldDesc>,
+        shared: &Arc<FieldDesc>,
         _order: ByteOrder,
         td: &MonitorTeardown<'_>,
     ) -> Result<FrameStep, PvaError> {
-        let intro: &FieldDesc = intro;
+        let intro: &FieldDesc = shared;
         // Decode DATA with no shared cache. The reader side
         // (`flatten_type_cache_markers`) has already flattened every
         // `0xFD`/`0xFE` type-cache marker — both the INIT descriptor and
@@ -3619,7 +3619,7 @@ where
                     d.value
                 };
                 self.prior = Some(value.clone());
-                (self.callback)(intro, value, marked);
+                (self.callback)(shared, value, marked);
                 Ok(FrameStep::Delivered { srv_squash, last })
             }
             Ok(OpResponse::Status(s)) => {
@@ -4194,7 +4194,7 @@ fn run_monitor_loop<F>(
     state: Option<Arc<SubscriptionState>>,
 ) -> impl std::future::Future<Output = Result<(), MonitorEnd>>
 where
-    F: FnMut(&FieldDesc, PvField, Option<std::collections::HashSet<String>>) + Send,
+    F: FnMut(&Arc<FieldDesc>, PvField, Option<std::collections::HashSet<String>>) + Send,
 {
     let Deliver { callback, on } = deliver;
     let order = server.byte_order();

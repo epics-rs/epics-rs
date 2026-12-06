@@ -617,7 +617,12 @@ impl PvaClient {
         cfg
     }
 
-    async fn search_engine(&self) -> PvaResult<&SearchEngine> {
+    /// The client's search engine, started on first use. A client bound to
+    /// one server (`server_addr`) searches for nothing and has none.
+    async fn search_engine(&self) -> PvaResult<Option<&SearchEngine>> {
+        if self.inner.config.server_addr.is_some() {
+            return Ok(None);
+        }
         // The second owner-creation point on the client path, and for the same
         // reason as `channel_with_forced`: the engine's ring, its UDP receive
         // loop and its name-server connections are reactor-bound tasks that
@@ -655,7 +660,7 @@ impl PvaClient {
         if self.inner.pool.is_shutdown() {
             engine.close();
         }
-        Ok(engine)
+        Ok(Some(engine))
     }
 
     pub(crate) async fn channel(&self, pv_name: &str) -> PvaResult<Arc<Channel>> {
@@ -723,7 +728,11 @@ impl PvaClient {
                 addr,
             ))
         } else {
-            let search = self.search_engine().await?.clone();
+            let search = self
+                .search_engine()
+                .await?
+                .expect("a client with no server_addr searches")
+                .clone();
             Arc::new(Channel::new(
                 reactor.clone(),
                 pv_name.to_string(),
@@ -1065,7 +1074,7 @@ impl PvaClient {
     ///
     /// No-op in direct-server mode (no SearchEngine).
     pub async fn hurry_up(&self) {
-        if let Ok(engine) = self.search_engine().await {
+        if let Ok(Some(engine)) = self.search_engine().await {
             engine.hurry_up().await;
         }
     }
@@ -1105,7 +1114,7 @@ impl PvaClient {
                 ch.disconnect();
             }
         }
-        if let Ok(engine) = self.search_engine().await {
+        if let Ok(Some(engine)) = self.search_engine().await {
             engine.cache_clear(pv_name).await;
         }
     }
@@ -1113,7 +1122,8 @@ impl PvaClient {
     /// Open the search sockets now rather than at the first search: pvxs
     /// does it in the `Context` constructor (`src/client.cpp:560-690`),
     /// where an empty search list is reported. A failure here is met again,
-    /// and returned, by the first operation that searches.
+    /// and returned, by the first operation that searches. A client bound to
+    /// one server opens none.
     pub async fn start(&self) -> PvaResult<()> {
         self.search_engine().await.map(|_| ())
     }
@@ -1122,9 +1132,12 @@ impl PvaClient {
     /// reachable servers reply immediately. Pair with the discovery
     /// stream from the search engine to learn about servers without
     /// waiting for the next beacon. Mirrors pvxs
-    /// `Context::discover().pingAll(true)`.
+    /// `Context::discover().pingAll(true)`. A client bound to one server
+    /// sends none.
     pub async fn ping_all(&self) -> PvaResult<()> {
-        self.search_engine().await?.ping_all().await;
+        if let Some(engine) = self.search_engine().await? {
+            engine.ping_all().await;
+        }
         Ok(())
     }
 
@@ -1136,7 +1149,7 @@ impl PvaClient {
     /// replies with these GUIDs" (client.h:593-595, src/client.cpp:880).
     /// Pass an empty `Vec` to clear the list.
     pub async fn ignore_server_guids(&self, guids: Vec<[u8; 12]>) {
-        if let Ok(engine) = self.search_engine().await {
+        if let Ok(Some(engine)) = self.search_engine().await {
             engine.ignore_server_guids(guids).await;
         }
     }
@@ -1149,13 +1162,20 @@ impl PvaClient {
     /// cycle. Mirrors pvxs `Context::discover(fn).exec()` minus the
     /// pingAll flag — call ping_all() yourself when you want both.
     /// Multiple concurrent subscribers are supported (each gets its
-    /// own receiver). Drop the receiver to unsubscribe.
+    /// own receiver). Drop the receiver to unsubscribe. A client bound to one
+    /// server listens for no beacons, so it fails.
     pub async fn discover(
         &self,
     ) -> PvaResult<
         tokio::sync::mpsc::UnboundedReceiver<crate::client_native::search_engine::Discovered>,
     > {
-        self.search_engine().await?.discover().await
+        self.search_engine()
+            .await?
+            .ok_or_else(|| {
+                PvaError::Protocol("a client bound to one server does not search".into())
+            })?
+            .discover()
+            .await
     }
 
     /// Resolves once [`Self::close`] has run: no channel of this client
@@ -2736,6 +2756,31 @@ mod tests {
         }
     }
 
+    /// A client bound to one server searches for nothing, so no call starts
+    /// a search engine for it.
+    #[epics_macros_rs::epics_test]
+    async fn a_client_bound_to_one_server_starts_no_search_engine() {
+        let client = PvaClient::builder()
+            .server_addr("127.0.0.1:5075".parse().unwrap())
+            .build();
+        client.hurry_up().await;
+        client.cache_clear("").await;
+        client.ignore_server_guids(Vec::new()).await;
+        client.pvget_many_full(&[], None).await;
+        client.pvinfo_many_full_streaming(&[], |_, _| ()).await;
+        assert!(
+            client.inner.search.get().is_none(),
+            "a cache or hurry call started one"
+        );
+        client.start().await.unwrap();
+        client.ping_all().await.unwrap();
+        assert!(client.discover().await.is_err());
+        assert!(
+            client.inner.search.get().is_none(),
+            "a search call started one"
+        );
+    }
+
     // ── cache_clear CacheAction policy (pvxs Clean/Drop/Disconnect) ─────────
 
     /// Must be called from an async test body — see `channel.rs`'s
@@ -2980,7 +3025,8 @@ mod tests {
             .build();
 
         // Resolving the engine must spawn a per-client engine.
-        let _engine = client.search_engine().await.expect("engine spawn");
+        let engine = client.search_engine().await.expect("engine spawn");
+        assert!(engine.is_some());
         assert!(
             client.inner.search.get().is_some(),
             "per-client engine must be populated"
@@ -3012,7 +3058,7 @@ mod tests {
                 client
                     .search_engine()
                     .await
-                    .map(|e| e as *const SearchEngine as usize)
+                    .map(|e| e.expect("a searching client") as *const SearchEngine as usize)
             });
         }
         let mut engines = Vec::new();
@@ -3061,8 +3107,8 @@ mod tests {
         };
         let (a, b) = (client(), client());
         let (ea, eb) = (
-            a.search_engine().await.expect("engine"),
-            b.search_engine().await.expect("engine"),
+            a.search_engine().await.expect("engine").expect("searching"),
+            b.search_engine().await.expect("engine").expect("searching"),
         );
         assert!(
             !std::ptr::eq(ea, eb),

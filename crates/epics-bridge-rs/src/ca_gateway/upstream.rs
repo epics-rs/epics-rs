@@ -2568,7 +2568,7 @@ mod tests {
                 tx.send(*e).expect("receiver alive");
             }
         };
-        let bound = Duration::from_secs(1);
+        let bound = fact_budget::FACT_BUDGET;
         let granted = AccessRightsChanged {
             read: true,
             write: true,
@@ -2638,29 +2638,24 @@ mod tests {
             "not a past connect's grant"
         );
 
-        // Lagged while disconnected: the next connect's pair.
+        // Lagged while disconnected: the next connect's pair, sent once the
+        // backlog is read and the wait is for it.
         let (tx, mut rx) = broadcast::channel(16);
         send_all(&tx, &[Disconnected; 18]);
-        let next = tokio::spawn({
-            let tx = tx.clone();
-            async move {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                send_all(
-                    &tx,
-                    &[
-                        AccessRightsChanged {
-                            read: false,
-                            write: false,
-                        },
-                        Connected,
-                    ],
-                );
-            }
-        });
-        let got = tokio::time::timeout(bound, connect_rights(&mut rx, || async { None }))
-            .await
-            .expect("bounded");
-        next.await.expect("sender");
+        let mut got = Box::pin(connect_rights(&mut rx, || async { None }));
+        let early = std::future::poll_fn(|cx| std::task::Poll::Ready(got.as_mut().poll(cx))).await;
+        assert!(early.is_pending(), "no connect yet");
+        send_all(
+            &tx,
+            &[
+                AccessRightsChanged {
+                    read: false,
+                    write: false,
+                },
+                Connected,
+            ],
+        );
+        let got = tokio::time::timeout(bound, got).await.expect("bounded");
         assert_eq!(got.map(|r| (r.read, r.write)), Some((false, false)));
     }
 
@@ -3236,7 +3231,7 @@ ASG(NewGroup) {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let bound = Duration::from_secs(5);
+        let bound = fact_budget::FACT_BUDGET;
         let name = "AS:revoke:pv";
         let dir = tempfile::tempdir().expect("temp");
         let acf = dir.path().join("rights.acf");
@@ -3398,7 +3393,7 @@ ASG(NewGroup) {
             return;
         }
         use epics_ca_rs::client::ConnectionEvent;
-        let bound = Duration::from_secs(5);
+        let bound = fact_budget::FACT_BUDGET;
         let name = "AS:live:pv";
         let dir = tempfile::tempdir().expect("temp");
         let acf = dir.path().join("rights.acf");
@@ -3681,7 +3676,7 @@ ASG(NewGroup) {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let bound = Duration::from_secs(5);
+        let bound = fact_budget::FACT_BUDGET;
         let name = "GW:wf";
         let upstream = Arc::new(
             CaServer::builder()
@@ -3803,9 +3798,10 @@ ASG(NewGroup) {
                 .await
                 .expect("upstream connects");
             let pv = db.find_pv(name).expect("registered");
-            while pv.is_pending() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            until("the first upstream event readies the shadow", || {
+                !pv.is_pending()
+            })
+            .await;
         }
         let downstream = Arc::new(
             CaServer::from_parts(db.clone(), 0, None, None, None)
@@ -3883,7 +3879,7 @@ ASG(NewGroup) {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let bound = Duration::from_secs(10);
+        let bound = fact_budget::FACT_BUDGET;
         let (client, mut received, _tasks, mgr) =
             gateway_over_a_held_upstream("WN:held", "WN:other").await;
         let held = client.create_channel("WN:held");
@@ -3930,7 +3926,7 @@ ASG(NewGroup) {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let bound = Duration::from_secs(10);
+        let bound = fact_budget::FACT_BUDGET;
         let (client, mut received, _tasks, mgr) =
             gateway_over_a_held_upstream("WP:held", "WP:other").await;
         let held = client.create_channel("WP:held");
@@ -3954,7 +3950,7 @@ ASG(NewGroup) {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let bound = Duration::from_secs(10);
+        let bound = fact_budget::FACT_BUDGET;
         let (client, mut received, _tasks, mgr) =
             gateway_over_a_held_upstream("AK:held", "AK:other").await;
         let held = client.create_channel("AK:held");
@@ -4286,7 +4282,7 @@ ASG(NewGroup) {
             .add_pv(name, EpicsValue::Double(7.0))
             .await
             .expect("upstream PV comes back");
-        let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(30));
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         let revived = loop {
             if let Some(pv) = db.find_pv(name) {
                 break pv;
@@ -4361,7 +4357,7 @@ ASG(NewGroup) {
             let db = db.clone();
             async move {
                 let deadline =
-                    epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(15));
+                    epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
                 while db.find_pv(name).is_some() != live {
                     assert!(std::time::Instant::now() < deadline, "{what}");
                     epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
@@ -4724,7 +4720,7 @@ ASG(NewGroup) {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let bound = Duration::from_secs(10);
+        let bound = fact_budget::FACT_BUDGET;
         let name = "BR3:revive-death";
         let server = CaServer::builder()
             .port(0)
@@ -4904,7 +4900,7 @@ ASG(NewGroup) {
         }
         use epics_base_rs::server::snapshot::DisplayInfo;
 
-        let bound = Duration::from_secs(10);
+        let bound = fact_budget::FACT_BUDGET;
         let name = "BR3:pending-prop";
         let server = CaServer::builder()
             .port(0)
@@ -5124,7 +5120,7 @@ ASG(NewGroup) {
             db.clone(),
             cache.clone(),
             CacheMode::Cached,
-            Duration::from_secs(2),
+            fact_budget::FACT_BUDGET,
         )
         .await;
         mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
@@ -5295,7 +5291,7 @@ ASG(NewGroup) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(10), seeded)
+        tokio::time::timeout(fact_budget::FACT_BUDGET, seeded)
             .await
             .expect("the initial property event seeds the missed metadata");
         // A GET asked before the value event is released is answered by what
@@ -5485,7 +5481,7 @@ ASG(NewGroup) {
         // window between the set and the read below. Upstream never changes
         // value again and the property monitor writes metadata only, so no later
         // event can reach the value cell.
-        let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while pv.is_pending() {
             assert!(
                 std::time::Instant::now() < deadline,

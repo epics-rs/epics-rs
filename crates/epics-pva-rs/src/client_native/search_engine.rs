@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 // The v4 UDP SEARCH/beacon transport is bound on **every** backend, through
@@ -72,7 +72,7 @@ use tokio::sync::{mpsc, oneshot};
 // `start_paused`. Taking `Instant` from the seam alongside the timer is what
 // keeps the two from being different timelines.
 use epics_base_rs::runtime::task::{
-    Instant, Period, Sleep, deadline_after, deadline_from_now, interval, sleep, timeout,
+    Instant, Period, Sleep, deadline_after, deadline_from_now, interval, sleep,
 };
 use tracing::debug;
 use tracing::warn;
@@ -89,10 +89,11 @@ use super::decode::{
     PeerRole, SearchResponse, SegmentAssembler, decode_search_response, try_parse_frame_role,
 };
 use super::server_conn::{
-    accept_connection_validated, answer_connection_validation, heartbeat_timeout,
-    read_handshake_init, wait_for_validated,
+    Progress, Stalled, accept_connection_validated, answer_connection_validation,
+    heartbeat_timeout, read_handshake_init, wait_for_validated, within_progress,
 };
 use crate::frame_rx::FrameRx;
+use crate::liveness_clock::LivenessClock;
 
 mod shared_beacons;
 
@@ -3035,34 +3036,34 @@ async fn ns_task(
     }
 }
 
-/// One whole frame onto an NS circuit, under that circuit's own deadline.
+/// One whole frame onto an NS circuit, under that circuit's own write
+/// bound: `tcp_timeout` without a byte leaving, as on every other circuit.
 ///
 /// Every write in [`ns_run_once`] goes through here, and that is the point
 /// rather than the brevity. This circuit is the one PVA connection that has
 /// no writer task: it writes inline, from the arms of the same `select!`
-/// that holds its liveness check. A `write_all` parked against a peer that
+/// that holds its read deadline. A `write_all` parked against a peer that
 /// accepts the connection and then stops reading therefore stops the loop
 /// being polled at all, which switches off the very check that exists to
 /// catch a black-holed peer — the deadline disabled by exactly the
-/// condition it is for. `dial_pva`'s `write_deadline` already bounds this
-/// on the blocking transport (`blocking_io::write_frame_deadline`); a
-/// hosted build got no bound at all, and the rule belongs to the circuit,
-/// not to whichever transport happens to implement it.
+/// condition it is for.
 ///
 /// The same defect on the server side is `tcp.rs`'s inactivity deadline,
 /// which is answered the other way — there a writer task already existed,
 /// so the deadline moved to it.
 async fn ns_write_all<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
+    writer: &mut Progress<W>,
+    written: &AtomicU64,
     bytes: &[u8],
-    within: Duration,
+    tcp_timeout: Duration,
 ) -> std::io::Result<()> {
-    match timeout(within, writer.write_all(bytes)).await {
+    let write = writer.write_all(bytes);
+    match within_progress(&LivenessClock::System, written, tcp_timeout, write).await {
         Ok(res) => res,
         // A partial frame may be on the wire. That is survivable only
         // because this error ends the circuit: `ns_task` re-dials and the
         // engine re-sends from its bucket ring.
-        Err(_) => Err(std::io::Error::new(
+        Err(Stalled) => Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             "name-server write stalled",
         )),
@@ -3105,9 +3106,11 @@ async fn ns_run_once(
     //
     // `tcp_timeout` bounds the dial, the handshake and the idle circuit, as
     // pvxs's one `tcpTimeout` does for every connection.
-    let (mut reader, mut writer) = super::server_conn::dial_pva(ns_addr, tcp_timeout, tcp_timeout)
+    let (mut reader, writer) = super::server_conn::dial_pva(ns_addr, tcp_timeout)
         .await
         .map_err(std::io::Error::other)?;
+    let (mut writer, written) = Progress::new(writer);
+    let clock = LivenessClock::System;
 
     // `None` message cap = pvxs-parity unbounded; the handshake read is
     // deadlined by `tcp_timeout`.
@@ -3119,9 +3122,10 @@ async fn ns_run_once(
     // no name-server auth exception (clientconn.cpp:215-263). Reuse the normal
     // client handshake helpers so the NS sees the same "ca"-preferred user/host
     // identity a regular server connection presents, instead of forced anonymous.
-    let (mut byte_order, validation) = read_handshake_init(&mut reader, &mut rx, tcp_timeout)
-        .await
-        .map_err(std::io::Error::other)?;
+    let (mut byte_order, validation) =
+        read_handshake_init(&mut reader, &mut rx, &clock, tcp_timeout)
+            .await
+            .map_err(std::io::Error::other)?;
     let reply = answer_connection_validation(
         ns_addr,
         &validation,
@@ -3130,8 +3134,8 @@ async fn ns_run_once(
         host.as_bytes(),
     )
     .map_err(std::io::Error::other)?;
-    ns_write_all(&mut writer, &reply, tcp_timeout).await?;
-    wait_for_validated(ns_addr, &mut reader, &mut rx, tcp_timeout)
+    ns_write_all(&mut writer, &written, &reply, tcp_timeout).await?;
+    wait_for_validated(ns_addr, &mut reader, &mut rx, &clock, tcp_timeout)
         .await
         .map_err(std::io::Error::other)?;
 
@@ -3171,24 +3175,30 @@ async fn ns_run_once(
     // silent, but the churn only costs a reconnect there.
     let mut echo_tick = interval(crate::config::env::echo_period(tcp_timeout));
     echo_tick.tick().await; // `interval` fires immediately; skip that one
-    let mut last_rx = Instant::now();
     let mut reassembly = SegmentAssembler::default();
+    // The read deadline, on the same rule the data connection uses: nothing
+    // inbound for a whole `tcpTimeout` means the peer is gone, and `ns_task`
+    // re-dials. Without it, the echo would trade a 40 s churn for a circuit
+    // that can wedge forever against a black-holed peer. Re-armed only when it
+    // expires, for where the last byte has moved it since.
+    let tcp_nanos = crate::liveness_clock::nanos(tcp_timeout);
+    let mut last_rx = clock.now_nanos();
+    let mut deadline = std::pin::pin!(clock.sleep_until(last_rx.saturating_add(tcp_nanos)));
 
     // ── Main loop: forward SEARCH frames out; route SEARCH_RESPONSE back ────
     loop {
         tokio::select! {
-            _ = echo_tick.tick() => {
-                // Liveness first, on the same rule the data connection uses:
-                // nothing inbound for a whole `tcpTimeout` means the peer is
-                // gone, and `ns_task` re-dials. Without this, adding the echo
-                // would trade a 40 s churn for a circuit that can wedge
-                // forever against a black-holed peer.
-                if last_rx.elapsed() > tcp_timeout {
+            () = deadline.as_mut() => {
+                let due = last_rx.saturating_add(tcp_nanos);
+                if clock.now_nanos() >= due {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "NS idle",
                     ));
                 }
+                deadline.set(clock.sleep_until(due));
+            }
+            _ = echo_tick.tick() => {
                 // Application CMD_ECHO with an empty payload — pvxs
                 // `Header{CMD_ECHO, 0u, 0u}` (clientconn.cpp:494). A *control*
                 // EchoRequest would be drained and ignored by a pvxs peer
@@ -3198,13 +3208,13 @@ async fn ns_run_once(
                 let h = PvaHeader::application(false, byte_order, Command::Echo.code(), 0);
                 let mut bytes = Vec::with_capacity(PvaHeader::SIZE);
                 h.write_into(&mut bytes);
-                ns_write_all(&mut writer, &bytes, tcp_timeout).await?;
+                ns_write_all(&mut writer, &written, &bytes, tcp_timeout).await?;
             }
             pkt = search_rx.recv() => {
                 match pkt {
                     Some(bytes) => {
                         let len = bytes.len();
-                        ns_write_all(&mut writer, &bytes, tcp_timeout).await?;
+                        ns_write_all(&mut writer, &written, &bytes, tcp_timeout).await?;
                         // Frame is now on the socket: release its share of the
                         // queued-byte backlog so the engine's tick gate frees up.
                         queued_bytes.fetch_sub(len, Ordering::SeqCst);
@@ -3223,8 +3233,8 @@ async fn ns_run_once(
                 }
                 // Any inbound byte — a SEARCH_RESPONSE, the echo reply, a
                 // control frame — proves the peer is alive, the same rule
-                // `ServerConn`'s heartbeat applies to `last_rx_nanos`.
-                last_rx = Instant::now();
+                // `ServerConn`'s reader applies to `last_rx_nanos`.
+                last_rx = clock.now_nanos();
                 // The same frame rules as every other circuit (pvxs
                 // `ConnBase::bevRead`): direction bit, 8-byte control frames,
                 // a SetEndian re-latching the send order, segment reassembly.
@@ -3281,7 +3291,7 @@ async fn ns_run_once(
                             host.as_bytes(),
                         )
                         .map_err(std::io::Error::other)?;
-                        ns_write_all(&mut writer, &reply, tcp_timeout).await?;
+                        ns_write_all(&mut writer, &written, &reply, tcp_timeout).await?;
                     } else if frame.header.command == Command::ConnectionValidated.code() {
                         accept_connection_validated(ns_addr, &frame)
                             .map_err(std::io::Error::other)?;

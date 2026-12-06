@@ -96,9 +96,9 @@ pub struct Channel {
     user: epics_base_rs::types::PvString,
     host: epics_base_rs::types::PvString,
     op_timeout: std::time::Duration,
-    /// TCP idle timeout threaded through to `ConnectionPool::get_or_connect`
-    /// and ultimately into the per-connection heartbeat task.
-    /// pvxs `effective.tcpTimeout` (clientconn.cpp:71-72).
+    /// The circuit bound threaded through `ConnectionPool::get_or_connect`
+    /// into each `ServerConn`: pvxs `effective.tcpTimeout`
+    /// (clientconn.cpp:71-72).
     tcp_timeout: std::time::Duration,
     /// Shared connection pool (so multiple channels to the same server
     /// share a single TCP virtual circuit).
@@ -270,18 +270,20 @@ pub struct ConnectionPool {
     /// Single-flight gate: per-address async mutex held for the duration
     /// of a `ServerConn::connect`. Two concurrent `get_or_connect` calls
     /// for the same `addr` serialize on this lock — the first dials, the
-    /// second waits and then reuses the cached connection. Without it,
+    /// second waits and then reuses the cached connection, or returns the
+    /// failure the dial left in the gate, as pvxs fails every channel
+    /// waiting on one connection at once. Without it,
     /// both callers opened a real TCP connection and the race loser
     /// dropped its `Arc<ServerConn>`; since `ServerConn` has no Drop
     /// that cancels its tasks, the redundant socket and its
     /// reader/writer/heartbeat tasks leaked until idle timeout.
-    connecting: parking_lot::Mutex<std::collections::HashMap<std::net::SocketAddr, Arc<Mutex<()>>>>,
+    connecting: parking_lot::Mutex<std::collections::HashMap<std::net::SocketAddr, DialGate>>,
     tls: parking_lot::Mutex<Option<Arc<crate::auth::TlsClientConfig>>>,
     /// Optional opt-in cap on a single inbound message's payload length,
     /// threaded into every `ServerConn` this pool dials. `None` (the
     /// default) means **unbounded** — pvxs keeps no client-side RX cap,
     /// and the streaming reader reserves memory only in step with the bytes
-    /// that arrive, under the `op_timeout` deadline, regardless. `Some(n)` rejects (and
+    /// that arrive, under the `tcp_timeout` read deadline, regardless. `Some(n)` rejects (and
     /// drops) any server header announcing more than `n` bytes.
     max_message_size: parking_lot::Mutex<Option<usize>>,
     /// Set by `PvaClient::close` (pvxs `Context::close`). Once true,
@@ -317,10 +319,31 @@ pub struct ConnectionPool {
 /// That panic-safety is the point — without it a panicking dial leaked
 /// the `Arc<Mutex<()>>` entry permanently and every future caller for
 /// `addr` serialized on a dead gate.
+type DialGate = Arc<Mutex<Option<PvaError>>>;
+
+/// `e` again, for each caller that waited on the dial that failed with it.
+fn copy_of(e: &PvaError) -> PvaError {
+    match e {
+        PvaError::Io(io) => PvaError::Io(std::io::Error::new(io.kind(), io.to_string())),
+        PvaError::Timeout => PvaError::Timeout,
+        PvaError::Interrupted => PvaError::Interrupted,
+        PvaError::ChannelNotFound(s) => PvaError::ChannelNotFound(s.clone()),
+        PvaError::Protocol(s) => PvaError::Protocol(s.clone()),
+        PvaError::ResourceExhausted(s) => PvaError::ResourceExhausted(s.clone()),
+        PvaError::ConnectionRefused => PvaError::ConnectionRefused,
+        PvaError::InvalidValue(s) => PvaError::InvalidValue(s.clone()),
+        PvaError::Decode(s) => PvaError::Decode(s.clone()),
+        PvaError::Disconnected => PvaError::Disconnected,
+        PvaError::RemoteError(status) => PvaError::RemoteError(status.clone()),
+        PvaError::Finished => PvaError::Finished,
+        PvaError::Connected => PvaError::Connected,
+    }
+}
+
 struct RemoveSlotOnDrop<'a> {
     pool: &'a ConnectionPool,
     addr: std::net::SocketAddr,
-    gate: &'a Arc<Mutex<()>>,
+    gate: &'a DialGate,
 }
 
 impl Drop for RemoveSlotOnDrop<'_> {
@@ -434,7 +457,6 @@ impl ConnectionPool {
         addr: std::net::SocketAddr,
         user: &[u8],
         host: &[u8],
-        op_timeout: std::time::Duration,
         tcp_timeout: std::time::Duration,
     ) -> PvaResult<Arc<ServerConn>> {
         // Closed-context gate (pvxs 4d12da87205e): once `close()` /
@@ -474,7 +496,7 @@ impl ConnectionPool {
                 let mut g = self.connecting.lock();
                 g.entry(addr).or_default().clone()
             };
-            let dialing = gate.lock().await;
+            let mut dialing = gate.lock().await;
 
             // Re-check under the gate: a peer caller may have just
             // connected and published to `inner`.
@@ -482,6 +504,9 @@ impl ConnectionPool {
                 // A peer dialer owns this gate slot; it will
                 // remove it from `connecting`. We must not.
                 return Ok(conn);
+            }
+            if let Some(failed) = &*dialing {
+                return Err(copy_of(failed));
             }
 
             // The slot we acquired may be a stale gate that a previous
@@ -525,7 +550,6 @@ impl ConnectionPool {
                 .retain(|a, w| *a != addr || w.upgrade().is_some_and(|c| c.is_alive()));
             let tls = self.tls.lock().clone();
             let conn_config = ConnConfig {
-                op_timeout,
                 tcp_timeout,
                 max_message_size: *self.max_message_size.lock(),
             };
@@ -550,7 +574,13 @@ impl ConnectionPool {
                 Some(cfg) => match *cfg {},
                 None => ServerConn::connect(reactor, addr, user, host, conn_config).await,
             };
-            let fresh = connect_result?;
+            let fresh = match connect_result {
+                Ok(fresh) => fresh,
+                Err(e) => {
+                    *dialing = Some(copy_of(&e));
+                    return Err(e);
+                }
+            };
             // The gate serialized dialing; still prefer an alive existing
             // one in case a dead entry was re-inserted between the
             // re-check and here.
@@ -1147,7 +1177,6 @@ impl Channel {
                         cand.addr,
                         self.user.as_bytes(),
                         self.host.as_bytes(),
-                        self.op_timeout,
                         self.tcp_timeout,
                     )
                     .await
@@ -1638,19 +1667,10 @@ mod tests {
         );
     }
 
-    /// BUG 3 regression: `ConnectionPool::get_or_connect` must
-    /// single-flight concurrent callers for the same address. Two
-    /// callers racing on the same `addr` must open exactly ONE TCP
-    /// connection — the per-address gate serializes the dial. Before
-    /// the fix both callers dialed concurrently and the race loser
-    /// dropped a `ServerConn` whose reader/writer/heartbeat tasks and
-    /// socket leaked (no Drop cancels them).
-    ///
-    /// The probe listener accepts and then stalls (never completes the
-    /// PVA handshake), so each dial blocks until `op_timeout`. With
-    /// single-flight the second `accept()` cannot happen while the
-    /// first dial is still in flight; without it both accepts land
-    /// within milliseconds of each other.
+    /// Callers racing on one `addr` share one dial: one TCP connection,
+    /// and its failure fails every caller, none of which dials again
+    /// after it. The probe listener accepts and never completes the PVA
+    /// handshake, so the dial fails at `tcp_timeout`.
     #[tokio::test]
     async fn get_or_connect_single_flights_concurrent_callers() {
         use std::sync::atomic::AtomicUsize;
@@ -1664,7 +1684,7 @@ mod tests {
         let accepts = Arc::new(AtomicUsize::new(0));
         let accepts_srv = accepts.clone();
         // Accept loop: count every accepted connection, then hold the
-        // socket so the client's handshake stalls until op_timeout.
+        // socket so the client's handshake stalls until tcp_timeout.
         let _srv = tokio::spawn(async move {
             let mut held = Vec::new();
             while let Ok((sock, _)) = listener.accept().await {
@@ -1674,56 +1694,28 @@ mod tests {
         });
 
         let pool = ConnectionPool::new();
-        let op_timeout = Duration::from_millis(400);
-        let tcp_timeout = Duration::from_secs(40);
+        let tcp_timeout = Duration::from_millis(400);
 
         // Two concurrent callers for the SAME addr.
         let p1 = pool.clone();
         let c1 = tokio::spawn(async move {
-            p1.get_or_connect(
-                &crate::test_reactor(),
-                addr,
-                b"u",
-                b"h",
-                op_timeout,
-                tcp_timeout,
-            )
-            .await
+            p1.get_or_connect(&crate::test_reactor(), addr, b"u", b"h", tcp_timeout)
+                .await
         });
         let p2 = pool.clone();
         let c2 = tokio::spawn(async move {
-            p2.get_or_connect(
-                &crate::test_reactor(),
-                addr,
-                b"u",
-                b"h",
-                op_timeout,
-                tcp_timeout,
-            )
-            .await
+            p2.get_or_connect(&crate::test_reactor(), addr, b"u", b"h", tcp_timeout)
+                .await
         });
 
-        // Mid-first-dial: the gate must have blocked the second caller,
-        // so only one connection has been accepted so far.
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        assert_eq!(
-            accepts.load(Ordering::SeqCst),
-            1,
-            "single-flight gate must block the 2nd dial while the 1st is in flight"
-        );
-
-        // Both dials ultimately fail (handshake stalls → timeout).
         let r1 = c1.await.expect("join c1");
         let r2 = c2.await.expect("join c2");
         assert!(r1.is_err(), "stalled handshake must fail");
         assert!(r2.is_err(), "stalled handshake must fail");
-
-        // Exactly two accepts total: the gate serialized them (one
-        // after the other), it did not deduplicate failed dials.
         assert_eq!(
             accepts.load(Ordering::SeqCst),
-            2,
-            "serialized dials: one per caller, never concurrent"
+            1,
+            "a caller dialed again after the dial it waited on failed"
         );
     }
 
@@ -1782,7 +1774,7 @@ mod tests {
 
         // --- (2) no slot leak after a real (failed) dial ------------
         // A listener that accepts then stalls: the dial fails on
-        // op_timeout. After `get_or_connect` returns, the `connecting`
+        // tcp_timeout. After `get_or_connect` returns, the `connecting`
         // map must be empty — the owning dialer removed its slot.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1802,7 +1794,6 @@ mod tests {
                 b"u",
                 b"h",
                 Duration::from_millis(300),
-                Duration::from_secs(40),
             )
             .await;
         assert!(res.is_err(), "stalled handshake must fail");

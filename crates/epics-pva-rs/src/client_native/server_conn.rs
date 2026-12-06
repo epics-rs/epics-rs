@@ -4,22 +4,25 @@
 //! background tasks per connection:
 //!
 //! - **Reader**: parses incoming frames, routes them to per-IOID waiters
-//!   (oneshot for one-shot ops, mpsc for monitor streams). Updates the
-//!   `last_rx` timestamp used by the heartbeat.
+//!   (oneshot for one-shot ops, mpsc for monitor streams). Ends the
+//!   connection once `tcp_timeout` passes without a byte read.
 //! - **Writer**: drains a `mpsc<Vec<u8>>` queue and writes to the socket.
 //!   Owning a single writer task lets every channel/op share the connection
-//!   safely without holding an `AsyncMutex` across awaits.
+//!   safely without holding an `AsyncMutex` across awaits. Ends the
+//!   connection once a write makes no progress for `tcp_timeout`.
 //! - **Heartbeat**: sends an application `CMD_ECHO` every
-//!   `max(1, min(15, tcp_timeout×3/8))` s (pvxs clientconn.cpp:163-165,494);
-//!   if no `last_rx` update has happened for `tcp_timeout`, declares the
-//!   connection dead (pvxs clientconn.cpp:71-72).
+//!   `max(1, min(15, tcp_timeout×3/8))` s (pvxs clientconn.cpp:163-165,494).
 //!
-//! When any task exits (read EOF, write error, or heartbeat timeout) the
+//! The two `tcp_timeout` bounds, and the same bound on the dial and the
+//! handshake, are pvxs's bufferevent read and write timeouts
+//! (clientconn.cpp:71-72): each restarts on every byte that moves.
+//!
+//! When any task exits (read EOF, write error, or a timeout) the
 //! cancellation token fires and the connection is torn down. Channels
 //! holding an `Arc<ServerConn>` observe the closed state via [`ServerConn::is_alive`]
 //! and transition to "Reconnecting".
 
-// RTEMS-EXEC-MODEL-ALLOW(8): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(11): checked - these run and pass in the exec-backend
 // suite.
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -93,17 +96,15 @@ pub fn heartbeat_timeout() -> Duration {
 /// `connect` / `connect_tls` / `run_handshake_and_spawn`).
 #[derive(Clone, Copy, Debug)]
 pub struct ConnConfig {
-    /// Per-operation I/O deadline for the dial + handshake (pvxs
-    /// `Config::operationTimeout`).
-    pub op_timeout: Duration,
-    /// TCP idle timeout governing the heartbeat task (pvxs
-    /// `effective.tcpTimeout`, clientconn.cpp:71-72).
+    /// The bound on the dial, on each handshake read and write, on read
+    /// inactivity and on write progress (pvxs `effective.tcpTimeout`,
+    /// clientconn.cpp:71-72).
     pub tcp_timeout: Duration,
     /// optional opt-in cap on a single inbound message's
     /// payload length. `None` = **unbounded**, matching pvxs, which
     /// deliberately keeps no client-side RX message-size limit. The
     /// streaming reader reserves memory only in step with the bytes that
-    /// arrive, under the heartbeat/`op_timeout` deadlines, so the absence
+    /// arrive, under the `tcp_timeout` read deadline, so the absence
     /// of a cap is not itself an OOM vector. `Some(n)` rejects (and
     /// drops the connection on) any server header announcing more than
     /// `n` bytes.
@@ -283,6 +284,115 @@ pub(crate) type DynRead = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
 /// Type-erased write half.
 pub(crate) type DynWrite = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
 
+/// A writer that counts the bytes it gets onto the wire, for
+/// [`within_progress`].
+pub(super) struct Progress<W> {
+    inner: W,
+    written: Arc<AtomicU64>,
+}
+
+impl<W> Progress<W> {
+    /// `inner`, and the count its writes advance.
+    pub(super) fn new(inner: W) -> (Self, Arc<AtomicU64>) {
+        let written = Arc::new(AtomicU64::new(0));
+        (
+            Self {
+                inner,
+                written: written.clone(),
+            },
+            written,
+        )
+    }
+
+    fn count(
+        &self,
+        res: std::task::Poll<std::io::Result<usize>>,
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if let std::task::Poll::Ready(Ok(n)) = res {
+            self.written.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        res
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Progress<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.count(res)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let res = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.count(res)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// A write that let `tcp_timeout` pass without moving a byte.
+#[derive(Debug)]
+pub(super) struct Stalled;
+
+/// `io`, failed once `tcp_timeout` passes in which `written` does not move:
+/// pvxs's bufferevent write timeout, which runs only while output is pending
+/// and restarts on every byte that leaves (clientconn.cpp:71-72). A write that
+/// completes on its first poll arms no timer.
+pub(super) async fn within_progress<F: std::future::Future>(
+    clock: &LivenessClock,
+    written: &AtomicU64,
+    tcp_timeout: Duration,
+    io: F,
+) -> Result<F::Output, Stalled> {
+    let mut io = std::pin::pin!(io);
+    let mut stall = std::pin::pin!(clock.sleep(tcp_timeout));
+    let mut seen = written.load(Ordering::Relaxed);
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(out) = io.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Ok(out));
+        }
+        let now = written.load(Ordering::Relaxed);
+        if now != seen {
+            seen = now;
+            stall.set(clock.sleep(tcp_timeout));
+        }
+        stall.as_mut().poll(cx).map(|()| Err(Stalled))
+    })
+    .await
+}
+
+/// pvxs's log line for a bufferevent timeout, read or write (`conn.cpp:137-139`).
+fn log_timeout(peer: SocketAddr) {
+    crate::pvxs_log::log(
+        crate::pvxs_log::TCP_IO,
+        crate::pvxs_log::Level::Warn,
+        format_args!("connection to Server {peer} timeout"),
+    );
+}
+
 /// The EPICS priority of the threads a client does its work on: circuit pumps,
 /// dials, the task and callback threads, the search sockets.
 ///
@@ -382,12 +492,9 @@ pub fn dial_pool_probe() -> (usize, usize) {
 /// unconditionally. Nothing here names `tokio::net`, so it costs the target
 /// nothing to keep it always-on.
 ///
-/// The two bounds are deliberately different values and must not be collapsed
-/// into one; see [`dial_pva`] for what each one is.
-///
 /// # Why the connect gets a thread
 ///
-/// The connect is a *blocking* syscall bounded by `connect_timeout`, and every
+/// The connect is a *blocking* syscall bounded by `tcp_timeout`, and every
 /// caller of this function is a task — `ns_task` and the channel pool through
 /// [`dial_pva`], and [`ServerConn::connect_blocking`] directly. On the exec
 /// backend a task runs on a cooperative callback-band worker shared with every
@@ -431,10 +538,11 @@ pub fn dial_pool_probe() -> (usize, usize) {
 /// by the QEMU rig's SLIRP hub port, not sent by the guest, and the claim is
 /// withdrawn. The same target dials out and connects once the rig is fixed.)
 ///
-/// The application-level bound (`connect_timeout`, pvxs `operationTimeout`)
-/// therefore moves to the awaiting side: `runtime::task::timeout` around the
-/// oneshot — the timer mechanism the exec backend already runs everywhere on
-/// target — fails the *dial* at the deadline while the thread keeps blocking
+/// The bound (`tcp_timeout`, which pvxs's bufferevent write timeout puts on its
+/// non-blocking connect, clientconn.cpp:71-74) therefore sits on the awaiting
+/// side: `runtime::task::timeout` around the oneshot — the timer mechanism
+/// the exec backend already runs everywhere on target — fails the *dial* at
+/// the deadline while the thread keeps blocking
 /// under the OS's own connect ladder — 75 s on the RTEMS target this dial is
 /// written for (libbsd `TCPTV_KEEP_INIT`, `75 * hz`, measured), ~130 s on a
 /// Linux host (`tcp_syn_retries`). A
@@ -444,19 +552,16 @@ pub fn dial_pool_probe() -> (usize, usize) {
 /// (`MAX_DIAL_WORKERS` for the whole process, and past that dials queue and
 /// still fail at their own bound) and only occurs on a blackholed peer — a
 /// refused or reachable peer resolves the connect promptly.
-async fn dial_stream(
-    target: SocketAddr,
-    connect_timeout: Duration,
-) -> PvaResult<std::net::TcpStream> {
+async fn dial_stream(target: SocketAddr, tcp_timeout: Duration) -> PvaResult<std::net::TcpStream> {
     // Plain blocking `connect` on a pooled worker; the application bound is
     // applied by the awaiting side below. See "Why the thread's connect is
     // plain-blocking" above.
     #[cfg(feature = "bringup-probes")]
     PVA_DIAL_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dialed_rx = PVA_DIAL_POOL.dial(target).map_err(PvaError::Io)?;
-    let stream = match timeout(connect_timeout, dialed_rx).await {
-        // The pvxs `operationTimeout` bound: the dial fails now; the worker
-        // finishes under the OS connect ladder and closes whatever it opens.
+    let stream = match timeout(tcp_timeout, dialed_rx).await {
+        // The dial fails now; the worker finishes under the OS connect ladder
+        // and closes whatever it opens.
         Err(_) => return Err(PvaError::Timeout),
         Ok(Ok(Ok(s))) => s,
         Ok(Ok(Err(e))) => {
@@ -478,11 +583,8 @@ async fn dial_stream(
 /// The circuit's two halves on [`client_poller`]: no thread of its own, its
 /// reader and writer tasks park there between reads and writes.
 #[cfg(all(exec_backend, unix))]
-async fn dial_ready(
-    target: SocketAddr,
-    connect_timeout: Duration,
-) -> PvaResult<(DynRead, DynWrite)> {
-    let stream = dial_stream(target, connect_timeout).await?;
+async fn dial_ready(target: SocketAddr, tcp_timeout: Duration) -> PvaResult<(DynRead, DynWrite)> {
+    let stream = dial_stream(target, tcp_timeout).await?;
     stream.set_nodelay(true).ok();
     let (reader, writer) = client_poller()
         .stream(stream)
@@ -494,12 +596,11 @@ async fn dial_ready(
 /// The circuit's two halves on two blocking pump threads.
 async fn dial_blocking(
     target: SocketAddr,
-    connect_timeout: Duration,
-    write_deadline: Duration,
+    tcp_timeout: Duration,
 ) -> PvaResult<(DynRead, DynWrite)> {
     use epics_base_rs::runtime::blocking_io::{PumpConfig, drive_socket_blocking};
 
-    let stream = dial_stream(target, connect_timeout).await?;
+    let stream = dial_stream(target, tcp_timeout).await?;
     // `read_timeout` keeps `PumpConfig`'s effectively-infinite default, and
     // that is load-bearing rather than a default taken for lack of a better
     // value. `reader_pump` ends the connection when its `SO_RCVTIMEO` expires,
@@ -509,14 +610,14 @@ async fn dial_blocking(
     // to call it dead. Handing the pump a per-operation deadline instead makes
     // every connection quieter than one operation self-destruct. What ends a
     // parked reader here is `ReaderPumpGuard`'s `shutdown`, driven by the
-    // cancellation token the heartbeat already fires — the same mechanism the
-    // server driver relies on for the same reason.
+    // cancellation token the reader task's own deadline fires — the same
+    // mechanism the server driver relies on for the same reason.
     let (reader, writer) = drive_socket_blocking(
         &PVA_CIRCUIT_POOL,
         stream,
         &target.to_string(),
         &PumpConfig {
-            send_timeout: write_deadline,
+            send_timeout: tcp_timeout,
             ..PumpConfig::default()
         },
     )
@@ -559,28 +660,20 @@ async fn dial_blocking(
 /// second transport: `ServerConn::run_handshake_and_spawn` cannot tell them
 /// apart.
 ///
-/// # The two bounds
+/// # The bound
 ///
-/// * `connect_timeout` — how long the TCP connect itself may take. Both
-///   transports honour it; it is the client's per-operation deadline
-///   (`ConnConfig::op_timeout`, pvxs `operationTimeout`).
-/// * `write_deadline` — how long **one whole frame** may take to reach the
-///   wire. It exists only on the blocking side, because only there is a write
-///   a parked thread that something has to be entitled to reclaim
-///   (`blocking_io::write_frame_deadline`); a writer task parked on tokio or
-///   on [`client_poller`] has no such bound and needs none. Callers pass the connection's own liveness bound —
-///   `ConnConfig::tcp_timeout` — so the pump can never end a circuit the
-///   protocol would still consider alive.
+/// `tcp_timeout` bounds the TCP connect on every transport, as pvxs's
+/// bufferevent write timeout bounds its non-blocking connect
+/// (clientconn.cpp:71-74). The blocking transport also gives it to its writer
+/// pump as the bound on one whole frame (`blocking_io::write_frame_deadline`),
+/// the deadline that reclaims a thread parked in a write.
 pub(crate) async fn dial_pva(
     target: SocketAddr,
-    connect_timeout: Duration,
-    write_deadline: Duration,
+    tcp_timeout: Duration,
 ) -> PvaResult<(DynRead, DynWrite)> {
     #[cfg(not(any(exec_backend, pva_blocking_client)))]
     {
-        // The hosted transport has no per-frame write bound to apply.
-        let _ = write_deadline;
-        let stream = timeout(connect_timeout, tokio::net::TcpStream::connect(target))
+        let stream = timeout(tcp_timeout, tokio::net::TcpStream::connect(target))
             .await
             .map_err(|_| PvaError::Timeout)?
             .map_err(PvaError::Io)?;
@@ -590,23 +683,17 @@ pub(crate) async fn dial_pva(
     }
     #[cfg(all(exec_backend, unix))]
     {
-        // As on tokio: a parked write holds no thread to reclaim.
-        let _ = write_deadline;
-        dial_ready(target, connect_timeout).await
+        dial_ready(target, tcp_timeout).await
     }
     #[cfg(all(any(exec_backend, pva_blocking_client), not(all(exec_backend, unix))))]
     {
-        dial_blocking(target, connect_timeout, write_deadline).await
+        dial_blocking(target, tcp_timeout).await
     }
 }
 
 impl ServerConn {
     /// Open a plain TCP connection, run the handshake, and start
     /// background tasks.
-    ///
-    /// `op_timeout` guards the handshake I/O; `tcp_timeout` is stored and
-    /// used by the spawned heartbeat task as the connection idle timeout
-    /// (pvxs `effective.tcpTimeout`, clientconn.cpp:71-72).
     pub async fn connect(
         reactor: &epics_base_rs::runtime::task::Reactor,
         target: SocketAddr,
@@ -626,7 +713,7 @@ impl ServerConn {
         conn: ConnConfig,
         liveness_clock: LivenessClock,
     ) -> PvaResult<Arc<Self>> {
-        let (reader, writer) = dial_pva(target, conn.op_timeout, conn.tcp_timeout).await?;
+        let (reader, writer) = dial_pva(target, conn.tcp_timeout).await?;
         // Plain `pva://` TCP — no TLS, so no server X.509 identity.
         Self::run_handshake_and_spawn(
             reactor,
@@ -672,7 +759,7 @@ impl ServerConn {
         host: &[u8],
         conn: ConnConfig,
     ) -> PvaResult<Arc<Self>> {
-        let (reader, writer) = dial_blocking(target, conn.op_timeout, conn.tcp_timeout).await?;
+        let (reader, writer) = dial_blocking(target, conn.tcp_timeout).await?;
         Self::run_handshake_and_spawn(
             reactor,
             target,
@@ -702,7 +789,7 @@ impl ServerConn {
         host: &[u8],
         conn: ConnConfig,
     ) -> PvaResult<Arc<Self>> {
-        let stream = timeout(conn.op_timeout, tokio::net::TcpStream::connect(target))
+        let stream = timeout(conn.tcp_timeout, tokio::net::TcpStream::connect(target))
             .await
             .map_err(|_| PvaError::Timeout)?
             .map_err(PvaError::Io)?;
@@ -711,7 +798,7 @@ impl ServerConn {
         let connector = tokio_rustls::TlsConnector::from(tls.config.clone());
         let dnsname = rustls::pki_types::ServerName::try_from(server_name.to_string())
             .map_err(|e| PvaError::Protocol(format!("invalid TLS server name: {e}")))?;
-        let tls_stream = timeout(conn.op_timeout, connector.connect(dnsname, stream))
+        let tls_stream = timeout(conn.tcp_timeout, connector.connect(dnsname, stream))
             .await
             .map_err(|_| PvaError::Timeout)?
             .map_err(PvaError::Io)?;
@@ -762,25 +849,29 @@ impl ServerConn {
         liveness_clock: LivenessClock,
     ) -> PvaResult<Arc<Self>> {
         let ConnConfig {
-            op_timeout,
             tcp_timeout,
             max_message_size,
         } = conn;
         // Step 1+2: read handshake frames until we get CONNECTION_VALIDATION.
         let mut rx = FrameRx::new(PeerRole::Client, max_message_size);
         let (byte_order, validation) =
-            read_handshake_init(&mut reader, &mut rx, op_timeout).await?;
+            read_handshake_init(&mut reader, &mut rx, &liveness_clock, tcp_timeout).await?;
 
         // Step 3: send our CONNECTION_VALIDATION reply on the (still-not-spawned) writer.
-        let mut writer_owned = writer;
+        let (mut writer_owned, written) = Progress::new(writer);
         let reply = answer_connection_validation(target, &validation, byte_order, user, host)?;
-        timeout(op_timeout, writer_owned.write_all(&reply))
-            .await
-            .map_err(|_| PvaError::Timeout)?
-            .map_err(PvaError::Io)?;
+        within_progress(
+            &liveness_clock,
+            &written,
+            tcp_timeout,
+            writer_owned.write_all(&reply),
+        )
+        .await
+        .map_err(|Stalled| PvaError::Timeout)?
+        .map_err(PvaError::Io)?;
 
         // Step 4: wait for CONNECTION_VALIDATED.
-        wait_for_validated(target, &mut reader, &mut rx, op_timeout).await?;
+        wait_for_validated(target, &mut reader, &mut rx, &liveness_clock, tcp_timeout).await?;
 
         // Spawn background tasks.
         let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -816,6 +907,7 @@ impl ServerConn {
         let cancel_writer = cancel.clone();
         let alive_writer = alive.clone();
         let bytes_tx_writer = bytes_tx.clone();
+        let writer_clock = liveness_clock.clone();
         reactor.spawn(async move {
             let mut batch = WireBatch::default();
             loop {
@@ -834,13 +926,23 @@ impl ServerConn {
                             if !alive_writer.load(Ordering::SeqCst) {
                                 break;
                             }
-                            let written = tokio::select! {
+                            let res = tokio::select! {
                                 biased;
                                 _ = cancel_writer.cancelled() => break,
-                                res = batch.write_to(&mut writer_owned) => res,
+                                res = within_progress(
+                                    &writer_clock,
+                                    &written,
+                                    tcp_timeout,
+                                    batch.write_to(&mut writer_owned),
+                                ) => res,
                             };
-                            if written.is_err() {
-                                break;
+                            match res {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) => break,
+                                Err(Stalled) => {
+                                    log_timeout(target);
+                                    break;
+                                }
                             }
                             // count bytes written to the socket.
                             bytes_tx_writer
@@ -895,6 +997,17 @@ impl ServerConn {
             // self-contained frames, so a 0xFE reference can never be
             // decoded before the 0xFD define that fills its slot.
             let mut reader_type_cache = crate::pvdata::encode::TypeCache::new();
+            // pvxs's bufferevent read timeout: `tcp_timeout` after the last
+            // byte read. One sleep, re-armed only when it expires, for where
+            // the last byte has moved the deadline since, so a busy circuit
+            // arms no timer per read.
+            let tcp_nanos = crate::liveness_clock::nanos(tcp_timeout);
+            let due = || {
+                last_rx_reader
+                    .load(Ordering::SeqCst)
+                    .saturating_add(tcp_nanos)
+            };
+            let mut deadline = std::pin::pin!(reader_clock.sleep_until(due()));
             loop {
                 // A teardown from another task outranks input already
                 // waiting: pvxs routes nothing once `cleanup` has run.
@@ -1002,6 +1115,14 @@ impl ServerConn {
                             break;
                         }
                         Err(_) => break,
+                    },
+                    () = deadline.as_mut() => {
+                        let due = due();
+                        if reader_clock.now_nanos() >= due {
+                            log_timeout(target);
+                            break;
+                        }
+                        deadline.set(reader_clock.sleep_until(due));
                     }
                 }
             }
@@ -1010,32 +1131,17 @@ impl ServerConn {
         // Heartbeat task
         let cancel_hb = cancel.clone();
         let alive_hb = alive.clone();
-        let last_rx_hb = last_rx_nanos.clone();
         let hb_clock = liveness_clock.clone();
         let writer_tx_hb = writer_tx.clone();
         let out_order_hb = out_order.clone();
         reactor.spawn(async move {
             // pvxs clientconn.cpp:163-165: echo interval = max(1, min(15, tcpTimeout * 3/8))
-            // pvxs clientconn.cpp:71-72: socket inactivity timeout = tcpTimeout
-            let hb_timeout = tcp_timeout;
             let mut tick = hb_clock.interval(crate::config::env::echo_period(tcp_timeout));
             tick.tick().await; // skip first immediate tick
             loop {
                 tokio::select! {
                     _ = cancel_hb.cancelled() => break,
                     _ = tick.tick() => {
-                        // Liveness check: are we receiving anything?
-                        let last = last_rx_hb.load(Ordering::SeqCst);
-                        let elapsed = hb_clock.now_nanos().saturating_sub(last);
-                        if elapsed > hb_timeout.as_nanos() as u64 {
-                            // pvxs's bufferevent read timeout (`conn.cpp:137-139`).
-                            crate::pvxs_log::log(
-                                crate::pvxs_log::TCP_IO,
-                                crate::pvxs_log::Level::Warn,
-                                format_args!("connection to Server {target} timeout"),
-                            );
-                            break;
-                        }
                         // Heartbeat probe = application CMD_ECHO with an
                         // empty payload, matching pvxs clientconn.cpp:494
                         // (`Header{CMD_ECHO, 0, 0}`); the server echoes it
@@ -1045,7 +1151,7 @@ impl ServerConn {
                         // Rust-client→pvxs-server link the probe drew no
                         // reply and `last_rx` went stale, tearing down a
                         // healthy connection. Any inbound frame — including
-                        // the echo reply — refreshes `last_rx`; control echo
+                        // the echo reply — moves the read deadline; control echo
                         // stays supported inbound as a Rust-only extension.
                         // Read the current outbound order — the server may
                         // have re-negotiated it via a mid-stream
@@ -1650,11 +1756,12 @@ fn handle_validation_frame(
 pub(super) async fn read_handshake_init<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     rx: &mut FrameRx,
-    op_timeout: Duration,
+    clock: &LivenessClock,
+    tcp_timeout: Duration,
 ) -> PvaResult<(ByteOrder, Frame)> {
     let mut byte_order = ByteOrder::Little;
     loop {
-        let frame = read_one_frame(reader, rx, op_timeout).await?;
+        let frame = read_one_frame(reader, rx, clock, tcp_timeout).await?;
         if frame.header.flags.is_control() {
             if frame.header.command == ControlCommand::SetByteOrder.code() {
                 byte_order = frame.header.flags.byte_order();
@@ -1671,10 +1778,11 @@ pub(super) async fn wait_for_validated<R: tokio::io::AsyncRead + Unpin>(
     peer: SocketAddr,
     reader: &mut R,
     rx: &mut FrameRx,
-    op_timeout: Duration,
+    clock: &LivenessClock,
+    tcp_timeout: Duration,
 ) -> PvaResult<()> {
     loop {
-        let frame = read_one_frame(reader, rx, op_timeout).await?;
+        let frame = read_one_frame(reader, rx, clock, tcp_timeout).await?;
         if frame.header.flags.is_control() {
             continue;
         }
@@ -1684,18 +1792,22 @@ pub(super) async fn wait_for_validated<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+/// The next handshake frame, each read bounded by `tcp_timeout`, so the bound
+/// runs from the server's last byte as pvxs's bufferevent read timeout does.
 async fn read_one_frame<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     rx: &mut FrameRx,
-    op_timeout: Duration,
+    clock: &LivenessClock,
+    tcp_timeout: Duration,
 ) -> PvaResult<Frame> {
     loop {
         if let Some(frame) = rx.next_frame()? {
             return Ok(frame);
         }
-        let n = match timeout(op_timeout, rx.read_from(reader)).await {
-            Ok(n) => n?,
-            Err(_) => return Err(PvaError::Timeout),
+        let n = tokio::select! {
+            biased;
+            n = rx.read_from(reader) => n?,
+            () = clock.sleep(tcp_timeout) => return Err(PvaError::Timeout),
         };
         if n == 0 {
             return Err(PvaError::Protocol("server closed during handshake".into()));
@@ -2546,6 +2658,7 @@ pub(crate) mod tests {
             "127.0.0.1:5075".parse().unwrap(),
             &mut reader,
             &mut rx,
+            &LivenessClock::System,
             Duration::from_secs(1),
         )
         .await;
@@ -3607,7 +3720,9 @@ pub(crate) mod tests {
 
     /// Read client frames off `sock` until a CONNECTION_VALIDATION, and
     /// return its auth method.
-    pub(crate) async fn read_validation_reply(sock: &mut tokio::net::TcpStream) -> String {
+    pub(crate) async fn read_validation_reply(
+        sock: &mut (impl tokio::io::AsyncRead + Unpin),
+    ) -> String {
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];
         loop {
@@ -3668,7 +3783,6 @@ pub(crate) mod tests {
             b"op",
             b"box",
             ConnConfig {
-                op_timeout: Duration::from_secs(5),
                 tcp_timeout: Duration::from_secs(30),
                 max_message_size: None,
             },
@@ -3846,7 +3960,6 @@ pub(crate) mod tests {
             b"op",
             b"box",
             ConnConfig {
-                op_timeout: Duration::from_secs(5),
                 tcp_timeout: Duration::from_secs(30),
                 max_message_size: None,
             },
@@ -3903,12 +4016,11 @@ pub(crate) mod tests {
     }
 
     /// Regression: `tcp_timeout` passed to `ServerConn::connect` must
-    /// govern the heartbeat idle timeout, not the process environment.
+    /// govern the read deadline, not the process environment.
     ///
     /// Setup: a mock server completes the PVA handshake then goes silent.
-    /// With `tcp_timeout = 500ms` the heartbeat declares the connection dead
-    /// at its first tick. Before the fix the heartbeat read from
-    /// `EPICS_PVA_CONN_TMO` (default → 40 s) so that tick would probe instead.
+    /// With `tcp_timeout = 500ms` the link closes 500 ms after its last byte;
+    /// read from `EPICS_PVA_CONN_TMO` (default → 40 s), it would stay up.
     ///
     /// pvxs upstream:
     ///   - inactivity timeout = `tcpTimeout`     (clientconn.cpp:71-72)
@@ -3987,13 +4099,7 @@ pub(crate) mod tests {
             }
         });
 
-        // Short tcp_timeout so the heartbeat fires quickly:
-        //   hb_interval = max(1, min(15, 0.5 * 3/8)) = 1 s
-        //   hb_timeout  = 0.5 s
-        // On a ManualClock the first tick (1 s) must close the link; with
-        // the env default (40 s) it would probe and arm the second tick.
         let tcp_timeout = Duration::from_millis(500);
-        let op_timeout = Duration::from_secs(2);
         let clock = Arc::new(crate::liveness_clock::ManualClock::default());
 
         let conn = ServerConn::connect_on(
@@ -4002,7 +4108,6 @@ pub(crate) mod tests {
             b"testuser",
             b"testhost",
             ConnConfig {
-                op_timeout,
                 tcp_timeout,
                 max_message_size: None,
             },
@@ -4013,31 +4118,12 @@ pub(crate) mod tests {
 
         assert!(conn.is_alive(), "connection must be alive after handshake");
 
-        // Armed: the skipped immediate tick, then tick 1.
-        let armed = |n: usize| {
-            let clock = clock.clone();
-            async move {
-                while clock.ticks().len() < n {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(10), armed(2))
-            .await
-            .expect("the first heartbeat tick was never armed");
-        clock.advance(Duration::from_secs(1));
-        // Tick 1 either closes the link or arms tick 2; nothing else moves.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while conn.is_alive() && clock.ticks().len() < 3 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("tick 1 was never evaluated");
-        assert!(
-            !conn.is_alive(),
-            "a link silent for 1 s outlived tcp_timeout = {tcp_timeout:?}"
-        );
+        clock.advance(tcp_timeout);
+        within_budget(
+            &format!("a link silent for tcp_timeout = {tcp_timeout:?} outlived it"),
+            || !conn.is_alive(),
+        )
+        .await;
     }
 
     /// The client heartbeat must use an
@@ -4050,7 +4136,7 @@ pub(crate) mod tests {
     ///
     /// On a [`ManualClock`]: each tick is known to be evaluated once the
     /// next one is armed, and each probe known answered once `idle_for`
-    /// reads zero, so load cannot stretch the silence the heartbeat sees.
+    /// reads zero, so load cannot stretch the silence the read deadline sees.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pva_rs_71_app_echo_keeps_pvxs_link_alive() {
         use crate::liveness_clock::ManualClock;
@@ -4141,8 +4227,7 @@ pub(crate) mod tests {
             }
         });
 
-        // tcp_timeout = 2 s → hb_interval = max(1, 2×3/8) = 1 s,
-        // hb_timeout = 2 s.
+        // tcp_timeout = 2 s → hb_interval = max(1, 2×3/8) = 1 s.
         const HB: Duration = Duration::from_secs(1);
         let clock = Arc::new(ManualClock::default());
         let conn = ServerConn::connect_on(
@@ -4151,7 +4236,6 @@ pub(crate) mod tests {
             b"testuser",
             b"testhost",
             ConnConfig {
-                op_timeout: Duration::from_secs(2),
                 tcp_timeout: Duration::from_secs(2),
                 max_message_size: None,
             },
@@ -4187,23 +4271,248 @@ pub(crate) mod tests {
             assert!(conn.is_alive(), "tick {n} closed an answered link");
         }
 
-        // Silence from here: the probes at +1 s and +2 s still find the
-        // link within tcp_timeout, the one at +3 s does not.
+        // Silence from here: the link closes tcp_timeout after the last
+        // answer, at +2 s, and not before.
         answer.store(false, Ordering::SeqCst);
-        for n in 11..=12 {
-            clock.advance(HB);
-            within(&format!("tick {n} was never evaluated"), || evaluated(n)).await;
-            assert!(
-                conn.is_alive(),
-                "tick {n} closed a link silent for only {:?}",
-                conn.idle_for()
-            );
-        }
         clock.advance(HB);
-        within("a link silent past tcp_timeout was never closed", || {
+        within("tick 11 was never evaluated", || evaluated(11)).await;
+        assert!(
+            conn.is_alive(),
+            "closed a link silent for only {:?}",
+            conn.idle_for()
+        );
+        clock.advance(HB);
+        within("a link silent for tcp_timeout was never closed", || {
             !conn.is_alive()
         })
         .await;
+    }
+
+    /// pvxs's default `tcpTimeout` (`client.h:1040`).
+    const TCP_TIMEOUT: Duration = Duration::from_secs(40);
+
+    /// A server's SET_BYTE_ORDER: bytes the client reads and answers with
+    /// nothing.
+    fn set_byte_order() -> Vec<u8> {
+        let mut buf = Vec::new();
+        PvaHeader::control(
+            true,
+            ByteOrder::Little,
+            ControlCommand::SetByteOrder.code(),
+            0,
+        )
+        .write_into(&mut buf);
+        buf
+    }
+
+    /// A bound on an event, not a margin on a deadline: a manual clock does
+    /// not move while this waits.
+    async fn within_budget(what: &str, mut done: impl FnMut() -> bool) {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    /// A circuit with `tcp_timeout` on `clock`, plus the server's socket.
+    async fn circuit_on(
+        tcp_timeout: Duration,
+        clock: &Arc<crate::liveness_clock::ManualClock>,
+    ) -> (Arc<ServerConn>, tokio::net::TcpStream) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let hello = [set_byte_order(), validation_request(&["anonymous"])].concat();
+            sock.write_all(&hello).await.unwrap();
+            assert_eq!(read_validation_reply(&mut sock).await, "anonymous");
+            sock.write_all(&validated(&[0xFF])).await.unwrap();
+            sock
+        });
+        let conn = ServerConn::connect_on(
+            &crate::test_reactor(),
+            addr,
+            b"op",
+            b"box",
+            ConnConfig {
+                tcp_timeout,
+                max_message_size: None,
+            },
+            LivenessClock::Manual(clock.clone()),
+        )
+        .await
+        .unwrap();
+        (conn, server.await.unwrap())
+    }
+
+    /// A server that stops sending is dropped `tcpTimeout` after the last
+    /// byte it sent, as pvxs's bufferevent read timeout drops it
+    /// (`clientconn.cpp:71-72`), not at the first echo tick after that.
+    #[tokio::test]
+    async fn a_silent_server_is_dropped_tcp_timeout_after_its_last_byte() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let clock = Arc::new(crate::liveness_clock::ManualClock::default());
+        let (conn, sock) = circuit_on(TCP_TIMEOUT, &clock).await;
+        let (mut rd, mut wr) = sock.into_split();
+        // Reads the echo probes and answers none.
+        tokio::spawn(async move {
+            let mut sink = [0u8; 4096];
+            while rd.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+        });
+
+        clock.advance(Duration::from_secs(10));
+        wr.write_all(&set_byte_order()).await.unwrap();
+        within_budget("the bytes sent at 10 s were never read", || {
+            conn.idle_for().is_zero()
+        })
+        .await;
+
+        // tcpTimeout after the handshake, 30 s after the last byte.
+        clock.advance(Duration::from_secs(30));
+        within_budget("the read deadline never moved to the last byte", || {
+            clock.armed().contains(&Duration::from_secs(50))
+        })
+        .await;
+        assert!(
+            conn.is_alive(),
+            "dropped tcpTimeout after the handshake rather than after the last byte"
+        );
+
+        clock.advance(Duration::from_secs(10));
+        within_budget("a server silent for tcpTimeout was not dropped", || {
+            !conn.is_alive()
+        })
+        .await;
+    }
+
+    /// A server that stops reading is dropped `tcpTimeout` after the client's
+    /// last write progress, as pvxs's bufferevent write timeout drops it,
+    /// however live its own sending keeps the read side. A duplex, not a
+    /// socket: kernel buffers grow and drain on their own schedule, a duplex
+    /// holds exactly what it was given.
+    #[tokio::test]
+    async fn a_server_that_stops_reading_is_dropped_tcp_timeout_after_the_last_write() {
+        use tokio::io::AsyncWriteExt;
+        let clock = Arc::new(crate::liveness_clock::ManualClock::default());
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        // The whole handshake waits in the duplex, so none of its reads parks
+        // and the only deadlines armed below are the circuit's own.
+        let hello = [
+            set_byte_order(),
+            validation_request(&["anonymous"]),
+            validated(&[0xFF]),
+        ]
+        .concat();
+        server_io.write_all(&hello).await.unwrap();
+        let (reader, writer) = tokio::io::split(client_io);
+        let conn = ServerConn::run_handshake_and_spawn(
+            &crate::test_reactor(),
+            "127.0.0.1:5075".parse().unwrap(),
+            Box::new(reader),
+            Box::new(writer),
+            None,
+            b"op",
+            b"box",
+            ConnConfig {
+                tcp_timeout: TCP_TIMEOUT,
+                max_message_size: None,
+            },
+            LivenessClock::Manual(clock.clone()),
+        )
+        .await
+        .unwrap();
+
+        // More than the duplex holds, to a server that reads no more.
+        conn.send_sync(vec![0; 1 << 20]).unwrap();
+        within_budget("the stalled write armed no deadline", || {
+            clock.armed().len() == 2
+        })
+        .await;
+
+        clock.advance(Duration::from_secs(30));
+        server_io.write_all(&set_byte_order()).await.unwrap();
+        within_budget("the bytes sent at 30 s were never read", || {
+            conn.idle_for().is_zero()
+        })
+        .await;
+        assert!(conn.is_alive(), "dropped before tcpTimeout");
+
+        // tcpTimeout after the last write progress, 10 s after the last read.
+        clock.advance(Duration::from_secs(10));
+        within_budget(
+            "a write stalled for tcpTimeout did not drop the server",
+            || !conn.is_alive(),
+        )
+        .await;
+    }
+
+    /// The handshake is bounded by `tcpTimeout` from the server's last byte,
+    /// as pvxs's bufferevent read timeout bounds it, and by nothing shorter.
+    #[tokio::test]
+    async fn a_slow_handshake_is_bounded_by_tcp_timeout_from_its_last_byte() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (go, gone) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(&set_byte_order()).await.unwrap();
+            let _ = gone.await;
+            sock.write_all(&validation_request(&["anonymous"]))
+                .await
+                .unwrap();
+            let _ = read_validation_reply(&mut sock).await;
+            // Never CONNECTION_VALIDATED.
+            let mut sink = [0u8; 64];
+            while sock.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+        });
+        let clock = Arc::new(crate::liveness_clock::ManualClock::default());
+        let reactor = crate::test_reactor();
+        let connect = tokio::spawn({
+            let clock = LivenessClock::Manual(clock.clone());
+            async move {
+                ServerConn::connect_on(
+                    &reactor,
+                    addr,
+                    b"op",
+                    b"box",
+                    ConnConfig {
+                        tcp_timeout: TCP_TIMEOUT,
+                        max_message_size: None,
+                    },
+                    clock,
+                )
+                .await
+                .map(|_| ())
+            }
+        });
+
+        within_budget("the handshake read armed no deadline", || {
+            clock.armed().contains(&TCP_TIMEOUT)
+        })
+        .await;
+        clock.advance(Duration::from_secs(30));
+        go.send(()).unwrap();
+        within_budget(
+            "the handshake deadline never moved to the last byte",
+            || clock.armed().contains(&Duration::from_secs(70)),
+        )
+        .await;
+        assert!(
+            !connect.is_finished(),
+            "the handshake ended before tcpTimeout"
+        );
+
+        clock.advance(Duration::from_secs(40));
+        let got = tokio::time::timeout(fact_budget::FACT_BUDGET, connect)
+            .await
+            .expect("a handshake silent for tcpTimeout was not ended")
+            .unwrap();
+        assert!(matches!(got, Err(PvaError::Timeout)), "{got:?}");
     }
 
     /// [`ServerConn::connect_blocking`] completes the same handshake as
@@ -4279,7 +4588,6 @@ pub(crate) mod tests {
             b"testuser",
             b"testhost",
             ConnConfig {
-                op_timeout: Duration::from_secs(2),
                 tcp_timeout: Duration::from_secs(30),
                 max_message_size: None,
             },
@@ -4294,14 +4602,14 @@ pub(crate) mod tests {
 
         // An idle circuit stays up. The reader pump's `SO_RCVTIMEO` ends the
         // connection when it expires, so this is what fails if it is ever given
-        // a per-operation deadline (`op_timeout` above is 2 s) instead of
-        // `PumpConfig`'s effectively-infinite default. `tcp_timeout` is 30 s, so
-        // the heartbeat has no opinion yet either.
+        // a finite deadline instead of `PumpConfig`'s effectively-infinite
+        // default. `tcp_timeout` is 30 s, so the read deadline has no opinion
+        // yet either.
         tokio::time::sleep(Duration::from_millis(2500)).await;
         assert!(
             conn.is_alive(),
-            "an idle blocking circuit must outlive op_timeout: the reader pump's \
-             receive timeout is not an idle-disconnect bound"
+            "an idle blocking circuit must outlive 2.5 s of silence: the reader \
+             pump's receive timeout is not an idle-disconnect bound"
         );
     }
 
@@ -4397,11 +4705,7 @@ pub(crate) mod tests {
             // → the default (Medium) callback band and its single worker.
             let (dial_tx, _dial_rx) = std::sync::mpsc::channel();
             crate::test_reactor().spawn(async move {
-                let _ = dial_tx.send(
-                    dial_pva(addr, Duration::from_secs(10), Duration::from_secs(10))
-                        .await
-                        .map(|_| ()),
-                );
+                let _ = dial_tx.send(dial_pva(addr, Duration::from_secs(10)).await.map(|_| ()));
             });
             // Let the band worker take the dial task and enter the connect.
             std::thread::sleep(Duration::from_millis(300));
@@ -4453,15 +4757,14 @@ pub(crate) mod tests {
             // the halves must outlive the acceptor's read.
             let (dial_tx, dial_rx) = std::sync::mpsc::channel();
             crate::test_reactor().spawn(async move {
-                let res =
-                    match dial_pva(addr, Duration::from_secs(15), Duration::from_secs(15)).await {
-                        Ok((reader, mut writer)) => writer
-                            .write_all(b"late-dial")
-                            .await
-                            .map(|()| (reader, writer))
-                            .map_err(PvaError::Io),
-                        Err(e) => Err(e),
-                    };
+                let res = match dial_pva(addr, Duration::from_secs(15)).await {
+                    Ok((reader, mut writer)) => writer
+                        .write_all(b"late-dial")
+                        .await
+                        .map(|()| (reader, writer))
+                        .map_err(PvaError::Io),
+                    Err(e) => Err(e),
+                };
                 let _ = dial_tx.send(res);
             });
 
@@ -4495,11 +4798,7 @@ pub(crate) mod tests {
             let started = std::time::Instant::now();
             let (tx, rx) = std::sync::mpsc::channel();
             crate::test_reactor().spawn(async move {
-                let _ = tx.send(
-                    dial_pva(addr, Duration::from_secs(10), Duration::from_secs(10))
-                        .await
-                        .map(|_| ()),
-                );
+                let _ = tx.send(dial_pva(addr, Duration::from_secs(10)).await.map(|_| ()));
             });
             let res = rx
                 .recv_timeout(Duration::from_secs(3))
@@ -4567,11 +4866,7 @@ pub(crate) mod tests {
             for i in 0..DIALS {
                 let (tx, rx) = std::sync::mpsc::channel();
                 crate::test_reactor().spawn(async move {
-                    let _ = tx.send(
-                        dial_pva(addr, Duration::from_millis(200), Duration::from_secs(10))
-                            .await
-                            .map(|_| ()),
-                    );
+                    let _ = tx.send(dial_pva(addr, Duration::from_millis(200)).await.map(|_| ()));
                 });
                 let res = rx
                     .recv_timeout(Duration::from_secs(3))
@@ -4629,11 +4924,7 @@ pub(crate) mod tests {
                 return;
             }
             let (addr, listener, fillers) = syn_blackhole();
-            let mut fut = Box::pin(dial_pva(
-                addr,
-                Duration::from_secs(30),
-                Duration::from_secs(30),
-            ));
+            let mut fut = Box::pin(dial_pva(addr, Duration::from_secs(30)));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             // The first poll spawns the dial thread and parks on the oneshot.
             assert!(
@@ -4704,7 +4995,7 @@ pub(crate) mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             crate::test_reactor().spawn(async move {
                 let _ = tx.send(
-                    dial_pva(live_addr, Duration::from_secs(5), Duration::from_secs(10))
+                    dial_pva(live_addr, Duration::from_secs(5))
                         .await
                         .map(|_| ()),
                 );
@@ -4721,7 +5012,7 @@ pub(crate) mod tests {
             drop(acceptor.join().expect("acceptor"));
         }
 
-        /// Boundary: the application-level bound (pvxs `operationTimeout`)
+        /// Boundary: the dial's bound (`tcp_timeout`)
         /// still applies with the plain-blocking connect — it is enforced by
         /// the awaiting side's `timeout`, not by the (target-broken)
         /// `connect_timeout` poll path, so a blackholed dial fails the
@@ -4734,11 +5025,7 @@ pub(crate) mod tests {
             let started = std::time::Instant::now();
             let (tx, rx) = std::sync::mpsc::channel();
             crate::test_reactor().spawn(async move {
-                let _ = tx.send(
-                    dial_pva(addr, Duration::from_millis(500), Duration::from_secs(10))
-                        .await
-                        .map(|_| ()),
-                );
+                let _ = tx.send(dial_pva(addr, Duration::from_millis(500)).await.map(|_| ()));
             });
             let res = rx
                 .recv_timeout(Duration::from_secs(3))
@@ -4779,15 +5066,14 @@ pub(crate) mod tests {
 
             let (dial_tx, dial_rx) = std::sync::mpsc::channel();
             crate::test_reactor().spawn(async move {
-                let res =
-                    match dial_pva(addr, Duration::from_secs(10), Duration::from_secs(10)).await {
-                        Ok((reader, mut writer)) => writer
-                            .write_all(b"live")
-                            .await
-                            .map(|()| (reader, writer))
-                            .map_err(PvaError::Io),
-                        Err(e) => Err(e),
-                    };
+                let res = match dial_pva(addr, Duration::from_secs(10)).await {
+                    Ok((reader, mut writer)) => writer
+                        .write_all(b"live")
+                        .await
+                        .map(|()| (reader, writer))
+                        .map_err(PvaError::Io),
+                    Err(e) => Err(e),
+                };
                 let _ = dial_tx.send(res);
             });
 

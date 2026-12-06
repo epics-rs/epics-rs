@@ -166,14 +166,7 @@ async fn a_close_during_create_channel_keeps_the_channel_closed() {
     // DESTROY_CHANNEL still queued, and the server's channel would end with
     // the connection instead.
     let _circuit = pool
-        .get_or_connect(
-            &reactor,
-            addr,
-            b"u",
-            b"h",
-            Duration::from_secs(5),
-            Duration::from_secs(40),
-        )
+        .get_or_connect(&reactor, addr, b"u", b"h", Duration::from_secs(40))
         .await
         .expect("the channel's circuit");
     ch.close();

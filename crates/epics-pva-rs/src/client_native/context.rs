@@ -180,7 +180,8 @@ impl PvaClientBuilder {
     }
 
     /// Client-side TCP idle timeout. Mirrors pvxs `Config::tcpTimeout`.
-    /// Default 40s.
+    /// Default 40s. [`Self::build`] takes zero as 40 s and raises anything
+    /// under 2 s to 2 s, as pvxs `Config::expand` does.
     pub fn tcp_timeout(mut self, d: Duration) -> Self {
         self.tcp_timeout = d;
         self
@@ -308,7 +309,8 @@ impl PvaClientBuilder {
         self
     }
 
-    pub fn build(self) -> PvaClient {
+    pub fn build(mut self) -> PvaClient {
+        self.tcp_timeout = crate::config::env::enforced_timeout(self.tcp_timeout.as_secs_f64());
         // pvxs `ContextImpl`'s `SockAttach` (`clientimpl.h:234`).
         crate::sock_attach::can_ipv6();
         let pool = ConnectionPool::new();
@@ -2800,6 +2802,42 @@ mod tests {
         assert!(!flow.pipeline, "window(default) must yield a plain monitor");
         // Opt-in still works: a non-zero builder window pipelines.
         assert!(PvaClientBuilder::new().pipeline_size(4).pipeline_size > 0);
+    }
+
+    /// A zero or sub-round-trip TCP timeout is held to pvxs's bounds, so the
+    /// client still connects.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_tcp_timeout_under_the_floor_still_connects() {
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add("TMO:FLOOR:PV", pv);
+        let server = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+        for tmo in [Duration::ZERO, Duration::from_micros(1)] {
+            let client = PvaClient::builder()
+                .server_addr(server.tcp_addr())
+                .timeout(fact_budget::FACT_BUDGET)
+                .tcp_timeout(tmo)
+                .build();
+            client
+                .pvget("TMO:FLOOR:PV")
+                .await
+                .unwrap_or_else(|e| panic!("tcp_timeout {tmo:?}: {e}"));
+        }
     }
 
     // ── cache_clear CacheAction policy (pvxs Clean/Drop/Disconnect) ─────────

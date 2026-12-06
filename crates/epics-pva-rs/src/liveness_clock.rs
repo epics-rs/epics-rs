@@ -9,6 +9,12 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+/// `d` on the liveness timeline, saturating.
+#[cfg(feature = "client")]
+pub(crate) fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
 #[derive(Clone, Default)]
 pub(crate) enum LivenessClock {
     #[default]
@@ -36,6 +42,20 @@ impl LivenessClock {
             Self::System => epics_base_rs::runtime::task::sleep(period).await,
             #[cfg(test)]
             Self::Manual(clock) => clock.sleep(period).await,
+        }
+    }
+
+    /// Complete at `at` on [`Self::now_nanos`]'s timeline, however late the
+    /// first poll comes.
+    #[cfg(feature = "client")]
+    pub(crate) async fn sleep_until(&self, at: u64) {
+        match self {
+            Self::System => {
+                let left = at.saturating_sub(self.now_nanos());
+                epics_base_rs::runtime::task::sleep(Duration::from_nanos(left)).await
+            }
+            #[cfg(test)]
+            Self::Manual(clock) => clock.deadline(at).await,
         }
     }
 
@@ -110,8 +130,8 @@ impl ManualClock {
         sleepers.into_iter().for_each(std::task::Waker::wake);
     }
 
-    /// Every [`LivenessClock::sleep`] deadline armed so far, as time since
-    /// the clock's zero.
+    /// Every [`LivenessClock::sleep`] and [`LivenessClock::sleep_until`]
+    /// deadline armed so far, as time since the clock's zero.
     pub(crate) fn armed(&self) -> Vec<Duration> {
         let state = self.state.lock().unwrap();
         state
@@ -149,6 +169,12 @@ impl ManualClock {
     async fn sleep_until(&self, deadline: u64) {
         self.state.lock().unwrap().ticks.push(deadline);
         self.wait_until(deadline).await
+    }
+
+    #[cfg(feature = "client")]
+    async fn deadline(&self, at: u64) {
+        self.state.lock().unwrap().armed.push(at);
+        self.wait_until(at).await
     }
 
     async fn wait_until(&self, deadline: u64) {

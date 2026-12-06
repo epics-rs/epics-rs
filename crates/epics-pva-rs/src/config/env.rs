@@ -1162,6 +1162,13 @@ fn enforce_timeout(tmo: &mut f64) {
     }
 }
 
+/// `secs` through `enforceTimeout`.
+pub(crate) fn enforced_timeout(secs: f64) -> Duration {
+    let mut tmo = secs;
+    enforce_timeout(&mut tmo);
+    epics_base_rs::runtime::time::duration_from_secs(tmo)
+}
+
 /// The ECHO cadence for an *effective* (already scaled + `enforceTimeout`d)
 /// TCP timeout: pvxs `max(1.0, min(15.0, tcpTimeout * 3.0/8.0))`
 /// (`clientconn.cpp:163`) — "tcpTimeout(40) -> 15 second echo period,
@@ -1356,9 +1363,7 @@ impl Config {
 
     /// [`Self::tcp_timeout`] through `enforceTimeout`, as `expand` leaves it.
     pub fn enforced_tcp_timeout(&self) -> std::time::Duration {
-        let mut tmo = self.tcp_timeout;
-        enforce_timeout(&mut tmo);
-        epics_base_rs::runtime::time::duration_from_secs(tmo)
+        enforced_timeout(self.tcp_timeout)
     }
 
     /// Seed a server-role config from the `EPICS_PVAS_*` environment

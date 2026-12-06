@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use epics_base_rs::runtime::background::DedicatedExecutor;
+use epics_base_rs::runtime::background::{DedicatedExecutor, facility};
 use epics_base_rs::runtime::sync::{mpsc, oneshot};
 use epics_base_rs::runtime::task::{Reactor, ThreadPriority};
 
@@ -136,8 +136,11 @@ async fn drain(mut rx: mpsc::UnboundedReceiver<Msg>, shared: Arc<Shared>) {
 }
 
 impl Shared {
+    /// The one place a job runs. Its captures drop inside it, so a panic
+    /// from its body or their destructors ends here, and the lane's counts
+    /// and the thread draining it go on.
     fn run(&self, job: Job) {
-        call(job);
+        let _ = facility::contain(std::panic::AssertUnwindSafe(|| call(job)));
         self.queued.fetch_sub(1, Ordering::SeqCst);
     }
 
@@ -209,6 +212,39 @@ mod tests {
 
     use epics_base_rs::runtime::task::timeout;
     use fact_budget::FACT_BUDGET;
+
+    /// A job whose captures panic as they drop is the job's own failure: the
+    /// lane goes on running the jobs after it on its thread, and a job
+    /// awaited behind it returns.
+    #[epics_macros_rs::epics_test]
+    async fn a_job_that_panics_leaves_the_lane_running() {
+        struct PanicsOnDrop;
+        impl Drop for PanicsOnDrop {
+            fn drop(&mut self) {
+                panic!("a user destructor's bug");
+            }
+        }
+        let reactor = Reactor::current().expect("reactor");
+        let thread = CallbackThread::start(&reactor).expect("lane");
+        let lane = thread.lane().clone();
+
+        let captured = PanicsOnDrop;
+        lane.run(move || {
+            let _kept = &captured;
+        });
+        let (ran_on, ran) = oneshot::channel();
+        lane.run(move || {
+            let _ = ran_on.send(in_callback() && std::thread::current().name() == Some("CAC-cb"));
+        });
+        let on_lane = timeout(FACT_BUDGET, ran)
+            .await
+            .expect("ran")
+            .expect("not dropped");
+        assert!(on_lane, "the job ran off the lane's thread");
+        timeout(FACT_BUDGET, lane.run_and_wait(|| {}))
+            .await
+            .expect("a job awaited behind the panics never returned");
+    }
 
     /// A job the ended lane refuses while it still runs a job queued before
     /// the end runs after that job returns, not on its caller at once.

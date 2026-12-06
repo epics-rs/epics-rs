@@ -2108,11 +2108,21 @@ impl CaChannel {
 
     /// C `ca_client_context::eliminateExcessiveSendBacklog`, which each libca
     /// request runs before it queues (`oldChannelNotify.cpp:289-291`): every
-    /// async request waits here; one its caller cannot await queues at once,
-    /// as a request from libca's callback thread does.
-    async fn send_backlog_drained(&self) -> CaResult<()> {
+    /// async request waits here. A caller about to send through a form that
+    /// cannot await, such as a proxy forwarding a write, awaits it first so
+    /// that form's own wait does not block its thread.
+    pub async fn send_backlog_drained(&self) -> CaResult<()> {
         let io = self.with_snapshot(|snap| Ok(snap.writer.io.clone()))?;
         io.send_backlog_drained().await
+    }
+
+    /// The same wait for a request its caller cannot await, which blocks the
+    /// calling thread as libca's does ([`CircuitIo::send_backlog_drained_blocking`]).
+    fn send_backlog_drained_blocking(&self) -> CaResult<()> {
+        let backlogged = self.with_snapshot(|snap| {
+            Ok(snap.writer.io.backlogged().then(|| snap.writer.io.clone()))
+        })?;
+        backlogged.map_or(Ok(()), |io| io.send_backlog_drained_blocking())
     }
 
     /// The request `issue` sends, and its answer, under
@@ -2648,13 +2658,25 @@ impl CaChannel {
         timeout: Duration,
         count: impl Into<ReqCount>,
     ) -> CaResult<(DbFieldType, EpicsValue)> {
-        self.within(timeout, || self.read_plain(count.into())).await
+        self.within(timeout, || self.issue_plain(count.into()))
+            .await
     }
 
-    /// The plain READ_NOTIFY of the native type, sent when this returns,
-    /// its answer with no deadline: the sync group's, whose bound is
-    /// `ca_sg_block`'s.
+    /// The plain READ_NOTIFY of the native type, sent when this returns once
+    /// the send backlog allows, its answer with no deadline: the sync
+    /// group's, whose bound is `ca_sg_block`'s.
     pub(super) fn read_plain(
+        &self,
+        count: ReqCount,
+    ) -> CaResult<
+        impl std::future::Future<Output = CaResult<(DbFieldType, EpicsValue)>> + Send + 'static,
+    > {
+        self.send_backlog_drained_blocking()?;
+        self.issue_plain(count)
+    }
+
+    /// [`Self::read_plain`] sent at once.
+    fn issue_plain(
         &self,
         count: ReqCount,
     ) -> CaResult<
@@ -2738,23 +2760,29 @@ impl CaChannel {
         count: impl Into<ReqCount>,
         timeout: Duration,
     ) -> CaResult<Snapshot> {
-        self.within(timeout, || self.get_callback(dbr_type, count))
-            .await
+        let count = count.into();
+        self.within(timeout, || {
+            self.with_snapshot(|snap| self.read_raw(snap, dbr_type, count))
+        })
+        .await
     }
 
     /// `ca_array_get_callback` of exactly `dbr_type`, as
     /// [`Self::get_with_dbr_type`] sends it: the request is sent when this
     /// returns, and the returned future resolves with the server's answer —
     /// with no deadline, as libca has none; a disconnect resolves it with
-    /// `CaError::Disconnected`. For client callbacks and sync code, it never
-    /// waits for the circuit's send backlog, so a hung IOC grows the queue
-    /// of a caller sending only these until the circuit goes unresponsive;
-    /// [`Self::get_with_dbr_type`] waits as libca's `ca_get_callback` does.
+    /// `CaError::Disconnected`. Past the circuit's send-backlog limit it
+    /// first blocks the calling thread until the circuit drains, failing
+    /// with `Disconnected` if the circuit turns unresponsive, as libca's
+    /// does; a client callback, and a thread whose executor cannot hand its
+    /// tasks over, sends at once. An async caller awaits
+    /// [`Self::send_backlog_drained`] first.
     pub fn get_callback(
         &self,
         dbr_type: u16,
         count: impl Into<ReqCount>,
     ) -> CaResult<impl std::future::Future<Output = CaResult<Snapshot>> + Send + 'static> {
+        self.send_backlog_drained_blocking()?;
         self.with_snapshot(|snap| self.read_raw(snap, dbr_type, count.into()))
     }
 
@@ -2763,7 +2791,8 @@ impl CaChannel {
     /// ([`Self::subscribe_callback`]) takes there: `done` runs after the
     /// callback of every update read before the answer and before any read
     /// after it. Called exactly once, with the refusal when nothing was
-    /// sent and `Disconnected` when the get ends unanswered.
+    /// sent and `Disconnected` when the get ends unanswered. It waits out
+    /// the send backlog as [`Self::get_callback`] does.
     pub fn get_ordered(
         &self,
         dbr_type: u16,
@@ -2771,10 +2800,14 @@ impl CaChannel {
         done: impl FnOnce(CaResult<Snapshot>) + Send + 'static,
     ) {
         let count = count.into();
-        let mut done = Some(types::OrderedRead::new(
-            self.callbacks.clone(),
-            move |reply: CaResult<ReadReply>| done(reply.and_then(Self::decode_raw_read_reply)),
-        ));
+        let ordered =
+            types::OrderedRead::new(self.callbacks.clone(), move |reply: CaResult<ReadReply>| {
+                done(reply.and_then(Self::decode_raw_read_reply))
+            });
+        if let Err(e) = self.send_backlog_drained_blocking() {
+            return ordered.answer(Err(e));
+        }
+        let mut done = Some(ordered);
         let sent = self.with_snapshot(|snap| {
             let admit = admit_read(snap, dbr_type, count.resolve(snap.element_count))?;
             let writer = &snap.writer;
@@ -2860,14 +2893,13 @@ impl CaChannel {
     /// `ca_array_put_callback`: the request is sent when this returns, and
     /// the returned future resolves with the server's completion — with no
     /// deadline, as libca has none; a disconnect resolves it with
-    /// `CaError::Disconnected`. For client callbacks and sync code, it never
-    /// waits for the circuit's send backlog, so a hung IOC grows the queue
-    /// of a caller sending only these until the circuit goes unresponsive;
-    /// [`Self::put_with_completion`] waits as libca's `ca_put_callback` does.
+    /// `CaError::Disconnected`. It waits out the send backlog as
+    /// [`Self::get_callback`] does; [`Self::put_with_completion`] awaits it.
     pub fn put_callback(
         &self,
         value: &EpicsValue,
     ) -> CaResult<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
+        self.send_backlog_drained_blocking()?;
         Ok(self.issue_write_notify(value)?.reply())
     }
 
@@ -2880,7 +2912,7 @@ impl CaChannel {
         value: &EpicsValue,
     ) -> CaResult<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
         self.send_backlog_drained().await?;
-        self.put_callback(value)
+        Ok(self.issue_write_notify(value)?.reply())
     }
 
     /// [`Self::put_callback`] under an explicit DBR wire type, as
@@ -2890,6 +2922,7 @@ impl CaChannel {
         dbr_type: u16,
         value: &EpicsValue,
     ) -> CaResult<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
+        self.send_backlog_drained_blocking()?;
         Ok(self.issue_write_notify_as(dbr_type, value)?.reply())
     }
 
@@ -2963,15 +2996,20 @@ impl CaChannel {
     /// DMOV for completion instead.
     pub async fn put_nowait(&self, value: &EpicsValue) -> CaResult<()> {
         self.send_backlog_drained().await?;
-        self.put_no_callback(value)
+        self.write_native(value)
     }
 
     /// `ca_array_put`: the request is sent when this returns, and nothing
-    /// reports its completion. For client callbacks and sync code, it never
-    /// waits for the circuit's send backlog, so a hung IOC grows the queue
-    /// of a caller sending only these until the circuit goes unresponsive;
-    /// [`Self::put_nowait`] waits as libca's `ca_put` does.
+    /// reports its completion. It waits out the send backlog as
+    /// [`Self::get_callback`] does (`oldChannelNotify.cpp:498`);
+    /// [`Self::put_nowait`] awaits it.
     pub fn put_no_callback(&self, value: &EpicsValue) -> CaResult<()> {
+        self.send_backlog_drained_blocking()?;
+        self.write_native(value)
+    }
+
+    /// A native-typed `CA_PROTO_WRITE`, sent at once.
+    fn write_native(&self, value: &EpicsValue) -> CaResult<()> {
         self.with_snapshot(|snap| {
             // Native encoding to match the native-typed header; see
             // `issue_write_notify`.
@@ -3024,12 +3062,19 @@ impl CaChannel {
     /// acknowledgement.
     pub async fn put_as_dbr_nowait(&self, dbr_type: u16, value: &EpicsValue) -> CaResult<()> {
         self.send_backlog_drained().await?;
-        self.put_as_dbr_no_callback(dbr_type, value)
+        self.write_as(dbr_type, value)
     }
 
-    /// [`Self::put_as_dbr_nowait`] for a caller that cannot await:
+    /// [`Self::put_as_dbr_nowait`] for a caller that cannot await, waiting
+    /// out the send backlog as [`Self::put_no_callback`] does:
     /// `ca_array_put`'s status is known once the request is queued.
     pub fn put_as_dbr_no_callback(&self, dbr_type: u16, value: &EpicsValue) -> CaResult<()> {
+        self.send_backlog_drained_blocking()?;
+        self.write_as(dbr_type, value)
+    }
+
+    /// A `CA_PROTO_WRITE` under `dbr_type`, sent at once.
+    fn write_as(&self, dbr_type: u16, value: &EpicsValue) -> CaResult<()> {
         self.with_snapshot(|snap| {
             self.send_write_nowait_fast(snap, dbr_type, admit_write(snap, value)?)
         })
@@ -7857,6 +7902,142 @@ mod refused_before_queueing_tests {
             .await
             .expect("39 bytes leave room for the NUL");
         assert!(wire.direct.try_recv().is_ok(), "the 39-byte put is sent");
+    }
+}
+
+#[cfg(test)]
+mod blocking_backlog_tests {
+    //! A request its caller cannot await waits out its circuit's send backlog
+    //! by blocking its thread, as libca's do (`oldChannelNotify.cpp:498`,
+    //! `tcpiiu.cpp:1710-1744`), by the boundaries of that wait: the queued
+    //! bytes against the limit, the circuit lost under the wait, the drain
+    //! that ends it, and a request from a client callback.
+    use super::*;
+    use epics_base_rs::types::DBR_DOUBLE;
+    use types::{SEND_BACKLOG_RESUME_AT, SEND_BACKLOG_WAIT_ABOVE};
+
+    const DBR_TIME_DOUBLE: u16 = 20;
+
+    type Form = fn(&CaChannel) -> CaResult<()>;
+
+    /// Every form a caller cannot await, the sync group's read included.
+    const FORMS: [(&str, Form); 7] = [
+        ("put_no_callback", |ch| {
+            ch.put_no_callback(&EpicsValue::Double(1.0))
+        }),
+        ("put_as_dbr_no_callback", |ch| {
+            ch.put_as_dbr_no_callback(DBR_DOUBLE, &EpicsValue::Double(1.0))
+        }),
+        ("put_callback", |ch| {
+            ch.put_callback(&EpicsValue::Double(1.0)).map(drop)
+        }),
+        ("put_as_dbr_callback", |ch| {
+            ch.put_as_dbr_callback(DBR_DOUBLE, &EpicsValue::Double(1.0))
+                .map(drop)
+        }),
+        ("get_callback", |ch| {
+            ch.get_callback(DBR_TIME_DOUBLE, 1).map(drop)
+        }),
+        ("read_plain", |ch| {
+            ch.read_plain(ReqCount::Fixed(0)).map(drop)
+        }),
+        ("get_ordered", |ch| {
+            let (tx, refused) = std::sync::mpsc::channel();
+            ch.get_ordered(DBR_TIME_DOUBLE, 1, move |got| {
+                let _ = tx.send(got.map(drop));
+            });
+            refused.try_recv().unwrap_or(Ok(()))
+        }),
+    ];
+
+    /// A connected DOUBLE channel whose circuit holds `queued` bytes, and the
+    /// frames sent after them.
+    fn backlogged(
+        queued: usize,
+    ) -> (
+        CaChannel,
+        Arc<types::CircuitIo>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+    ) {
+        let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
+        let ch = CaChannel::for_test(coord_tx);
+        let (write_tx, mut frames) = mpsc::unbounded_channel();
+        let io = types::CircuitIo::new();
+        let writer = DirectServerWriter::new(write_tx, io.clone());
+        writer.send_frame(vec![0; queued]).expect("queued");
+        frames.try_recv().expect("the backlog");
+        ch.snapshots.insert(
+            ch.cid,
+            ChannelSnapshotPublic {
+                sid: 1,
+                native_type: DbFieldType::Double,
+                element_count: 1,
+                server_addr: "127.0.0.1:5064".parse().unwrap(),
+                access_rights: AccessRights::from_u32(3),
+                state: ChannelState::Connected,
+                writer,
+                server_minor: 13,
+            },
+        );
+        (ch, io, frames)
+    }
+
+    /// `form` called from a thread no executor runs on.
+    fn on_plain_thread(ch: &CaChannel, form: Form) -> CaResult<()> {
+        std::thread::scope(|s| s.spawn(|| form(ch)).join().expect("no panic"))
+    }
+
+    /// At the limit a request is sent at once; past it, on a circuit that has
+    /// turned unresponsive, it fails as libca's `notConnected` does and sends
+    /// nothing.
+    #[epics_macros_rs::epics_test]
+    async fn past_the_limit_an_unresponsive_circuit_refuses_the_request() {
+        for (what, form) in FORMS {
+            let (ch, io, mut frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE);
+            io.set_unresponsive(true);
+            assert!(on_plain_thread(&ch, form).is_ok(), "{what} at the limit");
+            assert!(frames.try_recv().is_ok(), "{what} at the limit is sent");
+
+            let (ch, io, mut frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE + 1);
+            io.set_unresponsive(true);
+            let got = on_plain_thread(&ch, form);
+            assert!(matches!(got, Err(CaError::Disconnected)), "{what}: {got:?}");
+            assert!(frames.try_recv().is_err(), "{what} past the limit is sent");
+        }
+    }
+
+    /// Past the limit a request is sent once the circuit has drained to
+    /// `SEND_BACKLOG_RESUME_AT`.
+    #[epics_macros_rs::epics_test]
+    async fn past_the_limit_a_request_is_sent_once_its_circuit_drains() {
+        for (what, form) in FORMS {
+            let (ch, io, mut frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE + 1);
+            let got = std::thread::scope(|s| {
+                let request = s.spawn(|| form(&ch));
+                io.sent(SEND_BACKLOG_WAIT_ABOVE + 1 - SEND_BACKLOG_RESUME_AT);
+                request.join().expect("no panic")
+            });
+            assert!(got.is_ok(), "{what}: {got:?}");
+            assert!(frames.try_recv().is_ok(), "{what} is sent");
+        }
+    }
+
+    /// A client callback never waits, as on libca's callback thread: its
+    /// request is sent at once, past the limit on an unresponsive circuit.
+    #[epics_macros_rs::epics_test]
+    async fn a_client_callback_sends_at_once_past_the_limit() {
+        for (what, form) in FORMS {
+            let (ch, io, mut frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE + 1);
+            io.set_unresponsive(true);
+            let (tx, got) = std::sync::mpsc::channel();
+            let caller = ch.clone();
+            callbacks::CallbackLane::inline().run(move || {
+                let _ = tx.send(form(&caller));
+            });
+            let got = got.recv().expect("ran");
+            assert!(got.is_ok(), "{what}: {got:?}");
+            assert!(frames.try_recv().is_ok(), "{what} is sent");
+        }
     }
 }
 

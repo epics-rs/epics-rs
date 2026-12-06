@@ -152,8 +152,10 @@ back at 256 KiB (`comQueSend::flushBlockThreshold`), and fails with
 `Timeout`, unsent, once the wait outlasts a timeout the request takes; a
 subscribe goes ahead either way, as `ca_create_subscription` does. A
 request its caller cannot await (`put_no_callback`, `put_callback`,
-`get_callback`, the sync group) and one made from a client callback
-queue at once, as a request from libca's callback thread does. A
+`get_callback`, the sync group) blocks its thread for the same wait, as
+libca's `ca_array_put` does (`oldChannelNotify.cpp:498`). One made from a
+client callback, or from a thread whose executor cannot hand its tasks
+over, queues at once, as a request from libca's callback thread does. A
 stalled queue never closes the circuit.
 
 Each batch the write loop sends goes through `send_on_circuit`, which

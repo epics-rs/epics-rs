@@ -378,15 +378,37 @@ fn fill<'a>(ch: &'a CaChannel, value: &'a EpicsValue) -> (usize, Put<'a>) {
     panic!("100000 puts queued and none waited for the backlog");
 }
 
-/// Puts that never wait, of more than the kernel can hold, so the backlog
-/// stays past `WAIT_ABOVE` whatever the kernel took; how many were queued.
-fn overfill(ch: &CaChannel, value: &EpicsValue) -> usize {
-    let mut queued = 0;
-    while queued * FRAME <= WAIT_ABOVE + kernel_holds_at_most() {
-        ch.put_no_callback(value).expect("a put on a live circuit");
-        queued += 1;
-    }
-    queued
+/// What `job` returns, run as a client callback of `ch`'s client: the
+/// completion of a get refused before it is sent runs on the callback thread.
+async fn as_a_callback<T: Send + 'static>(
+    ch: &CaChannel,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, ran) = oneshot::channel();
+    ch.get_ordered(DBR_DOUBLE, ELEMENTS as u32 + 1, move |refused| {
+        assert!(matches!(refused, Err(CaError::BadCount)), "{refused:?}");
+        let _ = tx.send(job());
+    });
+    timeout(FACT_BUDGET, ran)
+        .await
+        .expect("the callback runs inside the budget")
+        .expect("the callback ran")
+}
+
+/// Puts from a client callback, which never wait, of more than the kernel
+/// can hold, so the backlog stays past `WAIT_ABOVE` whatever the kernel
+/// took; how many were queued.
+async fn overfill(ch: &CaChannel, value: &EpicsValue) -> usize {
+    let (ch, value) = (ch.clone(), value.clone());
+    as_a_callback(&ch.clone(), move || {
+        let mut queued = 0;
+        while queued * FRAME <= WAIT_ABOVE + kernel_holds_at_most() {
+            ch.put_no_callback(&value).expect("a put on a live circuit");
+            queued += 1;
+        }
+        queued
+    })
+    .await
 }
 
 async fn connected(mock: &Mock) -> (CaClient, CaChannel) {
@@ -497,14 +519,8 @@ async fn a_put_from_a_callback_does_not_wait_for_the_backlog() {
 
     mock.answering.store(false, Ordering::SeqCst);
     let _ = mock.unread().await;
-    // More than the kernel can hold, queued by puts that never wait, leaves
-    // the backlog past WAIT_ABOVE whatever the kernel took.
     let value = array();
-    let mut queued = 0;
-    while queued * FRAME <= WAIT_ABOVE + kernel_holds_at_most() {
-        ch.put_no_callback(&value).expect("a put on a live circuit");
-        queued += 1;
-    }
+    let queued = overfill(&ch, &value).await;
     let mut waiting: Put<'_> = Box::pin(ch.put_nowait(&value));
     let first_poll = poll_once(waiting.as_mut());
     let waits = first_poll.is_none();
@@ -546,7 +562,7 @@ async fn an_async_put_callback_waits_for_the_backlog_and_completes_when_it_lands
     let _ = mock.unread().await;
 
     let value = array();
-    let queued = overfill(&ch, &value);
+    let queued = overfill(&ch, &value).await;
     let mut put = Box::pin(ch.put_with_completion(&value));
     let first_poll = poll_once(put.as_mut());
     let waits = first_poll.is_none();
@@ -605,7 +621,7 @@ async fn a_timeout_bounds_the_backlog_wait_and_what_outlasts_it_is_never_sent() 
     let _ = mock.unread().await;
 
     let value = array();
-    let queued = overfill(&ch, &value);
+    let queued = overfill(&ch, &value).await;
     // The free circuit's read is ready to go when the other's wait outlasts
     // the bound.
     let scalars = [free.clone(), scalar.clone()];

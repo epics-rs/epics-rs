@@ -1593,7 +1593,11 @@ impl UpstreamManager {
             let ch = channel.clone();
             pv.set_read_hook(Arc::new(move || {
                 let ch = ch.clone();
-                Box::pin(async move { class_get(&ch, DbFieldType::time_dbr_type)?.await })
+                Box::pin(async move {
+                    // As the write hook does: the get's own wait gives the verdict.
+                    let _ = ch.send_backlog_drained().await;
+                    class_get(&ch, DbFieldType::time_dbr_type)?.await
+                })
             }));
         }
 
@@ -1891,12 +1895,12 @@ impl UpstreamManager {
             .get(upstream_name.as_bytes())
             .map(|s| s.channel.clone());
         if let Some(ch) = channel_for_op {
-            return async { ch.put_callback(value)?.await }
+            return async { ch.put_with_completion(value).await?.await }
                 .await
                 .map_err(|e| BridgeError::PutRejected(format!("upstream put: {e}")));
         }
         let channel = self.client.create_channel(upstream_name);
-        async { channel.put_callback(value)?.await }
+        async { channel.put_with_completion(value).await?.await }
             .await
             .map_err(|e| BridgeError::PutRejected(format!("upstream put: {e}")))
     }
@@ -2213,8 +2217,11 @@ fn build_write_hook(
             // `ca_array_put`, a put callback with `ca_array_put_callback`,
             // answered when upstream answers (gatePv.cc:1100-1135,
             // gateVc.cc:1497-1514). An alarm acknowledgement goes as the
-            // request type it came in (gatePv.cc:1033-1039). Nothing here
-            // waits on upstream.
+            // request type it came in (gatePv.cc:1033-1039). Both wait out
+            // the upstream circuit's send backlog, as libca's do; awaiting it
+            // here holds this circuit's dispatch rather than its thread, and
+            // the forward's own wait still gives the verdict.
+            let _ = channel.send_backlog_drained().await;
             let forward: WriteForward = Box::new(move |done| {
                 let outcome = SentWrite {
                     env,

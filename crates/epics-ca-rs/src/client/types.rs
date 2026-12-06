@@ -33,10 +33,10 @@ pub(crate) type CircuitKey = (SocketAddr, u8);
 
 /// Queued request bytes past which a request waits for its circuit to drain
 /// before it is queued: C `ca_client_context::flushBlockThreshold`.
-const SEND_BACKLOG_WAIT_ABOVE: usize = 0x58000;
+pub(crate) const SEND_BACKLOG_WAIT_ABOVE: usize = 0x58000;
 
 /// How far the wait drains the queue: C `comQueSend::flushBlockThreshold`.
-const SEND_BACKLOG_RESUME_AT: usize = 16 * crate::protocol::COM_BUF_SIZE;
+pub(crate) const SEND_BACKLOG_RESUME_AT: usize = 16 * crate::protocol::COM_BUF_SIZE;
 
 /// Cloneable write handle for an established virtual circuit.
 ///
@@ -1153,9 +1153,7 @@ impl CircuitIo {
     /// waits, as on libca's callback thread: it would hold up every other
     /// callback of its client.
     pub(crate) async fn send_backlog_drained(&self) -> CaResult<()> {
-        if self.send.bytes.load(Ordering::SeqCst) <= SEND_BACKLOG_WAIT_ABOVE
-            || super::callbacks::in_callback()
-        {
+        if !self.backlogged() || super::callbacks::in_callback() {
             return Ok(());
         }
         loop {
@@ -1170,6 +1168,23 @@ impl CircuitIo {
             }
             changed.await;
         }
+    }
+
+    /// [`Self::send_backlog_drained`] for a request its caller cannot await:
+    /// the calling thread blocks, as libca's does, unless blocking it could
+    /// hold up the drain it waits for — user code running as a client
+    /// callback, or a thread whose executor cannot hand its tasks over —
+    /// which queues at once, as libca's callback thread does.
+    pub(crate) fn send_backlog_drained_blocking(&self) -> CaResult<()> {
+        if !self.backlogged() || super::callbacks::in_callback() {
+            return Ok(());
+        }
+        epics_base_rs::runtime::task::block_on_sync(self.send_backlog_drained()).unwrap_or(Ok(()))
+    }
+
+    /// Whether a request finds more than [`SEND_BACKLOG_WAIT_ABOVE`] queued.
+    pub(crate) fn backlogged(&self) -> bool {
+        self.send.bytes.load(Ordering::SeqCst) > SEND_BACKLOG_WAIT_ABOVE
     }
 
     /// A circuit whose server's minor is `CA_UKN_MINOR_VERSION`.
@@ -1793,6 +1808,20 @@ mod send_backlog_tests {
             let _ = tx.send(poll(pin!(io.send_backlog_drained())));
         });
         assert!(matches!(rx.recv().unwrap(), Poll::Ready(Ok(()))));
+    }
+
+    /// A current-thread runtime cannot hand its tasks over, so a request
+    /// that cannot await is sent at once there rather than park the drain.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_current_thread_runtime_sends_at_once() {
+        let (io, _frames) = queued(SEND_BACKLOG_WAIT_ABOVE + 1);
+        io.set_unresponsive(true);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let got = rt.block_on(async { io.send_backlog_drained_blocking() });
+        assert!(matches!(got, Ok(())), "{got:?}");
     }
 
     #[test]

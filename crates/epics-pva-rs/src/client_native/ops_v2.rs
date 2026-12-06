@@ -2964,12 +2964,7 @@ async fn run_monitor_session<M>(
 where
     M: MonitorCycle + Send,
 {
-    let closed = || {
-        matches!(
-            channel.current_state(),
-            super::channel::ChannelState::Closed
-        )
-    };
+    let closed = || channel.is_closed();
     loop {
         if state
             .as_ref()
@@ -9011,6 +9006,55 @@ mod tests {
         let warm = client.pvget_marked("OPS:MARKED").await.unwrap();
         assert!(Arc::ptr_eq(&cold.desc, &warm.desc));
         assert_eq!(warm.marked_paths(), Some(vec!["value".to_string()]));
+    }
+
+    /// A monitor pinned to a server holds a channel outside its client's
+    /// map, which `PvaClient::close` reaches only through the pool; it ends
+    /// with its client rather than retrying the closed pool.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_server_pinned_monitor_ends_when_its_client_closes() {
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add("OPS:PINNED", pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = server.client_config();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = client
+            .pvmonitor_handle_from(
+                "OPS:PINNED",
+                server.tcp_addr(),
+                move |_, _| {
+                    let _ = tx.send(());
+                },
+                |_| {},
+            )
+            .await
+            .unwrap();
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, rx.recv())
+            .await
+            .expect("the first update in time")
+            .expect("the monitor runs");
+
+        client.close();
+        let end =
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, handle.wait_terminal())
+                .await
+                .expect("the monitor ends with its client");
+        assert!(matches!(end, MonitorTermination::Ended), "{end:?}");
     }
 
     /// Every raw frame of one INIT cycle carries that cycle's descriptor

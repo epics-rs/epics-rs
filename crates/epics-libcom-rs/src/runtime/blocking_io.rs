@@ -663,6 +663,16 @@ impl WriteRoom {
 pub struct ChannelWriter {
     tx: mpsc::WeakSender<Vec<u8>>,
     room: Arc<WriteRoom>,
+    stall: SendStallOwner,
+}
+
+impl ChannelWriter {
+    /// What its pump was told about a peer that stopped draining, so the
+    /// protocol above learns from the pump whether it must time its own
+    /// writes, rather than being told it a second time.
+    pub fn stall_owner(&self) -> SendStallOwner {
+        self.stall
+    }
 }
 
 fn write_closed() -> io::Error {
@@ -1188,6 +1198,7 @@ pub fn spawn_writer_pump(
     let adapter = ChannelWriter {
         tx: tx.downgrade(),
         room: room.clone(),
+        stall,
     };
     let pump_label = label.to_string();
     let job = worker.run(move || writer_pump(sock, rx, room, send_timeout, stall, pump_label));
@@ -1242,6 +1253,13 @@ pub struct GuardedWriter {
     /// The other strong reference to the connection's lease; see
     /// [`GuardedReader`].
     _lease: Arc<SetLease>,
+}
+
+impl GuardedWriter {
+    /// [`ChannelWriter::stall_owner`].
+    pub fn stall_owner(&self) -> SendStallOwner {
+        self.inner.stall_owner()
+    }
 }
 
 impl tokio::io::AsyncWrite for GuardedWriter {
@@ -1573,6 +1591,7 @@ mod tests {
         let mut writer = ChannelWriter {
             tx: tx.downgrade(),
             room,
+            stall: SendStallOwner::Pump,
         };
         writer.write_all(b"frame").await.expect("queued");
         assert_eq!(rx.recv().await.as_deref(), Some(&b"frame"[..]));
@@ -1944,6 +1963,31 @@ mod tests {
                 body.contains(concat!("pump_thread_", "lost(")),
                 "`{owner}` can lose a pump thread without saying so"
             );
+        }
+    }
+
+    /// The writer half reports what its pump was told, so the protocol above
+    /// learns from the pump whether to time its own writes.
+    #[test]
+    fn a_writer_reports_the_stall_owner_its_pump_was_told() {
+        for owner in [
+            SendStallOwner::Pump,
+            SendStallOwner::PumpSinceProgress,
+            SendStallOwner::Caller,
+        ] {
+            let (client, server) = socket_pair();
+            let (_reader, writer) = drive_socket_blocking(
+                &TEST_POOL,
+                client,
+                "stall-owner",
+                &PumpConfig {
+                    stall_owner: owner,
+                    ..PumpConfig::default()
+                },
+            )
+            .expect("pumps started");
+            assert_eq!(writer.stall_owner(), owner);
+            drop(server);
         }
     }
 

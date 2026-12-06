@@ -187,7 +187,7 @@ use super::search_engine::{SearchListeners, ServerInterfaces, local_v4_addrs};
 use super::serv_iface::ServListeners;
 use super::shared_pv::SharedSource;
 use super::source::{ChannelInvalidator, DynSource};
-use super::tcp::{ConnInit, ConnWriter, SendStall, TX_LIMIT_FALLBACK, handle_connection_io};
+use super::tcp::{ConnInit, TX_LIMIT_FALLBACK, handle_connection_io};
 use crate::error::{PvaError, PvaResult};
 use crate::liveness_clock::LivenessClock;
 
@@ -608,10 +608,7 @@ pub(super) fn serve_connection_blocking(
         reactor,
         source,
         Box::new(reader_adapter),
-        ConnWriter {
-            write: Box::new(writer_adapter),
-            stall: SendStall::Pump,
-        },
+        Box::new(writer_adapter),
         peer,
         config,
         init,

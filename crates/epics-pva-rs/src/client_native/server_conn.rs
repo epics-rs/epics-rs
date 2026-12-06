@@ -283,7 +283,7 @@ impl ChanStat {
 /// a blocking pump's adapter through the same code path.
 pub(crate) type DynRead = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
 /// Type-erased write half.
-pub(crate) type DynWrite = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
+pub(crate) type DynWrite = Box<dyn crate::frame_tx::CircuitWrite>;
 
 /// A writer that counts the bytes it gets onto the wire, for
 /// [`within_progress`].
@@ -358,16 +358,20 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Progress<W> {
 #[derive(Debug)]
 pub(super) struct Stalled;
 
-/// `io`, failed once `tcp_timeout` passes in which `written` does not move:
+/// `io`, failed once `stall_after` passes in which `written` does not move:
 /// pvxs's bufferevent write timeout, which runs only while output is pending
 /// and restarts on every byte that leaves (clientconn.cpp:71-72). A write that
-/// completes on its first poll arms no timer.
+/// completes on its first poll arms no timer, and with no `stall_after` (a
+/// pump below owns the stall) none is armed at all.
 pub(super) async fn within_progress<F: std::future::Future>(
     clock: &LivenessClock,
     written: &AtomicU64,
-    tcp_timeout: Duration,
+    stall_after: Option<Duration>,
     io: F,
 ) -> Result<F::Output, Stalled> {
+    let Some(tcp_timeout) = stall_after else {
+        return Ok(io.await);
+    };
     let mut io = std::pin::pin!(io);
     let mut stall = std::pin::pin!(clock.sleep(tcp_timeout));
     let mut seen = written.load(Ordering::Relaxed);
@@ -864,11 +868,12 @@ impl ServerConn {
             read_handshake_init(&mut reader, &mut rx, &liveness_clock, tcp_timeout).await?;
 
         // Step 3: send our CONNECTION_VALIDATION reply on the (still-not-spawned) writer.
+        let stall_after = writer.writer_owns_stall().then_some(tcp_timeout);
         let (mut writer_owned, written) = Progress::new(writer);
         let reply = answer_connection_validation(target, &validation, byte_order, user, host)?;
         // Flushed, as every write here is: a TLS stream may keep ciphertext
         // its write accepted the plaintext for until a flush sends it.
-        within_progress(&liveness_clock, &written, tcp_timeout, async {
+        within_progress(&liveness_clock, &written, stall_after, async {
             writer_owned.write_all(&reply).await?;
             writer_owned.flush().await
         })
@@ -937,7 +942,7 @@ impl ServerConn {
                                 res = within_progress(
                                     &writer_clock,
                                     &written,
-                                    tcp_timeout,
+                                    stall_after,
                                     async {
                                         batch.write_to(&mut writer_owned).await?;
                                         writer_owned.flush().await
@@ -4137,6 +4142,11 @@ pub(crate) mod tests {
             ) -> Poll<std::io::Result<()>> {
                 ready!(self.as_mut().poll_flush(cx))?;
                 Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+        impl crate::frame_tx::CircuitWrite for HeldUntilFlush {
+            fn writer_owns_stall(&self) -> bool {
+                true
             }
         }
 

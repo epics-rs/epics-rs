@@ -4,7 +4,56 @@
 //! the wire from where it already is.
 
 use bytes::Bytes;
+use epics_base_rs::runtime::blocking_io::{ChannelWriter, GuardedWriter, SendStallOwner};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+/// A circuit's write half, which says whether the writer task above it must
+/// end the circuit once the peer stops taking bytes. It must where it writes
+/// the socket itself; where a pump writes the socket, the pump was told who
+/// ends it when it was spawned, and the half reports that.
+pub(crate) trait CircuitWrite: AsyncWrite + Unpin + Send {
+    fn writer_owns_stall(&self) -> bool;
+}
+
+fn pump_leaves_stall_to_writer(owner: SendStallOwner) -> bool {
+    match owner {
+        SendStallOwner::Caller => true,
+        SendStallOwner::Pump | SendStallOwner::PumpSinceProgress => false,
+    }
+}
+
+impl CircuitWrite for ChannelWriter {
+    fn writer_owns_stall(&self) -> bool {
+        pump_leaves_stall_to_writer(self.stall_owner())
+    }
+}
+
+impl CircuitWrite for GuardedWriter {
+    fn writer_owns_stall(&self) -> bool {
+        pump_leaves_stall_to_writer(self.stall_owner())
+    }
+}
+
+#[cfg(tokio_backend)]
+impl CircuitWrite for tokio::net::tcp::OwnedWriteHalf {
+    fn writer_owns_stall(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(unix)]
+impl CircuitWrite for epics_base_rs::runtime::readiness::WriteHalf {
+    fn writer_owns_stall(&self) -> bool {
+        true
+    }
+}
+
+/// A split stream: TLS on either end, and the tests' in-memory pipes.
+impl<T: AsyncWrite + Send> CircuitWrite for tokio::io::WriteHalf<T> {
+    fn writer_owns_stall(&self) -> bool {
+        true
+    }
+}
 
 /// A part at most this long is copied into the batch's contiguous run.
 const COPY_MAX: usize = 4 * 1024;

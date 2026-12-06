@@ -3902,23 +3902,7 @@ fn parse_client_credentials(
 /// Type-erased read/write halves so the same handler works for plain TCP
 /// and TLS-wrapped streams.
 type SrvRead = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
-type SrvWrite = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
-
-/// Who ends a connection whose peer stops taking bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SendStall {
-    /// The writer task, which writes the socket itself.
-    Writer,
-    /// The driver's writer pump, which writes the socket and ends the
-    /// connection on a stall; the writer task only queues frames to it.
-    Pump,
-}
-
-/// A connection's write half and the owner of its send stall.
-pub(super) struct ConnWriter {
-    pub(super) write: SrvWrite,
-    pub(super) stall: SendStall,
-}
+pub(super) type SrvWrite = Box<dyn crate::frame_tx::CircuitWrite>;
 /// pvxs bounds a connection's queued TX by *bytes*, not frames:
 /// `tcp_tx_limit = SO_SNDBUF × tcp_tx_limit_mult` with
 /// `tcp_tx_limit_mult = 2` (`serverconn.cpp:20,61`), and monitor
@@ -5020,7 +5004,7 @@ pub(super) async fn handle_connection_io(
     reactor: epics_base_rs::runtime::task::Reactor,
     source: DynSource,
     mut reader: SrvRead,
-    writer: ConnWriter,
+    mut writer_raw: SrvWrite,
     peer: SocketAddr,
     config: PvaServerConfig,
     init: ConnInit,
@@ -5036,11 +5020,6 @@ pub(super) async fn handle_connection_io(
     } = init;
     let op_timeout = config.op_timeout;
     let idle_timeout = config.idle_timeout;
-    let ConnWriter {
-        write: mut writer_raw,
-        stall,
-    } = writer;
-
     // Peer liveness, shared because the deadline and the stamp have
     // different owners: the read loop stamps it on every completed frame,
     // the writer task enforces the inactivity deadline against it.
@@ -5077,7 +5056,7 @@ pub(super) async fn handle_connection_io(
     //    fails fast; a reply that keeps moving is never cut off. Where a
     //    driver's pump writes the socket, the pump judges the stall.
     let send_tmo = config.send_timeout;
-    let stall_after = (stall == SendStall::Writer).then_some(send_tmo);
+    let stall_after = writer_raw.writer_owns_stall().then_some(send_tmo);
     let (tx, rx, writer_budget, subscribers) =
         SrvTx::channel(config.write_queue_depth, tx_limit_bytes);
     let mut queues = WriterQueues::new(rx, subscribers);

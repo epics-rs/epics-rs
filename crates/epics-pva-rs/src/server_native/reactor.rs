@@ -102,7 +102,7 @@ use super::search_engine::{SearchReplier, random_guid};
 use super::serv_iface::ServListeners;
 use super::shared_pv::SharedSource;
 use super::source::{ChannelInvalidator, DynSource};
-use super::tcp::{ConnInit, ConnWriter, SendStall, handle_connection_io};
+use super::tcp::{ConnInit, handle_connection_io};
 use crate::error::PvaResult;
 use crate::liveness_clock::LivenessClock;
 
@@ -578,10 +578,7 @@ impl ReactorPvaServer {
                 conn_reactor,
                 source,
                 Box::new(reader),
-                ConnWriter {
-                    write: Box::new(writer),
-                    stall: SendStall::Writer,
-                },
+                Box::new(writer),
                 peer,
                 config,
                 init,

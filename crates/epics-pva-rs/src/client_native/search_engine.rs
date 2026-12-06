@@ -3215,10 +3215,10 @@ async fn ns_write_all<W: AsyncWriteExt + Unpin>(
     writer: &mut Progress<W>,
     written: &AtomicU64,
     bytes: &[u8],
-    tcp_timeout: Duration,
+    stall_after: Option<Duration>,
 ) -> std::io::Result<()> {
     let write = writer.write_all(bytes);
-    match within_progress(&LivenessClock::System, written, tcp_timeout, write).await {
+    match within_progress(&LivenessClock::System, written, stall_after, write).await {
         Ok(res) => res,
         // A partial frame may be on the wire. That is survivable only
         // because this error ends the circuit: `ns_task` re-dials and the
@@ -3269,6 +3269,7 @@ async fn ns_run_once(
     let (mut reader, writer) = super::server_conn::dial_pva(ns_addr, tcp_timeout)
         .await
         .map_err(std::io::Error::other)?;
+    let stall_after = writer.writer_owns_stall().then_some(tcp_timeout);
     let (mut writer, written) = Progress::new(writer);
     let clock = LivenessClock::System;
 
@@ -3294,7 +3295,7 @@ async fn ns_run_once(
         host.as_bytes(),
     )
     .map_err(std::io::Error::other)?;
-    ns_write_all(&mut writer, &written, &reply, tcp_timeout).await?;
+    ns_write_all(&mut writer, &written, &reply, stall_after).await?;
     wait_for_validated(ns_addr, &mut reader, &mut rx, &clock, tcp_timeout)
         .await
         .map_err(std::io::Error::other)?;
@@ -3368,13 +3369,13 @@ async fn ns_run_once(
                 let h = PvaHeader::application(false, byte_order, Command::Echo.code(), 0);
                 let mut bytes = Vec::with_capacity(PvaHeader::SIZE);
                 h.write_into(&mut bytes);
-                ns_write_all(&mut writer, &written, &bytes, tcp_timeout).await?;
+                ns_write_all(&mut writer, &written, &bytes, stall_after).await?;
             }
             pkt = search_rx.recv() => {
                 match pkt {
                     Some(bytes) => {
                         let len = bytes.len();
-                        ns_write_all(&mut writer, &written, &bytes, tcp_timeout).await?;
+                        ns_write_all(&mut writer, &written, &bytes, stall_after).await?;
                         // Frame is now on the socket: release its share of the
                         // queued-byte backlog so the engine's tick gate frees up.
                         queued_bytes.fetch_sub(len, Ordering::SeqCst);
@@ -3458,7 +3459,7 @@ async fn ns_run_once(
                             host.as_bytes(),
                         )
                         .map_err(std::io::Error::other)?;
-                        ns_write_all(&mut writer, &written, &reply, tcp_timeout).await?;
+                        ns_write_all(&mut writer, &written, &reply, stall_after).await?;
                     } else if frame.header.command == Command::ConnectionValidated.code() {
                         accept_connection_validated(ns_addr, &frame)
                             .map_err(std::io::Error::other)?;

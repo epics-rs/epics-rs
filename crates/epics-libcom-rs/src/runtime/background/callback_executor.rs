@@ -1637,6 +1637,14 @@ impl DedicatedExecutor {
             let _ = w.join();
         }
     }
+
+    /// Stop the workers without waiting for them: each exits once it has run
+    /// what is queued. For an owner whose drop can land on any thread, among
+    /// them one that a running task is waiting on.
+    pub fn release(mut self) {
+        self.queue.request_shutdown();
+        self.workers.clear();
+    }
 }
 
 impl std::fmt::Debug for DedicatedExecutor {
@@ -1800,6 +1808,50 @@ mod tests {
                 .request(CallbackPriority::Medium, Box::new(|| {}))
                 .is_ok()
         );
+    }
+
+    /// A released executor returns while its task runs, and its worker still
+    /// runs what is queued and then exits, so no thread outlives its work.
+    #[test]
+    fn a_released_executor_waits_for_no_task_and_its_worker_exits() {
+        struct OnExit(mpsc::Sender<()>);
+        impl Drop for OnExit {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        thread_local!(static EXIT: std::cell::RefCell<Option<OnExit>> = const {
+            std::cell::RefCell::new(None)
+        });
+        let exec = DedicatedExecutor::new("RELEXEC", ThreadPriority::Custom(18), 1)
+            .expect("executor starts");
+        let (entered, running) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let (exited_tx, exited) = mpsc::channel();
+        let (queued_tx, queued) = mpsc::channel();
+        exec.handle()
+            .request(
+                CallbackPriority::Medium,
+                Box::new(move || {
+                    EXIT.with(|e| *e.borrow_mut() = Some(OnExit(exited_tx)));
+                    entered.send(()).unwrap();
+                    let _ = held.recv();
+                }),
+            )
+            .expect("enqueue");
+        exec.handle()
+            .request(
+                CallbackPriority::Medium,
+                Box::new(move || queued_tx.send(()).unwrap()),
+            )
+            .expect("enqueue");
+        running.recv_timeout(T).expect("the task never ran");
+        exec.release();
+        drop(release);
+        queued.recv_timeout(T).expect("the queued task never ran");
+        exited
+            .recv_timeout(T)
+            .expect("the worker outlived its work");
     }
 
     /// An executor whose last owner is one of its own callbacks is dropped

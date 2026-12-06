@@ -635,6 +635,20 @@ impl Drop for RemoveSlotOnDrop<'_> {
     }
 }
 
+/// The client's threads are released, never joined: the last handle of a
+/// dropped client can go on any thread, among them one its callback waits on.
+impl Drop for ConnectionPool {
+    fn drop(&mut self) {
+        if let Some(callbacks) = self.callbacks.take() {
+            callbacks.release();
+        }
+        #[cfg(exec_backend)]
+        if let Some(tasks) = self.tasks.take() {
+            tasks.release();
+        }
+    }
+}
+
 impl ConnectionPool {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
@@ -2704,6 +2718,49 @@ mod tests {
             }
             _ => panic!("the channel left the ring"),
         }
+    }
+
+    /// The last handle of a dropped client drops at once while its connect
+    /// callback still runs, as the `ConnectHandle` doc promises.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_last_handle_drops_while_its_callback_runs() {
+        const NAME: &str = "HELD:CALLBACK:PV";
+        let (_server, hit) = serve_one(NAME);
+        let client = crate::client_native::context::PvaClient::builder()
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let (entered, running) = std::sync::mpsc::channel::<()>();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let handle = client
+            .connect(NAME)
+            .server(hit.server)
+            .on_connect(move || {
+                let _ = entered.send(());
+                let _ = held.lock().unwrap().recv();
+            })
+            .exec()
+            .await
+            .unwrap();
+        tokio::task::spawn_blocking(move || running.recv_timeout(fact_budget::FACT_BUDGET))
+            .await
+            .unwrap()
+            .expect("on_connect never ran");
+        drop(client);
+
+        let (dropped, done) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            drop(handle);
+            let _ = dropped.send(());
+        });
+        let returned =
+            tokio::task::spawn_blocking(move || done.recv_timeout(fact_budget::FACT_BUDGET))
+                .await
+                .unwrap()
+                .is_ok();
+        drop(release);
+        assert!(returned, "the drop waited for the running callback");
     }
 
     /// A connect handle keeps a direct channel resolving after its first

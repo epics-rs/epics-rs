@@ -62,10 +62,12 @@ this are rejected at parse time.
 Upper bound on the per-channel search retry period in seconds.
 Default: 300. Minimum: 60.
 
-The search engine does not use libca's RTT ladder: it sets the tick of
-its 30-bucket ring to this value / 30 (`normal_tick_for`; 10 s at the
-default, 2 s at the minimum), and an unanswered search moves one more
-bucket ahead per attempt, so its retry interval grows to at most this
+A search is first retried on libca's RTT ladder, at `(1 << i)` times
+the search round-trip estimate, on the rungs below the ring's tick, up
+to 8.192 s at the 32 ms floor. Left unanswered there, it moves to
+a 30-bucket ring whose tick is this value / 30 (`normal_tick_for`;
+10 s at the default, 2 s at the minimum), and moves one more bucket
+ahead per attempt, so its retry interval grows to at most this
 value. Sites with very long-lived disconnect periods may want this
 lower to shorten reconnect time after the IOC returns.
 

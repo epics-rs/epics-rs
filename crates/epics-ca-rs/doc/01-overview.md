@@ -15,7 +15,7 @@ crates/epics-ca-rs/
 │   ├── repeater.rs         CA repeater daemon + ensure_repeater client helper
 │   ├── client/
 │   │   ├── mod.rs          CaClient, CaChannel, MonitorHandle, coordinator loop
-│   │   ├── search.rs       UDP search engine (bucket ring, penalty, nameserver TCP)
+│   │   ├── search.rs       UDP search engine (early rungs, bucket ring, penalty, nameserver TCP)
 │   │   ├── transport.rs    per-server TCP I/O, echo heartbeat, keepalive
 │   │   ├── subscription.rs SubscriptionRegistry, monitor coalescing
 │   │   ├── beacon_monitor.rs
@@ -90,7 +90,7 @@ channel.
 | Task | Source | Responsibility |
 |------|--------|----------------|
 | coordinator | `client/mod.rs::run_coordinator` | Owns the `HashMap<cid, ChannelInner>`. Routes `CoordRequest` → search/transport. Handles all `TransportEvent`. Drives reconnect on disconnect. |
-| search engine | `client/search.rs::run_search_engine` | UDP socket, 30-bucket search ring with beacon fast-tick, penalty box and circuit breaker, optional TCP nameserver fan-out. |
+| search engine | `client/search.rs::run_search_engine` | UDP socket, libca's early search rungs with frames-per-try pacing handing over to a 30-bucket search ring, penalty box and circuit breaker, optional TCP nameserver fan-out. |
 | transport mgr | `client/transport.rs::run_transport_manager` | Maintains a TCP connection per server address. Each connection has its own read/write task pair, echo heartbeat, keepalive, send watchdog. |
 | beacon monitor | `client/beacon_monitor.rs::run_beacon_monitor` | Registers with the local CA repeater, parses incoming beacons, raises anomaly events to the coordinator. |
 

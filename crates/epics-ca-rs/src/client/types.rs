@@ -1701,11 +1701,10 @@ mod id_alloc_tests {
 
 /// Why a search is being initiated — decides where the search engine puts it.
 ///
-/// `Initial` and `Reconnect` searches start on the engine's early rungs
-/// (libca's round-trip-scaled timers below the ring's tick) and join its
-/// pvxs-style 30-bucket ring only if those go unanswered; a new
-/// `BeaconAnomaly` search goes into the next ring bucket for the fast tick;
-/// a `Refused` one waits for the disconnect governor.
+/// `Initial`, `Reconnect` and `BeaconAnomaly` searches start on the engine's
+/// early rungs (libca's round-trip-scaled timers below the ring's tick) and
+/// join its pvxs-style 30-bucket ring only if those go unanswered; a
+/// `Refused` one waits for the disconnect governor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SearchReason {
     /// Fresh channel creation.

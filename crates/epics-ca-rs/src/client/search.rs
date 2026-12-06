@@ -120,13 +120,10 @@ const N_SEARCH_BUCKETS: usize = 30;
 /// function so the production handler and the unit tests share the
 /// formula and can't drift apart.
 ///
-/// - `Initial` / `Reconnect`: these start on the early rungs
-///   ([`SearchEngineState::enlist_from`]) and reach the ring only if the
-///   early rungs leave them unanswered, in `current_bucket`, which the
+/// - `Initial` / `Reconnect` / `BeaconAnomaly`: these start on the early
+///   rungs ([`SearchEngineState::enlist_from`]) and reach the ring only if
+///   the early rungs leave them unanswered, in `current_bucket`, which the
 ///   next tick sends.
-/// - `BeaconAnomaly` (new cid): `current_bucket + 1`. It relies on the
-///   engine's fast-tick mode to retransmit within ~6 s, so the +1
-///   placement gets caught by the next fast tick.
 /// - `Refused`: no bucket; the disconnect governor holds it (see
 ///   [`Slot::Governed`]).
 ///
@@ -136,8 +133,9 @@ const N_SEARCH_BUCKETS: usize = 30;
 /// per-channel cid hashing needed for the first attempt.
 fn placement(current_bucket: usize, reason: SearchReason) -> Slot {
     match reason {
-        SearchReason::BeaconAnomaly => Slot::Bucket((current_bucket + 1) % N_SEARCH_BUCKETS),
-        SearchReason::Initial | SearchReason::Reconnect => Slot::Bucket(current_bucket),
+        SearchReason::Initial | SearchReason::Reconnect | SearchReason::BeaconAnomaly => {
+            Slot::Bucket(current_bucket)
+        }
         SearchReason::Refused => Slot::Governed,
     }
 }
@@ -310,10 +308,12 @@ fn resolve_max_search_period_secs() -> f64 {
 /// cadence: bucketed load shaping (a bounded, even-rate retransmit volume
 /// across many channels) in place of libca's upper timers. The disconnect
 /// governor releases a channel onto the first early rung, as C installs it
-/// in the first timer. A beacon anomaly hands an early search over to the
-/// ring at once, for its beacon-poke `FAST_TICK` path, where C would leave
-/// it on any timer up to 8.192 s (`beaconAnomalyTimerIndex`): beacon-driven
-/// discovery stays the ring's.
+/// in the first timer. A beacon anomaly restarts every pending search, on a
+/// later rung or in the ring, on the first early rung, so a server that
+/// came back is found within a round trip and the resends it causes are
+/// paced by frames-per-try; C moves only the channels of timers slower than
+/// 8.192 s (`beaconAnomalyTimerIndex`) and so finds such a server only at
+/// that timer.
 fn normal_tick_for(period_secs: f64) -> Period {
     Period::at_least(
         crate::estdlib::duration_from_secs(period_secs / N_SEARCH_BUCKETS as f64),
@@ -323,10 +323,6 @@ fn normal_tick_for(period_secs: f64) -> Period {
 
 /// The tick at the resolver's 60 s lower limit: 60 / `N_SEARCH_BUCKETS`.
 const MIN_NORMAL_TICK: Period = Period::from_secs(NonZeroU64::new(2).unwrap());
-
-/// Fast-mode tick cadence after a beacon poke. One full bucket
-/// revolution fits in `N_SEARCH_BUCKETS * FAST_TICK = 6 s`.
-const FAST_TICK: Period = Period::from_millis(NonZeroU64::new(200).unwrap());
 
 /// C `maxRoundTripEstimate` (`udpiiu.h:86`).
 const MAX_ROUND_TRIP_ESTIMATE_SECS: f64 = 30.0;
@@ -386,7 +382,7 @@ enum Slot {
     /// In `buckets[i]`: sent when the bucket tick reaches it.
     Bucket(usize),
     /// Held by the disconnect governor (C `cs_disconnGov`): in no bucket, so
-    /// neither a bucket tick nor a beacon's fast tick sends it, until the
+    /// neither a bucket tick nor an early rung sends it, until the
     /// governor's next tick releases it as a new search
     /// ([`release_governed`]).
     Governed,
@@ -594,9 +590,6 @@ struct SearchEngineState {
     /// Entry is removed on Cancel and on successful CREATE_CHANNEL
     /// reply (mirrors C reset on circuit attach).
     attempts: SearchAttempts,
-    /// After a beacon poke we run one full revolution at FAST_TICK
-    /// cadence so all pending searches retry within ~6 s.
-    fast_ticks_remaining: u32,
     penalty: HashMap<SocketAddr, PenaltyEntry>,
     /// Per-server failure-pattern tracker. Sits on top of the single-shot
     /// `penalty` box: when failures repeat within a window, the breaker
@@ -667,7 +660,6 @@ impl SearchEngineState {
             buckets: (0..N_SEARCH_BUCKETS).map(|_| Vec::new()).collect(),
             current_bucket: 0,
             attempts,
-            fast_ticks_remaining: 0,
             penalty: HashMap::new(),
             breakers: CircuitBreakerRegistry::new(),
             dgram_seq: 0,
@@ -732,26 +724,25 @@ impl SearchEngineState {
         }
     }
 
-    /// A beacon anomaly for a pending `cid` in `slot`: on an early rung it
-    /// hands over to the ring's `current+1` for the fast tick to send, as C's
-    /// `searchTimer::moveChannels` takes a channel off its timer, the rung
-    /// no longer awaiting its last send; anywhere else it stays.
-    fn beacon_anomaly(&mut self, cid: u32, slot: Slot) {
-        let (Slot::EarlyReq { rung, .. } | Slot::EarlyResp { rung, .. }) = slot else {
-            return;
-        };
+    /// A beacon anomaly for a pending `cid` in `slot`: a search on a later
+    /// early rung or in the ring restarts on the first early rung, as C's
+    /// `udpiiu::beaconAnomalyNotify` moves the channels of its slower timers
+    /// to one rung (`searchTimer::moveChannels`), the rung it leaves no
+    /// longer awaiting its last send. One on the first rung, or governed,
+    /// stays.
+    fn beacon_anomaly(&mut self, cid: u32, slot: Slot, now: Instant) {
+        match slot {
+            Slot::EarlyReq { rung: 0, .. } | Slot::EarlyResp { rung: 0, .. } | Slot::Governed => {
+                return;
+            }
+            Slot::EarlyResp { rung, .. } => {
+                let r = &mut self.rungs[rung];
+                r.search_attempts = r.search_attempts.saturating_sub(1);
+            }
+            Slot::EarlyReq { .. } | Slot::Bucket(_) => {}
+        }
         self.delist(cid, slot);
-        if let Slot::EarlyResp { .. } = slot {
-            let r = &mut self.rungs[rung];
-            r.search_attempts = r.search_attempts.saturating_sub(1);
-        }
-        let slot = placement(self.current_bucket, SearchReason::BeaconAnomaly);
-        if let Slot::Bucket(b) = slot {
-            self.buckets[b].push(cid);
-        }
-        if let Some(p) = self.pending.get_mut(&cid) {
-            p.slot = slot;
-        }
+        self.climb_to(0, cid, now);
     }
 
     /// The expiries C runs on a timer holding no channel, which this engine
@@ -918,27 +909,6 @@ impl SearchEngineState {
         // already kept past Found. The helper exists so the
         // coordinator's `ConnectResult{success:true}` path can
         // declare intent (vs. silently calling `remove_channel`).
-    }
-
-    /// pvxs `client.cpp:713 poke()` parity: reset every pending
-    /// search's attempt + holdoff counters and start the engine's
-    /// fast-tick revolution. Searches stay in their assigned buckets;
-    /// fast-tick (200 ms) covers the full ring in 6 s so each pending
-    /// search retries once within that window.
-    fn poke(&mut self) {
-        for p in self.pending.values_mut() {
-            // NOTE: more aggressive than pvxs's `poked` semantic
-            // (which preserves nSearch and just skips its increment
-            // for one tick). Resetting attempt to 0 means the
-            // post-poke retries cascade from the 1-bucket forward
-            // push from scratch — rapid retransmits during the
-            // fast-tick window. Acceptable trade for single-channel
-            // recovery; under mass-disconnect cascades it spends
-            // more UDP bandwidth than pvxs would.
-            p.attempt = 0;
-            p.last_attempt = None;
-        }
-        self.fast_ticks_remaining = N_SEARCH_BUCKETS as u32;
     }
 }
 
@@ -1497,11 +1467,9 @@ async fn run_engine(
     let mut recv_buf = [0u8; 65536];
 
     // pvxs `client.cpp::tickSearch`: a single steady tick advances the
-    // bucket cursor. fast_tick is engaged after a beacon poke for one
-    // full revolution, then we revert to the `normal_tick` cadence.
+    // bucket cursor.
     let mut tick = interval(normal_tick);
     tick.tick().await; // skip immediate fire
-    let mut tick_is_fast = false;
 
     // Periodic DNS refresh for `EPICS_CA_ADDR_LIST`
     // entries whose `hostname` was set at startup (i.e. non-IP-literal
@@ -1578,9 +1546,6 @@ async fn run_engine(
 
             _ = tick.tick() => {
                 process_bucket(&mut state, &mut transport, &nameserver_send_txs).await;
-                if state.fast_ticks_remaining > 0 {
-                    state.fast_ticks_remaining -= 1;
-                }
             }
 
             _ = governor.tick() => release_governed(&mut state, Instant::now()),
@@ -1588,20 +1553,6 @@ async fn run_engine(
             _ = dns_refresh.tick() => {
                 transport.refresh_dns();
             }
-        }
-
-        // Tick-cadence transitions are evaluated outside the select! arm so
-        // every event path (Schedule, response, tick) gets the same chance
-        // to flip the engine in/out of fast mode based on the current
-        // `fast_ticks_remaining`.
-        if state.fast_ticks_remaining > 0 && !tick_is_fast {
-            tick = interval(FAST_TICK);
-            tick.tick().await; // skip immediate fire
-            tick_is_fast = true;
-        } else if state.fast_ticks_remaining == 0 && tick_is_fast {
-            tick = interval(normal_tick);
-            tick.tick().await; // skip immediate fire
-            tick_is_fast = false;
         }
     }
 }
@@ -2187,24 +2138,13 @@ fn handle_request(state: &mut SearchEngineState, req: SearchRequest, now: Instan
             pv_name,
             reason,
         } => {
-            // pvxs `poke()` semantic: BeaconAnomaly for an ALREADY-pending
-            // channel must NOT move it to a new bucket. The whole point of
-            // bucket distribution is lost if a mass-anomaly piles every
-            // pending search into bucket=current+1. Just reset its retry
-            // counters and engage fast-tick mode; the search fires within
-            // ~6 s when its existing bucket comes around in fast cadence.
-            // A search on an early rung hands over to the ring here, so the
-            // fast tick sends it rather than its rung's next expiry
+            // A beacon anomaly for an ALREADY-pending channel restarts its
+            // search on the first early rung rather than re-creating it
             // ([`SearchEngineState::beacon_anomaly`]).
             if reason == SearchReason::BeaconAnomaly
                 && let Some(slot) = state.pending.get(&cid).map(|p| p.slot)
             {
-                state.beacon_anomaly(cid, slot);
-                if let Some(p) = state.pending.get_mut(&cid) {
-                    p.attempt = 0;
-                    p.last_attempt = None;
-                }
-                state.fast_ticks_remaining = N_SEARCH_BUCKETS as u32;
+                state.beacon_anomaly(cid, slot, now);
                 return;
             }
 
@@ -2223,19 +2163,13 @@ fn handle_request(state: &mut SearchEngineState, req: SearchRequest, now: Instan
 
             // A new or reconnecting channel starts on the first early rung,
             // as C's `installNewChannel` puts it on the first timer; it
-            // reaches the ring only if the early rungs go unanswered. A
-            // `BeaconAnomaly` for a NEW cid goes to the ring's `current+1`
-            // for the fast tick (`poke()` below) to send.
+            // reaches the ring only if the early rungs go unanswered.
             let slot = match reason {
                 _ if governed => Slot::Governed,
-                SearchReason::Initial | SearchReason::Reconnect => state.enlist_from(0, cid, now),
-                SearchReason::BeaconAnomaly | SearchReason::Refused => {
-                    let slot = placement(state.current_bucket, reason);
-                    if let Slot::Bucket(bucket) = slot {
-                        state.buckets[bucket].push(cid);
-                    }
-                    slot
+                SearchReason::Initial | SearchReason::Reconnect | SearchReason::BeaconAnomaly => {
+                    state.enlist_from(0, cid, now)
                 }
+                SearchReason::Refused => Slot::Governed,
             };
             let p = PendingSearch {
                 cid,
@@ -2246,10 +2180,6 @@ fn handle_request(state: &mut SearchEngineState, req: SearchRequest, now: Instan
                 last_attempt: None,
             };
             state.pending.insert(cid, p);
-
-            if reason == SearchReason::BeaconAnomaly {
-                state.poke();
-            }
         }
 
         SearchRequest::Cancel { cid } => state.remove_channel(cid),
@@ -2775,7 +2705,8 @@ async fn fire_searches(
         // == one logical attempt for the cid regardless of how many
         // UDP datagrams the addr_list / nameserver fanout produces
         // (matches libca ca_search_attempts(chid) "attempt" semantic).
-        // Use fetch_add so beacon poke (which resets p.attempt to 0)
+        // Use fetch_add so a beacon anomaly's restart (which resets
+        // p.attempt to 0)
         // does NOT make this counter regress.
         state
             .attempts
@@ -3308,25 +3239,125 @@ mod tests {
         assert!(rung_period(0, &state.rtte) > Duration::from_millis(100));
     }
 
-    /// A beacon anomaly hands a search still on an early rung to the ring,
-    /// for the fast tick to send, rather than leaving it for a slow rung;
-    /// the rung no longer awaits its last send.
+    /// A beacon anomaly restarts a search on a later early rung or in the
+    /// ring on the first rung, whose next expiry, a round trip away, sends
+    /// it; the rung it leaves no longer awaits its last send. One on the
+    /// first rung, or governed, stays.
     #[test]
-    fn a_beacon_anomaly_hands_an_early_search_to_the_fast_tick() {
+    fn a_beacon_anomaly_restarts_a_search_on_the_first_rung() {
         let t0 = Instant::now();
         let mut state = engine(t0);
-        state.current_bucket = 3;
         schedule(&mut state, 1, SearchReason::Initial, t0);
+        schedule(&mut state, 2, SearchReason::Initial, t0);
         let now = step_until(&mut state, 1, |state, _| {
-            matches!(state.pending[&1].slot, Slot::EarlyResp { rung: 6, .. })
+            matches!(state.pending[&1].slot, Slot::EarlyResp { rung: 7, .. })
         });
-        assert_eq!(state.rungs[6].search_attempts, 1);
+        assert_eq!(state.rungs[7].search_attempts, 2);
         schedule(&mut state, 1, SearchReason::BeaconAnomaly, now);
-        assert_eq!(state.pending[&1].slot, Slot::Bucket(4));
-        assert_eq!(state.buckets[4], vec![1]);
-        assert!(state.rungs.iter().all(EarlyRung::is_idle));
-        assert_eq!(state.rungs[6].search_attempts, 0);
-        assert_eq!(state.fast_ticks_remaining, N_SEARCH_BUCKETS as u32);
+        assert!(matches!(
+            state.pending[&1].slot,
+            Slot::EarlyReq { rung: 0, .. }
+        ));
+        assert_eq!(state.rungs[7].search_attempts, 1);
+        let due = state.next_due().unwrap();
+        assert!(
+            due <= deadline_after(now, rung_period(0, &state.rtte)),
+            "{:?}",
+            due - now
+        );
+        let sent = state.expire_due(due);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(searches(&sent[0]).1, [1]);
+
+        schedule(&mut state, 1, SearchReason::BeaconAnomaly, due);
+        assert!(matches!(
+            state.pending[&1].slot,
+            Slot::EarlyResp { rung: 0, .. }
+        ));
+
+        state.take_pending(2);
+        state.pending.insert(
+            2,
+            PendingSearch {
+                cid: 2,
+                pv_name: "PV:2".into(),
+                search_payload: build_search_payload(2, b"PV:2"),
+                slot: Slot::Bucket(5),
+                attempt: 4,
+                last_attempt: None,
+            },
+        );
+        state.buckets[5].push(2);
+        schedule(&mut state, 2, SearchReason::BeaconAnomaly, due);
+        assert!(matches!(
+            state.pending[&2].slot,
+            Slot::EarlyReq { rung: 0, .. }
+        ));
+        assert!(state.buckets.iter().all(Vec::is_empty));
+        assert_eq!(state.pending[&2].attempt, 0);
+
+        schedule(&mut state, 3, SearchReason::Refused, due);
+        schedule(&mut state, 3, SearchReason::BeaconAnomaly, due);
+        assert_eq!(state.pending[&3].slot, Slot::Governed);
+    }
+
+    /// One server's beacon ramp raises an anomaly every few seconds, each
+    /// for every searching channel. With ten thousand searches nothing
+    /// answers, the resends stay paced by frames-per-try: no second sees
+    /// more datagrams than each early rung's expiries in it, one apiece.
+    #[test]
+    fn repeated_beacon_anomalies_stay_paced_by_frames_per_try() {
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        for cid in 0..10_000 {
+            schedule(&mut state, cid, SearchReason::Initial, t0);
+        }
+        let anomalies = [5.5, 6.1, 6.8, 8.0, 10.6, 15.7]
+            .map(|s| deadline_after(t0, Duration::from_secs_f64(s)));
+        let end = deadline_after(t0, Duration::from_secs(21));
+        let mut sends: Vec<(Instant, usize)> = Vec::new();
+        let mut next_anomaly = anomalies.iter().peekable();
+        loop {
+            let due = state
+                .next_due()
+                .expect("unanswered searches stay on a rung");
+            if let Some(&&at) = next_anomaly.peek()
+                && at <= due
+            {
+                for cid in 0..10_000 {
+                    schedule(&mut state, cid, SearchReason::BeaconAnomaly, at);
+                }
+                next_anomaly.next();
+                continue;
+            }
+            if due >= end {
+                break;
+            }
+            sends.push((due, state.expire_due(due).len()));
+        }
+        assert!(next_anomaly.peek().is_none());
+        assert!(
+            state.buckets.iter().all(Vec::is_empty),
+            "every resend went through an early rung"
+        );
+        let bound: usize = (0..state.rungs.len())
+            .map(|i| {
+                (Duration::from_secs(1).as_secs_f64() / rung_period(i, &state.rtte).as_secs_f64())
+                    .ceil() as usize
+            })
+            .sum();
+        for &(from, _) in &sends {
+            let in_second: usize = sends
+                .iter()
+                .filter(|&&(at, _)| at >= from && at < deadline_after(from, Duration::from_secs(1)))
+                .map(|&(_, n)| n)
+                .sum();
+            assert!(
+                in_second <= bound,
+                "{in_second} datagrams in the second from {:?}, past {bound}",
+                from - t0
+            );
+        }
     }
 
     /// `SearchRequest::RemoveAddress` must drop an entry that
@@ -3408,94 +3439,6 @@ mod tests {
     }
 
     #[test]
-    fn poke_resets_attempts_and_engages_fast_mode() {
-        let mut state = SearchEngineState::new();
-        schedule_initial(&mut state, 1, "PV:1");
-        // Simulate one prior attempt.
-        if let Some(p) = state.pending.get_mut(&1) {
-            p.attempt = 3;
-        }
-        state.poke();
-        let p = state.pending.get(&1).unwrap();
-        assert_eq!(p.attempt, 0, "poke must reset per-channel retry counter");
-        assert_eq!(state.fast_ticks_remaining, N_SEARCH_BUCKETS as u32);
-    }
-
-    #[test]
-    fn beacon_anomaly_for_pending_channel_keeps_bucket() {
-        // pvxs poke() semantic: a BeaconAnomaly Schedule for an
-        // already-pending channel must NOT move it to a new bucket.
-        // Otherwise a mass-anomaly piles every pending search into
-        // bucket=current+1 and defeats bucket distribution.
-        let mut state = SearchEngineState::new();
-        handle_request(
-            &mut state,
-            SearchRequest::Schedule {
-                cid: 7,
-                pv_name: "PV:7".into(),
-                reason: SearchReason::BeaconAnomaly,
-            },
-            Instant::now(),
-        );
-        let Slot::Bucket(original_bucket) = state.pending.get(&7).unwrap().slot else {
-            panic!("a new BeaconAnomaly search is placed in a bucket");
-        };
-        // The ring moves on, so a relocation would land elsewhere.
-        state.current_bucket = original_bucket + 5;
-        // Pretend prior attempts happened.
-        if let Some(p) = state.pending.get_mut(&7) {
-            p.attempt = 4;
-        }
-        // Now apply a BeaconAnomaly poke for cid=7.
-        handle_request(
-            &mut state,
-            SearchRequest::Schedule {
-                cid: 7,
-                pv_name: "PV:7".into(),
-                reason: SearchReason::BeaconAnomaly,
-            },
-            Instant::now(),
-        );
-        let p = state.pending.get(&7).unwrap();
-        assert_eq!(
-            p.slot,
-            Slot::Bucket(original_bucket),
-            "poke must not relocate bucket"
-        );
-        assert_eq!(p.attempt, 0);
-        assert_eq!(state.fast_ticks_remaining, N_SEARCH_BUCKETS as u32);
-        // And the bucket vector still has the cid exactly once.
-        let count = state.buckets[original_bucket]
-            .iter()
-            .filter(|x| **x == 7)
-            .count();
-        assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn beacon_anomaly_schedule_pokes_engine() {
-        let mut state = SearchEngineState::new();
-        schedule_initial(&mut state, 1, "PV:1");
-        // Pretend channel #1 had multiple prior failures.
-        if let Some(p) = state.pending.get_mut(&1) {
-            p.attempt = 2;
-        }
-        handle_request(
-            &mut state,
-            SearchRequest::Schedule {
-                cid: 2,
-                pv_name: "PV:2".into(),
-                reason: SearchReason::BeaconAnomaly,
-            },
-            Instant::now(),
-        );
-        // Both channels should now be at attempt=0 and the engine in fast mode.
-        assert_eq!(state.pending.get(&1).unwrap().attempt, 0);
-        assert_eq!(state.pending.get(&2).unwrap().attempt, 0);
-        assert_eq!(state.fast_ticks_remaining, N_SEARCH_BUCKETS as u32);
-    }
-
-    #[test]
     fn connect_success_clears_pending_and_penalty() {
         let mut state = SearchEngineState::new();
         let server: SocketAddr = "127.0.0.1:5064".parse().unwrap();
@@ -3546,22 +3489,18 @@ mod tests {
         assert_eq!(N_SEARCH_BUCKETS, 30);
     }
 
-    #[test]
-    fn fast_tick_revolution_covers_full_ring() {
-        // FAST_TICK * N_SEARCH_BUCKETS should be ~6 s (matches pvxs poke cadence).
-        let revolution = FAST_TICK.get() * N_SEARCH_BUCKETS as u32;
-        assert!(revolution >= Duration::from_secs(5));
-        assert!(revolution <= Duration::from_secs(7));
-    }
-
-    /// pvxs `Channel::disconnect` parity: an `Initial` or `Reconnect`
-    /// search the early rungs left unanswered joins the ring in
+    /// pvxs `Channel::disconnect` parity: an `Initial`, `Reconnect` or
+    /// `BeaconAnomaly` search the early rungs left unanswered joins the ring in
     /// `current_bucket` (zero holdoff — `client.cpp:213`), so the next
     /// tick sends it. Cascade-spread is achieved by the natural
     /// one-bucket-per-tick rate-limit, not by per-cid hashing.
     #[test]
     fn placement_initial_and_reconnect_use_current_bucket() {
-        for reason in [SearchReason::Initial, SearchReason::Reconnect] {
+        for reason in [
+            SearchReason::Initial,
+            SearchReason::Reconnect,
+            SearchReason::BeaconAnomaly,
+        ] {
             for current in 0..N_SEARCH_BUCKETS {
                 assert_eq!(
                     placement(current, reason),
@@ -3570,21 +3509,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// A new `BeaconAnomaly` search pairs with the fast-tick
-    /// retransmit, so its bucket placement is one tick ahead. Wrap-around
-    /// at the ring boundary is part of the contract.
-    #[test]
-    fn placement_beacon_anomaly_one_bucket_ahead() {
-        let reason = SearchReason::BeaconAnomaly;
-        assert_eq!(placement(0, reason), Slot::Bucket(1));
-        assert_eq!(placement(13, reason), Slot::Bucket(14));
-        assert_eq!(
-            placement(N_SEARCH_BUCKETS - 1, reason),
-            Slot::Bucket(0),
-            "wrap-around at ring boundary"
-        );
     }
 
     /// A refused channel sits in no list, whatever re-schedules it, until

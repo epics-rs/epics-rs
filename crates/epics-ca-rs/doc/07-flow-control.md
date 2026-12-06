@@ -168,27 +168,30 @@ and resuming from the byte it stopped at. Only the read-side echo
 watchdog declares the circuit dead; a 0-byte write or a socket error
 ends it at once.
 
-## Producer rate limiting (search engine bucket ring)
+## Producer rate limiting (search engine)
 
-A separate kind of "flow control" applies to UDP search. It is not
-rate-adaptive: a fixed `N_SEARCH_BUCKETS = 30` ring
-(`client/search.rs`) advances one bucket per tick, and each pending
-cid sits in exactly one bucket, so the per-tick datagram count is
-O(N / 30) rather than O(N) — the load shaping is structural rather
-than a response-rate feedback loop (`client/search.rs::process_bucket`).
+A separate kind of "flow control" applies to UDP search, in two
+stages (`client/search.rs`).
 
-The tick is derived so one full revolution equals the resolved
-`EPICS_CA_MAX_SEARCH_PERIOD`: `tick = period / N_SEARCH_BUCKETS`
-(`client/search.rs::normal_tick_for`), which is 10 s at the
-300 s default and never below 2 s. A beacon poke switches the ring to
-`FAST_TICK = 200 ms` (`client/search.rs`), fitting a whole
-revolution in 6 s.
+A new, reconnecting or beacon-restarted search climbs the early rungs,
+libca's search timers below the ring's tick, and there the rate adapts
+to responses as in C `searchTimer::expire`: a rung's expiry sends at
+most `frames_per_try` datagrams and leaves the rest of its waiting
+cids first in line. A fully answered round doubles `frames_per_try`
+up to the congestion threshold, then raises it by `1 / frames_per_try`
+a round while below 64; any loss halves the threshold and restarts
+from one datagram (`EarlyRung::rate_last_round`). A burst of new
+channels, or of searches a beacon anomaly restarts, is paced this way.
 
-An earlier lane-based scheduler did use AIMD (`frames_per_try` starting
-at 50, additive increase on a good response rate, collapse to 1 on a
-bad one) to dampen storms after the fact; the bucket ring replaced it
-and prevents them by construction — see the note on
-`client/search.rs::process_bucket`.
+A search the top rung leaves unanswered moves to a fixed
+`N_SEARCH_BUCKETS = 30` ring that advances one bucket per tick, each
+pending cid in exactly one bucket, so the per-tick datagram count is
+O(N / 30) rather than O(N): there the load shaping is structural
+rather than a response-rate feedback loop
+(`client/search.rs::process_bucket`). The tick is derived so one full
+revolution equals the resolved `EPICS_CA_MAX_SEARCH_PERIOD`:
+`tick = period / N_SEARCH_BUCKETS` (`client/search.rs::normal_tick_for`),
+which is 10 s at the 300 s default and never below 2 s.
 
 ## Inactivity / liveness watchdogs
 

@@ -48,12 +48,13 @@ use super::types::{CircuitIo, TransportCommand};
 ///   arrival is appended. While coalescing, the newest entry is the merge
 ///   slot: a value or an error takes its place, so the latest state wins
 ///   whichever kind it is; a disconnect, the client's or a server's, is
-///   appended and closes the slot, and the arrival after it
-///   is appended and opens the next one. Entries queued before coalescing
-///   are never replaced, and the queue holds at most `capacity + 1`
-///   entries plus two for each disconnect queued while the consumer is
-///   behind. This is the CA flow-control cycle: libca asks for
-///   `EVENTS_OFF` once reads keep finding bytes pending
+///   appended and closes the slot, and the arrival after it is appended
+///   and opens the next one. A disconnect not yet taken stands for every
+///   outage after it: a later one adds nothing but drops the slot queued
+///   since. Entries queued before coalescing are never replaced, so past
+///   them the queue holds at most a slot, a disconnect and the slot after
+///   it: `capacity + 3` entries. This is the CA flow-control cycle: libca
+///   asks for `EVENTS_OFF` once reads keep finding bytes pending
 ///   (`tcpiiu.cpp:548-556`, ten reads by `iocinf.h:62`); rsrv then
 ///   replaces each subscription's last queued event instead of queueing
 ///   another (`camessage.c:440-445`, `dbEvent.c:1161-1167`,
@@ -129,9 +130,17 @@ impl QueueInner {
         MonitorDeliveryOutcome::Slotted
     }
 
-    /// The disconnect error (I2): always appended, and it closes the merge
-    /// slot.
+    /// The disconnect error (I2), never replaced; one not yet taken stands
+    /// for the outages after it.
     fn push_disconnect(&mut self) -> MonitorDeliveryOutcome {
+        if self.disconnect_at(0) {
+            return MonitorDeliveryOutcome::Slotted;
+        }
+        if self.merge == Merge::Open && self.disconnect_at(1) {
+            self.items.pop_back();
+            self.merge = Merge::Closed;
+            return MonitorDeliveryOutcome::Slotted;
+        }
         let outcome = if self.has_room() {
             MonitorDeliveryOutcome::Delivered
         } else {
@@ -140,6 +149,16 @@ impl QueueInner {
         };
         self.items.push_back(Box::new(Err(CaError::Disconnected)));
         outcome
+    }
+
+    /// Whether the entry `back` places behind the newest is a disconnect.
+    fn disconnect_at(&self, back: usize) -> bool {
+        let entry = self
+            .items
+            .len()
+            .checked_sub(back + 1)
+            .and_then(|i| self.items.get(i));
+        matches!(entry.map(|e| &**e), Some(Err(CaError::Disconnected)))
     }
 
     /// The SOLE taker from `items` (I2); the take that empties it ends
@@ -1503,6 +1522,81 @@ mod tests {
                 Ok(EpicsValue::Long(5)),
             ]
         );
+    }
+
+    /// Outages while the consumer is behind add one disconnect, not one per
+    /// outage: the values between them are coalesced away with the later
+    /// disconnects, and the latest value follows the one kept.
+    #[test]
+    fn outages_while_coalescing_keep_one_disconnect() {
+        let mut reg = SubscriptionRegistry::new();
+        let (tx, rx) = MonitorQueue::pair(2);
+        reg.add(slotted_record(tx));
+        for v in [1, 2, 3] {
+            post_long(&mut reg, v);
+        }
+
+        for v in 4..100 {
+            reg.mark_disconnected(&[100]);
+            post_long(&mut reg, v);
+        }
+
+        assert_eq!(
+            drain(&rx),
+            [
+                Ok(EpicsValue::Long(1)),
+                Ok(EpicsValue::Long(2)),
+                Ok(EpicsValue::Long(3)),
+                Err(ECA_DISCONN),
+                Ok(EpicsValue::Long(99)),
+            ]
+        );
+    }
+
+    /// A paused handle that misses many outages holds one disconnect, and
+    /// the value the pause holds after it.
+    #[test]
+    fn outages_while_paused_keep_one_disconnect() {
+        let mut reg = SubscriptionRegistry::new();
+        let (tx, rx) = MonitorQueue::pair(4);
+        reg.add(slotted_record(tx));
+        rx.set_paused(true);
+        for v in 0..100 {
+            reg.mark_disconnected(&[100]);
+            post_long(&mut reg, v);
+        }
+        assert_eq!(drain(&rx), [Err(ECA_DISCONN), Ok(EpicsValue::Long(99))]);
+    }
+
+    /// A stalled consumer holds at most `capacity + 3` entries, whatever
+    /// mix of values, errors and disconnects arrives.
+    #[test]
+    fn a_stalled_queue_holds_at_most_capacity_plus_three() {
+        use epics_base_rs::error::eca::ECA_GETFAIL;
+        const CAPACITY: usize = 3;
+        let mut reg = SubscriptionRegistry::new();
+        let (tx, rx) = MonitorQueue::pair(CAPACITY);
+        reg.add(slotted_record(tx));
+        let mut seed = 0x2545_f491_u32;
+        for v in 0..20_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            match seed % 8 {
+                0 => reg.mark_disconnected(&[100]),
+                1 => {
+                    reg.on_monitor_error(1, ECA_GETFAIL);
+                }
+                2 => {
+                    rx.take_deliverable();
+                }
+                _ => {
+                    post_long(&mut reg, v);
+                }
+            }
+            let len = rx.lock().items.len();
+            assert!(len <= CAPACITY + 3, "{len} queued after arrival {v}");
+        }
     }
 
     /// A′ (2a): while paused, a value is held in the `gated` cell

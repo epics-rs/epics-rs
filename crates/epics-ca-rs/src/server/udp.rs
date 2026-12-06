@@ -813,6 +813,77 @@ fn log_partial_datagram(peer: SocketAddr, left: usize) {
     ));
 }
 
+/// One SEARCH reply's bytes, header and payload.
+const SEARCH_REPLY_LEN: usize = CaHeader::SIZE + 8;
+
+/// The SEARCH reply to the client's `cid`. Its `sid` is `~0U`, as C
+/// `search_reply_udp` sets it (`rsrv/camessage.c:2193-2197`): the client
+/// takes the server's IP from the reply's source address, which is right
+/// by construction on a multi-homed host where a probe-derived address
+/// may name the wrong interface.
+fn search_reply(tcp_port: u16, cid: u32) -> [u8; SEARCH_REPLY_LEN] {
+    let mut resp = CaHeader::new(CA_PROTO_SEARCH);
+    resp.postsize = 8;
+    resp.data_type = tcp_port;
+    resp.count = 0;
+    resp.cid = u32::MAX;
+    resp.available = cid;
+    let mut reply = [0u8; SEARCH_REPLY_LEN];
+    reply[..CaHeader::SIZE].copy_from_slice(&resp.to_bytes());
+    reply[CaHeader::SIZE..CaHeader::SIZE + 2].copy_from_slice(&CA_MINOR_VERSION.to_be_bytes());
+    reply
+}
+
+/// The VERSION a reply batch starts with; [`shape_search_reply_dg`] fills
+/// in its `cid` and `data_type`, or strips it, at flush.
+fn version_placeholder() -> [u8; CaHeader::SIZE] {
+    let mut ver = CaHeader::new(CA_PROTO_VERSION);
+    ver.count = CA_MINOR_VERSION;
+    ver.to_bytes()
+}
+
+/// A datagram of the one reply to `cid`, under the VERSION last seen.
+fn one_search_reply(tcp_port: u16, cid: u32, last_version: Option<(u16, u32)>) -> Vec<u8> {
+    let mut batch = version_placeholder().to_vec();
+    batch.extend_from_slice(&search_reply(tcp_port, cid));
+    shape_search_reply_dg(&batch, last_version).expect("a batch with a reply in it is sent")
+}
+
+/// The lookup's answer when it gives one without waiting. Unconstrained,
+/// since tokio's task budget would make a free lock look held to it.
+fn answer_now(lookup: impl std::future::Future<Output = bool>) -> Option<bool> {
+    let mut lookup = std::pin::pin!(tokio::task::unconstrained(lookup));
+    match lookup
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    {
+        std::task::Poll::Ready(found) => Some(found),
+        std::task::Poll::Pending => None,
+    }
+}
+
+/// A SEARCH whose name lookup did not answer on its first poll, a gateway
+/// connecting the name upstream: cas's `pverAsyncCompletion`
+/// (`casDGClient.cc:197-235`). It is looked up again on its own and, if the
+/// name exists, answered with a datagram of a VERSION and its reply, as cas
+/// answers on completion (`casDGClient.cc:511-547`), the VERSION being the
+/// one the client sent before it (`casAsyncPVExistIOI.cpp:21-33`).
+pub(crate) struct DeferredSearch {
+    name: Vec<u8>,
+    peer: SocketAddr,
+    reply: Vec<u8>,
+}
+
+impl DeferredSearch {
+    /// Looks the name up to the end: the client and its reply when the name
+    /// exists.
+    pub(crate) async fn resolve(self, db: &PvDatabase) -> Option<(SocketAddr, Vec<u8>)> {
+        db.has_name_from(&self.name, Some(self.peer))
+            .await
+            .then_some((self.peer, self.reply))
+    }
+}
+
 /// Parse one inbound UDP datagram's CA messages (VERSION + SEARCH),
 /// appending SEARCH-reply bytes to `batch`. This is the shared
 /// decode/respond core of the CA UDP name-search responder: the async
@@ -832,18 +903,20 @@ fn log_partial_datagram(peer: SocketAddr, left: usize) {
 /// `lookup_src` is the datagram source threaded into `has_name_from` for
 /// host-scoped gateway `.pvlist` admission (C `pvExistTest`).
 ///
-/// Contains no socket I/O: the only await is the database name lookup,
-/// which resolves on the first poll for a local record, so it is safe to
-/// drive under `park_on` on a runtime-less embedded-target thread.
+/// A name whose lookup does not answer on its first poll goes to
+/// `deferred`, for the caller to resolve on its own ([`DeferredSearch`]),
+/// so it delays no other name. A local record answers at once, so the
+/// parse never waits and needs no runtime.
 ///
 /// C: `search_reply_udp` / `udp_version_action` (`rsrv/camessage.c`).
-pub(crate) async fn parse_search_datagram(
+pub(crate) fn parse_search_datagram(
     input: &[u8],
     db: &PvDatabase,
     tcp_port: u16,
     lookup_src: SocketAddr,
     batch: &mut SearchReplyBatch,
     ready: &mut Vec<Vec<u8>>,
+    deferred: &mut Vec<DeferredSearch>,
 ) {
     // match C's `MAX_UDP_SEND = 1024` (`caProto.h:66`).
     // `cas_copy_in_header` (`caserverio.c:280-294`) flushes when the next
@@ -996,75 +1069,45 @@ pub(crate) async fn parse_search_datagram(
                 // admission at search time (parity with C
                 // `pvExistTest` passing the client host to
                 // `gateAs::findEntry`).
-                if db.has_name_from(pv_name, Some(lookup_src)).await {
-                    // C parity: `search_reply_udp`
-                    // (`rsrv/camessage.c:2193-2197`) sets
-                    // `sid = ~0U` (INADDR_BROADCAST), telling
-                    // the client to use the UDP packet's source
-                    // address as the server IP. The previous
-                    // code embedded a probe-derived
-                    // `local_ip_for(src)` which (a) diverged from
-                    // C byte-for-byte and (b) could resolve to
-                    // the wrong interface on multi-homed hosts —
-                    // the probe binds 0.0.0.0:0 and `connect`s
-                    // to the client, but the kernel's outgoing-
-                    // interface choice may not match the
-                    // interface the client used to reach us.
-                    // Using the sentinel delegates the IP
-                    // determination to the receiver, which gets
-                    // it right by construction (the UDP source
-                    // IP is whatever the client sees on the
-                    // reply packet).
-                    let mut resp = CaHeader::new(CA_PROTO_SEARCH);
-                    resp.postsize = 8;
-                    resp.data_type = tcp_port;
-                    resp.count = 0;
-                    resp.cid = u32::MAX; // ~0U — "use UDP source address"
-                    resp.available = hdr.available;
-
-                    let mut ver = CaHeader::new(CA_PROTO_VERSION);
-                    ver.count = CA_MINOR_VERSION;
-                    // Placeholder VERSION header — `cid` and
-                    // `data_type` get patched at flush time once
-                    // we know whether the inbound carried a
-                    // CA_V411 VERSION.
-
-                    let resp_bytes = resp.to_bytes();
-                    let mut search_payload = [0u8; 8];
-                    search_payload[0..2].copy_from_slice(&CA_MINOR_VERSION.to_be_bytes());
-
-                    // accumulate into send_buf
-                    // and ALWAYS pre-seed a VERSION placeholder
-                    // at byte 0 of a fresh batch — matching
-                    // `rsrv_version_reply`'s up-front seed.
-                    // `cas_send_dg_msg` decides at flush time
-                    // whether to keep (CA_V411 peer) or strip
-                    // (pre-V4.11 peer) those 16 bytes. The
-                    // placeholder always being present means a
-                    // chained inbound that puts SEARCH before
-                    // VERSION still gets a VERSION-led reply.
-                    // Flush before append if the next reply
-                    // would push us over the MTU; the post-
-                    // flush re-seed (handled below) mirrors C's
-                    // per-flush re-seed.
-                    const SEARCH_REPLY_LEN: usize = CaHeader::SIZE + 8;
-                    if !send_buf.is_empty()
-                        && send_buf.len() + SEARCH_REPLY_LEN > UDP_FLUSH_THRESHOLD
-                    {
-                        // Over the ~1 KB MTU: shape the current batch, hand it
-                        // to the caller to send, and begin a fresh batch. C
-                        // `cas_copy_in_header` flushes mid-build the same way
-                        // (`caserverio.c:280-294`).
-                        if let Some(dg) = shape_search_reply_dg(&send_buf[..], *last_version) {
-                            ready.push(dg);
+                match answer_now(db.has_name_from(pv_name, Some(lookup_src))) {
+                    Some(false) => {}
+                    None => deferred.push(DeferredSearch {
+                        name: pv_name.to_vec(),
+                        peer: lookup_src,
+                        reply: one_search_reply(tcp_port, hdr.available, *last_version),
+                    }),
+                    Some(true) => {
+                        // accumulate into send_buf
+                        // and ALWAYS pre-seed a VERSION placeholder
+                        // at byte 0 of a fresh batch — matching
+                        // `rsrv_version_reply`'s up-front seed.
+                        // `cas_send_dg_msg` decides at flush time
+                        // whether to keep (CA_V411 peer) or strip
+                        // (pre-V4.11 peer) those 16 bytes. The
+                        // placeholder always being present means a
+                        // chained inbound that puts SEARCH before
+                        // VERSION still gets a VERSION-led reply.
+                        // Flush before append if the next reply
+                        // would push us over the MTU; the post-
+                        // flush re-seed (handled below) mirrors C's
+                        // per-flush re-seed.
+                        if !send_buf.is_empty()
+                            && send_buf.len() + SEARCH_REPLY_LEN > UDP_FLUSH_THRESHOLD
+                        {
+                            // Over the ~1 KB MTU: shape the current batch, hand it
+                            // to the caller to send, and begin a fresh batch. C
+                            // `cas_copy_in_header` flushes mid-build the same way
+                            // (`caserverio.c:280-294`).
+                            if let Some(dg) = shape_search_reply_dg(&send_buf[..], *last_version) {
+                                ready.push(dg);
+                            }
+                            send_buf.clear();
                         }
-                        send_buf.clear();
+                        if send_buf.is_empty() {
+                            send_buf.extend_from_slice(&version_placeholder());
+                        }
+                        send_buf.extend_from_slice(&search_reply(tcp_port, hdr.available));
                     }
-                    if send_buf.is_empty() {
-                        send_buf.extend_from_slice(&ver.to_bytes());
-                    }
-                    send_buf.extend_from_slice(&resp_bytes);
-                    send_buf.extend_from_slice(&search_payload);
                 }
                 // C parity: `search_reply_udp` (rsrv/camessage.c:2167-2170)
                 // silently returns on `dbChannelTest` failure for ALL
@@ -1125,7 +1168,12 @@ async fn recv_loop(
     // inbounds. Heap-allocated once and reused on every iteration.
     let mut peek_buf = vec![0u8; 64 * 1024];
 
+    // The searches resolving on their own ([`DeferredSearch`]), ended with
+    // this loop so none replies from a responder that stopped.
+    let mut resolving = tokio::task::JoinSet::new();
+
     loop {
+        while resolving.try_join_next().is_some() {}
         // C `cast_server.c:171-179`: a UDP recv error never exits the cast
         // server thread — it logs and sleeps 1 s, then keeps receiving. On
         // Windows, `WSAECONNRESET` (os error 10054) surfaces here whenever an
@@ -1191,6 +1239,7 @@ async fn recv_loop(
         let mut batch = SearchReplyBatch::default();
         'parse: loop {
             let mut ready: Vec<Vec<u8>> = Vec::new();
+            let mut deferred = Vec::new();
             parse_search_datagram(
                 &current_buf,
                 &db,
@@ -1198,14 +1247,22 @@ async fn recv_loop(
                 current_src,
                 &mut batch,
                 &mut ready,
-            )
-            .await;
+                &mut deferred,
+            );
             // Send this datagram's over-threshold batches to its peer. C
             // `cas_send_dg_msg` flushes each full batch as it is built
             // (`caserverio.c:280-294`); the trailing partial batch is flushed
             // by the peer-change / queue-drain logic below.
             for dg in ready.drain(..) {
                 send_reply_dg(&socket, current_src, &dg, &bind_ip).await;
+            }
+            for search in deferred {
+                let (db, socket) = (db.clone(), socket.clone());
+                resolving.spawn(async move {
+                    if let Some((peer, dg)) = search.resolve(&db).await {
+                        send_reply_dg(&socket, peer, &dg, &bind_ip).await;
+                    }
+                });
             }
             // peek for queued inbounds. C `cast_server.c:266-281`
             // calls `socket_ioctl(FIONREAD, &nchars)` after each
@@ -1443,10 +1500,7 @@ mod per_datagram_minor_tests {
         let src = SocketAddr::from(([127, 0, 0, 1], 40000));
         let (mut batch, mut ready) = (SearchReplyBatch::default(), Vec::new());
         for dg in [[version.to_bytes().to_vec(), search(1)].concat(), search(2)] {
-            block_on_sync(parse_search_datagram(
-                &dg, &db, 5064, src, &mut batch, &mut ready,
-            ))
-            .expect("no runtime on this thread");
+            parse_search_datagram(&dg, &db, 5064, src, &mut batch, &mut ready, &mut Vec::new());
         }
         ready.extend(batch.take_reply());
         let mut replies = Vec::new();

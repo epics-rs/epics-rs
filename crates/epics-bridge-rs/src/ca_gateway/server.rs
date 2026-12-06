@@ -17,15 +17,19 @@
 //! }
 //! ```
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::future::Future;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use epics_base_rs::runtime::task::Period;
+use epics_base_rs::runtime::task::{Period, Reactor};
 use epics_base_rs::server::database::PvDatabase;
-use tokio::sync::RwLock;
+use epics_base_rs::types::RecordName;
+use tokio::sync::{RwLock, watch};
 
 use crate::error::BridgeResult;
 
@@ -76,6 +80,61 @@ pub enum CacheMode {
     /// Forward every GET to upstream; create the upstream monitor only
     /// while a downstream client is monitoring the PV.
     NoCache,
+}
+
+/// Each name's upstream connect while it runs, on a task of its own so a
+/// lookup that stops waiting for it does not end it, and joined by every
+/// lookup of the name meanwhile.
+#[derive(Default)]
+struct Connecting {
+    running: parking_lot::Mutex<HashMap<RecordName, watch::Receiver<Option<bool>>>>,
+}
+
+impl Connecting {
+    /// Whether `name` connected upstream: by the connect already running for
+    /// it, else by `connect`, spawned on `reactor`.
+    async fn join(
+        self: &Arc<Self>,
+        reactor: &Reactor,
+        name: RecordName,
+        connect: impl Future<Output = bool> + Send + 'static,
+    ) -> bool {
+        let (mut outcome, start) = match self.running.lock().entry(name.clone()) {
+            Entry::Occupied(running) => (running.get().clone(), None),
+            Entry::Vacant(free) => {
+                let (tx, rx) = watch::channel(None);
+                (free.insert(rx).clone(), Some(tx))
+            }
+        };
+        if let Some(tx) = start {
+            let done = ConnectDone {
+                connecting: self.clone(),
+                name,
+                tx,
+            };
+            reactor.spawn(async move {
+                done.tx.send_replace(Some(connect.await));
+            });
+        }
+        matches!(
+            outcome.wait_for(Option::is_some).await.as_deref(),
+            Ok(Some(true))
+        )
+    }
+}
+
+/// A running connect's place in [`Connecting`], freed when the connect ends
+/// or its task is dropped.
+struct ConnectDone {
+    connecting: Arc<Connecting>,
+    name: RecordName,
+    tx: watch::Sender<Option<bool>>,
+}
+
+impl Drop for ConnectDone {
+    fn drop(&mut self) {
+        self.connecting.running.lock().remove(&self.name);
+    }
 }
 
 impl CacheMode {
@@ -635,6 +694,8 @@ impl GatewayServer {
         let upstream = self.upstream.clone();
         let stats = self.stats.clone();
         let beacon_anomaly = self.beacon_anomaly.clone();
+        let reactor = Reactor::current().expect("the CA gateway is built on its reactor");
+        let connecting = Arc::new(Connecting::default());
 
         let resolver: epics_base_rs::server::database::SearchResolver = std::sync::Arc::new(
             move |name: epics_base_rs::types::RecordName,
@@ -644,6 +705,8 @@ impl GatewayServer {
                 let upstream = upstream.clone();
                 let stats = stats.clone();
                 let beacon_anomaly = beacon_anomaly.clone();
+                let reactor = reactor.clone();
+                let connecting = connecting.clone();
                 Box::pin(async move {
                     // 1. Check pvlist. when the downstream
                     //    client address is known, evaluate `.pvlist`
@@ -680,16 +743,21 @@ impl GatewayServer {
                     //    the alias) while connecting upstream to the resolved
                     //    real PV (`m.resolved_name`), so an alias search
                     //    yields a downstream entry under the alias.
-                    if upstream
-                        .ensure_subscribed(
-                            &name,
-                            &m.resolved_name,
-                            m.asg.clone(),
-                            m.effective_asl(),
-                        )
-                        .await
-                        .is_err()
-                    {
+                    let connect = {
+                        let name = name.clone();
+                        async move {
+                            upstream
+                                .ensure_subscribed(
+                                    &name,
+                                    &m.resolved_name,
+                                    m.asg.clone(),
+                                    m.effective_asl(),
+                                )
+                                .await
+                                .is_ok()
+                        }
+                    };
+                    if !connecting.join(&reactor, name, connect).await {
                         return false;
                     }
 
@@ -1824,5 +1892,125 @@ mod tests {
         };
         let result = GatewayServer::build(config).await;
         assert!(result.is_err());
+    }
+
+    /// A gateway whose upstream is an in-process server hosting `GW:present`,
+    /// allowing `GW:.*`, and waiting on an upstream connect without end, so a
+    /// name upstream lacks stays connecting. Its process is the test's own.
+    #[cfg(tokio_backend)]
+    async fn gateway_over_upstream_hosting_present() -> GatewayServer {
+        use epics_ca_rs::server::CaServer;
+        let upstream = CaServer::builder()
+            .port(0)
+            .pv("GW:present", epics_base_rs::types::EpicsValue::Double(1.0))
+            .build()
+            .await
+            .expect("CA server");
+        let port = upstream.udp_port();
+        tokio::spawn(async move { upstream.run().await });
+        // SAFETY: the one test of its process, before the client it pins.
+        unsafe {
+            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+            own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
+        }
+        GatewayServer::build(GatewayConfig {
+            pvlist_content: Some("GW:.* ALLOW\n".to_string()),
+            server_port: Some(0),
+            timeouts: CacheTimeouts {
+                connect_timeout: Duration::MAX,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .expect("gateway")
+    }
+
+    /// One datagram searching a name upstream lacks, then one it has: the
+    /// present name is answered while the missing one is still connecting,
+    /// as C ca-gateway's `pverAsyncCompletion` lets cas answer each name on
+    /// completion (`casDGClient.cc:511-547`).
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_upstream_lacks_delays_no_other_name_in_its_datagram() {
+        use epics_ca_rs::protocol::{
+            CA_MINOR_VERSION, CA_PROTO_SEARCH, CA_PROTO_VERSION, CaHeader,
+        };
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let gw = gateway_over_upstream_hosting_present().await;
+        let downstream =
+            epics_ca_rs::server::CaServer::from_parts(gw.shadow_db.clone(), 0, None, None, None)
+                .await
+                .expect("downstream CA server");
+        let search_port = downstream.udp_port();
+        tokio::spawn(async move { downstream.run().await });
+
+        let search = |cid: u32, name: &[u8; 16]| {
+            let mut h = CaHeader::new(CA_PROTO_SEARCH);
+            h.postsize = 16;
+            h.data_type = 10;
+            h.count = CA_MINOR_VERSION;
+            h.cid = cid;
+            h.available = cid;
+            [h.to_bytes().as_slice(), name].concat()
+        };
+        let mut version = CaHeader::new(CA_PROTO_VERSION);
+        version.count = CA_MINOR_VERSION;
+        let datagram = [
+            version.to_bytes().to_vec(),
+            search(1, b"GW:missing\0\0\0\0\0\0"),
+            search(2, b"GW:present\0\0\0\0\0\0"),
+        ]
+        .concat();
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client
+            .send_to(&datagram, ("127.0.0.1", search_port))
+            .await
+            .unwrap();
+
+        let mut reply = [0u8; 1024];
+        let len = client.recv(&mut reply).await.unwrap();
+        let (mut messages, mut at) = (Vec::new(), 0);
+        while at < len {
+            let h = CaHeader::from_bytes(&reply[at..len]).expect("a reply header");
+            messages.push((h.cmmd, (h.cmmd == CA_PROTO_SEARCH).then_some(h.available)));
+            at += CaHeader::SIZE + usize::from(h.postsize);
+        }
+        assert_eq!(
+            messages,
+            [(CA_PROTO_VERSION, None), (CA_PROTO_SEARCH, Some(2))],
+            "the present name's own reply, under the client's VERSION"
+        );
+        assert!(
+            !gw.upstream.is_subscribed("GW:missing"),
+            "answered while the missing name still connects"
+        );
+    }
+
+    /// A lookup that stops waiting, as the UDP responder stops waiting on one
+    /// it answers later, leaves the name's upstream connect running.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lookup_given_up_leaves_its_upstream_connect_running() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let gw = gateway_over_upstream_hosting_present().await;
+        {
+            let lookup = gw.shadow_db.has_name_from("GW:present", None);
+            let mut lookup = std::pin::pin!(lookup);
+            let first = lookup
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+            assert!(first.is_pending(), "the name connects upstream first");
+        }
+        let mut subscribed = gw.upstream.is_subscribed("GW:present");
+        while !subscribed {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            subscribed = gw.upstream.is_subscribed("GW:present");
+        }
     }
 }

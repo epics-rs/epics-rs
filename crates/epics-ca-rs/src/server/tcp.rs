@@ -11965,8 +11965,8 @@ mod non_graceful_disconnect_teardown_tests {
                 peer,
                 &mut batch,
                 &mut ready,
-            )
-            .await;
+                &mut Vec::new(),
+            );
             let replied = !ready.is_empty() || batch.shape_trailing().is_some();
             assert_eq!(replied, found, "UDP SEARCH {name:?}");
         }

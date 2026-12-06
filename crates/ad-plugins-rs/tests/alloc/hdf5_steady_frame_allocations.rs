@@ -1,5 +1,6 @@
-//! An uncompressed frame written into an open HDF5 file stages its bytes in
-//! the buffer the frame before grew, so it allocates nothing a frame long.
+//! An uncompressed frame that is one whole chunk is written from the
+//! NDArray's own bytes, so no write, the first included, allocates anything a
+//! frame long; a band of two frames does stage its frames.
 
 use std::sync::Arc;
 
@@ -9,36 +10,52 @@ use ad_plugins_rs::file_hdf5::Hdf5Writer;
 use alloc_count::thread;
 
 const SIDE: usize = 64;
+const FRAME_BYTES: usize = SIDE * SIDE * size_of::<u16>();
 
-#[test]
-fn a_second_frame_allocates_no_frame_buffer() {
-    let frame = Arc::new(NDArray::new(
+fn frame() -> Arc<NDArray> {
+    Arc::new(NDArray::new(
         vec![NDDimension::new(SIDE), NDDimension::new(SIDE)],
         NDDataType::UInt16,
-    ));
-    for swmr in [false, true] {
-        let path = std::env::temp_dir().join(format!(
-            "ad_alloc_hdf5_steady_{}_{swmr}.h5",
-            std::process::id()
-        ));
-        let mut w = Hdf5Writer::new();
-        w.set_swmr_mode(swmr);
-        w.set_num_capture(3);
-        w.open_file(
-            &path,
-            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
-            &frame,
-        )
-        .unwrap();
-        w.write_file(&frame).unwrap();
+    ))
+}
+
+/// The largest allocation of each of the first two writes into a file
+/// `configure` set up.
+fn largest_per_write(name: &str, configure: impl FnOnce(&mut Hdf5Writer)) -> [usize; 2] {
+    let frame = frame();
+    let path = std::env::temp_dir().join(format!("ad_alloc_hdf5_{name}_{}.h5", std::process::id()));
+    let mut w = Hdf5Writer::new();
+    w.set_num_capture(4);
+    configure(&mut w);
+    w.open_file(
+        &path,
+        NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+        &frame,
+    )
+    .unwrap();
+    let largest = [(); 2].map(|()| {
         let (written, counts) = thread::counted(|| w.write_file(&frame));
         written.unwrap();
-        w.close_file().unwrap();
-        std::fs::remove_file(&path).ok();
-        let largest = counts.largest;
+        counts.largest
+    });
+    w.close_file().unwrap();
+    std::fs::remove_file(&path).ok();
+    largest
+}
+
+#[test]
+fn a_whole_chunk_frame_allocates_no_frame_buffer() {
+    for swmr in [false, true] {
+        let largest = largest_per_write(&format!("whole_{swmr}"), |w| w.set_swmr_mode(swmr));
         assert!(
-            largest < SIDE * SIDE * size_of::<u16>(),
-            "swmr {swmr}: a {largest}-byte allocation"
+            largest.iter().all(|&l| l < FRAME_BYTES),
+            "swmr {swmr}: writes allocated {largest:?} bytes at most"
         );
     }
+}
+
+#[test]
+fn a_two_frame_band_stages_its_first_frame() {
+    let largest = largest_per_write("band", |w| w.set_n_frames_chunks(2));
+    assert!(largest[0] >= FRAME_BYTES, "{largest:?}");
 }

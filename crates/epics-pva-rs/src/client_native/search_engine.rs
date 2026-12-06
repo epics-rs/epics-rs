@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 // The v4 UDP SEARCH/beacon transport is bound on **every** backend, through
@@ -58,7 +58,7 @@ use std::time::Duration;
 use crate::config::Endpoint;
 use crate::server_native::search_engine::McastJoins;
 use epics_base_rs::net::search_udp::{BeaconUdpSocket, SearchUdpSocket, SearchUdpSocketV6};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 // The periodic/one-shot timers come from the `runtime::task` seam, NOT from
 // `tokio::time`: this loop is spawned through `runtime::task::spawn`, which on
@@ -72,7 +72,7 @@ use tokio::sync::{mpsc, oneshot};
 // `start_paused`. Taking `Instant` from the seam alongside the timer is what
 // keeps the two from being different timelines.
 use epics_base_rs::runtime::task::{
-    Instant, Period, Sleep, deadline_after, deadline_from_now, interval, sleep, timeout,
+    Instant, Period, Sleep, deadline_after, deadline_from_now, interval, sleep,
 };
 use tracing::debug;
 use tracing::warn;
@@ -89,9 +89,13 @@ use super::decode::{
     PeerRole, SearchResponse, SegmentAssembler, decode_search_response, try_parse_frame_role,
 };
 use super::server_conn::{
-    accept_connection_validated, answer_connection_validation, heartbeat_timeout,
-    read_handshake_init, wait_for_validated,
+    Progress, Stalled, accept_connection_validated, answer_connection_validation,
+    heartbeat_timeout, read_handshake_init, wait_for_validated, within_progress,
 };
+use crate::frame_rx::FrameRx;
+use crate::liveness_clock::LivenessClock;
+
+mod shared_beacons;
 
 /// Search retry intervals in seconds.
 ///
@@ -185,7 +189,8 @@ pub enum SearchCommand {
         responder: oneshot::Sender<Vec<SearchHit>>,
         reason: SearchReason,
     },
-    /// Cancel an outstanding search (channel was dropped or closed).
+    /// Drop the searches for `pv_name` whose requester dropped its `find()`
+    /// (channel dropped or closed); one still awaited is kept.
     Cancel { pv_name: String },
     /// Notify the engine that we observed a beacon — used by external code
     /// (e.g. when running an embedded server in the same process) to feed
@@ -203,9 +208,9 @@ pub enum SearchCommand {
     /// from a new server, but driven externally (e.g. an app that
     /// learned via OOB channel that an IOC restarted).
     HurryUp,
-    /// Drop any cached state for a single PV name: cancel its
-    /// outstanding search if one exists. The next `find()` call
-    /// starts a fresh search round. Mirrors pvxs `Context::cacheClear`.
+    /// Drop the searches for a PV name, or every name when it is empty,
+    /// that no requester awaits any more. pvxs `Context::cacheClear` keeps
+    /// every channel still in use searching likewise.
     CacheClear { pv_name: String },
     /// Replace the GUID blocklist. Search responses (including discovery
     /// pongs) whose server GUID matches an entry are silently dropped;
@@ -332,6 +337,11 @@ pub struct ClientSearchConfig {
     /// `EPICS_PVA_INTF_ADDR_LIST` (pvxs `interfaces`): the interfaces the
     /// auto address list expands over and the address-list groups join on.
     pub interfaces: Vec<crate::config::Endpoint>,
+    /// Receive beacons through the process's shared collectors instead of
+    /// sockets of this engine's own, pvxs `Config::overrideShareUDP`
+    /// (client.h:1085). Only beacon receive is shared. On by default, as
+    /// pvxs's `Config::UDP` (client.h:1044).
+    pub share_udp: bool,
 }
 
 impl ClientSearchConfig {
@@ -350,6 +360,7 @@ impl ClientSearchConfig {
             broadcast_port: cfg.udp_port,
             server_port: cfg.tcp_port,
             interfaces: cfg.interfaces.clone(),
+            share_udp: true,
         }
     }
 }
@@ -380,11 +391,8 @@ struct UdpTransport {
     /// [`SearchUdpSocketV6`], which binds on the embedded targets through the
     /// same receive pump the v4 socket uses.
     search_socket_v6: Option<SearchUdpSocketV6>,
-    /// Beacon listener on [`Self::broadcast_port`]. `None` when the bind
-    /// failed — beacon-driven fast reconnect is best-effort.
-    beacon_socket: Option<BeaconListener>,
-    /// PR #205 IPv6 Stage 6: optional v6 multicast beacon listener.
-    beacon_socket_v6: Option<SearchUdpSocketV6>,
+    /// Where beacons on [`Self::broadcast_port`] arrive from.
+    beacons: BeaconRx,
     /// Explicit `addr_list` UDP SEARCH targets (already merged with any
     /// programmatic extras) — every datagram is sent to each of these, a
     /// multicast one with its own `,ttl`/`@iface`.
@@ -410,6 +418,42 @@ struct UdpTransport {
     /// [`Self::response_port`] when v6 is disabled, so the two frames are
     /// then byte-identical.
     response_port_v6: u16,
+}
+
+/// Beacon receive: this engine's own sockets, or the process's shared
+/// collectors under `share_udp`.
+enum BeaconRx {
+    Own {
+        /// `None` when the bind failed — beacon-driven fast reconnect is
+        /// best-effort.
+        v4: Option<BeaconListener>,
+        /// PR #205 IPv6 Stage 6: optional v6 multicast beacon listener.
+        v6: Option<SearchUdpSocketV6>,
+    },
+    Shared {
+        /// One receiver, read only by the engine loop; the lock is never
+        /// contended.
+        rx: tokio::sync::Mutex<mpsc::Receiver<shared_beacons::BeaconDatagram>>,
+        _subscriptions: Vec<shared_beacons::Subscription>,
+    },
+}
+
+impl BeaconRx {
+    async fn bind(config: &ClientSearchConfig, joins: &McastJoins) -> Self {
+        if config.share_udp {
+            let (rx, subscriptions) = shared_beacons::subscribe(config.broadcast_port, joins).await;
+            return Self::Shared {
+                rx: tokio::sync::Mutex::new(rx),
+                _subscriptions: subscriptions,
+            };
+        }
+        Self::Own {
+            v4: bind_beacon_udp(config.broadcast_port, &joins.v4),
+            // pvxs `client.cpp:640-651` pairs the wildcard beacon listener
+            // with one on `[::]`. None when the host has no v6.
+            v6: bind_beacon_udp_v6(config.broadcast_port, &joins.v6),
+        }
+    }
 }
 
 /// How the engine reaches servers with SEARCH.
@@ -443,7 +487,7 @@ impl SearchTransport {
     /// `addr_list` is merged into them here (pva2pva client-config
     /// semantics: address-list entries are UDP SEARCH destinations on
     /// `broadcast_port`, never TCP name servers).
-    fn bind_udp(config: &ClientSearchConfig, extra: Vec<SocketAddr>) -> PvaResult<Self> {
+    async fn bind_udp(config: &ClientSearchConfig, extra: Vec<SocketAddr>) -> PvaResult<Self> {
         // `EPICS_PVA_INTF_ADDR_LIST` (v4 entries) constrains the
         // auto-broadcast address expansion (in `search_targets`) to the
         // listed interfaces. It does NOT reduce the active-search
@@ -472,10 +516,7 @@ impl SearchTransport {
         // groups join only under `autoAddrList`, on every external interface.
         let joins =
             McastJoins::resolve(&config.interfaces, &config.addr_list, config.auto_addr_list);
-        let beacon_socket = bind_beacon_udp(config.broadcast_port, &joins.v4); // Optional.
-        // pvxs `client.cpp:640-651` pairs the wildcard beacon listener with
-        // one on `[::]`. None when the host has no v6.
-        let beacon_socket_v6 = bind_beacon_udp_v6(config.broadcast_port, &joins.v6);
+        let beacons = BeaconRx::bind(config, &joins).await;
 
         // The programmatic extras, then the per-client address list. The
         // list was parsed once (DNS-resolved, `$(VAR)`-expanded) at
@@ -515,8 +556,7 @@ impl SearchTransport {
         Ok(Self::Udp(Box::new(UdpTransport {
             search_socket,
             search_socket_v6,
-            beacon_socket,
-            beacon_socket_v6,
+            beacons,
             extra_targets,
             client_interfaces,
             broadcast_port: config.broadcast_port,
@@ -557,13 +597,25 @@ impl SearchTransport {
                         SocketAddr::V6(std::net::SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, p, 0, 0))
                     }));
                 }
-                if let Some(s) = &u.beacon_socket {
-                    addrs.extend(s.socket.local_addrs());
-                }
-                if let Some(s) = &u.beacon_socket_v6 {
-                    addrs.extend(local_port_v6(s).map(|p| {
-                        SocketAddr::V6(std::net::SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, p, 0, 0))
-                    }));
+                match &u.beacons {
+                    BeaconRx::Own { v4, v6 } => {
+                        if let Some(s) = v4 {
+                            addrs.extend(s.socket.local_addrs());
+                        }
+                        if let Some(s) = v6 {
+                            addrs.extend(local_port_v6(s).map(|p| {
+                                SocketAddr::V6(std::net::SocketAddrV6::new(
+                                    Ipv6Addr::UNSPECIFIED,
+                                    p,
+                                    0,
+                                    0,
+                                ))
+                            }));
+                        }
+                    }
+                    BeaconRx::Shared { _subscriptions, .. } => {
+                        addrs.extend(_subscriptions.iter().flat_map(|s| s.local_addrs()));
+                    }
                 }
                 addrs
             }
@@ -603,9 +655,21 @@ impl SearchTransport {
         buf: &mut [u8],
     ) -> std::io::Result<(usize, SocketAddr, Option<(Ipv4Addr, u32)>)> {
         match self {
-            Self::Udp(u) => match &u.beacon_socket {
-                Some(s) => s.socket.recv(buf).await.map(|d| (d.n, d.src, d.pktinfo)),
-                None => std::future::pending().await,
+            Self::Udp(u) => match &u.beacons {
+                BeaconRx::Own { v4: Some(s), .. } => {
+                    s.socket.recv(buf).await.map(|d| (d.n, d.src, d.pktinfo))
+                }
+                BeaconRx::Own { v4: None, .. } => std::future::pending().await,
+                // Both families, already forwarded by the collector.
+                BeaconRx::Shared { rx, .. } => match rx.lock().await.recv().await {
+                    Some(d) => {
+                        let n = d.bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&d.bytes[..n]);
+                        Ok((n, d.from, None))
+                    }
+                    // No collector could bind.
+                    None => std::future::pending().await,
+                },
             },
             Self::NameServersOnly => {
                 let _ = buf;
@@ -624,7 +688,9 @@ impl SearchTransport {
     ) {
         #[cfg(not(epics_embedded_target))]
         if let Self::Udp(u) = self
-            && let Some(listener) = &u.beacon_socket
+            && let BeaconRx::Own {
+                v4: Some(listener), ..
+            } = &u.beacons
         {
             listener.forward_unicast_search(datagram, from, pktinfo);
         }
@@ -635,7 +701,10 @@ impl SearchTransport {
     /// `select!` arm: the next v6 multicast BEACON datagram.
     async fn recv_beacon_v6(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
         match self {
-            Self::Udp(u) => recv_from_v6(u.beacon_socket_v6.as_ref(), buf).await,
+            Self::Udp(u) => match &u.beacons {
+                BeaconRx::Own { v6, .. } => recv_from_v6(v6.as_ref(), buf).await,
+                BeaconRx::Shared { .. } => std::future::pending().await,
+            },
             Self::NameServersOnly => {
                 let _ = buf;
                 std::future::pending().await
@@ -700,8 +769,37 @@ impl SearchTransport {
 #[derive(Clone)]
 pub struct SearchEngine {
     cmd_tx: mpsc::Sender<SearchCommand>,
+    /// Unbounded, so a channel can enter the ring from a lock it holds.
+    watch_tx: mpsc::UnboundedSender<Watch>,
     pub beacons: Arc<BeaconTracker>,
+    closed: tokio_util::sync::CancellationToken,
 }
+
+/// Takes a channel's search answer on the reply, as pvxs `procSearchReply`
+/// moves the channel on (`client.cpp:921-936`). Called on the engine's task,
+/// so it must not wait.
+pub(crate) trait SearchWaiter: Send + Sync {
+    fn found(&self, hit: SearchHit);
+}
+
+/// A search whose answer goes to its waiter, which it lasts as long as.
+pub(crate) struct Watch {
+    pv_name: String,
+    waiter: std::sync::Weak<dyn SearchWaiter>,
+    entry: Entry,
+}
+
+/// Where a search enters the ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Entry {
+    Reason(SearchReason),
+    /// [`HOLDOFF_BUCKETS`] on, after a connect failure.
+    Holdoff,
+}
+
+/// pvxs `Channel::disconnect` puts a channel whose connect failed this many
+/// buckets on, to slow its reconnect loop (`client.cpp:156-165`, `:213`).
+const HOLDOFF_BUCKETS: usize = 10;
 
 impl SearchEngine {
     /// Spawn the engine. Returns a handle that channels use to issue
@@ -717,7 +815,7 @@ impl SearchEngine {
     ) -> PvaResult<Self> {
         Self::spawn_inner(
             reactor,
-            Self::env_transport(extra_targets)?,
+            Self::env_transport(extra_targets).await?,
             name_servers,
             Default::default(),
             Default::default(),
@@ -730,8 +828,8 @@ impl SearchEngine {
     /// SEARCH socket plus the optional beacon listener, on every backend. The
     /// single place that choice is made, so the three UDP-config spawn entry
     /// points cannot drift apart.
-    fn env_transport(extra_targets: Vec<SocketAddr>) -> PvaResult<SearchTransport> {
-        SearchTransport::bind_udp(&ClientSearchConfig::from_env(), extra_targets)
+    async fn env_transport(extra_targets: Vec<SocketAddr>) -> PvaResult<SearchTransport> {
+        SearchTransport::bind_udp(&ClientSearchConfig::from_env(), extra_targets).await
     }
 
     /// Spawn with an explicit per-client UDP SEARCH config (address list /
@@ -751,7 +849,7 @@ impl SearchEngine {
     ) -> PvaResult<Self> {
         Self::spawn_inner(
             reactor,
-            Self::config_transport(config, extra_targets)?,
+            Self::config_transport(config, extra_targets).await?,
             name_servers,
             ns_user,
             ns_host,
@@ -763,11 +861,11 @@ impl SearchEngine {
     /// Build the SEARCH transport from an explicit per-client
     /// [`ClientSearchConfig`] rather than the process environment. Its UDP
     /// knobs (address list, ports, auto-addr) apply on every backend.
-    fn config_transport(
+    async fn config_transport(
         config: ClientSearchConfig,
         extra_targets: Vec<SocketAddr>,
     ) -> PvaResult<SearchTransport> {
-        SearchTransport::bind_udp(&config, extra_targets)
+        SearchTransport::bind_udp(&config, extra_targets).await
     }
 
     /// Spawn with the client's CA credentials for TCP name-server connections,
@@ -786,7 +884,7 @@ impl SearchEngine {
     ) -> PvaResult<Self> {
         Self::spawn_inner(
             reactor,
-            Self::env_transport(extra_targets)?,
+            Self::env_transport(extra_targets).await?,
             name_servers,
             ns_user,
             ns_host,
@@ -836,6 +934,8 @@ impl SearchEngine {
     ) -> PvaResult<Self> {
         let beacons = BeaconTracker::new();
         let (cmd_tx, cmd_rx) = mpsc::channel::<SearchCommand>(256);
+        let (watch_tx, watch_rx) = mpsc::unbounded_channel::<Watch>();
+        let closed = tokio_util::sync::CancellationToken::new();
 
         // pvxs 8db40be (2025-10): warn loudly when a Context is built with
         // no way to reach anything, because the user otherwise sees nothing
@@ -863,15 +963,29 @@ impl SearchEngine {
         reactor.spawn(run_engine(
             reactor.clone(),
             cmd_rx,
+            watch_rx,
             transport,
             beacons_clone,
             name_servers,
             ns_user,
             ns_host,
             ns_tcp_timeout,
+            closed.clone(),
         ));
 
-        Ok(Self { cmd_tx, beacons })
+        Ok(Self {
+            cmd_tx,
+            watch_tx,
+            beacons,
+            closed,
+        })
+    }
+
+    /// Stops the engine: no search goes out from now on, as pvxs
+    /// `ContextImpl::close` cancels its search timer (`client.cpp:693-725`).
+    /// Searches in flight end unanswered.
+    pub fn close(&self) {
+        self.closed.cancel();
     }
 
     /// Issue a search for `pv_name`. Future resolves to the resolving
@@ -891,6 +1005,24 @@ impl SearchEngine {
             .map_err(|_| PvaError::Protocol("search engine closed".into()))?;
         rx.await
             .map_err(|_| PvaError::Protocol("search request cancelled".into()))
+    }
+
+    /// Puts `pv_name` in the search ring at `entry`, its answer going to
+    /// `waiter`. The search and its backoff last as long as the waiter,
+    /// whether or not anyone waits on it. False once the engine is gone.
+    pub(crate) fn watch(
+        &self,
+        pv_name: &str,
+        waiter: std::sync::Weak<dyn SearchWaiter>,
+        entry: Entry,
+    ) -> bool {
+        self.watch_tx
+            .send(Watch {
+                pv_name: pv_name.to_string(),
+                waiter,
+                entry,
+            })
+            .is_ok()
     }
 
     /// Collect every SEARCH_RESPONSE for `pv_name` within
@@ -944,9 +1076,9 @@ impl SearchEngine {
         let _ = self.cmd_tx.send(SearchCommand::HurryUp).await;
     }
 
-    /// Drop any cached state for `pv_name` — cancels its outstanding
-    /// search and removes the name → search-id mapping. The next
-    /// `find()` re-runs from scratch. Mirrors pvxs `cacheClear`.
+    /// Drop the searches for `pv_name` (every name when empty) that no
+    /// requester awaits any more; one still awaited is kept, as pvxs
+    /// `cacheClear` keeps a channel in use searching.
     pub async fn cache_clear(&self, pv_name: &str) {
         let _ = self
             .cmd_tx
@@ -1015,7 +1147,11 @@ impl SearchEngine {
 /// receives on the same pump thread the v4 SEARCH socket already uses — so
 /// the embedded targets reach this path like any other.
 fn bind_search_udp_v6() -> Option<SearchUdpSocketV6> {
-    match SearchUdpSocketV6::bind_search("PVAC-UDP6", PVA_SEARCH_UDP_PRIORITY) {
+    #[cfg(all(exec_backend, unix))]
+    let bound = super::server_conn::client_poller().and_then(SearchUdpSocketV6::bind_search_on);
+    #[cfg(not(all(exec_backend, unix)))]
+    let bound = SearchUdpSocketV6::bind_search("PVAC-UDP6", PVA_SEARCH_UDP_PRIORITY);
+    match bound {
         Ok(s) => Some(s),
         Err(e) => {
             debug!("IPv6 SEARCH socket: {e}; v6 disabled");
@@ -1029,7 +1165,12 @@ fn bind_search_udp_v6() -> Option<SearchUdpSocketV6> {
 /// Best-effort, as the v4 beacon listener is: a failed bind leaves
 /// fast-reconnect to the v4 socket.
 fn bind_beacon_udp_v6(port: u16, joins: &[(Ipv6Addr, u32)]) -> Option<SearchUdpSocketV6> {
-    match SearchUdpSocketV6::bind_beacon(port, "PVAC-BEACON6", PVA_SEARCH_UDP_PRIORITY) {
+    #[cfg(all(exec_backend, unix))]
+    let bound = super::server_conn::client_poller()
+        .and_then(|p| SearchUdpSocketV6::bind_beacon_on(port, p));
+    #[cfg(not(all(exec_backend, unix)))]
+    let bound = SearchUdpSocketV6::bind_beacon(port, "PVAC-BEACON6", PVA_BEACON_UDP_PRIORITY);
+    match bound {
         Ok(s) => {
             for &(group, index) in joins {
                 match s.join_multicast_v6(group, index) {
@@ -1054,16 +1195,22 @@ fn local_port_v6(sock: &SearchUdpSocketV6) -> Option<u16> {
 
 // ── UDP socket helpers ──────────────────────────────────────────────────
 
-/// The band the `exec_backend` SEARCH-receive pump runs at.
+/// The band a SEARCH-receive pump runs at, where the build still has one
+/// (`exec_backend` off unix; the host arm ignores it).
 ///
-/// pvxs receives SEARCH replies, beacons and client TCP traffic on one
-/// libevent loop thread (`client.cpp`), so upstream derives no separate UDP
-/// band for the client at all. Taking the TCP pumps' own band is therefore the
-/// parity answer rather than a number invented here: splitting how the work is
-/// scheduled *internally* must not change how it is scheduled relative to
-/// everything else. The host arm receives on the reactor and ignores it.
+/// pvxs receives SEARCH replies on the context's worker, with its TCP traffic
+/// (`client.cpp:552-555`), so the pump takes that worker's band.
+#[cfg(not(all(exec_backend, unix)))]
 const PVA_SEARCH_UDP_PRIORITY: epics_base_rs::runtime::task::ThreadPriority =
     super::server_conn::PVA_CLIENT_PRIORITY;
+
+/// The band beacons are received at, on the shared collectors' thread and on
+/// a pump where the build still has one: pvxs receives them on its UDP
+/// manager's worker, `PVXUDP` at `CAServerLow-4` (`udp_collector.cpp:93`).
+const PVA_BEACON_UDP_PRIORITY: epics_base_rs::runtime::task::ThreadPriority =
+    epics_base_rs::runtime::task::ThreadPriority::Custom(
+        epics_base_rs::runtime::task::ThreadPriority::CaServerLow.value() - 4,
+    );
 
 fn bind_ephemeral_udp() -> PvaResult<SearchUdpSocket> {
     // SEARCH packets embed a `response_port` that IOCs reply unicast
@@ -1082,7 +1229,24 @@ fn bind_ephemeral_udp() -> PvaResult<SearchUdpSocket> {
     // `INTF_ADDR_LIST=127.0.0.1`; the interface constraint now lives only
     // in `search_targets` (auto-broadcast generation) and `broadcast`'s
     // limited-broadcast / multicast fanout egress.
-    SearchUdpSocket::bind_ephemeral(true, "PVAC-UDP", PVA_SEARCH_UDP_PRIORITY).map_err(PvaError::Io)
+    #[cfg(all(exec_backend, unix))]
+    let bound = super::server_conn::client_poller()
+        .and_then(|p| SearchUdpSocket::bind_ephemeral_on(true, p));
+    #[cfg(not(all(exec_backend, unix)))]
+    let bound = SearchUdpSocket::bind_ephemeral(true, "PVAC-UDP", PVA_SEARCH_UDP_PRIORITY);
+    bound.map_err(PvaError::Io)
+}
+
+/// Whether `res` says its UDP socket has stopped receiving for good, in
+/// which case the engine ends: re-polling would fail at once, forever.
+fn receive_stopped<T>(res: &std::io::Result<T>) -> bool {
+    match res {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+            warn!("PVA search engine stopping: UDP receive stopped: {e}");
+            true
+        }
+        _ => false,
+    }
 }
 
 /// `select!`-friendly recv helper: yields the next datagram from the
@@ -1197,7 +1361,11 @@ fn bind_lo_forward() -> Option<LoForward> {
 }
 
 fn bind_beacon_udp(port: u16, joins: &[(Ipv4Addr, Ipv4Addr)]) -> Option<BeaconListener> {
-    let sock = match BeaconUdpSocket::bind(port, "PVAC-beacon", PVA_SEARCH_UDP_PRIORITY) {
+    #[cfg(all(exec_backend, unix))]
+    let bound = super::server_conn::client_poller().and_then(|p| BeaconUdpSocket::bind_on(port, p));
+    #[cfg(not(all(exec_backend, unix)))]
+    let bound = BeaconUdpSocket::bind(port, "PVAC-beacon", PVA_BEACON_UDP_PRIORITY);
+    let sock = match bound {
         Ok(s) => s,
         Err(e) => {
             debug!("beacon socket bind to {port} failed: {e}; fast-reconnect disabled");
@@ -1220,7 +1388,7 @@ fn bind_beacon_udp(port: u16, joins: &[(Ipv4Addr, Ipv4Addr)]) -> Option<BeaconLi
 // ── Engine main loop ────────────────────────────────────────────────────
 
 enum Responder {
-    Single(oneshot::Sender<SearchHit>),
+    Single(Once),
     Multi {
         responder: oneshot::Sender<Vec<SearchHit>>,
         accumulated: Vec<SearchHit>,
@@ -1228,6 +1396,92 @@ enum Responder {
         /// which opens it.
         deadline: Option<Instant>,
     },
+}
+
+impl Responder {
+    fn is_closed(&self) -> bool {
+        match self {
+            Responder::Single(tx) => tx.is_closed(),
+            Responder::Multi { responder, .. } => responder.is_closed(),
+        }
+    }
+}
+
+/// Where a search's first hit goes: a `find()` caller or a [`Watch`]er.
+enum Once {
+    Find(oneshot::Sender<SearchHit>),
+    Waiter(std::sync::Weak<dyn SearchWaiter>),
+}
+
+impl Once {
+    fn is_closed(&self) -> bool {
+        match self {
+            Once::Find(tx) => tx.is_closed(),
+            Once::Waiter(w) => w.strong_count() == 0,
+        }
+    }
+
+    fn send(self, hit: SearchHit) {
+        match self {
+            Once::Find(tx) => {
+                let _ = tx.send(hit);
+            }
+            Once::Waiter(w) => {
+                if let Some(w) = w.upgrade() {
+                    w.found(hit);
+                }
+            }
+        }
+    }
+}
+
+impl From<oneshot::Sender<SearchHit>> for Once {
+    fn from(tx: oneshot::Sender<SearchHit>) -> Self {
+        Once::Find(tx)
+    }
+}
+
+/// Puts search `sid` at `entry`, returning its ring bucket, or `None` while
+/// it waits in the initial-search window.
+fn enter_ring(
+    sid: u32,
+    entry: Entry,
+    current_bucket: usize,
+    search_buckets: &mut [Vec<u32>],
+    initial_pending: &mut Vec<u32>,
+    initial_deadline: &mut Option<Instant>,
+) -> Option<usize> {
+    let b = match entry {
+        Entry::Reason(SearchReason::Initial) => {
+            // Defer the first broadcast into the coalescing window instead of
+            // sending one datagram now — a burst of channel creation is
+            // packed into one batched SEARCH on flush (pvxs initialSearcher).
+            initial_pending.push(sid);
+            initial_deadline.get_or_insert_with(|| deadline_from_now(INITIAL_SEARCH_DELAY));
+            return None;
+        }
+        Entry::Reason(reason) => placement_bucket(current_bucket, reason),
+        Entry::Holdoff => (current_bucket + HOLDOFF_BUCKETS) % N_SEARCH_BUCKETS,
+    };
+    search_buckets[b].push(sid);
+    Some(b)
+}
+
+/// Ends the pending searches for `pv_name` (every name when `None`) whose
+/// requester dropped its `find()`. A search still awaited ends only when it
+/// is answered or dropped, so no command can cancel another caller's.
+fn drop_abandoned(
+    pending: &mut HashMap<u32, Pending>,
+    search_buckets: &mut [Vec<u32>],
+    pv_name: Option<&str>,
+) {
+    pending.retain(|sid, p| {
+        let keep = pv_name.is_some_and(|n| n != p.pv_name) || !p.responder.is_closed();
+        if !keep && let Some(b) = p.bucket {
+            search_buckets[b].retain(|x| x != sid);
+        }
+        keep
+    });
 }
 
 struct Pending {
@@ -1395,6 +1649,7 @@ fn dedup_name_servers(name_servers: Vec<SocketAddr>) -> Vec<SocketAddr> {
 async fn run_engine(
     reactor: epics_base_rs::runtime::task::Reactor,
     mut cmd_rx: mpsc::Receiver<SearchCommand>,
+    mut watch_rx: mpsc::UnboundedReceiver<Watch>,
     // Either a bound UDP socket bundle plus its destination policy, or
     // `NameServersOnly` — in which case every UDP arm below parks forever
     // and SEARCH leaves only over the TCP name-server connections.
@@ -1404,6 +1659,7 @@ async fn run_engine(
     ns_user: epics_base_rs::types::PvString,
     ns_host: epics_base_rs::types::PvString,
     ns_tcp_timeout: Duration,
+    closed: tokio_util::sync::CancellationToken,
 ) {
     // pvxs has no separate search counter: it reuses each channel's CID as
     // its searchID (`clientimpl.h:181`). The port keeps searchInstanceID a
@@ -1418,7 +1674,6 @@ async fn run_engine(
     // do (`UdpTransport::response_port`, `::response_port_v6`).
 
     let mut pending: HashMap<u32, Pending> = HashMap::new(); // by search_id
-    let mut by_name: HashMap<String, u32> = HashMap::new(); // pv_name → search_id
     let mut subscribers: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
     // Search bucket ring (pvxs client.cpp searchBuckets[30]). Each
     // bucket holds the search_ids whose retry slot is "this bucket"
@@ -1553,71 +1808,43 @@ async fn run_engine(
         hold_until(&mut tick_sleep, Some(next_tick));
 
         tokio::select! {
+            () = closed.cancelled() => break,
             cmd = cmd_rx.recv() => match cmd {
                 Some(SearchCommand::Find { pv_name, responder, reason }) => {
-                    // drop any prior pending search for the
-                    // same name so a tight retry loop doesn't grow
-                    // pending / search_buckets without bound. The
-                    // old responder gets dropped (oneshot Sender drops
-                    // → caller's find() future returns Cancelled).
-                    if let Some(old_sid) = by_name.remove(&pv_name) {
-                        if let Some(old) = pending.remove(&old_sid) {
-                            if let Some(b) = old.bucket {
-                                search_buckets[b].retain(|x| *x != old_sid);
-                            }
-                        }
-                    }
+                    // A search of its own per request, even for a name
+                    // already pending: a request must not cancel another
+                    // caller's, which may be another client's on the shared
+                    // engine. A dropped request is reaped on the next tick.
                     let sid = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
-                    let bucket = if reason == SearchReason::Initial {
-                        // Defer the first broadcast into the coalescing
-                        // window instead of sending one datagram now — a
-                        // burst of channel creation is packed into one
-                        // batched SEARCH on flush (pvxs initialSearcher).
-                        initial_pending.push(sid);
-                        if initial_deadline.is_none() {
-                            initial_deadline = Some(deadline_from_now(INITIAL_SEARCH_DELAY));
-                        }
-                        None
-                    } else {
-                        let b = placement_bucket(current_bucket, reason);
-                        search_buckets[b].push(sid);
-                        Some(b)
-                    };
+                    let bucket = enter_ring(
+                        sid,
+                        Entry::Reason(reason),
+                        current_bucket,
+                        &mut search_buckets,
+                        &mut initial_pending,
+                        &mut initial_deadline,
+                    );
                     let p = Pending {
-                        pv_name: pv_name.clone(),
-                        responder: Responder::Single(responder),
+                        pv_name,
+                        responder: Responder::Single(responder.into()),
                         n_search: 0,
                         bucket,
                     };
-                    by_name.insert(pv_name, sid);
                     pending.insert(sid, p);
                 }
                 Some(SearchCommand::FindAll { pv_name, responder, reason }) => {
-                    // same dedup as Find — drop any prior
-                    // pending search for the same name.
-                    if let Some(old_sid) = by_name.remove(&pv_name) {
-                        if let Some(old) = pending.remove(&old_sid) {
-                            if let Some(b) = old.bucket {
-                                search_buckets[b].retain(|x| *x != old_sid);
-                            }
-                        }
-                    }
+                    // A search of its own, as for Find.
                     let sid = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
-                    let bucket = if reason == SearchReason::Initial {
-                        // Coalesce with any other initial searches in the
-                        // window (see the Find branch above).
-                        initial_pending.push(sid);
-                        if initial_deadline.is_none() {
-                            initial_deadline = Some(deadline_from_now(INITIAL_SEARCH_DELAY));
-                        }
-                        None
-                    } else {
-                        let b = placement_bucket(current_bucket, reason);
-                        search_buckets[b].push(sid);
-                        Some(b)
-                    };
+                    let bucket = enter_ring(
+                        sid,
+                        Entry::Reason(reason),
+                        current_bucket,
+                        &mut search_buckets,
+                        &mut initial_pending,
+                        &mut initial_deadline,
+                    );
                     let p = Pending {
-                        pv_name: pv_name.clone(),
+                        pv_name,
                         responder: Responder::Multi {
                             responder,
                             accumulated: Vec::new(),
@@ -1626,17 +1853,10 @@ async fn run_engine(
                         n_search: 0,
                         bucket,
                     };
-                    by_name.insert(pv_name, sid);
                     pending.insert(sid, p);
                 }
                 Some(SearchCommand::Cancel { pv_name }) => {
-                    if let Some(sid) = by_name.remove(&pv_name) {
-                        if let Some(p) = pending.remove(&sid) {
-                            if let Some(b) = p.bucket {
-                                search_buckets[b].retain(|x| *x != sid);
-                            }
-                        }
-                    }
+                    drop_abandoned(&mut pending, &mut search_buckets, Some(&pv_name));
                 }
                 Some(SearchCommand::BeaconObserved { server, guid }) => {
                     // pvxs `ignoreServerGUIDs` is a SEARCH_RESPONSE-only
@@ -1693,24 +1913,10 @@ async fn run_engine(
                     maybe_poke(&mut next_tick, &mut fast_ticks_remaining, &mut last_poke);
                 }
                 Some(SearchCommand::CacheClear { pv_name }) => {
-                    // Same drop-the-name path as Cancel, but the name
-                    // is the public identifier. An empty name is a
-                    // wildcard over every pending search, matching pvxs
-                    // cacheClean's `name.empty()` skip-the-filter rule
-                    // (src/client.cpp:1341-1348).
-                    if pv_name.is_empty() {
-                        by_name.clear();
-                        pending.clear();
-                        for bucket in &mut search_buckets {
-                            bucket.clear();
-                        }
-                    } else if let Some(sid) = by_name.remove(&pv_name) {
-                        if let Some(p) = pending.remove(&sid) {
-                            if let Some(b) = p.bucket {
-                                search_buckets[b].retain(|x| *x != sid);
-                            }
-                        }
-                    }
+                    // An empty name is a wildcard, pvxs cacheClean's
+                    // `name.empty()` rule (src/client.cpp:1341-1348).
+                    let name = (!pv_name.is_empty()).then_some(pv_name.as_str());
+                    drop_abandoned(&mut pending, &mut search_buckets, name);
                 }
                 Some(SearchCommand::IgnoreServerGuids { guids }) => {
                     // Replace (not merge) so callers can also CLEAR
@@ -1736,7 +1942,30 @@ async fn run_engine(
                 None => break,
             },
 
+            Some(Watch { pv_name, waiter, entry }) = watch_rx.recv() => {
+                // A search of its own, as for Find.
+                let sid = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
+                let bucket = enter_ring(
+                    sid,
+                    entry,
+                    current_bucket,
+                    &mut search_buckets,
+                    &mut initial_pending,
+                    &mut initial_deadline,
+                );
+                let p = Pending {
+                    pv_name,
+                    responder: Responder::Single(Once::Waiter(waiter)),
+                    n_search: 0,
+                    bucket,
+                };
+                pending.insert(sid, p);
+            }
+
             res = transport.recv_search(&mut search_buf) => {
+                if receive_stopped(&res) {
+                    return;
+                }
                 if let Ok((n, peer)) = res {
                     // Multi-message drain: pvxs packs many
                     // SEARCH messages per UDP datagram. Without the
@@ -1747,7 +1976,7 @@ async fn run_engine(
                     while pos < n {
                         let consumed = handle_search_response(
                             &search_buf[pos..n],
-                            &mut pending, &mut by_name, &beacons, &ignore_guids.read(),
+                            &mut pending, &beacons, &ignore_guids.read(),
                             &mut subscribers, &mut poke, peer,
                         );
                         if consumed == 0 {
@@ -1764,6 +1993,9 @@ async fn run_engine(
             }
 
             res = transport.recv_search_v6(&mut search_buf_v6) => {
+                if receive_stopped(&res) {
+                    return;
+                }
                 // PR #205 IPv6 Stage 4: v6 SEARCH_RESPONSE arrives
                 // unicast back to this v6 socket. Decode reuses the
                 // same family-agnostic handler.
@@ -1773,7 +2005,7 @@ async fn run_engine(
                     while pos < n {
                         let consumed = handle_search_response(
                             &search_buf_v6[pos..n],
-                            &mut pending, &mut by_name, &beacons, &ignore_guids.read(),
+                            &mut pending, &beacons, &ignore_guids.read(),
                             &mut subscribers, &mut poke, peer,
                         );
                         if consumed == 0 {
@@ -1790,6 +2022,9 @@ async fn run_engine(
             }
 
             res = transport.recv_beacon(&mut beacon_buf) => {
+                if receive_stopped(&res) {
+                    return;
+                }
                 if let Ok((n, from, pktinfo)) = res {
                     transport.forward_unicast_search(&beacon_buf[..n], from, pktinfo);
                     let mut poke = false;
@@ -1816,6 +2051,9 @@ async fn run_engine(
             }
 
             res = transport.recv_beacon_v6(&mut beacon_buf_v6) => {
+                if receive_stopped(&res) {
+                    return;
+                }
                 // PR #205 IPv6 Stage 6: v6 multicast beacon recv arm.
                 // Same decode path as the v4 beacon socket — beacon
                 // payloads are family-agnostic (server GUID + TCP port
@@ -1861,7 +2099,7 @@ async fn run_engine(
                 if let Some(NsReply { resp, version, from }) = ns_rsp {
                     let mut poke = false;
                     apply_search_response(
-                        resp, version, &mut pending, &mut by_name, &beacons,
+                        resp, version, &mut pending, &beacons,
                         &mut subscribers, &mut poke, from, true,
                     );
                 }
@@ -1877,11 +2115,7 @@ async fn run_engine(
                 // server case resolves at `MULTI_SERVER_WINDOW`
                 // (200 ms), regardless of where the tick happens
                 // to fall.
-                flush_expired_pending(
-                    &mut pending,
-                    &mut by_name,
-                    &mut search_buckets,
-                );
+                flush_expired_pending(&mut pending, &mut search_buckets);
             }
 
             _ = held(&mut initial_sleep) => {
@@ -1917,11 +2151,7 @@ async fn run_engine(
                 //    find() future via outer timeout / abort) are
                 //    cleaned up in the same pass to keep pending
                 //    bounded.
-                flush_expired_pending(
-                    &mut pending,
-                    &mut by_name,
-                    &mut search_buckets,
-                );
+                flush_expired_pending(&mut pending, &mut search_buckets);
 
                 // 2. Process exactly one search bucket per tick. Each
                 //    pending in this bucket gets one UDP retransmit
@@ -1980,9 +2210,7 @@ async fn run_engine(
                         None => true,
                     };
                     if responder_dead {
-                        if let Some(p) = pending.remove(&sid) {
-                            by_name.remove(&p.pv_name);
-                        }
+                        pending.remove(&sid);
                         continue;
                     }
 
@@ -2296,11 +2524,7 @@ fn flush_initial_searches(
 /// Single entries whose responder has been closed by the caller.
 /// Idempotent — safe to call from both the precise deadline-arm path
 /// and the fallback 1 Hz tick.
-fn flush_expired_pending(
-    pending: &mut HashMap<u32, Pending>,
-    by_name: &mut HashMap<String, u32>,
-    search_buckets: &mut [Vec<u32>],
-) {
+fn flush_expired_pending(pending: &mut HashMap<u32, Pending>, search_buckets: &mut [Vec<u32>]) {
     let now = Instant::now();
     let mut to_flush_multi = Vec::new();
     let mut to_drop_single = Vec::new();
@@ -2329,7 +2553,6 @@ fn flush_expired_pending(
     }
     for sid in to_flush_multi {
         if let Some(p) = pending.remove(&sid) {
-            by_name.remove(&p.pv_name);
             if let Some(b) = p.bucket {
                 search_buckets[b].retain(|x| *x != sid);
             }
@@ -2345,7 +2568,6 @@ fn flush_expired_pending(
     }
     for sid in to_drop_single {
         if let Some(p) = pending.remove(&sid) {
-            by_name.remove(&p.pv_name);
             if let Some(b) = p.bucket {
                 search_buckets[b].retain(|x| *x != sid);
             }
@@ -2444,7 +2666,6 @@ fn emit_beacon_action(
 fn handle_search_response(
     bytes: &[u8],
     pending: &mut HashMap<u32, Pending>,
-    by_name: &mut HashMap<String, u32>,
     beacons: &Arc<BeaconTracker>,
     ignore_guids: &std::collections::HashSet<[u8; 12]>,
     subscribers: &mut Vec<mpsc::UnboundedSender<Discovered>>,
@@ -2472,7 +2693,6 @@ fn handle_search_response(
             resp,
             frame.header.version,
             pending,
-            by_name,
             beacons,
             subscribers,
             poke_request,
@@ -2492,7 +2712,6 @@ fn apply_search_response(
     resp: SearchResponse,
     peer_version: u8,
     pending: &mut HashMap<u32, Pending>,
-    by_name: &mut HashMap<String, u32>,
     beacons: &Arc<BeaconTracker>,
     subscribers: &mut Vec<mpsc::UnboundedSender<Discovered>>,
     poke_request: &mut bool,
@@ -2602,9 +2821,8 @@ fn apply_search_response(
                 // from this hit, so a later reconnect that resolves to a
                 // different GUID is what surfaces server replacement.
                 let p = pending.remove(&cid).unwrap();
-                by_name.remove(&p.pv_name);
-                if let Responder::Single(tx) = p.responder {
-                    let _ = tx.send(hit);
+                if let Responder::Single(once) = p.responder {
+                    once.send(hit);
                 }
             }
             Responder::Multi { accumulated, .. } => {
@@ -2656,7 +2874,7 @@ fn handle_beacon(
         return consumed;
     }
     let order = frame.header.flags.byte_order();
-    let mut cur = Cursor::new(frame.payload.as_slice());
+    let mut cur = Cursor::new(&frame.payload[..]);
     let Ok(guid) = cur.get_bytes(12) else {
         return consumed;
     };
@@ -2978,34 +3196,34 @@ async fn ns_task(
     }
 }
 
-/// One whole frame onto an NS circuit, under that circuit's own deadline.
+/// One whole frame onto an NS circuit, under that circuit's own write
+/// bound: `tcp_timeout` without a byte leaving, as on every other circuit.
 ///
 /// Every write in [`ns_run_once`] goes through here, and that is the point
 /// rather than the brevity. This circuit is the one PVA connection that has
 /// no writer task: it writes inline, from the arms of the same `select!`
-/// that holds its liveness check. A `write_all` parked against a peer that
+/// that holds its read deadline. A `write_all` parked against a peer that
 /// accepts the connection and then stops reading therefore stops the loop
 /// being polled at all, which switches off the very check that exists to
 /// catch a black-holed peer — the deadline disabled by exactly the
-/// condition it is for. `dial_pva`'s `write_deadline` already bounds this
-/// on the blocking transport (`blocking_io::write_frame_deadline`); a
-/// hosted build got no bound at all, and the rule belongs to the circuit,
-/// not to whichever transport happens to implement it.
+/// condition it is for.
 ///
 /// The same defect on the server side is `tcp.rs`'s inactivity deadline,
 /// which is answered the other way — there a writer task already existed,
 /// so the deadline moved to it.
 async fn ns_write_all<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
+    writer: &mut Progress<W>,
+    written: &AtomicU64,
     bytes: &[u8],
-    within: Duration,
+    stall_after: Option<Duration>,
 ) -> std::io::Result<()> {
-    match timeout(within, writer.write_all(bytes)).await {
+    let write = writer.write_all(bytes);
+    match within_progress(&LivenessClock::System, written, stall_after, write).await {
         Ok(res) => res,
         // A partial frame may be on the wire. That is survivable only
         // because this error ends the circuit: `ns_task` re-dials and the
         // engine re-sends from its bucket ring.
-        Err(_) => Err(std::io::Error::new(
+        Err(Stalled) => Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             "name-server write stalled",
         )),
@@ -3048,12 +3266,16 @@ async fn ns_run_once(
     //
     // `tcp_timeout` bounds the dial, the handshake and the idle circuit, as
     // pvxs's one `tcpTimeout` does for every connection.
-    let (mut reader, mut writer) = super::server_conn::dial_pva(ns_addr, tcp_timeout, tcp_timeout)
+    let (mut reader, writer) = super::server_conn::dial_pva(ns_addr, tcp_timeout)
         .await
         .map_err(std::io::Error::other)?;
+    let stall_after = writer.writer_owns_stall().then_some(tcp_timeout);
+    let (mut writer, written) = Progress::new(writer);
+    let clock = LivenessClock::System;
 
-    let mut rx_buf: Vec<u8> = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
+    // `None` message cap = pvxs-parity unbounded; the handshake read is
+    // deadlined by `tcp_timeout`.
+    let mut rx = FrameRx::new(PeerRole::Client, None);
 
     // CONNECTION_VALIDATION handshake. pvxs builds name-server peers with the
     // same Connection::build()/auth negotiation as ordinary TCP servers and
@@ -3061,10 +3283,8 @@ async fn ns_run_once(
     // no name-server auth exception (clientconn.cpp:215-263). Reuse the normal
     // client handshake helpers so the NS sees the same "ca"-preferred user/host
     // identity a regular server connection presents, instead of forced anonymous.
-    // `None` message cap = pvxs-parity unbounded; the read is deadlined by
-    // `tcp_timeout`.
     let (mut byte_order, validation) =
-        read_handshake_init(&mut reader, &mut rx_buf, tcp_timeout, None)
+        read_handshake_init(&mut reader, &mut rx, &clock, tcp_timeout)
             .await
             .map_err(std::io::Error::other)?;
     let reply = answer_connection_validation(
@@ -3075,8 +3295,8 @@ async fn ns_run_once(
         host.as_bytes(),
     )
     .map_err(std::io::Error::other)?;
-    ns_write_all(&mut writer, &reply, tcp_timeout).await?;
-    wait_for_validated(ns_addr, &mut reader, &mut rx_buf, tcp_timeout, None)
+    ns_write_all(&mut writer, &written, &reply, stall_after).await?;
+    wait_for_validated(ns_addr, &mut reader, &mut rx, &clock, tcp_timeout)
         .await
         .map_err(std::io::Error::other)?;
 
@@ -3116,24 +3336,30 @@ async fn ns_run_once(
     // silent, but the churn only costs a reconnect there.
     let mut echo_tick = interval(crate::config::env::echo_period(tcp_timeout));
     echo_tick.tick().await; // `interval` fires immediately; skip that one
-    let mut last_rx = Instant::now();
     let mut reassembly = SegmentAssembler::default();
+    // The read deadline, on the same rule the data connection uses: nothing
+    // inbound for a whole `tcpTimeout` means the peer is gone, and `ns_task`
+    // re-dials. Without it, the echo would trade a 40 s churn for a circuit
+    // that can wedge forever against a black-holed peer. Re-armed only when it
+    // expires, for where the last byte has moved it since.
+    let tcp_nanos = crate::liveness_clock::nanos(tcp_timeout);
+    let mut last_rx = clock.now_nanos();
+    let mut deadline = std::pin::pin!(clock.sleep_until(last_rx.saturating_add(tcp_nanos)));
 
     // ── Main loop: forward SEARCH frames out; route SEARCH_RESPONSE back ────
     loop {
         tokio::select! {
-            _ = echo_tick.tick() => {
-                // Liveness first, on the same rule the data connection uses:
-                // nothing inbound for a whole `tcpTimeout` means the peer is
-                // gone, and `ns_task` re-dials. Without this, adding the echo
-                // would trade a 40 s churn for a circuit that can wedge
-                // forever against a black-holed peer.
-                if last_rx.elapsed() > tcp_timeout {
+            () = deadline.as_mut() => {
+                let due = last_rx.saturating_add(tcp_nanos);
+                if clock.now_nanos() >= due {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "NS idle",
                     ));
                 }
+                deadline.set(clock.sleep_until(due));
+            }
+            _ = echo_tick.tick() => {
                 // Application CMD_ECHO with an empty payload — pvxs
                 // `Header{CMD_ECHO, 0u, 0u}` (clientconn.cpp:494). A *control*
                 // EchoRequest would be drained and ignored by a pvxs peer
@@ -3143,13 +3369,13 @@ async fn ns_run_once(
                 let h = PvaHeader::application(false, byte_order, Command::Echo.code(), 0);
                 let mut bytes = Vec::with_capacity(PvaHeader::SIZE);
                 h.write_into(&mut bytes);
-                ns_write_all(&mut writer, &bytes, tcp_timeout).await?;
+                ns_write_all(&mut writer, &written, &bytes, stall_after).await?;
             }
             pkt = search_rx.recv() => {
                 match pkt {
                     Some(bytes) => {
                         let len = bytes.len();
-                        ns_write_all(&mut writer, &bytes, tcp_timeout).await?;
+                        ns_write_all(&mut writer, &written, &bytes, stall_after).await?;
                         // Frame is now on the socket: release its share of the
                         // queued-byte backlog so the engine's tick gate frees up.
                         queued_bytes.fetch_sub(len, Ordering::SeqCst);
@@ -3158,9 +3384,8 @@ async fn ns_run_once(
                     None => return Ok(()),
                 }
             }
-            res = reader.read(&mut tmp) => {
-                let n = res?;
-                if n == 0 {
+            res = rx.read_from(&mut reader) => {
+                if res.map_err(std::io::Error::other)?.is_none() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "NS closed",
@@ -3168,25 +3393,12 @@ async fn ns_run_once(
                 }
                 // Any inbound byte — a SEARCH_RESPONSE, the echo reply, a
                 // control frame — proves the peer is alive, the same rule
-                // `ServerConn`'s heartbeat applies to `last_rx_nanos`.
-                last_rx = Instant::now();
-                // Fallible growth: this buffer is sized by the name server's
-                // stream, and an infallible `extend_from_slice` would take the
-                // whole process down through `handle_alloc_error`. Losing the
-                // NS connection is survivable — the caller reconnects.
-                crate::peer_buf::try_extend(
-                    &mut rx_buf, &tmp[..n], "the name-server receive buffer"
-                )
-                .map_err(std::io::Error::other)?;
+                // `ServerConn`'s reader applies to `last_rx_nanos`.
+                last_rx = clock.now_nanos();
                 // The same frame rules as every other circuit (pvxs
                 // `ConnBase::bevRead`): direction bit, 8-byte control frames,
                 // a SetEndian re-latching the send order, segment reassembly.
-                let mut pos = 0;
-                while let Some((frame, used)) =
-                    try_parse_frame_role(&rx_buf[pos..], PeerRole::Client)
-                        .map_err(std::io::Error::other)?
-                {
-                    pos += used;
+                while let Some(frame) = rx.next_frame().map_err(std::io::Error::other)? {
                     if frame.header.flags.is_control() {
                         if frame.header.command == ControlCommand::SetByteOrder.code() {
                             byte_order = frame.order();
@@ -3207,11 +3419,19 @@ async fn ns_run_once(
                             Ok(resp) if ignore_guids.read().contains(&resp.guid) => None,
                             Ok(resp) => {
                                 let cut_short = resp.ids_cut_short();
-                                let _ = response_tx.try_send(NsReply {
+                                // Waited for, not tried: a full queue would
+                                // drop the reply and leave its channel to its
+                                // next bucket. The engine never waits on this
+                                // circuit, so the wait always ends.
+                                let reply = NsReply {
                                     resp,
                                     version: frame.header.version,
                                     from: ns_addr,
-                                });
+                                };
+                                if response_tx.send(reply).await.is_err() {
+                                    // The engine is gone.
+                                    return Ok(());
+                                }
                                 cut_short.then(|| {
                                     PvaError::Decode("channel id list cut short".into())
                                 })
@@ -3239,7 +3459,7 @@ async fn ns_run_once(
                             host.as_bytes(),
                         )
                         .map_err(std::io::Error::other)?;
-                        ns_write_all(&mut writer, &reply, tcp_timeout).await?;
+                        ns_write_all(&mut writer, &written, &reply, stall_after).await?;
                     } else if frame.header.command == Command::ConnectionValidated.code() {
                         accept_connection_validated(ns_addr, &frame)
                             .map_err(std::io::Error::other)?;
@@ -3247,7 +3467,6 @@ async fn ns_run_once(
                         let _ = ready_tx.try_send(());
                     }
                 }
-                rx_buf.drain(..pos);
             }
         }
     }
@@ -3262,6 +3481,58 @@ mod tests {
     use crate::decode::Frame;
     use crate::proto::HeaderFlags;
     use crate::proto::{ByteOrder, WriteExt, encode_string_into};
+    use tokio::io::AsyncReadExt;
+
+    /// An engine whose UDP socket's poller has stopped ends, so its callers
+    /// see a closed engine, rather than re-polling a receive that fails at
+    /// once.
+    #[cfg(all(exec_backend, unix))]
+    #[epics_macros_rs::epics_test]
+    async fn an_engine_whose_udp_poller_stopped_ends() {
+        use epics_base_rs::runtime::task::ThreadPriority;
+        let poller =
+            epics_base_rs::runtime::readiness::Poller::new("TPOLL", ThreadPriority::Medium)
+                .expect("poller");
+        let search_socket =
+            SearchUdpSocket::bind_ephemeral_on(true, &poller).expect("search socket");
+        let response_port = search_socket.local_addrs()[0].port();
+        let transport = SearchTransport::Udp(Box::new(UdpTransport {
+            search_socket,
+            search_socket_v6: None,
+            beacons: BeaconRx::Own { v4: None, v6: None },
+            extra_targets: Vec::new(),
+            client_interfaces: Vec::new(),
+            broadcast_port: 0,
+            auto_addr_list: false,
+            response_port,
+            response_port_v6: response_port,
+        }));
+        // A thread of its own, never joined: an engine that does not yield
+        // would hold the test's.
+        let exec = Box::leak(Box::new(
+            epics_base_rs::runtime::background::DedicatedExecutor::new(
+                "TENGINE",
+                ThreadPriority::Medium,
+                1,
+            )
+            .expect("engine thread"),
+        ));
+        let reactor = epics_base_rs::runtime::task::Reactor::default().with_executor(exec);
+        let engine = SearchEngine::spawn_inner(
+            &reactor,
+            transport,
+            Vec::new(),
+            Default::default(),
+            Default::default(),
+            heartbeat_timeout(),
+        )
+        .await
+        .expect("engine");
+        poller.shutdown();
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, engine.cmd_tx.closed())
+            .await
+            .expect("the engine ends");
+    }
 
     // ---- name-server dedup (pvxs split_addr_into sort+unique) ----
     //
@@ -3491,7 +3762,6 @@ mod tests {
         let frame = found_false_response();
         let beacons = BeaconTracker::new();
         let mut pending: HashMap<u32, Pending> = HashMap::new();
-        let mut by_name: HashMap<String, u32> = HashMap::new();
         let ignore_guids: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
         let mut subscribers: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new(); // no discover() active
         let mut poke = false;
@@ -3500,7 +3770,6 @@ mod tests {
         let consumed = handle_search_response(
             &frame,
             &mut pending,
-            &mut by_name,
             &beacons,
             &ignore_guids,
             &mut subscribers,
@@ -3531,7 +3800,6 @@ mod tests {
         let frame = found_false_response();
         let beacons = BeaconTracker::new();
         let mut pending: HashMap<u32, Pending> = HashMap::new();
-        let mut by_name: HashMap<String, u32> = HashMap::new();
         let ignore_guids: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
         let (tx, mut rx) = mpsc::unbounded_channel::<Discovered>();
         let mut subscribers: Vec<mpsc::UnboundedSender<Discovered>> = vec![tx]; // discover() active
@@ -3541,7 +3809,6 @@ mod tests {
         let consumed = handle_search_response(
             &frame,
             &mut pending,
-            &mut by_name,
             &beacons,
             &ignore_guids,
             &mut subscribers,
@@ -3587,7 +3854,6 @@ mod tests {
         );
         let beacons = BeaconTracker::new();
         let mut pending: HashMap<u32, Pending> = HashMap::new();
-        let mut by_name: HashMap<String, u32> = HashMap::new();
         let ignore_guids: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
         let (tx, mut rx) = mpsc::unbounded_channel::<Discovered>();
         let mut subscribers: Vec<mpsc::UnboundedSender<Discovered>> = vec![tx]; // discover() active
@@ -3597,7 +3863,6 @@ mod tests {
         let consumed = handle_search_response(
             &frame,
             &mut pending,
-            &mut by_name,
             &beacons,
             &ignore_guids,
             &mut subscribers,
@@ -3736,12 +4001,11 @@ mod tests {
             1,
             Pending {
                 pv_name: "dut".into(),
-                responder: Responder::Single(tx),
+                responder: Responder::Single(tx.into()),
                 n_search: 1,
                 bucket: Some(0),
             },
         );
-        let mut by_name: HashMap<String, u32> = std::iter::once(("dut".to_string(), 1)).collect();
         let beacons = BeaconTracker::new();
         let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
         let mut poke = false;
@@ -3756,7 +4020,6 @@ mod tests {
         handle_search_response(
             &found_true,
             &mut pending,
-            &mut by_name,
             &beacons,
             &ignore,
             &mut subs,
@@ -3784,7 +4047,6 @@ mod tests {
         handle_search_response(
             &pong,
             &mut pending,
-            &mut by_name,
             &beacons,
             &ignore,
             &mut subs2,
@@ -3843,12 +4105,11 @@ mod tests {
             1,
             Pending {
                 pv_name: "dut".into(),
-                responder: Responder::Single(tx),
+                responder: Responder::Single(tx.into()),
                 n_search: 1,
                 bucket: Some(0),
             },
         );
-        let mut by_name: HashMap<String, u32> = std::iter::once(("dut".to_string(), 1)).collect();
         // Ids 1 and 2 declared, the body ending halfway through id 2.
         let mut frame = crate::server_native::search::build_search_response_proto(
             [0x42; 12],
@@ -3864,7 +4125,6 @@ mod tests {
         let consumed = handle_search_response(
             &frame,
             &mut pending,
-            &mut by_name,
             &BeaconTracker::new(),
             &HashSet::new(),
             &mut Vec::new(),
@@ -3913,13 +4173,11 @@ mod tests {
                 1,
                 Pending {
                     pv_name: "dut".into(),
-                    responder: Responder::Single(tx),
+                    responder: Responder::Single(tx.into()),
                     n_search: 1,
                     bucket: Some(0),
                 },
             );
-            let mut by_name: HashMap<String, u32> =
-                std::iter::once(("dut".to_string(), 1)).collect();
             let beacons = BeaconTracker::new();
             let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
             let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
@@ -3927,7 +4185,6 @@ mod tests {
             let consumed = handle_search_response(
                 &frame,
                 &mut pending,
-                &mut by_name,
                 &beacons,
                 &ignore,
                 &mut subs,
@@ -3948,12 +4205,11 @@ mod tests {
             1,
             Pending {
                 pv_name: "dut".into(),
-                responder: Responder::Single(tx),
+                responder: Responder::Single(tx.into()),
                 n_search: 1,
                 bucket: Some(0),
             },
         );
-        let mut by_name: HashMap<String, u32> = std::iter::once(("dut".to_string(), 1)).collect();
         let beacons = BeaconTracker::new();
         let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
         let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
@@ -3961,7 +4217,6 @@ mod tests {
         handle_search_response(
             &base,
             &mut pending,
-            &mut by_name,
             &beacons,
             &ignore,
             &mut subs,
@@ -4005,12 +4260,11 @@ mod tests {
             1,
             Pending {
                 pv_name: "dut".into(),
-                responder: Responder::Single(tx),
+                responder: Responder::Single(tx.into()),
                 n_search: 1,
                 bucket: Some(0),
             },
         );
-        let mut by_name: HashMap<String, u32> = std::iter::once(("dut".to_string(), 1)).collect();
         // Empty tracker: no beacon has ever been seen for this server.
         let beacons = BeaconTracker::new();
         assert!(
@@ -4031,7 +4285,6 @@ mod tests {
         handle_search_response(
             &frame,
             &mut pending,
-            &mut by_name,
             &beacons,
             &ignore,
             &mut subs,
@@ -4089,12 +4342,11 @@ mod tests {
             1,
             Pending {
                 pv_name: "dut".into(),
-                responder: Responder::Single(tx),
+                responder: Responder::Single(tx.into()),
                 n_search: 1,
                 bucket: Some(0),
             },
         );
-        let mut by_name: HashMap<String, u32> = std::iter::once(("dut".to_string(), 1)).collect();
         let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
         let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
         let mut poke = false;
@@ -4109,7 +4361,6 @@ mod tests {
         handle_search_response(
             &frame,
             &mut pending,
-            &mut by_name,
             &beacons,
             &ignore,
             &mut subs,
@@ -4171,7 +4422,6 @@ mod tests {
                     bucket: Some(0),
                 },
             );
-            let mut by_name: HashMap<String, u32> = std::iter::once((PV.to_string(), 1)).collect();
             let beacons = BeaconTracker::new();
             let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
             let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
@@ -4188,7 +4438,6 @@ mod tests {
             handle_search_response(
                 &frame,
                 &mut pending,
-                &mut by_name,
                 &beacons,
                 &ignore,
                 &mut subs,
@@ -4401,21 +4650,19 @@ mod tests {
 
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 5076);
 
-        let make_pending = || -> (HashMap<u32, Pending>, HashMap<String, u32>, oneshot::Receiver<SearchHit>) {
+        let make_pending = || -> (HashMap<u32, Pending>, oneshot::Receiver<SearchHit>) {
             let (tx, rx) = oneshot::channel::<SearchHit>();
             let mut pending: HashMap<u32, Pending> = HashMap::new();
             pending.insert(
                 1,
                 Pending {
                     pv_name: "dut".into(),
-                    responder: Responder::Single(tx),
+                    responder: Responder::Single(tx.into()),
                     n_search: 1,
                     bucket: Some(0),
                 },
             );
-            let mut by_name: HashMap<String, u32> = HashMap::new();
-            by_name.insert("dut".into(), 1);
-            (pending, by_name, rx)
+            (pending, rx)
         };
 
         let found_true = |proto: &str| -> Vec<u8> {
@@ -4433,7 +4680,7 @@ mod tests {
         // decoder maps a null marker to an empty protocol, which must
         // fail the exact `== "tcp"` gate just like a literal empty field.
         for proto in ["", "tls", "TCP", "udp"] {
-            let (mut pending, mut by_name, _rx) = make_pending();
+            let (mut pending, _rx) = make_pending();
             let beacons = BeaconTracker::new();
             let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
             let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
@@ -4441,7 +4688,6 @@ mod tests {
             handle_search_response(
                 &found_true(proto),
                 &mut pending,
-                &mut by_name,
                 &beacons,
                 &ignore,
                 &mut subs,
@@ -4455,7 +4701,7 @@ mod tests {
         }
 
         // Exactly "tcp" resolves the pending channel.
-        let (mut pending, mut by_name, mut rx) = make_pending();
+        let (mut pending, mut rx) = make_pending();
         let beacons = BeaconTracker::new();
         let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
         let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
@@ -4463,7 +4709,6 @@ mod tests {
         handle_search_response(
             &found_true("tcp"),
             &mut pending,
-            &mut by_name,
             &beacons,
             &ignore,
             &mut subs,
@@ -4609,6 +4854,28 @@ mod tests {
                 current - 1,
                 "CreateRefused must park one full revolution out (got {current})"
             );
+        }
+    }
+
+    /// A search after a connect failure waits ten buckets, wrapping past the
+    /// ring's end, as pvxs `Channel::disconnect` places it
+    /// (`client.cpp:156-165`, `:213`).
+    #[test]
+    fn a_holdoff_search_enters_ten_buckets_on() {
+        for (current, expected) in [(0, 10), (19, 29), (20, 0), (29, 9)] {
+            let mut buckets = vec![Vec::new(); N_SEARCH_BUCKETS];
+            let (mut initial, mut deadline) = (Vec::new(), None);
+            let got = enter_ring(
+                7,
+                Entry::Holdoff,
+                current,
+                &mut buckets,
+                &mut initial,
+                &mut deadline,
+            );
+            assert_eq!(got, Some(expected), "from bucket {current}");
+            assert_eq!(buckets[expected], [7]);
+            assert!(initial.is_empty() && deadline.is_none());
         }
     }
 
@@ -4761,12 +5028,11 @@ mod tests {
             1,
             Pending {
                 pv_name: "dut".into(),
-                responder: Responder::Single(tx),
+                responder: Responder::Single(tx.into()),
                 n_search: 3,
                 bucket: Some(2),
             },
         );
-        let mut by_name: HashMap<String, u32> = std::iter::once(("dut".to_string(), 1)).collect();
         let beacons = BeaconTracker::new();
         // An active discover() subscriber — required for the discovery-pong
         // branch to fire at all (pvxs `!discoverers.empty()`,
@@ -4787,7 +5053,6 @@ mod tests {
         handle_search_response(
             &pong,
             &mut pending,
-            &mut by_name,
             &beacons,
             &std::collections::HashSet::new(),
             &mut subs,
@@ -6215,6 +6480,7 @@ mod tests {
         // sockets, so an empty list below is a property of the variant rather
         // than of the test's configuration.
         let udp = SearchTransport::bind_udp(&ClientSearchConfig::from_env(), Vec::new())
+            .await
             .expect("bind_udp must succeed on the host");
         assert!(
             !udp.bound_udp_addrs().is_empty(),
@@ -6527,6 +6793,94 @@ mod tests {
         .expect("neither the name server script nor the circuit finished")
     }
 
+    /// Frames that come in the read that brings CONNECTION_VALIDATED are
+    /// handled with the name server silent after them: here a staging
+    /// buffer's worth of frames ending in a SEARCH_RESPONSE, which reaches
+    /// the engine while the circuit stays open.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn frames_read_with_connection_validated_reach_the_engine_at_once() {
+        use crate::client_native::server_conn::tests::{
+            read_validation_reply, validated, validation_request,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ns_addr = listener.local_addr().unwrap();
+        let guid = [0x42u8; 12];
+        let resp = crate::server_native::search::build_search_response_proto(
+            guid,
+            0,
+            ns_addr.port(),
+            &[7],
+            ByteOrder::Little,
+            "tcp",
+        );
+        let mut tail = validated(&[0xFF]);
+        let rest = crate::frame_rx::STAGING - tail.len() - PvaHeader::SIZE - resp.len();
+        let pad = rest % PvaHeader::SIZE;
+        // An application ECHO, which the circuit ignores, pads the write to
+        // the buffer's size.
+        PvaHeader::application(true, ByteOrder::Little, Command::Echo.code(), pad as u32)
+            .write_into(&mut tail);
+        tail.resize(tail.len() + pad, 0);
+        for _ in 0..rest / PvaHeader::SIZE {
+            PvaHeader::control(
+                true,
+                ByteOrder::Little,
+                ControlCommand::SetByteOrder.code(),
+                0,
+            )
+            .write_into(&mut tail);
+        }
+        tail.extend_from_slice(&resp);
+        assert_eq!(tail.len(), crate::frame_rx::STAGING);
+
+        let (_search_tx, mut search_rx) = mpsc::channel(4);
+        let (response_tx, mut response_rx) = mpsc::channel(4);
+        let (ready_tx, _ready_rx) = mpsc::channel(1);
+        let (ready, queued) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let params = NsConnParams {
+            user: "op".into(),
+            host: "box".into(),
+            tcp_timeout: Duration::from_secs(30),
+            ignore_guids: Arc::default(),
+        };
+        let client = ns_run_once(
+            ns_addr,
+            &mut search_rx,
+            &response_tx,
+            &ready_tx,
+            &ready,
+            &queued,
+            &params,
+        );
+        let server = async {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut first = Vec::new();
+            PvaHeader::control(
+                true,
+                ByteOrder::Little,
+                ControlCommand::SetByteOrder.code(),
+                0,
+            )
+            .write_into(&mut first);
+            first.extend_from_slice(&validation_request(&["anonymous"]));
+            sock.write_all(&first).await.unwrap();
+            read_validation_reply(&mut sock).await;
+            sock.write_all(&tail).await.unwrap();
+            let reply = response_rx.recv().await.expect("the engine's receiver");
+            (sock, reply)
+        };
+        let (_sock, reply) = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            tokio::select! {
+                r = server => r,
+                r = client => panic!("the name-server circuit ended: {r:?}"),
+            }
+        })
+        .await
+        .expect("the SEARCH_RESPONSE read with CONNECTION_VALIDATED never reached the engine");
+        assert_eq!(reply.resp.guid, guid);
+    }
+
     /// `frame` (one whole LE application frame) re-cut into a FIRST and a
     /// LAST segment, the body split at `cut`.
     fn ns_segmented(frame: &[u8], cut: usize) -> Vec<u8> {
@@ -6630,6 +6984,40 @@ mod tests {
             (resp.guid, resp.seq, resp.found, resp.cids, version),
             ([0x42; 12], 7, true, vec![1, 2], response[1])
         );
+    }
+
+    /// More SEARCH_RESPONSEs in one read than the engine's queue holds all
+    /// reach the engine, as pvxs handles each one as it reads it
+    /// (client.cpp:1007-1018); the circuit waits for room rather than
+    /// dropping them.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP name server).
+    #[tokio::test]
+    async fn a_name_server_burst_past_the_reply_queue_reaches_the_engine_whole() {
+        const BURST: u32 = 16;
+        let burst: Vec<u8> = (0..BURST)
+            .flat_map(|seq| {
+                crate::server_native::search::build_search_response_proto(
+                    [0x42; 12],
+                    seq,
+                    5075,
+                    &[seq],
+                    ByteOrder::Little,
+                    "tcp",
+                )
+            })
+            .collect();
+        let seqs = drive_ns_circuit(|mut sock, mut response_rx| async move {
+            sock.write_all(&burst).await.unwrap();
+            let mut seqs = Vec::new();
+            while seqs.len() < BURST as usize {
+                seqs.push(response_rx.recv().await.unwrap().resp.seq);
+            }
+            seqs
+        })
+        .await
+        .expect("the name-server circuit ended");
+        assert_eq!(seqs, (0..BURST).collect::<Vec<_>>());
     }
 
     /// Every fault pvxs answers with a forced disconnect (conn.cpp:157-165,
@@ -7266,6 +7654,7 @@ mod tests {
                 broadcast_port: port,
                 server_port: 5075,
                 interfaces: Vec::new(),
+                share_udp: false,
             },
             Vec::new(),
             Vec::new(),
@@ -7411,12 +7800,14 @@ mod tests {
             epics_base_rs::runtime::task::block_on_sync(run_engine(
                 reactor,
                 cmd_rx,
+                mpsc::unbounded_channel().1,
                 SearchTransport::NameServersOnly,
                 BeaconTracker::new(),
                 Vec::new(),
                 Default::default(),
                 Default::default(),
                 heartbeat_timeout(),
+                Default::default(),
             ))
             .expect("a plain thread parks")
         });
@@ -7465,6 +7856,58 @@ mod tests {
             0,
             "timers armed by nine passes that moved no deadline"
         );
+        drop(cmd_tx);
+        engine.join().unwrap();
+    }
+
+    /// A search still awaited survives another search for its name and a
+    /// cache clear or cancel of it: on the shared engine either may come from
+    /// another client. Only a dropped request is reaped.
+    #[test]
+    fn a_search_still_awaited_is_never_cancelled_by_another_command() {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let (cmd_tx, engine) = idle_engine(|| {});
+        let find = || {
+            let (responder, rx) = oneshot::channel();
+            cmd_tx
+                .blocking_send(SearchCommand::Find {
+                    pv_name: "dut".into(),
+                    responder,
+                    reason: SearchReason::Reconnect,
+                })
+                .unwrap();
+            rx
+        };
+        let round_trip = || {
+            let (responder, rx) = oneshot::channel();
+            cmd_tx
+                .blocking_send(SearchCommand::Subscribe { responder })
+                .unwrap();
+            rx.blocking_recv().unwrap();
+        };
+        let mut first = find();
+        let mut second = find();
+        let dropped = find();
+        drop(dropped);
+        cmd_tx
+            .blocking_send(SearchCommand::CacheClear {
+                pv_name: "dut".into(),
+            })
+            .unwrap();
+        cmd_tx
+            .blocking_send(SearchCommand::CacheClear {
+                pv_name: String::new(),
+            })
+            .unwrap();
+        cmd_tx
+            .blocking_send(SearchCommand::Cancel {
+                pv_name: "dut".into(),
+            })
+            .unwrap();
+        round_trip();
+        assert!(matches!(first.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(second.try_recv(), Err(TryRecvError::Empty)));
         drop(cmd_tx);
         engine.join().unwrap();
     }

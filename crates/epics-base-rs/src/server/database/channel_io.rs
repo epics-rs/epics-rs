@@ -218,11 +218,7 @@ pub async fn channel_create(
                     },
                 )
             } else {
-                (
-                    value.dbr_type(),
-                    value.count() as u32,
-                    LongStringMode::Plain,
-                )
+                (value.dbr_type(), pv.no_elements(), LongStringMode::Plain)
             };
             (
                 dbr_type_val,

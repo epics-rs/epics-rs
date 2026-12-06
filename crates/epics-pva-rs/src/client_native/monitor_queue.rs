@@ -38,14 +38,16 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::task::{Poll, Waker};
 
-use epics_base_rs::runtime::task::{Reactor, TaskHandle};
+use epics_base_rs::runtime::background::JoinFuture;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use crate::decode::Frame;
 use crate::proto::PvaHeader;
 use crate::pvdata::FieldDesc;
-use crate::pvdata::monitor_squash::{MonitorBody, squash_monitor_bodies};
+use crate::pvdata::monitor_squash::{MonitorBody, Squashed, squash_monitor_bodies};
+
+use super::channel::Channel;
 
 /// Offset of the MONITOR body (`changed | value | overrun`) inside an
 /// application frame payload: `ioid` (4) + `subcmd` (1).
@@ -120,7 +122,12 @@ impl Inner {
             frame.order(),
         );
         match merged {
-            Ok(body) => {
+            Ok(Squashed::Newer) => {
+                let tail = self.q.back_mut().expect("filtered on `back().is_some_and`");
+                tail.0 = frame;
+                self.n_squash += 1;
+            }
+            Ok(Squashed::Body(body)) => {
                 let mut payload = Vec::with_capacity(BODY_AT + body.len());
                 payload.extend_from_slice(&frame.payload[..BODY_AT]);
                 payload.extend_from_slice(&body);
@@ -131,7 +138,10 @@ impl Inner {
                     payload.len() as u32,
                 );
                 let tail = self.q.back_mut().expect("filtered on `back().is_some_and`");
-                tail.0 = Frame { header, payload };
+                tail.0 = Frame {
+                    header,
+                    payload: payload.into(),
+                };
                 self.n_squash += 1;
             }
             Err(reason) => {
@@ -301,39 +311,25 @@ impl Drop for MonitorStream {
 pub(crate) struct DeliveryTask(());
 
 impl DeliveryTask {
-    /// Spawn `drain` on the client's callback executor, handing it the proof.
-    pub(crate) fn spawn<D, Fut>(reactor: Reactor, drain: D) -> TaskHandle<Fut::Output>
+    /// Spawn `drain` on `channel`'s client callback thread, handing it the
+    /// proof, with the channel's reactor still the one its timers and sockets
+    /// use. That thread is neither a runtime worker nor one a circuit's
+    /// reader, writer or heartbeat runs on, so a callback that blocks stalls
+    /// its client's other deliveries but no circuit's I/O nor the runtime's
+    /// I/O and time drivers. Fails if that thread cannot start.
+    pub(crate) fn spawn<D, Fut>(
+        channel: &Channel,
+        drain: D,
+    ) -> std::io::Result<JoinFuture<Fut::Output>>
     where
         D: FnOnce(DeliveryTask) -> Fut,
         Fut: std::future::Future + Send + 'static,
         Fut::Output: Send + 'static,
     {
-        callback_reactor(reactor).spawn(drain(DeliveryTask(())))
+        Ok(channel
+            .reactor()
+            .spawn_on(channel.callbacks()?, drain(DeliveryTask(()))))
     }
-}
-
-/// `reactor` bound to the thread every drain, and so every user callback,
-/// runs on. It is not the band the circuits' reader, writer and heartbeat
-/// run on, so a callback that blocks stalls other subscriptions' delivery
-/// but never a circuit's I/O nor the rest of that band's work.
-#[cfg(exec_backend)]
-fn callback_reactor(reactor: Reactor) -> Reactor {
-    use epics_base_rs::runtime::background::DedicatedExecutor;
-    static CALLBACKS: std::sync::LazyLock<Arc<DedicatedExecutor>> =
-        std::sync::LazyLock::new(|| {
-            Arc::new(
-                DedicatedExecutor::new("PVAC-cb", super::server_conn::PVA_CLIENT_PRIORITY, 1)
-                    .expect("start the PVA client callback thread"),
-            )
-        });
-    reactor.with_executor(&CALLBACKS)
-}
-
-/// The runtime is the executor here, and which worker runs a drain is the
-/// runtime's to choose.
-#[cfg(tokio_backend)]
-fn callback_reactor(reactor: Reactor) -> Reactor {
-    reactor
 }
 
 /// A connection's monitor frames, as tickets the reader issues when it
@@ -504,7 +500,10 @@ mod tests {
         payload.extend_from_slice(&body);
         let header =
             PvaHeader::application(true, ORDER, Command::Monitor.code(), payload.len() as u32);
-        Frame { header, payload }
+        Frame {
+            header,
+            payload: payload.into(),
+        }
     }
 
     /// A MONITOR DATA frame marking `marked` with values `(a, b, c)`.

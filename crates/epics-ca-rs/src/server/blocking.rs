@@ -1236,22 +1236,33 @@ fn handle_udp_search_blocking(
             }
             batch_addr = Some(src);
 
-            // Drive the shared UDP decode on this thread into the held batch. Its
-            // only suspension point is the DB name lookup, Ready on the first poll
-            // for a local record. Over-threshold sub-batches come back in `ready`
-            // and go out immediately to this datagram's source (C
-            // `cas_send_dg_msg` flushes each full batch as it fills).
+            // The shared UDP decode, into the held batch. Over-threshold
+            // sub-batches come back in `ready` and go out immediately to this
+            // datagram's source (C `cas_send_dg_msg` flushes each full batch as
+            // it fills).
             let mut ready: Vec<Vec<u8>> = Vec::new();
-            park.block_on(udp::parse_search_datagram(
+            let mut deferred = Vec::new();
+            udp::parse_search_datagram(
                 &buf[..len],
                 &db,
                 tcp_port,
                 src,
                 &mut batch,
                 &mut ready,
-            ));
+                &mut deferred,
+            );
             for dg in &ready {
                 send_udp_reply(reply, src, dg);
+            }
+            // This thread is the only executor here, so a lookup that waits is
+            // resolved on it, after the answers already found are sent.
+            if !deferred.is_empty() {
+                flush_held_batch(reply, &mut batch, &mut batch_addr);
+            }
+            for search in deferred {
+                if let Some((peer, dg)) = park.block_on(search.resolve(&db)) {
+                    send_udp_reply(reply, peer, &dg);
+                }
             }
         }
 
@@ -3847,10 +3858,15 @@ mod tests {
     ) -> Vec<Vec<u8>> {
         let mut batch = SearchReplyBatch::default();
         let mut ready: Vec<Vec<u8>> = Vec::new();
-        block_on_sync(udp::parse_search_datagram(
-            datagram, db, tcp_port, src, &mut batch, &mut ready,
-        ))
-        .expect("decode blockable on test thread");
+        udp::parse_search_datagram(
+            datagram,
+            db,
+            tcp_port,
+            src,
+            &mut batch,
+            &mut ready,
+            &mut Vec::new(),
+        );
         if let Some(dg) = batch.shape_trailing() {
             ready.push(dg);
         }
@@ -4232,24 +4248,24 @@ mod tests {
         let expected = {
             let mut batch = SearchReplyBatch::default();
             let mut ready: Vec<Vec<u8>> = Vec::new();
-            block_on_sync(udp::parse_search_datagram(
+            udp::parse_search_datagram(
                 &dg1,
                 &db,
                 tcp_port,
                 client_addr,
                 &mut batch,
                 &mut ready,
-            ))
-            .unwrap();
-            block_on_sync(udp::parse_search_datagram(
+                &mut Vec::new(),
+            );
+            udp::parse_search_datagram(
                 &dg2,
                 &db,
                 tcp_port,
                 client_addr,
                 &mut batch,
                 &mut ready,
-            ))
-            .unwrap();
+                &mut Vec::new(),
+            );
             assert!(
                 ready.is_empty(),
                 "two small searches stay under the mid-parse flush threshold"

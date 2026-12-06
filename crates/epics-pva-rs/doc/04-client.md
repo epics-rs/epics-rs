@@ -52,18 +52,21 @@ explicit interruption beyond the optional `MonitorEvent::Disconnected`
 event.
 
 Holdoff: after a full pass where every candidate failed to reach Active,
-`reconnect_holdoff` (`channel.rs`) sets `holdoff_until` from the failure
-class *and* the resolver kind, because pvxs paces the two kinds through
-different machinery. A searched channel is paced by where it re-enters the
-search ring — 10 buckets out for a pre-`CREATE_CHANNEL` TCP failure
-(`SEARCH_RING_HOLDOFF`, ~10s at the 1Hz tick, `src/client.cpp:156-165`), the
-current bucket for a `Creating`/`Active` disconnect (no holdoff), a full
-revolution for a `CREATE_CHANNEL` refusal. A forced-server channel has no
-ring: pvxs rebuilds its circuit and the `reconn` flag arms a flat 2s timer
-before `startConnecting()` (`DIRECT_RECONNECT_HOLDOFF`,
-`clientconn.cpp:26-32`). Subsequent `ensure_active` calls sleep out the
-remainder before retrying; a successful Active clears it, so the next
-disconnect re-derives its own pacing.
+`reconnect_holdoff` (`channel.rs`) picks the pacing from the failure class
+*and* the resolver kind, because pvxs paces the two kinds through different
+machinery. A searched channel is paced by where its search re-enters the
+ring, once, at the failure, as pvxs `Channel::disconnect` pushes it
+(`src/client.cpp:156-165`, `:206-214`): `HOLDOFF_BUCKETS` (10) buckets out
+for a pre-`CREATE_CHANNEL` TCP failure, ~10s at the 1Hz tick; the current
+bucket for a `Creating`/`Active` disconnect; the furthest bucket, one
+revolution (~30s), for a `CREATE_CHANNEL` refusal. An op that arrives during
+the holdoff joins that search rather than waiting on a clock of its own. A
+forced-server channel has no ring: pvxs rebuilds its circuit and the `reconn`
+flag arms a flat 2s timer before `startConnecting()`
+(`DIRECT_RECONNECT_HOLDOFF`, `clientconn.cpp:26-32`). Only such a channel
+sets `holdoff_until`, and its next `ensure_active` sleeps out the remainder
+before retrying; a successful Active clears it, so the next disconnect
+re-derives its own pacing.
 
 One deviation remains: a refused *direct* `CREATE_CHANNEL`. pvxs drops it
 and retries only on the next circuit rebuild (`clientconn.cpp:386-392`),

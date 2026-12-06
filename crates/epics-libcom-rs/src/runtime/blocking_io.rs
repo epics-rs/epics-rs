@@ -663,6 +663,16 @@ impl WriteRoom {
 pub struct ChannelWriter {
     tx: mpsc::WeakSender<Vec<u8>>,
     room: Arc<WriteRoom>,
+    stall: SendStallOwner,
+}
+
+impl ChannelWriter {
+    /// What its pump was told about a peer that stopped draining, so the
+    /// protocol above learns from the pump whether it must time its own
+    /// writes, rather than being told it a second time.
+    pub fn stall_owner(&self) -> SendStallOwner {
+        self.stall
+    }
 }
 
 fn write_closed() -> io::Error {
@@ -1014,17 +1024,18 @@ pub fn write_frame_deadline(
     frame: &[u8],
     send_timeout: Duration,
 ) -> io::Result<()> {
-    write_frame(sock, frame, send_timeout, || false)
+    write_frame(sock, frame, send_timeout, SendStallOwner::Pump, || false)
 }
 
-/// [`write_frame_deadline`], except that when `send_timeout` passes with the
-/// frame incomplete, `rearm` decides: `true` waits another `send_timeout` for
-/// the rest of the frame, `false` fails as [`write_frame_deadline`] does.
+/// [`write_frame_deadline`] under `stall`'s rule for `send_timeout`; `held`
+/// says whether the guard still holds its sender, which is all
+/// [`SendStallOwner::Caller`] asks.
 fn write_frame(
     sock: &TcpStream,
     frame: &[u8],
     send_timeout: Duration,
-    mut rearm: impl FnMut() -> bool,
+    stall: SendStallOwner,
+    held: impl Fn() -> bool,
 ) -> io::Result<()> {
     // Here, not at the call sites, so that no caller can be the one that forgot
     // — including a caller that reached this socket without going through
@@ -1041,7 +1052,7 @@ fn write_frame(
         // bounded — a stalled peer, a trickling one, and an `Interrupted`
         // storm alike.
         if !wait_writable(sock, deadline)? {
-            if rearm() {
+            if stall == SendStallOwner::Caller && held() {
                 deadline = deadline_from_now(send_timeout);
                 continue;
             }
@@ -1057,7 +1068,12 @@ fn write_frame(
                     "peer accepted no bytes",
                 ));
             }
-            Ok(n) => off += n,
+            Ok(n) => {
+                off += n;
+                if stall == SendStallOwner::PumpSinceProgress {
+                    deadline = deadline_from_now(send_timeout);
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             // `EAGAIN` from the non-blocking send, or the non-Unix arm's socket
             // timeout: no progress, back round to the gate above.
@@ -1074,6 +1090,11 @@ pub enum SendStallOwner {
     /// The writer pump: a frame that misses `send_timeout` ends the
     /// connection, as the hosted writer's bounded `write_all` does.
     Pump,
+    /// The writer pump, with `send_timeout` running from the last byte that
+    /// left rather than from the frame's start: pvxs's bufferevent write
+    /// timeout, which a peer that keeps draining does not trip however long
+    /// its frame takes.
+    PumpSinceProgress,
     /// The protocol above, which watches its own sends and may keep a stalled
     /// connection open while it probes (CA's `send_on_circuit`, C's
     /// `tcpSendWatchdog`). While the guard holds its sender the pump only
@@ -1108,8 +1129,7 @@ fn writer_pump(
         room.wake();
         // `is_closed` counts strong senders only, so [`ChannelWriter`]'s weak
         // one does not hold it open: it turns when the guard lets go.
-        let rearm = || stall == SendStallOwner::Caller && !rx.is_closed();
-        if let Err(e) = write_frame(&sock, &frame, send_timeout, rearm) {
+        if let Err(e) = write_frame(&sock, &frame, send_timeout, stall, || !rx.is_closed()) {
             debug!(label, error = %e, "blocking writer: send failed, ending connection");
             break;
         }
@@ -1164,27 +1184,8 @@ impl Drop for WriterPumpGuard {
 /// producer that emits one frame at a time and waits for it gets, at depth 1,
 /// the same backpressure a blocking socket write would.
 ///
-/// `send_timeout` bounds one whole frame and needs no cooperation from the
-/// caller: [`write_frame_deadline`] owns the wait it is enforced by. The pump
-/// owns the stall verdict ([`SendStallOwner::Pump`]).
+/// `send_timeout` bounds a write as `stall` applies it.
 pub fn spawn_writer_pump(
-    worker: Worker,
-    sock: Arc<TcpStream>,
-    label: &str,
-    send_timeout: Duration,
-    queue_depth: usize,
-) -> (ChannelWriter, WriterPumpGuard) {
-    spawn_writer_pump_with_stall(
-        worker,
-        sock,
-        label,
-        send_timeout,
-        SendStallOwner::Pump,
-        queue_depth,
-    )
-}
-
-fn spawn_writer_pump_with_stall(
     worker: Worker,
     sock: Arc<TcpStream>,
     label: &str,
@@ -1197,6 +1198,7 @@ fn spawn_writer_pump_with_stall(
     let adapter = ChannelWriter {
         tx: tx.downgrade(),
         room: room.clone(),
+        stall,
     };
     let pump_label = label.to_string();
     let job = worker.run(move || writer_pump(sock, rx, room, send_timeout, stall, pump_label));
@@ -1253,6 +1255,13 @@ pub struct GuardedWriter {
     _lease: Arc<SetLease>,
 }
 
+impl GuardedWriter {
+    /// [`ChannelWriter::stall_owner`].
+    pub fn stall_owner(&self) -> SendStallOwner {
+        self.inner.stall_owner()
+    }
+}
+
 impl tokio::io::AsyncWrite for GuardedWriter {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -1277,7 +1286,8 @@ pub struct PumpConfig {
     /// `SO_RCVTIMEO`. NOT a shutdown mechanism — a protocol's idle timeout is
     /// typically hours, so what ends a parked reader is the guard's `shutdown`.
     pub read_timeout: Duration,
-    /// The bound on writing one whole frame; see [`write_frame_deadline`].
+    /// The bound on writing a frame, as `stall_owner` applies it; see
+    /// [`write_frame_deadline`].
     pub send_timeout: Duration,
     /// Whether missing `send_timeout` ends the connection while the writer
     /// is held; see [`SendStallOwner`].
@@ -1370,7 +1380,7 @@ pub fn drive_socket_blocking(
         config.queue_depth,
         Some(config.read_timeout),
     );
-    let (writer, writer_guard) = spawn_writer_pump_with_stall(
+    let (writer, writer_guard) = spawn_writer_pump(
         writer_worker,
         stream,
         label,
@@ -1581,6 +1591,7 @@ mod tests {
         let mut writer = ChannelWriter {
             tx: tx.downgrade(),
             room,
+            stall: SendStallOwner::Pump,
         };
         writer.write_all(b"frame").await.expect("queued");
         assert_eq!(rx.recv().await.as_deref(), Some(&b"frame"[..]));
@@ -1682,6 +1693,36 @@ mod tests {
             started.elapsed() < send_timeout * 20,
             "the deadline bounded the whole frame: {:?}",
             started.elapsed()
+        );
+        drop(server);
+    }
+
+    /// Run from the last progress, the deadline still ends a peer that stops
+    /// reading.
+    #[cfg(unix)]
+    #[test]
+    fn a_progress_deadline_ends_a_peer_that_stops_reading() {
+        let (client, server) = socket_pair();
+        let send_timeout = Duration::from_millis(200);
+        // Never read from `server`, so the socket buffers fill and stay full.
+        let big = vec![0u8; 8 * 1024 * 1024];
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let outcome = write_frame(
+                &client,
+                &big,
+                send_timeout,
+                SendStallOwner::PumpSinceProgress,
+                || false,
+            );
+            let _ = tx.send(outcome.map_err(|e| e.kind()));
+        });
+        let outcome = rx
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the deadline ends the write");
+        assert_eq!(
+            outcome.expect_err("a peer that stopped reading trips the deadline"),
+            io::ErrorKind::TimedOut
         );
         drop(server);
     }
@@ -1802,6 +1843,7 @@ mod tests {
             Arc::new(client),
             "sender-order",
             Duration::from_secs(5),
+            SendStallOwner::Pump,
             1,
         );
         let started = Instant::now();
@@ -1921,6 +1963,31 @@ mod tests {
                 body.contains(concat!("pump_thread_", "lost(")),
                 "`{owner}` can lose a pump thread without saying so"
             );
+        }
+    }
+
+    /// The writer half reports what its pump was told, so the protocol above
+    /// learns from the pump whether to time its own writes.
+    #[test]
+    fn a_writer_reports_the_stall_owner_its_pump_was_told() {
+        for owner in [
+            SendStallOwner::Pump,
+            SendStallOwner::PumpSinceProgress,
+            SendStallOwner::Caller,
+        ] {
+            let (client, server) = socket_pair();
+            let (_reader, writer) = drive_socket_blocking(
+                &TEST_POOL,
+                client,
+                "stall-owner",
+                &PumpConfig {
+                    stall_owner: owner,
+                    ..PumpConfig::default()
+                },
+            )
+            .expect("pumps started");
+            assert_eq!(writer.stall_owner(), owner);
+            drop(server);
         }
     }
 

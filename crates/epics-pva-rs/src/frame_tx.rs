@@ -1,0 +1,274 @@
+//! The send side of a PVA TCP circuit: frames gathered for one vectored
+//! write. Short parts are copied into one contiguous run, so a storm of tiny
+//! frames still costs few iovecs; a long part, and every shared body, goes on
+//! the wire from where it already is.
+
+use bytes::Bytes;
+use epics_base_rs::runtime::blocking_io::{ChannelWriter, GuardedWriter, SendStallOwner};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+/// A circuit's write half, which says whether the writer task above it must
+/// end the circuit once the peer stops taking bytes. It must where it writes
+/// the socket itself; where a pump writes the socket, the pump was told who
+/// ends it when it was spawned, and the half reports that.
+pub(crate) trait CircuitWrite: AsyncWrite + Unpin + Send {
+    fn writer_owns_stall(&self) -> bool;
+}
+
+fn pump_leaves_stall_to_writer(owner: SendStallOwner) -> bool {
+    match owner {
+        SendStallOwner::Caller => true,
+        SendStallOwner::Pump | SendStallOwner::PumpSinceProgress => false,
+    }
+}
+
+impl CircuitWrite for ChannelWriter {
+    fn writer_owns_stall(&self) -> bool {
+        pump_leaves_stall_to_writer(self.stall_owner())
+    }
+}
+
+impl CircuitWrite for GuardedWriter {
+    fn writer_owns_stall(&self) -> bool {
+        pump_leaves_stall_to_writer(self.stall_owner())
+    }
+}
+
+#[cfg(tokio_backend)]
+impl CircuitWrite for tokio::net::tcp::OwnedWriteHalf {
+    fn writer_owns_stall(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(unix)]
+impl CircuitWrite for epics_base_rs::runtime::readiness::WriteHalf {
+    fn writer_owns_stall(&self) -> bool {
+        true
+    }
+}
+
+/// A split stream: TLS on either end, and the tests' in-memory pipes.
+impl<T: AsyncWrite + Send> CircuitWrite for tokio::io::WriteHalf<T> {
+    fn writer_owns_stall(&self) -> bool {
+        true
+    }
+}
+
+/// A part at most this long is copied into the batch's contiguous run.
+const COPY_MAX: usize = 4 * 1024;
+
+#[derive(Default)]
+pub(crate) struct WireBatch {
+    bytes: Vec<u8>,
+    parts: Vec<Part>,
+    len: usize,
+}
+
+enum Part {
+    Copied(std::ops::Range<usize>),
+    Owned(Vec<u8>),
+    Shared(Bytes),
+}
+
+impl WireBatch {
+    /// Bytes in the batch.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Append a frame: `head`, then `body`.
+    pub(crate) fn push(&mut self, head: Vec<u8>, body: Bytes) {
+        self.len += head.len() + body.len();
+        if head.len() > COPY_MAX {
+            self.parts.push(Part::Owned(head));
+        } else if self.bytes.is_empty() {
+            self.bytes = head;
+            self.copied(0);
+        } else {
+            let start = self.bytes.len();
+            self.bytes.extend_from_slice(&head);
+            self.copied(start);
+        }
+        if body.len() > COPY_MAX {
+            self.parts.push(Part::Shared(body));
+        } else {
+            let start = self.bytes.len();
+            self.bytes.extend_from_slice(&body);
+            self.copied(start);
+        }
+    }
+
+    /// Account `bytes[start..]`, just appended, to the run it extends.
+    fn copied(&mut self, start: usize) {
+        let end = self.bytes.len();
+        if start == end {
+            return;
+        }
+        match self.parts.last_mut() {
+            Some(Part::Copied(run)) if run.end == start => run.end = end,
+            _ => self.parts.push(Part::Copied(start..end)),
+        }
+    }
+
+    /// Empty the batch. The contiguous run is released rather than kept, so
+    /// a connection holds no write buffer between writes.
+    pub(crate) fn clear(&mut self) {
+        self.bytes = Vec::new();
+        self.parts.clear();
+        self.len = 0;
+    }
+
+    /// Write the whole batch to `w`.
+    pub(crate) async fn write_to<W>(&self, w: &mut W) -> std::io::Result<()>
+    where
+        W: AsyncWrite + Unpin + ?Sized,
+    {
+        let mut slices: Vec<std::io::IoSlice<'_>> = self
+            .parts
+            .iter()
+            .map(|part| std::io::IoSlice::new(self.part(part)))
+            .collect();
+        if let [one] = &slices[..] {
+            return w.write_all(one).await;
+        }
+        let mut slices = &mut slices[..];
+        std::io::IoSlice::advance_slices(&mut slices, 0);
+        while !slices.is_empty() {
+            let n = w.write_vectored(slices).await?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            std::io::IoSlice::advance_slices(&mut slices, n);
+        }
+        Ok(())
+    }
+
+    fn part<'a>(&'a self, part: &'a Part) -> &'a [u8] {
+        match part {
+            Part::Copied(range) => &self.bytes[range.clone()],
+            Part::Owned(v) => v,
+            Part::Shared(b) => b,
+        }
+    }
+
+    /// The batch as it goes on the wire.
+    #[cfg(test)]
+    pub(crate) fn wire(&self) -> Vec<u8> {
+        self.parts
+            .iter()
+            .flat_map(|p| self.part(p))
+            .copied()
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Takes at most `cap` bytes per write, from at most two slices.
+    struct Trickle {
+        out: Vec<u8>,
+        cap: usize,
+        writes: usize,
+    }
+
+    impl AsyncWrite for Trickle {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let n = buf.len().min(self.cap);
+            self.out.extend_from_slice(&buf[..n]);
+            self.writes += 1;
+            std::task::Poll::Ready(Ok(n))
+        }
+
+        fn poll_write_vectored(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            bufs: &[std::io::IoSlice<'_>],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let mut left = self.cap;
+            for b in bufs.iter().take(2) {
+                let n = b.len().min(left);
+                self.out.extend_from_slice(&b[..n]);
+                left -= n;
+            }
+            self.writes += 1;
+            std::task::Poll::Ready(Ok(self.cap - left))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn pattern(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| (i as u8) ^ seed).collect()
+    }
+
+    /// Small, long and shared parts reach the wire in order and whole,
+    /// however little each write takes.
+    #[epics_macros_rs::epics_test]
+    async fn every_part_reaches_the_wire_in_order() {
+        let frames: Vec<(Vec<u8>, Vec<u8>)> = vec![
+            (pattern(13, 1), pattern(1 << 20, 2)),
+            (pattern(40, 3), vec![]),
+            (pattern(COPY_MAX + 1, 4), vec![]),
+            (pattern(COPY_MAX, 5), pattern(7, 6)),
+            (vec![], vec![]),
+            (pattern(1, 7), vec![]),
+        ];
+        let expect: Vec<u8> = frames
+            .iter()
+            .flat_map(|(h, b)| h.iter().chain(b).copied())
+            .collect();
+        for cap in [1, 5, 4096, 1 << 20, usize::MAX] {
+            let mut batch = WireBatch::default();
+            for (h, b) in &frames {
+                batch.push(h.clone(), Bytes::from(b.clone()));
+            }
+            assert_eq!(batch.len(), expect.len());
+            assert!(batch.wire() == expect);
+            let mut w = Trickle {
+                out: Vec::new(),
+                cap,
+                writes: 0,
+            };
+            batch.write_to(&mut w).await.unwrap();
+            assert!(w.out == expect, "cap {cap}");
+        }
+    }
+
+    /// A long shared body is written from its own allocation; short heads
+    /// and short bodies share one run, so a storm of small frames is one
+    /// slice.
+    #[test]
+    fn a_long_shared_body_is_not_copied() {
+        let body = Bytes::from(pattern(1 << 20, 9));
+        let mut batch = WireBatch::default();
+        batch.push(pattern(13, 1), body.clone());
+        batch.push(pattern(13, 2), Bytes::from(pattern(10, 4)));
+        batch.push(pattern(13, 3), Bytes::new());
+        assert_eq!(batch.parts.len(), 3);
+        assert!(matches!(&batch.parts[1], Part::Shared(b) if b.as_ptr() == body.as_ptr()));
+        assert!(matches!(&batch.parts[2], Part::Copied(r) if r.len() == 36));
+    }
+}

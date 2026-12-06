@@ -83,7 +83,8 @@ pub fn addr_in_use() -> &'static str {
 
 /// Every text an epics-rs binary prints for a bind `epics_libcom_rs::net::port_held`
 /// reads as held: [`addr_in_use`], and on Windows std's text for WSAEACCES,
-/// which an `SO_REUSEADDR` bind over a held address gets.
+/// which an `SO_REUSEADDR` bind over a held address gets, and any bind in an
+/// excluded port range.
 pub fn held_texts() -> &'static [String] {
     static TEXTS: OnceLock<Vec<String>> = OnceLock::new();
     TEXTS.get_or_init(|| {

@@ -14,6 +14,11 @@ pub enum CodecName {
     BSLZ4,
     /// LZ4 in the HDF5 framing variant (C++ `NDCODEC_LZ4HDF5`).
     LZ4HDF5,
+    /// Zstandard, as the HDF5 zstd filter (32015) stores a chunk. Not in C.
+    Zstd,
+    /// Bitshuffle then Zstandard, as the HDF5 bitshuffle filter (32008)
+    /// stores a chunk with compression 3. Not in C.
+    BSZstd,
     /// Any other name, kept as given: C `NDCodec_t::name` is a free string
     /// (NDCodec.h:35) that consumers match by name.
     Other(Arc<str>),
@@ -31,6 +36,8 @@ impl CodecName {
             Self::Blosc => "blosc",
             Self::BSLZ4 => "bslz4",
             Self::LZ4HDF5 => "lz4hdf5",
+            Self::Zstd => "zstd",
+            Self::BSZstd => "bszstd",
             Self::Other(name) => name,
         }
     }
@@ -38,7 +45,7 @@ impl CodecName {
     /// [`Self::as_str`] as the `CODEC` parameter's value, shared, so a
     /// frame's `setStringParam(NDCodec, ...)` copies no bytes.
     pub(crate) fn octet(&self) -> Arc<[u8]> {
-        static KNOWN: std::sync::LazyLock<[Arc<[u8]>; 7]> = std::sync::LazyLock::new(|| {
+        static KNOWN: std::sync::LazyLock<[Arc<[u8]>; 9]> = std::sync::LazyLock::new(|| {
             std::array::from_fn(|i| CodecName::from_ordinal(i as i32).as_str().as_bytes().into())
         });
         match self {
@@ -57,13 +64,16 @@ impl CodecName {
             "blosc" => Self::Blosc,
             "bslz4" => Self::BSLZ4,
             "lz4hdf5" => Self::LZ4HDF5,
+            "zstd" => Self::Zstd,
+            "bszstd" => Self::BSZstd,
             other => Self::Other(other.into()),
         }
     }
 
     /// Value of the `COMPRESSOR` parameter that selects this codec, i.e. C
     /// `NDCodecCompressor_t` (NDCodec.h:7-15): NONE=0, JPEG=1, ZLIB=2,
-    /// BLOSC=3, LZ4=4, LZ4HDF5=5, BSLZ4=6.
+    /// BLOSC=3, LZ4=4, LZ4HDF5=5, BSLZ4=6; then ZSTD=7 and BSZSTD=8, which C
+    /// does not have.
     ///
     /// This is the single mapping between the `COMPRESSOR` wire value and the
     /// codec, used both when the operator writes the parameter and when the
@@ -79,6 +89,8 @@ impl CodecName {
             Self::LZ4 => Some(4),
             Self::LZ4HDF5 => Some(5),
             Self::BSLZ4 => Some(6),
+            Self::Zstd => Some(7),
+            Self::BSZstd => Some(8),
             Self::Other(_) => None,
         }
     }
@@ -94,6 +106,8 @@ impl CodecName {
             4 => Self::LZ4,
             5 => Self::LZ4HDF5,
             6 => Self::BSLZ4,
+            7 => Self::Zstd,
+            8 => Self::BSZstd,
             _ => Self::None,
         }
     }
@@ -217,7 +231,7 @@ mod tests {
     #[test]
     fn from_name_keeps_any_name() {
         for name in [
-            "", "jpeg", "zlib", "lz4", "blosc", "bslz4", "lz4hdf5", "szip",
+            "", "jpeg", "zlib", "lz4", "blosc", "bslz4", "lz4hdf5", "zstd", "bszstd", "szip",
         ] {
             assert_eq!(CodecName::from_name(name).as_str(), name);
         }
@@ -244,6 +258,8 @@ mod tests {
         assert_eq!(CodecName::Blosc.as_str(), "blosc");
         assert_eq!(CodecName::BSLZ4.as_str(), "bslz4");
         assert_eq!(CodecName::LZ4HDF5.as_str(), "lz4hdf5");
+        assert_eq!(CodecName::Zstd.as_str(), "zstd");
+        assert_eq!(CodecName::BSZstd.as_str(), "bszstd");
     }
 
     #[test]

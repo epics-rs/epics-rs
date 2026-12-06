@@ -51,7 +51,8 @@ Source: `client/state.rs::ChannelState`, plus the transitions in
   socket: when an ECHO is answered inside its window, the read loop
   emits `CircuitResponsive`.
 - Disconnect always re-searches, never gives up; the search engine's
-  bucket ring paces the retries (see "Reconnection backoff").
+  early rungs and bucket ring pace the retries (see "Reconnection
+  backoff").
 - `Shutdown` is a terminal state set when the user drops the channel;
   the coordinator removes the entry shortly after.
 
@@ -60,12 +61,13 @@ Source: `client/state.rs::ChannelState`, plus the transitions in
 `handle_disconnect` (`client/mod.rs`) sends every channel of the lost
 circuit back to search through `schedule_reconnect` as
 `SearchRequest::Schedule { reason: SearchReason::Reconnect }`.
-`placement` puts a `Reconnect` search in the current bucket, after
-pvxs `Channel::disconnect` with no holdoff, and its retries then
-follow `cascade_smoothed_next` like any other search. Only a
-`Refused` search (a create reply with a bad native type) waits on the
-disconnect governor (`Slot::Governed`, released every
-`DISCONNECT_GOVERNOR_PERIOD`).
+A `Reconnect` search starts on the first early rung with no holdoff,
+after pvxs `Channel::disconnect` (libca's `installDisconnectedChannel`
+holds it on the disconnect governor instead), climbs the rungs while
+unanswered and then follows `cascade_smoothed_next` in the bucket ring
+like any other search. Only a `Refused` search (a create reply with a
+bad native type) waits on the disconnect governor (`Slot::Governed`,
+released onto the first rung every `DISCONNECT_GOVERNOR_PERIOD`).
 
 ## Search lifecycle
 
@@ -73,22 +75,21 @@ disconnect governor (`Slot::Governed`, released every
               ┌──────────────────────┐
               │  Schedule (reason)   │
               └──────────┬───────────┘
-                         │ placement → bucket (Initial also
-                         │ fires at once via fire_searches)
+                         │ enlist_from(0)
+                         ▼
+              ┌──────────────────────┐ no response by the
+              │  early rung i        │◀──┐ next expiry
+              │  expire → req, resp  │───┘ → climb_to(i + 1)
+              └──────────┬───────────┘
+                         │ the top rung unanswered
                          ▼
               ┌──────────────────────┐
-              │  buckets[slot]       │◀──┐
-              └──────────┬───────────┘   │ no response
-                         │               │ → attempt += 1
-                         │ tick reaches  │ → cascade_smoothed_next
-                         ▼  the bucket   │
-              ┌──────────────────────┐   │
-              │  process_bucket →    │───┘
-              │  fire_searches       │
-              │   (UDP+nameserver)   │
+              │  buckets[slot]       │◀──┐ no response
+              │  process_bucket →    │───┘ → attempt += 1
+              │  fire_searches       │     → cascade_smoothed_next
               └──────────┬───────────┘
-                         │
-                         │ SEARCH response
+                         │ SEARCH response (from a rung or the ring,
+                         │ UDP or nameserver)
                          ▼
               ┌──────────────────────┐
               │handle_search_response│ → emit Found
@@ -102,9 +103,13 @@ Sources:
   `schedule_reconnect` → `SearchRequest::Schedule { reason: Reconnect }`
 - Beacon anomaly: `CoordRequest::ForceRescanServer` →
   `SearchRequest::Schedule { reason: BeaconAnomaly }` for every
-  disconnected or searching channel; this runs one ring at `FAST_TICK`
-  (`SearchEngineState::poke`), so every pending search retries within
-  about 6 s
+  disconnected or searching channel; a search on a later rung or in
+  the ring restarts on the first rung
+  (`SearchEngineState::beacon_anomaly`), and the resends are paced by
+  that rung's frames per try
+- Refused: a create reply with a bad native type →
+  `SearchRequest::Schedule { reason: Refused }` → `Slot::Governed`
+  until the next governor tick
 
 ## Connect sequence (client + server, success path)
 
@@ -166,7 +171,8 @@ ch.get_with_timeout returns Ok((dtype, value))
 
 On an error path the server answers `READ_NOTIFY` with the ECA status
 in `cid`. The read loop claims the ioid the same way and `fail_read`
-hands the waiter `Err(CaError::ServerError(eca_status))`.
+hands the waiter `Err(CaError::ServerError(eca_status))`, or
+`Err(CaError::Disconnected)` for ECA_DISCONN.
 
 ## Write sequence
 
@@ -351,8 +357,9 @@ A few invariants worth explicitly stating:
    and that circuit's read loop claims from.
 
 2. **Bounded memory**: every per-channel structure has a fixed
-   upper bound. Per-subscription mpsc is bounded (256). Per-server
-   write queue is bounded (4096 frames). Diagnostic history is bounded
+   upper bound. Per-subscription mpsc is bounded (256). Per-circuit
+   send queue holds at most `0x58000` bytes plus one request for an
+   async caller, which waits for it to drain. Diagnostic history is bounded
    (256 events). There is no growth path on long-running soak.
 
 3. **In-flight failure**: every operation that produces a future

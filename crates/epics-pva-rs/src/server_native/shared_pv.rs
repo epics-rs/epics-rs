@@ -32,7 +32,7 @@ use epics_base_rs::types::RecordName;
 use parking_lot::Mutex;
 use tokio::sync::mpsc::error::TryRecvError;
 
-use super::source::{Marks, MonitorStream, MonitorUpdate, SourceRead};
+use super::source::{Marks, MonitorStream, MonitorUpdate, ReadMarks, SourceRead};
 use crate::proto::BitSet;
 use crate::pvdata::{FieldDesc, PvField, RpcReply};
 use crate::server_native::source::{ChannelInvalidator, OpError};
@@ -147,6 +147,57 @@ struct MonitorQueueInner<T> {
     limit: usize,
     /// True once the producer side (SharedPV) signals no more data.
     producer_done: bool,
+    /// The op's request mask, once the server adopted this queue.
+    admission: Option<Admission<T>>,
+    seat: Seat<T>,
+}
+
+/// Where the op's first post is when the ring's reader keeps it as another
+/// element type ([`MonitorRing::hold_first`]).
+enum Seat<T> {
+    /// Not held: every slot is `items`'.
+    Free,
+    /// The reader holds it, and it takes one of `limit`'s slots ahead of
+    /// `items`. At `limit` 1 it is the tail too, so a post folds into it
+    /// (`queue.back().assign(val)`): `fold` is what did, for the reader to
+    /// apply as it takes the seed.
+    Held { fold: Option<T> },
+}
+
+impl<T: SquashTail> MonitorQueueInner<T> {
+    /// [`post_to_queue`] on this ring, past a seat the reader holds.
+    fn post(&mut self, value: T, maybe: bool) -> Posted {
+        let limit = self.limit;
+        match &mut self.seat {
+            Seat::Free => post_to_queue(&mut self.items, limit, value, maybe),
+            Seat::Held { .. } if limit > 1 || value.is_terminal() => {
+                post_to_queue(&mut self.items, limit - 1, value, maybe)
+            }
+            Seat::Held { .. } if maybe => Posted::Dropped,
+            Seat::Held { fold: Some(tail) } => {
+                tail.squash(value);
+                Posted::Squashed
+            }
+            Seat::Held { fold } => {
+                *fold = Some(value);
+                Posted::Squashed
+            }
+        }
+    }
+}
+
+/// pvxs `doPost`'s `real = first || testmask(val, pvMask)`
+/// (`servermon.cpp:261-265`), decided before the queue is touched.
+struct Admission<T> {
+    /// pvxs `MonitorOp::first`: the op's first post is exempt.
+    first: bool,
+    selects: Box<dyn FnMut(&T) -> bool + Send>,
+}
+
+impl<T: SquashTail> Admission<T> {
+    fn admits(&mut self, value: &T) -> bool {
+        std::mem::take(&mut self.first) || value.is_terminal() || (self.selects)(value)
+    }
 }
 
 struct MonitorQueueShared<T> {
@@ -162,6 +213,9 @@ struct MonitorQueueShared<T> {
     /// `g.subscribers.clone()`) keeps this count above 1 while the
     /// canonical outbox lives, so its drop never closes the inbox.
     producer_count: AtomicUsize,
+    /// The MONITOR op this queue serves, which reports its depth and
+    /// squashes (pvxs `maxQueue`/`nSquash`).
+    stat: std::sync::OnceLock<Arc<super::peers::MonitorStat>>,
 }
 
 /// Sender half of a per-subscriber queue. Held by `SharedPV::subscribers`.
@@ -209,6 +263,13 @@ pub type MonitorInbox = MonitorRing<PvField>;
 pub trait SquashTail {
     /// Fold `newer` into `self`, the ring's tail.
     fn squash(&mut self, newer: Self);
+
+    /// pvxs's null `Value`, the end of the stream: appended even to a full
+    /// ring (`servermon.cpp:273`, `|| !val`), so it never replaces the
+    /// newest real update.
+    fn is_terminal(&self) -> bool {
+        false
+    }
 }
 
 impl SquashTail for PvField {
@@ -234,6 +295,71 @@ impl<T> MonitorRing<T> {
         self._producers = Some(Box::new(producers));
         self
     }
+
+    /// Count this queue's depth and squashes into the op's `stat` from now on.
+    pub(crate) fn report_into(&self, stat: &Arc<super::peers::MonitorStat>) {
+        let _ = self.shared.stat.set(Arc::clone(stat));
+    }
+
+    /// Whether the producer has closed, so what is queued is all that will
+    /// come.
+    pub(crate) fn producer_done(&self) -> bool {
+        self.shared.inner.lock().producer_done
+    }
+}
+
+impl<T: SquashTail> MonitorRing<T> {
+    /// Queue only what the op's request mask `selects`, from now on and out of
+    /// what is queued already, so an update outside the mask never takes a
+    /// slot or squashes a real one (pvxs `servermon.cpp:261-265`). `first`:
+    /// the ring's first element is the op's first post, exempt from the test.
+    pub(crate) fn admit_only(&self, first: bool, selects: Box<dyn FnMut(&T) -> bool + Send>) {
+        let mut inner = self.shared.inner.lock();
+        let mut admission = Admission { first, selects };
+        inner.items.retain(|v| admission.admits(v));
+        inner.admission = Some(admission);
+    }
+
+    /// Make `seed` the op's first post, ahead of what was posted since the
+    /// ring was handed out. pvxs posts the connect-time value into the op's
+    /// queue like any update (`servermon.cpp:273`), so it takes one of the
+    /// `queueSize` slots, and what follows it queues and squashes behind it.
+    pub(crate) fn put_first(&self, seed: T) {
+        let mut inner = self.shared.inner.lock();
+        let behind = std::mem::replace(&mut inner.items, VecDeque::from([seed]));
+        self.requeue(&mut inner, behind);
+        drop(inner);
+        self.shared.notify.notify_one();
+    }
+
+    /// [`Self::put_first`] for a seed the reader keeps as another element
+    /// type, a mapped ring's: the ring holds its slot until
+    /// [`Self::release_first`].
+    pub(crate) fn hold_first(&self) {
+        let mut inner = self.shared.inner.lock();
+        inner.seat = Seat::Held { fold: None };
+        let behind = std::mem::take(&mut inner.items);
+        self.requeue(&mut inner, behind);
+    }
+
+    /// Give back the slot [`Self::hold_first`] took, as the reader takes the
+    /// seed, with what folded into it meanwhile.
+    pub(crate) fn release_first(&self) -> Option<T> {
+        match std::mem::replace(&mut self.shared.inner.lock().seat, Seat::Free) {
+            Seat::Held { fold } => fold,
+            Seat::Free => None,
+        }
+    }
+
+    /// Post `behind` again, after the seed, as if posted after it.
+    fn requeue(&self, inner: &mut MonitorQueueInner<T>, behind: VecDeque<T>) {
+        for value in behind {
+            let posted = inner.post(value, false);
+            if let Some(stat) = self.shared.stat.get() {
+                posted.count_into(stat);
+            }
+        }
+    }
 }
 
 fn make_monitor_queue<T>(limit: usize) -> (MonitorOutbox<T>, MonitorRing<T>) {
@@ -249,11 +375,14 @@ fn make_monitor_queue<T>(limit: usize) -> (MonitorOutbox<T>, MonitorRing<T>) {
             items: VecDeque::new(),
             limit,
             producer_done: false,
+            admission: None,
+            seat: Seat::Free,
         }),
         notify: tokio::sync::Notify::new(),
         receiver_dropped: AtomicBool::new(false),
         // Exactly one producer endpoint exists at creation.
         producer_count: AtomicUsize::new(1),
+        stat: std::sync::OnceLock::new(),
     });
     (
         MonitorOutbox {
@@ -264,6 +393,52 @@ fn make_monitor_queue<T>(limit: usize) -> (MonitorOutbox<T>, MonitorRing<T>) {
             _producers: None,
         },
     )
+}
+
+/// What [`post_to_queue`] did with a value.
+pub(crate) enum Posted {
+    /// Appended; the queue now holds this many.
+    Queued(usize),
+    /// Folded into the tail.
+    Squashed,
+    /// Dropped: full, and the post was a `maybe`.
+    Dropped,
+}
+
+impl Posted {
+    /// Count this post in the op's report (pvxs `maxQueue`/`nSquash`).
+    pub(crate) fn count_into(&self, stat: &super::peers::MonitorStat) {
+        match *self {
+            Self::Queued(len) => stat.queued(len),
+            Self::Squashed => stat.squashed(),
+            Self::Dropped => {}
+        }
+    }
+}
+
+/// pvxs `doPost`'s queue step (`servermon.cpp:273-287`), applied by every
+/// monitor queue: a source's ring, and the server's own queue for a stream
+/// that has none. A terminal is always appended; anything else is appended
+/// below `limit` and, at it, folded into the tail ([`SquashTail`],
+/// `queue.back().assign(val)`) or, for a `maybe` post, dropped.
+pub(crate) fn post_to_queue<T: SquashTail>(
+    items: &mut VecDeque<T>,
+    limit: usize,
+    value: T,
+    maybe: bool,
+) -> Posted {
+    if items.len() < limit.max(1) || value.is_terminal() {
+        items.push_back(value);
+        return Posted::Queued(items.len());
+    }
+    if maybe {
+        return Posted::Dropped;
+    }
+    items
+        .back_mut()
+        .expect("a queue at its limit of at least one has a tail")
+        .squash(value);
+    Posted::Squashed
 }
 
 impl<T: SquashTail> MonitorOutbox<T> {
@@ -279,15 +454,15 @@ impl<T: SquashTail> MonitorOutbox<T> {
             // Producer already closed; keep outbox alive so Drop delivers the signal.
             return true;
         }
-        if inner.items.len() < inner.limit {
-            inner.items.push_back(value);
-        } else if !maybe {
-            // pvxs servermon.cpp:283-286: queue.back().assign(val) — squash tail
-            if let Some(tail) = inner.items.back_mut() {
-                tail.squash(value);
-            }
+        if let Some(admission) = inner.admission.as_mut()
+            && !admission.admits(&value)
+        {
+            return true;
         }
-        // maybe+full: drop silently — same as pvxs "nope" branch (servermon.cpp:287)
+        let posted = inner.post(value, maybe);
+        if let Some(stat) = self.shared.stat.get() {
+            posted.count_into(stat);
+        }
         drop(inner);
         self.shared.notify.notify_one();
         !self.shared.receiver_dropped.load(Ordering::Relaxed)
@@ -299,6 +474,11 @@ impl<T> MonitorOutbox<T> {
     /// be delivered any more, so the holder should drop this endpoint.
     pub fn is_closed(&self) -> bool {
         self.shared.receiver_dropped.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.shared.inner.lock().items.len()
     }
 }
 
@@ -425,7 +605,32 @@ enum PvState {
         desc: FieldDesc,
         value: PvField,
         marks: BitSet,
+        posted: PostedMarks,
     },
+}
+
+/// The last [`SharedPV::post_delta`]'s marks and the set it handed its
+/// monitors. A post that repeats them hands over that same set, so each
+/// monitor's changed-bitset, keyed on the set's identity ([`Marks`]), is
+/// resolved once for the run of posts instead of once per post.
+#[derive(Default)]
+struct PostedMarks(Option<(BitSet, Arc<[String]>)>);
+
+impl PostedMarks {
+    /// `marks` as the set a monitor gets: `None` for every field.
+    fn marks(&mut self, desc: &FieldDesc, marks: &BitSet) -> Option<Marks> {
+        if marks.get(0) {
+            return None;
+        }
+        if let Some((bits, set)) = &self.0
+            && bits == marks
+        {
+            return Some(Marks::Shared(Arc::clone(set)));
+        }
+        let set: Arc<[String]> = crate::pvdata::encode::changed_bitset_paths(desc, marks).into();
+        self.0 = Some((marks.clone(), Arc::clone(&set)));
+        Some(Marks::Shared(set))
+    }
 }
 
 /// The marks of a wholly-assigned value: the root bit.
@@ -477,8 +682,7 @@ impl Subscriber {
 /// Queue a post of `value`, which assigned `marked` (`None`: all of it), on
 /// every subscriber, dropping those whose reader is gone. A full queue
 /// squashes its tail (pvxs `servermon.cpp:283-286`).
-fn deliver(subscribers: &mut Vec<Subscriber>, value: &PvField, marked: Option<Vec<String>>) {
-    let marked = marked.map(|m| Marks::Shared(m.into()));
+fn deliver(subscribers: &mut Vec<Subscriber>, value: &PvField, marked: Option<Marks>) {
     subscribers.retain(|s| s.post(value, marked.as_ref()));
 }
 
@@ -676,6 +880,7 @@ impl SharedPV {
             desc,
             value: initial,
             marks,
+            posted: PostedMarks::default(),
         };
         drop(g);
         // Release every op parked on the closed PV. pvxs moves `pending`
@@ -811,6 +1016,7 @@ impl SharedPV {
             desc,
             value: cur,
             marks,
+            ..
         } = &mut inner.state
         else {
             return Err(crate::error::PvaError::Protocol(
@@ -852,6 +1058,7 @@ impl SharedPV {
             desc,
             value: cur,
             marks: assigned,
+            posted,
         } = &mut inner.state
         else {
             return Err(crate::error::PvaError::Protocol(
@@ -864,7 +1071,8 @@ impl SharedPV {
             ))
         })?;
         assigned.union_with(marks);
-        deliver(&mut inner.subscribers, cur, marked_paths(desc, marks));
+        let marked = posted.marks(desc, marks);
+        deliver(&mut inner.subscribers, cur, marked);
         Ok(inner.subscribers.len())
     }
 
@@ -932,12 +1140,15 @@ impl SharedPV {
     }
 
     fn read_open(state: &PvState) -> Option<SourceRead> {
-        let PvState::Open { desc, value, marks } = state else {
+        let PvState::Open {
+            desc, value, marks, ..
+        } = state
+        else {
             return None;
         };
         Some(SourceRead {
             value: value.clone(),
-            marked: marked_paths(desc, marks),
+            marked: marked_paths(desc, marks).map(ReadMarks::Paths),
         })
     }
 
@@ -1037,6 +1248,7 @@ impl SharedPV {
                         desc: opened,
                         value: prior,
                         marks,
+                        ..
                     } = &mut inner.state
                     else {
                         return Err("SharedPV not open".into());
@@ -1065,7 +1277,8 @@ impl SharedPV {
                     // close-race fix. pvxs servermon.cpp:283-286:
                     // squash-to-tail for a normal post; retain drops
                     // receivers that have closed.
-                    deliver(&mut inner.subscribers, &merged, marked_paths(desc, &posted));
+                    let marked = marked_paths(desc, &posted).map(|m| Marks::Shared(m.into()));
+                    deliver(&mut inner.subscribers, &merged, marked);
                     *prior = merged;
                     marks.union_with(&posted);
                     return Ok(());
@@ -1870,7 +2083,12 @@ impl super::source::ChannelSource for SharedSource {
     /// `SharedPV::attach` (`sharedpv.cpp:299-313`), kept separate from
     /// monitor subscription. A GET/PUT/RPC/GET_FIELD-only channel opens
     /// the producer here, not only a monitoring one.
-    fn notify_channel_open(&self, name: &[u8], _ctx: &super::source::ChannelContext) {
+    fn notify_channel_open(
+        &self,
+        name: &[u8],
+        _ctx: &super::source::ChannelContext,
+        _channel: &super::source::ChannelControl,
+    ) {
         let pv = self.pvs.lock().get(name).cloned();
         if let Some(p) = pv {
             p.attach_channel();
@@ -1881,7 +2099,12 @@ impl super::source::ChannelSource for SharedSource {
     /// `SharedPV` so it can fire `on_last_disconnect` on the last channel
     /// leaving (pvxs `sharedpv.cpp:278-296`). Mirror of
     /// [`super::source::ChannelSource::notify_channel_open`].
-    fn notify_channel_close(&self, name: &[u8], _ctx: &super::source::ChannelContext) {
+    fn notify_channel_close(
+        &self,
+        name: &[u8],
+        _ctx: &super::source::ChannelContext,
+        _channel: &super::source::ChannelControl,
+    ) {
         let pv = self.pvs.lock().get(name).cloned();
         if let Some(p) = pv {
             p.detach_channel();
@@ -2336,7 +2559,9 @@ mod tests {
 
         // Channel attach (the CREATE_CHANNEL owner's hook) drives lazy
         // open — no monitor subscription involved.
-        src.notify_channel_open(b"dut", &ctx);
+        let channel =
+            super::super::source::ChannelControl::new(1, tokio::sync::mpsc::unbounded_channel().0);
+        src.notify_channel_open(b"dut", &ctx, &channel);
         assert_eq!(opened.load(Ordering::SeqCst), 1);
         assert!(
             src.get_value(b"dut").await.is_some(),
@@ -2344,7 +2569,7 @@ mod tests {
         );
 
         // Channel close drives onLastDisconnect → PV closes again.
-        src.notify_channel_close(b"dut", &ctx);
+        src.notify_channel_close(b"dut", &ctx, &channel);
         assert!(
             src.get_value(b"dut").await.is_none(),
             "PV closed after last channel detaches"
@@ -3167,19 +3392,25 @@ mod tests {
         let pv = SharedPV::new();
         pv.open_value(crate::pvdata::Value::create_from(nt_scalar_ts_desc()))
             .unwrap();
-        assert_eq!(pv.read().unwrap().marked, paths(&[]));
+        assert_eq!(
+            pv.read().unwrap().marked.map(ReadMarks::into_paths),
+            paths(&[])
+        );
         let (seed, mut rx) = pv.subscribe_seeded(4).unwrap();
-        assert_eq!(seed.marked, paths(&[]));
+        assert_eq!(seed.marked.clone().map(ReadMarks::into_paths), paths(&[]));
 
         pv.post_delta(&bits(&[1]), &nt_scalar_ts_value(5, 0, 0))
             .unwrap();
-        assert_eq!(pv.read().unwrap().marked, paths(&["value"]));
+        assert_eq!(
+            pv.read().unwrap().marked.map(ReadMarks::into_paths),
+            paths(&["value"])
+        );
         assert_eq!(update_marks(rx.try_recv().unwrap()), paths(&["value"]));
 
         pv.post_delta(&bits(&[3]), &nt_scalar_ts_value(0, 9, 0))
             .unwrap();
         assert_eq!(
-            pv.read().unwrap().marked,
+            pv.read().unwrap().marked.map(ReadMarks::into_paths),
             paths(&["value", "timeStamp.secondsPastEpoch"])
         );
         assert_eq!(
@@ -3188,7 +3419,7 @@ mod tests {
         );
 
         pv.try_post_checked(nt_scalar_ts_value(6, 1, 1)).unwrap();
-        assert_eq!(pv.read().unwrap().marked, None);
+        assert_eq!(pv.read().unwrap().marked.map(ReadMarks::into_paths), None);
         assert_eq!(update_marks(rx.try_recv().unwrap()), None);
 
         // `open()` assigns every field.
@@ -3196,7 +3427,10 @@ mod tests {
         whole
             .open(nt_scalar_ts_desc(), nt_scalar_ts_value(0, 0, 0))
             .unwrap();
-        assert_eq!(whole.read().unwrap().marked, None);
+        assert_eq!(
+            whole.read().unwrap().marked.map(ReadMarks::into_paths),
+            None
+        );
     }
 
     /// A full queue folds a post into its tail with `assign`
@@ -3220,6 +3454,122 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    /// A post folded into a full ring's tail over a leaf the tail also
+    /// changed reports that leaf as overrun (pva2pva `moncache.cpp:160-168`),
+    /// and the op the ring reports into counts the squash.
+    #[test]
+    fn a_squash_over_a_changed_leaf_reports_overrun() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_ts_desc(), nt_scalar_ts_value(0, 0, 0))
+            .unwrap();
+        let (_, mut rx) = pv.subscribe_seeded(1).unwrap();
+        let stat = Arc::new(super::super::peers::MonitorStat::default());
+        rx.report_into(&stat);
+        pv.post_delta(&bits(&[1]), &nt_scalar_ts_value(5, 0, 0))
+            .unwrap();
+        pv.post_delta(&bits(&[1, 3]), &nt_scalar_ts_value(6, 9, 0))
+            .unwrap();
+        let u = rx.try_recv().unwrap();
+        assert_eq!(u.overrun, ["value"]);
+        assert_eq!(
+            stat.report(0, false),
+            super::super::peers::MonitorReport {
+                ioid: 0,
+                max_queue: 1,
+                n_squash: 1,
+            }
+        );
+    }
+
+    /// Posts that repeat their marks hand a monitor one set, so it resolves
+    /// the changed-bitset once for the run; new marks get a set of their own.
+    #[test]
+    fn posts_with_the_same_marks_share_one_set() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_ts_desc(), nt_scalar_ts_value(0, 0, 0))
+            .unwrap();
+        let (_, mut rx) = pv.subscribe_seeded(4).unwrap();
+        pv.post_delta(&bits(&[1]), &nt_scalar_ts_value(5, 0, 0))
+            .unwrap();
+        pv.post_delta(&bits(&[1]), &nt_scalar_ts_value(6, 0, 0))
+            .unwrap();
+        pv.post_delta(&bits(&[3]), &nt_scalar_ts_value(6, 9, 0))
+            .unwrap();
+        let sets: Vec<Marks> = (0..3)
+            .map(|_| rx.try_recv().unwrap().marked.unwrap())
+            .collect();
+        assert!(sets[0].same_set(&sets[1]));
+        assert!(!sets[1].same_set(&sets[2]));
+        assert_eq!(sets[1], vec!["value".to_string()]);
+        assert_eq!(sets[2], vec!["timeStamp.secondsPastEpoch".to_string()]);
+    }
+
+    /// The seed put first takes a slot, and what was posted before it queues
+    /// and squashes behind it as if posted after it; a terminal stays last.
+    #[test]
+    fn a_seed_put_first_takes_a_slot_ahead_of_the_backlog() {
+        let (post, mut rx) = MonitorRing::<MonitorUpdate>::bounded(2);
+        let update = |v: i32| MonitorUpdate::from(PvField::Scalar(ScalarValue::Int(v)));
+        post.post(update(1), false);
+        post.post(update(2), false);
+        post.post(update(3), false);
+        post.post(MonitorUpdate::type_change(), false);
+        rx.put_first(update(0));
+        let mut got = Vec::new();
+        while let Ok(u) = rx.try_recv() {
+            got.push(match &*u.value {
+                _ if u.type_changed => -1,
+                PvField::Scalar(ScalarValue::Int(v)) => *v,
+                other => panic!("not an int: {other:?}"),
+            });
+        }
+        assert_eq!(got, [0, 3, -1]);
+    }
+
+    /// A ring the server adopts with a request mask drops what the mask
+    /// rejects, out of its backlog and as it is posted, so a rejected post
+    /// takes no slot and squashes nothing (pvxs `servermon.cpp:261-265`).
+    #[test]
+    fn an_adopted_ring_queues_only_what_the_request_mask_selects() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_ts_desc(), nt_scalar_ts_value(0, 0, 0))
+            .unwrap();
+        let (_, mut rx) = pv.subscribe_seeded(2).unwrap();
+        let stamp = |v: i32, secs: i64| {
+            pv.post_delta(&bits(&[3]), &nt_scalar_ts_value(v, secs, 0))
+                .unwrap();
+        };
+        let value = |v: i32, secs: i64| {
+            pv.post_delta(&bits(&[1]), &nt_scalar_ts_value(v, secs, 0))
+                .unwrap();
+        };
+        stamp(0, 1);
+        rx.admit_only(
+            false,
+            Box::new(|u: &MonitorUpdate| {
+                u.marked
+                    .as_ref()
+                    .is_none_or(|m| m.iter().any(|p| p == "value"))
+            }),
+        );
+        value(5, 1);
+        stamp(5, 2);
+        value(6, 2);
+        value(7, 2);
+        let mut got = Vec::new();
+        while let Ok(u) = rx.try_recv() {
+            let PvField::Structure(s) = &*u.value else {
+                panic!("not a structure");
+            };
+            got.push(s.fields[0].1.clone());
+        }
+        assert_eq!(
+            got,
+            [5, 7].map(|v| PvField::Scalar(ScalarValue::Int(v))),
+            "the stamp-only posts take no slot; 7 squashes into 6"
+        );
+    }
+
     /// A mailbox PUT posts the client's value (`sharedpv.cpp:116-140`): what
     /// it marked, plus the two timeStamp leaves the server stamps when the
     /// client marked none.
@@ -3239,7 +3589,10 @@ mod tests {
         pv.put_delta(&desc, &bits(&[1]), nt_scalar_ts_value(11, 0, 0))
             .unwrap();
         assert_eq!(update_marks(rx.try_recv().unwrap()), stamped);
-        assert_eq!(pv.read().unwrap().marked, stamped);
+        assert_eq!(
+            pv.read().unwrap().marked.map(ReadMarks::into_paths),
+            stamped
+        );
 
         pv.put_delta(&desc, &bits(&[1, 3]), nt_scalar_ts_value(12, 5, 0))
             .unwrap();

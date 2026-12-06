@@ -171,9 +171,6 @@ impl PvDatabaseSource {
             render,
             property_filters.clone(),
         );
-        // A post is held by this monitor's ring or by the server's queue
-        // behind it, each bounded by the negotiated limit.
-        let held = opts.queue_size.saturating_mul(2);
         let (stream, halves) = attach_record_pair(
             &self.events,
             &db,
@@ -185,7 +182,7 @@ impl PvDatabaseSource {
                 limit: opts.queue_size as usize,
             },
             || {
-                let mut ring = PostRing::new(held, door.read()?);
+                let mut ring = PostRing::new(opts.queue_size, door.read()?);
                 // Only a stream the gate seeds has a first post to wait for; the
                 // ungated one carries updates alone (`subscribe_checked_opts_marked`).
                 let mut prime = gate_seeds.then(|| Prime::new(is_value_field));
@@ -1264,7 +1261,12 @@ impl ChannelSource for PvDatabaseSource {
     /// with the channel exactly as `dbChannelDelete` frees the filter pvt
     /// (`dbChannel.c:714-725`). The wire layer fires this once per opened
     /// channel, for explicit DESTROY_CHANNEL and connection teardown alike.
-    fn notify_channel_close(&self, name: &[u8], ctx: &crate::server_native::ChannelContext) {
+    fn notify_channel_close(
+        &self,
+        name: &[u8],
+        ctx: &crate::server_native::ChannelContext,
+        _channel: &crate::server_native::ChannelControl,
+    ) {
         let mut cache = self.channels.lock();
         if let Some(by_name) = cache.get_mut(&ctx.peer) {
             by_name.remove(name);
@@ -2002,9 +2004,11 @@ where
 /// carrying a tree of its own: each event is filled in place into a slot no
 /// queued post still holds.
 ///
-/// `cap` is the negotiated queue limit plus one. When the next event is
+/// `cap` is the negotiated queue limit plus two. When the next event is
 /// mapped the queue holds at most `limit` posts — a squash frees the tail's
-/// slot only after that push — so a free slot exists by construction. Slots
+/// slot only after that push — and the server holds one more, the frame it
+/// took from the queue and is sending, so a free slot exists by
+/// construction. Slots
 /// are built on first need rather than at subscribe, so a client's
 /// `queueSize` preallocates nothing it does not fill.
 ///
@@ -2036,7 +2040,7 @@ impl PostRing {
             layout: None,
             slots: Vec::new(),
             next: 0,
-            cap: (queue_limit as usize).saturating_add(1),
+            cap: (queue_limit as usize).saturating_add(2),
         }
     }
 
@@ -4641,7 +4645,11 @@ ASG(LOCKED) {
                 .read_checked(checked, ctx.clone())
                 .await
                 .expect("served");
-            let marked = read.marked.clone().unwrap_or_default();
+            let marked = read
+                .marked
+                .clone()
+                .map(crate::server_native::ReadMarks::into_paths)
+                .unwrap_or_default();
             assert_eq!(
                 marked.iter().any(|l| l == "display.precision"),
                 precision,
@@ -4825,7 +4833,9 @@ ASG(LOCKED) {
             "a second peer's channel owns its own filter state"
         );
 
-        source.notify_channel_close(name.as_bytes(), &ctx_a);
+        let channel =
+            crate::server_native::ChannelControl::new(1, tokio::sync::mpsc::unbounded_channel().0);
+        source.notify_channel_close(name.as_bytes(), &ctx_a, &channel);
         assert!(
             source.channels.lock().get(&ctx_a.peer).is_none(),
             "closing the channel drops the peer's map entirely once empty"

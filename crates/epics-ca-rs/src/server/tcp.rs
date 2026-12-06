@@ -1153,6 +1153,9 @@ pub(crate) struct ClientState {
     /// circuits never have one. See [`WriteNotifyQueue`].
     #[cfg(tokio_backend)]
     write_notify_queue: Option<WriteNotifyQueue>,
+    /// This circuit's SEARCHes still resolving. See [`CircuitSearches`].
+    #[cfg(tokio_backend)]
+    searches: CircuitSearches,
     /// This circuit's GETs that could not answer at once. See
     /// [`ParkedReads`].
     parked_reads: ParkedReads,
@@ -1498,6 +1501,8 @@ impl ClientState {
             tls_channel_binding: None,
             #[cfg(tokio_backend)]
             write_notify_queue: None,
+            #[cfg(tokio_backend)]
+            searches: CircuitSearches::default(),
             parked_reads: ParkedReads::default(),
             circuit_monitors: None,
             stats,
@@ -4109,69 +4114,31 @@ pub(crate) async fn dispatch_message(
             // host's TCP SEARCH could resolve (and lazily instantiate) a
             // PV the pvlist forbids — parity with C `pvExistTest` passing
             // the client host to `gateAs::findEntry`.
-            if db.has_name_from(pv_name, Some(peer)).await {
-                // C parity: `search_reply_tcp`
-                // (`rsrv/camessage.c:2275-2277`) sends:
-                //   m_postsize  = 0  (no payload — TCP search reply
-                //                 carries no minor-version trailer,
-                //                 unlike UDP)
-                //   m_dataType  = ca_server_port (carries the port)
-                //   m_count     = 0
-                //   m_cid       = ~0U (INADDR_BROADCAST — tells client
-                //                 to use TCP peer addr as server IP;
-                //                 libca `tcpiiu::searchRespNotify`
-                //                 explicitly checks `msg.m_cid !=
-                //                 INADDR_BROADCAST` and falls back to
-                //                 `this->address()` on the sentinel)
-                //   m_available = client's m_available (the cid)
-                //
-                // The previous code wrote `m_cid = 0` (INADDR_ANY) and
-                // an 8-byte minor-version payload. C libca client at
-                // `tcpiiu.cpp:2209` treats anything != INADDR_BROADCAST
-                // as a literal IP, so `m_cid = 0` would surface as a
-                // server at 0.0.0.0:port — unroutable. With this fix
-                // the reply is now byte-equivalent to the C softIoc.
-                let mut resp = CaHeader::new(CA_PROTO_SEARCH);
-                resp.data_type = state.tcp_port;
-                resp.set_payload_size(0, 0, state.client_minor_version())
-                    .expect("a zero-payload, zero-count reply is never extended");
-                resp.cid = u32::MAX; // ~0U — "use TCP peer addr"
-                resp.available = hdr.available;
-
-                writer.push(resp.to_bytes().to_vec());
-            } else if hdr.data_type == CA_DO_REPLY {
-                // Explicit negative reply requested — send NOT_FOUND so
-                // the client doesn't have to wait for a search timeout.
-                //
-                // C parity: `search_fail_reply` (rsrv/camessage.c:2075-2089)
-                // copies the request's `m_dataType`/`m_count`/`m_cid`/
-                // `m_available` verbatim into the response. The previous
-                // Rust path overwrote `count` with the server's
-                // CA_MINOR_VERSION and `cid` with the request's
-                // `m_available` (which happens to equal `m_cid` for
-                // libca search frames, but the parity intent is
-                // "echo m_cid"). With this fix the reply is byte-
-                // equivalent to a C softIoc fail reply.
-                match copy_in_header(
-                    CA_PROTO_NOT_FOUND,
-                    hdr.data_type,
-                    hdr.actual_count(),
-                    hdr.cid,
-                    hdr.available,
-                    &[],
-                    state.client_minor_version(),
-                ) {
-                    Ok(frame) => writer.push(frame),
-                    // `camessage.c:2079-2085`, `__FILE__`/`__LINE__` as softIoc
-                    // prints them; the circuit stays.
-                    Err(ExtendedHeaderUnsupported) => epics_base_rs::runtime::log::errlog_printf(
-                        "../rsrv/camessage.c at 2138: should always get sufficient space for \
-                         search fail reply?\n",
-                    ),
+            let (tcp_port, minor) = (state.tcp_port, state.client_minor_version());
+            let found = match crate::server::udp::answer_now(db.has_name_from(pv_name, Some(peer)))
+            {
+                Some(found) => found,
+                None => {
+                    #[cfg(tokio_backend)]
+                    if let Some(reactor) = delivery.spawn_on() {
+                        let (db, outbox, name, hdr) =
+                            (db.clone(), writer.clone(), pv_name.to_vec(), *hdr);
+                        state.searches.spawn(reactor, async move {
+                            let found = db.has_name_from(&name, Some(peer)).await;
+                            if let Some(frame) = search_answer_tcp(&hdr, found, tcp_port, minor) {
+                                let credit = outbox.reserve().await;
+                                outbox.push_with(frame, credit);
+                                outbox.flush();
+                            }
+                        });
+                        return Ok(Dispatched::Done);
+                    }
+                    db.has_name_from(pv_name, Some(peer)).await
                 }
+            };
+            if let Some(frame) = search_answer_tcp(hdr, found, tcp_port, minor) {
+                writer.push(frame);
             }
-            // Otherwise silent — clients without CA_DO_REPLY treat absence
-            // as "this server doesn't have it" and move on.
         }
 
         CA_PROTO_CLEAR_CHANNEL => {
@@ -8372,6 +8339,108 @@ record(stringin, "SI") { field(SIMM, "YES") field(SIOL, "abc") field(SIMS, "MAJO
     }
 }
 
+/// C `search_reply_tcp`'s answer to `hdr` once whether its name exists is
+/// known, which pcas gives the same way when the exist test completes later
+/// (`casStrmClient.cc:1257-1287`): a reply when it exists, NOT_FOUND when it
+/// does not and the client asked for one.
+fn search_answer_tcp(hdr: &CaHeader, found: bool, tcp_port: u16, minor: u16) -> Option<Vec<u8>> {
+    if found {
+        // C parity: `search_reply_tcp`
+        // (`rsrv/camessage.c:2275-2277`) sends:
+        //   m_postsize  = 0  (no payload — TCP search reply
+        //                 carries no minor-version trailer,
+        //                 unlike UDP)
+        //   m_dataType  = ca_server_port (carries the port)
+        //   m_count     = 0
+        //   m_cid       = ~0U (INADDR_BROADCAST — tells client
+        //                 to use TCP peer addr as server IP;
+        //                 libca `tcpiiu::searchRespNotify`
+        //                 explicitly checks `msg.m_cid !=
+        //                 INADDR_BROADCAST` and falls back to
+        //                 `this->address()` on the sentinel)
+        //   m_available = client's m_available (the cid)
+        //
+        // The previous code wrote `m_cid = 0` (INADDR_ANY) and
+        // an 8-byte minor-version payload. C libca client at
+        // `tcpiiu.cpp:2209` treats anything != INADDR_BROADCAST
+        // as a literal IP, so `m_cid = 0` would surface as a
+        // server at 0.0.0.0:port — unroutable. With this fix
+        // the reply is now byte-equivalent to the C softIoc.
+        let mut resp = CaHeader::new(CA_PROTO_SEARCH);
+        resp.data_type = tcp_port;
+        resp.set_payload_size(0, 0, minor)
+            .expect("a zero-payload, zero-count reply is never extended");
+        resp.cid = u32::MAX; // ~0U — "use TCP peer addr"
+        resp.available = hdr.available;
+        return Some(resp.to_bytes().to_vec());
+    }
+    if hdr.data_type != CA_DO_REPLY {
+        // Otherwise silent — clients without CA_DO_REPLY treat absence
+        // as "this server doesn't have it" and move on.
+        return None;
+    }
+    // Explicit negative reply requested — send NOT_FOUND so
+    // the client doesn't have to wait for a search timeout.
+    //
+    // C parity: `search_fail_reply` (rsrv/camessage.c:2075-2089)
+    // copies the request's `m_dataType`/`m_count`/`m_cid`/
+    // `m_available` verbatim into the response. The previous
+    // Rust path overwrote `count` with the server's
+    // CA_MINOR_VERSION and `cid` with the request's
+    // `m_available` (which happens to equal `m_cid` for
+    // libca search frames, but the parity intent is
+    // "echo m_cid"). With this fix the reply is byte-
+    // equivalent to a C softIoc fail reply.
+    match copy_in_header(
+        CA_PROTO_NOT_FOUND,
+        hdr.data_type,
+        hdr.actual_count(),
+        hdr.cid,
+        hdr.available,
+        &[],
+        minor,
+    ) {
+        Ok(frame) => Some(frame),
+        // `camessage.c:2079-2085`, `__FILE__`/`__LINE__` as softIoc
+        // prints them; the circuit stays.
+        Err(ExtendedHeaderUnsupported) => {
+            epics_base_rs::runtime::log::errlog_printf(
+                "../rsrv/camessage.c at 2138: should always get sufficient space for \
+                 search fail reply?\n",
+            );
+            None
+        }
+    }
+}
+
+/// A circuit's SEARCHes whose lookup did not answer at once, each resolving
+/// on a task of its own so it holds up no other request, and aborted with
+/// the circuit.
+#[cfg(tokio_backend)]
+#[derive(Default)]
+struct CircuitSearches(Vec<epics_base_rs::runtime::task::TaskAbortHandle>);
+
+#[cfg(tokio_backend)]
+impl CircuitSearches {
+    fn spawn(
+        &mut self,
+        reactor: &epics_base_rs::runtime::task::Reactor,
+        search: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        self.0.retain(|task| !task.is_finished());
+        self.0.push(reactor.spawn(search).abort_handle());
+    }
+}
+
+#[cfg(tokio_backend)]
+impl Drop for CircuitSearches {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
 struct CircuitMonitors {
     task: epics_base_rs::runtime::task::TaskAbortHandle,
 }
@@ -11965,8 +12034,8 @@ mod non_graceful_disconnect_teardown_tests {
                 peer,
                 &mut batch,
                 &mut ready,
-            )
-            .await;
+                &mut Vec::new(),
+            );
             let replied = !ready.is_empty() || batch.shape_trailing().is_some();
             assert_eq!(replied, found, "UDP SEARCH {name:?}");
         }

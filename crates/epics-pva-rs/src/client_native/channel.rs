@@ -22,12 +22,12 @@
 // (1 search-timeout test gated out on the exec backend below; §4.2 UDP search,
 // stage 3.)
 
-// RTEMS-EXEC-MODEL-ALLOW(2): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(3): checked - these run and pass in the exec-backend
 // suite.
 use epics_base_rs::runtime::task::Reactor;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use parking_lot::RwLock;
 use tokio::sync::{Mutex, Notify};
@@ -35,7 +35,7 @@ use tokio::sync::{Mutex, Notify};
 use crate::error::{PvaError, PvaResult};
 
 use super::beacon_throttle::BeaconTracker;
-use super::search_engine::SearchEngine;
+use super::search_engine::{Entry, SearchEngine, SearchHit, SearchReason, SearchWaiter};
 use super::server_conn::{ChanStat, ConnConfig, CreateReply, CreatedSid, ServerConn};
 
 // pvxs seeds each ID namespace from a distinct non-zero base (commit
@@ -95,10 +95,9 @@ pub struct Channel {
     pub state_changed: Notify,
     user: epics_base_rs::types::PvString,
     host: epics_base_rs::types::PvString,
-    op_timeout: std::time::Duration,
-    /// TCP idle timeout threaded through to `ConnectionPool::get_or_connect`
-    /// and ultimately into the per-connection heartbeat task.
-    /// pvxs `effective.tcpTimeout` (clientconn.cpp:71-72).
+    /// The circuit bound threaded through `ConnectionPool::get_or_connect`
+    /// into each `ServerConn`: pvxs `effective.tcpTimeout`
+    /// (clientconn.cpp:71-72).
     tcp_timeout: std::time::Duration,
     /// Shared connection pool (so multiple channels to the same server
     /// share a single TCP virtual circuit).
@@ -110,63 +109,84 @@ pub struct Channel {
     /// first server, it pops the next alternative before falling back to
     /// a fresh UDP search.
     alternatives: parking_lot::Mutex<Vec<Candidate>>,
-    /// Earliest instant at which `ensure_active` is allowed to attempt a
-    /// fresh connect, or `None` when reconnect may proceed immediately.
-    /// Set per pvxs failure class (see `reconnect_holdoff`): a
-    /// Connecting-stage TCP failure arms the fixed 10-bucket reconnect
-    /// holdoff (pvxs `Channel::disconnect`, src/client.cpp:156-165, pushed via
-    /// :206-214), a searched `CREATE_CHANNEL` refusal arms nothing (pvxs
-    /// sets the channel back to Searching in the current bucket,
-    /// clientconn.cpp:368-378), and a direct/forced-server refusal arms the
-    /// fixed holdoff to stand in for pvxs "wait for reconnect"
-    /// (clientconn.cpp:379-385). No Rust-only exponential counter is carried
-    /// across these pvxs-distinct transitions.
+    /// Earliest instant at which a forced-server channel's `ensure_active`
+    /// may attempt a fresh connect, set per failure class (see
+    /// `reconnect_holdoff`). A searched channel is held off in the search
+    /// ring instead.
     holdoff_until: parking_lot::Mutex<Option<std::time::Instant>>,
-    /// Set when this channel's SID ends on its circuit — a server-initiated
-    /// `CMD_DESTROY_CHANNEL` or the channel's own release — before any op
-    /// of the SID is woken (`server_conn::end_sid`).
-    /// `is_active` consults the flag so the next `ensure_active` falls
-    /// through to a fresh search even though the cached
-    /// `ChannelState::Active` says otherwise. Reset by `activate` before it
-    /// binds a SID. pvxs e668038 "client track opByIOID per
-    /// channel" parity — without it monitor streams silently hang
-    /// after a server-side SharedPV close.
-    server_destroyed: Arc<std::sync::atomic::AtomicBool>,
-    /// Pulsed alongside `server_destroyed` to wake `wait_until_inactive`
-    /// even when no other state transition has occurred.
-    server_destroyed_notify: Arc<Notify>,
-    /// `(sid, server)` the channel last bound (`activate`), released
-    /// (`ServerConn::release_channel`) on the way out of Active.
-    last_close_registration: parking_lot::Mutex<Option<(u32, Arc<ServerConn>)>>,
-    /// Latched on the first successful Active transition. Distinguishes
-    /// a fresh `find()` from a reconnect re-search so the search engine
-    /// can pick `SearchReason::Initial` (immediate broadcast + place at
-    /// `current_bucket+1` for fast single-channel latency) vs
-    /// `SearchReason::Reconnect` (place at `current_bucket`, no
-    /// immediate fire — pvxs `Channel::disconnect` parity). pvxs /
-    /// ca-rs parity.
-    has_been_active: std::sync::atomic::AtomicBool,
-    /// Warm-GET fast path: cache the (sid, ioid, intro, slot) of a
-    /// successfully completed default `op_get` so subsequent calls on
-    /// the same channel can skip INIT and reuse the server-side
-    /// introspection binding. Lazily invalidated when `ensure_active`
-    /// returns a different (server, sid) — no need to hook the state
-    /// transition path. See `op_get_inner`.
-    pub(crate) cached_get: parking_lot::Mutex<Option<CachedGet>>,
+    /// What the bindings of the channel's SIDs share.
+    link: Arc<Link>,
+    /// The SID the channel holds (`activate`), released
+    /// (`ServerConn::release_channel`) on the way out of Active. Changed only
+    /// under the state lock.
+    last_close_registration: parking_lot::Mutex<Option<Bound>>,
+    /// Latched when a `find()` of this channel first returns. Only the first
+    /// search is `SearchReason::Initial` (immediate broadcast); every later
+    /// one, after a disconnect or a failed attempt, is
+    /// `SearchReason::Reconnect` and waits for the next ring tick, as pvxs
+    /// `Channel::disconnect` puts the channel back in the current bucket.
+    searched_before: std::sync::atomic::AtomicBool,
+    /// The channel's search, pvxs's `searchBuckets` entry
+    /// (`client.cpp:209-214`). It outlives the op that started it, so an op
+    /// that gives up leaves the search and its backoff to the next op; only
+    /// its answer, the channel binding, closing or dropping it ends it.
+    search: parking_lot::Mutex<Search>,
+    /// Pulsed when `search` is answered.
+    search_changed: Notify,
+    /// Warm-GET fast path: the ops of successfully completed GETs, one per
+    /// INIT pvRequest, so a later GET on the same channel with the same
+    /// request can skip INIT and reuse the server-side binding. Lazily
+    /// invalidated when `ensure_active` returns a different (server, sid) —
+    /// no need to hook the state transition path. See `op_get_inner`.
+    pub(crate) cached_get: parking_lot::Mutex<WarmGets>,
     /// This channel's report counters (pvxs `Channel::statTx` / `statRx`,
     /// clientimpl.h:213): every request sent and reply received for it,
     /// across every circuit it has been on.
     stats: Arc<ChanStat>,
 }
 
-/// Server-side state cached after the first successful default GET
-/// against a channel. Lets subsequent GETs skip INIT — saves one
-/// round-trip per call (~50µs localhost).
+/// Server-side state cached after a successful GET against a channel. Lets
+/// later GETs with the same pvRequest skip INIT — saves one round-trip per
+/// call (~50µs localhost).
 pub(crate) struct CachedGet {
     pub(crate) server: std::sync::Weak<ServerConn>,
     pub(crate) sid: u32,
     pub(crate) ioid: u32,
     pub(crate) intro: Arc<crate::pvdata::FieldDesc>,
+    /// The INIT pvRequest the op was opened with, as encoded on the wire:
+    /// only a GET sending the same bytes may re-exec it.
+    pub(crate) request: Box<[u8]>,
+}
+
+/// A channel's kept GET ops, at most [`WarmGets::BOUND`], least recently
+/// kept first. A GET takes its request's op out for as long as it runs, so a
+/// concurrent GET with the same request finds none and runs cold; whichever
+/// of the two is kept last stays, and the other is dropped.
+#[derive(Default)]
+pub(crate) struct WarmGets(Vec<CachedGet>);
+
+impl WarmGets {
+    /// Each kept op holds a server op and a router slot, so the bound caps
+    /// what one channel pins upstream however many requests its callers
+    /// send. Past it a request runs cold, as every GET did before the cache.
+    const BOUND: usize = 4;
+
+    /// The op opened with `request`, out of the cache.
+    pub(crate) fn take(&mut self, request: &[u8]) -> Option<CachedGet> {
+        let at = self.0.iter().position(|c| *c.request == *request)?;
+        Some(self.0.remove(at))
+    }
+
+    /// Keep `op` as the most recently used. Dropped, which ends them: an op
+    /// kept for the same request, and past the bound the least recently
+    /// kept, which is where an op of a lost binding ends up.
+    pub(crate) fn keep(&mut self, op: CachedGet) {
+        self.0.retain(|c| *c.request != *op.request);
+        if self.0.len() == Self::BOUND {
+            self.0.remove(0);
+        }
+        self.0.push(op);
+    }
 }
 
 /// A cached op that is not put back is abandoned however it left the
@@ -188,6 +208,339 @@ impl Drop for Channel {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// The channel's side of one SID it binds, which the circuit's close
+/// registration of the SID holds: whoever ends the SID ends it through here,
+/// and an end or release names the binding it ends, so none reaches a SID
+/// bound since.
+#[derive(Default)]
+pub(crate) struct Binding {
+    /// Set when the SID ends on its circuit — a server-initiated
+    /// `CMD_DESTROY_CHANNEL`, the channel's own release or the circuit's
+    /// loss — before any op of the SID is woken, so the next `ensure_active`
+    /// falls through to a fresh search though the state still says `Active`.
+    /// Without it monitor streams silently hang after a server-side
+    /// SharedPV close (pvxs e668038).
+    destroyed: AtomicBool,
+    /// Pulsed as the SID ends, after `destroyed`.
+    ended: Notify,
+    /// What the channel's bindings share; none for a bare registration.
+    link: Option<Arc<Link>>,
+}
+
+/// What a channel's bindings share.
+#[derive(Default)]
+struct Link {
+    /// Pulsed at each end of the bound SID, after `destroyed`, even when no
+    /// state transition occurs.
+    ended: Notify,
+    connectors: parking_lot::Mutex<Connectors>,
+}
+
+/// The SID a channel holds on a circuit, and its binding.
+struct Bound {
+    sid: u32,
+    server: Arc<ServerConn>,
+    binding: Arc<Binding>,
+}
+
+/// The channel's `connect()` registrations, pvxs `Channel::connectors`
+/// (`clientimpl.h:206`).
+#[derive(Default)]
+struct Connectors {
+    /// The binding the connectors were last told is up: set as the channel
+    /// enters `Active` on it, cleared as it ends, whether or not any is
+    /// registered. pvxs reads `state==Active` on the worker that runs both
+    /// edges.
+    bound: Option<std::sync::Weak<Binding>>,
+    list: Vec<Arc<Connector>>,
+    /// Set by the first registration, so an end can resolve the channel again.
+    channel: std::sync::Weak<Channel>,
+    /// [`reconnect_forced`] while it runs, with its number: an aborted one
+    /// may still finish an attempt after another has replaced it.
+    resolving: Option<(u64, epics_base_rs::runtime::task::TaskHandle<()>)>,
+    spawned: u64,
+}
+
+impl Binding {
+    fn of(link: &Arc<Link>) -> Arc<Self> {
+        Arc::new(Self {
+            link: Some(Arc::clone(link)),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn is_destroyed(&self) -> bool {
+        self.destroyed.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ended(&self) -> &Notify {
+        &self.ended
+    }
+
+    /// Ends the SID: marks it destroyed and runs `teardown`, then, if the
+    /// channel is still bound to it, tells each connector, resolves a channel
+    /// connectors hold again and wakes the SID's waiters. Whoever took the
+    /// SID's close registration calls it.
+    pub(crate) fn end<R>(&self, teardown: impl FnOnce() -> R) -> R {
+        self.destroyed.store(true, Ordering::Relaxed);
+        let r = teardown();
+        if let Some(link) = &self.link {
+            link.ended(self);
+        }
+        self.ended.notify_waiters();
+        r
+    }
+}
+
+impl Link {
+    /// `binding` ended: a late end of a SID the channel has since replaced
+    /// tells no one.
+    fn ended(&self, binding: &Binding) {
+        {
+            let mut c = self.connectors.lock();
+            if !c
+                .bound
+                .as_ref()
+                .is_some_and(|b| std::ptr::eq(b.as_ptr(), binding))
+            {
+                return;
+            }
+            c.bound = None;
+            if !c.list.is_empty()
+                && let Some(ch) = c.channel.upgrade()
+            {
+                for k in &c.list {
+                    if k.edge(false) {
+                        ch.deliver(k);
+                    }
+                }
+                c.resolve(&ch);
+            }
+        }
+        self.ended.notify_waiters();
+    }
+
+    /// The channel enters `Active` on `binding`, under its state lock so no
+    /// resolver sees it active before its connectors are told. False if the
+    /// SID ended since the bind: that end found it unbound and told no one,
+    /// and an end after this tells the connectors itself.
+    fn entered(&self, ch: &Channel, binding: &Arc<Binding>) -> bool {
+        let mut c = self.connectors.lock();
+        if binding.is_destroyed() {
+            return false;
+        }
+        c.bound = Some(Arc::downgrade(binding));
+        for k in &c.list {
+            if k.edge(true) {
+                ch.deliver(k);
+            }
+        }
+        true
+    }
+
+    /// Whether resolver `id` goes on after an attempt.
+    fn keep_resolving(&self, id: u64, closed: bool) -> bool {
+        let mut c = self.connectors.lock();
+        if !matches!(c.resolving, Some((n, _)) if n == id) {
+            return false;
+        }
+        if closed || c.bound.is_some() || c.list.is_empty() {
+            c.resolving = None;
+            return false;
+        }
+        true
+    }
+}
+
+impl Connectors {
+    /// Resolves an unbound channel its connectors hold, as pvxs keeps a built
+    /// channel in its search ring, or its forced server's reconnect timer,
+    /// until it connects (`client.cpp:206-224`): a searched channel waits in
+    /// the ring with no task, its answer moving it on. Its locks are leaves,
+    /// so a SID's end can call it under the channel's state lock.
+    fn resolve(&mut self, ch: &Arc<Channel>) {
+        if self.list.is_empty() {
+            return;
+        }
+        match &ch.resolver {
+            Resolver::Search(engine) => {
+                ch.ensure_search(engine, ch.ring_entry(), false);
+            }
+            Resolver::Direct(_) if self.resolving.is_none() => {
+                self.spawned += 1;
+                let id = self.spawned;
+                self.resolving =
+                    Some((id, ch.reactor().spawn(reconnect_forced(Arc::clone(ch), id))));
+            }
+            Resolver::Direct(_) => {}
+        }
+    }
+}
+
+/// Reconnects a forced-server channel its connectors hold until it binds. It
+/// ends once the channel binds or closes, or its last connector goes; the end
+/// of the next SID starts it again.
+async fn reconnect_forced(ch: Arc<Channel>, id: u64) {
+    loop {
+        let failed = ch.ensure_active().await.is_err();
+        if !ch.link.keep_resolving(id, failed && ch.is_closed()) {
+            return;
+        }
+    }
+}
+
+/// Callback type for `ConnectBuilder::on_connect` / `on_disconnect`.
+pub(crate) type ConnectCb = Box<dyn Fn() + Send + Sync + 'static>;
+
+/// A `connect()` registration, pvxs `ConnectImpl` (`clientimpl.h:160-178`):
+/// its callbacks run on the client's callback thread, one edge at a time in
+/// the order the channel made them.
+pub(crate) struct Connector {
+    on_connect: Option<ConnectCb>,
+    on_disconnect: Option<ConnectCb>,
+    /// The edges recorded under the channel's connector lock, shifted left of
+    /// the state the last one left (pvxs `_connected`).
+    edges: AtomicU64,
+    /// The edges its runs have delivered; only its runs touch it.
+    delivered: AtomicU64,
+    /// Its runs deliver nothing more.
+    stopped: AtomicBool,
+}
+
+impl Connector {
+    pub(crate) fn new(on_connect: Option<ConnectCb>, on_disconnect: Option<ConnectCb>) -> Self {
+        Self {
+            on_connect,
+            on_disconnect,
+            edges: AtomicU64::new(0),
+            delivered: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
+        }
+    }
+
+    /// Records the initial edge, pvxs's callback for the state the channel is
+    /// in when the connector is added (`client.cpp:274-282`).
+    fn first(&self, up: bool) {
+        self.edges.store(2 | u64::from(up), Ordering::Release);
+    }
+
+    /// Records the edge to `up`: false if the last one left it there.
+    fn edge(&self, up: bool) -> bool {
+        let e = self.edges.load(Ordering::Relaxed);
+        if (e & 1 == 1) == up {
+            return false;
+        }
+        self.edges
+            .store((((e >> 1) + 1) << 1) | u64::from(up), Ordering::Release);
+        true
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+}
+
+impl Connector {
+    fn run(&self) {
+        let e = self.edges.load(Ordering::Acquire);
+        let (recorded, last_up) = (e >> 1, e & 1 == 1);
+        let mut done = self.delivered.load(Ordering::Relaxed);
+        while done < recorded && !self.stopped.load(Ordering::Acquire) {
+            done += 1;
+            self.delivered.store(done, Ordering::Relaxed);
+            // Each later edge flipped the state once.
+            let cb = if last_up ^ ((recorded - done) & 1 == 1) {
+                &self.on_connect
+            } else {
+                &self.on_disconnect
+            };
+            if let Some(cb) = cb {
+                cb();
+            }
+        }
+    }
+}
+
+/// What a channel's search holds.
+#[derive(Default)]
+enum Search {
+    #[default]
+    None,
+    /// In the ring; dropping the ticket ends the search. With no op waiting
+    /// on it in [`Channel::searched`], its answer starts the act task.
+    Pending {
+        /// A [`SearchTicket`], erased: it names the channel, so proving
+        /// `Channel: Send` through it passes rustc's recursion limit.
+        ticket: Arc<dyn SearchWaiter>,
+        op_waits: bool,
+    },
+    /// Answered, for whoever holds the transition lock to act on.
+    Found(SearchHit),
+    /// The channel closed: no search starts again. Kept here, not read from
+    /// the state, so a search can start under the state lock.
+    Closed,
+}
+
+/// The channel's search in the ring. The engine holds it weakly and hands
+/// it the answer; the channel's `search` owns it, and holds the channel only
+/// weakly, so an unanswered search keeps no unused channel alive.
+struct SearchTicket(std::sync::Weak<Channel>);
+
+impl SearchWaiter for SearchTicket {
+    fn found(&self, hit: SearchHit) {
+        if let Some(ch) = self.0.upgrade() {
+            ch.found(self, hit);
+        }
+    }
+}
+
+/// An op waiting on the channel's search in [`Channel::searched`]: dropped
+/// with the answer still there, it leaves it to the act task.
+struct OpWaits<'a>(&'a Arc<Channel>);
+
+impl Drop for OpWaits<'_> {
+    fn drop(&mut self) {
+        let left = match &mut *self.0.search.lock() {
+            Search::Pending { op_waits, .. } => {
+                *op_waits = false;
+                false
+            }
+            Search::Found(_) => true,
+            Search::None | Search::Closed => false,
+        };
+        if left {
+            self.0.spawn_act();
+        }
+    }
+}
+
+/// The transition lock, held to move the channel on: by an op's `resolve` or
+/// the act task. A channel its connectors hold that is left unbound goes
+/// back in the ring, which a failed or abandoned attempt left it out of.
+struct Resolving<'a> {
+    ch: &'a Arc<Channel>,
+    _lock: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for Resolving<'_> {
+    fn drop(&mut self) {
+        let mut c = self.ch.link.connectors.lock();
+        if c.bound.is_none() {
+            c.resolve(self.ch);
+        }
+    }
+}
+
+/// How one pass over a channel's candidates ended.
+enum Attempt {
+    Bound(Arc<ServerConn>, u32),
+    /// A searched channel every candidate refused: back to searching.
+    Refused,
+    /// Its failure class's holdoff is armed.
+    Failed(PvaError),
 }
 
 /// How a channel resolves its PV name to a server address.
@@ -239,18 +592,20 @@ pub struct ConnectionPool {
     /// Single-flight gate: per-address async mutex held for the duration
     /// of a `ServerConn::connect`. Two concurrent `get_or_connect` calls
     /// for the same `addr` serialize on this lock — the first dials, the
-    /// second waits and then reuses the cached connection. Without it,
+    /// second waits and then reuses the cached connection, or returns the
+    /// failure the dial left in the gate, as pvxs fails every channel
+    /// waiting on one connection at once. Without it,
     /// both callers opened a real TCP connection and the race loser
     /// dropped its `Arc<ServerConn>`; since `ServerConn` has no Drop
     /// that cancels its tasks, the redundant socket and its
     /// reader/writer/heartbeat tasks leaked until idle timeout.
-    connecting: parking_lot::Mutex<std::collections::HashMap<std::net::SocketAddr, Arc<Mutex<()>>>>,
+    connecting: parking_lot::Mutex<std::collections::HashMap<std::net::SocketAddr, DialGate>>,
     tls: parking_lot::Mutex<Option<Arc<crate::auth::TlsClientConfig>>>,
     /// Optional opt-in cap on a single inbound message's payload length,
     /// threaded into every `ServerConn` this pool dials. `None` (the
     /// default) means **unbounded** — pvxs keeps no client-side RX cap,
-    /// and the streaming reader stays bounded by incremental 4 KiB reads
-    /// plus the `op_timeout` deadline regardless. `Some(n)` rejects (and
+    /// and the streaming reader reserves memory only in step with the bytes
+    /// that arrive, under the `tcp_timeout` read deadline, regardless. `Some(n)` rejects (and
     /// drops) any server header announcing more than `n` bytes.
     max_message_size: parking_lot::Mutex<Option<usize>>,
     /// Set by `PvaClient::close` (pvxs `Context::close`). Once true,
@@ -259,7 +614,19 @@ pub struct ConnectionPool {
     /// 4d12da87205e adds the same gate on the C++ side. Without it,
     /// an in-flight operation tearing down can spawn fresh
     /// connections during shutdown and leak the search-engine task.
-    shutdown: std::sync::atomic::AtomicBool,
+    shutdown: tokio_util::sync::CancellationToken,
+    /// The thread this client's monitor drains, and so its users' callbacks,
+    /// run on, started by the first drain. One per client, as pvxs runs a
+    /// context's callbacks on that context's worker: a callback that blocks
+    /// stalls its own client's delivery, never another client's.
+    callbacks: std::sync::OnceLock<epics_base_rs::runtime::background::DedicatedExecutor>,
+    /// The thread the rest of this client's tasks run on (circuits,
+    /// heartbeats, search, reconnects), as pvxs runs a context's I/O and
+    /// timers on its own `PVXCTCP` worker (`client.cpp:1386`); unbound they
+    /// would share the callback pool's Medium band with the IOC's callbacks.
+    /// On tokio the runtime is the executor.
+    #[cfg(exec_backend)]
+    tasks: std::sync::OnceLock<epics_base_rs::runtime::background::DedicatedExecutor>,
 }
 
 /// RAII guard for the single-flight gate slot in
@@ -274,10 +641,31 @@ pub struct ConnectionPool {
 /// That panic-safety is the point — without it a panicking dial leaked
 /// the `Arc<Mutex<()>>` entry permanently and every future caller for
 /// `addr` serialized on a dead gate.
+type DialGate = Arc<Mutex<Option<PvaError>>>;
+
+/// `e` again, for each caller that waited on the dial that failed with it.
+fn copy_of(e: &PvaError) -> PvaError {
+    match e {
+        PvaError::Io(io) => PvaError::Io(std::io::Error::new(io.kind(), io.to_string())),
+        PvaError::Timeout => PvaError::Timeout,
+        PvaError::Interrupted => PvaError::Interrupted,
+        PvaError::ChannelNotFound(s) => PvaError::ChannelNotFound(s.clone()),
+        PvaError::Protocol(s) => PvaError::Protocol(s.clone()),
+        PvaError::ResourceExhausted(s) => PvaError::ResourceExhausted(s.clone()),
+        PvaError::ConnectionRefused => PvaError::ConnectionRefused,
+        PvaError::InvalidValue(s) => PvaError::InvalidValue(s.clone()),
+        PvaError::Decode(s) => PvaError::Decode(s.clone()),
+        PvaError::Disconnected => PvaError::Disconnected,
+        PvaError::RemoteError(status) => PvaError::RemoteError(status.clone()),
+        PvaError::Finished => PvaError::Finished,
+        PvaError::Connected => PvaError::Connected,
+    }
+}
+
 struct RemoveSlotOnDrop<'a> {
     pool: &'a ConnectionPool,
     addr: std::net::SocketAddr,
-    gate: &'a Arc<Mutex<()>>,
+    gate: &'a DialGate,
 }
 
 impl Drop for RemoveSlotOnDrop<'_> {
@@ -291,9 +679,65 @@ impl Drop for RemoveSlotOnDrop<'_> {
     }
 }
 
+/// The executor in `cell`, started now if it is not yet. A start that fails
+/// leaves `cell` empty for the next caller, where a `LazyLock` would poison.
+fn start_once<'a>(
+    cell: &'a std::sync::OnceLock<epics_base_rs::runtime::background::DedicatedExecutor>,
+    name: &str,
+) -> std::io::Result<&'a epics_base_rs::runtime::background::DedicatedExecutor> {
+    if let Some(exec) = cell.get() {
+        return Ok(exec);
+    }
+    let started = epics_base_rs::runtime::background::DedicatedExecutor::new(
+        name,
+        super::server_conn::PVA_CLIENT_PRIORITY,
+        1,
+    )?;
+    if let Err(lost) = cell.set(started) {
+        lost.release();
+    }
+    Ok(cell.get_or_init(|| unreachable!("set just above")))
+}
+
+/// The client's threads are released, never joined: the last handle of a
+/// dropped client can go on any thread, among them one its callback waits on.
+impl Drop for ConnectionPool {
+    fn drop(&mut self) {
+        if let Some(callbacks) = self.callbacks.take() {
+            callbacks.release();
+        }
+        #[cfg(exec_backend)]
+        if let Some(tasks) = self.tasks.take() {
+            tasks.release();
+        }
+    }
+}
+
 impl ConnectionPool {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// The client's callback thread, which [`Self::bind`] starts before the
+    /// client builds a channel. A pool a channel was built on without `bind`
+    /// starts it here, failing the caller that needed it.
+    fn callbacks(&self) -> std::io::Result<&epics_base_rs::runtime::background::DedicatedExecutor> {
+        start_once(&self.callbacks, "PVAC-cb")
+    }
+
+    /// Starts the client's threads, if they are not yet, and returns
+    /// `reactor` spawning onto its task thread.
+    #[cfg(exec_backend)]
+    pub(crate) fn bind(&self, reactor: Reactor) -> std::io::Result<Reactor> {
+        start_once(&self.callbacks, "PVAC-cb")?;
+        Ok(reactor.with_executor(start_once(&self.tasks, "PVACTASK")?))
+    }
+
+    /// See the `exec_backend` twin: the runtime is the executor here.
+    #[cfg(tokio_backend)]
+    pub(crate) fn bind(&self, reactor: Reactor) -> std::io::Result<Reactor> {
+        start_once(&self.callbacks, "PVAC-cb")?;
+        Ok(reactor)
     }
 
     /// Enable TLS for every subsequent connect call.
@@ -361,7 +805,6 @@ impl ConnectionPool {
         addr: std::net::SocketAddr,
         user: &[u8],
         host: &[u8],
-        op_timeout: std::time::Duration,
         tcp_timeout: std::time::Duration,
     ) -> PvaResult<Arc<ServerConn>> {
         // Closed-context gate (pvxs 4d12da87205e): once `close()` /
@@ -401,7 +844,7 @@ impl ConnectionPool {
                 let mut g = self.connecting.lock();
                 g.entry(addr).or_default().clone()
             };
-            let dialing = gate.lock().await;
+            let mut dialing = gate.lock().await;
 
             // Re-check under the gate: a peer caller may have just
             // connected and published to `inner`.
@@ -409,6 +852,9 @@ impl ConnectionPool {
                 // A peer dialer owns this gate slot; it will
                 // remove it from `connecting`. We must not.
                 return Ok(conn);
+            }
+            if let Some(failed) = &*dialing {
+                return Err(copy_of(failed));
             }
 
             // The slot we acquired may be a stale gate that a previous
@@ -452,17 +898,18 @@ impl ConnectionPool {
                 .retain(|a, w| *a != addr || w.upgrade().is_some_and(|c| c.is_alive()));
             let tls = self.tls.lock().clone();
             let conn_config = ConnConfig {
-                op_timeout,
                 tcp_timeout,
                 max_message_size: *self.max_message_size.lock(),
             };
+            // Boxed: the dial is most of this future, which every channel's
+            // resolution holds, and only the dialing owner gets this far.
             let connect_result = match tls {
                 // Without the `tls` feature `TlsClientConfig` is uninhabited,
                 // so this arm cannot be reached — and is not compiled. The
                 // `None` arm below is then already exhaustive.
                 #[cfg(feature = "tls")]
                 Some(cfg) => {
-                    ServerConn::connect_tls(
+                    Box::pin(ServerConn::connect_tls(
                         reactor,
                         addr,
                         &addr.ip().to_string(),
@@ -470,14 +917,20 @@ impl ConnectionPool {
                         user,
                         host,
                         conn_config,
-                    )
+                    ))
                     .await
                 }
                 #[cfg(not(feature = "tls"))]
                 Some(cfg) => match *cfg {},
-                None => ServerConn::connect(reactor, addr, user, host, conn_config).await,
+                None => Box::pin(ServerConn::connect(reactor, addr, user, host, conn_config)).await,
             };
-            let fresh = connect_result?;
+            let fresh = match connect_result {
+                Ok(fresh) => fresh,
+                Err(e) => {
+                    *dialing = Some(copy_of(&e));
+                    return Err(e);
+                }
+            };
             // The gate serialized dialing; still prefer an alive existing
             // one in case a dead entry was re-inserted between the
             // re-check and here.
@@ -522,8 +975,7 @@ impl ConnectionPool {
     /// with `None`. Mirrors pvxs `Connection::cleanup()` resetting the
     /// socket on context close (clientconn.cpp:176-204).
     pub fn clear(&self) {
-        self.shutdown
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.shutdown.cancel();
         // Drain under the lock, then close after releasing it so a
         // connection teardown can never re-enter the pool while held.
         let conns: Vec<Arc<ServerConn>> = self
@@ -541,15 +993,14 @@ impl ConnectionPool {
     /// Channel reconnect paths consult this to skip name-server
     /// fallback during shutdown.
     pub fn is_shutdown(&self) -> bool {
-        self.shutdown.load(std::sync::atomic::Ordering::Acquire)
+        self.shutdown.is_cancelled()
+    }
+
+    /// Resolves once [`Self::clear`] has run.
+    pub async fn until_shutdown(&self) {
+        self.shutdown.cancelled().await;
     }
 }
-
-/// A *searched* channel re-enters the search ring, and pvxs paces it by how
-/// far out it lands: a Connecting-stage TCP failure is pushed 10 buckets
-/// ahead, which at the 1 s tick is ~10 s (src/client.cpp:156-165, pushed onto
-/// the ring at :206-214).
-const SEARCH_RING_HOLDOFF: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A *forced-server* channel has no search ring, so the bucket count above
 /// is a coordinate in a space that does not exist here. pvxs paces it in the
@@ -583,15 +1034,24 @@ enum FailureClass {
     CircuitLost,
 }
 
+/// How a failed pass holds off the channel's next attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holdoff {
+    /// The search re-enters the ring at [`Entry::Holdoff`], once, at the
+    /// failure, as pvxs `Channel::disconnect` pushes the channel
+    /// (src/client.cpp:156-165, :206-214): a later request joins it.
+    Ring,
+    /// The next attempt waits this long.
+    Wait(std::time::Duration),
+}
+
 /// Map a candidate-loop failure to the reconnect holdoff pvxs would apply.
 ///
 /// The resolver kind selects the *mechanism*, not just the duration: pvxs
 /// paces a searched channel by where it lands in the search ring and a
-/// forced-server channel by the circuit's own reconnect timer. Each arm
-/// therefore names its own constant — one shared value would again be a
-/// search-ring bucket count doing duty on a channel that has no ring.
+/// forced-server channel by the circuit's own reconnect timer.
 ///
-/// - searched, Connecting-stage TCP failure → [`SEARCH_RING_HOLDOFF`]
+/// - searched, Connecting-stage TCP failure → [`Holdoff::Ring`]
 ///   (pvxs src/client.cpp:156-165 / :206-213).
 /// - searched, `CREATE_CHANNEL` refusal → no holdoff; pvxs sets the channel
 ///   back to Searching in the current bucket and the ≤1 s ring tick paces
@@ -604,18 +1064,21 @@ enum FailureClass {
 ///   channel no ring holdoff (src/client.cpp:166-168) and rebuilds a forced
 ///   server's circuit through the 2 s reconnect timer (:219-223) → none when
 ///   searched, [`DIRECT_RECONNECT_HOLDOFF`] when direct.
-fn reconnect_holdoff(class: Option<FailureClass>, is_direct: bool) -> Option<std::time::Duration> {
+fn reconnect_holdoff(class: Option<FailureClass>, is_direct: bool) -> Option<Holdoff> {
     match class {
-        Some(FailureClass::Connect) if is_direct => Some(DIRECT_RECONNECT_HOLDOFF),
-        Some(FailureClass::Connect) => Some(SEARCH_RING_HOLDOFF),
-        Some(FailureClass::CreateRefusal) if is_direct => Some(DIRECT_REFUSAL_HOLDOFF),
+        Some(FailureClass::Connect) if is_direct => Some(Holdoff::Wait(DIRECT_RECONNECT_HOLDOFF)),
+        Some(FailureClass::Connect) => Some(Holdoff::Ring),
+        Some(FailureClass::CreateRefusal) if is_direct => {
+            Some(Holdoff::Wait(DIRECT_REFUSAL_HOLDOFF))
+        }
         Some(FailureClass::CreateRefusal) => None,
-        Some(FailureClass::CircuitLost) if is_direct => Some(DIRECT_RECONNECT_HOLDOFF),
+        Some(FailureClass::CircuitLost) if is_direct => {
+            Some(Holdoff::Wait(DIRECT_RECONNECT_HOLDOFF))
+        }
         Some(FailureClass::CircuitLost) => None,
-        // No classified failure. Unreachable for a direct resolver, whose
-        // candidate list is never empty; an empty searched batch already
-        // returned earlier, so this is the conservative searched default.
-        None => Some(SEARCH_RING_HOLDOFF),
+        // No candidate: the search engine dropped the find. Unreachable for
+        // a direct resolver, whose candidate list is never empty.
+        None => Some(Holdoff::Ring),
     }
 }
 
@@ -640,13 +1103,11 @@ fn refusal_reenters_search(
 }
 
 impl Channel {
-    #[allow(clippy::too_many_arguments)] // the `reactor` capability is the 8th
     pub fn new(
         reactor: Reactor,
         pv_name: String,
         user: epics_base_rs::types::PvString,
         host: epics_base_rs::types::PvString,
-        op_timeout: std::time::Duration,
         tcp_timeout: std::time::Duration,
         pool: Arc<ConnectionPool>,
         search: SearchEngine,
@@ -659,30 +1120,28 @@ impl Channel {
             state_changed: Notify::new(),
             user,
             host,
-            op_timeout,
             tcp_timeout,
             pool,
             resolver: Resolver::Search(search),
             alternatives: parking_lot::Mutex::new(Vec::new()),
             holdoff_until: parking_lot::Mutex::new(None),
-            server_destroyed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            server_destroyed_notify: Arc::new(Notify::new()),
+            link: Arc::default(),
             last_close_registration: parking_lot::Mutex::new(None),
-            has_been_active: std::sync::atomic::AtomicBool::new(false),
-            cached_get: parking_lot::Mutex::new(None),
+            searched_before: std::sync::atomic::AtomicBool::new(false),
+            search: parking_lot::Mutex::default(),
+            search_changed: Notify::new(),
+            cached_get: parking_lot::Mutex::new(WarmGets::default()),
             stats: ChanStat::new(&pv_name),
             pv_name,
         }
     }
 
     /// Construct a channel that targets a fixed server address (no UDP search).
-    #[allow(clippy::too_many_arguments)] // the `reactor` capability is the 8th
     pub fn new_direct(
         reactor: Reactor,
         pv_name: String,
         user: epics_base_rs::types::PvString,
         host: epics_base_rs::types::PvString,
-        op_timeout: std::time::Duration,
         tcp_timeout: std::time::Duration,
         pool: Arc<ConnectionPool>,
         addr: std::net::SocketAddr,
@@ -695,17 +1154,17 @@ impl Channel {
             state_changed: Notify::new(),
             user,
             host,
-            op_timeout,
             tcp_timeout,
             pool,
             resolver: Resolver::Direct(addr),
             alternatives: parking_lot::Mutex::new(Vec::new()),
             holdoff_until: parking_lot::Mutex::new(None),
-            server_destroyed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            server_destroyed_notify: Arc::new(Notify::new()),
+            link: Arc::default(),
             last_close_registration: parking_lot::Mutex::new(None),
-            has_been_active: std::sync::atomic::AtomicBool::new(false),
-            cached_get: parking_lot::Mutex::new(None),
+            searched_before: std::sync::atomic::AtomicBool::new(false),
+            search: parking_lot::Mutex::default(),
+            search_changed: Notify::new(),
+            cached_get: parking_lot::Mutex::new(WarmGets::default()),
             stats: ChanStat::new(&pv_name),
             pv_name,
         }
@@ -716,18 +1175,37 @@ impl Channel {
         &self.reactor
     }
 
+    /// The executor this channel's client runs its monitor drains on.
+    pub(crate) fn callbacks(
+        &self,
+    ) -> std::io::Result<&epics_base_rs::runtime::background::DedicatedExecutor> {
+        self.pool.callbacks()
+    }
+
     pub fn current_state(&self) -> ChannelState {
         self.state.read().clone()
     }
 
     pub fn is_active(&self) -> bool {
-        if self
-            .server_destroyed
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return false;
-        }
-        matches!(*self.state.read(), ChannelState::Active { ref server, .. } if server.is_alive())
+        matches!(*self.state.read(), ChannelState::Active { ref server, .. }
+            if server.is_alive() && !self.bound_ended())
+    }
+
+    /// Whether the SID the channel holds has ended. Read under the state lock,
+    /// which every change of the held SID takes.
+    fn bound_ended(&self) -> bool {
+        self.last_close_registration
+            .lock()
+            .as_ref()
+            .is_some_and(|b| b.binding.is_destroyed())
+    }
+
+    /// The binding of the SID the channel holds.
+    fn held(&self) -> Option<Arc<Binding>> {
+        self.last_close_registration
+            .lock()
+            .as_ref()
+            .map(|b| Arc::clone(&b.binding))
     }
 
     /// Fast-path check to get the active server and sid without allocating
@@ -735,24 +1213,20 @@ impl Channel {
     /// overhead when the channel is already active.
     pub fn try_get_active(&self) -> Option<(Arc<ServerConn>, u32)> {
         let s = self.state.read();
-        if let ChannelState::Active { server, sid, .. } = &*s {
-            let destroyed = self
-                .server_destroyed
-                .load(std::sync::atomic::Ordering::Relaxed);
-            if !destroyed && server.is_alive() {
-                return Some((server.clone(), *sid));
-            }
+        if let ChannelState::Active { server, sid, .. } = &*s
+            && !self.bound_ended()
+            && server.is_alive()
+        {
+            return Some((server.clone(), *sid));
         }
         None
     }
 
-    /// Notify pulsed by `route_frame` on server-initiated
-    /// `CMD_DESTROY_CHANNEL`. External watchers (e.g. the
-    /// `connect()` on-connect callback driver) await this alongside
-    /// `state_changed` so they observe destroy events even when no
-    /// other state transition fires.
+    /// Notify pulsed at each end of the channel's SID: a server-initiated
+    /// `CMD_DESTROY_CHANNEL`, its release or its circuit's loss. Await it
+    /// alongside `state_changed` to observe an end that changes no state.
     pub fn server_destroyed_notify(&self) -> &Notify {
-        &self.server_destroyed_notify
+        &self.link.ended
     }
 
     pub fn close(&self) {
@@ -761,18 +1235,77 @@ impl Channel {
         let _ = self.set_state(ChannelState::Closed);
     }
 
+    /// The channel was closed, or its client was: a forced-server channel is
+    /// not in the client's map, so `PvaClient::close` reaches it only through
+    /// the pool, which refuses every connect from then on.
+    pub(crate) fn is_closed(&self) -> bool {
+        matches!(*self.state.read(), ChannelState::Closed) || self.pool.is_shutdown()
+    }
+
+    /// Resolves once [`Self::is_closed`] holds.
+    pub(crate) async fn until_closed(&self) {
+        loop {
+            let changed = self.state_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.is_closed() {
+                return;
+            }
+            tokio::select! {
+                () = changed => {}
+                () = self.pool.shutdown.cancelled() => return,
+            }
+        }
+    }
+
     /// pvxs `Channel::disconnect` (`client.cpp:151-228`): end the binding as a
     /// server's DESTROY_CHANNEL ends it, so the SID's ops wake to a destroyed
     /// channel and their next `ensure_active` connects it again. Refused on a
     /// closed channel, which stays closed.
     pub(crate) fn disconnect(&self) {
-        let _ = self.set_state(ChannelState::Idle);
+        if let Some(held) = self.held() {
+            let _ = self.unbind(&held);
+        }
+    }
+
+    /// Ends `observed`, if the channel still holds it: a caller that saw it
+    /// end or go stale ends that binding, never one bound since.
+    fn unbind(&self, observed: &Arc<Binding>) -> PvaResult<()> {
+        let state = self.state.write();
+        if self.held().is_some_and(|held| Arc::ptr_eq(&held, observed)) {
+            self.transition(state, ChannelState::Idle)?;
+        }
+        Ok(())
+    }
+
+    /// The SID the channel holds, if it is live; one that ended or whose
+    /// circuit died it ends by name first.
+    fn live_or_unbind(&self) -> PvaResult<Option<(Arc<ServerConn>, u32)>> {
+        let observed = {
+            let s = self.state.read();
+            match &*s {
+                ChannelState::Active { server, sid, .. } => {
+                    if !self.bound_ended() && server.is_alive() {
+                        return Ok(Some((server.clone(), *sid)));
+                    }
+                    self.held()
+                }
+                ChannelState::Closed => {
+                    return Err(PvaError::Protocol("channel closed".into()));
+                }
+                _ => None,
+            }
+        };
+        if let Some(observed) = observed {
+            self.unbind(&observed)?;
+        }
+        Ok(None)
     }
 
     /// Ensure the channel is in `Active` state, transitioning through
     /// Searching → Connecting as needed. Returns the live `(ServerConn, sid)`
     /// pair.
-    pub async fn ensure_active(&self) -> PvaResult<(Arc<ServerConn>, u32)> {
+    pub async fn ensure_active(self: &Arc<Self>) -> PvaResult<(Arc<ServerConn>, u32)> {
         // Quick happy-path check. also verify that the
         // current server's GUID still matches the GUID we expected
         // for its address. If beacons report a different GUID at the
@@ -785,7 +1318,7 @@ impl Channel {
         // op, which the server then rejects with "unknown channel
         // sid" — the whole point of the destroyed-flag plumbing was
         // to avoid that round-trip.
-        let mut force_research = false;
+        let mut force_research = None;
         {
             let s = self.state.read();
             if let ChannelState::Active {
@@ -794,9 +1327,7 @@ impl Channel {
                 expected_guid,
             } = &*s
             {
-                let destroyed = self
-                    .server_destroyed
-                    .load(std::sync::atomic::Ordering::Relaxed);
+                let destroyed = self.bound_ended();
                 if !destroyed && server.is_alive() {
                     let mismatched = match (
                         expected_guid.as_ref(),
@@ -816,7 +1347,7 @@ impl Channel {
                         // the re-search to reuse (pvxs connByAddr,
                         // clientconn.cpp:44-56).
                         self.pool.invalidate(server.addr);
-                        force_research = true;
+                        force_research = self.held();
                     } else {
                         return Ok((server.clone(), *sid));
                     }
@@ -826,29 +1357,35 @@ impl Channel {
                         addr = %server.addr,
                         "channel destroyed by server — re-searching"
                     );
-                    force_research = true;
+                    force_research = self.held();
                 }
             }
             if let ChannelState::Closed = &*s {
                 return Err(PvaError::Protocol("channel closed".into()));
             }
         }
-        if force_research {
-            self.set_state(ChannelState::Idle)?;
+        if let Some(observed) = force_research {
+            self.unbind(&observed)?;
             self.alternatives.lock().clear();
         }
 
-        // Serialize transitions across concurrent callers.
-        let _guard = self.transition_lock.lock().await;
+        // A closed channel waits on neither the wire nor the clock: closing
+        // it, or its client, ends whatever search, holdoff, dial or create
+        // is in flight, and the search engine never sends a dropped search.
+        tokio::select! {
+            biased;
+            () = self.until_closed() => Err(PvaError::Protocol("channel closed".into())),
+            r = self.resolve() => r,
+        }
+    }
 
-        // Connect-fail holdoff. After a recent connect/CreateChannel
-        // failure we sleep for the remainder of the holdoff window
-        // before re-issuing the search. pvxs Channel::disconnect
-        // (src/client.cpp:155-163) implements the same idea with a
-        // 10-bucket future-push on the search ring; here we
-        // accumulate `2^min(fails-1, 4)` seconds (cap 16s) per
-        // consecutive failure. Reset to zero on the next successful
-        // Active transition.
+    /// [`Self::ensure_active`] past its quick path.
+    async fn resolve(self: &Arc<Self>) -> PvaResult<(Arc<ServerConn>, u32)> {
+        // Serialize transitions across concurrent callers.
+        let _resolving = self.resolving().await;
+
+        // A forced-server channel sleeps out the holdoff its last failure
+        // armed; a searched one waits in the ring instead.
         let now = std::time::Instant::now();
         let wait = {
             let mut h = self.holdoff_until.lock();
@@ -865,19 +1402,8 @@ impl Channel {
         }
 
         // Re-check after acquiring the lock.
-        {
-            let s = self.state.read();
-            if let ChannelState::Active { server, sid, .. } = &*s {
-                let destroyed = self
-                    .server_destroyed
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                if !destroyed && server.is_alive() {
-                    return Ok((server.clone(), *sid));
-                }
-            }
-            if let ChannelState::Closed = &*s {
-                return Err(PvaError::Protocol("channel closed".into()));
-            }
+        if let Some(live) = self.live_or_unbind()? {
+            return Ok(live);
         }
 
         let is_direct = matches!(self.resolver, Resolver::Direct(_));
@@ -907,13 +1433,12 @@ impl Channel {
                 Some(list) => list,
                 None => {
                     self.set_state(ChannelState::Searching)?;
-                    // Pick `Reconnect` once we've ever been Active so the
-                    // search lands in the current bucket and waits for the
-                    // next 1 Hz tick (pvxs `Channel::disconnect` parity);
-                    // otherwise this is a fresh resolve and `Initial`
-                    // earns the immediate broadcast for fast first-attempt
-                    // latency.
-                    let reason = if researched_after_refusal {
+                    // `ring_entry` picks `Reconnect` once a search has
+                    // returned, so the search lands in the current bucket and
+                    // waits for the next 1 Hz tick (pvxs `Channel::disconnect`
+                    // parity); a fresh resolve is `Initial`, which earns the
+                    // immediate broadcast for fast first-attempt latency.
+                    let entry = if researched_after_refusal {
                         // A refused CREATE_CHANNEL usually recurs on retry, so
                         // the re-search parks in the furthest future bucket —
                         // one ring revolution, ~30 s — instead of riding the
@@ -921,87 +1446,25 @@ impl Channel {
                         // With the previous Reconnect placement a server that
                         // answered SEARCH instantly and then refused CREATE was
                         // re-asked about once a second, forever.
-                        super::search_engine::SearchReason::CreateRefused
-                    } else if self
-                        .has_been_active
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                    {
-                        super::search_engine::SearchReason::Reconnect
+                        Entry::Reason(SearchReason::CreateRefused)
                     } else {
-                        super::search_engine::SearchReason::Initial
+                        self.ring_entry()
                     };
-                    // Use single-server `find()` (delivers on first
-                    // SEARCH_RESPONSE).
-                    //
-                    // - Initial: the engine broadcasts immediately on
-                    //   receipt, so a healthy server replies in
-                    //   microseconds, AND places the SEARCH at
-                    //   `current_bucket+1` so a slow server is retried on
-                    //   the pvxs-style `nSearch+1` escalation. No outer
-                    //   timeout: a fresh resolve stays pending
-                    //   until a server answers; the operation-level timeout
-                    //   surfaces "no server" for one-shot ops (a wrong PV
-                    //   name fails when the caller's op timeout elapses,
-                    //   not at a hard-coded 200 ms ceiling).
-                    //
-                    // - Reconnect: NO outer timeout. The engine places
-                    //   the SEARCH in the current bucket and the next
-                    //   periodic tick (≤1 s) broadcasts it; if the
-                    //   server doesn't reply, the engine retries on a
-                    //   pvxs-style `nSearch+1`-bucket escalation
-                    //   (1 s, 2 s, 3 s, ... up to 30 s) and a beacon
-                    //   arrival from the recovered server kicks the
-                    //   pending entries into fast-tick mode for
-                    //   sub-second recovery. Mirrors pvxs's design,
-                    //   where Channel::disconnect just leaves the
-                    //   channel in `searchBuckets` — there is no
-                    //   caller-facing find() with a timeout. Adding
-                    //   one was a foot-gun: the previous `MULTI_SERVER_WINDOW`
-                    //   ceiling cancelled the SEARCH before its bucket
-                    //   could fire (dropped it as a zombie), and
-                    //   recovery only happened when a beacon arrived
-                    //   and a fresh retry cycle happened to align with
-                    //   it. Without the timeout, the find() future
-                    //   stays pending indefinitely; the monitor loop
-                    //   awaits it (no CPU cost), and dropping the
-                    //   `SubscriptionHandle` cancels everything via
-                    //   normal future-drop semantics.
-                    //
-                    // Initial-symptom note (preserved): `pvget-rs PV`
-                    // against a local IOC used to take ~1 s vs legacy
-                    // `pvget`'s ~10 ms; root cause was `find_all`'s
-                    // 1 Hz tick coupling to delivery, fixed by switching
-                    // to single-server `find()`.
+                    // The channel's search, not the op's: it has no deadline
+                    // of its own, and an op that gives up (its timeout, a
+                    // dropped `SubscriptionHandle`) leaves it in the ring
+                    // with its backoff for the next op, as pvxs leaves the
+                    // channel in `searchBuckets` (src/client.cpp:209-214).
+                    // The first SEARCH_RESPONSE resolves it, rather than
+                    // `find_all`'s reply window.
                     match &self.resolver {
-                        Resolver::Search(engine) => {
-                            // no inner timeout for either reason.
-                            // Both `find()` calls stay pending until a
-                            // SEARCH_RESPONSE arrives; the engine drives
-                            // recovery via the bucket scheduler (Initial
-                            // fires immediately + retries from
-                            // `current_bucket+1`, Reconnect rides the next
-                            // tick). The user-visible deadline is owned by
-                            // the operation-level timeout
-                            // (`ops_v2::ensure_active_with_op_timeout`) for
-                            // one-shot ops, and by `SubscriptionHandle` drop
-                            // for monitor loops — matching pvxs, where a
-                            // newly opened channel lives in the search ring
-                            // until the server answers or the caller drops
-                            // the operation. The previous 200 ms
-                            // `MULTI_SERVER_WINDOW` ceiling on `Initial`
-                            // collapsed a slow-but-live search into "no
-                            // servers found" and let the bucket loop reap the
-                            // still-wanted pending entry as a zombie the
-                            // moment the outer timeout closed the responder.
-                            let result = engine.find(&self.pv_name, reason).await.ok();
-                            match result {
-                                Some(hit) => vec![Candidate {
-                                    addr: hit.server,
-                                    guid: Some(hit.guid),
-                                }],
-                                None => Vec::new(),
-                            }
-                        }
+                        Resolver::Search(engine) => match self.searched(engine, entry).await {
+                            Some(hit) => vec![Candidate {
+                                addr: hit.server,
+                                guid: Some(hit.guid),
+                            }],
+                            None => Vec::new(),
+                        },
                         Resolver::Direct(addr) => vec![Candidate {
                             addr: *addr,
                             guid: None,
@@ -1009,103 +1472,292 @@ impl Channel {
                     }
                 }
             };
-
-            if candidates.is_empty() {
-                return Err(PvaError::Protocol("no servers found for PV".into()));
+            match self.attempt(&candidates, is_direct).await? {
+                Attempt::Bound(server, sid) => return Ok((server, sid)),
+                // A searched CREATE_CHANNEL refusal re-enters the search ring
+                // and keeps the waiting operation pending (pvxs
+                // clientconn.cpp:368-381); the next pass issues a
+                // CreateRefused search parked one ring revolution out (pvxs
+                // 084336bb).
+                Attempt::Refused => researched_after_refusal = true,
+                Attempt::Failed(e) => return Err(e),
             }
+        }
+    }
 
-            // Try each candidate in order; stash the rest as alternatives.
-            let mut last_err: Option<PvaError> = None;
-            let mut last_failure: Option<FailureClass> = None;
-            let mut saw_connect_failure = false;
-            for (idx, cand) in candidates.iter().enumerate() {
-                self.set_state(ChannelState::Connecting)?;
-                match self
-                    .pool
-                    .get_or_connect(
-                        self.reactor(),
-                        cand.addr,
-                        self.user.as_bytes(),
-                        self.host.as_bytes(),
-                        self.op_timeout,
-                        self.tcp_timeout,
-                    )
-                    .await
-                {
-                    Err(e) => {
-                        last_err = Some(e);
-                        last_failure = Some(FailureClass::Connect);
-                        saw_connect_failure = true;
-                        continue;
-                    }
-                    Ok(server) => {
-                        let bound = match self.do_create_channel(&server).await {
-                            // A channel closed meanwhile ends the connect (`?`),
-                            // as every other refused transition here does.
-                            Ok(created) => self
-                                .activate(
-                                    created,
-                                    &server,
-                                    // Capture the GUID the resolving
-                                    // SEARCH_RESPONSE carried for this PV
-                                    // (`cand.guid`), so the stored
-                                    // `expected_guid` is the identity of the
-                                    // server that actually claimed the name —
-                                    // pvxs `procSearchReply` parity, where
-                                    // `chan->guid` is set from the reply, not
-                                    // from a beacon. For a `Direct` resolver
-                                    // (no search) fall back to the beacon
-                                    // tracker's last GUID for the address. If a
-                                    // future reconnect observes a different
-                                    // GUID, the ensure_active path detects it.
-                                    cand.guid
-                                        .or_else(|| self.resolver.last_guid_for(server.addr)),
-                                )?
-                                .ok_or(PvaError::Disconnected),
-                            Err(e) => Err(e),
-                        };
-                        match bound {
-                            Ok(sid) => {
-                                // Stash remaining candidates as alternatives.
-                                let leftovers: Vec<_> =
-                                    candidates.iter().skip(idx + 1).copied().collect();
-                                *self.alternatives.lock() = leftovers;
-                                // Successful Active — clear any pending reconnect
-                                // holdoff; the next disconnect re-derives its pacing
-                                // from its own failure class.
-                                *self.holdoff_until.lock() = None;
-                                return Ok((server, sid));
-                            }
-                            Err(e) => {
-                                last_failure = Some(match e {
-                                    PvaError::Disconnected => FailureClass::CircuitLost,
-                                    _ => FailureClass::CreateRefusal,
-                                });
-                                last_err = Some(e);
-                                continue;
-                            }
+    /// One pass over `candidates`: connect, create, bind. A searched channel
+    /// that every candidate refused goes back to searching; any other failure
+    /// arms the holdoff its class calls for.
+    async fn attempt(
+        self: &Arc<Self>,
+        candidates: &[Candidate],
+        is_direct: bool,
+    ) -> PvaResult<Attempt> {
+        if candidates.is_empty() {
+            self.hold_off(reconnect_holdoff(None, is_direct));
+            return Ok(Attempt::Failed(PvaError::Protocol(
+                "no servers found for PV".into(),
+            )));
+        }
+        // Try each candidate in order; stash the rest as alternatives.
+        let mut last_err: Option<PvaError> = None;
+        let mut last_failure: Option<FailureClass> = None;
+        let mut saw_connect_failure = false;
+        for (idx, cand) in candidates.iter().enumerate() {
+            self.set_state(ChannelState::Connecting)?;
+            match self
+                .pool
+                .get_or_connect(
+                    self.reactor(),
+                    cand.addr,
+                    self.user.as_bytes(),
+                    self.host.as_bytes(),
+                    self.tcp_timeout,
+                )
+                .await
+            {
+                Err(e) => {
+                    last_err = Some(e);
+                    last_failure = Some(FailureClass::Connect);
+                    saw_connect_failure = true;
+                    continue;
+                }
+                Ok(server) => {
+                    let bound = match self.do_create_channel(&server).await {
+                        // A channel closed meanwhile ends the connect (`?`),
+                        // as every other refused transition here does.
+                        Ok((created, binding)) => self
+                            .activate(
+                                created,
+                                binding,
+                                &server,
+                                // Capture the GUID the resolving
+                                // SEARCH_RESPONSE carried for this PV
+                                // (`cand.guid`), so the stored
+                                // `expected_guid` is the identity of the
+                                // server that actually claimed the name —
+                                // pvxs `procSearchReply` parity, where
+                                // `chan->guid` is set from the reply, not
+                                // from a beacon. For a `Direct` resolver
+                                // (no search) fall back to the beacon
+                                // tracker's last GUID for the address. If a
+                                // future reconnect observes a different
+                                // GUID, the ensure_active path detects it.
+                                cand.guid
+                                    .or_else(|| self.resolver.last_guid_for(server.addr)),
+                            )?
+                            .ok_or(PvaError::Disconnected),
+                        Err(e) => Err(e),
+                    };
+                    match bound {
+                        Ok(sid) => {
+                            // Stash remaining candidates as alternatives.
+                            let leftovers: Vec<_> =
+                                candidates.iter().skip(idx + 1).copied().collect();
+                            *self.alternatives.lock() = leftovers;
+                            // Successful Active — clear any pending reconnect
+                            // holdoff; the next disconnect re-derives its pacing
+                            // from its own failure class.
+                            *self.holdoff_until.lock() = None;
+                            return Ok(Attempt::Bound(server, sid));
+                        }
+                        Err(e) => {
+                            last_failure = Some(match e {
+                                PvaError::Disconnected => FailureClass::CircuitLost,
+                                _ => FailureClass::CreateRefusal,
+                            });
+                            last_err = Some(e);
+                            continue;
                         }
                     }
                 }
             }
-            // Every candidate failed. A searched CREATE_CHANNEL refusal is a
-            // channel-state transition back to Searching, not a terminal op error:
-            // re-enter the search ring and keep the waiting operation pending
-            // (pvxs clientconn.cpp:368-381). The next pass clears nothing extra —
-            // `alternatives` is already drained — and issues a CreateRefused
-            // search parked one full ring revolution out (pvxs 084336bb).
-            if refusal_reenters_search(last_failure, saw_connect_failure, is_direct) {
-                researched_after_refusal = true;
-                continue;
+        }
+        // Otherwise pace the next attempt by the pvxs failure class *and*
+        // the resolver kind (see `reconnect_holdoff`): pvxs paces the two
+        // through different machinery — the search ring for a searched
+        // channel, the circuit's own reconnect timer for a forced one.
+        if refusal_reenters_search(last_failure, saw_connect_failure, is_direct) {
+            return Ok(Attempt::Refused);
+        }
+        self.hold_off(reconnect_holdoff(last_failure, is_direct));
+        Ok(Attempt::Failed(last_err.unwrap_or_else(|| {
+            PvaError::Protocol("connect failed".into())
+        })))
+    }
+
+    fn hold_off(self: &Arc<Self>, holdoff: Option<Holdoff>) {
+        *self.holdoff_until.lock() = match holdoff {
+            Some(Holdoff::Wait(d)) => Some(epics_base_rs::runtime::time::deadline_from_now(d)),
+            _ => None,
+        };
+        if holdoff == Some(Holdoff::Ring)
+            && let Resolver::Search(engine) = &self.resolver
+        {
+            self.ensure_search(engine, Entry::Holdoff, false);
+        }
+    }
+
+    /// Waits for the channel's search to be answered, first starting one at
+    /// `entry` if it has none. `None` once the engine is gone or the channel
+    /// closed.
+    async fn searched(self: &Arc<Self>, engine: &SearchEngine, entry: Entry) -> Option<SearchHit> {
+        let _waits = OpWaits(self);
+        loop {
+            let changed = self.search_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut slot = self.search.lock();
+                match std::mem::take(&mut *slot) {
+                    Search::Found(hit) => return Some(hit),
+                    Search::Pending { ticket, .. } => {
+                        *slot = Search::Pending {
+                            ticket,
+                            op_waits: true,
+                        };
+                    }
+                    Search::Closed => {
+                        *slot = Search::Closed;
+                        return None;
+                    }
+                    Search::None => {
+                        drop(slot);
+                        if !self.ensure_search(engine, entry, true) {
+                            return None;
+                        }
+                        continue;
+                    }
+                }
             }
-            // Otherwise pace the next attempt by the pvxs failure class *and*
-            // the resolver kind (see `reconnect_holdoff`), then surface the
-            // error. The resolver kind matters because pvxs paces the two
-            // through different machinery — the search ring for a searched
-            // channel, the circuit's own reconnect timer for a forced one.
-            *self.holdoff_until.lock() = reconnect_holdoff(last_failure, is_direct)
-                .map(epics_base_rs::runtime::time::deadline_from_now);
-            return Err(last_err.unwrap_or_else(|| PvaError::Protocol("connect failed".into())));
+            changed.await;
+        }
+    }
+
+    /// Puts the channel in the search ring at `entry` unless a search holds
+    /// it already. False if the channel or its client closed, or the engine
+    /// is gone. It takes only the `search` lock, so it can run under the
+    /// state lock.
+    fn ensure_search(
+        self: &Arc<Self>,
+        engine: &SearchEngine,
+        entry: Entry,
+        op_waits: bool,
+    ) -> bool {
+        let waiter = {
+            let mut slot = self.search.lock();
+            match &*slot {
+                Search::None if self.pool.is_shutdown() => return false,
+                Search::None => {
+                    let ticket = Arc::new(SearchTicket(Arc::downgrade(self)));
+                    let waiter = Arc::downgrade(&ticket);
+                    *slot = Search::Pending { ticket, op_waits };
+                    waiter
+                }
+                Search::Pending { .. } | Search::Found(_) => return true,
+                Search::Closed => return false,
+            }
+        };
+        let id = waiter.as_ptr();
+        if engine.watch(&self.pv_name, waiter, entry) {
+            return true;
+        }
+        let mut slot = self.search.lock();
+        if matches!(&*slot, Search::Pending { ticket, .. } if std::ptr::addr_eq(Arc::as_ptr(ticket), id))
+        {
+            *slot = Search::None;
+        }
+        false
+    }
+
+    /// Where the channel's next search enters the ring: as its first or a
+    /// later one.
+    fn ring_entry(&self) -> Entry {
+        if self.searched_before.load(Ordering::Relaxed) {
+            Entry::Reason(SearchReason::Reconnect)
+        } else {
+            Entry::Reason(SearchReason::Initial)
+        }
+    }
+
+    /// Takes the transition lock to move the channel on.
+    async fn resolving(self: &Arc<Self>) -> Resolving<'_> {
+        Resolving {
+            ch: self,
+            _lock: self.transition_lock.lock().await,
+        }
+    }
+
+    /// The engine's answer to the channel's search `ticket`: an op waiting on
+    /// it takes it, otherwise the act task starts with it, as pvxs moves a
+    /// channel to connecting on the reply (`client.cpp:926-936`).
+    fn found(self: &Arc<Self>, ticket: &SearchTicket, hit: SearchHit) {
+        self.searched_before.store(true, Ordering::Relaxed);
+        let op_waits = {
+            let mut slot = self.search.lock();
+            let op_waits = match &*slot {
+                Search::Pending {
+                    ticket: t,
+                    op_waits,
+                } if std::ptr::addr_eq(Arc::as_ptr(t), ticket) => *op_waits,
+                // A close since took it.
+                _ => return,
+            };
+            *slot = Search::Found(hit);
+            op_waits
+        };
+        self.search_changed.notify_waiters();
+        if !op_waits {
+            self.spawn_act();
+        }
+    }
+
+    /// The act task: the channel acts on an answer no op took.
+    fn spawn_act(self: &Arc<Self>) {
+        let ch = Arc::clone(self);
+        self.reactor.spawn(async move {
+            tokio::select! {
+                biased;
+                () = ch.until_closed() => {}
+                () = ch.act_on_found() => {}
+            }
+        });
+    }
+
+    /// Acts on an answer no op took, as the op's own pass would have: an op
+    /// that holds the transition lock to wait on it takes the answer itself.
+    async fn act_on_found(self: &Arc<Self>) {
+        let _resolving = self.resolving().await;
+        // pvxs acts on a reply only for a channel still searching
+        // (`client.cpp:926`): one bound since keeps its SID.
+        if !matches!(self.live_or_unbind(), Ok(None)) {
+            let mut slot = self.search.lock();
+            if matches!(*slot, Search::Found(_)) {
+                *slot = Search::None;
+            }
+            return;
+        }
+        let hit = {
+            let mut slot = self.search.lock();
+            match std::mem::take(&mut *slot) {
+                Search::Found(hit) => hit,
+                other => {
+                    *slot = other;
+                    return;
+                }
+            }
+        };
+        let Resolver::Search(engine) = &self.resolver else {
+            return;
+        };
+        let candidate = Candidate {
+            addr: hit.server,
+            guid: Some(hit.guid),
+        };
+        if let Ok(Attempt::Refused) = self.attempt(&[candidate], false).await
+            && self.set_state(ChannelState::Searching).is_ok()
+        {
+            self.ensure_search(engine, Entry::Reason(SearchReason::CreateRefused), false);
         }
     }
 
@@ -1114,54 +1766,67 @@ impl Channel {
     }
 
     /// Binds the SID the router registered on this channel's CREATE_CHANNEL
-    /// reply and enters `Active`, the only way in, returning the SID. It
-    /// refuses a closed channel, and the channel is not created (`None`) if
-    /// its circuit died or the server destroyed the SID since the reply;
+    /// reply, with `binding`, and enters `Active`, the only way in, returning
+    /// the SID. It refuses a closed channel, and the channel is not created
+    /// (`None`) if its circuit died or the SID ended since the reply, its bind
+    /// included;
     /// `created` dropped unbound ends the SID on the server if it is still
     /// registered, as pvxs answers a reply for a channel no one holds
     /// (`clientconn.cpp:341-362`).
     fn activate(
         &self,
         created: CreatedSid,
+        binding: Arc<Binding>,
         server: &Arc<ServerConn>,
         expected_guid: Option<[u8; 12]>,
     ) -> PvaResult<Option<u32>> {
-        let state = self.state.write();
-        if matches!(*state, ChannelState::Closed) {
-            return Err(PvaError::Protocol("channel closed".into()));
+        let mut state = self.state.write();
+        match *state {
+            ChannelState::Connecting => {}
+            ChannelState::Closed => return Err(PvaError::Protocol("channel closed".into())),
+            _ => return Err(PvaError::Protocol("channel left Connecting".into())),
         }
-        // Ending a binding sets the flag, so the previous one ends before the
-        // reset, and the reset precedes the bind check: a server destroy of
-        // the new SID either fails the check or sets the flag after it.
-        self.release_binding();
-        self.server_destroyed.store(false, Ordering::Relaxed);
         let sid = created.sid();
         if !server.is_alive() || !created.bind() {
             return Ok(None);
         }
-        self.transition(
-            state,
-            ChannelState::Active {
-                server: server.clone(),
-                sid,
-                expected_guid,
-            },
-        )?;
+        // A bound channel leaves the ring, as pvxs drops one that is not
+        // searching from its bucket (`client.cpp:1109-1112`). Before
+        // `entered`, so the resolve of an end after it is not undone.
+        *self.search.lock() = Search::None;
+        if !self.link.entered(self, &binding) {
+            return Ok(None);
+        }
+        *self.last_close_registration.lock() = Some(Bound {
+            sid,
+            server: server.clone(),
+            binding: Arc::clone(&binding),
+        });
+        *state = ChannelState::Active {
+            server: server.clone(),
+            sid,
+            expected_guid,
+        };
+        drop(state);
+        self.state_changed.notify_waiters();
         Ok(Some(sid))
     }
 
-    /// Ends the channel's (server, sid) binding on the server, if it has one.
+    /// Ends the SID the channel holds on the server, if it holds one.
     fn release_binding(&self) {
-        let prev_reg = self.last_close_registration.lock().take();
-        if let Some((old_sid, old_server)) = prev_reg {
-            old_server.release_channel(old_sid, self.cid, &self.server_destroyed);
+        let held = self.last_close_registration.lock().take();
+        if let Some(b) = held {
+            b.server.release_channel(b.sid, self.cid, &b.binding);
         }
     }
 
     /// `state` is held across the whole transition so no reader is handed
     /// the old binding once its release has begun.
     ///
-    /// `Closed` is terminal: leaving it is refused.
+    /// `Closed` is terminal: leaving it is refused. A held SID ends only by
+    /// name ([`Self::unbind`]) or as the channel closes, so a transition from
+    /// a stale view cannot end a SID bound since; [`Self::activate`] is the
+    /// only way into `Active`.
     fn transition(
         &self,
         mut state: parking_lot::RwLockWriteGuard<'_, ChannelState>,
@@ -1170,31 +1835,32 @@ impl Channel {
         if matches!(*state, ChannelState::Closed) && !matches!(new_state, ChannelState::Closed) {
             return Err(PvaError::Protocol("channel closed".into()));
         }
-
-        // Leaving a (server, sid) binding ends it on the server too.
-        self.release_binding();
-
-        // Entering Active (from `activate`, which bound the SID): latch
-        // `has_been_active = true` so subsequent re-searches
-        // (after a Server disconnect / DESTROY_CHANNEL) tell the search
-        // engine to use `SearchReason::Reconnect` bucket spreading
-        // instead of the immediate-fire `Initial` path.
-        if let ChannelState::Active {
-            ref server, sid, ..
-        } = new_state
-        {
-            *self.last_close_registration.lock() = Some((sid, server.clone()));
-            self.has_been_active
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+        match (&*state, &new_state) {
+            (_, ChannelState::Active { .. }) => {
+                return Err(PvaError::Protocol(
+                    "a channel binds only in activate".into(),
+                ));
+            }
+            (ChannelState::Active { .. }, ChannelState::Searching | ChannelState::Connecting) => {
+                return Err(PvaError::Protocol("channel bound".into()));
+            }
+            _ => {}
         }
 
+        self.release_binding();
+        if let ChannelState::Closed = new_state {
+            *self.search.lock() = Search::Closed;
+        }
         *state = new_state;
         drop(state);
         self.state_changed.notify_waiters();
         Ok(())
     }
 
-    async fn do_create_channel(&self, server: &Arc<ServerConn>) -> PvaResult<CreatedSid> {
+    async fn do_create_channel(
+        &self,
+        server: &Arc<ServerConn>,
+    ) -> PvaResult<(CreatedSid, Arc<Binding>)> {
         use crate::codec::PvaCodec;
 
         let big_endian = matches!(server.byte_order(), crate::proto::ByteOrder::Big);
@@ -1202,30 +1868,74 @@ impl Channel {
         let req = codec.build_create_channel(self.cid, &self.pv_name);
 
         // The router decodes the reply, counts it and registers its SID.
-        let waiter = server.register_cid_waiter(
-            self.cid,
-            &self.stats,
-            Arc::clone(&self.server_destroyed),
-            Arc::clone(&self.server_destroyed_notify),
-        );
+        let binding = Binding::of(&self.link);
+        let waiter = server.register_cid_waiter(self.cid, &self.stats, &binding);
         // pvxs counts the request and its reply against the channel before
         // it has a SID (clientconn.cpp:113, :366).
         let req_len = req.len() as u64;
         server.send(req).await?;
         self.stats.count_tx(req_len);
 
-        // A dropped waiter means the circuit went down mid-create.
-        let reply = epics_base_rs::runtime::task::timeout(self.op_timeout, waiter)
-            .await
-            .map_err(|_| PvaError::Timeout)?
-            .map_err(|_| PvaError::Disconnected)?;
+        // The channel creates until the reply comes, as in pvxs
+        // (`clientconn.cpp:341-400`); only an op's deadline or the channel's
+        // close ends the wait early. A dropped waiter means the circuit went
+        // down mid-create.
+        let reply = waiter.await.map_err(|_| PvaError::Disconnected)?;
         match reply {
-            CreateReply::Created(created) => Ok(created),
+            CreateReply::Created(created) => Ok((created, binding)),
             CreateReply::Refused(status) => Err(PvaError::Protocol(format!(
                 "create_channel({}) failed: {:?}",
                 self.pv_name, status
             ))),
         }
+    }
+
+    /// Registers `connector` (pvxs `ConnectBuilder::exec`,
+    /// `client.cpp:268-283`): it is told the channel's state now and then each
+    /// edge, and the channel resolves itself while it is unbound and has
+    /// connectors. Fails if the callback thread its edges run on cannot start.
+    pub(crate) fn add_connector(
+        self: &Arc<Self>,
+        connector: &Arc<Connector>,
+    ) -> std::io::Result<()> {
+        self.callbacks()?;
+        let mut c = self.link.connectors.lock();
+        c.channel = Arc::downgrade(self);
+        connector.first(c.bound.is_some());
+        c.list.push(Arc::clone(connector));
+        self.deliver(connector);
+        if c.bound.is_none() {
+            c.resolve(self);
+        }
+        Ok(())
+    }
+
+    /// pvxs `~ConnectImpl` (`client.cpp:255-267`): no edge is recorded for
+    /// `connector` after this, and the channel stops resolving itself once its
+    /// last connector goes.
+    pub(crate) fn remove_connector(&self, connector: &Arc<Connector>) {
+        let mut c = self.link.connectors.lock();
+        c.list.retain(|k| !Arc::ptr_eq(k, connector));
+        if c.list.is_empty()
+            && let Some((_, resolving)) = c.resolving.take()
+        {
+            resolving.abort();
+        }
+    }
+
+    /// Runs `connector` on the client's callback thread with the client's
+    /// runtime entered, as its monitor drains run, so a callback can use it.
+    fn deliver(&self, connector: &Arc<Connector>) {
+        let callbacks = self
+            .pool
+            .callbacks
+            .get()
+            .expect("add_connector started the callback thread");
+        let connector = Arc::clone(connector);
+        drop(
+            self.reactor
+                .spawn_on(callbacks, async move { connector.run() }),
+        );
     }
 
     /// Wait until the channel transitions out of its current `Active` state
@@ -1234,7 +1944,7 @@ impl Channel {
     pub async fn wait_until_inactive(&self) {
         loop {
             let state_n = self.state_changed.notified();
-            let destroyed_n = self.server_destroyed_notify.notified();
+            let destroyed_n = self.link.ended.notified();
             tokio::pin!(state_n);
             tokio::pin!(destroyed_n);
             // enable() registers the waiter eagerly, so a notify_waiters
@@ -1254,6 +1964,13 @@ impl Channel {
     }
 }
 
+#[cfg(test)]
+impl Channel {
+    pub(crate) fn holdoff_armed(&self) -> bool {
+        self.holdoff_until.lock().is_some()
+    }
+}
+
 // Used by tests / external code that wants to inspect throttle status.
 impl Channel {
     pub fn beacon_tracker(&self) -> Option<Arc<BeaconTracker>> {
@@ -1264,9 +1981,80 @@ impl Channel {
     }
 }
 
+/// Refused thread starts, for the tests of what a client does when one of
+/// its threads cannot start.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod thread_limit {
+    /// Refuses every thread start of this process while it lives, through
+    /// `RLIMIT_NPROC`, which Linux counts threads against.
+    pub(crate) struct NoThreads(libc::rlimit);
+
+    impl NoThreads {
+        pub(crate) fn new() -> Self {
+            let mut was = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut was) }, 0);
+            let none = libc::rlimit {
+                rlim_cur: 1,
+                rlim_max: was.rlim_max,
+            };
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &none) }, 0);
+            Self(was)
+        }
+    }
+
+    impl Drop for NoThreads {
+        fn drop(&mut self) {
+            unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &self.0) };
+        }
+    }
+
+    /// Runs `body` in a re-exec of this test binary that runs test `name`
+    /// alone: the limit is process-wide, so it must not reach the other
+    /// tests of a shared-process runner.
+    pub(crate) fn in_own_process(name: &str, body: impl FnOnce()) {
+        const CHILD: &str = "EPICS_RS_PVA_THREAD_LIMIT_CHILD";
+        const DONE: &str = "the-own-process-body-returned";
+        if std::env::var_os(CHILD).is_some() {
+            body();
+            println!("{DONE}");
+            return;
+        }
+        assert_ne!(
+            unsafe { libc::geteuid() },
+            0,
+            "root bypasses RLIMIT_NPROC, so no thread start can be refused"
+        );
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("re-exec the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains(DONE),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One poll of `f`: its output, or `None` while it is pending.
+    async fn futures_poll_once<F: std::future::Future + Unpin>(mut f: F) -> Option<F::Output> {
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(match std::pin::Pin::new(&mut f).poll(cx) {
+                std::task::Poll::Ready(v) => Some(v),
+                std::task::Poll::Pending => None,
+            })
+        })
+        .await
+    }
 
     /// Must be called from an async test body: a `Channel` holds the executor
     /// its search and operation tasks are spawned on, so one built off an
@@ -1279,7 +2067,6 @@ mod tests {
             "TEST:PV".into(),
             "u".into(),
             "h".into(),
-            std::time::Duration::from_secs(1),
             std::time::Duration::from_secs(40),
             pool,
             addr,
@@ -1296,7 +2083,7 @@ mod tests {
         // placement.
         assert_eq!(
             reconnect_holdoff(Some(FailureClass::Connect), false),
-            Some(SEARCH_RING_HOLDOFF)
+            Some(Holdoff::Ring)
         );
         // Direct, same failure → the circuit's flat 2 s holdoff. Ten seconds
         // here left a pinned client waiting out a search-ring bucket count on
@@ -1304,7 +2091,7 @@ mod tests {
         // had already restarted.
         assert_eq!(
             reconnect_holdoff(Some(FailureClass::Connect), true),
-            Some(DIRECT_RECONNECT_HOLDOFF)
+            Some(Holdoff::Wait(DIRECT_RECONNECT_HOLDOFF))
         );
         assert_eq!(DIRECT_RECONNECT_HOLDOFF, std::time::Duration::from_secs(2));
         // Searched CREATE_CHANNEL refusal → no holdoff (re-enter the
@@ -1318,7 +2105,7 @@ mod tests {
         // which would re-ask a refusing server at the circuit cadence.
         assert_eq!(
             reconnect_holdoff(Some(FailureClass::CreateRefusal), true),
-            Some(DIRECT_REFUSAL_HOLDOFF)
+            Some(Holdoff::Wait(DIRECT_REFUSAL_HOLDOFF))
         );
         // Circuit lost while Creating → no ring holdoff when searched, the
         // circuit's 2 s when direct (src/client.cpp:166-168, :219-223). The refusal's
@@ -1329,10 +2116,10 @@ mod tests {
         );
         assert_eq!(
             reconnect_holdoff(Some(FailureClass::CircuitLost), true),
-            Some(DIRECT_RECONNECT_HOLDOFF)
+            Some(Holdoff::Wait(DIRECT_RECONNECT_HOLDOFF))
         );
         // No classified failure → the conservative searched default.
-        assert_eq!(reconnect_holdoff(None, false), Some(SEARCH_RING_HOLDOFF));
+        assert_eq!(reconnect_holdoff(None, false), Some(Holdoff::Ring));
     }
 
     #[test]
@@ -1376,7 +2163,7 @@ mod tests {
     // build for the one `ensure_active().await`.
     #[epics_macros_rs::epics_test]
     async fn close_transitions_to_closed_via_set_state() {
-        let ch = make_channel();
+        let ch = Arc::new(make_channel());
         assert!(matches!(*ch.state.read(), ChannelState::Idle));
         ch.close();
         assert!(matches!(*ch.state.read(), ChannelState::Closed));
@@ -1414,24 +2201,6 @@ mod tests {
     fn connection_pool_fresh_is_not_shutdown() {
         let pool = ConnectionPool::new();
         assert!(!pool.is_shutdown());
-    }
-
-    /// `is_active()` must return `false` whenever `server_destroyed`
-    /// is set, regardless of the cached `ChannelState::Active` —
-    /// otherwise the quick path in `ensure_active` hands stale
-    /// (server, sid) pairs back to the next op (review finding #1).
-    // `async` only for `make_channel`'s executor; the flag itself is sync.
-    #[epics_macros_rs::epics_test]
-    async fn is_active_observes_server_destroyed_flag() {
-        let ch = make_channel();
-        // Idle → not active regardless of flag.
-        assert!(!ch.is_active());
-        ch.server_destroyed
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(!ch.is_active(), "destroyed flag must keep is_active false");
-        ch.server_destroyed
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        assert!(!ch.is_active(), "still Idle, still not active");
     }
 
     /// Regression: a fresh channel's initial search must NOT
@@ -1472,16 +2241,15 @@ mod tests {
         .expect("spawn engine");
 
         let op_timeout = Duration::from_millis(600);
-        let ch = Channel::new(
+        let ch = Arc::new(Channel::new(
             crate::test_reactor(),
             "PVAFR12:MISSING:PV".into(),
             "u".into(),
             "h".into(),
-            op_timeout,
             Duration::from_secs(40),
             ConnectionPool::new(),
             engine,
-        );
+        ));
 
         // Drive ensure_active under the operation-level timeout, exactly
         // as `ops_v2::ensure_active_with_op_timeout` does for one-shot ops.
@@ -1514,19 +2282,10 @@ mod tests {
         );
     }
 
-    /// BUG 3 regression: `ConnectionPool::get_or_connect` must
-    /// single-flight concurrent callers for the same address. Two
-    /// callers racing on the same `addr` must open exactly ONE TCP
-    /// connection — the per-address gate serializes the dial. Before
-    /// the fix both callers dialed concurrently and the race loser
-    /// dropped a `ServerConn` whose reader/writer/heartbeat tasks and
-    /// socket leaked (no Drop cancels them).
-    ///
-    /// The probe listener accepts and then stalls (never completes the
-    /// PVA handshake), so each dial blocks until `op_timeout`. With
-    /// single-flight the second `accept()` cannot happen while the
-    /// first dial is still in flight; without it both accepts land
-    /// within milliseconds of each other.
+    /// Callers racing on one `addr` share one dial: one TCP connection,
+    /// and its failure fails every caller, none of which dials again
+    /// after it. The probe listener accepts and never completes the PVA
+    /// handshake, so the dial fails at `tcp_timeout`.
     #[tokio::test]
     async fn get_or_connect_single_flights_concurrent_callers() {
         use std::sync::atomic::AtomicUsize;
@@ -1540,7 +2299,7 @@ mod tests {
         let accepts = Arc::new(AtomicUsize::new(0));
         let accepts_srv = accepts.clone();
         // Accept loop: count every accepted connection, then hold the
-        // socket so the client's handshake stalls until op_timeout.
+        // socket so the client's handshake stalls until tcp_timeout.
         let _srv = tokio::spawn(async move {
             let mut held = Vec::new();
             while let Ok((sock, _)) = listener.accept().await {
@@ -1550,56 +2309,28 @@ mod tests {
         });
 
         let pool = ConnectionPool::new();
-        let op_timeout = Duration::from_millis(400);
-        let tcp_timeout = Duration::from_secs(40);
+        let tcp_timeout = Duration::from_millis(400);
 
         // Two concurrent callers for the SAME addr.
         let p1 = pool.clone();
         let c1 = tokio::spawn(async move {
-            p1.get_or_connect(
-                &crate::test_reactor(),
-                addr,
-                b"u",
-                b"h",
-                op_timeout,
-                tcp_timeout,
-            )
-            .await
+            p1.get_or_connect(&crate::test_reactor(), addr, b"u", b"h", tcp_timeout)
+                .await
         });
         let p2 = pool.clone();
         let c2 = tokio::spawn(async move {
-            p2.get_or_connect(
-                &crate::test_reactor(),
-                addr,
-                b"u",
-                b"h",
-                op_timeout,
-                tcp_timeout,
-            )
-            .await
+            p2.get_or_connect(&crate::test_reactor(), addr, b"u", b"h", tcp_timeout)
+                .await
         });
 
-        // Mid-first-dial: the gate must have blocked the second caller,
-        // so only one connection has been accepted so far.
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        assert_eq!(
-            accepts.load(Ordering::SeqCst),
-            1,
-            "single-flight gate must block the 2nd dial while the 1st is in flight"
-        );
-
-        // Both dials ultimately fail (handshake stalls → timeout).
         let r1 = c1.await.expect("join c1");
         let r2 = c2.await.expect("join c2");
         assert!(r1.is_err(), "stalled handshake must fail");
         assert!(r2.is_err(), "stalled handshake must fail");
-
-        // Exactly two accepts total: the gate serialized them (one
-        // after the other), it did not deduplicate failed dials.
         assert_eq!(
             accepts.load(Ordering::SeqCst),
-            2,
-            "serialized dials: one per caller, never concurrent"
+            1,
+            "a caller dialed again after the dial it waited on failed"
         );
     }
 
@@ -1658,7 +2389,7 @@ mod tests {
 
         // --- (2) no slot leak after a real (failed) dial ------------
         // A listener that accepts then stalls: the dial fails on
-        // op_timeout. After `get_or_connect` returns, the `connecting`
+        // tcp_timeout. After `get_or_connect` returns, the `connecting`
         // map must be empty — the owning dialer removed its slot.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1678,7 +2409,6 @@ mod tests {
                 b"u",
                 b"h",
                 Duration::from_millis(300),
-                Duration::from_secs(40),
             )
             .await;
         assert!(res.is_err(), "stalled handshake must fail");
@@ -1687,5 +2417,1007 @@ mod tests {
             "the owning dialer must remove its gate slot after the dial \
              completes (success OR failure) — no churn-window leak"
         );
+    }
+
+    /// Closing the client ends a channel's wait on its connect holdoff at
+    /// once, not when the holdoff ends.
+    #[epics_macros_rs::epics_test]
+    async fn a_client_close_ends_the_holdoff_wait() {
+        use fact_budget::FACT_BUDGET;
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let client = crate::client_native::context::PvaClient::builder()
+            .server_addr(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)))
+            .timeout(FACT_BUDGET)
+            .build();
+        let ch = client.channel("HOLD:PV").await.unwrap();
+        assert!(ch.ensure_active().await.is_err());
+        let holdoff_end = ch
+            .holdoff_until
+            .lock()
+            .expect("a refused connect arms the holdoff");
+
+        let active = ch.ensure_active();
+        tokio::pin!(active);
+        assert!(
+            futures_poll_once(active.as_mut()).await.is_none(),
+            "a channel in its holdoff connected"
+        );
+        client.close();
+        let got = epics_base_rs::runtime::task::timeout(FACT_BUDGET, active)
+            .await
+            .expect("the holdoff wait never ended");
+        assert!(
+            std::time::Instant::now() < holdoff_end,
+            "the wait lasted the whole holdoff"
+        );
+        assert!(got.is_err());
+    }
+
+    /// Closing the client ends a search nobody answers, and the channel's
+    /// search never goes out again.
+    #[epics_macros_rs::epics_test]
+    async fn a_client_close_ends_an_unanswered_search() {
+        close_ends_an_unanswered_search(Held::OpWaits).await;
+    }
+
+    /// An op that gave up leaves the search to its channel, so the close
+    /// still ends it.
+    #[epics_macros_rs::epics_test]
+    async fn a_client_close_ends_a_search_its_op_gave_up() {
+        close_ends_an_unanswered_search(Held::OpGaveUp).await;
+    }
+
+    /// The close ends the search of a channel a handle holds outside the
+    /// client's cache, which the close cannot reach.
+    #[epics_macros_rs::epics_test]
+    async fn a_client_close_ends_the_search_of_a_channel_outside_its_cache() {
+        close_ends_an_unanswered_search(Held::HandleOutsideCache).await;
+    }
+
+    /// A channel a handle holds outside the client's cache, bound when the
+    /// close ends its circuit, does not search again.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_client_close_leaves_a_bound_channel_outside_its_cache_unsearched() {
+        close_ends_an_unanswered_search(Held::BoundOutsideCache).await;
+    }
+
+    /// What holds the search a client close ends.
+    #[derive(Clone, Copy)]
+    enum Held {
+        OpWaits,
+        OpGaveUp,
+        HandleOutsideCache,
+        #[cfg(tokio_backend)]
+        BoundOutsideCache,
+    }
+
+    async fn close_ends_an_unanswered_search(held: Held) {
+        use fact_budget::FACT_BUDGET;
+        use std::cell::Cell;
+        use std::time::Duration;
+
+        const NAME: &str = "QUIET:SEARCH:PV";
+        const CONTROL: &str = "QUIET:CONTROL:PV";
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sink.set_nonblocking(true).unwrap();
+        // Which of the two names the next search datagram carries.
+        let next = async |remaining: Duration| {
+            let deadline = epics_libcom_rs::runtime::task::deadline_from_now(remaining);
+            let mut buf = [0u8; 2048];
+            loop {
+                if let Ok(len) = sink.recv(&mut buf) {
+                    let has = |n: &str| buf[..len].windows(n.len()).any(|w| w == n.as_bytes());
+                    return Some((has(NAME), has(CONTROL)));
+                }
+                if epics_libcom_rs::runtime::task::Instant::now() >= deadline {
+                    return None;
+                }
+                epics_base_rs::runtime::task::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let client = quiet_client(&sink);
+        // Another client's search, started with the channel's and left
+        // running by the close, paces the claim that the channel's ended.
+        let control = quiet_client(&sink);
+        let _control = control.connect(CONTROL).exec().await.unwrap();
+        let (named, controls) = (Cell::new(false), Cell::new(0));
+        #[cfg(tokio_backend)]
+        let served = matches!(held, Held::BoundOutsideCache).then(|| serve_one(NAME));
+        let (mut active, _handle) = match held {
+            Held::OpWaits | Held::OpGaveUp => {
+                let ch = client.channel(NAME).await.unwrap();
+                let mut active = Box::pin(async move { ch.ensure_active().await });
+                assert!(futures_poll_once(active.as_mut()).await.is_none());
+                (Some(active), None)
+            }
+            Held::HandleOutsideCache => {
+                let handle = client.connect(NAME).exec().await.unwrap();
+                client
+                    .cache_clear_action(NAME, crate::client_native::context::CacheAction::Drop)
+                    .await;
+                (None, Some(handle))
+            }
+            #[cfg(tokio_backend)]
+            Held::BoundOutsideCache => {
+                let hit = served.as_ref().unwrap().1.clone();
+                let handle = client.connect(NAME).exec().await.unwrap();
+                let ch = client.channel(NAME).await.unwrap();
+                pending_ticket(&ch).found(hit);
+                epics_base_rs::runtime::task::timeout(FACT_BUDGET, ch.ensure_active())
+                    .await
+                    .expect("the channel never bound")
+                    .unwrap();
+                // It bound before its search left the engine.
+                named.set(true);
+                client
+                    .cache_clear_action(NAME, crate::client_native::context::CacheAction::Drop)
+                    .await;
+                (None, Some(handle))
+            }
+        };
+        let count = |&(name, control): &(bool, bool)| {
+            named.set(named.get() || name);
+            controls.set(controls.get() + usize::from(control));
+        };
+        fact_budget::barrier::until_async(
+            "the first searches",
+            |_| false,
+            |s| {
+                count(s);
+                named.get() && controls.get() > 0
+            },
+            next,
+        )
+        .await;
+
+        match held {
+            Held::OpWaits => {
+                client.close();
+                let got =
+                    epics_base_rs::runtime::task::timeout(FACT_BUDGET, active.take().unwrap())
+                        .await
+                        .expect("the search outlived the close");
+                assert!(got.is_err());
+            }
+            Held::OpGaveUp => {
+                drop(active.take());
+                client.close();
+            }
+            Held::HandleOutsideCache => client.close(),
+            #[cfg(tokio_backend)]
+            Held::BoundOutsideCache => client.close(),
+        }
+        // The control's second retry comes a backoff step after the
+        // channel's first would have.
+        fact_budget::barrier::until_async(
+            "the closed client's search ending",
+            |&(name, _)| name,
+            |s| {
+                count(s);
+                controls.get() >= 3
+            },
+            next,
+        )
+        .await;
+    }
+
+    /// A search answer that arrives with no op waiting moves the channel on
+    /// at once, as pvxs connects on the reply (`client.cpp:926-936`): the
+    /// channel connects by itself, and when that server dies the next op
+    /// searches again within a tick, not after the holdoff a stale address
+    /// would cost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_no_op_waits_for_connects_the_channel() {
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::blocking::{BlockingPvaServer, bind_udp_search};
+        use crate::server_native::{PvaServerConfig, SharedPV, SharedSource};
+        use fact_budget::FACT_BUDGET;
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        use std::time::Duration;
+
+        const NAME: &str = "LATE:ANSWER:PV";
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add(NAME, pv);
+        let config = PvaServerConfig::isolated();
+        // Bound now, served only once the first op has given up: its SEARCH
+        // waits in the socket, and the answer comes with no op waiting.
+        let search = bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), &config).unwrap();
+        let search_port = search.local_addr().unwrap().port();
+        let server = Arc::new(
+            BlockingPvaServer::bind((Ipv4Addr::LOCALHOST, 0), Arc::new(source), config).unwrap(),
+        );
+        let reactor = Reactor::current().unwrap();
+        let serving = server.clone();
+        std::thread::spawn(move || serving.serve(&reactor, || true));
+        // A second search destination, to see when the channel searches.
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        // How long until the channel's next SEARCH reaches the sink.
+        let next_search = |sink: std::net::UdpSocket| {
+            tokio::task::spawn_blocking(move || {
+                let start = std::time::Instant::now();
+                let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+                let mut buf = [0u8; 2048];
+                loop {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    assert!(!remaining.is_zero(), "the channel never searched");
+                    sink.set_read_timeout(Some(remaining)).unwrap();
+                    if let Ok(n) = sink.recv(&mut buf)
+                        && buf[..n].windows(NAME.len()).any(|w| w == NAME.as_bytes())
+                    {
+                        return start.elapsed();
+                    }
+                }
+            })
+        };
+        let client = crate::client_native::context::PvaClient::builder()
+            .auto_addr_list(false)
+            .addr_list(vec![
+                crate::config::Endpoint::parse("127.0.0.1", search_port).unwrap(),
+                crate::config::Endpoint::from(sink.local_addr().unwrap()),
+            ])
+            .broadcast_port(
+                std::net::UdpSocket::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port(),
+            )
+            .timeout(FACT_BUDGET)
+            .build();
+        let ch = client.channel(NAME).await.unwrap();
+
+        // The first op gives up once its SEARCH is out, unanswered.
+        let first = tokio::spawn({
+            let ch = ch.clone();
+            async move { ch.ensure_active().await }
+        });
+        next_search(sink.try_clone().unwrap()).await.unwrap();
+        first.abort();
+        let _ = first.await;
+        assert!(!ch.is_active(), "connected with nothing answering");
+        let answering = server.clone();
+        std::thread::spawn(move || answering.serve_udp_search(search));
+        let start = std::time::Instant::now();
+        while !ch.is_active() {
+            assert!(
+                start.elapsed() < FACT_BUDGET,
+                "the answer was left for a later op"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        server.shutdown();
+        while ch.is_active() {
+            assert!(
+                start.elapsed() < FACT_BUDGET,
+                "the circuit outlived its server"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The SEARCHes the channel sent before its answer, all queued by now.
+        sink.set_nonblocking(true).unwrap();
+        while sink.recv(&mut [0u8; 2048]).is_ok() {}
+        sink.set_nonblocking(false).unwrap();
+        let next = tokio::spawn({
+            let ch = ch.clone();
+            async move { ch.ensure_active().await }
+        });
+        let after = next_search(sink).await.unwrap();
+        next.abort();
+        assert!(
+            after < Duration::from_secs(3),
+            "the next op searched again only after {after:?}, not before a \
+             connect failure's holdoff"
+        );
+    }
+
+    /// A server for `name` alone, and the hit a search for it would carry.
+    #[cfg(tokio_backend)]
+    fn serve_one(
+        name: &str,
+    ) -> (
+        crate::server_native::PvaServer,
+        super::super::search_engine::SearchHit,
+    ) {
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add(name, pv);
+        let server = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+        let hit = super::super::search_engine::SearchHit {
+            server: server.tcp_addr(),
+            guid: [0; 12],
+            proto: "tcp".into(),
+            peer_version: crate::proto::PVA_VERSION,
+        };
+        (server, hit)
+    }
+
+    /// A client whose searches go to `sink` alone, so only a test answers.
+    fn quiet_client(sink: &std::net::UdpSocket) -> crate::client_native::context::PvaClient {
+        crate::client_native::context::PvaClient::builder()
+            .auto_addr_list(false)
+            .addr_list(vec![crate::config::Endpoint::from(
+                sink.local_addr().unwrap(),
+            )])
+            .timeout(fact_budget::FACT_BUDGET)
+            .build()
+    }
+
+    /// The ticket of `ch`'s search in the ring, which the engine answers.
+    #[cfg(tokio_backend)]
+    fn pending_ticket(ch: &Channel) -> Arc<dyn SearchWaiter> {
+        match &*ch.search.lock() {
+            Search::Pending { ticket, .. } => ticket.clone(),
+            _ => panic!("no search in the ring"),
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    fn alive_tasks() -> usize {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    }
+
+    /// A search waits in the ring with no task, and an op waiting on it
+    /// takes the answer itself, so the answer starts none either.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_answer_an_op_waits_for_starts_no_task() {
+        const NAME: &str = "WAITED:ANSWER:PV";
+        let (_server, hit) = serve_one(NAME);
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel(NAME).await.unwrap();
+
+        // Current-thread: no task runs, or is reaped, between the counts.
+        let before = alive_tasks();
+        let mut op = Box::pin(ch.ensure_active());
+        assert!(futures_poll_once(op.as_mut()).await.is_none());
+        assert_eq!(alive_tasks(), before, "the search in the ring holds a task");
+        pending_ticket(&ch).found(hit);
+        assert_eq!(alive_tasks(), before, "the answer started a task");
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, op)
+            .await
+            .expect("the op never took its answer")
+            .expect("the op connected nowhere");
+    }
+
+    /// An op dropped after its answer arrived leaves the answer to the
+    /// channel, which connects on it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_answer_its_op_dropped_connects_the_channel() {
+        const NAME: &str = "DROPPED:ANSWER:PV";
+        let (_server, hit) = serve_one(NAME);
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel(NAME).await.unwrap();
+        let mut op = Box::pin(ch.ensure_active());
+        assert!(futures_poll_once(op.as_mut()).await.is_none());
+        pending_ticket(&ch).found(hit);
+
+        let before = alive_tasks();
+        drop(op);
+        assert_eq!(alive_tasks(), before + 1, "nothing took the answer over");
+        let start = std::time::Instant::now();
+        while !ch.is_active() {
+            assert!(
+                start.elapsed() < fact_budget::FACT_BUDGET,
+                "the answer was left for a later op"
+            );
+            epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A connect handle's channel waits for its search answer with no task,
+    /// as it does in the ring again once its SID ends.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_connect_waits_in_the_ring_with_no_task() {
+        const NAME: &str = "RING:CONNECT:PV";
+        let (_server, hit) = serve_one(NAME);
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel(NAME).await.unwrap();
+        let (tx, mut connected) = tokio::sync::mpsc::unbounded_channel();
+
+        // Current-thread: no task runs, or is reaped, between the counts.
+        let before = alive_tasks();
+        let _handle = client
+            .connect(NAME)
+            .on_connect(move || {
+                let _ = tx.send(());
+            })
+            .exec()
+            .await
+            .unwrap();
+        assert_eq!(alive_tasks(), before, "the waiting connect holds a task");
+        pending_ticket(&ch).found(hit);
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, connected.recv())
+            .await
+            .expect("the answer never connected the channel");
+
+        let before = alive_tasks();
+        ch.disconnect();
+        assert_eq!(alive_tasks(), before, "the ended SID started a task");
+        pending_ticket(&ch);
+    }
+
+    /// A CREATE_CHANNEL waits for its reply, as pvxs leaves the channel
+    /// creating until it comes (`clientconn.cpp:341-400`): a reply slower
+    /// than the client's operation timeout still binds the channel.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_create_reply_slower_than_the_op_timeout_binds_the_channel() {
+        const NAME: &str = "SLOW:CREATE:PV";
+        let (_server, hit) = serve_one(NAME);
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = crate::client_native::context::PvaClient::builder()
+            .auto_addr_list(false)
+            .addr_list(vec![crate::config::Endpoint::from(
+                sink.local_addr().unwrap(),
+            )])
+            // not-a-wait: the value under test, which no reply beats.
+            .timeout(std::time::Duration::from_nanos(1))
+            .build();
+        let ch = client.channel(NAME).await.unwrap();
+        let (tx, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        let _handle = client
+            .connect(NAME)
+            .on_connect(move || {
+                let _ = tx.send(());
+            })
+            .exec()
+            .await
+            .unwrap();
+        pending_ticket(&ch).found(hit);
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, connected.recv())
+            .await
+            .expect("the create gave up on its reply");
+    }
+
+    /// A SID that ends after the bind found its registration but before the
+    /// channel entered `Active` is not handed to the attempt's op, and the
+    /// connectors, never told of it, still hold the channel unbound: it goes
+    /// back in the ring and binds again.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_sid_that_ends_before_the_channel_enters_active_is_resolved_again() {
+        const NAME: &str = "WINDOW:END:PV";
+        let (_server, hit) = serve_one(NAME);
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel(NAME).await.unwrap();
+        let (tx, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        let _handle = client
+            .connect(NAME)
+            .on_connect(move || {
+                let _ = tx.send(());
+            })
+            .exec()
+            .await
+            .unwrap();
+
+        // An attempt on the answer, its SID ended as the reader ends it,
+        // between the bind's check of the registration and `entered`.
+        {
+            let _resolving = ch.resolving().await;
+            *ch.search.lock() = Search::None;
+            ch.set_state(ChannelState::Connecting).unwrap();
+            let server = ch
+                .pool
+                .get_or_connect(&ch.reactor, hit.server, b"u", b"h", ch.tcp_timeout)
+                .await
+                .unwrap();
+            let (created, binding) = ch.do_create_channel(&server).await.unwrap();
+            binding.end(|| ());
+            let handed = ch
+                .activate(created, binding, &server, Some(hit.guid))
+                .unwrap();
+            assert_eq!(handed, None, "the op was handed the ended SID");
+        }
+        assert!(!ch.is_active(), "an ended SID read as active");
+        pending_ticket(&ch).found(hit);
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, connected.recv())
+            .await
+            .expect("the connectors' channel never bound again");
+        assert!(ch.is_active());
+    }
+
+    /// A connect handle's channel whose connect fails goes back in the ring,
+    /// held off as pvxs holds off a channel whose connect failed.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_connect_puts_a_connect_back_in_the_ring() {
+        const NAME: &str = "REFUSED:CONNECT:PV";
+        let (_server, mut hit) = serve_one(NAME);
+        hit.server = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel(NAME).await.unwrap();
+        let _handle = client.connect(NAME).exec().await.unwrap();
+        let first = pending_ticket(&ch);
+        first.found(hit);
+
+        let start = std::time::Instant::now();
+        loop {
+            if let Search::Pending { ticket, .. } = &*ch.search.lock()
+                && !Arc::ptr_eq(ticket, &first)
+            {
+                break;
+            }
+            assert!(
+                start.elapsed() < fact_budget::FACT_BUDGET,
+                "the channel left the ring after its failed connect"
+            );
+            epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Binds `ch` through an op on its search, answered with `hit`.
+    #[cfg(tokio_backend)]
+    async fn bind_on(ch: &Arc<Channel>, hit: SearchHit) {
+        let mut op = Box::pin(ch.ensure_active());
+        assert!(futures_poll_once(op.as_mut()).await.is_none());
+        pending_ticket(ch).found(hit);
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, op)
+            .await
+            .expect("the op never took its answer")
+            .expect("the op connected nowhere");
+    }
+
+    /// A late end of a SID the channel has replaced, as a lost circuit's
+    /// teardown delivers it, leaves the new SID bound.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_late_end_of_a_replaced_sid_leaves_the_new_one_bound() {
+        const NAME: &str = "LATE:END:PV";
+        let (_server, hit) = serve_one(NAME);
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel(NAME).await.unwrap();
+        bind_on(&ch, hit.clone()).await;
+        let replaced = ch.held().unwrap();
+        ch.disconnect();
+        bind_on(&ch, hit).await;
+        let second = ch.held().unwrap();
+
+        replaced.end(|| ());
+        assert!(ch.is_active(), "the late end ended the new SID");
+        ch.ensure_active().await.unwrap();
+        assert!(
+            Arc::ptr_eq(&ch.held().unwrap(), &second) && !second.is_destroyed(),
+            "the late end released the new SID"
+        );
+    }
+
+    /// An op that saw the held SID end and releases it after another op has
+    /// bound the next one leaves that one bound.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_release_of_an_ended_sid_leaves_the_next_one_bound() {
+        const NAME: &str = "STALE:RELEASE:PV";
+        let (_server, hit) = serve_one(NAME);
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel(NAME).await.unwrap();
+        bind_on(&ch, hit.clone()).await;
+        let observed = ch.held().unwrap();
+        observed.end(|| ());
+        assert!(!ch.is_active(), "an ended SID read as active");
+        bind_on(&ch, hit).await;
+        let next = ch.held().unwrap();
+
+        ch.unbind(&observed).unwrap();
+        assert!(ch.is_active(), "the stale release ended the next SID");
+        ch.ensure_active().await.unwrap();
+        assert!(
+            Arc::ptr_eq(&ch.held().unwrap(), &next) && !next.is_destroyed(),
+            "the stale release released the next SID"
+        );
+    }
+
+    /// An answer to a search that outlived its channel's bind, as a connect
+    /// added mid-bind leaves one, leaves the bound SID alone.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_answer_for_a_bound_channel_leaves_its_sid_bound() {
+        const NAME: &str = "BOUND:ANSWER:PV";
+        let (_server, hit) = serve_one(NAME);
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel(NAME).await.unwrap();
+        bind_on(&ch, hit.clone()).await;
+        let bound = ch.held().unwrap();
+        let Resolver::Search(engine) = &ch.resolver else {
+            unreachable!("a searched channel")
+        };
+        assert!(ch.ensure_search(engine, Entry::Reason(SearchReason::Reconnect), false));
+        pending_ticket(&ch).found(hit);
+
+        let start = std::time::Instant::now();
+        while matches!(*ch.search.lock(), Search::Found(_)) {
+            assert!(
+                start.elapsed() < fact_budget::FACT_BUDGET,
+                "nothing took the answer"
+            );
+            epics_base_rs::runtime::task::yield_now().await;
+        }
+        assert!(ch.is_active(), "the answer unbound the channel");
+        assert!(
+            Arc::ptr_eq(&ch.held().unwrap(), &bound) && !bound.is_destroyed(),
+            "the answer rebound the channel"
+        );
+    }
+
+    /// A failed connect holds the channel's search off in the ring once, at
+    /// the failure, as pvxs does: an op or connect that comes during the
+    /// holdoff joins that search instead of holding off a new one from its
+    /// own start.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_request_during_a_holdoff_joins_the_search_its_failure_placed() {
+        const NAME: &str = "HELDOFF:OP:PV";
+        let (_server, mut hit) = serve_one(NAME);
+        hit.server = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel(NAME).await.unwrap();
+        let mut op = Box::pin(ch.ensure_active());
+        assert!(futures_poll_once(op.as_mut()).await.is_none());
+        pending_ticket(&ch).found(hit);
+        let failed = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, op)
+            .await
+            .expect("the op never took its answer")
+            .is_err();
+        assert!(failed, "connected to a closed port");
+
+        let held = match &*ch.search.lock() {
+            Search::Pending { ticket, .. } => ticket.clone(),
+            _ => panic!("the failure left the channel out of the ring"),
+        };
+        let _handle = client.connect(NAME).exec().await.unwrap();
+        let mut late = Box::pin(ch.ensure_active());
+        assert!(futures_poll_once(late.as_mut()).await.is_none());
+        match &*ch.search.lock() {
+            Search::Pending { ticket, op_waits } => {
+                assert!(Arc::ptr_eq(ticket, &held), "a later request held off anew");
+                assert!(*op_waits, "the op waits on something else");
+            }
+            _ => panic!("the channel left the ring"),
+        }
+    }
+
+    /// A client thread that cannot start fails the connect that needed it,
+    /// and the next connect starts it once threads are free.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_client_thread_that_cannot_start_fails_the_connect_and_starts_later() {
+        use super::thread_limit::{NoThreads, in_own_process};
+        in_own_process(
+            "client_native::channel::tests::\
+             a_client_thread_that_cannot_start_fails_the_connect_and_starts_later",
+            || {
+                epics_base_rs::runtime::task::test_block_on(async {
+                    const NAME: &str = "NOTHREAD:PV";
+                    let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
+                    let client = crate::client_native::context::PvaClient::builder()
+                        .timeout(fact_budget::FACT_BUDGET)
+                        .build();
+                    let refused = {
+                        let _none = NoThreads::new();
+                        client.connect(NAME).server(dead).exec().await
+                    };
+                    assert!(refused.is_err(), "a connect ran with no client thread");
+                    client
+                        .connect(NAME)
+                        .server(dead)
+                        .exec()
+                        .await
+                        .expect("the client's threads never started once free");
+                });
+            },
+        );
+    }
+
+    /// A monitor on a channel built over a pool no client bound fails when
+    /// the callback thread it needs cannot start, and starts it once free.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_monitor_on_an_unbound_pool_fails_while_its_callback_thread_cannot_start() {
+        use super::thread_limit::{NoThreads, in_own_process};
+        in_own_process(
+            "client_native::channel::tests::\
+             a_monitor_on_an_unbound_pool_fails_while_its_callback_thread_cannot_start",
+            || {
+                epics_base_rs::runtime::task::test_block_on(async {
+                    let ch = Arc::new(Channel::new_direct(
+                        crate::test_reactor(),
+                        "NOTHREAD:MONITOR:PV".into(),
+                        "u".into(),
+                        "h".into(),
+                        std::time::Duration::from_secs(40),
+                        ConnectionPool::new(),
+                        "127.0.0.1:1".parse().unwrap(),
+                    ));
+                    let monitor = |ch: &Arc<Channel>| {
+                        super::super::ops_v2::op_monitor_handle(
+                            Arc::clone(ch),
+                            &[],
+                            0,
+                            |_, _| (),
+                            |_| (),
+                        )
+                    };
+                    let refused = {
+                        let _none = NoThreads::new();
+                        monitor(&ch)
+                    };
+                    assert!(refused.is_err(), "a monitor ran with no callback thread");
+                    monitor(&ch).expect("the callback thread never started once free");
+                });
+            },
+        );
+    }
+
+    /// A connect callback runs inside the client's runtime, as its monitor
+    /// callbacks do, so it can spawn or time on it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_connect_callback_runs_in_the_clients_runtime() {
+        const NAME: &str = "RUNTIME:CALLBACK:PV";
+        let (_server, hit) = serve_one(NAME);
+        let client = crate::client_native::context::PvaClient::builder()
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let (tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+        let _handle = client
+            .connect(NAME)
+            .server(hit.server)
+            .on_connect(move || {
+                let _ = tx.send(tokio::runtime::Handle::try_current().is_ok());
+            })
+            .exec()
+            .await
+            .unwrap();
+        let in_runtime =
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, entered.recv())
+                .await
+                .expect("on_connect never ran")
+                .unwrap();
+        assert!(in_runtime, "on_connect ran outside the client's runtime");
+    }
+
+    /// The last handle of a dropped client drops at once while its connect
+    /// callback still runs, as the `ConnectHandle` doc promises.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_last_handle_drops_while_its_callback_runs() {
+        const NAME: &str = "HELD:CALLBACK:PV";
+        let (_server, hit) = serve_one(NAME);
+        let client = crate::client_native::context::PvaClient::builder()
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let (entered, running) = std::sync::mpsc::channel::<()>();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let handle = client
+            .connect(NAME)
+            .server(hit.server)
+            .on_connect(move || {
+                let _ = entered.send(());
+                let _ = held.lock().unwrap().recv();
+            })
+            .exec()
+            .await
+            .unwrap();
+        tokio::task::spawn_blocking(move || running.recv_timeout(fact_budget::FACT_BUDGET))
+            .await
+            .unwrap()
+            .expect("on_connect never ran");
+        drop(client);
+
+        let (dropped, done) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            drop(handle);
+            let _ = dropped.send(());
+        });
+        let returned =
+            tokio::task::spawn_blocking(move || done.recv_timeout(fact_budget::FACT_BUDGET))
+                .await
+                .unwrap()
+                .is_ok();
+        drop(release);
+        assert!(returned, "the drop waited for the running callback");
+    }
+
+    /// A connect handle keeps a direct channel resolving after its first
+    /// connect is refused, so it connects once a server listens on the port.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_connect_handle_connects_once_a_refusing_port_starts_serving() {
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+        use fact_budget::FACT_BUDGET;
+        use std::time::Duration;
+
+        const NAME: &str = "DRV:PV";
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        let client = crate::client_native::context::PvaClient::builder()
+            .server_addr(addr)
+            .timeout(FACT_BUDGET)
+            .build();
+        let ch = client.channel(NAME).await.unwrap();
+        let (tx, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        let handle = client
+            .connect(NAME)
+            .on_connect(move || {
+                let _ = tx.send(());
+            })
+            .exec()
+            .await
+            .unwrap();
+
+        // The channel's own attempt failed once its holdoff is armed.
+        let start = std::time::Instant::now();
+        while ch.holdoff_until.lock().is_none() {
+            assert!(
+                start.elapsed() < FACT_BUDGET,
+                "the first connect never failed"
+            );
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(10)).await;
+        }
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add(NAME, pv);
+        let _server = PvaServer::start(
+            Arc::new(source),
+            PvaServerConfig {
+                tcp_port: port,
+                ..PvaServerConfig::isolated()
+            },
+        )
+        .expect("the server binds the refusing port");
+
+        assert!(
+            epics_base_rs::runtime::task::timeout(FACT_BUDGET, connected.recv())
+                .await
+                .is_ok_and(|v| v.is_some()),
+            "the connect handle stopped driving after the refused connect"
+        );
+        drop(handle);
+    }
+
+    /// A connector's runs deliver every recorded edge, in order, however many
+    /// one run finds, and none once it is stopped.
+    #[test]
+    fn a_connector_delivers_each_edge_in_order() {
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (up, down) = (seen.clone(), seen.clone());
+        let k = Connector::new(
+            Some(Box::new(move || up.lock().push(true))),
+            Some(Box::new(move || down.lock().push(false))),
+        );
+        k.first(false);
+        k.run();
+        assert!(k.edge(true));
+        assert!(!k.edge(true), "an edge to the state it is in");
+        assert!(k.edge(false));
+        assert!(k.edge(true));
+        k.run();
+        assert_eq!(*seen.lock(), [false, true, false, true]);
+        assert!(k.edge(false));
+        k.stop();
+        k.run();
+        assert_eq!(seen.lock().len(), 4, "a stopped connector delivered");
+    }
+
+    /// Once a connect's channel is bound, nothing runs for the connect: the
+    /// channel's own resolution ended with the bind.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_bound_connect_runs_no_task() {
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+        use fact_budget::FACT_BUDGET;
+
+        const NAME: &str = "BOUND:PV";
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add(NAME, pv);
+        let server = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+        let client = crate::client_native::context::PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(FACT_BUDGET)
+            .build();
+        let ch = client.channel(NAME).await.unwrap();
+        let (tx, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        let _handle = client
+            .connect(NAME)
+            .on_connect(move || {
+                let _ = tx.send(());
+            })
+            .exec()
+            .await
+            .unwrap();
+        epics_base_rs::runtime::task::timeout(FACT_BUDGET, connected.recv())
+            .await
+            .expect("the connect never connected");
+        let bound = std::time::Instant::now();
+        while ch.link.connectors.lock().resolving.is_some() {
+            assert!(
+                bound.elapsed() < FACT_BUDGET,
+                "the channel still resolves itself once bound"
+            );
+            epics_base_rs::runtime::task::yield_now().await;
+        }
+        assert!(ch.link.connectors.lock().bound.is_some());
     }
 }

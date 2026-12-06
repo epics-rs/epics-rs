@@ -14,6 +14,7 @@
 #![cfg(test)]
 #![cfg(feature = "client")]
 
+use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -144,9 +145,13 @@ async fn a_monitor_whose_data_frame_does_not_decode_resubscribes() {
         .build();
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let monitor = client.pvmonitor("F:PV", move |v| {
-        let _ = tx.send(format!("{v:?}"));
-    });
+    let monitor =
+        client.pvmonitor_events("F:PV", None, MonitorEventMask::default(), move |event| {
+            let MonitorEvent::Data { value: v, .. } = &event else {
+                return;
+            };
+            let _ = tx.send(format!("{v:?}"));
+        });
     tokio::select! {
         end = monitor => panic!(
             "the subscription ended at the fault instead of resubscribing on a new \

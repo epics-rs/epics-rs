@@ -33,18 +33,23 @@ concurrent ops cannot trip `Connecting` twice.
 ### Holdoff
 
 After a pass where every candidate failed, `reconnect_holdoff` picks the
-delay from the failure class and the resolver kind — there is no ladder
+pacing from the failure class and the resolver kind — there is no ladder
 across consecutive failures:
 
 ```text
-searched + TCP failure        → SEARCH_RING_HOLDOFF      (10s)
-searched + CREATE refusal     → none (≤1s ring tick paces it)
-direct   + TCP failure        → DIRECT_RECONNECT_HOLDOFF  (2s)
-direct   + CREATE refusal     → DIRECT_REFUSAL_HOLDOFF   (10s)
+searched + TCP failure        → ring, HOLDOFF_BUCKETS ahead (~10s)
+searched + circuit lost       → ring, current bucket        (≤1s)
+searched + CREATE refusal     → ring, furthest bucket       (~30s)
+direct   + TCP failure        → DIRECT_RECONNECT_HOLDOFF    (2s)
+direct   + circuit lost       → DIRECT_RECONNECT_HOLDOFF    (2s)
+direct   + CREATE refusal     → DIRECT_REFUSAL_HOLDOFF      (10s)
 ```
 
-While `holdoff_until > now`, `ensure_active()` sleeps out the remainder
-before its next attempt. A successful `Active` transition clears it.
+A searched channel's search re-enters the ring once, at the failure, and an
+op that comes during the holdoff joins it. Only a direct channel sets
+`holdoff_until`: while `holdoff_until > now`, its `ensure_active()` sleeps
+out the remainder before its next attempt. A successful `Active` transition
+clears it.
 
 ## Search backoff
 

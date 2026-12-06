@@ -1,192 +1,218 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex as StdMutex, MutexGuard};
+use std::task::Poll;
 use std::time::SystemTime;
 
 use epics_base_rs::runtime::sync::mpsc;
 use tokio::sync::Notify;
-use tokio::sync::mpsc::error::TrySendError;
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue, decode_dbr};
 
+use super::callbacks::CallbackLane;
 use super::types::{CircuitIo, TransportCommand};
 
-/// Producer routing decision for a value snapshot, computed
-/// atomically against the pause flag (see [`CoalesceSlot::route_value`]).
-pub(crate) enum ValueRoute {
-    /// Coalesced into a slot cell (active overflow into `ready`, or a
-    /// during-pause arrival into `gated`). No channel write — invisible
-    /// to flow control.
-    Slotted,
-    /// `ready` empty and not paused — the caller should try the bounded
-    /// channel (and fall back to [`CoalesceSlot::put_value`] on full).
-    /// Boxed so this large variant doesn't bloat the others; the
-    /// snapshot is already heap-backed.
-    TryChannel(Box<Snapshot>),
-}
-
-/// Per-subscription overflow/pause buffer shared between the
-/// coordinator (producer) and the [`super::MonitorHandle`] (consumer).
+/// The delivery queue of one [`super::MonitorHandle`], shared between the
+/// coordinator (producer, through [`QueueTx`]) and the handle (consumer,
+/// through [`QueueRx`]).
 ///
 /// # State machine
 ///
-/// Three value-holding cells, written by exactly one method
-/// (`coalesce_value_locked` for values, `put_error` for errors) and
-/// read by exactly one (`take_deliverable`):
+/// One ordered queue, its coalescing mode and one cell, written only
+/// through [`QueueTx`] and [`MonitorQueue::set_paused`] and read only by
+/// [`QueueRx::recv`]:
 ///
-/// - `error` — pending error; highest priority; bypasses pause.
-/// - `ready` — the single latest value that is deliverable NOW.
+/// - `items` — values and errors in arrival order. Each is boxed on its
+///   own, so a subscription holds memory for what it has queued, not for
+///   its capacity.
+/// - `merge` — off, or coalescing with the merge slot open or closed: on
+///   from the arrival that finds `capacity` queued until the take that
+///   empties `items`.
 /// - `gated` — the single latest value that arrived during the current
 ///   pause; withheld until resume.
 ///
 /// # Invariants (each maintained by construction)
 ///
 /// - **I1 — the consumer is invisible to the wire.** No cell here, and no
-///   channel depth, feeds CA flow control. `EVENTS_OFF` / `EVENTS_ON` are
+///   queue depth, feeds CA flow control. `EVENTS_OFF` / `EVENTS_ON` are
 ///   decided in `transport::read_loop` from OS socket-buffer occupancy
 ///   alone (C `tcpiiu.cpp:548-567`), so neither a client-side pause nor a
 ///   consumer that stops polling can freeze sibling subscriptions.
-/// - **I2 — error priority.** `error` is its own cell; a value can never
-///   overwrite or hide it, and `take_deliverable` yields it first.
+/// - **I2 — arrival order, drained before queueing resumes.** The consumer
+///   takes `items` front to back through [`QueueInner::pop`], and
+///   [`QueueInner::push`] is their only writer. Outside coalescing an
+///   arrival is appended. While coalescing, the newest entry is the merge
+///   slot: a value or an error takes its place, so the latest state wins
+///   whichever kind it is; a disconnect, the client's or a server's, is
+///   appended and closes the slot, and the arrival after it is appended
+///   and opens the next one. A disconnect not yet taken stands for every
+///   outage after it: a later one adds nothing but drops the slot queued
+///   since. Entries queued before coalescing are never replaced, so past
+///   them the queue holds at most a slot, a disconnect and the slot after
+///   it: `capacity + 3` entries. This is the CA flow-control cycle: libca
+///   asks for `EVENTS_OFF` once reads keep finding bytes pending
+///   (`tcpiiu.cpp:548-556`, ten reads by `iocinf.h:62`); rsrv then
+///   replaces each subscription's last queued event instead of queueing
+///   another (`camessage.c:440-445`, `dbEvent.c:1161-1167`,
+///   `dbEvent.c:806-827`), and decides value or error only as it sends it
+///   (`camessage.c:534-561`); only a socket buffer with nothing pending
+///   sends `EVENTS_ON` (`tcpiiu.cpp:558-567`, `camessage.c:430-435`,
+///   `dbEvent.c:1177-1183`). Ending at empty rather than at room is what
+///   bounds a value's wait to one drain: resumed at room, a queue under
+///   steady overload stays full and every value waits behind `capacity`
+///   others.
 /// - **I3 — pause gating is structural, not conditional.** The sole
 ///   invariant `gated.is_some() ⟹ paused` holds by construction:
-///   `gated` is written only while paused (`coalesce_value_locked`),
-///   and `resume` empties it by coalescing into `ready`. Consequently
-///   `take_deliverable` needs NO pause check — it just yields `error`
-///   then `ready`; `gated` is unreachable to the consumer until resume
-///   promotes it. A value buffered before a pause sits in `ready` and
-///   stays deliverable throughout the pause; a value that becomes
-///   deliverable after a resume is already in `ready`, so a later pause
-///   can never re-gate it. There is no "held survives resume" dual
-///   meaning, hence no multi-pause edge cases.
+///   `gated` is written only while paused, and resume empties it by
+///   pushing it as the value that arrives then. Consequently the consumer
+///   needs NO pause check: `gated` is unreachable to it until resume. A
+///   value queued before a pause stays deliverable throughout the pause,
+///   and an error arriving during it is queued and delivered at once, and
+///   drops the value the pause holds, which would be stale behind it.
+///   The producer's drop empties it too, so nothing enters `items` after
+///   `recv` has seen the end.
 ///
-/// Coalescing is uniform: when the consumer falls behind, only the
-/// latest value survives — including across a pause boundary. (During a
-/// pause the pre-pause `ready` value is still deliverable, so a consumer
-/// that recv()s during the pause sees it; a consumer that does not is,
-/// by definition, behind and gets the latest on resume — standard
-/// monitor latest-value semantics.)
-///
-/// All cells + the pause flag live under one mutex, so producer and
-/// consumer operations are each atomic against `resume`.
-pub(crate) struct CoalesceSlot {
-    inner: StdMutex<CoalesceInner>,
+/// The queue, the cell and the pause flag live under one mutex, so every
+/// producer and consumer operation is atomic against the others.
+pub(crate) struct MonitorQueue {
+    inner: StdMutex<QueueInner>,
     notify: Notify,
 }
 
-struct CoalesceInner {
-    error: Option<CaError>,
-    ready: Option<Snapshot>,
-    /// INVARIANT: `Some` ⟹ `paused`.
-    gated: Option<Snapshot>,
+struct QueueInner {
+    items: VecDeque<Box<CaResult<Snapshot>>>,
+    capacity: usize,
+    merge: Merge,
+    /// INVARIANT: `Some` ⟹ `paused` and not `tx_gone`.
+    gated: Option<Box<Snapshot>>,
     paused: bool,
+    /// The [`QueueTx`] was dropped: `recv` ends once `items` is drained.
+    tx_gone: bool,
+    /// The [`QueueRx`] was dropped.
+    rx_gone: bool,
 }
 
-impl CoalesceSlot {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            inner: StdMutex::new(CoalesceInner {
-                error: None,
-                ready: None,
-                gated: None,
-                paused: false,
-            }),
-            notify: Notify::new(),
-        })
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Merge {
+    Off,
+    /// The newest entry arrived while coalescing and is not a disconnect,
+    /// so replacing it never undoes a `Delivered` or drops a disconnect.
+    Open,
+    /// Coalescing, and the newest entry is a disconnect.
+    Closed,
+}
+
+impl QueueInner {
+    fn new(capacity: usize) -> Self {
+        Self {
+            items: VecDeque::new(),
+            capacity,
+            merge: Merge::Off,
+            gated: None,
+            paused: false,
+            tx_gone: false,
+            rx_gone: false,
+        }
     }
 
-    /// The SOLE writer of the value cells. While paused the latest value
-    /// coalesces into `gated` (maintaining `gated.is_some() ⟹ paused`);
-    /// otherwise into `ready`. Caller holds the lock.
-    fn coalesce_value_locked(inner: &mut CoalesceInner, snapshot: Snapshot) {
-        if inner.paused {
-            inner.gated = Some(snapshot);
+    fn has_room(&self) -> bool {
+        self.merge == Merge::Off && self.items.len() < self.capacity
+    }
+
+    /// A value or an error (I2). `Delivered` outside coalescing, `Slotted`
+    /// while coalescing. A disconnect, the client's or a server's, is never
+    /// merged.
+    fn push(&mut self, entry: CaResult<Snapshot>) -> MonitorDeliveryOutcome {
+        if matches!(entry, Err(CaError::Disconnected)) {
+            return self.push_disconnect();
+        }
+        if self.has_room() {
+            self.items.push_back(Box::new(entry));
+            return MonitorDeliveryOutcome::Delivered;
+        }
+        match self.items.back_mut() {
+            Some(newest) if self.merge == Merge::Open => **newest = entry,
+            _ => self.items.push_back(Box::new(entry)),
+        }
+        self.merge = Merge::Open;
+        MonitorDeliveryOutcome::Slotted
+    }
+
+    /// The disconnect error (I2), never replaced; one not yet taken stands
+    /// for the outages after it.
+    fn push_disconnect(&mut self) -> MonitorDeliveryOutcome {
+        if self.disconnect_at(0) {
+            return MonitorDeliveryOutcome::Slotted;
+        }
+        if self.merge == Merge::Open && self.disconnect_at(1) {
+            self.items.pop_back();
+            self.merge = Merge::Closed;
+            return MonitorDeliveryOutcome::Slotted;
+        }
+        let outcome = if self.has_room() {
+            MonitorDeliveryOutcome::Delivered
         } else {
-            inner.ready = Some(snapshot);
-        }
+            self.merge = Merge::Closed;
+            MonitorDeliveryOutcome::Slotted
+        };
+        self.items.push_back(Box::new(Err(CaError::Disconnected)));
+        outcome
     }
 
-    /// Route a value snapshot. Goes to the bounded channel ONLY when the
-    /// slot is entirely empty AND not paused; any pending `error` or
-    /// `ready` (or being paused) means the value must coalesce into the
-    /// slot rather than jump ahead via the channel — a value must
-    /// never overtake a buffered error, and order is preserved.
-    /// (`gated` is empty when not paused by the invariant.) Out of flow
-    /// control (I1).
-    pub fn route_value(&self, snapshot: Snapshot) -> ValueRoute {
-        let mut g = self.inner.lock().expect("CoalesceSlot mutex poisoned");
-        if !g.paused && g.error.is_none() && g.ready.is_none() {
-            return ValueRoute::TryChannel(Box::new(snapshot));
-        }
-        let paused = g.paused;
-        Self::coalesce_value_locked(&mut g, snapshot);
-        drop(g);
-        // A value written while paused goes to `gated` (not deliverable
-        // until resume), so no wake. Otherwise it's deliverable now.
-        if !paused {
-            self.notify.notify_one();
-        }
-        ValueRoute::Slotted
+    /// Whether the entry `back` places behind the newest is a disconnect.
+    fn disconnect_at(&self, back: usize) -> bool {
+        let entry = self
+            .items
+            .len()
+            .checked_sub(back + 1)
+            .and_then(|i| self.items.get(i));
+        matches!(entry.map(|e| &**e), Some(Err(CaError::Disconnected)))
     }
 
-    /// Overflow fallback after a full channel: coalesce the value into
-    /// the slot. Out of flow control (I1).
-    fn put_value(&self, snapshot: Snapshot) {
-        let mut g = self.inner.lock().expect("CoalesceSlot mutex poisoned");
-        let paused = g.paused;
-        Self::coalesce_value_locked(&mut g, snapshot);
-        drop(g);
-        if !paused {
-            self.notify.notify_one();
+    /// The SOLE taker from `items` (I2); the take that empties it ends
+    /// coalescing.
+    fn pop(&mut self) -> Option<CaResult<Snapshot>> {
+        let item = self.items.pop_front()?;
+        if self.items.is_empty() {
+            self.merge = Merge::Off;
         }
+        Some(*item)
+    }
+}
+
+impl MonitorQueue {
+    /// A queue of at most `capacity` updates before it coalesces, and its
+    /// two ends.
+    pub fn pair(capacity: usize) -> (QueueTx, QueueRx) {
+        let queue = Arc::new(Self {
+            inner: StdMutex::new(QueueInner::new(capacity)),
+            notify: Notify::new(),
+        });
+        (QueueTx(queue.clone()), QueueRx(queue))
     }
 
-    /// Store an error in the dedicated error cell (I2). Latest error
-    /// wins; never touches the value cells. Bypasses pause.
-    fn put_error(&self, err: CaError) {
-        let mut g = self.inner.lock().expect("CoalesceSlot mutex poisoned");
-        g.error = Some(err);
-        drop(g);
-        self.notify.notify_one();
-    }
-
-    /// The SOLE reader of delivery priority: `error` then `ready`.
-    /// There is NO pause check and NO `gated` branch — the gate is
-    /// structural (I3): `gated` is unreachable here, and `resume`
-    /// promotes it into `ready` when the pause ends.
-    pub fn take_deliverable(&self) -> Option<CaResult<Snapshot>> {
-        let mut g = self.inner.lock().expect("CoalesceSlot mutex poisoned");
-        if let Some(err) = g.error.take() {
-            return Some(Err(err));
-        }
-        g.ready.take().map(Ok)
-    }
-
-    /// Future that resolves on the next `notify` (deliverable write or
-    /// `resume`).
-    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
-        self.notify.notified()
+    fn lock(&self) -> MutexGuard<'_, QueueInner> {
+        self.inner.lock().expect("MonitorQueue mutex poisoned")
     }
 
     /// Set/clear the pause flag. Returns the previous value.
     ///
-    /// RESUME promotes any `gated` value into `ready` (coalesce: the
-    /// during-pause value is the latest and supersedes an undrained
-    /// pre-pause `ready`) and wakes `recv`. This is the SOLE place
-    /// `gated` is emptied, so the invariant `gated.is_some() ⟹ paused`
-    /// holds. Pause ENTRY needs no special handling — `gated` is already
-    /// empty by the invariant.
+    /// RESUME pushes any `gated` value as the value that arrives now and
+    /// wakes `recv`. This is the SOLE place `gated` is emptied but an
+    /// error, so the invariant `gated.is_some() ⟹ paused` holds.
+    /// Pause ENTRY needs no special handling — `gated` is already empty by
+    /// the invariant.
     pub fn set_paused(&self, paused: bool) -> bool {
-        let mut g = self.inner.lock().expect("CoalesceSlot mutex poisoned");
+        let mut g = self.lock();
         let prev = g.paused;
         g.paused = paused;
         let resuming = prev && !paused;
-        if resuming && g.gated.is_some() {
-            g.ready = g.gated.take();
+        if resuming && let Some(value) = g.gated.take() {
+            g.push(Ok(*value));
         }
         drop(g);
         if resuming {
@@ -196,33 +222,133 @@ impl CoalesceSlot {
     }
 
     pub fn is_paused(&self) -> bool {
-        self.inner
-            .lock()
-            .expect("CoalesceSlot mutex poisoned")
-            .paused
+        self.lock().paused
     }
 
-    /// Drop all three cells regardless of pause state. Used on disconnect
-    /// so a stale snapshot/error can't outlive the circuit.
-    fn clear(&self) {
-        let mut g = self.inner.lock().expect("CoalesceSlot mutex poisoned");
-        g.error = None;
-        g.ready = None;
-        g.gated = None;
-    }
-
-    /// Test-only: unconditional drain — error, then `ready`, then
-    /// `gated`, ignoring pause.
+    /// Test-only: what `recv` would take next, without waiting.
     #[cfg(test)]
-    fn take_raw(&self) -> Option<CaResult<Snapshot>> {
-        let mut g = self.inner.lock().expect("CoalesceSlot mutex poisoned");
-        if let Some(err) = g.error.take() {
-            return Some(Err(err));
+    pub(super) fn take_deliverable(&self) -> Option<CaResult<Snapshot>> {
+        self.lock().pop()
+    }
+
+    /// Test-only: [`Self::take_deliverable`], then the `gated` value,
+    /// ignoring pause.
+    #[cfg(test)]
+    pub(super) fn take_raw(&self) -> Option<CaResult<Snapshot>> {
+        if let Some(msg) = self.take_deliverable() {
+            return Some(msg);
         }
-        if let Some(v) = g.ready.take() {
-            return Some(Ok(v));
+        self.lock().gated.take().map(|v| Ok(*v))
+    }
+}
+
+/// The coordinator's end of a [`MonitorQueue`]. Dropping it ends the
+/// handle's `recv` once the queue is drained.
+pub(crate) struct QueueTx(Arc<MonitorQueue>);
+
+impl QueueTx {
+    fn is_closed(&self) -> bool {
+        self.0.lock().rx_gone
+    }
+
+    /// A value is queued in arrival order (I2), or held in `gated` while
+    /// paused. Only a write outside coalescing is `Delivered`; the rest are
+    /// `Slotted` and out of flow control (I1). The coalesce mirrors C
+    /// `db_queue_event_log`'s replace-last (`dbEvent.c:812-827`), not
+    /// `db_post_events`, which only gates on the mask and calls out.
+    pub(super) fn value(&self, snapshot: Snapshot) -> MonitorDeliveryOutcome {
+        let mut g = self.0.lock();
+        if g.rx_gone {
+            return MonitorDeliveryOutcome::ConsumerGone;
         }
-        g.gated.take().map(Ok)
+        if g.paused {
+            g.gated = Some(Box::new(snapshot));
+            return MonitorDeliveryOutcome::Slotted;
+        }
+        let outcome = g.push(Ok(snapshot));
+        drop(g);
+        self.0.notify.notify_one();
+        outcome
+    }
+
+    /// Errors bypass pause and are queued as values are (I2), a disconnect
+    /// never merged. A value held by a pause is dropped: released at resume
+    /// it would follow the error that arrived after it.
+    pub(super) fn error(&self, err: CaError) -> MonitorDeliveryOutcome {
+        let mut g = self.0.lock();
+        if g.rx_gone {
+            return MonitorDeliveryOutcome::ConsumerGone;
+        }
+        g.gated = None;
+        let outcome = g.push(Err(err));
+        drop(g);
+        self.0.notify.notify_one();
+        outcome
+    }
+
+    /// Test-only: the shared queue, for the pause calls a test makes while
+    /// the handle is borrowed by a parked `recv`.
+    #[cfg(test)]
+    pub(super) fn queue(&self) -> &MonitorQueue {
+        &self.0
+    }
+}
+
+impl Drop for QueueTx {
+    /// A value the pause holds goes with the producer: resumed, it would
+    /// follow the `None` that ends `recv`.
+    fn drop(&mut self) {
+        let mut g = self.0.lock();
+        g.tx_gone = true;
+        g.gated = None;
+        drop(g);
+        self.0.notify.notify_one();
+    }
+}
+
+/// The handle's end of a [`MonitorQueue`]. Dropping it makes the
+/// subscription [gone](Consumer::is_gone) and frees what it had queued.
+pub(crate) struct QueueRx(Arc<MonitorQueue>);
+
+impl QueueRx {
+    /// The front of the queue; `None` once the [`QueueTx`] is gone and the
+    /// queue is drained.
+    fn take(&self) -> Poll<Option<CaResult<Snapshot>>> {
+        let mut g = self.0.lock();
+        match g.pop() {
+            Some(item) => Poll::Ready(Some(item)),
+            None if g.tx_gone => Poll::Ready(None),
+            None => Poll::Pending,
+        }
+    }
+
+    /// The next update. A write between `take` and the wait leaves the
+    /// `notify_one` permit that ends the wait; a value written while paused
+    /// notifies nobody, so `recv` stays parked until resume or an error.
+    pub(super) async fn recv(&self) -> Option<CaResult<Snapshot>> {
+        loop {
+            if let Poll::Ready(msg) = self.take() {
+                return msg;
+            }
+            self.0.notify.notified().await;
+        }
+    }
+}
+
+impl std::ops::Deref for QueueRx {
+    type Target = MonitorQueue;
+    fn deref(&self) -> &MonitorQueue {
+        &self.0
+    }
+}
+
+impl Drop for QueueRx {
+    fn drop(&mut self) {
+        let mut g = self.0.lock();
+        g.rx_gone = true;
+        g.items.clear();
+        g.merge = Merge::Off;
+        g.gated = None;
     }
 }
 
@@ -233,10 +359,11 @@ impl CoalesceSlot {
 /// from socket occupancy in `transport::read_loop`, never from how far
 /// behind the application is.
 pub(crate) enum MonitorDeliveryOutcome {
-    /// Written to the bounded channel, or passed to the callback.
+    /// Queued outside coalescing, in a [`MonitorQueue`] or a callback's
+    /// [`CallbackQueue`].
     Delivered,
-    /// Buffered in the coalesce slot (overflow `ready`, during-pause
-    /// `gated`, or overflow error). Diagnostic only.
+    /// Queued while the queue coalesces, or held in a [`MonitorQueue`]'s
+    /// during-pause `gated` cell. Diagnostic only.
     Slotted,
     /// Nobody will read this subscription again: the application dropped
     /// its handle, a cancelled subscribe never built one, or its callback
@@ -248,116 +375,120 @@ pub(crate) enum MonitorDeliveryOutcome {
     NotFound,
 }
 
-const ECA_DISCONN: u32 = 192; // protocol::ECA_DISCONN
-
 /// Where a subscription's updates go.
 pub(crate) enum Consumer {
-    /// A [`super::MonitorHandle`]: the bounded channel, then the coalesce
-    /// slot it drains after the channel.
-    Handle {
-        tx: mpsc::Sender<CaResult<Snapshot>>,
-        slot: Arc<CoalesceSlot>,
-    },
-    /// A [`super::CallbackMonitor`]: called on the coordinator as each
-    /// update is read, so the callbacks of every subscription run in wire
-    /// order and before a reply read after them settles.
-    Callback {
-        callback: Box<dyn FnMut(CaResult<Snapshot>) + Send>,
-        gone: Arc<AtomicBool>,
-    },
+    /// A [`super::MonitorHandle`]: its [`MonitorQueue`].
+    Handle(QueueTx),
+    /// A [`super::CallbackMonitor`]: its [`CallbackQueue`].
+    Callback(Arc<CallbackQueue>),
 }
 
 impl Consumer {
+    /// A callback's consumer, its queue coalescing past `capacity` updates.
+    pub(crate) fn callback(
+        callback: Box<dyn FnMut(CaResult<Snapshot>) + Send>,
+        gone: Arc<AtomicBool>,
+        lane: CallbackLane,
+        capacity: usize,
+    ) -> Self {
+        Consumer::Callback(Arc::new(CallbackQueue {
+            pending: StdMutex::new(Pending {
+                queue: QueueInner::new(capacity),
+                jobs: 0,
+            }),
+            callback: parking_lot::Mutex::new(callback),
+            gone,
+            lane,
+        }))
+    }
+
     pub(crate) fn is_gone(&self) -> bool {
         match self {
-            Consumer::Handle { tx, .. } => tx.is_closed(),
-            Consumer::Callback { gone, .. } => gone.load(Ordering::Acquire),
+            Consumer::Handle(queue) => queue.is_closed(),
+            Consumer::Callback(queue) => queue.gone.load(Ordering::Acquire),
         }
     }
 
-    /// Value routing for a handle is computed atomically against the pause
-    /// flag; only a channel write counts as `Delivered`, every slot write is
-    /// `Slotted` and out of flow control (I1).
     fn value(&mut self, snapshot: Snapshot) -> MonitorDeliveryOutcome {
         match self {
-            Consumer::Handle { tx, slot } => match slot.route_value(snapshot) {
-                ValueRoute::Slotted => MonitorDeliveryOutcome::Slotted,
-                ValueRoute::TryChannel(snapshot) => match tx.try_send(Ok(*snapshot)) {
-                    Ok(()) => MonitorDeliveryOutcome::Delivered,
-                    Err(TrySendError::Full(rejected)) => {
-                        // Bounded channel full — coalesce into the slot
-                        // instead of the pre-fix silent drop (which lost
-                        // terminal transitions like DMOV 1→0 under load).
-                        // Mirrors C `db_queue_event_log`'s replace-last
-                        // (`dbEvent.c:812-827`), not `db_post_events`,
-                        // which only gates on the mask and calls out.
-                        slot.put_value(rejected.expect("route_value only boxes Ok values"));
-                        MonitorDeliveryOutcome::Slotted
-                    }
-                    Err(TrySendError::Closed(_)) => MonitorDeliveryOutcome::ConsumerGone,
-                },
-            },
-            Consumer::Callback { callback, gone } => call(callback, gone, Ok(snapshot)),
+            Consumer::Handle(queue) => queue.value(snapshot),
+            Consumer::Callback(queue) => queue.push(Ok(snapshot)),
         }
     }
 
-    /// Errors bypass pause and use the dedicated error slot (I2): they go
-    /// to the bounded channel when there is room, otherwise the sticky
-    /// error slot, which a value can never overwrite. The error slot does
-    /// not displace a pending value — `take_deliverable` yields the error
-    /// first.
     fn error(&mut self, err: CaError) -> MonitorDeliveryOutcome {
         match self {
-            Consumer::Handle { tx, slot } => match tx.try_send(Err(err)) {
-                Ok(()) => MonitorDeliveryOutcome::Delivered,
-                Err(TrySendError::Full(rejected)) => {
-                    let Err(e) = rejected else {
-                        unreachable!("we just sent an Err")
-                    };
-                    slot.put_error(e);
-                    MonitorDeliveryOutcome::Slotted
-                }
-                Err(TrySendError::Closed(_)) => MonitorDeliveryOutcome::ConsumerGone,
-            },
-            Consumer::Callback { callback, gone } => call(callback, gone, Err(err)),
-        }
-    }
-
-    /// A handle's disconnect error goes ALWAYS into the error cell, never
-    /// the bounded channel: it is delivered with priority and bypasses
-    /// pause, and the items already in the channel stay there for the
-    /// consumer to drain.
-    fn disconnected(&mut self) {
-        match self {
-            Consumer::Handle { slot, .. } => {
-                slot.clear();
-                slot.put_error(CaError::ServerError(ECA_DISCONN));
-            }
-            Consumer::Callback { callback, gone } => {
-                call(callback, gone, Err(CaError::ServerError(ECA_DISCONN)));
-            }
+            Consumer::Handle(queue) => queue.error(err),
+            Consumer::Callback(queue) => queue.push(Err(err)),
         }
     }
 }
 
-/// The one place a subscription callback runs. A callback that panics is
-/// gone: the panic stays off the coordinator, which serves every channel.
-fn call(
-    callback: &mut Box<dyn FnMut(CaResult<Snapshot>) + Send>,
-    gone: &AtomicBool,
-    msg: CaResult<Snapshot>,
-) -> MonitorDeliveryOutcome {
-    if gone.load(Ordering::Acquire) {
-        return MonitorDeliveryOutcome::ConsumerGone;
+/// A subscription callback's updates: queued as a [`MonitorQueue`] queues
+/// them (I2), each with a job on the client's lane that calls the callback
+/// with the oldest. Below `capacity` every update has its job, so the
+/// callbacks of every subscription run in wire order and before a reply
+/// read after them settles; a callback that falls behind is handed the
+/// latest in place of what it missed, and holds at most `capacity + 3`
+/// updates and as many jobs.
+pub(crate) struct CallbackQueue {
+    pending: StdMutex<Pending>,
+    callback: parking_lot::Mutex<Box<dyn FnMut(CaResult<Snapshot>) + Send>>,
+    gone: Arc<AtomicBool>,
+    lane: CallbackLane,
+}
+
+struct Pending {
+    queue: QueueInner,
+    /// Jobs on the lane for this queue not yet run. INVARIANT: never fewer
+    /// than the queued entries; a job finds none when a disconnect took
+    /// its entry's place away.
+    jobs: usize,
+}
+
+impl CallbackQueue {
+    fn lock(&self) -> MutexGuard<'_, Pending> {
+        self.pending.lock().expect("CallbackQueue mutex poisoned")
     }
-    match epics_base_rs::runtime::background::facility::contain(std::panic::AssertUnwindSafe(
-        || callback(msg),
-    )) {
-        Ok(()) => MonitorDeliveryOutcome::Delivered,
-        Err(_) => {
-            gone.store(true, Ordering::Release);
+
+    /// The one place a subscription callback is queued.
+    fn push(self: &Arc<Self>, msg: CaResult<Snapshot>) -> MonitorDeliveryOutcome {
+        if self.gone.load(Ordering::Acquire) {
+            return MonitorDeliveryOutcome::ConsumerGone;
+        }
+        let mut pending = self.lock();
+        let outcome = pending.queue.push(msg);
+        let one_more = pending.queue.items.len() > pending.jobs;
+        if one_more {
+            pending.jobs += 1;
+        }
+        drop(pending);
+        if one_more {
+            let queue = self.clone();
+            self.lane.run(move || queue.call_oldest());
+        }
+        outcome
+    }
+
+    /// A job's turn: the oldest update, to a callback not gone. One that
+    /// panics is gone, and the next update cancels its subscription.
+    fn call_oldest(&self) {
+        let msg = {
+            let mut pending = self.lock();
+            pending.jobs -= 1;
+            pending.queue.pop()
+        };
+        let Some(msg) = msg else {
+            return;
+        };
+        if self.gone.load(Ordering::Acquire) {
+            return;
+        }
+        let mut callback = self.callback.lock();
+        let run = std::panic::AssertUnwindSafe(|| (*callback)(msg));
+        if epics_base_rs::runtime::background::facility::contain(run).is_err() {
+            self.gone.store(true, Ordering::Release);
             tracing::error!("CA monitor callback panicked; cancelling its subscription");
-            MonitorDeliveryOutcome::ConsumerGone
         }
     }
 }
@@ -378,7 +509,8 @@ pub(crate) struct SubscriptionRecord {
     pub needs_restore: bool,
     /// Client-side deadband: suppress callback if |new - old| < deadband.
     pub deadband: f64,
-    /// Last delivered scalar value (for deadband filtering).
+    /// Last delivered scalar value (for deadband filtering) on the current
+    /// connection.
     pub last_value: Option<f64>,
     /// Diagnostic counter — number of overflow-coalesce events for
     /// this subscription. Mirrors `dbEvent.c::pevent->nreplace`.
@@ -548,7 +680,7 @@ impl SubscriptionRegistry {
 
     /// Deliver a non-NORMAL monitor status (libca `pmiu->exception`
     /// path, `cac.cpp:971-975`) to the per-subscription consumer as
-    /// an `Err(CaError::ServerError(eca_status))`.
+    /// [`super::types::server_failure`] reads it.
     pub fn on_monitor_error(&mut self, subid: u32, eca_status: u32) -> MonitorDeliveryOutcome {
         let Some(rec) = self.subscriptions.get_mut(&subid) else {
             return MonitorDeliveryOutcome::NotFound;
@@ -556,7 +688,10 @@ impl SubscriptionRegistry {
         if rec.consumer.is_gone() {
             return MonitorDeliveryOutcome::ConsumerGone;
         }
-        rec.consumer.error(CaError::ServerError(eca_status))
+        rec.consumer.error(super::types::server_failure(
+            eca_status,
+            CaError::ServerError,
+        ))
     }
 
     pub fn on_monitor_data(
@@ -621,7 +756,7 @@ impl SubscriptionRegistry {
     /// Mark all subscriptions for a given server's channels as needing restore.
     /// Returns the cids that were affected.
     ///
-    /// also deliver one `Err(CaError::ServerError(ECA_DISCONN))`
+    /// also deliver one `Err(CaError::Disconnected)`
     /// per affected subscription's callback channel — libca
     /// `cac::disconnectAllIO()` (`modules/ca/src/client/cac.cpp:676-696`)
     /// iterates every in-flight IO on the channel (including
@@ -633,7 +768,8 @@ impl SubscriptionRegistry {
         for rec in self.subscriptions.values_mut() {
             if cids.contains(&rec.cid) {
                 rec.needs_restore = true;
-                rec.consumer.disconnected();
+                rec.last_value = None;
+                rec.consumer.error(CaError::Disconnected);
             }
         }
     }
@@ -773,6 +909,7 @@ impl SubscriptionRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use epics_base_rs::error::eca::ECA_DISCONN;
 
     fn addr() -> SocketAddr {
         "127.0.0.1:5064".parse().unwrap()
@@ -785,15 +922,11 @@ mod tests {
         io
     }
 
-    /// Builds a record plus its callback receiver. The caller must keep
-    /// the returned receiver alive — `restore_for_channel` drops any
-    /// subscription whose callback receiver has been closed.
-    fn record(
-        subid: u32,
-        cid: u32,
-        kind: SubscribeType,
-    ) -> (SubscriptionRecord, mpsc::Receiver<CaResult<Snapshot>>) {
-        let (callback_tx, rx) = mpsc::channel(8);
+    /// Builds a record plus its queue's consumer end. The caller must keep
+    /// the returned end alive — `restore_for_channel` drops any
+    /// subscription whose consumer has gone.
+    fn record(subid: u32, cid: u32, kind: SubscribeType) -> (SubscriptionRecord, QueueRx) {
+        let (tx, rx) = MonitorQueue::pair(8);
         let rec = SubscriptionRecord {
             subid,
             cid,
@@ -801,10 +934,7 @@ mod tests {
             mask: 1,
             server_addr: addr(),
             priority: 0,
-            consumer: Consumer::Handle {
-                tx: callback_tx,
-                slot: CoalesceSlot::new(),
-            },
+            consumer: Consumer::Handle(tx),
             needs_restore: true,
             deadband: 0.0,
             last_value: None,
@@ -1206,21 +1336,11 @@ mod tests {
     /// Regression: pre-fix `on_monitor_data` did `try_send → drop` on a
     /// full callback channel, losing terminal transitions like DMOV
     /// 1→0 under burst load (ophyd MoveStatus stuck forever). The fix
-    /// coalesces the latest pending snapshot into [`CoalesceSlot`] and
-    /// [`MonitorHandle::recv`] drains it after the bounded channel
-    /// empties.
+    /// coalesces the latest pending snapshot into a [`MonitorQueue`] cell
+    /// and [`MonitorHandle::recv`] takes it after the FIFO empties.
     // A small fixture record builder for the slot/flow-control tests.
-    fn slotted_record(
-        coalesce_slot: Arc<CoalesceSlot>,
-        callback_tx: mpsc::Sender<CaResult<Snapshot>>,
-    ) -> SubscriptionRecord {
-        long_record(
-            1,
-            Consumer::Handle {
-                tx: callback_tx,
-                slot: coalesce_slot,
-            },
-        )
+    fn slotted_record(tx: QueueTx) -> SubscriptionRecord {
+        long_record(1, Consumer::Handle(tx))
     }
 
     fn long_record(subid: u32, consumer: Consumer) -> SubscriptionRecord {
@@ -1254,23 +1374,23 @@ mod tests {
         reg.on_monitor_data(subid, DBR_TIME_LONG, 1, &bytes)
     }
 
+    /// Below capacity a value is queued; the one that finds the queue at
+    /// capacity is appended and starts coalescing, so a queued value is
+    /// never replaced and the latest survives.
     #[test]
     fn coalesce_on_overflow_preserves_latest_dmov_transition() {
         let mut reg = SubscriptionRegistry::new();
-        // Channel of size 2 so the third update is forced into the
-        // coalesce slot — exercises the overflow path deterministically.
-        let (callback_tx, mut rx) = mpsc::channel::<CaResult<Snapshot>>(2);
-        let coalesce_slot = CoalesceSlot::new();
-        reg.add(slotted_record(coalesce_slot.clone(), callback_tx));
+        let (tx, rx) = MonitorQueue::pair(2);
+        reg.add(slotted_record(tx));
 
         // Burst [1, 2, 3, 4, 0] — the trailing 0 stands in for a DMOV
         // 1→0 transition that the pre-fix encoder dropped.
         for (i, v) in [1_i32, 2, 3, 4, 0].iter().enumerate() {
             let outcome = post_long(&mut reg, *v);
             match (i, &outcome) {
-                // 1, 2 fill the channel.
+                // 1, 2 are queued below capacity.
                 (0..=1, MonitorDeliveryOutcome::Delivered) => {}
-                // 3, 4, 0 overflow into the slot (out of flow control).
+                // 3 finds 2 queued; 3, 4, 0 coalesce (out of flow control).
                 (2..=4, MonitorDeliveryOutcome::Slotted) => {}
                 _ => panic!("unexpected outcome at i={i}"),
             }
@@ -1279,122 +1399,302 @@ mod tests {
         // C `dbEvent.c::nreplace` parity — 3 overflow events.
         assert_eq!(reg.get(1).expect("rec").nreplace, 3);
 
-        // Bounded channel has the first two values (FIFO preserved).
+        // The first two values, in order, then the LATEST (the DMOV
+        // transition); 3 and 4 were coalesced into it as designed.
+        let values: Vec<_> = std::iter::from_fn(|| rx.take_raw())
+            .map(|v| v.expect("Ok").value)
+            .collect();
         assert_eq!(
-            rx.try_recv().expect("first").expect("Ok").value,
-            EpicsValue::Long(1)
-        );
-        assert_eq!(
-            rx.try_recv().expect("second").expect("Ok").value,
-            EpicsValue::Long(2)
-        );
-        assert!(rx.try_recv().is_err(), "bounded channel drained");
-
-        // Slot holds the LATEST value (the DMOV transition); 3 and 4
-        // were intermediate-coalesced-away as designed.
-        let last = coalesce_slot
-            .take_raw()
-            .expect("slot non-empty")
-            .expect("Ok");
-        assert_eq!(
-            last.value,
-            EpicsValue::Long(0),
+            values,
+            [
+                EpicsValue::Long(1),
+                EpicsValue::Long(2),
+                EpicsValue::Long(0)
+            ],
             "the terminal DMOV 1→0 transition must survive overflow",
         );
-        assert!(coalesce_slot.take_raw().is_none(), "slot is single-entry");
     }
 
-    /// Regression: a new value MUST NOT enter the bounded channel
-    /// while the value slot is occupied — otherwise the consumer
-    /// (channel first, then slot) sees the newer value before the older
-    /// slotted one. Order inversion.
+    fn drain(rx: &QueueRx) -> Vec<Result<EpicsValue, u32>> {
+        std::iter::from_fn(|| rx.take_raw())
+            .map(|msg| match msg {
+                Ok(snap) => Ok(snap.value),
+                Err(CaError::Disconnected) => Err(ECA_DISCONN),
+                Err(CaError::ServerError(code)) if code != ECA_DISCONN => Err(code),
+                Err(other) => panic!("unexpected error {other:?}"),
+            })
+            .collect()
+    }
+
+    /// Room made by a partial drain does not end coalescing; only the take
+    /// that empties the queue does, and queueing then resumes.
     #[test]
-    fn coalesce_preserves_order_under_partial_drain() {
+    fn coalescing_lasts_until_the_queue_is_drained() {
         let mut reg = SubscriptionRegistry::new();
-        let (callback_tx, mut rx) = mpsc::channel::<CaResult<Snapshot>>(2);
-        let coalesce_slot = CoalesceSlot::new();
-        reg.add(slotted_record(coalesce_slot.clone(), callback_tx));
+        let (tx, rx) = MonitorQueue::pair(2);
+        reg.add(slotted_record(tx));
+        for v in [1, 2, 3] {
+            post_long(&mut reg, v);
+        }
 
-        assert!(matches!(
-            post_long(&mut reg, 1),
-            MonitorDeliveryOutcome::Delivered
-        ));
-        assert!(matches!(
-            post_long(&mut reg, 2),
-            MonitorDeliveryOutcome::Delivered
-        ));
-        assert!(matches!(
-            post_long(&mut reg, 3),
-            MonitorDeliveryOutcome::Slotted
-        ));
-
-        // Drain ONE channel item — channel now has a free cell, but the
-        // value slot is still occupied (3).
-        assert_eq!(
-            rx.try_recv().expect("v1").expect("Ok").value,
-            EpicsValue::Long(1)
-        );
-
-        // A fresh value MUST go to the slot (replace 3→4), NOT the
-        // now-free channel — else the consumer reads 4 before 3.
+        for v in [1, 2] {
+            assert_eq!(
+                rx.take_deliverable().expect("queued").expect("Ok").value,
+                EpicsValue::Long(v)
+            );
+        }
         assert!(
             matches!(post_long(&mut reg, 4), MonitorDeliveryOutcome::Slotted),
-            "slot-occupied invariant violated — value leaked into channel"
+            "one entry left: 4 takes the place of 3"
+        );
+        assert_eq!(
+            rx.take_deliverable().expect("4").expect("Ok").value,
+            EpicsValue::Long(4)
         );
 
-        // Order: 2 (channel), 4 (slot; 3 coalesced away by latest-wins).
+        for v in [5, 6] {
+            assert!(
+                matches!(post_long(&mut reg, v), MonitorDeliveryOutcome::Delivered),
+                "drained: {v} is queued"
+            );
+        }
         assert_eq!(
-            rx.try_recv().expect("v2").expect("Ok").value,
-            EpicsValue::Long(2)
+            drain(&rx),
+            [Ok(EpicsValue::Long(5)), Ok(EpicsValue::Long(6))]
         );
-        assert!(rx.try_recv().is_err(), "channel drained");
-        let v_slot = coalesce_slot.take_raw().expect("slot").expect("Ok");
-        assert_eq!(v_slot.value, EpicsValue::Long(4), "slot holds latest (4)");
         assert_eq!(reg.get(1).expect("rec").nreplace, 2);
     }
 
-    /// Regression: when the bounded channel is full at disconnect
-    /// time, `ECA_DISCONN` must land in the (separate) error slot — not
-    /// silently drop. The consumer must learn the circuit died.
+    /// While coalescing a value or an error takes the place of the newest
+    /// entry, whichever kind either is: the latest state wins.
     #[test]
-    fn disconnect_error_coalesces_when_channel_full() {
+    fn an_error_while_coalescing_takes_the_merge_slot() {
+        use epics_base_rs::error::eca::{ECA_GETFAIL, ECA_NORDACCESS};
         let mut reg = SubscriptionRegistry::new();
-        let (callback_tx, mut rx) = mpsc::channel::<CaResult<Snapshot>>(2);
-        let coalesce_slot = CoalesceSlot::new();
-        reg.add(slotted_record(coalesce_slot.clone(), callback_tx));
+        let (tx, rx) = MonitorQueue::pair(2);
+        reg.add(slotted_record(tx));
+        for v in [1, 2, 3] {
+            post_long(&mut reg, v);
+        }
 
-        // channel=[1,2], value slot=Some(3).
+        assert!(matches!(
+            reg.on_monitor_error(1, ECA_GETFAIL),
+            MonitorDeliveryOutcome::Slotted
+        ));
+        post_long(&mut reg, 4);
+        reg.on_monitor_error(1, ECA_NORDACCESS);
+
+        assert_eq!(
+            drain(&rx),
+            [
+                Ok(EpicsValue::Long(1)),
+                Ok(EpicsValue::Long(2)),
+                Err(ECA_NORDACCESS),
+            ]
+        );
+    }
+
+    /// A stalled consumer under an alternating value/error stream holds at
+    /// most `capacity + 1` entries.
+    #[test]
+    fn an_alternating_stream_into_a_stalled_consumer_stays_bounded() {
+        use epics_base_rs::error::eca::ECA_GETFAIL;
+        let mut reg = SubscriptionRegistry::new();
+        let (tx, rx) = MonitorQueue::pair(2);
+        reg.add(slotted_record(tx));
+        for v in 0..=1000 {
+            if v % 2 == 0 {
+                post_long(&mut reg, v);
+            } else {
+                reg.on_monitor_error(1, ECA_GETFAIL);
+            }
+        }
+
+        assert_eq!(
+            drain(&rx),
+            [
+                Ok(EpicsValue::Long(0)),
+                Err(ECA_GETFAIL),
+                Ok(EpicsValue::Long(1000)),
+            ]
+        );
+    }
+
+    /// A disconnect while coalescing goes behind the value it found and is
+    /// not replaced by the values that follow it.
+    #[test]
+    fn a_disconnect_while_coalescing_follows_the_values_before_it() {
+        let mut reg = SubscriptionRegistry::new();
+        let (tx, rx) = MonitorQueue::pair(2);
+        reg.add(slotted_record(tx));
         for v in [1, 2, 3] {
             post_long(&mut reg, v);
         }
 
         reg.mark_disconnected(&[100]);
+        for v in [4, 5] {
+            post_long(&mut reg, v);
+        }
 
-        // Channel still has pre-disconnect data. Drain it.
-        let _v1 = rx.try_recv().expect("v1");
-        let _v2 = rx.try_recv().expect("v2");
-        assert!(rx.try_recv().is_err(), "channel drained");
+        assert_eq!(
+            drain(&rx),
+            [
+                Ok(EpicsValue::Long(1)),
+                Ok(EpicsValue::Long(2)),
+                Ok(EpicsValue::Long(3)),
+                Err(ECA_DISCONN),
+                Ok(EpicsValue::Long(5)),
+            ]
+        );
+    }
 
-        // The disconnect signal MUST be visible from the error slot.
-        match coalesce_slot.take_raw().expect("error slot has DISCONN") {
-            Err(epics_base_rs::error::CaError::ServerError(code)) => {
-                assert_eq!(code, 192, "ECA_DISCONN");
+    /// A server's `ECA_DISCONN` is a disconnect like the client's own: while
+    /// coalescing it is not replaced by the values after it.
+    #[test]
+    fn a_server_disconnect_while_coalescing_follows_the_values_before_it() {
+        let mut reg = SubscriptionRegistry::new();
+        let (tx, rx) = MonitorQueue::pair(2);
+        reg.add(slotted_record(tx));
+        for v in [1, 2, 3] {
+            post_long(&mut reg, v);
+        }
+
+        reg.on_monitor_error(1, ECA_DISCONN);
+        for v in [4, 5] {
+            post_long(&mut reg, v);
+        }
+
+        assert_eq!(
+            drain(&rx),
+            [
+                Ok(EpicsValue::Long(1)),
+                Ok(EpicsValue::Long(2)),
+                Ok(EpicsValue::Long(3)),
+                Err(ECA_DISCONN),
+                Ok(EpicsValue::Long(5)),
+            ]
+        );
+    }
+
+    /// Outages while the consumer is behind add one disconnect, not one per
+    /// outage: the values between them are coalesced away with the later
+    /// disconnects, and the latest value follows the one kept.
+    #[test]
+    fn outages_while_coalescing_keep_one_disconnect() {
+        let mut reg = SubscriptionRegistry::new();
+        let (tx, rx) = MonitorQueue::pair(2);
+        reg.add(slotted_record(tx));
+        for v in [1, 2, 3] {
+            post_long(&mut reg, v);
+        }
+
+        for v in 4..100 {
+            reg.mark_disconnected(&[100]);
+            post_long(&mut reg, v);
+        }
+
+        assert_eq!(
+            drain(&rx),
+            [
+                Ok(EpicsValue::Long(1)),
+                Ok(EpicsValue::Long(2)),
+                Ok(EpicsValue::Long(3)),
+                Err(ECA_DISCONN),
+                Ok(EpicsValue::Long(99)),
+            ]
+        );
+    }
+
+    /// A paused handle that misses many outages holds one disconnect, and
+    /// the value the pause holds after it.
+    #[test]
+    fn outages_while_paused_keep_one_disconnect() {
+        let mut reg = SubscriptionRegistry::new();
+        let (tx, rx) = MonitorQueue::pair(4);
+        reg.add(slotted_record(tx));
+        rx.set_paused(true);
+        for v in 0..100 {
+            reg.mark_disconnected(&[100]);
+            post_long(&mut reg, v);
+        }
+        assert_eq!(drain(&rx), [Err(ECA_DISCONN), Ok(EpicsValue::Long(99))]);
+    }
+
+    /// A stalled consumer holds at most `capacity + 3` entries, whatever
+    /// mix of values, errors and disconnects arrives.
+    #[test]
+    fn a_stalled_queue_holds_at_most_capacity_plus_three() {
+        use epics_base_rs::error::eca::ECA_GETFAIL;
+        const CAPACITY: usize = 3;
+        let mut reg = SubscriptionRegistry::new();
+        let (tx, rx) = MonitorQueue::pair(CAPACITY);
+        reg.add(slotted_record(tx));
+        let mut seed = 0x2545_f491_u32;
+        for v in 0..20_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            match seed % 8 {
+                0 => reg.mark_disconnected(&[100]),
+                1 => {
+                    reg.on_monitor_error(1, ECA_GETFAIL);
+                }
+                2 => {
+                    rx.take_deliverable();
+                }
+                _ => {
+                    post_long(&mut reg, v);
+                }
             }
-            other => panic!("expected ECA_DISCONN, got {other:?}"),
+            let len = rx.lock().items.len();
+            assert!(len <= CAPACITY + 3, "{len} queued after arrival {v}");
         }
     }
 
-    /// A′ (2a): while paused, `route_value` holds the value in the slot
+    /// The deadband compares within one connection: the first update after
+    /// an outage passes it, as rsrv sends the current value on every
+    /// `EVENT_ADD` (`camessage.c:1907`), however close it is to the last
+    /// one before.
+    #[test]
+    fn the_first_update_after_an_outage_passes_the_deadband() {
+        let mut reg = SubscriptionRegistry::new();
+        let (tx, rx) = MonitorQueue::pair(4);
+        let mut rec = slotted_record(tx);
+        rec.deadband = 5.0;
+        reg.add(rec);
+        post_long(&mut reg, 10);
+        assert!(matches!(
+            post_long(&mut reg, 12),
+            MonitorDeliveryOutcome::Filtered
+        ));
+
+        reg.mark_disconnected(&[100]);
+        assert!(matches!(
+            post_long(&mut reg, 11),
+            MonitorDeliveryOutcome::Delivered
+        ));
+
+        assert_eq!(
+            drain(&rx),
+            [
+                Ok(EpicsValue::Long(10)),
+                Err(ECA_DISCONN),
+                Ok(EpicsValue::Long(11)),
+            ]
+        );
+    }
+
+    /// A′ (2a): while paused, a value is held in the `gated` cell
     /// (Slotted) and the recv-side gate (`take_deliverable`) withholds
     /// it until resume.
     #[test]
     fn paused_value_held_and_gated() {
-        let slot = CoalesceSlot::new();
+        let (tx, slot) = MonitorQueue::pair(0);
         slot.set_paused(true);
 
         assert!(
-            matches!(slot.route_value(long_snap(7)), ValueRoute::Slotted),
-            "paused value must be held in slot, not routed to channel"
+            matches!(tx.value(long_snap(7)), MonitorDeliveryOutcome::Slotted),
+            "paused value must be held in slot, not routed to FIFO"
         );
         assert!(
             slot.take_deliverable().is_none(),
@@ -1410,20 +1710,20 @@ mod tests {
     /// pause gate.
     #[test]
     fn paused_value_does_not_clobber_pending_error() {
-        let slot = CoalesceSlot::new();
-        // An error parks in the error slot (channel-full path).
-        slot.put_error(CaError::ServerError(192)); // ECA_DISCONN
+        let (tx, slot) = MonitorQueue::pair(0);
+        // An error parks in the error slot (FIFO-full path).
+        tx.error(CaError::Disconnected);
         slot.set_paused(true);
         // A value arrives during pause → `gated` cell (separate from error).
         assert!(matches!(
-            slot.route_value(long_snap(5)),
-            ValueRoute::Slotted
+            tx.value(long_snap(5)),
+            MonitorDeliveryOutcome::Slotted
         ));
 
         // Error is delivered first, even while paused.
         match slot.take_deliverable().expect("error bypasses pause") {
-            Err(CaError::ServerError(192)) => {}
-            other => panic!("expected ECA_DISCONN first, got {other:?}"),
+            Err(CaError::Disconnected) => {}
+            other => panic!("expected the disconnect first, got {other:?}"),
         }
         // The held value is still withheld (paused) — not lost, not
         // delivered yet.
@@ -1446,9 +1746,9 @@ mod tests {
     /// deliverable while paused; only during-pause values are gated.
     #[test]
     fn prepause_overflow_value_deliverable_while_paused() {
-        let slot = CoalesceSlot::new();
+        let (tx, slot) = MonitorQueue::pair(0);
         // Overflow value buffered while active (not paused).
-        slot.put_value(long_snap(11));
+        tx.value(long_snap(11));
         // Now pause.
         slot.set_paused(true);
         // The pre-pause value is still deliverable (3a backlog).
@@ -1458,8 +1758,8 @@ mod tests {
         assert_eq!(v.expect("Ok").value, EpicsValue::Long(11));
         // A value arriving DURING pause is gated.
         assert!(matches!(
-            slot.route_value(long_snap(22)),
-            ValueRoute::Slotted
+            tx.value(long_snap(22)),
+            MonitorDeliveryOutcome::Slotted
         ));
         assert!(
             slot.take_deliverable().is_none(),
@@ -1474,13 +1774,13 @@ mod tests {
     /// after resume.
     #[test]
     fn prepause_ready_not_clobbered_by_concurrent_during_pause_value() {
-        let slot = CoalesceSlot::new();
-        slot.put_value(long_snap(11)); // pre-pause ready
+        let (tx, slot) = MonitorQueue::pair(0);
+        tx.value(long_snap(11)); // pre-pause ready
         slot.set_paused(true);
         // During pause a new value arrives — must NOT overwrite ready.
         assert!(matches!(
-            slot.route_value(long_snap(22)),
-            ValueRoute::Slotted
+            tx.value(long_snap(22)),
+            MonitorDeliveryOutcome::Slotted
         ));
         // While still paused, the deliverable item is the PRE-PAUSE 11.
         let v = slot
@@ -1503,74 +1803,81 @@ mod tests {
         );
     }
 
-    /// Boundary: `mark_disconnected` on an idle subscription (nothing in the
-    /// bounded channel) parks the DISCONN in the error cell, never in the
-    /// channel.
+    /// Boundary: `mark_disconnected` on an idle subscription delivers the
+    /// DISCONN alone.
     #[test]
-    fn mark_disconnected_on_empty_channel_parks_error_in_cell() {
+    fn mark_disconnected_on_an_empty_queue_delivers_it_alone() {
         let mut reg = SubscriptionRegistry::new();
-        let (callback_tx, mut rx) = mpsc::channel::<CaResult<Snapshot>>(4);
-        let coalesce_slot = CoalesceSlot::new();
-        reg.add(slotted_record(coalesce_slot.clone(), callback_tx));
+        let (tx, rx) = MonitorQueue::pair(4);
+        reg.add(slotted_record(tx));
 
         reg.mark_disconnected(&[100]);
-        assert!(rx.try_recv().is_err(), "DISCONN did NOT go to the channel");
-        match coalesce_slot.take_raw().expect("DISCONN in error cell") {
-            Err(CaError::ServerError(192)) => {}
-            other => panic!("expected ECA_DISCONN, got {other:?}"),
+        match rx.take_deliverable().expect("DISCONN") {
+            Err(CaError::Disconnected) => {}
+            other => panic!("expected the disconnect, got {other:?}"),
         }
+        assert!(rx.take_raw().is_none());
     }
 
-    /// New-finding a pending error in the error cell must keep a
-    /// later value from jumping ahead via a partially-drained channel.
-    /// route_value treats `error.is_some()` as slot-occupied, so the
-    /// value coalesces into the slot and is delivered AFTER the error.
-    #[test]
-    fn pending_error_stays_ahead_of_later_value() {
+    /// An error arriving while coalescing takes the place of the overflow
+    /// value: `recv` gives the values queued before it, then the error,
+    /// and nothing after it.
+    #[epics_macros_rs::epics_test]
+    async fn an_error_takes_the_place_of_the_overflow_value() {
+        use epics_base_rs::error::eca::ECA_GETFAIL;
         let mut reg = SubscriptionRegistry::new();
-        let (callback_tx, mut rx) = mpsc::channel::<CaResult<Snapshot>>(2);
-        let coalesce_slot = CoalesceSlot::new();
-        reg.add(slotted_record(coalesce_slot.clone(), callback_tx));
+        let (tx, rx) = MonitorQueue::pair(2);
+        reg.add(slotted_record(tx));
+        for v in [1, 2, 3] {
+            post_long(&mut reg, v);
+        }
+        let mut got = vec![rx.recv().await.expect("Some")];
+        reg.on_monitor_error(1, ECA_GETFAIL);
+        loop {
+            let mut next = std::pin::pin!(rx.recv());
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match std::future::Future::poll(next.as_mut(), &mut cx) {
+                std::task::Poll::Ready(msg) => got.push(msg.expect("Some")),
+                std::task::Poll::Pending => break,
+            }
+        }
+        let got: Vec<_> = got
+            .into_iter()
+            .map(|msg| msg.map(|s| s.value).map_err(|e| e.to_string()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                Ok(EpicsValue::Long(1)),
+                Ok(EpicsValue::Long(2)),
+                Err(CaError::ServerError(ECA_GETFAIL).to_string()),
+            ]
+        );
+    }
 
-        // Fill the channel, then an error arrives while it is full →
-        // parks in the error cell.
+    /// An error queued within capacity is never replaced: the value that
+    /// finds the queue full is appended behind it.
+    #[test]
+    fn an_error_within_capacity_stays_ahead_of_later_values() {
+        let mut reg = SubscriptionRegistry::new();
+        let (tx, rx) = MonitorQueue::pair(2);
+        reg.add(slotted_record(tx));
+
         post_long(&mut reg, 1);
-        post_long(&mut reg, 2);
         assert!(matches!(
             reg.on_monitor_error(1, 192),
-            MonitorDeliveryOutcome::Slotted
+            MonitorDeliveryOutcome::Delivered
         ));
-
-        // Consumer drains ONE channel item — a cell frees up.
-        assert_eq!(
-            rx.try_recv().expect("ch1").expect("Ok").value,
-            EpicsValue::Long(1)
-        );
-
-        // A new value must NOT take the free channel cell ahead of the
-        // pending error — it coalesces into the slot.
-        assert!(matches!(
-            post_long(&mut reg, 3),
-            MonitorDeliveryOutcome::Slotted
-        ));
-
-        // Order: remaining channel item (2), then the error, then 3.
-        assert_eq!(
-            rx.try_recv().expect("ch2").expect("Ok").value,
-            EpicsValue::Long(2)
-        );
-        assert!(rx.try_recv().is_err(), "channel drained");
-        match coalesce_slot.take_deliverable().expect("error first") {
-            Err(CaError::ServerError(192)) => {}
-            other => panic!("expected error ahead of value, got {other:?}"),
+        for v in [2, 3] {
+            assert!(matches!(
+                post_long(&mut reg, v),
+                MonitorDeliveryOutcome::Slotted
+            ));
         }
+
         assert_eq!(
-            coalesce_slot
-                .take_deliverable()
-                .expect("value after error")
-                .expect("Ok")
-                .value,
-            EpicsValue::Long(3),
+            drain(&rx),
+            [Ok(EpicsValue::Long(1)), Err(192), Ok(EpicsValue::Long(3))]
         );
     }
 
@@ -1582,12 +1889,12 @@ mod tests {
     /// `prepause_ready_not_clobbered_by_concurrent_during_pause_value`.)
     #[test]
     fn resume_coalesces_undrained_ready_to_latest() {
-        let slot = CoalesceSlot::new();
-        slot.put_value(long_snap(11)); // ready = 11 (active)
+        let (tx, slot) = MonitorQueue::pair(0);
+        tx.value(long_snap(11)); // ready = 11 (active)
         slot.set_paused(true);
         assert!(matches!(
-            slot.route_value(long_snap(22)),
-            ValueRoute::Slotted
+            tx.value(long_snap(22)),
+            MonitorDeliveryOutcome::Slotted
         )); // gated = 22
         // Do NOT drain during pause; resume directly.
         slot.set_paused(false); // resume → gated(22) promoted into ready
@@ -1606,14 +1913,14 @@ mod tests {
     /// latest); a fresh active value coalesces into it (uniform).
     #[test]
     fn post_resume_value_coalesces_into_ready() {
-        let slot = CoalesceSlot::new();
-        slot.put_value(long_snap(11)); // ready = 11
+        let (tx, slot) = MonitorQueue::pair(0);
+        tx.value(long_snap(11)); // ready = 11
         slot.set_paused(true);
-        slot.route_value(long_snap(22)); // gated = 22
+        tx.value(long_snap(22)); // gated = 22
         slot.set_paused(false); // resume → ready = 22
         assert!(matches!(
-            slot.route_value(long_snap(33)),
-            ValueRoute::Slotted
+            tx.value(long_snap(33)),
+            MonitorDeliveryOutcome::Slotted
         )); // ready = 33
         assert_eq!(
             slot.take_deliverable().expect("33").expect("Ok").value,
@@ -1631,9 +1938,9 @@ mod tests {
     /// impossible.
     #[test]
     fn held_backlog_stays_deliverable_across_second_pause() {
-        let slot = CoalesceSlot::new();
+        let (tx, slot) = MonitorQueue::pair(0);
         slot.set_paused(true); // pause 1
-        slot.route_value(long_snap(1)); // gated = 1 (during pause 1)
+        tx.value(long_snap(1)); // gated = 1 (during pause 1)
         slot.set_paused(false); // resume 1 → gated promoted into ready = 1
         // No recv. Pause again; ready=1 is untouched (gated is empty).
         slot.set_paused(true); // pause 2 (gated empty)
@@ -1649,10 +1956,10 @@ mod tests {
     /// dropped as designed (uniform latest-wins); the newest survives.
     #[test]
     fn repeated_pause_cycles_coalesce_to_latest() {
-        let slot = CoalesceSlot::new();
-        slot.put_value(long_snap(11)); // ready = 11 (active)
+        let (tx, slot) = MonitorQueue::pair(0);
+        tx.value(long_snap(11)); // ready = 11 (active)
         slot.set_paused(true); // pause1 (gated empty → ready stays 11)
-        slot.route_value(long_snap(22)); // gated = 22 (during pause1)
+        tx.value(long_snap(22)); // gated = 22 (during pause1)
         slot.set_paused(false); // resume1 → ready = 22 (11 coalesced away)
         slot.set_paused(true); // pause2 (gated empty, ready stays 22)
         // 11 was the older backlog — coalesced away; 22 is deliverable.
@@ -1664,17 +1971,44 @@ mod tests {
         );
     }
 
+    /// An error that arrives while a value is held by a pause drops that
+    /// value: released at resume, it would follow the newer error.
+    #[test]
+    fn an_error_during_a_pause_drops_the_value_it_holds() {
+        use epics_base_rs::error::eca::ECA_GETFAIL;
+        let (tx, rx) = MonitorQueue::pair(4);
+        rx.set_paused(true);
+        tx.value(long_snap(5));
+        tx.error(CaError::ServerError(ECA_GETFAIL));
+        rx.set_paused(false);
+        assert!(matches!(
+            rx.take_deliverable(),
+            Some(Err(CaError::ServerError(ECA_GETFAIL)))
+        ));
+        assert!(rx.take_raw().is_none(), "the held value was dropped");
+    }
+
+    /// A disconnect after the handle is gone queues nothing.
+    #[test]
+    fn a_disconnect_queues_nothing_once_the_handle_is_gone() {
+        let (tx, rx) = MonitorQueue::pair(4);
+        drop(rx);
+        tx.error(CaError::Disconnected);
+        tx.error(CaError::Disconnected);
+        assert!(tx.queue().lock().items.is_empty());
+    }
+
     /// A′ error policy: errors bypass pause — `take_deliverable` yields
     /// an `Err` from the error slot even while paused.
     #[test]
     fn paused_error_bypasses_gate() {
-        let slot = CoalesceSlot::new();
+        let (tx, slot) = MonitorQueue::pair(0);
         slot.set_paused(true);
-        slot.put_error(CaError::ServerError(192)); // ECA_DISCONN
+        tx.error(CaError::Disconnected);
         let got = slot.take_deliverable().expect("error must bypass pause");
         assert!(
-            matches!(got, Err(CaError::ServerError(192))),
-            "ECA_DISCONN delivered while paused"
+            matches!(got, Err(CaError::Disconnected)),
+            "the disconnect delivered while paused"
         );
     }
 
@@ -1684,10 +2018,9 @@ mod tests {
     fn a_closed_consumer_is_gone_on_every_route() {
         for paused in [false, true] {
             let mut reg = SubscriptionRegistry::new();
-            let (callback_tx, rx) = mpsc::channel::<CaResult<Snapshot>>(2);
-            let slot = CoalesceSlot::new();
-            slot.set_paused(paused);
-            reg.add(slotted_record(slot, callback_tx));
+            let (tx, rx) = MonitorQueue::pair(2);
+            rx.set_paused(paused);
+            reg.add(slotted_record(tx));
             drop(rx);
             assert!(
                 matches!(post_long(&mut reg, 1), MonitorDeliveryOutcome::ConsumerGone),
@@ -1704,26 +2037,73 @@ mod tests {
         }
     }
 
-    /// `route_value` when not paused: empty → TryChannel, occupied →
-    /// Slotted (the order-preservation short-circuit).
+    /// Not paused, with room: a value is queued, and the one a resume
+    /// releases is queued behind it and ahead of the next.
     #[test]
-    fn route_value_not_paused_channel_then_replace() {
-        let slot = CoalesceSlot::new();
+    fn values_with_room_are_queued_in_arrival_order() {
+        let (tx, rx) = MonitorQueue::pair(4);
         assert!(
-            matches!(slot.route_value(long_snap(1)), ValueRoute::TryChannel(_)),
-            "empty slot, not paused → caller tries the channel"
+            matches!(tx.value(long_snap(1)), MonitorDeliveryOutcome::Delivered),
+            "empty queue, not paused → queued"
         );
-        // Occupy the slot.
-        slot.put_value(long_snap(2));
-        assert!(
-            matches!(slot.route_value(long_snap(3)), ValueRoute::Slotted),
-            "occupied slot, not paused → replace in place (no channel jump-ahead)"
-        );
+        rx.set_paused(true);
+        tx.value(long_snap(2));
+        rx.set_paused(false);
+        assert!(matches!(
+            tx.value(long_snap(3)),
+            MonitorDeliveryOutcome::Delivered
+        ));
+        let values: Vec<_> = std::iter::from_fn(|| rx.take_raw())
+            .map(|v| v.expect("Ok").value)
+            .collect();
         assert_eq!(
-            slot.take_raw().expect("slot").expect("Ok").value,
-            EpicsValue::Long(3),
-            "latest wins"
+            values,
+            [
+                EpicsValue::Long(1),
+                EpicsValue::Long(2),
+                EpicsValue::Long(3)
+            ]
         );
+    }
+
+    /// A parked `recv` wakes for a queued update, and ends with `None` once
+    /// the producer is gone and the FIFO is drained.
+    #[epics_macros_rs::epics_test]
+    async fn recv_wakes_for_an_update_and_ends_after_the_producer() {
+        let (tx, rx) = MonitorQueue::pair(4);
+        let mut parked = std::pin::pin!(rx.recv());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(parked.as_mut(), &mut cx).is_pending());
+        assert!(matches!(
+            tx.value(long_snap(1)),
+            MonitorDeliveryOutcome::Delivered
+        ));
+        let got = parked.await.expect("Some").expect("Ok");
+        assert_eq!(got.value, EpicsValue::Long(1));
+        tx.value(long_snap(2));
+        drop(tx);
+        assert_eq!(
+            rx.recv()
+                .await
+                .expect("queued before the drop")
+                .expect("Ok")
+                .value,
+            EpicsValue::Long(2)
+        );
+        assert!(rx.recv().await.is_none(), "producer gone, FIFO drained");
+    }
+
+    /// A value a pause holds when the producer goes is never delivered:
+    /// `recv` ends with `None` and stays ended across a resume.
+    #[epics_macros_rs::epics_test]
+    async fn a_held_value_never_follows_the_end() {
+        let (tx, rx) = MonitorQueue::pair(4);
+        rx.set_paused(true);
+        tx.value(long_snap(1));
+        drop(tx);
+        assert!(rx.recv().await.is_none(), "producer gone, nothing queued");
+        rx.set_paused(false);
+        assert!(rx.recv().await.is_none(), "the end stays the end");
     }
 
     /// Without a native-type change, an auto-derived type stays locked
@@ -1778,10 +2158,8 @@ mod tests {
             });
             log.lock().unwrap().push((subid, msg));
         };
-        let consumer = Consumer::Callback {
-            callback: Box::new(callback),
-            gone: gone.clone(),
-        };
+        let consumer =
+            Consumer::callback(Box::new(callback), gone.clone(), CallbackLane::inline(), 8);
         (long_record(subid, consumer), gone)
     }
 
@@ -1793,8 +2171,9 @@ mod tests {
             .collect()
     }
 
-    /// Each update reaches its callback before `on_monitor_data` returns,
-    /// so the callbacks of different subscriptions run in wire order.
+    /// Each update is queued for its callback before `on_monitor_data`
+    /// returns, so the callbacks of different subscriptions run in wire
+    /// order.
     #[test]
     fn callbacks_run_in_wire_order_across_subscriptions() {
         let mut reg = SubscriptionRegistry::new();
@@ -1835,8 +2214,8 @@ mod tests {
         assert!(log.lock().unwrap().is_empty());
     }
 
-    /// A panicking callback is cancelled instead of unwinding through the
-    /// coordinator, and is not called again.
+    /// A panicking callback is gone instead of unwinding through the lane,
+    /// is not called again, and its next update cancels it.
     #[test]
     fn a_panicking_callback_is_gone() {
         let mut reg = SubscriptionRegistry::new();
@@ -1845,17 +2224,19 @@ mod tests {
         let counted = calls.clone();
         reg.add(long_record(
             1,
-            Consumer::Callback {
-                callback: Box::new(move |_| {
+            Consumer::callback(
+                Box::new(move |_| {
                     counted.fetch_add(1, Ordering::Relaxed);
                     panic!("callback bug");
                 }),
-                gone: gone.clone(),
-            },
+                gone.clone(),
+                CallbackLane::inline(),
+                8,
+            ),
         ));
         assert!(matches!(
             post_long(&mut reg, 1),
-            MonitorDeliveryOutcome::ConsumerGone
+            MonitorDeliveryOutcome::Delivered
         ));
         assert!(gone.load(Ordering::Acquire));
         assert!(matches!(
@@ -1865,19 +2246,149 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
-    /// A disconnect calls a live callback with ECA_DISCONN, as libca's
+    /// A disconnect's connection events follow the callbacks queued before
+    /// them and the `Disconnected` it hands each callback, as libca runs
+    /// them all under its callback lock (`nciu.cpp:168-177`): a callback
+    /// still busy sees no event announced ahead of its own.
+    #[epics_macros_rs::epics_test]
+    async fn a_disconnect_is_announced_after_its_callbacks() {
+        use crate::channel::AccessRights;
+        use crate::client::callbacks::CallbackThread;
+        use crate::client::state::{ChannelInner, ConnEvents, ConnectionEvent, Link};
+        use fact_budget::FACT_BUDGET;
+
+        let reactor = epics_base_rs::runtime::task::Reactor::current().expect("reactor");
+        let thread = CallbackThread::start(&reactor).expect("lane");
+        let lane = thread.lane().clone();
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        let calls = log.clone();
+        let mut reg = SubscriptionRegistry::new();
+        reg.add(long_record(
+            1,
+            Consumer::callback(
+                Box::new(move |msg: CaResult<Snapshot>| {
+                    if msg.is_ok() {
+                        let _ = gate.recv_timeout(FACT_BUDGET);
+                    }
+                    calls.lock().unwrap().push(msg.map(|snap| snap.value));
+                }),
+                Arc::default(),
+                lane.clone(),
+                8,
+            ),
+        ));
+        let (conn_tx, mut conn_rx) = ConnEvents::new(16, lane);
+        let mut channels = HashMap::from([(
+            100,
+            ChannelInner {
+                cid: 100,
+                pv_name: "TEST:PV".into(),
+                priority: 0,
+                link: Link::Connected(DbFieldType::Double, CircuitIo::new()),
+                sid: 7,
+                last_native: Some(DbFieldType::Double),
+                element_count: 1,
+                server_addr: Some(addr()),
+                access_rights: AccessRights {
+                    read: true,
+                    write: true,
+                },
+                conn_tx,
+                last_connected_at: None,
+            },
+        )]);
+        let snapshots: crate::client::types::ChannelSnapshots = Arc::new(dashmap::DashMap::new());
+
+        post_long(&mut reg, 1);
+        crate::client::disconnect_channels(
+            &mut channels,
+            &mut reg,
+            &snapshots,
+            crate::client::DisconnectKind::CircuitGone,
+            |_| true,
+            |_| {},
+        );
+        assert!(
+            conn_rx.try_recv().is_err(),
+            "announced while the callback of the update before it ran"
+        );
+
+        open.send(()).unwrap();
+        let event = epics_base_rs::runtime::task::timeout(FACT_BUDGET, conn_rx.recv())
+            .await
+            .expect("announced")
+            .expect("event");
+        assert_eq!(event, ConnectionEvent::Disconnected);
+        let log = log.lock().unwrap();
+        assert!(
+            matches!(
+                log.as_slice(),
+                [Ok(EpicsValue::Long(1)), Err(CaError::Disconnected)]
+            ),
+            "announced before the callback had its disconnect: {log:?}"
+        );
+    }
+
+    /// A callback that falls behind is handed what a handle's queue would
+    /// hold: the updates queued with room, then the latest, not one call per
+    /// update read.
+    #[epics_macros_rs::epics_test]
+    async fn a_callback_behind_coalesces_as_a_handle_does() {
+        use crate::client::callbacks::CallbackThread;
+        use fact_budget::FACT_BUDGET;
+        const CAPACITY: usize = 4;
+
+        let reactor = epics_base_rs::runtime::task::Reactor::current().expect("reactor");
+        let thread = CallbackThread::start(&reactor).expect("lane");
+        let lane = thread.lane().clone();
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        let calls = log.clone();
+        let mut first = true;
+        let mut reg = SubscriptionRegistry::new();
+        reg.add(long_record(
+            1,
+            Consumer::callback(
+                Box::new(move |msg: CaResult<Snapshot>| {
+                    if std::mem::take(&mut first) {
+                        let _ = gate.recv_timeout(FACT_BUDGET);
+                    }
+                    match msg.expect("value").value {
+                        EpicsValue::Long(v) => calls.lock().unwrap().push(v),
+                        other => panic!("unexpected value {other:?}"),
+                    }
+                }),
+                Arc::default(),
+                lane.clone(),
+                CAPACITY,
+            ),
+        ));
+        for v in 0..10_000 {
+            post_long(&mut reg, v);
+        }
+        open.send(()).unwrap();
+        epics_base_rs::runtime::task::timeout(FACT_BUDGET, lane.run_and_wait(|| {}))
+            .await
+            .expect("the lane drained");
+
+        let log = log.lock().unwrap();
+        assert!(log.len() <= CAPACITY + 2, "{} calls", log.len());
+        assert_eq!(log.first(), Some(&0));
+        assert_eq!(log.last(), Some(&9_999), "the latest is delivered");
+        assert!(log.windows(2).all(|w| w[0] < w[1]), "{log:?}");
+    }
+
+    /// A disconnect calls a live callback with `Disconnected`, as libca's
     /// `disconnectAllIO` calls the subscription's exception path.
     #[test]
-    fn disconnect_calls_the_callback_with_eca_disconn() {
+    fn disconnect_calls_the_callback_with_disconnected() {
         let mut reg = SubscriptionRegistry::new();
         let log = CallLog::default();
         let (rec, _gone) = callback_record(1, &log);
         reg.add(rec);
         reg.mark_disconnected(&[100]);
         let log = log.lock().unwrap();
-        assert!(matches!(
-            log.as_slice(),
-            [(1, Err(CaError::ServerError(192)))]
-        ));
+        assert!(matches!(log.as_slice(), [(1, Err(CaError::Disconnected))]));
     }
 }

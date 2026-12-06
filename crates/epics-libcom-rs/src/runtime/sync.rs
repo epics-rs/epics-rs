@@ -1291,9 +1291,7 @@ impl std::fmt::Debug for EpicsEvent {
 /// `Sleeper`, so a signaller touches that and nothing any other requester
 /// shares. C's `epicsEvent` is itself a PI mutex and a condvar
 /// (`osdEvent.c:29-31`, `:54` through `globalAttrDefault`,
-/// `osdMutex.c:71-73`); this has no mutex of its own to invert. PR #996 reaches
-/// the same conclusion for Linux and replaces that pair with a futex
-/// (`fe0e949b9`), leaving the mutex only on the platforms without one.
+/// `osdMutex.c:71-73`); this has no mutex of its own to invert.
 ///
 /// # It is a condition wait, not a token
 ///
@@ -1358,6 +1356,17 @@ pub enum Signalled {
     Running,
 }
 
+/// An [`Event`]'s waiter as [`Event::peek`] finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Waiter {
+    /// Not parked.
+    Running,
+    /// Parked, and no signaller has claimed it.
+    Asleep,
+    /// Claimed by a signaller, and not yet run since.
+    Woken,
+}
+
 impl Event {
     pub const fn new() -> Self {
         Event {
@@ -1408,6 +1417,17 @@ impl Event {
         self.state.load(std::sync::atomic::Ordering::SeqCst) == EVENT_SLEEPING
     }
 
+    /// What a [`signal`](Self::signal) would find right now, claiming
+    /// nothing. SeqCst for the reason [`signal_if_parked`](Self::signal_if_parked)
+    /// gives.
+    pub(crate) fn peek(&self) -> Waiter {
+        match self.state.load(std::sync::atomic::Ordering::SeqCst) {
+            EVENT_SLEEPING => Waiter::Asleep,
+            EVENT_CLAIMED => Waiter::Woken,
+            _ => Waiter::Running,
+        }
+    }
+
     /// Release the waiter if it is parked, and cost one atomic if it is not.
     /// The answer says *who* took the announcement, which is what lets a pool
     /// of events (the callback band's `Parking`) stop at the waiter it took
@@ -1425,11 +1445,9 @@ impl Event {
     /// the queue. A second signaller must therefore not read "already taken" as
     /// "nobody to wake" and decline: it unparks the waiter itself, which is why
     /// the claim is its own state rather than an immediate return to the awake
-    /// one. That leaves the waiter dependent on no particular
-    /// thread resuming — the property epics-base PR #996 gives its Linux
-    /// `epicsEvent` by triggering the futex whenever a waiter is registered
-    /// (`osdEvent.c`, `fe0e949b9`). A redundant `unpark` costs the waiter one
-    /// extra poll of its condition and nothing else.
+    /// one. That leaves the waiter dependent on no particular thread resuming.
+    /// A redundant `unpark` costs the waiter one extra poll of its condition
+    /// and nothing else.
     /// [`signal`](Self::signal) for a caller scanning a pool of events for one
     /// to claim: it reads the state first and compare-exchanges only a slot
     /// that is actually parked, so passing over a running waiter leaves that

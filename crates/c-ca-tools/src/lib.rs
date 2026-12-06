@@ -284,7 +284,7 @@ pub fn spawn_softioc_with_acf(db_content: &str, acf_content: &str) -> ManagedIoc
 
 /// Spawn a `softIoc` on exactly `port`.
 ///
-/// For the one caller whose subject is the number itself — an IOC restarting
+/// For a caller whose subject is the number itself — an IOC restarting
 /// where the first one was — so a fresh candidate would be a different test.
 /// The caller holds the number ([`named_port::HeldPort::tcp_and_udp`]), which
 /// is otherwise any socket's while no IOC has it. A steal is a failure here

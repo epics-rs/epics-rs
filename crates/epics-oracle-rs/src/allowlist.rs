@@ -436,9 +436,11 @@ impl Allowlist {
 
     /// Record that this run performed one of [`PRECONDITIONS`].
     ///
-    /// Until a phase calls this, a row that `requires` it stays unexercised: the
-    /// run cannot have seen a deviation it never set up.
-    pub fn note_precondition(&mut self, precondition: &str) {
+    /// Test-only: no phase stages a precondition, and [`crate::report::StaleRow`]
+    /// tells a reader so for every row that `requires` one. A phase that stages
+    /// one must make this public and teach that hint which phase it is.
+    #[cfg(test)]
+    pub(crate) fn note_precondition(&mut self, precondition: &str) {
         debug_assert!(
             PRECONDITIONS.contains(&precondition),
             "unknown precondition {precondition:?}"

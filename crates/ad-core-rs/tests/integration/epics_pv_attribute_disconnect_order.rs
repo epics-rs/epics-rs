@@ -25,7 +25,6 @@ use epics_base_rs::server::database::{
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
-use epics_ca_rs::protocol::ECA_DISCONN;
 use fact_budget::FACT_BUDGET;
 
 const PV: &str = "ADORDER:Value";
@@ -189,7 +188,7 @@ impl Monitored {
     /// The outage the channel delivered in its values: its disconnect, then
     /// the reconnect's first value.
     fn flap(&self, v: f64) {
-        self.deliver(Err(CaError::ServerError(ECA_DISCONN)));
+        self.deliver(Err(CaError::Disconnected));
         assert_eq!(self.source.evaluate(), NDAttrValue::Undefined);
         self.value(v);
     }

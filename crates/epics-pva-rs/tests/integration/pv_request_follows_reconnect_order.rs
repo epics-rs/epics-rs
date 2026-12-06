@@ -10,6 +10,7 @@
 #![cfg(tokio_backend)]
 #![cfg(feature = "client")]
 
+use epics_pva_rs::client_native::ops_v2::MonitorEventMask;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -155,7 +156,12 @@ async fn monitor_pv_request_follows_the_reconnected_servers_byte_order() {
         let request = request.clone();
         tokio::spawn(async move {
             let _ = client
-                .pvmonitor_with_request("ORDER:PV", &request, |_| {})
+                .pvmonitor_events(
+                    "ORDER:PV",
+                    Some(&request),
+                    MonitorEventMask::default(),
+                    |_| {},
+                )
                 .await;
         })
     };

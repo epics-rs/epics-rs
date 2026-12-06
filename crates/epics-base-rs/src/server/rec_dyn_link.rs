@@ -956,6 +956,11 @@ async fn network(
 impl Served {
     /// Issue one request; it is on its way when this returns.
     async fn request(&self, ctx: &CaClientContext, link: &LinkChan, request: Request) {
+        // Before the monitor's lock and the send: the requests behind this
+        // one wait with it, as behind C's calling thread.
+        if let Some(wait) = self.channel.send_backlog() {
+            wait.await;
+        }
         let (deliver, ca_type) = (&link.deliver, link.ca_type);
         match request {
             Request::Put(value) => {
@@ -1058,5 +1063,246 @@ async fn connection_task(
                 settle.send_replace(true);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::{CaError, CaResult};
+    use crate::server::database::{
+        CaClientService, ClientFuture, ClientSubscription, InProcessEvents, LinkRef, LinkSet,
+        PvDatabase,
+    };
+    use crate::server::ioc_builder::IocBuilder;
+    use crate::server::record::{FieldDesc, Record};
+    use crate::types::RecordName;
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::watch;
+
+    /// One circuit's send queue, which both links' channels share, and the
+    /// requests it carried, in order.
+    struct Circuit {
+        backlogged: watch::Sender<bool>,
+        waits: watch::Sender<usize>,
+        sent: watch::Sender<Vec<&'static str>>,
+    }
+
+    struct Chan {
+        circuit: Arc<Circuit>,
+        connected: AtomicBool,
+        gone: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl ClientChannel for Chan {
+        fn native_type(&self) -> Option<DbFieldType> {
+            Some(DbFieldType::Double)
+        }
+
+        fn element_count(&self) -> Option<u32> {
+            Some(1)
+        }
+
+        fn access(&self) -> (bool, bool) {
+            (true, true)
+        }
+
+        async fn next_connection(&self) -> Option<Connection> {
+            if !self.connected.swap(true, Ordering::SeqCst) {
+                return Some(Connection::Connected);
+            }
+            self.gone.notified().await;
+            None
+        }
+
+        fn send_backlog(&self) -> Option<ClientFuture<()>> {
+            if !*self.circuit.backlogged.borrow() {
+                return None;
+            }
+            self.circuit.waits.send_modify(|n| *n += 1);
+            let mut backlogged = self.circuit.backlogged.subscribe();
+            Some(Box::pin(async move {
+                let _ = backlogged.wait_for(|backlogged| !backlogged).await;
+            }))
+        }
+
+        fn issue_get<'s>(&self, _: u16, _: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {
+            self.circuit.sent.send_modify(|sent| sent.push("get"));
+            let at = std::time::SystemTime::UNIX_EPOCH;
+            slot.ready(Ok(Snapshot::new(EpicsValue::Double(0.0), 0, 0, at)))
+        }
+
+        async fn subscribe(
+            &self,
+            _: u16,
+            _: u32,
+            _: u16,
+            _: Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>,
+        ) -> Result<ClientSubscription, String> {
+            Ok(ClientSubscription::new(()))
+        }
+
+        fn put(&self, _: EpicsValue, _: bool) -> Result<Option<PutCompletion>, String> {
+            self.circuit.sent.send_modify(|sent| sent.push("put"));
+            Ok(None)
+        }
+    }
+
+    /// The `ca` lset's network half: every name opens a channel on the
+    /// circuit.
+    struct Network(Arc<Circuit>);
+
+    #[async_trait::async_trait]
+    impl LinkSet for Network {
+        fn is_connected(&self, _: LinkRef<'_>) -> bool {
+            false
+        }
+
+        async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+            None
+        }
+
+        fn ca_client_service(&self) -> Option<Arc<dyn CaClientService>> {
+            Some(Arc::new(Network(self.0.clone())))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CaClientService for Network {
+        async fn create_channel(
+            &self,
+            _: &[u8],
+            _: &InProcessEvents,
+        ) -> Option<Arc<dyn ClientChannel>> {
+            Some(Arc::new(Chan {
+                circuit: self.0.clone(),
+                connected: AtomicBool::new(false),
+                gone: tokio::sync::Notify::new(),
+            }))
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Cb {
+        Search,
+        Get,
+    }
+
+    static FIELDS: &[FieldDesc] = &[FieldDesc::new("VAL", DbFieldType::Double, false)];
+
+    /// An input link and an output link, as sscan holds them.
+    #[derive(Default)]
+    struct InOut {
+        links: [RecDynLink<Cb>; 2],
+        handle: Option<AsyncDbHandle>,
+    }
+
+    impl Record for InOut {
+        fn record_type(&self) -> &'static str {
+            "in_out"
+        }
+        fn get_field(&self, name: &str) -> Option<EpicsValue> {
+            (name == "VAL").then_some(EpicsValue::Double(0.0))
+        }
+        fn put_field(&mut self, name: &str, _value: EpicsValue) -> CaResult<()> {
+            Err(CaError::FieldNotFound(name.into()))
+        }
+        fn declared_fields(&self) -> &'static [FieldDesc] {
+            FIELDS
+        }
+        fn set_async_context(&mut self, _name: RecordName, db: AsyncDbHandle) {
+            self.handle = Some(db);
+        }
+        fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+            Some(self)
+        }
+    }
+
+    fn in_out(r: &mut dyn Record) -> &mut InOut {
+        r.as_any_mut().unwrap().downcast_mut::<InOut>().unwrap()
+    }
+
+    fn with_t<R>(db: &PvDatabase, f: impl FnOnce(&mut InOut) -> R) -> R {
+        let rec = db.get_record("T").unwrap();
+        let mut inst = rec.write();
+        f(in_out(&mut *inst.record))
+    }
+
+    async fn within<F: Future>(fut: F, what: &str) -> F::Output {
+        crate::runtime::task::timeout(fact_budget::FACT_BUDGET, fut)
+            .await
+            .unwrap_or_else(|_| panic!("{what}"))
+    }
+
+    /// A get then a put the record makes while the circuit's send queue is
+    /// over libca's bound wait in the dispatcher, as on C's calling thread:
+    /// neither is sent until the queue drains, and then the get goes first.
+    #[epics_macros_rs::epics_test]
+    async fn a_get_then_a_put_keep_their_order_across_a_backlog_wait() {
+        let circuit = Arc::new(Circuit {
+            backlogged: watch::channel(false).0,
+            waits: watch::channel(0).0,
+            sent: watch::channel(Vec::new()).0,
+        });
+        let network = Network(circuit.clone());
+        let (db, _) = IocBuilder::new()
+            .register_record_type("in_out", || Box::new(InOut::default()))
+            .register_link_type("ca", move |db| async move {
+                db.register_link_set("ca", Arc::new(network)).await;
+                Vec::new()
+            })
+            .db_string(r#"record(in_out, "T") {}"#, &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let (searched, mut searches) = watch::channel(0usize);
+        let searched = Arc::new(searched);
+        with_t(&db, |t| {
+            let handle = t.handle.clone().unwrap();
+            let links = [("NET:IN", Io::Input), ("NET:OUT", Io::Output)];
+            for (li, (pv, io)) in links.into_iter().enumerate() {
+                let spec = LinkSpec {
+                    io,
+                    ca_type: CaType::Double,
+                    scalar: true,
+                    search_callback: Some(Cb::Search),
+                    monitor_callback: None,
+                };
+                let (on, searched) = (handle.clone(), searched.clone());
+                let deliver: Deliver = Arc::new(move |generation, event| {
+                    on.with_record("T", |r| {
+                        if in_out(r).links[li].apply(generation, event) == Some(Cb::Search) {
+                            searched.send_modify(|n| *n += 1);
+                        }
+                    })
+                });
+                let host = LinkHost {
+                    handle: &handle,
+                    record: b"T",
+                };
+                assert_eq!(t.links[li].add(host, pv, spec, deliver), 0);
+            }
+        });
+        let _ = within(searches.wait_for(|n| *n == 2), "both links connect").await;
+
+        // The connects' CTRL gets are behind the search callbacks.
+        circuit.sent.send_replace(Vec::new());
+        circuit.backlogged.send_replace(true);
+        with_t(&db, |t| {
+            let mut n_request = 1;
+            assert_eq!(t.links[0].get_callback(&mut n_request, Cb::Get), 0);
+            assert_eq!(t.links[1].put(1.0), 0);
+        });
+        let mut waits = circuit.waits.subscribe();
+        let _ = within(waits.wait_for(|n| *n >= 1), "the dispatcher never waited").await;
+        assert!(circuit.sent.borrow().is_empty(), "sent while backlogged");
+
+        circuit.backlogged.send_replace(false);
+        let mut sent = circuit.sent.subscribe();
+        let _ = within(sent.wait_for(|sent| sent.len() == 2), "not both sent").await;
+        assert_eq!(*circuit.sent.borrow(), ["get", "put"]);
     }
 }

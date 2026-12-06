@@ -1,0 +1,302 @@
+//! A PVA gateway's held upstream channel and the downstream channels open on
+//! it. p4p closes every downstream channel of an upstream that disconnects
+//! (`pvxs_gw.cpp:111-123`) and its sweep keeps an upstream a downstream
+//! channel still holds (`pvxs_gw.cpp:919`).
+#![cfg(all(feature = "pva-gateway", tokio_backend))]
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use epics_base_rs::runtime::task::Period;
+use epics_bridge_rs::pva_gateway::{PvaGateway, PvaGatewayConfig};
+use epics_pva_rs::client::PvaClient;
+use epics_pva_rs::client_native::context::ConnectHandle;
+use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+use fact_budget::FACT_BUDGET;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+fn reactor() -> epics_base_rs::runtime::task::Reactor {
+    epics_base_rs::runtime::task::Reactor::current().expect("in an executor")
+}
+
+fn upstream(name: &str) -> (PvaServer, SocketAddr) {
+    let pv = SharedPV::new();
+    let mut s = PvStructure::new("epics:nt/NTScalar:1.0");
+    s.fields
+        .push(("value".into(), PvField::Scalar(ScalarValue::Double(1.0))));
+    pv.open(
+        FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+        },
+        PvField::Structure(s),
+    )
+    .unwrap();
+    let source = SharedSource::new();
+    source.add(name, pv);
+    let server = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+    let addr = server.tcp_addr();
+    (server, addr)
+}
+
+fn client(addr: SocketAddr) -> PvaClient {
+    PvaClient::builder()
+        .server_addr(addr)
+        .timeout(FACT_BUDGET)
+        .build()
+}
+
+fn gateway(upstream: Arc<PvaClient>, cleanup: Duration) -> (PvaGateway, PvaClient) {
+    let cfg = PvaGatewayConfig {
+        upstream_client: Some(upstream),
+        server_config: PvaServerConfig::isolated(),
+        cleanup_interval: Period::new(cleanup).unwrap(),
+        connect_timeout: Duration::from_secs(2),
+        max_cache_entries: 1024,
+        max_subscribers: 1024,
+        control_prefix: None,
+        read_only: false,
+        acl: None,
+        audit: None,
+        control_acf_path: None,
+        control_reload_acf_path: None,
+        policy: Default::default(),
+        putlog: None,
+        inp_client: None,
+    };
+    let gw = PvaGateway::start(&reactor(), cfg).expect("gateway");
+    let ds = client(SocketAddr::from(([127, 0, 0, 1], gw.report().tcp_port)));
+    (gw, ds)
+}
+
+/// A downstream connect on `name`, reporting each edge.
+async fn watch(ds: &PvaClient, name: &str) -> (ConnectHandle, UnboundedReceiver<&'static str>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    (report(ds, name, tx, ("up", "down")).await, rx)
+}
+
+/// A downstream connect on `name` that sends `edges.0` to `tx` on each
+/// connect and `edges.1` on each disconnect.
+async fn report(
+    ds: &PvaClient,
+    name: &str,
+    tx: UnboundedSender<&'static str>,
+    edges: (&'static str, &'static str),
+) -> ConnectHandle {
+    let up = tx.clone();
+    ds.connect(name)
+        .on_connect(move || {
+            let _ = up.send(edges.0);
+        })
+        .on_disconnect(move || {
+            let _ = tx.send(edges.1);
+        })
+        .exec()
+        .await
+        .expect("exec")
+}
+
+/// Whether `want` arrives on `rx`.
+async fn wait_for(rx: &mut UnboundedReceiver<&'static str>, want: &str) -> bool {
+    tokio::time::timeout(FACT_BUDGET, async {
+        while let Some(e) = rx.recv().await {
+            if e == want {
+                return;
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// Until the gateway's cleaner has run `n` more times.
+async fn cleaner_runs(gw: &PvaGateway, n: u64) {
+    let target = gw.cache().cleaner_runs() + n;
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+    while gw.cache().cleaner_runs() < target {
+        assert!(Instant::now() < deadline, "the cleaner stopped running");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn pvlist(text: &str) -> Option<Arc<epics_bridge_rs::pvlist::PvList>> {
+    Some(Arc::new(
+        epics_bridge_rs::pvlist::parse_pvlist(text).expect("pvlist parses"),
+    ))
+}
+
+fn created(us: &PvaServer) -> u64 {
+    us.report()
+        .peers
+        .into_iter()
+        .map(|(_, p)| p.channels_created)
+        .sum()
+}
+
+/// p4p closes every downstream channel of an upstream that disconnects
+/// (pvxs_gw.cpp:111-123); pva2pva fans DISCONNECTED out to them
+/// (chancache.cpp:64-98). A downstream connect with no monitor must see it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rev_upstream_loss_reaches_a_downstream_connect() {
+    let (us, us_addr) = upstream("REV:X");
+    let (_gw, ds) = gateway(Arc::new(client(us_addr)), Duration::from_secs(60));
+    let (_h, mut rx) = watch(&ds, "REV:X").await;
+    assert!(
+        wait_for(&mut rx, "up").await,
+        "the downstream never connected"
+    );
+    us.stop();
+    drop(us);
+    assert!(
+        wait_for(&mut rx, "down").await,
+        "the downstream connect never saw the upstream go away"
+    );
+}
+
+/// p4p keeps an upstream while a downstream channel references it
+/// (pvxs_gw.cpp:915-917). Count upstream CREATE_CHANNELs across the
+/// gateway's cleaner passes and the upstream client's own two-pass sweep of
+/// an open downstream channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rev_an_open_downstream_channel_keeps_its_upstream() {
+    let (us, us_addr) = upstream("REV:Y");
+    let up = Arc::new(client(us_addr));
+    let (gw, ds) = gateway(up.clone(), Duration::from_secs(1));
+    let (_h, mut rx) = watch(&ds, "REV:Y").await;
+    assert!(
+        wait_for(&mut rx, "up").await,
+        "the downstream never connected"
+    );
+    ds.pvget("REV:Y").await.expect("first get");
+    let first = created(&us);
+    cleaner_runs(&gw, 3).await;
+    // The upstream client's cleaner collects a channel on the second of its
+    // passes that finds it unused (pvxs `cacheClean`).
+    up.cache_clear("REV:Y").await;
+    up.cache_clear("REV:Y").await;
+    ds.pvget("REV:Y").await.expect("second get");
+    assert_eq!(
+        created(&us),
+        first,
+        "the upstream channel was recreated under an open downstream channel"
+    );
+}
+
+/// admit_connection's doc: the held channel "is reachable by `:drop`/`:flush`".
+/// An operator drop force-disconnects the downstream channel only while the
+/// cache still has the entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rev_an_open_downstream_channel_stays_reachable_by_drop() {
+    let (_us, us_addr) = upstream("REV:Z");
+    let (gw, ds) = gateway(Arc::new(client(us_addr)), Duration::from_secs(1));
+    let (_h, mut rx) = watch(&ds, "REV:Z").await;
+    assert!(
+        wait_for(&mut rx, "up").await,
+        "the downstream never connected"
+    );
+    assert!(
+        gw.cache().drop_entry("REV:Z").await,
+        "no entry right after connect"
+    );
+    assert!(
+        wait_for(&mut rx, "down").await,
+        "a drop right after connect never reached the downstream channel"
+    );
+    assert!(
+        wait_for(&mut rx, "up").await,
+        "the downstream never reconnected"
+    );
+    cleaner_runs(&gw, 3).await;
+    assert!(
+        gw.cache().drop_entry("REV:Z").await,
+        "an operator drop no longer finds the open downstream channel's entry"
+    );
+    assert!(
+        wait_for(&mut rx, "down").await,
+        "an operator drop no longer reaches the open downstream channel"
+    );
+}
+
+/// A downstream channel opened under an alias is one of its upstream's
+/// channels, so an operator drop of that upstream closes it, as p4p's
+/// `GWUpstream::dschans` holds the channel whatever name it was opened as.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_drop_closes_a_channel_opened_under_an_alias() {
+    let (_us, us_addr) = upstream("US:ALIASED");
+    let (gw, ds) = gateway(Arc::new(client(us_addr)), Duration::from_secs(60));
+    gw.source()
+        .set_pvlist(pvlist(".* ALLOW\nGW:\\(.*\\) ALIAS US:\\1\n"));
+    let (_h, mut rx) = watch(&ds, "GW:ALIASED").await;
+    assert!(wait_for(&mut rx, "up").await, "the alias never connected");
+    assert!(
+        gw.cache().drop_entry("US:ALIASED").await,
+        "no entry for the aliased upstream"
+    );
+    assert!(
+        wait_for(&mut rx, "down").await,
+        "an operator drop of the upstream left its alias open"
+    );
+}
+
+/// Two peers open one name across a pvlist reload that remaps it to another
+/// upstream: the loss of the first upstream closes the first peer's channel
+/// and leaves the second peer's, open on the upstream still there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_loss_of_one_upstream_closes_only_the_channels_open_on_it() {
+    let (lost, lost_addr) = upstream("US:LOST");
+    let (_kept, kept_addr) = upstream("US:KEPT");
+    let up = PvaClient::builder()
+        .name_servers(vec![lost_addr, kept_addr])
+        .addr_list(Vec::new())
+        .auto_addr_list(false)
+        .timeout(FACT_BUDGET)
+        .build();
+    let (gw, first) = gateway(Arc::new(up), Duration::from_secs(1));
+    let second = client(SocketAddr::from(([127, 0, 0, 1], gw.report().tcp_port)));
+    gw.source()
+        .set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:LOST\n"));
+    let (_h1, mut first_rx) = watch(&first, "GW:N").await;
+    assert!(
+        wait_for(&mut first_rx, "up").await,
+        "the first peer never connected"
+    );
+    gw.source()
+        .set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:KEPT\n"));
+    let (second_tx, mut second_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _h2 = report(&second, "GW:N", second_tx.clone(), ("up", "down")).await;
+    assert!(
+        wait_for(&mut second_rx, "up").await,
+        "the second peer never connected"
+    );
+
+    lost.stop();
+    drop(lost);
+    assert!(
+        wait_for(&mut first_rx, "down").await,
+        "the lost upstream's downstream channel stayed open"
+    );
+    second.pvget("GW:N").await.expect("the second peer's get");
+    cleaner_runs(&gw, 2).await;
+    second
+        .pvget("GW:N")
+        .await
+        .expect("the second peer's get after the cleaner");
+    // A close of the second peer's channel, sent with the first one or by a
+    // cleaner pass, reaches its circuit ahead of the probe's channel, and the
+    // client runs both edges on its one callback thread in that order.
+    let _probe = report(&second, "US:KEPT", second_tx, ("probe", "probe lost")).await;
+    fact_budget::barrier::until_async(
+        "the loss of one upstream closed a channel open on the other",
+        |e: &&str| *e == "down",
+        |e: &&str| *e == "probe",
+        async |remaining| {
+            tokio::time::timeout(remaining, second_rx.recv())
+                .await
+                .ok()
+                .flatten()
+        },
+    )
+    .await;
+}

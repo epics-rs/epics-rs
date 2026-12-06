@@ -7,6 +7,7 @@ use std::time::Instant;
 use epics_base_rs::runtime::sync::broadcast;
 
 use crate::channel::AccessRights;
+use crate::client::callbacks::CallbackLane;
 use crate::client::types::{ChannelSnapshots, CircuitIo};
 use epics_base_rs::types::{DbFieldType, PvString};
 
@@ -23,13 +24,25 @@ pub enum ChannelState {
     Unresponsive,
     /// Connection lost, automatic re-search triggered
     Disconnected,
-    /// User dropped channel, no more reconnection
+    /// User dropped channel, or its name was refused at create: never
+    /// searched or connected again
     Shutdown,
 }
 
 impl ChannelState {
-    /// Whether the channel can accept read/write/subscribe operations.
+    /// Whether the channel accepts reads and writes: C
+    /// `channelNode::isConnected` (`nciu.h:362-368`). A channel on an
+    /// unresponsive circuit is not, so `nciu::read` and `nciu::write` refuse
+    /// it with ECA_DISCONN (`nciu.cpp:279,326,348`) rather than queue a
+    /// request the server applies when it resumes.
     pub fn is_operational(self) -> bool {
+        matches!(self, Self::Connected)
+    }
+
+    /// Whether the channel is installed in its server, on a live or an
+    /// unresponsive circuit (`channelNode::isInstalledInServer`,
+    /// `nciu.h:370-377`): it keeps its sid, native type and count.
+    pub(crate) fn is_installed(self) -> bool {
         matches!(self, Self::Connected | Self::Unresponsive)
     }
 }
@@ -53,6 +66,9 @@ impl fmt::Display for ChannelState {
 /// is without either.
 #[derive(Clone)]
 pub(crate) enum Link {
+    /// A name `ca_create_channel` refuses, for which libca creates no
+    /// channel (`cac.cpp:523-525`): no search, rescan or reply moves it.
+    Refused,
     Searching,
     /// Its CreateChannel went to the transport, which has not yet said
     /// which circuit carries it.
@@ -69,6 +85,7 @@ pub(crate) enum Link {
 impl Link {
     pub fn state(&self) -> ChannelState {
         match self {
+            Self::Refused => ChannelState::Shutdown,
             Self::Searching => ChannelState::Searching,
             Self::Creating | Self::Connecting(_) => ChannelState::Connecting,
             Self::Connected(..) => ChannelState::Connected,
@@ -88,7 +105,11 @@ impl Link {
             Self::Connected(native, circuit) | Self::Unresponsive(native, circuit) => {
                 Some((*native, circuit))
             }
-            Self::Searching | Self::Creating | Self::Connecting(_) | Self::Disconnected => None,
+            Self::Refused
+            | Self::Searching
+            | Self::Creating
+            | Self::Connecting(_)
+            | Self::Disconnected => None,
         }
     }
 
@@ -141,7 +162,9 @@ pub(crate) struct ChannelInner {
     pub element_count: u32,
     /// Server address (known after search)
     pub server_addr: Option<SocketAddr>,
-    /// Access rights
+    /// The rights the server granted on the circuit the channel is
+    /// installed on. Callers read the snapshot's, which are none while that
+    /// circuit is unresponsive.
     pub access_rights: AccessRights,
     /// Connection event broadcaster
     pub conn_tx: ConnEvents,
@@ -156,12 +179,19 @@ impl ChannelInner {
 
     /// The only way a connection event leaves the coordinator. The snapshot
     /// `CaChannel` reads takes this channel's state and rights first, so a
-    /// receiver woken by `evt`, on any thread, reads what it announces.
+    /// receiver woken by `evt`, on any thread, reads what it announces or
+    /// newer; the event itself goes out on the client's lane.
     pub fn announce(&mut self, snapshots: &ChannelSnapshots, evt: ConnectionEvent) {
-        if self.state().is_operational() {
+        if self.state().is_installed() {
             if let Some(mut snap) = snapshots.get_mut(&self.cid) {
                 snap.state = self.state();
-                snap.access_rights = self.access_rights;
+                // The down edge tells callers no rights (`nciu.cpp:170-177`),
+                // so the rights they read agree until the circuit recovers.
+                snap.access_rights = if self.state().is_operational() {
+                    self.access_rights
+                } else {
+                    AccessRights::from_u32(0)
+                };
             }
         } else {
             snapshots.remove(&self.cid);
@@ -188,12 +218,19 @@ impl ChannelInner {
 /// receiver that lagged can take the state it would hold had it lost
 /// nothing — an outage it never saw included — rather than a guess from the
 /// channel's current state, which cannot show an outage that is over.
+///
+/// Events are sent on the client's [`CallbackLane`], after the callbacks
+/// queued before them, as libca runs the connection handler under the
+/// callback lock with the subscription and get callbacks
+/// (`nciu.cpp:168-177`): a callback still running the disconnect it was
+/// handed sees no reconnect announced ahead of it.
 pub(crate) struct ConnEvents {
     tx: broadcast::Sender<ConnectionEvent>,
     fold: Arc<AtomicU64>,
     /// `wait_connected` callers, woken by the next `Connected` sent — so,
     /// like a receiver, only after [`ChannelInner::announce`] published it.
     waiters: Vec<epics_base_rs::runtime::sync::oneshot::Sender<()>>,
+    lane: CallbackLane,
 }
 
 /// The receiving side of [`ConnEvents`], held by every `CaChannel`.
@@ -258,7 +295,10 @@ impl ConnFold {
 }
 
 impl ConnEvents {
-    pub fn new(capacity: usize) -> (Self, broadcast::Receiver<ConnectionEvent>) {
+    pub fn new(
+        capacity: usize,
+        lane: CallbackLane,
+    ) -> (Self, broadcast::Receiver<ConnectionEvent>) {
         let (tx, rx) = broadcast::channel(capacity);
         let fold = ConnFold {
             connected: false,
@@ -272,6 +312,7 @@ impl ConnEvents {
                 tx,
                 fold,
                 waiters: Vec::new(),
+                lane,
             },
             rx,
         )
@@ -293,15 +334,20 @@ impl ConnEvents {
     /// already includes it. Private: the coordinator sends through
     /// [`ChannelInner::announce`].
     fn send(&mut self, evt: ConnectionEvent) {
-        let now = ConnFold::unpack(self.fold.load(Ordering::Relaxed)).after(&evt);
-        self.fold.store(now.pack(), Ordering::Release);
-        let connected = evt == ConnectionEvent::Connected;
-        let _ = self.tx.send(evt);
-        if connected {
-            for waiter in self.waiters.drain(..) {
+        let waiters = if evt == ConnectionEvent::Connected {
+            std::mem::take(&mut self.waiters)
+        } else {
+            Vec::new()
+        };
+        let (tx, fold) = (self.tx.clone(), self.fold.clone());
+        self.lane.run(move || {
+            let now = ConnFold::unpack(fold.load(Ordering::Relaxed)).after(&evt);
+            fold.store(now.pack(), Ordering::Release);
+            let _ = tx.send(evt);
+            for waiter in waiters {
                 let _ = waiter.send(());
             }
-        }
+        });
     }
 }
 
@@ -356,7 +402,7 @@ mod conn_fold_tests {
     /// connected fold are the ones its connect sent ahead of `Connected`.
     #[test]
     fn the_fold_counts_edges_and_connected_rights() {
-        let (mut tx, _rx) = ConnEvents::new(4);
+        let (mut tx, _rx) = ConnEvents::new(4, CallbackLane::inline());
         let view = tx.view();
         let at = |connected, read, write, outages| ConnFold {
             connected,
@@ -415,7 +461,7 @@ mod announce_tests {
             element_count: 1,
             server_addr: Some("127.0.0.1:5064".parse().unwrap()),
             access_rights,
-            conn_tx: ConnEvents::new(4).0,
+            conn_tx: ConnEvents::new(4, CallbackLane::inline()).0,
             last_connected_at: None,
         }
     }
@@ -446,11 +492,10 @@ mod announce_tests {
                 server_addr: ch.server_addr.unwrap(),
                 access_rights: GRANTED,
                 state: held_state,
-                writer: crate::client::types::DirectServerWriter {
-                    write_tx: epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
-                    pending_frames: Default::default(),
-                    io: crate::client::types::CircuitIo::new(),
-                },
+                writer: crate::client::types::DirectServerWriter::new(
+                    epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
+                    crate::client::types::CircuitIo::new(),
+                ),
                 server_minor: 13,
             },
         );
@@ -514,7 +559,8 @@ mod announce_tests {
         assert_eq!(seen.after, Some((ChannelState::Connected, true, false)));
     }
 
-    /// An unresponsive circuit keeps the channel's snapshot and permits.
+    /// An unresponsive circuit keeps the channel's snapshot, with the
+    /// no-rights its down edge reports.
     #[test]
     fn an_unresponsive_edge_is_published_before_it_is_announced() {
         let seen = announce_under_a_held_snapshot(
@@ -529,7 +575,7 @@ mod announce_tests {
             seen.event, None,
             "announced while the channel read connected"
         );
-        assert_eq!(seen.after, Some((ChannelState::Unresponsive, true, true)));
+        assert_eq!(seen.after, Some((ChannelState::Unresponsive, false, false)));
     }
 
     /// A circuit that is gone takes the snapshot with it.

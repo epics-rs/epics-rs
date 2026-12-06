@@ -91,7 +91,7 @@
 //! not worth arguing about on a quiet one.
 
 use std::io;
-use std::net::TcpStream;
+use std::os::fd::OwnedFd;
 use std::os::fd::RawFd;
 use std::sync::Mutex;
 
@@ -268,7 +268,7 @@ impl Backend for KqueueBackend {
     fn wait(
         &self,
         changes: &[Change],
-        closing: &mut Vec<TcpStream>,
+        closing: &mut Vec<OwnedFd>,
         ready: &mut Vec<(RawFd, Interest)>,
     ) -> io::Result<()> {
         // Checked before anything is submitted: a half-applied changelist

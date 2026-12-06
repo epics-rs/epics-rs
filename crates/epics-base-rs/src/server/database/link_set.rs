@@ -718,7 +718,8 @@ pub trait LinkSet: Send + Sync {
     /// a link that is already open or still connecting.
     ///
     /// More precisely, it is called on the tokio runtime the database
-    /// captured at construction, so `tokio::net` is usable here — and that
+    /// captured at construction, or on [`Self::network_reactor`] when the
+    /// lset names one, so `tokio::net` is usable here — and that
     /// is the *only* place it is usable. A database built with no runtime
     /// entered anywhere captured none, and there is no second executor that
     /// could stand in: the process-global background executor deliberately
@@ -758,6 +759,18 @@ pub trait LinkSet: Send + Sync {
     ///
     /// Default: none.
     fn ca_client_service(&self) -> Option<Arc<dyn super::CaClientService>> {
+        None
+    }
+
+    /// Where the link work owner runs the open and the puts of `link`:
+    /// `None` for the reactor the database captured. A `ca` lset names its
+    /// client's for a network link, as C dbCa's network work waits on
+    /// libca's threads, so a record callback holding one of the database's
+    /// bands holds none of it.
+    ///
+    /// Default: none.
+    fn network_reactor(&self, link: LinkRef<'_>) -> Option<crate::runtime::task::Reactor> {
+        let _ = link;
         None
     }
 

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ad-core-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "alloc-count",
  "asyn-rs",
@@ -14,7 +14,7 @@ dependencies = [
  "epics-ca-rs",
  "epics-libcom-rs",
  "fact-budget",
- "fearless_simd 1.3.0",
+ "fearless_simd",
  "fearless_simd_macros",
  "libc",
  "own-process",
@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "ad-plugins-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "ad-core-rs",
  "alloc-count",
@@ -39,13 +39,14 @@ dependencies = [
  "epics-libcom-rs",
  "epics-pva-rs",
  "fact-budget",
- "fearless_simd 1.3.0",
+ "fearless_simd",
  "fearless_simd_macros",
  "flate2",
  "image",
  "jpeg-encoder",
  "libc",
  "lz4_flex",
+ "own-process",
  "parking_lot",
  "rayon",
  "rust-hdf5",
@@ -126,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "alloc-count"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "epics-libcom-rs",
  "fact-budget",
@@ -271,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "asyn-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "alloc-count",
  "asyn-rs",
@@ -542,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "c-ca-tools"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "fact-budget",
  "named-port",
@@ -1123,7 +1124,7 @@ version = "0.0.0"
 
 [[package]]
 name = "epics-base-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "alloc-count",
  "arc-swap",
@@ -1135,6 +1136,8 @@ dependencies = [
  "epics-macros-rs",
  "epics-rtems-boot",
  "fact-budget",
+ "fearless_simd",
+ "fearless_simd_macros",
  "libc",
  "memchr",
  "own-process",
@@ -1156,7 +1159,7 @@ dependencies = [
 
 [[package]]
 name = "epics-bridge-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "alloc-count",
  "arc-swap",
@@ -1189,12 +1192,13 @@ dependencies = [
 
 [[package]]
 name = "epics-ca-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "alloc-count",
  "arc-swap",
  "async-trait",
  "base64",
+ "bytes",
  "c-ca-tools",
  "chrono",
  "clap",
@@ -1247,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "epics-libcom-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "alloc-count",
  "chrono",
@@ -1270,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "epics-macros-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "epics-base-rs",
  "proc-macro-crate",
@@ -1281,7 +1285,7 @@ dependencies = [
 
 [[package]]
 name = "epics-modbus-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "epics-base-rs",
@@ -1292,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "epics-oracle-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "clap",
@@ -1312,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "epics-pva-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -1360,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "epics-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "ad-core-rs",
  "ad-plugins-rs",
@@ -1380,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "epics-rtems-boot"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "cc",
  "libc",
@@ -1389,7 +1393,7 @@ dependencies = [
 
 [[package]]
 name = "epics-seq-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1409,7 +1413,7 @@ dependencies = [
 
 [[package]]
 name = "epics-stream-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "chrono",
@@ -1426,7 +1430,7 @@ dependencies = [
 
 [[package]]
 name = "epics-tools-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "chrono",
  "clap",
@@ -1465,7 +1469,7 @@ checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
 name = "fact-budget"
-version = "0.36.0"
+version = "0.37.0"
 
 [[package]]
 name = "fastrand"
@@ -1486,15 +1490,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
 dependencies = [
  "simd-adler32",
-]
-
-[[package]]
-name = "fearless_simd"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fb2907d1f08b2b316b9223ced5b0e89d87028ba8deae9764741dba8ff7f3903"
-dependencies = [
- "bytemuck",
 ]
 
 [[package]]
@@ -2408,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "mca-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "chrono",
@@ -2494,7 +2489,7 @@ checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
 name = "mini-beamline"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "ad-core-rs",
  "ad-plugins-rs",
@@ -2552,7 +2547,7 @@ dependencies = [
 
 [[package]]
 name = "modbus-ioc"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "epics-base-rs",
@@ -2564,7 +2559,7 @@ dependencies = [
 
 [[package]]
 name = "motor-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "bitflags",
@@ -2592,7 +2587,7 @@ dependencies = [
 
 [[package]]
 name = "mqtt-ioc"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "epics-base-rs",
@@ -2604,7 +2599,7 @@ dependencies = [
 
 [[package]]
 name = "mqtt-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "epics-base-rs",
@@ -2632,7 +2627,7 @@ dependencies = [
 
 [[package]]
 name = "named-port"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "epics-libcom-rs",
  "fact-budget",
@@ -2875,7 +2870,7 @@ dependencies = [
 
 [[package]]
 name = "ophyd-test-ioc"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "ad-core-rs",
  "ad-plugins-rs",
@@ -2893,7 +2888,7 @@ dependencies = [
 
 [[package]]
 name = "optics-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "epics-base-rs",
@@ -2909,7 +2904,7 @@ dependencies = [
 
 [[package]]
 name = "own-process"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "libc",
  "tempfile",
@@ -3278,7 +3273,7 @@ dependencies = [
 
 [[package]]
 name = "qsrv-ioc"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "epics-base-rs",
  "epics-bridge-rs",
@@ -3453,7 +3448,7 @@ dependencies = [
 
 [[package]]
 name = "raw-ca"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
@@ -3565,7 +3560,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "regression-ioc"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "epics-base-rs",
@@ -3598,7 +3593,7 @@ dependencies = [
 
 [[package]]
 name = "rt-probe"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "clap",
  "epics-base-rs",
@@ -3643,15 +3638,15 @@ dependencies = [
 
 [[package]]
 name = "rust-hdf5"
-version = "0.7.16"
+version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf2c37ca635ade111281dabd624ae8f5cacebd9364e89eb9e7d70be612d3dbb1"
+checksum = "d99fbda3a08597b27aa91e5e78d6f71a7eb406263bcee3f9b5521b2a39f9f20f"
 dependencies = [
  "bzip2",
- "fearless_simd 1.3.0",
+ "fearless_simd",
  "fearless_simd_macros",
  "flate2",
- "lz4_flex",
+ "libc",
  "rayon",
  "rust-zstd",
  "snap",
@@ -3660,12 +3655,12 @@ dependencies = [
 
 [[package]]
 name = "rust-zstd"
-version = "0.4.1"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12ce4d622d648638e5d3d66f7d5657c51ce76b4be9ff94f2f061e55c259748e7"
+checksum = "8ac35f794e71266ca757835db2c3acb9282f08776b0b08c7601ab17dc1d88dde"
 dependencies = [
  "bytemuck",
- "fearless_simd 0.3.0",
+ "fearless_simd",
 ]
 
 [[package]]
@@ -3816,7 +3811,7 @@ dependencies = [
 
 [[package]]
 name = "scaler-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
@@ -3829,7 +3824,7 @@ dependencies = [
 
 [[package]]
 name = "scope-ioc"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "epics-base-rs",
@@ -3865,7 +3860,7 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "seq-validate"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
@@ -4036,7 +4031,7 @@ dependencies = [
 
 [[package]]
 name = "sim-detector"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "ad-core-rs",
  "ad-plugins-rs",
@@ -4103,7 +4098,7 @@ dependencies = [
 
 [[package]]
 name = "source-guard"
-version = "0.36.0"
+version = "0.37.0"
 
 [[package]]
 name = "spin"
@@ -4136,7 +4131,7 @@ dependencies = [
 
 [[package]]
 name = "sscan-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
@@ -4173,7 +4168,7 @@ dependencies = [
 
 [[package]]
 name = "std-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "asyn-rs",
  "chrono",
@@ -4181,6 +4176,7 @@ dependencies = [
  "epics-ca-rs",
  "epics-libcom-rs",
  "epics-seq-rs",
+ "fact-budget",
  "own-process",
  "record-seam-gate",
  "scaler-rs",
@@ -4191,7 +4187,7 @@ dependencies = [
 
 [[package]]
 name = "stream-pcre-sys"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "cc",
 ]
@@ -5186,7 +5182,7 @@ dependencies = [
 
 [[package]]
 name = "xrt-beamline"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "ad-core-rs",
  "ad-plugins-rs",

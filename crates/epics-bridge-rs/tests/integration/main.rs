@@ -20,6 +20,7 @@ mod dbpvar_prints_the_pvxs_channel_report;
 mod dual_ioc_rs_resolves_a_pva_link;
 mod gw_upstream_unresponsive_window;
 mod pva_gateway;
+mod pva_gateway_hold_downstream;
 mod pva_link_empty_name_processes_invalid;
 mod pva_link_parse_warnings;
 mod pva_link_put_error_prints_the_pvxs_line;

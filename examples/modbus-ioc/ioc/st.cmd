@@ -37,4 +37,4 @@ iocInit()
 #   dbl
 #   camonitor TEST:MB:Reg0 TEST:MB:Reg1
 #   caput TEST:MB:SetReg0 1234
-#   caget TEST:MB:HR:ReadOK TEST:MB:HR:IOErrors
+#   caget TEST:MB:ReadOK TEST:MB:IOErrors

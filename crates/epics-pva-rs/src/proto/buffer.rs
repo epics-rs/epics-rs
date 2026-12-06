@@ -155,6 +155,28 @@ pub trait ReadExt {
     fn remaining(&self) -> usize;
 }
 
+/// The next `n` bytes of `cur`, borrowed from its buffer, with `cur` moved
+/// past them.
+///
+/// `n` is frequently a wire-supplied length (scalar arrays, BitSet, strings)
+/// up to u32::MAX, so it is checked against what the cursor holds before
+/// any caller allocates for it.
+pub(crate) fn take_slice<'a>(
+    cur: &mut Cursor<&'a [u8]>,
+    n: usize,
+) -> Result<&'a [u8], DecodeError> {
+    let buf: &'a [u8] = cur.get_ref();
+    let rest = buf.get(cur.position() as usize..).unwrap_or_default();
+    if n > rest.len() {
+        return Err(decode_err!(
+            "short read {n} bytes ({} remaining)",
+            rest.len()
+        ));
+    }
+    cur.set_position(cur.position() + n as u64);
+    Ok(&rest[..n])
+}
+
 impl ReadExt for Cursor<&[u8]> {
     fn get_u8(&mut self) -> Result<u8, DecodeError> {
         let mut buf = [0u8; 1];
@@ -220,20 +242,7 @@ impl ReadExt for Cursor<&[u8]> {
         })
     }
     fn get_bytes(&mut self, n: usize) -> Result<Vec<u8>, DecodeError> {
-        // DoS guard: `n` is frequently a wire-supplied length (scalar
-        // arrays, BitSet, strings) up to u32::MAX. A `vec![0u8; n]`
-        // before `read_exact` lets a ~20-byte frame trigger a multi-GB
-        // allocation / OOM-abort. The cursor can only ever yield
-        // `remaining` bytes, so any larger `n` is unsatisfiable —
-        // reject it before allocating.
-        let remaining = self.remaining();
-        if n > remaining {
-            return Err(decode_err!("short read {n} bytes ({remaining} remaining)"));
-        }
-        let mut buf = vec![0u8; n];
-        self.read_exact(&mut buf)
-            .map_err(|_| decode_err!("short read {n} bytes"))?;
-        Ok(buf)
+        take_slice(self, n).map(<[u8]>::to_vec)
     }
     fn remaining(&self) -> usize {
         let total = self.get_ref().len() as u64;
@@ -265,6 +274,24 @@ mod tests {
             let v = cur.get_f64(order).unwrap();
             assert!((v - std::f64::consts::PI).abs() < 1e-12);
         }
+    }
+
+    /// The bytes come from the frame itself, the cursor moves past them,
+    /// and a length past the end is refused without moving it.
+    #[test]
+    fn take_slice_borrows_the_frame_and_refuses_past_its_end() {
+        let frame = [1u8, 2, 3, 4, 5];
+        let mut cur = Cursor::new(&frame[..]);
+        cur.set_position(1);
+        let got = take_slice(&mut cur, 3).unwrap();
+        assert!(std::ptr::eq(got, &frame[1..4]));
+        assert_eq!(cur.position(), 4);
+        assert!(take_slice(&mut cur, 2).is_err());
+        assert_eq!(cur.position(), 4);
+        assert_eq!(take_slice(&mut cur, 1).unwrap(), [5]);
+        cur.set_position(9);
+        assert!(take_slice(&mut cur, 1).is_err());
+        assert!(take_slice(&mut cur, 0).unwrap().is_empty());
     }
 
     #[test]

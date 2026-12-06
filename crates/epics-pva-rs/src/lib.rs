@@ -85,6 +85,8 @@ pub mod decode;
 pub mod epics_convert;
 pub mod error;
 pub mod format;
+pub(crate) mod frame_rx;
+pub(crate) mod frame_tx;
 pub(crate) mod leaf_convert;
 pub(crate) mod liveness_clock;
 pub mod log;

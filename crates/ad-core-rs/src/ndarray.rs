@@ -987,11 +987,19 @@ impl NDArray {
     ///
     /// For 3D arrays, reads the `ColorMode` attribute to determine which
     /// dimension is X, Y, and color (RGB1, RGB2, or RGB3 layout).
+    ///
+    /// The sizes are the dims' in C's `dataType`, which for a compressed
+    /// frame is the type it was compressed from; the compressed bytes are
+    /// [`compressed_size`](Self::compressed_size).
     pub fn info(&self) -> NDArrayInfo {
         use crate::color::NDColorMode;
 
-        let bytes_per_element = self.data.data_type().element_size();
-        let num_elements = self.data.len();
+        let data_type = self
+            .codec
+            .as_ref()
+            .map_or(self.data.data_type(), |c| c.original_data_type);
+        let bytes_per_element = data_type.element_size();
+        let num_elements: usize = self.dims.iter().map(|d| d.size).product();
         let total_bytes = num_elements * bytes_per_element;
 
         let ndims = self.dims.len();
@@ -1243,6 +1251,30 @@ mod tests {
         assert_eq!(info.num_elements, 640 * 480);
         assert_eq!(info.bytes_per_element, 2);
         assert_eq!(info.total_bytes, 640 * 480 * 2);
+    }
+
+    /// C `getInfo` sizes a compressed frame by its dims and `dataType`, the
+    /// type it was compressed from (NDArray.cpp:131-137), not by its bytes.
+    #[test]
+    fn a_compressed_frame_s_info_is_its_original_type_s() {
+        let mut arr = NDArray::new(
+            vec![NDDimension::new(64), NDDimension::new(48)],
+            NDDataType::UInt8,
+        );
+        arr.data = NDDataBuffer::from_vec::<u8>(vec![0; 100]);
+        arr.codec = Some(Codec {
+            name: crate::codec::CodecName::LZ4,
+            level: Codec::UNSET,
+            shuffle: Codec::UNSET,
+            compressor: Codec::UNSET,
+            original_data_type: NDDataType::UInt32,
+        });
+        let info = arr.info();
+        assert_eq!(
+            (info.num_elements, info.bytes_per_element, info.total_bytes),
+            (64 * 48, 4, 64 * 48 * 4)
+        );
+        assert_eq!(arr.compressed_size(), 100);
     }
 
     #[test]

@@ -16,11 +16,10 @@
 //! Rust reaches the same outcome — the error returns through the connection's
 //! own task or thread, which tears down that connection and nothing else.
 //!
-//! This module is the single owner of that growth. Both the server's
-//! reassembly and receive paths and the client's go through
-//! [`try_extend`]; a bare `extend_from_slice` on such a buffer is the
-//! defect, and source guards in `server_native::tcp` and
-//! `client_native::server_conn` assert it does not come back.
+//! This module is the single owner of that growth. Every circuit's receive
+//! path (`frame_rx`) and segment reassembly go through it; a bare
+//! `extend_from_slice` on such a buffer is the defect, and the source guard
+//! below asserts it does not come back.
 
 use crate::error::{PvaError, PvaResult};
 
@@ -29,12 +28,25 @@ use crate::error::{PvaError, PvaResult};
 /// `what` names the buffer in the error text — it reaches an operator's log,
 /// so it should read as a noun phrase ("the segment-reassembly buffer").
 pub fn try_reserve_or_shed(buf: &mut Vec<u8>, additional: usize, what: &str) -> PvaResult<()> {
-    buf.try_reserve(additional).map_err(|_| {
-        PvaError::ResourceExhausted(format!(
-            "cannot grow {what} by {additional} bytes (currently {}); shedding this connection",
-            buf.len()
-        ))
-    })
+    let res = buf.try_reserve(additional);
+    res.map_err(|_| shed(buf, additional, what))
+}
+
+/// [`try_reserve_or_shed`] without the amortised over-allocation.
+pub(crate) fn try_reserve_exact_or_shed(
+    buf: &mut Vec<u8>,
+    additional: usize,
+    what: &str,
+) -> PvaResult<()> {
+    let res = buf.try_reserve_exact(additional);
+    res.map_err(|_| shed(buf, additional, what))
+}
+
+fn shed(buf: &[u8], additional: usize, what: &str) -> PvaError {
+    PvaError::ResourceExhausted(format!(
+        "cannot grow {what} by {additional} bytes (currently {}); shedding this connection",
+        buf.len()
+    ))
 }
 
 /// Append `data` to `buf` without a path to `handle_alloc_error`.
@@ -45,6 +57,13 @@ pub fn try_extend(buf: &mut Vec<u8>, data: &[u8], what: &str) -> PvaResult<()> {
     try_reserve_or_shed(buf, data.len(), what)?;
     buf.extend_from_slice(data);
     Ok(())
+}
+
+/// `buf` as [`bytes::Bytes`] owning exactly its bytes. `Bytes::from(Vec)`
+/// keeps the Vec's spare capacity, and every slice of the result then pins
+/// it for as long as the slice is held.
+pub(crate) fn into_exact_bytes(buf: Vec<u8>) -> bytes::Bytes {
+    bytes::Bytes::from(buf.into_boxed_slice())
 }
 
 #[cfg(test)]
@@ -112,19 +131,15 @@ mod tests {
     const PEER_SIZED_BUFFERS: &[(&str, &str)] = &[
         // Every circuit's reassembly across SegFirst..SegLast.
         ("src/decode.rs", "self.buf"),
-        // Server: the socket accumulator both drivers share via `read_frame`.
-        ("src/server_native/tcp.rs", "rx_buf"),
-        // Client: the reader task's accumulator.
-        ("src/client_native/server_conn.rs", "rx_buf"),
-        // Client: the name-server circuit's accumulator.
-        ("src/client_native/search_engine.rs", "rx_buf"),
+        // Every TCP circuit's receive side: a frame read into its own buffer.
+        ("src/frame_rx.rs", "payload"),
     ];
 
     /// Production text of `path`, comments stripped so a needle quoted in
     /// prose (this module's own docs do quote them) cannot fail the guard.
     ///
     /// Read from disk rather than through `include_str!` — the census spans
-    /// four files across three modules — so `production_str` rather than the
+    /// several files — so `production_str` rather than the
     /// memoized `production`.
     fn production_source(path: &str) -> String {
         let full = std::fs::read_to_string(format!("{}/{path}", env!("CARGO_MANIFEST_DIR")))

@@ -25,7 +25,7 @@
     <property name="windowTitle">
       <string>NDCodec</string>
     </property>
-    <layout class="QGridLayout" name="gridLayout" columnstretch="5,380,5,6,10,10,30,10,20,30,5,25,40,5,80,5,5,5,79,11,4,5" rowstretch="9,1,25,5,10,1,18,1,5,1,18,1,5,1,18,1,5,1,18,1,5,1,18,1,5,1,18,1,5,1,18,1,5,1,18,1,5,1,18,1,5,3,14,3,5,295,5">
+    <layout class="QGridLayout" name="gridLayout" columnstretch="5,380,5,6,10,10,30,10,20,30,5,25,40,5,80,5,5,5,79,11,4,5" rowstretch="9,1,25,5,10,1,18,1,5,1,18,1,5,1,18,1,5,1,18,1,5,1,18,1,5,1,18,1,5,1,18,1,5,1,18,1,5,1,18,1,5,1,18,1,5,3,14,3,5,270,5">
       <property name="leftMargin">
         <number>0</number>
       </property>
@@ -136,7 +136,7 @@
           </property>
         </widget>
       </item>
-      <item row="4" column="3" rowspan="41" colspan="18">
+      <item row="4" column="3" rowspan="45" colspan="18">
         <widget class="PyDMDrawingRectangle" name="rectangle_1">
           <property name="geometry">
             <rect>
@@ -182,7 +182,7 @@
           </property>
         </widget>
       </item>
-      <item row="4" column="1" rowspan="42">
+      <item row="4" column="1" rowspan="46">
         <widget class="PyDMEmbeddedDisplay" name="composite">
           <property name="geometry">
             <rect>
@@ -1084,6 +1084,132 @@
           </property>
         </widget>
       </item>
+      <item row="37" column="5" rowspan="3" colspan="8">
+        <widget class="QLabel" name="text_11">
+          <property name="geometry">
+            <rect>
+              <x>406</x>
+              <y>175</y>
+              <width>170</width>
+              <height>20</height>
+            </rect>
+          </property>
+          <property name="sizePolicy">
+            <sizepolicy hsizetype="Ignored" vsizetype="Ignored">
+              <horstretch>0</horstretch>
+              <verstretch>0</verstretch>
+            </sizepolicy>
+          </property>
+          <property name="text">
+            <string>Zstd Comp. Level</string>
+          </property>
+          <property name="font">
+            <font>
+              <pointsize>12</pointsize>
+            </font>
+          </property>
+          <property name="brush" stdset="0">
+            <brush brushstyle="SolidPattern">
+              <color alpha="255">
+                <red>0</red>
+                <green>0</green>
+                <blue>0</blue>
+              </color>
+            </brush>
+          </property>
+          <property name="toolTip">
+            <string>text_5</string>
+          </property>
+          <property name="alignment">
+            <set>Qt::AlignRight|Qt::AlignTrailing|Qt::AlignVCenter</set>
+          </property>
+          <property name="styleSheet">
+            <string notr="true">QLabel#text_5 {
+  color: rgb(0, 0, 0);
+  }</string>
+          </property>
+        </widget>
+      </item>
+      <item row="37" column="14" rowspan="3">
+        <widget class="PyDMLineEdit" name="text_entry_3">
+          <property name="geometry">
+            <rect>
+              <x>581</x>
+              <y>175</y>
+              <width>80</width>
+              <height>20</height>
+            </rect>
+          </property>
+          <property name="sizePolicy">
+            <sizepolicy hsizetype="Ignored" vsizetype="Ignored">
+              <horstretch>0</horstretch>
+              <verstretch>0</verstretch>
+            </sizepolicy>
+          </property>
+          <property name="channel" stdset="0">
+            <string>ca://${P}${R}ZstdCLevel</string>
+          </property>
+          <property name="toolTip">
+            <string>${P}${R}ZstdCLevel</string>
+          </property>
+          <property name="font">
+            <font>
+              <pointsize>12</pointsize>
+            </font>
+          </property>
+          <property name="styleSheet">
+            <string notr="true">PyDMLineEdit#text_entry_1 {
+  color: rgb(0, 0, 0);
+  background-color: rgb(115, 223, 255);
+  border: 1px solid black;
+  margin: 0px;
+  padding: 0px;
+  spacing: 0px;
+  }</string>
+          </property>
+        </widget>
+      </item>
+      <item row="38" column="16" colspan="4">
+        <widget class="PyDMLabel" name="text_update_10">
+          <property name="geometry">
+            <rect>
+              <x>666</x>
+              <y>176</y>
+              <width>100</width>
+              <height>18</height>
+            </rect>
+          </property>
+          <property name="sizePolicy">
+            <sizepolicy hsizetype="Ignored" vsizetype="Ignored">
+              <horstretch>0</horstretch>
+              <verstretch>0</verstretch>
+            </sizepolicy>
+          </property>
+          <property name="toolTip">
+            <string>PV: ${P}${R}ZstdCLevel_RBV</string>
+          </property>
+          <property name="channel" stdset="0">
+            <string>ca://${P}${R}ZstdCLevel_RBV</string>
+          </property>
+          <property name="font">
+            <font>
+              <pointsize>10</pointsize>
+            </font>
+          </property>
+          <property name="alignment">
+            <set>Qt::AlignLeading|Qt::AlignLeft|Qt::AlignVCenter</set>
+          </property>
+          <property name="textInteractionFlags">
+            <set>Qt::TextSelectableByKeyboard|Qt::TextSelectableByMouse</set>
+          </property>
+          <property name="styleSheet">
+            <string notr="true">PyDMLabel#text_update_4 {
+  color: rgb(10, 0, 184);
+  background-color: rgb(187, 187, 187);
+  }</string>
+          </property>
+        </widget>
+      </item>
       <item row="13" column="4" rowspan="3" colspan="9">
         <widget class="QLabel" name="text_8">
           <property name="geometry">
@@ -1171,7 +1297,7 @@
           </property>
         </widget>
       </item>
-      <item row="37" column="8" rowspan="3" colspan="5">
+      <item row="41" column="8" rowspan="3" colspan="5">
         <widget class="QLabel" name="text_9">
           <property name="geometry">
             <rect>
@@ -1217,7 +1343,7 @@
           </property>
         </widget>
       </item>
-      <item row="38" column="14">
+      <item row="42" column="14">
         <widget class="PyDMLabel" name="text_update_8">
           <property name="geometry">
             <rect>
@@ -1261,7 +1387,7 @@
           </property>
         </widget>
       </item>
-      <item row="41" column="4" rowspan="3" colspan="6">
+      <item row="45" column="4" rowspan="3" colspan="6">
         <widget class="QLabel" name="text_10">
           <property name="geometry">
             <rect>
@@ -1307,7 +1433,7 @@
           </property>
         </widget>
       </item>
-      <item row="42" column="11" colspan="9">
+      <item row="46" column="11" colspan="9">
         <widget class="PyDMLabel" name="text_update_9">
           <property name="geometry">
             <rect>

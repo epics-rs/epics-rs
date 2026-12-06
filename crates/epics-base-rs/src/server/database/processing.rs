@@ -1418,7 +1418,7 @@ impl AsyncDbHandle {
         let name = name.as_ref();
         let db = self.db()?;
         if let Some(pv) = db.simple_pv_bytes(name) {
-            return Some(pv.snapshot().value.count() as u32);
+            return Some(pv.no_elements());
         }
         let parts = super::DbNameParts::of(name);
         let (rec, field) = (db.get_record(parts.record)?, parts.field_or_val());

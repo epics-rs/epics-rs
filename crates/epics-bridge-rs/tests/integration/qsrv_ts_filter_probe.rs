@@ -86,7 +86,7 @@ async fn a_ts_value_mode_serves_its_probe_type_and_options() {
             .pvget_marked(name)
             .await
             .unwrap_or_else(|e| panic!("get {name}: {e:?}"));
-        let marked = read.marked.unwrap_or_default();
+        let marked = read.marked_paths().unwrap_or_default();
         (read.value, marked)
     };
 

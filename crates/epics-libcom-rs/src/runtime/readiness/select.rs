@@ -1,8 +1,9 @@
 //! `select(2)` backend.
 //!
-//! It is what RTEMS takes until the kqueue backend lands, and what the host
-//! takes in tests — the same code on both, so a host test exercises the bytes
-//! that run on target.
+//! It is what RTEMS takes when its kqueue is not usable. The host compiles it
+//! for its tests only, so a host test still exercises the bytes that run on
+//! target; the host itself waits with `poll`, whose fds are not bit positions
+//! in a set of [`FD_CAPACITY`] bits.
 //!
 //! # `fd_set` is declared here, not imported
 //!
@@ -39,28 +40,13 @@
 //! changelist *is* on this backend; rebuilding them per wait would mean
 //! keeping the whole armed set on the far side of the interface as well, which
 //! is the design the changelist exists to retire.
-//!
-//! # At most one wake byte is ever in flight
-//!
-//! The self-pipe carries no information beyond "look at the armed set again",
-//! so a second byte behind an undelivered first one buys nothing — and a full
-//! pipe would block the arming thread, which is a hang in the path that exists
-//! to prevent one. [`SelectBackend::interrupt`] therefore writes only on the
-//! `false -> true` edge of `wake_pending`, and the poll thread clears that
-//! flag after it drains — after, because a clear that preceded the read would
-//! let an `interrupt` slip a byte in between for the read to swallow, and the
-//! flag would then stay up over an empty pipe with nothing left to lower it.
-//! The ordering that makes the late clear lossless is that
-//! [`super::Inner::arm`] records its change *before* it calls `interrupt`: an
-//! interrupt suppressed by the flag belongs to a change the next drain can
-//! see.
 
 use std::io;
-use std::net::TcpStream;
+use std::os::fd::OwnedFd;
 use std::os::fd::RawFd;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::wake_pipe::WakePipe;
 use super::{Action, Backend, Change, FD_CAPACITY, Interest, check_fd};
 
 const WORD_BITS: usize = usize::BITS as usize;
@@ -131,10 +117,7 @@ unsafe extern "C" {
 }
 
 pub(super) struct SelectBackend {
-    /// Self-pipe: `[read end, write end]`.
-    wake: [RawFd; 2],
-    /// Whether a wake byte may be sitting in the pipe. See the module doc.
-    wake_pending: AtomicBool,
+    wake: WakePipe,
     /// Touched only by the poll thread, which is the only caller of
     /// [`SelectBackend::wait`]; the lock is what lets that be true behind the
     /// `&self` the trait takes, and it is never contended. Boxed: the two
@@ -142,97 +125,29 @@ pub(super) struct SelectBackend {
     sets: Mutex<Box<Sets>>,
 }
 
-/// Close-on-exec, as C `epicsSocketCreate` makes every descriptor it opens,
-/// so a child another thread spawns does not inherit the poller's pipe.
-#[cfg(not(target_os = "rtems"))]
-fn wake_pipe() -> io::Result<[RawFd; 2]> {
-    use std::os::fd::IntoRawFd;
-    let (read, write) = io::pipe()?;
-    Ok([read.into_raw_fd(), write.into_raw_fd()])
-}
-
-/// RTEMS has no `exec`, so there is no close-on-exec to ask for.
-#[cfg(target_os = "rtems")]
-fn wake_pipe() -> io::Result<[RawFd; 2]> {
-    let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: `pipe` writes exactly two `int`s through the pointer, which
-    // `fds` provides for the duration of the call.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(fds)
-}
-
 impl SelectBackend {
     pub(super) fn new() -> io::Result<Self> {
-        let fds = wake_pipe()?;
-        for fd in fds {
-            if (fd as usize) >= FD_CAPACITY {
-                // SAFETY: both fds are ours and open.
-                unsafe {
-                    libc::close(fds[0]);
-                    libc::close(fds[1]);
-                }
-                return Err(io::Error::other(format!(
-                    "self-pipe fd {fd} is beyond the readiness poller's {FD_CAPACITY}-fd capacity"
-                )));
-            }
+        let wake = WakePipe::new()?;
+        let fd = wake.read_fd();
+        if (fd as usize) >= FD_CAPACITY {
+            return Err(io::Error::other(format!(
+                "self-pipe fd {fd} is beyond the readiness poller's {FD_CAPACITY}-fd capacity"
+            )));
         }
         // The wake pipe is a registration like any other, so it lives in the
         // persistent set rather than being added on each wait. The result walk
         // skips it by number, because it is the one fd here with no task
         // behind it.
         let mut read = FdSet::zeroed();
-        read.set(fds[0]);
+        read.set(fd);
         Ok(Self {
-            wake: fds,
-            wake_pending: AtomicBool::new(false),
+            wake,
             sets: Mutex::new(Box::new(Sets {
                 read,
                 write: FdSet::zeroed(),
-                nfds: fds[0] + 1,
+                nfds: fd + 1,
             })),
         })
-    }
-
-    fn drain_wake(&self) {
-        let mut sink = [0u8; 64];
-        loop {
-            // SAFETY: `self.wake[0]` is our open pipe read end; `sink` backs
-            // the pointer for the whole call.
-            let n = unsafe {
-                libc::read(
-                    self.wake[0],
-                    sink.as_mut_ptr() as *mut libc::c_void,
-                    sink.len(),
-                )
-            };
-            // A short read means the pipe is empty; anything else (including
-            // EAGAIN on a platform that made the pipe non-blocking for us)
-            // ends the drain too.
-            if n < sink.len() as isize {
-                break;
-            }
-        }
-        // Cleared after the read, never before it. An `interrupt` that lands
-        // between a clear and the read would raise the flag and write a byte
-        // the read then swallows — the flag left up over an empty pipe, and
-        // since this runs only when the pipe is readable, nothing lowers it
-        // again. One that lands between the read and this clear is suppressed
-        // instead, and that loses nothing: its change was recorded before it
-        // was called, and the poll thread drains changes before it next
-        // blocks.
-        self.wake_pending.store(false, Ordering::Release);
-    }
-}
-
-impl Drop for SelectBackend {
-    fn drop(&mut self) {
-        // SAFETY: both fds are ours, open, and unreachable after this.
-        unsafe {
-            libc::close(self.wake[0]);
-            libc::close(self.wake[1]);
-        }
     }
 }
 
@@ -265,7 +180,7 @@ impl Backend for SelectBackend {
     fn wait(
         &self,
         changes: &[Change],
-        closing: &mut Vec<TcpStream>,
+        closing: &mut Vec<OwnedFd>,
         ready: &mut Vec<(RawFd, Interest)>,
     ) -> io::Result<()> {
         // Checked before anything is applied: a half-applied changelist would
@@ -319,35 +234,18 @@ impl Backend for SelectBackend {
             return Err(io::Error::last_os_error());
         }
 
-        if read_set.is_set(self.wake[0]) {
-            self.drain_wake();
+        let wake = self.wake.read_fd();
+        if read_set.is_set(wake) {
+            self.wake.drain();
         }
         let words = (nfds as usize).div_ceil(WORD_BITS);
-        collect(&read_set, words, Interest::Read, self.wake[0], ready);
-        collect(&write_set, words, Interest::Write, self.wake[0], ready);
+        collect(&read_set, words, Interest::Read, wake, ready);
+        collect(&write_set, words, Interest::Write, wake, ready);
         Ok(())
     }
 
     fn interrupt(&self) -> io::Result<()> {
-        if self.wake_pending.swap(true, Ordering::AcqRel) {
-            // A byte is already on its way; a second one would say the same
-            // thing and could fill the pipe.
-            return Ok(());
-        }
-        let byte = 1u8;
-        // SAFETY: `self.wake[1]` is our open pipe write end; `byte` backs the
-        // pointer for the whole call.
-        let n = unsafe {
-            libc::write(
-                self.wake[1],
-                std::ptr::from_ref(&byte) as *const libc::c_void,
-                1,
-            )
-        };
-        if n != 1 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        self.wake.interrupt()
     }
 }
 
@@ -375,72 +273,20 @@ mod tests {
         const { assert!(WORDS * WORD_BITS == FD_CAPACITY) };
     }
 
-    /// The clear must come after the read, not before it. An `interrupt`
-    /// landing between a clear-first and its read raises the flag and writes
-    /// a byte the read then swallows, leaving the flag up over an empty pipe;
-    /// nothing ever lowers it again, and every later `interrupt` is
-    /// suppressed. The observable invariant, once no drain is in progress:
-    /// `wake_pending` up means a byte is in the pipe.
-    ///
-    /// A stress test, since the window is between two instructions on one
-    /// thread: 20k interrupts against a drain loop, then the invariant is
-    /// checked with the pipe polled at zero timeout.
+    /// A change naming an fd past the set's width is refused before
+    /// anything is applied, rather than dropped: a dropped interest is a
+    /// connection that hangs forever.
     #[test]
-    fn an_interrupt_that_races_the_drain_is_never_lost() {
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-
-        let backend = Arc::new(SelectBackend::new().expect("backend"));
-        let done = Arc::new(AtomicBool::new(false));
-        let hammer = {
-            let backend = Arc::clone(&backend);
-            let done = Arc::clone(&done);
-            std::thread::spawn(move || {
-                for _ in 0..20_000 {
-                    backend.interrupt().expect("interrupt");
-                }
-                done.store(true, Ordering::Release);
-            })
-        };
-        let readable = |timeout_ms: libc::c_int| {
-            let mut pfd = libc::pollfd {
-                fd: backend.wake[0],
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: `pfd` backs the pointer for the whole call.
-            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-            rc > 0 && pfd.revents & libc::POLLIN != 0
-        };
-        while !done.load(Ordering::Acquire) {
-            if readable(1) {
-                backend.drain_wake();
-            }
-        }
-        hammer.join().expect("join");
-        if readable(0) {
-            backend.drain_wake();
-        }
-        assert!(
-            !backend.wake_pending.load(Ordering::Acquire),
-            "wake_pending is up over an empty pipe: every later interrupt is lost"
-        );
-    }
-
-    #[test]
-    fn interrupt_writes_once_until_the_drain_clears_it() {
+    fn an_fd_past_capacity_is_refused_rather_than_dropped() {
         let backend = SelectBackend::new().expect("backend");
-        backend.interrupt().expect("first interrupt writes");
-        assert!(backend.wake_pending.load(Ordering::Acquire));
-        // Second and third are suppressed: one byte is the whole message.
-        backend.interrupt().expect("second interrupt is a no-op");
-        backend.interrupt().expect("third interrupt is a no-op");
-        backend.drain_wake();
-        assert!(!backend.wake_pending.load(Ordering::Acquire));
-        backend
-            .interrupt()
-            .expect("interrupt writes again after a drain");
-        assert!(backend.wake_pending.load(Ordering::Acquire));
+        let err = backend
+            .wait(
+                &[arm(FD_CAPACITY as RawFd + 1, Interest::Read)],
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
+            .expect_err("a fd past capacity must be an error, not a silent skip");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     fn arm(fd: RawFd, interest: Interest) -> Change {
@@ -587,7 +433,7 @@ mod tests {
             interest: Interest::Read,
             action: Action::Disarm,
         };
-        let mut closing = vec![server];
+        let mut closing = vec![std::os::fd::OwnedFd::from(server)];
         ready.clear();
         backend.interrupt().expect("interrupt");
         backend

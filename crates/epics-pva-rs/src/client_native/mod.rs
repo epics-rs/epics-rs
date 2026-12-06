@@ -94,6 +94,7 @@ mod seam_guard {
         ("ops_v2.rs", "impl SubscriptionHandle"),
         ("search.rs", "pub async fn search"),
         ("search_engine.rs", "async fn run_engine"),
+        ("search_engine/shared_beacons.rs", "async fn receive"),
         ("server_conn.rs", "impl ServerConn"),
         ("udp.rs", "async fn recv_loop"),
     ];

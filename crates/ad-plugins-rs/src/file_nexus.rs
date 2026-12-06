@@ -689,7 +689,7 @@ impl NDFileWriter for NexusWriter {
             .as_ref()
             .ok_or_else(|| ADError::UnsupportedConversion("no NeXus file open".into()))?;
 
-        let frame_shape = array.dims.iter().rev().map(|d| d.size).collect::<Vec<_>>();
+        let frame_shape: Vec<u64> = array.dims.iter().rev().map(|d| d.size as u64).collect();
         let data_node_name = self.data_node_name.clone();
         let nxdata_group_path = self.nxdata_group_path.clone();
 
@@ -715,7 +715,7 @@ impl NDFileWriter for NexusWriter {
         if self.frame_count == 0 {
             // First frame: create a chunked dataset with leading frame dim.
             // Shape: [1, dim0, dim1, ...], chunk: [1, dim0, dim1, ...]
-            let mut ds_shape = vec![1usize];
+            let mut ds_shape = vec![1];
             ds_shape.extend_from_slice(&frame_shape);
             let chunk_dims = ds_shape.clone();
             // Only the leading frame axis is unlimited. rust-hdf5 0.2.15 picks
@@ -723,7 +723,7 @@ impl NDFileWriter for NexusWriter {
             // dim → extensible array (linear `write_chunk`); two or more →
             // v2 B-tree (which requires `write_chunk_at`). `.resizable()` would
             // make every axis unlimited and force the v2 B-tree path.
-            let mut image_max_shape: Vec<Option<usize>> = vec![None];
+            let mut image_max_shape: Vec<Option<u64>> = vec![None];
             image_max_shape.extend(frame_shape.iter().map(|&d| Some(d)));
 
             // Create the image dataset typed per the NDArray data type; all
@@ -783,8 +783,8 @@ impl NDFileWriter for NexusWriter {
             // attributes). Created here on the first frame.
             let uid = data_group
                 .new_dataset::<i32>()
-                .shape([1usize])
-                .chunk(&[1usize])
+                .shape([1])
+                .chunk(&[1])
                 .resizable()
                 .create("uniqueId")
                 .map_err(|e| {
@@ -798,8 +798,8 @@ impl NDFileWriter for NexusWriter {
 
             let ts = data_group
                 .new_dataset::<f64>()
-                .shape([1usize])
-                .chunk(&[1usize])
+                .shape([1])
+                .chunk(&[1])
                 .resizable()
                 .create("timeStamp")
                 .map_err(|e| {
@@ -816,13 +816,25 @@ impl NDFileWriter for NexusWriter {
                 ADError::UnsupportedConversion("no dataset for multi-frame write".into())
             })?;
 
-            let new_frame_count = self.frame_count + 1;
+            // `extend` keeps an axis a smaller frame would shrink, so a frame
+            // of another shape is refused before the dataset grows.
+            let shape = ds.shape().map_err(|e| {
+                ADError::UnsupportedConversion(format!("NeXus dataset shape: {}", e))
+            })?;
+            if shape[1..] != frame_shape[..] {
+                return Err(ADError::UnsupportedConversion(format!(
+                    "NeXus frame of shape {frame_shape:?} into a dataset of frames {:?}",
+                    &shape[1..]
+                )));
+            }
+            let frame = self.frame_count as u64;
+            let new_frame_count = frame + 1;
             let mut new_shape = vec![new_frame_count];
             new_shape.extend_from_slice(&frame_shape);
             ds.extend(&new_shape).map_err(|e| {
                 ADError::UnsupportedConversion(format!("NeXus extend error: {}", e))
             })?;
-            ds.write_chunk(self.frame_count, &frame_bytes)
+            ds.write_chunk(frame, &frame_bytes)
                 .map_err(|e| ADError::UnsupportedConversion(format!("NeXus write error: {}", e)))?;
 
             // The NXdata-group `data` is a hard link to this same dataset, so
@@ -833,7 +845,7 @@ impl NDFileWriter for NexusWriter {
                 uid.extend(&[new_frame_count]).map_err(|e| {
                     ADError::UnsupportedConversion(format!("NeXus uniqueId extend: {}", e))
                 })?;
-                uid.write_chunk(self.frame_count, &array.unique_id.to_le_bytes())
+                uid.write_chunk(frame, &array.unique_id.to_le_bytes())
                     .map_err(|e| {
                         ADError::UnsupportedConversion(format!("NeXus uniqueId write: {}", e))
                     })?;
@@ -842,7 +854,7 @@ impl NDFileWriter for NexusWriter {
                 ts.extend(&[new_frame_count]).map_err(|e| {
                     ADError::UnsupportedConversion(format!("NeXus timeStamp extend: {}", e))
                 })?;
-                ts.write_chunk(self.frame_count, &array.time_stamp.to_le_bytes())
+                ts.write_chunk(frame, &array.time_stamp.to_le_bytes())
                     .map_err(|e| {
                         ADError::UnsupportedConversion(format!("NeXus timeStamp write: {}", e))
                     })?;
@@ -1190,7 +1202,7 @@ mod tests {
         // Verify single dataset with leading frame dimension [2, 4, 4]
         let h5file = H5File::open(&path).unwrap();
         let ds = h5file.dataset("entry/instrument/detector/data").unwrap();
-        let shape = ds.shape();
+        let shape = ds.shape().unwrap();
         assert_eq!(shape, vec![2, 4, 4]);
 
         let data: Vec<u8> = ds.read_raw().unwrap();
@@ -1202,6 +1214,35 @@ mod tests {
         assert_eq!(data[16], 100);
         assert_eq!(data[31], 115);
 
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// `extend` keeps an axis a frame of another shape would shrink, so that
+    /// frame is refused before the frame axis grows.
+    #[test]
+    fn a_frame_of_another_shape_leaves_the_dataset_alone() {
+        let path = temp_path("nexus_shape_change");
+        let mut writer = NexusWriter::new();
+        let frame = |n| {
+            NDArray::new(
+                vec![NDDimension::new(n), NDDimension::new(n)],
+                NDDataType::UInt8,
+            )
+        };
+        writer
+            .open_file(
+                &path,
+                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+                &frame(4),
+            )
+            .unwrap();
+        writer.write_file(&Arc::new(frame(4))).unwrap();
+        assert!(writer.write_file(&Arc::new(frame(2))).is_err());
+        writer.close_file().unwrap();
+        assert_eq!(writer.frame_count(), 1);
+        let h5file = H5File::open(&path).unwrap();
+        let ds = h5file.dataset("entry/instrument/detector/data").unwrap();
+        assert_eq!(ds.shape().unwrap(), vec![1, 4, 4]);
         std::fs::remove_file(&path).ok();
     }
 
@@ -1236,14 +1277,14 @@ mod tests {
         let uid = h5file
             .dataset("entry/instrument/detector/uniqueId")
             .unwrap();
-        assert_eq!(uid.shape(), vec![2]);
+        assert_eq!(uid.shape().unwrap(), vec![2]);
         let uid_data: Vec<i32> = uid.read_raw().unwrap();
         assert_eq!(uid_data, vec![10, 11]);
 
         let ts = h5file
             .dataset("entry/instrument/detector/timeStamp")
             .unwrap();
-        assert_eq!(ts.shape(), vec![2]);
+        assert_eq!(ts.shape().unwrap(), vec![2]);
         let ts_data: Vec<f64> = ts.read_raw().unwrap();
         assert_eq!(ts_data, vec![1.5, 2.5]);
 
@@ -1319,7 +1360,7 @@ mod tests {
         let h5file = H5File::open(&path).unwrap();
         // Array dataset lives at the template-specified path.
         let ds = h5file.dataset("scan/measurement/frames").unwrap();
-        assert_eq!(ds.shape(), vec![1, 2, 3]);
+        assert_eq!(ds.shape().unwrap(), vec![1, 2, 3]);
         // Constant title dataset created from the template node text.
         let title = h5file.dataset("scan/measurement/title").unwrap();
         assert_eq!(title.read_strings().unwrap(), ["const-title"]);
@@ -1546,7 +1587,7 @@ mod tests {
         );
         let one = |name: &str| {
             let ds = h5.dataset(&format!("entry/data/{name}")).unwrap();
-            assert_eq!(ds.shape(), [1]);
+            assert_eq!(ds.shape().unwrap(), [1]);
             ds
         };
         assert_eq!(one("count").read_raw::<i32>().unwrap(), [12]);
@@ -1586,7 +1627,7 @@ mod tests {
             ("make", 10, "FrameMake"),
         ] {
             let ds = h5.dataset(&format!("entry/data/{name}")).unwrap();
-            assert_eq!(ds.shape(), [1], "{name}");
+            assert_eq!(ds.shape().unwrap(), [1], "{name}");
             match ds.datatype().unwrap() {
                 DatatypeMessage::FixedString { size: s, .. } => assert_eq!(s, size, "{name}"),
                 other => panic!("{name} is {other:?}"),
@@ -1792,7 +1833,7 @@ mod tests {
         );
         wait_saved(&handle, 1);
         let h5 = H5File::open(&path).unwrap();
-        assert_eq!(h5.dataset("e/d/x").unwrap().shape(), vec![1, 4]);
+        assert_eq!(h5.dataset("e/d/x").unwrap().shape().unwrap(), vec![1, 4]);
         assert!(h5.dataset("entry/instrument/detector/data").is_err());
         for f in [&path, &good, &bad] {
             std::fs::remove_file(f).ok();
@@ -1832,7 +1873,7 @@ mod tests {
         let nx = h5
             .dataset("entry/data/data")
             .expect("NXdata group must contain the `data` dataset");
-        assert_eq!(nx.shape(), vec![2, 2, 3]);
+        assert_eq!(nx.shape().unwrap(), vec![2, 2, 3]);
         let nx_vals: Vec<u8> = nx.read_raw().unwrap();
         assert_eq!(nx_vals.len(), 2 * 6);
         assert_eq!(nx_vals[0], 0);

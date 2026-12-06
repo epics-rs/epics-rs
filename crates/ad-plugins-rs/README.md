@@ -89,7 +89,7 @@ default   = ["parallel", "simd"]
 parallel  = ["rayon"]       # rayon data-parallelism for CPU-heavy plugins
 simd      = ["dep:fearless_simd", "dep:fearless_simd_macros", "ad-core-rs/simd"]  # the SIMD kernels
 ioc       = ["dep:epics-ca-rs", "ad-core-rs/ioc"]  # IOC startup commands (NDStatsConfigure, etc.)
-pva       = ["dep:epics-pva-rs", "dep:epics-bridge-rs"]   # NDPluginPva
+pva       = ["ioc", "dep:epics-pva-rs", "dep:epics-bridge-rs"]   # NDPluginPva, AdIoc::run_with_pva
 ```
 
 HDF5 is not feature-gated: `rust-hdf5` is an unconditional dependency, built

@@ -18,6 +18,7 @@ $(P)$(R)NumDataBits
 $(P)$(R)DataBitsOffset
 $(P)$(R)SZipNumPixels
 $(P)$(R)ZLevel
+$(P)$(R)ZstdLevel
 $(P)$(R)BloscShuffle
 $(P)$(R)BloscCompressor
 $(P)$(R)BloscLevel

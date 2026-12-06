@@ -119,7 +119,7 @@ pub async fn run_tcp_server_on_listener(
     // aborted as a unit when this accept-loop future is dropped (e.g.
     // PvaServer::stop() → tcp_handle.abort()). Without this, every
     // per-conn task ran detached and lingered until its internal
-    // idle_timeout (~45s). The select! arm on `conn_tasks.join_next()`
+    // idle_timeout (~40 s). The select! arm on `conn_tasks.join_next()`
     // also reaps completed tasks so the set doesn't accumulate
     // finished JoinHandles.
     let mut conn_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();

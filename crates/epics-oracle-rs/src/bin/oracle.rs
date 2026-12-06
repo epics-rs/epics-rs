@@ -48,6 +48,7 @@ enum Phase {
     /// are about C's CA behaviour and justify nothing about QSRV2. Folding it
     /// into `All` would merge two populations of cases whose verdicts are not
     /// comparable, into one set of counts.
+    #[value(name = epics_oracle_rs::report::PHASE_PVA_READ)]
     PvaRead,
     /// **PVA** monitor: subscribe on both sides, drive one value sequence, and
     /// diff the events each server posted — seed text, update text, event count.
@@ -57,7 +58,9 @@ enum Phase {
     /// two reproducers (passive and scanned). A monitor case needs a *drive*,
     /// and a put processes the record — so sibling channels cannot be driven
     /// concurrently and attributed. See [`epics_oracle_rs::pvamonitor`].
+    #[value(name = epics_oracle_rs::report::PHASE_PVA_MONITOR)]
     PvaMonitor,
+    #[value(name = epics_oracle_rs::report::PHASE_ALL)]
     All,
 }
 

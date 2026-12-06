@@ -8,10 +8,10 @@
 //! through a per-entry tokio broadcast channel so multiple downstream
 //! clients share one upstream subscription.
 
-// RTEMS-EXEC-MODEL-ALLOW(22): checked to pass on the exec backend under
+// RTEMS-EXEC-MODEL-ALLOW(25): checked to pass on the exec backend under
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
 // --features pva-gateway` (the gateway's spawns/timers ride the runtime::task
-// seam; 739 run, 739 passed on this tree). The default exec-backend gate omits
+// seam; 678 run, 678 passed on this tree). The default exec-backend gate omits
 // `pva-gateway`, so re-run that combo when touching this module.
 
 use std::borrow::Cow;
@@ -19,34 +19,33 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
 
-use epics_base_rs::runtime::task::{Period, Reactor};
+use epics_base_rs::runtime::task::Reactor;
 use epics_base_rs::server::access_security::AccessSecurityConfig;
 // `AccessLevel` is referenced only by the `#[cfg(test)]` `acl_level`
 // introspection helper, so the import is gated to match.
 #[cfg(test)]
 use epics_base_rs::server::access_security::AccessLevel;
 use epics_pva_rs::client::{AssertedIdentity, MarkedRead, PvaClient};
+use epics_pva_rs::client_native::ops_v2::PutError;
+use epics_pva_rs::error::PvaError;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, RpcReply};
 use epics_pva_rs::server::native_source::AcfCell;
 use epics_pva_rs::server_native::source::{
-    AccessChecked, ChannelContext, ChannelInvalidator, ChannelSource, MonitorStream, OpError,
+    AccessChecked, ChannelContext, ChannelControl, ChannelSource, MonitorStream, OpError, PutSink,
     SourceRead,
 };
 
-use super::channel_cache::{
-    CacheStatus, ChannelCache, DEFAULT_CLEANUP_INTERVAL, DEFAULT_MAX_ENTRIES,
-};
+use super::channel_cache::{AbortOnDrop, ChannelCache, Delivery};
 use crate::acf_inp::{InpClient, PolicyPublisher};
 use crate::putlog::PutLog;
 use crate::pvlist::{PolicyHost, PvList, PvListMatch};
+use epics_pva_rs::server_native::{MonitorRing, SquashTail};
 
 /// An upstream GET as the downstream framing
 /// contract sees it: the value plus the leaves the UPSTREAM marked.
@@ -59,7 +58,7 @@ use crate::pvlist::{PolicyHost, PvList, PvListMatch};
 /// ship values the upstream never sent.
 fn upstream_read(read: MarkedRead) -> SourceRead {
     match read.marked {
-        Some(marked) => SourceRead::marked(read.value, marked),
+        Some(marked) => SourceRead::marked_bits(read.value, read.desc, marked),
         None => SourceRead::from(read.value),
     }
 }
@@ -78,6 +77,8 @@ pub struct RawEvent {
     /// because they were encoded for the new (incompatible)
     /// upstream descriptor.
     pub type_changed: bool,
+    /// The introspection `body` is encoded against; `None` on a boundary.
+    pub intro: Option<Arc<FieldDesc>>,
 }
 
 /// The frame a subscriber gets after the gateway fanout dropped events under
@@ -184,18 +185,16 @@ fn asg_asl(pvlist: Option<&PvList>, name: &[u8]) -> (String, u8) {
     (m.asg.unwrap_or_else(|| "DEFAULT".to_string()), asl)
 }
 
-/// identity key for the per-credential upstream `PvaClient`
-/// and `ChannelCache` pools.
+/// identity key for the per-credential upstream `PvaClient` pool.
 ///
 /// Every field that the gateway forwards into the asserted upstream
-/// identity must be part of this key. `upstream_client_for` builds the
+/// identity must be part of this key. `UpstreamIdentities::client_for` builds the
 /// upstream client from `account` + `host` and records `method` +
 /// `authority` in the `AssertedIdentity`. Keying only on
 /// `(account, method)` let two downstream peers with the same account
 /// and method but different `host` / `authority` share the first
-/// peer's upstream client and cache — the upstream IOC would then see
-/// stale host / certificate-authority data for audit and ACF, and
-/// cached GET/MONITOR state could be reused under the wrong identity.
+/// peer's upstream client — the upstream IOC would then see stale host /
+/// certificate-authority data for audit and ACF.
 ///
 /// Invariant: a pool entry is reused for a `ChannelContext` only when
 /// every upstream-identity field matches. Adding a new identity field
@@ -219,68 +218,228 @@ impl UpstreamIdentityKey {
     }
 }
 
-/// Capacity-bounded map with LRU eviction.
+/// One identity's upstream client, and the token each lease of it holds.
+struct IdentitySlot {
+    client: Arc<PvaClient>,
+    in_flight: Arc<()>,
+    used: Instant,
+}
+
+impl IdentitySlot {
+    fn idle(&self) -> bool {
+        Arc::strong_count(&self.in_flight) == 1
+    }
+}
+
+/// At most `max` identity clients. A new identity takes the slot of the
+/// least recently used idle one; a slot with a lease alive is never
+/// evicted, so a pool whose every slot is leased admits no new identity.
 ///
 /// Bounds remote-controllable resource growth: a downstream client that
-/// presents distinct identity keys on every connection can force at
-/// most `max` upstream connections rather than an unlimited number.
-/// When a new key would exceed the cap, the least-recently-used entry is
-/// evicted first.
-struct BoundedPool<K, V> {
-    map: HashMap<K, (V, Instant)>,
+/// presents distinct identity keys on every connection can force at most
+/// `max` upstream connections rather than an unlimited number.
+struct IdentityPool {
+    slots: HashMap<UpstreamIdentityKey, IdentitySlot>,
     max: usize,
 }
 
-impl<K: Eq + Hash + Clone, V> BoundedPool<K, V> {
+impl IdentityPool {
     fn new(max: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            slots: HashMap::new(),
             max: max.max(1),
         }
     }
 
-    /// Current cap. Authoritative — there is no separate copy of this
-    /// value elsewhere, so a diagnostic accessor that reads this can
-    /// never desync from the pool's actual eviction bound.
-    fn capacity(&self) -> usize {
-        self.max
-    }
-
-    /// Snapshot every live value (cloned). Used by the gateway's
-    /// all-layers cache administration so a control
-    /// flush/drop/diagnostic can reach the per-credential caches
-    /// without holding the pool lock across the async cache calls.
-    fn values(&self) -> Vec<V>
-    where
-        V: Clone,
-    {
-        self.map.values().map(|(v, _)| v.clone()).collect()
-    }
-
-    /// Look up `key` and refresh its LRU timestamp on hit.
-    fn get(&mut self, key: &K) -> Option<&V> {
-        if let Some((v, t)) = self.map.get_mut(key) {
-            *t = Instant::now();
-            Some(v)
-        } else {
-            None
-        }
-    }
-
-    /// Insert `key → value`. If the pool is at capacity and `key` is new,
-    /// evict the least-recently-used entry first.
-    fn insert(&mut self, key: K, value: V) {
-        if !self.map.contains_key(&key) && self.map.len() >= self.max {
-            if let Some(lru) = self
-                .map
+    /// Evict idle slots, least recently used first, until fewer than
+    /// `below` remain, moving their clients to `evicted`. False when the
+    /// leased slots alone are that many.
+    fn evict_idle(&mut self, below: usize, evicted: &mut Vec<Arc<PvaClient>>) -> bool {
+        while self.slots.len() >= below {
+            let Some(lru) = self
+                .slots
                 .iter()
-                .min_by_key(|(_, (_, t))| *t)
-                .map(|(k, _)| k.clone())
-            {
-                self.map.remove(&lru);
-            }
+                .filter(|(_, slot)| slot.idle())
+                .min_by_key(|(_, slot)| slot.used)
+                .map(|(key, _)| key.clone())
+            else {
+                return false;
+            };
+            evicted.extend(self.slots.remove(&lru).map(|slot| slot.client));
         }
-        self.map.insert(key, (value, Instant::now()));
+        true
+    }
+
+    /// The idle slots over `max`.
+    fn trim(&mut self) -> Vec<Arc<PvaClient>> {
+        let mut evicted = Vec::new();
+        self.evict_idle(self.max + 1, &mut evicted);
+        evicted
+    }
+}
+
+fn close_evicted(evicted: Vec<Arc<PvaClient>>) {
+    for client in evicted {
+        client.close();
+    }
+}
+
+/// One request's use of an upstream client, held while the request is in
+/// flight. A lease of a pooled identity keeps that identity's slot from
+/// eviction, so no request is ended by another identity's arrival.
+struct UpstreamLease {
+    client: Arc<PvaClient>,
+    /// The slot's token and its pool; `None` for the gateway's own client.
+    slot: Option<(Arc<()>, Arc<Mutex<IdentityPool>>)>,
+}
+
+impl std::ops::Deref for UpstreamLease {
+    type Target = PvaClient;
+
+    fn deref(&self) -> &PvaClient {
+        &self.client
+    }
+}
+
+impl Drop for UpstreamLease {
+    /// A slot left over `max` by a shrink goes when its last lease ends.
+    fn drop(&mut self) {
+        if let Some((in_flight, pool)) = self.slot.take() {
+            drop(in_flight);
+            let evicted = pool.lock().trim();
+            close_evicted(evicted);
+        }
+    }
+}
+
+/// The per-identity upstream clients PUTs and RPCs go through, at most the
+/// pool's capacity of them. The pool is their only owner and closes a
+/// client only once it evicts it, which it does only to an idle one: a
+/// PUT op whose session that ends reopens through the pool.
+#[derive(Clone)]
+struct UpstreamIdentities {
+    /// The gateway's own client, which every identity client derives from
+    /// and which anonymous peers use.
+    base: Arc<PvaClient>,
+    pool: Arc<Mutex<IdentityPool>>,
+}
+
+impl UpstreamIdentities {
+    fn new(base: Arc<PvaClient>) -> Self {
+        Self {
+            base,
+            pool: Arc::new(Mutex::new(IdentityPool::new(256))),
+        }
+    }
+
+    /// Set the cap to `n`: identities over it are evicted, idle ones at
+    /// once and a leased one when its last lease ends.
+    fn set_capacity(&self, n: usize) {
+        let evicted = {
+            let mut pool = self.pool.lock();
+            pool.max = n.max(1);
+            pool.trim()
+        };
+        close_evicted(evicted);
+    }
+
+    fn capacity(&self) -> usize {
+        self.pool.lock().max
+    }
+
+    /// Look up (or lazily build) the upstream client a PUT or RPC from
+    /// these downstream credentials goes through. Each identity gets its
+    /// own connection so the upstream ACF checks writes against the real
+    /// user; reads, GETs and monitors use the shared cache under the
+    /// gateway's own identity instead. Empty/anonymous credentials fall
+    /// through to the cache's shared client (no new connection allocated).
+    ///
+    /// the pvAccess CONNECTION_VALIDATION handshake carries
+    /// only the `ca` / `anonymous` auth methods, and the `ca`
+    /// credential carries solely `user` + `host` (pvxs
+    /// `clientconn.cpp:217-305` — `handle_CONNECTION_VALIDATION`
+    /// selects only `"ca"` / `"anonymous"`; the `ca` cred sets only
+    /// `cred["user"]` and `cred["host"]`). There is no wire method
+    /// that forwards an `x509` downstream method or its certificate
+    /// `AUTHORITY` upstream, so a PVA-to-PVA gateway *cannot* be
+    /// transparent for non-`ca` methods — it converts the downstream
+    /// identity into a CA-style assertion.
+    ///
+    /// To make that conversion explicit rather than silently
+    /// indistinguishable from a first-party `ca` login, the upstream
+    /// client is built with [`AssertedIdentity`] recording the real
+    /// downstream `method` + certificate `authority`, and a non-`ca`
+    /// downstream method is logged at `info` so the gateway's
+    /// identity-assertion trust boundary is visible in audit output.
+    ///
+    /// A new identity at a full pool whose every identity has a request in
+    /// flight is refused at once.
+    fn client_for(&self, ctx: &ChannelContext) -> Result<UpstreamLease, OpError> {
+        if ctx.creds.account.is_empty() || ctx.creds.method == "anonymous" {
+            return Ok(UpstreamLease {
+                client: self.base.clone(),
+                slot: None,
+            });
+        }
+        let key = UpstreamIdentityKey::from_ctx(ctx);
+        let mut evicted = Vec::new();
+        let leased = {
+            let mut pool = self.pool.lock();
+            let max = pool.max;
+            if let Some(slot) = pool.slots.get_mut(&key) {
+                slot.used = Instant::now();
+                Ok((slot.client.clone(), slot.in_flight.clone()))
+            } else if !pool.evict_idle(max, &mut evicted) {
+                Err(OpError::failed(format!(
+                    "upstream identity pool full: each of its {max} identities has a \
+                     request in flight"
+                )))
+            } else {
+                // a downstream method other than `ca` cannot be
+                // forwarded verbatim — the upstream `ca` credential is a
+                // gateway assertion. Make that explicit in audit output.
+                if ctx.creds.method != "ca" {
+                    tracing::info!(
+                        downstream_account = %ctx.creds.account,
+                        downstream_method = %ctx.creds.method,
+                        downstream_authority = %ctx.creds.authority,
+                        downstream_host = %ctx.creds.host,
+                        "PVA gateway asserting downstream identity upstream as CA-style \
+                         credentials: the pvAccess wire cannot forward this auth method/authority",
+                    );
+                }
+                // Derive the per-credential client from the gateway's base
+                // upstream client so it reaches the SAME upstream server /
+                // transport — only the asserted identity differs. Building a
+                // bare `PvaClient::builder()` here would drop the gateway's
+                // `server_addr` and the client would fall back to UDP search,
+                // never reaching a pinned or discovery-isolated upstream.
+                let client = Arc::new(self.base.with_asserted_identity(
+                    ctx.creds.account.clone(),
+                    ctx.creds.host.clone(),
+                    AssertedIdentity {
+                        downstream_method: ctx.creds.method.clone(),
+                        downstream_authority: ctx.creds.authority.clone(),
+                    },
+                ));
+                let in_flight = Arc::new(());
+                pool.slots.insert(
+                    key,
+                    IdentitySlot {
+                        client: client.clone(),
+                        in_flight: in_flight.clone(),
+                        used: Instant::now(),
+                    },
+                );
+                Ok((client, in_flight))
+            }
+        };
+        close_evicted(evicted);
+        let (client, in_flight) = leased?;
+        Ok(UpstreamLease {
+            client,
+            slot: Some((in_flight, self.pool.clone())),
+        })
     }
 }
 
@@ -289,30 +448,10 @@ impl<K: Eq + Hash + Clone, V> BoundedPool<K, V> {
 #[derive(Clone)]
 pub struct GatewayChannelSource {
     cache: Arc<ChannelCache>,
-    /// How long to wait for the upstream to deliver a first monitor
-    /// event when a downstream client searches for a previously
-    /// unseen PV. Pass through to `ChannelCache::lookup`.
+    /// How long a downstream channel creation or monitor waits for its
+    /// upstream channel to connect or deliver a first event. A SEARCH never
+    /// waits (see [`ChannelCache::answer_search`]).
     pub connect_timeout: Duration,
-    /// Cache policy applied to every *per-credential* upstream cache
-    /// built lazily in `upstream_cache_for`. The shared
-    /// `cache` is constructed by the caller (`gateway.rs` /
-    /// `multi_gateway.rs`) with the configured policy; these fields
-    /// carry the SAME policy to credentialed caches so a site that
-    /// tunes `cleanup_interval` / `max_cache_entries` for resource
-    /// control gets one uniform policy across anonymous and
-    /// authenticated peers. pva2pva gives
-    /// each named client provider its own `ChannelCache` with the
-    /// configured bound (`p2pApp/server.h:9-16`), so `max_cache_entries`
-    /// is a per-cache cap here too — matching that one-cache-per-client
-    /// model rather than a single global ceiling.
-    pub cleanup_interval: Period,
-    /// Per-credential-cache entry ceiling — see [`Self::cleanup_interval`].
-    pub per_credential_max_entries: usize,
-    /// Bridge subscriber-side mpsc capacity. Each downstream subscriber
-    /// has its own bridge task that copies broadcast events into this
-    /// mpsc; an overrun causes the next event to be dropped. Pick a
-    /// generous default (matches pvxs queue size 64).
-    pub subscriber_queue: usize,
     /// Per-call timeout for forwarded RPC requests. Configurable so
     /// long-running channelArchiver-style RPCs don't get cut off at
     /// an arbitrary 30 s ceiling. Default 30 s (matches pvxs).
@@ -332,49 +471,26 @@ pub struct GatewayChannelSource {
     /// the count across the multiple `Arc<dyn ChannelSourceObj>`
     /// handles the runtime holds.
     subscriber_count: Arc<AtomicUsize>,
-    /// Per-`UpstreamIdentityKey` upstream PvaClient pool.
-    /// When the downstream peer authenticates as `(alice, ca)` from a
+    /// Per-`UpstreamIdentityKey` upstream PvaClient pool for PUTs and
+    /// RPCs. When the downstream peer authenticates as `(alice, ca)` from a
     /// given host/authority the gateway reuses (or builds) a client
     /// whose CONNECTION_VALIDATION to upstream advertises that same
     /// identity, so upstream ASG rules and audit logs see the *real*
-    /// client identity, not the gateway. Anonymous / empty-account
-    /// peers reuse the cache's shared client.
+    /// client identity on a write. Reads, introspection and monitors go
+    /// through the cache's shared client under the gateway's identity, as
+    /// p4p's do. Anonymous / empty-account peers write through the shared
+    /// client too.
     ///
     /// keyed by account, method, host, AND authority — see
     /// [`UpstreamIdentityKey`].
     ///
-    /// bounded via `BoundedPool` — evicts LRU entry when
-    /// `max_upstream_identities` is reached, so a downstream client
-    /// that presents unbounded distinct accounts cannot exhaust memory.
-    upstream_pool: Arc<Mutex<BoundedPool<UpstreamIdentityKey, Arc<PvaClient>>>>,
+    /// bounded via `IdentityPool` at `max_upstream_identities`, so a
+    /// downstream client that presents unbounded distinct accounts cannot
+    /// exhaust memory.
+    identities: UpstreamIdentities,
     /// The ACF and pvlist this source enforces, shared with every source
     /// serving the same downstream ([`Self::share_policy`]).
     policy: Arc<SourcePolicy>,
-    /// per-`UpstreamIdentityKey` upstream ChannelCache pool.
-    /// When a credentialed downstream peer issues a GET/MONITOR, the
-    /// gateway routes through a cache backed by a per-credential
-    /// PvaClient — so the upstream IOC sees the real downstream
-    /// identity when evaluating its own ACF rules. Anonymous /
-    /// empty-account peers fall through to the shared `cache`.
-    /// Parallels `upstream_pool` which already provides per-credential
-    /// routing for PUT / RPC.
-    ///
-    /// keyed by account, method, host, AND authority — see
-    /// [`UpstreamIdentityKey`].
-    ///
-    /// bounded via `BoundedPool` (same cap as `upstream_pool`).
-    upstream_caches: Arc<Mutex<BoundedPool<UpstreamIdentityKey, Arc<ChannelCache>>>>,
-    /// Server-wide channel invalidator, wired once by
-    /// the native server through [`ChannelSource::set_channel_invalidator`].
-    /// Stored so it reaches not only the shared [`Self::cache`] but every
-    /// per-credential cache built lazily in `upstream_cache_for` —
-    /// each must publish onto the SAME server-wide invalidator so an operator
-    /// `<prefix>:drop` / `:flush` disconnects downstream channels regardless
-    /// of which cache held the entry. `Arc<OnceLock<…>>` so all `Clone`s of
-    /// the source share one slot, consistent with the other Arc-shared
-    /// fields. Unset until a server attaches (or never, for a source used
-    /// outside a `PvaServer`).
-    channel_invalidator: Arc<OnceLock<ChannelInvalidator>>,
 }
 
 /// The one place an upstream client-side failure becomes a downstream
@@ -404,8 +520,10 @@ fn upstream_op_error(e: epics_pva_rs::error::PvaError) -> OpError {
 /// its access engine, so one watcher and one gate version cover them all.
 struct SourcePolicy {
     /// Gateway-side ACF. When set, every downstream GET / PUT / MONITOR is
-    /// gated through it BEFORE the upstream forward; `None` is pass-through,
-    /// pvxs `pva2pva` parity for sites that delegate all ACL to upstream.
+    /// gated through it BEFORE the upstream forward. `None` gates nothing
+    /// here, and the upstream IOC's ACF sees each peer only on a PUT or
+    /// RPC: reads reach it under the gateway's identity, so it cannot
+    /// refuse one peer a read it grants the gateway.
     acf: AcfCell,
     /// The pvlist (p4p's per-server `pvlist`): which names each peer is
     /// answered for, the upstream name each forwards to, and the ASG/ASL
@@ -485,6 +603,35 @@ impl SourcePolicy {
         self.pvlist.store(pvlist);
         self.gate.bump_acl_version();
     }
+
+    /// The upstream name `name` forwards to, or `None` when the pvlist
+    /// refuses it to `peer`. Paths that carry no peer match host-less, so
+    /// only global `DENY` rules apply there.
+    fn upstream_of<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
+        let pvlist = self.pvlist.load();
+        let Some(list) = pvlist.as_deref() else {
+            return upstream_name(name).map(Cow::Borrowed);
+        };
+        let m = match peer.map(PolicyHost::from_peer) {
+            Some(host) => list.match_name_for_host(name, &host),
+            None => list.match_name(name),
+        }?;
+        upstream_name(&m.resolved_name).map(|n| Cow::Owned(n.to_owned()))
+    }
+
+    fn upstream_of_op<'a>(
+        &self,
+        name: &'a [u8],
+        peer: Option<SocketAddr>,
+    ) -> Result<Cow<'a, str>, OpError> {
+        upstream_name_op(name)?;
+        self.upstream_of(name, peer).ok_or_else(|| {
+            OpError::denied(format!(
+                "PV '{}' is not served by this gateway",
+                String::from_utf8_lossy(name)
+            ))
+        })
+    }
 }
 
 impl GatewayChannelSource {
@@ -501,20 +648,16 @@ impl GatewayChannelSource {
         inputs: Option<Arc<dyn InpClient>>,
     ) -> Self {
         let policy = Arc::new(SourcePolicy::new(cache.reactor(), acf, pvlist, inputs));
+        let identities = UpstreamIdentities::new(cache.client().clone());
         Self {
             cache,
             connect_timeout: Duration::from_secs(5),
-            cleanup_interval: DEFAULT_CLEANUP_INTERVAL,
-            per_credential_max_entries: DEFAULT_MAX_ENTRIES,
-            subscriber_queue: 64,
             rpc_timeout: Duration::from_secs(30),
             max_subscribers: 100_000,
             putlog: None,
             subscriber_count: Arc::new(AtomicUsize::new(0)),
-            upstream_pool: Arc::new(Mutex::new(BoundedPool::new(256))),
+            identities,
             policy,
-            upstream_caches: Arc::new(Mutex::new(BoundedPool::new(256))),
-            channel_invalidator: Arc::new(OnceLock::new()),
         }
     }
 
@@ -532,19 +675,9 @@ impl GatewayChannelSource {
         self.policy.set_pvlist(pvlist);
     }
 
-    /// The upstream name `name` forwards to, or `None` when the pvlist
-    /// refuses it to `peer`. Paths that carry no peer match host-less, so
-    /// only global `DENY` rules apply there.
+    /// [`SourcePolicy::upstream_of`].
     fn upstream_of<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
-        let pvlist = self.policy.pvlist.load();
-        let Some(list) = pvlist.as_deref() else {
-            return upstream_name(name).map(Cow::Borrowed);
-        };
-        let m = match peer.map(PolicyHost::from_peer) {
-            Some(host) => list.match_name_for_host(name, &host),
-            None => list.match_name(name),
-        }?;
-        upstream_name(&m.resolved_name).map(|n| Cow::Owned(n.to_owned()))
+        self.policy.upstream_of(name, peer)
     }
 
     /// [`Self::upstream_of`] once the ACF's `INP*` inputs hold their first
@@ -561,18 +694,13 @@ impl GatewayChannelSource {
         name: &'a [u8],
         peer: Option<SocketAddr>,
     ) -> Result<Cow<'a, str>, OpError> {
-        upstream_name_op(name)?;
-        self.upstream_of(name, peer).ok_or_else(|| {
-            OpError::denied(format!(
-                "PV '{}' is not served by this gateway",
-                String::from_utf8_lossy(name)
-            ))
-        })
+        self.policy.upstream_of_op(name, peer)
     }
 
-    /// Install (or hot-swap) the gateway-side ACF policy. None
-    /// disables gateway-level enforcement and falls back to
-    /// pass-through (upstream IOC remains the sole authority).
+    /// Install (or hot-swap) the gateway-side ACF policy. `None` disables
+    /// gateway-level enforcement: PUTs and RPCs still reach the upstream
+    /// under the peer's own identity, but reads go under the gateway's, so
+    /// only the gateway ACF can refuse a peer a read (`SourcePolicy::acf`).
     /// The gate keeps the ACF it has until the new one's `INP*` inputs
     /// hold their first readings; see `SourcePolicy::store`.
     pub async fn set_acf(&self, cfg: Option<AccessSecurityConfig>) {
@@ -623,115 +751,6 @@ impl GatewayChannelSource {
         }
     }
 
-    /// Look up (or lazily build) the upstream client for the given
-    /// downstream credentials. Each unique (account, method)
-    /// pair gets its own connection so upstream ASG rules see the
-    /// real client identity. Empty/anonymous credentials fall through
-    /// to the cache's shared client (no new connection allocated).
-    ///
-    /// the pvAccess CONNECTION_VALIDATION handshake carries
-    /// only the `ca` / `anonymous` auth methods, and the `ca`
-    /// credential carries solely `user` + `host` (pvxs
-    /// `clientconn.cpp:217-305` — `handle_CONNECTION_VALIDATION`
-    /// selects only `"ca"` / `"anonymous"`; the `ca` cred sets only
-    /// `cred["user"]` and `cred["host"]`). There is no wire method
-    /// that forwards an `x509` downstream method or its certificate
-    /// `AUTHORITY` upstream, so a PVA-to-PVA gateway *cannot* be
-    /// transparent for non-`ca` methods — it converts the downstream
-    /// identity into a CA-style assertion.
-    ///
-    /// To make that conversion explicit rather than silently
-    /// indistinguishable from a first-party `ca` login, the upstream
-    /// client is built with [`AssertedIdentity`] recording the real
-    /// downstream `method` + certificate `authority`, and a non-`ca`
-    /// downstream method is logged at `info` so the gateway's
-    /// identity-assertion trust boundary is visible in audit output.
-    fn upstream_client_for(&self, ctx: &ChannelContext) -> Arc<PvaClient> {
-        if ctx.creds.account.is_empty() || ctx.creds.method == "anonymous" {
-            return self.cache.client().clone();
-        }
-        let key = UpstreamIdentityKey::from_ctx(ctx);
-        let mut pool = self.upstream_pool.lock();
-        if let Some(c) = pool.get(&key) {
-            return c.clone();
-        }
-        // a downstream method other than `ca` cannot be
-        // forwarded verbatim — the upstream `ca` credential is a
-        // gateway assertion. Make that explicit in audit output.
-        if ctx.creds.method != "ca" {
-            tracing::info!(
-                downstream_account = %ctx.creds.account,
-                downstream_method = %ctx.creds.method,
-                downstream_authority = %ctx.creds.authority,
-                downstream_host = %ctx.creds.host,
-                "PVA gateway asserting downstream identity upstream as CA-style \
-                 credentials: the pvAccess wire cannot forward this auth method/authority",
-            );
-        }
-        // Derive the per-credential client from the gateway's base
-        // upstream client so it reaches the SAME upstream server /
-        // transport — only the asserted identity differs. Building a
-        // bare `PvaClient::builder()` here would drop the gateway's
-        // `server_addr` and the client would fall back to UDP search,
-        // never reaching a pinned or discovery-isolated upstream.
-        let client = Arc::new(self.cache.client().with_asserted_identity(
-            ctx.creds.account.clone(),
-            ctx.creds.host.clone(),
-            AssertedIdentity {
-                downstream_method: ctx.creds.method.clone(),
-                downstream_authority: ctx.creds.authority.clone(),
-            },
-        ));
-        pool.insert(key, client.clone());
-        client
-    }
-
-    /// look up (or lazily build) the upstream ChannelCache for
-    /// `ctx`. Credentialed peers get a per-(account, method) cache backed
-    /// by their own upstream PvaClient; anonymous peers reuse the shared
-    /// `cache`. Parallels `upstream_client_for` which does the same for
-    /// PUT/RPC.
-    fn upstream_cache_for(&self, ctx: &ChannelContext) -> Arc<ChannelCache> {
-        if ctx.creds.account.is_empty() || ctx.creds.method == "anonymous" {
-            return self.cache.clone();
-        }
-        let key = UpstreamIdentityKey::from_ctx(ctx);
-        // Fast path: already in pool.
-        if let Some(c) = self.upstream_caches.lock().get(&key) {
-            return c.clone();
-        }
-        // Build outside any lock — PvaClient::builder() is pure-Rust.
-        let client = self.upstream_client_for(ctx);
-        // Apply the SAME configured cache policy as the shared cache —
-        // not a hardcoded interval/ceiling. A site that lowers
-        // `max_cache_entries` or changes `cleanup_interval` for resource
-        // control now gets one uniform policy for anonymous AND
-        // credentialed peers. pva2pva bounds
-        // each named client's `ChannelCache` by the configured cap
-        // (`p2pApp/server.h:9-16`).
-        let new_cache = ChannelCache::with_max_entries(
-            self.cache.reactor().clone(),
-            client,
-            self.cleanup_interval,
-            self.per_credential_max_entries,
-        );
-        // Wire the server-wide channel-invalidation sender into the
-        // per-credential cache so its operator-driven `:drop`/`:flush`
-        // disconnects downstream channels too, publishing onto
-        // the same stream as the shared cache. Applied before publishing the
-        // cache below, so it is wired no matter which racing caller wins.
-        if let Some(tx) = self.channel_invalidator.get() {
-            new_cache.set_invalidator(tx.clone());
-        }
-        // Double-checked insert under lock: a racing caller may have won.
-        let mut pool = self.upstream_caches.lock();
-        if let Some(c) = pool.get(&key) {
-            return c.clone();
-        }
-        pool.insert(key, new_cache.clone());
-        new_cache
-    }
-
     /// The executor this source's subscribe-bridge tasks are spawned
     /// through. Taken from the cache the source was built over, so a
     /// source and every cache it administers share one executor.
@@ -744,26 +763,22 @@ impl GatewayChannelSource {
         &self.cache
     }
 
-    /// Update the upstream-identity pool cap on both `upstream_pool` and
-    /// `upstream_caches`. Takes effect immediately; clears both pools so
-    /// the next credential lookup builds fresh entries under the new cap.
+    /// Update the upstream-identity pool cap. Takes effect immediately:
+    /// identities over it are evicted, idle ones at once and one with a
+    /// request in flight when that request ends.
     /// All clones of this `GatewayChannelSource` share the same pools and
     /// will see the new cap.
     pub fn set_max_upstream_identities(&self, n: usize) {
-        let n = n.max(1);
-        *self.upstream_pool.lock() = BoundedPool::new(n);
-        *self.upstream_caches.lock() = BoundedPool::new(n);
+        self.identities.set_capacity(n);
     }
 
     /// current upstream-identity pool cap. Reads the live
-    /// `upstream_pool` capacity directly, so this accessor can never
+    /// identity pool's capacity directly, so this accessor can never
     /// desync from the cap actually enforced — unlike the removed
     /// `pub max_upstream_identities` field, which `set_max_upstream_identities`
-    /// did not update. `upstream_caches` is always rebuilt with the
-    /// same `n` by the setter, so the pool's cap is authoritative for
-    /// both. Default 256.
+    /// did not update. Default 256.
     pub fn max_upstream_identities(&self) -> usize {
-        self.upstream_pool.lock().capacity()
+        self.identities.capacity()
     }
 
     /// Diagnostic accessor: how many entries are currently cached.
@@ -771,106 +786,22 @@ impl GatewayChannelSource {
         self.cache.entry_count().await
     }
 
-    /// flush the shared cache AND every per-credential
-    /// upstream cache, returning the total number of entries removed.
-    /// The control `<prefix>:flush` RPC routes through here so an
-    /// operator flush actually tears down credentialed upstream
-    /// monitors, not just the shared-identity ones. Caches are cloned
-    /// out from under the pool lock first so the async `flush()` calls
-    /// don't hold the (sync) `parking_lot::Mutex`.
-    pub async fn flush_all_caches(&self) -> usize {
-        let mut removed = self.cache.flush().await;
-        let per_cred = self.upstream_caches.lock().values();
-        for c in per_cred {
-            removed += c.flush().await;
-        }
-        removed
-    }
-
-    /// drop one entry by name from the shared cache AND
-    /// every per-credential upstream cache. Returns true if any layer
-    /// held the entry. The control `<prefix>:drop` RPC routes through
-    /// here so a credentialed upstream monitor for the named PV is also
-    /// torn down.
-    pub async fn drop_entry_all_caches(&self, name: &str) -> bool {
-        let mut dropped = self.cache.drop_entry(name).await;
-        let per_cred = self.upstream_caches.lock().values();
-        for c in per_cred {
-            dropped |= c.drop_entry(name).await;
-        }
-        dropped
-    }
-
-    /// total cached entries across the shared cache AND
-    /// every per-credential upstream cache. The control `cacheSize` /
-    /// `upstreamCount` diagnostics route through here so the operator
-    /// does not see zero while credentialed upstream monitors remain
-    /// alive.
-    pub async fn total_cached_entry_count(&self) -> usize {
-        let mut total = self.cache.entry_count().await;
-        let per_cred = self.upstream_caches.lock().values();
-        for c in per_cred {
-            total += c.entry_count().await;
-        }
-        total
-    }
-
     /// Diagnostic: live subscribe-bridge tasks.
     pub fn live_subscribers(&self) -> usize {
         self.subscriber_count.load(Ordering::Relaxed)
     }
 
-    /// number of distinct upstream cache layers this source
-    /// owns: the one shared (anonymous-identity) cache plus one per live
-    /// credential. pva2pva reports the live client/cache count separately
-    /// from the channel count (`p2pApp/server.cpp:158-175`), so the
-    /// control surface can tell "many channels on one upstream" apart from
-    /// "many credentialed upstreams" — the old single `cacheSize` counter
-    /// conflated the two.
-    pub fn upstream_cache_count(&self) -> usize {
-        1 + self.upstream_caches.lock().values().len()
-    }
-
-    /// Per-cache status snapshots across the shared cache AND every
-    /// per-credential upstream cache, for the control `<prefix>:report`
-    /// PV. `per_cache_row_limit` caps the entry rows EACH cache
-    /// contributes so a large multi-tenant gateway cannot produce an
-    /// unbounded report. Mirrors pva2pva's per-client status emission
-    /// (`p2pApp/server.cpp:158-230`), which walks every configured client
-    /// and lists its cached channels rather than collapsing to a single
-    /// global count.
-    pub async fn cache_status(&self, per_cache_row_limit: usize) -> Vec<CacheStatus> {
-        // Clone the per-credential caches out from under the (sync) pool
-        // lock before the async `entry_status` calls, same discipline as
-        // `flush_all_caches` / `total_cached_entry_count`.
-        let per_cred = self.upstream_caches.lock().values();
-        let mut out = Vec::with_capacity(1 + per_cred.len());
-        out.push(self.cache.entry_status(per_cache_row_limit).await);
-        for c in per_cred {
-            out.push(c.entry_status(per_cache_row_limit).await);
-        }
-        out
-    }
-
-    /// Test accessor: returns the upstream cache that would be
-    /// selected for `ctx`. Exposed so tests can verify per-credential
-    /// cache separation without a live upstream IOC.
-    #[cfg(test)]
-    fn upstream_cache_for_test(&self, ctx: &ChannelContext) -> Arc<ChannelCache> {
-        self.upstream_cache_for(ctx)
-    }
-
-    /// Internal raw-subscribe helper. Routes `subscribe_raw` and
-    /// `subscribe_raw_checked` through a caller-supplied cache so
-    /// credentialed peers get per-credential upstream entries.
+    /// Internal raw-subscribe helper behind `subscribe_raw` and the
+    /// `_checked` / `_seeded` raw monitors.
     async fn subscribe_raw_inner(
         &self,
         cache: Arc<ChannelCache>,
         name: &str,
         pv_request: Option<&PvField>,
+        queue_size: u32,
     ) -> Option<(
         Option<SourceRead>,
-        mpsc::Receiver<epics_pva_rs::server_native::RawMonitorEvent>,
+        MonitorRing<epics_pva_rs::server_native::RawMonitorEvent>,
     )> {
         // default ON — opt out via EPICS_PVA_GW_RAW_FRAMES=NO.
         if let Some(v) = epics_base_rs::runtime::env::get_lossy("EPICS_PVA_GW_RAW_FRAMES") {
@@ -908,48 +839,27 @@ impl GatewayChannelSource {
         // once on start(); `subscribe_raw` takes the seed and the receiver
         // together, so no event is in both.
         let (initial_decoded, initial_order, mut bcast) = entry.subscribe_raw();
-        // Descriptor snapshot for bridge-local overrun marking on lag. A
-        // type-change event terminates this forwarder (see the `type_changed`
-        // return below), so the descriptor is stable for the forwarder's whole
-        // life — capturing it once here is correct. `lookup()` waited for the
-        // first upstream event, so introspection is populated; `None` only on
-        // the degenerate not-yet-decoded case, where we forward unmarked.
-        let desc = entry.introspection();
-        let initial_order = initial_order.unwrap_or(epics_pva_rs::proto::ByteOrder::Little);
-        let (mpsc_tx, mpsc_rx) =
-            mpsc::channel::<epics_pva_rs::server_native::RawMonitorEvent>(self.subscriber_queue);
-        let counter = self.subscriber_count.clone();
-        cache.reactor().spawn(async move {
-            struct CounterGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-            impl Drop for CounterGuard {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            let _guard = CounterGuard(counter);
+        // The monitor's own queue, as pvxs sizes one by its queueSize
+        // (`servermon.cpp:533-543`): the forwarder never waits on the
+        // downstream, so an overload squashes here and nowhere behind it.
+        let (outbox, ring) = MonitorRing::bounded(queue_size as usize);
+        let slot = SubscriberSlot(self.subscriber_count.clone());
+        let forwarder = cache.reactor().spawn(async move {
+            let _slot = slot;
             // updates-only: the cached snapshot is delivered once via the
             // SubscriptionSeed seed, not replayed here.
-            // The byte order the re-frame after a lag is encoded in: the one
-            // the upstream is speaking. Seeded from the cached snapshot and
-            // refreshed on every event, so a synthesized frame never
-            // contradicts the bodies around it.
-            let mut order = initial_order;
+            // The byte order of a boundary marker: the one the upstream is
+            // speaking, refreshed on every event.
+            let mut order = initial_order.unwrap_or(epics_pva_rs::proto::ByteOrder::Little);
             loop {
-                match bcast.recv().await {
-                    Ok(ev) => {
-                        let type_changed = ev.type_changed;
+                let out = match bcast.next().await {
+                    Delivery::Event(ev) => {
                         order = ev.byte_order;
-                        let out = epics_pva_rs::server_native::RawMonitorEvent {
+                        epics_pva_rs::server_native::RawMonitorEvent {
                             body_bytes: ev.body,
                             byte_order: ev.byte_order,
-                            type_changed,
-                        };
-                        if mpsc_tx.send(out).await.is_err() {
-                            return;
-                        }
-                        // type-change marker is end-of-stream.
-                        if type_changed {
-                            return;
+                            type_changed: ev.type_changed,
+                            intro: ev.intro,
                         }
                     }
                     // Events dropped under this receiver's own backpressure.
@@ -958,31 +868,42 @@ impl GatewayChannelSource {
                     // events' changed bits nor (on this raw path) their bytes,
                     // so forwarding it loses an alarm transition that happened
                     // only in a dropped event. See [`reframe_raw_body_after_lag`].
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let (Some(d), Some(snap)) = (desc.as_ref(), entry.snapshot()) else {
-                            // No descriptor / no value has been decoded yet ⟹
-                            // no value event has reached any subscriber, so
-                            // nothing was lost to re-frame.
+                    Delivery::Resync {
+                        seed,
+                        desc,
+                        order: resync_order,
+                    } => {
+                        order = resync_order;
+                        let Some(body) = reframe_raw_body_after_lag(&seed.value, &desc, order)
+                        else {
                             continue;
                         };
-                        let Some(body) = reframe_raw_body_after_lag(&snap.value, d, order) else {
-                            continue;
-                        };
-                        let out = epics_pva_rs::server_native::RawMonitorEvent {
+                        epics_pva_rs::server_native::RawMonitorEvent {
                             body_bytes: body,
                             byte_order: order,
                             type_changed: false,
-                        };
-                        if mpsc_tx.send(out).await.is_err() {
-                            return;
+                            intro: Some(desc),
                         }
-                        continue;
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    Delivery::Boundary => epics_pva_rs::server_native::RawMonitorEvent {
+                        body_bytes: bytes::Bytes::new(),
+                        byte_order: order,
+                        type_changed: true,
+                        intro: None,
+                    },
+                    Delivery::Closed => return,
+                };
+                // type-change marker is end-of-stream.
+                let end = out.type_changed;
+                if !outbox.post(out, false) || end {
+                    return;
                 }
             }
         });
-        Some((initial_decoded, mpsc_rx))
+        // The ring owns its forwarder, which otherwise learns the monitor
+        // closed only at its next post, never for a PV that stops posting.
+        let ring = ring.holding(AbortOnDrop(forwarder.abort_handle()));
+        Some((initial_decoded, ring))
     }
 
     /// Internal typed-subscribe helper. Routes `subscribe`,
@@ -990,16 +911,16 @@ impl GatewayChannelSource {
     /// caller-supplied cache. Returns the connect-time `snapshot` seed
     /// alongside an **updates-only** stream (the snapshot is NOT replayed
     /// into the stream); single-seed callers emit the seed themselves,
-    /// legacy callers discard it.
-    async fn subscribe_inner(
+    /// legacy callers discard it. `item` is what the stream carries of an
+    /// update, `None` for one it leaves out.
+    async fn subscribe_inner<T: SquashTail + Send + 'static>(
         &self,
         cache: Arc<ChannelCache>,
         name: &str,
         pv_request: Option<&PvField>,
-    ) -> Option<(
-        Option<SourceRead>,
-        mpsc::Receiver<epics_pva_rs::server_native::MonitorUpdate>,
-    )> {
+        queue_size: u32,
+        item: fn(epics_pva_rs::server_native::MonitorUpdate) -> Option<T>,
+    ) -> Option<(Option<SourceRead>, MonitorRing<T>)> {
         // Gateway-wide subscriber cap.
         let prev = self.subscriber_count.fetch_add(1, Ordering::Relaxed);
         if prev >= self.max_subscribers {
@@ -1023,35 +944,17 @@ impl GatewayChannelSource {
             }
         };
         let (initial, mut bcast_rx) = entry.subscribe();
-        let (mpsc_tx, mpsc_rx) = mpsc::channel(self.subscriber_queue);
-        let counter = self.subscriber_count.clone();
-        cache.reactor().spawn(async move {
-            struct CounterGuard(Arc<AtomicUsize>);
-            impl Drop for CounterGuard {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::Relaxed);
-                }
-            }
-            let _guard = CounterGuard(counter);
+        // The monitor's own queue: see `subscribe_raw_inner`.
+        let (outbox, ring) = MonitorRing::bounded(queue_size as usize);
+        let slot = SubscriberSlot(self.subscriber_count.clone());
+        let forwarder = cache.reactor().spawn(async move {
+            let _slot = slot;
             // updates-only: the connect-time `initial` snapshot is
             // returned as the SubscriptionSeed seed and emitted by the
             // server, NOT replayed into this stream (double-seed fix).
-            //
             loop {
-                match bcast_rx.recv().await {
-                    Ok(update) => {
-                        // A `type_changed` boundary is the last event
-                        // the decoded stream carries: forward it so the server
-                        // emits MONITOR FINISH, then end the forwarder —
-                        // mirroring the raw forwarder's `type_changed` return.
-                        let is_boundary = update.type_changed;
-                        if mpsc_tx.send(update).await.is_err() {
-                            return;
-                        }
-                        if is_boundary {
-                            return;
-                        }
-                    }
+                let update = match bcast_rx.next().await {
+                    Delivery::Event(update) => update,
                     // Drops under this receiver's backpressure. Close the loss
                     // HERE, by re-framing the channel's merged snapshot — the
                     // same rule as the raw path ([`reframe_raw_body_after_lag`]),
@@ -1065,53 +968,59 @@ impl GatewayChannelSource {
                     // set, which stays SERVER-SIDE: the cooked DATA frame ends in
                     // pvxs's hard-empty overrun bitset (`servermon.cpp:174-176`),
                     // so only a downstream on the raw path sees overrun bits.
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let Some(snap) = entry.snapshot() else {
-                            continue;
-                        };
-                        let overrun = value_overrun_paths(&snap.value);
-                        let update = epics_pva_rs::server_native::MonitorUpdate {
-                            value: snap.value.into(),
-                            marked: None,
-                            type_changed: false,
-                            overrun,
-                        };
-                        if mpsc_tx.send(update).await.is_err() {
-                            return;
-                        }
-                        continue;
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    Delivery::Resync { seed, .. } => resynced_update(seed),
+                    Delivery::Boundary => epics_pva_rs::server_native::MonitorUpdate::type_change(),
+                    Delivery::Closed => return,
+                };
+                // A `type_changed` boundary is the last event the decoded
+                // stream carries: forward it so the server emits MONITOR
+                // FINISH, then end the forwarder.
+                let end = update.type_changed;
+                if let Some(item) = item(update)
+                    && !outbox.post(item, false)
+                {
+                    return;
+                }
+                if end {
+                    return;
                 }
             }
         });
-        Some((initial, mpsc_rx))
+        let ring = ring.holding(AbortOnDrop(forwarder.abort_handle()));
+        Some((initial, ring))
     }
 }
 
-/// Adapt the internal `MonitorUpdate` fanout into a bare `PvField` stream
-/// for the legacy ctx-less `subscribe` / `subscribe_checked` trait methods
-/// (direct/test callers, NOT the server's wire-dispatch path). A
-/// `type_changed` boundary has no representation in a bare `PvField`
-/// stream, so it is dropped here — only the server's `subscribe_seeded`
-/// path keeps the `MonitorUpdate` stream and turns the boundary into
-/// MONITOR FINISH.
-fn monitor_updates_to_values(
-    reactor: &Reactor,
-    mut rx: mpsc::Receiver<epics_pva_rs::server_native::MonitorUpdate>,
-) -> MonitorStream<PvField> {
-    let (tx, out) = mpsc::channel(64);
-    reactor.spawn(async move {
-        while let Some(update) = rx.recv().await {
-            if update.type_changed {
-                continue;
-            }
-            if tx.send(update.value.into_owned()).await.is_err() {
-                break;
-            }
-        }
-    });
-    MonitorStream::Channel(out)
+/// A forwarder's place in `max_subscribers`, given back when its task's
+/// future drops, whether it ran to an end or was aborted before its first
+/// poll.
+struct SubscriberSlot(Arc<AtomicUsize>);
+
+impl Drop for SubscriberSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The decoded stream's re-frame of `seed`, the merged snapshot a lagging
+/// forwarder resumes from (see the cooked forwarder in `subscribe_inner`).
+fn resynced_update(seed: SourceRead) -> epics_pva_rs::server_native::MonitorUpdate {
+    epics_pva_rs::server_native::MonitorUpdate {
+        overrun: value_overrun_paths(&seed.value),
+        value: seed.value.into(),
+        marked: None,
+        type_changed: false,
+    }
+}
+
+/// A decoded update as the legacy ctx-less `subscribe` / `subscribe_checked`
+/// trait methods carry it (direct/test callers, NOT the server's
+/// wire-dispatch path): a bare `PvField`. A `type_changed` boundary has no
+/// representation there, so it is left out; only the server's
+/// `subscribe_seeded` path keeps the `MonitorUpdate` stream and turns the
+/// boundary into MONITOR FINISH.
+fn plain_value(update: epics_pva_rs::server_native::MonitorUpdate) -> Option<PvField> {
+    (!update.type_changed).then(|| update.value.into_owned())
 }
 
 /// Upstream `PvaClient` names are text: a downstream name that is not UTF-8
@@ -1120,7 +1029,12 @@ fn monitor_updates_to_values(
 /// `<local time> <method>/<account>@<peer> <dsname> as <usname>`, then
 /// ` -> <value>` when the PUT carries a non-compound `value`, shown as pvxs
 /// `Value::format().arrayLimit(10)` does.
-fn audit_line(dsname: &[u8], usname: &str, value: &PvField, ctx: &ChannelContext) -> String {
+fn audit_line(
+    dsname: &[u8],
+    usname: &str,
+    value: Option<&PvField>,
+    ctx: &ChannelContext,
+) -> String {
     let mut line = format!(
         "{} {}/{}@{} {} as {}",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.9f"),
@@ -1130,7 +1044,7 @@ fn audit_line(dsname: &[u8], usname: &str, value: &PvField, ctx: &ChannelContext
         String::from_utf8_lossy(dsname),
         usname,
     );
-    if let PvField::Structure(s) = value
+    if let Some(PvField::Structure(s)) = value
         && let Some(
             v @ (PvField::Scalar(_) | PvField::ScalarArray(_) | PvField::ScalarArrayTyped(_)),
         ) = s.get_field("value")
@@ -1139,6 +1053,175 @@ fn audit_line(dsname: &[u8], usname: &str, value: &PvField, ctx: &ChannelContext
         line.push_str(epics_pva_rs::pvdata::render_value_limited(v, 10).trim_end_matches('\n'));
     }
     line
+}
+
+/// The upstream PUT op one downstream PUT op forwards to, from the
+/// downstream INIT until the server drops the sink, as pva2pva's
+/// `GWChannel::createChannelPut` hands the downstream op the upstream's
+/// (`p2pApp/channel.cpp:117-127`). Each put sends exactly the leaves the
+/// downstream marked, after the checks `put_value_checked` makes, and a
+/// readback reads the upstream op. A session an upstream disconnect spent,
+/// or one for a name the pvlist no longer routes to, is replaced; a call
+/// that found its session spent before sending anything is made once more
+/// on the replacement, and one that was sent never is.
+struct GatewayPutSink {
+    /// Where each session's client comes from: the sink holds none, so the
+    /// pool's bound covers the identities its ops use.
+    identities: UpstreamIdentities,
+    policy: Arc<SourcePolicy>,
+    pv_request: Option<PvField>,
+    /// The op's type: the upstream PUT op's, as the session opened at the
+    /// downstream INIT gave it.
+    desc: Arc<FieldDesc>,
+    /// The upstream name the session was opened for, and the session.
+    session: Option<(String, epics_pva_rs::client_native::ops_v2::PutSession)>,
+    putlog: Option<Arc<PutLog>>,
+}
+
+impl GatewayPutSink {
+    async fn open(
+        client: &PvaClient,
+        name: &str,
+        pv_request: Option<&PvField>,
+    ) -> Result<epics_pva_rs::client_native::ops_v2::PutSession, OpError> {
+        client
+            .pvput_open(name, pv_request)
+            .await
+            .map_err(upstream_op_error)
+    }
+
+    /// The session for upstream `name`: the open one, unless it was spent or
+    /// opened for another name. The downstream's changed bits are numbered
+    /// against the op's type, so a reopened session must have that type.
+    async fn session(
+        &mut self,
+        name: Cow<'_, str>,
+        client: &PvaClient,
+    ) -> Result<&mut epics_pva_rs::client_native::ops_v2::PutSession, OpError> {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|(open, _)| *open != *name)
+        {
+            self.session = None;
+        }
+        match &mut self.session {
+            Some((_, session)) => Ok(session),
+            slot @ None => {
+                let session = Self::open(client, &name, self.pv_request.as_ref()).await?;
+                if **session.introspection() != *self.desc {
+                    return Err(OpError::failed(format!(
+                        "upstream PUT type of '{name}' changed since the op opened"
+                    )));
+                }
+                Ok(&mut slot.insert((name.into_owned(), session)).1)
+            }
+        }
+    }
+
+    /// A session call's result, ending the session it found spent or whose
+    /// circuit it lost.
+    fn settle<T>(&mut self, result: Result<T, PutError>) -> Result<T, OpError> {
+        if let Err(PutError::NotSent(_) | PutError::Sent(PvaError::Disconnected)) = &result {
+            self.session = None;
+        }
+        result.map_err(|e| upstream_op_error(e.into()))
+    }
+}
+
+impl PutSink for GatewayPutSink {
+    fn desc(&self) -> Arc<FieldDesc> {
+        self.desc.clone()
+    }
+
+    fn get<'a>(
+        &'a mut self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SourceRead, OpError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            if !checked.allows_read() {
+                return Err(OpError::denied("Get permission denied by gateway"));
+            }
+            let name = self
+                .policy
+                .upstream_of_op(checked.pv_name().as_bytes(), Some(ctx.peer))?;
+            let lease = self.identities.client_for(&ctx)?;
+            let result = match self.session(name.clone(), &lease).await?.get().await {
+                Err(PutError::NotSent(_)) => {
+                    self.session = None;
+                    self.session(name, &lease).await?.get().await
+                }
+                result => result,
+            };
+            let (value, marked) = self.settle(result)?;
+            Ok(if marked.get(0) {
+                SourceRead::from(value)
+            } else {
+                SourceRead::marked_bits(value, self.desc.clone(), marked)
+            })
+        })
+    }
+
+    fn put<'a>(
+        &'a mut self,
+        checked: AccessChecked,
+        changed: epics_pva_rs::proto::BitSet,
+        delta: &'a PvField,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>> {
+        Box::pin(async move {
+            refuse_unwritable(&checked, &ctx)?;
+            let name = self
+                .policy
+                .upstream_of_op(checked.pv_name().as_bytes(), Some(ctx.peer))?;
+            let lease = self.identities.client_for(&ctx)?;
+            if let Some(putlog) = self.putlog.as_ref().filter(|_| checked.rule_was_trap()) {
+                let value_marked = self
+                    .desc
+                    .bit_for_path("value")
+                    .is_some_and(|bit| changed.get(bit) || changed.get(0));
+                let line = audit_line(
+                    checked.pv_name(),
+                    &name,
+                    value_marked.then_some(delta),
+                    &ctx,
+                );
+                if let Err(e) = putlog.write_record(line.as_bytes()).await {
+                    tracing::warn!(path = %putlog.path().display(), error = %e, "pva-gateway: put log write failed");
+                }
+            }
+            let result = match self
+                .session(name.clone(), &lease)
+                .await?
+                .put(delta, &changed)
+                .await
+            {
+                Err(PutError::NotSent(_)) => {
+                    self.session = None;
+                    self.session(name, &lease).await?.put(delta, &changed).await
+                }
+                result => result,
+            };
+            self.settle(result)
+        })
+    }
+}
+
+/// The gateway ACF's write gate, which every PUT passes before anything of
+/// it goes upstream.
+fn refuse_unwritable(checked: &AccessChecked, ctx: &ChannelContext) -> Result<(), OpError> {
+    if checked.allows_write() {
+        return Ok(());
+    }
+    tracing::debug!(
+        pv = %checked.pv_name(),
+        account = %ctx.creds.account,
+        method = %ctx.creds.method,
+        "pva-gateway: PUT denied by gateway ACF"
+    );
+    Err(super::error::put_denied())
 }
 
 fn upstream_name(name: &[u8]) -> Option<&str> {
@@ -1159,26 +1242,17 @@ impl ChannelSource for GatewayChannelSource {
         &self.policy.gate
     }
 
-    fn set_channel_invalidator(&self, invalidator: ChannelInvalidator) {
-        // Keep the server-wide invalidator so every per-credential cache
-        // built later in `upstream_cache_for` publishes onto the same
-        // invalidator, and wire it into the shared cache plus any
-        // per-credential caches that already exist right now. An operator
-        // `<prefix>:drop` / `:flush` then disconnects the live downstream
-        // channels (server-initiated DESTROY_CHANNEL) instead of merely
-        // ending their monitors — the downstream effect of pva2pva dropping a
-        // `ChannelCacheEntry` (`channel->destroy()` fanout,
-        // p2pApp/server.cpp:135).
-        if self.channel_invalidator.set(invalidator.clone()).is_err() {
-            // Already wired (a second attach, e.g. the same source bound to
-            // two servers). The caches hold idempotent `OnceLock`s of their
-            // own; nothing to re-apply.
-            return;
+    /// A channel the pvlist no longer serves to its peer, after a reload
+    /// since its admission, is closed instead of attached.
+    fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl) {
+        match self.upstream_of(name, Some(ctx.peer)) {
+            Some(upstream) => self.cache.attach_downstream(&upstream, channel),
+            None => channel.close(),
         }
-        self.cache.set_invalidator(invalidator.clone());
-        for c in self.upstream_caches.lock().values() {
-            c.set_invalidator(invalidator.clone());
-        }
+    }
+
+    fn notify_channel_close(&self, _name: &[u8], _ctx: &ChannelContext, channel: &ChannelControl) {
+        self.cache.detach_downstream(channel);
     }
 
     fn list_pvs(&self) -> Vec<epics_base_rs::types::RecordName> {
@@ -1197,7 +1271,8 @@ impl ChannelSource for GatewayChannelSource {
         // The operator cache dump is still available, but through a separate
         // diagnostic surface that does not claim to be `channelList`: the
         // `<prefix>:report` control RPC (`ControlSource::build_report` →
-        // `cache_status`), with per-channel connected/subscriber detail.
+        // `ChannelCache::entry_status`), with per-channel connected/subscriber
+        // detail.
         Vec::new()
     }
 
@@ -1206,38 +1281,33 @@ impl ChannelSource for GatewayChannelSource {
             return false;
         };
         // Admit a channel on upstream CONNECTION, not on a first MONITOR
-        // event. pva2pva `p2pApp/server.cpp:35-57` answers `channelFind`
-        // from `ChannelCache::lookup`, which returns an entry only once
-        // `channel->isConnected()` (`chancache.cpp:166-199`) — it never
-        // creates a monitor. Gating admission on the monitor cache made a
-        // connectable PV that is slow to (or never does) produce a monitor
-        // event look "not found", and poisoned the negative cache on a slow
-        // first frame. The connect runs without a monitor (pvxs
-        // `Context::connect`); the client's pool reuses the connection for
-        // the GET/PUT/RPC that follow.
-        //
-        // Route the admission through the gateway-owned cache rather than
-        // calling the client directly, so the connected channel is counted
-        // in `cacheSize`, charged against the admission cap, and reachable
-        // by `:drop`/`:flush` — pva2pva caches the channel from
-        // `channelFind` (`chancache.cpp:166-199`) instead of leaving an
-        // untracked connection.
+        // event: pva2pva `ChannelCache::lookup` (`chancache.cpp:166-199`)
+        // never creates a monitor. Gating admission on the monitor cache made
+        // a connectable PV that is slow to (or never does) produce a monitor
+        // event look "not found". The cache holds the upstream channel, so
+        // the GET/PUT/RPC that follow reuse it.
         self.cache
             .admit_connection(&name, self.connect_timeout)
             .await
             .is_ok()
     }
 
-    /// The SEARCH half of `has_pv`, matched against the requester so a
-    /// pvlist `DENY FROM` withholds the reply (p4p `GWHandler::testChannel`).
+    /// The SEARCH half of `has_pv`: answered from the cache without waiting
+    /// on the upstream (see [`ChannelCache::answer_search`]).
+    async fn searchable(&self, name: &[u8]) -> bool {
+        let Some(name) = self.admitted(name, None).await else {
+            return false;
+        };
+        self.cache.answer_search(&name).await
+    }
+
+    /// [`Self::searchable`], matched against the requester so a pvlist
+    /// `DENY FROM` withholds the reply (p4p `GWHandler::testChannel`).
     async fn searchable_from(&self, name: &[u8], requester: SocketAddr) -> bool {
         let Some(name) = self.admitted(name, Some(requester)).await else {
             return false;
         };
-        self.cache
-            .admit_connection(&name, self.connect_timeout)
-            .await
-            .is_ok()
+        self.cache.answer_search(&name).await
     }
 
     async fn get_introspection(&self, name: &[u8]) -> Option<FieldDesc> {
@@ -1257,27 +1327,16 @@ impl ChannelSource for GatewayChannelSource {
         .ok()
     }
 
-    /// a credentialed downstream CREATE_CHANNEL resolves existence by
-    /// CONNECTING through THAT peer's per-credential upstream client, not
-    /// by waiting on a monitor event, so channel setup never opens upstream
-    /// monitor state under the shared identity and a connectable-but-not-
-    /// monitorable PV still resolves (see `has_pv` for the pva2pva
-    /// `p2pApp/server.cpp:35-57` / `chancache.cpp:166-199` rationale).
-    /// Anonymous peers fall back to the shared client
-    /// (`upstream_client_for` returns
-    /// `self.cache.client()`). The credential-free `has_pv` is kept for the
-    /// connectionless UDP SEARCH path, which carries no identity.
-    ///
-    /// Admission routes through THAT peer's per-credential cache
-    /// (`upstream_cache_for`, backed by `upstream_client_for`), so the
-    /// connection-only channel counts in that cache's `cacheSize` and is
-    /// reachable by the all-layers `:drop`/`:flush` — the same accounting
-    /// `has_pv` gets on the shared cache.
+    /// A downstream CREATE_CHANNEL, credentialed or not, resolves existence
+    /// on the shared cache's held upstream channel under the gateway's own
+    /// identity, as `has_pv` does (see there for the pva2pva
+    /// `p2pApp/server.cpp:35-57` / `chancache.cpp:166-199` rationale); only
+    /// the pvlist's `DENY FROM` makes the peer matter here.
     async fn has_pv_checked(&self, name: &[u8], ctx: ChannelContext) -> bool {
         let Some(name) = self.admitted(name, Some(ctx.peer)).await else {
             return false;
         };
-        self.upstream_cache_for(&ctx)
+        self.cache
             .admit_connection(&name, self.connect_timeout)
             .await
             .is_ok()
@@ -1303,12 +1362,9 @@ impl ChannelSource for GatewayChannelSource {
         checked.allows_read().then_some(checked)
     }
 
-    /// descriptor discovery for a credentialed downstream peer
-    /// (CREATE_CHANNEL GET-INIT / GET_FIELD) forwards a one-shot upstream
-    /// GET_FIELD through that peer's per-credential client — the same
-    /// identity routing `get_value_checked` uses — so the upstream audit
-    /// identity matches the operation that follows, and discovery no longer
-    /// waits on a monitor event (see `get_introspection`).
+    /// Descriptor discovery (CREATE_CHANNEL GET-INIT / GET_FIELD) forwards
+    /// a one-shot upstream GET_FIELD through the shared client, as
+    /// `get_introspection` does.
     async fn get_introspection_checked(
         &self,
         name: &[u8],
@@ -1317,7 +1373,7 @@ impl ChannelSource for GatewayChannelSource {
         let name = self.upstream_of(name, Some(ctx.peer))?;
         epics_base_rs::runtime::task::timeout(
             self.connect_timeout,
-            self.upstream_client_for(&ctx).pvinfo(&name),
+            self.cache.client().pvinfo(&name),
         )
         .await
         .ok()?
@@ -1388,34 +1444,25 @@ impl ChannelSource for GatewayChannelSource {
         value: PvField,
         ctx: ChannelContext,
     ) -> Result<(), OpError> {
-        if !checked.allows_write() {
-            tracing::debug!(
-                pv = %checked.pv_name(),
-                account = %ctx.creds.account,
-                method = %ctx.creds.method,
-                "pva-gateway: PUT denied by gateway ACF"
-            );
-            return Err(super::error::put_denied());
-        }
-
+        refuse_unwritable(&checked, &ctx)?;
         let name = self.upstream_of_op(checked.pv_name(), Some(ctx.peer))?;
-        if let Some(putlog) = self.putlog.as_ref().filter(|_| checked.rule_was_trap())
-            && let Err(e) = putlog
-                .write_record(audit_line(checked.pv_name(), &name, &value, &ctx).as_bytes())
-                .await
-        {
-            tracing::warn!(path = %putlog.path().display(), error = %e, "pva-gateway: put log write failed");
-        }
         // no shared-cache preflight. The earlier
         // `self.cache.lookup(...)` confirmed existence but warmed the
         // *shared* client's pool and opened an upstream monitor under
         // the gateway/shared identity — yet the PUT below runs through
-        // the per-credential `upstream_client_for(&ctx)` client, so the
+        // the per-credential `identities.client_for(&ctx)` client, so the
         // preflight warmed the wrong pool and leaked a shared-identity
         // monitor as a side effect of a credentialed write. Let the
         // per-credential client resolve existence and surface the
-        // upstream error itself, exactly as GET/MONITOR do.
-        let client = self.upstream_client_for(&ctx);
+        // upstream error itself.
+        let client = self.identities.client_for(&ctx)?;
+        if let Some(putlog) = self.putlog.as_ref().filter(|_| checked.rule_was_trap())
+            && let Err(e) = putlog
+                .write_record(audit_line(checked.pv_name(), &name, Some(&value), &ctx).as_bytes())
+                .await
+        {
+            tracing::warn!(path = %putlog.path().display(), error = %e, "pva-gateway: put log write failed");
+        }
         tracing::debug!(
             pv = %name,
             account = %ctx.creds.account,
@@ -1439,6 +1486,32 @@ impl ChannelSource for GatewayChannelSource {
             None => client.pvput_pv_field(&name, &value).await,
         };
         result.map_err(upstream_op_error)
+    }
+
+    /// A put on an op `open_put` opened nothing upstream for. The write gate
+    /// comes before the trait default's read of the prior, so a peer the
+    /// ACF does not let write reaches nothing upstream; one a rule has
+    /// granted since merges and writes as that default does.
+    async fn put_delta_checked(
+        &self,
+        checked: AccessChecked,
+        desc: Arc<FieldDesc>,
+        changed: epics_pva_rs::proto::BitSet,
+        delta: &PvField,
+        ctx: ChannelContext,
+    ) -> Result<(), OpError> {
+        refuse_unwritable(&checked, &ctx)?;
+        let merged = match self.get_value_checked(checked.clone(), ctx.clone()).await {
+            Some(prior) => epics_pva_rs::pvdata::encode::fill_unmarked_from_prior(
+                &desc,
+                &changed,
+                0,
+                delta.clone(),
+                &prior,
+            ),
+            None => delta.clone(),
+        };
+        self.put_value_checked(checked, merged, ctx).await
     }
 
     async fn is_writable(&self, name: &[u8]) -> bool {
@@ -1500,6 +1573,36 @@ impl ChannelSource for GatewayChannelSource {
         }
     }
 
+    /// One upstream PUT op per downstream PUT op, under the downstream
+    /// peer's identity like `put_value_checked`, whose type the downstream
+    /// op takes; every put on it is gated by the gateway ACF in
+    /// `GatewayPutSink::put`. A peer the ACF does not let write gets no
+    /// upstream op: its op keeps the channel's type and each put is refused
+    /// in `put_value_checked`, or forwarded there once a rule grants it.
+    async fn open_put(
+        &self,
+        checked: AccessChecked,
+        _desc: Arc<FieldDesc>,
+        ctx: ChannelContext,
+    ) -> Result<Option<Box<dyn PutSink>>, OpError> {
+        let name = self
+            .upstream_of_op(checked.pv_name(), Some(ctx.peer))?
+            .into_owned();
+        if !checked.allows_write() {
+            return Ok(None);
+        }
+        let client = self.identities.client_for(&ctx)?;
+        let session = GatewayPutSink::open(&client, &name, ctx.pv_request.as_ref()).await?;
+        Ok(Some(Box::new(GatewayPutSink {
+            identities: self.identities.clone(),
+            policy: Arc::clone(&self.policy),
+            pv_request: ctx.pv_request,
+            desc: session.introspection().clone(),
+            session: Some((name, session)),
+            putlog: self.putlog.clone(),
+        })))
+    }
+
     /// Credential-aware RPC. RPC is treated as WRITE-class for ACF: a
     /// peer without write access is refused at the gateway with a
     /// gateway-identifying error (so an unauthorised caller cannot
@@ -1533,7 +1636,7 @@ impl ChannelSource for GatewayChannelSource {
         // no shared-cache preflight (see put_value_checked).
         // The RPC runs through the per-credential client, which resolves
         // existence and returns the upstream error itself.
-        let client = self.upstream_client_for(&ctx);
+        let client = self.identities.client_for(&ctx)?;
         // Forward the downstream RPC INIT pvRequest — captured into
         // `ctx.pv_request` at RPC INIT — as the upstream
         // create-time pvRequest, distinct from the EXEC argument
@@ -1569,9 +1672,14 @@ impl ChannelSource for GatewayChannelSource {
         let name = self.upstream_of(name, None)?;
         // legacy ctx-less path: updates-only, seed discarded (the
         // single-seed server path uses `subscribe_raw_seeded`).
-        self.subscribe_raw_inner(self.cache.clone(), &name, None)
-            .await
-            .map(|(_initial, updates)| MonitorStream::Channel(updates))
+        self.subscribe_raw_inner(
+            self.cache.clone(),
+            &name,
+            None,
+            epics_pva_rs::server_native::source::DEFAULT_MONITOR_QUEUE_LIMIT,
+        )
+        .await
+        .map(|(_initial, updates)| MonitorStream::Ring(updates))
     }
 
     async fn subscribe(&self, name: &[u8]) -> Option<MonitorStream<PvField>> {
@@ -1580,13 +1688,18 @@ impl ChannelSource for GatewayChannelSource {
         // single-seed server path uses `subscribe_seeded`). The internal
         // stream is `MonitorUpdate`; adapt to bare `PvField` for this
         // legacy signature (boundary dropped — not a wire-dispatch path).
-        self.subscribe_inner(self.cache.clone(), &name, None)
-            .await
-            .map(|(_initial, updates)| monitor_updates_to_values(self.reactor(), updates))
+        self.subscribe_inner(
+            self.cache.clone(),
+            &name,
+            None,
+            epics_pva_rs::server_native::source::DEFAULT_MONITOR_QUEUE_LIMIT,
+            plain_value,
+        )
+        .await
+        .map(|(_initial, updates)| MonitorStream::Ring(updates))
     }
 
-    /// route GET through the per-credential upstream client so the
-    /// upstream IOC sees the real downstream identity. Pre-fix this
+    /// Forward GET through the shared upstream client. Pre-fix this
     /// served `entry.snapshot()` from the monitor cache, which returned
     /// stale cached state instead of forwarding a real upstream ChannelGet
     /// (see `get_value` for the pva2pva `p2pApp/channel.cpp:109-115`
@@ -1603,6 +1716,12 @@ impl ChannelSource for GatewayChannelSource {
     /// (`p2pApp/channel.cpp:109-115`), which is what the upstream marks
     /// carried here reproduce. A root-bit reply (upstream said "whole
     /// structure") arrives as `None` and stays `None`.
+    ///
+    /// The upstream GET carries the default request, as p4p's cached GET
+    /// does (`pvxs_gw.cpp` `onGetCached`): the op has the channel's whole
+    /// type and the server applies the downstream selection to it. A
+    /// pvDatabase upstream answers a forwarded `field(...)` with a narrower
+    /// structure than that type.
     async fn read_checked(
         &self,
         checked: AccessChecked,
@@ -1612,16 +1731,12 @@ impl ChannelSource for GatewayChannelSource {
         if !checked.allows_read() {
             return None;
         }
-        let client = self.upstream_client_for(&ctx);
-        let read = match ctx.pv_request.as_ref() {
-            Some(req) => {
-                client
-                    .pvget_pv_field_with_request_value_marked(&name, req)
-                    .await
-            }
-            None => client.pvget_marked(&name).await,
-        };
-        read.ok().map(upstream_read)
+        self.cache
+            .client()
+            .pvget_marked(&name)
+            .await
+            .ok()
+            .map(upstream_read)
     }
 
     async fn get_value_checked(
@@ -1633,69 +1748,30 @@ impl ChannelSource for GatewayChannelSource {
         if !checked.allows_read() {
             return None;
         }
-        // Forward a real upstream ChannelGet through the per-credential
-        // client so the upstream IOC sees the real downstream identity and
-        // owns GET freshness — the same identity-preserving routing
-        // `put_value_checked` / `rpc_checked` already use.
-        // pva2pva `p2pApp/channel.cpp:109-115` forwards createChannelGet
+        // Forward a real upstream ChannelGet so the upstream IOC owns GET
+        // freshness. pva2pva `p2pApp/channel.cpp:109-115` forwards createChannelGet
         // rather than replaying the monitor cache; the snapshot path
         // returned stale cache state and never ran the upstream GET-side
-        // handler.
-        //
-        // Carry the downstream's preserved pvRequest upstream when one was
-        // sent, so a `field(...)` projection or `record._options` set on the
-        // downstream GET reaches the upstream IOC verbatim — exactly what
-        // `GWChannel::createChannelGet` does, forwarding the requester's
-        // pvRequest to the upstream `createChannelGet`
-        // (epics-base/modules/pva2pva/p2pApp/channel.cpp:109-115). Falls back
-        // to the default request when the downstream sent none.
-        let client = self.upstream_client_for(&ctx);
-        match ctx.pv_request.as_ref() {
-            Some(req) => client
-                .pvget_pv_field_with_request_value(&name, req)
-                .await
-                .map(|(_desc, value)| value)
-                .ok(),
-            None => client.pvget(&name).await.ok(),
-        }
+        // handler. The request is the default one: see `read_checked`.
+        self.cache.client().pvget(&name).await.ok()
     }
 
-    /// route MONITOR through per-credential upstream cache.
     async fn subscribe_checked(
         &self,
         checked: AccessChecked,
         ctx: ChannelContext,
     ) -> Option<MonitorStream<PvField>> {
-        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
-        if !checked.allows_read() {
-            return None;
-        }
-        self.subscribe_inner(
-            self.upstream_cache_for(&ctx),
-            &name,
-            ctx.pv_request.as_ref(),
-        )
-        .await
-        .map(|(_initial, updates)| monitor_updates_to_values(self.reactor(), updates))
+        self.subscribe_checked_opts(checked, ctx, Default::default())
+            .await
     }
 
-    /// route raw MONITOR through per-credential upstream cache.
     async fn subscribe_raw_checked(
         &self,
         checked: AccessChecked,
         ctx: ChannelContext,
     ) -> Option<MonitorStream<epics_pva_rs::server_native::RawMonitorEvent>> {
-        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
-        if !checked.allows_read() {
-            return None;
-        }
-        self.subscribe_raw_inner(
-            self.upstream_cache_for(&ctx),
-            &name,
-            ctx.pv_request.as_ref(),
-        )
-        .await
-        .map(|(_initial, updates)| MonitorStream::Channel(updates))
+        self.subscribe_raw_checked_opts(checked, ctx, Default::default())
+            .await
     }
 
     /// decoded MONITOR with the downstream's event-affecting
@@ -1716,23 +1792,29 @@ impl ChannelSource for GatewayChannelSource {
     /// Carrying the request upstream removes the dual meaning that forced
     /// the old reject-gate: there is no longer a "default fanout" stream
     /// whose events diverge from what an event-affecting option demands,
-    /// so nothing has to be rejected. `opts` is therefore redundant here —
-    /// the full request is forwarded structurally via `ctx.pv_request`
-    /// (threaded through `subscribe_checked` → `subscribe_inner` →
-    /// `ChannelCache::lookup_with_request`).
+    /// so nothing has to be rejected. The full request is forwarded
+    /// structurally via `ctx.pv_request` (threaded through
+    /// `subscribe_inner` → `ChannelCache::lookup_with_request`); of `opts`
+    /// only `queue_size` is read, which sizes this monitor's own queue.
     async fn subscribe_checked_opts(
         &self,
         checked: AccessChecked,
         ctx: ChannelContext,
-        _opts: epics_pva_rs::server_native::MonitorOptions,
+        opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> Option<MonitorStream<PvField>> {
-        // Delegate to the ACF-gated `subscribe_checked` path, which
-        // forwards `ctx.pv_request` to a per-pvRequest upstream monitor.
-        // The cooked `subscribe_checked_opts_marked` variant the server
-        // dispatches on routes through this method via the trait default
-        // and wraps each value with `marked: None`, like every non-group
-        // source.
-        self.subscribe_checked(checked, ctx).await
+        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
+        if !checked.allows_read() {
+            return None;
+        }
+        self.subscribe_inner(
+            self.cache.clone(),
+            &name,
+            ctx.pv_request.as_ref(),
+            opts.queue_size,
+            plain_value,
+        )
+        .await
+        .map(|(_initial, updates)| MonitorStream::Ring(updates))
     }
 
     /// Raw-path counterpart of [`Self::subscribe_checked_opts`]. Same
@@ -1741,9 +1823,20 @@ impl ChannelSource for GatewayChannelSource {
         &self,
         checked: AccessChecked,
         ctx: ChannelContext,
-        _opts: epics_pva_rs::server_native::MonitorOptions,
+        opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> Option<MonitorStream<epics_pva_rs::server_native::RawMonitorEvent>> {
-        self.subscribe_raw_checked(checked, ctx).await
+        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
+        if !checked.allows_read() {
+            return None;
+        }
+        self.subscribe_raw_inner(
+            self.cache.clone(),
+            &name,
+            ctx.pv_request.as_ref(),
+            opts.queue_size,
+        )
+        .await
+        .map(|(_initial, updates)| MonitorStream::Ring(updates))
     }
 
     /// Single-seed MONITOR (the server's monitor START dispatch path).
@@ -1754,14 +1847,14 @@ impl ChannelSource for GatewayChannelSource {
     /// trait default would instead seed via `read_checked`, which for the
     /// gateway forwards a FRESH upstream ChannelGet (like its
     /// `get_value_checked` — correct for a standalone GET, wrong for a
-    /// monitor seed) AND would double-seed against this stream. `_opts`
-    /// is redundant: the full request travels upstream via
-    /// `ctx.pv_request`.
+    /// monitor seed) AND would double-seed against this stream. The full
+    /// request travels upstream via `ctx.pv_request`; `opts.queue_size`
+    /// sizes this monitor's own queue.
     async fn subscribe_seeded(
         &self,
         checked: AccessChecked,
         ctx: ChannelContext,
-        _opts: epics_pva_rs::server_native::MonitorOptions,
+        opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> Option<
         epics_pva_rs::server_native::source::SubscriptionSeed<
             epics_pva_rs::server_native::source::MonitorUpdate,
@@ -1773,9 +1866,11 @@ impl ChannelSource for GatewayChannelSource {
         }
         let (initial, updates) = self
             .subscribe_inner(
-                self.upstream_cache_for(&ctx),
+                self.cache.clone(),
                 &name,
                 ctx.pv_request.as_ref(),
+                opts.queue_size,
+                Some,
             )
             .await?;
         // `subscribe_inner` already yields a `MonitorUpdate` stream that
@@ -1795,7 +1890,7 @@ impl ChannelSource for GatewayChannelSource {
             // other rule — they carry the upstream event's own changed bitset
             // through `MonitorUpdate::marked` (`moncache.cpp:142`).
             initial,
-            updates: MonitorStream::Channel(updates),
+            updates: MonitorStream::Ring(updates),
             on_start: None,
         })
     }
@@ -1808,7 +1903,7 @@ impl ChannelSource for GatewayChannelSource {
         &self,
         checked: AccessChecked,
         ctx: ChannelContext,
-        _opts: epics_pva_rs::server_native::MonitorOptions,
+        opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> Option<
         epics_pva_rs::server_native::source::SubscriptionSeed<
             epics_pva_rs::server_native::RawMonitorEvent,
@@ -1820,9 +1915,10 @@ impl ChannelSource for GatewayChannelSource {
         }
         let (initial, updates) = self
             .subscribe_raw_inner(
-                self.upstream_cache_for(&ctx),
+                self.cache.clone(),
                 &name,
                 ctx.pv_request.as_ref(),
+                opts.queue_size,
             )
             .await?;
         Some(epics_pva_rs::server_native::source::SubscriptionSeed {
@@ -1831,7 +1927,7 @@ impl ChannelSource for GatewayChannelSource {
             // through the decoded path, so it goes on the wire with exactly
             // that bitset.
             initial,
-            updates: MonitorStream::Channel(updates),
+            updates: MonitorStream::Ring(updates),
             on_start: None,
         })
     }
@@ -1867,6 +1963,7 @@ impl ChannelSource for GatewayChannelSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use epics_base_rs::runtime::task::Period;
     use epics_base_rs::server::access_security::parse_acf;
     use epics_pva_rs::server_native::source::OpErrorKind;
 
@@ -1926,69 +2023,91 @@ mod tests {
             .await
     }
 
-    /// operator cache administration must span the shared
-    /// cache AND every per-credential upstream cache, not just the
-    /// shared one. An entry living only in a credentialed cache must be
-    /// counted, droppable, and flushable through the gateway-level
-    /// all-layers API the control RPCs route through.
+    /// One peer opens a name twice across a pvlist reload that remaps it: each
+    /// channel stays credited to the upstream it opened on, so closing the
+    /// first frees only the first upstream's hold, and a drop of the second
+    /// upstream closes only the second channel.
+    #[cfg(tokio_backend)]
     #[tokio::test]
-    async fn control_admin_spans_per_credential_caches() {
+    async fn a_channel_reopened_across_a_reload_is_credited_to_its_own_upstream() {
         let src = make_source();
-        // One entry in the shared cache (anonymous identity).
-        src.cache.insert_test_entry("SHARED:PV").await;
-        // One entry in a per-credential cache (alice/ca) — built via the
-        // same selector the credentialed GET/MONITOR path uses.
-        let ctx = make_ctx("h", "alice", "ca");
-        let cred_cache = src.upstream_cache_for_test(&ctx);
-        cred_cache.insert_test_entry("CRED:PV").await;
+        let ctx = make_ctx("", "", "anonymous");
+        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        let (first, second) = (
+            ChannelControl::new(1, tx.clone()),
+            ChannelControl::new(2, tx),
+        );
+        src.cache.insert_test_connection("US:A").await;
+        src.cache.insert_test_connection("US:B").await;
+        src.set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:A\n"));
+        src.notify_channel_open(b"GW:N", &ctx, &first);
+        src.set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:B\n"));
+        src.notify_channel_open(b"GW:N", &ctx, &second);
 
-        // Count aggregates both layers (shared-only would report 1).
-        assert_eq!(src.total_cached_entry_count().await, 2);
-        // Drop reaches the per-credential entry (shared-only drop_entry
-        // would return false and leave the credentialed monitor alive).
-        assert!(src.drop_entry_all_caches("CRED:PV").await);
-        assert_eq!(src.total_cached_entry_count().await, 1);
-        // Flush clears the remaining shared entry too.
-        assert_eq!(src.flush_all_caches().await, 1);
-        assert_eq!(src.total_cached_entry_count().await, 0);
+        src.notify_channel_close(b"GW:N", &ctx, &first);
+        src.cache.cleanup_tick_for_test().await;
+        src.cache.cleanup_tick_for_test().await;
+        assert_eq!(src.cache.names().await, ["US:B"]);
+        assert!(src.cache.drop_entry("US:B").await);
+        assert_eq!(closed.try_recv().ok(), Some(second));
+        assert!(closed.try_recv().is_err());
     }
 
-    /// `set_channel_invalidator` wires the server-wide invalidator
-    /// into the shared cache AND every per-credential cache built afterward,
-    /// so an operator `<prefix>:drop` routed through the gateway publishes
-    /// the dropped name — the downstream effect being a server-initiated
-    /// DESTROY_CHANNEL of the live channel, not just a silently-ended
-    /// monitor. Asserts both cache layers publish onto the one invalidator.
+    /// A channel opening on an upstream that is not connected by then is
+    /// closed, as p4p closes one whose `connector->connected()` is false
+    /// (`pvxs_gw.cpp:818-823`): the upstream was lost, or dropped, after
+    /// the channel's admission, or the pvlist stopped serving its name.
+    /// One on a connected upstream stays open.
+    #[cfg(tokio_backend)]
     #[tokio::test]
-    async fn set_channel_invalidator_wires_shared_and_per_credential_caches() {
+    async fn a_channel_opening_on_an_unconnected_upstream_is_closed() {
         let src = make_source();
-        let inv = ChannelInvalidator::new();
-        let mut rx = inv.subscribe();
-        src.set_channel_invalidator(inv.clone());
+        let ctx = make_ctx("", "", "anonymous");
+        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        src.cache.insert_test_connection("US:LOST").await;
+        src.cache.lose_test_connection("US:LOST").await;
+        src.cache.insert_test_connection("US:DROPPED").await;
+        assert!(src.cache.drop_entry("US:DROPPED").await);
+        src.cache.insert_test_connection("US:UP").await;
+        src.set_pvlist(pvlist(".* ALLOW\nUS:DENIED DENY\n"));
+        for (sid, name) in [
+            (1, "US:LOST"),
+            (2, "US:DROPPED"),
+            (3, "US:DENIED"),
+            (4, "US:UP"),
+        ] {
+            let channel = ChannelControl::new(sid, tx.clone());
+            src.notify_channel_open(name.as_bytes(), &ctx, &channel);
+            let close = closed.try_recv().ok().map(|c| c.sid());
+            let want = (name != "US:UP").then_some(sid);
+            assert_eq!(close, want, "{name}");
+        }
+    }
 
-        // Shared (anonymous) cache publishes on a drop routed through the
-        // gateway-level all-caches API the control RPC uses. Each drop
-        // publishes one batch carrying the removed name(s).
-        src.cache.insert_test_entry("SHARED:PV").await;
-        assert!(src.drop_entry_all_caches("SHARED:PV").await);
-        assert_eq!(
-            rx.try_recv().expect("shared-cache drop published").to_vec(),
-            vec!["SHARED:PV".to_string()]
-        );
-
-        // A per-credential cache built AFTER wiring inherits the SAME
-        // invalidator (upstream_cache_for applies the stored handle to fresh
-        // caches), so a credentialed drop publishes onto the same invalidator.
-        let ctx = make_ctx("h", "alice", "ca");
-        let cred_cache = src.upstream_cache_for_test(&ctx);
-        cred_cache.insert_test_entry("CRED:PV").await;
-        assert!(src.drop_entry_all_caches("CRED:PV").await);
-        assert_eq!(
-            rx.try_recv()
-                .expect("per-credential-cache drop published")
-                .to_vec(),
-            vec!["CRED:PV".to_string()]
-        );
+    /// A monitor closed on a PV that never posts again ends its forwarder:
+    /// its subscriber slot frees and the cache entry stops being retained
+    /// by it, on the decoded and the raw path alike.
+    #[tokio::test]
+    async fn closing_a_monitor_on_a_quiet_pv_ends_its_forwarder() {
+        let src = make_source();
+        for raw in [false, true] {
+            src.cache.insert_test_entry("Q:PV").await;
+            let stream = if raw {
+                src.subscribe_raw(b"Q:PV").await.map(drop)
+            } else {
+                src.subscribe(b"Q:PV").await.map(drop)
+            };
+            assert!(stream.is_some(), "raw {raw}");
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while src.live_subscribers() > 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "a closed monitor's forwarder kept its slot (raw {raw})"
+                );
+                epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
+            }
+        }
     }
 
     /// pva2pva exposes no `channelList`, so a gateway's `server`
@@ -2330,6 +2449,527 @@ ASG(LOCKED) {
         );
     }
 
+    /// A source whose upstream client is pinned at `upstream`, and whose
+    /// channel admission would wait out a whole fact budget.
+    #[cfg(tokio_backend)]
+    fn source_pinned_at(upstream: SocketAddr) -> GatewayChannelSource {
+        let client = PvaClient::builder()
+            .server_addr(upstream)
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        let mut src = GatewayChannelSource::new(cache);
+        src.connect_timeout = fact_budget::FACT_BUDGET;
+        src
+    }
+
+    /// An upstream that types a GET as pvDatabase's PVCopy does: a request
+    /// naming fields gets a structure of only those fields, the default
+    /// request the whole record, which is also what GET_FIELD gives.
+    #[cfg(tokio_backend)]
+    async fn pvdatabase_upstream() -> SocketAddr {
+        use epics_pva_rs::proto::{
+            ByteOrder, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,
+            encode_string_into,
+        };
+        use epics_pva_rs::pvdata::ScalarType;
+        use epics_pva_rs::pvdata::encode::{decode_type_desc, encode_type_desc};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const LE: ByteOrder = ByteOrder::Little;
+        fn frame(cmd: Command, payload: Vec<u8>) -> Vec<u8> {
+            let mut out = Vec::new();
+            PvaHeader::application(true, LE, cmd.code(), payload.len() as u32).write_into(&mut out);
+            out.extend_from_slice(&payload);
+            out
+        }
+        fn u32_at(p: &[u8], at: usize) -> u32 {
+            u32::from_le_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]])
+        }
+        fn names_fields(request: &[u8]) -> bool {
+            let Ok(FieldDesc::Structure { fields, .. }) =
+                decode_type_desc(&mut std::io::Cursor::new(request), LE)
+            else {
+                return false;
+            };
+            fields.iter().any(|(name, desc)| {
+                name == "field"
+                    && matches!(desc, FieldDesc::Structure { fields, .. } if !fields.is_empty())
+            })
+        }
+        let record = FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![
+                ("value".into(), FieldDesc::Scalar(ScalarType::Double)),
+                ("count".into(), FieldDesc::Scalar(ScalarType::Int)),
+            ]
+            .into(),
+        };
+        let copy = FieldDesc::Structure {
+            struct_id: "structure".into(),
+            fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (record, copy) = (record.clone(), copy.clone());
+                tokio::spawn(async move {
+                    let mut hello = Vec::new();
+                    PvaHeader::control(true, LE, ControlCommand::SetByteOrder.code(), 0)
+                        .write_into(&mut hello);
+                    let mut p = Vec::new();
+                    p.put_u32(0x10000, LE);
+                    p.put_u16(32_767, LE);
+                    encode_size_into(1, LE, &mut p);
+                    encode_string_into("anonymous", LE, &mut p);
+                    hello.extend_from_slice(&frame(Command::ConnectionValidation, p));
+                    if sock.write_all(&hello).await.is_err() {
+                        return;
+                    }
+                    let mut copied = HashMap::new();
+                    let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                    while let Ok(got @ 1..) = sock.read(&mut chunk).await {
+                        buf.extend_from_slice(&chunk[..got]);
+                        while buf.len() >= 8 && buf.len() >= 8 + u32_at(&buf, 4) as usize {
+                            let len = u32_at(&buf, 4) as usize;
+                            let (cmd, payload) = (buf[3], buf[8..8 + len].to_vec());
+                            buf.drain(..8 + len);
+                            let reply = match Command::from_code(cmd) {
+                                Some(Command::ConnectionValidation) => {
+                                    frame(Command::ConnectionValidated, vec![0xFF])
+                                }
+                                Some(Command::CreateChannel) => {
+                                    let mut p = Vec::new();
+                                    p.put_u32(u32_at(&payload, 2), LE);
+                                    p.put_u32(1, LE);
+                                    Status::ok().write_into(LE, &mut p);
+                                    frame(Command::CreateChannel, p)
+                                }
+                                Some(Command::GetField) => {
+                                    let mut p = Vec::new();
+                                    p.put_u32(u32_at(&payload, 4), LE);
+                                    Status::ok().write_into(LE, &mut p);
+                                    encode_type_desc(&record, LE, &mut p);
+                                    frame(Command::GetField, p)
+                                }
+                                Some(Command::Get) => {
+                                    let (ioid, subcmd) = (u32_at(&payload, 4), payload[8]);
+                                    let mut p = Vec::new();
+                                    p.put_u32(ioid, LE);
+                                    p.put_u8(subcmd);
+                                    Status::ok().write_into(LE, &mut p);
+                                    if subcmd & 0x08 != 0 {
+                                        let narrowed = names_fields(&payload[9..]);
+                                        copied.insert(ioid, narrowed);
+                                        let op = if narrowed { &copy } else { &record };
+                                        encode_type_desc(op, LE, &mut p);
+                                    } else if copied.get(&ioid) == Some(&true) {
+                                        p.extend_from_slice(&[0x01, 0x02]);
+                                        p.extend_from_slice(&2.5f64.to_le_bytes());
+                                    } else {
+                                        p.extend_from_slice(&[0x01, 0x06]);
+                                        p.extend_from_slice(&2.5f64.to_le_bytes());
+                                        p.extend_from_slice(&7i32.to_le_bytes());
+                                    }
+                                    frame(Command::Get, p)
+                                }
+                                _ => continue,
+                            };
+                            if sock.write_all(&reply).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// A downstream GET that selects fields reads a pvDatabase upstream
+    /// through the gateway. p4p sends a cached GET upstream with the
+    /// default request and its server applies the downstream selection
+    /// (`pvxs_gw.cpp` `onGetCached`), so the op keeps the record's type.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_field_get_reads_a_pvdatabase_upstream() {
+        let src = source_pinned_at(pvdatabase_upstream().await);
+        let server = epics_pva_rs::server_native::PvaServer::start(
+            Arc::new(src),
+            epics_pva_rs::server_native::PvaServerConfig::isolated(),
+        )
+        .unwrap();
+        let ds = PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let request = epics_pva_rs::pv_request::PvRequestExpr::parse("field(value)")
+            .unwrap()
+            .to_pv_field();
+        let (_, value) = ds
+            .pvget_pv_field_with_request_value("US:REC", &request)
+            .await
+            .expect("a field GET through the gateway");
+        let PvField::Structure(s) = value else {
+            panic!("not a structure: {value:?}");
+        };
+        assert_eq!(
+            s.get_value(),
+            Some(&epics_pva_rs::pvdata::ScalarValue::Double(2.5))
+        );
+    }
+
+    /// An upstream serving one writable NTScalar double, `name`.
+    #[cfg(tokio_backend)]
+    fn writable_upstream(
+        name: &str,
+    ) -> (
+        epics_pva_rs::server_native::PvaServer,
+        epics_pva_rs::server_native::SharedPV,
+    ) {
+        use epics_pva_rs::pvdata::{PvStructure, ScalarType, ScalarValue};
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+        let pv = SharedPV::build_mailbox();
+        let mut value = PvStructure::new("epics:nt/NTScalar:1.0");
+        value
+            .fields
+            .push(("value".into(), PvField::Scalar(ScalarValue::Double(1.0))));
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(value),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add(name, pv.clone());
+        let server = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+        (server, pv)
+    }
+
+    /// The accounts of the connections the upstream holds.
+    #[cfg(tokio_backend)]
+    fn upstream_accounts(us: &epics_pva_rs::server_native::PvaServer) -> Vec<String> {
+        us.report()
+            .peers
+            .into_iter()
+            .filter_map(|(_, p)| p.credentials.map(|(account, _)| account.to_string()))
+            .collect()
+    }
+
+    /// The GET, PUT, MONITOR and RPC frames the upstream has received.
+    #[cfg(tokio_backend)]
+    fn upstream_ops(us: &epics_pva_rs::server_native::PvaServer) -> u64 {
+        us.report().peers.iter().map(|(_, p)| p.ops_init).sum()
+    }
+
+    /// A downstream server over `src`, and a client of it for `account`.
+    #[cfg(tokio_backend)]
+    fn serve_downstream(
+        src: GatewayChannelSource,
+    ) -> (
+        epics_pva_rs::server_native::PvaServer,
+        impl Fn(&str) -> PvaClient,
+    ) {
+        let server = epics_pva_rs::server_native::PvaServer::start(
+            Arc::new(src),
+            epics_pva_rs::server_native::PvaServerConfig::isolated(),
+        )
+        .unwrap();
+        let addr = server.tcp_addr();
+        let client = move |account: &str| {
+            PvaClient::builder()
+                .server_addr(addr)
+                .user(account)
+                .timeout(fact_budget::FACT_BUDGET)
+                .build()
+        };
+        (server, client)
+    }
+
+    #[cfg(tokio_backend)]
+    fn nt_double(v: f64) -> (PvField, epics_pva_rs::proto::BitSet) {
+        let mut s = epics_pva_rs::pvdata::PvStructure::new("epics:nt/NTScalar:1.0");
+        s.fields.push((
+            "value".into(),
+            PvField::Scalar(epics_pva_rs::pvdata::ScalarValue::Double(v)),
+        ));
+        let mut changed = epics_pva_rs::proto::BitSet::new();
+        changed.set(1);
+        (PvField::Structure(s), changed)
+    }
+
+    /// A peer the gateway ACF does not let write opens a PUT op, as p4p
+    /// lets it, and its put is refused; nothing reaches the upstream, under
+    /// its account at the op's INIT or under any at the put.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_denied_write_opens_nothing_upstream() {
+        let (us, _pv) = writable_upstream("US:W");
+        let src = source_pinned_at(us.tcp_addr());
+        src.set_acf(Some(
+            parse_acf(
+                "UAG(W) { alice }\nASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE) { UAG(W) }\n}\n",
+            )
+            .unwrap(),
+        ))
+        .await;
+        let (_ds, client) = serve_downstream(src);
+        let bob = client("bob");
+        let mut op = bob
+            .pvput_open("US:W", None)
+            .await
+            .expect("bob's PUT op opens");
+        let ops = upstream_ops(&us);
+        let (value, changed) = nt_double(5.0);
+        let refused = op
+            .put(&value, &changed)
+            .await
+            .expect_err("bob's put is refused");
+        assert!(
+            refused
+                .to_string()
+                .contains("Put permission denied by gateway"),
+            "{refused}"
+        );
+        assert_eq!(
+            upstream_ops(&us),
+            ops,
+            "bob's refused put reached the upstream"
+        );
+        assert!(
+            !upstream_accounts(&us).iter().any(|a| a == "bob"),
+            "the upstream saw bob: {:?}",
+            upstream_accounts(&us)
+        );
+    }
+
+    /// The identity pool bounds the upstream connections PUT ops hold: with
+    /// room for one identity, carol's op closes alice's connection, and
+    /// alice's op then puts through a connection reopened for her.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn put_ops_hold_no_more_identities_than_the_pool_allows() {
+        let (us, pv) = writable_upstream("US:W");
+        let src = source_pinned_at(us.tcp_addr());
+        src.set_max_upstream_identities(1);
+        let (_ds, client) = serve_downstream(src);
+        let (alice, carol) = (client("alice"), client("carol"));
+        let mut alice_op = alice.pvput_open("US:W", None).await.expect("alice's op");
+        let _carol_op = carol.pvput_open("US:W", None).await.expect("carol's op");
+
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while upstream_accounts(&us).iter().any(|a| a == "alice") {
+            assert!(
+                Instant::now() < deadline,
+                "alice's upstream connection outlived her eviction: {:?}",
+                upstream_accounts(&us)
+            );
+            // Alice's downstream circuit stays busy, so only the eviction
+            // can end her upstream connection.
+            alice.pvget("US:W").await.expect("alice's get");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (value, changed) = nt_double(5.0);
+        alice_op
+            .put(&value, &changed)
+            .await
+            .expect("alice's put after her eviction");
+        let PvField::Structure(now) = pv.current().unwrap() else {
+            panic!("not a structure");
+        };
+        assert_eq!(
+            now.get_value(),
+            Some(&epics_pva_rs::pvdata::ScalarValue::Double(5.0))
+        );
+    }
+
+    /// A request in flight on one identity outlives a new identity's
+    /// arrival at a full pool: with room for one identity, alice's RPC
+    /// waits on the upstream while carol's comes, and carol's is refused
+    /// rather than alice's client closed under it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_full_pool_refuses_a_new_identity_rather_than_end_a_request_in_flight() {
+        let (us, pv) = writable_upstream("US:W");
+        let (started_tx, started) = tokio::sync::oneshot::channel::<()>();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let held = Arc::new(Mutex::new(Some((started_tx, released))));
+        pv.on_rpc_async(move |_pv, desc, value| {
+            let held = held.lock().take();
+            async move {
+                if let Some((started, released)) = held {
+                    let _ = started.send(());
+                    let _ = released.await;
+                }
+                Ok((desc, value))
+            }
+        });
+        let src = source_pinned_at(us.tcp_addr());
+        src.set_max_upstream_identities(1);
+        let (_ds, client) = serve_downstream(src);
+        let (alice, carol) = (client("alice"), client("carol"));
+        let (value, _) = nt_double(1.0);
+        let desc = value.descriptor();
+        let alices = {
+            let (desc, value) = (desc.clone(), value.clone());
+            tokio::spawn(async move { alice.pvrpc("US:W", &desc, &value).await })
+        };
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, started)
+            .await
+            .expect("alice's RPC never reached the upstream")
+            .unwrap();
+        let carols = carol.pvrpc("US:W", &desc, &value).await;
+        let _ = release.send(());
+        alices
+            .await
+            .unwrap()
+            .expect("alice's RPC, in flight when carol's came, completes");
+        let refused = carols.expect_err("carol's RPC is refused while every identity is busy");
+        assert!(refused.to_string().contains("in flight"), "{refused}");
+    }
+
+    /// The search answer for `name`, which must come on the first poll: the
+    /// UDP responder awaits each name in turn, so any upstream wait here
+    /// stalls every other search.
+    #[cfg(tokio_backend)]
+    async fn answer_at_once(src: &GatewayChannelSource, name: &[u8]) -> bool {
+        let search = std::pin::pin!(src.searchable_from(name, "127.0.0.1:5000".parse().unwrap()));
+        tokio::select! {
+            biased;
+            found = search => found,
+            () = std::future::ready(()) => panic!(
+                "the search for {} waited on the upstream",
+                String::from_utf8_lossy(name)
+            ),
+        }
+    }
+
+    /// An upstream that accepts the TCP connection and never validates it:
+    /// the search for a name not yet held opens the upstream channel and is
+    /// answered "not found" at once.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_for_an_unheld_name_never_waits_on_the_upstream() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let src = source_pinned_at(silent.local_addr().unwrap());
+        assert!(!answer_at_once(&src, b"US:SILENT").await);
+        assert!(!answer_at_once(&src, b"US:SILENT").await);
+        assert_eq!(src.cache.entry_count().await, 1, "the channel is held");
+    }
+
+    /// A channel admission waits for the held upstream channel only until
+    /// `connect_timeout` after it was last seen down: asked again within the
+    /// same outage, as a composite asks each source in turn, it answers at
+    /// once.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_admission_waits_once_per_upstream_outage() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut src = source_pinned_at(silent.local_addr().unwrap());
+        src.connect_timeout = Duration::from_millis(200);
+        assert!(!src.has_pv(b"US:SILENT").await);
+        let again = std::pin::pin!(src.has_pv(b"US:SILENT"));
+        tokio::select! {
+            biased;
+            found = again => assert!(!found),
+            () = std::future::ready(()) => panic!("the admission waited out a window that had passed"),
+        }
+    }
+
+    /// Once the held upstream channel connects, a search is answered at once
+    /// — also after the client's idle reaper has swept twice, since the
+    /// cache, not a pending search, keeps the channel.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_channel_answers_a_search_without_waiting() {
+        use epics_pva_rs::pvdata::{PvStructure, ScalarType, ScalarValue};
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+
+        let pv = SharedPV::new();
+        let mut value = PvStructure::new("epics:nt/NTScalar:1.0");
+        value
+            .fields
+            .push(("value".into(), PvField::Scalar(ScalarValue::Double(1.0))));
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(value),
+        )
+        .unwrap();
+        let upstream = SharedSource::new();
+        upstream.add("US:HELD", pv);
+        let server = PvaServer::start(Arc::new(upstream), PvaServerConfig::isolated()).unwrap();
+        let src = source_pinned_at(server.tcp_addr());
+
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while !answer_at_once(&src, b"US:HELD").await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the held channel connects");
+        for _ in 0..2 {
+            src.cache.client().cache_clear("").await;
+        }
+        assert!(answer_at_once(&src, b"US:HELD").await);
+    }
+
+    /// A search for a name whose upstream is not listening yet holds the
+    /// channel, and the hold keeps trying: once a server starts on the
+    /// pinned port, the search is answered at once.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_hold_connects_once_its_upstream_starts_listening() {
+        use epics_pva_rs::pvdata::{PvStructure, ScalarType, ScalarValue};
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let src = source_pinned_at(addr);
+        assert!(!answer_at_once(&src, b"US:LATE").await);
+
+        let pv = SharedPV::new();
+        let mut value = PvStructure::new("epics:nt/NTScalar:1.0");
+        value
+            .fields
+            .push(("value".into(), PvField::Scalar(ScalarValue::Double(1.0))));
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(value),
+        )
+        .unwrap();
+        let upstream = SharedSource::new();
+        upstream.add("US:LATE", pv);
+        let config = PvaServerConfig {
+            tcp_port: addr.port(),
+            ..PvaServerConfig::isolated()
+        };
+        let _server = PvaServer::start(Arc::new(upstream), config).unwrap();
+
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while !answer_at_once(&src, b"US:LATE").await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the held channel connects once its upstream listens");
+    }
+
     /// A new ACF reaches the gate only with its inputs' first readings, so
     /// reloading the same rules never drops a CALC grant in between:
     /// `gateAs::reInitialize` runs `gateAsCa` before any client sees the
@@ -2442,7 +3082,7 @@ ASG(LOCKED) {
             .await
             .unwrap_err();
         assert_eq!(err.kind, OpErrorKind::Denied);
-        assert_eq!(src.total_cached_entry_count().await, 0);
+        assert_eq!(src.cache.entry_count().await, 0);
     }
 
     /// `DENY FROM` refuses only the named host: the refused peer is not
@@ -2670,7 +3310,7 @@ ASG(DEFAULT) {
             pv_request: None,
             log: Default::default(),
         };
-        let client = src.upstream_client_for(&ctx);
+        let client = src.identities.client_for(&ctx).unwrap();
         let asserted = client
             .asserted_identity()
             .expect("x509 downstream must be recorded as a gateway-asserted identity");
@@ -2693,7 +3333,7 @@ ASG(DEFAULT) {
     async fn br_r8_ca_downstream_records_ca_method() {
         let src = make_source();
         let ctx = make_ctx("ws02.lab", "bob", "ca");
-        let client = src.upstream_client_for(&ctx);
+        let client = src.identities.client_for(&ctx).unwrap();
         let asserted = client
             .asserted_identity()
             .expect("per-credential upstream client must record the downstream identity");
@@ -2722,60 +3362,13 @@ ASG(DEFAULT) {
         );
     }
 
-    /// GET/MONITOR must route through per-credential upstream
-    /// caches so the upstream IOC's ACF sees the real downstream
-    /// identity. Pre-fix the default trait impls for `get_value_checked`,
-    /// `subscribe_checked`, and `subscribe_raw_checked` called the
-    /// ctx-less `get_value`/`subscribe`/`subscribe_raw` which all used
-    /// the single shared cache regardless of credentials.
-    ///
-    /// Upstream parity: pvxs p2pApp gateway source files (gw.cpp,
-    /// gwserver.cpp, gwprov.cpp) are not present in this pvxs checkout,
-    /// but the wire-compatible expectation is stated in the spec:
-    /// "the chosen trust boundary must be explicit" — the gateway must
-    /// not silently conflate per-client upstream authorization into a
-    /// single shared-client authorization.
-    #[tokio::test]
-    async fn br_r21_gateway_monitor_credential_scoping() {
-        let src = make_source();
-
-        let alice = make_ctx("host1", "alice", "x509");
-        let bob = make_ctx("host2", "bob", "ca");
-
-        // Two different credentials must route to SEPARATE upstream caches.
-        // Each cache is backed by its own PvaClient, so the upstream IOC
-        // sees the real downstream identity when applying ACF rules.
-        let cache_alice = src.upstream_cache_for_test(&alice);
-        let cache_bob = src.upstream_cache_for_test(&bob);
-        assert!(
-            !Arc::ptr_eq(&cache_alice, &cache_bob),
-            "alice (x509) and bob (ca) must use distinct upstream caches \
-             for per-credential upstream routing"
-        );
-
-        // Same credential must pool-share — no redundant upstream connections.
-        let cache_alice2 = src.upstream_cache_for_test(&alice);
-        assert!(
-            Arc::ptr_eq(&cache_alice, &cache_alice2),
-            "second call for same credential must reuse the existing upstream cache"
-        );
-
-        // Anonymous / empty credentials fall through to the shared gateway cache.
-        let anon = make_ctx("host3", "", "anonymous");
-        let cache_anon = src.upstream_cache_for_test(&anon);
-        assert!(
-            Arc::ptr_eq(&cache_anon, src.cache()),
-            "anonymous/empty credentials must reuse the shared upstream gateway cache"
-        );
-    }
-
-    /// Regression: the upstream-identity pools must be keyed
+    /// Regression: the upstream-identity pool must be keyed
     /// by host and authority too, not only `(account, method)`.
     /// Pre-fix two downstream peers with the same account+method but
     /// different host (or x509 certificate authority) collided on the
     /// `(account, method)` key and shared the first peer's upstream
-    /// PvaClient and ChannelCache — so the upstream IOC saw stale
-    /// host / asserted-authority data for audit and ACF.
+    /// PvaClient — so the upstream IOC saw stale host / asserted-authority
+    /// data for audit and ACF.
     #[tokio::test]
     async fn mr_r16_identity_pools_keyed_by_host_and_authority() {
         // Build a ChannelContext with an explicit authority — the
@@ -2792,87 +3385,68 @@ ASG(DEFAULT) {
         let alice_h1 = ctx_with("host-1", "alice", "ca", "");
         let alice_h2 = ctx_with("host-2", "alice", "ca", "");
 
-        let client_h1 = src.upstream_client_for(&alice_h1);
-        let client_h2 = src.upstream_client_for(&alice_h2);
+        let client_h1 = src.identities.client_for(&alice_h1).unwrap();
+        let client_h2 = src.identities.client_for(&alice_h2).unwrap();
         assert!(
-            !Arc::ptr_eq(&client_h1, &client_h2),
+            !Arc::ptr_eq(&client_h1.client, &client_h2.client),
             "same account/method from different hosts must get distinct \
              upstream clients"
-        );
-        let cache_h1 = src.upstream_cache_for_test(&alice_h1);
-        let cache_h2 = src.upstream_cache_for_test(&alice_h2);
-        assert!(
-            !Arc::ptr_eq(&cache_h1, &cache_h2),
-            "same account/method from different hosts must get distinct \
-             upstream caches"
         );
 
         // Same account + method + host, different x509 authority.
         let alice_ca_a = ctx_with("host-x", "alice", "x509", "Authority-A");
         let alice_ca_b = ctx_with("host-x", "alice", "x509", "Authority-B");
 
-        let client_a = src.upstream_client_for(&alice_ca_a);
-        let client_b = src.upstream_client_for(&alice_ca_b);
+        let client_a = src.identities.client_for(&alice_ca_a).unwrap();
+        let client_b = src.identities.client_for(&alice_ca_b).unwrap();
         assert!(
-            !Arc::ptr_eq(&client_a, &client_b),
+            !Arc::ptr_eq(&client_a.client, &client_b.client),
             "same account/method/host with different certificate \
              authorities must get distinct upstream clients"
         );
-        let cache_a = src.upstream_cache_for_test(&alice_ca_a);
-        let cache_b = src.upstream_cache_for_test(&alice_ca_b);
-        assert!(
-            !Arc::ptr_eq(&cache_a, &cache_b),
-            "same account/method/host with different certificate \
-             authorities must get distinct upstream caches"
-        );
 
         // Fully identical identity must still pool-share.
-        let client_h1_again = src.upstream_client_for(&alice_h1);
+        let client_h1_again = src.identities.client_for(&alice_h1).unwrap();
         assert!(
-            Arc::ptr_eq(&client_h1, &client_h1_again),
+            Arc::ptr_eq(&client_h1.client, &client_h1_again.client),
             "an identical identity (account, method, host, authority) \
              must reuse the pooled upstream client"
         );
-        let cache_h1_again = src.upstream_cache_for_test(&alice_h1);
-        assert!(
-            Arc::ptr_eq(&cache_h1, &cache_h1_again),
-            "an identical identity must reuse the pooled upstream cache"
-        );
     }
 
-    /// the upstream identity pools must be bounded. Pre-fix
-    /// `upstream_pool` and `upstream_caches` were plain `HashMap`s;
-    /// a downstream client that varied `(account, method)` on every
-    /// connection could grow them without limit. Post-fix both pools
-    /// cap at `max_upstream_identities` and evict the LRU entry.
+    /// the upstream identity pool must be bounded. Pre-fix
+    /// `upstream_pool` was a plain `HashMap`; a downstream client that
+    /// varied `(account, method)` on every connection could grow it
+    /// without limit. Post-fix the pool caps at `max_upstream_identities`
+    /// and evicts the LRU entry.
     ///
     /// This test fails on main (pool.len() == 3 after 3 distinct
     /// identities with cap=2) and passes after fix (pool.len() == 2).
     #[tokio::test]
     async fn br_r7_gateway_credential_pool_bounded() {
         let src = make_source();
-        // Cap both pools at 2 so the third identity triggers eviction.
+        // Cap the pool at 2 so the third identity triggers eviction.
         src.set_max_upstream_identities(2);
 
         let alice = make_ctx("h1", "alice", "ca");
         let bob = make_ctx("h2", "bob", "ca");
         let charlie = make_ctx("h3", "charlie", "ca");
 
-        // Fill pool to cap.
-        src.upstream_client_for(&alice);
-        src.upstream_client_for(&bob);
+        // Fill pool to cap; each lease ends at once, leaving both idle.
+        drop(src.identities.client_for(&alice));
+        drop(src.identities.client_for(&bob));
         assert_eq!(
-            src.upstream_pool.lock().map.len(),
+            src.identities.pool.lock().slots.len(),
             2,
             "pool must hold exactly 2 entries after 2 distinct identities"
         );
 
         // Access alice to make it the most-recently used.
-        src.upstream_client_for(&alice);
+        drop(src.identities.client_for(&alice));
 
         // Third distinct identity: must evict LRU (bob), keeping alice + charlie.
-        src.upstream_client_for(&charlie);
-        let pool_len = src.upstream_pool.lock().map.len();
+        drop(src.identities.client_for(&charlie));
+        let pool_len = src.identities.pool.lock().slots.len();
         assert_eq!(
             pool_len, 2,
             "pool must not exceed cap=2 after a third distinct identity; got {pool_len}"
@@ -2880,41 +3454,31 @@ ASG(DEFAULT) {
 
         // bob (LRU) must be gone; alice and charlie must be present.
         {
-            let pool = src.upstream_pool.lock();
+            let pool = src.identities.pool.lock();
             assert!(
-                !pool.map.contains_key(&UpstreamIdentityKey::from_ctx(&bob)),
+                !pool
+                    .slots
+                    .contains_key(&UpstreamIdentityKey::from_ctx(&bob)),
                 "bob (LRU) must be evicted"
             );
             assert!(
-                pool.map
+                pool.slots
                     .contains_key(&UpstreamIdentityKey::from_ctx(&alice)),
                 "alice (MRU) must be retained"
             );
             assert!(
-                pool.map
+                pool.slots
                     .contains_key(&UpstreamIdentityKey::from_ctx(&charlie)),
                 "charlie (newest) must be retained"
             );
         }
-
-        // Same cap applies to upstream_caches.
-        src.upstream_cache_for_test(&alice);
-        src.upstream_cache_for_test(&bob);
-        assert_eq!(src.upstream_caches.lock().map.len(), 2);
-        src.upstream_cache_for_test(&alice); // refresh alice
-        src.upstream_cache_for_test(&charlie);
-        let cache_len = src.upstream_caches.lock().map.len();
-        assert_eq!(
-            cache_len, 2,
-            "upstream_caches must not exceed cap=2; got {cache_len}"
-        );
     }
 
     /// Regression: the reported upstream-identity cap must
-    /// always reflect the cap actually enforced by the pools.
+    /// always reflect the cap actually enforced by the pool.
     /// Pre-fix `max_upstream_identities` was a `pub` field that
     /// `set_max_upstream_identities` never updated, so the reported
-    /// value desynced from the real `BoundedPool` capacity. Post-fix
+    /// value desynced from the real pool capacity. Post-fix
     /// the accessor reads the live pool cap directly.
     #[tokio::test]
     async fn mr_r6_max_upstream_identities_tracks_setter() {
@@ -2938,13 +3502,8 @@ ASG(DEFAULT) {
         // The accessor must agree with the actual pool eviction bound.
         assert_eq!(
             src.max_upstream_identities(),
-            src.upstream_pool.lock().capacity(),
+            src.identities.pool.lock().max,
             "reported cap must equal upstream_pool capacity"
-        );
-        assert_eq!(
-            src.max_upstream_identities(),
-            src.upstream_caches.lock().capacity(),
-            "reported cap must equal upstream_caches capacity"
         );
 
         // The setter floors at 1; the accessor must reflect that too.
@@ -2954,6 +3513,125 @@ ASG(DEFAULT) {
             1,
             "accessor must report the floored cap of 1"
         );
+    }
+
+    /// The identities the pool holds.
+    fn pooled(src: &GatewayChannelSource) -> Vec<String> {
+        let mut held: Vec<String> = src
+            .identities
+            .pool
+            .lock()
+            .slots
+            .keys()
+            .map(|key| key.account.to_string())
+            .collect();
+        held.sort();
+        held
+    }
+
+    /// A new identity at a full pool takes the slot of the least recently
+    /// used idle identity, passing over an older one with a lease alive.
+    #[tokio::test]
+    async fn a_new_identity_evicts_the_least_recent_idle_identity_only() {
+        let src = make_source();
+        src.set_max_upstream_identities(2);
+        let alice = src
+            .identities
+            .client_for(&make_ctx("h", "alice", "ca"))
+            .unwrap();
+        drop(src.identities.client_for(&make_ctx("h", "bob", "ca")));
+        drop(
+            src.identities
+                .client_for(&make_ctx("h", "carol", "ca"))
+                .unwrap(),
+        );
+        assert_eq!(pooled(&src), ["alice", "carol"]);
+        let again = src
+            .identities
+            .client_for(&make_ctx("h", "alice", "ca"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&alice.client, &again.client));
+    }
+
+    /// A full pool whose every identity has a lease alive refuses a new
+    /// identity at once and keeps the busy ones; an anonymous peer, which
+    /// takes no slot, is still served.
+    #[tokio::test]
+    async fn a_full_pool_of_leased_identities_refuses_a_new_one_at_once() {
+        let src = make_source();
+        src.set_max_upstream_identities(1);
+        let _alice = src
+            .identities
+            .client_for(&make_ctx("h", "alice", "ca"))
+            .unwrap();
+        let refused = src
+            .identities
+            .client_for(&make_ctx("h", "carol", "ca"))
+            .err()
+            .expect("carol is refused");
+        assert!(refused.to_string().contains("in flight"), "{refused}");
+        assert_eq!(pooled(&src), ["alice"]);
+        let anonymous = src
+            .identities
+            .client_for(&make_ctx("h", "", "anonymous"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&anonymous.client, &src.identities.base));
+    }
+
+    /// An identity whose last lease ends is idle, and the next new identity
+    /// takes its slot.
+    #[tokio::test]
+    async fn an_identity_whose_last_lease_ends_frees_its_slot() {
+        let src = make_source();
+        src.set_max_upstream_identities(1);
+        let first = src
+            .identities
+            .client_for(&make_ctx("h", "alice", "ca"))
+            .unwrap();
+        let second = src
+            .identities
+            .client_for(&make_ctx("h", "alice", "ca"))
+            .unwrap();
+        drop(first);
+        assert!(
+            src.identities
+                .client_for(&make_ctx("h", "carol", "ca"))
+                .is_err()
+        );
+        drop(second);
+        drop(
+            src.identities
+                .client_for(&make_ctx("h", "carol", "ca"))
+                .unwrap(),
+        );
+        assert_eq!(pooled(&src), ["carol"]);
+    }
+
+    /// A pool shrunk below the identities with a lease alive keeps them
+    /// until each one's last lease ends, then evicts it.
+    #[tokio::test]
+    async fn a_shrunk_pool_evicts_a_leased_identity_when_its_lease_ends() {
+        let src = make_source();
+        src.set_max_upstream_identities(3);
+        let alice = src
+            .identities
+            .client_for(&make_ctx("h", "alice", "ca"))
+            .unwrap();
+        let bob = src
+            .identities
+            .client_for(&make_ctx("h", "bob", "ca"))
+            .unwrap();
+        drop(
+            src.identities
+                .client_for(&make_ctx("h", "carol", "ca"))
+                .unwrap(),
+        );
+        src.set_max_upstream_identities(1);
+        assert_eq!(pooled(&src), ["alice", "bob"]);
+        drop(bob);
+        assert_eq!(pooled(&src), ["alice"]);
+        drop(alice);
+        assert_eq!(pooled(&src), ["alice"]);
     }
 
     // ---- re-framing a lagged subscriber from the merged snapshot -------
@@ -3050,33 +3728,156 @@ ASG(DEFAULT) {
         assert!(value_overrun_paths(&PvField::Scalar(ScalarValue::Double(1.0))).is_empty());
     }
 
-    /// Cooked/typed fanout loss accounting: when a subscriber's broadcast
-    /// receiver lags (its single-slot mpsc backpressure stalls the forwarder
-    /// while the upstream keeps producing), the next delivered `MonitorUpdate`
-    /// must carry the lost leaves in its `overrun` set (pva2pva
-    /// moncache.cpp:160-168). Server-side accounting: the cooked DATA frame's
-    /// trailing overrun bitset stays hard-empty, as pvxs's is
-    /// (servermon.cpp:174-176) — only the raw forwarder puts overrun bits on
-    /// the wire.
+    /// A downstream monitor never delivers an update older than, or equal
+    /// to, one it already delivered. A slow consumer leaves both monitors'
+    /// one-deep queues squashing, and their forwarders lagging when they fall
+    /// behind; each stream must stay strictly increasing across a squash or
+    /// a lag's re-frame, and end on the newest value.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cooked_fanout_reframes_the_snapshot_on_subscriber_lag() {
-        let mut src = make_source();
-        // Single-slot subscriber queue: the forwarder buffers one update then
-        // blocks on the second send, so it cannot drain the broadcast and a
-        // burst overflows the entry's broadcast buffer deterministically.
-        src.subscriber_queue = 1;
-        src.cache.insert_test_entry("OV:PV").await;
-
-        let (_seed, mut rx) = src
-            .subscribe_inner(src.cache.clone(), "OV:PV", None)
+    async fn a_lagging_subscriber_receives_strictly_increasing_updates() {
+        const N: usize = 200;
+        let src = make_source();
+        src.cache.insert_test_entry("ORD:PV").await;
+        let desc = FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+        };
+        let desc = Arc::new(desc);
+        let frame = |v: f64| {
+            let mut s = epics_pva_rs::pvdata::PvStructure::new("epics:nt/NTScalar:1.0");
+            s.fields
+                .push(("value".into(), PvField::Scalar(ScalarValue::Double(v))));
+            let mut changed = BitSet::new();
+            changed.set(1);
+            let mut body = Vec::new();
+            changed.write_into(ByteOrder::Little, &mut body);
+            epics_pva_rs::pvdata::encode::encode_pv_field_with_bitset(
+                &PvField::Structure(s),
+                &desc,
+                &changed,
+                0,
+                ByteOrder::Little,
+                &mut body,
+            );
+            bytes::Bytes::from(body)
+        };
+        let value_of = |v: &PvField| match v {
+            PvField::Structure(s) => match s.get_field("value") {
+                Some(PvField::Scalar(ScalarValue::Double(d))) => *d,
+                other => panic!("unexpected value {other:?}"),
+            },
+            other => panic!("unexpected value {other:?}"),
+        };
+        src.cache
+            .test_publish_frame("ORD:PV", &desc, frame(0.0), ByteOrder::Little)
+            .await;
+        let (_, mut cooked) = src
+            .subscribe_inner(src.cache.clone(), "ORD:PV", None, 1, Some)
             .await
-            .expect("subscribe to parked test entry");
+            .expect("cooked subscribe");
+        let (_, mut raw) = src
+            .subscribe_raw_inner(src.cache.clone(), "ORD:PV", None, 1)
+            .await
+            .expect("raw subscribe");
+        for i in 1..=N {
+            src.cache
+                .test_publish_frame("ORD:PV", &desc, frame(i as f64), ByteOrder::Little)
+                .await;
+        }
 
-        // Burst far past the broadcast buffer capacity BEFORE draining, so the
-        // stalled forwarder lags and drops intermediate updates. Each value is
-        // FOLDED into the entry, so `latest` is the merged snapshot a live
-        // upstream would leave behind — 63.0, the value of the last event, most
-        // of which this subscriber never saw.
+        let raw_value = |ev: &epics_pva_rs::server_native::RawMonitorEvent| {
+            let mut cur = std::io::Cursor::new(&ev.body_bytes[..]);
+            let changed = BitSet::decode(&mut cur, ev.byte_order).expect("changed");
+            let v = decode_pv_field_with_bitset(&desc, &changed, 0, &mut cur, ev.byte_order)
+                .expect("raw body decodes");
+            value_of(&v)
+        };
+        let newest = N as f64;
+        let cooked_seen = fact_budget::barrier::until_async(
+            "cooked: the newest value never arrived",
+            |_| false,
+            |v: &f64| *v == newest,
+            async |remaining| {
+                let u = tokio::time::timeout(remaining, cooked.recv())
+                    .await
+                    .ok()??;
+                Some(value_of(&u.value))
+            },
+        )
+        .await;
+        let raw_seen = fact_budget::barrier::until_async(
+            "raw: the newest value never arrived",
+            |_| false,
+            |v: &f64| *v == newest,
+            async |remaining| {
+                let ev = tokio::time::timeout(remaining, raw.recv()).await.ok()??;
+                Some(raw_value(&ev))
+            },
+        )
+        .await;
+        // One more post is the barrier for a stale update behind the newest:
+        // each stream delivers in order, so one would arrive before it.
+        let last = newest + 1.0;
+        src.cache
+            .test_publish_frame("ORD:PV", &desc, frame(last), ByteOrder::Little)
+            .await;
+        fact_budget::barrier::until_async(
+            "cooked: a stale update followed the newest",
+            |v: &f64| *v != last,
+            |v: &f64| *v == last,
+            async |remaining| {
+                let u = tokio::time::timeout(remaining, cooked.recv())
+                    .await
+                    .ok()??;
+                Some(value_of(&u.value))
+            },
+        )
+        .await;
+        fact_budget::barrier::until_async(
+            "raw: a stale update followed the newest",
+            |v: &f64| *v != last,
+            |v: &f64| *v == last,
+            async |remaining| {
+                let ev = tokio::time::timeout(remaining, raw.recv()).await.ok()??;
+                Some(raw_value(&ev))
+            },
+        )
+        .await;
+        for (stream, seen) in [("cooked", &cooked_seen), ("raw", &raw_seen)] {
+            assert!(
+                seen.len() < N,
+                "{stream}: the slow consumer must have lagged: {seen:?}"
+            );
+            assert!(
+                seen.windows(2).all(|w| w[0] < w[1]),
+                "{stream}: an update older than, or equal to, one already delivered: {seen:?}"
+            );
+            assert_eq!(seen.last(), Some(&(N as f64)), "{stream}: {seen:?}");
+        }
+    }
+
+    /// Cooked/typed fanout loss accounting: when a subscriber's broadcast
+    /// receiver lags (its forwarder fell behind while the upstream kept
+    /// producing), the update its forwarder sends next must carry the lost
+    /// leaves in its `overrun` set (pva2pva moncache.cpp:160-168).
+    /// Server-side accounting: the cooked DATA frame's trailing overrun bitset
+    /// stays hard-empty, as pvxs's is (servermon.cpp:174-176) — only the raw
+    /// forwarder puts overrun bits on the wire.
+    #[tokio::test]
+    async fn cooked_fanout_reframes_the_snapshot_on_subscriber_lag() {
+        let src = make_source();
+        src.cache.insert_test_entry("OV:PV").await;
+        let entry = src
+            .cache
+            .lookup_with_request("OV:PV", None, Duration::from_secs(2))
+            .await
+            .expect("the parked test entry");
+        let (_seed, mut rx) = entry.subscribe();
+
+        // Burst far past the broadcast buffer capacity with nothing reading,
+        // so the receiver lags. Each value is FOLDED into the entry, so
+        // `latest` is the merged snapshot a live upstream would leave behind —
+        // 63.0, the value of the last event, which this subscriber never saw.
         let mk = |v: f64| {
             let mut s = epics_pva_rs::pvdata::PvStructure::new("epics:nt/NTScalar:1.0");
             s.fields
@@ -3086,35 +3887,16 @@ ASG(DEFAULT) {
         for i in 0..64 {
             src.cache.test_publish("OV:PV", mk(i as f64)).await;
         }
+        let Delivery::Resync { seed, .. } = rx.next().await else {
+            panic!("a lagging receiver resumes from the merged snapshot");
+        };
 
         // R19-44: the post-lag update is a RE-FRAME of the merged snapshot —
         // whole structure (`marked: None`), carrying the value of an event the
         // subscriber never received — and it names the lost leaves in `overrun`.
         // Forwarding the next delta instead would have shipped only that
         // event's own leaves, losing every transition inside the dropped range.
-        let val = |u: &epics_pva_rs::server_native::MonitorUpdate| match &*u.value {
-            PvField::Structure(s) => match &s.fields[0].1 {
-                PvField::Scalar(ScalarValue::Double(v)) => *v,
-                other => panic!("unexpected value shape: {other:?}"),
-            },
-            other => panic!("unexpected value shape: {other:?}"),
-        };
-        let mut last_before = None;
-        let mut reframed = None;
-        for _ in 0..8 {
-            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
-                Ok(Some(u)) if !u.overrun.is_empty() => {
-                    reframed = Some(u);
-                    break;
-                }
-                Ok(Some(u)) => {
-                    last_before = Some(val(&u));
-                    continue;
-                }
-                Ok(None) | Err(_) => break,
-            }
-        }
-        let u = reframed.expect("a post-lag cooked update must be delivered");
+        let u = resynced_update(seed);
         assert!(
             u.overrun.iter().any(|p| p == "value"),
             "overrun must name the lost leaf, got {:?}",
@@ -3124,17 +3906,10 @@ ASG(DEFAULT) {
             u.marked.is_none(),
             "a re-frame declares the WHOLE structure, not the last delta's leaves"
         );
-        // The forwarder may lag before OR after delivering the first event, so
-        // the baseline is "the newest value this subscriber could have seen" —
-        // 0.0 when the lag beat every delivery. A lag means the 4-slot broadcast
-        // overflowed, so the merged snapshot is several events ahead of it
-        // either way.
-        let before = last_before.unwrap_or(0.0);
-        assert!(
-            val(&u) > before + 1.0,
-            "the re-frame must carry the snapshot AS OF THE LAG — a value from an event this \
-             subscriber never received (last seen {before}, re-framed {})",
-            val(&u)
+        assert_eq!(
+            *u.value,
+            mk(63.0),
+            "the re-frame must carry the snapshot AS OF THE LAG"
         );
     }
 }

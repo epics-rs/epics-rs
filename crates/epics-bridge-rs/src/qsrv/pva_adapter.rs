@@ -347,6 +347,7 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
         &self,
         name: &[u8],
         ctx: &epics_pva_rs::server_native::source::ChannelContext,
+        _channel: &epics_pva_rs::server_native::ChannelControl,
     ) {
         let mut cache = self.channel_cache.lock();
         if let Some(by_name) = cache.get_mut(&ctx.peer) {
@@ -370,17 +371,18 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
             }
             let name = checked.pv_name().clone();
             let channel = cached_channel(&provider, &cache, &name, &ctx).await.ok()?;
-            // forward the decoded INIT pvRequest so QSRV group
-            // GET honors `record._options` (e.g. `atomic`). The native
-            // wire layer now threads `init_pv_request` into the GET /
-            // PUT-readback `ChannelContext`. Fall back to an empty
-            // request only when no pvRequest structure was captured.
-            let empty_request = PvStructure::new("");
-            let request = match &ctx.pv_request {
-                Some(PvField::Structure(s)) => s,
-                _ => &empty_request,
-            };
-            match channel.get(request).await {
+            // Only the request's `record._options` (e.g. `atomic`) reach
+            // the channel: the value is of the op's whole type, and the wire
+            // selects its leaves by the op's mask. pvxs `onGet` fills the
+            // whole group template and reads `atomic` alone from the request
+            // (ioc/groupsource.cpp:479-485).
+            let mut request = PvStructure::new("");
+            if let Some(PvField::Structure(s)) = &ctx.pv_request
+                && let Some(record) = s.get_field("record")
+            {
+                request.set("record", record.clone());
+            }
+            match channel.get(&request).await {
                 Ok(pv) => Some(PvField::Structure(pv)),
                 Err(e) => {
                     tracing::debug!(
@@ -411,7 +413,10 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
             let name = checked.pv_name().clone();
             let value = self.get_value_checked(checked, ctx).await?;
             let marked = read_marks(&provider, &name, &value).await;
-            Some(epics_pva_rs::server_native::source::SourceRead { value, marked })
+            Some(epics_pva_rs::server_native::source::SourceRead {
+                value,
+                marked: marked.map(epics_pva_rs::server_native::ReadMarks::Paths),
+            })
         }
     }
 
@@ -659,7 +664,10 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
                         if let Some(paths) = marked.as_mut() {
                             paths.push("record._options.queueSize".to_string());
                         }
-                        Some(epics_pva_rs::server_native::source::SourceRead { value, marked })
+                        Some(epics_pva_rs::server_native::source::SourceRead {
+                            value,
+                            marked: marked.map(epics_pva_rs::server_native::ReadMarks::Paths),
+                        })
                     }
                     None => self.read_checked(checked, ctx).await,
                 }
@@ -1534,10 +1542,18 @@ mod tests {
             .expect("pvput G2 timed out")
             .expect_err("pvput G2");
         assert!(err.to_string().contains("Op Create implied error"), "{err}");
-        let err = tokio::time::timeout(within, client.pvmonitor("G2", |_| {}))
-            .await
-            .expect("pvmonitor G2 timed out")
-            .expect_err("pvmonitor G2");
+        let err = tokio::time::timeout(
+            within,
+            client.pvmonitor_events(
+                "G2",
+                None,
+                epics_pva_rs::client_native::ops_v2::MonitorEventMask::default(),
+                |_| {},
+            ),
+        )
+        .await
+        .expect("pvmonitor G2 timed out")
+        .expect_err("pvmonitor G2");
         assert!(
             err.to_string().contains("Monitor Create implied error"),
             "{err}"
@@ -1740,17 +1756,14 @@ mod tests {
         );
     }
 
-    /// Regression: `get_value_checked` must forward the INIT
-    /// pvRequest carried on `ChannelContext::pv_request` into
-    /// `channel.get(...)`. Before the fix it always passed an empty
-    /// `PvStructure::new("")`, so the request's `field` projection (and
-    /// group `record._options`) were silently dropped: a GET asking
-    /// only for member `a` still received every member.
+    /// `get_value_checked` reads the INIT pvRequest's `record._options`
+    /// and answers with the whole group: the wire, not the source, selects
+    /// the leaves a `field` request names, against the op's whole type.
     #[tokio::test]
-    async fn mr_r13_get_value_checked_forwards_pv_request() {
+    async fn get_value_checked_takes_the_options_and_answers_the_whole_group() {
         use epics_base_rs::server::database::PvDatabase;
         use epics_base_rs::server::records::ai::AiRecord;
-        use epics_pva_rs::pvdata::{PvField, PvStructure};
+        use epics_pva_rs::pvdata::{PvField, PvStructure, ScalarValue};
         use epics_pva_rs::server_native::ChannelSource;
         use epics_pva_rs::server_native::source::{AccessGate, ChannelContext};
 
@@ -1770,16 +1783,16 @@ mod tests {
         assert_eq!(provider.process_groups().await, 1);
         let store = QsrvPvStore::new(crate::test_reactor(), provider);
 
-        // INIT pvRequest selecting ONLY member `a`:
-        //   field { a }
-        let value_sel = PvStructure::new("");
+        // field { a } record { _options { atomic = false } }
         let mut field_spec = PvStructure::new("");
-        field_spec
-            .fields
-            .push(("a".into(), PvField::Structure(value_sel)));
+        field_spec.set("a", PvField::Structure(PvStructure::new("")));
+        let mut options = PvStructure::new("");
+        options.set("atomic", PvField::Scalar(ScalarValue::Boolean(false)));
+        let mut record = PvStructure::new("");
+        record.set("_options", PvField::Structure(options));
         let mut req = PvStructure::new("");
-        req.fields
-            .push(("field".into(), PvField::Structure(field_spec)));
+        req.set("field", PvField::Structure(field_spec));
+        req.set("record", PvField::Structure(record));
 
         let checked = AccessGate::open()
             .check("G13", "127.0.0.1", "anonymous", "anonymous", "")
@@ -1804,18 +1817,15 @@ mod tests {
         let PvField::Structure(s) = got else {
             panic!("expected a structure result");
         };
-        // The field projection must have been honored: only `a`
-        // survives. Before the fix the empty request returned every member.
-        assert!(
-            s.get_field("a").is_some(),
-            "projected `a` member must be present"
-        );
-        assert_eq!(
-            s.fields.len(),
-            1,
-            "pvRequest `field {{ a }}` must filter the GET to one member, got: {:?}",
-            s.fields.iter().map(|(n, _)| n).collect::<Vec<_>>()
-        );
+        assert!(s.get_field("a").is_some() && s.get_field("b").is_some());
+        let atomic = match s.get_field("record") {
+            Some(PvField::Structure(r)) => match r.get_field("_options") {
+                Some(PvField::Structure(o)) => o.get_field("atomic").cloned(),
+                _ => None,
+            },
+            _ => None,
+        };
+        assert_eq!(atomic, Some(PvField::Scalar(ScalarValue::Boolean(false))));
     }
 
     /// Regression: a native PVA peer's parsed role/group claims

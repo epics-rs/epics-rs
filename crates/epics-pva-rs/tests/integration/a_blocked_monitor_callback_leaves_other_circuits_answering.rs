@@ -1,15 +1,18 @@
-//! A monitor callback that does not return leaves another circuit answering.
+//! A monitor callback that does not return leaves another circuit answering,
+//! and another client's callbacks running.
 //!
 //! On the thread backend a circuit's reader, writer and heartbeat ran on the
 //! callback pool's middle band, and so did the drain that calls the user's
-//! monitor callback; one callback that blocked stalled every circuit. The
-//! scripted servers run on the test's tokio runtime, so only the client's
-//! own threads are under test.
+//! monitor callback; one callback that blocked stalled every circuit. On
+//! tokio the drain ran on a runtime worker, and a callback that blocked one
+//! left the runtime's I/O and time drivers unturned unless another worker
+//! happened to be parked on them; with one worker, always. And while every
+//! client's drains shared one process-wide thread, one client's blocked
+//! callback held every other client's callbacks too.
 
-// RTEMS-EXEC-MODEL-ALLOW(1): the file is gated to the exec backend, the one
-// whose client band this asserts; it runs under EPICS_RS_BUILD_EXEC_BACKEND=thread.
+// RTEMS-EXEC-MODEL-ALLOW(1): checked - this runs under
+// EPICS_RS_BUILD_EXEC_BACKEND=thread, as on tokio.
 #![cfg(test)]
-#![cfg(exec_backend)]
 #![cfg(feature = "client")]
 
 use std::sync::Arc;
@@ -146,7 +149,9 @@ async fn spawn_server() -> std::net::SocketAddr {
     addr
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// One worker, so a callback that ran on it would leave none to drive the
+/// sockets and timers the scripted servers and, on tokio, the client use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_blocked_monitor_callback_leaves_another_circuit_answering() {
     let monitored = PvaClient::builder()
         .server_addr(spawn_server().await)
@@ -158,8 +163,7 @@ async fn a_blocked_monitor_callback_leaves_another_circuit_answering() {
         .build();
 
     let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
-    // Dropping `release`, here or by the unwind of a failed assert, lets the
-    // callback return.
+    // Dropping `release` lets the callback return.
     let (release, held) = std::sync::mpsc::channel::<()>();
     let _monitor = monitored
         .pvmonitor_handle(
@@ -177,11 +181,34 @@ async fn a_blocked_monitor_callback_leaves_another_circuit_answering() {
         .expect("no monitor update reached the callback")
         .expect("the callback was dropped before its first update");
 
-    let got = tokio::time::timeout(T, other.pvget(PV)).await;
-    drop(release);
-    got.expect(
-        "a GET on another circuit stalled while a monitor callback was blocked: \
-         the callback shares a thread with the circuits' I/O",
-    )
-    .expect("the GET on the other circuit failed");
+    // A blocked worker stops the runtime's timers too, so the GET's bound is
+    // a thread of its own: past it the callback is let go, and the GET that
+    // then finishes is late.
+    let (answered, done) = std::sync::mpsc::channel::<()>();
+    let bound = std::thread::spawn(move || {
+        let late = done.recv_timeout(T).is_err();
+        drop(release);
+        late
+    });
+    let got = other.pvget(PV).await;
+    let (update_tx, mut update) = tokio::sync::mpsc::unbounded_channel();
+    let other_monitor = other
+        .pvmonitor_handle(
+            PV,
+            move |_, _| {
+                let _ = update_tx.send(());
+            },
+            |_| {},
+        )
+        .await;
+    let updated = update.recv().await;
+    let _ = answered.send(());
+    assert!(
+        !bound.join().expect("the bound thread"),
+        "another client's GET or monitor update stalled while a monitor callback \
+         was blocked: the callback shares a thread with its I/O or callbacks"
+    );
+    got.expect("the GET on the other circuit failed");
+    other_monitor.expect("the other client's monitor must start");
+    updated.expect("the other client's callback was dropped before its first update");
 }

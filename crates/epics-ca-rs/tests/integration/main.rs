@@ -2,7 +2,9 @@
 //! as one binary: test `t` of the former binary `X` is `X::t` here, and
 //! `binary(integration) & test(/^X::/)` selects what `X` ran.
 
+mod a_bad_channel_name_is_refused_at_create;
 mod a_bad_native_type_refuses_only_its_channel;
+mod a_blocked_user_callback_leaves_other_clients_answering;
 mod a_c_repeater_finds_a_live_client_alive;
 mod a_ca_forward_link_processes_the_remote_record;
 mod a_ca_link_waits_on_its_put_callback;
@@ -10,6 +12,8 @@ mod a_cancelled_subscribe_is_cancelled_on_the_server;
 mod a_circuit_keeps_the_search_reply_minor_until_version;
 mod a_clear_channel_reply_follows_its_answered_put_callback;
 mod a_dead_circuits_sub_id_spares_another_circuits_monitor;
+mod a_held_medium_callback_leaves_a_ca_client_answering;
+mod a_held_medium_callback_leaves_ca_links_running;
 mod a_held_udp_search_port_fails_the_server_start;
 mod a_huge_beacon_period_keeps_the_beacons_coming;
 mod a_loopback_interface_binds_two_responder_sockets;
@@ -24,6 +28,7 @@ mod a_reconnected_ca_link_serves_no_old_attributes;
 mod a_remote_link_put_that_does_not_convert_alarms;
 mod a_request_behind_a_clear_channel_is_answered_after_it;
 mod a_second_shell_s_as_init_reaches_the_ca_server;
+mod a_send_backlog_waits_for_its_circuit_to_drain;
 mod a_string_put_to_an_enum_link_goes_as_dbr_string;
 mod absence_barrier;
 mod access_rights_spc_nomod;
@@ -33,6 +38,7 @@ mod an_in_put_refusal_is_putfail;
 mod an_initial_monitor_value_waits_for_events_on;
 mod an_io_intr_record_served_without_a_build_processes;
 mod an_out_ca_link_sends_no_event_add;
+mod an_unresponsive_circuit_refuses_gets_and_puts;
 mod asg_inp_change_reevaluates_access;
 mod async_write_notify_rtems_exec;
 mod b114_pre_v43_probe;

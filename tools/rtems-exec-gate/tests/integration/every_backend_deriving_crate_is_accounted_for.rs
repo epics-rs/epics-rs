@@ -191,6 +191,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ("epics-bridge-rs", "tests/integration/pva_gateway.rs"),
     (
         "epics-bridge-rs",
+        "tests/integration/pva_gateway_hold_downstream.rs",
+    ),
+    (
+        "epics-bridge-rs",
         "tests/integration/pva_link_empty_name_processes_invalid.rs",
     ),
     (
@@ -501,6 +505,14 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ("epics-pva-rs", "src/server/pva_server.rs"),
     (
         "epics-pva-rs",
+        "tests/integration/a_connect_watcher_alone_follows_its_server_restart.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/a_flooded_monitor_keeps_delivering_beside_a_get.rs",
+    ),
+    (
+        "epics-pva-rs",
         "tests/integration/a_put_resolves_after_its_monitor_callback.rs",
     ),
     (
@@ -615,6 +627,16 @@ const SCOPE_GATED: &[(&str, &str)] = &[
         "epics-pva-rs",
         "tests/integration/pv_request_follows_reconnect_order.rs",
     ),
+    (
+        "epics-pva-rs",
+        "tests/integration/pv_request_reaches_the_source.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/put_open_off_the_read_loop.rs",
+    ),
+    ("epics-pva-rs", "tests/integration/put_session.rs"),
+    ("epics-pva-rs", "tests/integration/put_sink.rs"),
     ("epics-pva-rs", "tests/integration/put_two_phase.rs"),
     ("epics-pva-rs", "tests/integration/report_info.rs"),
     ("epics-pva-rs", "tests/integration/rpc_empty_reply.rs"),

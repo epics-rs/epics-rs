@@ -39,15 +39,16 @@
 
 // # `pva_blocking_client` — forcing the blocking client transport on a host
 //
-// The PVA client dials through one seam with two implementations: the tokio
-// `TcpStream` on `tokio_backend`, and `runtime::blocking_io`'s two-thread pump
-// on `exec_backend`, which gives a spawned future no reactor. This `--cfg`
-// forces the second one on a build that would otherwise take the first; it is
-// the only way to reach that arm without also moving the whole crate onto the
-// exec backend. Showing that the second one leaves the frame
-// pipeline untouched means running the *whole* host client suite against it,
-// including the integration tests in `tests/`, which are separate crates and so
-// cannot see anything `#[cfg(test)]`.
+// The PVA client dials through one seam with three implementations: the tokio
+// `TcpStream` on `tokio_backend`; on `exec_backend` builds for unix, RTEMS
+// included, a `ReadyStream` on the client's readiness poller; and
+// `runtime::blocking_io`'s two-thread pump on `exec_backend` builds off unix,
+// which give a spawned future no reactor. This `--cfg` forces the pump on a
+// `tokio_backend` build and changes nothing on an `exec_backend` one; it is the
+// only way to put `dial_pva` on the pump on a unix host. Showing that the pump
+// leaves the frame pipeline untouched means running the *whole* host client
+// suite against it, including the integration tests in `tests/`, which are
+// separate crates and so cannot see anything `#[cfg(test)]`.
 //
 // It is a bare `--cfg`, checked below and emitted by nobody:
 //

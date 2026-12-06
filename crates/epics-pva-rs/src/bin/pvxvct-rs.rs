@@ -338,7 +338,7 @@ async fn run_listener(mut rx: Receiver<CollectedDatagram>, filters: Arc<Filters>
             Some(Command::Beacon) if !filters.client_only => {
                 // Re-decode the beacon body to surface the advertised
                 // server address + GUID + proto string.
-                let mut cur = Cursor::new(frame.payload.as_slice());
+                let mut cur = Cursor::new(&frame.payload[..]);
                 let guid = cur.get_bytes(12).unwrap_or_default();
                 let _flags = cur.get_u8().unwrap_or(0);
                 let _seq = cur.get_u8().unwrap_or(0);
@@ -371,7 +371,7 @@ async fn run_listener(mut rx: Receiver<CollectedDatagram>, filters: Arc<Filters>
                 // response_port:u16, n_protocols:u8, ...). For
                 // operational debug we just surface seq + reply
                 // address + first PV name.
-                let mut cur = Cursor::new(frame.payload.as_slice());
+                let mut cur = Cursor::new(&frame.payload[..]);
                 let seq = cur.get_u32(order).unwrap_or(0);
                 let _flags = cur.get_u8().unwrap_or(0);
                 let _ = cur.get_bytes(3); // reserved

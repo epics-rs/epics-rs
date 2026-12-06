@@ -622,6 +622,11 @@ impl DbSubscription {
         self.try_next_event()
     }
 
+    /// C `npend`: the events queued for this subscription.
+    pub fn npend(&self) -> usize {
+        self.reader.npend()
+    }
+
     /// Wait for the next value change. Returns the new value as f64.
     /// Silently skips events matching `ignore_origin`, and events whose
     /// field could not be read.

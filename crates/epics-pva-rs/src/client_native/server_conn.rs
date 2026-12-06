@@ -4,22 +4,25 @@
 //! background tasks per connection:
 //!
 //! - **Reader**: parses incoming frames, routes them to per-IOID waiters
-//!   (oneshot for one-shot ops, mpsc for monitor streams). Updates the
-//!   `last_rx` timestamp used by the heartbeat.
+//!   (oneshot for one-shot ops, mpsc for monitor streams). Ends the
+//!   connection once `tcp_timeout` passes without a byte read.
 //! - **Writer**: drains a `mpsc<Vec<u8>>` queue and writes to the socket.
 //!   Owning a single writer task lets every channel/op share the connection
-//!   safely without holding an `AsyncMutex` across awaits.
+//!   safely without holding an `AsyncMutex` across awaits. Ends the
+//!   connection once a write makes no progress for `tcp_timeout`.
 //! - **Heartbeat**: sends an application `CMD_ECHO` every
-//!   `max(1, min(15, tcp_timeout×3/8))` s (pvxs clientconn.cpp:163-165,494);
-//!   if no `last_rx` update has happened for `tcp_timeout`, declares the
-//!   connection dead (pvxs clientconn.cpp:71-72).
+//!   `max(1, min(15, tcp_timeout×3/8))` s (pvxs clientconn.cpp:163-165,494).
 //!
-//! When any task exits (read EOF, write error, or heartbeat timeout) the
+//! The two `tcp_timeout` bounds, and the same bound on the dial and the
+//! handshake, are pvxs's bufferevent read and write timeouts
+//! (clientconn.cpp:71-72): each restarts on every byte that moves.
+//!
+//! When any task exits (read EOF, write error, or a timeout) the
 //! cancellation token fires and the connection is torn down. Channels
 //! holding an `Arc<ServerConn>` observe the closed state via [`ServerConn::is_alive`]
 //! and transition to "Reconnecting".
 
-// RTEMS-EXEC-MODEL-ALLOW(7): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(12): checked - these run and pass in the exec-backend
 // suite.
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -29,7 +32,7 @@ use std::time::Duration;
 
 use dashmap::DashMap;
 use parking_lot::Mutex;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 // NOT `use tokio::net::TcpStream`. An unconditional import is resolved whether
 // or not anything reaches the item, so on `armv7-rtems-eabihf` — where
 // `tokio::net` does not exist — one import line was an E0432 that poisoned this
@@ -50,11 +53,13 @@ use crate::proto::{
     WriteExt, decode_string, encode_string_into,
 };
 
+use super::channel::Binding;
 use super::decode::{
     Frame, PeerRole, decode_connection_validated, decode_connection_validation_request,
-    try_parse_frame_role,
 };
 use super::monitor_queue::{DeliveryFence, FencePoint};
+use crate::frame_rx::FrameRx;
+use crate::frame_tx::WireBatch;
 
 /// How often we send the heartbeat application CMD_ECHO.
 ///
@@ -92,17 +97,15 @@ pub fn heartbeat_timeout() -> Duration {
 /// `connect` / `connect_tls` / `run_handshake_and_spawn`).
 #[derive(Clone, Copy, Debug)]
 pub struct ConnConfig {
-    /// Per-operation I/O deadline for the dial + handshake (pvxs
-    /// `Config::operationTimeout`).
-    pub op_timeout: Duration,
-    /// TCP idle timeout governing the heartbeat task (pvxs
-    /// `effective.tcpTimeout`, clientconn.cpp:71-72).
+    /// The bound on the dial, on each handshake read and write, on read
+    /// inactivity and on write progress (pvxs `effective.tcpTimeout`,
+    /// clientconn.cpp:71-72).
     pub tcp_timeout: Duration,
     /// optional opt-in cap on a single inbound message's
     /// payload length. `None` = **unbounded**, matching pvxs, which
     /// deliberately keeps no client-side RX message-size limit. The
-    /// streaming reader stays bounded regardless via incremental 4 KiB
-    /// reads plus the heartbeat/`op_timeout` deadlines, so the absence
+    /// streaming reader reserves memory only in step with the bytes that
+    /// arrive, under the `tcp_timeout` read deadline, so the absence
     /// of a cap is not itself an OOM vector. `Some(n)` rejects (and
     /// drops the connection on) any server header announcing more than
     /// `n` bytes.
@@ -196,9 +199,9 @@ pub struct ServerConn {
     by_ioid: Arc<DashMap<u32, IoidSlot>>,
     /// CREATE_CHANNEL response routing by CID.
     by_cid: Arc<DashMap<u32, CidWaiter>>,
-    /// Each live SID's close registration: the channel's destroyed flag and
-    /// its notify, which [`end_sid`] fires for whoever takes the entry.
-    by_sid_close: Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
+    /// Each live SID's close registration: the channel's [`Binding`], which
+    /// [`end_sid`] ends for whoever takes the entry.
+    by_sid_close: Arc<DashMap<u32, CloseEntry>>,
     /// Each op's channel, both ways, for a channel's end.
     ioid_to_sid: Arc<IoidBindings>,
     /// command (`Command` code) the IOID was opened with.
@@ -280,17 +283,129 @@ impl ChanStat {
 /// a blocking pump's adapter through the same code path.
 pub(crate) type DynRead = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
 /// Type-erased write half.
-pub(crate) type DynWrite = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
+pub(crate) type DynWrite = Box<dyn crate::frame_tx::CircuitWrite>;
 
-/// The EPICS priority a client connection's two pump threads run at.
+/// A writer that counts the bytes it gets onto the wire, for
+/// [`within_progress`].
+pub(super) struct Progress<W> {
+    inner: W,
+    written: Arc<AtomicU64>,
+}
+
+impl<W> Progress<W> {
+    /// `inner`, and the count its writes advance.
+    pub(super) fn new(inner: W) -> (Self, Arc<AtomicU64>) {
+        let written = Arc::new(AtomicU64::new(0));
+        (
+            Self {
+                inner,
+                written: written.clone(),
+            },
+            written,
+        )
+    }
+
+    fn count(
+        &self,
+        res: std::task::Poll<std::io::Result<usize>>,
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if let std::task::Poll::Ready(Ok(n)) = res {
+            self.written.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        res
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Progress<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.count(res)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let res = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.count(res)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// A write that let `tcp_timeout` pass without moving a byte.
+#[derive(Debug)]
+pub(super) struct Stalled;
+
+/// `io`, failed once `stall_after` passes in which `written` does not move:
+/// pvxs's bufferevent write timeout, which runs only while output is pending
+/// and restarts on every byte that leaves (clientconn.cpp:71-72). A write that
+/// completes on its first poll arms no timer, and with no `stall_after` (a
+/// pump below owns the stall) none is armed at all.
+pub(super) async fn within_progress<F: std::future::Future>(
+    clock: &LivenessClock,
+    written: &AtomicU64,
+    stall_after: Option<Duration>,
+    io: F,
+) -> Result<F::Output, Stalled> {
+    let Some(tcp_timeout) = stall_after else {
+        return Ok(io.await);
+    };
+    let mut io = std::pin::pin!(io);
+    let mut stall = std::pin::pin!(clock.sleep(tcp_timeout));
+    let mut seen = written.load(Ordering::Relaxed);
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(out) = io.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Ok(out));
+        }
+        let now = written.load(Ordering::Relaxed);
+        if now != seen {
+            seen = now;
+            stall.set(clock.sleep(tcp_timeout));
+        }
+        stall.as_mut().poll(cx).map(|()| Err(Stalled))
+    })
+    .await
+}
+
+/// pvxs's log line for a bufferevent timeout, read or write (`conn.cpp:137-139`).
+fn log_timeout(peer: SocketAddr) {
+    crate::pvxs_log::log(
+        crate::pvxs_log::TCP_IO,
+        crate::pvxs_log::Level::Warn,
+        format_args!("connection to Server {peer} timeout"),
+    );
+}
+
+/// The EPICS priority of the threads a client does its work on: circuit pumps,
+/// dials, the task and callback threads, the search sockets.
 ///
-/// pvxs gives its client reactor thread `epicsThreadPriorityCAServerLow-2`
-/// (`pvxs/src/client.cpp`, the same `PVXTCP` band the server's acceptor takes),
-/// and the server driver in this crate takes 18 for exactly that reason. A
-/// client pump does the same job — move bytes between a socket and a frame
-/// pipeline — so it takes the same number rather than a new one: splitting how
-/// work is scheduled *internally* must not change how it is scheduled relative
-/// to everything else.
+/// pvxs does all of it on the context's one worker, `PVXCTCP` at
+/// `epicsThreadPriorityCAServerLow` (`client.cpp:1386`); `CAServerLow-2` is the
+/// server acceptor's (`PVXTCP`, `server.cpp:388`). Splitting how the work is
+/// scheduled internally must not change how it is scheduled relative to
+/// everything else, so each of these threads takes the worker's band.
 ///
 /// Passed to `drive_socket_blocking` for **both** pumps. That primitive takes a
 /// reader and a writer band separately because libca derives two for a CA
@@ -298,7 +413,7 @@ pub(crate) type DynWrite = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
 /// how this side states that its two pumps are one band by intent rather than
 /// by an API that could not express the difference.
 pub(super) const PVA_CLIENT_PRIORITY: epics_base_rs::runtime::task::ThreadPriority =
-    epics_base_rs::runtime::task::ThreadPriority::Custom(18);
+    epics_base_rs::runtime::task::ThreadPriority::CaServerLow;
 
 /// Every TCP dial this client makes, on a bounded set of permanent threads.
 ///
@@ -338,6 +453,24 @@ static PVA_CIRCUIT_POOL: std::sync::LazyLock<epics_base_rs::runtime::worker_pool
         )
     });
 
+/// The readiness poller every client's sockets park on, one thread for the
+/// process. It only wakes the task that owns a ready socket, and that task
+/// runs on its client's own thread, so the socket work stays there as pvxs
+/// keeps it on the context's worker (`client.cpp:1386`).
+#[cfg(all(exec_backend, unix))]
+pub(super) fn client_poller()
+-> std::io::Result<&'static Arc<epics_base_rs::runtime::readiness::Poller>> {
+    // A start that fails is the next caller's to retry; a `LazyLock` would
+    // poison.
+    static POLLER: std::sync::OnceLock<Arc<epics_base_rs::runtime::readiness::Poller>> =
+        std::sync::OnceLock::new();
+    if let Some(poller) = POLLER.get() {
+        return Ok(poller);
+    }
+    let started = epics_base_rs::runtime::readiness::Poller::new("PVACPOLL", PVA_CLIENT_PRIORITY)?;
+    Ok(POLLER.get_or_init(|| started))
+}
+
 /// BRING-UP PROBE: dial attempts submitted to [`PVA_DIAL_POOL`] since boot.
 ///
 /// The denominator of the on-target bound measurement. `worker_count()` alone
@@ -368,12 +501,9 @@ pub fn dial_pool_probe() -> (usize, usize) {
 /// unconditionally. Nothing here names `tokio::net`, so it costs the target
 /// nothing to keep it always-on.
 ///
-/// The two bounds are deliberately different values and must not be collapsed
-/// into one; see [`dial_pva`] for what each one is.
-///
 /// # Why the connect gets a thread
 ///
-/// The connect is a *blocking* syscall bounded by `connect_timeout`, and every
+/// The connect is a *blocking* syscall bounded by `tcp_timeout`, and every
 /// caller of this function is a task — `ns_task` and the channel pool through
 /// [`dial_pva`], and [`ServerConn::connect_blocking`] directly. On the exec
 /// backend a task runs on a cooperative callback-band worker shared with every
@@ -417,10 +547,11 @@ pub fn dial_pool_probe() -> (usize, usize) {
 /// by the QEMU rig's SLIRP hub port, not sent by the guest, and the claim is
 /// withdrawn. The same target dials out and connects once the rig is fixed.)
 ///
-/// The application-level bound (`connect_timeout`, pvxs `operationTimeout`)
-/// therefore moves to the awaiting side: `runtime::task::timeout` around the
-/// oneshot — the timer mechanism the exec backend already runs everywhere on
-/// target — fails the *dial* at the deadline while the thread keeps blocking
+/// The bound (`tcp_timeout`, which pvxs's bufferevent write timeout puts on its
+/// non-blocking connect, clientconn.cpp:71-74) therefore sits on the awaiting
+/// side: `runtime::task::timeout` around the oneshot — the timer mechanism
+/// the exec backend already runs everywhere on target — fails the *dial* at
+/// the deadline while the thread keeps blocking
 /// under the OS's own connect ladder — 75 s on the RTEMS target this dial is
 /// written for (libbsd `TCPTV_KEEP_INIT`, `75 * hz`, measured), ~130 s on a
 /// Linux host (`tcp_syn_retries`). A
@@ -430,22 +561,16 @@ pub fn dial_pool_probe() -> (usize, usize) {
 /// (`MAX_DIAL_WORKERS` for the whole process, and past that dials queue and
 /// still fail at their own bound) and only occurs on a blackholed peer — a
 /// refused or reachable peer resolves the connect promptly.
-async fn dial_blocking(
-    target: SocketAddr,
-    connect_timeout: Duration,
-    write_deadline: Duration,
-) -> PvaResult<(DynRead, DynWrite)> {
-    use epics_base_rs::runtime::blocking_io::{PumpConfig, drive_socket_blocking};
-
+async fn dial_stream(target: SocketAddr, tcp_timeout: Duration) -> PvaResult<std::net::TcpStream> {
     // Plain blocking `connect` on a pooled worker; the application bound is
     // applied by the awaiting side below. See "Why the thread's connect is
     // plain-blocking" above.
     #[cfg(feature = "bringup-probes")]
     PVA_DIAL_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dialed_rx = PVA_DIAL_POOL.dial(target).map_err(PvaError::Io)?;
-    let stream = match timeout(connect_timeout, dialed_rx).await {
-        // The pvxs `operationTimeout` bound: the dial fails now; the worker
-        // finishes under the OS connect ladder and closes whatever it opens.
+    let stream = match timeout(tcp_timeout, dialed_rx).await {
+        // The dial fails now; the worker finishes under the OS connect ladder
+        // and closes whatever it opens.
         Err(_) => return Err(PvaError::Timeout),
         Ok(Ok(Ok(s))) => s,
         Ok(Ok(Err(e))) => {
@@ -461,6 +586,30 @@ async fn dial_blocking(
             )));
         }
     };
+    Ok(stream)
+}
+
+/// The circuit's two halves on [`client_poller`]: no thread of its own, its
+/// reader and writer tasks park there between reads and writes.
+#[cfg(all(exec_backend, unix))]
+async fn dial_ready(target: SocketAddr, tcp_timeout: Duration) -> PvaResult<(DynRead, DynWrite)> {
+    let stream = dial_stream(target, tcp_timeout).await?;
+    stream.set_nodelay(true).ok();
+    let (reader, writer) = client_poller()
+        .and_then(|poller| poller.stream(stream))
+        .map_err(PvaError::Io)?
+        .split();
+    Ok((Box::new(reader), Box::new(writer)))
+}
+
+/// The circuit's two halves on two blocking pump threads.
+async fn dial_blocking(
+    target: SocketAddr,
+    tcp_timeout: Duration,
+) -> PvaResult<(DynRead, DynWrite)> {
+    use epics_base_rs::runtime::blocking_io::{PumpConfig, SendStallOwner, drive_socket_blocking};
+
+    let stream = dial_stream(target, tcp_timeout).await?;
     // `read_timeout` keeps `PumpConfig`'s effectively-infinite default, and
     // that is load-bearing rather than a default taken for lack of a better
     // value. `reader_pump` ends the connection when its `SO_RCVTIMEO` expires,
@@ -470,14 +619,15 @@ async fn dial_blocking(
     // to call it dead. Handing the pump a per-operation deadline instead makes
     // every connection quieter than one operation self-destruct. What ends a
     // parked reader here is `ReaderPumpGuard`'s `shutdown`, driven by the
-    // cancellation token the heartbeat already fires — the same mechanism the
-    // server driver relies on for the same reason.
+    // cancellation token the reader task's own deadline fires — the same
+    // mechanism the server driver relies on for the same reason.
     let (reader, writer) = drive_socket_blocking(
         &PVA_CIRCUIT_POOL,
         stream,
         &target.to_string(),
         &PumpConfig {
-            send_timeout: write_deadline,
+            send_timeout: tcp_timeout,
+            stall_owner: SendStallOwner::PumpSinceProgress,
             ..PumpConfig::default()
         },
     )
@@ -492,13 +642,15 @@ async fn dial_blocking(
 /// one place where "how does this client get bytes onto a socket" is decided
 /// and one place a new transport would have to be added.
 ///
-/// Two implementations, selected at compile time and never at runtime:
+/// Three implementations, selected at compile time and never at runtime:
 ///
 /// * `tokio_backend` — `tokio::net::TcpStream`, split into its two owned
 ///   halves. What shipped before this seam existed, unchanged.
-/// * `exec_backend` or `--cfg pva_blocking_client` —
-///   `runtime::blocking_io`'s two blocking pump threads over one
-///   `Arc<TcpStream>`.
+/// * `exec_backend` on unix — the two halves of a `readiness::ReadyStream`
+///   on `client_poller`, as the reactor server's connections are.
+/// * `--cfg pva_blocking_client` on `tokio_backend`, or `exec_backend` off
+///   unix — `runtime::blocking_io`'s two blocking pump threads over one
+///   `Arc<TcpStream>`. The cfg does not reach an `exec_backend` build on unix.
 ///
 /// The arm is chosen by the *backend*, not by the target. `exec_backend` is
 /// `epics_embedded_target` (`target_os = "rtems"`) **or**
@@ -518,28 +670,20 @@ async fn dial_blocking(
 /// second transport: `ServerConn::run_handshake_and_spawn` cannot tell them
 /// apart.
 ///
-/// # The two bounds
+/// # The bound
 ///
-/// * `connect_timeout` — how long the TCP connect itself may take. Both
-///   transports honour it; it is the client's per-operation deadline
-///   (`ConnConfig::op_timeout`, pvxs `operationTimeout`).
-/// * `write_deadline` — how long **one whole frame** may take to reach the
-///   wire. It exists only on the blocking side, because only there is a write
-///   a parked thread that something has to be entitled to reclaim
-///   (`blocking_io::write_frame_deadline`); the hosted writer task has no such
-///   bound and needs none. Callers pass the connection's own liveness bound —
-///   `ConnConfig::tcp_timeout` — so the pump can never end a circuit the
-///   protocol would still consider alive.
+/// `tcp_timeout` bounds the TCP connect on every transport, as pvxs's
+/// bufferevent write timeout bounds its non-blocking connect
+/// (clientconn.cpp:71-74). The blocking transport also gives it to its writer
+/// pump as the time a write may go without moving a byte, as that same timeout
+/// bounds a write (`SendStallOwner::PumpSinceProgress`).
 pub(crate) async fn dial_pva(
     target: SocketAddr,
-    connect_timeout: Duration,
-    write_deadline: Duration,
+    tcp_timeout: Duration,
 ) -> PvaResult<(DynRead, DynWrite)> {
     #[cfg(not(any(exec_backend, pva_blocking_client)))]
     {
-        // The hosted transport has no per-frame write bound to apply.
-        let _ = write_deadline;
-        let stream = timeout(connect_timeout, tokio::net::TcpStream::connect(target))
+        let stream = timeout(tcp_timeout, tokio::net::TcpStream::connect(target))
             .await
             .map_err(|_| PvaError::Timeout)?
             .map_err(PvaError::Io)?;
@@ -547,19 +691,19 @@ pub(crate) async fn dial_pva(
         let (reader, writer) = stream.into_split();
         Ok((Box::new(reader), Box::new(writer)))
     }
-    #[cfg(any(exec_backend, pva_blocking_client))]
+    #[cfg(all(exec_backend, unix))]
     {
-        dial_blocking(target, connect_timeout, write_deadline).await
+        dial_ready(target, tcp_timeout).await
+    }
+    #[cfg(all(any(exec_backend, pva_blocking_client), not(all(exec_backend, unix))))]
+    {
+        dial_blocking(target, tcp_timeout).await
     }
 }
 
 impl ServerConn {
     /// Open a plain TCP connection, run the handshake, and start
     /// background tasks.
-    ///
-    /// `op_timeout` guards the handshake I/O; `tcp_timeout` is stored and
-    /// used by the spawned heartbeat task as the connection idle timeout
-    /// (pvxs `effective.tcpTimeout`, clientconn.cpp:71-72).
     pub async fn connect(
         reactor: &epics_base_rs::runtime::task::Reactor,
         target: SocketAddr,
@@ -579,7 +723,7 @@ impl ServerConn {
         conn: ConnConfig,
         liveness_clock: LivenessClock,
     ) -> PvaResult<Arc<Self>> {
-        let (reader, writer) = dial_pva(target, conn.op_timeout, conn.tcp_timeout).await?;
+        let (reader, writer) = dial_pva(target, conn.tcp_timeout).await?;
         // Plain `pva://` TCP — no TLS, so no server X.509 identity.
         Self::run_handshake_and_spawn(
             reactor,
@@ -612,10 +756,12 @@ impl ServerConn {
     /// are owned by the adapters, so they retire when the reader and writer
     /// tasks let go of them — the same lifecycle the hosted socket halves have.
     ///
-    /// [`connect`](Self::connect) already selects this transport on RTEMS and
-    /// under `--cfg pva_blocking_client`. This entry point exists for a caller
-    /// that wants it explicitly, and for tests that want both transports in one
-    /// binary.
+    /// [`connect`](Self::connect) already selects this transport on an
+    /// `exec_backend` build off unix, and on a `tokio_backend` build under
+    /// `--cfg pva_blocking_client`; on unix, RTEMS included, an `exec_backend`
+    /// build dials through the readiness poller whatever the cfg. This entry
+    /// point exists for a caller that wants it explicitly, and for tests that
+    /// want both transports in one binary.
     pub async fn connect_blocking(
         reactor: &epics_base_rs::runtime::task::Reactor,
         target: SocketAddr,
@@ -623,7 +769,7 @@ impl ServerConn {
         host: &[u8],
         conn: ConnConfig,
     ) -> PvaResult<Arc<Self>> {
-        let (reader, writer) = dial_blocking(target, conn.op_timeout, conn.tcp_timeout).await?;
+        let (reader, writer) = dial_blocking(target, conn.tcp_timeout).await?;
         Self::run_handshake_and_spawn(
             reactor,
             target,
@@ -653,7 +799,7 @@ impl ServerConn {
         host: &[u8],
         conn: ConnConfig,
     ) -> PvaResult<Arc<Self>> {
-        let stream = timeout(conn.op_timeout, tokio::net::TcpStream::connect(target))
+        let stream = timeout(conn.tcp_timeout, tokio::net::TcpStream::connect(target))
             .await
             .map_err(|_| PvaError::Timeout)?
             .map_err(PvaError::Io)?;
@@ -662,7 +808,7 @@ impl ServerConn {
         let connector = tokio_rustls::TlsConnector::from(tls.config.clone());
         let dnsname = rustls::pki_types::ServerName::try_from(server_name.to_string())
             .map_err(|e| PvaError::Protocol(format!("invalid TLS server name: {e}")))?;
-        let tls_stream = timeout(conn.op_timeout, connector.connect(dnsname, stream))
+        let tls_stream = timeout(conn.tcp_timeout, connector.connect(dnsname, stream))
             .await
             .map_err(|_| PvaError::Timeout)?
             .map_err(PvaError::Io)?;
@@ -713,32 +859,30 @@ impl ServerConn {
         liveness_clock: LivenessClock,
     ) -> PvaResult<Arc<Self>> {
         let ConnConfig {
-            op_timeout,
             tcp_timeout,
             max_message_size,
         } = conn;
         // Step 1+2: read handshake frames until we get CONNECTION_VALIDATION.
-        let mut rx_buf: Vec<u8> = Vec::with_capacity(8192);
+        let mut rx = FrameRx::new(PeerRole::Client, max_message_size);
         let (byte_order, validation) =
-            read_handshake_init(&mut reader, &mut rx_buf, op_timeout, max_message_size).await?;
+            read_handshake_init(&mut reader, &mut rx, &liveness_clock, tcp_timeout).await?;
 
         // Step 3: send our CONNECTION_VALIDATION reply on the (still-not-spawned) writer.
-        let mut writer_owned = writer;
+        let stall_after = writer.writer_owns_stall().then_some(tcp_timeout);
+        let (mut writer_owned, written) = Progress::new(writer);
         let reply = answer_connection_validation(target, &validation, byte_order, user, host)?;
-        timeout(op_timeout, writer_owned.write_all(&reply))
-            .await
-            .map_err(|_| PvaError::Timeout)?
-            .map_err(PvaError::Io)?;
+        // Flushed, as every write here is: a TLS stream may keep ciphertext
+        // its write accepted the plaintext for until a flush sends it.
+        within_progress(&liveness_clock, &written, stall_after, async {
+            writer_owned.write_all(&reply).await?;
+            writer_owned.flush().await
+        })
+        .await
+        .map_err(|Stalled| PvaError::Timeout)?
+        .map_err(PvaError::Io)?;
 
         // Step 4: wait for CONNECTION_VALIDATED.
-        wait_for_validated(
-            target,
-            &mut reader,
-            &mut rx_buf,
-            op_timeout,
-            max_message_size,
-        )
-        .await?;
+        wait_for_validated(target, &mut reader, &mut rx, &liveness_clock, tcp_timeout).await?;
 
         // Spawn background tasks.
         let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -758,8 +902,7 @@ impl ServerConn {
         // The reader alone issues tickets and points, so only it holds this.
         let fence_reader = DeliveryFence::new();
         let by_cid: Arc<DashMap<u32, CidWaiter>> = Arc::new(DashMap::new());
-        let by_sid_close: Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>> =
-            Arc::new(DashMap::new());
+        let by_sid_close: Arc<DashMap<u32, CloseEntry>> = Arc::new(DashMap::new());
         let ioid_to_sid: Arc<IoidBindings> = Arc::default();
         let ioid_to_cmd: Arc<DashMap<u32, u8>> = Arc::new(DashMap::new());
         let op_introspection: Arc<DashMap<u32, crate::pvdata::FieldDesc>> =
@@ -774,17 +917,18 @@ impl ServerConn {
         let cancel_writer = cancel.clone();
         let alive_writer = alive.clone();
         let bytes_tx_writer = bytes_tx.clone();
+        let writer_clock = liveness_clock.clone();
         reactor.spawn(async move {
-            let mut batch = Vec::with_capacity(8192);
+            let mut batch = WireBatch::default();
             loop {
                 tokio::select! {
                     biased;
                     _ = cancel_writer.cancelled() => break,
                     msg = writer_rx.recv() => match msg {
                         Some(bytes) => {
-                            batch.extend_from_slice(&bytes);
+                            batch.push(bytes, bytes::Bytes::new());
                             while let Ok(next) = writer_rx.try_recv() {
-                                batch.extend_from_slice(&next);
+                                batch.push(next, bytes::Bytes::new());
                             }
                             // `close` and each task's exit clear `alive` before
                             // they return, so a frame queued after that is
@@ -792,13 +936,26 @@ impl ServerConn {
                             if !alive_writer.load(Ordering::SeqCst) {
                                 break;
                             }
-                            let written = tokio::select! {
+                            let res = tokio::select! {
                                 biased;
                                 _ = cancel_writer.cancelled() => break,
-                                res = writer_owned.write_all(&batch) => res,
+                                res = within_progress(
+                                    &writer_clock,
+                                    &written,
+                                    stall_after,
+                                    async {
+                                        batch.write_to(&mut writer_owned).await?;
+                                        writer_owned.flush().await
+                                    },
+                                ) => res,
                             };
-                            if written.is_err() {
-                                break;
+                            match res {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) => break,
+                                Err(Stalled) => {
+                                    log_timeout(target);
+                                    break;
+                                }
                             }
                             // count bytes written to the socket.
                             bytes_tx_writer
@@ -835,8 +992,7 @@ impl ServerConn {
         reactor.spawn(async move {
             // A body local, so the teardown runs wherever the body ends.
             let circuit = circuit;
-            let mut buf = rx_buf;
-            let mut chunk = vec![0u8; 4096];
+            let mut rx = rx;
             // client-side segmented-message reassembly. Mirror
             // of the server-side state machine. pvxs
             // sends large monitor events (NTNDArray frames, multi-MiB
@@ -854,18 +1010,29 @@ impl ServerConn {
             // self-contained frames, so a 0xFE reference can never be
             // decoded before the 0xFD define that fills its slot.
             let mut reader_type_cache = crate::pvdata::encode::TypeCache::new();
+            // pvxs's bufferevent read timeout: `tcp_timeout` after the last
+            // byte read. One sleep, re-armed only when it expires, for where
+            // the last byte has moved the deadline since, so a busy circuit
+            // arms no timer per read.
+            let tcp_nanos = crate::liveness_clock::nanos(tcp_timeout);
+            let due = || {
+                last_rx_reader
+                    .load(Ordering::SeqCst)
+                    .saturating_add(tcp_nanos)
+            };
+            let mut deadline = std::pin::pin!(reader_clock.sleep_until(due()));
             loop {
                 // A teardown from another task outranks input already
                 // waiting: pvxs routes nothing once `cleanup` has run.
                 tokio::select! {
                     biased;
                     _ = circuit.cancel.cancelled() => break,
-                    res = reader.read(&mut chunk) => match res {
-                        Ok(0) => {
+                    res = rx.read_from(&mut reader) => match res {
+                        Ok(None) => {
                             debug!("server closed");
                             break;
                         }
-                        Ok(n) => {
+                        Ok(Some(n)) => {
                             // pvxs runs `cleanup` and `bevRead` on one loop
                             // thread: a read is routed before `close`
                             // returns or not at all.
@@ -873,61 +1040,9 @@ impl ServerConn {
                             if circuit.cancel.is_cancelled() {
                                 break;
                             }
-                            if let Err(e) = crate::peer_buf::try_extend(
-                                &mut buf, &chunk[..n], "the connection receive buffer"
-                            ) {
-                                warn!(error = %e, "PVA client reader: closing");
-                                return;
-                            }
                             last_rx_reader.store(reader_clock.now_nanos(), Ordering::SeqCst);
                             // count bytes read off the socket.
                             bytes_rx_reader.fetch_add(n as u64, Ordering::Relaxed);
-                            // Peek the header once we have 8 bytes — when
-                            // the client opted into a cap, drop the
-                            // connection if the announced payload exceeds
-                            // it (`None` = unbounded, pvxs
-                            // parity). Defends a hardened client against a
-                            // compromised server announcing a 4 GiB header.
-                            if buf.len() >= crate::proto::PvaHeader::SIZE {
-                                // decode the prefix to enforce
-                                // the payload cap. An undecodable
-                                // header here would have been
-                                // swallowed by `if let Ok` pre-fix —
-                                // close the connection so the cap
-                                // path is reachable for every header
-                                // shape we receive. pvxs
-                                // `conn.cpp:153-165` disconnects
-                                // immediately on bad magic / zero
-                                // version / direction-bit mismatch.
-                                match crate::proto::PvaHeader::decode(
-                                    &mut std::io::Cursor::new(&buf[..])
-                                ) {
-                                    Ok(hdr) => {
-                                        // only enforce when the
-                                        // client opted into a cap; `None`
-                                        // is unbounded (pvxs parity).
-                                        if let Some(cap) = max_message_size {
-                                            if !hdr.flags.is_control()
-                                                && hdr.payload_length as usize > cap
-                                            {
-                                                warn!(
-                                                    payload = hdr.payload_length,
-                                                    cap,
-                                                    "PVA inbound payload exceeds cap, closing"
-                                                );
-                                                return;
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        warn!(
-                                            error = %e,
-                                            "PVA client reader: malformed header from server, closing"
-                                        );
-                                        return;
-                                    }
-                                }
-                            }
                             // split frame-parse result. `Ok(None)`
                             // keeps buffering for more bytes; `Ok(Some(..))`
                             // drains + dispatches; `Err(e)` closes the
@@ -941,19 +1056,17 @@ impl ServerConn {
                             // Role-aware parse: a client's inbound frames
                             // must have the Server direction bit SET.
                             loop {
-                                let (frame, fn_) =
-                                    match try_parse_frame_role(&buf, PeerRole::Client) {
-                                        Ok(Some(pair)) => pair,
-                                        Ok(None) => break, // need more bytes
-                                        Err(e) => {
-                                            warn!(
-                                                error = %e,
-                                                "PVA client reader: frame parse failed, closing"
-                                            );
-                                            return;
-                                        }
-                                    };
-                                buf.drain(..fn_);
+                                let frame = match rx.next_frame() {
+                                    Ok(Some(frame)) => frame,
+                                    Ok(None) => break, // need more bytes
+                                    Err(e) => {
+                                        warn!(
+                                            error = %e,
+                                            "PVA client reader: frame parse failed, closing"
+                                        );
+                                        return;
+                                    }
+                                };
                                 if frame.header.flags.is_control() {
                                     handle_control_frame(
                                         &frame,
@@ -1010,7 +1123,19 @@ impl ServerConn {
                                 }
                             }
                         }
+                        Err(e @ PvaError::ResourceExhausted(_)) => {
+                            warn!(error = %e, "PVA client reader: closing");
+                            break;
+                        }
                         Err(_) => break,
+                    },
+                    () = deadline.as_mut() => {
+                        let due = due();
+                        if reader_clock.now_nanos() >= due {
+                            log_timeout(target);
+                            break;
+                        }
+                        deadline.set(reader_clock.sleep_until(due));
                     }
                 }
             }
@@ -1019,32 +1144,17 @@ impl ServerConn {
         // Heartbeat task
         let cancel_hb = cancel.clone();
         let alive_hb = alive.clone();
-        let last_rx_hb = last_rx_nanos.clone();
         let hb_clock = liveness_clock.clone();
         let writer_tx_hb = writer_tx.clone();
         let out_order_hb = out_order.clone();
         reactor.spawn(async move {
             // pvxs clientconn.cpp:163-165: echo interval = max(1, min(15, tcpTimeout * 3/8))
-            // pvxs clientconn.cpp:71-72: socket inactivity timeout = tcpTimeout
-            let hb_timeout = tcp_timeout;
             let mut tick = hb_clock.interval(crate::config::env::echo_period(tcp_timeout));
             tick.tick().await; // skip first immediate tick
             loop {
                 tokio::select! {
                     _ = cancel_hb.cancelled() => break,
                     _ = tick.tick() => {
-                        // Liveness check: are we receiving anything?
-                        let last = last_rx_hb.load(Ordering::SeqCst);
-                        let elapsed = hb_clock.now_nanos().saturating_sub(last);
-                        if elapsed > hb_timeout.as_nanos() as u64 {
-                            // pvxs's bufferevent read timeout (`conn.cpp:137-139`).
-                            crate::pvxs_log::log(
-                                crate::pvxs_log::TCP_IO,
-                                crate::pvxs_log::Level::Warn,
-                                format_args!("connection to Server {target} timeout"),
-                            );
-                            break;
-                        }
                         // Heartbeat probe = application CMD_ECHO with an
                         // empty payload, matching pvxs clientconn.cpp:494
                         // (`Header{CMD_ECHO, 0, 0}`); the server echoes it
@@ -1054,7 +1164,7 @@ impl ServerConn {
                         // Rust-client→pvxs-server link the probe drew no
                         // reply and `last_rx` went stale, tearing down a
                         // healthy connection. Any inbound frame — including
-                        // the echo reply — refreshes `last_rx`; control echo
+                        // the echo reply — moves the read deadline; control echo
                         // stays supported inbound as a Rust-only extension.
                         // Read the current outbound order — the server may
                         // have re-negotiated it via a mid-stream
@@ -1276,8 +1386,7 @@ impl ServerConn {
         &self,
         cid: u32,
         stats: &Arc<ChanStat>,
-        destroyed: Arc<AtomicBool>,
-        notify: Arc<tokio::sync::Notify>,
+        binding: &Arc<Binding>,
     ) -> oneshot::Receiver<CreateReply> {
         let (reply, rx) = oneshot::channel();
         self.by_cid.insert(
@@ -1285,7 +1394,7 @@ impl ServerConn {
             CidWaiter {
                 reply,
                 stats: Arc::clone(stats),
-                close: (destroyed, notify),
+                close: Arc::clone(binding),
             },
         );
         rx
@@ -1462,13 +1571,13 @@ impl ServerConn {
     /// send CMD_DESTROY_CHANNEL, as pvxs `Channel::disconnect` does for an
     /// `Active` channel (`client.cpp:176-203`). Whoever takes the SID's
     /// close registration owns the end, so a channel the server destroyed,
-    /// or whose circuit died, sends nothing here. `flag` is the one the
+    /// or whose circuit died, sends nothing here. `binding` is the one the
     /// channel registered: a SID the server destroyed may since name
     /// another channel's registration.
-    pub(crate) fn release_channel(&self, sid: u32, cid: u32, flag: &Arc<AtomicBool>) {
+    pub(crate) fn release_channel(&self, sid: u32, cid: u32, binding: &Arc<Binding>) {
         let Some(taken) = self
             .by_sid_close
-            .remove_if(&sid, |_, (f, _)| Arc::ptr_eq(f, flag))
+            .remove_if(&sid, |_, b| Arc::ptr_eq(b, binding))
         else {
             return;
         };
@@ -1658,13 +1767,13 @@ fn handle_validation_frame(
 /// The handshake's byte order and the server's first CONNECTION_VALIDATION.
 pub(super) async fn read_handshake_init<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
-    rx_buf: &mut Vec<u8>,
-    op_timeout: Duration,
-    max_message_size: Option<usize>,
+    rx: &mut FrameRx,
+    clock: &LivenessClock,
+    tcp_timeout: Duration,
 ) -> PvaResult<(ByteOrder, Frame)> {
     let mut byte_order = ByteOrder::Little;
     loop {
-        let frame = read_one_frame(reader, rx_buf, op_timeout, max_message_size).await?;
+        let frame = read_one_frame(reader, rx, clock, tcp_timeout).await?;
         if frame.header.flags.is_control() {
             if frame.header.command == ControlCommand::SetByteOrder.code() {
                 byte_order = frame.header.flags.byte_order();
@@ -1680,12 +1789,12 @@ pub(super) async fn read_handshake_init<R: tokio::io::AsyncRead + Unpin>(
 pub(super) async fn wait_for_validated<R: tokio::io::AsyncRead + Unpin>(
     peer: SocketAddr,
     reader: &mut R,
-    rx_buf: &mut Vec<u8>,
-    op_timeout: Duration,
-    max_message_size: Option<usize>,
+    rx: &mut FrameRx,
+    clock: &LivenessClock,
+    tcp_timeout: Duration,
 ) -> PvaResult<()> {
     loop {
-        let frame = read_one_frame(reader, rx_buf, op_timeout, max_message_size).await?;
+        let frame = read_one_frame(reader, rx, clock, tcp_timeout).await?;
         if frame.header.flags.is_control() {
             continue;
         }
@@ -1695,47 +1804,26 @@ pub(super) async fn wait_for_validated<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+/// The next handshake frame, each read bounded by `tcp_timeout`, so the bound
+/// runs from the server's last byte as pvxs's bufferevent read timeout does.
 async fn read_one_frame<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
-    rx_buf: &mut Vec<u8>,
-    op_timeout: Duration,
-    max_message_size: Option<usize>,
+    rx: &mut FrameRx,
+    clock: &LivenessClock,
+    tcp_timeout: Duration,
 ) -> PvaResult<Frame> {
     loop {
-        // Role-aware: read_one_frame is used by client connections, so
-        // require the Server direction bit on inbound frames (pvxs
-        // `conn.cpp:160` parity).
-        if let Some((frame, n)) = try_parse_frame_role(rx_buf, PeerRole::Client)? {
-            rx_buf.drain(..n);
+        if let Some(frame) = rx.next_frame()? {
             return Ok(frame);
         }
-        // Same opt-in payload peek as the streaming reader.
-        // `None` = unbounded (pvxs parity); the handshake
-        // read is `op_timeout`-deadlined regardless.
-        if let Some(cap) = max_message_size {
-            if rx_buf.len() >= crate::proto::PvaHeader::SIZE {
-                if let Ok(hdr) =
-                    crate::proto::PvaHeader::decode(&mut std::io::Cursor::new(&rx_buf[..]))
-                {
-                    if !hdr.flags.is_control() && hdr.payload_length as usize > cap {
-                        return Err(PvaError::Protocol(format!(
-                            "inbound payload {} exceeds max_message_size {}",
-                            hdr.payload_length, cap
-                        )));
-                    }
-                }
-            }
-        }
-        let mut chunk = [0u8; 4096];
-        let n = match timeout(op_timeout, reader.read(&mut chunk)).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => return Err(PvaError::Io(e)),
-            Err(_) => return Err(PvaError::Timeout),
+        let n = tokio::select! {
+            biased;
+            n = rx.read_from(reader) => n?,
+            () = clock.sleep(tcp_timeout) => return Err(PvaError::Timeout),
         };
-        if n == 0 {
+        if n.is_none() {
             return Err(PvaError::Protocol("server closed during handshake".into()));
         }
-        crate::peer_buf::try_extend(rx_buf, &chunk[..n], "the connection receive buffer")?;
     }
 }
 
@@ -1791,7 +1879,7 @@ struct ReaderCircuit {
     route_gate: Arc<Mutex<()>>,
     by_ioid: Arc<DashMap<u32, IoidSlot>>,
     by_cid: Arc<DashMap<u32, CidWaiter>>,
-    by_sid_close: Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
+    by_sid_close: Arc<DashMap<u32, CloseEntry>>,
     ioid_to_sid: Arc<IoidBindings>,
     ioid_to_cmd: Arc<DashMap<u32, u8>>,
     op_introspection: Arc<DashMap<u32, crate::pvdata::FieldDesc>>,
@@ -1802,14 +1890,30 @@ impl Drop for ReaderCircuit {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::SeqCst);
         self.cancel.cancel();
-        // Dropping the per-ioid and per-cid senders wakes every waiter with
-        // a lost connection. No DESTROY_CHANNEL will follow on a dead
-        // circuit, so the sid signals and captured introspection go with it,
-        // and `chan_stats` empties as pvxs empties `chanBySID`; each channel
-        // keeps its own counters for the next circuit.
+        // Each channel's SID ends here as at any other end, so its waiters
+        // wake once, as pvxs runs every channel of a lost circuit through
+        // `Channel::disconnect` (clientconn.cpp:186-203). Nothing goes out.
+        let sids: Vec<u32> = self.by_sid_close.iter().map(|e| *e.key()).collect();
+        for taken in sids
+            .into_iter()
+            .filter_map(|sid| self.by_sid_close.remove(&sid))
+        {
+            end_sid(
+                taken,
+                Vec::new(),
+                |_| false,
+                &self.by_ioid,
+                &self.ioid_to_sid,
+                &self.ioid_to_cmd,
+                &self.chan_stats,
+            );
+        }
+        // Dropping the per-ioid and per-cid senders wakes every other waiter
+        // with a lost connection. Captured introspection goes with the
+        // circuit, and `chan_stats` empties as pvxs empties `chanBySID`; each
+        // channel keeps its own counters for the next circuit.
         self.by_ioid.clear();
         self.by_cid.clear();
-        self.by_sid_close.clear();
         self.ioid_to_sid.clear();
         self.ioid_to_cmd.clear();
         self.op_introspection.clear();
@@ -1840,7 +1944,7 @@ fn route_frame(
     by_ioid: &Arc<DashMap<u32, IoidSlot>>,
     fence: &Arc<DeliveryFence>,
     by_cid: &Arc<DashMap<u32, CidWaiter>>,
-    by_sid_close: &Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
+    by_sid_close: &Arc<DashMap<u32, CloseEntry>>,
     ioid_to_sid: &Arc<IoidBindings>,
     ioid_to_cmd: &Arc<DashMap<u32, u8>>,
     chan_stats: &Arc<DashMap<u32, Arc<ChanStat>>>,
@@ -1927,7 +2031,7 @@ fn route_frame(
             // Registered before the channel wakes, as pvxs fills
             // `chanBySID` before it notifies (clientconn.cpp:399), so a
             // DESTROY_CHANNEL read after this reply finds the SID.
-            let flag = Arc::clone(&waiter.close.0);
+            let binding = Arc::clone(&waiter.close);
             register_channel(
                 resp.sid,
                 &waiter.stats,
@@ -1939,7 +2043,7 @@ fn route_frame(
                 sid: resp.sid,
                 cid,
                 big_endian,
-                flag,
+                binding,
                 unbound: Some(SidOwner {
                     by_sid_close: Arc::clone(by_sid_close),
                     chan_stats: Arc::clone(chan_stats),
@@ -2110,9 +2214,8 @@ fn peek_u32(payload: &[u8], offset: usize, order: ByteOrder) -> Option<u32> {
     })
 }
 
-/// A channel's close registration in `by_sid_close`: its `destroyed` flag
-/// and the notify its ops wait on.
-type CloseEntry = (Arc<AtomicBool>, Arc<tokio::sync::Notify>);
+/// A channel's close registration in `by_sid_close`.
+type CloseEntry = Arc<Binding>;
 
 /// A channel waiting for its CREATE_CHANNEL reply, with what the router
 /// registers on the SID a successful reply gives it.
@@ -2135,7 +2238,7 @@ pub(crate) struct CreatedSid {
     sid: u32,
     cid: u32,
     big_endian: bool,
-    flag: Arc<AtomicBool>,
+    binding: Arc<Binding>,
     unbound: Option<SidOwner>,
 }
 
@@ -2152,13 +2255,13 @@ impl CreatedSid {
 
     /// Hands the SID to the channel, which is created only if its
     /// registration is still there: a server DESTROY_CHANNEL routed since
-    /// the reply took it. The caller resets its `destroyed` flag first.
+    /// the reply took it.
     pub(crate) fn bind(mut self) -> bool {
         self.unbound.take().is_some_and(|owner| {
             owner
                 .by_sid_close
                 .get(&self.sid)
-                .is_some_and(|e| Arc::ptr_eq(&e.0, &self.flag))
+                .is_some_and(|e| Arc::ptr_eq(&e, &self.binding))
         })
     }
 }
@@ -2168,11 +2271,9 @@ impl Drop for CreatedSid {
         let Some(owner) = self.unbound.take() else {
             return;
         };
-        // The flag and notify stay untouched: the channel shares them with
-        // whatever binding it has made since.
         if owner
             .by_sid_close
-            .remove_if(&self.sid, |_, e| Arc::ptr_eq(&e.0, &self.flag))
+            .remove_if(&self.sid, |_, e| Arc::ptr_eq(e, &self.binding))
             .is_none()
         {
             return;
@@ -2207,12 +2308,12 @@ fn register_channel(
     by_sid_close.insert(sid, close);
 }
 
-/// End `sid` for whoever took its close registration `(destroyed, notify)`
-/// from `by_sid_close`: the client's release and the server's
-/// CMD_DESTROY_CHANNEL alike. The channel reads as destroyed and the SID's
-/// sends are refused (`chan_stats` is the gate) before any op of the SID is
-/// woken, the order pvxs `Channel::disconnect` keeps (`client.cpp:188-203`),
-/// so a woken op runs again on the channel's next binding. An op so unbound
+/// End `sid` for whoever took its close registration from `by_sid_close`:
+/// the client's release, the server's CMD_DESTROY_CHANNEL and the circuit's
+/// teardown alike. The channel reads as destroyed and the SID's sends are
+/// refused (`chan_stats` is the gate) before any op of the SID is woken, the
+/// order pvxs `Channel::disconnect` keeps (`client.cpp:188-203`), so a woken
+/// op runs again on the channel's next binding. An op so unbound
 /// sends no DESTROY_REQUEST (`take_binding` finds nothing). `destroy_channel`
 /// goes out through the caller's `send` behind the SID's last op frame, as
 /// pvxs sends it for every end of an `Active` channel on a live circuit
@@ -2220,7 +2321,7 @@ fn register_channel(
 /// (`client.cpp:185`); the writer drops it if the circuit is closed by then.
 /// Returns how many ops it unbound.
 fn end_sid(
-    (sid, (destroyed, notify)): (u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)),
+    (sid, binding): (u32, CloseEntry),
     destroy_channel: Vec<u8>,
     send: impl FnOnce(Vec<u8>) -> bool,
     by_ioid: &DashMap<u32, IoidSlot>,
@@ -2228,23 +2329,23 @@ fn end_sid(
     ioid_to_cmd: &DashMap<u32, u8>,
     chan_stats: &DashMap<u32, Arc<ChanStat>>,
 ) -> usize {
-    destroyed.store(true, Ordering::Relaxed);
-    let chan = chan_stats.remove(&sid);
-    let len = destroy_channel.len() as u64;
-    if send(destroy_channel)
-        && let Some((_, chan)) = chan
-    {
-        chan.count_tx(len);
-    }
-    let detached = ioid_to_sid.detach(sid);
-    for ioid in &detached {
-        // A stale `ioid_to_cmd` entry would make a late frame on the IOID
-        // trip the command-mismatch gate and cancel the circuit.
-        by_ioid.remove(ioid);
-        ioid_to_cmd.remove(ioid);
-    }
-    notify.notify_waiters();
-    detached.len()
+    binding.end(|| {
+        let chan = chan_stats.remove(&sid);
+        let len = destroy_channel.len() as u64;
+        if send(destroy_channel)
+            && let Some((_, chan)) = chan
+        {
+            chan.count_tx(len);
+        }
+        let detached = ioid_to_sid.detach(sid);
+        for ioid in &detached {
+            // A stale `ioid_to_cmd` entry would make a late frame on the IOID
+            // trip the command-mismatch gate and cancel the circuit.
+            by_ioid.remove(ioid);
+            ioid_to_cmd.remove(ioid);
+        }
+        detached.len()
+    })
 }
 
 /// Each op's channel, both ways: the SID an IOID is bound to, and the IOIDs
@@ -2388,6 +2489,8 @@ fn _suppress(_: HeaderFlags, _: Status) {}
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::decode::try_parse_frame_role;
+    use tokio::io::AsyncReadExt;
 
     /// pvxs `buildCAMethod` stores the `osiGetUserName` and `gethostname`
     /// bytes (client.cpp:519-533); both go on the wire as they are.
@@ -2575,19 +2678,101 @@ pub(crate) mod tests {
         frame.extend_from_slice(&payload);
 
         let mut reader = std::io::Cursor::new(frame);
-        let mut rx_buf = Vec::new();
+        let mut rx = FrameRx::new(PeerRole::Client, None);
         let res = wait_for_validated(
             "127.0.0.1:5075".parse().unwrap(),
             &mut reader,
-            &mut rx_buf,
+            &mut rx,
+            &LivenessClock::System,
             Duration::from_secs(1),
-            None,
         )
         .await;
         assert!(
             res.is_ok(),
             "non-success CONNECTION_VALIDATED must proceed anonymously (pvxs parity), got {res:?}"
         );
+    }
+
+    /// Frames that come in the read that brings CONNECTION_VALIDATED are
+    /// routed with the server silent after them: here a staging buffer's
+    /// worth of control echo requests, each answered in order, the circuit
+    /// left open.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn frames_read_with_connection_validated_are_routed_at_once() {
+        use fact_budget::FACT_BUDGET;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut tail = validated(&[0xFF]);
+        let rest = crate::frame_rx::STAGING - tail.len() - PvaHeader::SIZE;
+        let (pings, pad) = ((rest / PvaHeader::SIZE) as u32, rest % PvaHeader::SIZE);
+        // An application ECHO, which the client ignores, pads the write to
+        // the buffer's size.
+        PvaHeader::application(true, ByteOrder::Little, Command::Echo.code(), pad as u32)
+            .write_into(&mut tail);
+        tail.resize(tail.len() + pad, 0);
+        for i in 0..pings {
+            PvaHeader::control(
+                true,
+                ByteOrder::Little,
+                ControlCommand::EchoRequest.code(),
+                i,
+            )
+            .write_into(&mut tail);
+        }
+        assert_eq!(tail.len(), crate::frame_rx::STAGING);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut first = Vec::new();
+            PvaHeader::control(
+                true,
+                ByteOrder::Little,
+                ControlCommand::SetByteOrder.code(),
+                0,
+            )
+            .write_into(&mut first);
+            first.extend_from_slice(&validation_request(&["anonymous"]));
+            sock.write_all(&first).await.unwrap();
+            read_validation_reply(&mut sock).await;
+            sock.write_all(&tail).await.unwrap();
+            let (mut answered, mut hdr) = (0, [0u8; PvaHeader::SIZE]);
+            while answered < pings {
+                sock.read_exact(&mut hdr)
+                    .await
+                    .expect("the client closed the circuit");
+                let h = PvaHeader::decode(&mut std::io::Cursor::new(&hdr[..])).unwrap();
+                if !h.flags.is_control() {
+                    let mut body = vec![0; h.payload_length as usize];
+                    sock.read_exact(&mut body).await.unwrap();
+                } else if h.command == ControlCommand::EchoResponse.code() {
+                    assert_eq!(h.payload_length, answered, "answered out of order");
+                    answered += 1;
+                }
+            }
+            sock
+        });
+        let conn = ServerConn::connect_on(
+            &crate::test_reactor(),
+            addr,
+            b"testuser",
+            b"testhost",
+            ConnConfig {
+                tcp_timeout: FACT_BUDGET,
+                max_message_size: None,
+            },
+            // Never advanced: no heartbeat or read deadline moves the circuit.
+            LivenessClock::Manual(Arc::new(crate::liveness_clock::ManualClock::default())),
+        )
+        .await
+        .expect("handshake must succeed");
+        let _sock = tokio::time::timeout(FACT_BUDGET, server)
+            .await
+            .expect("the echo requests read with CONNECTION_VALIDATED were never answered")
+            .unwrap();
+        assert!(conn.is_alive(), "the circuit closed");
     }
 
     #[test]
@@ -2709,12 +2894,10 @@ pub(crate) mod tests {
 
     #[test]
     fn destroy_channel_fires_registered_close_signal() {
-        use std::sync::atomic::Ordering as AtoOrd;
         let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx) = fresh_router();
-        let flag = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(tokio::sync::Notify::new());
+        let flag = Arc::new(Binding::default());
         let sid = 0xDEADBEEFu32;
-        by_sid_close.insert(sid, (flag.clone(), notify.clone()));
+        by_sid_close.insert(sid, flag.clone());
 
         let order = ByteOrder::Little;
         let mut payload = Vec::new();
@@ -2726,7 +2909,10 @@ pub(crate) mod tests {
             Command::DestroyChannel.code(),
             payload.len() as u32,
         );
-        let frame = Frame { header, payload };
+        let frame = Frame {
+            header,
+            payload: payload.into(),
+        };
 
         route_frame(
             frame,
@@ -2741,7 +2927,7 @@ pub(crate) mod tests {
             &writer_tx,
         )
         .expect("a well-formed frame routes");
-        assert!(flag.load(AtoOrd::Relaxed));
+        assert!(flag.is_destroyed());
         assert!(!by_sid_close.contains_key(&sid));
     }
 
@@ -2762,9 +2948,8 @@ pub(crate) mod tests {
         old.count_rx(123);
         old.count_tx(456);
         chan_stats.insert(sid, old);
-        let flag = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(tokio::sync::Notify::new());
-        by_sid_close.insert(sid, (flag.clone(), notify.clone()));
+        let flag = Arc::new(Binding::default());
+        by_sid_close.insert(sid, flag.clone());
 
         let order = ByteOrder::Little;
         let mut payload = Vec::new();
@@ -2777,7 +2962,10 @@ pub(crate) mod tests {
             payload.len() as u32,
         );
         route_frame(
-            Frame { header, payload },
+            Frame {
+                header,
+                payload: payload.into(),
+            },
             ROUTER_PEER,
             &by_ioid,
             &DeliveryFence::new(),
@@ -2813,10 +3001,9 @@ pub(crate) mod tests {
     #[test]
     fn destroy_critical_section_completes_before_route_frame_returns() {
         let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx) = fresh_router();
-        let flag = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(tokio::sync::Notify::new());
+        let flag = Arc::new(Binding::default());
         let sid = 7u32;
-        by_sid_close.insert(sid, (flag.clone(), notify.clone()));
+        by_sid_close.insert(sid, flag.clone());
         let mut payload = Vec::new();
         payload.put_u32(sid, ByteOrder::Little);
         payload.put_u32(0x1234, ByteOrder::Little); // cid
@@ -2827,7 +3014,10 @@ pub(crate) mod tests {
             payload.len() as u32,
         );
         route_frame(
-            Frame { header, payload },
+            Frame {
+                header,
+                payload: payload.into(),
+            },
             ROUTER_PEER,
             &by_ioid,
             &DeliveryFence::new(),
@@ -2840,7 +3030,7 @@ pub(crate) mod tests {
         )
         .expect("a well-formed frame routes");
         assert!(!by_sid_close.contains_key(&sid));
-        assert!(flag.load(Ordering::Relaxed));
+        assert!(flag.is_destroyed());
     }
 
     /// When a destroyed SID's op is woken, its channel already reads as
@@ -2853,7 +3043,7 @@ pub(crate) mod tests {
         use std::future::Future;
         use std::task::{Context, Poll, Wake, Waker};
         struct AtWake {
-            destroyed: Arc<AtomicBool>,
+            destroyed: Arc<Binding>,
             chan_stats: Arc<DashMap<u32, Arc<ChanStat>>>,
             sid: u32,
             seen: Mutex<Option<(bool, bool)>>,
@@ -2864,7 +3054,7 @@ pub(crate) mod tests {
             }
             fn wake_by_ref(self: &Arc<Self>) {
                 *self.seen.lock() = Some((
-                    self.destroyed.load(Ordering::Relaxed),
+                    self.destroyed.is_destroyed(),
                     self.chan_stats.contains_key(&self.sid),
                 ));
             }
@@ -2874,11 +3064,8 @@ pub(crate) mod tests {
         let (sid, ioid) = (11u32, 1100u32);
         let chan_stats: Arc<DashMap<u32, Arc<ChanStat>>> = Arc::new(DashMap::new());
         chan_stats.insert(sid, ChanStat::new("B78:PV"));
-        let destroyed = Arc::new(AtomicBool::new(false));
-        by_sid_close.insert(
-            sid,
-            (destroyed.clone(), Arc::new(tokio::sync::Notify::new())),
-        );
+        let destroyed = Arc::new(Binding::default());
+        by_sid_close.insert(sid, destroyed.clone());
         let (tx, mut rx) = oneshot::channel::<Reply>();
         by_ioid.insert(ioid, IoidSlot::TwoShot(VecDeque::from([tx])));
         ioid_to_sid.bind(ioid, sid);
@@ -2905,7 +3092,10 @@ pub(crate) mod tests {
             payload.len() as u32,
         );
         route_frame(
-            Frame { header, payload },
+            Frame {
+                header,
+                payload: payload.into(),
+            },
             ROUTER_PEER,
             &by_ioid,
             &DeliveryFence::new(),
@@ -2941,13 +3131,7 @@ pub(crate) mod tests {
         let stats = ChanStat::new("B76:PV");
         let chan_stats = Arc::new(DashMap::new());
         chan_stats.insert(sid, stats.clone());
-        by_sid_close.insert(
-            sid,
-            (
-                Arc::new(AtomicBool::new(false)),
-                Arc::new(tokio::sync::Notify::new()),
-            ),
-        );
+        by_sid_close.insert(sid, Arc::new(Binding::default()));
         let destroy = || {
             let mut payload = Vec::new();
             payload.put_u32(sid, ByteOrder::Little);
@@ -2958,7 +3142,10 @@ pub(crate) mod tests {
                 Command::DestroyChannel.code(),
                 payload.len() as u32,
             );
-            Frame { header, payload }
+            Frame {
+                header,
+                payload: payload.into(),
+            }
         };
         for _ in 0..2 {
             route_frame(
@@ -3009,13 +3196,7 @@ pub(crate) mod tests {
         ioid_to_sid.bind(1002, sid);
         by_ioid.insert(1003, IoidSlot::Stream(tx_c));
         ioid_to_sid.bind(1003, other_sid);
-        by_sid_close.insert(
-            sid,
-            (
-                Arc::new(AtomicBool::new(false)),
-                Arc::new(tokio::sync::Notify::new()),
-            ),
-        );
+        by_sid_close.insert(sid, Arc::new(Binding::default()));
 
         let mut payload = Vec::new();
         payload.put_u32(sid, ByteOrder::Little);
@@ -3027,7 +3208,10 @@ pub(crate) mod tests {
             payload.len() as u32,
         );
         route_frame(
-            Frame { header, payload },
+            Frame {
+                header,
+                payload: payload.into(),
+            },
             ROUTER_PEER,
             &by_ioid,
             &DeliveryFence::new(),
@@ -3091,13 +3275,7 @@ pub(crate) mod tests {
         by_ioid.insert(2003, IoidSlot::Stream(tx_c));
         ioid_to_sid.bind(2003, other_sid);
         ioid_to_cmd.insert(2003, Command::Get.code());
-        by_sid_close.insert(
-            sid,
-            (
-                Arc::new(AtomicBool::new(false)),
-                Arc::new(tokio::sync::Notify::new()),
-            ),
-        );
+        by_sid_close.insert(sid, Arc::new(Binding::default()));
 
         let mut payload = Vec::new();
         payload.put_u32(sid, ByteOrder::Little);
@@ -3109,7 +3287,10 @@ pub(crate) mod tests {
             payload.len() as u32,
         );
         route_frame(
-            Frame { header, payload },
+            Frame {
+                header,
+                payload: payload.into(),
+            },
             ROUTER_PEER,
             &by_ioid,
             &DeliveryFence::new(),
@@ -3181,7 +3362,10 @@ pub(crate) mod tests {
         payload.put_u8(0x00); // subcmd — not used by routing
         let header = PvaHeader::application(true, order, Command::Get.code(), payload.len() as u32);
         let routed = route_frame(
-            Frame { header, payload },
+            Frame {
+                header,
+                payload: payload.into(),
+            },
             ROUTER_PEER,
             &by_ioid,
             &DeliveryFence::new(),
@@ -3249,7 +3433,7 @@ pub(crate) mod tests {
             kept &= route_frame(
                 Frame {
                     header,
-                    payload: payload.clone(),
+                    payload: payload.clone().into(),
                 },
                 PEER,
                 &by_ioid,
@@ -3299,7 +3483,10 @@ pub(crate) mod tests {
                 fresh_router();
             let header = PvaHeader::application(true, order, cmd, payload.len() as u32);
             route_frame(
-                Frame { header, payload },
+                Frame {
+                    header,
+                    payload: payload.into(),
+                },
                 ROUTER_PEER,
                 &by_ioid,
                 &DeliveryFence::new(),
@@ -3388,10 +3575,7 @@ pub(crate) mod tests {
             CidWaiter {
                 reply,
                 stats: ChanStat::new("X"),
-                close: (
-                    Arc::new(AtomicBool::new(false)),
-                    Arc::new(tokio::sync::Notify::new()),
-                ),
+                close: Arc::new(Binding::default()),
             },
         );
 
@@ -3407,7 +3591,10 @@ pub(crate) mod tests {
             payload.len() as u32,
         );
         route_frame(
-            Frame { header, payload },
+            Frame {
+                header,
+                payload: payload.into(),
+            },
             ROUTER_PEER,
             &by_ioid,
             &DeliveryFence::new(),
@@ -3435,21 +3622,24 @@ pub(crate) mod tests {
         let (writer_tx, mut wire) = mpsc::unbounded_channel();
         let chan_stats: Arc<DashMap<u32, Arc<ChanStat>>> = Arc::new(DashMap::new());
         let (cid, sid) = (0x11u32, 0x22u32);
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::new(Binding::default());
         let (reply, mut rx) = oneshot::channel::<CreateReply>();
         by_cid.insert(
             cid,
             CidWaiter {
                 reply,
                 stats: ChanStat::new("X"),
-                close: (flag.clone(), Arc::new(tokio::sync::Notify::new())),
+                close: flag.clone(),
             },
         );
         let order = ByteOrder::Little;
         let route = |cmd: Command, payload: Vec<u8>| {
             let header = PvaHeader::application(true, order, cmd.code(), payload.len() as u32);
             route_frame(
-                Frame { header, payload },
+                Frame {
+                    header,
+                    payload: payload.into(),
+                },
                 ROUTER_PEER,
                 &by_ioid,
                 &DeliveryFence::new(),
@@ -3477,7 +3667,7 @@ pub(crate) mod tests {
         destroy.put_u32(sid, order);
         destroy.put_u32(cid, order);
         route(Command::DestroyChannel, destroy);
-        assert!(flag.load(Ordering::Relaxed));
+        assert!(flag.is_destroyed());
         assert!(!by_sid_close.contains_key(&sid) && !chan_stats.contains_key(&sid));
         let answer = wire
             .try_recv()
@@ -3511,7 +3701,7 @@ pub(crate) mod tests {
         // Build an 8-byte control frame carrying `order` in its header.
         let control = |cmd: u8, order: ByteOrder| Frame {
             header: PvaHeader::control(true, order, cmd, 0),
-            payload: Vec::new(),
+            payload: bytes::Bytes::new(),
         };
         // Decode the byte order of the next frame the writer emitted.
         let sent_order = |rx: &mut mpsc::UnboundedReceiver<Vec<u8>>| -> ByteOrder {
@@ -3609,7 +3799,9 @@ pub(crate) mod tests {
 
     /// Read client frames off `sock` until a CONNECTION_VALIDATION, and
     /// return its auth method.
-    pub(crate) async fn read_validation_reply(sock: &mut tokio::net::TcpStream) -> String {
+    pub(crate) async fn read_validation_reply(
+        sock: &mut (impl tokio::io::AsyncRead + Unpin),
+    ) -> String {
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];
         loop {
@@ -3629,13 +3821,13 @@ pub(crate) mod tests {
     }
 
     /// Registers a channel on `sid` as the router does on its CREATE_CHANNEL
-    /// reply, returning its destroyed flag.
-    fn register(conn: &ServerConn, sid: u32, stats: &Arc<ChanStat>) -> Arc<AtomicBool> {
-        let destroyed = Arc::new(AtomicBool::new(false));
+    /// reply, returning its binding.
+    fn register(conn: &ServerConn, sid: u32, stats: &Arc<ChanStat>) -> Arc<Binding> {
+        let destroyed = Arc::new(Binding::default());
         register_channel(
             sid,
             stats,
-            (destroyed.clone(), Arc::new(tokio::sync::Notify::new())),
+            destroyed.clone(),
             &conn.by_sid_close,
             &conn.chan_stats,
         );
@@ -3670,7 +3862,6 @@ pub(crate) mod tests {
             b"op",
             b"box",
             ConnConfig {
-                op_timeout: Duration::from_secs(5),
                 tcp_timeout: Duration::from_secs(30),
                 max_message_size: None,
             },
@@ -3679,6 +3870,58 @@ pub(crate) mod tests {
         .await
         .unwrap();
         (conn, server.await.unwrap())
+    }
+
+    /// 1 MiB GET replies arrive byte-exact through the reader however the
+    /// server's writes cut them, and the small replies between them keep
+    /// their framing.
+    #[tokio::test]
+    async fn large_replies_arrive_whole_across_split_writes() {
+        use tokio::io::AsyncWriteExt;
+        let (conn, mut sock) = validated_circuit().await;
+        let mut replies = conn.register_ioid_stream(1, 7, Command::Get.code());
+        let reply = |len: usize, seed: u8| {
+            let mut payload = Vec::new();
+            payload.put_u32(7, ByteOrder::Little);
+            payload.put_u8(0x00);
+            payload.extend((0..len).map(|i| (i as u8).wrapping_mul(13).wrapping_add(seed)));
+            let mut frame = Vec::new();
+            PvaHeader::application(
+                true,
+                ByteOrder::Little,
+                Command::Get.code(),
+                payload.len() as u32,
+            )
+            .write_into(&mut frame);
+            frame.extend_from_slice(&payload);
+            (frame, payload)
+        };
+        let sent = [
+            reply(1 << 20, 1),
+            reply(3, 2),
+            reply((1 << 20) + 5, 3),
+            reply(0, 4),
+        ];
+        let wire: Vec<u8> = sent.iter().flat_map(|(f, _)| f.clone()).collect();
+        let writer = tokio::spawn(async move {
+            for (i, piece) in wire.chunks(65_521).enumerate() {
+                let cut = 1 + i % 9;
+                sock.write_all(&piece[..cut]).await.unwrap();
+                tokio::task::yield_now().await;
+                sock.write_all(&piece[cut..]).await.unwrap();
+            }
+            sock
+        });
+        for (i, (_, payload)) in sent.iter().enumerate() {
+            let got = tokio::time::timeout(fact_budget::FACT_BUDGET, replies.recv())
+                .await
+                .expect("reply in time")
+                .expect("circuit open")
+                .settle()
+                .await;
+            assert!(got.payload == payload[..], "reply {i} differs");
+        }
+        let _sock = writer.await.unwrap();
     }
 
     /// A reader fault fails the ops in flight at once, as a server close does
@@ -3796,7 +4039,6 @@ pub(crate) mod tests {
             b"op",
             b"box",
             ConnConfig {
-                op_timeout: Duration::from_secs(5),
                 tcp_timeout: Duration::from_secs(30),
                 max_message_size: None,
             },
@@ -3818,6 +4060,150 @@ pub(crate) mod tests {
             Ok(Ok(_)) => panic!("a closed circuit routed a reply it read before close"),
             Err(_) => panic!("the closed circuit kept the waiter"),
         }
+    }
+
+    /// The blocking transport keeps a frame that is still moving after
+    /// `tcp_timeout`, as pvxs's bufferevent write timeout runs only while no
+    /// byte leaves.
+    ///
+    /// Linux only: Windows and macOS refuse writes for longer than
+    /// `tcp_timeout` while a reader that keeps pace still gets bytes.
+    #[cfg(target_os = "linux")]
+    #[epics_macros_rs::epics_test]
+    async fn the_blocking_writer_keeps_a_frame_that_keeps_moving() {
+        use std::io::Read;
+        use tokio::io::AsyncWriteExt;
+
+        let tcp_timeout = Duration::from_millis(500);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_reader, mut writer) = dial_blocking(addr, tcp_timeout).await.unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        // Several times what the socket buffers hold, and drained at a pace
+        // that takes several `tcp_timeout`s for the whole of it.
+        let frame = vec![7u8; 24 * 1024 * 1024];
+        let len = frame.len();
+        let (drained_tx, drained) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut got = 0;
+            while got < len {
+                std::thread::sleep(Duration::from_millis(10)); // not-a-wait: paces the drain
+                match peer.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got += n,
+                }
+            }
+            let _ = drained_tx.send(got);
+        });
+        writer.write_all(&frame).await.unwrap();
+        let got = drained
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the drain ends");
+        assert_eq!(got, len, "the writer gave up on a frame that kept moving");
+    }
+
+    /// Each write a circuit makes reaches the wire without a later one
+    /// behind it: a TLS stream takes plaintext before its ciphertext has
+    /// left, and only a flush sends what it holds.
+    #[epics_macros_rs::epics_test]
+    async fn a_circuit_flushes_what_it_writes() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll, ready};
+        use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+        struct HeldUntilFlush {
+            inner: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            held: Vec<u8>,
+        }
+        impl AsyncWrite for HeldUntilFlush {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.held.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let this = &mut *self;
+                while !this.held.is_empty() {
+                    let n = ready!(Pin::new(&mut this.inner).poll_write(cx, &this.held))?;
+                    this.held.drain(..n);
+                }
+                Pin::new(&mut this.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                ready!(self.as_mut().poll_flush(cx))?;
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+        impl crate::frame_tx::CircuitWrite for HeldUntilFlush {
+            fn writer_owns_stall(&self) -> bool {
+                true
+            }
+        }
+
+        let order = ByteOrder::Little;
+        let (client, mut server) = tokio::io::duplex(1 << 16);
+        let mut hello = Vec::new();
+        PvaHeader::control(true, order, ControlCommand::SetByteOrder.code(), 0)
+            .write_into(&mut hello);
+        hello.extend_from_slice(&validation_request(&["anonymous"]));
+        server.write_all(&hello).await.unwrap();
+        let (rd, wr) = tokio::io::split(client);
+        // VALIDATED goes out only once the client's reply has arrived.
+        let reactor = crate::test_reactor();
+        let server = reactor.spawn(async move {
+            let mut buf = [0u8; 4096];
+            let n = server.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0, "the client closed before replying");
+            server.write_all(&validated(&[0xFF])).await.unwrap();
+            server
+        });
+        // The manual clock holds the heartbeat, the write that would
+        // otherwise come later and push a held frame out.
+        let connect = ServerConn::run_handshake_and_spawn(
+            &reactor,
+            ROUTER_PEER,
+            Box::new(rd),
+            Box::new(HeldUntilFlush {
+                inner: wr,
+                held: Vec::new(),
+            }),
+            None,
+            b"op",
+            b"box",
+            ConnConfig {
+                tcp_timeout: Duration::from_secs(30),
+                max_message_size: None,
+            },
+            LivenessClock::Manual(Arc::new(crate::liveness_clock::ManualClock::default())),
+        );
+        let conn = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, connect)
+            .await
+            .expect("the validation reply reaches the server")
+            .unwrap();
+        let mut server = server.await.unwrap();
+        let frame = b"one frame".to_vec();
+        conn.send(frame.clone()).await.unwrap();
+        let mut wire = Vec::new();
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            let mut buf = [0u8; 4096];
+            while !wire.ends_with(&frame) {
+                let n = server.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0, "the circuit closed");
+                wire.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("held: the wire has {} bytes", wire.len()));
     }
 
     /// An undecodable frame ends the reader where it stands, as pvxs's
@@ -3853,12 +4239,11 @@ pub(crate) mod tests {
     }
 
     /// Regression: `tcp_timeout` passed to `ServerConn::connect` must
-    /// govern the heartbeat idle timeout, not the process environment.
+    /// govern the read deadline, not the process environment.
     ///
     /// Setup: a mock server completes the PVA handshake then goes silent.
-    /// With `tcp_timeout = 500ms` the heartbeat declares the connection dead
-    /// at its first tick. Before the fix the heartbeat read from
-    /// `EPICS_PVA_CONN_TMO` (default → 40 s) so that tick would probe instead.
+    /// With `tcp_timeout = 500ms` the link closes 500 ms after its last byte;
+    /// read from `EPICS_PVA_CONN_TMO` (default → 40 s), it would stay up.
     ///
     /// pvxs upstream:
     ///   - inactivity timeout = `tcpTimeout`     (clientconn.cpp:71-72)
@@ -3937,13 +4322,7 @@ pub(crate) mod tests {
             }
         });
 
-        // Short tcp_timeout so the heartbeat fires quickly:
-        //   hb_interval = max(1, min(15, 0.5 * 3/8)) = 1 s
-        //   hb_timeout  = 0.5 s
-        // On a ManualClock the first tick (1 s) must close the link; with
-        // the env default (40 s) it would probe and arm the second tick.
         let tcp_timeout = Duration::from_millis(500);
-        let op_timeout = Duration::from_secs(2);
         let clock = Arc::new(crate::liveness_clock::ManualClock::default());
 
         let conn = ServerConn::connect_on(
@@ -3952,7 +4331,6 @@ pub(crate) mod tests {
             b"testuser",
             b"testhost",
             ConnConfig {
-                op_timeout,
                 tcp_timeout,
                 max_message_size: None,
             },
@@ -3963,31 +4341,12 @@ pub(crate) mod tests {
 
         assert!(conn.is_alive(), "connection must be alive after handshake");
 
-        // Armed: the skipped immediate tick, then tick 1.
-        let armed = |n: usize| {
-            let clock = clock.clone();
-            async move {
-                while clock.ticks().len() < n {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(10), armed(2))
-            .await
-            .expect("the first heartbeat tick was never armed");
-        clock.advance(Duration::from_secs(1));
-        // Tick 1 either closes the link or arms tick 2; nothing else moves.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while conn.is_alive() && clock.ticks().len() < 3 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("tick 1 was never evaluated");
-        assert!(
-            !conn.is_alive(),
-            "a link silent for 1 s outlived tcp_timeout = {tcp_timeout:?}"
-        );
+        clock.advance(tcp_timeout);
+        within_budget(
+            &format!("a link silent for tcp_timeout = {tcp_timeout:?} outlived it"),
+            || !conn.is_alive(),
+        )
+        .await;
     }
 
     /// The client heartbeat must use an
@@ -4000,7 +4359,7 @@ pub(crate) mod tests {
     ///
     /// On a [`ManualClock`]: each tick is known to be evaluated once the
     /// next one is armed, and each probe known answered once `idle_for`
-    /// reads zero, so load cannot stretch the silence the heartbeat sees.
+    /// reads zero, so load cannot stretch the silence the read deadline sees.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pva_rs_71_app_echo_keeps_pvxs_link_alive() {
         use crate::liveness_clock::ManualClock;
@@ -4091,8 +4450,7 @@ pub(crate) mod tests {
             }
         });
 
-        // tcp_timeout = 2 s → hb_interval = max(1, 2×3/8) = 1 s,
-        // hb_timeout = 2 s.
+        // tcp_timeout = 2 s → hb_interval = max(1, 2×3/8) = 1 s.
         const HB: Duration = Duration::from_secs(1);
         let clock = Arc::new(ManualClock::default());
         let conn = ServerConn::connect_on(
@@ -4101,7 +4459,6 @@ pub(crate) mod tests {
             b"testuser",
             b"testhost",
             ConnConfig {
-                op_timeout: Duration::from_secs(2),
                 tcp_timeout: Duration::from_secs(2),
                 max_message_size: None,
             },
@@ -4137,23 +4494,347 @@ pub(crate) mod tests {
             assert!(conn.is_alive(), "tick {n} closed an answered link");
         }
 
-        // Silence from here: the probes at +1 s and +2 s still find the
-        // link within tcp_timeout, the one at +3 s does not.
+        // Silence from here: the link closes tcp_timeout after the last
+        // answer, at +2 s, and not before.
         answer.store(false, Ordering::SeqCst);
-        for n in 11..=12 {
-            clock.advance(HB);
-            within(&format!("tick {n} was never evaluated"), || evaluated(n)).await;
-            assert!(
-                conn.is_alive(),
-                "tick {n} closed a link silent for only {:?}",
-                conn.idle_for()
-            );
-        }
         clock.advance(HB);
-        within("a link silent past tcp_timeout was never closed", || {
+        within("tick 11 was never evaluated", || evaluated(11)).await;
+        assert!(
+            conn.is_alive(),
+            "closed a link silent for only {:?}",
+            conn.idle_for()
+        );
+        clock.advance(HB);
+        within("a link silent for tcp_timeout was never closed", || {
             !conn.is_alive()
         })
         .await;
+    }
+
+    /// pvxs's default `tcpTimeout` (`client.h:1040`).
+    const TCP_TIMEOUT: Duration = Duration::from_secs(40);
+
+    /// A server's SET_BYTE_ORDER: bytes the client reads and answers with
+    /// nothing.
+    fn set_byte_order() -> Vec<u8> {
+        let mut buf = Vec::new();
+        PvaHeader::control(
+            true,
+            ByteOrder::Little,
+            ControlCommand::SetByteOrder.code(),
+            0,
+        )
+        .write_into(&mut buf);
+        buf
+    }
+
+    /// A bound on an event, not a margin on a deadline: a manual clock does
+    /// not move while this waits.
+    async fn within_budget(what: &str, mut done: impl FnMut() -> bool) {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    /// A circuit with `tcp_timeout` on `clock`, plus the server's socket.
+    async fn circuit_on(
+        tcp_timeout: Duration,
+        clock: &Arc<crate::liveness_clock::ManualClock>,
+    ) -> (Arc<ServerConn>, tokio::net::TcpStream) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let hello = [set_byte_order(), validation_request(&["anonymous"])].concat();
+            sock.write_all(&hello).await.unwrap();
+            assert_eq!(read_validation_reply(&mut sock).await, "anonymous");
+            sock.write_all(&validated(&[0xFF])).await.unwrap();
+            sock
+        });
+        let conn = ServerConn::connect_on(
+            &crate::test_reactor(),
+            addr,
+            b"op",
+            b"box",
+            ConnConfig {
+                tcp_timeout,
+                max_message_size: None,
+            },
+            LivenessClock::Manual(clock.clone()),
+        )
+        .await
+        .unwrap();
+        (conn, server.await.unwrap())
+    }
+
+    /// A server that stops sending is dropped `tcpTimeout` after the last
+    /// byte it sent, as pvxs's bufferevent read timeout drops it
+    /// (`clientconn.cpp:71-72`), not at the first echo tick after that.
+    #[tokio::test]
+    async fn a_silent_server_is_dropped_tcp_timeout_after_its_last_byte() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let clock = Arc::new(crate::liveness_clock::ManualClock::default());
+        let (conn, sock) = circuit_on(TCP_TIMEOUT, &clock).await;
+        let (mut rd, mut wr) = sock.into_split();
+        // Reads the echo probes and answers none.
+        tokio::spawn(async move {
+            let mut sink = [0u8; 4096];
+            while rd.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+        });
+
+        clock.advance(Duration::from_secs(10));
+        wr.write_all(&set_byte_order()).await.unwrap();
+        within_budget("the bytes sent at 10 s were never read", || {
+            conn.idle_for().is_zero()
+        })
+        .await;
+
+        // tcpTimeout after the handshake, 30 s after the last byte.
+        clock.advance(Duration::from_secs(30));
+        within_budget("the read deadline never moved to the last byte", || {
+            clock.armed().contains(&Duration::from_secs(50))
+        })
+        .await;
+        assert!(
+            conn.is_alive(),
+            "dropped tcpTimeout after the handshake rather than after the last byte"
+        );
+
+        clock.advance(Duration::from_secs(10));
+        within_budget("a server silent for tcpTimeout was not dropped", || {
+            !conn.is_alive()
+        })
+        .await;
+    }
+
+    /// A server that stops reading is dropped `tcpTimeout` after the client's
+    /// last write progress, as pvxs's bufferevent write timeout drops it,
+    /// however live its own sending keeps the read side. A duplex, not a
+    /// socket: kernel buffers grow and drain on their own schedule, a duplex
+    /// holds exactly what it was given.
+    #[tokio::test]
+    async fn a_server_that_stops_reading_is_dropped_tcp_timeout_after_the_last_write() {
+        let clock = Arc::new(crate::liveness_clock::ManualClock::default());
+        let (conn, mut server_io) = duplex_circuit(&clock).await;
+        stall_the_writer(&conn, &mut server_io, &clock).await;
+        assert!(conn.is_alive(), "dropped before tcpTimeout");
+
+        // tcpTimeout after the last write progress, 10 s after the last read.
+        clock.advance(Duration::from_secs(10));
+        within_budget(
+            "a write stalled for tcpTimeout did not drop the server",
+            || !conn.is_alive(),
+        )
+        .await;
+    }
+
+    /// A circuit on `clock` over a duplex, plus the server's end.
+    async fn duplex_circuit(
+        clock: &Arc<crate::liveness_clock::ManualClock>,
+    ) -> (Arc<ServerConn>, tokio::io::DuplexStream) {
+        use tokio::io::AsyncWriteExt;
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        // The whole handshake waits in the duplex, so none of its reads parks
+        // and the only deadlines armed after are the circuit's own.
+        let hello = [
+            set_byte_order(),
+            validation_request(&["anonymous"]),
+            validated(&[0xFF]),
+        ]
+        .concat();
+        server_io.write_all(&hello).await.unwrap();
+        let (reader, writer) = tokio::io::split(client_io);
+        let conn = ServerConn::run_handshake_and_spawn(
+            &crate::test_reactor(),
+            "127.0.0.1:5075".parse().unwrap(),
+            Box::new(reader),
+            Box::new(writer),
+            None,
+            b"op",
+            b"box",
+            ConnConfig {
+                tcp_timeout: TCP_TIMEOUT,
+                max_message_size: None,
+            },
+            LivenessClock::Manual(clock.clone()),
+        )
+        .await
+        .unwrap();
+        (conn, server_io)
+    }
+
+    /// Stalls `conn`'s writer at 0 s, then has the server send at 30 s, so
+    /// the write deadline falls 10 s before the read deadline.
+    async fn stall_the_writer(
+        conn: &ServerConn,
+        server_io: &mut tokio::io::DuplexStream,
+        clock: &crate::liveness_clock::ManualClock,
+    ) {
+        use tokio::io::AsyncWriteExt;
+        // More than the duplex holds, to a server that reads no more.
+        conn.send_sync(vec![0; 1 << 20]).unwrap();
+        within_budget("the stalled write armed no deadline", || {
+            clock.armed().len() == 2
+        })
+        .await;
+        clock.advance(Duration::from_secs(30));
+        server_io.write_all(&set_byte_order()).await.unwrap();
+        within_budget("the bytes sent at 30 s were never read", || {
+            conn.idle_for().is_zero()
+        })
+        .await;
+    }
+
+    /// A channel's close registration on `conn` for `sid`, as the router
+    /// makes it from a CREATE_CHANNEL reply.
+    fn registered(conn: &ServerConn, sid: u32) -> CloseEntry {
+        let close: CloseEntry = Default::default();
+        register_channel(
+            sid,
+            &ChanStat::new("CLOSE:PV"),
+            close.clone(),
+            &conn.by_sid_close,
+            &conn.chan_stats,
+        );
+        close
+    }
+
+    /// Every way a circuit ends, whichever of its tasks sees it first, ends
+    /// each channel's SID on it as a server's DESTROY_CHANNEL would: the
+    /// channel reads as destroyed and its waiters wake, once. A channel only
+    /// a connect holds has nothing else to wake it.
+    #[tokio::test]
+    async fn every_circuit_end_wakes_each_channel_once() {
+        use futures_util::FutureExt;
+        #[derive(Debug)]
+        enum End {
+            PeerEof,
+            ReadTimeout,
+            WriteStall,
+            Close,
+        }
+        const CID: u32 = 9;
+        for end in [End::PeerEof, End::ReadTimeout, End::WriteStall, End::Close] {
+            let clock = Arc::new(crate::liveness_clock::ManualClock::default());
+            let (conn, mut server_io) = duplex_circuit(&clock).await;
+            let flag = registered(&conn, 7);
+            let woken = flag.ended().notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+
+            match end {
+                End::PeerEof => drop(server_io),
+                End::ReadTimeout => clock.advance(TCP_TIMEOUT),
+                End::WriteStall => {
+                    stall_the_writer(&conn, &mut server_io, &clock).await;
+                    clock.advance(Duration::from_secs(10));
+                }
+                End::Close => conn.close(),
+            }
+            tokio::time::timeout(fact_budget::FACT_BUDGET, woken)
+                .await
+                .unwrap_or_else(|_| panic!("{end:?}: the channel was never woken"));
+            assert!(flag.is_destroyed(), "{end:?}: not destroyed");
+            assert!(!conn.is_alive(), "{end:?}: woken on a live circuit");
+
+            // The SID ended with the circuit: the channel's release after it
+            // ends nothing more.
+            let again = flag.ended().notified();
+            tokio::pin!(again);
+            again.as_mut().enable();
+            conn.release_channel(7, CID, &flag);
+            assert!(again.now_or_never().is_none(), "{end:?}: woken twice");
+        }
+
+        // Released before the circuit ends: the release ends the SID and the
+        // teardown, seen through a channel never released, does not again.
+        let clock = Arc::new(crate::liveness_clock::ManualClock::default());
+        let (conn, _server_io) = duplex_circuit(&clock).await;
+        let flag = registered(&conn, 7);
+        let other = registered(&conn, 8);
+        conn.release_channel(7, CID, &flag);
+        assert!(flag.is_destroyed(), "the release did not end the SID");
+        let again = flag.ended().notified();
+        tokio::pin!(again);
+        again.as_mut().enable();
+        let torn_down = other.ended().notified();
+        tokio::pin!(torn_down);
+        torn_down.as_mut().enable();
+        conn.close();
+        tokio::time::timeout(fact_budget::FACT_BUDGET, torn_down)
+            .await
+            .expect("the teardown never woke the other channel");
+        assert!(again.now_or_never().is_none(), "released, then woken again");
+    }
+
+    /// The handshake is bounded by `tcpTimeout` from the server's last byte,
+    /// as pvxs's bufferevent read timeout bounds it, and by nothing shorter.
+    #[tokio::test]
+    async fn a_slow_handshake_is_bounded_by_tcp_timeout_from_its_last_byte() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (go, gone) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(&set_byte_order()).await.unwrap();
+            let _ = gone.await;
+            sock.write_all(&validation_request(&["anonymous"]))
+                .await
+                .unwrap();
+            let _ = read_validation_reply(&mut sock).await;
+            // Never CONNECTION_VALIDATED.
+            let mut sink = [0u8; 64];
+            while sock.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+        });
+        let clock = Arc::new(crate::liveness_clock::ManualClock::default());
+        let reactor = crate::test_reactor();
+        let connect = tokio::spawn({
+            let clock = LivenessClock::Manual(clock.clone());
+            async move {
+                ServerConn::connect_on(
+                    &reactor,
+                    addr,
+                    b"op",
+                    b"box",
+                    ConnConfig {
+                        tcp_timeout: TCP_TIMEOUT,
+                        max_message_size: None,
+                    },
+                    clock,
+                )
+                .await
+                .map(|_| ())
+            }
+        });
+
+        within_budget("the handshake read armed no deadline", || {
+            clock.armed().contains(&TCP_TIMEOUT)
+        })
+        .await;
+        clock.advance(Duration::from_secs(30));
+        go.send(()).unwrap();
+        within_budget(
+            "the handshake deadline never moved to the last byte",
+            || clock.armed().contains(&Duration::from_secs(70)),
+        )
+        .await;
+        assert!(
+            !connect.is_finished(),
+            "the handshake ended before tcpTimeout"
+        );
+
+        clock.advance(Duration::from_secs(40));
+        let got = tokio::time::timeout(fact_budget::FACT_BUDGET, connect)
+            .await
+            .expect("a handshake silent for tcpTimeout was not ended")
+            .unwrap();
+        assert!(matches!(got, Err(PvaError::Timeout)), "{got:?}");
     }
 
     /// [`ServerConn::connect_blocking`] completes the same handshake as
@@ -4229,7 +4910,6 @@ pub(crate) mod tests {
             b"testuser",
             b"testhost",
             ConnConfig {
-                op_timeout: Duration::from_secs(2),
                 tcp_timeout: Duration::from_secs(30),
                 max_message_size: None,
             },
@@ -4244,14 +4924,14 @@ pub(crate) mod tests {
 
         // An idle circuit stays up. The reader pump's `SO_RCVTIMEO` ends the
         // connection when it expires, so this is what fails if it is ever given
-        // a per-operation deadline (`op_timeout` above is 2 s) instead of
-        // `PumpConfig`'s effectively-infinite default. `tcp_timeout` is 30 s, so
-        // the heartbeat has no opinion yet either.
+        // a finite deadline instead of `PumpConfig`'s effectively-infinite
+        // default. `tcp_timeout` is 30 s, so the read deadline has no opinion
+        // yet either.
         tokio::time::sleep(Duration::from_millis(2500)).await;
         assert!(
             conn.is_alive(),
-            "an idle blocking circuit must outlive op_timeout: the reader pump's \
-             receive timeout is not an idle-disconnect bound"
+            "an idle blocking circuit must outlive 2.5 s of silence: the reader \
+             pump's receive timeout is not an idle-disconnect bound"
         );
     }
 
@@ -4265,8 +4945,8 @@ pub(crate) mod tests {
     /// occupant on a band = broad delivery starvation).
     ///
     /// Exec-backend-only: the callback band being pinned is the exec
-    /// executor's. The `--cfg pva_blocking_client` tokio build shares the
-    /// same `dial_blocking` code path, so this coverage carries to it.
+    /// executor's. The `--cfg pva_blocking_client` tokio build dials through
+    /// the same `dial_stream`, so this coverage carries to it.
     /// Linux-only for the same reason as `epics-ca-rs`'s
     /// `connect_deadline_tests`: the blackhole below relies on Linux
     /// answering an accept-queue-overflowing SYN with silence
@@ -4347,11 +5027,7 @@ pub(crate) mod tests {
             // → the default (Medium) callback band and its single worker.
             let (dial_tx, _dial_rx) = std::sync::mpsc::channel();
             crate::test_reactor().spawn(async move {
-                let _ = dial_tx.send(
-                    dial_pva(addr, Duration::from_secs(10), Duration::from_secs(10))
-                        .await
-                        .map(|_| ()),
-                );
+                let _ = dial_tx.send(dial_pva(addr, Duration::from_secs(10)).await.map(|_| ()));
             });
             // Let the band worker take the dial task and enter the connect.
             std::thread::sleep(Duration::from_millis(300));
@@ -4403,15 +5079,14 @@ pub(crate) mod tests {
             // the halves must outlive the acceptor's read.
             let (dial_tx, dial_rx) = std::sync::mpsc::channel();
             crate::test_reactor().spawn(async move {
-                let res =
-                    match dial_pva(addr, Duration::from_secs(15), Duration::from_secs(15)).await {
-                        Ok((reader, mut writer)) => writer
-                            .write_all(b"late-dial")
-                            .await
-                            .map(|()| (reader, writer))
-                            .map_err(PvaError::Io),
-                        Err(e) => Err(e),
-                    };
+                let res = match dial_pva(addr, Duration::from_secs(15)).await {
+                    Ok((reader, mut writer)) => writer
+                        .write_all(b"late-dial")
+                        .await
+                        .map(|()| (reader, writer))
+                        .map_err(PvaError::Io),
+                    Err(e) => Err(e),
+                };
                 let _ = dial_tx.send(res);
             });
 
@@ -4445,11 +5120,7 @@ pub(crate) mod tests {
             let started = std::time::Instant::now();
             let (tx, rx) = std::sync::mpsc::channel();
             crate::test_reactor().spawn(async move {
-                let _ = tx.send(
-                    dial_pva(addr, Duration::from_secs(10), Duration::from_secs(10))
-                        .await
-                        .map(|_| ()),
-                );
+                let _ = tx.send(dial_pva(addr, Duration::from_secs(10)).await.map(|_| ()));
             });
             let res = rx
                 .recv_timeout(Duration::from_secs(3))
@@ -4517,11 +5188,7 @@ pub(crate) mod tests {
             for i in 0..DIALS {
                 let (tx, rx) = std::sync::mpsc::channel();
                 crate::test_reactor().spawn(async move {
-                    let _ = tx.send(
-                        dial_pva(addr, Duration::from_millis(200), Duration::from_secs(10))
-                            .await
-                            .map(|_| ()),
-                    );
+                    let _ = tx.send(dial_pva(addr, Duration::from_millis(200)).await.map(|_| ()));
                 });
                 let res = rx
                     .recv_timeout(Duration::from_secs(3))
@@ -4579,11 +5246,7 @@ pub(crate) mod tests {
                 return;
             }
             let (addr, listener, fillers) = syn_blackhole();
-            let mut fut = Box::pin(dial_pva(
-                addr,
-                Duration::from_secs(30),
-                Duration::from_secs(30),
-            ));
+            let mut fut = Box::pin(dial_pva(addr, Duration::from_secs(30)));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             // The first poll spawns the dial thread and parks on the oneshot.
             assert!(
@@ -4654,7 +5317,7 @@ pub(crate) mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             crate::test_reactor().spawn(async move {
                 let _ = tx.send(
-                    dial_pva(live_addr, Duration::from_secs(5), Duration::from_secs(10))
+                    dial_pva(live_addr, Duration::from_secs(5))
                         .await
                         .map(|_| ()),
                 );
@@ -4671,7 +5334,7 @@ pub(crate) mod tests {
             drop(acceptor.join().expect("acceptor"));
         }
 
-        /// Boundary: the application-level bound (pvxs `operationTimeout`)
+        /// Boundary: the dial's bound (`tcp_timeout`)
         /// still applies with the plain-blocking connect — it is enforced by
         /// the awaiting side's `timeout`, not by the (target-broken)
         /// `connect_timeout` poll path, so a blackholed dial fails the
@@ -4684,11 +5347,7 @@ pub(crate) mod tests {
             let started = std::time::Instant::now();
             let (tx, rx) = std::sync::mpsc::channel();
             crate::test_reactor().spawn(async move {
-                let _ = tx.send(
-                    dial_pva(addr, Duration::from_millis(500), Duration::from_secs(10))
-                        .await
-                        .map(|_| ()),
-                );
+                let _ = tx.send(dial_pva(addr, Duration::from_millis(500)).await.map(|_| ()));
             });
             let res = rx
                 .recv_timeout(Duration::from_secs(3))
@@ -4729,15 +5388,14 @@ pub(crate) mod tests {
 
             let (dial_tx, dial_rx) = std::sync::mpsc::channel();
             crate::test_reactor().spawn(async move {
-                let res =
-                    match dial_pva(addr, Duration::from_secs(10), Duration::from_secs(10)).await {
-                        Ok((reader, mut writer)) => writer
-                            .write_all(b"live")
-                            .await
-                            .map(|()| (reader, writer))
-                            .map_err(PvaError::Io),
-                        Err(e) => Err(e),
-                    };
+                let res = match dial_pva(addr, Duration::from_secs(10)).await {
+                    Ok((reader, mut writer)) => writer
+                        .write_all(b"live")
+                        .await
+                        .map(|()| (reader, writer))
+                        .map_err(PvaError::Io),
+                    Err(e) => Err(e),
+                };
                 let _ = dial_tx.send(res);
             });
 
@@ -4770,7 +5428,10 @@ pub(crate) mod tests {
             payload.put_u8(0x00);
             let header =
                 PvaHeader::application(true, order, Command::Get.code(), payload.len() as u32);
-            Frame { header, payload }
+            Frame {
+                header,
+                payload: payload.into(),
+            }
         };
         let route = |frame: Frame| {
             route_frame(
@@ -4835,7 +5496,10 @@ pub(crate) mod tests {
             payload.put_u8(0x00);
             let header = PvaHeader::application(true, order, cmd.code(), payload.len() as u32);
             route_frame(
-                Frame { header, payload },
+                Frame {
+                    header,
+                    payload: payload.into(),
+                },
                 ROUTER_PEER,
                 &by_ioid,
                 &fence,
@@ -5021,7 +5685,7 @@ pub(crate) mod tests {
             .expect("a live SID takes frames");
 
         conn.release_channel(sid, cid, &destroyed);
-        assert!(destroyed.load(Ordering::Relaxed));
+        assert!(destroyed.is_destroyed());
         assert!(matches!(
             conn.send_for_channel_sync(sid, get(2)),
             Err(PvaError::Disconnected)
@@ -5121,7 +5785,7 @@ pub(crate) mod tests {
         frame.extend_from_slice(&payload);
         sock.write_all(&frame).await.unwrap();
         tokio::time::timeout(fact_budget::FACT_BUDGET, async {
-            while !destroyed.load(Ordering::Acquire) {
+            while !destroyed.is_destroyed() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })

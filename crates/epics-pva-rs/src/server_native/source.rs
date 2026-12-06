@@ -868,6 +868,63 @@ impl ChannelInvalidator {
     }
 }
 
+/// One open channel of a connection, as pvxs `ServerChannelControl`: equal
+/// only to itself and its clones, so a source can keep the channels it
+/// serves, as p4p's `GWUpstream::dschans` does, and force-disconnect exactly
+/// one with [`Self::close`] (`pvxs_gw.cpp:111-123`). The server hands the
+/// same one to [`ChannelSource::notify_channel_open`] and
+/// [`ChannelSource::notify_channel_close`].
+#[derive(Clone)]
+pub struct ChannelControl(Arc<ChannelControlInner>);
+
+struct ChannelControlInner {
+    sid: u32,
+    close: mpsc::UnboundedSender<ChannelControl>,
+}
+
+impl ChannelControl {
+    /// Channel `sid` of a connection that takes its [`Self::close`]
+    /// requests from `close`.
+    pub fn new(sid: u32, close: mpsc::UnboundedSender<ChannelControl>) -> Self {
+        Self(Arc::new(ChannelControlInner { sid, close }))
+    }
+
+    /// The channel's server id on its connection.
+    pub fn sid(&self) -> u32 {
+        self.0.sid
+    }
+
+    /// Force-disconnects the channel with a server-initiated
+    /// `DESTROY_CHANNEL`, as pvxs `ServerChannelControl::close`
+    /// (`serverchan.cpp:130-157`); a no-op once the channel or its
+    /// connection has closed.
+    pub fn close(&self) {
+        let _ = self.0.close.send(self.clone());
+    }
+}
+
+impl PartialEq for ChannelControl {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ChannelControl {}
+
+impl std::hash::Hash for ChannelControl {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(Arc::as_ptr(&self.0), state);
+    }
+}
+
+impl std::fmt::Debug for ChannelControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelControl")
+            .field("sid", &self.0.sid)
+            .finish()
+    }
+}
+
 /// `serverget.cpp:486` — the text pvxs sends when an RPC EXEC lands on a
 /// channel whose source installed no `onRPC` handler.
 pub const RPC_NOT_IMPLEMENTED: &str = "RPC Not Implemented";
@@ -892,6 +949,38 @@ impl From<crate::pvdata::NoConvert> for OpError {
     fn from(e: crate::pvdata::NoConvert) -> Self {
         OpError::failed(e.message().to_string())
     }
+}
+
+/// The target of every PUT on one op, opened by [`ChannelSource::open_put`]
+/// at the op's INIT: pvxs's `onPut` and `onGet` handlers, held by the op
+/// instead of resolved per PUT. The server owns it with the op and drops it
+/// when the client destroys the op or its channel, or the connection ends.
+pub trait PutSink: Send {
+    /// The op's type, pvxs's `ConnectOp::connect(prototype)`: the INIT reply
+    /// carries it, the op's pvRequest mask is taken against it, and every
+    /// PUT delta and readback on the op is numbered against it. Read once,
+    /// when the sink opens.
+    fn desc(&self) -> Arc<FieldDesc>;
+
+    /// One PUT on the op, under [`ChannelSource::put_delta_checked`]'s
+    /// contract: only the `changed`-marked leaves of `delta` carry client
+    /// data, and a `checked` that does not allow writing is refused here.
+    fn put<'a>(
+        &'a mut self,
+        checked: AccessChecked,
+        changed: crate::proto::BitSet,
+        delta: &'a PvField,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>>;
+
+    /// The op's readback (a PUT frame with subcmd `0x40`), a value of
+    /// [`Self::desc`]'s type, under [`ChannelSource::read_checked`]'s
+    /// contract: a `checked` that does not allow reading is refused here.
+    fn get<'a>(
+        &'a mut self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SourceRead, OpError>> + Send + 'a>>;
 }
 
 /// A backend that can answer pvAccess GET / PUT / MONITOR requests for a
@@ -1333,6 +1422,23 @@ pub trait ChannelSource: Send + Sync + 'static {
         }
     }
 
+    /// Open the [`PutSink`] every PUT on one op goes to, at the op's INIT:
+    /// `desc` is the channel's introspection and `ctx.pv_request` the INIT
+    /// pvRequest; the op then takes the sink's own [`PutSink::desc`].
+    /// `Ok(None)`, the default, keeps the channel's type and sends each PUT
+    /// through [`Self::put_delta_checked`] instead; `Err` answers the INIT
+    /// with that error and creates no op. The INIT reply waits for it on the
+    /// connection's read loop.
+    fn open_put(
+        &self,
+        checked: AccessChecked,
+        desc: std::sync::Arc<FieldDesc>,
+        ctx: ChannelContext,
+    ) -> impl std::future::Future<Output = Result<Option<Box<dyn PutSink>>, OpError>> + Send {
+        let _ = (checked, desc, ctx);
+        async { Ok(None) }
+    }
+
     /// True iff PUT is allowed against this PV (for ACL gating).
     fn is_writable(&self, name: &[u8]) -> impl std::future::Future<Output = bool> + Send;
 
@@ -1669,10 +1775,11 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// traffic and never opens a monitor, which is exactly the
     /// lazy-resource pattern pvxs tests (`testget.cpp:204-234`). A source
     /// uses it to acquire per-channel leases or open lazily on first
-    /// attach. `ctx` is credential-scoped (no `pv_request`). Paired with
-    /// [`Self::notify_channel_close`]. Default impl ignores it.
-    fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext) {
-        let _ = (name, ctx);
+    /// attach. `ctx` is credential-scoped (no `pv_request`). `channel` is
+    /// the channel itself, which [`Self::notify_channel_close`] is handed
+    /// again. Default impl ignores it.
+    fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl) {
+        let _ = (name, ctx, channel);
     }
 
     /// A peer channel to `name` has closed — the client sent
@@ -1687,10 +1794,11 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// carried GET/PUT/RPC traffic and never had a monitor. A source uses
     /// it to release per-channel leases, upstream identities, diagnostics,
     /// or credential-scoped caches. `ctx` is credential-scoped (no
-    /// `pv_request`) like [`Self::notify_monitor_start`]. Default impl
-    /// ignores it.
-    fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext) {
-        let _ = (name, ctx);
+    /// `pv_request`) like [`Self::notify_monitor_start`]; `channel` is the
+    /// one [`Self::notify_channel_open`] was handed. Default impl ignores
+    /// it.
+    fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl) {
+        let _ = (name, ctx, channel);
     }
 
     /// Register the server's [`ChannelInvalidator`] with this source. The
@@ -1999,14 +2107,18 @@ impl crate::server_native::shared_pv::SquashTail for MonitorUpdate {
         self.value = newer.value;
         self.type_changed |= newer.type_changed;
     }
+
+    fn is_terminal(&self) -> bool {
+        self.type_changed
+    }
 }
 
 /// A value the server is about to FRAME with a changed-bitset — a GET
 /// reply, a PUT readback, or a connect-time monitor seed — plus the
 /// leaves the source assigned into it. The read-side mirror of
 /// [`MonitorUpdate`]'s `value` + `marked` pair, and `marked` carries the
-/// identical meaning on both: the dot-separated field paths the source
-/// actually wrote, or `None` for "everything the request selected".
+/// identical meaning on both: the leaves the source actually wrote
+/// ([`ReadMarks`]), or `None` for "everything the request selected".
 ///
 /// This exists because pvxs reads a `cloneEmpty()` that its source only
 /// partially fills (`IOCSource::initialize` + `IOCSource::get`), so
@@ -2018,7 +2130,32 @@ pub struct SourceRead {
     /// The value to serialize.
     pub value: PvField,
     /// The leaves the source assigned, or `None` for "all of them".
-    pub marked: Option<Vec<String>>,
+    pub marked: Option<ReadMarks>,
+}
+
+/// The leaves a [`SourceRead`]'s source assigned into its value.
+#[derive(Debug, Clone)]
+pub enum ReadMarks {
+    /// Dot-separated field paths, resolved against the channel's descriptor.
+    Paths(Vec<String>),
+    /// A changed bitset in `desc`'s wire numbering: a set node marks its
+    /// whole subtree, the root bit marks nothing. When `desc` is the
+    /// channel's descriptor the server frames from the bits directly;
+    /// otherwise it resolves them through field names.
+    Bits {
+        desc: Arc<FieldDesc>,
+        bits: crate::proto::BitSet,
+    },
+}
+
+impl ReadMarks {
+    /// The marks as dot-separated field paths.
+    pub fn into_paths(self) -> Vec<String> {
+        match self {
+            Self::Paths(paths) => paths,
+            Self::Bits { desc, bits } => crate::pvdata::encode::changed_bitset_paths(&desc, &bits),
+        }
+    }
 }
 
 impl SourceRead {
@@ -2026,7 +2163,16 @@ impl SourceRead {
     pub fn marked(value: PvField, marked: Vec<String>) -> Self {
         Self {
             value,
-            marked: Some(marked),
+            marked: Some(ReadMarks::Paths(marked)),
+        }
+    }
+
+    /// A read whose marked leaves are `bits`, numbered against `desc`, the
+    /// descriptor the value was read under (a GET reply's changed bitset).
+    pub fn marked_bits(value: PvField, desc: Arc<FieldDesc>, bits: crate::proto::BitSet) -> Self {
+        Self {
+            value,
+            marked: Some(ReadMarks::Bits { desc, bits }),
         }
     }
 }
@@ -2049,7 +2195,7 @@ impl From<SourceRead> for MonitorUpdate {
     fn from(read: SourceRead) -> Self {
         Self {
             value: read.value.into(),
-            marked: read.marked.map(Marks::from),
+            marked: read.marked.map(|m| Marks::from(m.into_paths())),
             type_changed: false,
             overrun: Vec::new(),
         }
@@ -2103,8 +2249,12 @@ pub fn plain_monitor_updates(rx: MonitorStream<PvField>) -> MonitorStream<Monito
 /// without a reactor and park only when all are empty.
 pub enum MonitorStream<T> {
     /// A source that pushes into a channel: the PVA gateway's fanout, the
-    /// service framework, and every test source. Unchanged behaviour — this
-    /// is what the trait used to return unconditionally.
+    /// service framework, and every test source. A channel does not squash,
+    /// so the server keeps this op's queue itself: it moves what the channel
+    /// holds into a queue of `queueSize` that squashes into its tail (pvxs
+    /// `doPost`) whether or not the client can take a frame, so a client that
+    /// stopped the monitor never holds the producer up and gets the newest
+    /// value.
     Channel(mpsc::Receiver<T>),
     /// A `SharedPV` monitor ring, consumed directly. Squash-to-tail
     /// (pvxs `servermon.cpp:283-286`) lives in the ring itself, so serving it
@@ -2113,7 +2263,9 @@ pub enum MonitorStream<T> {
     Ring(crate::server_native::shared_pv::MonitorRing<T>),
     /// A database/PV subscription owned by this stream, with the source's
     /// per-event transform applied on pull. Replaces the three
-    /// `server/native_source` bridge tasks.
+    /// `server/native_source` bridge tasks. Its event queue is C's
+    /// `dbEvent` queue, not the op's, so the server drains it into the op's
+    /// queue as it does a [`Self::Channel`].
     Upstream(UpstreamMonitor<T>),
     /// A `PvField` producer served through an infallible per-item map. Only
     /// ever `PvField -> MonitorUpdate` ([`plain_monitor_updates`]).
@@ -2127,6 +2279,11 @@ pub enum MonitorStream<T> {
     Mapped {
         inner: PlainMonitor,
         map: fn(PvField) -> T,
+        /// The op's first post, which `seat_first` seated ahead of a
+        /// ring `inner`, with its element type's fold: it holds one of the
+        /// ring's slots until taken, and what the ring folded into it
+        /// meanwhile is folded in then.
+        seated: Option<(T, fn(&mut T, T))>,
     },
 }
 
@@ -2166,6 +2323,50 @@ impl PlainMonitor {
             PlainMonitorKind::Upstream(up) => up.try_recv(),
         }
     }
+
+    fn report_into(&self, stat: &Arc<super::peers::MonitorStat>) {
+        if let PlainMonitorKind::Ring(ring) = &self.0 {
+            ring.report_into(stat);
+        }
+    }
+
+    fn producer_done(&self) -> bool {
+        match &self.0 {
+            PlainMonitorKind::Channel(rx) => rx.is_closed(),
+            PlainMonitorKind::Ring(ring) => ring.producer_done(),
+            PlainMonitorKind::Upstream(_) => false,
+        }
+    }
+
+    fn drain_bound(&self) -> Option<usize> {
+        match &self.0 {
+            PlainMonitorKind::Channel(rx) => Some(rx.len()),
+            PlainMonitorKind::Ring(_) => None,
+            PlainMonitorKind::Upstream(up) => Some(up.held()),
+        }
+    }
+
+    fn admit_only(&self, first: bool, wholly: bool) {
+        if let PlainMonitorKind::Ring(ring) = &self.0 {
+            ring.admit_only(first, Box::new(move |_| wholly));
+        }
+    }
+
+    /// The seed `seated` with what the ring folded into it, giving its slot
+    /// back.
+    fn take_seated<T>(
+        &self,
+        map: fn(PvField) -> T,
+        seated: &mut Option<(T, fn(&mut T, T))>,
+    ) -> Option<T> {
+        let (mut seed, fold) = seated.take()?;
+        if let PlainMonitorKind::Ring(ring) = &self.0
+            && let Some(folded) = ring.release_first()
+        {
+            fold(&mut seed, map(folded));
+        }
+        Some(seed)
+    }
 }
 
 impl<T> MonitorStream<T> {
@@ -2176,7 +2377,10 @@ impl<T> MonitorStream<T> {
             Self::Channel(rx) => rx.recv().await,
             Self::Ring(ring) => ring.recv().await,
             Self::Upstream(up) => up.recv().await,
-            Self::Mapped { inner, map } => inner.recv().await.map(*map),
+            Self::Mapped { inner, map, seated } => match inner.take_seated(*map, seated) {
+                Some(seed) => Some(seed),
+                None => inner.recv().await.map(*map),
+            },
         }
     }
 
@@ -2192,8 +2396,91 @@ impl<T> MonitorStream<T> {
             Self::Channel(rx) => rx.try_recv(),
             Self::Ring(ring) => ring.try_recv(),
             Self::Upstream(up) => up.try_recv(),
-            Self::Mapped { inner, map } => inner.try_recv().map(*map),
+            Self::Mapped { inner, map, seated } => match inner.take_seated(*map, seated) {
+                Some(seed) => Ok(seed),
+                None => inner.try_recv().map(*map),
+            },
         }
+    }
+
+    /// Count this stream's queue depth and squashes into the op's `stat`: a
+    /// [`MonitorStream::Ring`]'s, the queue a source keeps per op. Another
+    /// stream's queue is not the op's and reports nothing.
+    pub(crate) fn report_into(&self, stat: &Arc<super::peers::MonitorStat>) {
+        match self {
+            Self::Ring(ring) => ring.report_into(stat),
+            Self::Mapped { inner, .. } => inner.report_into(stat),
+            Self::Channel(_) | Self::Upstream(_) => {}
+        }
+    }
+
+    /// Whether the producer has closed, so what is queued is all that will
+    /// come. `false` when the stream cannot tell before it drains.
+    pub(crate) fn producer_done(&self) -> bool {
+        match self {
+            Self::Channel(rx) => rx.is_closed(),
+            Self::Ring(ring) => ring.producer_done(),
+            Self::Mapped { inner, .. } => inner.producer_done(),
+            Self::Upstream(_) => false,
+        }
+    }
+
+    /// `None` for a [`MonitorStream::Ring`], which is the op's queue: the
+    /// server takes from it only the frame it sends next. Otherwise the
+    /// stream's queue is not the op's and the server drains it into its own,
+    /// taking per pass at most this, what the stream holds now, so that a
+    /// producer outrunning the drain cannot keep the pass from its send.
+    pub(crate) fn drain_bound(&self) -> Option<usize> {
+        match self {
+            Self::Channel(rx) => Some(rx.len()),
+            Self::Ring(_) => None,
+            Self::Upstream(up) => Some(up.held()),
+            Self::Mapped { inner, .. } => inner.drain_bound(),
+        }
+    }
+
+    /// Have a [`MonitorStream::Ring`], the op's queue, take only what the op's
+    /// request mask `selects` (pvxs `doPost`, `servermon.cpp:261-265`); a
+    /// mapped ring holds wholly-changed values, which the mask takes iff
+    /// `wholly`. A stream the server drains is tested as it enters the
+    /// server's queue instead. `first`: no seed was the op's first post.
+    pub(crate) fn admit_only(
+        &self,
+        first: bool,
+        wholly: bool,
+        selects: impl FnMut(&T) -> bool + Send + 'static,
+    ) where
+        T: crate::server_native::shared_pv::SquashTail,
+    {
+        match self {
+            Self::Ring(ring) => ring.admit_only(first, Box::new(selects)),
+            Self::Mapped { inner, .. } => inner.admit_only(first, wholly),
+            Self::Channel(_) | Self::Upstream(_) => {}
+        }
+    }
+
+    /// Post the connect-time `seed` as the op's first, into the op's queue:
+    /// pvxs's initial post takes one of its `queueSize` slots
+    /// (`servermon.cpp:273`). A ring is the op's queue and takes the seed at
+    /// its head; a mapped ring holds its slot while this stream keeps it.
+    /// `Err(seed)`: this stream's queue is not the op's, the server's is.
+    pub(crate) fn seat_first(&mut self, seed: T) -> Result<(), T>
+    where
+        T: crate::server_native::shared_pv::SquashTail,
+    {
+        match self {
+            Self::Ring(ring) => ring.put_first(seed),
+            Self::Mapped {
+                inner: PlainMonitor(PlainMonitorKind::Ring(ring)),
+                seated,
+                ..
+            } => {
+                ring.hold_first();
+                *seated = Some((seed, T::squash));
+            }
+            _ => return Err(seed),
+        }
+        Ok(())
     }
 }
 
@@ -2215,21 +2502,27 @@ impl MonitorStream<PvField> {
             Self::Mapped {
                 inner,
                 map: identity,
+                seated,
             } => {
                 // Collapsing rather than nesting keeps the "at most one map"
                 // property total: apply the existing map into a channel-free
                 // producer is impossible without a closure, so this arm simply
                 // cannot arise — see the doc comment above.
-                let _ = identity;
+                let _ = (identity, seated);
                 inner
             }
         };
-        MonitorStream::Mapped { inner, map }
+        MonitorStream::Mapped {
+            inner,
+            map,
+            seated: None,
+        }
     }
 }
 
-/// A source that already produces `T` on a channel keeps working untouched —
-/// this is what turns the ~60 existing `Some(rx)` returns into `Some(rx.into())`.
+/// A source that produces `T` on a channel serves it as is, and the server
+/// keeps the op's squashing queue for it ([`MonitorStream::Channel`]) — this
+/// is what turns the ~60 existing `Some(rx)` returns into `Some(rx.into())`.
 impl<T> From<mpsc::Receiver<T>> for MonitorStream<T> {
     fn from(rx: mpsc::Receiver<T>) -> Self {
         Self::Channel(rx)
@@ -2325,6 +2618,15 @@ impl<T> UpstreamMonitor<T> {
         self
     }
 
+    /// The seed still to hand out and the events queued behind it.
+    fn held(&self) -> usize {
+        usize::from(self.seed.is_some())
+            + match &self.upstream {
+                UpstreamSub::Db(s, _) => s.npend(),
+                UpstreamSub::Pv(s, _) => s.npend(),
+            }
+    }
+
     async fn recv(&mut self) -> Option<T> {
         if let Some(v) = self.seed.take() {
             return Some(v);
@@ -2375,6 +2677,55 @@ pub struct RawMonitorEvent {
     /// type-change as a subscription boundary (pvxs/ioc/pvalink_channel.cpp:
     /// 342-351 `onTypeChange()`); the gateway mirrors that here.
     pub type_changed: bool,
+    /// The introspection `body_bytes` is encoded against; `None` on a
+    /// boundary. A full monitor queue merges the next body into this one by
+    /// it, as pvxs assigns the newer value into its queue's tail
+    /// (`servermon.cpp:283-286`).
+    pub intro: Option<Arc<FieldDesc>>,
+}
+
+impl crate::server_native::shared_pv::SquashTail for RawMonitorEvent {
+    /// `monitor_squash::squash_monitor_bodies`: the changed
+    /// sets union and the newer value wins on a leaf both marked. A body that
+    /// does not merge, malformed or with no introspection to read it by,
+    /// leaves the newer one verbatim, so the downstream's malformed-raw
+    /// policy still applies to it rather than to a frame made out of it.
+    fn squash(&mut self, newer: Self) {
+        use crate::pvdata::monitor_squash::{MonitorBody, Squashed, squash_monitor_bodies};
+        if self.type_changed {
+            return;
+        }
+        let merged = match newer.intro.as_ref().or(self.intro.as_ref()) {
+            Some(intro) => squash_monitor_bodies(
+                intro,
+                MonitorBody {
+                    bytes: &self.body_bytes,
+                    order: self.byte_order,
+                },
+                MonitorBody {
+                    bytes: &newer.body_bytes,
+                    order: newer.byte_order,
+                },
+                newer.byte_order,
+            ),
+            None => Err("no introspection".into()),
+        };
+        *self = match merged {
+            Ok(Squashed::Newer) => newer,
+            Ok(Squashed::Body(body)) => RawMonitorEvent {
+                body_bytes: crate::peer_buf::into_exact_bytes(body),
+                ..newer
+            },
+            Err(reason) => {
+                tracing::debug!(%reason, "raw monitor squash fell back to last-wins");
+                newer
+            }
+        };
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.type_changed
+    }
 }
 
 /// The single MONITOR seeding contract for [`ChannelSource`]. A
@@ -2620,6 +2971,17 @@ pub trait ChannelSourceObj: Send + Sync {
         delta: &'a PvField,
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>>;
+    /// Dyn forwarder for [`ChannelSource::open_put`].
+    fn open_put<'a>(
+        &'a self,
+        checked: AccessChecked,
+        desc: std::sync::Arc<FieldDesc>,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<Box<dyn PutSink>>, OpError>> + Send + 'a,
+        >,
+    >;
     fn is_writable<'a>(
         &'a self,
         name: &'a [u8],
@@ -2726,8 +3088,8 @@ pub trait ChannelSourceObj: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<RpcReply, OpError>> + Send + 'a>>;
     fn notify_watermark(&self, name: &[u8], ctx: &ChannelContext, ev: WatermarkEvent);
     fn notify_monitor_start(&self, name: &[u8], ctx: &ChannelContext, start: bool);
-    fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext);
-    fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext);
+    fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl);
+    fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl);
     fn set_channel_invalidator(&self, invalidator: ChannelInvalidator);
     fn monitor_watermarks<'a>(
         &'a self,
@@ -2877,6 +3239,18 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         Box::pin(<Self as ChannelSource>::put_delta_checked(
             self, checked, desc, changed, delta, ctx,
         ))
+    }
+    fn open_put<'a>(
+        &'a self,
+        checked: AccessChecked,
+        desc: std::sync::Arc<FieldDesc>,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<Box<dyn PutSink>>, OpError>> + Send + 'a,
+        >,
+    > {
+        Box::pin(<Self as ChannelSource>::open_put(self, checked, desc, ctx))
     }
     fn is_writable<'a>(
         &'a self,
@@ -3033,14 +3407,14 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
             <Self as ChannelSource>::notify_monitor_start(self, name, ctx, start)
         });
     }
-    fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext) {
+    fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl) {
         contain_callback_panic("notify_channel_open", name, || {
-            <Self as ChannelSource>::notify_channel_open(self, name, ctx)
+            <Self as ChannelSource>::notify_channel_open(self, name, ctx, channel)
         });
     }
-    fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext) {
+    fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl) {
         contain_callback_panic("notify_channel_close", name, || {
-            <Self as ChannelSource>::notify_channel_close(self, name, ctx)
+            <Self as ChannelSource>::notify_channel_close(self, name, ctx, channel)
         });
     }
     fn set_channel_invalidator(&self, invalidator: ChannelInvalidator) {
@@ -3107,11 +3481,11 @@ mod tests {
                 self.seen.lock().expect("seen").push("notify_monitor_start");
                 panic!("notify_monitor_start");
             }
-            fn notify_channel_open(&self, _n: &[u8], _c: &ChannelContext) {
+            fn notify_channel_open(&self, _n: &[u8], _c: &ChannelContext, _ch: &ChannelControl) {
                 self.seen.lock().expect("seen").push("notify_channel_open");
                 panic!("notify_channel_open");
             }
-            fn notify_channel_close(&self, _n: &[u8], _c: &ChannelContext) {
+            fn notify_channel_close(&self, _n: &[u8], _c: &ChannelContext, _ch: &ChannelControl) {
                 self.seen.lock().expect("seen").push("notify_channel_close");
                 panic!("notify_channel_close");
             }
@@ -3132,8 +3506,9 @@ mod tests {
             log: Default::default(),
         };
 
+        let channel = ChannelControl::new(1, mpsc::unbounded_channel().0);
         // Each call must return; reaching the line after it IS the assertion.
-        dyn_src.notify_channel_open(b"dut", &ctx);
+        dyn_src.notify_channel_open(b"dut", &ctx, &channel);
         dyn_src.notify_monitor_start(b"dut", &ctx, true);
         dyn_src.notify_watermark(
             b"dut",
@@ -3144,7 +3519,7 @@ mod tests {
                 kind: WatermarkKind::Pause,
             },
         );
-        dyn_src.notify_channel_close(b"dut", &ctx);
+        dyn_src.notify_channel_close(b"dut", &ctx, &channel);
 
         assert_eq!(
             *src.seen.lock().expect("seen"),
@@ -3246,6 +3621,81 @@ mod tests {
         drop(ring);
         assert!(outbox.is_closed());
         assert!(!outbox.post(marked(4, &["value"]), false));
+    }
+
+    /// A raw-forwarding ring folds at its limit as the decoded one does: the
+    /// third post into a two-deep ring merges into the tail, keeping the
+    /// leaf only the folded-away body changed. Without an introspection to
+    /// read the bodies by, the newer body stands.
+    #[epics_macros_rs::epics_test]
+    async fn bounded_raw_ring_merges_bodies_at_its_limit() {
+        use crate::proto::{BitSet, ByteOrder};
+        use crate::pvdata::ScalarType;
+        let desc = Arc::new(FieldDesc::Structure {
+            struct_id: "t".into(),
+            fields: vec![
+                ("a".into(), FieldDesc::Scalar(ScalarType::Int)),
+                ("b".into(), FieldDesc::Scalar(ScalarType::Int)),
+            ]
+            .into(),
+        });
+        let value = |a: i32, b: i32| {
+            let mut s = PvStructure::new("t");
+            s.fields
+                .push(("a".into(), PvField::Scalar(ScalarValue::Int(a))));
+            s.fields
+                .push(("b".into(), PvField::Scalar(ScalarValue::Int(b))));
+            PvField::Structure(s)
+        };
+        let raw = |a: i32, b: i32, bits: &[usize], intro: bool| {
+            let mut changed = BitSet::new();
+            bits.iter().for_each(|&b| changed.set(b));
+            let mut body = Vec::new();
+            changed.write_into(ByteOrder::Little, &mut body);
+            crate::pvdata::encode::encode_pv_field_with_bitset(
+                &value(a, b),
+                &desc,
+                &changed,
+                0,
+                ByteOrder::Little,
+                &mut body,
+            );
+            BitSet::new().write_into(ByteOrder::Little, &mut body);
+            RawMonitorEvent {
+                body_bytes: body.into(),
+                byte_order: ByteOrder::Little,
+                type_changed: false,
+                intro: intro.then(|| desc.clone()),
+            }
+        };
+        let decoded = |ev: &RawMonitorEvent| {
+            let mut cur = std::io::Cursor::new(&ev.body_bytes[..]);
+            let changed = BitSet::decode(&mut cur, ev.byte_order).unwrap();
+            let v = crate::pvdata::encode::decode_pv_field_with_bitset(
+                &desc,
+                &changed,
+                0,
+                &mut cur,
+                ev.byte_order,
+            )
+            .unwrap();
+            (changed.iter().collect::<Vec<_>>(), v)
+        };
+
+        let (outbox, mut ring) = MonitorRing::<RawMonitorEvent>::bounded(2);
+        assert!(outbox.post(raw(1, 0, &[1, 2], true), false));
+        assert!(outbox.post(raw(2, 7, &[2], true), false));
+        assert!(outbox.post(raw(3, 0, &[1], true), false));
+        assert_eq!(decoded(&ring.recv().await.unwrap()).1, value(1, 0));
+        assert_eq!(
+            decoded(&ring.recv().await.unwrap()),
+            (vec![1, 2], value(3, 7))
+        );
+
+        let (outbox, mut ring) = MonitorRing::<RawMonitorEvent>::bounded(1);
+        assert!(outbox.post(raw(2, 7, &[2], false), false));
+        assert!(outbox.post(raw(3, 0, &[1], false), false));
+        assert_eq!(decoded(&ring.recv().await.unwrap()).0, vec![1]);
     }
 
     /// The channel invalidator must be lossless under backlog: a connection

@@ -23,6 +23,7 @@
 //! | scalar + 0x08 | scalar array of the tag above            |
 
 use std::io::Cursor;
+use std::sync::Arc;
 
 use epics_base_rs::types::PvString;
 
@@ -37,8 +38,8 @@ use crate::decode_err;
 ///   matching host/wire endian, this is **a single
 ///   `Vec::extend_from_slice` call** which LLVM lowers to SIMD
 ///   memcpy. 1 M f64 elements = ~one memcpy invocation.
-/// - For mismatched endian we walk the typed slice with `to_be_bytes`
-///   / `to_le_bytes` (one byte-swap per element, no enum match).
+/// - For mismatched endian, one [`copy_byte_reversed`] into the
+///   output's spare capacity.
 /// - Boolean is encoded as 1-byte 0/1; we still use a tight loop
 ///   because Rust `bool` and wire `Boolean` have the same layout but
 ///   strict spec says only 0x00/0x01 are valid.
@@ -69,62 +70,14 @@ pub(crate) fn encode_typed_scalar_array(
         TypedScalarArray::UByte(a) => {
             out.extend_from_slice(a);
         }
-        TypedScalarArray::Short(a) => emit_pod(a, same_endian, out, |x: i16| {
-            if wire_be {
-                x.to_be_bytes()
-            } else {
-                x.to_le_bytes()
-            }
-        }),
-        TypedScalarArray::UShort(a) => emit_pod(a, same_endian, out, |x: u16| {
-            if wire_be {
-                x.to_be_bytes()
-            } else {
-                x.to_le_bytes()
-            }
-        }),
-        TypedScalarArray::Int(a) => emit_pod(a, same_endian, out, |x: i32| {
-            if wire_be {
-                x.to_be_bytes()
-            } else {
-                x.to_le_bytes()
-            }
-        }),
-        TypedScalarArray::UInt(a) => emit_pod(a, same_endian, out, |x: u32| {
-            if wire_be {
-                x.to_be_bytes()
-            } else {
-                x.to_le_bytes()
-            }
-        }),
-        TypedScalarArray::Long(a) => emit_pod(a, same_endian, out, |x: i64| {
-            if wire_be {
-                x.to_be_bytes()
-            } else {
-                x.to_le_bytes()
-            }
-        }),
-        TypedScalarArray::ULong(a) => emit_pod(a, same_endian, out, |x: u64| {
-            if wire_be {
-                x.to_be_bytes()
-            } else {
-                x.to_le_bytes()
-            }
-        }),
-        TypedScalarArray::Float(a) => emit_pod(a, same_endian, out, |x: f32| {
-            if wire_be {
-                x.to_be_bytes()
-            } else {
-                x.to_le_bytes()
-            }
-        }),
-        TypedScalarArray::Double(a) => emit_pod(a, same_endian, out, |x: f64| {
-            if wire_be {
-                x.to_be_bytes()
-            } else {
-                x.to_le_bytes()
-            }
-        }),
+        TypedScalarArray::Short(a) => emit_pod::<_, 2>(a, same_endian, out),
+        TypedScalarArray::UShort(a) => emit_pod::<_, 2>(a, same_endian, out),
+        TypedScalarArray::Int(a) => emit_pod::<_, 4>(a, same_endian, out),
+        TypedScalarArray::UInt(a) => emit_pod::<_, 4>(a, same_endian, out),
+        TypedScalarArray::Long(a) => emit_pod::<_, 8>(a, same_endian, out),
+        TypedScalarArray::ULong(a) => emit_pod::<_, 8>(a, same_endian, out),
+        TypedScalarArray::Float(a) => emit_pod::<_, 4>(a, same_endian, out),
+        TypedScalarArray::Double(a) => emit_pod::<_, 8>(a, same_endian, out),
         TypedScalarArray::String(a) => {
             for s in a.iter() {
                 encode_string_bytes_into(s.as_bytes(), order, out);
@@ -155,92 +108,31 @@ pub(crate) fn decode_typed_scalar_array(
     let same_endian = host_be == wire_be;
     Ok(Some(match st {
         ScalarType::Boolean => {
-            let bytes = cur.get_bytes(n)?;
-            TypedScalarArray::Boolean(bytes.iter().map(|&b| b != 0).collect::<Vec<_>>().into())
+            let bytes = take_slice(cur, n)?;
+            TypedScalarArray::Boolean(bytes.iter().map(|&b| b != 0).collect::<Arc<[_]>>().into())
         }
         ScalarType::Byte => {
-            let bytes = cur.get_bytes(n)?;
-            // SAFETY: bytes is owned Vec<u8>; reinterpret as Vec<i8>
-            // via pointer cast preserves layout (i8 and u8 are repr-
-            // compatible) and length / capacity.
-            let v: Vec<i8> = bytes.into_iter().map(|b| b as i8).collect();
-            TypedScalarArray::Byte(v.into())
+            let bytes = take_slice(cur, n)?;
+            TypedScalarArray::Byte(bytes.iter().map(|&b| b as i8).collect::<Arc<[_]>>().into())
         }
-        ScalarType::UByte => {
-            let bytes = cur.get_bytes(n)?;
-            TypedScalarArray::UByte(bytes.into())
-        }
+        ScalarType::UByte => TypedScalarArray::UByte(Arc::<[u8]>::from(take_slice(cur, n)?).into()),
         ScalarType::Short => {
-            TypedScalarArray::Short(read_pod_array::<i16, 2, _>(n, cur, same_endian, |b| {
-                if wire_be {
-                    i16::from_be_bytes(b)
-                } else {
-                    i16::from_le_bytes(b)
-                }
-            })?)
+            TypedScalarArray::Short(read_pod_array::<i16, 2>(n, cur, same_endian)?)
         }
         ScalarType::UShort => {
-            TypedScalarArray::UShort(read_pod_array::<u16, 2, _>(n, cur, same_endian, |b| {
-                if wire_be {
-                    u16::from_be_bytes(b)
-                } else {
-                    u16::from_le_bytes(b)
-                }
-            })?)
+            TypedScalarArray::UShort(read_pod_array::<u16, 2>(n, cur, same_endian)?)
         }
-        ScalarType::Int => {
-            TypedScalarArray::Int(read_pod_array::<i32, 4, _>(n, cur, same_endian, |b| {
-                if wire_be {
-                    i32::from_be_bytes(b)
-                } else {
-                    i32::from_le_bytes(b)
-                }
-            })?)
-        }
-        ScalarType::UInt => {
-            TypedScalarArray::UInt(read_pod_array::<u32, 4, _>(n, cur, same_endian, |b| {
-                if wire_be {
-                    u32::from_be_bytes(b)
-                } else {
-                    u32::from_le_bytes(b)
-                }
-            })?)
-        }
-        ScalarType::Long => {
-            TypedScalarArray::Long(read_pod_array::<i64, 8, _>(n, cur, same_endian, |b| {
-                if wire_be {
-                    i64::from_be_bytes(b)
-                } else {
-                    i64::from_le_bytes(b)
-                }
-            })?)
-        }
+        ScalarType::Int => TypedScalarArray::Int(read_pod_array::<i32, 4>(n, cur, same_endian)?),
+        ScalarType::UInt => TypedScalarArray::UInt(read_pod_array::<u32, 4>(n, cur, same_endian)?),
+        ScalarType::Long => TypedScalarArray::Long(read_pod_array::<i64, 8>(n, cur, same_endian)?),
         ScalarType::ULong => {
-            TypedScalarArray::ULong(read_pod_array::<u64, 8, _>(n, cur, same_endian, |b| {
-                if wire_be {
-                    u64::from_be_bytes(b)
-                } else {
-                    u64::from_le_bytes(b)
-                }
-            })?)
+            TypedScalarArray::ULong(read_pod_array::<u64, 8>(n, cur, same_endian)?)
         }
         ScalarType::Float => {
-            TypedScalarArray::Float(read_pod_array::<f32, 4, _>(n, cur, same_endian, |b| {
-                if wire_be {
-                    f32::from_be_bytes(b)
-                } else {
-                    f32::from_le_bytes(b)
-                }
-            })?)
+            TypedScalarArray::Float(read_pod_array::<f32, 4>(n, cur, same_endian)?)
         }
         ScalarType::Double => {
-            TypedScalarArray::Double(read_pod_array::<f64, 8, _>(n, cur, same_endian, |b| {
-                if wire_be {
-                    f64::from_be_bytes(b)
-                } else {
-                    f64::from_le_bytes(b)
-                }
-            })?)
+            TypedScalarArray::Double(read_pod_array::<f64, 8>(n, cur, same_endian)?)
         }
         ScalarType::String => {
             let mut v: Vec<PvString> = Vec::with_capacity(safe_capacity(n, cur));
@@ -253,18 +145,15 @@ pub(crate) fn decode_typed_scalar_array(
 }
 
 /// Read `n` POD-T elements from `cur`. Single memcpy when endian
-/// matches; per-element swap loop otherwise. Returns an `Arc<[T]>`
+/// matches; one [`copy_byte_reversed`] otherwise. Returns an `Arc<[T]>`
 /// to share data with downstream consumers without copying.
 #[inline]
-fn read_pod_array<T: Copy + Send + Sync + 'static, const N: usize, F>(
+fn read_pod_array<T: Pod + Send + Sync + 'static, const N: usize>(
     n: usize,
     cur: &mut Cursor<&[u8]>,
     same_endian: bool,
-    swap: F,
-) -> Result<super::PvArray<T>, DecodeError>
-where
-    F: Fn([u8; N]) -> T,
-{
+) -> Result<super::PvArray<T>, DecodeError> {
+    const { assert!(std::mem::size_of::<T>() == N) };
     let nbytes = n
         .checked_mul(N)
         .ok_or_else(|| decode_err!("scalar array element count × size overflows"))?;
@@ -279,7 +168,7 @@ where
             "scalar array length {n} ({nbytes} bytes) exceeds {remaining} remaining"
         ));
     }
-    let bytes = cur.get_bytes(nbytes)?;
+    let bytes = take_slice(cur, nbytes)?;
     // Decode straight into an `Arc<[T]>` so the array is adopted, not
     // copied, by every later holder (`PvArray::as_arc`): a `Vec` here
     // would cost a second copy when the elements become a record's VAL.
@@ -293,26 +182,17 @@ where
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), slots.as_mut_ptr() as *mut u8, nbytes);
         }
     } else {
-        // Mismatched endian: per-element swap. Still no enum match,
-        // tight inlinable loop; LLVM auto-vectorizes the byte-reverse.
-        let mut buf = [0u8; N];
-        for (slot, chunk) in slots.iter_mut().zip(bytes.as_chunks::<N>().0.iter()) {
-            buf.copy_from_slice(chunk);
-            slot.write(swap(buf));
-        }
+        copy_byte_reversed::<N, _, _>(bytes, slots);
     }
     // SAFETY: both branches wrote every one of the n slots.
     Ok(unsafe { arc.assume_init() }.into())
 }
 
-/// Helper: emit a `Pod` slice as bulk bytes when endian matches,
-/// per-element fallback otherwise. `swap` is only consulted on the
-/// mismatched-endian path. Marked `#[inline]` so the closure inlines.
+/// Helper: emit a `Pod` slice as bulk bytes when endian matches, byte
+/// reversed otherwise.
 #[inline]
-fn emit_pod<T: Copy, const N: usize, F>(a: &[T], same_endian: bool, out: &mut Vec<u8>, swap: F)
-where
-    F: Fn(T) -> [u8; N],
-{
+fn emit_pod<T: Pod, const N: usize>(a: &[T], same_endian: bool, out: &mut Vec<u8>) {
+    const { assert!(std::mem::size_of::<T>() == N) };
     if same_endian {
         // Single memcpy: pointer-cast to &[u8] then extend.
         // SAFETY: T is a fixed-size POD primitive; `a` is a
@@ -323,16 +203,19 @@ where
         };
         out.extend_from_slice(bytes);
     } else {
-        out.reserve(a.len() * N);
-        for &x in a {
-            out.extend_from_slice(&swap(x));
-        }
+        let len = std::mem::size_of_val(a);
+        out.reserve(len);
+        copy_byte_reversed::<N, _, _>(a, &mut out.spare_capacity_mut()[..len]);
+        // SAFETY: `copy_byte_reversed` wrote all `len` bytes past the length.
+        unsafe { out.set_len(out.len() + len) };
     }
 }
+use crate::proto::buffer::take_slice;
 use crate::proto::{
     ByteOrder, DecodeError, ReadExt, WriteExt, decode_size, decode_size_nonnull, decode_string,
     decode_string_value, encode_size_into, encode_string_bytes_into, encode_string_into,
 };
+use epics_base_rs::{Pod, copy_byte_reversed};
 
 const TAG_STRUCTURE: u8 = 0x80;
 const TAG_UNION: u8 = 0x81;
@@ -1589,6 +1472,48 @@ pub fn marked_wire_changed_bitset(
     canonical_changed_bitset(desc, &selected)
 }
 
+/// [`marked_wire_changed_bitset`] for marks given as a changed bitset in
+/// `desc`'s numbering instead of as paths: a set node marks its whole
+/// subtree and the root bit marks nothing. Equal to
+/// `marked_wire_changed_bitset(desc, &changed_bitset_paths(desc, marks), mask)`,
+/// walking only the subtrees that hold a mark.
+pub fn marked_bits_wire_changed_bitset(
+    desc: &FieldDesc,
+    marks: &crate::proto::BitSet,
+    mask: &crate::proto::BitSet,
+) -> crate::proto::BitSet {
+    fn walk(
+        desc: &FieldDesc,
+        bit_offset: usize,
+        covered: bool,
+        marks: &crate::proto::BitSet,
+        mask: &crate::proto::BitSet,
+        out: &mut crate::proto::BitSet,
+    ) {
+        match desc {
+            FieldDesc::Structure { fields, .. } => {
+                let mut child_bit = bit_offset + 1;
+                for (_, child) in fields {
+                    let span = child.total_bits();
+                    if covered || marks.any_in(child_bit..child_bit + span) {
+                        let covered = covered || marks.get(child_bit);
+                        walk(child, child_bit, covered, marks, mask, out);
+                    }
+                    child_bit += span;
+                }
+            }
+            _ => {
+                if covered && mask.get(bit_offset) {
+                    out.set(bit_offset);
+                }
+            }
+        }
+    }
+    let mut out = crate::proto::BitSet::new();
+    walk(desc, 0, false, marks, mask, &mut out);
+    out
+}
+
 /// Inverse of [`marked_changed_bitset`]: collect the dot-separated field
 /// paths whose bit is set in `changed`, respecting pvData parent-bit
 /// compression — a node whose OWN bit is set yields that node's path and
@@ -1606,35 +1531,43 @@ pub fn marked_wire_changed_bitset(
 /// Used by the PVA gateway to forward the upstream monitor's real changed
 /// leaves downstream (pva2pva `p2pApp/moncache.cpp:142,187` copy the
 /// upstream `changedBitSet` verbatim) instead of a synthesised full mask.
+///
+/// Only subtrees holding a set bit are visited, and a path is allocated only
+/// for a node returned, so the cost follows the bits set, not the fields.
 pub fn changed_bitset_paths(desc: &FieldDesc, changed: &crate::proto::BitSet) -> Vec<String> {
     fn walk(
         desc: &FieldDesc,
         bit_offset: usize,
-        prefix: &str,
+        path: &mut String,
         changed: &crate::proto::BitSet,
         out: &mut Vec<String>,
     ) {
-        // A node whose own bit is set contributes its whole subtree; emit
-        // its path and stop descending (pvData parent-bit compression).
-        if !prefix.is_empty() && changed.get(bit_offset) {
-            out.push(prefix.to_string());
+        let FieldDesc::Structure { fields, .. } = desc else {
             return;
-        }
-        if let FieldDesc::Structure { fields, .. } = desc {
-            let mut child_bit = bit_offset + 1;
-            for (name, child) in fields {
-                let child_path = if prefix.is_empty() {
-                    name.clone()
+        };
+        let mut child_bit = bit_offset + 1;
+        for (name, child) in fields {
+            let span = child.total_bits();
+            if changed.any_in(child_bit..child_bit + span) {
+                let len = path.len();
+                if len != 0 {
+                    path.push('.');
+                }
+                path.push_str(name);
+                // A node whose own bit is set contributes its whole subtree;
+                // emit its path and stop descending (parent-bit compression).
+                if changed.get(child_bit) {
+                    out.push(path.clone());
                 } else {
-                    format!("{prefix}.{name}")
-                };
-                walk(child, child_bit, &child_path, changed, out);
-                child_bit += child.total_bits();
+                    walk(child, child_bit, path, changed, out);
+                }
+                path.truncate(len);
             }
+            child_bit += span;
         }
     }
     let mut out = Vec::new();
-    walk(desc, 0, "", changed, &mut out);
+    walk(desc, 0, &mut String::new(), changed, &mut out);
     out
 }
 
@@ -4165,6 +4098,88 @@ mod tests {
         assert!(changed_bitset_paths(&desc, &bs_root).is_empty());
     }
 
+    /// Framing marks from bits frames exactly what framing their paths
+    /// does, for every mark set and mask over a three-level descriptor.
+    #[test]
+    fn marked_bits_frame_what_their_paths_frame() {
+        let leaf = || FieldDesc::Scalar(ScalarType::Int);
+        let s = |fields: Vec<(&str, FieldDesc)>| FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: fields
+                .into_iter()
+                .map(|(n, d)| (n.to_string(), d))
+                .collect::<Vec<_>>()
+                .into(),
+        };
+        let desc = s(vec![
+            (
+                "a",
+                s(vec![
+                    ("b", s(vec![("c", leaf()), ("d", leaf())])),
+                    ("e", leaf()),
+                ]),
+            ),
+            ("f", leaf()),
+        ]);
+        let bits = |n: u32| {
+            let mut bs = crate::proto::BitSet::new();
+            for b in (0..8).filter(|b| n & (1 << b) != 0) {
+                bs.set(b);
+            }
+            bs
+        };
+        for m in 0..256 {
+            for k in 0..256 {
+                let (marks, mask) = (bits(m), bits(k));
+                let by_bits = marked_bits_wire_changed_bitset(&desc, &marks, &mask);
+                let paths = changed_bitset_paths(&desc, &marks);
+                let by_paths = marked_wire_changed_bitset(&desc, &paths, &mask);
+                assert_eq!(
+                    by_bits.iter().collect::<Vec<_>>(),
+                    by_paths.iter().collect::<Vec<_>>(),
+                    "marks {m:#b} mask {k:#b}"
+                );
+            }
+        }
+    }
+
+    /// Paths three levels deep come out whole after a sibling subtree, and
+    /// bits past the descriptor name nothing. Bits: root=0, a=1, a.b=2,
+    /// a.b.c=3, a.b.d=4, a.e=5, f=6.
+    #[test]
+    fn changed_bitset_paths_names_deep_nodes_exactly() {
+        let leaf = || FieldDesc::Scalar(ScalarType::Int);
+        let s = |fields: Vec<(&str, FieldDesc)>| FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: fields
+                .into_iter()
+                .map(|(n, d)| (n.to_string(), d))
+                .collect::<Vec<_>>()
+                .into(),
+        };
+        let desc = s(vec![
+            (
+                "a",
+                s(vec![
+                    ("b", s(vec![("c", leaf()), ("d", leaf())])),
+                    ("e", leaf()),
+                ]),
+            ),
+            ("f", leaf()),
+        ]);
+        let paths = |bits: &[usize]| {
+            let mut bs = crate::proto::BitSet::new();
+            for &b in bits {
+                bs.set(b);
+            }
+            changed_bitset_paths(&desc, &bs)
+        };
+        assert_eq!(paths(&[3, 5]), ["a.b.c", "a.e"]);
+        assert_eq!(paths(&[4, 6]), ["a.b.d", "f"]);
+        assert_eq!(paths(&[2, 3]), ["a.b"]);
+        assert!(paths(&[7, 40]).is_empty());
+    }
+
     /// Root bit set → the entire value (every leaf) is emitted and
     /// consumed, regardless of descendant bits.
     #[test]
@@ -4898,5 +4913,109 @@ mod tests {
                 other => panic!("expected String array, got {other:?}"),
             }
         }
+    }
+
+    /// Every fixed-width element type round-trips byte for byte in both
+    /// byte orders, from any source alignment, and the wire holds each
+    /// element in that order: on this host one order is the memcpy, the
+    /// other `copy_byte_reversed`.
+    #[test]
+    fn fixed_width_arrays_round_trip_byte_exact_in_both_orders() {
+        fn check<T: Pod + Send + Sync + 'static, const N: usize>(
+            st: ScalarType,
+            wrap: fn(crate::pvdata::PvArray<T>) -> TypedScalarArray,
+            from_le: fn([u8; N]) -> T,
+            to_be: fn(T) -> [u8; N],
+            to_le: fn(T) -> [u8; N],
+        ) {
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            for count in [0, 1, 3, 17, 65, 1001, 4099] {
+                let values: Vec<T> = (0..count)
+                    .map(|_| from_le(next().to_le_bytes()[..N].try_into().unwrap()))
+                    .collect();
+                for (order, wire) in [(ByteOrder::Big, to_be), (ByteOrder::Little, to_le)] {
+                    let at = format!("{st:?} x{count} {order:?}");
+                    let mut out = Vec::new();
+                    encode_typed_scalar_array(&wrap(values.clone().into()), order, &mut out);
+                    let want: Vec<u8> = values.iter().flat_map(|&v| wire(v)).collect();
+                    assert_eq!(out, want, "{at}: wire");
+                    for offset in [0, 1, 3] {
+                        let mut buf = vec![0xEE; offset];
+                        buf.extend_from_slice(&out);
+                        let mut cur = Cursor::new(buf.as_slice());
+                        cur.set_position(offset as u64);
+                        let decoded = decode_typed_scalar_array(st, count, &mut cur, order)
+                            .unwrap()
+                            .expect("fixed-width types take the typed path");
+                        assert_eq!(cur.position() as usize, buf.len(), "{at}: consumed");
+                        let mut again = Vec::new();
+                        encode_typed_scalar_array(&decoded, order, &mut again);
+                        assert_eq!(again, out, "{at} offset {offset}: round trip");
+                    }
+                }
+            }
+        }
+        check::<i16, 2>(
+            ScalarType::Short,
+            TypedScalarArray::Short,
+            i16::from_le_bytes,
+            i16::to_be_bytes,
+            i16::to_le_bytes,
+        );
+        check::<u16, 2>(
+            ScalarType::UShort,
+            TypedScalarArray::UShort,
+            u16::from_le_bytes,
+            u16::to_be_bytes,
+            u16::to_le_bytes,
+        );
+        check::<i32, 4>(
+            ScalarType::Int,
+            TypedScalarArray::Int,
+            i32::from_le_bytes,
+            i32::to_be_bytes,
+            i32::to_le_bytes,
+        );
+        check::<u32, 4>(
+            ScalarType::UInt,
+            TypedScalarArray::UInt,
+            u32::from_le_bytes,
+            u32::to_be_bytes,
+            u32::to_le_bytes,
+        );
+        check::<f32, 4>(
+            ScalarType::Float,
+            TypedScalarArray::Float,
+            f32::from_le_bytes,
+            f32::to_be_bytes,
+            f32::to_le_bytes,
+        );
+        check::<i64, 8>(
+            ScalarType::Long,
+            TypedScalarArray::Long,
+            i64::from_le_bytes,
+            i64::to_be_bytes,
+            i64::to_le_bytes,
+        );
+        check::<u64, 8>(
+            ScalarType::ULong,
+            TypedScalarArray::ULong,
+            u64::from_le_bytes,
+            u64::to_be_bytes,
+            u64::to_le_bytes,
+        );
+        check::<f64, 8>(
+            ScalarType::Double,
+            TypedScalarArray::Double,
+            f64::from_le_bytes,
+            f64::to_be_bytes,
+            f64::to_le_bytes,
+        );
     }
 }

@@ -397,6 +397,17 @@ impl CaLinks {
 
 #[async_trait::async_trait]
 impl LinkSet for CaLinks {
+    /// The network half's for a network link.
+    fn network_reactor(&self, link: LinkRef<'_>) -> Option<crate::runtime::task::Reactor> {
+        if self
+            .settled_local(link)
+            .unwrap_or_else(|| self.has_name(link.name))
+        {
+            return None;
+        }
+        self.network()?.network_reactor(link)
+    }
+
     fn is_connected(&self, link: LinkRef<'_>) -> bool {
         self.answer(link, LocalLink::is_connected, |n| {
             Some(n.is_connected(link))

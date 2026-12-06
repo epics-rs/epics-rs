@@ -4,7 +4,7 @@
 // the runtime seam and `start_paused` cannot advance the seam's clock.
 // Ratcheted DOWN, never up, without running the survivors on that backend.
 
-// RTEMS-EXEC-MODEL-ALLOW(15): the flavored tests drive the TCP transport
+// RTEMS-EXEC-MODEL-ALLOW(22): the flavored tests drive the TCP transport
 // over tokio::net, which needs the reactor. These run and pass in the
 // exec-backend suite on the tokio driver.
 //
@@ -23,12 +23,25 @@
 // 14 -> 15 for `error_echoing_a_recovery_re_read_reaches_its_subscription`,
 // run and passing under `EPICS_RS_BUILD_EXEC_BACKEND=thread` before this
 // count moved.
+//
+// 15 -> 18 for `a_body_announcement_reserves_no_room_it_was_not_sent`,
+// `monitor_frames_split_across_reads_arrive_whole` and
+// `events_off_trips_at_one_byte_backlog_whatever_the_read_size`, run and
+// passing under `EPICS_RS_BUILD_EXEC_BACKEND=thread` before this count moved.
+//
+// 18 -> 19 for `the_reads_draining_a_refused_body_count_toward_events_off`,
+// run and passing under `EPICS_RS_BUILD_EXEC_BACKEND=thread` before this
+// count moved.
+//
+// 19 -> 20 for `a_servers_eca_disconn_is_disconnected`, run and passing
+// under `EPICS_RS_BUILD_EXEC_BACKEND=thread` before this count moved.
 use std::collections::HashMap;
 use std::net::SocketAddr;
 #[cfg(feature = "experimental-rust-tls")]
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::{Buf, Bytes, BytesMut};
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -45,7 +58,7 @@ use epics_libcom_rs::cfmt::CFloat;
 
 use super::types::{
     Answer, CircuitIo, CircuitKey, DirectServerWriter, ReadClaim, ReadDone, ReadReply,
-    ReadReplyMode, ReplySetUp, SEND_BACKPRESSURE_FRAMES, TransportCommand, TransportEvent,
+    ReadReplyMode, ReplySetUp, TransportCommand, TransportEvent,
 };
 
 fn make_read_reply(
@@ -86,7 +99,10 @@ fn fail_read(
     match claim {
         Some(ReadClaim::Get(_, tx)) => {
             let _ = tx.send(Answer::new(
-                Err(epics_base_rs::error::CaError::ServerError(eca_status)),
+                Err(super::types::server_failure(
+                    eca_status,
+                    epics_base_rs::error::CaError::ServerError,
+                )),
                 fence.point(),
             ));
         }
@@ -100,7 +116,10 @@ fn fail_read(
         Some(ReadClaim::Ordered(done)) => {
             let _ = event_tx.send(TransportEvent::ReadDone(Box::new(ReadDone {
                 done,
-                result: Err(epics_base_rs::error::CaError::ServerError(eca_status)),
+                result: Err(super::types::server_failure(
+                    eca_status,
+                    epics_base_rs::error::CaError::ServerError,
+                )),
                 delivery: fence.forward(),
             })));
         }
@@ -905,7 +924,7 @@ fn connect_event(
 /// watchdog's verdict until **both** halves are dropped, and the watchdog only
 /// ends the reader:
 ///
-/// * data circuit — [`close::store`]'s pumps' [`CircuitDeathGuard`] reports
+/// * data circuit — [`close::store`]'s pumps' [`close::CircuitDeathGuard`] reports
 ///   whichever pump exits first, and `run_transport_manager` drops the
 ///   `ServerConnection`, whose `Drop` aborts the sibling task.
 /// * name-service circuit — `search::serve_nameserver_circuit` *is* the
@@ -933,6 +952,11 @@ pub(super) struct CircuitWatchdog {
     idle: Duration,
     echo: Duration,
     deadline: epics_base_rs::runtime::task::Instant,
+    /// The one timer [`Self::due`] waits on, made at its first wait so it
+    /// lives on the reader's runtime. Never later than `deadline`: a deadline
+    /// moved earlier re-arms it, one moved later (every message) leaves it to
+    /// fire early and be re-armed then, once per idle period.
+    timer: Option<epics_base_rs::runtime::task::Sleep>,
     probe: Probe,
     /// C's timer armed/cancelled state, distinct from the circuit-level
     /// unresponsive flag that `read_loop` also drives from `write_loop`.
@@ -959,6 +983,7 @@ impl CircuitWatchdog {
             idle,
             echo: Duration::from_secs(ECHO_TIMEOUT_SECS),
             deadline: epics_base_rs::runtime::task::deadline_from_now(idle),
+            timer: None,
             probe: Probe::Idle,
             armed: true,
             #[cfg(ca_beacon_monitor)]
@@ -978,9 +1003,30 @@ impl CircuitWatchdog {
         Duration::from_secs(echo_idle_secs(conn_tmo)) + Duration::from_secs(ECHO_TIMEOUT_SECS)
     }
 
-    /// What to `sleep_until`. Meaningful only while [`Self::is_armed`].
-    pub(super) fn deadline(&self) -> epics_base_rs::runtime::task::Instant {
-        self.deadline
+    /// Completes when the deadline is reached. Meaningful only while
+    /// [`Self::is_armed`]; dropped by a losing `select!` arm, it leaves the
+    /// timer armed.
+    pub(super) async fn due(&mut self) {
+        let deadline = self.deadline;
+        let timer = self
+            .timer
+            .get_or_insert_with(|| epics_base_rs::runtime::task::Sleep::until(deadline));
+        loop {
+            (&mut *timer).await;
+            if self.deadline <= timer.deadline() {
+                return;
+            }
+            timer.reset(self.deadline);
+        }
+    }
+
+    fn set_deadline(&mut self, deadline: epics_base_rs::runtime::task::Instant) {
+        self.deadline = deadline;
+        if let Some(timer) = &mut self.timer
+            && deadline < timer.deadline()
+        {
+            timer.reset(deadline);
+        }
     }
 
     pub(super) fn is_armed(&self) -> bool {
@@ -1000,7 +1046,7 @@ impl CircuitWatchdog {
 
     fn restart(&mut self, delay: Duration) {
         self.armed = true;
-        self.deadline = epics_base_rs::runtime::task::deadline_from_now(delay);
+        self.set_deadline(epics_base_rs::runtime::task::deadline_from_now(delay));
     }
 
     /// C `probeResponsePending = setEchoRequestPending()`.
@@ -1058,7 +1104,7 @@ impl CircuitWatchdog {
     #[cfg(ca_beacon_monitor)]
     pub(super) fn beacon_arrived(&mut self) {
         if !self.beacon_anomaly && self.probe == Probe::Idle {
-            self.deadline = epics_base_rs::runtime::task::deadline_from_now(self.idle);
+            self.set_deadline(epics_base_rs::runtime::task::deadline_from_now(self.idle));
         }
     }
 
@@ -1110,7 +1156,7 @@ impl CircuitWatchdog {
         } else {
             self.echo
         };
-        self.deadline = epics_base_rs::runtime::task::deadline_from_now(probe);
+        self.set_deadline(epics_base_rs::runtime::task::deadline_from_now(probe));
         WatchdogExpiry::SendEcho {
             suspend_wake,
             wall_skip,
@@ -1169,6 +1215,9 @@ pub(super) enum Frame {
         hdr: CaHeader,
         hdr_size: usize,
         body_len: usize,
+        /// `hdr_size + body_len`, formed in `u64`: a body of `0xFFFFFFE8`
+        /// bytes or more wraps the sum where `usize` is 32 bits.
+        len: u64,
     },
     /// Not enough bytes to decide yet — read more, keep what is here.
     Incomplete,
@@ -1223,6 +1272,7 @@ pub(super) fn next_frame(buf: &[u8]) -> Frame {
         hdr,
         hdr_size,
         body_len,
+        len: hdr_size as u64 + body_len as u64,
     }
 }
 
@@ -1300,12 +1350,17 @@ impl EchoedRequest {
 /// exactly the "two copies drift" failure the framing seam exists to prevent.
 pub(super) struct RecvBodyPolicy {
     limit: Option<usize>,
+    /// The longest message a receive buffer can hold: an allocation stops at
+    /// `isize::MAX` bytes.
+    hold_max: usize,
     /// C `tcpiiu.cpp:1276-1282` drains an ignored oversize body across reads
     /// with `recvQue.removeBytes` and returns to await the rest. This is that
     /// counter: while it is non-zero every byte received belongs to a message
     /// already refused, so it is consumed before framing resumes.
-    bytes_to_drain: usize,
+    bytes_to_drain: u64,
     oversize_logged: bool,
+    /// The most bytes the receive buffer has held at once.
+    earned: usize,
 }
 
 impl RecvBodyPolicy {
@@ -1318,44 +1373,116 @@ impl RecvBodyPolicy {
     fn with_limit(limit: Option<usize>) -> Self {
         Self {
             limit,
+            hold_max: isize::MAX as usize,
             bytes_to_drain: 0,
             oversize_logged: false,
+            earned: 0,
         }
     }
 
-    /// First step of every receive iteration: consume bytes still owed to an
-    /// already-refused message from the head of `accumulated`. Returns `true`
-    /// while the refused message has bytes outstanding beyond this read — the
-    /// caller reads again instead of framing.
-    pub(super) fn drain_refused(&mut self, accumulated: &mut Vec<u8>) -> bool {
-        if self.bytes_to_drain > 0 {
-            let take = self.bytes_to_drain.min(accumulated.len());
-            accumulated.drain(..take);
-            self.bytes_to_drain -= take;
-        }
+    /// First step of every receive iteration, with the `present` bytes the
+    /// receive buffer holds after the read: they arrived, which earns room
+    /// ([`Self::make_room`]). Returns how many of them at its head are still
+    /// owed to an already-refused message. The caller drops them, then reads
+    /// again instead of framing while [`Self::draining`].
+    pub(super) fn arrived(&mut self, present: usize) -> usize {
+        self.earned = self.earned.max(present);
+        let take = usize::try_from(self.bytes_to_drain).map_or(present, |owed| owed.min(present));
+        self.bytes_to_drain -= take as u64;
+        take
+    }
+
+    /// Whether the refused message has bytes outstanding beyond this read.
+    pub(super) fn draining(&self) -> bool {
         self.bytes_to_drain > 0
     }
 
-    /// Whether a message announcing `body_len` payload bytes is refused under
-    /// the operator's limit. The first refusal on a circuit logs C's one line
-    /// (`tcpiiu.cpp:1271`); the rest are silent so a misbehaving server
-    /// cannot flood the log.
-    pub(super) fn refuses(&mut self, peer: SocketAddr, body_len: usize) -> bool {
-        let over = self.limit.is_some_and(|limit| body_len > limit);
-        if over && !self.oversize_logged {
-            epics_libcom_rs::stderr_println!(
-                "CA: {peer}: response with payload size={body_len} \
-                 > EPICS_CA_MAX_ARRAY_BYTES ignored"
-            );
-            self.oversize_logged = true;
+    /// The length of a message of `len` bytes announcing `body_len` payload
+    /// bytes, or `None` when it is refused: over the operator's limit, or
+    /// longer than any receive buffer holds, the message C ignores when it
+    /// cannot allocate the body's cache (`tcpiiu.cpp:1246-1249`). The first
+    /// refusal on a circuit logs C's line (`tcpiiu.cpp:1248`, `:1271`); the
+    /// rest are silent so a misbehaving server cannot flood the log.
+    pub(super) fn admit(&mut self, peer: SocketAddr, body_len: usize, len: u64) -> Option<usize> {
+        let Some(len) = usize::try_from(len)
+            .ok()
+            .filter(|&len| len <= self.hold_max)
+        else {
+            self.log_no_body_cache(peer);
+            return None;
+        };
+        if self.limit.is_some_and(|limit| body_len > limit) {
+            self.log_refusal(|| {
+                format!(
+                    "CA: {peer}: response with payload size={body_len} \
+                     > EPICS_CA_MAX_ARRAY_BYTES ignored"
+                )
+            });
+            return None;
         }
-        over
+        Some(len)
     }
 
-    /// Register the still-arriving tail of a refused message, to be consumed
-    /// by [`Self::drain_refused`] on subsequent reads.
-    pub(super) fn owe(&mut self, bytes: usize) {
-        self.bytes_to_drain = bytes;
+    /// Room in `buf` for the next read, the message at its head still lacking
+    /// `awaiting` bytes, `0` while none is admitted: `READ_ROOM`, and as much
+    /// of that message's rest as bytes that arrived have earned, never what
+    /// its header announces, so a 2 GiB announcement costs what its sender
+    /// sent. The circuit keeps what it earned, so a body after a large one
+    /// gets its rest in one step, not a doubling per read. The `READ_ROOM`
+    /// past the body's end takes the next header into the same buffer, which
+    /// is then reclaimed for that header's body once the body before it is
+    /// released, instead of allocated again. The room is allocated at its size
+    /// and fallibly: `BytesMut::reserve` doubles, which on 32-bit passes
+    /// `isize::MAX` for a 1-2 GiB message, and aborts when the allocation
+    /// fails. A message the allocator cannot hold is ignored as C
+    /// ignores one whose body cache it cannot allocate (`tcpiiu.cpp:1246-1249`):
+    /// its bytes held dropped, the rest drained.
+    pub(super) fn make_room(&mut self, peer: SocketAddr, buf: &mut BytesMut, awaiting: &mut usize) {
+        let additional = READ_ROOM + (*awaiting).min(buf.len().max(self.earned));
+        if buf.try_reclaim(additional) {
+            return;
+        }
+        let mut grown = Vec::from(std::mem::take(buf));
+        if grown.try_reserve_exact(additional).is_err() {
+            if *awaiting > 0 {
+                self.log_no_body_cache(peer);
+                self.bytes_to_drain = *awaiting as u64;
+                *awaiting = 0;
+                grown = Vec::new();
+            }
+            grown.reserve(READ_ROOM);
+        }
+        *buf = BytesMut::from(Bytes::from(grown));
+    }
+
+    fn log_no_body_cache(&mut self, peer: SocketAddr) {
+        self.log_refusal(|| {
+            format!(
+                "CA: {peer}: not enough memory for message body cache \
+                 (ignoring response message)"
+            )
+        });
+    }
+
+    fn log_refusal(&mut self, line: impl FnOnce() -> String) {
+        if !self.oversize_logged {
+            epics_libcom_rs::stderr_println!("{}", line());
+            self.oversize_logged = true;
+        }
+    }
+
+    /// Consume a refused message of `len` bytes from the `present` bytes at
+    /// the head of the receive buffer, owing the rest to the reads that
+    /// follow (C keeps `curDataBytes` and returns to await more); returns how
+    /// many of `present` it took.
+    pub(super) fn refuse(&mut self, len: u64, present: usize) -> usize {
+        match usize::try_from(len) {
+            Ok(len) if len <= present => len,
+            _ => {
+                self.bytes_to_drain = len - present as u64;
+                present
+            }
+        }
     }
 }
 
@@ -1581,6 +1708,9 @@ async fn dial_blocking(
         &PumpConfig {
             send_timeout: conn_tmo,
             stall_owner: SendStallOwner::Caller,
+            // One read is one of C's receive buffers, the unit `read_loop`
+            // counts toward flow control.
+            chunk_size: READ_ROOM,
             ..PumpConfig::default()
         },
     ) {
@@ -1695,9 +1825,7 @@ pub(crate) fn resolve_tls_handshake_timeout() -> Duration {
 }
 
 struct ServerConnection {
-    write_tx: mpsc::UnboundedSender<Vec<u8>>,
-    pending_frames: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    io: std::sync::Arc<CircuitIo>,
+    writer: DirectServerWriter,
     /// Beacon-arrival notices into `read_loop`'s watchdog inbox.
     /// `BeaconArrival` = healthy beacon (refresh idle watchdog deadline);
     /// `BeaconAnomaly` = anomaly classified by `beacon_monitor` (set the
@@ -1714,7 +1842,7 @@ struct ServerConnection {
     _write_task: epics_base_rs::runtime::task::TaskHandle<()>,
     /// The entry's share of the circuit's close: held until the circuit
     /// leaves the map, so no close is reported while it can still be found.
-    _close: std::sync::Arc<close::Report>,
+    close: std::sync::Arc<close::Report>,
 }
 
 /// Hard-stop on drop: abort both the per-server read and write tasks.
@@ -1723,8 +1851,8 @@ struct ServerConnection {
 /// [`close::Circuits`] when `run_transport_manager` returns or its
 /// task is aborted) would detach the inner JoinHandles, leaving the
 /// per-server read/write tasks running until process exit. The
-/// `read_task` holds a clone of `write_tx` and the `pending_frames`
-/// Arc, so detaching it keeps the writer alive too. The companion
+/// `read_task` holds a clone of the circuit's writer, so detaching it
+/// keeps the writer alive too. The companion
 /// `CaClient::Drop` only aborts the four top-level tasks
 /// (`coordinator` / `search` / `transport` / `beacon`); without this
 /// `impl Drop`, aborting the transport manager would not cascade to
@@ -1739,62 +1867,28 @@ impl Drop for ServerConnection {
 /// A circuit [`connect_server`] dialed, its pumps not yet running: only
 /// [`close::store`] runs them, as it stores the circuit.
 struct DialedCircuit {
-    write_tx: mpsc::UnboundedSender<Vec<u8>>,
-    pending_frames: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    writer: DirectServerWriter,
     #[cfg(ca_beacon_monitor)]
     beacon_arrival_tx: mpsc::UnboundedSender<WatchdogNotice>,
     close: std::sync::Arc<close::Report>,
     pumps: close::Pumps,
 }
 
-/// Reports a circuit pump's exit to its single owner, [`run_transport_manager`].
-///
-/// A circuit dies when either of its pumps stops running: `read_loop` returning
-/// on an EOF / read error / malformed frame, `write_loop` returning on a send
-/// error, or either task being aborted or unwinding on panic. Every one of
-/// those is an exit of the pump future, so a guard whose `Drop` fires the
-/// circuit key covers them all — there is no way to run a pump without also
-/// holding the guard that reports its exit, which is what makes "a pump exited
-/// but the manager still holds a live-looking circuit" unrepresentable.
-///
-/// The manager retiring the circuit on this signal is what frees a reader pump
-/// still parked in a blocking `read` that a peer RST never woke (RTEMS libbsd,
-/// measured): removing the `ServerConnection` runs its `Drop`, which aborts the
-/// sibling task and drops the
-/// [`GuardedReader`](epics_base_rs::runtime::blocking_io::GuardedReader)/[`GuardedWriter`](epics_base_rs::runtime::blocking_io::GuardedWriter)
-/// guards, and
-/// those `shutdown(Both)` the socket — the only thing that returns that read.
-/// Before this signal the circuit was retired only lazily, at the next
-/// `CreateChannel`; during a prolonged upstream outage that reconnect never
-/// arrives (its search is blocked on the also-down name-service circuit), so
-/// the dead circuit — socket and all — leaked for the whole outage.
-struct CircuitDeathGuard {
-    dead_tx: mpsc::UnboundedSender<DeadCircuit>,
-    /// The pump's share of its circuit's close, let go as the pump exits.
-    close: std::sync::Arc<close::Report>,
-}
-
 /// A dead pump's circuit: its key, and the circuit itself, since the key may
 /// have passed to a newer circuit by the time the manager reads the report.
 type DeadCircuit = (CircuitKey, std::sync::Arc<CircuitIo>);
 
-impl Drop for CircuitDeathGuard {
-    fn drop(&mut self) {
-        // The manager may already be gone (shutdown); a failed send is then
-        // the correct no-op — there is no circuit registry left to retire.
-        let _ = self.dead_tx.send(self.close.circuit());
-    }
-}
-
 /// The close owner of every circuit the transport manager dials: only this
 /// module can make a [`TransportEvent::TcpClosed`], as the field of
 /// [`close::Owner`] is private to it. A pump, however it ends, only reports
-/// through its [`CircuitDeathGuard`].
+/// through its [`close::CircuitDeathGuard`], and only this module decides
+/// whether a circuit's end is a close ([`close::Report`]).
 pub(super) mod close {
     use super::{
-        CircuitDeathGuard, CircuitIo, CircuitKey, DeadCircuit, DialedCircuit, ServerConnection,
-        TransportEvent, mpsc, rides,
+        CircuitIo, CircuitKey, DeadCircuit, DialedCircuit, ServerConnection, TransportEvent, mpsc,
+        rides,
     };
+    use epics_base_rs::runtime::background::facility::{contain, contain_future};
     use epics_base_rs::runtime::task::{Reactor, TaskHandle};
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -1818,6 +1912,19 @@ pub(super) mod close {
         }
     }
 
+    /// The table goes whole only as its client is torn down, which abandons
+    /// its circuits: C `ca_context_destroy` detaches every channel before
+    /// any circuit goes (`cac.cpp:293-311`), so the disconnect it raises
+    /// for a circuit still carrying channels (`cac.cpp:1236-1240`) never
+    /// fires then.
+    impl Drop for Circuits {
+        fn drop(&mut self) {
+            for conn in self.0.values() {
+                conn.close.end(End::Abandoned);
+            }
+        }
+    }
+
     impl std::ops::Index<&CircuitKey> for Circuits {
         type Output = ServerConnection;
 
@@ -1826,41 +1933,58 @@ pub(super) mod close {
         }
     }
 
-    /// Marks a close event as made by the circuit's close owner.
-    pub(crate) struct Owner(());
+    /// A closed circuit, as its close owner hands it on: only this module
+    /// makes one, and it fails the circuit's IO as it goes, whether the
+    /// coordinator read it or not.
+    pub(crate) struct Owner(Arc<CircuitIo>);
+
+    impl Owner {
+        pub(crate) fn io(&self) -> &Arc<CircuitIo> {
+            &self.0
+        }
+    }
+
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
 
     #[cfg(test)]
     impl Owner {
         /// For a coordinator test standing in for the transport.
-        pub(crate) fn forged() -> Self {
-            Owner(())
+        pub(crate) fn forged(io: Arc<CircuitIo>) -> Self {
+            Owner(io)
         }
     }
 
-    fn emit(
-        event_tx: &mpsc::UnboundedSender<TransportEvent>,
-        (server_addr, priority): CircuitKey,
-        circuit: Arc<CircuitIo>,
-    ) {
-        let _ = event_tx.send(TransportEvent::TcpClosed {
-            server_addr,
-            priority,
-            circuit,
-            _owner: Owner(()),
-        });
+    /// How a circuit ended; the first end it reaches is the one it keeps.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum End {
+        Live,
+        /// The server, the socket or the dial ended it: a pump returned or
+        /// panicked, the manager retired it, or the dial failed.
+        Closed,
+        /// Its client let go of it while it was live: a pump cancelled, or
+        /// the circuit table dropped whole. It differs from a close only in
+        /// raising no [`TransportEvent::TcpClosed`].
+        Abandoned,
     }
 
     /// A dialed circuit's close, made before the dial, so a dial that fails or
     /// panics closes through it too. Once stored it is shared by the
     /// circuit's map entry and its two pumps, and sent as the last of them
-    /// lets go. C's send thread joins the receive thread (`tcpiiu.cpp:205`)
-    /// before `cac::destroyIIU` disconnects the circuit's channels
-    /// (`tcpiiu.cpp:229`), so nothing the circuit reads reaches the
-    /// coordinator after its close.
+    /// lets go if the circuit ended [`End::Closed`]. C's send thread joins
+    /// the receive thread (`tcpiiu.cpp:205`) before `cac::destroyIIU`
+    /// disconnects the circuit's channels (`tcpiiu.cpp:229`), so nothing the
+    /// circuit reads reaches the coordinator after its close. The coordinator
+    /// fails a closed circuit's IO after the disconnect exception, as
+    /// `destroyIIU` does; the [`Owner`] fails it however the circuit ended.
     pub(super) struct Report {
         event_tx: mpsc::UnboundedSender<TransportEvent>,
         key: CircuitKey,
         io: Arc<CircuitIo>,
+        end: parking_lot::Mutex<End>,
     }
 
     impl Report {
@@ -1869,27 +1993,68 @@ pub(super) mod close {
             key: CircuitKey,
             io: Arc<CircuitIo>,
         ) -> Arc<Self> {
-            Arc::new(Report { event_tx, key, io })
+            Arc::new(Report {
+                event_tx,
+                key,
+                io,
+                end: parking_lot::Mutex::new(End::Live),
+            })
         }
 
-        pub(super) fn circuit(&self) -> DeadCircuit {
+        fn circuit(&self) -> DeadCircuit {
             (self.key, self.io.clone())
+        }
+
+        fn end(&self, end: End) {
+            let mut current = self.end.lock();
+            if *current == End::Live {
+                *current = end;
+            }
         }
     }
 
     impl Drop for Report {
         fn drop(&mut self) {
-            emit(&self.event_tx, self.key, self.io.clone());
+            let circuit = Owner(self.io.clone());
+            if *self.end.get_mut() == End::Closed {
+                let (server_addr, priority) = self.key;
+                let _ = self.event_tx.send(TransportEvent::TcpClosed {
+                    server_addr,
+                    priority,
+                    circuit,
+                });
+            }
         }
     }
 
-    /// Retire `io`, if it still rides `key`. A circuit enters the map once,
-    /// so it leaves once: both pumps report, and the second report finds the
-    /// key empty or dialed again. Its close follows once its pumps are gone.
+    /// Retire `io`, if it still rides `key`, closing it. A circuit enters the
+    /// map once, so it leaves once: the second report of a circuit whose
+    /// pumps both ended finds the key empty or dialed again. Its close
+    /// follows once its pumps are gone.
     pub(super) fn retire(connections: &mut Circuits, (key, io): DeadCircuit) {
         if rides(connections, key, &io) {
+            connections.0[&key].close.end(End::Closed);
             connections.0.remove(&key);
         }
+    }
+
+    /// Dial `report`'s circuit. A dial that fails or panics closes it, as
+    /// C's receive thread runs `cac::destroyIIU` on a failed connect
+    /// (`tcpiiu.cpp:436-450`). C leaks a circuit whose dial panics: an
+    /// exception in connect (`tcpiiu.cpp:444`) precedes the send thread
+    /// (`:458`), so the shutdown ends at `initiateAbortShutdown`
+    /// (`:847-849`) and `destroyIIU` (`:229`) never runs.
+    pub(super) async fn dial<F>(report: Arc<Report>, dial: F) -> Option<DialedCircuit>
+    where
+        F: Future<Output = Option<DialedCircuit>>,
+    {
+        let dialed = contain_future(std::panic::AssertUnwindSafe(dial))
+            .await
+            .unwrap_or(None);
+        if dialed.is_none() {
+            report.end(End::Closed);
+        }
+        dialed
     }
 
     type Tasks = (TaskHandle<()>, TaskHandle<()>);
@@ -1930,20 +2095,94 @@ pub(super) mod close {
         connections.0.insert(
             dialed.close.key,
             ServerConnection {
-                write_tx: dialed.write_tx,
-                pending_frames: dialed.pending_frames,
-                io: dialed.close.io.clone(),
+                writer: dialed.writer,
                 #[cfg(ca_beacon_monitor)]
                 beacon_arrival_tx: dialed.beacon_arrival_tx,
                 _read_task,
                 _write_task,
-                _close: dialed.close,
+                close: dialed.close,
             },
         );
     }
 
-    /// Spawn a circuit pump future under a [`CircuitDeathGuard`], so its exit —
-    /// however it exits — retires the circuit through the transport manager.
+    /// Reports a circuit pump's exit to its single owner,
+    /// [`super::run_transport_manager`].
+    ///
+    /// A circuit dies when either of its pumps stops running: `read_loop`
+    /// returning on an EOF / read error / malformed frame, `write_loop`
+    /// returning on a send error, or either unwinding on panic. Every one of
+    /// those is an end of the pump future, so a guard told of it covers them
+    /// all — there is no way to run a pump without also holding the guard
+    /// that reports its exit, which is what makes "a pump exited but the
+    /// manager still holds a live-looking circuit" unrepresentable. A pump
+    /// cancelled is not an exit: only the client's teardown cancels the pump
+    /// of a live circuit, which abandons the circuit rather than closing it.
+    ///
+    /// The manager retiring the circuit on this signal is what frees a reader
+    /// pump still parked in a blocking `read` that a peer RST never woke
+    /// (RTEMS libbsd, measured): removing the `ServerConnection` runs its
+    /// `Drop`, which aborts the sibling task and drops the
+    /// [`GuardedReader`](epics_base_rs::runtime::blocking_io::GuardedReader)/[`GuardedWriter`](epics_base_rs::runtime::blocking_io::GuardedWriter)
+    /// guards, and those `shutdown(Both)` the socket — the only thing that
+    /// returns that read. Before this signal the circuit was retired only
+    /// lazily, at the next `CreateChannel`; during a prolonged upstream
+    /// outage that reconnect never arrives (its search is blocked on the
+    /// also-down name-service circuit), so the dead circuit — socket and all
+    /// — leaked for the whole outage.
+    pub(super) struct CircuitDeathGuard {
+        dead_tx: mpsc::UnboundedSender<DeadCircuit>,
+        /// The pump's share of its circuit's close, let go as the pump exits.
+        close: Arc<Report>,
+        /// The pump's future returned or panicked; a guard dropped without
+        /// it was cancelled.
+        ended: bool,
+    }
+
+    impl Drop for CircuitDeathGuard {
+        fn drop(&mut self) {
+            if !self.ended {
+                self.close.end(End::Abandoned);
+                return;
+            }
+            self.close.end(End::Closed);
+            // The manager may already be gone (shutdown); a failed send is then
+            // the correct no-op — there is no circuit registry left to retire.
+            let _ = self.dead_tx.send(self.close.circuit());
+        }
+    }
+
+    /// A pump under its [`CircuitDeathGuard`]. The guard is the first field,
+    /// so a cancelled pump abandons its circuit before the pump's socket
+    /// halves drop: their shutdown ends the sibling pump, whose close would
+    /// otherwise come first.
+    struct GuardedPump<F> {
+        death: CircuitDeathGuard,
+        pump: std::pin::Pin<Box<F>>,
+    }
+
+    impl<F: Future<Output = ()>> Future for GuardedPump<F> {
+        type Output = ();
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<()> {
+            let this = &mut *self;
+            // A panic ends the pump as a return does; the hook announced it.
+            match contain(std::panic::AssertUnwindSafe(|| this.pump.as_mut().poll(cx))) {
+                Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+                Ok(std::task::Poll::Ready(())) | Err(_) => {
+                    this.death.ended = true;
+                    std::task::Poll::Ready(())
+                }
+            }
+        }
+    }
+
+    /// Spawn a circuit pump future under a [`CircuitDeathGuard`], so its
+    /// return or panic retires the circuit through the transport manager.
+    /// The guard is made before the task, so a task cancelled before its
+    /// first poll still drops it.
     fn spawn_guarded_pump<F>(
         reactor: &Reactor,
         dead_tx: mpsc::UnboundedSender<DeadCircuit>,
@@ -1953,9 +2192,13 @@ pub(super) mod close {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        reactor.spawn(async move {
-            let _death = CircuitDeathGuard { dead_tx, close };
-            fut.await;
+        reactor.spawn(GuardedPump {
+            death: CircuitDeathGuard {
+                dead_tx,
+                close,
+                ended: false,
+            },
+            pump: Box::pin(fut),
         })
     }
 }
@@ -2030,8 +2273,9 @@ pub(crate) async fn run_transport_manager(
     > = HashMap::new();
 
     // Circuit death funnel: every established circuit's pumps hold a
-    // `CircuitDeathGuard` that fires this channel on exit (return, `?`, panic,
-    // or abort). This is the ONLY circuit-death signal the manager acts on for
+    // `CircuitDeathGuard` that fires this channel on exit (return, `?` or
+    // panic; a cancelled pump abandons its circuit and reports nothing). This
+    // is the ONLY circuit-death signal the manager acts on for
     // retirement, so a dead circuit is retired the moment a pump stops — not
     // deferred to the next `CreateChannel`. Retiring a circuit leads to its
     // one `TransportEvent::TcpClosed`, sent once its pumps are gone
@@ -2095,7 +2339,7 @@ pub(crate) async fn run_transport_manager(
                         // whose death report is not read yet: it retires
                         // here, and the report then finds it gone.
                         if let Some(old) = connections.get(&circuit) {
-                            let dead = (circuit, old.io.clone());
+                            let dead = (circuit, old.writer.io.clone());
                             close::retire(&mut connections, dead);
                         }
                         let (server_addr, priority) = circuit;
@@ -2108,6 +2352,7 @@ pub(crate) async fn run_transport_manager(
                         // Made before the dial so a dial that fails still
                         // reports the circuit it was for.
                         let io = CircuitIo::with_minor(set_up.minor);
+                        let report = close::Report::new(event_tx.clone(), circuit, io.clone());
                         note_create_queued(&event_tx, &cmd, &io);
                         let queued_io = io.clone();
                         let exception_slot_clone = exception_slot.clone();
@@ -2120,6 +2365,7 @@ pub(crate) async fn run_transport_manager(
                                 event_tx_clone,
                                 in_flight_clone,
                                 io.clone(),
+                                report.clone(),
                                 exception_slot_clone,
                                 identity_clone,
                                 conn_tmo,
@@ -2134,21 +2380,14 @@ pub(crate) async fn run_transport_manager(
                                 event_tx_clone,
                                 in_flight_clone,
                                 io.clone(),
+                                report.clone(),
                                 exception_slot_clone,
                                 identity_clone,
                                 conn_tmo,
                             );
                             // A dial that panics has failed, and still hands
-                            // its key back. C leaks this circuit: an exception
-                            // in connect (`tcpiiu.cpp:444`) precedes the send
-                            // thread (`:458`), so the shutdown ends at
-                            // `initiateAbortShutdown` (`:847-849`) and
-                            // `destroyIIU` (`:229`) never runs.
-                            let conn = epics_base_rs::runtime::background::facility::contain_future(
-                                std::panic::AssertUnwindSafe(dial),
-                            )
-                            .await
-                            .unwrap_or(None);
+                            // its key back.
+                            let conn = close::dial(report, dial).await;
                             (circuit, io, conn)
                         });
                         // Queue this CreateChannel so its
@@ -2160,7 +2399,7 @@ pub(crate) async fn run_transport_manager(
                         queued_per_server.insert(circuit, (queued_io, vec![cmd]));
                         continue;
                     }
-                    note_create_queued(&event_tx, &cmd, &connections[&circuit].io);
+                    note_create_queued(&event_tx, &cmd, &connections[&circuit].writer.io);
                 }
 
                 process_command(cmd, &mut connections, &event_tx);
@@ -2222,10 +2461,10 @@ pub(crate) async fn run_transport_manager(
                 // the sibling pump and drops the reader/writer guards; those
                 // `shutdown(Both)` the socket, which is the only thing that
                 // frees a reader pump still parked in a blocking `read` that
-                // the RST never woke (RTEMS libbsd). Idempotent: the sibling
-                // pump's guard fires a second `dead`, which finds the key
-                // empty or held by a newer circuit — so exactly one retirement
-                // runs per circuit, a panicking pump's included.
+                // the RST never woke (RTEMS libbsd). Idempotent: a sibling pump
+                // that ended on its own too fires a second `dead`, which finds
+                // the key empty or held by a newer circuit — so exactly one
+                // retirement runs per circuit, a panicking pump's included.
                 close::retire(&mut connections, dead);
             }
         }
@@ -2312,16 +2551,12 @@ fn process_command(
             let Some(conn) = connections.get(&circuit) else {
                 return;
             };
-            let claim = Claim::for_minor(conn.io.server_minor());
+            let claim = Claim::for_minor(conn.writer.io.server_minor());
             // Ahead of the claim, so ahead of any frame its server answers.
             if let Claim::Connects(access) = claim {
-                let writer = DirectServerWriter {
-                    write_tx: conn.write_tx.clone(),
-                    pending_frames: conn.pending_frames.clone(),
-                    io: conn.io.clone(),
-                };
                 let (type_code, count) = (set_up.type_code, set_up.count);
-                let event = connect_event(cid, None, type_code, count, access, circuit, &writer);
+                let event =
+                    connect_event(cid, None, type_code, count, access, circuit, &conn.writer);
                 let _ = event_tx.send(event);
             }
             let frame = claim.frame(cid, pv_name.as_bytes(), set_up);
@@ -2481,26 +2716,10 @@ fn process_command(
 }
 
 fn send_frame(connections: &mut close::Circuits, circuit: CircuitKey, frame: Vec<u8>) {
-    let server_addr = circuit.0;
-    let failed = if let Some(conn) = connections.get(&circuit) {
-        let pending = conn
-            .pending_frames
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if pending >= SEND_BACKPRESSURE_FRAMES {
-            epics_libcom_rs::stderr_println!(
-                "CA: {server_addr}: send buffer stalled ({pending} frames pending), closing"
-            );
-            true
-        } else {
-            conn.pending_frames
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            conn.write_tx.send(frame).is_err()
-        }
-    } else {
-        false
-    };
-    if failed && let Some(conn) = connections.get(&circuit) {
-        let dead = (circuit, conn.io.clone());
+    if let Some(conn) = connections.get(&circuit)
+        && conn.writer.send_frame(frame).is_err()
+    {
+        let dead = (circuit, conn.writer.io.clone());
         close::retire(connections, dead);
     }
 }
@@ -2537,7 +2756,7 @@ fn rides(
 ) -> bool {
     connections
         .get(&key)
-        .is_some_and(|c| std::sync::Arc::ptr_eq(&c.io, circuit))
+        .is_some_and(|c| std::sync::Arc::ptr_eq(&c.writer.io, circuit))
 }
 
 /// Build one CA identity frame — `CA_PROTO_CLIENT_NAME` (user name) or
@@ -2693,6 +2912,8 @@ async fn connect_server(
     event_tx: mpsc::UnboundedSender<TransportEvent>,
     in_flight: super::types::InFlightOps,
     io: std::sync::Arc<CircuitIo>,
+    // The circuit's one close, which [`close::dial`] ends if this fails.
+    report: std::sync::Arc<close::Report>,
     // The client's exception handler, raised on THIS thread. C ref:
     // `cac::exceptionRespAction` (`cac.cpp:1079-1117`) runs inside
     // `executeResponse` on the circuit's receive thread, so an exception is
@@ -2708,8 +2929,6 @@ async fn connect_server(
 ) -> Option<DialedCircuit> {
     let circuit: CircuitKey = (server_addr, priority);
     tracing::debug!(server = %server_addr, "establishing TCP virtual circuit");
-    // The circuit's one close, whichever way this returns or unwinds.
-    let report = close::Report::new(event_tx.clone(), circuit, io.clone());
     #[cfg(all(test, feature = "client"))]
     dial_hold::wait(server_addr, dial_hold::At::Start).await;
     #[cfg(all(test, feature = "client"))]
@@ -2720,7 +2939,7 @@ async fn connect_server(
     let (stream, bytes_pending_in_os) = dial_ca(server_addr, conn_tmo).await?;
 
     let (write_tx, write_rx) = mpsc::unbounded_channel();
-    let pending_frames = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let direct = DirectServerWriter::new(write_tx, io.clone());
     // C `tcpiiu::unresponsiveCircuit` (`tcpiiu.cpp:899-940`): a single
     // circuit-level flag shared by BOTH the send and receive watchdogs.
     // `sendTimeoutNotify` (send stall) and `receiveTimeoutNotify` /
@@ -2751,8 +2970,7 @@ async fn connect_server(
 
     // Build initial CA handshake.
     let handshake = build_client_handshake(priority, &identity);
-    pending_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let _ = write_tx.send(handshake);
+    let _ = direct.send_frame(handshake);
 
     // Build the read/write pumps; `close::store` starts them. The TLS path
     // wraps the TCP stream in a `tokio_rustls::TlsStream` first; the
@@ -2820,7 +3038,7 @@ async fn connect_server(
             write_loop(
                 writer,
                 write_rx,
-                pending_frames.clone(),
+                io.clone(),
                 CircuitSendWatch {
                     circuit,
                     event_tx: event_tx.clone(),
@@ -2834,11 +3052,7 @@ async fn connect_server(
                 server_addr,
                 priority,
                 event_tx,
-                DirectServerWriter {
-                    write_tx: write_tx.clone(),
-                    pending_frames: pending_frames.clone(),
-                    io: io.clone(),
-                },
+                direct.clone(),
                 watchdog_notices,
                 in_flight.clone(),
                 exception_slot.clone(),
@@ -2856,7 +3070,7 @@ async fn connect_server(
             write_loop(
                 writer,
                 write_rx,
-                pending_frames.clone(),
+                io.clone(),
                 CircuitSendWatch {
                     circuit,
                     event_tx: event_tx.clone(),
@@ -2870,11 +3084,7 @@ async fn connect_server(
                 server_addr,
                 priority,
                 event_tx,
-                DirectServerWriter {
-                    write_tx: write_tx.clone(),
-                    pending_frames: pending_frames.clone(),
-                    io: io.clone(),
-                },
+                direct.clone(),
                 watchdog_notices,
                 in_flight.clone(),
                 exception_slot.clone(),
@@ -2895,7 +3105,7 @@ async fn connect_server(
             write_loop(
                 writer,
                 write_rx,
-                pending_frames.clone(),
+                io.clone(),
                 CircuitSendWatch {
                     circuit,
                     event_tx: event_tx.clone(),
@@ -2909,11 +3119,7 @@ async fn connect_server(
                 server_addr,
                 priority,
                 event_tx,
-                DirectServerWriter {
-                    write_tx: write_tx.clone(),
-                    pending_frames: pending_frames.clone(),
-                    io: io.clone(),
-                },
+                direct.clone(),
                 watchdog_notices,
                 in_flight.clone(),
                 exception_slot.clone(),
@@ -2927,8 +3133,7 @@ async fn connect_server(
     #[cfg(all(test, feature = "client"))]
     dial_hold::wait(server_addr, dial_hold::At::End).await;
     Some(DialedCircuit {
-        write_tx,
-        pending_frames,
+        writer: direct,
         #[cfg(ca_beacon_monitor)]
         beacon_arrival_tx,
         close: report,
@@ -3007,6 +3212,7 @@ impl UnresponsiveGate {
         if newly {
             state.unresponsive = true;
             state.episodes += 1;
+            self.circuit.set_unresponsive(true);
             let _ = event_tx.send(TransportEvent::CircuitUnresponsive {
                 server_addr,
                 priority,
@@ -3087,6 +3293,7 @@ impl UnresponsiveGate {
         let mut state = self.state.lock().unwrap();
         if state.unresponsive {
             state.unresponsive = false;
+            self.circuit.set_unresponsive(false);
             let _ = event_tx.send(TransportEvent::CircuitResponsive {
                 server_addr,
                 priority,
@@ -3176,7 +3383,7 @@ impl SendWatch for CircuitSendWatch {
 async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     mut writer: W,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    pending_frames: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    io: std::sync::Arc<CircuitIo>,
     mut watch: CircuitSendWatch,
     conn_tmo: Duration,
 ) {
@@ -3190,13 +3397,11 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     // `read_loop`).
     let mut batch = Vec::with_capacity(4096);
     while let Some(frame) = rx.recv().await {
-        let mut drained: usize = 1;
         batch.clear();
         batch.extend_from_slice(&frame);
         // Coalesce all queued frames into a single flush.
         while let Ok(frame) = rx.try_recv() {
             batch.extend_from_slice(&frame);
-            drained += 1;
         }
         let end = send_on_circuit(&mut writer, &batch, conn_tmo, &mut watch).await;
         match end {
@@ -3205,19 +3410,12 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
             // practice this arm is the dead socket.
             SendEnd::Dead | SendEnd::Abandoned => return,
         }
-        // Whole batch is on the wire — decrement the backpressure counter.
-        // `pending_frames` decides when `send_frame` should treat a stalled
-        // circuit as disconnected. A saturating `update` never loses a
-        // concurrent `send_frame::fetch_add` (a plain `load`+`store` would)
-        // and never wraps on the occasional `read_loop` echo frame that
-        // bypassed `send_frame`'s increment.
-        pending_frames.update(
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-            |current| current.saturating_sub(drained),
-        );
+        io.sent(batch.len());
     }
 }
+
+/// The least room a data circuit's read gets — C libca's `comBufSize`.
+const READ_ROOM: usize = crate::protocol::COM_BUF_SIZE;
 
 #[allow(clippy::too_many_arguments)]
 async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
@@ -3244,13 +3442,16 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     // Helper: emit an echo (or pre-v4.3 READ_SYNC) request. Used on idle
     // expiry, on a send timeout, and on the unresponsive transition (C
     // `unresponsiveCircuitNotify` sets `echoRequestPending`, `tcpiiu.cpp:908`).
-    fn send_echo(write_tx: &mpsc::UnboundedSender<Vec<u8>>, frame: ProbeFrame) -> Result<(), ()> {
-        write_tx.send(frame.bytes().to_vec()).map_err(|_| ())
+    fn send_echo(writer: &DirectServerWriter, frame: ProbeFrame) -> Result<(), ()> {
+        writer.send_frame(frame.bytes().to_vec()).map_err(|_| ())
     }
 
-    let DirectServerWriter { write_tx, io, .. } = &writer;
-    let mut buf = vec![0u8; 8192];
-    let mut accumulated = Vec::new();
+    let io = &writer.io;
+    // The socket is read straight into `accumulated`. `awaiting` is what the
+    // message at its head still lacks once that message's header is in and
+    // its body accepted, which sizes the room ([`RecvBodyPolicy::make_room`]).
+    let mut accumulated = BytesMut::new();
+    let mut awaiting = 0usize;
     // Every subscription update this circuit forwards, so a reply read after
     // it waits for its delivery ([`super::types::Answer`]).
     let fence = super::types::DeliveryFence::new();
@@ -3280,6 +3481,11 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     let max_contig_frames = crate::protocol::max_contiguous_frames();
     let mut contig_recv_msg_count: usize = 0;
     let mut flow_control_active = false;
+    // The size of the read whose flow-control sample is owed. It is paid at
+    // the loop top, which every `continue` reaches, so no path through a
+    // read's messages skips it: C samples every buffer `processIncoming`
+    // accepted, the bytes it drained with `removeBytes` included.
+    let mut owed_sample: Option<usize> = None;
     let mut notices_open = true;
     // C `claim_ciu_reply` (`rsrv/camessage.c:1149-1172`) emits the
     // CA_PROTO_ACCESS_RIGHTS frame BEFORE the CA_PROTO_CREATE_CHAN
@@ -3318,20 +3524,14 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     // carries the running count for observability.
     let mut cap_warned = false;
 
-    // The watchdog deadline is the state; the sleep future is derived from
-    // it inside the `select!` below. This is what makes the libca model
-    // expressible: we extend the watchdog deadline on healthy beacons and on
-    // data arrival, and we leave it untouched on anomaly beacons so the timer
-    // still expires on its original schedule.
-    //
-    // An **absolute** `std::time::Instant` re-slept each iteration, not a
-    // pinned `tokio::time::Sleep` mutated by `Sleep::reset`: the seam's
-    // `sleep_until` has no `reset`, and it does not need one — re-deriving a
-    // future for the *same* absolute deadline is the same deadline. Leaving
-    // `deadline` alone is still "do not touch the watchdog". The seam is not
-    // optional here: on the RTEMS target this loop runs with no tokio reactor
-    // in the process, and `tokio::time::sleep_until` panics the task instead
-    // of firing (§11.1).
+    // The watchdog deadline is the state and the watchdog owns the one timer
+    // that waits for it ([`CircuitWatchdog::due`]). This is what makes the
+    // libca model expressible: we extend the watchdog deadline on healthy
+    // beacons and on data arrival, and we leave it untouched on anomaly
+    // beacons so the timer still expires on its original schedule. The seam is
+    // not optional here: on the RTEMS target this loop runs with no tokio
+    // reactor in the process, and `tokio::time::sleep_until` panics the task
+    // instead of firing (§11.1).
     loop {
         // Refresh the suspend-detection anchor at the top of each loop
         // iteration. When the sleep branch wakes, the wall-clock skip since
@@ -3346,7 +3546,48 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         // if a send also stalls. Set true only across message processing
         // below (after data arrives).
         unresponsive.set_recv_busy(false);
-        let n = tokio::select! {
+        // libca flow control, once per received frame, after the frame's
+        // messages have been processed (C `tcpiiu.cpp:543-572`). C receives
+        // into `comBufSize` buffers, one frame each, and its trigger is scaled
+        // in them (`cac.cpp:233-237`), so a read counts one frame per buffer
+        // it would have filled.
+        //
+        // Key on the OS socket buffer, never on how far behind the
+        // application is. A consumer that stops polling its `MonitorHandle`
+        // must not be able to hold `EVENTS_OFF` down for every *other*
+        // subscription on the circuit — and it cannot, because the moment
+        // this socket reads clean, flow control lifts.
+        if let Some(read) = owed_sample.take() {
+            let want_flow_control = if bytes_pending_in_os() {
+                if !flow_control_active {
+                    contig_recv_msg_count =
+                        contig_recv_msg_count.saturating_add(read.div_ceil(READ_ROOM));
+                }
+                contig_recv_msg_count >= max_contig_frames
+            } else {
+                // "if no bytes are pending then we must immediately switch off
+                // flow control w/o waiting for more data to arrive"
+                // (`tcpiiu.cpp:559-561`).
+                contig_recv_msg_count = 0;
+                false
+            };
+            if want_flow_control != flow_control_active {
+                let cmd = if want_flow_control {
+                    CA_PROTO_EVENTS_OFF
+                } else {
+                    CA_PROTO_EVENTS_ON
+                };
+                if writer
+                    .send_frame(CaHeader::new(cmd).to_bytes().to_vec())
+                    .is_err()
+                {
+                    return;
+                }
+                flow_control_active = want_flow_control;
+            }
+        }
+        body_policy.make_room(server_addr, &mut accumulated, &mut awaiting);
+        let read = tokio::select! {
             // No `biased;` — let tokio randomize. With three
             // branches (watchdog notices, sleep expiry, data read)
             // a fixed priority would risk starving whichever lost
@@ -3380,7 +3621,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     Some(WatchdogNotice::SendTimeout) => {
                         let frame = ProbeFrame::for_minor(io.server_minor());
                         if unresponsive.answer_send_timeout(&mut watchdog, frame)
-                            && send_echo(write_tx, frame).is_err()
+                            && send_echo(&writer, frame).is_err()
                         {
                             return;
                         }
@@ -3397,11 +3638,11 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             }
             // Watchdog deadline expired. Disabled while the watchdog is
             // cancelled (C: unresponsive circuit, timer not restarted).
-            _ = epics_base_rs::runtime::task::sleep_until(watchdog.deadline()), if watchdog.is_armed() => {
+            () = watchdog.due(), if watchdog.is_armed() => {
                 let frame = ProbeFrame::for_minor(io.server_minor());
                 // A send timeout marked before this expiry moved the deadline.
                 if unresponsive.answer_send_timeout(&mut watchdog, frame) {
-                    if send_echo(write_tx, frame).is_err() {
+                    if send_echo(&writer, frame).is_err() {
                         return;
                     }
                     continue;
@@ -3431,7 +3672,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // for minutes and comes back keeps its circuit, its
                     // channels and its subscriptions, with no re-search.
                     let mark = unresponsive.mark_unresponsive(&event_tx, server_addr, priority);
-                    if mark.newly && send_echo(write_tx, frame).is_err() {
+                    if mark.newly && send_echo(&writer, frame).is_err() {
                         return;
                     }
                     continue;
@@ -3446,7 +3687,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 // long enough for it to expire on the schedule it
                 // would have had without any beacons at all.
                 WatchdogExpiry::SendEcho { suspend_wake, wall_skip } => {
-                    if send_echo(write_tx, frame).is_err() {
+                    if send_echo(&writer, frame).is_err() {
                         return;
                     }
                     if suspend_wake {
@@ -3466,14 +3707,14 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             // stall: `CA_RL_TRACE` on this loop showed it parked with zero
             // bytes arriving, because `write_loop` had not flushed and the
             // peer had been told nothing. Two facts, checked rather than
-            // assumed. `AsyncReadExt::read`'s future holds nothing but the
-            // two borrows (tokio 1.51.1 `io/util/read.rs`), so a branch that
-            // loses the race drops it with no state in it; and
+            // assumed. `AsyncReadExt::read_buf`'s future holds nothing but
+            // the two borrows (tokio 1.54.1 `io/util/read_buf.rs`), so a
+            // branch that loses the race drops it with no state in it; and
             // `tokio_rustls`'s `poll_read` consults `session.reader()` even
             // when the socket poll came back `Pending` (tokio-rustls 0.25.0
             // `common/mod.rs`), so decrypted plaintext is never stranded
             // behind a `Pending` waiting for a socket that has no more bytes.
-            read_result = reader.read(&mut buf) => {
+            read_result = reader.read_buf(&mut accumulated) => {
                 match read_result {
                     Ok(0) | Err(_) => return,
                     Ok(n) => n,
@@ -3488,16 +3729,13 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         // watchdog rather than marking this live circuit unresponsive.
         unresponsive.set_recv_busy(true);
         watchdog.message_arrived();
-
-        // Flow control is evaluated at the BOTTOM of this iteration, after the
-        // frame's messages have been processed — that is where C samples
-        // `bytesArePendingInOS()` (`tcpiiu.cpp:543-546`).
-        accumulated.extend_from_slice(&buf[..n]);
+        owed_sample = Some(read);
 
         // Bytes owed to an already-refused oversize message are consumed
         // before framing resumes (C `recvQue.removeBytes`, see
-        // [`RecvBodyPolicy::drain_refused`]).
-        if body_policy.drain_refused(&mut accumulated) {
+        // [`RecvBodyPolicy::arrived`]).
+        accumulated.advance(body_policy.arrived(accumulated.len()));
+        if body_policy.draining() {
             continue;
         }
 
@@ -3514,12 +3752,13 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         }
 
         let mut offset = 0;
+        awaiting = 0;
         loop {
             // The shared framing step (`next_frame`) — "await more bytes" and
             // "this peer is definitively malformed" are its answer, not this
             // loop's, so the name-service circuit's reader cannot drift away
             // from these rules again (§6 C2).
-            let (hdr, hdr_size, actual_post) = match next_frame(&accumulated[offset..]) {
+            let (hdr, hdr_size, actual_post, frame_len) = match next_frame(&accumulated[offset..]) {
                 Frame::Incomplete => break,
                 Frame::Malformed(e) => {
                     // C `tcpiiu.cpp::processIncoming:1197-1202` closes the
@@ -3535,9 +3774,9 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     hdr,
                     hdr_size,
                     body_len,
-                } => (hdr, hdr_size, body_len),
+                    len,
+                } => (hdr, hdr_size, body_len, len),
             };
-            let msg_len = hdr_size + actual_post;
 
             // C `tcpiiu::processIncoming` (`tcpiiu.cpp:1269-1283`): a body the
             // circuit's cache cannot hold is IGNORED — logged once, drained
@@ -3545,35 +3784,40 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             // default (no limit), which is the whole point: a C client reads
             // a 33 MB waveform from a C IOC without complaint, so ours must
             // too. The rule itself lives in [`RecvBodyPolicy`].
-            if body_policy.refuses(server_addr, actual_post) {
-                let present = accumulated.len() - offset;
-                if msg_len <= present {
-                    offset += msg_len;
-                    continue;
+            let Some(msg_len) = body_policy.admit(server_addr, actual_post, frame_len) else {
+                offset += body_policy.refuse(frame_len, accumulated.len() - offset);
+                if body_policy.draining() {
+                    break;
                 }
-                // The body is still arriving: consume what is here and carry
-                // the remainder into the next reads (C keeps `curDataBytes`
-                // and returns true to await more).
-                body_policy.owe(msg_len - present);
-                offset = accumulated.len();
+                continue;
+            };
+
+            let present = accumulated.len() - offset;
+            if msg_len > present {
+                awaiting = msg_len - present;
                 break;
             }
 
-            if offset + msg_len > accumulated.len() {
-                break;
-            }
-
-            let data_start = offset + hdr_size;
-            let data_end = data_start + actual_post;
-
-            // Defense-in-depth: verify payload is within buffer bounds
-            // even though msg_len check above should guarantee this.
-            if data_end > accumulated.len() {
-                epics_libcom_rs::stderr_println!(
-                    "CA: {server_addr}: payload exceeds buffer bounds, skipping"
-                );
-                break;
-            }
+            // A body of at least `READ_ROOM` leaves the buffer as its own
+            // view before dispatch, and a subscription update hands that view
+            // on. A shorter one is copied out: cheaper than the fresh receive
+            // buffer the next read would need while a view of this one is held.
+            let frame = (actual_post >= READ_ROOM).then(|| {
+                accumulated.advance(offset);
+                offset = 0;
+                accumulated.split_to(msg_len).freeze()
+            });
+            let (msg, consumed) = match &frame {
+                Some(frame) => (&frame[..], 0),
+                None => (&accumulated[offset..offset + msg_len], msg_len),
+            };
+            let body = &msg[hdr_size..];
+            let body_bytes = || {
+                frame.as_ref().map_or_else(
+                    || Bytes::copy_from_slice(body),
+                    |frame| frame.slice(hdr_size..),
+                )
+            };
 
             match hdr.cmmd {
                 CA_PROTO_VERSION => {
@@ -3700,24 +3944,22 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                                 subid,
                                 data_type: hdr.data_type,
                                 count: hdr.actual_count(),
-                                data: accumulated[data_start..data_start + actual_post].to_vec(),
+                                data: body_bytes(),
                                 delivery: fence.forward(),
                             });
                         }
                         Some(ReadClaim::Get(mode, tx)) if hdr.cid == ECA_NORMAL => {
-                            let data = &accumulated[data_start..data_start + actual_post];
                             let _ = tx.send(Answer::new(
-                                make_read_reply(mode, hdr.data_type, hdr.actual_count(), data),
+                                make_read_reply(mode, hdr.data_type, hdr.actual_count(), body),
                                 fence.point(),
                             ));
                         }
                         Some(ReadClaim::Ordered(done)) if hdr.cid == ECA_NORMAL => {
-                            let data = &accumulated[data_start..data_start + actual_post];
                             let result = make_read_reply(
                                 ReadReplyMode::Raw,
                                 hdr.data_type,
                                 hdr.actual_count(),
-                                data,
+                                body,
                             );
                             let _ = event_tx.send(TransportEvent::ReadDone(Box::new(ReadDone {
                                 done,
@@ -3779,7 +4021,10 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         let result = if status == ECA_NORMAL {
                             Ok(())
                         } else {
-                            Err(epics_base_rs::error::CaError::WriteFailed(status))
+                            Err(super::types::server_failure(
+                                status,
+                                epics_base_rs::error::CaError::WriteFailed,
+                            ))
                         };
                         let _ = reply_tx.send(Answer::new(result, fence.point()));
                     }
@@ -3850,12 +4095,11 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             delivery: fence.forward(),
                         });
                     } else {
-                        let data = accumulated[data_start..data_start + actual_post].to_vec();
                         let _ = event_tx.send(TransportEvent::MonitorData {
                             subid: hdr.available,
                             data_type: hdr.data_type,
                             count: hdr.actual_count(),
-                            data,
+                            data: body_bytes(),
                             delivery: fence.forward(),
                         });
                     }
@@ -3866,7 +4110,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // opened it. Never echoed back; only the server echoes.
                     let frame = ProbeFrame::for_minor(io.server_minor());
                     if unresponsive.answer_send_timeout(&mut watchdog, frame)
-                        && send_echo(write_tx, frame).is_err()
+                        && send_echo(&writer, frame).is_err()
                     {
                         return;
                     }
@@ -3876,7 +4120,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             unresponsive.mark_responsive(&event_tx, server_addr, priority)
                         }
                         ProbeAnswer::Late => {
-                            if send_echo(write_tx, frame).is_err() {
+                            if send_echo(&writer, frame).is_err() {
                                 return;
                             }
                         }
@@ -3925,13 +4169,12 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // `diagnostic_at` also settles where the message text
                     // begins: the extended echo's 8-byte annex sits between
                     // the header copy and the string.
-                    let Some(echo) = EchoedRequest::parse(&accumulated[data_start..data_end])
-                    else {
+                    let Some(echo) = EchoedRequest::parse(body) else {
                         close_circuit(server_addr, &FrameError::ShortErrorEcho(actual_post));
                         return;
                     };
                     let msg = if actual_post > echo.diagnostic_at {
-                        let msg_bytes = &accumulated[data_start + echo.diagnostic_at..data_end];
+                        let msg_bytes = &body[echo.diagnostic_at..];
                         let end = msg_bytes
                             .iter()
                             .position(|&b| b == 0)
@@ -3963,7 +4206,10 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         CA_PROTO_WRITE_NOTIFY => {
                             if let Some(reply_tx) = io.claim_write(ioid) {
                                 let _ = reply_tx.send(Answer::new(
-                                    Err(epics_base_rs::error::CaError::ServerError(eca_status)),
+                                    Err(super::types::server_failure(
+                                        eca_status,
+                                        epics_base_rs::error::CaError::ServerError,
+                                    )),
                                     fence.point(),
                                 ));
                             }
@@ -4024,15 +4270,16 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         .write_identities
                         .get(&echo.available)
                         .map(|n| n.clone());
-                    // Raise here, on the circuit's receive thread, in frame
-                    // order — `cac::exceptionRespAction` (`cac.cpp:1079-1117`)
+                    // Raised before the next response off this circuit is
+                    // read — `cac::exceptionRespAction` (`cac.cpp:1079-1117`)
                     // runs inside `executeResponse`, so libca has already
                     // raised the exception by the time it dispatches the next
                     // response off the same circuit. Posting it to the
                     // coordinator instead put it behind a queue that the
                     // in-flight fast path does not use, and a readback landing
                     // on that fast path could finish the tool before the
-                    // exception was ever raised.
+                    // exception was ever raised. The handler runs on the
+                    // client's lane; this circuit waits for it there.
                     super::types::raise_server_exception(
                         &exception_slot,
                         super::types::ServerErrorFrame {
@@ -4044,7 +4291,8 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             count: echo.count,
                             pv_name,
                         },
-                    );
+                    )
+                    .await;
                 }
                 CA_PROTO_SERVER_DISCONN => {
                     // server retired this cid — drop it from
@@ -4127,47 +4375,10 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 }
             }
 
-            offset += msg_len;
+            offset += consumed;
         }
 
-        if offset > 0 {
-            accumulated.drain(..offset);
-        }
-
-        // libca flow control, once per received frame, after the frame's
-        // messages have been processed (C `tcpiiu.cpp:543-572`).
-        //
-        // Key on the OS socket buffer, never on how far behind the
-        // application is. A consumer that stops polling its `MonitorHandle`
-        // must not be able to hold `EVENTS_OFF` down for every *other*
-        // subscription on the circuit — and it cannot, because the moment
-        // this socket reads clean, flow control lifts.
-        let want_flow_control = if bytes_pending_in_os() {
-            if !flow_control_active {
-                contig_recv_msg_count = contig_recv_msg_count.saturating_add(1);
-            }
-            contig_recv_msg_count >= max_contig_frames
-        } else {
-            // "if no bytes are pending then we must immediately switch off
-            // flow control w/o waiting for more data to arrive"
-            // (`tcpiiu.cpp:559-561`).
-            contig_recv_msg_count = 0;
-            false
-        };
-        if want_flow_control != flow_control_active {
-            let cmd = if want_flow_control {
-                CA_PROTO_EVENTS_OFF
-            } else {
-                CA_PROTO_EVENTS_ON
-            };
-            if write_tx
-                .send(CaHeader::new(cmd).to_bytes().to_vec())
-                .is_err()
-            {
-                return;
-            }
-            flow_control_active = want_flow_control;
-        }
+        accumulated.advance(offset);
     }
 }
 
@@ -4246,11 +4457,7 @@ mod read_loop_tests {
             test_addr(),
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io,
-            },
+            DirectServerWriter::new(write_tx, io),
             beacon_rx,
             crate::client::types::InFlightOps::new(),
             crate::client::types::CaExceptionSlot::default(),
@@ -4601,14 +4808,12 @@ mod server_connection_drop_tests {
 
         let io = crate::client::types::CircuitIo::new();
         let conn = ServerConnection {
-            write_tx,
-            pending_frames: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            io: io.clone(),
+            writer: DirectServerWriter::new(write_tx, io.clone()),
             #[cfg(ca_beacon_monitor)]
             beacon_arrival_tx,
             _read_task: read_task,
             _write_task: write_task,
-            _close: close::Report::new(
+            close: close::Report::new(
                 mpsc::unbounded_channel().0,
                 ("127.0.0.1:5064".parse().unwrap(), 0),
                 io,
@@ -4679,8 +4884,7 @@ mod circuit_bound_command_tests {
         let io = CircuitIo::new();
         let report = close::Report::new(mpsc::unbounded_channel().0, key(), io.clone());
         let dialed = DialedCircuit {
-            write_tx,
-            pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            writer: DirectServerWriter::new(write_tx, io.clone()),
             #[cfg(ca_beacon_monitor)]
             beacon_arrival_tx: mpsc::unbounded_channel().0,
             pumps: close::Pumps::new(
@@ -4800,46 +5004,318 @@ mod circuit_bound_command_tests {
         );
     }
 
+    /// Every close `events` carries until its last sender, the circuit's
+    /// report, is gone.
+    async fn closes(
+        mut events: mpsc::UnboundedReceiver<TransportEvent>,
+        io: &Arc<CircuitIo>,
+    ) -> usize {
+        let mut closes = 0;
+        let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while let Some(ev) = events.recv().await {
+                if let TransportEvent::TcpClosed { circuit, .. } = ev {
+                    assert!(Arc::ptr_eq(circuit.io(), io), "the close names its circuit");
+                    closes += 1;
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the circuit's report outlived its circuit");
+        closes
+    }
+
+    /// A circuit stored as the manager stores one, with `write` and `read`
+    /// for its pumps, its close going to the returned events and its pumps'
+    /// death reports to the returned receiver, whose only senders they hold.
+    fn stored_with<W, R>(
+        writer: DirectServerWriter,
+        write: W,
+        read: R,
+    ) -> (
+        close::Circuits,
+        mpsc::UnboundedReceiver<TransportEvent>,
+        mpsc::UnboundedReceiver<DeadCircuit>,
+    )
+    where
+        W: Future<Output = ()> + Send + 'static,
+        R: Future<Output = ()> + Send + 'static,
+    {
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("the test driver enters an executor");
+        let (dead_tx, dead_rx) = mpsc::unbounded_channel();
+        let (event_tx, events) = mpsc::unbounded_channel();
+        let report = close::Report::new(event_tx, key(), writer.io.clone());
+        let dialed = DialedCircuit {
+            writer,
+            #[cfg(ca_beacon_monitor)]
+            beacon_arrival_tx: mpsc::unbounded_channel().0,
+            pumps: close::Pumps::new(report.clone(), write, read),
+            close: report,
+        };
+        let mut connections = close::Circuits::new();
+        close::store(&mut connections, &reactor, &dead_tx, dialed);
+        (connections, events, dead_rx)
+    }
+
+    /// A pump that ended on its own reports once, its circuit closes once,
+    /// and the sibling its retirement cancels reports nothing.
+    async fn a_pump_that_ends_closes_its_circuit_once(
+        read: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let io = CircuitIo::new();
+        let writer = DirectServerWriter::new(mpsc::unbounded_channel().0, io.clone());
+        let (mut connections, events, mut dead_rx) =
+            stored_with(writer, std::future::pending(), read);
+
+        // The manager's death arm, for the pump that ended.
+        let dead = dead_rx
+            .recv()
+            .await
+            .expect("a pump that ends reports its exit");
+        close::retire(&mut connections, dead);
+        assert_eq!(closes(events, &io).await, 1, "its circuit closes once");
+        // Gone with the report, the pumps' guards sent whatever they sent.
+        assert!(
+            dead_rx.recv().await.is_none(),
+            "the sibling the retirement cancelled reported an exit"
+        );
+    }
+
     /// A pump that panics never reaches a close of its own, so while the
     /// pumps emitted their circuit's close, a panic left the coordinator
     /// with a dead circuit it was never told about.
     #[tokio::test]
     async fn a_panicking_pump_closes_its_circuit_once() {
-        let reactor = epics_base_rs::runtime::task::Reactor::current()
-            .expect("the test driver enters an executor");
-        let (dead_tx, mut dead_rx) = mpsc::unbounded_channel();
-        let io = CircuitIo::new();
-        let (event_tx, mut events) = mpsc::unbounded_channel();
-        let report = close::Report::new(event_tx, key(), io.clone());
-        let (write_tx, _frames) = mpsc::unbounded_channel();
-        let dialed = DialedCircuit {
-            write_tx,
-            pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            #[cfg(ca_beacon_monitor)]
-            beacon_arrival_tx: mpsc::unbounded_channel().0,
-            pumps: close::Pumps::new(report.clone(), std::future::pending(), async {
-                panic!("a deliberate read pump panic")
-            }),
-            close: report,
-        };
-        let mut connections = close::Circuits::new();
-        close::store(&mut connections, &reactor, &dead_tx, dialed);
+        a_pump_that_ends_closes_its_circuit_once(async { panic!("a deliberate read pump panic") })
+            .await;
+    }
 
-        // The manager's death arm, for the panicked pump's report and then
-        // its sibling's, which the retirement aborts.
-        for _ in 0..2 {
-            let dead = dead_rx.recv().await.expect("each pump reports its exit");
-            close::retire(&mut connections, dead);
+    #[tokio::test]
+    async fn a_returning_pump_closes_its_circuit_once() {
+        a_pump_that_ends_closes_its_circuit_once(async {}).await;
+    }
+
+    /// The table goes whole only as the client is torn down, which C does
+    /// with every channel detached from its circuit (`cac.cpp:293-311`), so
+    /// no disconnect follows (`cac.cpp:1236-1240`).
+    #[tokio::test]
+    async fn a_circuit_table_dropped_whole_closes_nothing() {
+        let io = CircuitIo::new();
+        let writer = DirectServerWriter::new(mpsc::unbounded_channel().0, io.clone());
+        let (connections, events, mut dead_rx) =
+            stored_with(writer, std::future::pending(), std::future::pending());
+
+        drop(connections);
+        assert_eq!(
+            closes(events, &io).await,
+            0,
+            "a dropped table closed its circuit"
+        );
+        assert!(
+            dead_rx.recv().await.is_none(),
+            "a cancelled pump reported an exit"
+        );
+    }
+
+    /// A request parked on the send backlog of a circuit its client lets
+    /// go of fails, as on a closed one: abandoning withholds only the close
+    /// event.
+    #[tokio::test]
+    async fn a_circuit_table_dropped_whole_fails_its_waiters() {
+        let io = CircuitIo::new();
+        let (write_tx, _frames) = mpsc::unbounded_channel();
+        let writer = DirectServerWriter::new(write_tx, io.clone());
+        writer
+            .send_frame(vec![0; 1 << 20])
+            .expect("the writer takes the frame");
+        let (connections, events, _dead_rx) =
+            stored_with(writer, std::future::pending(), std::future::pending());
+        let mut wait = Box::pin(io.send_backlog_drained());
+        assert!(
+            futures_util::poll!(wait.as_mut()).is_pending(),
+            "the request waits on the backlog"
+        );
+
+        drop(connections);
+        assert_eq!(closes(events, &io).await, 0);
+        let waited = tokio::time::timeout(fact_budget::FACT_BUDGET, wait).await;
+        assert!(
+            matches!(waited, Ok(Err(epics_base_rs::error::CaError::Disconnected))),
+            "the abandoned circuit's waiter: {waited:?}"
+        );
+    }
+
+    /// The runtime's teardown cancels a live circuit's pumps while the
+    /// manager still runs, and the manager's next frame for it finds its
+    /// writer gone and retires it. A pump is cancelled parked at an await,
+    /// or before it ever ran.
+    #[tokio::test]
+    async fn a_cancelled_circuit_a_failed_send_retires_closes_nothing() {
+        for ran in [true, false] {
+            let io = CircuitIo::new();
+            let (write_tx, frames) = mpsc::unbounded_channel();
+            let writer = DirectServerWriter::new(write_tx, io.clone());
+            let (write_ran, write_running) = tokio::sync::oneshot::channel();
+            let (read_ran, read_running) = tokio::sync::oneshot::channel();
+            let write = async move {
+                let _frames = frames;
+                let _ = write_ran.send(());
+                std::future::pending::<()>().await
+            };
+            let read = async move {
+                let _ = read_ran.send(());
+                std::future::pending::<()>().await
+            };
+            let (mut connections, events, _dead_rx) = stored_with(writer, write, read);
+            if ran {
+                write_running.await.expect("the write pump runs");
+                read_running.await.expect("the read pump runs");
+            }
+
+            let conn = &connections[&key()];
+            conn._read_task.abort();
+            conn._write_task.abort();
+            let deadline =
+                epics_base_rs::runtime::task::deadline_from_now(fact_budget::FACT_BUDGET);
+            while !(conn._read_task.is_finished() && conn._write_task.is_finished()) {
+                assert!(
+                    epics_base_rs::runtime::task::Instant::now() < deadline,
+                    "the pumps outlived their cancellation"
+                );
+                tokio::task::yield_now().await;
+            }
+
+            send_frame(&mut connections, key(), vec![0; CaHeader::SIZE]);
+            assert!(
+                connections.get(&key()).is_none(),
+                "the failed send retires the circuit (ran: {ran})"
+            );
+            assert_eq!(
+                closes(events, &io).await,
+                0,
+                "a cancelled circuit closed when retired (ran: {ran})"
+            );
+            assert!(
+                !io.is_open(),
+                "a cancelled circuit kept its IO (ran: {ran})"
+            );
         }
-        let mut closes = 0;
-        // The close holds the last sender, so the stream ends once it is sent.
-        while let Some(ev) = events.recv().await {
-            if let TransportEvent::TcpClosed { circuit, .. } = ev {
-                assert!(Arc::ptr_eq(&circuit, &io), "the close names its circuit");
-                closes += 1;
+    }
+
+    /// A cancelled pump's socket halves shut its socket as they drop, which
+    /// ends the sibling pump and retires the circuit. Here the pump's drop
+    /// retires the circuit itself; the cancellation still comes first.
+    #[tokio::test]
+    async fn a_cancelled_pump_abandons_its_circuit_before_its_drop_ends_it() {
+        struct RetireOnDrop {
+            connections: Arc<parking_lot::Mutex<close::Circuits>>,
+            circuit: DeadCircuit,
+        }
+        impl Drop for RetireOnDrop {
+            fn drop(&mut self) {
+                close::retire(&mut self.connections.lock(), self.circuit.clone());
             }
         }
-        assert_eq!(closes, 1, "a panicking pump's circuit closes once");
+
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("the test driver enters an executor");
+        let io = CircuitIo::new();
+        let (event_tx, events) = mpsc::unbounded_channel();
+        let connections = Arc::new(parking_lot::Mutex::new(close::Circuits::new()));
+        let retire = RetireOnDrop {
+            connections: connections.clone(),
+            circuit: (key(), io.clone()),
+        };
+        let report = close::Report::new(event_tx, key(), io.clone());
+        let dialed = DialedCircuit {
+            writer: DirectServerWriter::new(mpsc::unbounded_channel().0, io.clone()),
+            #[cfg(ca_beacon_monitor)]
+            beacon_arrival_tx: mpsc::unbounded_channel().0,
+            pumps: close::Pumps::new(
+                report.clone(),
+                async move {
+                    let _retire = retire;
+                    std::future::pending::<()>().await
+                },
+                std::future::pending(),
+            ),
+            close: report,
+        };
+        close::store(
+            &mut connections.lock(),
+            &reactor,
+            &mpsc::unbounded_channel().0,
+            dialed,
+        );
+
+        connections.lock()[&key()]._write_task.abort();
+        assert_eq!(
+            closes(events, &io).await,
+            0,
+            "a cancelled pump's drop closed its circuit"
+        );
+        assert!(!io.is_open(), "a cancelled pump's circuit kept its IO");
+        assert!(
+            connections.lock().get(&key()).is_none(),
+            "the pump's drop retired the circuit"
+        );
+    }
+
+    /// A dial that fails or panics closes its circuit once, before the
+    /// manager fails the creates queued on it; a dial its client let go of
+    /// closes nothing.
+    #[tokio::test]
+    async fn a_failed_dial_closes_its_circuit_once() {
+        for panics in [false, true] {
+            let io = CircuitIo::new();
+            let (event_tx, events) = mpsc::unbounded_channel();
+            let report = close::Report::new(event_tx, key(), io.clone());
+            let dialed = close::dial(report, async move {
+                if panics {
+                    panic!("a deliberate dial panic");
+                }
+                None
+            })
+            .await;
+            assert!(dialed.is_none());
+            assert_eq!(closes(events, &io).await, 1, "panics: {panics}");
+        }
+
+        let io = CircuitIo::new();
+        let (event_tx, events) = mpsc::unbounded_channel();
+        let report = close::Report::new(event_tx, key(), io.clone());
+        let mut dial = Box::pin(close::dial(report, std::future::pending()));
+        assert!(futures_util::poll!(dial.as_mut()).is_pending());
+        drop(dial);
+        assert_eq!(
+            closes(events, &io).await,
+            0,
+            "a dropped dial closed its circuit"
+        );
+        assert!(!io.is_open(), "a dropped dial kept its IO");
+    }
+
+    /// A close no coordinator takes fails the circuit's IO itself.
+    #[tokio::test]
+    async fn a_close_no_coordinator_takes_fails_its_circuits_io() {
+        let io = CircuitIo::new();
+        let report = close::Report::new(mpsc::unbounded_channel().0, key(), io.clone());
+        let dialed = close::dial(report, async { None }).await;
+        assert!(dialed.is_none());
+        assert!(!io.is_open());
+    }
+
+    /// A close the coordinator was sent but never read fails the circuit's IO
+    /// as its queue goes.
+    #[tokio::test]
+    async fn a_close_left_unread_fails_its_circuits_io() {
+        let io = CircuitIo::new();
+        let (event_tx, events) = mpsc::unbounded_channel();
+        let report = close::Report::new(event_tx, key(), io.clone());
+        assert!(close::dial(report, async { None }).await.is_none());
+        assert!(io.is_open(), "the coordinator fails what it reads itself");
+        drop(events);
+        assert!(!io.is_open());
     }
 }
 
@@ -4897,11 +5373,7 @@ fn test_read_loop<R: AsyncRead + Unpin + Send + 'static>(
         "127.0.0.1:5064".parse().unwrap(),
         0,
         event_tx,
-        DirectServerWriter {
-            write_tx,
-            pending_frames: Default::default(),
-            io: io.clone(),
-        },
+        DirectServerWriter::new(write_tx, io.clone()),
         beacon_rx,
         super::types::InFlightOps::new(),
         super::types::CaExceptionSlot::default(),
@@ -4975,8 +5447,7 @@ pub(super) fn spawn_retiring_circuit(
         frame: Some(frame),
     };
     let dialed = DialedCircuit {
-        write_tx: mpsc::unbounded_channel().0,
-        pending_frames: Default::default(),
+        writer: DirectServerWriter::new(mpsc::unbounded_channel().0, io.clone()),
         #[cfg(ca_beacon_monitor)]
         beacon_arrival_tx: mpsc::unbounded_channel().0,
         pumps: close::Pumps::new(
@@ -5041,7 +5512,7 @@ mod close_order_tests {
             seen.push(match ev {
                 TransportEvent::MonitorData { subid: 4, .. } => "update",
                 TransportEvent::TcpClosed { circuit, .. }
-                    if std::sync::Arc::ptr_eq(&circuit, &io) =>
+                    if std::sync::Arc::ptr_eq(circuit.io(), &io) =>
                 {
                     "close"
                 }
@@ -5072,6 +5543,232 @@ mod recv_body_limit_tests {
     /// from the parser's "payload too large" and from the accumulation cap.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn oversize_body_announcement_does_not_close_the_circuit() {
+        announced_body_keeps_the_circuit_reading(
+            (crate::protocol::max_frame_body_bytes() * 3) as u32,
+        )
+        .await;
+    }
+
+    /// The room a read gets past `READ_ROOM` follows the bytes that arrived,
+    /// not the size a header announces. Under an address-space cap 1 GiB
+    /// above what the process maps, a reservation sized from a 2 GiB
+    /// announcement aborts the process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_body_announcement_reserves_no_room_it_was_not_sent() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let statm = std::fs::read_to_string("/proc/self/statm").expect("statm");
+        let pages: u64 = statm.split_whitespace().next().unwrap().parse().unwrap();
+        // SAFETY: no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let cap = pages * page + (1 << 30);
+        let limit = libc::rlimit {
+            rlim_cur: cap,
+            rlim_max: cap,
+        };
+        // SAFETY: a valid `rlimit`; this process runs this test alone.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) }, 0);
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(announced_body_keeps_the_circuit_reading(0x7FFF_FFF8));
+    }
+
+    /// One malloc arena, and every block from 128 KiB mapped on its own and
+    /// grown in place, so an address-space cap counts the receive buffer's
+    /// allocation and nothing beside it.
+    #[cfg(target_os = "linux")]
+    const MALLOC_TUNABLES: &str = "glibc.malloc.arena_max=1:glibc.malloc.mmap_threshold=131072";
+
+    /// A body grows its receive buffer to its own length, not to the next
+    /// doubling: under a cap 112 MiB above what the process maps, a 96 MiB
+    /// body fits, and a doubling to 128 MiB aborts the process. On 32-bit the
+    /// doubling is what passes `isize::MAX` for a 1-2 GiB body.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_body_grows_its_buffer_to_its_own_length() {
+        if own_process::rerun_with_env(&[("GLIBC_TUNABLES", MALLOC_TUNABLES)]) {
+            return;
+        }
+        assert!(barrier_answered_under_cap(112 << 20, 96 << 20));
+    }
+
+    /// A body the allocator cannot hold is ignored and drained, and the
+    /// circuit reads on, as C ignores a message whose body cache it cannot
+    /// allocate (`tcpiiu.cpp:1246-1249`); a failed allocation must not abort
+    /// the process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_body_the_allocator_cannot_hold_is_ignored() {
+        if own_process::rerun_with_env(&[("GLIBC_TUNABLES", MALLOC_TUNABLES)]) {
+            return;
+        }
+        assert!(barrier_answered_under_cap(48 << 20, 128 << 20));
+    }
+
+    /// Caps the address space `room` bytes above what the process maps, then
+    /// sends one `body`-byte EVENT_ADD message for nobody and the read
+    /// barrier after it: whether the barrier is answered, the circuit open.
+    #[cfg(target_os = "linux")]
+    fn barrier_answered_under_cap(room: u64, body: usize) -> bool {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (mut client, server_io) = tokio::io::duplex(1 << 20);
+                let mut event_rx = spawn_reader(server_io);
+
+                let statm = std::fs::read_to_string("/proc/self/statm").expect("statm");
+                let pages: u64 = statm.split_whitespace().next().unwrap().parse().unwrap();
+                // SAFETY: no preconditions.
+                let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+                let cap = pages * page + room;
+                let limit = libc::rlimit {
+                    rlim_cur: cap,
+                    rlim_max: cap,
+                };
+                // SAFETY: a valid `rlimit`; this process runs this test alone.
+                assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) }, 0);
+
+                tokio::spawn(async move {
+                    let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
+                    hdr.postsize = 0xFFFF;
+                    let mut head = hdr.to_bytes().to_vec();
+                    head.extend_from_slice(&(body as u32).to_be_bytes());
+                    head.extend_from_slice(&1u32.to_be_bytes());
+                    let chunk = vec![0u8; 1 << 20];
+                    let mut sent = client.write_all(&head).await;
+                    for _ in 0..body / chunk.len() {
+                        sent = sent.and(client.write_all(&chunk).await);
+                    }
+                    if sent
+                        .and(client.write_all(&read_barrier::frame()).await)
+                        .is_ok()
+                    {
+                        std::future::pending::<()>().await;
+                    }
+                });
+
+                tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+                    loop {
+                        match event_rx.recv().await {
+                            Some(ev) if read_barrier::is_answer(&ev) => return true,
+                            Some(TransportEvent::TcpClosed { .. }) | None => return false,
+                            Some(_) => {}
+                        }
+                    }
+                })
+                .await
+                .unwrap_or(false)
+            })
+    }
+
+    /// A data circuit's `read_loop` over `reader`, and its events.
+    fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(
+        reader: R,
+    ) -> mpsc::UnboundedReceiver<TransportEvent> {
+        let (event_tx, event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
+        tokio::spawn(async move {
+            let _notices = ba_tx;
+            read_loop(
+                reader,
+                "127.0.0.1:5064".parse().unwrap(),
+                0,
+                event_tx,
+                DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
+                ba_rx,
+                super::super::types::InFlightOps::new(),
+                crate::client::types::CaExceptionSlot::default(),
+                std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
+                drained_socket_probe(),
+                CircuitWatchdog::new(TEST_CONN_TMO),
+            )
+            .await
+        });
+        event_rx
+    }
+
+    /// Serves its bytes as fast as each read's room takes them, noting where
+    /// each read starts, then leaves the circuit open.
+    struct Paced {
+        bytes: Bytes,
+        at: usize,
+        reads: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+
+    impl AsyncRead for Paced {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.bytes.is_empty() {
+                return std::task::Poll::Pending;
+            }
+            let n = buf.remaining().min(self.bytes.len());
+            let at = self.at;
+            self.reads.lock().unwrap().push(at);
+            buf.put_slice(&self.bytes.split_to(n));
+            self.at += n;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Each 1 MiB body after the first is read in at most two calls, its
+    /// header's and the rest, while every body before it is still held, as a
+    /// subscriber holds the updates it has not yet handled. Re-earning the
+    /// room from `READ_ROOM` on every body took seven.
+    #[tokio::test(flavor = "current_thread")]
+    async fn bodies_after_the_first_read_in_two_calls_while_held() {
+        const BODIES: usize = 4;
+        let mut bytes = Vec::new();
+        for _ in 0..BODIES {
+            let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
+            hdr.postsize = 0xFFFF;
+            hdr.cid = ECA_NORMAL;
+            bytes.extend_from_slice(&hdr.to_bytes());
+            bytes.extend_from_slice(&(1u32 << 20).to_be_bytes());
+            bytes.extend_from_slice(&1u32.to_be_bytes());
+            bytes.resize(bytes.len() + (1 << 20), 0);
+        }
+        let message = bytes.len() / BODIES;
+        bytes.extend_from_slice(&read_barrier::frame());
+        let reads = std::sync::Arc::default();
+        let mut event_rx = spawn_reader(Paced {
+            bytes: bytes.into(),
+            at: 0,
+            reads: std::sync::Arc::clone(&reads),
+        });
+
+        let mut held = Vec::new();
+        let answered = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while let Some(ev) = event_rx.recv().await {
+                if read_barrier::is_answer(&ev) {
+                    return true;
+                }
+                held.push(ev);
+            }
+            false
+        })
+        .await;
+        assert_eq!(answered, Ok(true), "the circuit read the stream through");
+        let reads = reads.lock().unwrap();
+        for body in 1..BODIES {
+            let calls = reads.iter().filter(|&&at| at / message == body).count();
+            assert!(calls <= 2, "body {body} took {calls} reads, from {reads:?}");
+        }
+    }
+
+    /// An extended header announcing `huge` body bytes, then body bytes that
+    /// only a reader still reading can absorb.
+    async fn announced_body_keeps_the_circuit_reading(huge: u32) {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -5084,11 +5781,7 @@ mod recv_body_limit_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
-            },
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
@@ -5097,11 +5790,9 @@ mod recv_body_limit_tests {
             CircuitWatchdog::new(TEST_CONN_TMO),
         ));
 
-        // Extended header announcing 3x max_frame_body_bytes() of body.
         let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
         hdr.postsize = 0xFFFF;
         let mut frame = hdr.to_bytes().to_vec();
-        let huge = (crate::protocol::max_frame_body_bytes() * 3) as u32;
         frame.extend_from_slice(&huge.to_be_bytes());
         frame.extend_from_slice(&0u32.to_be_bytes());
         assert_eq!(frame.len(), 24);
@@ -5147,11 +5838,7 @@ mod recv_body_limit_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
-            },
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
@@ -5207,6 +5894,100 @@ mod recv_body_limit_tests {
 }
 
 #[cfg(test)]
+mod split_read_tests {
+    //! Frames the socket hands over in pieces, large and small, reach the
+    //! dispatcher whole and in stream order.
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    fn event_add(subid: u32, count: u32, body: &[u8]) -> Vec<u8> {
+        let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
+        hdr.set_payload_size(body.len(), count, crate::protocol::CA_MINOR_VERSION)
+            .unwrap();
+        hdr.data_type = 6;
+        hdr.cid = ECA_NORMAL;
+        hdr.available = subid;
+        let mut frame = hdr.to_bytes_extended().to_vec();
+        frame.extend_from_slice(body);
+        frame
+    }
+
+    /// A pipe smaller than any read, and odd, so headers and bodies split at
+    /// arbitrary points; the first array needs the extended header.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn monitor_frames_split_across_reads_arrive_whole() {
+        let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
+        let (client_io, server_io) = tokio::io::duplex(997);
+        let loop_handle = tokio::spawn(read_loop(
+            server_io,
+            server_addr,
+            0,
+            event_tx,
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
+            ba_rx,
+            super::super::types::InFlightOps::new(),
+            crate::client::types::CaExceptionSlot::default(),
+            std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
+            drained_socket_probe(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
+        ));
+
+        let expected: Vec<(u32, u16, u32, Vec<u8>)> =
+            [(7u32, 70_000u32), (8, 1), (9, 1), (10, 1001)]
+                .into_iter()
+                .map(|(subid, count)| {
+                    let body = (0..count as usize * 8)
+                        .map(|i| (i * 7 + subid as usize) as u8)
+                        .collect();
+                    (subid, 6, count, body)
+                })
+                .collect();
+        let mut stream = Vec::new();
+        for (subid, _, count, body) in &expected {
+            stream.extend_from_slice(&event_add(*subid, *count, body));
+        }
+        stream.extend_from_slice(&read_barrier::frame());
+
+        let mut client = client_io;
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            client.write_all(&stream).await.expect("write frames");
+            client.flush().await.expect("flush");
+            let _ = done_rx.await;
+        });
+
+        let got = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            let mut got = Vec::new();
+            loop {
+                match event_rx.recv().await {
+                    Some(TransportEvent::MonitorData {
+                        subid,
+                        data_type,
+                        count,
+                        data,
+                        ..
+                    }) => got.push((subid, data_type, count, data.to_vec())),
+                    Some(ev) if read_barrier::is_answer(&ev) => return got,
+                    Some(TransportEvent::TcpClosed { .. }) | None => {
+                        panic!("the circuit closed before the barrier")
+                    }
+                    Some(_) => {}
+                }
+            }
+        })
+        .await
+        .expect("every frame is read");
+        assert!(got == expected, "frames arrive whole and in order");
+
+        let _ = done_tx.send(());
+        loop_handle.abort();
+    }
+}
+
+#[cfg(test)]
 mod malformed_header_close_tests {
     //! BUG 3: the client read loop must distinguish a *partial*
     //! extended header (await more bytes) from a *definitively
@@ -5246,11 +6027,7 @@ mod malformed_header_close_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
-            },
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
@@ -5297,11 +6074,7 @@ mod malformed_header_close_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
-            },
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
@@ -5421,11 +6194,7 @@ mod error_echo_dispatch_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
-            },
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
@@ -5535,7 +6304,7 @@ mod error_echo_dispatch_tests {
         let raised = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let raised_in_hook = raised.clone();
         let exception_slot = crate::client::types::CaExceptionSlot::default();
-        *exception_slot.write() = Some(std::sync::Arc::new(
+        exception_slot.replace(std::sync::Arc::new(
             move |_: &crate::client::types::CaException| {
                 raised_in_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             },
@@ -5546,11 +6315,7 @@ mod error_echo_dispatch_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
-            },
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
             in_flight,
             exception_slot,
@@ -5639,11 +6404,7 @@ mod error_echo_dispatch_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: io.clone(),
-            },
+            DirectServerWriter::new(write_tx, io.clone()),
             ba_rx,
             in_flight.clone(),
             crate::client::types::CaExceptionSlot::default(),
@@ -5734,11 +6495,7 @@ mod error_echo_dispatch_tests {
             "127.0.0.1:5064".parse().unwrap(),
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: io.clone(),
-            },
+            DirectServerWriter::new(write_tx, io.clone()),
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
@@ -5781,6 +6538,100 @@ mod error_echo_dispatch_tests {
 
         drop(client);
         let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, loop_handle).await;
+    }
+    /// A server's ECA_DISCONN, as a gateway relays its upstream's, is the
+    /// same `Disconnected` a lost circuit gives, on a read reply, a put
+    /// reply and a put's ERROR echo alike.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_servers_eca_disconn_is_disconnected() {
+        use crate::protocol::ECA_DISCONN;
+        use epics_base_rs::error::CaError;
+        let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
+        let (client_io, server_io) = tokio::io::duplex(256);
+
+        const READ: u32 = 7;
+        const PUT: u32 = 8;
+        const ECHOED_PUT: u32 = 9;
+        let io = crate::client::types::CircuitIo::new();
+        let (read_tx, read_rx) = tokio::sync::oneshot::channel();
+        io.insert_read(
+            READ,
+            super::super::types::ReadWaiter::OneShot {
+                cid: 0x2A,
+                mode: super::super::types::ReadReplyMode::Plain,
+                reply_tx: read_tx,
+            },
+        );
+        let (put_tx, put_rx) = tokio::sync::oneshot::channel();
+        io.insert_write(PUT, 0x2A, put_tx);
+        let (echoed_tx, echoed_rx) = tokio::sync::oneshot::channel();
+        io.insert_write(ECHOED_PUT, 0x2A, echoed_tx);
+
+        let loop_handle = tokio::spawn(read_loop(
+            server_io,
+            server_addr,
+            0,
+            event_tx,
+            DirectServerWriter::new(write_tx, io.clone()),
+            ba_rx,
+            super::super::types::InFlightOps::new(),
+            crate::client::types::CaExceptionSlot::default(),
+            std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
+            drained_socket_probe(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
+        ));
+
+        let reply = |cmmd, ioid, postsize: u16| {
+            let mut h = CaHeader::new(cmmd);
+            h.data_type = 6;
+            h.count = 1;
+            h.postsize = postsize;
+            h.cid = ECA_DISCONN;
+            h.available = ioid;
+            let mut frame = h.to_bytes().to_vec();
+            frame.resize(CaHeader::SIZE + postsize as usize, 0);
+            frame
+        };
+        let mut client = client_io;
+        for frame in [
+            reply(CA_PROTO_READ_NOTIFY, READ, 8),
+            reply(CA_PROTO_WRITE_NOTIFY, PUT, 0),
+            error_frame(CA_PROTO_WRITE_NOTIFY, ECHOED_PUT, ECA_DISCONN, 0x2A),
+        ] {
+            client.write_all(&frame).await.expect("write a reply");
+        }
+        client.flush().await.expect("flush");
+
+        async fn answered<T>(
+            rx: tokio::sync::oneshot::Receiver<Answer<T>>,
+        ) -> epics_base_rs::error::CaResult<T> {
+            tokio::time::timeout(fact_budget::FACT_BUDGET, rx)
+                .await
+                .expect("answered inside the budget")
+                .expect("answered, not dropped")
+                .settle()
+                .await
+        }
+        let read = answered(read_rx).await;
+        let put = answered(put_rx).await;
+        let echoed = answered(echoed_rx).await;
+
+        drop(client);
+        let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, loop_handle).await;
+
+        assert!(
+            matches!(read, Err(CaError::Disconnected)),
+            "read: {:?}",
+            read.err()
+        );
+        assert!(matches!(put, Err(CaError::Disconnected)), "put: {put:?}");
+        assert!(
+            matches!(echoed, Err(CaError::Disconnected)),
+            "echoed put: {echoed:?}"
+        );
     }
 }
 
@@ -5846,7 +6697,7 @@ mod write_identity_tests {
         // block is printed from.
         let (exc_tx, mut exc_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
         let exception_slot = crate::client::types::CaExceptionSlot::default();
-        *exception_slot.write() = Some(Arc::new(move |e: &crate::client::types::CaException| {
+        exception_slot.replace(Arc::new(move |e: &crate::client::types::CaException| {
             let _ = exc_tx.send(e.pv_name.as_ref().map(|n| n.as_bytes().to_vec()));
         }));
 
@@ -5855,11 +6706,7 @@ mod write_identity_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
-            },
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
             in_flight,
             exception_slot,
@@ -5971,11 +6818,7 @@ mod flow_control_tests {
             "127.0.0.1:5064".parse().unwrap(),
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
-            },
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
             super::super::types::InFlightOps::new(),
             crate::client::types::CaExceptionSlot::default(),
@@ -5999,8 +6842,12 @@ mod flow_control_tests {
     /// parked in this frame's probe. The next frame is written only after
     /// this one is evaluated, so every call is exactly one receive frame.
     async fn frame(h: &mut Harness) -> Vec<u16> {
-        let frame = CaHeader::new(CA_PROTO_ECHO).to_bytes().to_vec();
-        h.client.write_all(&frame).await.expect("write");
+        read(h, &CaHeader::new(CA_PROTO_ECHO).to_bytes()).await
+    }
+
+    /// [`frame`] for any bytes, which `read_loop` must take in one read.
+    async fn read(h: &mut Harness, bytes: &[u8]) -> Vec<u16> {
+        h.client.write_all(bytes).await.expect("write");
         h.client.flush().await.expect("flush");
         tokio::time::timeout(fact_budget::FACT_BUDGET, h.evaluated.recv())
             .await
@@ -6060,6 +6907,91 @@ mod flow_control_tests {
             CA_PROTO_EVENTS_ON,
             "a drained socket must lift EVENTS_OFF immediately, with no \
              consumer-side drain"
+        );
+
+        h.task.abort();
+    }
+
+    /// C receives into `COM_BUF_SIZE` buffers and scales the trigger in
+    /// them, so EVENTS_OFF trips at `max_contiguous_frames()` buffers of
+    /// busy bytes however they were split into reads. One monitor body,
+    /// large enough for the read room to grow, is fed one read at a time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn events_off_trips_at_one_byte_backlog_whatever_the_read_size() {
+        use crate::protocol::COM_BUF_SIZE;
+        let trigger = crate::protocol::max_contiguous_frames();
+        let total = trigger * COM_BUF_SIZE;
+        let body = total - CaHeader::SIZE - crate::protocol::EXTENDED_EXTRA;
+        let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
+        hdr.set_payload_size(body, body as u32, crate::protocol::CA_MINOR_VERSION)
+            .unwrap();
+        hdr.data_type = 4;
+        hdr.cid = ECA_NORMAL;
+        hdr.available = 1;
+        let mut msg = hdr.to_bytes_extended().to_vec();
+        msg.resize(total, 0);
+
+        let mut h = harness();
+        h.busy.store(true, Ordering::SeqCst);
+        let (mut fed, mut largest) = (0, 0);
+        while fed < total {
+            // The room `read_loop` gives a read, within the pipe's 64 KiB.
+            let room = COM_BUF_SIZE.max((total - fed).min(fed)).min(64 * 1024);
+            let piece = room.min(total - fed);
+            assert_eq!(
+                read(&mut h, &msg[fed..fed + piece]).await,
+                Vec::<u16>::new(),
+                "{fed} of {total} busy bytes must not trip EVENTS_OFF"
+            );
+            fed += piece;
+            largest = largest.max(piece);
+        }
+        assert!(largest > COM_BUF_SIZE, "no read was larger than one buffer");
+        assert_eq!(
+            sent_by_last_frame(&mut h).await,
+            CA_PROTO_EVENTS_OFF,
+            "{total} busy bytes are {trigger} buffers and must trip EVENTS_OFF"
+        );
+
+        h.task.abort();
+    }
+
+    /// The reads that drain a refused oversize body count toward
+    /// EVENTS_OFF like any other, as C samples every buffer `processIncoming`
+    /// accepted, the bytes `removeBytes` drained included (`tcpiiu.cpp:543`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_reads_draining_a_refused_body_count_toward_events_off() {
+        if own_process::rerun_with_env(&[("EPICS_CA_AUTO_ARRAY_BYTES", "NO")]) {
+            return;
+        }
+        use crate::protocol::COM_BUF_SIZE;
+        let trigger = crate::protocol::max_contiguous_frames();
+        let body = trigger * COM_BUF_SIZE;
+        assert!(body > crate::protocol::max_recv_body_bytes().expect("a limit"));
+        let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
+        hdr.set_payload_size(body, 1, crate::protocol::CA_MINOR_VERSION)
+            .unwrap();
+
+        let mut h = harness();
+        h.busy.store(true, Ordering::SeqCst);
+        assert_eq!(
+            read(&mut h, &hdr.to_bytes_extended()).await,
+            Vec::<u16>::new()
+        );
+        let piece = vec![0u8; COM_BUF_SIZE];
+        for drained in 1..trigger - 1 {
+            assert_eq!(
+                read(&mut h, &piece).await,
+                Vec::<u16>::new(),
+                "{drained} drained buffers after the header must not trip EVENTS_OFF"
+            );
+        }
+        assert_eq!(read(&mut h, &piece).await, Vec::<u16>::new());
+        assert_eq!(
+            sent_by_last_frame(&mut h).await,
+            CA_PROTO_EVENTS_OFF,
+            "the header and {} drained buffers are {trigger} busy frames",
+            trigger - 1
         );
 
         h.task.abort();
@@ -6167,11 +7099,10 @@ mod recv_watchdog_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
+            DirectServerWriter::new(
                 write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION),
-            },
+                crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION),
+            ),
             ba_rx,
             super::super::types::InFlightOps::new(),
             crate::client::types::CaExceptionSlot::default(),
@@ -6308,11 +7239,7 @@ mod recv_watchdog_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
-            },
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
             super::super::types::InFlightOps::new(),
             crate::client::types::CaExceptionSlot::default(),
@@ -6353,11 +7280,7 @@ mod recv_watchdog_tests {
             "127.0.0.1:5064".parse().unwrap(),
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io,
-            },
+            DirectServerWriter::new(write_tx, io),
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
@@ -6579,21 +7502,22 @@ mod circuit_send_tests {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let pending_frames = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let io = crate::client::types::CircuitIo::new();
+        let write_tx = DirectServerWriter::new(write_tx, io.clone());
         let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
         let socket = Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = BufferedAboveSocketWriter::new(socket.clone());
 
         let frame = vec![0xAAu8; 32];
         write_tx
-            .send(frame.clone())
+            .send_frame(frame.clone())
             .expect("frame enqueue must succeed");
         drop(write_tx);
 
         write_loop(
             writer,
             write_rx,
-            pending_frames.clone(),
+            io.clone(),
             CircuitSendWatch {
                 circuit: (server_addr, 0),
                 event_tx,
@@ -6611,9 +7535,9 @@ mod circuit_send_tests {
              the socket delivers on flush and on nothing else"
         );
         assert_eq!(
-            pending_frames.load(std::sync::atomic::Ordering::SeqCst),
+            io.queued_bytes(),
             0,
-            "the backpressure counter must not drop before the batch is on the wire"
+            "the queued bytes must not drop before the batch is on the wire"
         );
         assert!(
             !unresponsive.is_unresponsive(),
@@ -6745,7 +7669,8 @@ mod write_loop_timeout_tests {
         let server_addr = test_addr();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let pending_frames = Arc::new(AtomicUsize::new(0));
+        let io = crate::client::types::CircuitIo::new();
+        let write_tx = DirectServerWriter::new(write_tx, io.clone());
         let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
         let writer = PartialThenStallWriter {
             first_write: Arc::new(AtomicUsize::new(0)),
@@ -6754,7 +7679,7 @@ mod write_loop_timeout_tests {
         let task = tokio::spawn(write_loop(
             writer,
             write_rx,
-            pending_frames.clone(),
+            io.clone(),
             CircuitSendWatch {
                 circuit: (server_addr, 0),
                 event_tx,
@@ -6764,9 +7689,8 @@ mod write_loop_timeout_tests {
             TEST_CONN_TMO,
         ));
 
-        pending_frames.fetch_add(1, Ordering::SeqCst);
         write_tx
-            .send(vec![0xAAu8; 32])
+            .send_frame(vec![0xAAu8; 32])
             .expect("frame enqueue must succeed");
 
         // First event on the stall must be CircuitUnresponsive (keep the
@@ -6815,6 +7739,8 @@ mod write_loop_timeout_tests {
         let server_addr = test_addr();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let io = crate::client::types::CircuitIo::new();
+        let write_tx = DirectServerWriter::new(write_tx, io.clone());
         let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
         let writer = PartialThenStallWriter {
             first_write: Arc::new(AtomicUsize::new(1)),
@@ -6823,7 +7749,7 @@ mod write_loop_timeout_tests {
         let task = tokio::spawn(write_loop(
             writer,
             write_rx,
-            Arc::new(AtomicUsize::new(1)),
+            io.clone(),
             CircuitSendWatch {
                 circuit: (server_addr, 0),
                 event_tx: event_tx.clone(),
@@ -6832,7 +7758,7 @@ mod write_loop_timeout_tests {
             },
             TEST_CONN_TMO,
         ));
-        write_tx.send(vec![0xAAu8; 32]).unwrap();
+        write_tx.send_frame(vec![0xAAu8; 32]).unwrap();
 
         // not-a-wait: paused clock; steps just past CONN_TMO, the deadline under test.
         tokio::time::sleep(TEST_CONN_TMO + Duration::from_millis(1)).await;
@@ -6864,7 +7790,8 @@ mod write_loop_timeout_tests {
         let server_addr = test_addr();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let pending_frames = Arc::new(AtomicUsize::new(1));
+        let io = crate::client::types::CircuitIo::new();
+        let write_tx = DirectServerWriter::new(write_tx, io.clone());
         let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
         let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = ResumeAfterStallWriter {
@@ -6875,7 +7802,7 @@ mod write_loop_timeout_tests {
         let task = tokio::spawn(write_loop(
             writer,
             write_rx,
-            pending_frames.clone(),
+            io.clone(),
             CircuitSendWatch {
                 circuit: (server_addr, 0),
                 event_tx,
@@ -6887,7 +7814,7 @@ mod write_loop_timeout_tests {
 
         let frame = vec![0xAAu8; 32];
         write_tx
-            .send(frame.clone())
+            .send_frame(frame.clone())
             .expect("frame enqueue must succeed");
 
         // The stall between the partial accept and the resume emits
@@ -6917,9 +7844,9 @@ mod write_loop_timeout_tests {
             "resumed bytes must equal the original frame in order"
         );
         assert_eq!(
-            pending_frames.load(Ordering::SeqCst),
+            io.queued_bytes(),
             0,
-            "the backpressure counter must be decremented once the batch flushed"
+            "the queued bytes must drop once the batch flushed"
         );
         task.abort();
     }
@@ -6936,7 +7863,8 @@ mod write_loop_timeout_tests {
         let server_addr = test_addr();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let pending_frames = Arc::new(AtomicUsize::new(1));
+        let io = crate::client::types::CircuitIo::new();
+        let write_tx = DirectServerWriter::new(write_tx, io.clone());
         let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
         // Recv thread mid-processing when the send stalls.
         unresponsive.set_recv_busy(true);
@@ -6947,7 +7875,7 @@ mod write_loop_timeout_tests {
         let task = tokio::spawn(write_loop(
             writer,
             write_rx,
-            pending_frames.clone(),
+            io.clone(),
             CircuitSendWatch {
                 circuit: (server_addr, 0),
                 event_tx,
@@ -6958,7 +7886,7 @@ mod write_loop_timeout_tests {
         ));
 
         write_tx
-            .send(vec![0xAAu8; 32])
+            .send_frame(vec![0xAAu8; 32])
             .expect("frame enqueue must succeed");
 
         // While recv is busy the stall must restart, not mark unresponsive:
@@ -7220,12 +8148,15 @@ mod connect_deadline_tests {
         let identity = Arc::new(parking_lot::RwLock::new(
             crate::client::types::ClientIdentity::from_os(),
         ));
+        let io = crate::client::types::CircuitIo::new();
+        let report = close::Report::new(event_tx.clone(), (addr, 0), io.clone());
         let connect = connect_server(
             addr,
             0,
             event_tx,
             InFlightOps::new(),
-            crate::client::types::CircuitIo::new(),
+            io,
+            report,
             crate::client::types::CaExceptionSlot::default(),
             identity,
             TEST_CONN_TMO,
@@ -7300,6 +8231,41 @@ mod circuit_keepalive_tests {
              and 5 s between probes"
         );
         drop(circuit);
+    }
+}
+
+/// C receives into `comBufSize` buffers (`tcpiiu.cpp:471-475`) and counts
+/// one flow-control frame per buffer filled while bytes are pending, so with
+/// the default trigger EVENTS_OFF goes out after 160 KiB of backlog.
+#[cfg(all(test, any(exec_backend, ca_blocking_client)))]
+mod blocking_read_room_tests {
+    use super::*;
+
+    #[epics_macros_rs::epics_test]
+    async fn a_blocking_circuit_reads_one_receive_buffer_at_a_time() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().unwrap();
+        let (mut circuit, _probe) = dial_blocking(&CA_DIAL_POOL, addr, TEST_CONN_TMO)
+            .await
+            .expect("the dial connects");
+        let (mut server, _) = listener.accept().expect("accept");
+        let sent = 4 * READ_ROOM;
+        server.write_all(&vec![0u8; sent]).expect("send");
+
+        let mut buf = vec![0u8; sent];
+        let (mut got, mut largest) = (0, 0);
+        let read = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while got < sent {
+                let n = circuit.read(&mut buf).await.expect("read");
+                assert!(n > 0, "the circuit closed after {got} bytes");
+                got += n;
+                largest = largest.max(n);
+            }
+        })
+        .await;
+        assert!(read.is_ok(), "{got} of {sent} bytes arrived");
+        assert_eq!(largest, READ_ROOM);
     }
 }
 
@@ -8017,7 +8983,7 @@ mod priority_circuit_tests {
             .get(&5)
             .expect("the priority-5 channel's circuit writer");
         assert!(
-            !five.write_tx.is_closed(),
+            !five.is_closed(),
             "priority-5 circuit writer must survive the priority-0 teardown"
         );
         cmd_tx
@@ -8226,10 +9192,10 @@ mod circuit_retirement_tests {
         // `retired` stays false → the test fails, as it must on the pre-fix
         // commit.
         let retire_by = epics_libcom_rs::runtime::task::deadline_from_now(Duration::from_secs(5));
-        while tokio::time::Instant::now() < retire_by && !writer.write_tx.is_closed() {
+        while tokio::time::Instant::now() < retire_by && !writer.is_closed() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let retired = writer.write_tx.is_closed();
+        let retired = writer.is_closed();
         // The manager's exit drops its event sender and its circuits, whose
         // drop aborts their pumps, so the channel ends after anything any of
         // them sent.
@@ -8390,7 +9356,7 @@ mod circuit_retirement_tests {
             [(1, 1), (2, 1)],
             "both queued creates fail, after the close"
         );
-        assert!(failed.iter().all(|f| Arc::ptr_eq(&f.1, &closed[0])));
+        assert!(failed.iter().all(|f| Arc::ptr_eq(&f.1, closed[0].io())));
 
         cmd_tx.send(create(3)).unwrap();
         let redialed = loop {
@@ -8491,7 +9457,7 @@ mod circuit_retirement_tests {
             [(1, 1), (2, 1)],
             "both queued creates fail, after the close"
         );
-        assert!(failed.iter().all(|f| Arc::ptr_eq(&f.1, &closed[0])));
+        assert!(failed.iter().all(|f| Arc::ptr_eq(&f.1, closed[0].io())));
     }
 }
 
@@ -8701,6 +9667,42 @@ mod framing_tests {
         assert_eq!(header_of(next_frame(&extended_header(16))), (24, 16));
     }
 
+    /// Where `usize` is 32 bits a buffer holds at most `i32::MAX` bytes, and
+    /// a body of `0xFFFFFFE8` bytes or more wraps `hdr_size + body_len`. The
+    /// length is formed in `u64`, the longest a buffer holds is admitted, and
+    /// anything longer is refused and drained whole, no byte short or over.
+    #[test]
+    fn a_message_no_buffer_holds_is_refused_and_drained_whole() {
+        let peer = "127.0.0.1:5064".parse().unwrap();
+        let mut policy = super::RecvBodyPolicy::with_limit(None);
+        policy.hold_max = i32::MAX as usize;
+        for (body, held) in [
+            (0x7FFF_FFE0u32, true),
+            (0x7FFF_FFE8, false),
+            (0xFFFF_FFE0, false),
+            (0xFFFF_FFE8, false),
+            (0xFFFF_FFF8, false),
+        ] {
+            let header = extended_header(body);
+            let Frame::Header { body_len, len, .. } = next_frame(&header) else {
+                panic!("a whole extended header announcing {body:#x} parses");
+            };
+            let want = 24 + u64::from(body);
+            assert_eq!(len, want, "the length of a {body:#x}-byte body");
+            let admitted = policy.admit(peer, body_len, len);
+            if held {
+                assert_eq!(admitted.map(|len| len as u64), Some(want));
+                continue;
+            }
+            assert_eq!(admitted, None, "a {want:#x}-byte message is held");
+            let mut drained = policy.refuse(len, header.len()) as u64;
+            while policy.draining() {
+                drained += policy.arrived(1 << 30) as u64;
+            }
+            assert_eq!(drained, want, "drained of a {want:#x}-byte message");
+        }
+    }
+
     /// Walking a buffer of chained messages is what both callers actually do,
     /// and the answer must be positional: the same bytes at a different
     /// offset yield the same framing. Mixed base and extended forms, because
@@ -8757,13 +9759,14 @@ mod recv_body_policy_tests {
         "127.0.0.1:5064".parse().unwrap()
     }
 
-    /// `None` is C's default (`EPICS_CA_AUTO_ARRAY_BYTES=YES`): no body is
-    /// ever refused, whatever the header announces.
+    /// `None` is C's default (`EPICS_CA_AUTO_ARRAY_BYTES=YES`): no body a
+    /// receive buffer can hold is refused, whatever the header announces.
     #[test]
     fn no_limit_refuses_nothing() {
         let mut policy = RecvBodyPolicy::with_limit(None);
-        assert!(!policy.refuses(peer(), 0));
-        assert!(!policy.refuses(peer(), usize::MAX));
+        assert_eq!(policy.admit(peer(), 0, 16), Some(16));
+        let most = isize::MAX as usize;
+        assert_eq!(policy.admit(peer(), most - 24, most as u64), Some(most));
     }
 
     /// Boundary: `body_len == limit` is admitted, `limit + 1` is refused —
@@ -8773,15 +9776,16 @@ mod recv_body_policy_tests {
     #[test]
     fn refusal_boundary_is_strictly_over_the_limit() {
         let mut policy = RecvBodyPolicy::with_limit(Some(1024));
-        assert!(!policy.refuses(peer(), 1023));
-        assert!(!policy.refuses(peer(), 1024));
-        assert!(policy.refuses(peer(), 1025));
+        let mut refuses = |body: usize| policy.admit(peer(), body, body as u64 + 16).is_none();
+        assert!(!refuses(1023));
+        assert!(!refuses(1024));
+        assert!(refuses(1025));
         assert!(
-            !policy.refuses(peer(), 1024),
+            !refuses(1024),
             "an in-limit frame after a refused one must still be admitted"
         );
         assert!(
-            policy.refuses(peer(), 1025),
+            refuses(1025),
             "refusal must not be one-shot — every over-limit frame is dropped"
         );
     }
@@ -8790,30 +9794,34 @@ mod recv_body_policy_tests {
     /// short reads keep draining, the exact read finishes clean, and an
     /// over-read leaves the surplus at the head of the buffer for framing.
     #[test]
-    fn drain_refused_accounts_exactly_at_every_boundary() {
+    fn refused_prefix_accounts_exactly_at_every_boundary() {
         // Nothing owed: a no-op that never signals "keep draining".
         let mut policy = RecvBodyPolicy::with_limit(Some(8));
-        let mut acc = vec![1u8, 2, 3];
-        assert!(!policy.drain_refused(&mut acc));
-        assert_eq!(acc, [1, 2, 3]);
+        assert_eq!(policy.arrived(3), 0);
+        assert!(!policy.draining());
+
+        // A refused message wholly present goes at once, owing nothing.
+        assert_eq!(policy.refuse(4, 6), 4);
+        assert!(!policy.draining());
 
         // owed > present: everything is swallowed and more is owed.
-        policy.owe(5);
-        let mut acc = vec![0u8; 3];
-        assert!(policy.drain_refused(&mut acc));
-        assert!(acc.is_empty());
+        assert_eq!(policy.refuse(8, 3), 3);
+        assert_eq!(policy.arrived(3), 3);
+        assert!(policy.draining());
 
         // owed == present (the 2 remaining): swallowed, drain complete.
-        let mut acc = vec![0u8; 2];
-        assert!(!policy.drain_refused(&mut acc));
-        assert!(acc.is_empty());
+        assert_eq!(policy.arrived(2), 2);
+        assert!(!policy.draining());
 
         // owed < present: only the owed prefix goes; the surplus is the next
         // message's bytes and must survive for the framer.
-        policy.owe(2);
-        let mut acc = vec![9u8, 9, 7, 7];
-        assert!(!policy.drain_refused(&mut acc));
-        assert_eq!(acc, [7, 7], "surplus bytes belong to the next frame");
+        assert_eq!(policy.refuse(4, 2), 2);
+        assert_eq!(
+            policy.arrived(4),
+            2,
+            "surplus bytes belong to the next frame"
+        );
+        assert!(!policy.draining());
     }
 }
 
@@ -8855,7 +9863,8 @@ mod runtime_seam_guard {
     const TARGET_LIVE: [(&str, &str, &[&str]); 2] = [
         (
             // The transport manager plus both circuit pumps: one instance of
-            // each per virtual circuit, all on `cbMedium` on the target.
+            // each per virtual circuit, all on the client's `CAC-timer` on the
+            // target.
             "client/transport.rs",
             include_str!("transport.rs"),
             &[
@@ -8863,7 +9872,7 @@ mod runtime_seam_guard {
                 "async fn read_loop",
                 "async fn write_loop",
                 concat!("runtime::task", "::TaskSet"),
-                concat!("runtime::task", "::sleep_until("),
+                concat!("runtime::task", "::Sleep::until("),
             ],
         ),
         (
@@ -8981,11 +9990,7 @@ mod reply_fence_tests {
             "127.0.0.1:5064".parse().unwrap(),
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: io.clone(),
-            },
+            DirectServerWriter::new(write_tx, io.clone()),
             ba_rx,
             in_flight.clone(),
             crate::client::types::CaExceptionSlot::default(),
@@ -9162,11 +10167,7 @@ mod reply_circuit_isolation_tests {
             "127.0.0.1:5064".parse().unwrap(),
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io,
-            },
+            DirectServerWriter::new(write_tx, io),
             beacon_rx,
             crate::client::types::InFlightOps::new(),
             crate::client::types::CaExceptionSlot::default(),
@@ -9419,11 +10420,7 @@ mod send_timeout_watchdog_tests {
                     addr(),
                     0,
                     event_tx.clone(),
-                    DirectServerWriter {
-                        write_tx,
-                        pending_frames: Default::default(),
-                        io: io.clone(),
-                    },
+                    DirectServerWriter::new(write_tx, io.clone()),
                     notices,
                     crate::client::types::InFlightOps::new(),
                     crate::client::types::CaExceptionSlot::default(),
@@ -9869,13 +10866,14 @@ mod send_timeout_watchdog_tests {
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (notice_tx, notice_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
-        let pending_frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let io = crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION);
+        let write_tx = DirectServerWriter::new(write_tx, io.clone());
         let (client_io, mut server_io) = tokio::io::duplex(8192);
         let (client_r, client_w) = tokio::io::split(client_io);
         let writer = reactor.spawn(write_loop(
             client_w,
             write_rx,
-            pending_frames.clone(),
+            io.clone(),
             CircuitSendWatch {
                 circuit: (server_addr, 0),
                 event_tx: event_tx.clone(),
@@ -9891,11 +10889,7 @@ mod send_timeout_watchdog_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx: write_tx.clone(),
-                pending_frames,
-                io: crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION),
-            },
+            write_tx.clone(),
             notice_rx,
             super::super::types::InFlightOps::new(),
             crate::client::types::CaExceptionSlot::default(),
@@ -9926,7 +10920,7 @@ mod send_timeout_watchdog_tests {
                 epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
             }
         });
-        write_tx.send(vec![0u8; PUT]).unwrap();
+        write_tx.send_frame(vec![0u8; PUT]).unwrap();
 
         drained_rx.await.expect("the server reads the whole put");
         assert!(
@@ -9989,11 +10983,12 @@ mod send_timeout_watchdog_tests {
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (notice_tx, notice_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
-        let pending_frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let io = crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION);
+        let write_tx = DirectServerWriter::new(write_tx, io.clone());
         let writer = reactor.spawn(write_loop(
             client_w,
             write_rx,
-            pending_frames.clone(),
+            io.clone(),
             CircuitSendWatch {
                 circuit: (server_addr, 0),
                 event_tx: event_tx.clone(),
@@ -10009,11 +11004,7 @@ mod send_timeout_watchdog_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx: write_tx.clone(),
-                pending_frames,
-                io: crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION),
-            },
+            write_tx.clone(),
             notice_rx,
             super::super::types::InFlightOps::new(),
             crate::client::types::CaExceptionSlot::default(),
@@ -10027,7 +11018,7 @@ mod send_timeout_watchdog_tests {
             },
         ));
         let t0 = std::time::Instant::now();
-        write_tx.send(vec![0u8; PUT]).unwrap();
+        write_tx.send_frame(vec![0u8; PUT]).unwrap();
         let drained_at = drained_rx.await.expect("the server reads the whole put");
         assert!(
             event_rx.try_recv().is_err(),

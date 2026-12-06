@@ -12,8 +12,8 @@ use futures_util::StreamExt;
 use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::sync::broadcast;
 use epics_base_rs::server::database::{
-    CaClientService, ClientChannel, ClientSubscription, Connection, GetSlot, InProcessEvents,
-    IssuedGet, Ordered, OrderedSubscription, PutCompletion,
+    CaClientService, ClientChannel, ClientFuture, ClientSubscription, Connection, GetSlot,
+    InProcessEvents, IssuedGet, Ordered, OrderedSubscription, PutCompletion,
 };
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
@@ -71,7 +71,7 @@ fn got_as(dbr_type: u16, got: CaResult<Snapshot>) -> Result<Snapshot, String> {
 }
 
 /// One subscription's updates and ordered gets, pushed by the client's
-/// coordinator in its circuit's order and taken by the context's network
+/// callback thread in its circuit's order and taken by the context's network
 /// thread.
 #[derive(Default)]
 struct OrderedQueue(parking_lot::Mutex<(VecDeque<Ordered>, Option<Waker>)>);
@@ -159,6 +159,14 @@ impl ClientChannel for NetChannel {
         }
     }
 
+    fn send_backlog(&self) -> Option<ClientFuture<()>> {
+        let wait = self.channel.send_backlog()?;
+        Some(Box::pin(async move {
+            // The request's own wait gives the verdict on a lost circuit.
+            let _ = wait.await;
+        }))
+    }
+
     fn issue_get<'s>(&self, dbr_type: u16, count: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {
         let reply = match self.channel.get_callback(dbr_type, count) {
             Ok(reply) => reply,
@@ -193,7 +201,8 @@ impl ClientChannel for NetChannel {
 
     /// The updates arrive through a callback subscription and the reads
     /// through [`crate::client::CaChannel::get_ordered`]: both are called
-    /// on the client's coordinator in the circuit's order, into one queue.
+    /// on the client's callback thread in the circuit's order, into one
+    /// queue.
     async fn subscribe_ordered(
         &self,
         dbr_type: u16,
@@ -242,7 +251,7 @@ impl ClientChannel for NetChannel {
     }
 }
 
-/// Each event of `handle`, its disconnect's `ECA_DISCONN` among them.
+/// Each event of `handle`, its disconnect's `Disconnected` among them.
 fn values(handle: MonitorHandle) -> impl futures_util::Stream<Item = CaResult<Snapshot>> + Send {
     futures_util::stream::unfold(handle, |mut handle| async move {
         handle.recv().await.map(|event| (event, handle))

@@ -603,6 +603,10 @@ record(mbbo, "$(P)$(R)Compression")
     field(SXVL, "6")
     field(SVST, "JPEG")
     field(SVVL, "7")
+    field(EIST, "ZSTD")
+    field(EIVL, "9")
+    field(NIST, "BSZSTD")
+    field(NIVL, "10")
     info(autosaveFields, "VAL")
 }
 
@@ -627,6 +631,10 @@ record(mbbi, "$(P)$(R)Compression_RBV")
     field(SXVL, "6")
     field(SVST, "JPEG")
     field(SVVL, "7")
+    field(EIST, "ZSTD")
+    field(EIVL, "9")
+    field(NIST, "BSZSTD")
+    field(NIVL, "10")
 }
 
 record(longout, "$(P)$(R)NumDataBits")
@@ -692,6 +700,21 @@ record(longin, "$(P)$(R)ZLevel_RBV")
 {
     field(DTYP, "asynInt32")
     field(INP, "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))HDF5_zCompressLevel")
+    field(SCAN, "I/O Intr")
+}
+
+record(longout, "$(P)$(R)ZstdLevel")
+{
+    field(DTYP, "asynInt32")
+    field(OUT, "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))HDF5_zstdLevel")
+    field(PINI, "YES")
+    info(autosaveFields, "VAL")
+}
+
+record(longin, "$(P)$(R)ZstdLevel_RBV")
+{
+    field(DTYP, "asynInt32")
+    field(INP, "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))HDF5_zstdLevel")
     field(SCAN, "I/O Intr")
 }
 

@@ -48,6 +48,10 @@ record(mbbo, "$(P)$(R)Compressor")
     field(FVVL, "5")
     field(SXST, "BSLZ4")
     field(SXVL, "6")
+    field(SVST, "Zstd")
+    field(SVVL, "7")
+    field(EIST, "BSZstd")
+    field(EIVL, "8")
     info(autosaveFields, "VAL")
 }
 
@@ -69,6 +73,10 @@ record(mbbi, "$(P)$(R)Compressor_RBV")
     field(FVVL, "5")
     field(SXST, "BSLZ4")
     field(SXVL, "6")
+    field(SVST, "Zstd")
+    field(SVVL, "7")
+    field(EIST, "BSZstd")
+    field(EIVL, "8")
     field(SCAN, "I/O Intr")
 }
 
@@ -233,6 +241,24 @@ record(longin, "$(P)$(R)LZ4HDF5BlockSize_RBV")
 {
     field(DTYP, "asynInt32")
     field(INP,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))LZ4HDF5_BLOCKSIZE")
+    field(SCAN, "I/O Intr")
+}
+
+record(longout, "$(P)$(R)ZstdCLevel")
+{
+    field(PINI, "YES")
+    field(DTYP, "asynInt32")
+    field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))ZSTD_CLEVEL")
+    field(VAL,  "3")
+    field(DRVH, "22")
+    field(DRVL, "0")
+    info(autosaveFields, "VAL")
+}
+
+record(longin, "$(P)$(R)ZstdCLevel_RBV")
+{
+    field(DTYP, "asynInt32")
+    field(INP,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))ZSTD_CLEVEL")
     field(SCAN, "I/O Intr")
 }
 

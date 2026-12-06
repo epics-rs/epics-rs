@@ -15,10 +15,12 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use epics_base_rs::runtime::task;
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::server::{CaServer, CaServerBuilder};
-use epics_seq_rs::{SeqThreadId, seq, seq_stop};
+use epics_seq_rs::{SeqThreadId, seq, seq_current_state, seq_stop};
+use fact_budget::FACT_BUDGET;
 use std_rs::snl::delay_do::delayDo;
 use std_rs::snl::femto::femto;
 
@@ -69,20 +71,23 @@ async fn build_delay_do_ioc() -> CaServer {
         .unwrap()
 }
 
-/// Poll until `probe` holds, or give up. Returns whether it held: the runner
-/// is a task, so every assertion here is about a value arriving, not about a
-/// value already being there.
+/// Poll until `probe` holds, or give up at [`FACT_BUDGET`]. Returns whether
+/// it held: the runner is a task, so every assertion here is about a value
+/// arriving, not about a value already being there.
 async fn eventually<F>(mut probe: F) -> bool
 where
     F: AsyncFnMut() -> bool,
 {
-    for _ in 0..300 {
+    let deadline = task::deadline_from_now(FACT_BUDGET);
+    loop {
         if probe().await {
             return true;
         }
+        if task::Instant::now() >= deadline {
+            return false;
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    false
 }
 
 fn start_delay_do(server: &CaServer) -> SeqThreadId {
@@ -491,11 +496,38 @@ async fn femto_ioc_with_bits(bits: [i32; 4]) -> Option<CaServer> {
     Some(server)
 }
 
-fn start_femto(server: &CaServer) -> SeqThreadId {
+/// [`femto_ioc_with_bits`] at index 8, the noise bit alone, with each bit and
+/// `gainidx` processed once, for a case that puts `gainidx`: the startup then
+/// writes only what they hold and posts nothing. A bit monitor of its own can
+/// land after `changeGain` clears the flags (`femto.st:330-334`), and in
+/// `idle` it outranks a `gainidx` one and takes `updateGain`, which writes
+/// back the index the bits give (`:141-143`, `:348-353`). A record loaded with
+/// VAL is still undefined, so its first processing posts.
+async fn femto_ioc_holding_index_8() -> Option<CaServer> {
+    let server = femto_ioc_with_bits([0, 0, 0, 1]).await?;
+    for (bit, v) in [("bit0", 0), ("bit1", 0), ("bit2", 0), ("noise", 1)] {
+        ca_put(&server, &format!("TEST:fem:{bit}"), EpicsValue::Long(v)).await;
+    }
+    ca_put(&server, "TEST:fem01gainidx", EpicsValue::Short(8)).await;
+    Some(server)
+}
+
+/// Starts the program and returns once it is in `idle`, the one state with a
+/// clause for a bit or `gainidx` event (`femto.st:340-362`). `init` publishes
+/// `gain` before `changeGain` applies the index and clears every flag
+/// (`:98-114`, `:327-334`), so a put made once `gain` reads can be cleared
+/// before the program waits for it.
+async fn start_femto(server: &CaServer) -> SeqThreadId {
     server.database().mark_pini_done();
     let macros =
         "P=TEST:,H=fem,F=01,G1=TEST:fem:bit0,G2=TEST:fem:bit1,G3=TEST:fem:bit2,NO=TEST:fem:noise";
-    seq(&femto, macros, 0, server.database()).expect("femto starts")
+    let task = seq(&femto, macros, 0, server.database()).expect("femto starts");
+    assert!(
+        eventually(async || seq_current_state(task) == Some("idle")).await,
+        "femto is in {:?}",
+        seq_current_state(task)
+    );
+    task
 }
 
 /// `init` reads the bits, finds them all clear, and takes the documented
@@ -506,7 +538,7 @@ async fn femto_init_publishes_the_all_bits_off_default() {
     let Some(server) = femto_ioc().await else {
         return;
     };
-    let task = start_femto(&server);
+    let task = start_femto(&server).await;
 
     assert!(
         eventually(async || {
@@ -524,16 +556,10 @@ async fn femto_init_publishes_the_all_bits_off_default() {
 /// `t0=1, t1=1, t2=0, tx=0`.
 #[tokio::test]
 async fn femto_gain_index_put_drives_the_bit_pvs() {
-    let Some(server) = femto_ioc().await else {
+    let Some(server) = femto_ioc_holding_index_8().await else {
         return;
     };
-    let task = start_femto(&server);
-    assert!(
-        eventually(async || {
-            server.get("TEST:fem01gain").await.unwrap() == EpicsValue::Double(1e3)
-        })
-        .await
-    );
+    let task = start_femto(&server).await;
 
     ca_put(&server, "TEST:fem01gainidx", EpicsValue::Short(3)).await;
 
@@ -569,13 +595,7 @@ async fn femto_external_bit_change_recomputes_the_index() {
     let Some(server) = femto_ioc().await else {
         return;
     };
-    let task = start_femto(&server);
-    assert!(
-        eventually(async || {
-            server.get("TEST:fem01gain").await.unwrap() == EpicsValue::Double(1e3)
-        })
-        .await
-    );
+    let task = start_femto(&server).await;
 
     // `init` applied index 8, which leaves the noise bit set. Raising t2 on
     // top of it is index 12 = `(tx << 3) | (t2 << 2)`, gain 1e7 — the index
@@ -608,13 +628,7 @@ async fn femto_out_of_range_bit_falls_back_to_the_invalid_gain() {
     let Some(server) = femto_ioc().await else {
         return;
     };
-    let task = start_femto(&server);
-    assert!(
-        eventually(async || {
-            server.get("TEST:fem01gain").await.unwrap() == EpicsValue::Double(1e3)
-        })
-        .await
-    );
+    let task = start_femto(&server).await;
 
     ca_put(&server, "TEST:fem:bit0", EpicsValue::Long(-1)).await;
 
@@ -639,11 +653,7 @@ async fn femto_bits_raised_back_to_back_end_on_the_index_of_both() {
     let Some(server) = femto_ioc().await else {
         return;
     };
-    let task = start_femto(&server);
-    assert!(
-        eventually(async || server.get("TEST:fem:noise").await.unwrap() == EpicsValue::Long(1))
-            .await
-    );
+    let task = start_femto(&server).await;
 
     // `init` applied index 8, the noise bit alone; bit0 and bit1 on top of
     // it are index 11, 1e6 (`femto.st:52`).
@@ -676,13 +686,7 @@ async fn femto_a_bit_of_two_keeps_c_s_arithmetic() {
     let Some(server) = femto_ioc().await else {
         return;
     };
-    let task = start_femto(&server);
-    assert!(
-        eventually(async || {
-            server.get("TEST:fem01gain").await.unwrap() == EpicsValue::Double(1e3)
-        })
-        .await
-    );
+    let task = start_femto(&server).await;
 
     // `init` left the noise bit set; t0 = 2 is then index 8 | 2 = 10.
     ca_put(&server, "TEST:fem:bit0", EpicsValue::Long(2)).await;
@@ -706,7 +710,7 @@ async fn femto_init_bits_summing_to_zero_take_the_default() {
     let Some(server) = femto_ioc_with_bits([1, -1, 0, 0]).await else {
         return;
     };
-    let task = start_femto(&server);
+    let task = start_femto(&server).await;
 
     assert!(
         eventually(async || {
@@ -727,16 +731,10 @@ async fn femto_init_bits_summing_to_zero_take_the_default() {
 /// and then no later put takes effect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn femto_gainidx_put_between_check_and_use_leaves_the_program_running() {
-    let Some(server) = femto_ioc().await else {
+    let Some(server) = femto_ioc_holding_index_8().await else {
         return;
     };
-    let task = start_femto(&server);
-    assert!(
-        eventually(async || {
-            server.get("TEST:fem01gain").await.unwrap() == EpicsValue::Double(1e3)
-        })
-        .await
-    );
+    let task = start_femto(&server).await;
     ca_put(&server, "TEST:fem01gainidx", EpicsValue::Short(3)).await;
     tokio::time::sleep(Duration::from_millis(10)).await;
     ca_put(&server, "TEST:fem01gainidx", EpicsValue::Short(99)).await;
@@ -756,13 +754,7 @@ async fn femto_bit_put_between_read_and_use_leaves_the_program_running() {
     let Some(server) = femto_ioc().await else {
         return;
     };
-    let task = start_femto(&server);
-    assert!(
-        eventually(async || {
-            server.get("TEST:fem01gain").await.unwrap() == EpicsValue::Double(1e3)
-        })
-        .await
-    );
+    let task = start_femto(&server).await;
     ca_put(&server, "TEST:fem:bit0", EpicsValue::Long(1)).await;
     tokio::time::sleep(Duration::from_millis(10)).await;
     ca_put(&server, "TEST:fem:bit0", EpicsValue::Long(-1)).await;

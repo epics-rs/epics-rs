@@ -403,12 +403,12 @@ impl PvaCodec {
         if payload_len < 16 {
             return None;
         }
-        let total = PvaHeader::SIZE + payload_len;
-        if buf.len() < total {
+        let body = &buf[PvaHeader::SIZE..];
+        if body.len() < payload_len {
             return None;
         }
         let mut addr = [0u8; 16];
-        addr.copy_from_slice(&buf[PvaHeader::SIZE..PvaHeader::SIZE + 16]);
+        addr.copy_from_slice(&body[..16]);
         let orig_dest = match ip_from_bytes(&addr) {
             // pvxs `originaddr.isAny()` treats both the all-zeros IPv6
             // sentinel and IPv4 0.0.0.0 (v4-mapped `::ffff:0.0.0.0`) as
@@ -416,7 +416,7 @@ impl PvaCodec {
             Some(IpAddr::V4(v4)) if !v4.is_unspecified() => Some(v4),
             _ => None,
         };
-        Some((orig_dest, &buf[total..]))
+        Some((orig_dest, &body[payload_len..]))
     }
 
     pub fn build_destroy_request(&self, server_channel_id: u32, ioid: u32) -> Vec<u8> {
@@ -448,6 +448,21 @@ mod tests {
 
     fn codec(big_endian: bool) -> PvaCodec {
         PvaCodec { big_endian }
+    }
+
+    /// An ORIGIN_TAG whose length runs past the datagram is no tag, however
+    /// close to `u32::MAX` the length is.
+    #[test]
+    fn an_origin_tag_longer_than_its_datagram_is_refused() {
+        for len in [0xFFFF_FFF8u32, 0xFFFF_FFFF] {
+            let mut wire = vec![0xCA, 0x02, 0x00, Command::OriginTag as u8];
+            wire.extend_from_slice(&len.to_le_bytes());
+            wire.extend_from_slice(&[0; 24]);
+            assert!(
+                PvaCodec::try_peel_origin_tag(&wire).is_none(),
+                "length {len:#x}"
+            );
+        }
     }
 
     #[test]

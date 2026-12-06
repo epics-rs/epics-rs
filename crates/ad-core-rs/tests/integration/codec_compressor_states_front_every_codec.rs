@@ -2,7 +2,7 @@
 //!
 //! `ad-plugins-rs/src/codec.rs` writes `COMPRESSOR = CodecName::ordinal()` on
 //! every decompress, and reads the operator's write back through
-//! `CodecName::from_ordinal`. The enum spans seven codecs; the template shipped
+//! `CodecName::from_ordinal`. The enum spans nine codecs; the template shipped
 //! at `db/NDCodec.template` was byte-identical to ADCore's at the pin, which
 //! declares five. A record cannot represent an ordinal it has no state for, and
 //! neither record layer treats that as an error:
@@ -105,7 +105,7 @@ fn compressor_records_front_every_codec_the_port_implements() {
     // The ordinals the port can put on the parameter. Asserting the round-trip
     // here means a codec added to `CodecName` without an ordinal is caught
     // before it is blamed on the template.
-    let codecs: Vec<(i32, CodecName)> = (0..=6).map(|i| (i, CodecName::from_ordinal(i))).collect();
+    let codecs: Vec<(i32, CodecName)> = (0..=8).map(|i| (i, CodecName::from_ordinal(i))).collect();
     for (ordinal, codec) in &codecs {
         assert_eq!(
             codec.ordinal(),

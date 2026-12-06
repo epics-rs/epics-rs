@@ -57,7 +57,7 @@ fn event(mut snap: Snapshot) -> MonitorEvent {
     MonitorEvent::read_log(&mut snap, EventMask::VALUE | EventMask::ALARM)
 }
 
-/// The server's queue, as `push_squash_monitor` keeps it: below the limit a
+/// A monitor's queue, as its source's ring keeps it: below the limit a
 /// post is appended; at the limit the newest replaces the tail, whose value
 /// is dropped only after the new post exists.
 fn push(queue: &mut VecDeque<MonitorUpdate>, update: MonitorUpdate) {
@@ -142,6 +142,29 @@ fn an_enum_post_builds_no_descriptor_and_no_tree() {
 
 fn an_enum_post_builds_no_descriptor_and_no_tree_body() {
     assert_posts_fill_in_place(|n| bo((n % 2) as u16));
+}
+
+/// The server sends a post it took from the queue while the producer maps
+/// the next ones: that frame holds its slot as well as the full queue, so
+/// the ring must still have a free one.
+#[test]
+fn a_post_mapped_while_a_frame_is_sent_from_a_full_queue_shares_a_slot() {
+    let mut ring = PostRing::new(LIMIT, ai(0.0));
+    let mut queue = VecDeque::new();
+    let mut sending = None;
+    for n in 1..=4 * LIMIT {
+        let update =
+            marked_update(&mut ring, event(ai(f64::from(n))), 0, || None).expect("a value post");
+        assert!(
+            matches!(update.value, PostValue::Shared(_)),
+            "post {n}: a full queue and a frame in flight still leave a free slot"
+        );
+        push(&mut queue, update);
+        if sending.is_none() {
+            sending = queue.pop_front();
+        }
+    }
+    assert!(sending.is_some() && queue.len() == LIMIT as usize);
 }
 
 /// A snapshot whose shape differs — the value type, or the property leaves

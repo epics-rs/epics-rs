@@ -29,6 +29,7 @@
 // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
 // suite.
 
+use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
 use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -144,7 +145,10 @@ async fn group_flood_starves_neither_the_scalar_monitor_nor_a_fresh_get() {
     let c_big = client(addr);
     let h_big = tokio::spawn(async move {
         let _ = c_big
-            .pvmonitor(GROUP_PV, move |_value| {
+            .pvmonitor_events(GROUP_PV, None, MonitorEventMask::default(), move |event| {
+                if !matches!(event, MonitorEvent::Data { .. }) {
+                    return;
+                }
                 bu.fetch_add(1, Ordering::SeqCst);
             })
             .await;
@@ -153,7 +157,10 @@ async fn group_flood_starves_neither_the_scalar_monitor_nor_a_fresh_get() {
     let c_v0 = client(addr);
     let h_v0 = tokio::spawn(async move {
         let _ = c_v0
-            .pvmonitor(SCALAR_PV, move |_value| {
+            .pvmonitor_events(SCALAR_PV, None, MonitorEventMask::default(), move |event| {
+                if !matches!(event, MonitorEvent::Data { .. }) {
+                    return;
+                }
                 vu.fetch_add(1, Ordering::SeqCst);
             })
             .await;

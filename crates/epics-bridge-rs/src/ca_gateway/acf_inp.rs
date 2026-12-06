@@ -9,7 +9,7 @@ use epics_base_rs::server::record::AlarmSeverity;
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::DBR_STS_DOUBLE;
 use epics_ca_rs::client::{CaClient, DbrType};
-use epics_ca_rs::protocol::{DBE_ALARM, DBE_VALUE, ECA_DISCONN, ECA_NORDACCESS};
+use epics_ca_rs::protocol::{DBE_ALARM, DBE_VALUE, ECA_NORDACCESS};
 
 use crate::acf_inp::{InpClient, InpSink, InpWatch};
 
@@ -71,7 +71,9 @@ fn inp_event(update: CaResult<Snapshot>) -> Option<InpEvent> {
             value: snapshot.value.to_f64()?,
             severity: AlarmSeverity::from_u16(snapshot.alarm.severity),
         })),
-        Err(CaError::ServerError(ECA_DISCONN | ECA_NORDACCESS)) => Some(InpEvent::Disconnected),
+        Err(CaError::Disconnected | CaError::ServerError(ECA_NORDACCESS)) => {
+            Some(InpEvent::Disconnected)
+        }
         Err(e) => {
             tracing::warn!(error = %e, "asCa: eventCallback error");
             None
@@ -116,5 +118,26 @@ mod tests {
              Access security connected to 2 of 3 INP PVs\n"
         );
         assert_eq!(stdout_of(&[]), "", "no INP, no report");
+    }
+
+    /// `gateAsCa.cc` `eventCB` makes the input bad on a disconnect or lost
+    /// read access, and only reports any other failed status.
+    #[test]
+    fn a_disconnect_or_lost_read_access_makes_the_input_bad() {
+        use epics_base_rs::error::CaError;
+        use epics_base_rs::error::eca::{ECA_GETFAIL, ECA_NORDACCESS};
+        use epics_base_rs::server::access_security::InpEvent;
+
+        use super::inp_event;
+
+        assert_eq!(
+            inp_event(Err(CaError::Disconnected)),
+            Some(InpEvent::Disconnected)
+        );
+        assert_eq!(
+            inp_event(Err(CaError::ServerError(ECA_NORDACCESS))),
+            Some(InpEvent::Disconnected)
+        );
+        assert_eq!(inp_event(Err(CaError::ServerError(ECA_GETFAIL))), None);
     }
 }

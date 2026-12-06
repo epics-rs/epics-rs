@@ -193,9 +193,8 @@ struct BeaconState {
 /// without this prune, in-sequence beacons after long silence would
 /// keep `first_sighting = false` and miss the rescan kick. This
 /// replaces the previous "soft poke on every beacon" mechanism, which
-/// caused steady-state amplification (multi-IOC networks beaconing
-/// within ~6 s aggregate kept the search engine in 200 ms fast-tick
-/// mode indefinitely).
+/// caused steady-state amplification (on a multi-IOC network every
+/// ordinary beacon restarted the pending searches).
 const BEACON_STALE_THRESHOLD: Duration = Duration::from_secs(180);
 
 // ---------------------------------------------------------------------------
@@ -749,8 +748,8 @@ fn handle_beacon(
     // Drop entries idle past `BEACON_STALE_THRESHOLD` so a long-silent
     // server's revival lands on the `first_sighting = true` path and
     // triggers the anomaly poke naturally (pvxs `tickBeaconClean`
-    // parity). This is what protects the search engine from staying in
-    // 200 ms fast-tick mode forever in a steady-state network.
+    // parity). This is what keeps the ordinary beacons of a steady-state
+    // network from restarting the pending searches.
     servers.retain(|_, s| now.duration_since(s.last_seen) < BEACON_STALE_THRESHOLD);
 
     // G1: cap the per-server BeaconState map. With
@@ -903,8 +902,8 @@ fn handle_beacon(
     // calls `udpiiu::beaconAnomalyNotify` exactly when
     // `bhe::updatePeriod` returned `netChange`. The earlier "soft poke
     // on every beacon" code amplified normal beacon traffic into a
-    // permanent fast-tick search storm whenever multiple IOCs beaconed
-    // within the engine's revolution window — keep that path lean.
+    // permanent search storm whenever several IOCs beaconed — keep that
+    // path lean.
     if let Some(kind) = anomaly_kind {
         let _ = coord_tx.send(CoordRequest::ForceRescanServer { server_addr, kind });
     }
@@ -1211,8 +1210,8 @@ mod tests {
     /// guard, the second copy hit the period-collapse branch
     /// (actual_interval ≈ 0 < period_estimate/3) and rescheduled
     /// every pending search a second time. With soft-poke removed
-    /// earlier this round, the misclassification surfaces as a
-    /// permanent fast-tick spam in dual-NIC environments.
+    /// earlier this round, the misclassification surfaces as a search
+    /// restart per duplicate beacon in dual-NIC environments.
     #[test]
     fn duplicate_beacon_does_not_double_fire_anomaly() {
         let mut servers: HashMap<SocketAddr, BeaconState> = HashMap::new();

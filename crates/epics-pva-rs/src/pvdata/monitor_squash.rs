@@ -22,7 +22,9 @@
 //! the client so a raw-forwarding gateway never decodes in steady state,
 //! the server so a fan-out is N refcount bumps rather than N re-encodes. So
 //! the merge is done here on the wire form, and only on overflow: decode
-//! both bodies, overlay, re-encode. Steady state stays decode-free.
+//! both bodies, overlay, re-encode — unless the newer body marks every
+//! leaf the older one did, when it is the merge as it stands. Steady state
+//! stays decode-free.
 
 use std::io::Cursor;
 
@@ -30,7 +32,7 @@ use crate::proto::{BitSet, ByteOrder};
 use crate::pvdata::FieldDesc;
 use crate::pvdata::encode::{
     TypeCache, decode_pv_field_with_bitset, decode_pv_field_with_bitset_into,
-    encode_pv_field_with_bitset,
+    encode_pv_field_with_bitset, flatten_value_markers,
 };
 
 /// One MONITOR DATA body — `changed | value | overrun` — plus the byte
@@ -80,6 +82,58 @@ fn union_into(a: &mut BitSet, b: &BitSet) {
     }
 }
 
+/// Whether every bit of `a` is set in `b`.
+fn subset_of(a: &BitSet, b: &BitSet) -> bool {
+    a.iter().all(|i| b.get(i))
+}
+
+/// One body's bitsets and where its value ends, read without materializing
+/// the value: [`flatten_value_markers`] steps over it as the decoder would,
+/// skipping a fixed-width array by its length.
+struct Framed {
+    changed: BitSet,
+    value_start: usize,
+    value_end: usize,
+    /// The value carried a type-cache marker, which only a decode resolves.
+    markers: bool,
+    overrun: BitSet,
+}
+
+fn framed(intro: &FieldDesc, body: MonitorBody<'_>) -> Result<Framed, String> {
+    let mut cur = Cursor::new(body.bytes);
+    let changed =
+        BitSet::decode(&mut cur, body.order).map_err(|e| format!("changed bitset: {e}"))?;
+    let value_start = cur.position() as usize;
+    let (value_end, rewritten) = flatten_value_markers(
+        body.bytes,
+        value_start,
+        intro,
+        &changed,
+        body.order,
+        &mut TypeCache::new(),
+    )
+    .map_err(|e| format!("value: {e}"))?;
+    cur.set_position(value_end as u64);
+    let overrun =
+        BitSet::decode(&mut cur, body.order).map_err(|e| format!("overrun bitset: {e}"))?;
+    Ok(Framed {
+        changed,
+        value_start,
+        value_end,
+        markers: rewritten.is_some(),
+        overrun,
+    })
+}
+
+/// What a squash leaves in the queue tail.
+#[derive(Debug)]
+pub(crate) enum Squashed {
+    /// The newer body, byte for byte.
+    Newer,
+    /// A new body, in the requested byte order.
+    Body(Vec<u8>),
+}
+
 /// pvxs `Value::assign` on the MONITOR DATA wire form: merge `newer` into
 /// `older` and return the body the surviving queue entry must carry.
 ///
@@ -97,6 +151,14 @@ fn union_into(a: &mut BitSet, b: &BitSet) {
 ///   an upstream frame already carried go on the wire, so a squash carries
 ///   both inputs' bits forward and adds none.
 ///
+/// When `newer` marks every leaf `older` marked, `assign` leaves exactly
+/// `newer`'s marked set holding exactly `newer`'s values: pvxs copies and
+/// marks each marked field of the source (`data.cpp:732-764`), the assign
+/// both squashes run (`clientmon.cpp:701-707`, `servermon.cpp:282-286`).
+/// Then neither value is decoded: the result is `newer`'s `changed | value`
+/// as it stands, with the union overrun after it, and [`Squashed::Newer`]
+/// when that union is `newer`'s own.
+///
 /// Returns `Err` when either body is malformed under its own byte order.
 /// The caller decides the policy — neither queue may silently synthesise a
 /// well-formed frame out of a corrupt one.
@@ -105,46 +167,53 @@ pub(crate) fn squash_monitor_bodies(
     older: MonitorBody<'_>,
     newer: MonitorBody<'_>,
     out_order: ByteOrder,
-) -> Result<Vec<u8>, String> {
-    let mut cur_a = Cursor::new(older.bytes);
-    let changed_a = BitSet::decode(&mut cur_a, older.order)
-        .map_err(|e| format!("older changed bitset: {e}"))?;
-    let mut value = decode_pv_field_with_bitset(intro, &changed_a, 0, &mut cur_a, older.order)
-        .map_err(|e| format!("older value: {e}"))?;
-    let overrun_a = BitSet::decode(&mut cur_a, older.order)
-        .map_err(|e| format!("older overrun bitset: {e}"))?;
+) -> Result<Squashed, String> {
+    let a = framed(intro, older).map_err(|e| format!("older {e}"))?;
+    let b = framed(intro, newer).map_err(|e| format!("newer {e}"))?;
+    let mut leaves_a = BitSet::new();
+    leaf_bits(intro, &a.changed, 0, false, &mut leaves_a);
+    let mut leaves_b = BitSet::new();
+    leaf_bits(intro, &b.changed, 0, false, &mut leaves_b);
+    if newer.order == out_order && !b.markers && subset_of(&leaves_a, &leaves_b) {
+        if subset_of(&a.overrun, &b.overrun) {
+            return Ok(Squashed::Newer);
+        }
+        let mut overrun = a.overrun;
+        union_into(&mut overrun, &b.overrun);
+        let mut out = Vec::with_capacity(b.value_end + 8);
+        out.extend_from_slice(&newer.bytes[..b.value_end]);
+        overrun.write_into(out_order, &mut out);
+        return Ok(Squashed::Body(out));
+    }
 
+    let mut cur_a = Cursor::new(older.bytes);
+    cur_a.set_position(a.value_start as u64);
+    let mut value = decode_pv_field_with_bitset(intro, &a.changed, 0, &mut cur_a, older.order)
+        .map_err(|e| format!("older value: {e}"))?;
     let mut cur_b = Cursor::new(newer.bytes);
-    let changed_b = BitSet::decode(&mut cur_b, newer.order)
-        .map_err(|e| format!("newer changed bitset: {e}"))?;
-    let mut cache = TypeCache::new();
+    cur_b.set_position(b.value_start as u64);
     decode_pv_field_with_bitset_into(
         &mut value,
         intro,
-        &changed_b,
+        &b.changed,
         0,
         &mut cur_b,
         newer.order,
-        &mut cache,
+        &mut TypeCache::new(),
     )
     .map_err(|e| format!("newer value: {e}"))?;
-    let overrun_b = BitSet::decode(&mut cur_b, newer.order)
-        .map_err(|e| format!("newer overrun bitset: {e}"))?;
 
-    let mut changed = BitSet::new();
-    leaf_bits(intro, &changed_a, 0, false, &mut changed);
-    let mut leaves_b = BitSet::new();
-    leaf_bits(intro, &changed_b, 0, false, &mut leaves_b);
+    let mut changed = leaves_a;
     union_into(&mut changed, &leaves_b);
 
-    let mut overrun = overrun_a;
-    union_into(&mut overrun, &overrun_b);
+    let mut overrun = a.overrun;
+    union_into(&mut overrun, &b.overrun);
 
     let mut out = Vec::with_capacity(older.bytes.len().max(newer.bytes.len()));
     changed.write_into(out_order, &mut out);
     encode_pv_field_with_bitset(&value, intro, &changed, 0, out_order, &mut out);
     overrun.write_into(out_order, &mut out);
-    Ok(out)
+    Ok(Squashed::Body(out))
 }
 
 #[cfg(test)]
@@ -229,6 +298,14 @@ mod tests {
         )
     }
 
+    /// The merged body a squash leaves in the tail.
+    fn merged(s: Squashed, newer: &[u8]) -> Vec<u8> {
+        match s {
+            Squashed::Newer => newer.to_vec(),
+            Squashed::Body(b) => b,
+        }
+    }
+
     /// pvxs `Value::assign` keeps the marks the OLDER post carried. A
     /// last-wins squash loses `a` here — the downstream peer never learns
     /// `a` moved to 1, because the source posts deltas and will not repeat
@@ -238,19 +315,22 @@ mod tests {
         let o = ByteOrder::Little;
         let older = body(&["a"], (1, 0, 0), &[], o);
         let newer = body(&["b"], (0, 2, 0), &[], o);
-        let out = squash_monitor_bodies(
-            &intro(),
-            MonitorBody {
-                bytes: &older,
-                order: o,
-            },
-            MonitorBody {
-                bytes: &newer,
-                order: o,
-            },
-            o,
-        )
-        .expect("merge");
+        let out = merged(
+            squash_monitor_bodies(
+                &intro(),
+                MonitorBody {
+                    bytes: &older,
+                    order: o,
+                },
+                MonitorBody {
+                    bytes: &newer,
+                    order: o,
+                },
+                o,
+            )
+            .expect("merge"),
+            &newer,
+        );
         let (changed, a, b, _c, _) = read(&out, o);
         assert_eq!(changed, vec!["a".to_string(), "b".to_string()]);
         assert_eq!((a, b), (1, 2));
@@ -263,19 +343,22 @@ mod tests {
         let o = ByteOrder::Little;
         let older = body(&["a", "b"], (1, 1, 0), &[], o);
         let newer = body(&["b", "c"], (0, 9, 9), &[], o);
-        let out = squash_monitor_bodies(
-            &intro(),
-            MonitorBody {
-                bytes: &older,
-                order: o,
-            },
-            MonitorBody {
-                bytes: &newer,
-                order: o,
-            },
-            o,
-        )
-        .expect("merge");
+        let out = merged(
+            squash_monitor_bodies(
+                &intro(),
+                MonitorBody {
+                    bytes: &older,
+                    order: o,
+                },
+                MonitorBody {
+                    bytes: &newer,
+                    order: o,
+                },
+                o,
+            )
+            .expect("merge"),
+            &newer,
+        );
         let (changed, a, b, c, _) = read(&out, o);
         assert_eq!(
             changed,
@@ -294,19 +377,22 @@ mod tests {
         let o = ByteOrder::Little;
         let older = body(&["a", "b"], (1, 1, 0), &["a"], o);
         let newer = body(&["b"], (0, 2, 0), &["c"], o);
-        let out = squash_monitor_bodies(
-            &intro(),
-            MonitorBody {
-                bytes: &older,
-                order: o,
-            },
-            MonitorBody {
-                bytes: &newer,
-                order: o,
-            },
-            o,
-        )
-        .expect("merge");
+        let out = merged(
+            squash_monitor_bodies(
+                &intro(),
+                MonitorBody {
+                    bytes: &older,
+                    order: o,
+                },
+                MonitorBody {
+                    bytes: &newer,
+                    order: o,
+                },
+                o,
+            )
+            .expect("merge"),
+            &newer,
+        );
         let (_, _, b, _, overrun) = read(&out, o);
         assert_eq!(b, 2);
         assert_eq!(overrun, vec!["a".to_string(), "c".to_string()]);
@@ -335,19 +421,22 @@ mod tests {
         BitSet::new().write_into(o, &mut older);
 
         let newer = body(&["b"], (0, 7, 0), &[], o);
-        let out = squash_monitor_bodies(
-            &d,
-            MonitorBody {
-                bytes: &older,
-                order: o,
-            },
-            MonitorBody {
-                bytes: &newer,
-                order: o,
-            },
-            o,
-        )
-        .expect("merge");
+        let out = merged(
+            squash_monitor_bodies(
+                &d,
+                MonitorBody {
+                    bytes: &older,
+                    order: o,
+                },
+                MonitorBody {
+                    bytes: &newer,
+                    order: o,
+                },
+                o,
+            )
+            .expect("merge"),
+            &newer,
+        );
         let (changed, a, b, c, _) = read(&out, o);
         assert_eq!(
             changed,
@@ -362,22 +451,129 @@ mod tests {
     fn squash_merges_across_byte_orders() {
         let older = body(&["a"], (1, 0, 0), &[], ByteOrder::Big);
         let newer = body(&["c"], (0, 0, 3), &[], ByteOrder::Little);
-        let out = squash_monitor_bodies(
-            &intro(),
-            MonitorBody {
-                bytes: &older,
-                order: ByteOrder::Big,
-            },
-            MonitorBody {
-                bytes: &newer,
-                order: ByteOrder::Little,
-            },
-            ByteOrder::Little,
-        )
-        .expect("merge");
+        let out = merged(
+            squash_monitor_bodies(
+                &intro(),
+                MonitorBody {
+                    bytes: &older,
+                    order: ByteOrder::Big,
+                },
+                MonitorBody {
+                    bytes: &newer,
+                    order: ByteOrder::Little,
+                },
+                ByteOrder::Little,
+            )
+            .expect("merge"),
+            &newer,
+        );
         let (changed, a, _b, c, _) = read(&out, ByteOrder::Little);
         assert_eq!(changed, vec!["a".to_string(), "c".to_string()]);
         assert_eq!((a, c), (1, 3));
+    }
+
+    fn squash(older: &[u8], newer: &[u8], order: ByteOrder, out: ByteOrder) -> Squashed {
+        squash_monitor_bodies(
+            &intro(),
+            MonitorBody {
+                bytes: older,
+                order,
+            },
+            MonitorBody {
+                bytes: newer,
+                order,
+            },
+            out,
+        )
+        .expect("merge")
+    }
+
+    /// A newer post marking every leaf the older one did is `assign`'s
+    /// result as it stands: same marks, newer values on all of them.
+    #[test]
+    fn a_newer_post_covering_the_older_is_the_merge() {
+        let o = ByteOrder::Little;
+        let older = body(&["a", "b"], (1, 1, 0), &["a"], o);
+        let newer = body(&["a", "b", "c"], (5, 6, 7), &["a"], o);
+        let s = squash(&older, &newer, o, o);
+        assert!(matches!(s, Squashed::Newer), "{s:?}");
+    }
+
+    /// A parent-compressed newer bitset covers every leaf of the older one.
+    #[test]
+    fn a_whole_structure_newer_post_covers_any_older_one() {
+        let o = ByteOrder::Little;
+        let d = intro();
+        let mut whole = BitSet::new();
+        whole.set(0);
+        let mut newer = Vec::new();
+        whole.write_into(o, &mut newer);
+        crate::pvdata::encode::encode_pv_field_with_bitset(
+            &value(4, 5, 6),
+            &d,
+            &whole,
+            0,
+            o,
+            &mut newer,
+        );
+        BitSet::new().write_into(o, &mut newer);
+        let older = body(&["b"], (0, 1, 0), &[], o);
+        let s = squash(&older, &newer, o, o);
+        assert!(matches!(s, Squashed::Newer), "{s:?}");
+    }
+
+    /// An overrun bit only the older post carried still goes on: the
+    /// newer `changed | value` with the union overrun.
+    #[test]
+    fn a_covering_newer_post_keeps_the_older_overrun() {
+        let o = ByteOrder::Little;
+        let older = body(&["b"], (0, 1, 0), &["b"], o);
+        let newer = body(&["a", "b"], (3, 4, 0), &["a"], o);
+        let Squashed::Body(out) = squash(&older, &newer, o, o) else {
+            panic!("the older overrun bit was dropped");
+        };
+        let (changed, a, b, _c, overrun) = read(&out, o);
+        assert_eq!(changed, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!((a, b), (3, 4));
+        assert_eq!(overrun, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    /// A covering newer post in another byte order than the output is
+    /// re-encoded, not copied.
+    #[test]
+    fn a_covering_newer_post_in_another_order_is_re_encoded() {
+        let older = body(&["a"], (1, 0, 0), &[], ByteOrder::Big);
+        let newer = body(&["a"], (0x0102_0304, 0, 0), &[], ByteOrder::Big);
+        let Squashed::Body(out) = squash(&older, &newer, ByteOrder::Big, ByteOrder::Little) else {
+            panic!("a big-endian body went out as little-endian verbatim");
+        };
+        let (changed, a, _b, _c, _) = read(&out, ByteOrder::Little);
+        assert_eq!(changed, vec!["a".to_string()]);
+        assert_eq!(a, 0x0102_0304);
+    }
+
+    /// A covered older body is still read to its end: a truncated one is an
+    /// error, not dropped unseen.
+    #[test]
+    fn a_covered_older_body_that_is_truncated_is_refused() {
+        let o = ByteOrder::Little;
+        let older = body(&["a"], (1, 0, 0), &[], o);
+        let newer = body(&["a", "b"], (2, 2, 0), &[], o);
+        assert!(
+            squash_monitor_bodies(
+                &intro(),
+                MonitorBody {
+                    bytes: &older[..older.len() - 2],
+                    order: o
+                },
+                MonitorBody {
+                    bytes: &newer,
+                    order: o
+                },
+                o,
+            )
+            .is_err()
+        );
     }
 
     /// A truncated body is an error, never a fabricated frame — the caller

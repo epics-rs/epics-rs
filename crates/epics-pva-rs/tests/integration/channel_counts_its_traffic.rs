@@ -13,6 +13,7 @@
 #![cfg(test)]
 #![cfg(feature = "client")]
 
+use epics_pva_rs::client_native::ops_v2::MonitorEventMask;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -372,7 +373,11 @@ async fn a_monitor_frame_that_faults_the_circuit_is_not_counted() {
     let (client, wire, _kill) = setup(Some(Poison::MonitorData)).await;
     let sub = {
         let client = client.clone();
-        tokio::spawn(async move { client.pvmonitor(PV, |_| {}).await })
+        tokio::spawn(async move {
+            client
+                .pvmonitor_events(PV, None, MonitorEventMask::default(), |_| {})
+                .await
+        })
     };
     // The bad DATA frame resets the circuit. The GET starts only once the
     // client has closed it, so no reply the client dropped with it counts

@@ -31,11 +31,12 @@ use parking_lot::RwLock;
 use crate::error::{PvaError, PvaResult};
 use crate::pvdata::{FieldDesc, PvField, RpcReply};
 
-use super::channel::{Channel, ConnectionPool};
+use super::channel::{Channel, ConnectCb, ConnectionPool, Connector};
 use super::ops_v2::{
-    MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, RpcArg, SubscriptionHandle,
-    get_exec_reply, op_get, op_monitor, op_monitor_events, op_monitor_handle,
-    op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request, op_put, op_rpc,
+    MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, PutSession, RpcArg,
+    SubscriptionHandle, get_exec_reply, monitor_values, op_get, op_monitor_events,
+    op_monitor_handle, op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request,
+    op_put, op_rpc, sentinel_all_fields, take_cached_get,
 };
 use super::search_engine::{ClientSearchConfig, SearchEngine};
 
@@ -103,6 +104,7 @@ pub struct AssertedIdentity {
 }
 
 /// Builder for [`PvaClient`].
+#[derive(Clone)]
 pub struct PvaClientBuilder {
     timeout: Duration,
     server_addr: Option<SocketAddr>,
@@ -122,17 +124,13 @@ pub struct PvaClientBuilder {
     name_servers: Vec<SocketAddr>,
     /// Operation priority hint, propagated to TCP `IPTOS_PREC_*` bits
     /// where the OS supports it. pvxs `CommonBuilder::priority(int)`
-    /// (client.h:692) — 0..7, default 0 (BEST_EFFORT).
+    /// (client.h:692) — 0..7, default 0 (BEST_EFFORT). Stored for inspection
+    /// / future TCP TOS wiring.
     priority: u8,
     /// TCP idle timeout for client-side connections. After this long
     /// without traffic the client closes the virtual circuit. pvxs
     /// `Config::tcpTimeout = 40s` (client.h:1040).
     tcp_timeout: Duration,
-    /// Share a single SearchEngine across all `PvaClient` instances
-    /// in this process. pvxs `Config::overrideShareUDP(true)`. Avoids
-    /// holding multiple UDP search sockets when the user wires up
-    /// per-purpose Contexts.
-    share_udp: bool,
     /// set by a gateway when this client's `user`/`host`
     /// credentials are an assertion derived from a downstream peer
     /// whose auth method (e.g. `x509`) cannot be forwarded verbatim
@@ -144,17 +142,12 @@ pub struct PvaClientBuilder {
     /// drops any connection whose server announces a payload over `n`.
     max_message_size: Option<usize>,
     /// Per-client UDP SEARCH config (address list / auto-addr-list /
-    /// broadcast & server ports). Defaults to the `EPICS_PVA_*`
-    /// environment (pvxs `Config::fromEnv`); a caller can override any
-    /// field via [`PvaClientBuilder::addr_list`] et al. pva2pva treats
-    /// these as UDP SEARCH targets on the broadcast port, distinct from
-    /// the TCP [`Self::name_servers`].
+    /// broadcast & server ports, beacon sharing). Defaults to the
+    /// `EPICS_PVA_*` environment (pvxs `Config::fromEnv`); a caller can
+    /// override any field via [`PvaClientBuilder::addr_list`] et al. pva2pva
+    /// treats these as UDP SEARCH targets on the broadcast port, distinct
+    /// from the TCP [`Self::name_servers`].
     search_config: ClientSearchConfig,
-    /// True once any UDP-search knob was overridden programmatically.
-    /// Forces a per-client engine even under `share_udp(true)`, since
-    /// the process-wide engine reads the environment and cannot carry a
-    /// caller's per-client address list.
-    search_config_overridden: bool,
 }
 
 impl PvaClientBuilder {
@@ -174,11 +167,9 @@ impl PvaClientBuilder {
             name_servers: env.name_servers.clone(),
             priority: 0,
             tcp_timeout: env.enforced_tcp_timeout(),
-            share_udp: false,
             asserted_identity: None,
             max_message_size: None,
             search_config: ClientSearchConfig::from_config(&env),
-            search_config_overridden: false,
         }
     }
 
@@ -191,7 +182,8 @@ impl PvaClientBuilder {
     }
 
     /// Client-side TCP idle timeout. Mirrors pvxs `Config::tcpTimeout`.
-    /// Default 40s.
+    /// Default 40s. [`Self::build`] takes zero as 40 s and raises anything
+    /// under 2 s to 2 s, as pvxs `Config::expand` does.
     pub fn tcp_timeout(mut self, d: Duration) -> Self {
         self.tcp_timeout = d;
         self
@@ -200,8 +192,8 @@ impl PvaClientBuilder {
     /// opt in to a hard cap on a single inbound message's
     /// payload length. By default the client is **unbounded** (pvxs
     /// parity — pvxs keeps no client-side RX message-size limit), since
-    /// the streaming reader stays bounded by incremental 4 KiB reads
-    /// plus the heartbeat/operation deadlines. Call this only for a
+    /// the streaming reader reserves memory only in step with the bytes
+    /// that arrive, under the heartbeat/operation deadlines. Call this only for a
     /// hardened client that should reject (and drop) any server header
     /// announcing more than `cap` bytes.
     pub fn max_message_size(mut self, cap: usize) -> Self {
@@ -209,13 +201,12 @@ impl PvaClientBuilder {
         self
     }
 
-    /// Share a single process-wide [`SearchEngine`] across every
-    /// `PvaClient` in this process. Mirrors pvxs
-    /// `Config::overrideShareUDP(true)`. Saves one UDP socket per
-    /// client when a single process opens multiple Contexts (e.g.,
-    /// observability + control planes coexisting).
+    /// Receive beacons through the process's shared collectors, pvxs
+    /// `Config::overrideShareUDP` (client.h:1085), which shares the UDP
+    /// manager (`udp_collector.cpp:618-637`) and nothing else: the client
+    /// keeps its own search sockets, search ring and name servers.
     pub fn share_udp(mut self, share: bool) -> Self {
-        self.share_udp = share;
+        self.search_config.share_udp = share;
         self
     }
 
@@ -237,11 +228,9 @@ impl PvaClientBuilder {
     /// separate `Config::nameServers`, client.h:1024-1027 → [`Self::name_servers`]).
     /// Each [`crate::config::Endpoint`] keeps any `@iface` multicast modifier
     /// so a `224.0.2.3@eth0` group is joined on the right interface. Replaces
-    /// the list parsed from `EPICS_PVA_ADDR_LIST` at `new()` and pins this
-    /// client to its own search engine even under [`Self::share_udp`].
+    /// the list parsed from `EPICS_PVA_ADDR_LIST` at `new()`.
     pub fn addr_list(mut self, addr_list: Vec<crate::config::Endpoint>) -> Self {
         self.search_config.addr_list = addr_list;
-        self.search_config_overridden = true;
         self
     }
 
@@ -249,31 +238,25 @@ impl PvaClientBuilder {
     /// (client.h:1035-1036, "extend the addressList with local interface
     /// broadcast addresses"). When true (the default from
     /// `EPICS_PVA_AUTO_ADDR_LIST`), per-NIC directed broadcasts are added to
-    /// the SEARCH targets. Pins this client to its own search engine even
-    /// under [`Self::share_udp`].
+    /// the SEARCH targets.
     pub fn auto_addr_list(mut self, enabled: bool) -> Self {
         self.search_config.auto_addr_list = enabled;
-        self.search_config_overridden = true;
         self
     }
 
     /// UDP SEARCH / beacon port — pvxs `Config::udp_port` (client.h:1029-1030,
     /// `EPICS_PVA_BROADCAST_PORT`, default 5076). The port SEARCH datagrams are
-    /// sent to and beacons received on. Pins this client to its own search
-    /// engine even under [`Self::share_udp`].
+    /// sent to and beacons received on.
     pub fn broadcast_port(mut self, port: u16) -> Self {
         self.search_config.broadcast_port = port;
-        self.search_config_overridden = true;
         self
     }
 
     /// Default server TCP port — pvxs `Config::tcp_port` (client.h:1031-1033,
     /// `EPICS_PVA_SERVER_PORT`, default 5075). The connect port for an
-    /// advertised server endpoint that omits a port. Pins this client to its
-    /// own search engine even under [`Self::share_udp`].
+    /// advertised server endpoint that omits a port.
     pub fn server_port(mut self, port: u16) -> Self {
         self.search_config.server_port = port;
-        self.search_config_overridden = true;
         self
     }
 
@@ -328,7 +311,8 @@ impl PvaClientBuilder {
         self
     }
 
-    pub fn build(self) -> PvaClient {
+    pub fn build(mut self) -> PvaClient {
+        self.tcp_timeout = crate::config::env::enforced_timeout(self.tcp_timeout.as_secs_f64());
         // pvxs `ContextImpl`'s `SockAttach` (`clientimpl.h:234`).
         crate::sock_attach::can_ipv6();
         let pool = ConnectionPool::new();
@@ -340,27 +324,19 @@ impl PvaClientBuilder {
         pool.set_max_message_size(self.max_message_size);
         PvaClient {
             inner: Arc::new(ClientInner {
-                timeout: self.timeout,
-                server_addr: self.server_addr,
                 user: self
                     .user
+                    .clone()
                     .unwrap_or_else(super::super::auth::authnz_default_user),
                 host: self
                     .host
+                    .clone()
                     .unwrap_or_else(super::super::auth::authnz_default_host),
-                pipeline_size: self.pipeline_size,
                 pool,
                 channels: RwLock::new(HashMap::new()),
                 search: tokio::sync::OnceCell::new(),
                 cache_cleaner: std::sync::Once::new(),
-                name_servers: self.name_servers,
-                priority: self.priority,
-                tcp_timeout: self.tcp_timeout,
-                share_udp: self.share_udp,
-                asserted_identity: self.asserted_identity,
-                max_message_size: self.max_message_size,
-                search_config: self.search_config,
-                search_config_overridden: self.search_config_overridden,
+                config: self,
             }),
         }
     }
@@ -373,11 +349,13 @@ impl Default for PvaClientBuilder {
 }
 
 struct ClientInner {
-    timeout: Duration,
-    server_addr: Option<SocketAddr>,
+    /// The builder this client was built from, whole: what a client derived
+    /// from this one (`with_asserted_identity`) starts from, so it carries
+    /// every setting, one added later included.
+    config: PvaClientBuilder,
+    /// `config`'s credentials, defaults filled in.
     user: epics_base_rs::types::PvString,
     host: epics_base_rs::types::PvString,
-    pipeline_size: u32,
     pool: Arc<ConnectionPool>,
     channels: RwLock<HashMap<String, CacheEntry>>,
     /// Lazy: only spawn the search engine when we actually need to resolve.
@@ -388,43 +366,7 @@ struct ClientInner {
     /// the lazy `search` engine spawn above; there is nothing to clean until a
     /// channel exists.
     cache_cleaner: std::sync::Once,
-    /// TCP name servers (EPICS_PVA_NAME_SERVERS). Passed into SearchEngine
-    /// as persistent search peers; also reported by ClientReport::name_servers.
-    name_servers: Vec<SocketAddr>,
-    /// Operation priority hint (0..7). Stored for inspection /
-    /// future TCP TOS wiring. pvxs `CommonBuilder::priority`.
-    #[allow(dead_code)]
-    priority: u8,
-    /// Client TCP idle timeout threaded through to every `ServerConn`
-    /// spawned via this client's `ConnectionPool`. Governs the heartbeat
-    /// task's inactivity threshold. pvxs `Config::tcpTimeout`
-    /// (clientconn.cpp:71-72).
-    tcp_timeout: Duration,
-    /// True when `build()` was told to share the process-wide search
-    /// engine. Routes [`PvaClient::search_engine`] through the static
-    /// `SHARED_SEARCH_ENGINE` instead of spawning per-client.
-    share_udp: bool,
-    /// present when this client's credentials are a gateway
-    /// assertion of a downstream identity. Surfaced through
-    /// [`PvaClient::asserted_identity`].
-    asserted_identity: Option<AssertedIdentity>,
-    /// opt-in inbound message-size cap (`None` = unbounded).
-    /// Stored so `with_asserted_identity` can carry it onto the derived
-    /// client's fresh pool. Set on the pool at `build()` time.
-    max_message_size: Option<usize>,
-    /// Per-client UDP SEARCH config. Passed to
-    /// [`SearchEngine::spawn_with_config`] when a per-client engine is
-    /// spawned (pvxs `Config` UDP-discovery fields).
-    search_config: ClientSearchConfig,
-    /// True when a UDP-search knob was overridden programmatically, so the
-    /// shared engine (which reads the environment) must not be used.
-    search_config_overridden: bool,
 }
-
-/// Process-wide singleton SearchEngine for `share_udp(true)` clients.
-/// Lazily initialized on first use.
-static SHARED_SEARCH_ENGINE: tokio::sync::OnceCell<SearchEngine> =
-    tokio::sync::OnceCell::const_new();
 
 /// Interval between automatic channel-cache sweeps. pvxs enables a
 /// per-`ContextImpl` `cacheCleaner` timer at `channelCacheCleanInterval{10,0}`
@@ -545,10 +487,10 @@ pub enum CacheAction {
 ///
 /// It never spawns the search engine: pvxs `cacheClean` touches only the
 /// channel map, so a direct-server client that never resolves a name keeps no
-/// engine. A `Clean`-removed channel has `strong_count == 1`, which means no
-/// in-flight op holds it and therefore no pending search references it (pending
-/// searches are held only by an awaiting caller's `oneshot` receiver), so
-/// dropping it here cannot orphan engine state.
+/// engine. A `Clean`-removed channel has `strong_count == 1`, so no in-flight
+/// op holds it; dropping it drops its search, which the engine reaps at its
+/// next tick, as pvxs's `~Channel` leaves its bucket entry to `tickSearch`
+/// (src/client.cpp:115-118, :205-207).
 async fn cache_clean_loop(inner: std::sync::Weak<ClientInner>, period: Period) {
     // Through the seam so this loop runs on the RTEMS callback band as well as
     // the tokio runtime (stage 3). The seam ticker is `MissedTickBehavior::
@@ -589,7 +531,7 @@ pub struct PvaClient {
 impl std::fmt::Debug for PvaClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PvaClient")
-            .field("timeout", &self.inner.timeout)
+            .field("timeout", &self.inner.config.timeout)
             .field("user", &self.inner.user)
             .field("host", &self.inner.host)
             .finish()
@@ -611,7 +553,7 @@ impl PvaClient {
     /// the gateway made on behalf of a downstream peer whose auth
     /// method could not be forwarded verbatim on the pvAccess wire.
     pub fn asserted_identity(&self) -> Option<&AssertedIdentity> {
-        self.inner.asserted_identity.as_ref()
+        self.inner.config.asserted_identity.as_ref()
     }
 
     /// Derive a new client that reaches the **same upstream server over
@@ -626,34 +568,21 @@ impl PvaClient {
     /// `PvaClient::builder()` instead would drop the gateway's
     /// `server_addr` (and timeout / TLS / name-server config), so the
     /// derived client would fall back to UDP search and never reach a
-    /// pinned or discovery-isolated upstream. This carries every
-    /// connection-config field across.
+    /// pinned or discovery-isolated upstream. This one starts from the
+    /// builder `self` was built from, so every setting carries across.
     pub fn with_asserted_identity(
         &self,
         user: impl Into<epics_base_rs::types::PvString>,
         host: impl Into<epics_base_rs::types::PvString>,
         asserted: AssertedIdentity,
     ) -> PvaClient {
-        let mut builder = PvaClientBuilder::new()
-            .timeout(self.inner.timeout)
+        self.inner
+            .config
+            .clone()
             .user(user)
             .host(host)
-            .pipeline_size(self.inner.pipeline_size)
-            .priority(self.inner.priority)
-            .tcp_timeout(self.inner.tcp_timeout)
-            .share_udp(self.inner.share_udp)
-            .name_servers(self.inner.name_servers.clone())
-            .asserted_identity(asserted);
-        if let Some(cap) = self.inner.max_message_size {
-            builder = builder.max_message_size(cap);
-        }
-        if let Some(addr) = self.inner.server_addr {
-            builder = builder.server_addr(addr);
-        }
-        if let Some(tls) = self.inner.pool.tls() {
-            builder = builder.with_tls(tls);
-        }
-        builder.build()
+            .asserted_identity(asserted)
+            .build()
     }
 
     /// Backwards-compatible: targets a specific TCP port (UDP ignored —
@@ -671,7 +600,7 @@ impl PvaClient {
     /// `ContextImpl::effective` is (`client.cpp:543-547`). Built from the
     /// client's own fields, so a readback never re-reads the environment.
     pub fn config(&self) -> crate::config::env::Config {
-        let search = &self.inner.search_config;
+        let search = &self.inner.config.search_config;
         let mut cfg = crate::config::env::Config {
             udp_port: search.broadcast_port,
             tcp_port: search.server_port,
@@ -679,35 +608,21 @@ impl PvaClient {
             auto_beacon: false,
             interfaces: search.interfaces.clone(),
             address_list: search.addr_list.clone(),
-            name_servers: self.inner.name_servers.clone(),
+            name_servers: self.inner.config.name_servers.clone(),
             beacon_destinations: Vec::new(),
             ignore_addrs: Vec::new(),
-            tcp_timeout: self.inner.tcp_timeout.as_secs_f64(),
+            tcp_timeout: self.inner.config.tcp_timeout.as_secs_f64(),
         };
         cfg.expand_client();
         cfg
     }
 
-    /// True when [`Self::search_engine`] resolves to the process-wide
-    /// `SHARED_SEARCH_ENGINE` instead of spawning a per-client engine.
-    ///
-    /// The shared engine is a single `OnceCell` and cannot carry per-client
-    /// name_servers (different clients may have different lists) NOR a
-    /// per-client UDP-search config (address list / ports / auto-addr-list).
-    /// pvxs keeps `nameServers` per-Context regardless of `overrideShareUDP`
-    /// — shareUDP only shares the UDP socket. To match that and avoid
-    /// silently dropping configured TCP name servers or a programmatic
-    /// addr_list, a client that has name servers OR an overridden search
-    /// config always uses its own per-client engine, even when
-    /// `share_udp(true)` was requested. share_udp still saves the UDP
-    /// socket for clients that have neither.
-    fn uses_shared_search_engine(&self) -> bool {
-        self.inner.share_udp
-            && self.inner.name_servers.is_empty()
-            && !self.inner.search_config_overridden
-    }
-
-    async fn search_engine(&self) -> PvaResult<&SearchEngine> {
+    /// The client's search engine, started on first use. A client bound to
+    /// one server (`server_addr`) searches for nothing and has none.
+    async fn search_engine(&self) -> PvaResult<Option<&SearchEngine>> {
+        if self.inner.config.server_addr.is_some() {
+            return Ok(None);
+        }
         // The second owner-creation point on the client path, and for the same
         // reason as `channel_with_forced`: the engine's ring, its UDP receive
         // loop and its name-server connections are reactor-bound tasks that
@@ -715,49 +630,40 @@ impl PvaClient {
         // plain `fn` with no executor to take the capability from.
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("the search engine is built on the client's executor");
-        if self.uses_shared_search_engine() {
-            let engine = SHARED_SEARCH_ENGINE
-                // The first sharing client's config is the environment's
-                // (an overridden one never shares), so it is not read again.
-                .get_or_try_init(|| {
-                    SearchEngine::spawn_with_config(
-                        &reactor,
-                        self.inner.search_config.clone(),
-                        Vec::new(),
-                        Vec::new(),
-                        Default::default(),
-                        Default::default(),
-                        self.inner.tcp_timeout,
-                    )
-                })
-                .await?;
-            return Ok(engine);
-        }
         // Per-client engine carries the CA credentials so TCP name-server
         // handshakes authenticate as this client's user/host (pvxs has no
         // name-server auth exception, clientconn.cpp:215-263) and the
         // per-client UDP-search config so a caller's `addr_list` / ports
-        // drive the SEARCH path instead of the process environment. The
-        // shared engine above never has either, so it needs neither. One
+        // drive the SEARCH path instead of the process environment. One
         // spawn per client, as pvxs's one `ContextImpl`: concurrent first
         // callers wait on it rather than each binding sockets.
-        self.inner
+        if self.inner.pool.is_shutdown() {
+            return Err(PvaError::Protocol("context closed".into()));
+        }
+        let reactor = self.inner.pool.bind(reactor)?;
+        let engine = self
+            .inner
             .search
             .get_or_try_init(|| {
                 SearchEngine::spawn_with_config(
                     &reactor,
-                    self.inner.search_config.clone(),
+                    self.inner.config.search_config.clone(),
                     Vec::new(),
-                    self.inner.name_servers.clone(),
+                    self.inner.config.name_servers.clone(),
                     self.inner.user.clone(),
                     self.inner.host.clone(),
-                    self.inner.tcp_timeout,
+                    self.inner.config.tcp_timeout,
                 )
             })
-            .await
+            .await?;
+        // One started by a call that raced `close` stops with it.
+        if self.inner.pool.is_shutdown() {
+            engine.close();
+        }
+        Ok(Some(engine))
     }
 
-    async fn channel(&self, pv_name: &str) -> PvaResult<Arc<Channel>> {
+    pub(crate) async fn channel(&self, pv_name: &str) -> PvaResult<Arc<Channel>> {
         self.channel_with_forced(pv_name, None).await
     }
 
@@ -787,8 +693,10 @@ impl PvaClient {
         // plain `fn` that may run before any executor exists, so the client
         // cannot hold the capability; every channel is built from here,
         // inside `async`, and carries it from then on.
-        let reactor = epics_base_rs::runtime::task::Reactor::current()
-            .expect("channel construction is awaited on the client's executor");
+        let reactor = self.inner.pool.bind(
+            epics_base_rs::runtime::task::Reactor::current()
+                .expect("channel construction is awaited on the client's executor"),
+        )?;
         // Forced-server channels skip the cache entirely — pinning is a
         // per-call request, not a global property of the PV name.
         if forced.is_none() {
@@ -804,7 +712,7 @@ impl PvaClient {
             }
         }
 
-        let direct = forced.or(self.inner.server_addr);
+        let direct = forced.or(self.inner.config.server_addr);
         let ch = if let Some(addr) = direct {
             // Direct-server mode: no UDP search at all. Channel will go
             // straight to Connecting → Active using `addr`. Used for
@@ -815,20 +723,22 @@ impl PvaClient {
                 pv_name.to_string(),
                 self.inner.user.clone(),
                 self.inner.host.clone(),
-                self.inner.timeout,
-                self.inner.tcp_timeout,
+                self.inner.config.tcp_timeout,
                 self.inner.pool.clone(),
                 addr,
             ))
         } else {
-            let search = self.search_engine().await?.clone();
+            let search = self
+                .search_engine()
+                .await?
+                .expect("a client with no server_addr searches")
+                .clone();
             Arc::new(Channel::new(
                 reactor.clone(),
                 pv_name.to_string(),
                 self.inner.user.clone(),
                 self.inner.host.clone(),
-                self.inner.timeout,
-                self.inner.tcp_timeout,
+                self.inner.config.tcp_timeout,
                 self.inner.pool.clone(),
                 search,
             ))
@@ -867,7 +777,7 @@ impl PvaClient {
     /// known endpoint without affecting the cache for that PV name.
     pub async fn pvget_from(&self, pv_name: &str, server: SocketAddr) -> PvaResult<PvField> {
         let ch = self.channel_with_forced(pv_name, Some(server)).await?;
-        let (_, v) = op_get(&ch, &[], self.inner.timeout).await?;
+        let (_, v) = op_get(&ch, &[], self.inner.config.timeout).await?;
         Ok(v)
     }
 
@@ -879,12 +789,12 @@ impl PvaClient {
         value_str: &str,
     ) -> PvaResult<()> {
         let ch = self.channel_with_forced(pv_name, Some(server)).await?;
-        op_put(&ch, value_str, self.inner.timeout).await
+        op_put(&ch, value_str, self.inner.config.timeout).await
     }
 
     pub async fn pvget(&self, pv_name: &str) -> PvaResult<PvField> {
         let ch = self.channel(pv_name).await?;
-        let (_, v) = op_get(&ch, &[], self.inner.timeout).await?;
+        let (_, v) = op_get(&ch, &[], self.inner.config.timeout).await?;
         Ok(v)
     }
 
@@ -898,7 +808,7 @@ impl PvaClient {
         pv_name: &str,
     ) -> PvaResult<crate::client_native::ops_v2::MarkedRead> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_get_marked(&ch, &[], self.inner.timeout).await
+        crate::client_native::ops_v2::op_get_marked(&ch, &[], self.inner.config.timeout).await
     }
 
     /// [`Self::pvget_pv_field_with_request_value`] keeping the reply's marked
@@ -909,7 +819,8 @@ impl PvaClient {
         pv_request: &crate::pvdata::PvField,
     ) -> PvaResult<crate::client_native::ops_v2::MarkedRead> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_get_raw_marked(&ch, pv_request, self.inner.timeout).await
+        crate::client_native::ops_v2::op_get_raw_marked(&ch, pv_request, self.inner.config.timeout)
+            .await
     }
 
     /// GET carrying the caller's decoded pvRequest (e.g. a PVA gateway's
@@ -932,7 +843,7 @@ impl PvaClient {
         pv_request: &crate::pvdata::PvField,
     ) -> PvaResult<(FieldDesc, PvField)> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_get_raw(&ch, pv_request, self.inner.timeout).await
+        crate::client_native::ops_v2::op_get_raw(&ch, pv_request, self.inner.config.timeout).await
     }
 
     /// I-3: explicit "connect, then return" — wait for the named
@@ -948,9 +859,11 @@ impl PvaClient {
         // so bound the resolve through the single op-timeout owner —
         // never bare `ensure_active`, which would hang forever against
         // a never-existed PV now that the 200 ms inner cap is gone.
-        let (server, _sid) =
-            crate::client_native::ops_v2::ensure_active_with_op_timeout(&ch, self.inner.timeout)
-                .await?;
+        let (server, _sid) = crate::client_native::ops_v2::ensure_active_with_op_timeout(
+            &ch,
+            self.inner.config.timeout,
+        )
+        .await?;
         Ok(server.addr)
     }
 
@@ -962,9 +875,11 @@ impl PvaClient {
         // one-shot user op — bound through the op-timeout
         // owner (see `pvconnect`); a pinned-but-dead server must fail at
         // `op_timeout`, not hang.
-        let (sc, _sid) =
-            crate::client_native::ops_v2::ensure_active_with_op_timeout(&ch, self.inner.timeout)
-                .await?;
+        let (sc, _sid) = crate::client_native::ops_v2::ensure_active_with_op_timeout(
+            &ch,
+            self.inner.config.timeout,
+        )
+        .await?;
         Ok(sc.addr)
     }
 
@@ -987,7 +902,7 @@ impl PvaClient {
     /// ```
     pub async fn pvget_typed<T: crate::nt::TypedNT>(&self, pv_name: &str) -> PvaResult<T> {
         let ch = self.channel(pv_name).await?;
-        let (_, v) = op_get(&ch, &[], self.inner.timeout).await?;
+        let (_, v) = op_get(&ch, &[], self.inner.config.timeout).await?;
         T::from_pv_field(&v).map_err(|e| crate::error::PvaError::InvalidValue(e.to_string()))
     }
 
@@ -1003,7 +918,7 @@ impl PvaClient {
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
         let pv_field = value.to_pv_field();
-        crate::client_native::ops_v2::op_put_value(&ch, &pv_field, self.inner.timeout).await
+        crate::client_native::ops_v2::op_put_value(&ch, &pv_field, self.inner.config.timeout).await
     }
 
     /// Like [`Self::pvput`] but takes a pre-built [`PvField`]. Skips
@@ -1018,22 +933,26 @@ impl PvaClient {
         value: &crate::pvdata::PvField,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_value(&ch, value, self.inner.timeout).await
+        crate::client_native::ops_v2::op_put_value(&ch, value, self.inner.config.timeout).await
     }
 
     /// Typed `pvmonitor` — every wire event is decoded into `T`
     /// before the callback fires. Decode failures surface as
     /// [`crate::error::PvaError::InvalidValue`] and end the monitor.
+    #[deprecated(
+        note = "reports no disconnect, so a server that goes away leaves its last value standing; use `pvmonitor_events` and decode `MonitorEvent::Data`'s value with `T::from_pv_field`"
+    )]
     pub async fn pvmonitor_typed<T, F>(&self, pv_name: &str, mut callback: F) -> PvaResult<()>
     where
         T: crate::nt::TypedNT,
         F: FnMut(T) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_monitor(
+        monitor_values(
             &ch,
-            &[],
-            self.inner.pipeline_size,
+            Vec::new(),
+            None,
+            crate::client_native::ops_v2::MonitorFlow::window(self.inner.config.pipeline_size),
             move |_desc, value| {
                 if let Ok(typed) = T::from_pv_field(value) {
                     callback(typed);
@@ -1131,7 +1050,8 @@ impl PvaClient {
     ) -> PvaResult<PvGetResult> {
         let ch = self.channel(pv_name).await?;
         let (introspection, value) =
-            crate::client_native::ops_v2::op_get_raw(&ch, request, self.inner.timeout).await?;
+            crate::client_native::ops_v2::op_get_raw(&ch, request, self.inner.config.timeout)
+                .await?;
         let server_addr = match ch.current_state() {
             super::channel::ChannelState::Active { server, .. } => server.addr,
             _ => SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
@@ -1154,16 +1074,16 @@ impl PvaClient {
     ///
     /// No-op in direct-server mode (no SearchEngine).
     pub async fn hurry_up(&self) {
-        if let Ok(engine) = self.search_engine().await {
+        if let Ok(Some(engine)) = self.search_engine().await {
             engine.hurry_up().await;
         }
     }
 
     /// Drop cached state for `pv_name` using the default pvxs `Clean` action:
-    /// only channels with no live external reference are removed, in-use
-    /// channels are preserved, and the matching pending search (if any) is
-    /// cancelled. Mirrors pvxs `Context::cacheClear` (src/client.cpp:441-451),
-    /// whose default `cacheAction` is `Clean`.
+    /// only channels with no live external reference are removed, and in-use
+    /// channels are preserved and keep searching. Mirrors pvxs
+    /// `Context::cacheClear` (src/client.cpp:441-451), whose default
+    /// `cacheAction` is `Clean`.
     ///
     /// Pass an empty `pv_name` to sweep every cached name (the pvxs wildcard).
     /// For `Drop`/`Disconnect` semantics use [`PvaClient::cache_clear_action`].
@@ -1178,8 +1098,9 @@ impl PvaClient {
     /// src/client.cpp:1341-1348). The channel-map effect is governed by `action`:
     /// `Clean` keeps in-use channels, `Drop` removes unconditionally, and
     /// `Disconnect` additionally disconnects each removed channel so in-progress
-    /// operations observe the disconnect and run again (src/client.cpp:1350-1369). The pending
-    /// search for the name(s) is always cancelled regardless of `action`.
+    /// operations observe the disconnect and run again (src/client.cpp:1350-1369). No
+    /// search an operation still awaits is cancelled: on a shared search
+    /// engine it may be another client's.
     pub async fn cache_clear_action(&self, pv_name: &str, action: CacheAction) {
         // Collect the channels to remove under the map lock, then release it
         // before disconnecting any of them: that takes the channel's own state
@@ -1193,7 +1114,7 @@ impl PvaClient {
                 ch.disconnect();
             }
         }
-        if let Ok(engine) = self.search_engine().await {
+        if let Ok(Some(engine)) = self.search_engine().await {
             engine.cache_clear(pv_name).await;
         }
     }
@@ -1201,7 +1122,8 @@ impl PvaClient {
     /// Open the search sockets now rather than at the first search: pvxs
     /// does it in the `Context` constructor (`src/client.cpp:560-690`),
     /// where an empty search list is reported. A failure here is met again,
-    /// and returned, by the first operation that searches.
+    /// and returned, by the first operation that searches. A client bound to
+    /// one server opens none.
     pub async fn start(&self) -> PvaResult<()> {
         self.search_engine().await.map(|_| ())
     }
@@ -1210,9 +1132,12 @@ impl PvaClient {
     /// reachable servers reply immediately. Pair with the discovery
     /// stream from the search engine to learn about servers without
     /// waiting for the next beacon. Mirrors pvxs
-    /// `Context::discover().pingAll(true)`.
+    /// `Context::discover().pingAll(true)`. A client bound to one server
+    /// sends none.
     pub async fn ping_all(&self) -> PvaResult<()> {
-        self.search_engine().await?.ping_all().await;
+        if let Some(engine) = self.search_engine().await? {
+            engine.ping_all().await;
+        }
         Ok(())
     }
 
@@ -1224,7 +1149,7 @@ impl PvaClient {
     /// replies with these GUIDs" (client.h:593-595, src/client.cpp:880).
     /// Pass an empty `Vec` to clear the list.
     pub async fn ignore_server_guids(&self, guids: Vec<[u8; 12]>) {
-        if let Ok(engine) = self.search_engine().await {
+        if let Ok(Some(engine)) = self.search_engine().await {
             engine.ignore_server_guids(guids).await;
         }
     }
@@ -1237,13 +1162,26 @@ impl PvaClient {
     /// cycle. Mirrors pvxs `Context::discover(fn).exec()` minus the
     /// pingAll flag — call ping_all() yourself when you want both.
     /// Multiple concurrent subscribers are supported (each gets its
-    /// own receiver). Drop the receiver to unsubscribe.
+    /// own receiver). Drop the receiver to unsubscribe. A client bound to one
+    /// server listens for no beacons, so it fails.
     pub async fn discover(
         &self,
     ) -> PvaResult<
         tokio::sync::mpsc::UnboundedReceiver<crate::client_native::search_engine::Discovered>,
     > {
-        self.search_engine().await?.discover().await
+        self.search_engine()
+            .await?
+            .ok_or_else(|| {
+                PvaError::Protocol("a client bound to one server does not search".into())
+            })?
+            .discover()
+            .await
+    }
+
+    /// Resolves once [`Self::close`] has run: no channel of this client
+    /// connects again.
+    pub async fn closed(&self) {
+        self.inner.pool.until_shutdown().await;
     }
 
     /// Terminal shutdown: move the context to a Stopped state. Drops the
@@ -1259,13 +1197,9 @@ impl PvaClient {
     /// boundary (`channel_with_forced`) and the dial boundary
     /// (`ConnectionPool::get_or_connect`).
     ///
-    /// The background search-engine task continues to run idle until the
-    /// last `PvaClient` clone is dropped — the Stopped gate prevents any
-    /// new search from being started, so it has no in-flight work, but
-    /// it is not torn down here because the per-client engine lives in a
-    /// shared `OnceLock` that a `&self` method cannot drain. pvxs removes
-    /// its search/beacon timers in `ContextImpl::close` (src/client.cpp:693-725);
-    /// the Rust idle-until-drop timer is a deliberate divergence.
+    /// It stops the search engine, as pvxs `ContextImpl::close` cancels its
+    /// search timer (src/client.cpp:693-725), so no channel searches again,
+    /// one a handle holds outside the cache included.
     ///
     /// Mirrors pvxs `Context::close` (src/client.cpp:422). Idempotent.
     pub fn close(&self) {
@@ -1294,6 +1228,9 @@ impl PvaClient {
         // connection before it drops the channels, so no channel sends a
         // DESTROY_CHANNEL on a circuit about to close.
         self.inner.pool.clear();
+        if let Some(engine) = self.inner.search.get() {
+            engine.close();
+        }
         for ch in channels {
             ch.close();
         }
@@ -1301,7 +1238,7 @@ impl PvaClient {
 
     pub async fn pvget_full(&self, pv_name: &str) -> PvaResult<PvGetResult> {
         let ch = self.channel(pv_name).await?;
-        let (intro, value) = op_get(&ch, &[], self.inner.timeout).await?;
+        let (intro, value) = op_get(&ch, &[], self.inner.config.timeout).await?;
         let server_addr = match ch.current_state() {
             super::channel::ChannelState::Active { server, .. } => server.addr,
             _ => SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
@@ -1316,7 +1253,7 @@ impl PvaClient {
 
     pub async fn pvget_fields(&self, pv_name: &str, fields: &[&str]) -> PvaResult<PvGetResult> {
         let ch = self.channel(pv_name).await?;
-        let (intro, value) = op_get(&ch, fields, self.inner.timeout).await?;
+        let (intro, value) = op_get(&ch, fields, self.inner.config.timeout).await?;
         let server_addr = match ch.current_state() {
             super::channel::ChannelState::Active { server, .. } => server.addr,
             _ => SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
@@ -1331,7 +1268,7 @@ impl PvaClient {
 
     pub async fn pvput(&self, pv_name: &str, value_str: &str) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        op_put(&ch, value_str, self.inner.timeout).await
+        op_put(&ch, value_str, self.inner.config.timeout).await
     }
 
     /// PUT the legacy pvAccessCPP positional bare-token form
@@ -1353,7 +1290,7 @@ impl PvaClient {
             &ch,
             tokens,
             request.map(|r| r as _),
-            self.inner.timeout,
+            self.inner.config.timeout,
         )
         .await
     }
@@ -1380,7 +1317,7 @@ impl PvaClient {
             &ch,
             tokens,
             request.map(|r| r as _),
-            self.inner.timeout,
+            self.inner.config.timeout,
         )
         .await
     }
@@ -1418,7 +1355,7 @@ impl PvaClient {
         crate::client_native::ops_v2::op_put_inner_build(
             &ch,
             None,
-            self.inner.timeout,
+            self.inner.config.timeout,
             |_| true,
             |intro, previous| {
                 let mut value = match previous {
@@ -1458,8 +1395,13 @@ impl PvaClient {
         value_str: &str,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_field(&ch, field_path, value_str, self.inner.timeout)
-            .await
+        crate::client_native::ops_v2::op_put_field(
+            &ch,
+            field_path,
+            value_str,
+            self.inner.config.timeout,
+        )
+        .await
     }
 
     /// `pvput` with a custom pvRequest. The most common use is
@@ -1473,7 +1415,8 @@ impl PvaClient {
         value_str: &str,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_raw(&ch, request, value_str, self.inner.timeout).await
+        crate::client_native::ops_v2::op_put_raw(&ch, request, value_str, self.inner.config.timeout)
+            .await
     }
 
     /// PUT that writes no field — an empty changed bitset under
@@ -1488,7 +1431,7 @@ impl PvaClient {
         request: &crate::pv_request::PvRequestExpr,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_empty(&ch, request, self.inner.timeout).await
+        crate::client_native::ops_v2::op_put_empty(&ch, request, self.inner.config.timeout).await
     }
 
     /// PUT a dotted-path sub-field using a custom pvRequest. Combines
@@ -1510,7 +1453,7 @@ impl PvaClient {
             field_path,
             request,
             value_str,
-            self.inner.timeout,
+            self.inner.config.timeout,
         )
         .await
     }
@@ -1532,7 +1475,7 @@ impl PvaClient {
             &ch,
             assignments,
             request.map(|r| r as _),
-            self.inner.timeout,
+            self.inner.config.timeout,
         )
         .await
     }
@@ -1560,7 +1503,7 @@ impl PvaClient {
             &ch,
             assignments,
             request.map(|r| r as _),
-            self.inner.timeout,
+            self.inner.config.timeout,
         )
         .await
     }
@@ -1579,8 +1522,13 @@ impl PvaClient {
         fetch_present: bool,
     ) -> PvaResult<PutOp> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_begin(&ch, request, fetch_present, self.inner.timeout)
-            .await
+        crate::client_native::ops_v2::op_put_begin(
+            &ch,
+            request,
+            fetch_present,
+            self.inner.config.timeout,
+        )
+        .await
     }
 
     /// [`Self::pvput_begin`] with no deadline on the put
@@ -1599,6 +1547,20 @@ impl PvaClient {
         crate::client_native::ops_v2::op_put_begin_unbounded(&ch, request, fetch_present).await
     }
 
+    /// Open a PUT op that stays open across puts ([`PutSession`]), pvxs's
+    /// `reExecPut`. `pv_request` is a pvRequest VALUE sent as it is — a
+    /// server forwarding its client's PUT passes the value it decoded from
+    /// that client's INIT (`ChannelContext::pv_request`); `None` selects
+    /// every field. The client's `timeout` bounds the INIT only.
+    pub async fn pvput_open(
+        &self,
+        pv_name: &str,
+        pv_request: Option<&PvField>,
+    ) -> PvaResult<PutSession> {
+        let ch = self.channel(pv_name).await?;
+        crate::client_native::ops_v2::op_put_open(&ch, pv_request, self.inner.config.timeout).await
+    }
+
     /// PUT a pre-built [`PvField`] with a custom pvRequest. Like
     /// `pvput_pv_field` but INIT carries the caller's record options
     /// (`process`, `block`). DATA still targets `"value"`.
@@ -1611,8 +1573,13 @@ impl PvaClient {
         value: &crate::pvdata::PvField,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_value_raw(&ch, request, value, self.inner.timeout)
-            .await
+        crate::client_native::ops_v2::op_put_value_raw(
+            &ch,
+            request,
+            value,
+            self.inner.config.timeout,
+        )
+        .await
     }
 
     /// Like [`Self::pvput_pv_field_with_request`] but takes the PUT INIT
@@ -1630,8 +1597,13 @@ impl PvaClient {
         value: &crate::pvdata::PvField,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_value_raw(&ch, pv_request, value, self.inner.timeout)
-            .await
+        crate::client_native::ops_v2::op_put_value_raw(
+            &ch,
+            pv_request,
+            value,
+            self.inner.config.timeout,
+        )
+        .await
     }
 
     /// PUT a pre-built [`PvField`] into a single dotted-path sub-field
@@ -1660,19 +1632,26 @@ impl PvaClient {
             field_path,
             request,
             value,
-            self.inner.timeout,
+            self.inner.config.timeout,
         )
         .await
     }
 
+    #[deprecated(
+        note = "reports no disconnect, so a server that goes away leaves its last value standing; use `pvmonitor_events`, whose `MonitorEvent::Data` carries the value"
+    )]
     pub async fn pvmonitor<F>(&self, pv_name: &str, mut callback: F) -> PvaResult<()>
     where
         F: FnMut(&PvField) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        op_monitor(&ch, &[], self.inner.pipeline_size, move |_desc, value| {
-            callback(value)
-        })
+        monitor_values(
+            &ch,
+            Vec::new(),
+            None,
+            crate::client_native::ops_v2::MonitorFlow::window(self.inner.config.pipeline_size),
+            move |_desc, value| callback(value),
+        )
         .await
     }
 
@@ -1681,15 +1660,21 @@ impl PvaClient {
     /// a decoded [`PvField`]. Used by bridge `pva_gateway` upstream
     /// task to skip the decode-and-re-encode round-trip when fanning
     /// events out to many downstream subscribers.
+    ///
+    /// Every frame of one INIT cycle carries the same descriptor `Arc`,
+    /// and each INIT (the first and every reopen) allocates a new one.
+    #[deprecated(
+        note = "reports no disconnect, so a server that goes away leaves its last value standing; use `pvmonitor_raw_frames_handle`, whose `on_conn` reports it"
+    )]
     pub async fn pvmonitor_raw_frames<F>(&self, pv_name: &str, mut callback: F) -> PvaResult<()>
     where
-        F: FnMut(&FieldDesc, bytes::Bytes, crate::proto::ByteOrder) + Send + 'static,
+        F: FnMut(&Arc<FieldDesc>, bytes::Bytes, crate::proto::ByteOrder) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_monitor_raw_frames(
+        crate::client_native::ops_v2::monitor_raw_frame_values(
             &ch,
             &[],
-            self.inner.pipeline_size,
+            self.inner.config.pipeline_size,
             move |desc, body, order| callback(desc, body, order),
         )
         .await
@@ -1704,6 +1689,9 @@ impl PvaClient {
     /// `on_conn` carries the subscription's connection-state transitions —
     /// the only sanctioned source of upstream connect/disconnect for a
     /// handle monitor (see [`MonitorConnEvent`]).
+    ///
+    /// Every frame of one INIT cycle carries the same descriptor `Arc`,
+    /// and each INIT (the first and every reopen) allocates a new one.
     pub async fn pvmonitor_raw_frames_handle<F, C>(
         &self,
         pv_name: &str,
@@ -1711,17 +1699,11 @@ impl PvaClient {
         on_conn: C,
     ) -> PvaResult<SubscriptionHandle>
     where
-        F: FnMut(&FieldDesc, bytes::Bytes, crate::proto::ByteOrder) + Send + 'static,
+        F: FnMut(&Arc<FieldDesc>, bytes::Bytes, crate::proto::ByteOrder) + Send + 'static,
         C: FnMut(MonitorConnEvent) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        Ok(op_monitor_raw_frames_handle(
-            ch,
-            &[],
-            self.inner.pipeline_size,
-            callback,
-            on_conn,
-        ))
+        op_monitor_raw_frames_handle(ch, &[], self.inner.config.pipeline_size, callback, on_conn)
     }
 
     /// Like [`Self::pvmonitor_raw_frames_handle`] but opens the upstream
@@ -1735,6 +1717,9 @@ impl PvaClient {
     /// correct). pva2pva `p2pApp/channel.cpp:157-193` forwards the
     /// serialized downstream pvRequest; `moncache.cpp:34-37` caches one
     /// upstream monitor per distinct request.
+    ///
+    /// Every frame of one INIT cycle carries the same descriptor `Arc`,
+    /// and each INIT (the first and every reopen) allocates a new one.
     pub async fn pvmonitor_raw_frames_handle_with_request<F, C>(
         &self,
         pv_name: &str,
@@ -1743,17 +1728,17 @@ impl PvaClient {
         on_conn: C,
     ) -> PvaResult<SubscriptionHandle>
     where
-        F: FnMut(&FieldDesc, bytes::Bytes, crate::proto::ByteOrder) + Send + 'static,
+        F: FnMut(&Arc<FieldDesc>, bytes::Bytes, crate::proto::ByteOrder) + Send + 'static,
         C: FnMut(MonitorConnEvent) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        Ok(op_monitor_raw_frames_handle_with_request(
+        op_monitor_raw_frames_handle_with_request(
             ch,
             pv_request,
-            self.inner.pipeline_size,
+            self.inner.config.pipeline_size,
             callback,
             on_conn,
-        ))
+        )
     }
 
     /// `pvmonitor` with a custom pvRequest. Common uses:
@@ -1763,6 +1748,9 @@ impl PvaClient {
     /// The custom request is reused on every reconnect cycle, so the
     /// queueSize / pipeline negotiation is preserved across server
     /// restarts. pvxs `Context::monitor(name).pvRequest(...)` parity.
+    #[deprecated(
+        note = "reports no disconnect, so a server that goes away leaves its last value standing; use `pvmonitor_events` with `Some(request)`"
+    )]
     pub async fn pvmonitor_with_request<F>(
         &self,
         pv_name: &str,
@@ -1782,11 +1770,12 @@ impl PvaClient {
         // request enables pipelining without naming a window.
         let flow = crate::client_native::ops_v2::MonitorFlow::from_record_options(
             &request.record_options,
-            self.inner.pipeline_size,
+            self.inner.config.pipeline_size,
         );
-        crate::client_native::ops_v2::op_monitor_raw(
+        monitor_values(
             &ch,
-            Box::new(request.clone()),
+            Vec::new(),
+            Some(Box::new(request.clone())),
             flow,
             move |_desc, value| callback(value),
         )
@@ -1799,12 +1788,22 @@ impl PvaClient {
     /// access against a known `T: TypedNT` shape, prefer
     /// [`Self::pvmonitor_typed`] which decodes into the Rust type
     /// directly.
+    #[deprecated(
+        note = "reports no disconnect, so a server that goes away leaves its last value standing; use `pvmonitor_events`, whose `MonitorEvent::Data` carries the descriptor and the value"
+    )]
     pub async fn pvmonitor_with_descriptor<F>(&self, pv_name: &str, callback: F) -> PvaResult<()>
     where
         F: FnMut(&FieldDesc, &PvField) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        op_monitor(&ch, &[], self.inner.pipeline_size, callback).await
+        monitor_values(
+            &ch,
+            Vec::new(),
+            None,
+            crate::client_native::ops_v2::MonitorFlow::window(self.inner.config.pipeline_size),
+            callback,
+        )
+        .await
     }
 
     /// Begin a pausable monitor that can be paused/resumed and queried
@@ -1826,13 +1825,7 @@ impl PvaClient {
         C: FnMut(MonitorConnEvent) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        Ok(op_monitor_handle(
-            ch,
-            &[],
-            self.inner.pipeline_size,
-            callback,
-            on_conn,
-        ))
+        op_monitor_handle(ch, &[], self.inner.config.pipeline_size, callback, on_conn)
     }
 
     /// Like [`Self::pvmonitor_handle`] but pinned to `server`. Mirrors
@@ -1851,13 +1844,7 @@ impl PvaClient {
         C: FnMut(MonitorConnEvent) + Send + 'static,
     {
         let ch = self.channel_with_forced(pv_name, Some(server)).await?;
-        Ok(op_monitor_handle(
-            ch,
-            &[],
-            self.inner.pipeline_size,
-            callback,
-            on_conn,
-        ))
+        op_monitor_handle(ch, &[], self.inner.config.pipeline_size, callback, on_conn)
     }
 
     /// Monitor with typed events (`Connected`/`Data`/`Disconnected`/
@@ -1889,13 +1876,13 @@ impl PvaClient {
             Some(req) => {
                 let flow = crate::client_native::ops_v2::MonitorFlow::from_record_options(
                     &req.record_options,
-                    self.inner.pipeline_size,
+                    self.inner.config.pipeline_size,
                 );
                 (Some(Box::new(req.clone())), flow)
             }
             None => (
                 None,
-                crate::client_native::ops_v2::MonitorFlow::window(self.inner.pipeline_size),
+                crate::client_native::ops_v2::MonitorFlow::window(self.inner.config.pipeline_size),
             ),
         };
         op_monitor_events(&ch, request, flow, mask, callback).await
@@ -1911,7 +1898,7 @@ impl PvaClient {
     /// cost just to discover the shape.
     pub async fn pvinfo(&self, pv_name: &str) -> PvaResult<FieldDesc> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_get_field(&ch, "", self.inner.timeout).await
+        crate::client_native::ops_v2::op_get_field(&ch, "", self.inner.config.timeout).await
     }
 
     /// Like [`Self::pvinfo`] but also reports which server replied —
@@ -1931,7 +1918,8 @@ impl PvaClient {
         pv_name: &str,
     ) -> PvaResult<(FieldDesc, SocketAddr, Option<crate::auth::X509Credentials>)> {
         let ch = self.channel(pv_name).await?;
-        let intro = crate::client_native::ops_v2::op_get_field(&ch, "", self.inner.timeout).await?;
+        let intro =
+            crate::client_native::ops_v2::op_get_field(&ch, "", self.inner.config.timeout).await?;
         let (server_addr, cred) = match ch.current_state() {
             super::channel::ChannelState::Active { server, .. } => {
                 (server.addr, server.server_identity().cloned())
@@ -1968,7 +1956,7 @@ impl PvaClient {
                 desc: request_desc,
                 value: request_value,
             },
-            self.inner.timeout,
+            self.inner.config.timeout,
         )
         .await
     }
@@ -1997,7 +1985,7 @@ impl PvaClient {
                 desc: arg_desc,
                 value: arg_value,
             },
-            self.inner.timeout,
+            self.inner.config.timeout,
         )
         .await
     }
@@ -2013,7 +2001,14 @@ impl PvaClient {
     pub async fn pvrpc_null(&self, pv_name: &str) -> PvaResult<RpcReply> {
         let ch = self.channel(pv_name).await?;
         let (req_desc, req_value) = empty_pv_request();
-        op_rpc(&ch, &req_desc, &req_value, RpcArg::Null, self.inner.timeout).await
+        op_rpc(
+            &ch,
+            &req_desc,
+            &req_value,
+            RpcArg::Null,
+            self.inner.config.timeout,
+        )
+        .await
     }
 
     /// Same as [`Self::pvrpc`] but pins the operation to a specific
@@ -2040,7 +2035,7 @@ impl PvaClient {
                 desc: request_desc,
                 value: request_value,
             },
-            self.inner.timeout,
+            self.inner.config.timeout,
         )
         .await
     }
@@ -2050,7 +2045,14 @@ impl PvaClient {
     pub async fn pvrpc_from_null(&self, pv_name: &str, server: SocketAddr) -> PvaResult<RpcReply> {
         let ch = self.channel_with_forced(pv_name, Some(server)).await?;
         let (req_desc, req_value) = empty_pv_request();
-        op_rpc(&ch, &req_desc, &req_value, RpcArg::Null, self.inner.timeout).await
+        op_rpc(
+            &ch,
+            &req_desc,
+            &req_value,
+            RpcArg::Null,
+            self.inner.config.timeout,
+        )
+        .await
     }
 
     /// Snapshot of the client's current state — channel cache size,
@@ -2129,8 +2131,8 @@ impl PvaClient {
             channels_searching: searching,
             channels_connecting: connecting,
             channels_closed: closed,
-            name_servers: self.inner.name_servers.len(),
-            direct_mode: self.inner.server_addr.is_some(),
+            name_servers: self.inner.config.name_servers.len(),
+            direct_mode: self.inner.config.server_addr.is_some(),
             connections,
         }
     }
@@ -2211,25 +2213,13 @@ impl PvaClient {
                 }
             };
 
-            // Cold path on first call — populates cached_get.
-            if channel.cached_get.lock().is_none() {
-                match op_get(&channel, &[], self.inner.timeout).await {
-                    Ok((_intro, value)) => {
-                        // Result is delivered via cold path; record it now.
-                        results[idx] = Ok(value);
-                        continue;
-                    }
-                    Err(e) => {
-                        results[idx] = Err(e);
-                        continue;
-                    }
-                }
-            }
-
-            // Take warm state for batching.
-            let warm = match channel.cached_get.lock().take() {
-                Some(w) => w,
-                None => continue,
+            // Take warm state for batching: an op opened with the default
+            // request. With none, the cold GET populates cached_get.
+            let Some(warm) = take_cached_get(&channel, sentinel_all_fields()) else {
+                results[idx] = op_get(&channel, &[], self.inner.config.timeout)
+                    .await
+                    .map(|(_, v)| v);
+                continue;
             };
             let armed = match warm.server.upgrade() {
                 Some(s) if s.is_alive() => {
@@ -2243,7 +2233,7 @@ impl PvaClient {
                 Err(_) => {
                     // Stale, or its op went with its channel: run it fresh.
                     drop(warm);
-                    results[idx] = op_get(&channel, &[], self.inner.timeout)
+                    results[idx] = op_get(&channel, &[], self.inner.config.timeout)
                         .await
                         .map(|(_, v)| v);
                     continue;
@@ -2279,7 +2269,7 @@ impl PvaClient {
         // already ready by the time we reach them — sequential is
         // effectively as fast as join_all here without pulling in
         // futures-util as a dep.
-        let op_timeout = self.inner.timeout;
+        let op_timeout = self.inner.config.timeout;
         for req in warm_reqs {
             let WarmReq {
                 idx,
@@ -2302,7 +2292,7 @@ impl PvaClient {
             };
             results[idx] = match reply {
                 Ok(Ok(d)) => {
-                    *channel.cached_get.lock() = Some(warm);
+                    channel.cached_get.lock().keep(warm);
                     Ok(d.value)
                 }
                 // Refused, or its op went with its channel or circuit (a
@@ -2351,11 +2341,24 @@ impl PvaClient {
     {
         // The fan-out goes through the executor seam, not `tokio::task`. Every
         // future below is a wait on the client's own channels — the sockets
-        // belong to the connection tasks — so it is placeable on whichever
-        // executor is polling this call, and `JoinSet::spawn` would instead
+        // belong to the connection tasks — so it is placeable on any executor
+        // and goes on the client's own, as its other tasks do; `JoinSet::spawn` would instead
         // reach for a tokio runtime that a callback-band caller does not have.
-        let reactor = epics_base_rs::runtime::task::Reactor::current()
-            .expect("pvget_many_full_streaming is awaited on an executor");
+        let reactor = match self.inner.pool.bind(
+            epics_base_rs::runtime::task::Reactor::current()
+                .expect("pvget_many_full_streaming is awaited on an executor"),
+        ) {
+            Ok(reactor) => reactor,
+            Err(e) => {
+                for idx in 0..pv_names.len() {
+                    on_result(
+                        idx,
+                        Err(std::io::Error::new(e.kind(), e.to_string()).into()),
+                    );
+                }
+                return;
+            }
+        };
         let mut set = epics_base_rs::runtime::task::TaskSet::new();
         for (idx, name) in pv_names.iter().enumerate() {
             let client = self.clone();
@@ -2421,8 +2424,21 @@ impl PvaClient {
         F: FnMut(usize, PvaResult<PvInfoResult>),
     {
         // Same seam as `pvget_many_full_streaming`, for the same reason.
-        let reactor = epics_base_rs::runtime::task::Reactor::current()
-            .expect("pvinfo_many_full_streaming is awaited on an executor");
+        let reactor = match self.inner.pool.bind(
+            epics_base_rs::runtime::task::Reactor::current()
+                .expect("pvinfo_many_full_streaming is awaited on an executor"),
+        ) {
+            Ok(reactor) => reactor,
+            Err(e) => {
+                for idx in 0..pv_names.len() {
+                    on_result(
+                        idx,
+                        Err(std::io::Error::new(e.kind(), e.to_string()).into()),
+                    );
+                }
+                return;
+            }
+        };
         let mut set = epics_base_rs::runtime::task::TaskSet::new();
         for (idx, name) in pv_names.iter().enumerate() {
             let client = self.clone();
@@ -2517,13 +2533,9 @@ pub struct ChanReport {
     pub bytes_tx: u64,
 }
 
-/// Callback type for [`ConnectBuilder::on_connect`] /
-/// [`ConnectBuilder::on_disconnect`].
-type ConnectCb = Box<dyn Fn() + Send + Sync + 'static>;
-
-/// Builder for a connect-watcher operation. Configure callbacks then
-/// call `exec()` to spawn a watcher task. The returned [`ConnectHandle`]
-/// owns the task — drop it to stop watching.
+/// Builder for a connect operation. Configure callbacks then call `exec()`
+/// to register them on the channel. The returned [`ConnectHandle`] owns the
+/// registration — drop it to stop watching.
 pub struct ConnectBuilder<'a> {
     client: &'a PvaClient,
     pv_name: String,
@@ -2532,11 +2544,10 @@ pub struct ConnectBuilder<'a> {
     /// Per-call forced server pinning. Mirrors pvxs
     /// `ConnectBuilder::server(s)` (client.h:952).
     server: Option<SocketAddr>,
-    /// Selects how the returned [`ConnectHandle`] stops its watcher on
-    /// `Drop`: `true` aborts (prompt), `false` detaches (graceful). Modeled
-    /// on pvxs `syncCancel(bool)` (client.h:950), but unlike pvxs this flag
-    /// does NOT make `Drop` block — async Rust cannot block in `Drop`. The
-    /// synchronous teardown boundary is [`ConnectHandle::wait`]; see the
+    /// Whether dropping the returned [`ConnectHandle`] also drops the edges
+    /// it has not delivered yet. Modeled on pvxs `syncCancel(bool)`
+    /// (client.h:950), but unlike pvxs this flag does NOT make `Drop` block;
+    /// the synchronous teardown boundary is [`ConnectHandle::wait`]. See the
     /// [`ConnectHandle`] docs.
     sync_cancel: bool,
 }
@@ -2569,33 +2580,31 @@ impl<'a> ConnectBuilder<'a> {
         self
     }
 
-    /// Select the `Drop` teardown promptness of the returned
-    /// [`ConnectHandle`]: `true` (the default) aborts the watcher, `false`
-    /// detaches it. Modeled on pvxs `ConnectBuilder::syncCancel(b)`
-    /// (client.h:950), but — unlike pvxs's blocking destructor — neither
-    /// value makes `Drop` synchronous; async Rust cannot block in `Drop`.
-    /// Use [`ConnectHandle::wait`] for a synchronous teardown boundary. See
-    /// the [`ConnectHandle`] docs.
+    /// Select what dropping the returned [`ConnectHandle`] does with the
+    /// edges it has not delivered yet: `true` (the default) drops them,
+    /// `false` still delivers them. Modeled on pvxs
+    /// `ConnectBuilder::syncCancel(b)` (client.h:950), but — unlike pvxs's
+    /// blocking destructor — neither value makes `Drop` synchronous. Use
+    /// [`ConnectHandle::wait`] for a synchronous teardown boundary. See the
+    /// [`ConnectHandle`] docs.
     pub fn sync_cancel(mut self, sync: bool) -> Self {
         self.sync_cancel = sync;
         self
     }
 
-    /// Spawn the connect operation. The returned handle owns the task;
-    /// drop it to stop watching. The channel itself stays in the
-    /// client's channel map so other ops can keep using it.
-    ///
-    /// Unlike a passive watcher, this actively drives resolution:
-    /// pvxs `Channel::build()` starts initial discovery immediately
-    /// (src/client.cpp:347-390) — a searchable channel is pushed into the
-    /// initial search bucket, a forced-server channel opens the
-    /// connection and sends `createChannels()`. A background driver
-    /// task calls `ensure_active()` to start (and, across reconnects,
-    /// keep) the connection without issuing any GET/PUT/MONITOR, so
-    /// `connect()` is a self-contained connection primitive instead of
-    /// depending on some other operation to resolve the same channel.
+    /// Register the connect operation on the channel, as pvxs
+    /// `ConnectBuilder::exec` adds a connector to the channel it builds
+    /// (src/client.cpp:268-283). The callbacks run on the client's callback
+    /// thread, as pvxs runs them on its worker, one edge at a time in the
+    /// order the channel made them: first the state the channel is in now
+    /// (`on_disconnect` for a channel not yet connected, `on_connect` for an
+    /// already-active shared one), then each connect and disconnect. A lost
+    /// circuit fires `on_disconnect` once, and the channel searches and
+    /// reconnects itself for as long as a connect holds it, without any
+    /// GET/PUT/MONITOR, as pvxs keeps a built channel in its search ring.
+    /// The channel stays in the client's channel map so other ops can keep
+    /// using it.
     pub async fn exec(self) -> PvaResult<ConnectHandle> {
-        let sync_cancel = self.sync_cancel;
         let ch = match self.server {
             Some(addr) => {
                 self.client
@@ -2604,193 +2613,70 @@ impl<'a> ConnectBuilder<'a> {
             }
             None => self.client.channel(&self.pv_name).await?,
         };
-        // pvxs samples the channel state in one worker dispatch right after
-        // `Channel::build()` and BEFORE the channel processes its
-        // CREATE_CHANNEL response (src/client.cpp:274-282): a freshly built
-        // channel is not yet Active, so the first connector fires the
-        // synthetic initial `onDisconnect`; an already-active shared channel
-        // fires only `onConnect`. Take that snapshot synchronously here,
-        // before the resolution driver below can run `ensure_active()` and
-        // flip the channel Active. Re-sampling inside the watcher task races
-        // the driver: on a fast/direct server the driver connects first and
-        // the first connector would skip the initial `on_disconnect`.
-        let initial_active = ch.is_active();
-        let on_connect = self.on_connect;
-        let on_disconnect = self.on_disconnect;
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let cancel_task = cancel.clone();
-
-        // Resolution driver: start the search/connect immediately and
-        // re-drive after each disconnect, mirroring pvxs where a built
-        // channel lives in the search ring and reconnects automatically
-        // until the connector is removed. `ensure_active()` for a
-        // missing PV stays pending (no server reply) — that future is
-        // held under the cancel select, so dropping the handle stops it.
-        let ch_drive = ch.clone();
-        let cancel_drive = cancel.clone();
-        let exec_reactor = ch.reactor().clone();
-        let driver = exec_reactor.spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel_drive.cancelled() => break,
-                    r = ch_drive.ensure_active() => {
-                        // Closed / fatal channel: stop driving. A pending
-                        // search (missing PV) never lands here.
-                        if r.is_err() {
-                            break;
-                        }
-                    }
-                }
-                // Connected: wait for the next inactive transition
-                // before re-driving so we don't spin while Active.
-                tokio::select! {
-                    biased;
-                    _ = cancel_drive.cancelled() => break,
-                    _ = ch_drive.wait_until_inactive() => {}
-                }
-            }
-        });
-
-        let task = exec_reactor.spawn(async move {
-            // pvxs invokes the initial callback right after building the
-            // channel: `onConnect` if already active, otherwise
-            // `onDisconnect` once (src/client.cpp:274-282). A fresh channel
-            // is Idle, so a searchable connect fires `on_disconnect`
-            // first — the previous passive watcher fired nothing for the
-            // initial not-connected state. Use the snapshot captured in
-            // `exec()` before the resolution driver started, not a fresh
-            // `ch.is_active()` here: re-sampling inside this spawned task
-            // races the driver, which on a fast server can set the channel
-            // Active first and skip the initial `on_disconnect`.
-            let mut was_active = initial_active;
-            if was_active {
-                if let Some(cb) = &on_connect {
-                    cb();
-                }
-            } else if let Some(cb) = &on_disconnect {
-                cb();
-            }
-
-            loop {
-                // Register the wakeup futures BEFORE re-sampling state:
-                // `state_changed` uses `notify_waiters()` (no stored
-                // permit), so a transition racing between the sample and
-                // the await would be lost otherwise. `enable()` registers
-                // the waiter eagerly — same idiom as
-                // `Channel::wait_until_inactive`.
-                let state_n = ch.state_changed.notified();
-                let destroyed_n = ch.server_destroyed_notify().notified();
-                tokio::pin!(state_n);
-                tokio::pin!(destroyed_n);
-                state_n.as_mut().enable();
-                destroyed_n.as_mut().enable();
-
-                // Use `is_active()` (not the raw `ChannelState::Active`
-                // pattern) so a server-initiated CMD_DESTROY_CHANNEL —
-                // which sets `server_destroyed` without firing
-                // `state_changed` — flips us to `active_now = false` and
-                // lets `on_disconnect` run.
-                let active_now = ch.is_active();
-                if active_now && !was_active {
-                    if let Some(cb) = &on_connect {
-                        cb();
-                    }
-                } else if !active_now && was_active {
-                    if let Some(cb) = &on_disconnect {
-                        cb();
-                    }
-                }
-                was_active = active_now;
-
-                tokio::select! {
-                    _ = state_n => {}
-                    // server_destroyed_notify is the explicit DESTROY
-                    // signal; without this arm the watcher stays blocked
-                    // on state_changed even after the flag flips.
-                    _ = destroyed_n => {}
-                    _ = cancel_task.cancelled() => break,
-                }
-            }
-            // Tear the resolution driver down with the watcher (it also
-            // observes the shared cancel token, so this is belt-and-
-            // suspenders).
-            driver.abort();
-        });
-
+        let connector = Arc::new(Connector::new(self.on_connect, self.on_disconnect));
+        ch.add_connector(&connector)?;
         Ok(ConnectHandle {
-            cancel,
-            task: Some(task),
-            sync_cancel,
+            ch,
+            connector,
+            sync_cancel: self.sync_cancel,
         })
     }
 }
 
-/// Handle returned by [`ConnectBuilder::exec`]. Drop to stop the
-/// watcher task; the channel itself is unaffected.
+/// Handle returned by [`ConnectBuilder::exec`]. Drop it to remove the
+/// connect from its channel; the channel itself is unaffected.
 ///
 /// **The synchronous teardown boundary is [`ConnectHandle::wait`], never
 /// `Drop`.** pvxs `~Connect()` runs `loop.tryInvoke(syncCancel, ...)`
 /// (src/client.cpp:255-267) and, with the default `syncCancel(true)`, *blocks
 /// the destructor* until the worker has removed the connector and any
-/// in-progress callback has completed — so pvxs callback code may borrow
-/// caller-owned state. Async Rust cannot block in `Drop` (no `.await`), so
-/// that blocking destructor has no `Drop` analog here: `wait()` is the
-/// explicit, awaitable equivalent of pvxs `syncCancel(true)` and the only
-/// teardown after which no further callback can fire. (Rust callbacks are
-/// `'static`, so they cannot borrow a caller stack frame the way a pvxs
-/// lambda can — the lifetime hazard pvxs's blocking destructor guards
-/// against is already prevented here by the bound.)
+/// in-progress callback has completed. Async Rust cannot block in `Drop`, so
+/// `wait()` is the explicit, awaitable equivalent and the only teardown after
+/// which no further callback can fire. (Rust callbacks are `'static`, so they
+/// cannot borrow a caller stack frame the way a pvxs lambda can.)
 ///
-/// `Drop` is therefore **always asynchronous cancellation** — it never
-/// blocks for an in-progress callback. The [`ConnectBuilder::sync_cancel`]
-/// flag only selects how promptly the detached watcher stops, not whether
-/// `Drop` waits:
+/// `Drop` removes the connect at once, so the channel records no edge for it
+/// after, but it never waits for a callback already running:
 ///
-/// - `sync_cancel(false)`: `Drop` cancels and **detaches** the watcher. The
-///   task observes the cancel token at its next `select!` and winds down
-///   cleanly on its own.
-/// - `sync_cancel(true)` (the builder default): `Drop` cancels and
-///   **aborts** the watcher for a prompt stop. Callbacks are synchronous
-///   `Fn()` invoked between `await` points, so an abort cannot tear one
-///   apart mid-call, but `Drop` still returns before a concurrently-running
-///   callback finishes. For a guaranteed await-for-completion boundary, call
-///   [`ConnectHandle::wait`].
+/// - `sync_cancel(true)` (the builder default): edges recorded but not yet
+///   delivered are dropped.
+/// - `sync_cancel(false)`: they are still delivered.
 pub struct ConnectHandle {
-    cancel: tokio_util::sync::CancellationToken,
-    task: Option<epics_base_rs::runtime::task::TaskHandle<()>>,
-    /// Teardown mode selected by [`ConnectBuilder::sync_cancel`]; consulted
-    /// only by `Drop` (an explicit `wait()` is always synchronous).
+    ch: Arc<Channel>,
+    connector: Arc<Connector>,
     sync_cancel: bool,
 }
 
 impl ConnectHandle {
-    /// Cancel the watcher and await its termination. This is the
-    /// guaranteed-synchronous teardown — after it returns, the task has
-    /// fully stopped and no further callbacks can fire (pvxs
-    /// `syncCancel(true)` semantics, exposed explicitly so the caller
-    /// chooses when to await). Independent of the builder flag.
-    pub async fn wait(mut self) {
-        if let Some(t) = self.task.take() {
-            self.cancel.cancel();
-            let _ = t.await;
+    /// Resolves once the channel can never connect again: it, or its client,
+    /// was closed. Until then it keeps searching and reconnecting itself.
+    pub async fn closed(&self) {
+        self.ch.until_closed().await;
+    }
+
+    /// Remove the connect and await the callback thread past any callback of
+    /// it already queued or running. This is the guaranteed-synchronous
+    /// teardown — after it returns no further callback can fire (pvxs
+    /// `syncCancel(true)` semantics, exposed explicitly so the caller chooses
+    /// when to await). Independent of the builder flag.
+    pub async fn wait(self) {
+        self.connector.stop();
+        self.ch.remove_connector(&self.connector);
+        // One worker runs the callback thread's queue in order, so this runs
+        // after any run of the connector queued before it; with no thread
+        // nothing is queued.
+        if let Ok(callbacks) = self.ch.callbacks() {
+            let _ = self.ch.reactor().spawn_on(callbacks, async {}).await;
         }
     }
 }
 
 impl Drop for ConnectHandle {
     fn drop(&mut self) {
-        // Single teardown owner: always cancel, then either abort (sync
-        // mode — prompt stop) or detach (async mode — let the task wind
-        // down at its next select). See the type docs for the pvxs mapping.
-        self.cancel.cancel();
-        if let Some(t) = self.task.take() {
-            if self.sync_cancel {
-                t.abort();
-            }
-            // async mode: drop `t` here, detaching the still-running task;
-            // the cancel above guarantees it exits at its next select.
+        if self.sync_cancel {
+            self.connector.stop();
         }
+        self.ch.remove_connector(&self.connector);
     }
 }
 
@@ -2815,6 +2701,67 @@ mod tests {
         assert!(PvaClientBuilder::new().pipeline_size(4).pipeline_size > 0);
     }
 
+    /// A zero or sub-round-trip TCP timeout is held to pvxs's bounds, so the
+    /// client still connects.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_tcp_timeout_under_the_floor_still_connects() {
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add("TMO:FLOOR:PV", pv);
+        let server = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+        for tmo in [Duration::ZERO, Duration::from_micros(1)] {
+            let client = PvaClient::builder()
+                .server_addr(server.tcp_addr())
+                .timeout(fact_budget::FACT_BUDGET)
+                .tcp_timeout(tmo)
+                .build();
+            client
+                .pvget("TMO:FLOOR:PV")
+                .await
+                .unwrap_or_else(|e| panic!("tcp_timeout {tmo:?}: {e}"));
+        }
+    }
+
+    /// A client bound to one server searches for nothing, so no call starts
+    /// a search engine for it.
+    #[epics_macros_rs::epics_test]
+    async fn a_client_bound_to_one_server_starts_no_search_engine() {
+        let client = PvaClient::builder()
+            .server_addr("127.0.0.1:5075".parse().unwrap())
+            .build();
+        client.hurry_up().await;
+        client.cache_clear("").await;
+        client.ignore_server_guids(Vec::new()).await;
+        client.pvget_many_full(&[], None).await;
+        client.pvinfo_many_full_streaming(&[], |_, _| ()).await;
+        assert!(
+            client.inner.search.get().is_none(),
+            "a cache or hurry call started one"
+        );
+        client.start().await.unwrap();
+        client.ping_all().await.unwrap();
+        assert!(client.discover().await.is_err());
+        assert!(
+            client.inner.search.get().is_none(),
+            "a search call started one"
+        );
+    }
+
     // ── cache_clear CacheAction policy (pvxs Clean/Drop/Disconnect) ─────────
 
     /// Must be called from an async test body — see `channel.rs`'s
@@ -2826,7 +2773,6 @@ mod tests {
             name.to_string(),
             "user".into(),
             "host".into(),
-            std::time::Duration::from_secs(1),
             std::time::Duration::from_secs(1),
             ConnectionPool::new(),
             addr,
@@ -3049,18 +2995,8 @@ mod tests {
     }
 
     // Regression: a client built with both `share_udp(true)` and a
-    // non-empty `name_servers` list must NOT be routed through the
-    // process-wide `SHARED_SEARCH_ENGINE` singleton — that singleton is
-    // spawned with an empty name-server list and would silently drop the
-    // configured TCP name servers. Such a client must fall back to its
-    // own per-client engine, which carries the name-server list.
-    //
-    // The assertions are the client-local observables only: the singleton
-    // itself is process-wide and populated by whichever concurrently
-    // running test resolves the shared path first, so its emptiness is not
-    // observable soundly here. `search_engine()`'s early return makes the
-    // two paths mutually exclusive by construction, so the routing decision
-    // plus this client's engine cell fully pin the behavior.
+    // non-empty `name_servers` list must keep its name servers, which only
+    // its own engine carries.
     #[epics_macros_rs::epics_test]
     async fn mr_r9_share_udp_with_name_servers_uses_per_client_engine() {
         let ns: SocketAddr = "127.0.0.1:5099".parse().unwrap();
@@ -3069,14 +3005,9 @@ mod tests {
             .name_servers(vec![ns])
             .build();
 
-        assert!(
-            !client.uses_shared_search_engine(),
-            "share_udp(true) + name_servers must route to the per-client \
-             engine, not the shared singleton that drops name servers"
-        );
-
         // Resolving the engine must spawn a per-client engine.
-        let _engine = client.search_engine().await.expect("engine spawn");
+        let engine = client.search_engine().await.expect("engine spawn");
+        assert!(engine.is_some());
         assert!(
             client.inner.search.get().is_some(),
             "per-client engine must be populated"
@@ -3108,7 +3039,7 @@ mod tests {
                 client
                     .search_engine()
                     .await
-                    .map(|e| e as *const SearchEngine as usize)
+                    .map(|e| e.expect("a searching client") as *const SearchEngine as usize)
             });
         }
         let mut engines = Vec::new();
@@ -3125,20 +3056,78 @@ mod tests {
         assert_eq!(heard, 1);
     }
 
-    // Control: `share_udp(true)` with no name servers still shares the
-    // process-wide engine — share_udp continues to save the UDP socket.
+    /// `share_udp` shares beacon receive and nothing else, as pvxs's
+    /// `shareUDP` shares only the UDP manager: each sharing client runs its
+    /// own engine, and one beacon on the shared port reaches every one.
     #[epics_macros_rs::epics_test]
-    async fn mr_r9_share_udp_without_name_servers_uses_shared_engine() {
-        let client = PvaClient::builder().share_udp(true).build();
-        assert!(
-            client.uses_shared_search_engine(),
-            "share_udp(true) with no name servers must use the shared engine"
+    async fn sharing_clients_run_their_own_engines_and_all_hear_one_beacon() {
+        two_clients_hear_one_beacon(|b| b.share_udp(true)).await;
+    }
+
+    /// pvxs shares by default (`Config::UDP = true`, client.h:1044).
+    #[epics_macros_rs::epics_test]
+    async fn default_clients_share_beacon_receive() {
+        two_clients_hear_one_beacon(|b| b).await;
+    }
+
+    async fn two_clients_hear_one_beacon(share: fn(PvaClientBuilder) -> PvaClientBuilder) {
+        use crate::proto::{ByteOrder, Command, PvaHeader, WriteExt};
+        use fact_budget::FACT_BUDGET;
+
+        let port = std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|s| s.local_addr())
+            .expect("a free UDP port")
+            .port();
+        let client = || {
+            share(PvaClient::builder())
+                .addr_list(Vec::new())
+                .auto_addr_list(false)
+                .broadcast_port(port)
+                .name_servers(Vec::new())
+                .build()
+        };
+        let (a, b) = (client(), client());
+        let (ea, eb) = (
+            a.search_engine().await.expect("engine").expect("searching"),
+            b.search_engine().await.expect("engine").expect("searching"),
         );
-        let _engine = client.search_engine().await.expect("engine spawn");
         assert!(
-            client.inner.search.get().is_none(),
-            "shared-engine path must not spawn a per-client engine"
+            !std::ptr::eq(ea, eb),
+            "each sharing client has its own engine"
         );
+
+        let guid = [0x5au8; 12];
+        let tcp_port = 5098u16;
+        let order = ByteOrder::Little;
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&guid);
+        payload.put_u8(0); // flags
+        payload.put_u8(1); // seq
+        payload.put_u16(0, order); // change count
+        payload.extend_from_slice(&[0u8; 16]); // wildcard: the source stands in
+        payload.put_u16(tcp_port, order);
+        crate::proto::encode_string_into("tcp", order, &mut payload);
+        payload.put_u8(0xFF); // no server status
+        let mut frame = Vec::new();
+        PvaHeader::application(true, order, Command::Beacon.code(), payload.len() as u32)
+            .write_into(&mut frame);
+        frame.extend_from_slice(&payload);
+
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").expect("tx bind");
+        let server = SocketAddr::from(([127, 0, 0, 1], tcp_port));
+        let deadline = epics_base_rs::runtime::task::deadline_from_now(FACT_BUDGET);
+        // Re-sent each round: one loopback datagram may be dropped.
+        while ea.beacon_guid_for(server) != Some(guid) || eb.beacon_guid_for(server) != Some(guid) {
+            assert!(
+                epics_base_rs::runtime::task::Instant::now() < deadline,
+                "one beacon must reach every sharing client: a={:?} b={:?}",
+                ea.beacon_guid_for(server),
+                eb.beacon_guid_for(server)
+            );
+            tx.send_to(&frame, ("127.0.0.1", port))
+                .expect("send beacon");
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// Regression at the *context* layer: a one-shot client op
@@ -3174,8 +3163,8 @@ mod tests {
             return;
         }
         let op_timeout = Duration::from_millis(400);
-        // share_udp default false → per-client engine spawned with no
-        // broadcast targets (AUTO_ADDR_LIST=NO), so searches never resolve.
+        // The client's own engine has no broadcast targets
+        // (AUTO_ADDR_LIST=NO), so searches never resolve.
         let client = PvaClient::builder().timeout(op_timeout).build();
 
         // 20 s outer guard: if the one-shot op hangs (bypass reintroduced)
@@ -3273,181 +3262,293 @@ mod tests {
         drop(handle);
     }
 
-    /// `sync_cancel` must actually select the `Drop` teardown path. Built
-    /// directly so the test is deterministic and does not depend on a live
-    /// server: async mode detaches (the task observes the cancel token and
-    /// runs to completion), sync mode aborts (the task is cancelled before
-    /// its pending work finishes).
+    /// Holds the client's callback thread until the returned sender is
+    /// dropped or sent to, so what is queued behind it waits there.
+    async fn hold_callback_thread(ch: &Arc<Channel>) -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, running) = tokio::sync::oneshot::channel();
+        drop(ch.reactor().spawn_on(ch.callbacks().unwrap(), async move {
+            let _ = started.send(());
+            let _ = held.recv();
+        }));
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, running)
+            .await
+            .expect("the callback thread never ran the hold")
+            .unwrap();
+        release
+    }
+
+    /// Runs on the client's callback thread behind everything queued there.
+    async fn callback_thread_drained(ch: &Arc<Channel>) {
+        epics_base_rs::runtime::task::timeout(
+            fact_budget::FACT_BUDGET,
+            ch.reactor().spawn_on(ch.callbacks().unwrap(), async {}),
+        )
+        .await
+        .expect("the callback thread never drained")
+        .unwrap();
+    }
+
+    /// Every teardown of a handle `exec` built removes its connect: `Drop` in
+    /// either `sync_cancel` mode, and `wait()`. Its callbacks are dropped, and
+    /// the channel stops resolving itself at once: it makes no further connect
+    /// attempt, and nothing else then holds it.
     #[epics_macros_rs::epics_test]
-    async fn pva_rs_49_drop_async_detaches_sync_aborts() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use tokio_util::sync::CancellationToken;
+    async fn every_connect_handle_teardown_removes_its_connect() {
+        use fact_budget::FACT_BUDGET;
 
-        // Async mode: Drop cancels + detaches. The task awaits the cancel
-        // token, then finishes its graceful wind-down and sets the flag.
-        let cancel = CancellationToken::new();
-        let (reached_end, wound_down) = tokio::sync::oneshot::channel::<()>();
-        let handle = ConnectHandle {
-            cancel: cancel.clone(),
-            task: Some(crate::test_reactor().spawn({
-                let c = cancel.clone();
-                async move {
-                    c.cancelled().await;
-                    epics_base_rs::runtime::task::yield_now().await;
-                    let _ = reached_end.send(());
-                }
-            })),
-            sync_cancel: false,
-        };
-        drop(handle);
-        assert!(
-            matches!(
-                epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, wound_down).await,
-                Ok(Ok(()))
-            ),
-            "async sync_cancel(false) Drop must detach and let the task wind down gracefully"
-        );
-
-        // Sync mode: Drop cancels + aborts. The task's pending work is a gate
-        // opened after the drop and read only on a re-poll, which an aborted
-        // task never gets: abort drops it (`Dropped`), a detach lets the work
-        // complete first (`Completed`, then `Dropped`).
-        #[derive(Debug, PartialEq)]
-        enum Ended {
-            Completed,
-            Dropped,
+        /// Lives in the connect's callback, so it drops with the connect.
+        struct Watched {
+            called: tokio::sync::mpsc::UnboundedSender<()>,
+            gone: tokio::sync::mpsc::UnboundedSender<()>,
         }
-        struct OnDrop(tokio::sync::mpsc::UnboundedSender<Ended>);
-        impl Drop for OnDrop {
-            fn drop(&mut self) {
-                let _ = self.0.send(Ended::Dropped);
+        impl Watched {
+            fn call(&self) {
+                let _ = self.called.send(());
             }
         }
-        let (ended_tx, mut ended) = tokio::sync::mpsc::unbounded_channel();
-        let open = Arc::new(AtomicBool::new(false));
-        let gate = Arc::new(futures_util::task::AtomicWaker::new());
-        let (parked_tx, parked) = tokio::sync::oneshot::channel::<()>();
-        let handle2 = ConnectHandle {
-            cancel: CancellationToken::new(),
-            task: Some(crate::test_reactor().spawn({
-                let (open, gate) = (open.clone(), gate.clone());
-                async move {
-                    let on_drop = OnDrop(ended_tx);
-                    let mut parked_tx = Some(parked_tx);
-                    std::future::poll_fn(|cx| {
-                        gate.register(cx.waker());
-                        if let Some(tx) = parked_tx.take() {
-                            let _ = tx.send(());
-                            return std::task::Poll::Pending;
-                        }
-                        if open.load(Ordering::SeqCst) {
-                            std::task::Poll::Ready(())
-                        } else {
-                            std::task::Poll::Pending
-                        }
-                    })
-                    .await;
-                    let _ = on_drop.0.send(Ended::Completed);
+        impl Drop for Watched {
+            fn drop(&mut self) {
+                let _ = self.gone.send(());
+            }
+        }
+
+        // Each connect attempt is accepted and dropped, so the channel keeps
+        // retrying until it is released.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = listener.local_addr().unwrap();
+        let (attempt, attempts) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                drop(sock);
+                if attempt.send(()).is_err() {
+                    break;
                 }
-            })),
-            sync_cancel: true,
-        };
-        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, parked)
+            }
+        });
+        let client = PvaClient::builder().timeout(FACT_BUDGET).build();
+        for (n, (sync_cancel, wait)) in [(true, false), (false, false), (true, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let (called, mut calls) = tokio::sync::mpsc::unbounded_channel();
+            let (gone, mut gone_rx) = tokio::sync::mpsc::unbounded_channel();
+            let watched = Watched { called, gone };
+            let handle = client
+                .connect(&format!("TEARDOWN:{n}"))
+                .server(dead)
+                .sync_cancel(sync_cancel)
+                .on_disconnect(move || watched.call())
+                .exec()
+                .await
+                .expect("connect builder");
+            epics_base_rs::runtime::task::timeout(FACT_BUDGET, calls.recv())
+                .await
+                .expect("the connect never fired its initial on_disconnect");
+            // Torn down while the channel waits out the holdoff its failed
+            // attempt armed, so only stopping it keeps it from trying again.
+            let tried = std::time::Instant::now();
+            while !handle.ch.holdoff_armed() {
+                assert!(tried.elapsed() < FACT_BUDGET, "no attempt failed");
+                epics_base_rs::runtime::task::yield_now().await;
+            }
+            while attempts.try_recv().is_ok() {}
+            let channel = Arc::downgrade(&handle.ch);
+            let mode = format!("sync_cancel({sync_cancel}), wait: {wait}");
+            if wait {
+                handle.wait().await;
+            } else {
+                drop(handle);
+            }
+            epics_base_rs::runtime::task::timeout(FACT_BUDGET, gone_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{mode}: the callbacks outlived the handle"));
+            #[derive(Debug)]
+            enum After {
+                Attempt,
+                Released,
+            }
+            fact_budget::barrier::until_async(
+                "the channel is released, with no attempt, once its connect is gone",
+                |a| matches!(a, After::Attempt),
+                |a| matches!(a, After::Released),
+                async |remaining| {
+                    let end = epics_base_rs::runtime::time::deadline_from_now(remaining);
+                    while std::time::Instant::now() < end {
+                        if attempts.try_recv().is_ok() {
+                            return Some(After::Attempt);
+                        }
+                        if channel.upgrade().is_none() {
+                            return Some(After::Released);
+                        }
+                        epics_base_rs::runtime::task::yield_now().await;
+                    }
+                    None
+                },
+            )
+            .await;
+        }
+    }
+
+    /// `sync_cancel` selects what `Drop` does with the edges recorded but not
+    /// yet delivered: `true` drops them, `false` still delivers them. The
+    /// callback thread is held, so the initial edge is queued at the drop.
+    #[epics_macros_rs::epics_test]
+    async fn sync_cancel_selects_whether_drop_delivers_queued_edges() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let client = PvaClient::builder()
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let ch = client
+            .channel_with_forced("SYNC:HOLD", Some(dead))
             .await
-            .expect("the task never reached its pending work")
             .unwrap();
-        drop(handle2);
-        open.store(true, Ordering::SeqCst);
-        gate.wake();
-        fact_budget::barrier::until_async(
-            "sync sync_cancel(true) Drop must abort the task before its pending work completes",
-            |e| *e == Ended::Completed,
-            |e| *e == Ended::Dropped,
-            async |remaining| {
-                epics_base_rs::runtime::task::timeout(remaining, ended.recv())
-                    .await
-                    .ok()
-                    .flatten()
-            },
-        )
-        .await;
+        for sync_cancel in [true, false] {
+            let fired = Arc::new(AtomicUsize::new(0));
+            let release = hold_callback_thread(&ch).await;
+            let handle = client
+                .connect("SYNC:PV")
+                .server(dead)
+                .sync_cancel(sync_cancel)
+                .on_disconnect({
+                    let fired = fired.clone();
+                    move || {
+                        fired.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+                .exec()
+                .await
+                .expect("connect builder");
+            drop(handle);
+            drop(release);
+            callback_thread_drained(&ch).await;
+            assert_eq!(
+                fired.load(Ordering::SeqCst),
+                usize::from(!sync_cancel),
+                "sync_cancel({sync_cancel}): the queued initial on_disconnect"
+            );
+        }
+    }
+
+    /// A connect handle is not closed while its channel retries a refused
+    /// server, and is once the client closes the channel under it.
+    #[epics_macros_rs::epics_test]
+    async fn a_connect_handle_is_closed_with_its_client() {
+        use fact_budget::FACT_BUDGET;
+        // Each connect attempt is accepted and dropped, so it fails.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (attempt, attempts) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                drop(sock);
+                if attempt.send(()).is_err() {
+                    break;
+                }
+            }
+        });
+        let client = PvaClient::builder()
+            .server_addr(addr)
+            .timeout(FACT_BUDGET)
+            .build();
+        let handle = client.connect("CLOSED:PV").exec().await.unwrap();
+        let mut closed = std::pin::pin!(handle.closed());
+        // A second attempt is the channel retrying after a failed one.
+        let deadline = epics_libcom_rs::runtime::task::deadline_from_now(FACT_BUDGET);
+        let mut seen = 0;
+        while seen < 2 {
+            assert!(
+                epics_libcom_rs::runtime::task::Instant::now() < deadline,
+                "the channel made {seen} connect attempts"
+            );
+            if attempts.try_recv().is_ok() {
+                seen += 1;
+            } else {
+                epics_base_rs::runtime::task::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        tokio::select! {
+            biased;
+            () = &mut closed => panic!("closed while the channel still retries"),
+            () = std::future::ready(()) => {}
+        }
+        client.close();
+        epics_base_rs::runtime::task::timeout(FACT_BUDGET, closed)
+            .await
+            .expect("closed with its client");
     }
 
     /// pvxs `syncCancel(true)` blocks the destructor until any in-progress
     /// callback completes; async Rust cannot block in `Drop`, so only
-    /// `wait()` provides that boundary. This proves the contract directly:
-    /// with the watcher parked mid-work, dropping a default
-    /// (`sync_cancel(true)`) handle returns WITHOUT the parked work having
-    /// finished, while `wait()` awaits full task termination.
+    /// `wait()` provides that boundary. With a callback held mid-run, dropping
+    /// a default (`sync_cancel(true)`) handle returns before it finishes,
+    /// while `wait()` returns only after.
     #[epics_macros_rs::epics_test]
     async fn connect_handle_only_wait_bounds_callback_completion() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        use tokio_util::sync::CancellationToken;
-
-        // Drop path (default sync_cancel = true). The task parks at a gate
-        // (standing in for an in-progress callback) and only sets `finished`
-        // after the gate opens. `Drop` aborts at the await point and returns
-        // immediately, so `finished` must still be false right after it —
-        // `Drop` is not a synchronous completion boundary.
-        let cancel = CancellationToken::new();
-        let gate = Arc::new(tokio::sync::Notify::new());
-        let (started, reached_gate) = tokio::sync::oneshot::channel::<()>();
-        let finished = Arc::new(AtomicBool::new(false));
-        let handle = ConnectHandle {
-            cancel: cancel.clone(),
-            task: Some(crate::test_reactor().spawn({
-                let g = gate.clone();
-                let f = finished.clone();
-                async move {
-                    let _ = started.send(());
-                    g.notified().await;
-                    f.store(true, Ordering::SeqCst);
-                }
-            })),
-            sync_cancel: true,
-        };
-        assert!(
-            matches!(
-                epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, reached_gate).await,
-                Ok(Ok(()))
-            ),
-            "task must have reached the gate"
-        );
-        drop(handle);
-        assert!(
-            !finished.load(Ordering::SeqCst),
-            "default sync_cancel(true) Drop must NOT block until the parked work completes"
-        );
-
-        // wait() path. The task completes its work once cancelled; after
-        // `wait()` returns, that work has run — wait() is the boundary.
-        let cancel2 = CancellationToken::new();
-        let done = Arc::new(AtomicBool::new(false));
-        let handle2 = ConnectHandle {
-            cancel: cancel2.clone(),
-            task: Some(crate::test_reactor().spawn({
-                let c = cancel2.clone();
-                let d = done.clone();
-                async move {
-                    c.cancelled().await;
-                    d.store(true, Ordering::SeqCst);
-                }
-            })),
-            sync_cancel: false,
-        };
-        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, handle2.wait())
-            .await
-            .expect("wait() must terminate synchronously, not hang");
-        assert!(
-            done.load(Ordering::SeqCst),
-            "wait() must await full task termination — the synchronous boundary"
-        );
+        let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let client = PvaClient::builder()
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        for wait in [false, true] {
+            let (entered, running) = tokio::sync::oneshot::channel::<()>();
+            let entered = std::sync::Mutex::new(Some(entered));
+            let (open, gate) = std::sync::mpsc::channel::<()>();
+            let gate = std::sync::Mutex::new(gate);
+            let finished = Arc::new(AtomicBool::new(false));
+            let handle = client
+                .connect("WAIT:PV")
+                .server(dead)
+                .on_disconnect({
+                    let finished = finished.clone();
+                    move || {
+                        if let Some(entered) = entered.lock().unwrap().take() {
+                            let _ = entered.send(());
+                            let _ = gate.lock().unwrap().recv();
+                            finished.store(true, Ordering::SeqCst);
+                        }
+                    }
+                })
+                .exec()
+                .await
+                .expect("connect builder");
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, running)
+                .await
+                .expect("the initial on_disconnect never ran")
+                .unwrap();
+            if wait {
+                let mut waited = std::pin::pin!(handle.wait());
+                let first =
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(waited.as_mut().poll(cx)))
+                        .await;
+                assert!(
+                    first.is_pending(),
+                    "wait() returned with its callback running"
+                );
+                open.send(()).unwrap();
+                epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, waited)
+                    .await
+                    .expect("wait() never returned");
+                assert!(
+                    finished.load(Ordering::SeqCst),
+                    "wait() returned before its running callback finished"
+                );
+            } else {
+                drop(handle);
+                assert!(
+                    !finished.load(Ordering::SeqCst),
+                    "Drop waited for the running callback"
+                );
+                open.send(()).unwrap();
+            }
+        }
     }
 
     /// `wait()` is the guaranteed-synchronous teardown regardless of the
-    /// builder flag: after it returns the watcher task has stopped and no
-    /// further callbacks fire. Exercised against an unreachable forced
-    /// server so the watcher only fires its initial `on_disconnect`.
+    /// builder flag: after it returns its connector is removed and no further
+    /// callbacks fire. Exercised against an unreachable forced server so the
+    /// connect only fires its initial `on_disconnect`.
     #[epics_macros_rs::epics_test]
     async fn pva_rs_49_wait_is_synchronous_teardown() {
         use std::sync::atomic::{AtomicUsize, Ordering};

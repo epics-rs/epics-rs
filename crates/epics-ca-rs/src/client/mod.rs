@@ -23,7 +23,10 @@
 // exec-backend suite on the tokio driver.
 #[cfg(ca_beacon_monitor)]
 mod beacon_monitor;
+mod callbacks;
 mod circuit_breaker;
+#[cfg(exec_backend)]
+pub(crate) mod context;
 mod search;
 mod state;
 mod subscription;
@@ -457,7 +460,8 @@ pub struct CaClient {
     /// [`types::dispatch_exception`] for OOB / unrecoverable errors;
     /// callers register via [`CaClient::set_exception_handler`].
     exception_slot: types::CaExceptionSlot,
-    /// The reactor this client was created on.
+    /// The reactor this client was created on, bound on the exec backend to
+    /// its context's thread.
     ///
     /// Every task the client owns — search engine, transport manager,
     /// coordinator, beacon monitor, the graceful drain in `Drop` — opens a
@@ -467,12 +471,20 @@ pub struct CaClient {
     /// legal by construction instead of by the caller happening to be on a
     /// runtime thread.
     reactor: epics_base_rs::runtime::task::Reactor,
+    /// The thread `reactor` runs this client's tasks on (exec backend).
+    /// `Drop` hands it to its drain, which drops it on that thread once the
+    /// tasks are stopped.
+    #[cfg(exec_backend)]
+    context_thread: Option<Arc<context::ContextThread>>,
     /// Runtime-mutable client identity (user + host) advertised on every
     /// CA virtual-circuit handshake. Cloned into the transport manager so
     /// new circuits handshake with the current value;
     /// [`CaClient::set_user_name`] / [`CaClient::set_host_name`] mutate it
     /// and notify already-connected circuits out of band.
     client_identity: types::ClientIdentitySlot,
+    /// Where this client's subscription callbacks, ordered gets and
+    /// exception handler run.
+    callbacks: callbacks::CallbackLane,
     // The spawned client background tasks. Typed as the `runtime::task` seam
     // handle (not a bare `tokio::JoinHandle`) because they are spawned
     // through `runtime::task::spawn`; under the hosted default this alias IS
@@ -630,6 +642,16 @@ pub struct CaClientConfig {
 
 impl CaClient {
     pub async fn new() -> CaResult<Self> {
+        Self::new_with_config(Self::env_config()).await
+    }
+
+    /// [`Self::new`] on `context`'s thread rather than one of its own.
+    #[cfg(exec_backend)]
+    pub(crate) async fn new_in(context: Arc<context::ContextThread>) -> CaResult<Self> {
+        Self::start(Self::env_config(), Some(context)).await
+    }
+
+    fn env_config() -> CaClientConfig {
         // Default constructor: pick up TLS config from environment when
         // `EPICS_CA_TLS_ROOTS_FILE` etc. are set, otherwise plaintext.
         // `new_with_config(CaClientConfig::default())` skips this.
@@ -653,12 +675,24 @@ impl CaClient {
         };
         #[cfg(not(feature = "experimental-rust-tls"))]
         let cfg = CaClientConfig::default();
-        Self::new_with_config(cfg).await
+        cfg
     }
 
     /// Create a client with explicit configuration. Currently the only
     /// knob is `tls`; future fields will follow the same pattern.
     pub async fn new_with_config(config: CaClientConfig) -> CaResult<Self> {
+        Self::start(
+            config,
+            #[cfg(exec_backend)]
+            None,
+        )
+        .await
+    }
+
+    async fn start(
+        config: CaClientConfig,
+        #[cfg(exec_backend)] context: Option<Arc<context::ContextThread>>,
+    ) -> CaResult<Self> {
         // Every field of this struct belongs to a configuration (the
         // discovery pair, which needs `client` AND a reactor to await its
         // backends on; `experimental-rust-tls`'s two), so a `client-core`
@@ -695,6 +729,15 @@ impl CaClient {
         // below needs; from here the capability is carried, not re-read.
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("CaClient::new_with_config is awaited on the runtime its sockets bind to");
+        // On the exec backend every task below runs on the context's thread
+        // (`context`), none on the IOC's callback bands.
+        #[cfg(exec_backend)]
+        let context_thread = match context {
+            Some(context) => context,
+            None => context::ContextThread::start(&reactor)?,
+        };
+        #[cfg(exec_backend)]
+        let reactor = context_thread.reactor().clone();
 
         // C `udpiiu` resolves EPICS_CA_REPEATER_PORT once, in its constructor
         // (`udpiiu.cpp:168`), and hands the stored `repeaterPort` to every
@@ -939,11 +982,16 @@ impl CaClient {
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
         let client_identity: types::ClientIdentitySlot =
             Arc::new(parking_lot::RwLock::new(types::ClientIdentity::from_os()));
+        // The coordinator owns the thread, so its lane ends only after the
+        // last callback the coordinator queues.
+        let callback_thread = callbacks::CallbackThread::start(&reactor)?;
+        let lane = callback_thread.lane().clone();
         // Built before the transport, because the circuit's receive path — not
         // the coordinator — is what raises server exceptions (C ref:
         // `cac::exceptionRespAction`, `cac.cpp:1079-1117`, runs inside
         // `executeResponse` on the receive thread).
-        let exception_slot: types::CaExceptionSlot = Arc::new(parking_lot::RwLock::new(None));
+        let exception_slot: types::CaExceptionSlot =
+            Arc::new(types::ExceptionHook::new(lane.clone()));
 
         let transport_task = {
             #[cfg(feature = "experimental-rust-tls")]
@@ -994,6 +1042,7 @@ impl CaClient {
             diagnostics.clone(),
             exception_slot.clone(),
             search_attempts.clone(),
+            callback_thread,
             #[cfg(ca_beacon_monitor)]
             beacon_ctrl_tx,
         ));
@@ -1017,6 +1066,9 @@ impl CaClient {
             exception_slot,
             client_identity,
             reactor,
+            #[cfg(exec_backend)]
+            context_thread: Some(context_thread),
+            callbacks: lane,
             _coordinator: coordinator,
             _search_task: search_task,
             _transport_task: transport_task,
@@ -1057,15 +1109,13 @@ impl CaClient {
     where
         F: Fn(&types::CaException) + Send + Sync + 'static,
     {
-        let new = Arc::new(f);
-        let mut slot = self.exception_slot.write();
-        slot.replace(new)
+        self.exception_slot.replace(Arc::new(f))
     }
 
     /// Drop the registered handler. Subsequent OOB errors will only
     /// surface through `tracing::error!` (the default behaviour).
     pub fn clear_exception_handler(&self) -> Option<types::CaExceptionHandler> {
-        self.exception_slot.write().take()
+        self.exception_slot.take()
     }
 
     /// Override the user name this client advertises to servers
@@ -1174,34 +1224,19 @@ impl CaClient {
         // reserve the cid against the live-set. Released by the
         // coordinator at `DropChannel` (the single channel-removal site).
         let cid = self.cid_alloc.allocate();
-        let (conn_tx, conn_rx) = state::ConnEvents::new(16);
+        let (conn_tx, conn_rx) = state::ConnEvents::new(16, self.callbacks.clone());
         let conn_view = conn_tx.view();
 
-        // C `cac::createChannel` rejects empty names with
-        // ECA_BADSTR, and `tcpiiu::createChannelRequest` rejects
-        // padded postCnt >= 0xffff with ECA_UNAVAILINSERV before
-        // anything reaches the wire. Pre-fix Rust truncated postsize
-        // via `as u16` and still emitted the full body, producing
-        // malformed UDP SEARCH and TCP CREATE_CHAN frames that could
-        // desynchronise the peer's CA parser. Validate up front; for
-        // invalid inputs register the channel locally (so subscribe /
-        // get / drop don't panic on a missing entry) but skip the
-        // search schedule so nothing reaches the wire. The returned
-        // CaChannel sits in Disconnected and times out naturally
-        // when callers await connect, matching libca's client-side
-        // reject semantic.
-        let padded_len = crate::protocol::pad_bytes(pv_name.as_bytes()).len();
-        let name_empty = pv_name.is_empty();
-        let name_too_long = padded_len >= 0xFFFF;
-        let valid = !name_empty && !name_too_long;
-        if !valid {
+        // A name `ca_create_channel` refuses never reaches the wire. The
+        // channel is still registered, as `Link::Refused`, so its drop
+        // releases the cid, and it answers every request with the refusal.
+        let refused = !channel_name_is_creatable(pv_name.as_bytes());
+        if refused {
             tracing::warn!(
                 cid,
                 pv_name = %pv_name,
                 len = pv_name.len(),
-                padded_len,
-                reason = if name_empty { "empty" } else { "too long" },
-                "create_channel: invalid PV name rejected (libca ECA_BADSTR / ECA_UNAVAILINSERV parity); channel will not connect"
+                "create_channel: invalid PV name refused (ECA_BADSTR)"
             );
             metrics::counter!("ca_client_create_channel_rejects_total").increment(1);
         }
@@ -1213,7 +1248,7 @@ impl CaClient {
             conn_tx,
         });
 
-        if valid {
+        if !refused {
             let _ = self.search_tx.send(SearchRequest::Schedule {
                 cid,
                 pv_name: pv_name.clone(),
@@ -1238,6 +1273,8 @@ impl CaClient {
             user_data: Arc::new(Mutex::new(None)),
             _lifecycle: lifecycle,
             reactor: self.reactor.clone(),
+            callbacks: self.callbacks.clone(),
+            refused,
         };
         (channel, conn_rx)
     }
@@ -1249,10 +1286,16 @@ impl CaClient {
 
     // --- Legacy one-shot API (backwards-compatible) ---
 
-    /// The reactor this client was created on — the capability every task
-    /// the client or one of its channels starts is spawned through.
+    /// The capability every task the client or one of its channels starts
+    /// is spawned through: on the exec backend, its context's thread.
     pub(crate) fn reactor(&self) -> &epics_base_rs::runtime::task::Reactor {
         &self.reactor
+    }
+
+    /// The thread this client's tasks run on; `None` only once dropping.
+    #[cfg(exec_backend)]
+    pub(crate) fn context_thread(&self) -> Option<&Arc<context::ContextThread>> {
+        self.context_thread.as_ref()
     }
 
     /// Append `addr` to the search engine's working address list at
@@ -1534,6 +1577,8 @@ impl Drop for CaClient {
             return;
         }
 
+        #[cfg(exec_backend)]
+        let context_thread = self.context_thread.take();
         // Spawn the graceful drain through the `runtime::task` seam so it
         // runs on the RTEMS exec backend too — a bare `tokio::spawn`
         // behind a `Handle::try_current()` guard silently skipped it on
@@ -1553,6 +1598,10 @@ impl Drop for CaClient {
             search_abort.abort();
             #[cfg(ca_beacon_monitor)]
             beacon_abort.abort();
+            // Dropped on its own thread, which it does not join; when this is
+            // its last owner, the tasks still parked on it are cancelled here.
+            #[cfg(exec_backend)]
+            drop(context_thread);
         });
     }
 }
@@ -1657,17 +1706,6 @@ impl Drop for PendingWrite {
             self.io.remove_write(self.ioid);
         }
     }
-}
-
-/// `op` under `ca_pend_io(timeout)`; a [`PendingRead`] or [`PendingWrite`]
-/// in it is withdrawn when the bound drops it.
-async fn within<T>(
-    timeout: Duration,
-    op: impl std::future::Future<Output = CaResult<T>>,
-) -> CaResult<T> {
-    epics_base_rs::runtime::task::timeout(timeout, op)
-        .await
-        .unwrap_or(Err(CaError::Timeout))
 }
 
 /// The fields of [`ReadAdmit`] and [`WriteAdmit`] are private to this
@@ -1831,6 +1869,11 @@ pub struct CaChannel {
     /// channel's own tasks (`sync_group`) start from a thread that has
     /// entered no runtime.
     reactor: epics_base_rs::runtime::task::Reactor,
+    /// The owning client's lane, where this channel's callbacks run.
+    callbacks: callbacks::CallbackLane,
+    /// Its name is one `ca_create_channel` refuses: every request answers
+    /// ECA_BADSTR at once.
+    refused: bool,
 }
 
 /// The value C `caput` puts for one scalar token (`caput.c:455-552`): every
@@ -1887,7 +1930,9 @@ impl CaChannel {
     /// itself. Wires the provided `coord_tx` (so the lifecycle guard
     /// targets a live receiver) and leaves every sidecar empty.
     fn for_test(coord_tx: mpsc::UnboundedSender<CoordRequest>) -> Self {
-        let conn_tx = state::ConnEvents::new(1).0.view();
+        let conn_tx = state::ConnEvents::new(1, callbacks::CallbackLane::inline())
+            .0
+            .view();
         let cid = 0;
         let lifecycle = Arc::new(ChannelLifecycle {
             cid,
@@ -1911,6 +1956,8 @@ impl CaChannel {
             // one would be testing an object that cannot exist.
             reactor: epics_base_rs::runtime::task::Reactor::current()
                 .expect("`CaChannel::for_test` must be called from an async test body"),
+            callbacks: callbacks::CallbackLane::inline(),
+            refused: false,
         }
     }
 }
@@ -1991,6 +2038,9 @@ impl DbrType {
 
 impl CaChannel {
     pub async fn wait_connected(&self, timeout: Duration) -> CaResult<()> {
+        if self.refused {
+            return Err(self.not_connected());
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self.coord_tx.send(CoordRequest::WaitConnected {
             cid: self.cid,
@@ -2009,7 +2059,7 @@ impl CaChannel {
     /// Get channel-level metadata (native type, element count, host, access rights)
     /// without performing a CA read.
     pub async fn info(&self) -> CaResult<ChannelInfo> {
-        self.with_snapshot(|snap| {
+        self.with_installed(|snap| {
             Ok(ChannelInfo {
                 pv_name: PvString::from(&*self.pv_name),
                 server_addr: snap.server_addr,
@@ -2040,8 +2090,8 @@ impl CaChannel {
     /// Phase B fast-path: run `f` on the channel's published snapshot
     /// without touching the coordinator. Returns `Disconnected` if either
     /// no snapshot is published yet (channel is searching/connecting/
-    /// failed-to-resolve native type) or the snapshot reflects a
-    /// non-operational state.
+    /// failed-to-resolve native type) or the channel's circuit is
+    /// unresponsive.
     ///
     /// `f` reads the entry in place, under its shard's read lock, and
     /// cannot await, so the coordinator's next write to the entry waits
@@ -2054,7 +2104,84 @@ impl CaChannel {
             .snapshots
             .get(&self.cid)
             .filter(|s| s.state.is_operational())
-            .ok_or(CaError::Disconnected)?;
+            .ok_or_else(|| self.not_connected())?;
+        f(&snap)
+    }
+
+    /// C `ca_client_context::eliminateExcessiveSendBacklog`, which each libca
+    /// request runs before it queues (`oldChannelNotify.cpp:289-291`): every
+    /// async request waits here. A caller about to send through a form that
+    /// cannot await, such as a proxy forwarding a write, awaits it first so
+    /// that form's own wait does not block its thread.
+    pub async fn send_backlog_drained(&self) -> CaResult<()> {
+        let io = self.with_snapshot(|snap| Ok(snap.writer.io.clone()))?;
+        io.send_backlog_drained().await
+    }
+
+    /// [`Self::send_backlog_drained`] when a request made now would wait in
+    /// it; `None`, at no cost, while the circuit's send queue is under the
+    /// limit or the channel is down, whose verdict the request's own call
+    /// gives.
+    pub fn send_backlog(
+        &self,
+    ) -> Option<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
+        let io = self.waiting_circuit().ok().flatten()?;
+        Some(async move { io.send_backlog_drained().await })
+    }
+
+    /// The same wait for a request its caller cannot await, which blocks the
+    /// calling thread as libca's does ([`CircuitIo::send_backlog_drained_blocking`]).
+    fn send_backlog_drained_blocking(&self) -> CaResult<()> {
+        self.waiting_circuit()?
+            .map_or(Ok(()), |io| io.send_backlog_drained_blocking())
+    }
+
+    /// The circuit, when a request made now waits for its send queue.
+    fn waiting_circuit(&self) -> CaResult<Option<Arc<CircuitIo>>> {
+        self.with_snapshot(|snap| Ok(snap.writer.io.must_wait().then(|| snap.writer.io.clone())))
+    }
+
+    /// The request `issue` sends, and its answer, under
+    /// `ca_pend_io(timeout)`. The wait for the circuit's send backlog counts
+    /// against the bound, so a request still waiting when it runs out is
+    /// never sent; a [`PendingRead`] or [`PendingWrite`] the bound drops is
+    /// withdrawn.
+    async fn within<T, F>(
+        &self,
+        timeout: Duration,
+        issue: impl FnOnce() -> CaResult<F>,
+    ) -> CaResult<T>
+    where
+        F: std::future::Future<Output = CaResult<T>>,
+    {
+        epics_base_rs::runtime::task::timeout(timeout, async {
+            self.send_backlog_drained().await?;
+            issue()?.await
+        })
+        .await
+        .unwrap_or(Err(CaError::Timeout))
+    }
+
+    /// What a request finds on a channel that is not connected.
+    fn not_connected(&self) -> CaError {
+        if self.refused {
+            CaError::ServerError(epics_base_rs::error::eca::ECA_BADSTR)
+        } else {
+            CaError::Disconnected
+        }
+    }
+
+    /// [`Self::with_snapshot`] for what a channel installed in its server
+    /// answers on an unresponsive circuit too, as `ca_field_type` and
+    /// `ca_element_count` do.
+    fn with_installed<R>(
+        &self,
+        f: impl FnOnce(&ChannelSnapshotPublic) -> CaResult<R>,
+    ) -> CaResult<R> {
+        let snap = self
+            .snapshots
+            .get(&self.cid)
+            .ok_or_else(|| self.not_connected())?;
         f(&snap)
     }
 
@@ -2235,6 +2362,104 @@ impl CaChannel {
             pending: Vec<Pending>,
         }
 
+        /// The answer to the sent read `p`, by `deadline`; a warm read's cache
+        /// is restored or evicted, and a cold one's first success fills it.
+        async fn settle(
+            p: Pending,
+            deadline: epics_base_rs::runtime::task::Instant,
+        ) -> CaResult<(DbFieldType, EpicsValue)> {
+            let Pending { reply_rx, kind, .. } = p;
+            let result = epics_base_rs::runtime::task::timeout_at(deadline, async {
+                match reply_rx.await {
+                    Ok(answer) => Some(answer.settle().await),
+                    Err(_) => None,
+                }
+            })
+            .await;
+            let decoded: CaResult<(DbFieldType, EpicsValue)> = match result {
+                Ok(Some(Ok(reply))) => CaChannel::decode_plain_read_reply(reply),
+                Ok(Some(Err(e))) => Err(e),
+                Ok(None) => Err(CaError::Shutdown),
+                Err(_) => Err(CaError::Timeout),
+            };
+            let is_local_error = matches!(decoded, Err(CaError::Timeout) | Err(CaError::Shutdown));
+
+            if is_local_error {
+                // The reply never came: the waiter is swept now. A warm
+                // entry here might still receive a late server response,
+                // which the dispatcher will discard.
+                kind.evict();
+            } else {
+                match kind {
+                    PendingKind::Cold {
+                        io,
+                        in_flight,
+                        cid,
+                        cached_read_slot,
+                        sid,
+                        data_type,
+                        element_count,
+                        ..
+                    } => {
+                        if decoded.is_ok() {
+                            // First successful default GET ⇒ install warm
+                            // cache. Register a fresh, persistent Warm
+                            // waiter (separate from the cold one which
+                            // read_loop already removed) on the circuit
+                            // that answered. Loser of any concurrent
+                            // install race drops its entry to avoid a
+                            // leaked table row.
+                            let registered = io.register_read(
+                                &in_flight,
+                                ReadWaiter::Warm {
+                                    cid,
+                                    mode: ReadReplyMode::Plain,
+                                    reply_tx: None,
+                                },
+                            );
+                            if let Ok(warm_ioid) = registered {
+                                let cached = CachedRead {
+                                    ioid: warm_ioid,
+                                    io,
+                                    sid,
+                                    data_type,
+                                    element_count,
+                                };
+                                let mut guard = cached_read_slot.lock();
+                                if guard.is_none() {
+                                    *guard = Some(cached);
+                                } else {
+                                    drop(guard);
+                                    cached.io.remove_read(cached.ioid);
+                                }
+                            }
+                        }
+                    }
+                    PendingKind::Warm {
+                        cached_read_slot,
+                        cached,
+                    } => {
+                        // Success or server-side error: keep the cache.
+                        // Restore the borrowed CachedRead. If a racing
+                        // install already populated the slot (e.g.,
+                        // duplicate channel in input list), drop ours
+                        // and evict its table entry.
+                        let mut guard = cached_read_slot.lock();
+                        if guard.is_none() {
+                            *guard = Some(cached);
+                        } else {
+                            drop(guard);
+                            cached.io.remove_read(cached.ioid);
+                        }
+                    }
+                }
+            }
+
+            decoded
+        }
+
+        let deadline = epics_base_rs::runtime::task::deadline_from_now(timeout);
+        // `None` is a read not sent before the bound ran out.
         let mut results: Vec<Option<CaResult<(DbFieldType, EpicsValue)>>> =
             (0..channels.len()).map(|_| None).collect();
         // One group per circuit, told apart by the circuit itself: channels
@@ -2243,7 +2468,6 @@ impl CaChannel {
         // be coalesced onto one. A group holds its circuit's `Arc`, so the
         // address keying it cannot be reused while the map lives.
         let mut groups: HashMap<usize, BulkReadGroup> = HashMap::new();
-        let mut pending: Vec<Pending> = Vec::new();
 
         for (index, ch) in channels.iter().enumerate() {
             let queued = ch.with_snapshot(|snap| {
@@ -2339,129 +2563,62 @@ impl CaChannel {
             }
         }
 
-        for (_, group) in groups {
-            match group.writer.send_frame(group.frame) {
-                Ok(()) => pending.extend(group.pending),
-                Err(_) => {
-                    for p in group.pending {
-                        p.kind.evict();
-                        results[p.index] = Some(Err(CaError::Disconnected));
-                    }
-                }
+        // Each circuit waits for its own send backlog, under the bound, and
+        // sends its reads the moment that wait ends: a congested circuit
+        // holds up only its own reads, which are never sent once the bound
+        // has run out.
+        let circuits = groups.into_values().map(|group| async move {
+            let BulkReadGroup {
+                writer,
+                frame,
+                pending,
+            } = group;
+            let unsent =
+                |pending: Vec<Pending>,
+                 result: fn() -> Option<CaResult<(DbFieldType, EpicsValue)>>| {
+                    pending
+                        .into_iter()
+                        .map(|p| {
+                            p.kind.evict();
+                            (p.index, result())
+                        })
+                        .collect::<Vec<_>>()
+                };
+            match epics_base_rs::runtime::task::timeout_at(
+                deadline,
+                writer.io.send_backlog_drained(),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return unsent(pending, || Some(Err(CaError::Disconnected))),
+                Err(_) => return unsent(pending, || None),
             }
-        }
-
-        // Sequential drain (mirrors PVA `pvget_many`): the read_loop
-        // dispatches all per-server responses back-to-back as the burst
-        // arrives, so most rx's are already ready by the time we reach
-        // them. Sequential await over ready oneshots is cheap (poll
-        // returns immediately, no scheduler hop) and avoids the
-        // FuturesUnordered bookkeeping (~50ns per item × 100 items
-        // ≈ 5µs). Out-of-order arrival is rare on a single TCP circuit
-        // because CA responses are emitted in request order.
-        //
-        // Phase 2: scalar plain reads are decoded in the read loop, so
-        // the hot path avoids allocating/copying one payload Vec per PV.
-
-        let deadline = epics_base_rs::runtime::task::deadline_from_now(timeout);
-        for p in pending {
-            let Pending {
-                index,
-                reply_rx,
-                kind,
-            } = p;
-            let result = epics_base_rs::runtime::task::timeout_at(deadline, async {
-                match reply_rx.await {
-                    Ok(answer) => Some(answer.settle().await),
-                    Err(_) => None,
-                }
-            })
-            .await;
-            let decoded: CaResult<(DbFieldType, EpicsValue)> = match result {
-                Ok(Some(Ok(reply))) => Self::decode_plain_read_reply(reply),
-                Ok(Some(Err(e))) => Err(e),
-                Ok(None) => Err(CaError::Shutdown),
-                Err(_) => Err(CaError::Timeout),
-            };
-            let is_local_error = matches!(decoded, Err(CaError::Timeout) | Err(CaError::Shutdown));
-
-            if is_local_error {
-                // The reply never came: the waiter is swept now. A warm
-                // entry here might still receive a late server response,
-                // which the dispatcher will discard.
-                kind.evict();
-            } else {
-                match kind {
-                    PendingKind::Cold {
-                        io,
-                        in_flight,
-                        cid,
-                        cached_read_slot,
-                        sid,
-                        data_type,
-                        element_count,
-                        ..
-                    } => {
-                        if decoded.is_ok() {
-                            // First successful default GET ⇒ install warm
-                            // cache. Register a fresh, persistent Warm
-                            // waiter (separate from the cold one which
-                            // read_loop already removed) on the circuit
-                            // that answered. Loser of any concurrent
-                            // install race drops its entry to avoid a
-                            // leaked table row.
-                            let registered = io.register_read(
-                                &in_flight,
-                                ReadWaiter::Warm {
-                                    cid,
-                                    mode: ReadReplyMode::Plain,
-                                    reply_tx: None,
-                                },
-                            );
-                            if let Ok(warm_ioid) = registered {
-                                let cached = CachedRead {
-                                    ioid: warm_ioid,
-                                    io,
-                                    sid,
-                                    data_type,
-                                    element_count,
-                                };
-                                let mut guard = cached_read_slot.lock();
-                                if guard.is_none() {
-                                    *guard = Some(cached);
-                                } else {
-                                    drop(guard);
-                                    cached.io.remove_read(cached.ioid);
-                                }
-                            }
-                        }
-                    }
-                    PendingKind::Warm {
-                        cached_read_slot,
-                        cached,
-                    } => {
-                        // Success or server-side error: keep the cache.
-                        // Restore the borrowed CachedRead. If a racing
-                        // install already populated the slot (e.g.,
-                        // duplicate channel in input list), drop ours
-                        // and evict its table entry.
-                        let mut guard = cached_read_slot.lock();
-                        if guard.is_none() {
-                            *guard = Some(cached);
-                        } else {
-                            drop(guard);
-                            cached.io.remove_read(cached.ioid);
-                        }
-                    }
-                }
+            if writer.send_frame(frame).is_err() {
+                return unsent(pending, || Some(Err(CaError::Disconnected)));
             }
-
-            results[index] = Some(decoded);
+            // Sequential drain (mirrors PVA `pvget_many`): the read_loop
+            // dispatches the circuit's responses back-to-back as the burst
+            // arrives, so most rx's are already ready by the time we reach
+            // them, and CA answers a circuit's requests in order.
+            let mut settled = Vec::with_capacity(pending.len());
+            for p in pending {
+                let index = p.index;
+                settled.push((index, Some(settle(p, deadline).await)));
+            }
+            settled
+        });
+        for (index, result) in futures_util::future::join_all(circuits)
+            .await
+            .into_iter()
+            .flatten()
+        {
+            results[index] = result;
         }
 
         results
             .into_iter()
-            .map(|r| r.unwrap_or(Err(CaError::Shutdown)))
+            .map(|r| r.unwrap_or(Err(CaError::Timeout)))
             .collect()
     }
 
@@ -2473,28 +2630,27 @@ impl CaChannel {
     /// rights before it dispatches the frames after it, so a monitor event
     /// never sees older rights here than the stream carried ahead of it.
     pub fn access_rights(&self) -> AccessRights {
-        match self.snapshots.get(&self.cid) {
-            Some(s) if s.state == ChannelState::Connected => s.access_rights,
-            _ => AccessRights::from_u32(0),
-        }
+        self.snapshots
+            .get(&self.cid)
+            .map_or(AccessRights::from_u32(0), |s| s.access_rights)
     }
 
     /// The channel's native field type, known once connected. Mirrors
     /// libca `ca_field_type(chid)` — the CLI tools read it after connect
     /// to decide the readback DBR type (e.g. ENUM → STRING by default,
     /// see [`enum_string_readback_dbr`]). Returns `Err(Disconnected)`
-    /// before the channel is operational.
+    /// unless the channel is installed in its server.
     pub fn native_field_type(&self) -> CaResult<DbFieldType> {
-        self.with_snapshot(|s| Ok(s.native_type))
+        self.with_installed(|s| Ok(s.native_type))
     }
 
     /// The channel's native element count, known once connected. Mirrors
     /// libca `ca_element_count(chid)` — the CLI tools read it after connect
     /// to clamp a `-#` requested element count to the array bound before
     /// issuing the request (C `caget.c:200` / `camonitor.c:169`). Returns
-    /// `Err(Disconnected)` before the channel is operational.
+    /// `Err(Disconnected)` unless the channel is installed in its server.
     pub fn element_count(&self) -> CaResult<u32> {
-        self.with_snapshot(|s| Ok(s.element_count))
+        self.with_installed(|s| Ok(s.element_count))
     }
 
     /// `ca_array_get` of the native type under `ca_pend_io(timeout)`: an
@@ -2525,13 +2681,25 @@ impl CaChannel {
         timeout: Duration,
         count: impl Into<ReqCount>,
     ) -> CaResult<(DbFieldType, EpicsValue)> {
-        within(timeout, self.read_plain(count.into())?).await
+        self.within(timeout, || self.issue_plain(count.into()))
+            .await
     }
 
-    /// The plain READ_NOTIFY of the native type, sent when this returns,
-    /// its answer with no deadline: the sync group's, whose bound is
-    /// `ca_sg_block`'s.
+    /// The plain READ_NOTIFY of the native type, sent when this returns once
+    /// the send backlog allows, its answer with no deadline: the sync
+    /// group's, whose bound is `ca_sg_block`'s.
     pub(super) fn read_plain(
+        &self,
+        count: ReqCount,
+    ) -> CaResult<
+        impl std::future::Future<Output = CaResult<(DbFieldType, EpicsValue)>> + Send + 'static,
+    > {
+        self.send_backlog_drained_blocking()?;
+        self.issue_plain(count)
+    }
+
+    /// [`Self::read_plain`] sent at once.
+    fn issue_plain(
         &self,
         count: ReqCount,
     ) -> CaResult<
@@ -2568,26 +2736,28 @@ impl CaChannel {
         count: impl Into<ReqCount>,
         timeout: Duration,
     ) -> CaResult<Snapshot> {
-        let reply = self.with_snapshot(|snap| {
-            let native = DbFieldType::from_u16(snap.native_type as u16)?;
-            // `from_u16` only yields the six CA wire types (0..6), so `native`
-            // is never `Int64` on this path; every arm below is therefore
-            // correct as written. The `Sts/Time/Ctrl/Gr` helpers route
-            // through `ca_wire_type()` (which would remap an `Int64` to the
-            // `*_DOUBLE` family); the `Plain` arm's `to_dbr_type()` is an
-            // identity map and relies solely on `native` being wire-bounded.
-            // The helpers are used for consistency, not for Int64 safety.
-            let request_type = match class {
-                DbrClass::Time => native.time_dbr_type(),
-                DbrClass::Ctrl => native.ctrl_dbr_type(),
-                DbrClass::Sts => native.sts_dbr_type(),
-                DbrClass::Gr => native.gr_dbr_type(),
-                DbrClass::Plain => native.to_dbr_type() as u16,
-            };
+        self.within(timeout, || {
+            self.with_snapshot(|snap| {
+                let native = DbFieldType::from_u16(snap.native_type as u16)?;
+                // `from_u16` only yields the six CA wire types (0..6), so `native`
+                // is never `Int64` on this path; every arm below is therefore
+                // correct as written. The `Sts/Time/Ctrl/Gr` helpers route
+                // through `ca_wire_type()` (which would remap an `Int64` to the
+                // `*_DOUBLE` family); the `Plain` arm's `to_dbr_type()` is an
+                // identity map and relies solely on `native` being wire-bounded.
+                // The helpers are used for consistency, not for Int64 safety.
+                let request_type = match class {
+                    DbrClass::Time => native.time_dbr_type(),
+                    DbrClass::Ctrl => native.ctrl_dbr_type(),
+                    DbrClass::Sts => native.sts_dbr_type(),
+                    DbrClass::Gr => native.gr_dbr_type(),
+                    DbrClass::Plain => native.to_dbr_type() as u16,
+                };
 
-            self.read_raw(snap, request_type, count.into())
-        })?;
-        within(timeout, reply).await
+                self.read_raw(snap, request_type, count.into())
+            })
+        })
+        .await
     }
 
     /// Get a PV value requesting an **exact** DBR type code (`0..=38`),
@@ -2613,28 +2783,39 @@ impl CaChannel {
         count: impl Into<ReqCount>,
         timeout: Duration,
     ) -> CaResult<Snapshot> {
-        within(timeout, self.get_callback(dbr_type, count)?).await
+        let count = count.into();
+        self.within(timeout, || {
+            self.with_snapshot(|snap| self.read_raw(snap, dbr_type, count))
+        })
+        .await
     }
 
     /// `ca_array_get_callback` of exactly `dbr_type`, as
     /// [`Self::get_with_dbr_type`] sends it: the request is sent when this
     /// returns, and the returned future resolves with the server's answer —
     /// with no deadline, as libca has none; a disconnect resolves it with
-    /// `CaError::Disconnected`.
+    /// `CaError::Disconnected`. Past the circuit's send-backlog limit it
+    /// first blocks the calling thread until the circuit drains, failing
+    /// with `Disconnected` if the circuit turns unresponsive, as libca's
+    /// does; a client callback, and a thread whose executor cannot hand its
+    /// tasks over, sends at once. An async caller awaits
+    /// [`Self::send_backlog_drained`] first.
     pub fn get_callback(
         &self,
         dbr_type: u16,
         count: impl Into<ReqCount>,
     ) -> CaResult<impl std::future::Future<Output = CaResult<Snapshot>> + Send + 'static> {
+        self.send_backlog_drained_blocking()?;
         self.with_snapshot(|snap| self.read_raw(snap, dbr_type, count.into()))
     }
 
-    /// [`Self::get_callback`] answered on the coordinator, in this
-    /// channel's circuit order among the updates a callback subscription
+    /// [`Self::get_callback`] answered on the client's callback thread, in
+    /// this channel's circuit order among the updates a callback subscription
     /// ([`Self::subscribe_callback`]) takes there: `done` runs after the
     /// callback of every update read before the answer and before any read
     /// after it. Called exactly once, with the refusal when nothing was
-    /// sent and `Disconnected` when the get ends unanswered.
+    /// sent and `Disconnected` when the get ends unanswered. It waits out
+    /// the send backlog as [`Self::get_callback`] does.
     pub fn get_ordered(
         &self,
         dbr_type: u16,
@@ -2642,9 +2823,14 @@ impl CaChannel {
         done: impl FnOnce(CaResult<Snapshot>) + Send + 'static,
     ) {
         let count = count.into();
-        let mut done = Some(types::OrderedRead::new(
-            move |reply: CaResult<ReadReply>| done(reply.and_then(Self::decode_raw_read_reply)),
-        ));
+        let ordered =
+            types::OrderedRead::new(self.callbacks.clone(), move |reply: CaResult<ReadReply>| {
+                done(reply.and_then(Self::decode_raw_read_reply))
+            });
+        if let Err(e) = self.send_backlog_drained_blocking() {
+            return ordered.answer(Err(e));
+        }
+        let mut done = Some(ordered);
         let sent = self.with_snapshot(|snap| {
             let admit = admit_read(snap, dbr_type, count.resolve(snap.element_count))?;
             let writer = &snap.writer;
@@ -2719,20 +2905,36 @@ impl CaChannel {
 
     /// `ca_array_put_callback` of the native type, its completion awaited
     /// under the caller's `timeout` as C `caput -c` awaits it under
-    /// `caTimeout` (`caput.c:546`, `:565`). Every awaitable put takes its
-    /// bound; [`Self::put_callback`] is the one without.
+    /// `caTimeout` (`caput.c:546`, `:565`). [`Self::put_callback`] and
+    /// [`Self::put_with_completion`] hand over the completion with no
+    /// deadline.
     pub async fn put_with_timeout(&self, value: &EpicsValue, timeout: Duration) -> CaResult<()> {
-        within(timeout, self.issue_write_notify(value)?.reply()).await
+        self.within(timeout, || Ok(self.issue_write_notify(value)?.reply()))
+            .await
     }
 
     /// `ca_array_put_callback`: the request is sent when this returns, and
     /// the returned future resolves with the server's completion — with no
     /// deadline, as libca has none; a disconnect resolves it with
-    /// `CaError::Disconnected`.
+    /// `CaError::Disconnected`. It waits out the send backlog as
+    /// [`Self::get_callback`] does; [`Self::put_with_completion`] awaits it.
     pub fn put_callback(
         &self,
         value: &EpicsValue,
     ) -> CaResult<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
+        self.send_backlog_drained_blocking()?;
+        Ok(self.issue_write_notify(value)?.reply())
+    }
+
+    /// [`Self::put_callback`] for a caller that can await: it waits for the
+    /// circuit's send backlog, as libca's `ca_put_callback` does
+    /// (`ca_client_context.cpp:798-820`), then sends, and the returned
+    /// future resolves with the server's completion, with no deadline.
+    pub async fn put_with_completion(
+        &self,
+        value: &EpicsValue,
+    ) -> CaResult<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
+        self.send_backlog_drained().await?;
         Ok(self.issue_write_notify(value)?.reply())
     }
 
@@ -2743,6 +2945,7 @@ impl CaChannel {
         dbr_type: u16,
         value: &EpicsValue,
     ) -> CaResult<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
+        self.send_backlog_drained_blocking()?;
         Ok(self.issue_write_notify_as(dbr_type, value)?.reply())
     }
 
@@ -2810,16 +3013,26 @@ impl CaChannel {
         })
     }
 
-    /// Fire-and-forget put (CA_PROTO_WRITE). Returns immediately without
-    /// waiting for server acknowledgement. Used by ophyd's EpicsMotor.set()
-    /// which monitors DMOV for completion instead.
+    /// Put with no completion (CA_PROTO_WRITE): waits out the circuit's
+    /// send backlog, as libca's `ca_put` does, and never for the server's
+    /// acknowledgement. Used by ophyd's EpicsMotor.set(), which monitors
+    /// DMOV for completion instead.
     pub async fn put_nowait(&self, value: &EpicsValue) -> CaResult<()> {
-        self.put_no_callback(value)
+        self.send_backlog_drained().await?;
+        self.write_native(value)
     }
 
     /// `ca_array_put`: the request is sent when this returns, and nothing
-    /// reports its completion.
+    /// reports its completion. It waits out the send backlog as
+    /// [`Self::get_callback`] does (`oldChannelNotify.cpp:498`);
+    /// [`Self::put_nowait`] awaits it.
     pub fn put_no_callback(&self, value: &EpicsValue) -> CaResult<()> {
+        self.send_backlog_drained_blocking()?;
+        self.write_native(value)
+    }
+
+    /// A native-typed `CA_PROTO_WRITE`, sent at once.
+    fn write_native(&self, value: &EpicsValue) -> CaResult<()> {
         self.with_snapshot(|snap| {
             // Native encoding to match the native-typed header; see
             // `issue_write_notify`.
@@ -2855,10 +3068,9 @@ impl CaChannel {
         value: &EpicsValue,
         timeout: Duration,
     ) -> CaResult<()> {
-        within(
-            timeout,
-            self.issue_write_notify_as(dbr_type, value)?.reply(),
-        )
+        self.within(timeout, || {
+            Ok(self.issue_write_notify_as(dbr_type, value)?.reply())
+        })
         .await
     }
 
@@ -2867,16 +3079,25 @@ impl CaChannel {
         self.with_snapshot(|snap| self.send_write_notify(snap, dbr_type, value))
     }
 
-    /// Fire-and-forget variant of [`Self::put_as_dbr_with_timeout`] —
-    /// sends the payload under `dbr_type` via `CA_PROTO_WRITE` without
-    /// waiting for server acknowledgement.
+    /// [`Self::put_as_dbr_with_timeout`] with no completion — sends the
+    /// payload under `dbr_type` via `CA_PROTO_WRITE`, waiting out the send
+    /// backlog as [`Self::put_nowait`] does and never for the server's
+    /// acknowledgement.
     pub async fn put_as_dbr_nowait(&self, dbr_type: u16, value: &EpicsValue) -> CaResult<()> {
-        self.put_as_dbr_no_callback(dbr_type, value)
+        self.send_backlog_drained().await?;
+        self.write_as(dbr_type, value)
     }
 
-    /// [`Self::put_as_dbr_nowait`] for a caller that cannot await:
+    /// [`Self::put_as_dbr_nowait`] for a caller that cannot await, waiting
+    /// out the send backlog as [`Self::put_no_callback`] does:
     /// `ca_array_put`'s status is known once the request is queued.
     pub fn put_as_dbr_no_callback(&self, dbr_type: u16, value: &EpicsValue) -> CaResult<()> {
+        self.send_backlog_drained_blocking()?;
+        self.write_as(dbr_type, value)
+    }
+
+    /// A `CA_PROTO_WRITE` under `dbr_type`, sent at once.
+    fn write_as(&self, dbr_type: u16, value: &EpicsValue) -> CaResult<()> {
         self.with_snapshot(|snap| {
             self.send_write_nowait_fast(snap, dbr_type, admit_write(snap, value)?)
         })
@@ -2902,15 +3123,20 @@ impl CaChannel {
         // DBR_STRING = 0; count 1. The server interprets the bytes
         // against its own field type (e.g. ENUM menu resolution).
         let value = EpicsValue::String(value.into());
-        let write = self.with_snapshot(|snap| self.send_write_notify(snap, 0, &value))?;
-        within(timeout, write.reply()).await
+        self.within(timeout, || {
+            Ok(self
+                .with_snapshot(|snap| self.send_write_notify(snap, 0, &value))?
+                .reply())
+        })
+        .await
     }
 
-    /// Fire-and-forget variant of [`Self::put_string`] — sends the
-    /// value as `DBR_STRING` via `CA_PROTO_WRITE` without waiting for
-    /// server acknowledgement.
+    /// [`Self::put_string`] with no completion — sends the value as
+    /// `DBR_STRING` via `CA_PROTO_WRITE`, waiting out the send backlog as
+    /// [`Self::put_nowait`] does and never for the server's acknowledgement.
     pub async fn put_string_nowait(&self, value: &str) -> CaResult<()> {
         let value = EpicsValue::String(value.into());
+        self.send_backlog_drained().await?;
         self.with_snapshot(|snap| self.send_write_nowait_fast(snap, 0, admit_write(snap, &value)?))
     }
 
@@ -2928,13 +3154,20 @@ impl CaChannel {
         let value = EpicsValue::StringArray(values.iter().map(PvString::from).collect());
         // DBR_STRING = 0. The server interprets each 40-byte element
         // against its own field type (e.g. ENUM menu resolution).
-        let write = self.with_snapshot(|snap| self.send_write_notify(snap, 0, &value))?;
-        within(timeout, write.reply()).await
+        self.within(timeout, || {
+            Ok(self
+                .with_snapshot(|snap| self.send_write_notify(snap, 0, &value))?
+                .reply())
+        })
+        .await
     }
 
-    /// Fire-and-forget variant of [`Self::put_string_array`].
+    /// [`Self::put_string_array`] with no completion, waiting out the send
+    /// backlog as [`Self::put_nowait`] does and never for the server's
+    /// acknowledgement.
     pub async fn put_string_array_nowait(&self, values: &[String]) -> CaResult<()> {
         let value = EpicsValue::StringArray(values.iter().map(PvString::from).collect());
+        self.send_backlog_drained().await?;
         self.with_snapshot(|snap| self.send_write_nowait_fast(snap, 0, admit_write(snap, &value)?))
     }
 
@@ -3076,35 +3309,30 @@ impl CaChannel {
     ) -> CaResult<MonitorHandle> {
         let env = epics_base_rs::runtime::env::get_lossy("EPICS_CA_MONITOR_QUEUE")
             .and_then(|s| s.parse::<usize>().ok());
-        let queue_size = resolve_monitor_queue_size(env);
-        let (callback_tx, callback_rx) = mpsc::channel(queue_size);
-        let coalesce_slot = subscription::CoalesceSlot::new();
-        let consumer = subscription::Consumer::Handle {
-            tx: callback_tx,
-            slot: coalesce_slot.clone(),
-        };
+        let (tx, queue) = subscription::MonitorQueue::pair(resolve_monitor_queue_size(env));
         let subid = self
-            .subscribe_consumer(deadband, mask, kind, consumer)
+            .subscribe_consumer(deadband, mask, kind, subscription::Consumer::Handle(tx))
             .await?;
         Ok(MonitorHandle {
             subid,
-            callback_rx,
-            coalesce_slot,
+            queue,
             coord_tx: self.coord_tx.clone(),
             channel: self.clone(),
         })
     }
 
     /// Subscribe with `callback` called for each update, error and
-    /// disconnect (`Err` with ECA_DISCONN) of the native type at CA
+    /// disconnect (`Err(CaError::Disconnected)`) of the native type at CA
     /// autosize, as `ca_create_subscription` calls its handler.
     ///
-    /// The callback runs on the client's coordinator as the update is read,
-    /// so the callbacks of every subscription of this client run in wire
-    /// order, and a get or put reply read after an update settles after its
-    /// callback has returned — libca's order (`tcpiiu.cpp:1263`). It holds
-    /// up every channel of the client while it runs, so it must return
-    /// promptly: hand the update off, never block on this client.
+    /// The callback runs on the client's own callback thread, where its
+    /// ordered gets and exception handler also run, so the callbacks of
+    /// every subscription of this client run in wire order, and a get or put
+    /// reply read after an update settles after its callback has returned —
+    /// libca's order (`tcpiiu.cpp:1263`). While it runs it holds up the
+    /// client's other callbacks and those replies, never another client, so
+    /// it must return promptly: hand the update off, never block on this
+    /// client.
     pub async fn subscribe_callback<F>(&self, mask: u16, callback: F) -> CaResult<CallbackMonitor>
     where
         F: FnMut(CaResult<Snapshot>) + Send + 'static,
@@ -3145,10 +3373,14 @@ impl CaChannel {
             coord_tx: self.coord_tx.clone(),
             _channel: self.clone(),
         };
-        let consumer = subscription::Consumer::Callback {
+        let env = epics_base_rs::runtime::env::get_lossy("EPICS_CA_MONITOR_QUEUE")
+            .and_then(|s| s.parse::<usize>().ok());
+        let consumer = subscription::Consumer::callback(
             callback,
-            gone: monitor.gone.clone(),
-        };
+            monitor.gone.clone(),
+            self.callbacks.clone(),
+            resolve_monitor_queue_size(env),
+        );
         monitor.subid = self.subscribe_consumer(0.0, mask, kind, consumer).await?;
         Ok(monitor)
     }
@@ -3200,6 +3432,12 @@ impl CaChannel {
         kind: subscription::SubscribeType,
         consumer: subscription::Consumer,
     ) -> CaResult<u32> {
+        if self.refused {
+            return Err(self.not_connected());
+        }
+        // C `ca_create_subscription` subscribes whatever the wait answers
+        // (`oldChannelNotify.cpp:568-578`).
+        let _ = self.send_backlog_drained().await;
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self.coord_tx.send(CoordRequest::Subscribe {
             cid: self.cid,
@@ -3238,7 +3476,7 @@ impl CaChannel {
         self.conn_tx.fold()
     }
 
-    /// The reactor the owning client was created on.
+    /// The owning client's reactor.
     pub(crate) fn reactor(&self) -> &epics_base_rs::runtime::task::Reactor {
         &self.reactor
     }
@@ -3337,11 +3575,10 @@ pub use crate::protocol::ca_version;
 /// Handle for a monitor subscription. Dropping it cancels the subscription.
 pub struct MonitorHandle {
     subid: u32,
-    callback_rx: mpsc::Receiver<CaResult<Snapshot>>,
-    /// Shared coalesce slot — drained after the bounded `callback_rx`
-    /// is empty so the latest under-pressure snapshot is always
-    /// delivered. See [`subscription::CoalesceSlot`].
-    coalesce_slot: std::sync::Arc<subscription::CoalesceSlot>,
+    /// The bounded FIFO and its coalesce cells, so the latest
+    /// under-pressure snapshot is always delivered. See
+    /// [`subscription::MonitorQueue`].
+    queue: subscription::QueueRx,
     coord_tx: mpsc::UnboundedSender<CoordRequest>,
     /// Parent channel — kept so [`MonitorHandle::channel`] can return
     /// the same handle libca's `ca_evid_to_chid(evid)` would. Cheap to
@@ -3364,57 +3601,22 @@ impl MonitorHandle {
 
     /// Receive the next monitor update.
     ///
-    /// Order of preference:
-    /// 1. Anything buffered in the bounded channel (preserves FIFO
-    ///    under normal load).
-    /// 2. The coalesce slot, populated when the channel was full
-    ///    at delivery time (`subscription::Consumer::Handle`).
-    /// 3. Block until either a new channel item lands or the
-    ///    producer signals the slot via `Notify`.
+    /// Values and errors come in arrival order. Once the queue is full,
+    /// values and errors merge into the newest entry until the queue has
+    /// drained, so the latest state wins; a lost circuit's disconnect is
+    /// never merged. A disconnect is [`CaError::Disconnected`], and the
+    /// subscription resumes with the channel.
+    /// With nothing queued this blocks until the producer writes.
     ///
     /// `None` means the producer side closed (subscription cancelled
     /// or coordinator shut down).
     ///
-    /// While the subscription is [paused](Self::pause) the bounded
-    /// channel backlog (pre-pause values) and any bypassing errors
-    /// (e.g. `ECA_DISCONN`) are still delivered, but the held latest
-    /// value in the coalesce slot is withheld until [`Self::resume`].
+    /// While the subscription is [paused](Self::pause) the queued
+    /// backlog (pre-pause values) and any bypassing errors
+    /// (e.g. [`CaError::Disconnected`]) are still delivered, but the held latest
+    /// value is withheld until [`Self::resume`].
     pub async fn recv(&mut self) -> Option<CaResult<Snapshot>> {
-        use tokio::sync::mpsc::error::TryRecvError;
-        loop {
-            // 1. Drain the bounded channel first. The channel carries
-            //    pre-pause backlog (3a) and pause-bypassing errors, so
-            //    it is always readable regardless of pause state.
-            match self.callback_rx.try_recv() {
-                Ok(msg) => return Some(msg),
-                Err(TryRecvError::Disconnected) => return None,
-                Err(TryRecvError::Empty) => {}
-            }
-            // 2. Channel empty — take the coalesce slot if anything is
-            //    deliverable now. `take_deliverable` returns an `Err`
-            //    even while paused (errors bypass pause), a value when
-            //    not paused or buffered before the pause, and `None`
-            //    for a value held during pause. Atomic against `resume`.
-            //
-            if let Some(msg) = self.coalesce_slot.take_deliverable() {
-                return Some(msg);
-            }
-            // 3. Nothing deliverable — wait. `notified` fires on a
-            //    non-paused slot write, an error write, or `resume`.
-            //    On a value arriving during pause the producer holds it
-            //    in the slot WITHOUT notifying, so we correctly stay
-            //    parked until resume or an error.
-            let notified = self.coalesce_slot.notified();
-            tokio::pin!(notified);
-            tokio::select! {
-                msg = self.callback_rx.recv() => return msg,
-                _ = &mut notified => {
-                    // Loop and recheck — slot/channel/pause state may
-                    // have changed. Each subscription owns its slot, so
-                    // a spurious wake is harmless.
-                }
-            }
-        }
+        self.queue.recv().await
     }
 
     /// Pause value-monitor delivery — client-side only, **no CA wire
@@ -3422,12 +3624,12 @@ impl MonitorHandle {
     ///
     /// - new value updates coalesce into the latest slot and are NOT
     ///   yielded by [`Self::recv`] (semantic 2a);
-    /// - the bounded-channel backlog captured before the pause stays
+    /// - the queued backlog captured before the pause stays
     ///   readable and drains normally on `recv` (semantic 3a);
     /// - connection/terminal errors (`ECA_DISCONN`, monitor status
     ///   errors) bypass the pause and are delivered immediately.
     ///
-    /// On [`Self::resume`] the channel backlog drains first, then the
+    /// On [`Self::resume`] the queued backlog drains first, then the
     /// single held latest value is delivered.
     ///
     /// This is the option-1 virtual pause. A wire-level
@@ -3436,19 +3638,19 @@ impl MonitorHandle {
     /// lifecycle — and is intentionally NOT folded into this method;
     /// it would be a separate `pause_server`-style API.
     pub fn pause(&self) {
-        self.coalesce_slot.set_paused(true);
+        self.queue.set_paused(true);
     }
 
     /// Resume a [paused](Self::pause) subscription. Wakes a parked
     /// [`Self::recv`] so the held latest value is flushed after the
     /// channel backlog. No-op (and no wake) if not currently paused.
     pub fn resume(&self) {
-        self.coalesce_slot.set_paused(false);
+        self.queue.set_paused(false);
     }
 
     /// Whether the subscription is currently paused.
     pub fn is_paused(&self) -> bool {
-        self.coalesce_slot.is_paused()
+        self.queue.is_paused()
     }
 }
 
@@ -3461,8 +3663,8 @@ impl Drop for MonitorHandle {
 }
 
 /// A subscription made with [`CaChannel::subscribe_callback`]. Dropping it
-/// cancels the subscription; a call the coordinator had already begun when
-/// it dropped may still run.
+/// cancels the subscription; a call already begun on the client's callback
+/// thread when it dropped may still run.
 pub struct CallbackMonitor {
     /// 0 until the coordinator answers; never a live subid.
     subid: u32,
@@ -3516,8 +3718,10 @@ async fn run_coordinator(
     diag: Arc<CaDiagnostics>,
     exception_slot: types::CaExceptionSlot,
     search_attempts: types::SearchAttempts,
+    callback_thread: callbacks::CallbackThread,
     #[cfg(ca_beacon_monitor)] beacon_ctrl_tx: mpsc::UnboundedSender<beacon_monitor::BeaconControl>,
 ) {
+    let lane = callback_thread.lane();
     let mut channels: HashMap<u32, ChannelInner> = HashMap::new();
     let mut pending_wait_connected: HashMap<u32, Vec<oneshot::Sender<()>>> = HashMap::new();
     let mut pending_found: HashMap<u32, (SocketAddr, types::ReplySetUp)> = HashMap::new();
@@ -3537,11 +3741,16 @@ async fn run_coordinator(
                         for waiter in pending_wait_connected.remove(&cid).unwrap_or_default() {
                             conn_tx.add_waiter(waiter);
                         }
+                        let link = if channel_name_is_creatable(pv_name.as_bytes()) {
+                            Link::Searching
+                        } else {
+                            Link::Refused
+                        };
                         channels.insert(cid, ChannelInner {
                             cid,
-                            pv_name: pv_name.clone(),
+                            pv_name,
                             priority,
-                            link: Link::Searching,
+                            link,
                             sid: 0,
                             last_native: None,
                             element_count: 0,
@@ -3551,18 +3760,10 @@ async fn run_coordinator(
                             last_connected_at: None,
                         });
                         // Process any Found response that arrived before registration.
-                        if let Some((server_addr, set_up)) = pending_found.remove(&cid) {
-                            let ch = channels.get_mut(&cid).unwrap();
-                            ch.link = Link::Creating;
-                            ch.server_addr = Some(server_addr);
-                            ch.sid = set_up.sid;
-                            let _ = transport_tx.send(TransportCommand::CreateChannel {
-                                cid,
-                                pv_name,
-                                server_addr,
-                                priority,
-                                set_up,
-                            });
+                        if let Some((server_addr, set_up)) = pending_found.remove(&cid)
+                            && let Some(ch) = channels.get_mut(&cid)
+                        {
+                            create_found(ch, server_addr, set_up, &transport_tx);
                         }
                     }
                     CoordRequest::WaitConnected { cid, reply } => {
@@ -3878,19 +4079,7 @@ async fn run_coordinator(
                 match resp {
                     SearchResponse::Found { cid, server_addr, set_up } => {
                         if let Some(ch) = channels.get_mut(&cid) {
-                            if ch.state() == ChannelState::Searching || ch.state() == ChannelState::Disconnected {
-                                let priority = ch.priority;
-                                ch.link = Link::Creating;
-                                ch.server_addr = Some(server_addr);
-                                ch.sid = set_up.sid;
-                                let _ = transport_tx.send(TransportCommand::CreateChannel {
-                                    cid,
-                                    pv_name: ch.pv_name.clone(),
-                                    server_addr,
-                                    priority,
-                                    set_up,
-                                });
-                            }
+                            create_found(ch, server_addr, set_up, &transport_tx);
                         } else {
                             // Channel not registered yet — stash the Found
                             // response so RegisterChannel can process it.
@@ -4179,14 +4368,14 @@ async fn run_coordinator(
                             MonitorDeliveryOutcome::Filtered
                             | MonitorDeliveryOutcome::NotFound => {}
                         }
-                        // The update is in its subscription: a reply read
-                        // after it may now resolve.
-                        drop(delivery);
+                        // A reply read after the update resolves once it is
+                        // in its subscription and its callback has returned.
+                        lane.release(delivery);
                     }
                     TransportEvent::ReadDone(read) => {
                         let types::ReadDone { done, result, delivery } = *read;
                         done.answer(result);
-                        drop(delivery);
+                        lane.release(delivery);
                     }
                     TransportEvent::MonitorStatusError { subid, eca_status, delivery } => {
                         // libca `cac::eventAddRespAction`
@@ -4220,7 +4409,7 @@ async fn run_coordinator(
                             MonitorDeliveryOutcome::Filtered
                             | MonitorDeliveryOutcome::NotFound => {}
                         }
-                        drop(delivery);
+                        lane.release(delivery);
                     }
                     TransportEvent::AccessRightsChanged(update) => {
                         let types::AccessRightsUpdate { cid, access, circuit } = *update;
@@ -4266,10 +4455,10 @@ async fn run_coordinator(
                             }
                         }
                     }
-                    TransportEvent::TcpClosed { server_addr, priority, circuit: io, .. } => {
+                    TransportEvent::TcpClosed { server_addr, priority, circuit: closed } => {
                         let circuit = (server_addr, priority);
                         metrics::counter!("ca_client_tcp_closed_total", "server" => server_addr.to_string()).increment(1);
-                        handle_disconnect(&mut channels, &mut subscriptions, &search_tx, circuit, &io, &diag, &snapshots, &exception_slot);
+                        handle_disconnect(&mut channels, &mut subscriptions, &search_tx, circuit, closed.io(), &diag, &snapshots, &exception_slot);
                     }
                     TransportEvent::ServerDisconnect { cid, server_addr, circuit } => {
                         handle_server_disconnect(
@@ -4552,8 +4741,9 @@ fn disconnect_channels(
         // clears both permits as the channel leaves the circuit, before any
         // callback runs, so a handler that reads the rights sees no-rights.
         // An unresponsive channel stays on its circuit
-        // (`tcpiiu.cpp:929-937` only moves it to `unrespCircuit`), so its
-        // permits are held and `ca_write_access` keeps answering them.
+        // (`tcpiiu.cpp:929-937` only moves it to `unrespCircuit`), so the
+        // permits its server granted are held for the recovery; callers read
+        // none meanwhile, as the event below tells them.
         ch.link = kind.leave(std::mem::replace(&mut ch.link, Link::Disconnected));
         if kind == DisconnectKind::CircuitGone {
             ch.access_rights = NO_RIGHTS;
@@ -4635,6 +4825,32 @@ fn handle_server_disconnect(
     );
 }
 
+/// The search found `ch`'s server: its CREATE_CHAN goes to the transport,
+/// if the search is for it.
+fn create_found(
+    ch: &mut ChannelInner,
+    server_addr: SocketAddr,
+    set_up: types::ReplySetUp,
+    transport_tx: &mpsc::UnboundedSender<TransportCommand>,
+) {
+    if !matches!(
+        ch.state(),
+        ChannelState::Searching | ChannelState::Disconnected
+    ) {
+        return;
+    }
+    ch.link = Link::Creating;
+    ch.server_addr = Some(server_addr);
+    ch.sid = set_up.sid;
+    let _ = transport_tx.send(TransportCommand::CreateChannel {
+        cid: ch.cid,
+        pv_name: ch.pv_name.clone(),
+        server_addr,
+        priority: ch.priority,
+        set_up,
+    });
+}
+
 /// Back to search with no callback, as C's `tcpiiu::disconnectAllChannels`
 /// hands a channel still waiting on its create reply to
 /// `installDisconnectedChannel` alone (`tcpiiu.cpp:1822-1833`).
@@ -4648,9 +4864,8 @@ fn requeue_create(ch: &mut ChannelInner, search_tx: &mpsc::UnboundedSender<Searc
 }
 
 fn schedule_reconnect(ch: &ChannelInner, search_tx: &mpsc::UnboundedSender<SearchRequest>) {
-    // `placement` puts a `Reconnect` in the current bucket of the search
-    // engine's 30-bucket ring, sent on the next tick, and
-    // `cascade_smoothed_next` spreads its retries.
+    // A `Reconnect` starts on the search engine's first early rung and
+    // joins its 30-bucket ring only if the early rungs go unanswered.
     let _ = search_tx.send(SearchRequest::Schedule {
         cid: ch.cid,
         pv_name: ch.pv_name.clone(),
@@ -4766,7 +4981,7 @@ where
     let mut port_targets: HashSet<SocketAddr> = HashSet::new();
 
     for (state, addr_opt) in channel_states {
-        if !state.is_operational() {
+        if !state.is_installed() {
             continue;
         }
         let Some(addr) = addr_opt else { continue };
@@ -4808,7 +5023,7 @@ where
 {
     let mut circuits = HashSet::<types::CircuitKey>::new();
     for (state, addr_opt, priority) in channel_states {
-        if !state.is_operational() {
+        if !state.is_installed() {
             continue;
         }
         let Some(addr) = addr_opt else { continue };
@@ -5015,9 +5230,8 @@ pub(crate) fn parse_addr_list_with_hostnames() -> CaResult<Vec<AddrEntry>> {
     Ok(crate::iocinf::remove_duplicate_addresses(addrs, |e| e.sock))
 }
 
-/// AUTO_ADDR_LIST=YES expansion: append broadcast NICs, then a C-parity
-/// loopback fallback (when bcast enumeration is empty), then the
-/// Rust-only limited-broadcast safety net. Extracted from
+/// AUTO_ADDR_LIST=YES expansion: append broadcast NICs, or the C-parity
+/// loopback fallback when bcast enumeration is empty. Extracted from
 /// `parse_addr_list_with_hostnames` so the bcast list can be injected
 /// in unit tests (real-NIC enumeration is environment-dependent).
 fn append_auto_addr_entries(addrs: &mut Vec<AddrEntry>, bcasts: &[Ipv4Addr], server_port: u16) {
@@ -5031,10 +5245,7 @@ fn append_auto_addr_entries(addrs: &mut Vec<AddrEntry>, bcasts: &[Ipv4Addr], ser
     // lines 199-223): when AUTO=YES AND broadcast-interface
     // enumeration returns nothing, add `INADDR_LOOPBACK` so a
     // pure-localhost setup (CI container, single-NIC dev box, host
-    // with only `lo`) still surfaces an in-host IOC. Without this,
-    // the only fallback below (`255.255.255.255`) reaches no
-    // interface on a host without a routable subnet, and
-    // localhost-only IOCs become invisible. Distinct from the
+    // with only `lo`) still surfaces an in-host IOC. Distinct from the
     // explicit `EPICS_CA_ADDR_LIST` path above — that one already
     // handles operators who name their loopback IOC explicitly.
     if bcasts.is_empty() {
@@ -5042,17 +5253,6 @@ fn append_auto_addr_entries(addrs: &mut Vec<AddrEntry>, bcasts: &[Ipv4Addr], ser
         if !addrs.iter().any(|e| e.sock == loopback) {
             addrs.push(AddrEntry::new(loopback, None, server_port));
         }
-    }
-    // Rust-only safety net (no C analogue): limited broadcast as a
-    // last-resort fallback. Multi-NIC enumeration may return only
-    // unusable broadcasts (point-to-point, IPv6-only), and
-    // `255.255.255.255` is the kernel's degenerate destination that
-    // the routing table usually pins to the default-route NIC.
-    // Cheap to include — `removeDuplicateAddresses` upstream is the
-    // CA-side dedupe, ours is the `!any` guard above.
-    let fallback = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, server_port));
-    if !addrs.iter().any(|e| e.sock == fallback) {
-        addrs.push(AddrEntry::new(fallback, None, server_port));
     }
 }
 
@@ -5300,48 +5500,35 @@ mod auto_addr_list_tests {
         SocketAddr::V4(SocketAddrV4::new(ip, port))
     }
 
+    fn socks(addrs: &[AddrEntry]) -> Vec<SocketAddr> {
+        addrs.iter().map(|e| e.sock).collect()
+    }
+
     /// C parity — `iocinf.cpp::configureChannelAccessAddressList`
-    /// lines 199-223 add INADDR_LOOPBACK when broadcast enumeration
-    /// returns nothing. Without this, a pure-localhost host hits the
-    /// 255.255.255.255 path only and loopback IOCs are invisible.
+    /// lines 199-223 add INADDR_LOOPBACK, and only it, when broadcast
+    /// enumeration returns nothing.
     #[test]
     fn loopback_added_when_no_broadcasts() {
         let mut addrs: Vec<AddrEntry> = Vec::new();
         append_auto_addr_entries(&mut addrs, &[], 5064);
-        assert!(
-            addrs
-                .iter()
-                .any(|e| e.sock == sock(Ipv4Addr::LOCALHOST, 5064))
-        );
-        assert!(
-            addrs
-                .iter()
-                .any(|e| e.sock == sock(Ipv4Addr::BROADCAST, 5064))
-        );
+        assert_eq!(socks(&addrs), [sock(Ipv4Addr::LOCALHOST, 5064)]);
     }
 
-    /// When real broadcast NICs exist, loopback is NOT injected
-    /// (matches C: `if ellCount(&tmpList) == 0` gate).
+    /// When real broadcast NICs exist, the auto list is exactly their
+    /// broadcasts: no loopback (C's `if ellCount(&tmpList) == 0` gate) and
+    /// no limited broadcast, which C never adds and which would reach an
+    /// IOC on one of those subnets a second time.
     #[test]
     fn loopback_not_added_when_broadcasts_present() {
         let mut addrs: Vec<AddrEntry> = Vec::new();
-        let bcasts = vec![Ipv4Addr::new(192, 168, 1, 255)];
+        let bcasts = [
+            Ipv4Addr::new(192, 168, 1, 255),
+            Ipv4Addr::new(10, 0, 0, 255),
+        ];
         append_auto_addr_entries(&mut addrs, &bcasts, 5064);
-        assert!(
-            addrs
-                .iter()
-                .any(|e| e.sock == sock(Ipv4Addr::new(192, 168, 1, 255), 5064))
-        );
-        assert!(
-            !addrs
-                .iter()
-                .any(|e| e.sock == sock(Ipv4Addr::LOCALHOST, 5064))
-        );
-        // Rust-only safety net still added.
-        assert!(
-            addrs
-                .iter()
-                .any(|e| e.sock == sock(Ipv4Addr::BROADCAST, 5064))
+        assert_eq!(
+            socks(&addrs),
+            [sock(bcasts[0], 5064), sock(bcasts[1], 5064)]
         );
     }
 
@@ -5359,22 +5546,15 @@ mod auto_addr_list_tests {
         assert_eq!(count, 1, "loopback must not be duplicated");
     }
 
-    /// Custom EPICS_CA_SERVER_PORT carries into all synthesized
-    /// entries (loopback + safety-net broadcast).
+    /// Custom EPICS_CA_SERVER_PORT carries into the synthesized entries.
     #[test]
     fn respects_custom_server_port() {
         let mut addrs: Vec<AddrEntry> = Vec::new();
         append_auto_addr_entries(&mut addrs, &[], 5066);
-        assert!(
-            addrs
-                .iter()
-                .any(|e| e.sock == sock(Ipv4Addr::LOCALHOST, 5066))
-        );
-        assert!(
-            addrs
-                .iter()
-                .any(|e| e.sock == sock(Ipv4Addr::BROADCAST, 5066))
-        );
+        assert_eq!(socks(&addrs), [sock(Ipv4Addr::LOCALHOST, 5066)]);
+        let mut addrs: Vec<AddrEntry> = Vec::new();
+        append_auto_addr_entries(&mut addrs, &[Ipv4Addr::new(192, 168, 1, 255)], 5066);
+        assert_eq!(socks(&addrs), [sock(Ipv4Addr::new(192, 168, 1, 255), 5066)]);
     }
 }
 
@@ -5401,6 +5581,20 @@ mod addr_entry_tests {
         let refreshed = entry.refresh_dns().expect("noop refresh succeeds");
         assert_eq!(refreshed, original_sock);
     }
+}
+
+/// C `MAX_UDP_SEND - sizeof(caHdr)` (`caProto.h:66` = 1024, minus the
+/// 16-byte header): the largest `strlen(name) + 1` a search datagram can
+/// carry, and the bound `nciu`'s constructor tests (`nciu.cpp:56`).
+const MAX_CHANNEL_NAME_BYTES: usize = 1024 - 16;
+
+/// Whether `ca_create_channel` takes `name`: not empty (`cac.cpp:523-525`)
+/// and, with its NUL, within a search datagram's room (`nciu.cpp:53-58`).
+/// C refuses either with ECA_BADSTR.
+pub(crate) fn channel_name_is_creatable(name: &[u8]) -> bool {
+    // C tests `strlen(name) + 1 > bound` because the NUL travels on the
+    // wire with the name; the same bound without the NUL is `len < bound`.
+    !name.is_empty() && name.len() < MAX_CHANNEL_NAME_BYTES
 }
 
 /// Apply PV-name expansion when `EPICS_CA_USE_SHELL_VARS=YES`. libca has no
@@ -6252,27 +6446,28 @@ mod monitor_pause_tests {
     /// 3. `resume` releases the held latest, in order after the backlog.
     #[epics_macros_rs::epics_test]
     async fn pause_holds_value_resume_releases_after_backlog() {
-        let (callback_tx, callback_rx) = mpsc::channel::<CaResult<Snapshot>>(4);
+        let (tx, queue) = subscription::MonitorQueue::pair(4);
         let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
-        let coalesce_slot = subscription::CoalesceSlot::new();
         let mut handle = MonitorHandle {
             subid: 1,
-            callback_rx,
-            coalesce_slot: coalesce_slot.clone(),
+            queue,
             channel: CaChannel::for_test(coord_tx.clone()),
             coord_tx,
         };
 
-        // Pre-pause backlog: value 1 already in the channel.
-        callback_tx.try_send(Ok(snap(1))).expect("enqueue backlog");
+        // Pre-pause backlog: value 1 already in the FIFO.
+        assert!(matches!(
+            tx.value(snap(1)),
+            subscription::MonitorDeliveryOutcome::Delivered
+        ));
 
         handle.pause();
 
-        // A value arrives DURING pause → producer holds it in the slot
-        // (route_value Slotted path).
+        // A value arrives DURING pause → producer holds it in the `gated`
+        // cell.
         assert!(matches!(
-            coalesce_slot.route_value(snap(2)),
-            subscription::ValueRoute::Slotted
+            tx.value(snap(2)),
+            subscription::MonitorDeliveryOutcome::Slotted
         ));
 
         // (3a) The pre-pause backlog is still delivered while paused.
@@ -6284,9 +6479,9 @@ mod monitor_pause_tests {
         assert_eq!(v1.value, EpicsValue::Long(1), "pre-pause backlog (1)");
 
         // (2a) The held value (2) must NOT be delivered while paused.
-        // Everything `recv` does before it can park is synchronous —
-        // `try_recv` on the (now empty) channel, then `take_deliverable`,
-        // which by I3 has no `gated` branch to read — so ONE poll reaches
+        // Everything `recv` does before it can park is synchronous — one
+        // locked take of the (now empty) FIFO and the cells, which by I3
+        // has no `gated` branch to read — so ONE poll reaches
         // the `notified()` park, and `Pending` is the observation itself: a
         // leak would have completed this very poll with value 2. No real
         // time is involved, so there is no window for a slow machine to
@@ -6299,13 +6494,13 @@ mod monitor_pause_tests {
             "held value must stay withheld while paused (recv-side gate)"
         );
 
-        // resume → the held latest is released. Driven through the test's
-        // own `Arc<CoalesceSlot>` because `handle` is mutably borrowed by
+        // resume → the held latest is released. Driven through the
+        // producer end's queue because `handle` is mutably borrowed by
         // the parked `recv` above; `MonitorHandle::resume` is exactly this
         // `set_paused(false)` call. Awaiting the SAME future is what makes
         // the release observable: `set_paused` notifies the `Notified` that
         // poll registered, so the next poll returns the value with no wait.
-        coalesce_slot.set_paused(false);
+        tx.queue().set_paused(false);
         let v2 = held.await.expect("Some").expect("Ok");
         assert_eq!(v2.value, EpicsValue::Long(2), "held latest after resume");
     }
@@ -6334,32 +6529,31 @@ mod monitor_pause_tests {
     /// resume.
     #[epics_macros_rs::epics_test]
     async fn pause_does_not_hide_errors() {
-        let (callback_tx, callback_rx) = mpsc::channel::<CaResult<Snapshot>>(4);
+        let (tx, queue) = subscription::MonitorQueue::pair(4);
         let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
-        let coalesce_slot = subscription::CoalesceSlot::new();
         let mut handle = MonitorHandle {
             subid: 1,
-            callback_rx,
-            coalesce_slot,
+            queue,
             channel: CaChannel::for_test(coord_tx.clone()),
             coord_tx,
         };
 
         handle.pause();
 
-        // An error reaches the channel (errors bypass pause; they do
-        // not go through the value-only `route_value` gate).
-        callback_tx
-            .try_send(Err(CaError::ServerError(192))) // ECA_DISCONN
-            .expect("enqueue error");
+        // An error reaches the FIFO (errors bypass pause; they do not go
+        // through the value-only gate).
+        assert!(matches!(
+            tx.error(CaError::Disconnected),
+            subscription::MonitorDeliveryOutcome::Delivered
+        ));
 
         let got = epics_base_rs::runtime::task::timeout(Duration::from_millis(200), handle.recv())
             .await
             .expect("error must deliver while paused")
             .expect("Some");
         assert!(
-            matches!(got, Err(CaError::ServerError(192))),
-            "ECA_DISCONN must bypass pause"
+            matches!(got, Err(CaError::Disconnected)),
+            "the disconnect must bypass pause"
         );
     }
 }
@@ -6392,11 +6586,12 @@ mod receive_watchdog_delay_tests {
             Arc::new(CaDiagnostics::default()),
             types::CaExceptionSlot::default(),
             Arc::new(dashmap::DashMap::new()),
+            callbacks::CallbackThread::inline(),
             #[cfg(ca_beacon_monitor)]
             beacon_ctrl_tx,
         ));
         let ch = CaChannel::for_test(coord_tx.clone());
-        let (conn_tx, mut conn_rx) = state::ConnEvents::new(16);
+        let (conn_tx, mut conn_rx) = state::ConnEvents::new(16, callbacks::CallbackLane::inline());
         coord_tx
             .send(CoordRequest::RegisterChannel {
                 cid: ch.cid,
@@ -6429,11 +6624,7 @@ mod receive_watchdog_delay_tests {
                     access: AccessRights::from_u32(3),
                     server_addr: addr,
                     priority: 0,
-                    writer: DirectServerWriter {
-                        write_tx: mpsc::unbounded_channel().0,
-                        pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                        io: circuit.clone(),
-                    },
+                    writer: DirectServerWriter::new(mpsc::unbounded_channel().0, circuit.clone()),
                 },
             )))
             .unwrap();
@@ -6457,8 +6648,7 @@ mod receive_watchdog_delay_tests {
             .send(TransportEvent::TcpClosed {
                 server_addr: addr,
                 priority: 0,
-                circuit,
-                _owner: transport::close::Owner::forged(),
+                circuit: transport::close::Owner::forged(circuit),
             })
             .unwrap();
         while conn_rx.recv().await.expect("connection events") != ConnectionEvent::Disconnected {}
@@ -6490,7 +6680,7 @@ mod disconnect_transition_tests {
         cid: u32,
         priority: u8,
     ) -> (ChannelInner, broadcast::Receiver<ConnectionEvent>) {
-        let (conn_tx, conn_rx) = state::ConnEvents::new(16);
+        let (conn_tx, conn_rx) = state::ConnEvents::new(16, callbacks::CallbackLane::inline());
         let ch = ChannelInner {
             cid,
             pv_name: format!("TEST:PV{cid}").into(),
@@ -6540,12 +6730,11 @@ mod disconnect_transition_tests {
             let raised: Arc<parking_lot::Mutex<Vec<(u32, Vec<u8>, types::ExceptionSite)>>> =
                 Arc::new(parking_lot::Mutex::new(Vec::new()));
             let sink = raised.clone();
-            let slot: types::CaExceptionSlot = Arc::new(parking_lot::RwLock::new(Some(Arc::new(
-                move |exc: &types::CaException| {
-                    sink.lock()
-                        .push((exc.status.unwrap_or(0), exc.message.clone(), exc.source));
-                },
-            ))));
+            let slot = types::CaExceptionSlot::default();
+            slot.replace(Arc::new(move |exc: &types::CaException| {
+                sink.lock()
+                    .push((exc.status.unwrap_or(0), exc.message.clone(), exc.source));
+            }));
             // The close names the circuit the channel is on.
             let circuit = channels
                 .get(&42)
@@ -6657,11 +6846,10 @@ mod disconnect_transition_tests {
         .unwrap();
         let raised = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let sink = raised.clone();
-        let slot: types::CaExceptionSlot = Arc::new(parking_lot::RwLock::new(Some(Arc::new(
-            move |_: &types::CaException| {
-                sink.fetch_add(1, Ordering::Relaxed);
-            },
-        ))));
+        let slot = types::CaExceptionSlot::default();
+        slot.replace(Arc::new(move |_: &types::CaException| {
+            sink.fetch_add(1, Ordering::Relaxed);
+        }));
         let mut subscriptions = SubscriptionRegistry::new();
         let (search_tx, _search_rx) = mpsc::unbounded_channel();
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
@@ -6714,10 +6902,11 @@ mod disconnect_transition_tests {
             Arc::new(CaDiagnostics::default()),
             types::CaExceptionSlot::default(),
             Arc::new(dashmap::DashMap::new()),
+            callbacks::CallbackThread::inline(),
             #[cfg(ca_beacon_monitor)]
             beacon_ctrl_tx,
         ));
-        let (conn_tx, mut conn_rx) = state::ConnEvents::new(16);
+        let (conn_tx, mut conn_rx) = state::ConnEvents::new(16, callbacks::CallbackLane::inline());
         coord_tx
             .send(CoordRequest::RegisterChannel {
                 cid: 1,
@@ -6747,11 +6936,7 @@ mod disconnect_transition_tests {
                 access: AccessRights::from_u32(3),
                 server_addr: addr(),
                 priority: 0,
-                writer: DirectServerWriter {
-                    write_tx: mpsc::unbounded_channel().0,
-                    pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                    io: io.clone(),
-                },
+                writer: DirectServerWriter::new(mpsc::unbounded_channel().0, io.clone()),
             }))
         };
         let a = types::CircuitIo::new();
@@ -6766,8 +6951,7 @@ mod disconnect_transition_tests {
             .send(TransportEvent::TcpClosed {
                 server_addr: addr(),
                 priority: 0,
-                circuit: a.clone(),
-                _owner: transport::close::Owner::forged(),
+                circuit: transport::close::Owner::forged(a.clone()),
             })
             .unwrap();
         event_tx.send(created(&a)).unwrap();
@@ -7074,11 +7258,7 @@ mod deadline_tests {
                 server_addr: "127.0.0.1:5064".parse().unwrap(),
                 access_rights: AccessRights::from_u32(3),
                 state: ChannelState::Connected,
-                writer: DirectServerWriter {
-                    write_tx,
-                    pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                    io: types::CircuitIo::new(),
-                },
+                writer: DirectServerWriter::new(write_tx, types::CircuitIo::new()),
                 server_minor: 13,
             },
         );
@@ -7181,6 +7361,52 @@ mod deadline_tests {
         .await
         .expect("get_many_with_timeout ended");
         assert!(matches!(many[..], [Err(CaError::Disconnected)]), "{many:?}");
+    }
+
+    /// One circuit's send backlog holds up only its own reads: a read on a
+    /// free circuit is sent and answered while a congested circuit's wait
+    /// outlasts the bound, and only the congested read ends `Timeout`, unsent.
+    #[tokio::test(start_paused = true)]
+    async fn a_congested_circuit_holds_up_only_its_own_reads_in_get_many() {
+        let (congested, mut congested_frames) = connected();
+        congested
+            .with_snapshot(|s| {
+                s.writer
+                    .send_frame(vec![0; types::SEND_BACKLOG_WAIT_ABOVE + 1])
+            })
+            .expect("the backlog");
+        congested_frames.try_recv().expect("the backlog");
+        let (free, mut free_frames) = connected();
+
+        let channels = [congested.clone(), free.clone()];
+        let many =
+            tokio::spawn(async move { CaChannel::get_many_with_timeout(&channels, BOUND).await });
+        let sent = task::timeout(AN_HOUR, free_frames.recv()).await;
+        assert!(
+            matches!(sent, Ok(Some(_))),
+            "the free circuit's read is sent before the bound"
+        );
+        let reply = ReadReply::Plain {
+            dbr_type: DbFieldType::Double,
+            value: EpicsValue::Double(4.5),
+        };
+        assert!(
+            take_waiter(&free)
+                .send(types::Answer::local(Ok(reply)))
+                .is_ok(),
+            "the free read waits for its answer"
+        );
+        let got = many.await.expect("get_many_with_timeout ran");
+        assert!(matches!(got[0], Err(CaError::Timeout)), "{got:?}");
+        assert!(
+            matches!(&got[1], Ok((DbFieldType::Double, EpicsValue::Double(v))) if *v == 4.5),
+            "{got:?}"
+        );
+        assert!(
+            congested_frames.try_recv().is_err(),
+            "the congested read is never sent"
+        );
+        assert!(circuit(&congested).pending_reads().is_empty());
     }
 
     /// The put-callback counterpart: no completion can come on a dead
@@ -7328,11 +7554,8 @@ mod deadline_tests {
         old.close();
         let (write_tx, mut frames) = mpsc::unbounded_channel();
         let new = types::CircuitIo::new();
-        ch.snapshots.get_mut(&ch.cid).unwrap().writer = DirectServerWriter {
-            write_tx,
-            pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            io: new.clone(),
-        };
+        ch.snapshots.get_mut(&ch.cid).unwrap().writer =
+            DirectServerWriter::new(write_tx, new.clone());
         let (many, ()) = tokio::join!(
             CaChannel::get_many_with_timeout(chans, BOUND),
             answer_read(&new, &mut frames)
@@ -7521,7 +7744,6 @@ mod refused_before_queueing_tests {
     //! the refusal to.
     use super::*;
     use epics_base_rs::error::CaOp;
-    use std::sync::atomic::AtomicUsize;
 
     const READ_ONLY: u32 = 1;
     const WRITE_ONLY: u32 = 2;
@@ -7557,11 +7779,7 @@ mod refused_before_queueing_tests {
                 server_addr: "127.0.0.1:5064".parse().unwrap(),
                 access_rights: AccessRights::from_u32(rights),
                 state: ChannelState::Connected,
-                writer: DirectServerWriter {
-                    write_tx,
-                    pending_frames: Arc::new(AtomicUsize::new(0)),
-                    io: types::CircuitIo::new(),
-                },
+                writer: DirectServerWriter::new(write_tx, types::CircuitIo::new()),
                 server_minor: 13,
             },
         );
@@ -7760,6 +7978,161 @@ mod refused_before_queueing_tests {
 }
 
 #[cfg(test)]
+mod blocking_backlog_tests {
+    //! A request its caller cannot await waits out its circuit's send backlog
+    //! by blocking its thread, as libca's do (`oldChannelNotify.cpp:498`,
+    //! `tcpiiu.cpp:1710-1744`), by the boundaries of that wait: the queued
+    //! bytes against the limit, the circuit lost under the wait, the drain
+    //! that ends it, and a request from a client callback.
+    use super::*;
+    use epics_base_rs::types::DBR_DOUBLE;
+    use types::{SEND_BACKLOG_RESUME_AT, SEND_BACKLOG_WAIT_ABOVE};
+
+    const DBR_TIME_DOUBLE: u16 = 20;
+
+    type Form = fn(&CaChannel) -> CaResult<()>;
+
+    /// Every form a caller cannot await, the sync group's read included.
+    const FORMS: [(&str, Form); 7] = [
+        ("put_no_callback", |ch| {
+            ch.put_no_callback(&EpicsValue::Double(1.0))
+        }),
+        ("put_as_dbr_no_callback", |ch| {
+            ch.put_as_dbr_no_callback(DBR_DOUBLE, &EpicsValue::Double(1.0))
+        }),
+        ("put_callback", |ch| {
+            ch.put_callback(&EpicsValue::Double(1.0)).map(drop)
+        }),
+        ("put_as_dbr_callback", |ch| {
+            ch.put_as_dbr_callback(DBR_DOUBLE, &EpicsValue::Double(1.0))
+                .map(drop)
+        }),
+        ("get_callback", |ch| {
+            ch.get_callback(DBR_TIME_DOUBLE, 1).map(drop)
+        }),
+        ("read_plain", |ch| {
+            ch.read_plain(ReqCount::Fixed(0)).map(drop)
+        }),
+        ("get_ordered", |ch| {
+            let (tx, refused) = std::sync::mpsc::channel();
+            ch.get_ordered(DBR_TIME_DOUBLE, 1, move |got| {
+                let _ = tx.send(got.map(drop));
+            });
+            refused.try_recv().unwrap_or(Ok(()))
+        }),
+    ];
+
+    /// A connected DOUBLE channel whose circuit holds `queued` bytes, and the
+    /// frames sent after them.
+    fn backlogged(
+        queued: usize,
+    ) -> (
+        CaChannel,
+        Arc<types::CircuitIo>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+    ) {
+        let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
+        let ch = CaChannel::for_test(coord_tx);
+        let (write_tx, mut frames) = mpsc::unbounded_channel();
+        let io = types::CircuitIo::new();
+        let writer = DirectServerWriter::new(write_tx, io.clone());
+        writer.send_frame(vec![0; queued]).expect("queued");
+        frames.try_recv().expect("the backlog");
+        ch.snapshots.insert(
+            ch.cid,
+            ChannelSnapshotPublic {
+                sid: 1,
+                native_type: DbFieldType::Double,
+                element_count: 1,
+                server_addr: "127.0.0.1:5064".parse().unwrap(),
+                access_rights: AccessRights::from_u32(3),
+                state: ChannelState::Connected,
+                writer,
+                server_minor: 13,
+            },
+        );
+        (ch, io, frames)
+    }
+
+    /// `form` called from a thread no executor runs on.
+    fn on_plain_thread(ch: &CaChannel, form: Form) -> CaResult<()> {
+        std::thread::scope(|s| s.spawn(|| form(ch)).join().expect("no panic"))
+    }
+
+    /// At the limit a request is sent at once; past it, on a circuit that has
+    /// turned unresponsive, it fails as libca's `notConnected` does and sends
+    /// nothing.
+    #[epics_macros_rs::epics_test]
+    async fn past_the_limit_an_unresponsive_circuit_refuses_the_request() {
+        for (what, form) in FORMS {
+            let (ch, io, mut frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE);
+            io.set_unresponsive(true);
+            assert!(on_plain_thread(&ch, form).is_ok(), "{what} at the limit");
+            assert!(frames.try_recv().is_ok(), "{what} at the limit is sent");
+
+            let (ch, io, mut frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE + 1);
+            io.set_unresponsive(true);
+            let got = on_plain_thread(&ch, form);
+            assert!(matches!(got, Err(CaError::Disconnected)), "{what}: {got:?}");
+            assert!(frames.try_recv().is_err(), "{what} past the limit is sent");
+        }
+    }
+
+    /// Past the limit a request is sent once the circuit has drained to
+    /// `SEND_BACKLOG_RESUME_AT`.
+    #[epics_macros_rs::epics_test]
+    async fn past_the_limit_a_request_is_sent_once_its_circuit_drains() {
+        for (what, form) in FORMS {
+            let (ch, io, mut frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE + 1);
+            let got = std::thread::scope(|s| {
+                let request = s.spawn(|| form(&ch));
+                io.sent(SEND_BACKLOG_WAIT_ABOVE + 1 - SEND_BACKLOG_RESUME_AT);
+                request.join().expect("no panic")
+            });
+            assert!(got.is_ok(), "{what}: {got:?}");
+            assert!(frames.try_recv().is_ok(), "{what} is sent");
+        }
+    }
+
+    /// What an async caller awaits before such a request: nothing at the
+    /// limit, and past it a wait that ends once the circuit drains to
+    /// `SEND_BACKLOG_RESUME_AT`.
+    #[epics_macros_rs::epics_test]
+    async fn send_backlog_is_a_wait_only_past_the_limit() {
+        let (ch, _io, _frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE);
+        assert!(ch.send_backlog().is_none(), "a wait at the limit");
+
+        let (ch, io, _frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE + 1);
+        let mut wait = std::pin::pin!(ch.send_backlog().expect("a wait past the limit"));
+        let cx = &mut std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(wait.as_mut().poll(cx).is_pending());
+        io.sent(SEND_BACKLOG_WAIT_ABOVE + 1 - SEND_BACKLOG_RESUME_AT);
+        assert!(matches!(
+            wait.as_mut().poll(cx),
+            std::task::Poll::Ready(Ok(()))
+        ));
+    }
+
+    /// A client callback never waits, as on libca's callback thread: its
+    /// request is sent at once, past the limit on an unresponsive circuit.
+    #[epics_macros_rs::epics_test]
+    async fn a_client_callback_sends_at_once_past_the_limit() {
+        for (what, form) in FORMS {
+            let (ch, io, mut frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE + 1);
+            io.set_unresponsive(true);
+            let (tx, got) = std::sync::mpsc::channel();
+            let caller = ch.clone();
+            callbacks::CallbackLane::inline().run(move || {
+                let _ = tx.send(form(&caller));
+            });
+            let got = got.recv().expect("ran");
+            assert!(got.is_ok(), "{what}: {got:?}");
+            assert!(frames.try_recv().is_ok(), "{what} is sent");
+        }
+    }
+}
+
+#[cfg(test)]
 mod review_race_tests {
     // A dead circuit A's close is read after the channel's CreateChannel
     // went to a new circuit B at the same address, and B's CREATE_CHAN reply
@@ -7884,19 +8257,18 @@ mod review_race_tests {
         let raised: Arc<parking_lot::Mutex<Vec<u32>>> = Arc::default();
         let sink = raised.clone();
         let (probed_tx, probed) = mpsc::unbounded_channel();
-        let slot: types::CaExceptionSlot = Arc::new(parking_lot::RwLock::new(Some(Arc::new(
-            move |exc: &types::CaException| {
-                if exc
-                    .pv_name
-                    .as_ref()
-                    .is_some_and(|n| n.as_bytes() == PROBE_PV.as_bytes())
-                {
-                    let _ = probed_tx.send(());
-                } else {
-                    sink.lock().push(exc.status.unwrap_or(0));
-                }
-            },
-        ))));
+        let slot = types::CaExceptionSlot::default();
+        slot.replace(Arc::new(move |exc: &types::CaException| {
+            if exc
+                .pv_name
+                .as_ref()
+                .is_some_and(|n| n.as_bytes() == PROBE_PV.as_bytes())
+            {
+                let _ = probed_tx.send(());
+            } else {
+                sink.lock().push(exc.status.unwrap_or(0));
+            }
+        }));
         #[cfg(ca_beacon_monitor)]
         let (beacon_ctrl_tx, beacon_ctrl_rx) = mpsc::unbounded_channel();
         #[cfg(ca_beacon_monitor)]
@@ -7915,6 +8287,7 @@ mod review_race_tests {
                 Arc::new(CaDiagnostics::default()),
                 slot,
                 Arc::new(dashmap::DashMap::new()),
+                callbacks::CallbackThread::inline(),
                 #[cfg(ca_beacon_monitor)]
                 beacon_ctrl_tx,
             ));
@@ -7945,11 +8318,7 @@ mod review_race_tests {
             access: AccessRights::from_u32(3),
             server_addr: addr(),
             priority: 0,
-            writer: DirectServerWriter {
-                write_tx: mpsc::unbounded_channel().0,
-                pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                io: io.clone(),
-            },
+            writer: DirectServerWriter::new(mpsc::unbounded_channel().0, io.clone()),
         }))
     }
 
@@ -7957,13 +8326,12 @@ mod review_race_tests {
         TransportEvent::TcpClosed {
             server_addr: addr(),
             priority: 0,
-            circuit: io.clone(),
-            _owner: transport::close::Owner::forged(),
+            circuit: transport::close::Owner::forged(io.clone()),
         }
     }
 
     async fn register_and_find(r: &mut Rig) {
-        let (conn_tx, _conn_rx) = state::ConnEvents::new(16);
+        let (conn_tx, _conn_rx) = state::ConnEvents::new(16, callbacks::CallbackLane::inline());
         std::mem::forget(_conn_rx);
         r.coord_tx
             .send(CoordRequest::RegisterChannel {
@@ -8053,7 +8421,7 @@ mod review_race_tests {
     #[epics_macros_rs::epics_test]
     async fn as_close_tells_a_channel_that_never_connected_nothing() {
         let mut r = rig();
-        let (conn_tx, mut conn_rx) = state::ConnEvents::new(16);
+        let (conn_tx, mut conn_rx) = state::ConnEvents::new(16, callbacks::CallbackLane::inline());
         r.coord_tx
             .send(CoordRequest::RegisterChannel {
                 cid: 1,
@@ -8102,7 +8470,7 @@ mod review_race_tests {
     }
 
     async fn register_found(r: &mut Rig) -> broadcast::Receiver<ConnectionEvent> {
-        let (conn_tx, mut conn_rx) = state::ConnEvents::new(16);
+        let (conn_tx, mut conn_rx) = state::ConnEvents::new(16, callbacks::CallbackLane::inline());
         r.coord_tx
             .send(CoordRequest::RegisterChannel {
                 cid: 1,
@@ -8423,15 +8791,17 @@ mod review_race_tests {
                 cid: 1,
                 mask: DBE_VALUE,
                 deadband: 0.0,
-                consumer: subscription::Consumer::Callback {
-                    callback: Box::new(move |update: CaResult<Snapshot>| {
+                consumer: subscription::Consumer::callback(
+                    Box::new(move |update: CaResult<Snapshot>| {
                         sink.lock().push(match update {
                             Ok(s) => format!("{:?}", s.value),
                             Err(e) => format!("{e:?}"),
                         })
                     }),
-                    gone: Arc::default(),
-                },
+                    Arc::default(),
+                    callbacks::CallbackLane::inline(),
+                    4,
+                ),
                 kind: subscription::SubscribeType::Fixed {
                     dbr_type: DbrType::new(epics_base_rs::types::DBR_DOUBLE).unwrap(),
                     count: 1,
@@ -8497,7 +8867,7 @@ mod review_race_tests {
     /// subscription ahead of the disconnect, never on its successor.
     #[epics_macros_rs::epics_test]
     async fn a_closed_circuits_monitor_update_does_not_reach_the_subscription_on_its_successor() {
-        use epics_base_rs::error::eca::{ECA_DISCONN, ECA_NORMAL};
+        use epics_base_rs::error::eca::ECA_NORMAL;
         use tokio::io::AsyncWriteExt;
         let mut r = rig();
         let (updates, subid, b) = subscribed_on_b_after_a(&mut r, ECA_NORMAL, 1.0).await;
@@ -8510,7 +8880,7 @@ mod review_race_tests {
             updates.lock().clone(),
             [
                 "Double(1.0)".to_string(),
-                format!("{:?}", CaError::ServerError(ECA_DISCONN)),
+                format!("{:?}", CaError::Disconnected),
                 "Double(2.0)".to_string(),
             ],
             "A's update reached the subscription after A's close"
@@ -8521,7 +8891,7 @@ mod review_race_tests {
     /// update to the subscription's exception callback (`cac.cpp:971-975`).
     #[epics_macros_rs::epics_test]
     async fn a_closed_circuits_monitor_status_does_not_reach_the_subscription_on_its_successor() {
-        use epics_base_rs::error::eca::{ECA_DISCONN, ECA_NORDACCESS};
+        use epics_base_rs::error::eca::ECA_NORDACCESS;
         use tokio::io::AsyncWriteExt;
         let mut r = rig();
         let (updates, subid, b) = subscribed_on_b_after_a(&mut r, ECA_NORDACCESS, 0.0).await;
@@ -8535,7 +8905,7 @@ mod review_race_tests {
             updates.lock().clone(),
             [
                 denied.clone(),
-                format!("{:?}", CaError::ServerError(ECA_DISCONN)),
+                format!("{:?}", CaError::Disconnected),
                 denied,
             ],
             "A's status reached the subscription after A's close"
@@ -8562,5 +8932,123 @@ mod review_race_tests {
             .unwrap();
         r.settle_reader(&mut on_a).await;
         assert_eq!(updates.lock().clone(), ["Double(3.0)"]);
+    }
+
+    /// A request the coordinator sent the search engine; `SearchRequest`
+    /// has no `Debug`.
+    #[cfg(ca_beacon_monitor)]
+    struct Searched(SearchRequest);
+
+    #[cfg(ca_beacon_monitor)]
+    impl std::fmt::Debug for Searched {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match &self.0 {
+                SearchRequest::Schedule { cid, .. } => write!(f, "Schedule({cid})"),
+                SearchRequest::Cancel { cid } => write!(f, "Cancel({cid})"),
+                other => std::mem::discriminant(other).fmt(f),
+            }
+        }
+    }
+
+    fn register(r: &Rig, cid: u32, name: &str) {
+        let (conn_tx, conn_rx) = state::ConnEvents::new(16, callbacks::CallbackLane::inline());
+        std::mem::forget(conn_rx);
+        r.coord_tx
+            .send(CoordRequest::RegisterChannel {
+                cid,
+                pv_name: name.into(),
+                priority: 0,
+                conn_tx,
+            })
+            .unwrap();
+    }
+
+    fn found(cid: u32) -> SearchResponse {
+        SearchResponse::Found {
+            cid,
+            server_addr: addr(),
+            set_up: types::ReplySetUp::CURRENT,
+        }
+    }
+
+    /// The coordinator answers this after everything the `coord_tx` sends
+    /// before it caused.
+    async fn settle_requests(r: &Rig) {
+        let (reply, answered) = oneshot::channel();
+        r.coord_tx
+            .send(CoordRequest::GetIocConnectionCount { reply })
+            .unwrap();
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, answered)
+            .await
+            .expect("the coordinator answers")
+            .unwrap();
+    }
+
+    /// A beacon's first sighting rescans the channels waiting on the
+    /// search, and a name `create_channel` refuses is none of them.
+    #[cfg(ca_beacon_monitor)]
+    #[epics_macros_rs::epics_test]
+    async fn a_first_sighting_rescan_searches_no_refused_name() {
+        let mut r = rig();
+        register(&r, 10, "");
+        register(&r, 11, &"L".repeat(2000));
+        register(&r, 12, "RESCAN:SENTINEL");
+        r.coord_tx
+            .send(CoordRequest::ForceRescanServer {
+                server_addr: addr(),
+                kind: beacon_monitor::BeaconAnomalyKind::FirstSighting,
+            })
+            .unwrap();
+        // Its drop cancels the sentinel's search after all the rescan sent.
+        r.coord_tx
+            .send(CoordRequest::DropChannel { cid: 12 })
+            .unwrap();
+        let search_rx = &mut r.search_rx;
+        let seen = fact_budget::barrier::until_async(
+            "a rescan searches no refused name",
+            |s: &Searched| matches!(s.0, SearchRequest::Schedule { cid: 10 | 11, .. }),
+            |s: &Searched| matches!(s.0, SearchRequest::Cancel { cid: 12 }),
+            async |remaining| {
+                epics_base_rs::runtime::task::timeout(remaining, search_rx.recv())
+                    .await
+                    .ok()?
+                    .map(Searched)
+            },
+        )
+        .await;
+        assert!(
+            seen.iter().any(|s| matches!(
+                s.0,
+                SearchRequest::Schedule {
+                    cid: 12,
+                    reason: SearchReason::BeaconAnomaly,
+                    ..
+                }
+            )),
+            "the rescan ran: {seen:?}"
+        );
+    }
+
+    /// No search reply moves a refused channel toward its server: one
+    /// stashed before it registers and one read after send no CREATE_CHAN.
+    #[epics_macros_rs::epics_test]
+    async fn a_found_reply_creates_no_refused_channel() {
+        let mut r = rig();
+        r.found_tx.send(found(20)).unwrap();
+        r.settle().await;
+        register(&r, 20, "");
+        register(&r, 21, &"L".repeat(2000));
+        register(&r, 22, "FOUND:SENTINEL");
+        settle_requests(&r).await;
+        r.found_tx.send(found(21)).unwrap();
+        r.found_tx.send(found(22)).unwrap();
+        r.settle().await;
+        let mut created = Vec::new();
+        while let Some(sent) = r.try_command() {
+            if let TransportCommand::CreateChannel { cid, .. } = sent {
+                created.push(cid);
+            }
+        }
+        assert_eq!(created, [22]);
     }
 }

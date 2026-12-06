@@ -22,9 +22,11 @@
 //! dual-gateway-rs --no-pva  # CA only (equivalent to ca-gateway-rs)
 //! ```
 //!
-//! Lifecycle: a `tokio::select!` watches both gateway tasks; the
-//! first one to exit terminates the process and aborts the other.
-//! Mirrors the abort-the-loser pattern from `PvaServer::wait`.
+//! Each half runs on its own thread with its own one-worker runtime, as
+//! `ca-gateway-rs` and `pva-gateway-rs` do, so a busy half cannot take
+//! the other's core. Lifecycle: the first half to exit, or Ctrl-C, asks
+//! every half to stop; each runs its own clean shutdown, and the exit
+//! code reflects every half's result.
 
 // On `exec_backend` this program's `main` refuses instead of running, so
 // everything below it is unreachable in that configuration by construction.
@@ -32,9 +34,11 @@
 // lints this file in full.
 #![cfg_attr(exec_backend, allow(dead_code, unused_imports))]
 
+use std::future::Future;
 use std::net::IpAddr;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -391,7 +395,7 @@ fn init_tracing(verbose: u8) {
 }
 
 #[cfg(tokio_backend)]
-async fn run_ca_gateway(args: &Args) -> Result<(), String> {
+async fn run_ca_gateway(args: &Args, stop: Stop) -> Result<(), String> {
     let config = GatewayConfig {
         pvlist_path: args.ca_pvlist.clone(),
         pvlist_content: None,
@@ -445,13 +449,27 @@ async fn run_ca_gateway(args: &Args) -> Result<(), String> {
         upstream_tls_server_name: None,
     };
     tracing::info!("dual-gateway-rs: building CA gateway");
-    let server = GatewayServer::build(config)
-        .await
-        .map_err(|e| format!("CA build failed: {e}"))?;
-    server
-        .run()
-        .await
-        .map_err(|e| format!("CA runtime error: {e}"))
+    let server = tokio::select! {
+        built = GatewayServer::build(config) => {
+            built.map_err(|e| format!("CA build failed: {e}"))?
+        }
+        () = stop.clone().requested() => return Ok(()),
+    };
+    let shutdown = server.shutdown_handle();
+    let run = server.run();
+    tokio::pin!(run);
+    let ended_first = tokio::select! {
+        r = &mut run => Some(r),
+        () = stop.requested() => None,
+    };
+    let result = match ended_first {
+        Some(r) => r,
+        None => {
+            shutdown.request();
+            run.await
+        }
+    };
+    result.map_err(|e| format!("CA runtime error: {e}"))
 }
 
 #[cfg(tokio_backend)]
@@ -503,7 +521,7 @@ async fn run_pva_gateway(args: &Args) -> Result<(), String> {
     };
     tracing::info!("dual-gateway-rs: starting PVA gateway");
     let reactor = epics_base_rs::runtime::task::Reactor::current()
-        .expect("run_pva_gateway is awaited on the daemon's runtime");
+        .expect("run_pva_gateway is awaited on the PVA half's runtime");
     let gateway = PvaGateway::start(&reactor, cfg).map_err(|e| format!("PVA start failed: {e}"))?;
     if !args.pva_prefetch.is_empty() {
         let names: Vec<&str> = args.pva_prefetch.iter().map(String::as_str).collect();
@@ -795,8 +813,8 @@ fn main() -> ExitCode {
             args.ca_cport,
             beacon_auto.as_deref(),
         );
-        // SAFETY: still single-threaded — the multi-thread runtime is built
-        // on the next statement, after this loop returns.
+        // SAFETY: still single-threaded — `serve` builds the runtimes and
+        // starts the half threads after this loop returns.
         unsafe {
             for (key, value) in &routing {
                 std::env::set_var(key, value);
@@ -804,88 +822,222 @@ fn main() -> ExitCode {
         }
     }
 
-    // One worker, reactor-style — see qsrv_rs.rs: the default per-CPU
-    // pool migrates the mostly-serial serving work across idle workers,
-    // costing ~35 µs of extra CPU per op on a 96-core host. Multi-thread
-    // flavor is kept so `block_on_sync` works from runtime tasks.
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            epics_base_rs::stderr_println!("dual-gateway-rs: failed to build tokio runtime: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    runtime.block_on(async_main(args))
-}
-
-#[cfg(tokio_backend)]
-async fn async_main(args: Args) -> ExitCode {
     tracing::info!(
         ca_enabled = !args.no_ca,
         pva_enabled = !args.no_pva,
         "dual-gateway-rs: starting"
     );
-
-    // Run both sides under a single tokio::select!. Whichever exits
-    // first terminates the process; the loser is dropped (its
-    // gateway's Drop chains tear down sockets/tasks). Matches the
-    // abort-the-loser pattern from `PvaServer::wait`.
-    let ca_task = async {
-        if args.no_ca {
-            // Park forever — `select!` ignores this branch.
-            std::future::pending::<()>().await;
-            Ok(())
-        } else {
-            run_ca_gateway(&args).await
-        }
+    let args = Arc::new(args);
+    let ca = (!args.no_ca).then(|| {
+        let args = Arc::clone(&args);
+        half(move |stop| async move { run_ca_gateway(&args, stop).await })
+    });
+    let pva = (!args.no_pva).then(|| {
+        let args = Arc::clone(&args);
+        half(move |stop| async move {
+            // `PvaServer::run`'s own SIGINT arm only returns Ok, so dropping
+            // the gateway here is the shutdown the standalone bin gets.
+            tokio::select! {
+                r = run_pva_gateway(&args) => r,
+                () = stop.requested() => Ok(()),
+            }
+        })
+    });
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+        tracing::info!("dual-gateway-rs: SIGINT received");
     };
-    let pva_task = async {
-        if args.no_pva {
-            std::future::pending::<()>().await;
-            Ok(())
-        } else {
-            run_pva_gateway(&args).await
-        }
-    };
-
-    let result = tokio::select! {
-        biased;
-        // Ctrl-C handler wins so a normal SIGINT exits both gateways
-        // cleanly via the implicit drop chain.
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("dual-gateway-rs: SIGINT received");
-            Ok(())
-        }
-        r = ca_task => match r {
-            Ok(()) => {
-                tracing::warn!("dual-gateway-rs: CA gateway exited; tearing down PVA");
-                Ok(())
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "dual-gateway-rs: CA gateway failed");
-                Err(e)
-            }
-        },
-        r = pva_task => match r {
-            Ok(()) => {
-                tracing::warn!("dual-gateway-rs: PVA gateway exited; tearing down CA");
-                Ok(())
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "dual-gateway-rs: PVA gateway failed");
-                Err(e)
-            }
-        }
-    };
-
-    match result {
+    match serve(ca, pva, ctrl_c) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
+}
+
+/// The coordinator's request that the halves stop. Once raised it stays
+/// raised, so a half that first looks after the request still sees it.
+#[cfg(tokio_backend)]
+#[derive(Clone)]
+struct Stop(tokio::sync::watch::Receiver<bool>);
+
+#[cfg(tokio_backend)]
+impl Stop {
+    async fn requested(mut self) {
+        let _ = self.0.wait_for(|stop| *stop).await;
+    }
+}
+
+#[cfg(tokio_backend)]
+type HalfFuture = Pin<Box<dyn Future<Output = Result<(), String>>>>;
+
+/// Builds a half's future on that half's own thread, so the future need not
+/// be `Send`. The future must end on its own once [`Stop`] is requested.
+#[cfg(tokio_backend)]
+type HalfBody = Box<dyn FnOnce(Stop) -> HalfFuture + Send>;
+
+#[cfg(tokio_backend)]
+fn half<Fut>(body: impl FnOnce(Stop) -> Fut + Send + 'static) -> HalfBody
+where
+    Fut: Future<Output = Result<(), String>> + 'static,
+{
+    Box::new(move |stop| -> HalfFuture { Box::pin(body(stop)) })
+}
+
+/// One worker, reactor-style — see qsrv_rs.rs: the default per-CPU
+/// pool migrates the mostly-serial serving work across idle workers,
+/// costing ~35 µs of extra CPU per op on a 96-core host. Multi-thread
+/// flavor is kept so `block_on_sync` works from runtime tasks.
+#[cfg(tokio_backend)]
+fn half_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+}
+
+/// Neither standalone bin bounds its shutdown. The longest wait inside a
+/// clean one is `CaClient::shutdown`'s 2 s drain, so this only cuts off a
+/// half that is stuck.
+#[cfg(tokio_backend)]
+const SHUTDOWN_BOUND: Duration = Duration::from_secs(10);
+
+/// How a half's thread ended: its result, or the panic it raised.
+#[cfg(tokio_backend)]
+type HalfEnd = std::thread::Result<Result<(), String>>;
+
+/// Runs `body` to completion on its own thread and reports how it ended only
+/// after the runtime, and every task on it, has been dropped.
+#[cfg(tokio_backend)]
+fn spawn_half(
+    name: &'static str,
+    runtime: tokio::runtime::Runtime,
+    body: HalfBody,
+    stop: Stop,
+    ended: tokio::sync::mpsc::UnboundedSender<(&'static str, HalfEnd)>,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name(format!("{}-gateway", name.to_ascii_lowercase()))
+        .spawn(move || {
+            let end = epics_base_rs::runtime::background::facility::contain(
+                std::panic::AssertUnwindSafe(|| runtime.block_on(body(stop))),
+            );
+            drop(runtime);
+            let _ = ended.send((name, end));
+        })
+        .map(drop)
+}
+
+#[cfg(tokio_backend)]
+#[derive(Default)]
+struct Verdict {
+    failed: Option<String>,
+    panicked: Option<Box<dyn std::any::Any + Send>>,
+}
+
+#[cfg(tokio_backend)]
+impl Verdict {
+    fn record(&mut self, name: &str, end: HalfEnd) {
+        match end {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::error!(error = %e, "dual-gateway-rs: {name} gateway failed");
+                self.failed.get_or_insert(e);
+            }
+            Err(panic) => {
+                self.panicked.get_or_insert(panic);
+            }
+        }
+    }
+
+    fn into_result(self) -> Result<(), String> {
+        if let Some(panic) = self.panicked {
+            epics_base_rs::runtime::background::facility::resume(panic);
+        }
+        self.failed.map_or(Ok(()), Err)
+    }
+}
+
+/// Runs each enabled half on its own thread and runtime until `ctrl_c` or
+/// the first half ends, then asks every half to stop and waits for each, up
+/// to [`SHUTDOWN_BOUND`]. The result is every half's: any failure fails it,
+/// and a half's panic is resumed here.
+#[cfg(tokio_backend)]
+fn serve(
+    ca: Option<HalfBody>,
+    pva: Option<HalfBody>,
+    ctrl_c: impl Future<Output = ()>,
+) -> Result<(), String> {
+    let setup_failed = |e: String| {
+        epics_base_rs::stderr_println!("dual-gateway-rs: {e}");
+        e
+    };
+    let runtimes = || {
+        let coordinator = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let ca = ca.map(|b| half_runtime().map(|rt| (rt, b))).transpose()?;
+        let pva = pva.map(|b| half_runtime().map(|rt| (rt, b))).transpose()?;
+        std::io::Result::Ok((coordinator, ca, pva))
+    };
+    let (coordinator, ca, pva) =
+        runtimes().map_err(|e| setup_failed(format!("failed to build tokio runtime: {e}")))?;
+
+    let (stop_tx, stop) = tokio::sync::watch::channel(false);
+    let (ended_tx, mut ended) = tokio::sync::mpsc::unbounded_channel();
+    let mut verdict = Verdict::default();
+    let mut running = Vec::new();
+    for (name, side) in [("CA", ca), ("PVA", pva)] {
+        let Some((runtime, body)) = side else {
+            continue;
+        };
+        if verdict.failed.is_some() {
+            break;
+        }
+        match spawn_half(name, runtime, body, Stop(stop.clone()), ended_tx.clone()) {
+            Ok(()) => running.push(name),
+            Err(e) => {
+                let e = setup_failed(format!("failed to start the {name} thread: {e}"));
+                verdict.failed = Some(e);
+            }
+        }
+    }
+    drop(ended_tx);
+
+    coordinator.block_on(async {
+        if verdict.failed.is_none() {
+            tokio::select! {
+                biased;
+                () = ctrl_c => {}
+                first = ended.recv() => {
+                    if let Some((name, end)) = first {
+                        running.retain(|n| *n != name);
+                        if matches!(end, Ok(Ok(()))) {
+                            let other = if name == "CA" { "PVA" } else { "CA" };
+                            tracing::warn!(
+                                "dual-gateway-rs: {name} gateway exited; tearing down {other}"
+                            );
+                        }
+                        verdict.record(name, end);
+                    }
+                }
+            }
+        }
+        stop_tx.send_replace(true);
+        let deadline = epics_base_rs::runtime::task::deadline_from_now(SHUTDOWN_BOUND);
+        while !running.is_empty() {
+            let Ok(Some((name, end))) = tokio::time::timeout_at(deadline, ended.recv()).await
+            else {
+                break;
+            };
+            running.retain(|n| *n != name);
+            verdict.record(name, end);
+        }
+        for name in running {
+            let e = format!("{name} gateway did not stop within {SHUTDOWN_BOUND:?}");
+            tracing::error!("dual-gateway-rs: {e}");
+            verdict.failed.get_or_insert(e);
+        }
+    });
+    verdict.into_result()
 }
 
 /// The `exec_backend` arm. Both gateways are clients *and* servers through the
@@ -1080,5 +1232,299 @@ mod tests {
         merge_config(&mut args, &cfg("[pva]\nenabled = false\n"), &matches);
         assert!(args.no_pva);
         assert!(!args.no_ca);
+    }
+
+    #[cfg(tokio_backend)]
+    use fact_budget::FACT_BUDGET;
+    #[cfg(tokio_backend)]
+    use std::sync::mpsc;
+    #[cfg(tokio_backend)]
+    use tokio::sync::oneshot;
+
+    #[cfg(tokio_backend)]
+    struct Torn(mpsc::Sender<()>);
+
+    #[cfg(tokio_backend)]
+    impl Drop for Torn {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    /// A half that runs until asked to stop. `started` fires once it holds a
+    /// task on its runtime; `torn` fires when that runtime drops the task,
+    /// which the half's future ending alone does not do.
+    #[cfg(tokio_backend)]
+    fn running_half() -> (HalfBody, mpsc::Receiver<()>, mpsc::Receiver<()>) {
+        let (started_tx, started) = mpsc::channel();
+        let (torn_tx, torn) = mpsc::channel();
+        let body = half(move |stop| async move {
+            let torn = Torn(torn_tx);
+            tokio::spawn(async move {
+                let _torn = torn;
+                std::future::pending::<()>().await
+            });
+            let _ = started_tx.send(());
+            stop.requested().await;
+            Ok(())
+        });
+        (body, started, torn)
+    }
+
+    #[cfg(tokio_backend)]
+    fn ending_half(result: Result<(), String>) -> (HalfBody, oneshot::Sender<()>) {
+        let (go, gone) = oneshot::channel();
+        let body = half(move |_stop| async move {
+            let _ = gone.await;
+            result
+        });
+        (body, go)
+    }
+
+    #[cfg(tokio_backend)]
+    fn panicking_half() -> (HalfBody, oneshot::Sender<()>) {
+        let (go, gone) = oneshot::channel::<()>();
+        let body = half(move |_stop| async move {
+            let _ = gone.await;
+            panic!("the CA half panicked")
+        });
+        (body, go)
+    }
+
+    #[cfg(tokio_backend)]
+    fn serve_on_thread(
+        ca: Option<HalfBody>,
+        pva: Option<HalfBody>,
+        ctrl_c: impl Future<Output = ()> + Send + 'static,
+    ) -> mpsc::Receiver<std::thread::Result<Result<(), String>>> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let served = epics_base_rs::runtime::background::facility::contain(
+                std::panic::AssertUnwindSafe(|| serve(ca, pva, ctrl_c)),
+            );
+            let _ = tx.send(served);
+        });
+        rx
+    }
+
+    /// Ends one half once the other is running; returns what `serve` gave
+    /// back after checking the running half's runtime was already dropped.
+    #[cfg(tokio_backend)]
+    fn end_one_half(
+        ca_ends: bool,
+        (ender, go): (HalfBody, oneshot::Sender<()>),
+    ) -> std::thread::Result<Result<(), String>> {
+        let (survivor, started, torn) = running_half();
+        let (ca, pva) = if ca_ends {
+            (ender, survivor)
+        } else {
+            (survivor, ender)
+        };
+        let served = serve_on_thread(Some(ca), Some(pva), std::future::pending());
+        started
+            .recv_timeout(FACT_BUDGET)
+            .expect("the surviving half starts");
+        go.send(()).expect("the ending half waits for go");
+        let result = served
+            .recv_timeout(FACT_BUDGET)
+            .expect("serve returns once one half ends");
+        torn.try_recv()
+            .expect("the surviving half's runtime is dropped before serve returns");
+        result
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn the_first_half_to_end_tears_down_the_other() {
+        assert_eq!(end_one_half(true, ending_half(Ok(()))).unwrap(), Ok(()));
+        let failed = Err("PVA runtime error: down".to_owned());
+        assert_eq!(
+            end_one_half(false, ending_half(failed.clone())).unwrap(),
+            failed
+        );
+        let panic = end_one_half(true, panicking_half()).expect_err("serve resumes the panic");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"the CA half panicked"));
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn ctrl_c_stops_every_running_half() {
+        for pva_enabled in [true, false] {
+            let (ca, ca_started, ca_torn) = running_half();
+            let (pva, pva_started, pva_torn) = running_half();
+            let (ctrl_c, pressed) = oneshot::channel::<()>();
+            let served = serve_on_thread(Some(ca), pva_enabled.then_some(pva), async move {
+                let _ = pressed.await;
+            });
+            ca_started.recv_timeout(FACT_BUDGET).expect("CA starts");
+            if pva_enabled {
+                pva_started.recv_timeout(FACT_BUDGET).expect("PVA starts");
+            }
+            ctrl_c.send(()).expect("serve waits on Ctrl-C");
+            let result = served.recv_timeout(FACT_BUDGET).expect("serve returns");
+            assert_eq!(result.unwrap(), Ok(()));
+            ca_torn.try_recv().expect("the CA runtime is dropped");
+            if pva_enabled {
+                pva_torn.try_recv().expect("the PVA runtime is dropped");
+            }
+        }
+    }
+
+    /// The real CA half, asked to stop the moment it starts: its `run` must
+    /// reach its own teardown and return, which a half dropped on Ctrl-C
+    /// never does.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn ctrl_c_lets_the_ca_gateway_finish_its_shutdown() {
+        let (args, _) = args_and_matches(&[
+            "dual-gateway-rs",
+            "--ca-port",
+            "0",
+            "--ca-no-report",
+            "--ca-stats-prefix",
+            "",
+        ]);
+        let (finished_tx, finished) = mpsc::channel::<()>();
+        let ca = half(move |stop| async move {
+            let r = run_ca_gateway(&args, stop).await;
+            let _ = finished_tx.send(());
+            r
+        });
+        let served = serve_on_thread(Some(ca), None, std::future::ready(()));
+        let result = served.recv_timeout(FACT_BUDGET).expect("serve returns");
+        assert_eq!(result.unwrap(), Ok(()));
+        finished
+            .try_recv()
+            .expect("the CA gateway's run returned from its own teardown");
+    }
+
+    /// Asked to stop while its preload still waits on an upstream that
+    /// never answers, the CA half stops at once instead of waiting it out
+    /// past the bound.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn ctrl_c_during_the_ca_preload_stops_the_ca_gateway() {
+        let dir = std::env::temp_dir().join(format!("dual-gw-preload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let preload = dir.join("preload.txt");
+        std::fs::write(&preload, "DUAL:GW:PRELOAD:NEVER:ANSWERS\n").unwrap();
+        let (args, _) = args_and_matches(&[
+            "dual-gateway-rs",
+            "--ca-port",
+            "0",
+            "--ca-no-report",
+            "--ca-stats-prefix",
+            "",
+            "--ca-connect-timeout",
+            "3600",
+            "--ca-preload",
+            preload.to_str().unwrap(),
+        ]);
+        let ca = half(move |stop| async move { run_ca_gateway(&args, stop).await });
+        let served = serve_on_thread(Some(ca), None, std::future::ready(()));
+        let result = served.recv_timeout(FACT_BUDGET).expect("serve returns");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(result.unwrap(), Ok(()));
+    }
+
+    /// Ctrl-C is seen before the CA half's failure reaches the coordinator;
+    /// the failure still decides the exit.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_failure_beside_ctrl_c_still_fails() {
+        let (pressed, ctrl_c) = oneshot::channel::<()>();
+        let ca = half(move |_stop| async move {
+            let _ = pressed.send(());
+            Err("CA runtime error: down".to_owned())
+        });
+        let (pva, _, pva_torn) = running_half();
+        let served = serve_on_thread(Some(ca), Some(pva), async move {
+            let _ = ctrl_c.await;
+        });
+        let result = served.recv_timeout(FACT_BUDGET).expect("serve returns");
+        assert_eq!(result.unwrap(), Err("CA runtime error: down".to_owned()));
+        pva_torn.try_recv().expect("the PVA runtime is dropped");
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_half_that_never_stops_fails_the_exit_after_the_bound() {
+        let ca = half(|_stop| std::future::pending());
+        let served = serve_on_thread(Some(ca), None, std::future::ready(()));
+        let result = served
+            .recv_timeout(FACT_BUDGET)
+            .expect("serve returns at the bound");
+        assert_eq!(
+            result.unwrap(),
+            Err(format!("CA gateway did not stop within {SHUTDOWN_BOUND:?}"))
+        );
+    }
+
+    /// The CA runtime's one worker is parked in a blocking call for the
+    /// whole GET; on a runtime shared by both halves that GET never runs.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_blocked_ca_worker_leaves_the_pva_half_serving() {
+        let (blocked_tx, blocked) = mpsc::channel::<()>();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let ca = half(move |stop| async move {
+            tokio::spawn(async move {
+                let _ = blocked_tx.send(());
+                let _ = release_rx.recv();
+            });
+            stop.requested().await;
+            Ok(())
+        });
+        let (port_tx, port) = mpsc::channel();
+        let pva = half(move |stop| async move {
+            let reactor = epics_base_rs::runtime::task::Reactor::current()
+                .expect("the PVA half runs on its runtime");
+            let gateway = PvaGateway::start(
+                &reactor,
+                PvaGatewayConfig {
+                    server_config: PvaServerConfig::isolated(),
+                    control_prefix: Some("gw".to_owned()),
+                    ..PvaGatewayConfig::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = port_tx.send(gateway.report().tcp_port);
+            tokio::select! {
+                r = gateway.run() => r.map_err(|e| e.to_string()),
+                () = stop.requested() => Ok(()),
+            }
+        });
+        let (ctrl_c, pressed) = oneshot::channel::<()>();
+        let served = serve_on_thread(Some(ca), Some(pva), async move {
+            let _ = pressed.await;
+        });
+        blocked
+            .recv_timeout(FACT_BUDGET)
+            .expect("the CA worker blocks");
+        let port = port
+            .recv_timeout(FACT_BUDGET)
+            .expect("the PVA gateway starts");
+
+        let client_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("client runtime");
+        let got = client_rt.block_on(async {
+            let client = epics_pva_rs::client::PvaClient::builder()
+                .server_addr(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+                .timeout(FACT_BUDGET)
+                .build();
+            tokio::time::timeout(FACT_BUDGET, client.pvget("gw:cacheSize")).await
+        });
+        assert!(
+            matches!(got, Ok(Ok(_))),
+            "the PVA half did not serve while the CA worker was blocked: {got:?}"
+        );
+
+        release.send(()).expect("the CA worker is still blocked");
+        ctrl_c.send(()).expect("serve waits on Ctrl-C");
+        let result = served.recv_timeout(FACT_BUDGET).expect("serve returns");
+        assert_eq!(result.unwrap(), Ok(()));
     }
 }

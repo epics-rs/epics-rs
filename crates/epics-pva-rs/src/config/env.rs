@@ -741,7 +741,17 @@ pub fn max_connections_opt() -> Option<usize> {
 /// truncating to integer seconds here would shorten e.g. `2.5` to `2`
 /// before any owner scaled it.
 pub fn conn_timeout_secs() -> f64 {
-    conn_timeout_secs_opt().unwrap_or(30.0)
+    conn_timeout_secs_opt().unwrap_or(CONN_TMO_DEFAULT)
+}
+
+/// pvxs's configured `EPICS_PVA_CONN_TMO` default (`config.cpp:482`
+/// publishes `tcpTimeout/tmoScale`).
+const CONN_TMO_DEFAULT: f64 = 30.0;
+
+/// pvxs's `tcpTimeout` with no `EPICS_PVA_CONN_TMO`: the configured
+/// default through the 4/3 scale, 40 s (`server.h:176`, `client.h:1040`).
+pub(crate) fn default_tcp_timeout() -> Duration {
+    epics_base_rs::runtime::time::duration_from_secs(effective_tcp_timeout_secs(CONN_TMO_DEFAULT))
 }
 
 /// Presence-aware [`conn_timeout_secs`] — `None` when `EPICS_PVA_CONN_TMO`
@@ -754,12 +764,12 @@ pub fn conn_timeout_secs_opt() -> Option<f64> {
     getenv("EPICS_PVA_CONN_TMO").and_then(|s| parse_timeout_env("EPICS_PVA_CONN_TMO", &s))
 }
 
-/// `EPICS_PVAS_SEND_TMO` — server-side per-write timeout (default 5s).
-/// Floored at 0.1s so a misconfigured `0` doesn't make every send
-/// instantly fail. See `PvaServerConfig::send_timeout` for full
-/// rationale (stuck-client detection on non-blocking tokio sockets).
+/// `EPICS_PVAS_SEND_TMO` — the server's write timeout, overriding the
+/// effective `EPICS_PVA_CONN_TMO` pvxs arms it with (40 s by default; see
+/// `PvaServerConfig::send_timeout`). Floored at 0.1s so a misconfigured `0`
+/// doesn't make every send instantly fail.
 pub fn send_timeout_secs() -> f64 {
-    send_timeout_secs_opt().unwrap_or(5.0)
+    send_timeout_secs_opt().unwrap_or_else(|| effective_tcp_timeout_secs(conn_timeout_secs()))
 }
 
 /// Presence-aware [`send_timeout_secs`] — `None` when `EPICS_PVAS_SEND_TMO`
@@ -1162,6 +1172,13 @@ fn enforce_timeout(tmo: &mut f64) {
     }
 }
 
+/// `secs` through `enforceTimeout`.
+pub(crate) fn enforced_timeout(secs: f64) -> Duration {
+    let mut tmo = secs;
+    enforce_timeout(&mut tmo);
+    epics_base_rs::runtime::time::duration_from_secs(tmo)
+}
+
 /// The ECHO cadence for an *effective* (already scaled + `enforceTimeout`d)
 /// TCP timeout: pvxs `max(1.0, min(15.0, tcpTimeout * 3.0/8.0))`
 /// (`clientconn.cpp:163`) — "tcpTimeout(40) -> 15 second echo period,
@@ -1356,9 +1373,7 @@ impl Config {
 
     /// [`Self::tcp_timeout`] through `enforceTimeout`, as `expand` leaves it.
     pub fn enforced_tcp_timeout(&self) -> std::time::Duration {
-        let mut tmo = self.tcp_timeout;
-        enforce_timeout(&mut tmo);
-        epics_base_rs::runtime::time::duration_from_secs(tmo)
+        enforced_timeout(self.tcp_timeout)
     }
 
     /// Seed a server-role config from the `EPICS_PVAS_*` environment
@@ -2611,14 +2626,15 @@ mod tests {
 
     #[test]
     fn port_only_timeout_vars_reject_out_of_range() {
-        if own_process::rerun_with_env(&PORT_ONLY_TIMEOUT_VARS.map(|n| (n, "1e300"))) {
+        let vars = PORT_ONLY_TIMEOUT_VARS.map(|n| (n, Some("1e300")));
+        if own_process::rerun_with_env(&[&vars[..], &[("EPICS_PVA_CONN_TMO", None)]].concat()) {
             return;
         }
         assert_eq!(beacon_period_opt(), None);
         assert_eq!(beacon_period(), Duration::from_secs(15));
         assert_eq!(beacon_period_long(), None);
         assert_eq!(send_timeout_secs_opt(), None);
-        assert_eq!(send_timeout_secs(), 5.0);
+        assert_eq!(send_timeout_secs(), 40.0);
         assert_eq!(tls_handshake_timeout_secs_opt(), None);
         assert_eq!(tls_handshake_timeout_secs(), 10.0);
     }

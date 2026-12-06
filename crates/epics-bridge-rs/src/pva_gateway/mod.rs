@@ -40,11 +40,10 @@
 //!
 //! ## Lifecycle
 //!
-//! - **Search** — downstream `has_pv` triggers
-//!   [`channel_cache::ChannelCache::lookup`], which opens an upstream
-//!   monitor (one per PV) and waits for the first event before
-//!   reporting "found". Subsequent searches for the same PV hit the
-//!   fast path.
+//! - **Search** — answered by
+//!   [`channel_cache::ChannelCache::answer_search`] without waiting on the
+//!   upstream: the first search for a PV opens and holds its upstream
+//!   channel and is not answered; a later search finds it connected.
 //! - **GET** — uses the cached snapshot; same value the upstream
 //!   server would return on a fresh GET.
 //! - **MONITOR** — every downstream subscriber receives a fresh

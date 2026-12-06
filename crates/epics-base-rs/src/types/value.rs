@@ -104,10 +104,27 @@ fn nul_terminated(chars: &[u8]) -> &[u8] {
     &chars[..chars.iter().position(|&c| c == 0).unwrap_or(chars.len())]
 }
 
+/// A DBR element of `N` bytes; `N` is what the byte-order copy needs.
+pub(crate) trait BeElem<const N: usize>: crate::Pod {}
+
+impl BeElem<2> for i16 {}
+impl BeElem<2> for u16 {}
+impl BeElem<4> for i32 {}
+impl BeElem<4> for u32 {}
+impl BeElem<4> for f32 {}
+impl BeElem<8> for i64 {}
+impl BeElem<8> for u64 {}
+impl BeElem<8> for f64 {}
+
 /// Append `arr` as big-endian DBR elements, `wire` giving each element's
-/// bytes. One `resize` and a fixed-stride copy the compiler vectorises,
-/// instead of a `Vec` growth check per element.
-fn write_be<T: Copy, const N: usize>(dst: &mut Vec<u8>, arr: &[T], wire: impl Fn(T) -> [u8; N]) {
+/// bytes: an element converted on its way out. One `resize` and a
+/// fixed-stride copy the compiler vectorises, instead of a `Vec` growth check
+/// per element.
+fn write_be_with<T: Copy, const N: usize>(
+    dst: &mut Vec<u8>,
+    arr: &[T],
+    wire: impl Fn(T) -> [u8; N],
+) {
     let start = dst.len();
     dst.resize(start + arr.len() * N, 0);
     for (out, &v) in dst[start..].as_chunks_mut::<N>().0.iter_mut().zip(arr) {
@@ -115,19 +132,25 @@ fn write_be<T: Copy, const N: usize>(dst: &mut Vec<u8>, arr: &[T], wire: impl Fn
     }
 }
 
+/// Append `arr` as its big-endian DBR elements.
+fn write_be<T: BeElem<N>, const N: usize>(dst: &mut Vec<u8>, arr: &[T]) {
+    let len = arr.len() * N;
+    dst.reserve(len);
+    crate::simd::copy_be::<N, _, _>(arr, &mut dst.spare_capacity_mut()[..len]);
+    // SAFETY: `copy_be` wrote all `len` bytes past the length.
+    unsafe { dst.set_len(dst.len() + len) };
+}
+
 /// The first `count` complete `N`-byte big-endian elements of `data`; a
 /// trailing partial element is dropped, never read.
-fn read_be<T, const N: usize>(
-    data: &[u8],
-    count: usize,
-    elem: impl Fn([u8; N]) -> T,
-) -> SharedArray<T> {
-    data.as_chunks::<N>()
-        .0
-        .iter()
-        .take(count)
-        .map(|c| elem(*c))
-        .collect()
+fn read_be<T: BeElem<N>, const N: usize>(data: &[u8], count: usize) -> SharedArray<T> {
+    let src = data.as_chunks::<N>().0;
+    let src = &src[..count.min(src.len())];
+    let mut buf = std::sync::Arc::<[T]>::new_uninit_slice(src.len());
+    let dst = std::sync::Arc::get_mut(&mut buf).expect("a new Arc has one holder");
+    crate::simd::copy_be::<N, _, _>(src.as_flattened(), dst);
+    // SAFETY: `copy_be` wrote every element of `dst`.
+    SharedArray::from(unsafe { buf.assume_init() })
 }
 
 /// A numeric scalar classified once for narrowing: an integer source keeps
@@ -518,17 +541,17 @@ impl EpicsValue {
             // `dbDBRnewToDBRold[DBR_UCHAR] = DBR_CHAR`); the raw byte is
             // identical to `Char`, only the interpretation is unsigned.
             Self::UChar(v) => dst.push(*v),
-            Self::ShortArray(arr) => write_be(dst, arr, i16::to_be_bytes),
-            Self::FloatArray(arr) => write_be(dst, arr, f32::to_be_bytes),
-            Self::EnumArray(arr) => write_be(dst, arr, u16::to_be_bytes),
-            Self::DoubleArray(arr) => write_be(dst, arr, f64::to_be_bytes),
-            Self::LongArray(arr) => write_be(dst, arr, i32::to_be_bytes),
-            Self::Int64Array(arr) => write_be(dst, arr, |v| (v as f64).to_be_bytes()),
-            Self::UInt64Array(arr) => write_be(dst, arr, |v| (v as f64).to_be_bytes()),
+            Self::ShortArray(arr) => write_be(dst, arr),
+            Self::FloatArray(arr) => write_be(dst, arr),
+            Self::EnumArray(arr) => write_be(dst, arr),
+            Self::DoubleArray(arr) => write_be(dst, arr),
+            Self::LongArray(arr) => write_be(dst, arr),
+            Self::Int64Array(arr) => write_be_with(dst, arr, |v| (v as f64).to_be_bytes()),
+            Self::UInt64Array(arr) => write_be_with(dst, arr, |v| (v as f64).to_be_bytes()),
             // DBF_USHORT[] promotes element-wise to DBR_LONG[] (4 bytes each).
-            Self::UShortArray(arr) => write_be(dst, arr, |v| (v as i32).to_be_bytes()),
+            Self::UShortArray(arr) => write_be_with(dst, arr, |v| (v as i32).to_be_bytes()),
             // DBF_ULONG[] promotes element-wise to DBR_DOUBLE[] (8 bytes each).
-            Self::ULongArray(arr) => write_be(dst, arr, |v| (v as f64).to_be_bytes()),
+            Self::ULongArray(arr) => write_be_with(dst, arr, |v| (v as f64).to_be_bytes()),
             Self::CharArray(arr) => dst.extend_from_slice(arr),
             // DBF_UCHAR[] promotes to DBR_CHAR[] over CA (identical raw bytes,
             // same as CharArray); the unsigned interpretation is carried by
@@ -587,18 +610,18 @@ impl EpicsValue {
             return Self::from_bytes(dbr_type, data);
         }
         match dbr_type {
-            DbFieldType::Short => Ok(Self::ShortArray(read_be(data, count, i16::from_be_bytes))),
-            DbFieldType::Float => Ok(Self::FloatArray(read_be(data, count, f32::from_be_bytes))),
-            DbFieldType::Enum => Ok(Self::EnumArray(read_be(data, count, u16::from_be_bytes))),
-            DbFieldType::Double => Ok(Self::DoubleArray(read_be(data, count, f64::from_be_bytes))),
-            DbFieldType::Long => Ok(Self::LongArray(read_be(data, count, i32::from_be_bytes))),
-            DbFieldType::Int64 => Ok(Self::Int64Array(read_be(data, count, i64::from_be_bytes))),
-            DbFieldType::UInt64 => Ok(Self::UInt64Array(read_be(data, count, u64::from_be_bytes))),
+            DbFieldType::Short => Ok(Self::ShortArray(read_be(data, count))),
+            DbFieldType::Float => Ok(Self::FloatArray(read_be(data, count))),
+            DbFieldType::Enum => Ok(Self::EnumArray(read_be(data, count))),
+            DbFieldType::Double => Ok(Self::DoubleArray(read_be(data, count))),
+            DbFieldType::Long => Ok(Self::LongArray(read_be(data, count))),
+            DbFieldType::Int64 => Ok(Self::Int64Array(read_be(data, count))),
+            DbFieldType::UInt64 => Ok(Self::UInt64Array(read_be(data, count))),
             // Native-width decoders (see the scalar `from_bytes` note): over
             // CA these arrive promoted as DBR_LONG[]/DBR_DOUBLE[]; these arms
             // keep the match total over `DbFieldType`.
-            DbFieldType::UShort => Ok(Self::UShortArray(read_be(data, count, u16::from_be_bytes))),
-            DbFieldType::ULong => Ok(Self::ULongArray(read_be(data, count, u32::from_be_bytes))),
+            DbFieldType::UShort => Ok(Self::UShortArray(read_be(data, count))),
+            DbFieldType::ULong => Ok(Self::ULongArray(read_be(data, count))),
             DbFieldType::Char => {
                 let len = count.min(data.len());
                 Ok(Self::CharArray(data[..len].to_vec().into()))
@@ -2345,6 +2368,75 @@ mod wire_array_tests {
         let mut empty = Vec::new();
         EpicsValue::DoubleArray(vec![].into()).write_into(&mut empty);
         assert!(empty.is_empty());
+    }
+
+    /// Pseudo-random bytes, so float elements include NaN payloads and
+    /// subnormals.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        (0..len)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect()
+    }
+
+    const ROUND_TRIP_COUNTS: [usize; 15] =
+        [0, 1, 2, 3, 5, 7, 15, 17, 31, 33, 63, 65, 129, 1001, 4099];
+
+    /// Every numeric DBR element decodes and encodes back byte for byte,
+    /// whatever the count and however the source is aligned.
+    #[test]
+    fn numeric_dbr_arrays_round_trip_byte_exact() {
+        let noise = noise(4099 * 8 + 8);
+        let types = [
+            (DbFieldType::Short, 2),
+            (DbFieldType::Float, 4),
+            (DbFieldType::Enum, 2),
+            (DbFieldType::Char, 1),
+            (DbFieldType::Long, 4),
+            (DbFieldType::Double, 8),
+        ];
+        for (ty, size) in types {
+            for count in ROUND_TRIP_COUNTS {
+                for offset in [0, 1, 3] {
+                    let wire = &noise[offset..offset + count * size];
+                    let value = EpicsValue::from_bytes_array(ty, wire, count).unwrap();
+                    let mut out = Vec::new();
+                    value.write_into(&mut out);
+                    assert_eq!(out, wire, "{ty:?} count {count} offset {offset}");
+                }
+            }
+        }
+    }
+
+    /// Every element type round-trips byte for byte through `read_be` and
+    /// `write_be`, whatever the count and alignment.
+    #[test]
+    fn every_element_type_round_trips_byte_exact() {
+        fn round_trip<T: BeElem<N>, const N: usize>(wire: &[u8]) {
+            let arr = read_be::<T, N>(wire, wire.len() / N);
+            let mut out = Vec::new();
+            write_be(&mut out, &arr);
+            assert_eq!(out, wire, "{N}-byte elements");
+        }
+        let noise = noise(4099 * 8 + 8);
+        for count in ROUND_TRIP_COUNTS {
+            for offset in [0, 1, 3] {
+                let wire = |size: usize| &noise[offset..offset + count * size];
+                round_trip::<i16, 2>(wire(2));
+                round_trip::<u16, 2>(wire(2));
+                round_trip::<i32, 4>(wire(4));
+                round_trip::<u32, 4>(wire(4));
+                round_trip::<f32, 4>(wire(4));
+                round_trip::<i64, 8>(wire(8));
+                round_trip::<u64, 8>(wire(8));
+                round_trip::<f64, 8>(wire(8));
+            }
+        }
     }
 
     /// `count` bounds the elements read, a shorter payload bounds them

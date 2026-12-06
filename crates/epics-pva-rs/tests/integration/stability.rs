@@ -26,7 +26,8 @@
 // stage 3.)
 
 use epics_base_rs::types::RecordName;
-use epics_pva_rs::server_native::MonitorStream;
+use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
+use epics_pva_rs::server_native::{MonitorOutbox, MonitorRing, MonitorStream};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,7 +52,7 @@ struct MemSource {
 struct MemSourceInner {
     state: parking_lot::Mutex<MemState>,
     /// Subscribers per PV — every push fans out to all of them.
-    subs: Mutex<std::collections::HashMap<RecordName, Vec<mpsc::Sender<PvField>>>>,
+    subs: Mutex<std::collections::HashMap<RecordName, Vec<MonitorOutbox<PvField>>>>,
     /// ordered log of every `notify_monitor_start(name, start)`
     /// the server fires, so a test can assert the Executing<->Idle edges.
     /// Sync mutex because `notify_monitor_start` is a sync trait method.
@@ -64,31 +65,32 @@ struct MemState {
 
 /// Fan a value out to one PV's monitor subscribers, reaping only the dead.
 ///
-/// A bounded `try_send` fails for two reasons and they are NOT the same:
-/// `Closed` (the receiver is gone — reap it) and `Full` (the subscriber is
-/// alive, it just has not drained yet). A source that treats `Full` as death
-/// — `list.retain(|tx| tx.try_send(v).is_ok())` — silently unsubscribes a
-/// live monitor the first time its channel backs up, and every later value
-/// goes nowhere.
-///
-/// So this awaits room instead of dropping, which also keeps the source
-/// LOSSLESS: the only place a value may be squashed is the server's
-/// negotiated monitor queue. That cannot deadlock, because the server's
-/// monitor pump drains this channel unconditionally — an exhausted credit
-/// window gates the EMIT, never the DRAIN (`server_native/tcp.rs`: "`rx.recv()`
-/// stays polled ... a stalled pipelined client coalesces at `limit`").
-async fn fan_out(list: &mut Vec<mpsc::Sender<PvField>>, value: &PvField) {
-    let mut live = Vec::with_capacity(list.len());
-    for tx in list.drain(..) {
-        // Err <=> receiver dropped. A full queue merely awaits room.
-        if tx.send(value.clone()).await.is_ok() {
-            live.push(tx);
-        }
-    }
-    *list = live;
+/// Each subscriber's queue is a ring of the op's queueSize that squashes into
+/// its tail once full, as every source's queue must: the server takes an
+/// update only for the frame it sends next. A full ring is a live subscriber
+/// that has not drained yet, never a dead one.
+fn fan_out(list: &mut Vec<MonitorOutbox<PvField>>, value: &PvField) {
+    list.retain(|out| out.post(value.clone(), false));
 }
 
 impl MemSource {
+    fn subscribe_ring(
+        &self,
+        name: &[u8],
+        limit: usize,
+    ) -> impl std::future::Future<Output = Option<MonitorStream<PvField>>> + Send + use<> {
+        let inner = self.inner.clone();
+        let name = RecordName::from(name);
+        async move {
+            if !inner.state.lock().values.contains_key(&name) {
+                return None;
+            }
+            let (out, ring) = MonitorRing::bounded(limit);
+            inner.subs.lock().await.entry(name).or_default().push(out);
+            Some(MonitorStream::Ring(ring))
+        }
+    }
+
     fn new() -> Self {
         Self {
             inner: Arc::new(MemSourceInner {
@@ -145,7 +147,7 @@ impl MemSource {
             .insert(RecordName::from(name), pv.clone());
         let mut subs = self.inner.subs.lock().await;
         if let Some(list) = subs.get_mut(name.as_bytes()) {
-            fan_out(list, &pv).await;
+            fan_out(list, &pv);
         }
     }
 
@@ -159,7 +161,7 @@ impl MemSource {
         // Notify subscribers (reap only the dead — see `fan_out`).
         let mut subs = self.inner.subs.lock().await;
         if let Some(list) = subs.get_mut(name.as_bytes()) {
-            fan_out(list, &pv).await;
+            fan_out(list, &pv);
         }
     }
 }
@@ -252,7 +254,7 @@ impl ChannelSource for MemSource {
                 .insert(name.clone(), value.clone());
             let mut subs = inner.subs.lock().await;
             if let Some(list) = subs.get_mut(&name) {
-                fan_out(list, &value).await;
+                fan_out(list, &value);
             }
             Ok(())
         }
@@ -264,15 +266,22 @@ impl ChannelSource for MemSource {
         &self,
         name: &[u8],
     ) -> impl std::future::Future<Output = Option<MonitorStream<PvField>>> + Send {
-        let inner = self.inner.clone();
-        let name = RecordName::from(name);
+        // pvxs servermon.cpp:66: default queue limit = 4.
+        self.subscribe_ring(name, 4)
+    }
+    fn subscribe_checked_opts(
+        &self,
+        checked: epics_pva_rs::server_native::source::AccessChecked,
+        _ctx: epics_pva_rs::server_native::source::ChannelContext,
+        opts: epics_pva_rs::server_native::MonitorOptions,
+    ) -> impl std::future::Future<Output = Option<MonitorStream<PvField>>> + Send {
+        let allowed = checked.allows_read();
+        let stream = self.subscribe_ring(checked.pv_name(), opts.queue_size as usize);
         async move {
-            if !inner.state.lock().values.contains_key(&name) {
+            if !allowed {
                 return None;
             }
-            let (tx, rx) = mpsc::channel::<PvField>(64);
-            inner.subs.lock().await.entry(name).or_default().push(tx);
-            Some(rx.into())
+            stream.await
         }
     }
     fn notify_monitor_start(
@@ -464,6 +473,108 @@ fn start_on_named_ports(source: &Arc<MemSource>, config: &PvaServerConfig) -> Op
     Some(server)
 }
 
+/// A `pvmonitor_events` subscription opened with a pvRequest, at pvxs's
+/// default mask, reports `Disconnected` when its server stops, and its next
+/// event is the value the server restarted on the same numbers holds.
+#[cfg(tokio_backend)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn monitor_events_with_a_request_report_a_server_restart() {
+    let source = Arc::new(MemSource::new());
+    source.add_pv("STAB:EVRESTART", 1.0).await;
+
+    let mut lost = Vec::new();
+    for _ in 0..named_port::ATTEMPTS {
+        let held = (
+            named_port::HeldPort::tcp_for_wildcard(),
+            named_port::HeldPort::udp(),
+        );
+        if monitor_events_across_a_restart(&source, &held)
+            .await
+            .is_some()
+        {
+            return;
+        }
+        lost.push((held.0.port, held.1.port));
+    }
+    panic!("a server start lost its TCP/UDP numbers on every attempt: {lost:?}");
+}
+
+/// `None` only when a server start lost a number.
+#[cfg(tokio_backend)]
+async fn monitor_events_across_a_restart(
+    source: &Arc<MemSource>,
+    (tcp, udp): &(named_port::HeldPort, named_port::HeldPort),
+) -> Option<()> {
+    use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
+    use epics_pva_rs::pv_request::PvRequestExpr;
+    use fact_budget::FACT_BUDGET;
+
+    const PV: &str = "STAB:EVRESTART";
+    let config = PvaServerConfig {
+        tcp_port: tcp.port,
+        udp_port: udp.port,
+        idle_timeout: Duration::from_secs(60),
+        max_connections: 16,
+        monitor_queue_depth: 8,
+        ..Default::default()
+    };
+    let server1 = start_on_named_ports(source, &config)?;
+    let client = client_for(config.tcp_port);
+
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let monitor = tokio::spawn(async move {
+        let request = PvRequestExpr::parse("field(value)").expect("parse pvRequest");
+        client
+            .pvmonitor_events(PV, Some(&request), MonitorEventMask::default(), move |e| {
+                let _ = tx.send(e);
+            })
+            .await
+    });
+    let mut next = async || {
+        tokio::time::timeout(FACT_BUDGET, events.recv())
+            .await
+            .expect("no monitor event")
+            .expect("the monitor ended")
+    };
+    let value_of = |event: &MonitorEvent| match event {
+        MonitorEvent::Data {
+            value: PvField::Structure(s),
+            ..
+        } => match s.get_value() {
+            Some(ScalarValue::Double(v)) => Some(*v),
+            _ => None,
+        },
+        _ => None,
+    };
+
+    let first = next().await;
+    assert_eq!(value_of(&first), Some(1.0), "{first:?}");
+
+    server1.stop();
+    tokio::time::timeout(FACT_BUDGET, server1.wait())
+        .await
+        .expect("server1.wait() timed out")
+        .expect("server1.wait() returned Err");
+    let gone = next().await;
+    assert!(matches!(gone, MonitorEvent::Disconnected), "{gone:?}");
+
+    source
+        .put_value(PV.as_bytes(), make_nt_scalar(2.0))
+        .await
+        .expect("set the value while the server is down");
+    let Some(server2) = start_on_named_ports(source, &config) else {
+        monitor.abort();
+        return None;
+    };
+    let back = next().await;
+    assert_eq!(value_of(&back), Some(2.0), "{back:?}");
+
+    monitor.abort();
+    server2.stop();
+    let _ = tokio::time::timeout(FACT_BUDGET, server2.wait()).await;
+    Some(())
+}
+
 #[cfg(tokio_backend)]
 /// the default client is **unbounded** (pvxs parity — no
 /// RX message-size cap), while a client that opts into a tiny cap drops
@@ -540,13 +651,21 @@ async fn p5_monitor_pipeline_does_not_drop() {
         let client = client.clone();
         async move {
             let _ = client
-                .pvmonitor("STAB:MON", move |value| {
-                    if let PvField::Structure(s) = value
-                        && let Some(ScalarValue::Double(v)) = s.get_value()
-                    {
-                        received_cb.lock().push(*v);
-                    }
-                })
+                .pvmonitor_events(
+                    "STAB:MON",
+                    None,
+                    MonitorEventMask::default(),
+                    move |event| {
+                        let MonitorEvent::Data { value, .. } = &event else {
+                            return;
+                        };
+                        if let PvField::Structure(s) = value
+                            && let Some(ScalarValue::Double(v)) = s.get_value()
+                        {
+                            received_cb.lock().push(*v);
+                        }
+                    },
+                )
                 .await;
         }
     });
@@ -1043,13 +1162,21 @@ async fn p5_monitor_default_pvrequest_streams_freely() {
         let client = client.clone();
         async move {
             let _ = client
-                .pvmonitor("STAB:MON:LONG", move |value| {
-                    if let PvField::Structure(s) = value
-                        && let Some(ScalarValue::Double(v)) = s.get_value()
-                    {
-                        *last_seen_cb.lock() = Some(*v);
-                    }
-                })
+                .pvmonitor_events(
+                    "STAB:MON:LONG",
+                    None,
+                    MonitorEventMask::default(),
+                    move |event| {
+                        let MonitorEvent::Data { value, .. } = &event else {
+                            return;
+                        };
+                        if let PvField::Structure(s) = value
+                            && let Some(ScalarValue::Double(v)) = s.get_value()
+                        {
+                            *last_seen_cb.lock() = Some(*v);
+                        }
+                    },
+                )
                 .await;
         }
     });
@@ -1100,13 +1227,21 @@ async fn p5_monitor_explicit_pipeline_window_works() {
             let req =
                 PvRequestExpr::parse("record[pipeline=true,queueSize=4]").expect("parse pvRequest");
             let _ = client
-                .pvmonitor_with_request("STAB:MON:PIPE", &req, move |value| {
-                    if let PvField::Structure(s) = value
-                        && let Some(ScalarValue::Double(v)) = s.get_value()
-                    {
-                        *last_seen_cb.lock() = Some(*v);
-                    }
-                })
+                .pvmonitor_events(
+                    "STAB:MON:PIPE",
+                    Some(&req),
+                    MonitorEventMask::default(),
+                    move |event| {
+                        let MonitorEvent::Data { value, .. } = &event else {
+                            return;
+                        };
+                        if let PvField::Structure(s) = value
+                            && let Some(ScalarValue::Double(v)) = s.get_value()
+                        {
+                            *last_seen_cb.lock() = Some(*v);
+                        }
+                    },
+                )
                 .await;
         }
     });
@@ -1150,7 +1285,12 @@ async fn pipeline_invalid_queue_size_rejects_monitor_init() {
     let req = PvRequestExpr::parse("record[pipeline=true,queueSize=1]").expect("parse pvRequest");
     let result = tokio::time::timeout(
         Duration::from_secs(3),
-        client.pvmonitor_with_request("STAB:MON:BADQ", &req, |_| {}),
+        client.pvmonitor_events(
+            "STAB:MON:BADQ",
+            Some(&req),
+            MonitorEventMask::default(),
+            |_| {},
+        ),
     )
     .await
     .expect("MONITOR INIT must resolve (reject), not hang");
@@ -1218,13 +1358,21 @@ async fn server_side_filter_pva_dec_wire_through() {
         let client = client.clone();
         async move {
             let _ = client
-                .pvmonitor_with_request("STAB:FILT:DEC", &req, move |value| {
-                    if let PvField::Structure(s) = value
-                        && let Some(ScalarValue::Double(v)) = s.get_value()
-                    {
-                        seen_cb.lock().push(*v);
-                    }
-                })
+                .pvmonitor_events(
+                    "STAB:FILT:DEC",
+                    Some(&req),
+                    MonitorEventMask::default(),
+                    move |event| {
+                        let MonitorEvent::Data { value, .. } = &event else {
+                            return;
+                        };
+                        if let PvField::Structure(s) = value
+                            && let Some(ScalarValue::Double(v)) = s.get_value()
+                        {
+                            seen_cb.lock().push(*v);
+                        }
+                    },
+                )
                 .await;
         }
     });
@@ -1298,36 +1446,44 @@ async fn ex_r12_server_side_arr_filter_slices_monitor_value() {
         let client = client.clone();
         async move {
             let _ = client
-                .pvmonitor_with_request("STAB:EXR12:ARR", &req, move |value| {
-                    // The wire decoder delivers arrays as the typed
-                    // refcount-shared variant.
-                    if let PvField::Structure(s) = value
-                        && let Some(arr_field) = s
-                            .fields
-                            .iter()
-                            .find_map(|(k, v)| (k == "value").then_some(v))
-                    {
-                        let arr: Vec<f64> = match arr_field {
-                            PvField::ScalarArrayTyped(t) => t
-                                .to_scalar_values()
-                                .iter()
-                                .map(|sv| match sv {
-                                    ScalarValue::Double(d) => *d,
-                                    _ => f64::NAN,
-                                })
-                                .collect(),
-                            PvField::ScalarArray(items) => items
-                                .iter()
-                                .map(|sv| match sv {
-                                    ScalarValue::Double(d) => *d,
-                                    _ => f64::NAN,
-                                })
-                                .collect(),
-                            _ => return,
+                .pvmonitor_events(
+                    "STAB:EXR12:ARR",
+                    Some(&req),
+                    MonitorEventMask::default(),
+                    move |event| {
+                        let MonitorEvent::Data { value, .. } = &event else {
+                            return;
                         };
-                        seen_cb.lock().push(arr);
-                    }
-                })
+                        // The wire decoder delivers arrays as the typed
+                        // refcount-shared variant.
+                        if let PvField::Structure(s) = value
+                            && let Some(arr_field) = s
+                                .fields
+                                .iter()
+                                .find_map(|(k, v)| (k == "value").then_some(v))
+                        {
+                            let arr: Vec<f64> = match arr_field {
+                                PvField::ScalarArrayTyped(t) => t
+                                    .to_scalar_values()
+                                    .iter()
+                                    .map(|sv| match sv {
+                                        ScalarValue::Double(d) => *d,
+                                        _ => f64::NAN,
+                                    })
+                                    .collect(),
+                                PvField::ScalarArray(items) => items
+                                    .iter()
+                                    .map(|sv| match sv {
+                                        ScalarValue::Double(d) => *d,
+                                        _ => f64::NAN,
+                                    })
+                                    .collect(),
+                                _ => return,
+                            };
+                            seen_cb.lock().push(arr);
+                        }
+                    },
+                )
                 .await;
         }
     });
@@ -1426,14 +1582,22 @@ async fn ex_r1_pipeline_credit_not_consumed_by_filtered_events() {
         let client = client.clone();
         async move {
             let _ = client
-                .pvmonitor_with_request("STAB:EXR1:PIPE", &req, move |value| {
-                    if let PvField::Structure(s) = value
-                        && let Some(ScalarValue::Double(v)) = s.get_value()
-                    {
-                        *last_cb.lock() = Some(*v);
-                        *count_cb.lock() += 1;
-                    }
-                })
+                .pvmonitor_events(
+                    "STAB:EXR1:PIPE",
+                    Some(&req),
+                    MonitorEventMask::default(),
+                    move |event| {
+                        let MonitorEvent::Data { value, .. } = &event else {
+                            return;
+                        };
+                        if let PvField::Structure(s) = value
+                            && let Some(ScalarValue::Double(v)) = s.get_value()
+                        {
+                            *last_cb.lock() = Some(*v);
+                            *count_cb.lock() += 1;
+                        }
+                    },
+                )
                 .await;
         }
     });
@@ -2462,10 +2626,8 @@ async fn pva_rs_155_shared_pv_monitor_seeds_current_value_once() {
 /// ACKing sees, on resume, at most `queueSize` frames whose tail carries the
 /// LATEST value — everything past the limit coalesced into the queue tail.
 ///
-/// The port used to `await` the credit INSIDE the event loop's `select!`, so
-/// while the window was empty `rx.recv()` was never polled: the source backed
-/// up in the mpsc (capacity 64) instead of squashing, and on resume the client
-/// was handed ~`64 + limit` distinct historical updates.
+/// Here the queue is the source's, of the negotiated `queueSize`, and the
+/// server takes nothing from it while the window is empty.
 ///
 /// Drives it raw: pipeline with `queueSize=4`, initial nack 1 (so exactly one
 /// DATA frame is emitted and the window then sits at 0), push 40 updates with
@@ -2554,8 +2716,7 @@ async fn r12_33_stalled_pipeline_squashes_at_the_negotiated_limit() {
     let seed = reader.read(&mut sock);
     assert_eq!(seed.header.command, CMD_MONITOR, "START yields the seed");
 
-    // Burst well past both the queue limit and the source channel capacity
-    // (64) while the client owes credit.
+    // Burst well past the queue limit while the client owes credit.
     for i in 1..=BURST {
         source.push("MON:PIPE:STALL", i as f64).await;
     }
@@ -2864,9 +3025,17 @@ async fn monitors_on_one_channel_are_not_capped() {
             let failures = failures.clone();
             tokio::spawn(async move {
                 let ended = client
-                    .pvmonitor("STAB:MANYMON", move |_value| {
-                        delivered[i].store(true, Ordering::SeqCst);
-                    })
+                    .pvmonitor_events(
+                        "STAB:MANYMON",
+                        None,
+                        MonitorEventMask::default(),
+                        move |event| {
+                            if !matches!(event, MonitorEvent::Data { .. }) {
+                                return;
+                            }
+                            delivered[i].store(true, Ordering::SeqCst);
+                        },
+                    )
                     .await;
                 if let Err(e) = ended {
                     failures.lock().await.push(format!("monitor {i}: {e}"));

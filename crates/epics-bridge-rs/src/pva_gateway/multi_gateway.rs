@@ -423,10 +423,6 @@ impl MultiTenantPvaGatewayBuilder {
                 };
                 src.connect_timeout = self.connect_timeout;
                 src.max_subscribers = self.max_subscribers;
-                // Per-credential caches built lazily by this source must
-                // honor the configured policy too.
-                src.cleanup_interval = self.cleanup_interval;
-                src.per_credential_max_entries = self.max_cache_entries;
                 src.putlog = ds.putlog.clone();
                 gw_sources.push(src.clone());
                 let order = i as i32; // earlier labels win

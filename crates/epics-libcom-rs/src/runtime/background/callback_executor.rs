@@ -52,29 +52,33 @@
 //! worker pops from, so an entry becomes a worker's property only as that
 //! worker takes it.
 //!
-//! ## A full band (`callback.c:874-877` as of epics-base PR #996)
+//! ## A full band (`callback.c:855-863` as of epics-base PR #996)
 //!
 //! Whether a band is full is the slot supply's answer and nothing else's
-//! (`callback_queue::Pool`): a request that gets no slot is refused, counted
-//! against `queueOverflows` and named on the log, and the next request is
-//! accepted the moment a slot comes back. There is no second cell recording
-//! that the band *was* full.
+//! (`callback_queue::Pool`): a request that gets no slot, even after taking
+//! back the nodes a worker holds, is refused, and the next request is
+//! accepted the moment a slot comes back. Only the report is latched: the
+//! first refusal since a slot last came back is counted against
+//! `queueOverflows` and named on the log, and the rest of that episode are
+//! not (`callback_queue::Refused::first`).
 //!
-//! Older base keeps one, `cbQueueSet.queueOverflow`, and turns the next
-//! `callbackRequest` away on it without attempting a push (`callback.c:365`
-//! pre-#996), until a worker pops an entry and clears it (`:227`). That flag
-//! is raised *after* the push it failed, so a worker draining the ring in
-//! between clears it first and the raise lands on an empty ring — from then
-//! on every `callbackRequest` is refused with every slot free, the only
-//! writer of the clear is a pop, and a pop needs a push. The band never
-//! recovers, and it goes quiet while dead, because the message sits past the
-//! gate too. PR #996 drops the flag along with the ring; so does this.
+//! Older base latches the refusal itself, `cbQueueSet.queueOverflow`, and
+//! turns the next `callbackRequest` away on it without attempting a push
+//! (`callback.c:365` pre-#996), until a worker pops an entry and clears it
+//! (`:227`). That flag is raised *after* the push it failed, so a worker
+//! draining the ring in between clears it first and the raise lands on an
+//! empty ring — from then on every `callbackRequest` is refused with every
+//! slot free, the only writer of the clear is a pop, and a pop needs a push.
+//! The band never recovers, and it goes quiet while dead, because the message
+//! sits past the gate too. PR #996's latch gates the report alone, and so
+//! does this one: raised that late, it silences the next episode's report
+//! until a slot comes back, and refuses nothing.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::thread::JoinHandle;
 
-use super::callback_queue::{BandQueue, Parking, ReadyCursor, Returns};
+use super::callback_queue::{BandQueue, Parking, Push, ReadyCursor, Returns};
 use super::delayed_timer::{CellTimer, TimerHandle};
 use super::facility::{run_facility_loop, run_isolated};
 use super::future_exec::OwnedTasks;
@@ -595,15 +599,16 @@ impl Drop for CellEntry {
     }
 }
 
-/// A [`CallbackCell`] request a run will take. The push that began a batch
-/// owes its band a worker, and dropping this recruits it: the holder drops it
-/// once it holds no lock the run takes, or the woken worker blocks on that.
-pub(super) struct Taken<'a>(Option<&'a Parking>);
+/// A [`CallbackCell`] request a run will take. A push owes its band the
+/// requester's wake decision (`Parking::recruit`), and dropping this makes it:
+/// the holder drops it once it holds no lock the run takes, or the woken
+/// worker blocks on that.
+pub(super) struct Taken<'a>(Option<(&'a PriorityQueue, Push)>);
 
 impl Drop for Taken<'_> {
     fn drop(&mut self) {
-        if let Some(parking) = self.0 {
-            parking.wake_one();
+        if let Some((pq, push)) = self.0 {
+            pq.recruit(push);
         }
     }
 }
@@ -682,7 +687,7 @@ impl PriorityQueue {
     fn new(capacity: usize, workers: usize, state: u64) -> Self {
         PriorityQueue {
             capacity,
-            queue: BandQueue::with_capacity(capacity),
+            queue: BandQueue::new(capacity, workers),
             high_water: AtomicUsize::new(0),
             overflows: AtomicU64::new(0),
             word: AtomicU64::new(state),
@@ -832,12 +837,12 @@ impl PriorityQueue {
         }
     }
 
-    /// Count the refused request and name it — C `callback.c:874-877` as of
-    /// PR #996, which counts and prints once per refusal rather than once per
-    /// episode. A band saturated for a second by a 1 kHz producer therefore
-    /// reports a thousand, and says so a thousand times: the count is the
-    /// requests that were lost, and no cell is kept to suppress the rest.
-    fn report_full(&self, name: &str) -> CallbackError {
+    /// Count the full band and name it, once per episode: only for the
+    /// first refusal since a ring slot last came back (`Refused::first`), as
+    /// PR #996 reports it (`callback.c:855-863`) and the ring buffer code did
+    /// before it. A band saturated for a second by a 1 kHz producer reports
+    /// once, not a thousand times: `numOverflow` counts the times it filled.
+    fn report_full(&self, name: &str) {
         self.overflows.fetch_add(1, Ordering::Relaxed);
         // `fullMessage[priority]`.
         tracing::error!(
@@ -846,7 +851,11 @@ impl PriorityQueue {
             "callbackRequest: ERROR {} ring buffer full",
             name
         );
-        CallbackError::QueueFull
+    }
+
+    /// The wake decision a landed push owes the band — `Parking::recruit`.
+    fn recruit(&self, push: Push) {
+        self.parking.recruit(push, || self.queue.inbox_stalled());
     }
 
     /// Port of `callbackRequest` for a single band (`callback.c:341-377`).
@@ -857,20 +866,23 @@ impl PriorityQueue {
         }
         #[cfg(test)]
         admit_hook::fire();
-        // callback.c:789-824 — the push that begins a batch recruits a worker
-        // for it, and only that push can know (`BandQueue::publish`).
+        // callback.c:869-891 — the push's own CAS says whether it began the
+        // batch or joined one (`BandQueue::publish`).
         let depth = match self
             .queue
-            .push_ring(Queued::Ring(cb), || self.parking.wake_one())
+            .push_ring(Queued::Ring(cb), |push| self.recruit(push))
         {
             Ok(depth) => depth,
             // No ring slot was free: the band is full, the one place that
             // decides it. Dropping the entry deallocates the callback that
             // was never queued.
-            Err(entry) => {
-                drop(entry);
+            Err(refused) => {
+                drop(refused.value);
                 self.unadmit();
-                return Err(self.report_full(name));
+                if refused.first {
+                    self.report_full(name);
+                }
+                return Err(CallbackError::QueueFull);
             }
         };
         self.deepen_high_water(depth);
@@ -897,8 +909,8 @@ impl PriorityQueue {
             return Ok(Some(Taken(None)));
         }
         let entry = Queued::Cell(CellEntry(Some(entry())));
-        let mut owed = false;
-        if let Err(entry) = self.queue.push_task(entry, || owed = true) {
+        let mut owed = None;
+        if let Err(entry) = self.queue.push_task(entry, |push| owed = Some(push)) {
             // Only reachable with the whole 4 G index space queued; dropping
             // the entry idles the cell.
             drop(entry);
@@ -910,7 +922,7 @@ impl PriorityQueue {
             );
             return Ok(None);
         }
-        Ok(Some(Taken(owed.then_some(&self.parking))))
+        Ok(Some(Taken(owed.map(|push| (self, push)))))
     }
 
     /// Queue a spawned future's run-queue entry. Never refused for capacity —
@@ -927,7 +939,7 @@ impl PriorityQueue {
         admit_hook::fire();
         if let Err(entry) = self
             .queue
-            .push_task(Queued::Task(entry), || self.parking.wake_one())
+            .push_task(Queued::Task(entry), |push| self.recruit(push))
         {
             // Only reachable with the whole 4 G index space queued; dropping
             // the entry finalizes its task rather than stranding it.
@@ -990,7 +1002,7 @@ impl PriorityQueue {
 
     /// Every worker of this band is parked and the band holds nothing —
     /// queued, running, or run and not yet given back. C `testCallbackIdle`
-    /// (`callback.c:996-1020`) asks the same of the worker states, `nAwake`,
+    /// (`callback.c:1038-1060`) asks the same of the worker states, `nAwake`,
     /// the sleeper bits and the in-use count; here a parked worker IS a
     /// sleeper and a running one is not, so the two loads answer all of it.
     ///
@@ -1026,12 +1038,13 @@ pub struct CallbackQueueStats {
     /// Ring capacity — C `stats.size`.
     pub size: usize,
     /// Entries **in use** right now — C `stats.numUsed`
-    /// (`callback.h:78-81`): queued, running, or already run and not yet
+    /// (`callback.h:79-83`): waiting, or handed to a callback and not yet
     /// given back, because a worker of a multi-worker band returns its
-    /// nodes in batches (`callback_queue::return_batch`). The
-    /// band is full when all `size` of them are in use. A one-worker band
-    /// — the `callbackParallelThreads` default — returns each node as it
-    /// dequeues it, so there the count is exactly the entries queued.
+    /// nodes in batches (`callback_queue::return_batch`). A request that
+    /// finds none free takes those back, so the band is full when `size`
+    /// requests are waiting. A one-worker band — the
+    /// `callbackParallelThreads` default — returns each node as it dequeues
+    /// it, so there the count is exactly the entries waiting.
     pub num_used: usize,
     /// Deepest the ring has been since the last reset — C `stats.maxUsed`.
     pub max_used: usize,
@@ -1047,9 +1060,9 @@ const FACILITY: &str = "callback band";
 /// and nowhere else: the chain handle and the loop that fills it are picked
 /// together, so a worker cannot run a loop that disagrees with its handle.
 fn worker_loop(pq: &PriorityQueue, slot: usize) {
-    // callback.c:563-570 — the nodes this worker has run and not yet given
+    // callback.c:618-620 — the nodes this worker has run and not yet given
     // back. Holding the handle is what guarantees they are given back.
-    let returns = pq.queue.returns(pq.parking.workers());
+    let returns = pq.queue.returns(slot);
     if returns.is_batched() {
         drain_band::<true>(pq, slot, returns);
     } else {
@@ -1070,14 +1083,14 @@ fn drain_band<const BATCHED: bool>(
     mut returns: Returns<'_, Queued>,
 ) {
     let parked = pq.parking.waiter(slot);
-    // callback.c:537 — the root as this worker last left it.
+    // callback.c:617 — the root as this worker last left it.
     let mut at = ReadyCursor::new();
     loop {
         // callback.c:223 — take the next entry.
         let Some(popped) = pq.queue.pop_into::<BATCHED>(&mut returns, &mut at) else {
             // callback.c:220-221 — nothing to run: exit if the band has
             // stopped and is drained, otherwise sleep until a push arrives.
-            // callback.c:574-581 — give the slots back before sleeping, so a
+            // callback.c:662-668 — give the slots back before sleeping, so a
             // band that has caught up is holding none of its ring.
             returns.flush();
             // callback.c:217-226 — inside `callbackStop` a band is drained
@@ -1091,23 +1104,23 @@ fn drain_band<const BATCHED: bool>(
                 return;
             }
             parked.park_until(|| !pq.queue.is_empty() || pq.may_exit());
-            // callback.c:607 — a sleep makes the carried root worthless: every
+            // callback.c:695 — a sleep makes the carried root worthless: every
             // entry this worker could have taken from it was taken by whoever
             // emptied the band, so the next pop starts from a fresh read
             // rather than from a word whose compare-exchange can only fail.
             at = ReadyCursor::new();
             continue;
         };
-        // callback.c:558-560 — a pop that leaves work behind wakes a sleeper,
+        // callback.c:638-640 — a pop that leaves work behind wakes a sleeper,
         // so a second worker is not left asleep beside a queue that is not
-        // empty. Recruiting the band is the workers' job, not the requester's
-        // (see `Parking`), and this is where they do it. The answer comes out
-        // of the pop's own CAS (`Popped::more`): reading the roots again here
-        // instead costs a drain 7% at four workers and 11% at two.
+        // empty. Spreading a taken batch is the workers' job (see `Parking`),
+        // and this is where they do it. The answer comes out of the pop's own
+        // CAS (`Popped::more`): reading the roots again here instead costs a
+        // drain 7% at four workers and 11% at two.
         //
         // rt43 asks a wider question here, `sleepers && (more || !readyEmpty()
         // || inbox)`, because its requester declines the recruiting wake
-        // whenever a worker looks ready (`Parking`). `more` already answers
+        // whenever a worker looks ready (`anyReady`). `more` already answers
         // its first two terms, from the CAS instead of a fresh load. Its third
         // is an entry pushed after this worker took the inbox — and an inbox
         // this worker emptied makes that push a batch starter, which recruits
@@ -1116,20 +1129,14 @@ fn drain_band<const BATCHED: bool>(
             pq.parking.wake_one();
         }
         // callback.c:228 — run the callback owning no band state.
+        pq.parking.in_callback(slot, true);
         match popped.value {
-            Queued::Ring(cb) => {
-                run_isolated(FACILITY, cb);
-                pq.finish(slot);
-            }
-            Queued::Task(entry) => {
-                run_isolated(FACILITY, move || entry.run());
-                pq.finish(slot);
-            }
-            Queued::Cell(entry) => {
-                run_isolated(FACILITY, move || entry.run());
-                pq.finish(slot);
-            }
+            Queued::Ring(cb) => run_isolated(FACILITY, cb),
+            Queued::Task(entry) => run_isolated(FACILITY, move || entry.run()),
+            Queued::Cell(entry) => run_isolated(FACILITY, move || entry.run()),
         };
+        pq.parking.in_callback(slot, false);
+        pq.finish(slot);
     }
 }
 
@@ -1622,12 +1629,28 @@ impl DedicatedExecutor {
         }
     }
 
-    /// Stop the workers and join them. Idempotent; [`Drop`] calls it.
+    /// Stop the workers and join them. Idempotent; [`Drop`] calls it. On one
+    /// of its own workers, from a task whose owner held it, it joins none:
+    /// each exits when its task returns, and a sibling's task may be waiting
+    /// on this one.
     pub fn shutdown(&mut self) {
         self.queue.request_shutdown();
+        let me = std::thread::current().id();
+        if self.workers.iter().any(|w| w.thread().id() == me) {
+            self.workers.clear();
+            return;
+        }
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
+    }
+
+    /// Stop the workers without waiting for them: each exits once it has run
+    /// what is queued. For an owner whose drop can land on any thread, among
+    /// them one that a running task is waiting on.
+    pub fn release(mut self) {
+        self.queue.request_shutdown();
+        self.workers.clear();
     }
 }
 
@@ -1794,6 +1817,108 @@ mod tests {
         );
     }
 
+    /// A released executor returns while its task runs, and its worker still
+    /// runs what is queued and then exits, so no thread outlives its work.
+    #[test]
+    fn a_released_executor_waits_for_no_task_and_its_worker_exits() {
+        struct OnExit(mpsc::Sender<()>);
+        impl Drop for OnExit {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        thread_local!(static EXIT: std::cell::RefCell<Option<OnExit>> = const {
+            std::cell::RefCell::new(None)
+        });
+        let exec = DedicatedExecutor::new("RELEXEC", ThreadPriority::Custom(18), 1)
+            .expect("executor starts");
+        let (entered, running) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let (exited_tx, exited) = mpsc::channel();
+        let (queued_tx, queued) = mpsc::channel();
+        exec.handle()
+            .request(
+                CallbackPriority::Medium,
+                Box::new(move || {
+                    EXIT.with(|e| *e.borrow_mut() = Some(OnExit(exited_tx)));
+                    entered.send(()).unwrap();
+                    let _ = held.recv();
+                }),
+            )
+            .expect("enqueue");
+        exec.handle()
+            .request(
+                CallbackPriority::Medium,
+                Box::new(move || queued_tx.send(()).unwrap()),
+            )
+            .expect("enqueue");
+        running.recv_timeout(T).expect("the task never ran");
+        exec.release();
+        drop(release);
+        queued.recv_timeout(T).expect("the queued task never ran");
+        exited
+            .recv_timeout(T)
+            .expect("the worker outlived its work");
+    }
+
+    /// An executor whose last owner is one of its own callbacks is dropped
+    /// on its own worker, which must not join itself.
+    #[test]
+    fn an_executor_dropped_on_its_own_worker_does_not_join_itself() {
+        let exec = DedicatedExecutor::new("SELFEXEC", ThreadPriority::Custom(18), 1)
+            .expect("executor starts");
+        let handle = exec.handle();
+        let (tx, rx) = std::sync::mpsc::channel();
+        handle
+            .request(
+                CallbackPriority::Medium,
+                Box::new(move || {
+                    drop(exec);
+                    let _ = tx.send(());
+                }),
+            )
+            .expect("request queued");
+        rx.recv_timeout(T)
+            .expect("the callback that dropped its own executor did not return");
+    }
+
+    /// The same drop beside a sibling worker whose callback waits on the
+    /// dropping one: joining that sibling from there deadlocks both.
+    #[test]
+    fn an_executor_dropped_on_its_own_worker_joins_no_sibling() {
+        let exec = DedicatedExecutor::new("SIBEXEC", ThreadPriority::Custom(18), 2)
+            .expect("executor starts");
+        let handle = exec.handle();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        handle
+            .request(
+                CallbackPriority::Medium,
+                Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    let _ = release_rx.recv();
+                }),
+            )
+            .expect("request queued");
+        entered_rx
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the sibling's callback started");
+        let (done_tx, done_rx) = mpsc::channel();
+        handle
+            .request(
+                CallbackPriority::Medium,
+                Box::new(move || {
+                    drop(exec);
+                    let _ = release_tx.send(());
+                    let _ = done_tx.send(());
+                }),
+            )
+            .expect("request queued");
+        done_rx
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the worker that dropped its executor joined a sibling waiting on it");
+    }
+
     /// Boundary: a callback that panics. It runs on the band's own worker, so
     /// before this one panicking callback silently retired the band and every
     /// later callback on it — deferred processing, delayed callbacks, monitor
@@ -1865,7 +1990,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_ring_refuses_and_counts_every_request() {
+    fn a_full_ring_refuses_every_request_and_counts_the_episode_once() {
         // Boundary: capacity-1 ring, worker pinned busy → the second live
         // entry fills the ring and every request after it is refused.
         let mut pool = CallbackPool::with_config(1, 1);
@@ -1886,14 +2011,14 @@ mod tests {
         // Fill the single ring slot (worker is busy, cannot drain).
         pool.request(CallbackPriority::Low, Box::new(|| {}))
             .unwrap();
-        // Every push now finds the ring full, and each one is its own loss.
+        // Every push now finds the ring full, and they are one episode.
         for _ in 0..2 {
             assert_eq!(
                 pool.request(CallbackPriority::Low, Box::new(|| {})),
                 Err(CallbackError::QueueFull)
             );
         }
-        assert_eq!(pool.overflow_count(CallbackPriority::Low), 2);
+        assert_eq!(pool.overflow_count(CallbackPriority::Low), 1);
 
         gate_tx.send(()).unwrap(); // release the worker so it drains.
         pool.shutdown();
@@ -2031,7 +2156,7 @@ mod tests {
 
     /// One entry out of the ring is one slot back, and the next request takes
     /// it — the recovery half of
-    /// [`a_full_ring_refuses_and_counts_every_request`].
+    /// [`a_full_ring_refuses_every_request_and_counts_the_episode_once`].
     #[test]
     fn one_drained_entry_frees_one_slot() {
         let mut pool = CallbackPool::with_config(1, 1);
@@ -2077,10 +2202,10 @@ mod tests {
         pool.shutdown();
     }
 
-    /// Every refused request is counted, however many threads are refused at
-    /// once — `queueOverflows` is the requests the band lost.
+    /// One episode is counted once, however many threads are refused in it at
+    /// once: the latch has one winner.
     #[test]
-    fn every_refused_push_counts_its_own_overflow() {
+    fn refusals_racing_in_one_episode_count_one_overflow() {
         let mut pool = CallbackPool::with_config(1, 1);
         let (started_tx, started_rx) = mpsc::channel();
         let (gate_tx, gate_rx) = mpsc::channel::<()>();
@@ -2112,8 +2237,8 @@ mod tests {
         }
         assert_eq!(
             pool.overflow_count(CallbackPriority::Low),
-            512,
-            "every one of the 512 pushes was refused by a full ring"
+            1,
+            "512 pushes refused by one full ring"
         );
         gate_tx.send(()).unwrap();
         pool.shutdown();
@@ -2300,7 +2425,7 @@ mod tests {
 
         while pq
             .queue
-            .pop_into::<true>(&mut pq.queue.returns(1), &mut ReadyCursor::new())
+            .pop_into::<true>(&mut pq.queue.returns(0), &mut ReadyCursor::new())
             .is_some()
         {}
         assert_eq!(pq.queue.ring_used(), 0, "the ring drained");
@@ -2318,7 +2443,7 @@ mod tests {
     fn the_ring_count_never_reads_below_the_entries_queued() {
         const CAPACITY: usize = 4;
         const TOTAL: usize = 20_000;
-        let pq = Arc::new(PriorityQueue::new(CAPACITY, 1, armed()));
+        let pq = Arc::new(PriorityQueue::new(CAPACITY, 2, armed()));
         let claimed = Arc::new(AtomicUsize::new(0));
         let popped = Arc::new(AtomicUsize::new(0));
         // A broken count panics the thread that reads it, and the remaining
@@ -2358,14 +2483,14 @@ mod tests {
                     }
                 });
             }
-            for _ in 0..2 {
+            for slot in 0..2 {
                 let (pq, popped, broken) =
                     (Arc::clone(&pq), Arc::clone(&popped), Arc::clone(&broken));
                 s.spawn(move || {
                     loop {
                         match pq
                             .queue
-                            .pop_into::<true>(&mut pq.queue.returns(1), &mut ReadyCursor::new())
+                            .pop_into::<true>(&mut pq.queue.returns(slot), &mut ReadyCursor::new())
                         {
                             Some(took) => {
                                 drop(took.value);
@@ -2393,7 +2518,7 @@ mod tests {
 
     /// Work queued behind a callback that blocks must run on another worker
     /// as soon as one is free — epics-base `callbackBlockedTest.c` (PR #996,
-    /// `21a7f980e`). A worker that took a whole batch instead of one entry
+    /// `070d333ec`). A worker that took a whole batch instead of one entry
     /// would hold the short callbacks behind the blocking one, and freeing a
     /// different worker would not release them.
     #[test]
@@ -2613,6 +2738,279 @@ mod tests {
         );
     }
 
+    /// The CPUs the calling thread may run on.
+    #[cfg(target_os = "linux")]
+    fn allowed_cpus() -> Vec<usize> {
+        // SAFETY: reads this thread's mask into a `cpu_set_t` this frame owns.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+                return Vec::new();
+            }
+            (0..libc::CPU_SETSIZE as usize)
+                .filter(|&c| libc::CPU_ISSET(c, &set))
+                .collect()
+        }
+    }
+
+    /// Pin thread `tid` (0: the caller) to `cpu`.
+    #[cfg(target_os = "linux")]
+    fn pin(tid: libc::pid_t, cpu: usize) -> Result<(), String> {
+        // SAFETY: writes the mask of one thread of this process from a
+        // `cpu_set_t` this frame owns.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(cpu, &mut set);
+            if libc::sched_setaffinity(tid, size_of::<libc::cpu_set_t>(), &set) != 0 {
+                return Err(format!(
+                    "pinning thread {tid} to CPU {cpu}: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The thread of this process named `name`.
+    #[cfg(target_os = "linux")]
+    fn thread_named(name: &str) -> Option<libc::pid_t> {
+        std::fs::read_dir("/proc/self/task").ok()?.find_map(|t| {
+            let t = t.ok()?;
+            let comm = std::fs::read_to_string(t.path().join("comm")).ok()?;
+            if comm.trim_end() != name {
+                return None;
+            }
+            t.file_name().to_str()?.parse().ok()
+        })
+    }
+
+    /// A SCHED_FIFO spinner holding `cpu` for `len` at the highest priority
+    /// this process may take, returned once it holds the CPU. `Err` names
+    /// why it could not, which is the caller's reason to skip.
+    #[cfg(target_os = "linux")]
+    fn fifo_hog(cpu: usize, len: Duration) -> Result<(std::thread::JoinHandle<()>, i32), String> {
+        let (tx, rx) = mpsc::channel();
+        let hog = std::thread::spawn(move || {
+            let held = pin(0, cpu).and_then(|()| {
+                // SAFETY: plain scheduler calls on the calling thread.
+                let prio = unsafe { libc::sched_get_priority_max(libc::SCHED_FIFO) };
+                let param = libc::sched_param {
+                    sched_priority: prio,
+                };
+                match unsafe {
+                    libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param)
+                } {
+                    0 => Ok(prio),
+                    rc => Err(format!(
+                        "SCHED_FIFO {prio} refused ({}); `ulimit -r` must allow it",
+                        std::io::Error::from_raw_os_error(rc)
+                    )),
+                }
+            });
+            let held_ok = held.is_ok();
+            let until = crate::runtime::time::deadline_from_now(len);
+            let _ = tx.send(held);
+            while held_ok && Instant::now() < until {
+                std::hint::spin_loop();
+            }
+        });
+        match rx.recv().expect("the hog thread reports") {
+            Ok(prio) => Ok((hog, prio)),
+            Err(why) => {
+                hog.join().unwrap();
+                Err(why)
+            }
+        }
+    }
+
+    /// The rescue case: a band of `WORKERS`, one per CPU, `busy` of them held
+    /// inside callbacks and the rest parked, and a SCHED_FIFO hog holding the
+    /// CPU of the worker the next wake goes to for `HOG`. Then `requests`
+    /// requests, `pace` apart, from a thread on another CPU. Returns the worst
+    /// request-to-run latency, or `None` with the reason printed when this
+    /// machine cannot pin threads or enter SCHED_FIFO.
+    #[cfg(target_os = "linux")]
+    fn worst_latency_behind_a_preempted_wakee(
+        name: &str,
+        busy: usize,
+        requests: usize,
+        pace: Duration,
+    ) -> Option<Duration> {
+        const WORKERS: usize = 4;
+        const HOG: Duration = Duration::from_millis(100);
+        let skip = |why: String| {
+            eprintln!("SKIPPED: {name}: {why}");
+            None
+        };
+        let cpus = allowed_cpus();
+        if cpus.len() < WORKERS + 1 {
+            return skip(format!(
+                "needs {} CPUs, this thread may use {cpus:?}",
+                WORKERS + 1
+            ));
+        }
+        if let Err(why) = pin(0, cpus[WORKERS]) {
+            return skip(why);
+        }
+        let exec = DedicatedExecutor::new(name, ThreadPriority::Custom(18), WORKERS)
+            .expect("executor starts");
+        // Parked, so each has named itself; a parked worker takes the new
+        // mask when it is next woken.
+        let parked = Instant::now();
+        while !(exec.queue.is_idle() && exec.queue.parking.every_slot_asleep()) {
+            assert!(
+                parked.elapsed() < fact_budget::FACT_BUDGET,
+                "the band's workers never parked"
+            );
+            std::thread::yield_now();
+        }
+        for (j, &cpu) in cpus.iter().take(WORKERS).enumerate() {
+            let Some(tid) = thread_named(&format!("{name}-{j}")) else {
+                return skip(format!("worker {name}-{j} not found under /proc/self/task"));
+            };
+            if let Err(why) = pin(tid, cpu) {
+                return skip(why);
+            }
+        }
+
+        let handle = exec.handle();
+        // Each held callback is entered before the next is pushed, so each
+        // holds a worker of its own: slots 0 to `busy`, the lowest asleep
+        // first, as every wake scan goes.
+        let mut held = Vec::new();
+        for j in 0..busy {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            held.push(release_tx);
+            handle
+                .request(
+                    CallbackPriority::Low,
+                    Box::new(move || {
+                        entered_tx.send(()).unwrap();
+                        let _ = release_rx.recv();
+                    }),
+                )
+                .unwrap();
+            entered_rx
+                .recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("the held callback started");
+            assert!(!exec.queue.parking.slot_asleep(j), "held on worker {j}");
+        }
+        let settled = Instant::now();
+        while !(exec.queue.queue.is_empty()
+            && (busy..WORKERS).all(|j| exec.queue.parking.slot_asleep(j)))
+        {
+            assert!(
+                settled.elapsed() < fact_budget::FACT_BUDGET,
+                "the free workers never parked"
+            );
+            std::thread::yield_now();
+        }
+        let (hog, hog_prio) = match fifo_hog(cpus[busy], HOG) {
+            Ok(h) => h,
+            Err(why) => return skip(why),
+        };
+        let wakee = thread_named(&format!("{name}-{busy}")).expect("the wakee is alive");
+        // SAFETY: reads the scheduling class of a thread of this process.
+        let (policy, prio) = unsafe {
+            let mut param: libc::sched_param = std::mem::zeroed();
+            libc::sched_getparam(wakee, &mut param);
+            (libc::sched_getscheduler(wakee), param.sched_priority)
+        };
+        if (policy == libc::SCHED_FIFO || policy == libc::SCHED_RR) && prio >= hog_prio {
+            hog.join().unwrap();
+            return skip(format!(
+                "worker {busy} runs at real-time priority {prio}, which a hog at \
+                 {hog_prio} does not preempt"
+            ));
+        }
+
+        let worst_us = Arc::new(AtomicU64::new(0));
+        let (ran_tx, ran_rx) = mpsc::channel();
+        for i in 0..requests {
+            if i > 0 {
+                // not-a-wait: the spacing between requests is the stimulus; a
+                // longer gap adds to no request's latency.
+                std::thread::sleep(pace);
+            }
+            let (worst_us, ran_tx) = (Arc::clone(&worst_us), ran_tx.clone());
+            let asked = Instant::now();
+            handle
+                .request(
+                    CallbackPriority::Low,
+                    Box::new(move || {
+                        worst_us.fetch_max(asked.elapsed().as_micros() as u64, Ordering::SeqCst);
+                        ran_tx.send(()).unwrap();
+                    }),
+                )
+                .unwrap();
+        }
+        for i in 0..requests {
+            ran_rx
+                .recv_timeout(fact_budget::FACT_BUDGET)
+                .unwrap_or_else(|_| panic!("only {i} of {requests} requests ran"));
+        }
+        hog.join().unwrap();
+        drop(held);
+        let worst = Duration::from_micros(worst_us.load(Ordering::SeqCst));
+        eprintln!("{name}: worst latency {worst:?} behind a {HOG:?} hog");
+        Some(worst)
+    }
+
+    /// The bound both rescue cases are held to: well clear of the 1 ms pace
+    /// and of scheduling noise on a loaded host, well short of the 100 ms
+    /// the hog holds a stranded batch for.
+    #[cfg(target_os = "linux")]
+    const RESCUED_WITHIN: Duration = Duration::from_millis(25);
+
+    /// Requests 1 ms apart: the request after the one whose wakee is held off
+    /// its CPU must bring another worker, not join the stranded batch.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_preempted_wakee_does_not_strand_requests_a_millisecond_apart() {
+        let Some(worst) =
+            worst_latency_behind_a_preempted_wakee("cbpaced", 0, 20, Duration::from_millis(1))
+        else {
+            return;
+        };
+        assert!(
+            worst < RESCUED_WITHIN,
+            "worst latency {worst:?} behind a preempted wakee"
+        );
+    }
+
+    /// 21 requests at once: every request after the first lands in the batch
+    /// the preempted wakee was woken for, so no later request comes to
+    /// notice that it stalled.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_preempted_wakee_does_not_strand_a_burst() {
+        let Some(worst) = worst_latency_behind_a_preempted_wakee("cbburst", 0, 21, Duration::ZERO)
+        else {
+            return;
+        };
+        assert!(
+            worst < RESCUED_WITHIN,
+            "worst latency {worst:?} behind a preempted wakee"
+        );
+    }
+
+    /// Two workers held inside callbacks and the wakee held off its CPU: the
+    /// requests joining its batch must wake the fourth, not trust the two
+    /// that will not read the inbox until their callbacks return.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_preempted_wakee_beside_busy_workers_does_not_strand_a_burst() {
+        let Some(worst) = worst_latency_behind_a_preempted_wakee("cbheld", 2, 21, Duration::ZERO)
+        else {
+            return;
+        };
+        assert!(
+            worst < RESCUED_WITHIN,
+            "worst latency {worst:?} behind a preempted wakee beside two busy workers"
+        );
+    }
+
     /// `used` and the high-water mark share one word, so the two boundaries of
     /// that word are worth separating: a reset must not disturb the count, and
     /// it must leave the mark at that count rather than at zero —
@@ -2650,8 +3048,8 @@ mod tests {
     }
 
     /// The ring's capacity boundary, on the band itself: `capacity` pushes go
-    /// in and every one after that is refused by the slot supply and counted
-    /// on its own.
+    /// in and every one after that is refused by the slot supply, the episode
+    /// counted once.
     #[test]
     fn the_capacity_boundary_refuses_every_push_past_it() {
         let pq = PriorityQueue::new(2, 1, armed());
@@ -2665,8 +3063,30 @@ mod tests {
             pq.request("cbLow", Box::new(|| {})),
             Err(CallbackError::QueueFull)
         );
-        assert_eq!(pq.overflow_count(), 2);
+        assert_eq!(pq.overflow_count(), 1);
         assert_eq!(pq.stats(false).num_used, 2, "a refused push took no slot");
+    }
+
+    /// A full band is counted and reported once per episode: the first
+    /// refusal since a ring slot last came back, none of the rest, and the
+    /// first again once a slot is back — #996's `queueOverflow`, which
+    /// `nodesRan` clears.
+    #[test]
+    fn a_full_band_reports_once_until_a_slot_comes_back() {
+        let pq = PriorityQueue::new(1, 1, armed());
+        let refused = || pq.request("cbLow", Box::new(|| {})) == Err(CallbackError::QueueFull);
+        pq.request("cbLow", Box::new(|| {})).unwrap();
+        assert!((0..3).all(|_| refused()));
+        assert_eq!(pq.overflow_count(), 1, "three refusals in one episode");
+
+        assert!(
+            pq.queue
+                .pop_into::<false>(&mut pq.queue.returns(0), &mut ReadyCursor::new())
+                .is_some()
+        );
+        pq.request("cbLow", Box::new(|| {})).unwrap();
+        assert!(refused());
+        assert_eq!(pq.overflow_count(), 2, "a slot came back between the two");
     }
 
     /// A task entry takes no ring slot, so a full band still accepts one —
@@ -2839,7 +3259,8 @@ mod tests {
     }
 
     /// The ring stays bounded beside the cells: an ad-hoc request on a full
-    /// band is refused, counted, and never run, with a cell queued or not.
+    /// band is refused and never run, with a cell queued or not, and a cell
+    /// entry returns no ring slot, so the episode is counted once.
     #[test]
     fn an_ad_hoc_request_on_a_full_band_is_still_refused() {
         let mut pool = CallbackPool::with_config(1, 1);
@@ -2862,7 +3283,7 @@ mod tests {
             ),
             Err(CallbackError::QueueFull)
         );
-        assert_eq!(pool.overflow_count(CallbackPriority::Low), 2);
+        assert_eq!(pool.overflow_count(CallbackPriority::Low), 1);
         drop(gate);
         pool.stop();
         assert_eq!(cell_rx.try_iter().collect::<Vec<_>>(), [1]);

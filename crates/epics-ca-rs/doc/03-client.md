@@ -52,8 +52,10 @@ state lives behind `CaChannel::wait_connected(timeout)`.
 - `get_with_timeout(timeout)`, `get_callback(dbr_type, count)` — READ_NOTIFY
   under the caller's bound, or with no deadline (`ca_array_get_callback`)
 - `put_with_timeout(value, timeout)`, `put_callback(value)`,
-  `put_nowait(value)` — WRITE_NOTIFY under the caller's bound, WRITE_NOTIFY
-  with no deadline (`ca_array_put_callback`), or WRITE
+  `put_with_completion(value)`, `put_nowait(value)` — WRITE_NOTIFY under
+  the caller's bound, WRITE_NOTIFY with no deadline
+  (`ca_array_put_callback`) sent once the send backlog allows, blocking
+  or awaiting, or WRITE
 - `subscribe()`, `subscribe_with_deadband(f64)` — EVENT_ADD
 
 Drop semantics: `CaChannel::drop` sends `CoordRequest::DropChannel`,
@@ -125,8 +127,8 @@ each circuit's close owner, the transport manager, emits exactly once:
    - Mark `state = Disconnected`
    - Broadcast `ConnectionEvent::Disconnected`
    - Send `SearchRequest::Schedule { reason: Reconnect }`; the search
-     engine puts it in the current bucket, sent on the next tick (see
-     `05-state-machines.md`, "Reconnection backoff")
+     engine puts it on the first early rung, sent at that rung's next
+     expiry (see `05-state-machines.md`, "Reconnection backoff")
 4. Mark all subscriptions for the affected cids as `needs_restore = true`
 
 A failed dial reports its close first, then a `ChannelCreateFailed`
@@ -153,47 +155,73 @@ duplicate (libca `tcpiiu::connectNotify`). Otherwise:
 
 The search engine combines several layered policies:
 
-1. **Bucket ring** — pending searches sit in a ring of
-   `N_SEARCH_BUCKETS` (30) buckets, after pvxs `tickSearch`. `placement`
-   puts an `Initial` or `BeaconAnomaly` search one bucket ahead of
-   `current_bucket`, a `Reconnect` in the current bucket, and a
-   `Refused` one in `Slot::Governed`, which the disconnect governor
-   releases as `Initial` every `DISCONNECT_GOVERNOR_PERIOD` (10 s,
-   `release_governed`).
-2. **Retry cadence** — each fire bumps the search's `attempt` and
-   `cascade_smoothed_next` moves it `min(attempt, 30)` buckets ahead,
-   deferring to the following bucket when the chosen one holds more
-   than 100 entries more. The tick is `normal_tick_for`:
-   `EPICS_CA_MAX_SEARCH_PERIOD / 30` (default 300 s → 10 s, floor
-   `MIN_NORMAL_TICK` 2 s). This replaces libca's per-channel RTT
-   ladder; the design note on `normal_tick_for` gives the trade.
-3. **Beacon poke** — `SearchEngineState::poke` (and a `BeaconAnomaly`
-   for an already-pending cid in `handle_request`) resets `attempt` and
-   runs one ring at `FAST_TICK` (200 ms), so every pending search
-   retries within about 6 s without moving buckets.
-4. **Penalty box and breaker** — after a failed TCP `CreateChannel`,
+1. **Early rungs** — an `Initial`, `Reconnect` or new `BeaconAnomaly`
+   search starts on the first `EarlyRung`. The early rungs are libca's
+   search timers (`searchTimer.cpp`) whose period, `(1 << i)` times the
+   round-trip estimate (`rung_period`), is below the ring's tick, up to
+   rung 8, 8.192 s at the 32 ms floor (`early_rung_count`). Each keeps
+   C's request and response lists: the rung's expiry (`expire`) sends
+   the waiting cids, and its next expiry moves a cid still unanswered
+   one rung up (`climb_to`), or into the ring past the top rung or a
+   rung whose period has grown to the tick. The estimate
+   (`RoundTripEstimate`, C `rtteMean` + 4 `rtteMeanDev`) starts at
+   32 ms, and each timed reply (`take_found`) updates it.
+2. **Frames per try** — a rung's expiry packs its waiting cids into at
+   most `frames_per_try` datagrams and leaves the rest first in line.
+   `rate_last_round` doubles that figure after a fully answered round,
+   up to the congestion threshold and then by `1 / frames_per_try` a
+   round while below `MAX_TRIES_PER_FRAME` (64); after any loss it
+   halves the threshold and restarts from one frame, as C
+   `searchTimer::expire` does. A reply that completes a fully answered
+   round expires its rung at once when cids are still waiting.
+3. **Bucket ring** — a search the top rung leaves unanswered moves to
+   the current bucket of a ring of `N_SEARCH_BUCKETS` (30), after pvxs
+   `tickSearch`. Each tick sends the current bucket; each search sent
+   bumps its `attempt`, and `cascade_smoothed_next` moves it
+   `min(attempt, 30)` buckets ahead, deferring to the following bucket
+   when the chosen one holds more than 100 entries more. The tick is
+   `normal_tick_for`: `EPICS_CA_MAX_SEARCH_PERIOD / 30` (default 300 s
+   → 10 s, floor `MIN_NORMAL_TICK` 2 s). The ring stands in for libca's
+   slower timers; the design note on `normal_tick_for` gives the trade.
+4. **Beacon anomaly** — a `BeaconAnomaly` for a pending cid
+   (`SearchEngineState::beacon_anomaly`) puts a search on a later rung
+   or in the ring back on the first rung, its `attempt` reset, so a
+   server that came back is found within a round trip and the resends
+   are paced by frames per try. A search on the first rung, or
+   governed, stays where it is.
+5. **Disconnect governor** — a `Refused` search waits in
+   `Slot::Governed`, in no rung or bucket, until the free-running
+   `DISCONNECT_GOVERNOR_PERIOD` (10 s) tick puts it back on the first
+   rung (`release_governed`), as C's `disconnectGovernorTimer` does. A
+   governed search stays governed whatever re-schedules it.
+6. **Penalty box and breaker** — after a failed TCP `CreateChannel`,
    the server address is in penalty for `PENALTY_DURATION` (30 s);
    repeated failures trip its `CircuitBreakerRegistry` entry open with
    a doubling cooldown. `handle_search_response` ignores replies from a
    penalised or blocking server so the channel can find another one.
-5. **Datagram sequence number** — outgoing VERSION header carries
+7. **Datagram sequence number** — outgoing VERSION header carries
    `data_type = 1` (sequenceNoIsValid) plus `cid = seq_no`, which the
-   server echoes. libca scores search RTT with the echo; this client
-   does not model that timer and resolves every SEARCH response, as
-   libca `searchRespAction` does.
+   server echoes. The echo times the round trip for the estimate above;
+   resolution never depends on it, so every SEARCH response resolves,
+   as libca `searchRespAction` does.
 
 ### Send loop
 
-`run_engine`'s tick calls `process_bucket`, which expires penalties,
-takes the cids in `buckets[current_bucket]`, reschedules each via
-`cascade_smoothed_next`, advances `current_bucket` and hands the cids
-to `fire_searches`. A new `Initial` search does not wait for its
-bucket: `handle_request` places it and `run_engine` fires it at once.
+`run_engine` sleeps until the earliest expiry of a rung holding a cid
+(`next_due`) and sends what `expire_due` packs, earliest rung first as
+C's timer queue runs them. A new search waits for the first rung's next
+expiry, at most one round-trip estimate away; a rung idle until then
+first catches up the expiries C would have run on it (`catch_up`).
 
-`fire_searches` packs SEARCH payloads behind one VERSION header per
-datagram under `MAX_UDP_SEND` (1024 B; an oversized payload goes
-alone), bumps the cid's `CaChannel::search_attempts` counter, and
-sends each datagram to:
+The ring's tick calls `process_bucket`, which expires penalties, takes
+the cids in `buckets[current_bucket]`, reschedules each via
+`cascade_smoothed_next`, advances `current_bucket` and hands the cids
+to `fire_searches`, which sends them all, with no frames-per-try bound.
+
+Both pack SEARCH payloads behind one VERSION header per datagram under
+`MAX_UDP_SEND` (1024 B; an oversized payload goes alone), bump the
+cid's `CaChannel::search_attempts` counter, and send each datagram
+to:
 
 - Every `EPICS_CA_ADDR_LIST` destination (`SearchTransport::fanout`,
   per-interface for the limited broadcast and multicast)
@@ -237,7 +265,7 @@ Establishes a new TCP connection (`client/transport.rs::connect_server`):
 3. OS keepalive: 15 s idle, 5 s probe interval (`set_circuit_keepalive`)
 4. Build initial handshake frame: VERSION + CLIENT_NAME + HOST_NAME
 5. Build the read and write pumps (`close::Pumps`)
-6. Return `DialedCircuit { write_tx, pending_frames, close, pumps, ... }`;
+6. Return `DialedCircuit { writer, close, pumps, ... }`;
    `close::store` starts the pumps and files the circuit as a
    `ServerConnection`
 
@@ -269,7 +297,7 @@ the circuit's `CircuitIo`; the rest go to the coordinator as a
 | VERSION | (sets the circuit's minor, `CircuitIo::set_server_minor`, read by every request framed for it and by ECHO vs READ_SYNC) |
 | ACCESS_RIGHTS | `AccessRightsChanged` |
 | CREATE_CHAN | `ChannelCreated` |
-| READ_NOTIFY | Completes the get `io.claim_read(ioid)` returns, with the value or `CaError::ServerError(cid)`; a subscription's recovery re-read becomes `MonitorData` or `MonitorStatusError` |
+| READ_NOTIFY | Completes the get `io.claim_read(ioid)` returns, with the value or `CaError::ServerError(cid)` (`Disconnected` for ECA_DISCONN); a subscription's recovery re-read becomes `MonitorData` or `MonitorStatusError` |
 | WRITE_NOTIFY | Completes the put-callback `io.claim_write(ioid)` returns |
 | EVENT_ADD | `MonitorData` |
 | ECHO / READ_SYNC | (just resets liveness, no event) |
@@ -280,19 +308,22 @@ the circuit's `CircuitIo`; the rest go to the coordinator as a
 ### Write loop (`write_loop`)
 
 Drains outgoing frames from mpsc, batches them into a single
-`writer.write_all`, with a 10-second send timeout
-(`SEND_BACKPRESSURE_FRAMES = 4096` triggers connection close on
-backpressure). On any I/O error it returns. However a pump ends,
+`writer.write_all`, under the `EPICS_CA_CONN_TMO` send watchdog. On
+any I/O error it returns. However a pump ends,
 returning or panicking, its death guard reports the circuit to the
 transport manager, which retires it and emits its one `TcpClosed`
-(`close::retire`); only that module can make the event.
+(`close::retire`); only that module can make the event. A circuit ends
+once, closed or abandoned, whichever comes first: a pump cancelled while
+the circuit is live, or the circuit table dropped whole, is the client's
+teardown and abandons it, and an abandoned circuit emits no `TcpClosed`.
 
 ### Backpressure
 
-`pending_frames: AtomicUsize` is incremented on every queued frame and
-decremented when the writer drains. If it climbs above 4096 the
-connection is closed (rather than allowing the queue to grow without
-bound). This is the same threshold C libca uses.
+`DirectServerWriter::send_frame` counts every queued byte in the
+circuit's `CircuitIo` and `write_loop` subtracts what reaches the
+wire. An async request finding more than `0x58000` bytes queued waits
+until 256 KiB remain, as libca's `eliminateExcessiveSendBacklog` does;
+see `07-flow-control.md`.
 
 ## Subscription registry (`subscription.rs`)
 

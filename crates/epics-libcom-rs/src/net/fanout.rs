@@ -75,10 +75,14 @@ pub fn bind_falls_back(e: &io::Error) -> bool {
     )
 }
 
-/// Whether a refused bind says another socket holds the number: EADDRINUSE,
-/// and on Windows `WSAEACCES` too, which Winsock returns for a held number
-/// whenever either socket set `SO_REUSEADDR` or `SO_EXCLUSIVEADDRUSE`. A unix
-/// EACCES is a privileged port or a policy, never a holder.
+/// Whether a refused bind says the number cannot be had on this host:
+/// EADDRINUSE, another socket holds it. On Windows `WSAEACCES` too, which
+/// Winsock returns for two causes the code does not tell apart: a number
+/// another socket holds, when either socket set `SO_REUSEADDR` or
+/// `SO_EXCLUSIVEADDRUSE`, and a number in an excluded port range (`netsh int
+/// ipv4 show excludedportrange`), which no socket holds and no bind of that
+/// protocol gets. A unix EACCES is a privileged port or a policy, never a
+/// holder.
 pub fn port_held(e: &io::Error) -> bool {
     /// Winsock's `WSAEACCES`.
     #[cfg(windows)]

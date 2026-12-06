@@ -683,7 +683,7 @@ impl PriorityQueue {
     fn new(capacity: usize, workers: usize, state: u64) -> Self {
         PriorityQueue {
             capacity,
-            queue: BandQueue::with_capacity(capacity),
+            queue: BandQueue::new(capacity, workers),
             high_water: AtomicUsize::new(0),
             overflows: AtomicU64::new(0),
             word: AtomicU64::new(state),
@@ -1032,12 +1032,13 @@ pub struct CallbackQueueStats {
     /// Ring capacity — C `stats.size`.
     pub size: usize,
     /// Entries **in use** right now — C `stats.numUsed`
-    /// (`callback.h:78-81`): queued, running, or already run and not yet
+    /// (`callback.h:79-83`): waiting, or handed to a callback and not yet
     /// given back, because a worker of a multi-worker band returns its
-    /// nodes in batches (`callback_queue::return_batch`). The
-    /// band is full when all `size` of them are in use. A one-worker band
-    /// — the `callbackParallelThreads` default — returns each node as it
-    /// dequeues it, so there the count is exactly the entries queued.
+    /// nodes in batches (`callback_queue::return_batch`). A request that
+    /// finds none free takes those back, so the band is full when `size`
+    /// requests are waiting. A one-worker band — the
+    /// `callbackParallelThreads` default — returns each node as it dequeues
+    /// it, so there the count is exactly the entries waiting.
     pub num_used: usize,
     /// Deepest the ring has been since the last reset — C `stats.maxUsed`.
     pub max_used: usize,
@@ -1055,7 +1056,7 @@ const FACILITY: &str = "callback band";
 fn worker_loop(pq: &PriorityQueue, slot: usize) {
     // callback.c:563-570 — the nodes this worker has run and not yet given
     // back. Holding the handle is what guarantees they are given back.
-    let returns = pq.queue.returns(pq.parking.workers());
+    let returns = pq.queue.returns(slot);
     if returns.is_batched() {
         drain_band::<true>(pq, slot, returns);
     } else {
@@ -2418,7 +2419,7 @@ mod tests {
 
         while pq
             .queue
-            .pop_into::<true>(&mut pq.queue.returns(1), &mut ReadyCursor::new())
+            .pop_into::<true>(&mut pq.queue.returns(0), &mut ReadyCursor::new())
             .is_some()
         {}
         assert_eq!(pq.queue.ring_used(), 0, "the ring drained");
@@ -2436,7 +2437,7 @@ mod tests {
     fn the_ring_count_never_reads_below_the_entries_queued() {
         const CAPACITY: usize = 4;
         const TOTAL: usize = 20_000;
-        let pq = Arc::new(PriorityQueue::new(CAPACITY, 1, armed()));
+        let pq = Arc::new(PriorityQueue::new(CAPACITY, 2, armed()));
         let claimed = Arc::new(AtomicUsize::new(0));
         let popped = Arc::new(AtomicUsize::new(0));
         // A broken count panics the thread that reads it, and the remaining
@@ -2476,14 +2477,14 @@ mod tests {
                     }
                 });
             }
-            for _ in 0..2 {
+            for slot in 0..2 {
                 let (pq, popped, broken) =
                     (Arc::clone(&pq), Arc::clone(&popped), Arc::clone(&broken));
                 s.spawn(move || {
                     loop {
                         match pq
                             .queue
-                            .pop_into::<true>(&mut pq.queue.returns(1), &mut ReadyCursor::new())
+                            .pop_into::<true>(&mut pq.queue.returns(slot), &mut ReadyCursor::new())
                         {
                             Some(took) => {
                                 drop(took.value);

@@ -103,7 +103,9 @@
 //! An entry becomes some worker's property only when that worker pops it, so a
 //! callback that blocks strands nothing: everything behind it is still in
 //! `ready`, reachable by every other worker of the band
-//! (`a_blocked_callback_does_not_strand_its_neighbours`).
+//! (`a_blocked_callback_does_not_strand_its_neighbours`). Nor does it strand a
+//! slot: the nodes its worker has run go to the first requester that finds the
+//! ring supply empty ([`BandQueue::reclaim`]).
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -397,12 +399,14 @@ impl<T> Pool<T> {
     /// and `n` must be their number.
     ///
     /// The count comes down with the slots and not before: it is lowered here,
-    /// so for as long as a worker holds a chain the band both reports those
-    /// entries queued and refuses requests for their slots. Lowering the count
-    /// where the callback returns instead would report slots free that no
-    /// requester can get.
-    fn dealloc_chain(&self, head: u32, tail: u32, n: usize) {
-        self.ring_used.fetch_sub(n, Ordering::AcqRel);
+    /// so for as long as a worker holds a chain the band reports those entries
+    /// in use, and a requester gets their slots only by taking the chain
+    /// ([`BandQueue::reclaim`]). Lowering the count where the callback returns
+    /// instead would report slots free that the supply does not hold.
+    ///
+    /// Answers with the count before it came down.
+    fn dealloc_chain(&self, head: u32, tail: u32, n: usize) -> usize {
+        let before = self.ring_used.fetch_sub(n, Ordering::AcqRel);
         let tail_node = unsafe { self.get(tail) };
         loop {
             let old = self.free_ring.load(Ordering::Acquire);
@@ -415,7 +419,7 @@ impl<T> Pool<T> {
                 .compare_exchange_weak(old, bump(old, head), Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                return;
+                return before;
             }
         }
     }
@@ -476,6 +480,9 @@ pub(super) struct BandQueue<T> {
     /// found the inbox's batch waiting on a lone running worker, or 0. The
     /// worker that takes the inbox clears it — see [`BandQueue::inbox_stalled`].
     stalled_since: Root,
+    /// Per worker, the tagged head of the nodes it has run and not yet given
+    /// back — see [`Returns`].
+    held: Box<[Root]>,
     epoch: Instant,
     nodes: Pool<T>,
 }
@@ -502,12 +509,16 @@ unsafe impl<T: Send> Send for BandQueue<T> {}
 unsafe impl<T: Send> Sync for BandQueue<T> {}
 
 impl<T> BandQueue<T> {
-    /// A queue whose ring holds exactly `capacity` entries.
-    pub(super) fn with_capacity(capacity: usize) -> Self {
+    /// A queue whose ring holds exactly `capacity` entries, taken by `workers`
+    /// workers.
+    pub(super) fn new(capacity: usize, workers: usize) -> Self {
         BandQueue {
             inbox: Root(AtomicU64::new(pack(IDX_NONE, 0))),
             ready: Root(AtomicU64::new(pack(IDX_NONE, 0))),
             stalled_since: Root(AtomicU64::new(0)),
+            held: (0..workers.max(1))
+                .map(|_| Root(AtomicU64::new(pack(IDX_NONE, 0))))
+                .collect(),
             epoch: Instant::now(),
             nodes: Pool::new(capacity),
         }
@@ -527,7 +538,7 @@ impl<T> BandQueue<T> {
     /// `recruit` is told whether this push began the batch or joined one —
     /// see [`BandQueue::publish`].
     pub(super) fn push_ring(&self, v: T, recruit: impl FnOnce(Push)) -> Result<usize, T> {
-        match self.nodes.alloc_ring() {
+        match self.nodes.alloc_ring().or_else(|| self.reclaim()) {
             Some((i, depth)) => {
                 self.publish(i, v, recruit);
                 Ok(depth)
@@ -538,9 +549,54 @@ impl<T> BandQueue<T> {
 
     /// Ring entries in use right now — C `epicsRingPointerGetUsed`. Entries a
     /// worker has run but not yet given back are still out, so this reads
-    /// above the number queued by up to [`return_batch`] per worker.
+    /// above the number queued by up to [`return_batch`] per worker; a
+    /// requester takes those back before it is refused, so the band is full
+    /// only with all its entries waiting.
     pub(super) fn ring_used(&self) -> usize {
         self.nodes.ring_used()
+    }
+
+    /// The ring supply is empty: take the whole chain a worker has run and not
+    /// yet given back, keep its newest node for this request and give the rest
+    /// back — #996's `nodeReclaim`. Answers as [`Pool::alloc_ring`] does, the
+    /// depth including the node kept.
+    ///
+    /// The compare-exchange that takes a chain is the only claim it needs:
+    /// only its worker adds to a chain, and that worker's next add or flush
+    /// fails on the word this leaves, so it gives back none of what was taken.
+    fn reclaim(&self) -> Option<(u32, usize)> {
+        for held in &self.held {
+            let word = held.0.load(Ordering::Acquire);
+            let kept = idx_of(word);
+            if kept == IDX_NONE
+                || held
+                    .0
+                    .compare_exchange(
+                        word,
+                        bump(word, IDX_NONE),
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_err()
+            {
+                continue;
+            }
+            let link = |i: u32| idx_of(unsafe { self.nodes.get(i) }.link.load(Ordering::Relaxed));
+            let first = link(kept);
+            if first == IDX_NONE {
+                return Some((kept, self.nodes.ring_used()));
+            }
+            let (mut last, mut n) = (first, 1);
+            loop {
+                let next = link(last);
+                if next == IDX_NONE {
+                    break;
+                }
+                (last, n) = (next, n + 1);
+            }
+            return Some((kept, self.nodes.dealloc_chain(first, last, n) - n));
+        }
+        None
     }
 
     /// Submit `v` without taking a ring slot — the run-queue entries that
@@ -609,17 +665,18 @@ impl<T> BandQueue<T> {
         unsafe { (*self.nodes.get(i).value.get()).take() }
     }
 
-    /// Open a consumer's chain of nodes to give back — one per worker, since a
-    /// chain is single-threaded until it is published. `workers` is the band's
-    /// width, which with the ring size decides how many nodes the chain holds
-    /// (see [`return_batch`]).
-    pub(super) fn returns(&self, workers: usize) -> Returns<'_, T> {
+    /// Open worker `slot`'s chain of nodes to give back — one handle per
+    /// worker, since only its worker adds to a chain. The band's width decides
+    /// how many nodes the chain holds (see [`return_batch`]).
+    pub(super) fn returns(&self, slot: usize) -> Returns<'_, T> {
+        let held = &self.held[slot].0;
         Returns {
             queue: self,
-            head: IDX_NONE,
+            held,
+            word: held.load(Ordering::Relaxed),
             tail: IDX_NONE,
             n: 0,
-            batch: return_batch(workers, self.nodes.ring_slots),
+            batch: return_batch(self.held.len()),
         }
     }
 
@@ -880,38 +937,37 @@ pub(super) struct Popped<T> {
 }
 
 /// Nodes a consumer has run and not yet given back, chained and returned
-/// `RETURN_EVERY` at a time — C's `CB_FREE_EVERY` done-chain
-/// (`callback.c:563-570`, #996).
+/// `RETURN_EVERY` at a time — #996's `cbWorker.done` (`callback.c:164-167`,
+/// `:641-668`).
 ///
 /// **Every node this stages is returned to the pool before the handle goes
-/// away**, and the handle is the only way to stage one, so no exit path —
-/// early return, a panicking callback, a worker shutting down — can strand a
-/// slot. The chain is single-threaded until the CAS that publishes it, which
-/// is why it is a handle per consumer and not shared state.
+/// away**, by this handle or by a requester that took the chain, and the
+/// handle is the only way to stage one, so no exit path — early return, a
+/// panicking callback, a worker shutting down — can strand a slot.
 ///
-/// The price of holding nodes is paid in the band's own currency: for as long
-/// as a chain is unflushed those slots are neither free to a requester nor
-/// counted as drained, so a saturated band refuses that many requests per
-/// worker earlier than one that returns every node at once, and
-/// `callbackQueueStatus` reports them queued until the chain goes back. A
-/// worker flushes before it sleeps, so a band that has caught up holds none,
-/// and [`return_batch`] is 1 for a one-worker band, which is every band until
-/// `callbackParallelThreads` widens one — so the default band's count stays
-/// exactly the entries queued.
+/// The chain lives in its worker's `held` word, where a requester that finds
+/// the ring supply empty takes all of it ([`BandQueue::reclaim`]). Only this
+/// handle adds to the chain, so a compare-exchange of its own that fails is
+/// the chain taken, and the handle starts a new one. A held slot is therefore
+/// free to the first request that would otherwise be refused: a worker blocked
+/// inside a callback keeps no slot out of a band that has room, and the band
+/// refuses only with all its entries waiting.
 ///
-/// #996 pays the same price and reports it the same way: `nQueued` comes down
-/// by `-ran` only at the `CB_FREE_EVERY` boundary and at the two exits
-/// (`callback.c:566-569`, `:579`, `:612`), and that counter is what
-/// `callbackQueueStatus` hands back as `numUsed` (`:252`). Its declaration
-/// calls it "nodes taken but not yet run" (`:162`), which is what it stops
-/// being for the length of a chain. The difference is the width it applies
-/// at: #996 chains 16 on every band, so this is the one-worker band — the
-/// `callbackParallelThreads` default, and every band in a C IOC that has not
-/// widened one — where the port's count is exact and #996's is not.
+/// What holding still costs is the count: until a chain goes back its slots
+/// are counted in use, so `callbackQueueStatus` reads above the entries
+/// waiting by up to a chain per worker. A worker flushes before it sleeps, so
+/// a band that has caught up holds none, and [`return_batch`] is 1 for a
+/// one-worker band — the `callbackParallelThreads` default — so there the
+/// count is exactly the entries waiting. #996 counts the same way (`nQueued`,
+/// `callback.c:180`, handed back as `numUsed` at `:267`) but chains 16 on
+/// every band.
 pub(super) struct Returns<'a, T> {
     queue: &'a BandQueue<T>,
-    /// Newest staged node, or `IDX_NONE`.
-    head: u32,
+    /// This worker's chain as a requester reaches it: the newest staged node
+    /// and its tag.
+    held: &'a AtomicU64,
+    /// `held` as this handle last left it.
+    word: u64,
     /// Oldest staged node — the end the free list is linked onto.
     tail: u32,
     n: usize,
@@ -923,12 +979,10 @@ pub(super) struct Returns<'a, T> {
 /// `CB_FREE_EVERY`.
 const RETURN_EVERY: usize = 16;
 
-/// How many nodes a worker of this band chains before returning them.
+/// How many nodes a worker of a band of `workers` chains before returning
+/// them, because batching only pays where workers contend.
 ///
-/// Two inputs, each for its own reason.
-///
-/// **The worker count, because batching only pays where workers contend.** A
-/// chain trades one free-list CAS and one count update per entry for one per
+/// A chain trades one free-list CAS and one count update per entry for one per
 /// chain, and that trade is a loss when nobody is competing for either: on this
 /// box, measured against the same binary's unchained arm, a single worker's
 /// drain is 5.6% *slower* at a chain of 16 (62.5 → 65.9 ns per entry) while
@@ -938,16 +992,10 @@ const RETURN_EVERY: usize = 16;
 /// its ring count exactly the entries queued. #996 chains 16 whatever the
 /// band's width.
 ///
-/// **The ring size, because a worker must not be able to starve a requester.**
-/// Staged slots are neither free nor drained, so a chain that could hold a
-/// band's whole ring would let a worker blocked inside one callback refuse
-/// every request until it returns. Half the ring, shared out over the workers,
-/// bounds that by construction instead of by a check at the boundary.
-fn return_batch(workers: usize, ring_slots: usize) -> usize {
-    if workers < 2 {
-        return 1;
-    }
-    (ring_slots / (2 * workers)).clamp(1, RETURN_EVERY)
+/// The ring's size does not bound it: a chain cannot keep a slot from a
+/// requester, which takes the chain back when the supply runs dry.
+fn return_batch(workers: usize) -> usize {
+    if workers < 2 { 1 } else { RETURN_EVERY }
 }
 
 impl<T> Returns<'_, T> {
@@ -974,26 +1022,62 @@ impl<T> Returns<'_, T> {
         }
         let node = unsafe { self.queue.nodes.get(i) };
         let prev = node.link.load(Ordering::Relaxed);
-        node.link.store(bump(prev, self.head), Ordering::Relaxed);
-        self.head = i;
-        if self.tail == IDX_NONE {
-            self.tail = i;
+        node.link
+            .store(bump(prev, idx_of(self.word)), Ordering::Relaxed);
+        let added = bump(self.word, i);
+        match self
+            .held
+            .compare_exchange(self.word, added, Ordering::Release, Ordering::Relaxed)
+        {
+            Ok(_) => {
+                if self.n == 0 {
+                    self.tail = i;
+                }
+                self.word = added;
+                self.n += 1;
+            }
+            // A requester took the chain: this node starts the next one, and
+            // nobody but this handle writes a word left empty.
+            Err(taken) => {
+                debug_assert_eq!(
+                    idx_of(taken),
+                    IDX_NONE,
+                    "another handle adds to this worker's chain"
+                );
+                let linked = node.link.load(Ordering::Relaxed);
+                node.link.store(bump(linked, IDX_NONE), Ordering::Relaxed);
+                self.word = bump(taken, i);
+                self.held.store(self.word, Ordering::Release);
+                self.tail = i;
+                self.n = 1;
+            }
         }
-        self.n += 1;
         if self.n == self.batch {
             self.flush();
         }
     }
 
-    /// Give back whatever is staged. Called at the batch size, before a worker
-    /// sleeps, and on drop.
+    /// Give back whatever is staged, unless a requester took it. Called at the
+    /// batch size, before a worker sleeps, and on drop.
     #[inline]
     pub(super) fn flush(&mut self) {
-        if self.head == IDX_NONE {
+        if self.n == 0 {
             return;
         }
-        self.queue.nodes.dealloc_chain(self.head, self.tail, self.n);
-        self.head = IDX_NONE;
+        let emptied = bump(self.word, IDX_NONE);
+        match self
+            .held
+            .compare_exchange(self.word, emptied, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => {
+                self.queue
+                    .nodes
+                    .dealloc_chain(idx_of(self.word), self.tail, self.n);
+                self.word = emptied;
+            }
+            // Given back by the requester that took it.
+            Err(taken) => self.word = taken,
+        }
         self.tail = IDX_NONE;
         self.n = 0;
     }
@@ -1135,6 +1219,7 @@ impl Parking {
     }
 
     /// The band's width — how many workers share this queue.
+    #[cfg(test)]
     pub(super) fn workers(&self) -> usize {
         self.slots.len()
     }
@@ -1335,7 +1420,7 @@ mod tests {
     /// `RETURN_EVERY` entries, done one at a time so a test can speak about
     /// the ring after every pop.
     fn pop1<T>(q: &BandQueue<T>) -> Option<T> {
-        q.pop_into::<true>(&mut q.returns(1), &mut ReadyCursor::new())
+        q.pop_into::<true>(&mut q.returns(0), &mut ReadyCursor::new())
             .map(|p| p.value)
     }
     use std::sync::Arc;
@@ -1346,7 +1431,7 @@ mod tests {
     /// the next push valid.
     #[test]
     fn empty_and_non_empty_are_the_two_boundaries_of_is_empty() {
-        let q = BandQueue::<u32>::with_capacity(4);
+        let q = BandQueue::<u32>::new(4, 1);
         assert!(q.is_empty());
         assert_eq!(pop1(&q), None);
         assert!(q.is_empty());
@@ -1399,7 +1484,7 @@ mod tests {
         // Miri interprets every one of these, so it gets the smallest span
         // that still crosses several boundaries.
         let n = if cfg!(miri) { CHUNK0 * 3 } else { CHUNK0 * 40 };
-        let q = BandQueue::<usize>::with_capacity(n);
+        let q = BandQueue::<usize>::new(n, 1);
         for i in 0..n {
             q.push_ring(i, |_| {}).unwrap();
         }
@@ -1415,7 +1500,7 @@ mod tests {
     /// duplicated entry.
     #[test]
     fn nodes_survive_being_recycled() {
-        let q = BandQueue::<usize>::with_capacity(2);
+        let q = BandQueue::<usize>::new(2, 1);
         let rounds = if cfg!(miri) { 40usize } else { 2000 };
         for round in 0..rounds {
             q.push_ring(round, |_| {}).unwrap();
@@ -1434,7 +1519,8 @@ mod tests {
     fn every_entry_is_delivered_exactly_once_under_many_consumers() {
         const PRODUCERS: usize = 4;
         let per: usize = if cfg!(miri) { 60 } else { 5_000 };
-        let q = Arc::new(BandQueue::<(usize, usize)>::with_capacity(PRODUCERS * per));
+        const CONSUMERS: usize = 4;
+        let q = Arc::new(BandQueue::<(usize, usize)>::new(PRODUCERS * per, CONSUMERS));
         let taken = Arc::new(std::sync::Mutex::new(vec![Vec::new(); PRODUCERS]));
         let done = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicUsize::new(0));
@@ -1450,14 +1536,16 @@ mod tests {
                     finished.fetch_add(1, Ordering::SeqCst);
                 });
             }
-            for _ in 0..4 {
+            for c in 0..CONSUMERS {
                 let q = Arc::clone(&q);
                 let taken = Arc::clone(&taken);
                 let done = Arc::clone(&done);
                 s.spawn(move || {
                     let mut mine = vec![Vec::new(); PRODUCERS];
+                    let mut returns = q.returns(c);
+                    let mut at = ReadyCursor::new();
                     loop {
-                        match pop1(&q) {
+                        match q.pop_into::<true>(&mut returns, &mut at).map(|p| p.value) {
                             Some((p, i)) => mine[p].push(i),
                             None => {
                                 if done.load(Ordering::SeqCst) {
@@ -1507,7 +1595,7 @@ mod tests {
     fn dropping_the_queue_drops_the_entries_still_in_it() {
         let live = Arc::new(());
         {
-            let q = BandQueue::<Arc<()>>::with_capacity(5);
+            let q = BandQueue::<Arc<()>>::new(5, 1);
             for _ in 0..5 {
                 q.push_ring(Arc::clone(&live), |_| {}).unwrap();
             }
@@ -1565,28 +1653,57 @@ mod tests {
         );
     }
 
-    /// Every boundary of the chain size the band derives: a single worker
-    /// returns each node as it dequeues it, and no wider band may chain more
-    /// than half its ring between them.
+    /// The chain size's one boundary: a single worker returns each node as it
+    /// dequeues it, and a wider band's workers chain C's `CB_FREE_EVERY`.
     #[test]
-    fn a_worker_chains_nothing_alone_and_never_half_the_ring() {
-        assert_eq!(return_batch(1, 4096), 1, "nothing to amortize alone");
-        assert_eq!(return_batch(0, 4096), 1, "a band with no worker, likewise");
-        assert_eq!(return_batch(2, 4096), RETURN_EVERY, "C's cap, reached");
-        assert_eq!(return_batch(2, 64), 16, "half of 64, split two ways");
-        assert_eq!(return_batch(2, 63), 15, "just under it");
-        assert_eq!(return_batch(8, 64), 4, "half of 64, split eight ways");
-        assert_eq!(return_batch(8, 16), 1, "a ring too small to share out");
-        assert_eq!(return_batch(8, 1), 1, "and one that cannot be shared");
-        for workers in 2..=8usize {
-            for ring_slots in 1..=64usize {
-                let batch = return_batch(workers, ring_slots);
-                assert!(
-                    batch * workers * 2 <= ring_slots.max(2 * workers),
-                    "{workers} workers chaining {batch} of {ring_slots} slots                      can starve a requester"
-                );
-            }
+    fn a_worker_chains_nothing_alone() {
+        assert_eq!(return_batch(1), 1, "nothing to amortize alone");
+        assert_eq!(return_batch(0), 1, "a band with no worker, likewise");
+        assert_eq!(return_batch(2), RETURN_EVERY);
+    }
+
+    /// The nodes a worker has run and still holds are free to a requester that
+    /// finds the ring supply empty, so the band refuses only with all
+    /// `capacity` entries waiting, however many slots a worker blocked inside
+    /// a callback holds. The worker's own flush then finds its chain taken and
+    /// gives none of it back a second time.
+    #[test]
+    fn a_requester_takes_back_the_nodes_a_worker_holds() {
+        const CAP: usize = 64;
+        let q = BandQueue::<usize>::new(CAP, 2);
+        let mut worker = q.returns(0);
+        let mut at = ReadyCursor::new();
+        for v in 0..CAP {
+            q.push_ring(v, |_| {}).unwrap();
         }
+        for v in 0..3 {
+            let p = q.pop_into::<true>(&mut worker, &mut at).unwrap();
+            assert_eq!(p.value, v);
+        }
+        assert_eq!(q.ring_used(), CAP, "the worker holds the three it ran");
+
+        assert_eq!(
+            q.push_ring(CAP, |_| {}),
+            Ok(CAP - 2),
+            "refused with three slots held by a worker"
+        );
+        assert_eq!(q.push_ring(CAP + 1, |_| {}), Ok(CAP - 1));
+        assert_eq!(q.push_ring(CAP + 2, |_| {}), Ok(CAP));
+        assert_eq!(
+            q.push_ring(CAP + 3, |_| {}),
+            Err(CAP + 3),
+            "the band took a request with all its entries waiting"
+        );
+
+        worker.flush();
+        assert_eq!(q.ring_used(), CAP, "the taken chain went back twice");
+        let mut left = 0;
+        while q.pop_into::<true>(&mut worker, &mut at).is_some() {
+            left += 1;
+        }
+        worker.flush();
+        assert_eq!(left, CAP);
+        assert_eq!(q.ring_used(), 0, "every slot is back");
     }
 
     /// A wake must come out of a worker's sleep, not out of a claim another
@@ -1620,7 +1737,7 @@ mod tests {
     /// entries share the inbox, so they share the answer.
     #[test]
     fn the_linking_cas_says_whether_a_push_began_its_batch() {
-        let q = BandQueue::<u32>::with_capacity(4);
+        let q = BandQueue::<u32>::new(4, 1);
         let mut seen = Vec::new();
 
         q.push_ring(1, |p| seen.push(p)).unwrap();
@@ -1774,7 +1891,7 @@ mod tests {
     /// batch stops it.
     #[test]
     fn a_batch_is_stalled_once_it_waits_the_interval_after_the_first_ask() {
-        let q = BandQueue::<u32>::with_capacity(4);
+        let q = BandQueue::<u32>::new(4, 1);
         q.push_ring(1, |_| {}).unwrap();
         q.push_ring(2, |_| {}).unwrap();
 
@@ -1820,7 +1937,7 @@ mod tests {
     /// that was not empty.
     #[test]
     fn entries_leave_in_submission_order_across_batches() {
-        let q = BandQueue::<usize>::with_capacity(2_000);
+        let q = BandQueue::<usize>::new(2_000, 1);
         let mut pushed = 0usize;
         let mut popped = 0usize;
         for round in 0..200usize {
@@ -1850,7 +1967,7 @@ mod tests {
     /// is consumed, not when the band next looks at a counter.
     #[test]
     fn the_ring_supply_is_the_bound_and_a_task_entry_sits_outside_it() {
-        let q = BandQueue::<usize>::with_capacity(3);
+        let q = BandQueue::<usize>::new(3, 1);
         for v in 0..3 {
             q.push_ring(v, |_| {}).unwrap();
         }
@@ -1876,7 +1993,7 @@ mod tests {
     /// newer batch ahead of the older batch's tail.
     #[test]
     fn a_batch_published_onto_a_non_empty_ready_keeps_every_entry() {
-        let q = BandQueue::<usize>::with_capacity(8);
+        let q = BandQueue::<usize>::new(8, 1);
         for v in 0..3 {
             q.push_ring(v, |_| {}).unwrap();
         }
@@ -1886,7 +2003,7 @@ mod tests {
             q.push_ring(v, |_| {}).unwrap();
         }
         assert_eq!(
-            q.refill::<true>(&mut q.returns(1), &mut ReadyCursor::new())
+            q.refill::<true>(&mut q.returns(0), &mut ReadyCursor::new())
                 .map(|p| p.value),
             Some(3),
             "the second batch's oldest entry"
@@ -1909,8 +2026,8 @@ mod tests {
     /// across pops at all.
     #[test]
     fn a_carried_cursor_pops_a_batch_and_still_re_reads_an_empty_root() {
-        let q = BandQueue::<usize>::with_capacity(8);
-        let mut returns = q.returns(1);
+        let q = BandQueue::<usize>::new(8, 1);
+        let mut returns = q.returns(0);
         let mut at = ReadyCursor::new();
         for v in 0..3 {
             q.push_ring(v, |_| {}).unwrap();
@@ -1930,8 +2047,8 @@ mod tests {
     /// and nothing else — no entry lost, none run twice, order kept.
     #[test]
     fn a_cursor_another_worker_made_stale_takes_the_real_head() {
-        let q = BandQueue::<usize>::with_capacity(8);
-        let mut mine = q.returns(1);
+        let q = BandQueue::<usize>::new(8, 2);
+        let mut mine = q.returns(0);
         let mut at = ReadyCursor::new();
         for v in 0..3 {
             q.push_ring(v, |_| {}).unwrap();
@@ -1971,12 +2088,12 @@ mod tests {
     /// between this and the two root loads it replaced.
     #[test]
     fn more_is_the_entry_the_pop_left_on_ready_and_nothing_else() {
-        let q = BandQueue::<usize>::with_capacity(8);
+        let q = BandQueue::<usize>::new(8, 1);
 
         // A one-entry batch: the refill publishes nothing.
         q.push_ring(10, |_| {}).unwrap();
         let p = q
-            .pop_into::<true>(&mut q.returns(1), &mut ReadyCursor::new())
+            .pop_into::<true>(&mut q.returns(0), &mut ReadyCursor::new())
             .unwrap();
         assert_eq!((p.value, p.more), (10, false));
 
@@ -1985,18 +2102,18 @@ mod tests {
             q.push_ring(v, |_| {}).unwrap();
         }
         let p = q
-            .pop_into::<true>(&mut q.returns(1), &mut ReadyCursor::new())
+            .pop_into::<true>(&mut q.returns(0), &mut ReadyCursor::new())
             .unwrap();
         assert_eq!((p.value, p.more), (20, true), "two left on ready");
         let p = q
-            .pop_into::<true>(&mut q.returns(1), &mut ReadyCursor::new())
+            .pop_into::<true>(&mut q.returns(0), &mut ReadyCursor::new())
             .unwrap();
         assert_eq!((p.value, p.more), (21, true), "one left on ready");
 
         // The last of the batch, with a fresh batch sitting in the inbox.
         q.push_ring(30, |_| {}).unwrap();
         let p = q
-            .pop_into::<true>(&mut q.returns(1), &mut ReadyCursor::new())
+            .pop_into::<true>(&mut q.returns(0), &mut ReadyCursor::new())
             .unwrap();
         assert_eq!(
             (p.value, p.more),

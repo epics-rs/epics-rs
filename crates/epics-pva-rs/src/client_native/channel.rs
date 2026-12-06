@@ -35,7 +35,7 @@ use tokio::sync::{Mutex, Notify};
 use crate::error::{PvaError, PvaResult};
 
 use super::beacon_throttle::BeaconTracker;
-use super::search_engine::{SearchEngine, SearchHit, SearchReason};
+use super::search_engine::{SearchEngine, SearchHit, SearchReason, SearchWaiter};
 use super::server_conn::{ChanStat, ConnConfig, CreateReply, CreatedSid, ServerConn};
 
 // pvxs seeds each ID namespace from a distinct non-zero base (commit
@@ -138,8 +138,8 @@ pub struct Channel {
     /// (`client.cpp:209-214`). It outlives the op that started it, so an op
     /// that gives up leaves the search and its backoff to the next op; only
     /// its answer, closing the channel or dropping it ends it.
-    search: parking_lot::Mutex<Option<ChannelSearch>>,
-    /// Pulsed when `search` is answered or ends.
+    search: parking_lot::Mutex<Search>,
+    /// Pulsed when `search` is answered.
     search_changed: Notify,
     /// Warm-GET fast path: the ops of successfully completed GETs, one per
     /// INIT pvRequest, so a later GET on the same channel with the same
@@ -418,11 +418,53 @@ impl epics_base_rs::runtime::background::CallbackBody for Connector {
 }
 
 /// What a channel's search holds.
-enum ChannelSearch {
-    /// In the ring; dropping this ends the search and its watcher.
-    Pending(tokio_util::sync::DropGuard),
+#[derive(Default)]
+enum Search {
+    #[default]
+    None,
+    /// In the ring; dropping the ticket ends the search. With no op waiting
+    /// on it in [`Channel::searched`], its answer starts the act task.
+    Pending {
+        /// A [`SearchTicket`], erased: it names the channel, so proving
+        /// `Channel: Send` through it passes rustc's recursion limit.
+        ticket: Arc<dyn SearchWaiter>,
+        op_waits: bool,
+    },
     /// Answered, for whoever holds the transition lock to act on.
     Found(SearchHit),
+}
+
+/// The channel's search in the ring. The engine holds it weakly and hands
+/// it the answer; the channel's `search` owns it, and holds the channel only
+/// weakly, so an unanswered search keeps no unused channel alive.
+struct SearchTicket(std::sync::Weak<Channel>);
+
+impl SearchWaiter for SearchTicket {
+    fn found(&self, hit: SearchHit) {
+        if let Some(ch) = self.0.upgrade() {
+            ch.found(self, hit);
+        }
+    }
+}
+
+/// An op waiting on the channel's search in [`Channel::searched`]: dropped
+/// with the answer still there, it leaves it to the act task.
+struct OpWaits<'a>(&'a Arc<Channel>);
+
+impl Drop for OpWaits<'_> {
+    fn drop(&mut self) {
+        let left = match &mut *self.0.search.lock() {
+            Search::Pending { op_waits, .. } => {
+                *op_waits = false;
+                false
+            }
+            Search::Found(_) => true,
+            Search::None => false,
+        };
+        if left {
+            self.0.spawn_act();
+        }
+    }
 }
 
 /// How one pass over a channel's candidates ended.
@@ -432,42 +474,6 @@ enum Attempt {
     Refused,
     /// Its failure class's holdoff is armed.
     Failed(PvaError),
-}
-
-/// A channel's search, from the ring to its answer, and the answer acted on:
-/// the channel connects to the server that answered whether or not an op
-/// waits, as pvxs moves a channel to connecting on the reply
-/// (`client.cpp:926-936`). It holds the channel weakly, so an unanswered
-/// search keeps no unused channel alive.
-async fn watch_search(
-    me: std::sync::Weak<Channel>,
-    rx: tokio::sync::oneshot::Receiver<SearchHit>,
-    stop: tokio_util::sync::CancellationToken,
-) {
-    let hit = tokio::select! {
-        biased;
-        () = stop.cancelled() => return,
-        hit = rx => hit.ok(),
-    };
-    let Some(ch) = me.upgrade() else {
-        return;
-    };
-    ch.searched_before.store(true, Ordering::Relaxed);
-    {
-        let mut slot = ch.search.lock();
-        // A close since took it.
-        let Some(ChannelSearch::Pending(guard)) = slot.take() else {
-            return;
-        };
-        guard.disarm();
-        *slot = hit.map(ChannelSearch::Found);
-    }
-    ch.search_changed.notify_waiters();
-    tokio::select! {
-        biased;
-        () = ch.until_closed() => {}
-        () = ch.act_on_found() => {}
-    }
 }
 
 /// How a channel resolves its PV name to a server address.
@@ -1023,7 +1029,7 @@ impl Channel {
             binding: Arc::default(),
             last_close_registration: parking_lot::Mutex::new(None),
             searched_before: std::sync::atomic::AtomicBool::new(false),
-            search: parking_lot::Mutex::new(None),
+            search: parking_lot::Mutex::default(),
             search_changed: Notify::new(),
             cached_get: parking_lot::Mutex::new(WarmGets::default()),
             stats: ChanStat::new(&pv_name),
@@ -1060,7 +1066,7 @@ impl Channel {
             binding: Arc::default(),
             last_close_registration: parking_lot::Mutex::new(None),
             searched_before: std::sync::atomic::AtomicBool::new(false),
-            search: parking_lot::Mutex::new(None),
+            search: parking_lot::Mutex::default(),
             search_changed: Notify::new(),
             cached_get: parking_lot::Mutex::new(WarmGets::default()),
             stats: ChanStat::new(&pv_name),
@@ -1457,39 +1463,42 @@ impl Channel {
         engine: &SearchEngine,
         reason: SearchReason,
     ) -> Option<SearchHit> {
-        let mut started = false;
+        let _waits = OpWaits(self);
         loop {
             let changed = self.search_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let pending = {
+            let none = {
                 let mut slot = self.search.lock();
-                match slot.take() {
-                    Some(ChannelSearch::Found(hit)) => return Some(hit),
-                    Some(pending) => {
-                        *slot = Some(pending);
-                        true
+                match std::mem::take(&mut *slot) {
+                    Search::Found(hit) => return Some(hit),
+                    Search::Pending { ticket, .. } => {
+                        *slot = Search::Pending {
+                            ticket,
+                            op_waits: true,
+                        };
+                        false
                     }
-                    None => false,
+                    Search::None => true,
                 }
             };
-            if pending {
-                changed.await;
-            } else if started || !self.start_search(engine, reason).await {
+            if none && !self.start_search(engine, reason, true) {
                 return None;
-            } else {
-                started = true;
             }
+            changed.await;
         }
     }
 
-    /// Puts the channel in the search ring for `reason`, watched by
-    /// [`watch_search`]. False if the engine is gone or the channel closed.
-    async fn start_search(self: &Arc<Self>, engine: &SearchEngine, reason: SearchReason) -> bool {
-        let Ok(rx) = engine.start(&self.pv_name, reason).await else {
-            return false;
-        };
-        let stop = tokio_util::sync::CancellationToken::new();
+    /// Puts the channel in the search ring for `reason`. False if the engine
+    /// is gone or the channel closed.
+    fn start_search(
+        self: &Arc<Self>,
+        engine: &SearchEngine,
+        reason: SearchReason,
+        op_waits: bool,
+    ) -> bool {
+        let ticket = Arc::new(SearchTicket(Arc::downgrade(self)));
+        let waiter = Arc::downgrade(&ticket);
         {
             // Under the state lock, so a close either finds it to drop or is
             // seen here.
@@ -1497,31 +1506,59 @@ impl Channel {
             if matches!(*state, ChannelState::Closed) {
                 return false;
             }
-            *self.search.lock() = Some(ChannelSearch::Pending(stop.clone().drop_guard()));
+            *self.search.lock() = Search::Pending { ticket, op_waits };
         }
-        self.spawn_watch(rx, stop);
-        true
+        if engine.watch(&self.pv_name, waiter, reason) {
+            return true;
+        }
+        *self.search.lock() = Search::None;
+        false
     }
 
-    /// Not `async`: a watcher can start the next search, so the `Send` proof
-    /// for [`watch_search`] must not run through [`Self::start_search`]'s body.
-    fn spawn_watch(
-        self: &Arc<Self>,
-        rx: tokio::sync::oneshot::Receiver<SearchHit>,
-        stop: tokio_util::sync::CancellationToken,
-    ) {
-        self.reactor
-            .spawn(watch_search(Arc::downgrade(self), rx, stop));
+    /// The engine's answer to the channel's search `ticket`: an op waiting on
+    /// it takes it, otherwise the act task starts with it, as pvxs moves a
+    /// channel to connecting on the reply (`client.cpp:926-936`).
+    fn found(self: &Arc<Self>, ticket: &SearchTicket, hit: SearchHit) {
+        self.searched_before.store(true, Ordering::Relaxed);
+        let op_waits = {
+            let mut slot = self.search.lock();
+            let op_waits = match &*slot {
+                Search::Pending {
+                    ticket: t,
+                    op_waits,
+                } if std::ptr::addr_eq(Arc::as_ptr(t), ticket) => *op_waits,
+                // A close since took it.
+                _ => return,
+            };
+            *slot = Search::Found(hit);
+            op_waits
+        };
+        self.search_changed.notify_waiters();
+        if !op_waits {
+            self.spawn_act();
+        }
+    }
+
+    /// The act task: the channel acts on an answer no op took.
+    fn spawn_act(self: &Arc<Self>) {
+        let ch = Arc::clone(self);
+        self.reactor.spawn(async move {
+            tokio::select! {
+                biased;
+                () = ch.until_closed() => {}
+                () = ch.act_on_found() => {}
+            }
+        });
     }
 
     /// Acts on an answer no op took, as the op's own pass would have: an op
-    /// waiting holds the transition lock and takes the answer itself.
+    /// that holds the transition lock to wait on it takes the answer itself.
     async fn act_on_found(self: &Arc<Self>) {
         let _guard = self.transition_lock.lock().await;
         let hit = {
             let mut slot = self.search.lock();
-            match slot.take() {
-                Some(ChannelSearch::Found(hit)) => hit,
+            match std::mem::take(&mut *slot) {
+                Search::Found(hit) => hit,
                 other => {
                     *slot = other;
                     return;
@@ -1538,7 +1575,7 @@ impl Channel {
         if let Ok(Attempt::Refused) = self.attempt(&[candidate], false).await
             && self.set_state(ChannelState::Searching).is_ok()
         {
-            self.start_search(engine, SearchReason::CreateRefused).await;
+            self.start_search(engine, SearchReason::CreateRefused, false);
         }
     }
 
@@ -1607,7 +1644,7 @@ impl Channel {
         // Leaving a (server, sid) binding ends it on the server too.
         self.release_binding();
         if matches!(new_state, ChannelState::Closed) {
-            self.search.lock().take();
+            *self.search.lock() = Search::None;
         }
 
         let entered = if let ChannelState::Active {
@@ -2379,6 +2416,120 @@ mod tests {
             "the next op searched again only after {after:?}, not before the \
              {SEARCH_RING_HOLDOFF:?} holdoff"
         );
+    }
+
+    /// A server for `name` alone, and the hit a search for it would carry.
+    #[cfg(tokio_backend)]
+    fn serve_one(
+        name: &str,
+    ) -> (
+        crate::server_native::PvaServer,
+        super::super::search_engine::SearchHit,
+    ) {
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add(name, pv);
+        let server = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+        let hit = super::super::search_engine::SearchHit {
+            server: server.tcp_addr(),
+            guid: [0; 12],
+            proto: "tcp".into(),
+            peer_version: crate::proto::PVA_VERSION,
+        };
+        (server, hit)
+    }
+
+    /// A client whose searches go to `sink` alone, so only a test answers.
+    #[cfg(tokio_backend)]
+    fn quiet_client(sink: &std::net::UdpSocket) -> crate::client_native::context::PvaClient {
+        crate::client_native::context::PvaClient::builder()
+            .auto_addr_list(false)
+            .addr_list(vec![crate::config::Endpoint::from(
+                sink.local_addr().unwrap(),
+            )])
+            .timeout(fact_budget::FACT_BUDGET)
+            .build()
+    }
+
+    /// The ticket of `ch`'s search in the ring, which the engine answers.
+    #[cfg(tokio_backend)]
+    fn pending_ticket(ch: &Channel) -> Arc<dyn SearchWaiter> {
+        match &*ch.search.lock() {
+            Search::Pending { ticket, .. } => ticket.clone(),
+            _ => panic!("no search in the ring"),
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    fn alive_tasks() -> usize {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    }
+
+    /// A search waits in the ring with no task, and an op waiting on it
+    /// takes the answer itself, so the answer starts none either.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_answer_an_op_waits_for_starts_no_task() {
+        const NAME: &str = "WAITED:ANSWER:PV";
+        let (_server, hit) = serve_one(NAME);
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel(NAME).await.unwrap();
+
+        // Current-thread: no task runs, or is reaped, between the counts.
+        let before = alive_tasks();
+        let mut op = Box::pin(ch.ensure_active());
+        assert!(futures_poll_once(op.as_mut()).await.is_none());
+        assert_eq!(alive_tasks(), before, "the search in the ring holds a task");
+        pending_ticket(&ch).found(hit);
+        assert_eq!(alive_tasks(), before, "the answer started a task");
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, op)
+            .await
+            .expect("the op never took its answer")
+            .expect("the op connected nowhere");
+    }
+
+    /// An op dropped after its answer arrived leaves the answer to the
+    /// channel, which connects on it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_answer_its_op_dropped_connects_the_channel() {
+        const NAME: &str = "DROPPED:ANSWER:PV";
+        let (_server, hit) = serve_one(NAME);
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel(NAME).await.unwrap();
+        let mut op = Box::pin(ch.ensure_active());
+        assert!(futures_poll_once(op.as_mut()).await.is_none());
+        pending_ticket(&ch).found(hit);
+
+        let before = alive_tasks();
+        drop(op);
+        assert_eq!(alive_tasks(), before + 1, "nothing took the answer over");
+        let start = std::time::Instant::now();
+        while !ch.is_active() {
+            assert!(
+                start.elapsed() < fact_budget::FACT_BUDGET,
+                "the answer was left for a later op"
+            );
+            epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     /// A connect handle keeps a direct channel resolving after its first

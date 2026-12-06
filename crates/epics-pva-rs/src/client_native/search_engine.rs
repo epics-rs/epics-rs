@@ -769,7 +769,23 @@ impl SearchTransport {
 #[derive(Clone)]
 pub struct SearchEngine {
     cmd_tx: mpsc::Sender<SearchCommand>,
+    /// Unbounded, so a channel can enter the ring from a lock it holds.
+    watch_tx: mpsc::UnboundedSender<Watch>,
     pub beacons: Arc<BeaconTracker>,
+}
+
+/// Takes a channel's search answer on the reply, as pvxs `procSearchReply`
+/// moves the channel on (`client.cpp:921-936`). Called on the engine's task,
+/// so it must not wait.
+pub(crate) trait SearchWaiter: Send + Sync {
+    fn found(&self, hit: SearchHit);
+}
+
+/// A search whose answer goes to its waiter, which it lasts as long as.
+pub(crate) struct Watch {
+    pv_name: String,
+    waiter: std::sync::Weak<dyn SearchWaiter>,
+    reason: SearchReason,
 }
 
 impl SearchEngine {
@@ -905,6 +921,7 @@ impl SearchEngine {
     ) -> PvaResult<Self> {
         let beacons = BeaconTracker::new();
         let (cmd_tx, cmd_rx) = mpsc::channel::<SearchCommand>(256);
+        let (watch_tx, watch_rx) = mpsc::unbounded_channel::<Watch>();
 
         // pvxs 8db40be (2025-10): warn loudly when a Context is built with
         // no way to reach anything, because the user otherwise sees nothing
@@ -932,6 +949,7 @@ impl SearchEngine {
         reactor.spawn(run_engine(
             reactor.clone(),
             cmd_rx,
+            watch_rx,
             transport,
             beacons_clone,
             name_servers,
@@ -940,7 +958,11 @@ impl SearchEngine {
             ns_tcp_timeout,
         ));
 
-        Ok(Self { cmd_tx, beacons })
+        Ok(Self {
+            cmd_tx,
+            watch_tx,
+            beacons,
+        })
     }
 
     /// Issue a search for `pv_name`. Future resolves to the resolving
@@ -949,20 +971,6 @@ impl SearchEngine {
     /// SEARCH packet fires immediately (`Initial`) or is bucket-spread
     /// (`Reconnect`).
     pub async fn find(&self, pv_name: &str, reason: SearchReason) -> PvaResult<SearchHit> {
-        self.start(pv_name, reason)
-            .await?
-            .await
-            .map_err(|_| PvaError::Protocol("search request cancelled".into()))
-    }
-
-    /// Puts `pv_name` in the search ring and returns where its hit lands. The
-    /// search and its backoff last as long as the receiver, so its holder
-    /// owns them whether or not anyone awaits it.
-    pub(crate) async fn start(
-        &self,
-        pv_name: &str,
-        reason: SearchReason,
-    ) -> PvaResult<oneshot::Receiver<SearchHit>> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(SearchCommand::Find {
@@ -972,7 +980,26 @@ impl SearchEngine {
             })
             .await
             .map_err(|_| PvaError::Protocol("search engine closed".into()))?;
-        Ok(rx)
+        rx.await
+            .map_err(|_| PvaError::Protocol("search request cancelled".into()))
+    }
+
+    /// Puts `pv_name` in the search ring, its answer going to `waiter`. The
+    /// search and its backoff last as long as the waiter, whether or not
+    /// anyone waits on it. False once the engine is gone.
+    pub(crate) fn watch(
+        &self,
+        pv_name: &str,
+        waiter: std::sync::Weak<dyn SearchWaiter>,
+        reason: SearchReason,
+    ) -> bool {
+        self.watch_tx
+            .send(Watch {
+                pv_name: pv_name.to_string(),
+                waiter,
+                reason,
+            })
+            .is_ok()
     }
 
     /// Collect every SEARCH_RESPONSE for `pv_name` within
@@ -1324,7 +1351,7 @@ fn bind_beacon_udp(port: u16, joins: &[(Ipv4Addr, Ipv4Addr)]) -> Option<BeaconLi
 // ── Engine main loop ────────────────────────────────────────────────────
 
 enum Responder {
-    Single(oneshot::Sender<SearchHit>),
+    Single(Once),
     Multi {
         responder: oneshot::Sender<Vec<SearchHit>>,
         accumulated: Vec<SearchHit>,
@@ -1340,6 +1367,64 @@ impl Responder {
             Responder::Single(tx) => tx.is_closed(),
             Responder::Multi { responder, .. } => responder.is_closed(),
         }
+    }
+}
+
+/// Where a search's first hit goes: a `find()` caller or a [`Watch`]er.
+enum Once {
+    Find(oneshot::Sender<SearchHit>),
+    Waiter(std::sync::Weak<dyn SearchWaiter>),
+}
+
+impl Once {
+    fn is_closed(&self) -> bool {
+        match self {
+            Once::Find(tx) => tx.is_closed(),
+            Once::Waiter(w) => w.strong_count() == 0,
+        }
+    }
+
+    fn send(self, hit: SearchHit) {
+        match self {
+            Once::Find(tx) => {
+                let _ = tx.send(hit);
+            }
+            Once::Waiter(w) => {
+                if let Some(w) = w.upgrade() {
+                    w.found(hit);
+                }
+            }
+        }
+    }
+}
+
+impl From<oneshot::Sender<SearchHit>> for Once {
+    fn from(tx: oneshot::Sender<SearchHit>) -> Self {
+        Once::Find(tx)
+    }
+}
+
+/// Puts search `sid` where `reason` places it, returning its ring bucket, or
+/// `None` while it waits in the initial-search window.
+fn enter_ring(
+    sid: u32,
+    reason: SearchReason,
+    current_bucket: usize,
+    search_buckets: &mut [Vec<u32>],
+    initial_pending: &mut Vec<u32>,
+    initial_deadline: &mut Option<Instant>,
+) -> Option<usize> {
+    if reason == SearchReason::Initial {
+        // Defer the first broadcast into the coalescing window instead of
+        // sending one datagram now — a burst of channel creation is packed
+        // into one batched SEARCH on flush (pvxs initialSearcher).
+        initial_pending.push(sid);
+        initial_deadline.get_or_insert_with(|| deadline_from_now(INITIAL_SEARCH_DELAY));
+        None
+    } else {
+        let b = placement_bucket(current_bucket, reason);
+        search_buckets[b].push(sid);
+        Some(b)
     }
 }
 
@@ -1525,6 +1610,7 @@ fn dedup_name_servers(name_servers: Vec<SocketAddr>) -> Vec<SocketAddr> {
 async fn run_engine(
     reactor: epics_base_rs::runtime::task::Reactor,
     mut cmd_rx: mpsc::Receiver<SearchCommand>,
+    mut watch_rx: mpsc::UnboundedReceiver<Watch>,
     // Either a bound UDP socket bundle plus its destination policy, or
     // `NameServersOnly` — in which case every UDP arm below parks forever
     // and SEARCH leaves only over the TCP name-server connections.
@@ -1689,24 +1775,17 @@ async fn run_engine(
                     // caller's, which may be another client's on the shared
                     // engine. A dropped request is reaped on the next tick.
                     let sid = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
-                    let bucket = if reason == SearchReason::Initial {
-                        // Defer the first broadcast into the coalescing
-                        // window instead of sending one datagram now — a
-                        // burst of channel creation is packed into one
-                        // batched SEARCH on flush (pvxs initialSearcher).
-                        initial_pending.push(sid);
-                        if initial_deadline.is_none() {
-                            initial_deadline = Some(deadline_from_now(INITIAL_SEARCH_DELAY));
-                        }
-                        None
-                    } else {
-                        let b = placement_bucket(current_bucket, reason);
-                        search_buckets[b].push(sid);
-                        Some(b)
-                    };
+                    let bucket = enter_ring(
+                        sid,
+                        reason,
+                        current_bucket,
+                        &mut search_buckets,
+                        &mut initial_pending,
+                        &mut initial_deadline,
+                    );
                     let p = Pending {
                         pv_name,
-                        responder: Responder::Single(responder),
+                        responder: Responder::Single(responder.into()),
                         n_search: 0,
                         bucket,
                     };
@@ -1715,19 +1794,14 @@ async fn run_engine(
                 Some(SearchCommand::FindAll { pv_name, responder, reason }) => {
                     // A search of its own, as for Find.
                     let sid = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
-                    let bucket = if reason == SearchReason::Initial {
-                        // Coalesce with any other initial searches in the
-                        // window (see the Find branch above).
-                        initial_pending.push(sid);
-                        if initial_deadline.is_none() {
-                            initial_deadline = Some(deadline_from_now(INITIAL_SEARCH_DELAY));
-                        }
-                        None
-                    } else {
-                        let b = placement_bucket(current_bucket, reason);
-                        search_buckets[b].push(sid);
-                        Some(b)
-                    };
+                    let bucket = enter_ring(
+                        sid,
+                        reason,
+                        current_bucket,
+                        &mut search_buckets,
+                        &mut initial_pending,
+                        &mut initial_deadline,
+                    );
                     let p = Pending {
                         pv_name,
                         responder: Responder::Multi {
@@ -1826,6 +1900,26 @@ async fn run_engine(
                 }
                 None => break,
             },
+
+            Some(Watch { pv_name, waiter, reason }) = watch_rx.recv() => {
+                // A search of its own, as for Find.
+                let sid = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
+                let bucket = enter_ring(
+                    sid,
+                    reason,
+                    current_bucket,
+                    &mut search_buckets,
+                    &mut initial_pending,
+                    &mut initial_deadline,
+                );
+                let p = Pending {
+                    pv_name,
+                    responder: Responder::Single(Once::Waiter(waiter)),
+                    n_search: 0,
+                    bucket,
+                };
+                pending.insert(sid, p);
+            }
 
             res = transport.recv_search(&mut search_buf) => {
                 if let Ok((n, peer)) = res {
@@ -2674,8 +2768,8 @@ fn apply_search_response(
                 // from this hit, so a later reconnect that resolves to a
                 // different GUID is what surfaces server replacement.
                 let p = pending.remove(&cid).unwrap();
-                if let Responder::Single(tx) = p.responder {
-                    let _ = tx.send(hit);
+                if let Responder::Single(once) = p.responder {
+                    once.send(hit);
                 }
             }
             Responder::Multi { accumulated, .. } => {
@@ -3794,7 +3888,7 @@ mod tests {
             1,
             Pending {
                 pv_name: "dut".into(),
-                responder: Responder::Single(tx),
+                responder: Responder::Single(tx.into()),
                 n_search: 1,
                 bucket: Some(0),
             },
@@ -3898,7 +3992,7 @@ mod tests {
             1,
             Pending {
                 pv_name: "dut".into(),
-                responder: Responder::Single(tx),
+                responder: Responder::Single(tx.into()),
                 n_search: 1,
                 bucket: Some(0),
             },
@@ -3966,7 +4060,7 @@ mod tests {
                 1,
                 Pending {
                     pv_name: "dut".into(),
-                    responder: Responder::Single(tx),
+                    responder: Responder::Single(tx.into()),
                     n_search: 1,
                     bucket: Some(0),
                 },
@@ -3998,7 +4092,7 @@ mod tests {
             1,
             Pending {
                 pv_name: "dut".into(),
-                responder: Responder::Single(tx),
+                responder: Responder::Single(tx.into()),
                 n_search: 1,
                 bucket: Some(0),
             },
@@ -4053,7 +4147,7 @@ mod tests {
             1,
             Pending {
                 pv_name: "dut".into(),
-                responder: Responder::Single(tx),
+                responder: Responder::Single(tx.into()),
                 n_search: 1,
                 bucket: Some(0),
             },
@@ -4135,7 +4229,7 @@ mod tests {
             1,
             Pending {
                 pv_name: "dut".into(),
-                responder: Responder::Single(tx),
+                responder: Responder::Single(tx.into()),
                 n_search: 1,
                 bucket: Some(0),
             },
@@ -4450,7 +4544,7 @@ mod tests {
                 1,
                 Pending {
                     pv_name: "dut".into(),
-                    responder: Responder::Single(tx),
+                    responder: Responder::Single(tx.into()),
                     n_search: 1,
                     bucket: Some(0),
                 },
@@ -4799,7 +4893,7 @@ mod tests {
             1,
             Pending {
                 pv_name: "dut".into(),
-                responder: Responder::Single(tx),
+                responder: Responder::Single(tx.into()),
                 n_search: 3,
                 bucket: Some(2),
             },
@@ -7537,6 +7631,7 @@ mod tests {
             epics_base_rs::runtime::task::block_on_sync(run_engine(
                 reactor,
                 cmd_rx,
+                mpsc::unbounded_channel().1,
                 SearchTransport::NameServersOnly,
                 BeaconTracker::new(),
                 Vec::new(),

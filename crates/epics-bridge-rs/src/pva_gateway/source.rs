@@ -188,7 +188,7 @@ fn asg_asl(pvlist: Option<&PvList>, name: &[u8]) -> (String, u8) {
 /// identity key for the per-credential upstream `PvaClient` pool.
 ///
 /// Every field that the gateway forwards into the asserted upstream
-/// identity must be part of this key. `upstream_client_for` builds the
+/// identity must be part of this key. `UpstreamIdentities::client_for` builds the
 /// upstream client from `account` + `host` and records `method` +
 /// `authority` in the `AssertedIdentity`. Keying only on
 /// `(account, method)` let two downstream peers with the same account
@@ -256,8 +256,9 @@ impl<K: Eq + Hash + Clone, V> BoundedPool<K, V> {
     }
 
     /// Insert `key → value`. If the pool is at capacity and `key` is new,
-    /// evict the least-recently-used entry first.
-    fn insert(&mut self, key: K, value: V) {
+    /// evict the least-recently-used entry first and return its value.
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        let mut evicted = None;
         if !self.map.contains_key(&key) && self.map.len() >= self.max {
             if let Some(lru) = self
                 .map
@@ -265,10 +266,113 @@ impl<K: Eq + Hash + Clone, V> BoundedPool<K, V> {
                 .min_by_key(|(_, (_, t))| *t)
                 .map(|(k, _)| k.clone())
             {
-                self.map.remove(&lru);
+                evicted = self.map.remove(&lru).map(|(v, _)| v);
             }
         }
         self.map.insert(key, (value, Instant::now()));
+        evicted
+    }
+}
+
+/// The per-identity upstream clients PUTs and RPCs go through, at most the
+/// pool's capacity of them. The pool is their only owner: a client it lets
+/// go is closed, so an op still holding it keeps no circuit open past the
+/// bound, and a PUT op whose session that ends reopens through the pool.
+#[derive(Clone)]
+struct UpstreamIdentities {
+    /// The gateway's own client, which every identity client derives from
+    /// and which anonymous peers use.
+    base: Arc<PvaClient>,
+    pool: Arc<Mutex<BoundedPool<UpstreamIdentityKey, Arc<PvaClient>>>>,
+}
+
+impl UpstreamIdentities {
+    fn new(base: Arc<PvaClient>) -> Self {
+        Self {
+            base,
+            pool: Arc::new(Mutex::new(BoundedPool::new(256))),
+        }
+    }
+
+    /// Replace the pool with an empty one of capacity `n`, closing every
+    /// client the old one held.
+    fn set_capacity(&self, n: usize) {
+        let old = std::mem::replace(&mut *self.pool.lock(), BoundedPool::new(n));
+        for (client, _) in old.map.into_values() {
+            client.close();
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.pool.lock().capacity()
+    }
+
+    /// Look up (or lazily build) the upstream client a PUT or RPC from
+    /// these downstream credentials goes through. Each identity gets its
+    /// own connection so the upstream ACF checks writes against the real
+    /// user; reads, GETs and monitors use the shared cache under the
+    /// gateway's own identity instead. Empty/anonymous credentials fall
+    /// through to the cache's shared client (no new connection allocated).
+    ///
+    /// the pvAccess CONNECTION_VALIDATION handshake carries
+    /// only the `ca` / `anonymous` auth methods, and the `ca`
+    /// credential carries solely `user` + `host` (pvxs
+    /// `clientconn.cpp:217-305` — `handle_CONNECTION_VALIDATION`
+    /// selects only `"ca"` / `"anonymous"`; the `ca` cred sets only
+    /// `cred["user"]` and `cred["host"]`). There is no wire method
+    /// that forwards an `x509` downstream method or its certificate
+    /// `AUTHORITY` upstream, so a PVA-to-PVA gateway *cannot* be
+    /// transparent for non-`ca` methods — it converts the downstream
+    /// identity into a CA-style assertion.
+    ///
+    /// To make that conversion explicit rather than silently
+    /// indistinguishable from a first-party `ca` login, the upstream
+    /// client is built with [`AssertedIdentity`] recording the real
+    /// downstream `method` + certificate `authority`, and a non-`ca`
+    /// downstream method is logged at `info` so the gateway's
+    /// identity-assertion trust boundary is visible in audit output.
+    fn client_for(&self, ctx: &ChannelContext) -> Arc<PvaClient> {
+        if ctx.creds.account.is_empty() || ctx.creds.method == "anonymous" {
+            return self.base.clone();
+        }
+        let key = UpstreamIdentityKey::from_ctx(ctx);
+        let mut pool = self.pool.lock();
+        if let Some(c) = pool.get(&key) {
+            return c.clone();
+        }
+        // a downstream method other than `ca` cannot be
+        // forwarded verbatim — the upstream `ca` credential is a
+        // gateway assertion. Make that explicit in audit output.
+        if ctx.creds.method != "ca" {
+            tracing::info!(
+                downstream_account = %ctx.creds.account,
+                downstream_method = %ctx.creds.method,
+                downstream_authority = %ctx.creds.authority,
+                downstream_host = %ctx.creds.host,
+                "PVA gateway asserting downstream identity upstream as CA-style \
+                 credentials: the pvAccess wire cannot forward this auth method/authority",
+            );
+        }
+        // Derive the per-credential client from the gateway's base
+        // upstream client so it reaches the SAME upstream server /
+        // transport — only the asserted identity differs. Building a
+        // bare `PvaClient::builder()` here would drop the gateway's
+        // `server_addr` and the client would fall back to UDP search,
+        // never reaching a pinned or discovery-isolated upstream.
+        let client = Arc::new(self.base.with_asserted_identity(
+            ctx.creds.account.clone(),
+            ctx.creds.host.clone(),
+            AssertedIdentity {
+                downstream_method: ctx.creds.method.clone(),
+                downstream_authority: ctx.creds.authority.clone(),
+            },
+        ));
+        let evicted = pool.insert(key, client.clone());
+        drop(pool);
+        if let Some(evicted) = evicted {
+            evicted.close();
+        }
+        client
     }
 }
 
@@ -316,7 +420,7 @@ pub struct GatewayChannelSource {
     /// bounded via `BoundedPool` — evicts LRU entry when
     /// `max_upstream_identities` is reached, so a downstream client
     /// that presents unbounded distinct accounts cannot exhaust memory.
-    upstream_pool: Arc<Mutex<BoundedPool<UpstreamIdentityKey, Arc<PvaClient>>>>,
+    identities: UpstreamIdentities,
     /// The ACF and pvlist this source enforces, shared with every source
     /// serving the same downstream ([`Self::share_policy`]).
     policy: Arc<SourcePolicy>,
@@ -477,6 +581,7 @@ impl GatewayChannelSource {
         inputs: Option<Arc<dyn InpClient>>,
     ) -> Self {
         let policy = Arc::new(SourcePolicy::new(cache.reactor(), acf, pvlist, inputs));
+        let identities = UpstreamIdentities::new(cache.client().clone());
         Self {
             cache,
             connect_timeout: Duration::from_secs(5),
@@ -484,7 +589,7 @@ impl GatewayChannelSource {
             max_subscribers: 100_000,
             putlog: None,
             subscriber_count: Arc::new(AtomicUsize::new(0)),
-            upstream_pool: Arc::new(Mutex::new(BoundedPool::new(256))),
+            identities,
             policy,
         }
     }
@@ -579,70 +684,6 @@ impl GatewayChannelSource {
         }
     }
 
-    /// Look up (or lazily build) the upstream client a PUT or RPC from
-    /// these downstream credentials goes through. Each identity gets its
-    /// own connection so the upstream ACF checks writes against the real
-    /// user; reads, GETs and monitors use the shared cache under the
-    /// gateway's own identity instead. Empty/anonymous credentials fall
-    /// through to the cache's shared client (no new connection allocated).
-    ///
-    /// the pvAccess CONNECTION_VALIDATION handshake carries
-    /// only the `ca` / `anonymous` auth methods, and the `ca`
-    /// credential carries solely `user` + `host` (pvxs
-    /// `clientconn.cpp:217-305` — `handle_CONNECTION_VALIDATION`
-    /// selects only `"ca"` / `"anonymous"`; the `ca` cred sets only
-    /// `cred["user"]` and `cred["host"]`). There is no wire method
-    /// that forwards an `x509` downstream method or its certificate
-    /// `AUTHORITY` upstream, so a PVA-to-PVA gateway *cannot* be
-    /// transparent for non-`ca` methods — it converts the downstream
-    /// identity into a CA-style assertion.
-    ///
-    /// To make that conversion explicit rather than silently
-    /// indistinguishable from a first-party `ca` login, the upstream
-    /// client is built with [`AssertedIdentity`] recording the real
-    /// downstream `method` + certificate `authority`, and a non-`ca`
-    /// downstream method is logged at `info` so the gateway's
-    /// identity-assertion trust boundary is visible in audit output.
-    fn upstream_client_for(&self, ctx: &ChannelContext) -> Arc<PvaClient> {
-        if ctx.creds.account.is_empty() || ctx.creds.method == "anonymous" {
-            return self.cache.client().clone();
-        }
-        let key = UpstreamIdentityKey::from_ctx(ctx);
-        let mut pool = self.upstream_pool.lock();
-        if let Some(c) = pool.get(&key) {
-            return c.clone();
-        }
-        // a downstream method other than `ca` cannot be
-        // forwarded verbatim — the upstream `ca` credential is a
-        // gateway assertion. Make that explicit in audit output.
-        if ctx.creds.method != "ca" {
-            tracing::info!(
-                downstream_account = %ctx.creds.account,
-                downstream_method = %ctx.creds.method,
-                downstream_authority = %ctx.creds.authority,
-                downstream_host = %ctx.creds.host,
-                "PVA gateway asserting downstream identity upstream as CA-style \
-                 credentials: the pvAccess wire cannot forward this auth method/authority",
-            );
-        }
-        // Derive the per-credential client from the gateway's base
-        // upstream client so it reaches the SAME upstream server /
-        // transport — only the asserted identity differs. Building a
-        // bare `PvaClient::builder()` here would drop the gateway's
-        // `server_addr` and the client would fall back to UDP search,
-        // never reaching a pinned or discovery-isolated upstream.
-        let client = Arc::new(self.cache.client().with_asserted_identity(
-            ctx.creds.account.clone(),
-            ctx.creds.host.clone(),
-            AssertedIdentity {
-                downstream_method: ctx.creds.method.clone(),
-                downstream_authority: ctx.creds.authority.clone(),
-            },
-        ));
-        pool.insert(key, client.clone());
-        client
-    }
-
     /// The executor this source's subscribe-bridge tasks are spawned
     /// through. Taken from the cache the source was built over, so a
     /// source and every cache it administers share one executor.
@@ -661,17 +702,16 @@ impl GatewayChannelSource {
     /// All clones of this `GatewayChannelSource` share the same pools and
     /// will see the new cap.
     pub fn set_max_upstream_identities(&self, n: usize) {
-        let n = n.max(1);
-        *self.upstream_pool.lock() = BoundedPool::new(n);
+        self.identities.set_capacity(n);
     }
 
     /// current upstream-identity pool cap. Reads the live
-    /// `upstream_pool` capacity directly, so this accessor can never
+    /// identity pool's capacity directly, so this accessor can never
     /// desync from the cap actually enforced — unlike the removed
     /// `pub max_upstream_identities` field, which `set_max_upstream_identities`
     /// did not update. Default 256.
     pub fn max_upstream_identities(&self) -> usize {
-        self.upstream_pool.lock().capacity()
+        self.identities.capacity()
     }
 
     /// Diagnostic accessor: how many entries are currently cached.
@@ -955,7 +995,9 @@ fn audit_line(
 /// that found its session spent before sending anything is made once more
 /// on the replacement, and one that was sent never is.
 struct GatewayPutSink {
-    client: Arc<PvaClient>,
+    /// Where each session's client comes from: the sink holds none, so the
+    /// pool's bound covers the identities its ops use.
+    identities: UpstreamIdentities,
     policy: Arc<SourcePolicy>,
     pv_request: Option<PvField>,
     /// The op's type: the upstream PUT op's, as the session opened at the
@@ -984,6 +1026,7 @@ impl GatewayPutSink {
     async fn session(
         &mut self,
         name: Cow<'_, str>,
+        ctx: &ChannelContext,
     ) -> Result<&mut epics_pva_rs::client_native::ops_v2::PutSession, OpError> {
         if self
             .session
@@ -995,7 +1038,8 @@ impl GatewayPutSink {
         match &mut self.session {
             Some((_, session)) => Ok(session),
             slot @ None => {
-                let session = Self::open(&self.client, &name, self.pv_request.as_ref()).await?;
+                let client = self.identities.client_for(ctx);
+                let session = Self::open(&client, &name, self.pv_request.as_ref()).await?;
                 if **session.introspection() != *self.desc {
                     return Err(OpError::failed(format!(
                         "upstream PUT type of '{name}' changed since the op opened"
@@ -1034,10 +1078,10 @@ impl PutSink for GatewayPutSink {
             let name = self
                 .policy
                 .upstream_of_op(checked.pv_name().as_bytes(), Some(ctx.peer))?;
-            let result = match self.session(name.clone()).await?.get().await {
+            let result = match self.session(name.clone(), &ctx).await?.get().await {
                 Err(PutError::NotSent(_)) => {
                     self.session = None;
-                    self.session(name).await?.get().await
+                    self.session(name, &ctx).await?.get().await
                 }
                 result => result,
             };
@@ -1085,10 +1129,15 @@ impl PutSink for GatewayPutSink {
                     tracing::warn!(path = %putlog.path().display(), error = %e, "pva-gateway: put log write failed");
                 }
             }
-            let result = match self.session(name.clone()).await?.put(delta, &changed).await {
+            let result = match self
+                .session(name.clone(), &ctx)
+                .await?
+                .put(delta, &changed)
+                .await
+            {
                 Err(PutError::NotSent(_)) => {
                     self.session = None;
-                    self.session(name).await?.put(delta, &changed).await
+                    self.session(name, &ctx).await?.put(delta, &changed).await
                 }
                 result => result,
             };
@@ -1339,12 +1388,12 @@ impl ChannelSource for GatewayChannelSource {
         // `self.cache.lookup(...)` confirmed existence but warmed the
         // *shared* client's pool and opened an upstream monitor under
         // the gateway/shared identity — yet the PUT below runs through
-        // the per-credential `upstream_client_for(&ctx)` client, so the
+        // the per-credential `identities.client_for(&ctx)` client, so the
         // preflight warmed the wrong pool and leaked a shared-identity
         // monitor as a side effect of a credentialed write. Let the
         // per-credential client resolve existence and surface the
         // upstream error itself.
-        let client = self.upstream_client_for(&ctx);
+        let client = self.identities.client_for(&ctx);
         tracing::debug!(
             pv = %name,
             account = %ctx.creds.account,
@@ -1432,7 +1481,9 @@ impl ChannelSource for GatewayChannelSource {
     /// One upstream PUT op per downstream PUT op, under the downstream
     /// peer's identity like `put_value_checked`, whose type the downstream
     /// op takes; every put on it is gated by the gateway ACF in
-    /// `GatewayPutSink::put`.
+    /// `GatewayPutSink::put`. A peer the ACF does not let write gets no
+    /// upstream op: its op keeps the channel's type and each put is refused
+    /// in `put_value_checked`, or forwarded there once a rule grants it.
     async fn open_put(
         &self,
         checked: AccessChecked,
@@ -1442,10 +1493,13 @@ impl ChannelSource for GatewayChannelSource {
         let name = self
             .upstream_of_op(checked.pv_name(), Some(ctx.peer))?
             .into_owned();
-        let client = self.upstream_client_for(&ctx);
+        if !checked.allows_write() {
+            return Ok(None);
+        }
+        let client = self.identities.client_for(&ctx);
         let session = GatewayPutSink::open(&client, &name, ctx.pv_request.as_ref()).await?;
         Ok(Some(Box::new(GatewayPutSink {
-            client,
+            identities: self.identities.clone(),
             policy: Arc::clone(&self.policy),
             pv_request: ctx.pv_request,
             desc: session.introspection().clone(),
@@ -1487,7 +1541,7 @@ impl ChannelSource for GatewayChannelSource {
         // no shared-cache preflight (see put_value_checked).
         // The RPC runs through the per-credential client, which resolves
         // existence and returns the upstream error itself.
-        let client = self.upstream_client_for(&ctx);
+        let client = self.identities.client_for(&ctx);
         // Forward the downstream RPC INIT pvRequest — captured into
         // `ctx.pv_request` at RPC INIT — as the upstream
         // create-time pvRequest, distinct from the EXEC argument
@@ -2450,6 +2504,160 @@ ASG(LOCKED) {
         );
     }
 
+    /// An upstream serving one writable NTScalar double, `name`.
+    #[cfg(tokio_backend)]
+    fn writable_upstream(
+        name: &str,
+    ) -> (
+        epics_pva_rs::server_native::PvaServer,
+        epics_pva_rs::server_native::SharedPV,
+    ) {
+        use epics_pva_rs::pvdata::{PvStructure, ScalarType, ScalarValue};
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+        let pv = SharedPV::build_mailbox();
+        let mut value = PvStructure::new("epics:nt/NTScalar:1.0");
+        value
+            .fields
+            .push(("value".into(), PvField::Scalar(ScalarValue::Double(1.0))));
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(value),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add(name, pv.clone());
+        let server = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+        (server, pv)
+    }
+
+    /// The accounts of the connections the upstream holds.
+    #[cfg(tokio_backend)]
+    fn upstream_accounts(us: &epics_pva_rs::server_native::PvaServer) -> Vec<String> {
+        us.report()
+            .peers
+            .into_iter()
+            .filter_map(|(_, p)| p.credentials.map(|(account, _)| account.to_string()))
+            .collect()
+    }
+
+    /// A downstream server over `src`, and a client of it for `account`.
+    #[cfg(tokio_backend)]
+    fn serve_downstream(
+        src: GatewayChannelSource,
+    ) -> (
+        epics_pva_rs::server_native::PvaServer,
+        impl Fn(&str) -> PvaClient,
+    ) {
+        let server = epics_pva_rs::server_native::PvaServer::start(
+            Arc::new(src),
+            epics_pva_rs::server_native::PvaServerConfig::isolated(),
+        )
+        .unwrap();
+        let addr = server.tcp_addr();
+        let client = move |account: &str| {
+            PvaClient::builder()
+                .server_addr(addr)
+                .user(account)
+                .timeout(fact_budget::FACT_BUDGET)
+                .build()
+        };
+        (server, client)
+    }
+
+    #[cfg(tokio_backend)]
+    fn nt_double(v: f64) -> (PvField, epics_pva_rs::proto::BitSet) {
+        let mut s = epics_pva_rs::pvdata::PvStructure::new("epics:nt/NTScalar:1.0");
+        s.fields.push((
+            "value".into(),
+            PvField::Scalar(epics_pva_rs::pvdata::ScalarValue::Double(v)),
+        ));
+        let mut changed = epics_pva_rs::proto::BitSet::new();
+        changed.set(1);
+        (PvField::Structure(s), changed)
+    }
+
+    /// A peer the gateway ACF does not let write opens a PUT op, as p4p
+    /// lets it, and its put is refused; nothing reaches the upstream under
+    /// its account, at the op's INIT or at the put.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_denied_write_opens_nothing_upstream() {
+        let (us, _pv) = writable_upstream("US:W");
+        let src = source_pinned_at(us.tcp_addr());
+        src.set_acf(Some(
+            parse_acf(
+                "UAG(W) { alice }\nASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE) { UAG(W) }\n}\n",
+            )
+            .unwrap(),
+        ))
+        .await;
+        let (_ds, client) = serve_downstream(src);
+        let bob = client("bob");
+        let mut op = bob
+            .pvput_open("US:W", None)
+            .await
+            .expect("bob's PUT op opens");
+        let (value, changed) = nt_double(5.0);
+        let refused = op
+            .put(&value, &changed)
+            .await
+            .expect_err("bob's put is refused");
+        assert!(
+            refused
+                .to_string()
+                .contains("Put permission denied by gateway"),
+            "{refused}"
+        );
+        assert!(
+            !upstream_accounts(&us).iter().any(|a| a == "bob"),
+            "the upstream saw bob: {:?}",
+            upstream_accounts(&us)
+        );
+    }
+
+    /// The identity pool bounds the upstream connections PUT ops hold: with
+    /// room for one identity, carol's op closes alice's connection, and
+    /// alice's op then puts through a connection reopened for her.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn put_ops_hold_no_more_identities_than_the_pool_allows() {
+        let (us, pv) = writable_upstream("US:W");
+        let src = source_pinned_at(us.tcp_addr());
+        src.set_max_upstream_identities(1);
+        let (_ds, client) = serve_downstream(src);
+        let (alice, carol) = (client("alice"), client("carol"));
+        let mut alice_op = alice.pvput_open("US:W", None).await.expect("alice's op");
+        let _carol_op = carol.pvput_open("US:W", None).await.expect("carol's op");
+
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while upstream_accounts(&us).iter().any(|a| a == "alice") {
+            assert!(
+                Instant::now() < deadline,
+                "alice's upstream connection outlived her eviction: {:?}",
+                upstream_accounts(&us)
+            );
+            // Alice's downstream circuit stays busy, so only the eviction
+            // can end her upstream connection.
+            alice.pvget("US:W").await.expect("alice's get");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (value, changed) = nt_double(5.0);
+        alice_op
+            .put(&value, &changed)
+            .await
+            .expect("alice's put after her eviction");
+        let PvField::Structure(now) = pv.current().unwrap() else {
+            panic!("not a structure");
+        };
+        assert_eq!(
+            now.get_value(),
+            Some(&epics_pva_rs::pvdata::ScalarValue::Double(5.0))
+        );
+    }
+
     /// The search answer for `name`, which must come on the first poll: the
     /// UDP responder awaits each name in turn, so any upstream wait here
     /// stalls every other search.
@@ -2924,7 +3132,7 @@ ASG(DEFAULT) {
             pv_request: None,
             log: Default::default(),
         };
-        let client = src.upstream_client_for(&ctx);
+        let client = src.identities.client_for(&ctx);
         let asserted = client
             .asserted_identity()
             .expect("x509 downstream must be recorded as a gateway-asserted identity");
@@ -2947,7 +3155,7 @@ ASG(DEFAULT) {
     async fn br_r8_ca_downstream_records_ca_method() {
         let src = make_source();
         let ctx = make_ctx("ws02.lab", "bob", "ca");
-        let client = src.upstream_client_for(&ctx);
+        let client = src.identities.client_for(&ctx);
         let asserted = client
             .asserted_identity()
             .expect("per-credential upstream client must record the downstream identity");
@@ -2999,8 +3207,8 @@ ASG(DEFAULT) {
         let alice_h1 = ctx_with("host-1", "alice", "ca", "");
         let alice_h2 = ctx_with("host-2", "alice", "ca", "");
 
-        let client_h1 = src.upstream_client_for(&alice_h1);
-        let client_h2 = src.upstream_client_for(&alice_h2);
+        let client_h1 = src.identities.client_for(&alice_h1);
+        let client_h2 = src.identities.client_for(&alice_h2);
         assert!(
             !Arc::ptr_eq(&client_h1, &client_h2),
             "same account/method from different hosts must get distinct \
@@ -3011,8 +3219,8 @@ ASG(DEFAULT) {
         let alice_ca_a = ctx_with("host-x", "alice", "x509", "Authority-A");
         let alice_ca_b = ctx_with("host-x", "alice", "x509", "Authority-B");
 
-        let client_a = src.upstream_client_for(&alice_ca_a);
-        let client_b = src.upstream_client_for(&alice_ca_b);
+        let client_a = src.identities.client_for(&alice_ca_a);
+        let client_b = src.identities.client_for(&alice_ca_b);
         assert!(
             !Arc::ptr_eq(&client_a, &client_b),
             "same account/method/host with different certificate \
@@ -3020,7 +3228,7 @@ ASG(DEFAULT) {
         );
 
         // Fully identical identity must still pool-share.
-        let client_h1_again = src.upstream_client_for(&alice_h1);
+        let client_h1_again = src.identities.client_for(&alice_h1);
         assert!(
             Arc::ptr_eq(&client_h1, &client_h1_again),
             "an identical identity (account, method, host, authority) \
@@ -3047,20 +3255,20 @@ ASG(DEFAULT) {
         let charlie = make_ctx("h3", "charlie", "ca");
 
         // Fill pool to cap.
-        src.upstream_client_for(&alice);
-        src.upstream_client_for(&bob);
+        src.identities.client_for(&alice);
+        src.identities.client_for(&bob);
         assert_eq!(
-            src.upstream_pool.lock().map.len(),
+            src.identities.pool.lock().map.len(),
             2,
             "pool must hold exactly 2 entries after 2 distinct identities"
         );
 
         // Access alice to make it the most-recently used.
-        src.upstream_client_for(&alice);
+        src.identities.client_for(&alice);
 
         // Third distinct identity: must evict LRU (bob), keeping alice + charlie.
-        src.upstream_client_for(&charlie);
-        let pool_len = src.upstream_pool.lock().map.len();
+        src.identities.client_for(&charlie);
+        let pool_len = src.identities.pool.lock().map.len();
         assert_eq!(
             pool_len, 2,
             "pool must not exceed cap=2 after a third distinct identity; got {pool_len}"
@@ -3068,7 +3276,7 @@ ASG(DEFAULT) {
 
         // bob (LRU) must be gone; alice and charlie must be present.
         {
-            let pool = src.upstream_pool.lock();
+            let pool = src.identities.pool.lock();
             assert!(
                 !pool.map.contains_key(&UpstreamIdentityKey::from_ctx(&bob)),
                 "bob (LRU) must be evicted"
@@ -3114,7 +3322,7 @@ ASG(DEFAULT) {
         // The accessor must agree with the actual pool eviction bound.
         assert_eq!(
             src.max_upstream_identities(),
-            src.upstream_pool.lock().capacity(),
+            src.identities.pool.lock().capacity(),
             "reported cap must equal upstream_pool capacity"
         );
 

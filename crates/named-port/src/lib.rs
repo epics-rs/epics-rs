@@ -208,13 +208,17 @@ pub fn free_tcp_with_udp_successor() -> u16 {
 /// sockets hold on the other protocol, and missed 64 times in a row under
 /// the CI suite (run 39804498678).
 fn free_where(fits: impl Fn(u16) -> bool) -> Option<u16> {
+    (0..64).map(|_| draw_dynamic()).find(|&port| fits(port))
+}
+
+fn random() -> u64 {
     use std::hash::BuildHasher;
-    (0..64)
-        .map(|_| {
-            let draw = std::collections::hash_map::RandomState::new().hash_one(());
-            49152 + (draw % 16384) as u16
-        })
-        .find(|&port| fits(port))
+    std::collections::hash_map::RandomState::new().hash_one(())
+}
+
+/// A random number in the IANA dynamic range.
+fn draw_dynamic() -> u16 {
+    49152 + (random() % 16384) as u16
 }
 
 /// Whether another socket holds `port` on TCP now: the kernel's own answer,
@@ -331,19 +335,33 @@ impl HeldPort {
     /// (`epicsSocketEnableAddressUseForDatagramFanout`), both on its
     /// interface address, which a search sent there matches before the
     /// wildcard hold.
+    ///
+    /// The number is drawn and both holds bind it by name. A `bind(0)` pick
+    /// is free only on its own protocol, and Windows hands out the next one
+    /// beside it, inside the block the other protocol refused, an excluded
+    /// port range (`WSAEACCES`) included.
     pub fn tcp_and_udp() -> Self {
-        for _ in 0..ATTEMPTS {
-            let mut udp = Self::udp();
-            match Self::tcp_on(udp.port) {
-                Ok(mut held) => {
-                    held.holds.append(&mut udp.holds);
-                    return held;
-                }
-                Err(e) if port_held(&e) => {}
-                Err(e) => panic!("bind the TCP hold on {}: {e}", udp.port),
+        let mut refused = Vec::with_capacity(ATTEMPTS);
+        for port in Candidates::new(drawn_number) {
+            match Self::tcp_and_udp_on(port) {
+                Ok(held) => return held,
+                Err(e) if port_held(&e) => refused.push((port, e)),
+                Err(e) => panic!("hold {port} on TCP and UDP: {e}"),
             }
         }
-        panic!("the number of each of {ATTEMPTS} UDP holds was taken on TCP");
+        panic!("each of {ATTEMPTS} drawn numbers was refused on TCP or UDP: {refused:?}");
+    }
+
+    fn tcp_and_udp_on(port: u16) -> std::io::Result<Self> {
+        probe_bind(Type::STREAM, port)?;
+        probe_bind(Type::DGRAM, port)?;
+        let udp = fanout_udp_on(port, fanout_options)?;
+        if BSD_PCB_LOOKUP {
+            connect_to_discard(&udp)?;
+        }
+        let mut held = Self::tcp_on(port)?;
+        held.holds.push(udp);
+        Ok(held)
     }
 
     /// A UDP number for a socket under test that sets the datagram fanout
@@ -362,18 +380,9 @@ impl HeldPort {
     /// local address, so there the hold is only for a subject that is sent
     /// nothing.
     pub fn udp() -> Self {
-        let held = Self::fanout_udp(|hold| {
-            hold.set_reuse_address(true)?;
-            #[cfg(all(unix, not(target_os = "linux")))]
-            hold.set_reuse_port(true)?;
-            Ok(())
-        });
+        let held = Self::fanout_udp(fanout_options);
         if BSD_PCB_LOOKUP {
-            // The discard port: a peer nothing sends from.
-            let discard = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
-            held.holds[0]
-                .connect(&discard.into())
-                .expect("connect the hold");
+            connect_to_discard(&held.holds[0]).expect("connect the hold");
         }
         held
     }
@@ -406,15 +415,20 @@ impl HeldPort {
     /// only then takes the options: a plain bind first is refused by another
     /// hold on the number.
     fn fanout_udp(share: impl Fn(&Socket) -> std::io::Result<()>) -> Self {
-        let hold = Socket::new(Domain::IPV4, Type::DGRAM, None).expect("open a UDP hold");
-        if cfg!(target_os = "linux") {
-            bind_outside_autobind_range(&hold);
+        if !cfg!(target_os = "linux") {
+            let hold = Socket::new(Domain::IPV4, Type::DGRAM, None).expect("open a UDP hold");
             share(&hold).expect("the reuse options on the hold");
-            Self::of(vec![hold])
-        } else {
-            share(&hold).expect("the reuse options on the hold");
-            Self::bind(hold)
+            return Self::bind(hold);
         }
+        for _ in 0..64 {
+            let port = draw_outside_autobind_range();
+            match fanout_udp_on(port, &share) {
+                Ok(hold) => return Self::of(vec![hold]),
+                Err(e) if port_held(&e) => {}
+                Err(e) => panic!("bind the hold on {port}: {e}"),
+            }
+        }
+        panic!("64 numbers drawn outside ip_local_port_range were all held");
     }
 
     /// A TCP number nothing answers on: a connect is refused, and no plain
@@ -557,11 +571,58 @@ fn unanswered_on(lo: IpAddr, port: u16) -> std::io::Result<Vec<Socket>> {
     Ok(vec![hold, filler])
 }
 
-/// Bind `hold` plain on the IPv4 wildcard, on a number in the IANA dynamic
-/// range outside Linux's `ip_local_port_range`; a number another socket
-/// holds is drawn again.
-fn bind_outside_autobind_range(hold: &Socket) {
-    use std::hash::BuildHasher;
+/// The number of a hold of more than one socket, which each socket binds by
+/// name: no protocol's `bind(0)` pick. On Linux outside
+/// `ip_local_port_range`, as [`HeldPort::udp`]'s.
+fn drawn_number() -> u16 {
+    if cfg!(target_os = "linux") {
+        draw_outside_autobind_range()
+    } else {
+        draw_dynamic()
+    }
+}
+
+/// [`HeldPort::udp`]'s reuse options: `SO_REUSEADDR`, and `SO_REUSEPORT` on
+/// Darwin and the BSDs.
+fn fanout_options(hold: &Socket) -> std::io::Result<()> {
+    hold.set_reuse_address(true)?;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    hold.set_reuse_port(true)?;
+    Ok(())
+}
+
+/// The discard port: a peer nothing sends from.
+fn connect_to_discard(hold: &Socket) -> std::io::Result<()> {
+    hold.connect(&SocketAddr::from((Ipv4Addr::LOCALHOST, 9)).into())
+}
+
+/// A UDP hold on `port` on the IPv4 wildcard with the options `share` sets.
+/// Unix reads a holder's options at the next bind, so the hold binds plain,
+/// refused by any socket already there, and then takes them (FreeBSD
+/// `in_pcbbind_setup`). Winsock reads them at the binder's own bind and
+/// refuses an `SO_REUSEADDR` bind beside a plain socket on the wildcard
+/// (`WSAEACCES`, even for the same user), so there the hold takes them
+/// first and admits a stranger that set them too: the caller probes the
+/// number before ([`probe_bind`]).
+fn fanout_udp_on(
+    port: u16,
+    share: impl Fn(&Socket) -> std::io::Result<()>,
+) -> std::io::Result<Socket> {
+    let at = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into();
+    let hold = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+    if cfg!(windows) {
+        share(&hold)?;
+        hold.bind(&at)?;
+    } else {
+        hold.bind(&at)?;
+        share(&hold)?;
+    }
+    Ok(hold)
+}
+
+/// A random number in the IANA dynamic range outside Linux's
+/// `ip_local_port_range`, which no `bind(0)` on the host is handed.
+fn draw_outside_autobind_range() -> u16 {
     const RANGE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
     let text = std::fs::read_to_string(RANGE).unwrap_or_else(|e| panic!("read {RANGE}: {e}"));
     let [lo, hi]: [u16; 2] = text
@@ -577,16 +638,7 @@ fn bind_outside_autobind_range(hold: &Socket) {
         !outside.is_empty(),
         "{RANGE} is {lo}-{hi}: a bind(0) can be handed every number in 49152-65535"
     );
-    for _ in 0..64 {
-        let draw = std::collections::hash_map::RandomState::new().hash_one(());
-        let port = outside[(draw % outside.len() as u64) as usize];
-        match hold.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into()) {
-            Ok(()) => return,
-            Err(e) if port_held(&e) => {}
-            Err(e) => panic!("bind the hold on {port}: {e}"),
-        }
-    }
-    panic!("64 numbers drawn outside {RANGE} {lo}-{hi} were all held");
+    outside[(random() % outside.len() as u64) as usize]
 }
 
 #[cfg(windows)]
@@ -639,6 +691,30 @@ mod tests {
             })
             .collect();
         free_for_tcp_and_udp();
+    }
+
+    /// TCP held on the numbers Windows' UDP `bind(0)` hands out next, as an
+    /// excluded port range refuses them, does not starve the TCP and UDP
+    /// hold.
+    #[cfg(windows)]
+    #[test]
+    fn a_tcp_block_on_the_next_udp_numbers_does_not_starve_a_tcp_and_udp_hold() {
+        let next = UdpSocket::bind("0.0.0.0:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+            .saturating_add(1);
+        let _block: Vec<Socket> = (next..next.saturating_add(256))
+            .filter_map(|p| match plain_bind(Type::STREAM, [0, 0, 0, 0], p) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    assert!(port_held(&e), "TCP {p} refused but not held: {e}");
+                    None
+                }
+            })
+            .collect();
+        HeldPort::tcp_and_udp();
     }
 
     /// The held/free boundary: a bound socket reads held, the number it

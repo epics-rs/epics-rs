@@ -866,7 +866,7 @@ impl PriorityQueue {
         }
         #[cfg(test)]
         admit_hook::fire();
-        // callback.c:786-824 — the push's own CAS says whether it began the
+        // callback.c:869-891 — the push's own CAS says whether it began the
         // batch or joined one (`BandQueue::publish`).
         let depth = match self
             .queue
@@ -1002,7 +1002,7 @@ impl PriorityQueue {
 
     /// Every worker of this band is parked and the band holds nothing —
     /// queued, running, or run and not yet given back. C `testCallbackIdle`
-    /// (`callback.c:996-1020`) asks the same of the worker states, `nAwake`,
+    /// (`callback.c:1038-1060`) asks the same of the worker states, `nAwake`,
     /// the sleeper bits and the in-use count; here a parked worker IS a
     /// sleeper and a running one is not, so the two loads answer all of it.
     ///
@@ -1060,7 +1060,7 @@ const FACILITY: &str = "callback band";
 /// and nowhere else: the chain handle and the loop that fills it are picked
 /// together, so a worker cannot run a loop that disagrees with its handle.
 fn worker_loop(pq: &PriorityQueue, slot: usize) {
-    // callback.c:563-570 — the nodes this worker has run and not yet given
+    // callback.c:618-620 — the nodes this worker has run and not yet given
     // back. Holding the handle is what guarantees they are given back.
     let returns = pq.queue.returns(slot);
     if returns.is_batched() {
@@ -1083,14 +1083,14 @@ fn drain_band<const BATCHED: bool>(
     mut returns: Returns<'_, Queued>,
 ) {
     let parked = pq.parking.waiter(slot);
-    // callback.c:537 — the root as this worker last left it.
+    // callback.c:617 — the root as this worker last left it.
     let mut at = ReadyCursor::new();
     loop {
         // callback.c:223 — take the next entry.
         let Some(popped) = pq.queue.pop_into::<BATCHED>(&mut returns, &mut at) else {
             // callback.c:220-221 — nothing to run: exit if the band has
             // stopped and is drained, otherwise sleep until a push arrives.
-            // callback.c:574-581 — give the slots back before sleeping, so a
+            // callback.c:662-668 — give the slots back before sleeping, so a
             // band that has caught up is holding none of its ring.
             returns.flush();
             // callback.c:217-226 — inside `callbackStop` a band is drained
@@ -1104,14 +1104,14 @@ fn drain_band<const BATCHED: bool>(
                 return;
             }
             parked.park_until(|| !pq.queue.is_empty() || pq.may_exit());
-            // callback.c:607 — a sleep makes the carried root worthless: every
+            // callback.c:695 — a sleep makes the carried root worthless: every
             // entry this worker could have taken from it was taken by whoever
             // emptied the band, so the next pop starts from a fresh read
             // rather than from a word whose compare-exchange can only fail.
             at = ReadyCursor::new();
             continue;
         };
-        // callback.c:558-560 — a pop that leaves work behind wakes a sleeper,
+        // callback.c:638-640 — a pop that leaves work behind wakes a sleeper,
         // so a second worker is not left asleep beside a queue that is not
         // empty. Spreading a taken batch is the workers' job (see `Parking`),
         // and this is where they do it. The answer comes out of the pop's own
@@ -2518,7 +2518,7 @@ mod tests {
 
     /// Work queued behind a callback that blocks must run on another worker
     /// as soon as one is free — epics-base `callbackBlockedTest.c` (PR #996,
-    /// `21a7f980e`). A worker that took a whole batch instead of one entry
+    /// `070d333ec`). A worker that took a whole batch instead of one entry
     /// would hold the short callbacks behind the blocking one, and freeing a
     /// different worker would not release them.
     #[test]

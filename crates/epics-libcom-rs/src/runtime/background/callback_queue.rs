@@ -88,8 +88,8 @@
 //! the chunk it names is still mapped (chunks are freed only when the band is
 //! dropped), so resolving it is defined, and the CAS that would have acted on
 //! it fails because every location carries a tag bumped on every store. That
-//! is the construction PR #996 uses for its free list (`CB_PACK(index, tag)`),
-//! applied to both stacks as well.
+//! is the construction PR #996 uses for its free list and ready stack
+//! (`CB_NEXT_HEAD`, `callback.c:143-153`), applied to the inbox as well.
 //!
 //! # What is lock-free and what is not
 //!
@@ -118,8 +118,9 @@ use crate::runtime::sync::{Event, EventWaiter, Signalled, Waiter};
 const IDX_NONE: u32 = u32::MAX;
 
 /// Pack an arena index and its location's ABA tag into one word, so a CAS
-/// moves both at once. 32 bits of index, 32 of tag — exactly #996's split on a
-/// 64-bit host (`CB_IDX_BITS`).
+/// moves both at once. 32 bits of index and 32 of tag on every target, where
+/// #996 gives the index the bits its queue size needs and the tag the rest,
+/// at least `CB_TAG_MIN_BITS` (`callback.c:143-153`).
 #[inline]
 fn pack(idx: u32, tag: u32) -> u64 {
     ((tag as u64) << 32) | idx as u64
@@ -221,9 +222,9 @@ struct Pool<T> {
     /// one below zero, which is `usize::MAX`.
     ring_used: AtomicUsize,
     /// A refusal was reported and no ring slot has come back since — #996's
-    /// `queueOverflow`. It gates the report and nothing else: a push is always
-    /// attempted, so a latch raised after the slot it waited for came back
-    /// silences one episode's report and refuses nothing.
+    /// `queueOverflow` (`callback.c:196`). It gates the report and nothing
+    /// else: a push is always attempted, so a latch raised after the slot it
+    /// waited for came back silences one episode's report and refuses nothing.
     full_reported: AtomicBool,
     /// Tagged head of the run-queue nodes given back. With `fresh` it is the
     /// run-queue supply, grown on demand: a run-queue entry is never refused
@@ -360,7 +361,8 @@ impl<T> Pool<T> {
     }
 
     /// A ring slot is back in the supply, so the next refusal is a new
-    /// episode — #996's `nodesRan` clearing `queueOverflow`.
+    /// episode — #996's `nodesRan` clearing `queueOverflow`
+    /// (`callback.c:387-396`).
     fn rearm_full(&self) {
         if self.full_reported.load(Ordering::Relaxed) {
             self.full_reported.store(false, Ordering::Relaxed);
@@ -518,7 +520,7 @@ pub(super) struct BandQueue<T> {
 
 /// How long a batch may wait for a lone running worker to take it, and how
 /// long a woken worker may go without running, before a requester wakes
-/// another — #996's `CB_STALE_US`.
+/// another — #996's `CB_STALE_US` (`callback.c:69-71`).
 const STALE_US: u64 = 20;
 
 /// A ring push the band had no slot for, even after taking back the nodes a
@@ -602,8 +604,8 @@ impl<T> BandQueue<T> {
 
     /// The ring supply is empty: take the whole chain a worker has run and not
     /// yet given back, keep its newest node for this request and give the rest
-    /// back — #996's `nodeReclaim`. Answers as [`Pool::alloc_ring`] does, the
-    /// depth including the node kept.
+    /// back — #996's `nodeReclaim` (`callback.c:398-420`). Answers as
+    /// [`Pool::alloc_ring`] does, the depth including the node kept.
     ///
     /// The compare-exchange that takes a chain is the only claim it needs:
     /// only its worker adds to a chain, and that worker's next add or flush
@@ -729,11 +731,11 @@ impl<T> BandQueue<T> {
     ///
     /// Whether work was left behind comes out of the pop's own CAS, which is
     /// what spares a worker a fresh read of either root per callback — C's
-    /// `*more` out-parameter (`callback.c:388-452`).
+    /// `*more` out-parameter (`callback.c:437-508`).
     ///
     /// With `BATCHED` the node is chained instead of going straight back —
-    /// `callback.c:563-570` as of #996, where a worker returns `CB_FREE_EVERY`
-    /// of them in one CAS, so both the free-list CAS and the ring count are
+    /// #996's `callback.c:641-659`, where a worker returns `CB_FREE_EVERY` of
+    /// them in one CAS, so both the free-list CAS and the ring count are
     /// paid once per chain rather than once per entry. That is worth a third
     /// of four workers' drain and a sixth of eight workers'; it costs a lone
     /// worker 5.6%, which is why the band decides ([`return_batch`]) and
@@ -908,11 +910,12 @@ impl<T> BandQueue<T> {
     /// requester first asked, in which case this call — and no other in the
     /// next interval — answers yes.
     ///
-    /// The first asker starts the clock, so the interval is measured from
-    /// the first request that saw the batch waiting, as #996 measures it
-    /// (`callback.c:808-822`). Every write is a hint: a refill racing a
-    /// requester can erase a clock just started or leave an old one for the
-    /// next batch, which delays a rescue by one request or spends one wake.
+    /// The first asker starts the clock, so the interval is measured from the
+    /// first request that saw the batch waiting, as #996's `staleSince`
+    /// measured it until #996 moved to ageing each claim. Every write is a
+    /// hint: a refill racing a requester can erase a clock just started or
+    /// leave an old one for the next batch, which delays a rescue by one
+    /// request or spends one wake.
     pub(super) fn inbox_stalled(&self) -> bool {
         self.inbox_stalled_at(self.epoch.elapsed().as_micros() as u64 | 1)
     }
@@ -938,7 +941,7 @@ impl<T> BandQueue<T> {
 }
 
 /// The `ready` root as one worker last left it — C's `*ph`
-/// (`callback.c:368-410`).
+/// (`callback.c:422-465`).
 ///
 /// A pop's CAS needs a value to compare against, and the value this worker's
 /// own last CAS wrote is that value for as long as nobody else has touched the
@@ -958,7 +961,7 @@ impl<T> BandQueue<T> {
 /// instructions long. That is the bound the band already stands on: a worker
 /// preempted between its load and its CAS holds a word for however long the
 /// scheduler keeps it off the CPU, and C holds `*ph` across its callback for
-/// exactly the same reason (`callback.c:537-615`).
+/// exactly the same reason (`callback.c:617-652`).
 pub(super) struct ReadyCursor(u64);
 
 impl ReadyCursor {
@@ -969,7 +972,7 @@ impl ReadyCursor {
 }
 
 /// One entry a worker took, and whether the pop that took it left another
-/// behind — C's `nextNode` and its `*more` (`callback.c:438-452`).
+/// behind — C's `nextNode` and its `*more` (`callback.c:492-508`).
 ///
 /// A worker recruits another on `more` and nothing else. It is the pop's own
 /// CAS speaking, so it can be behind the queue by the time it is read: a batch
@@ -1169,7 +1172,8 @@ impl<T> Drop for Returns<'_, T> {
 /// - none: the push wakes a spare, unless two were woken less than
 ///   [`STALE_US`] ago and have not run yet. A worker woken longer ago that
 ///   still has not run is held off its CPU, and stops counting — #996 ages
-///   each claim the same way (`claimedAt` in `anyReady`);
+///   each claim the same way (`claimedAt` in `anyReady`,
+///   `callback.c:575-609`);
 /// - one: trusted while the inbox keeps being taken, and distrusted once a
 ///   batch has waited [`STALE_US`] for it. #996 trusts a lone running worker
 ///   outright; the clock stays here because a worker preempted outside a
@@ -1189,9 +1193,9 @@ impl<T> Drop for Returns<'_, T> {
 /// and 9% at eight.
 ///
 /// The slots themselves are *not* blocked off, where C aligns each `cbWorker`
-/// to 128 bytes (`callback.c:144`). What C separates there is its `busy` flag,
-/// written twice per callback; the only traffic on a slot here is one store per
-/// park and one per wake, and four slots in one line is what lets
+/// to 128 bytes (`callback.c:155-170`). What C separates there is its `busy`
+/// flag, written twice per callback; the only traffic on a slot here is one
+/// store per park and one per wake, and four slots in one line is what lets
 /// [`Parking::wake_one`]'s scan fetch them together. Measured in one binary
 /// with only the stride switched, one slot per 128-byte block costs a drain
 /// 5.6% at two workers and 6.1% at four, and nothing measurable at one.
@@ -1219,7 +1223,8 @@ struct Mark {
     /// Inside a callback ([`Parking::in_callback`]).
     in_callback: AtomicBool,
     /// Microseconds past [`Parking::epoch`], odd so never 0, at which a waker
-    /// last claimed this worker's slot — #996's `claimedAt`. Written before
+    /// last claimed this worker's slot — #996's `claimedAt`
+    /// (`callback.c:161-163`). Written before
     /// the claim, so a requester that finds the slot woken reads this claim's
     /// time or a later one.
     claimed_at: AtomicU64,
@@ -1270,7 +1275,7 @@ impl Parking {
 
     /// How many workers are inside [`ParkSlot::park_until`] right now. Half of
     /// the band's idle test — C reads `nAwake` and the `sleepers` bitmask for
-    /// the same answer (`testCallbackIdle`, `callback.c:999-1017`).
+    /// the same answer (`testCallbackIdle`, `callback.c:1038-1060`).
     #[cfg(test)]
     pub(super) fn sleepers(&self) -> usize {
         self.sleepers.load(Ordering::SeqCst)
@@ -1319,7 +1324,7 @@ impl Parking {
     /// against 29.3 and 28.8 ns when every slot is compare-exchanged, and the
     /// gap grows with the band's width. rt43 instead goes straight to a
     /// sleeper named by a `sleepers` bitmask, with a full scan behind it for
-    /// the bits a stopped waker left naming nobody (`callback.c:485-517`); the
+    /// the bits a stopped waker left naming nobody (`callback.c:535-573`); the
     /// hint cannot stand on its own, and carrying it measured worse than
     /// reading the slots — 25.1 ns to reach that same sleeper, because taking
     /// the bit is a second locked operation, and 29.1 ns on the no-claim scan

@@ -72,6 +72,8 @@ use super::types::{CircuitIo, TransportCommand};
 ///   value queued before a pause stays deliverable throughout the pause,
 ///   and an error arriving during it is queued and delivered at once, and
 ///   drops the value the pause holds, which would be stale behind it.
+///   The producer's drop empties it too, so nothing enters `items` after
+///   `recv` has seen the end.
 ///
 /// The queue, the cell and the pause flag live under one mutex, so every
 /// producer and consumer operation is atomic against the others.
@@ -84,7 +86,7 @@ struct QueueInner {
     items: VecDeque<Box<CaResult<Snapshot>>>,
     capacity: usize,
     merge: Merge,
-    /// INVARIANT: `Some` ⟹ `paused`.
+    /// INVARIANT: `Some` ⟹ `paused` and not `tx_gone`.
     gated: Option<Box<Snapshot>>,
     paused: bool,
     /// The [`QueueTx`] was dropped: `recv` ends once `items` is drained.
@@ -275,8 +277,13 @@ impl QueueTx {
 }
 
 impl Drop for QueueTx {
+    /// A value the pause holds goes with the producer: resumed, it would
+    /// follow the `None` that ends `recv`.
     fn drop(&mut self) {
-        self.0.lock().tx_gone = true;
+        let mut g = self.0.lock();
+        g.tx_gone = true;
+        g.gated = None;
+        drop(g);
         self.0.notify.notify_one();
     }
 }
@@ -1895,6 +1902,19 @@ mod tests {
             EpicsValue::Long(2)
         );
         assert!(rx.recv().await.is_none(), "producer gone, FIFO drained");
+    }
+
+    /// A value a pause holds when the producer goes is never delivered:
+    /// `recv` ends with `None` and stays ended across a resume.
+    #[epics_macros_rs::epics_test]
+    async fn a_held_value_never_follows_the_end() {
+        let (tx, rx) = MonitorQueue::pair(4);
+        rx.set_paused(true);
+        tx.value(long_snap(1));
+        drop(tx);
+        assert!(rx.recv().await.is_none(), "producer gone, nothing queued");
+        rx.set_paused(false);
+        assert!(rx.recv().await.is_none(), "the end stays the end");
     }
 
     /// Without a native-type change, an auto-derived type stays locked

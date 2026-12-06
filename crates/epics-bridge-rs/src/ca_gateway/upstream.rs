@@ -4083,26 +4083,20 @@ ASG(NewGroup) {
 
         // The cached property monitor's initial-state event, read now,
         // seeds the metadata because the seed missed (control get →
-        // post_pv_property). Poll the shadow until its display units appear
-        // (bounded ~2 s).
-        let mut units = String::new();
-        for _ in 0..40 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            if let Some(pv) = db.find_pv(name) {
-                if let Some(d) = pv.snapshot().display {
-                    let u = d.units.to_string();
-                    if !u.is_empty() {
-                        units = u;
-                        break;
-                    }
-                }
-            }
-        }
-        assert_eq!(
-            units, "mm",
+        // post_pv_property).
+        let units = || {
+            db.find_pv(name)
+                .and_then(|pv| pv.snapshot().display)
+                .map(|d| d.units.to_string())
+                .unwrap_or_default()
+        };
+        until(
             "seed missed → the property monitor's first event must seed the \
-             shadow metadata (GW-23), not leave units zeroed"
-        );
+             shadow metadata (GW-23), not leave units zeroed",
+            || !units().is_empty(),
+        )
+        .await;
+        assert_eq!(units(), "mm");
 
         mgr.shutdown().await;
     }
@@ -4342,13 +4336,15 @@ ASG(NewGroup) {
         pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
-        let mgr = pinned_manager_full(
+        let mut mgr = pinned_manager_full(
             db.clone(),
             cache.clone(),
             CacheMode::NoCache,
             NO_CONNECT_DEADLINE,
         )
         .await;
+        // The revival's control get is what the last check reads.
+        mgr.metadata_seed_timeout = fact_budget::FACT_BUDGET;
         mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
             .await
             .expect("connects");
@@ -4540,7 +4536,11 @@ ASG(NewGroup) {
         pin_env(port);
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
-        let mgr = pinned_manager_full(db.clone(), cache.clone(), mode, NO_CONNECT_DEADLINE).await;
+        let mut mgr =
+            pinned_manager_full(db.clone(), cache.clone(), mode, NO_CONNECT_DEADLINE).await;
+        // The first life's units come from the connect-time control get
+        // alone while the property monitor is held.
+        mgr.metadata_seed_timeout = fact_budget::FACT_BUDGET;
         // Upstream monitors while alive: no-cache arms only the property one.
         let armed = if mode.is_no_cache() { 1 } else { 2 };
         let release_prop = start_late.then(|| {
@@ -4593,15 +4593,33 @@ ASG(NewGroup) {
         let returned = upstream_db.find_pv(name).expect("upstream PV");
         let channel = mgr.subs.lock()[name.as_bytes()].channel.clone();
         channel
-            .wait_connected(Duration::from_secs(30))
+            .wait_connected(fact_budget::FACT_BUDGET)
             .await
             .expect("the channel reconnects");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(500)).await;
-        assert_eq!(
-            returned.subscriber_count(),
-            0,
-            "no monitor is on the wire before the revival"
-        );
+        // The client re-installs a monitor kept across the death as it
+        // connects, ahead of any subscribe made after the connect on the
+        // same circuit, so the upstream holds it by a probe's first event.
+        let mut probe = channel
+            .subscribe_with_mask_autosize(0.0, mgr.event_mask)
+            .await
+            .expect("the probe subscribes");
+        fact_budget::barrier::until_async(
+            "no monitor is on the wire before the revival",
+            |&monitors: &usize| monitors != 1,
+            |_| true,
+            async |remaining| {
+                let first = tokio::time::timeout(remaining, probe.recv()).await.ok()??;
+                first.expect("the probe's first event");
+                Some(returned.subscriber_count())
+            },
+        )
+        .await;
+        drop(probe);
+        // So the count the revival is checked by is the gateway's alone.
+        until("the probe leaves the upstream", || {
+            returned.subscriber_count() == 0
+        })
+        .await;
         drop(hold);
 
         let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
@@ -5198,25 +5216,27 @@ ASG(NewGroup) {
             .expect("upstream connects");
         let pv = db.find_pv(name).expect("registered at the connect");
         assert!(pv.read_snapshot_local().is_none(), "no value yet");
-        let get = tokio::spawn({
-            let pv = pv.clone();
-            async move { pv.read_snapshot().await }
-        });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!get.is_finished(), "answered before the first event");
+        let mut get = Box::pin(pv.read_snapshot());
+        let early = std::future::poll_fn(|cx| std::task::Poll::Ready(get.as_mut().poll(cx))).await;
+        assert!(early.is_pending(), "answered before the first event");
 
+        // Anything that answers it before the first event has only the
+        // placeholder or a control get to give: neither is 6.0 at IOC time.
         let _ = release_value.send(());
-        let got = tokio::time::timeout(Duration::from_secs(10), get)
-            .await
-            .expect("answered at the first event")
-            .expect("join")
-            .expect("ok");
-        assert_eq!(got.value, EpicsValue::Double(6.0));
-        assert_ne!(
-            got.timestamp,
-            std::time::SystemTime::UNIX_EPOCH.into(),
-            "IOC time"
-        );
+        let first_event = |got: &Snapshot| {
+            got.value == EpicsValue::Double(6.0)
+                && got.timestamp != std::time::SystemTime::UNIX_EPOCH.into()
+        };
+        fact_budget::barrier::until_async(
+            "the GET is answered with the first event",
+            |got: &Snapshot| !first_event(got),
+            first_event,
+            async |remaining| {
+                let got = tokio::time::timeout(remaining, &mut get).await.ok()?;
+                Some(got.expect("ok"))
+            },
+        )
+        .await;
 
         mgr.shutdown().await;
     }

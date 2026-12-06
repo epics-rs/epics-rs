@@ -35,7 +35,7 @@ use tokio::sync::{Mutex, Notify};
 use crate::error::{PvaError, PvaResult};
 
 use super::beacon_throttle::BeaconTracker;
-use super::search_engine::SearchEngine;
+use super::search_engine::{SearchEngine, SearchHit, SearchReason};
 use super::server_conn::{ChanStat, ConnConfig, CreateReply, CreatedSid, ServerConn};
 
 // pvxs seeds each ID namespace from a distinct non-zero base (commit
@@ -144,6 +144,11 @@ pub struct Channel {
     /// `SearchReason::Reconnect` and waits for the next ring tick, as pvxs
     /// `Channel::disconnect` puts the channel back in the current bucket.
     searched_before: std::sync::atomic::AtomicBool,
+    /// The channel's place in the search ring while it searches, pvxs's
+    /// `searchBuckets` entry (`client.cpp:209-214`). It outlives the op that
+    /// started it, so an op that gives up leaves the search and its backoff to
+    /// the next op; only its hit, closing the channel or dropping it ends it.
+    search: parking_lot::Mutex<Option<tokio::sync::oneshot::Receiver<SearchHit>>>,
     /// Warm-GET fast path: the ops of successfully completed GETs, one per
     /// INIT pvRequest, so a later GET on the same channel with the same
     /// request can skip INIT and reuse the server-side binding. Lazily
@@ -775,6 +780,7 @@ impl Channel {
             server_destroyed_notify: Arc::new(Notify::new()),
             last_close_registration: parking_lot::Mutex::new(None),
             searched_before: std::sync::atomic::AtomicBool::new(false),
+            search: parking_lot::Mutex::new(None),
             cached_get: parking_lot::Mutex::new(WarmGets::default()),
             stats: ChanStat::new(&pv_name),
             pv_name,
@@ -811,6 +817,7 @@ impl Channel {
             server_destroyed_notify: Arc::new(Notify::new()),
             last_close_registration: parking_lot::Mutex::new(None),
             searched_before: std::sync::atomic::AtomicBool::new(false),
+            search: parking_lot::Mutex::new(None),
             cached_get: parking_lot::Mutex::new(WarmGets::default()),
             stats: ChanStat::new(&pv_name),
             pv_name,
@@ -1076,70 +1083,16 @@ impl Channel {
                     } else {
                         super::search_engine::SearchReason::Initial
                     };
-                    // Use single-server `find()` (delivers on first
-                    // SEARCH_RESPONSE).
-                    //
-                    // - Initial: the engine broadcasts immediately on
-                    //   receipt, so a healthy server replies in
-                    //   microseconds, AND places the SEARCH at
-                    //   `current_bucket+1` so a slow server is retried on
-                    //   the pvxs-style `nSearch+1` escalation. No outer
-                    //   timeout: a fresh resolve stays pending
-                    //   until a server answers; the operation-level timeout
-                    //   surfaces "no server" for one-shot ops (a wrong PV
-                    //   name fails when the caller's op timeout elapses,
-                    //   not at a hard-coded 200 ms ceiling).
-                    //
-                    // - Reconnect: NO outer timeout. The engine places
-                    //   the SEARCH in the current bucket and the next
-                    //   periodic tick (≤1 s) broadcasts it; if the
-                    //   server doesn't reply, the engine retries on a
-                    //   pvxs-style `nSearch+1`-bucket escalation
-                    //   (1 s, 2 s, 3 s, ... up to 30 s) and a beacon
-                    //   arrival from the recovered server kicks the
-                    //   pending entries into fast-tick mode for
-                    //   sub-second recovery. Mirrors pvxs's design,
-                    //   where Channel::disconnect just leaves the
-                    //   channel in `searchBuckets` — there is no
-                    //   caller-facing find() with a timeout. Adding
-                    //   one was a foot-gun: the previous `MULTI_SERVER_WINDOW`
-                    //   ceiling cancelled the SEARCH before its bucket
-                    //   could fire (dropped it as a zombie), and
-                    //   recovery only happened when a beacon arrived
-                    //   and a fresh retry cycle happened to align with
-                    //   it. Without the timeout, the find() future
-                    //   stays pending indefinitely; the monitor loop
-                    //   awaits it (no CPU cost), and dropping the
-                    //   `SubscriptionHandle` cancels everything via
-                    //   normal future-drop semantics.
-                    //
-                    // Initial-symptom note (preserved): `pvget-rs PV`
-                    // against a local IOC used to take ~1 s vs legacy
-                    // `pvget`'s ~10 ms; root cause was `find_all`'s
-                    // 1 Hz tick coupling to delivery, fixed by switching
-                    // to single-server `find()`.
+                    // The channel's search, not the op's: it has no deadline
+                    // of its own, and an op that gives up (its timeout, a
+                    // dropped `SubscriptionHandle`) leaves it in the ring
+                    // with its backoff for the next op, as pvxs leaves the
+                    // channel in `searchBuckets` (src/client.cpp:209-214).
+                    // The first SEARCH_RESPONSE resolves it, rather than
+                    // `find_all`'s reply window.
                     match &self.resolver {
                         Resolver::Search(engine) => {
-                            // no inner timeout for either reason.
-                            // Both `find()` calls stay pending until a
-                            // SEARCH_RESPONSE arrives; the engine drives
-                            // recovery via the bucket scheduler (Initial
-                            // fires immediately + retries from
-                            // `current_bucket+1`, Reconnect rides the next
-                            // tick). The user-visible deadline is owned by
-                            // the operation-level timeout
-                            // (`ops_v2::ensure_active_with_op_timeout`) for
-                            // one-shot ops, and by `SubscriptionHandle` drop
-                            // for monitor loops — matching pvxs, where a
-                            // newly opened channel lives in the search ring
-                            // until the server answers or the caller drops
-                            // the operation. The previous 200 ms
-                            // `MULTI_SERVER_WINDOW` ceiling on `Initial`
-                            // collapsed a slow-but-live search into "no
-                            // servers found" and let the bucket loop reap the
-                            // still-wanted pending entry as a zombie the
-                            // moment the outer timeout closed the responder.
-                            let result = engine.find(&self.pv_name, reason).await.ok();
+                            let result = self.searched(engine, reason).await;
                             self.searched_before
                                 .store(true, std::sync::atomic::Ordering::Relaxed);
                             match result {
@@ -1258,6 +1211,28 @@ impl Channel {
         }
     }
 
+    /// Waits on the channel's search, first starting one for `reason` if it
+    /// has none. `None` once the engine is gone or the channel closed.
+    async fn searched(&self, engine: &SearchEngine, reason: SearchReason) -> Option<SearchHit> {
+        if self.search.lock().is_none() {
+            let rx = engine.start(&self.pv_name, reason).await.ok()?;
+            // Under the state lock, so a close either finds it to drop or
+            // is seen here.
+            let state = self.state.read();
+            if matches!(*state, ChannelState::Closed) {
+                return None;
+            }
+            *self.search.lock() = Some(rx);
+        }
+        let hit = std::future::poll_fn(|cx| match self.search.lock().as_mut() {
+            Some(rx) => std::pin::Pin::new(rx).poll(cx).map(Result::ok),
+            None => std::task::Poll::Ready(None),
+        })
+        .await;
+        self.search.lock().take();
+        hit
+    }
+
     fn set_state(&self, new_state: ChannelState) -> PvaResult<()> {
         self.transition(self.state.write(), new_state)
     }
@@ -1322,6 +1297,9 @@ impl Channel {
 
         // Leaving a (server, sid) binding ends it on the server too.
         self.release_binding();
+        if matches!(new_state, ChannelState::Closed) {
+            self.search.lock().take();
+        }
 
         if let ChannelState::Active {
             ref server, sid, ..
@@ -1847,6 +1825,17 @@ mod tests {
     /// search never goes out again.
     #[epics_macros_rs::epics_test]
     async fn a_client_close_ends_an_unanswered_search() {
+        close_ends_an_unanswered_search(true).await;
+    }
+
+    /// An op that gave up leaves the search to its channel, so the close
+    /// still ends it.
+    #[epics_macros_rs::epics_test]
+    async fn a_client_close_ends_a_search_its_op_gave_up() {
+        close_ends_an_unanswered_search(false).await;
+    }
+
+    async fn close_ends_an_unanswered_search(op_waits: bool) {
         use super::super::search_engine::SearchReason;
         use fact_budget::FACT_BUDGET;
         use std::time::Duration;
@@ -1885,8 +1874,7 @@ mod tests {
         // The control search starts with the channel's, so it rides the
         // channel's bucket: every search datagram carries both names until
         // the engine drops the channel's.
-        let active = ch.ensure_active();
-        tokio::pin!(active);
+        let mut active = Box::pin(ch.ensure_active());
         assert!(futures_poll_once(active.as_mut()).await.is_none());
         let control = engine.find(CONTROL, SearchReason::Initial);
         tokio::pin!(control);
@@ -1899,11 +1887,16 @@ mod tests {
         )
         .await;
 
-        client.close();
-        let got = epics_base_rs::runtime::task::timeout(FACT_BUDGET, active)
-            .await
-            .expect("the search outlived the close");
-        assert!(got.is_err());
+        if op_waits {
+            client.close();
+            let got = epics_base_rs::runtime::task::timeout(FACT_BUDGET, active)
+                .await
+                .expect("the search outlived the close");
+            assert!(got.is_err());
+        } else {
+            drop(active);
+            client.close();
+        }
         // One in flight at the close may still carry the channel's name; a
         // search the engine sends after it dropped the channel's does not.
         fact_budget::barrier::until_async(

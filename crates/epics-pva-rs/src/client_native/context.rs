@@ -513,10 +513,10 @@ pub enum CacheAction {
 ///
 /// It never spawns the search engine: pvxs `cacheClean` touches only the
 /// channel map, so a direct-server client that never resolves a name keeps no
-/// engine. A `Clean`-removed channel has `strong_count == 1`, which means no
-/// in-flight op holds it and therefore no pending search references it (pending
-/// searches are held only by an awaiting caller's `oneshot` receiver), so
-/// dropping it here cannot orphan engine state.
+/// engine. A `Clean`-removed channel has `strong_count == 1`, so no in-flight
+/// op holds it; dropping it drops its search, which the engine reaps at its
+/// next tick, as pvxs's `~Channel` leaves its bucket entry to `tickSearch`
+/// (src/client.cpp:115-118, :205-207).
 async fn cache_clean_loop(inner: std::sync::Weak<ClientInner>, period: Period) {
     // Through the seam so this loop runs on the RTEMS callback band as well as
     // the tokio runtime (stage 3). The seam ticker is `MissedTickBehavior::

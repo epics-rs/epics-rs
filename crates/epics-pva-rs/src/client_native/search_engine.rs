@@ -949,6 +949,20 @@ impl SearchEngine {
     /// SEARCH packet fires immediately (`Initial`) or is bucket-spread
     /// (`Reconnect`).
     pub async fn find(&self, pv_name: &str, reason: SearchReason) -> PvaResult<SearchHit> {
+        self.start(pv_name, reason)
+            .await?
+            .await
+            .map_err(|_| PvaError::Protocol("search request cancelled".into()))
+    }
+
+    /// Puts `pv_name` in the search ring and returns where its hit lands. The
+    /// search and its backoff last as long as the receiver, so its holder
+    /// owns them whether or not anyone awaits it.
+    pub(crate) async fn start(
+        &self,
+        pv_name: &str,
+        reason: SearchReason,
+    ) -> PvaResult<oneshot::Receiver<SearchHit>> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(SearchCommand::Find {
@@ -958,8 +972,7 @@ impl SearchEngine {
             })
             .await
             .map_err(|_| PvaError::Protocol("search engine closed".into()))?;
-        rx.await
-            .map_err(|_| PvaError::Protocol("search request cancelled".into()))
+        Ok(rx)
     }
 
     /// Collect every SEARCH_RESPONSE for `pv_name` within

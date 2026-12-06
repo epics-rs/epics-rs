@@ -100,7 +100,10 @@ async fn read(path: &Path, what: &str) -> GwResult<Vec<u8>> {
         .map_err(|e| GwError::Other(format!("{what} '{}': {e}", path.display())))
 }
 
-#[cfg(all(test, tokio_backend))]
+// RTEMS-EXEC-MODEL-ALLOW(1): checked to pass on the exec backend under
+// `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
+// --features pva-gateway`.
+#[cfg(test)]
 mod tests {
     use super::*;
 

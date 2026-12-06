@@ -11,7 +11,7 @@
 // RTEMS-EXEC-MODEL-ALLOW(21): checked to pass on the exec backend under
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
 // --features pva-gateway` (the gateway's spawns/timers ride the runtime::task
-// seam; 673 run, 673 passed on this tree). The default exec-backend gate omits
+// seam; 674 run, 674 passed on this tree). The default exec-backend gate omits
 // `pva-gateway`, so re-run that combo when touching this module.
 
 use std::borrow::Cow;

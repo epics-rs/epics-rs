@@ -837,14 +837,14 @@ struct PutOpened {
 
 /// What a source's `open_put` answered, with the diagnostics it logged.
 struct PutOpen {
-    sink: Result<Option<OpenedSink>, OpError>,
+    opened: Result<OpenedPut, OpError>,
     log: crate::server_native::source::RemoteLog,
 }
 
-/// A sink and the op type it supplied, with the op's pvRequest mask taken
-/// against that type.
-struct OpenedSink {
-    sink: Box<dyn crate::server_native::PutSink>,
+/// A PUT op's type, the sink's when the source opened one and else the
+/// channel's, with the op's pvRequest mask taken against that type.
+struct OpenedPut {
+    sink: Option<Box<dyn crate::server_native::PutSink>>,
     intro: Arc<FieldDesc>,
     mask: BitSet,
 }
@@ -853,7 +853,7 @@ impl PutOpen {
     /// The answer for an open that ended without one.
     fn unanswered() -> Self {
         Self {
-            sink: Err(OpError::failed("PUT open ended without an answer")),
+            opened: Err(OpError::failed("PUT open ended without an answer")),
             log: Default::default(),
         }
     }
@@ -862,7 +862,7 @@ impl PutOpen {
 impl std::fmt::Debug for PutOpen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PutOpen")
-            .field("sink", &self.sink.as_ref().map(|s| s.is_some()))
+            .field("sink", &self.opened.as_ref().map(|o| o.sink.is_some()))
             .finish()
     }
 }
@@ -7109,9 +7109,10 @@ fn init_reply_frame(
 
 /// A PUT op's `open_put`, access check included, as the future the read
 /// loop polls once and parks the op behind when it waits. The op's
-/// pvRequest mask is taken against the sink's type, as pvxs takes it in
-/// `connect(prototype)` (`serverget.cpp:197-200`); a pvRequest selecting
-/// nothing of it refuses the INIT.
+/// pvRequest mask is taken here and only here, against the type the op
+/// will carry, as pvxs takes it in `connect(prototype)`
+/// (`serverget.cpp:197-200`); a pvRequest selecting nothing of it refuses
+/// the INIT.
 async fn put_open(
     source: DynSource,
     name: RecordName,
@@ -7131,20 +7132,17 @@ async fn put_open(
         )
         .await;
     let log = ctx.log.clone();
-    let sink = catch_handler_panic(source.open_put(checked, intro, ctx))
+    let opened = catch_handler_panic(source.open_put(checked, intro.clone(), ctx))
         .await
         .map_err(OpError::failed)
         .and_then(|r| r)
         .and_then(|sink| {
-            sink.map(|sink| {
-                let intro = sink.desc();
-                let mask = crate::pv_request::request_to_mask(&intro, req_desc.as_ref())
-                    .map_err(|e| OpError::failed(e.to_string()))?;
-                Ok(OpenedSink { sink, intro, mask })
-            })
-            .transpose()
+            let intro = sink.as_ref().map_or(intro, |sink| sink.desc());
+            let mask = crate::pv_request::request_to_mask(&intro, req_desc.as_ref())
+                .map_err(|e| OpError::failed(e.to_string()))?;
+            Ok(OpenedPut { sink, intro, mask })
         });
-    PutOpen { sink, log }
+    PutOpen { opened, log }
 }
 
 /// Answer a PUT INIT whose `open_put` finished: drain what the source
@@ -7160,7 +7158,7 @@ async fn answer_put_open(
     mut enc: ReplyEncoding<'_>,
 ) -> PvaResult<()> {
     flush_remote_log(&opened.log, ioid, enc.order, chan_tx).await;
-    match opened.sink {
+    match opened.opened {
         Err(e) => {
             send_chan_op_error(
                 chan_tx,
@@ -7172,12 +7170,10 @@ async fn answer_put_open(
             )
             .await
         }
-        Ok(sink) => {
-            if let Some(OpenedSink { sink, intro, mask }) = sink {
-                op.intro = intro;
-                op.mask = mask;
-                op.put_sink = Some(OpPutSink::new(sink));
-            }
+        Ok(OpenedPut { sink, intro, mask }) => {
+            op.intro = intro;
+            op.mask = mask;
+            op.put_sink = sink.map(OpPutSink::new);
             let intro = op.intro.clone();
             ch.insert_op(ioid, op);
             let buf = init_reply_frame(ch, OpKind::Put, ioid, subcmd, &intro, &mut enc);
@@ -7372,7 +7368,9 @@ async fn handle_op(
         // `EmptyMask` — the RPC prototype is `FieldDesc::Variant`, which
         // matches no named selector — where pvxs answers `Status{}` and runs
         // the call.
-        let mask = if kind == OpKind::Rpc {
+        // A PUT is masked once, in `put_open`, against the type its source
+        // gives the op.
+        let mask = if matches!(kind, OpKind::Rpc | OpKind::Put) {
             crate::proto::BitSet::new()
         } else {
             match crate::pv_request::request_to_mask(&intro, req_desc.as_ref()) {

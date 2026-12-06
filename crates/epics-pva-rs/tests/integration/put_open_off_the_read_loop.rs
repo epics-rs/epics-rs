@@ -33,6 +33,8 @@ const OTHER: &str = "OPEN:OTHER";
 const PANIC: &str = "OPEN:PANIC";
 /// Its access check panics on its first poll.
 const PANIC_NOW: &str = "OPEN:PANIC_NOW";
+/// Its sink's type has a field, `extra`, that the channel's type lacks.
+const WIDE: &str = "OPEN:WIDE";
 const PUT_IOID: u32 = 0x10;
 const GET_IOID: u32 = 0x20;
 
@@ -58,11 +60,23 @@ impl Drop for OnDrop {
     }
 }
 
-struct Sink(std_mpsc::Sender<Event>);
+/// `nt()` with an `Int` field `extra` after `value`.
+fn wide() -> FieldDesc {
+    FieldDesc::Structure {
+        struct_id: "epics:nt/NTScalar:1.0".into(),
+        fields: vec![
+            ("value".into(), FieldDesc::Scalar(ScalarType::Double)),
+            ("extra".into(), FieldDesc::Scalar(ScalarType::Int)),
+        ]
+        .into(),
+    }
+}
+
+struct Sink(std_mpsc::Sender<Event>, FieldDesc);
 
 impl PutSink for Sink {
     fn desc(&self) -> Arc<FieldDesc> {
-        Arc::new(nt())
+        Arc::new(self.1.clone())
     }
 
     fn get<'a>(
@@ -119,10 +133,11 @@ impl ChannelSource for Source {
             OTHER.into(),
             PANIC.into(),
             PANIC_NOW.into(),
+            WIDE.into(),
         ]
     }
     async fn has_pv(&self, name: &[u8]) -> bool {
-        [STALL, GATED, OTHER, PANIC, PANIC_NOW]
+        [STALL, GATED, OTHER, PANIC, PANIC_NOW, WIDE]
             .iter()
             .any(|n| n.as_bytes() == name)
     }
@@ -162,7 +177,10 @@ impl ChannelSource for Source {
         if name == GATED {
             let _ = self.events.send(Event::Opened(GATED));
             self.gate.notified().await;
-            return Ok(Some(Box::new(Sink(self.events.clone()))));
+            return Ok(Some(Box::new(Sink(self.events.clone(), nt()))));
+        }
+        if name == WIDE {
+            return Ok(Some(Box::new(Sink(self.events.clone(), wide()))));
         }
         Ok(None)
     }
@@ -453,6 +471,75 @@ async fn an_access_check_panicking_at_once_ends_only_its_op() {
             &exec(Command::Get, panics, GET_IOID + 1),
         );
         get_while_pending(&mut sock, other, GET_IOID + 2);
+    })
+    .await;
+}
+
+/// A PUT is masked against its sink's type, not the channel's, as pvxs
+/// masks against the prototype the source connects (`serverget.cpp:198-200`):
+/// a pvRequest naming only a field the sink has is accepted, and a PUT of
+/// that field reaches the sink.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_selects_a_field_only_its_sink_has() {
+    run(|addr, events, _gate| {
+        let mut sock = TcpStream::connect(addr).expect("connect");
+        validate(&mut sock);
+        let wide = create_channel(&mut sock, 1, WIDE);
+        let mut p = Vec::new();
+        p.put_u32(wide, ORDER);
+        p.put_u32(PUT_IOID, ORDER);
+        p.put_u8(0x08);
+        p.extend(epics_pva_rs::pv_request::build_pv_request_fields(
+            &["extra"],
+            false,
+        ));
+        send(&mut sock, Command::Put, &p);
+        let reply = next_of_reply(&mut sock, Command::Put, PUT_IOID);
+        assert_ok_reply(&reply, 0x08, "PUT INIT of field(extra)");
+
+        let mut p = Vec::new();
+        p.put_u32(wide, ORDER);
+        p.put_u32(PUT_IOID, ORDER);
+        p.put_u8(0x00);
+        let mut changed = BitSet::new();
+        changed.set(2);
+        changed.write_into(ORDER, &mut p);
+        p.put_i32(7, ORDER);
+        send(&mut sock, Command::Put, &p);
+        let reply = next_of_reply(&mut sock, Command::Put, PUT_IOID);
+        assert_ok_reply(&reply, 0x00, "PUT EXEC of extra");
+        assert_eq!(event(&events), Event::Put(vec![2]));
+    })
+    .await;
+}
+
+/// A PUT on a source that opens no sink is masked against the channel's
+/// type: `field(extra)` selects nothing of it and refuses the INIT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_without_a_sink_is_masked_against_the_channel() {
+    run(|addr, _events, _gate| {
+        let mut sock = TcpStream::connect(addr).expect("connect");
+        validate(&mut sock);
+        let other = create_channel(&mut sock, 1, OTHER);
+        let mut p = Vec::new();
+        p.put_u32(other, ORDER);
+        p.put_u32(PUT_IOID, ORDER);
+        p.put_u8(0x08);
+        p.extend(epics_pva_rs::pv_request::build_pv_request_fields(
+            &["extra"],
+            false,
+        ));
+        send(&mut sock, Command::Put, &p);
+        let reply = next_of_reply(&mut sock, Command::Put, PUT_IOID);
+        let mut cur = Cursor::new(&reply[..]);
+        cur.get_u32(ORDER).expect("ioid");
+        assert_eq!(cur.get_u8().expect("subcmd"), 0x08);
+        let status = Status::decode(&mut cur, ORDER).expect("a status");
+        assert_eq!(
+            status.message(),
+            Some("pvRequest must select at least one field")
+        );
+        get_while_pending(&mut sock, other, GET_IOID);
     })
     .await;
 }

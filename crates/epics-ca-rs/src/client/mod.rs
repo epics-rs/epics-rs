@@ -1708,17 +1708,6 @@ impl Drop for PendingWrite {
     }
 }
 
-/// `op` under `ca_pend_io(timeout)`; a [`PendingRead`] or [`PendingWrite`]
-/// in it is withdrawn when the bound drops it.
-async fn within<T>(
-    timeout: Duration,
-    op: impl std::future::Future<Output = CaResult<T>>,
-) -> CaResult<T> {
-    epics_base_rs::runtime::task::timeout(timeout, op)
-        .await
-        .unwrap_or(Err(CaError::Timeout))
-}
-
 /// The fields of [`ReadAdmit`] and [`WriteAdmit`] are private to this
 /// module, so outside it only `admit_read` / `admit_write` can make one, and
 /// the READ_NOTIFY / WRITE / WRITE_NOTIFY senders and their
@@ -2126,6 +2115,27 @@ impl CaChannel {
         io.send_backlog_drained().await
     }
 
+    /// The request `issue` sends, and its answer, under
+    /// `ca_pend_io(timeout)`. The wait for the circuit's send backlog counts
+    /// against the bound, so a request still waiting when it runs out is
+    /// never sent; a [`PendingRead`] or [`PendingWrite`] the bound drops is
+    /// withdrawn.
+    async fn within<T, F>(
+        &self,
+        timeout: Duration,
+        issue: impl FnOnce() -> CaResult<F>,
+    ) -> CaResult<T>
+    where
+        F: std::future::Future<Output = CaResult<T>>,
+    {
+        epics_base_rs::runtime::task::timeout(timeout, async {
+            self.send_backlog_drained().await?;
+            issue()?.await
+        })
+        .await
+        .unwrap_or(Err(CaError::Timeout))
+    }
+
     /// What a request finds on a channel that is not connected.
     fn not_connected(&self) -> CaError {
         if self.refused {
@@ -2326,6 +2336,8 @@ impl CaChannel {
             pending: Vec<Pending>,
         }
 
+        let deadline = epics_base_rs::runtime::task::deadline_from_now(timeout);
+        // `None` is a read not sent before the bound ran out.
         let mut results: Vec<Option<CaResult<(DbFieldType, EpicsValue)>>> =
             (0..channels.len()).map(|_| None).collect();
         // One group per circuit, told apart by the circuit itself: channels
@@ -2336,10 +2348,22 @@ impl CaChannel {
         let mut groups: HashMap<usize, BulkReadGroup> = HashMap::new();
         let mut pending: Vec<Pending> = Vec::new();
 
+        // A channel's wait for its circuit's send backlog counts against the
+        // bound, and nothing is sent once it has run out.
+        let mut expired = false;
         for (index, ch) in channels.iter().enumerate() {
-            if let Err(e) = ch.send_backlog_drained().await {
-                results[index] = Some(Err(e));
-                continue;
+            match epics_base_rs::runtime::task::timeout_at(deadline, ch.send_backlog_drained())
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    results[index] = Some(Err(e));
+                    continue;
+                }
+                Err(_) => {
+                    expired = true;
+                    break;
+                }
             }
             let queued = ch.with_snapshot(|snap| {
                 let admit = admit_read(snap, snap.native_type as u16, snap.element_count)?;
@@ -2435,6 +2459,12 @@ impl CaChannel {
         }
 
         for (_, group) in groups {
+            if expired {
+                for p in group.pending {
+                    p.kind.evict();
+                }
+                continue;
+            }
             match group.writer.send_frame(group.frame) {
                 Ok(()) => pending.extend(group.pending),
                 Err(_) => {
@@ -2458,7 +2488,6 @@ impl CaChannel {
         // Phase 2: scalar plain reads are decoded in the read loop, so
         // the hot path avoids allocating/copying one payload Vec per PV.
 
-        let deadline = epics_base_rs::runtime::task::deadline_from_now(timeout);
         for p in pending {
             let Pending {
                 index,
@@ -2556,7 +2585,7 @@ impl CaChannel {
 
         results
             .into_iter()
-            .map(|r| r.unwrap_or(Err(CaError::Shutdown)))
+            .map(|r| r.unwrap_or(Err(CaError::Timeout)))
             .collect()
     }
 
@@ -2619,8 +2648,7 @@ impl CaChannel {
         timeout: Duration,
         count: impl Into<ReqCount>,
     ) -> CaResult<(DbFieldType, EpicsValue)> {
-        self.send_backlog_drained().await?;
-        within(timeout, self.read_plain(count.into())?).await
+        self.within(timeout, || self.read_plain(count.into())).await
     }
 
     /// The plain READ_NOTIFY of the native type, sent when this returns,
@@ -2663,27 +2691,28 @@ impl CaChannel {
         count: impl Into<ReqCount>,
         timeout: Duration,
     ) -> CaResult<Snapshot> {
-        self.send_backlog_drained().await?;
-        let reply = self.with_snapshot(|snap| {
-            let native = DbFieldType::from_u16(snap.native_type as u16)?;
-            // `from_u16` only yields the six CA wire types (0..6), so `native`
-            // is never `Int64` on this path; every arm below is therefore
-            // correct as written. The `Sts/Time/Ctrl/Gr` helpers route
-            // through `ca_wire_type()` (which would remap an `Int64` to the
-            // `*_DOUBLE` family); the `Plain` arm's `to_dbr_type()` is an
-            // identity map and relies solely on `native` being wire-bounded.
-            // The helpers are used for consistency, not for Int64 safety.
-            let request_type = match class {
-                DbrClass::Time => native.time_dbr_type(),
-                DbrClass::Ctrl => native.ctrl_dbr_type(),
-                DbrClass::Sts => native.sts_dbr_type(),
-                DbrClass::Gr => native.gr_dbr_type(),
-                DbrClass::Plain => native.to_dbr_type() as u16,
-            };
+        self.within(timeout, || {
+            self.with_snapshot(|snap| {
+                let native = DbFieldType::from_u16(snap.native_type as u16)?;
+                // `from_u16` only yields the six CA wire types (0..6), so `native`
+                // is never `Int64` on this path; every arm below is therefore
+                // correct as written. The `Sts/Time/Ctrl/Gr` helpers route
+                // through `ca_wire_type()` (which would remap an `Int64` to the
+                // `*_DOUBLE` family); the `Plain` arm's `to_dbr_type()` is an
+                // identity map and relies solely on `native` being wire-bounded.
+                // The helpers are used for consistency, not for Int64 safety.
+                let request_type = match class {
+                    DbrClass::Time => native.time_dbr_type(),
+                    DbrClass::Ctrl => native.ctrl_dbr_type(),
+                    DbrClass::Sts => native.sts_dbr_type(),
+                    DbrClass::Gr => native.gr_dbr_type(),
+                    DbrClass::Plain => native.to_dbr_type() as u16,
+                };
 
-            self.read_raw(snap, request_type, count.into())
-        })?;
-        within(timeout, reply).await
+                self.read_raw(snap, request_type, count.into())
+            })
+        })
+        .await
     }
 
     /// Get a PV value requesting an **exact** DBR type code (`0..=38`),
@@ -2709,8 +2738,8 @@ impl CaChannel {
         count: impl Into<ReqCount>,
         timeout: Duration,
     ) -> CaResult<Snapshot> {
-        self.send_backlog_drained().await?;
-        within(timeout, self.get_callback(dbr_type, count)?).await
+        self.within(timeout, || self.get_callback(dbr_type, count))
+            .await
     }
 
     /// `ca_array_get_callback` of exactly `dbr_type`, as
@@ -2820,8 +2849,8 @@ impl CaChannel {
     /// `caTimeout` (`caput.c:546`, `:565`). Every awaitable put takes its
     /// bound; [`Self::put_callback`] is the one without.
     pub async fn put_with_timeout(&self, value: &EpicsValue, timeout: Duration) -> CaResult<()> {
-        self.send_backlog_drained().await?;
-        within(timeout, self.issue_write_notify(value)?.reply()).await
+        self.within(timeout, || Ok(self.issue_write_notify(value)?.reply()))
+            .await
     }
 
     /// `ca_array_put_callback`: the request is sent when this returns, and
@@ -2958,11 +2987,9 @@ impl CaChannel {
         value: &EpicsValue,
         timeout: Duration,
     ) -> CaResult<()> {
-        self.send_backlog_drained().await?;
-        within(
-            timeout,
-            self.issue_write_notify_as(dbr_type, value)?.reply(),
-        )
+        self.within(timeout, || {
+            Ok(self.issue_write_notify_as(dbr_type, value)?.reply())
+        })
         .await
     }
 
@@ -3008,9 +3035,12 @@ impl CaChannel {
         // DBR_STRING = 0; count 1. The server interprets the bytes
         // against its own field type (e.g. ENUM menu resolution).
         let value = EpicsValue::String(value.into());
-        self.send_backlog_drained().await?;
-        let write = self.with_snapshot(|snap| self.send_write_notify(snap, 0, &value))?;
-        within(timeout, write.reply()).await
+        self.within(timeout, || {
+            Ok(self
+                .with_snapshot(|snap| self.send_write_notify(snap, 0, &value))?
+                .reply())
+        })
+        .await
     }
 
     /// [`Self::put_string`] with no completion — sends the value as
@@ -3036,9 +3066,12 @@ impl CaChannel {
         let value = EpicsValue::StringArray(values.iter().map(PvString::from).collect());
         // DBR_STRING = 0. The server interprets each 40-byte element
         // against its own field type (e.g. ENUM menu resolution).
-        self.send_backlog_drained().await?;
-        let write = self.with_snapshot(|snap| self.send_write_notify(snap, 0, &value))?;
-        within(timeout, write.reply()).await
+        self.within(timeout, || {
+            Ok(self
+                .with_snapshot(|snap| self.send_write_notify(snap, 0, &value))?
+                .reply())
+        })
+        .await
     }
 
     /// [`Self::put_string_array`] with no completion, waiting out the send

@@ -6,7 +6,8 @@
 //! callback does not wait, as `tcpiiu::flush` does not on libca's callback
 //! thread. No request is refused for how many are queued: a client that
 //! counted frames refused reads past 4096 queued, which `caget` of 10k PVs
-//! printed as "not connected".
+//! printed as "not connected". A caller's timeout bounds the wait too: a
+//! request still waiting when it runs out fails with `Timeout`, unsent.
 
 #![cfg(feature = "client-core")]
 
@@ -21,6 +22,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use epics_base_rs::runtime::sync::oneshot;
+use epics_base_rs::server::snapshot::DbrClass;
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::client::{CaChannel, CaClient, DbrType};
 use epics_ca_rs::protocol::{
@@ -28,7 +30,7 @@ use epics_ca_rs::protocol::{
     CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CA_PROTO_VERSION, CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY,
     CaHeader,
 };
-use epics_ca_rs::{CaResult, DbFieldType};
+use epics_ca_rs::{CaError, CaResult, DbFieldType};
 use epics_libcom_rs::runtime::task::timeout;
 use fact_budget::FACT_BUDGET;
 
@@ -53,12 +55,13 @@ enum Ask {
 
 /// A server for `ARRAY` (DOUBLE × `ELEMENTS`) and `SCALAR` (DOUBLE, read as
 /// `SCALAR_VALUE`), which reads nothing while `answering` is clear, as a
-/// stopped IOC does, and counts the writes it reads.
+/// stopped IOC does, and counts the writes and reads it reads.
 struct Mock {
     search_port: u16,
     circuit_port: u16,
     answering: Arc<AtomicBool>,
     writes: Arc<AtomicUsize>,
+    reads: Arc<AtomicUsize>,
     asks: std::sync::mpsc::Sender<Ask>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -73,6 +76,7 @@ impl Mock {
         let stop = Arc::new(AtomicBool::new(false));
         let answering = Arc::new(AtomicBool::new(true));
         let writes = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
         let (asks, asked) = std::sync::mpsc::channel();
         let asked = Arc::new(Mutex::new(asked));
         let mut threads = Vec::new();
@@ -112,6 +116,7 @@ impl Mock {
         let halt = stop.clone();
         let gate = answering.clone();
         let counted = writes.clone();
+        let read_counted = reads.clone();
         threads.push(thread::spawn(move || {
             tcp.set_nonblocking(true).unwrap();
             let mut circuits = Vec::new();
@@ -125,6 +130,7 @@ impl Mock {
                             halt: halt.clone(),
                             answering: gate.clone(),
                             writes: counted.clone(),
+                            reads: read_counted.clone(),
                             asked: asked.clone(),
                         };
                         circuits.push(thread::spawn(move || circuit.serve(stream)));
@@ -142,6 +148,7 @@ impl Mock {
             circuit_port,
             answering,
             writes,
+            reads,
             asks,
             stop,
             threads,
@@ -180,6 +187,7 @@ struct Circuit {
     halt: Arc<AtomicBool>,
     answering: Arc<AtomicBool>,
     writes: Arc<AtomicUsize>,
+    reads: Arc<AtomicUsize>,
     asked: Arc<Mutex<std::sync::mpsc::Receiver<Ask>>>,
 }
 
@@ -274,6 +282,7 @@ impl Circuit {
                             (8, DBR_DOUBLE, 1),
                             "the test reads SCALAR as one DBR_DOUBLE"
                         );
+                        self.reads.fetch_add(1, Ordering::SeqCst);
                         let mut h = CaHeader::new(CA_PROTO_READ_NOTIFY);
                         h.data_type = DBR_DOUBLE;
                         h.count = 1;
@@ -358,6 +367,17 @@ fn fill<'a>(ch: &'a CaChannel, value: &'a EpicsValue) -> (usize, Put<'a>) {
         }
     }
     panic!("100000 puts queued and none waited for the backlog");
+}
+
+/// Puts that never wait, of more than the kernel can hold, so the backlog
+/// stays past `WAIT_ABOVE` whatever the kernel took; how many were queued.
+fn overfill(ch: &CaChannel, value: &EpicsValue) -> usize {
+    let mut queued = 0;
+    while queued * FRAME <= WAIT_ABOVE + kernel_holds_at_most() {
+        ch.put_no_callback(value).expect("a put on a live circuit");
+        queued += 1;
+    }
+    queued
 }
 
 async fn connected(mock: &Mock) -> (CaClient, CaChannel) {
@@ -504,6 +524,139 @@ async fn a_put_from_a_callback_does_not_wait_for_the_backlog() {
     );
     assert!(matches!(drained, Ok(Ok(()))), "{drained:?}");
     assert_eq!(written, queued + 2, "every put reaches the server");
+}
+
+type Call<'a> = Pin<Box<dyn Future<Output = CaResult<()>> + 'a>>;
+
+#[epics_macros_rs::epics_test]
+async fn a_timeout_bounds_the_backlog_wait_and_what_outlasts_it_is_never_sent() {
+    // not-a-wait: the callers' deadline under test, which the stopped server outlasts.
+    const BOUND: Duration = Duration::from_millis(100);
+    if rerun() {
+        return;
+    }
+    let mock = Mock::start();
+    let (client, ch) = connected(&mock).await;
+    let scalar = client.create_channel(SCALAR);
+    scalar
+        .wait_connected(FACT_BUDGET)
+        .await
+        .expect("SCALAR connects");
+    // Another priority rides another circuit, which nothing backs up.
+    let free = client.create_channel_with_priority(SCALAR, 1);
+    free.wait_connected(FACT_BUDGET)
+        .await
+        .expect("SCALAR connects at priority 1");
+    mock.answering.store(false, Ordering::SeqCst);
+    let _ = mock.unread().await;
+
+    let value = array();
+    let queued = overfill(&ch, &value);
+    // The free circuit's read is ready to go when the other's wait outlasts
+    // the bound.
+    let scalars = [free.clone(), scalar.clone()];
+    let one = ["1".to_string()];
+    let calls: Vec<(&str, Call<'_>)> = vec![
+        (
+            "get_with_timeout",
+            Box::pin(async { scalar.get_with_timeout(BOUND).await.map(drop) }),
+        ),
+        (
+            "get_with_timeout_count",
+            Box::pin(async { scalar.get_with_timeout_count(BOUND, 1).await.map(drop) }),
+        ),
+        (
+            "get_with_metadata",
+            Box::pin(async {
+                let read = scalar.get_with_metadata(DbrClass::Plain, BOUND).await;
+                read.map(drop)
+            }),
+        ),
+        (
+            "get_with_metadata_count",
+            Box::pin(async {
+                let read = scalar
+                    .get_with_metadata_count(DbrClass::Plain, 1, BOUND)
+                    .await;
+                read.map(drop)
+            }),
+        ),
+        (
+            "get_with_dbr_type",
+            Box::pin(async {
+                let read = scalar.get_with_dbr_type(DBR_DOUBLE, 1, BOUND).await;
+                read.map(drop)
+            }),
+        ),
+        (
+            "get_many_with_timeout",
+            Box::pin(async {
+                let reads = client.get_many_with_timeout(&scalars, BOUND).await;
+                match reads
+                    .into_iter()
+                    .find(|r| !matches!(r, Err(CaError::Timeout)))
+                {
+                    Some(read) => read.map(drop),
+                    None => Err(CaError::Timeout),
+                }
+            }),
+        ),
+        (
+            "put_with_timeout",
+            Box::pin(ch.put_with_timeout(&value, BOUND)),
+        ),
+        (
+            "put_as_dbr_with_timeout",
+            Box::pin(ch.put_as_dbr_with_timeout(DBR_DOUBLE, &value, BOUND)),
+        ),
+        ("put_string", Box::pin(scalar.put_string("1", BOUND))),
+        (
+            "put_string_array",
+            Box::pin(scalar.put_string_array(&one, BOUND)),
+        ),
+    ];
+    let ended = futures_util::future::join_all(
+        calls
+            .into_iter()
+            .map(|(name, call)| async move { (name, timeout(FACT_BUDGET, call).await) }),
+    )
+    .await;
+
+    mock.answering.store(true, Ordering::SeqCst);
+    // Each answered once the server has read everything queued ahead of it
+    // on its circuit.
+    let markers = [
+        timeout(FACT_BUDGET, scalar.get_with_timeout(FACT_BUDGET)).await,
+        timeout(FACT_BUDGET, free.get_with_timeout(FACT_BUDGET)).await,
+    ];
+    let (writes, reads) = (
+        mock.writes.load(Ordering::SeqCst),
+        mock.reads.load(Ordering::SeqCst),
+    );
+
+    drop((ch, scalar, free));
+    client.shutdown().await;
+    mock.stop();
+
+    let wrong: Vec<_> = ended
+        .iter()
+        .filter(|(_, r)| !matches!(r, Ok(Err(CaError::Timeout))))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "calls that did not time out inside their bound: {wrong:?}"
+    );
+    assert!(
+        markers
+            .iter()
+            .all(|m| matches!(m, Ok(Ok((DbFieldType::Double, _))))),
+        "the reads after the server resumed: {markers:?}"
+    );
+    assert_eq!(
+        (writes, reads),
+        (queued, 2),
+        "the server read only the queued puts and the reads after them"
+    );
 }
 
 #[epics_macros_rs::epics_test]

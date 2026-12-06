@@ -148,7 +148,8 @@ the wire. An async request (`get_with_timeout`, `put_nowait`,
 `subscribe`, ...) that finds more than `0x58000` bytes queued
 (`ca_client_context::flushBlockThreshold`) waits until the queue is
 back at 256 KiB (`comQueSend::flushBlockThreshold`), and fails with
-`Disconnected` only if the circuit turns unresponsive or closes; a
+`Disconnected` only if the circuit turns unresponsive or closes, or with
+`Timeout`, unsent, once the wait outlasts a timeout the request takes; a
 subscribe goes ahead either way, as `ca_create_subscription` does. A
 request its caller cannot await (`put_no_callback`, `put_callback`,
 `get_callback`, the sync group) and one made from a client callback

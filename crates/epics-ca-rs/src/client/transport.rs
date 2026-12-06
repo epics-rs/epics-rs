@@ -1667,6 +1667,9 @@ async fn dial_blocking(
         &PumpConfig {
             send_timeout: conn_tmo,
             stall_owner: SendStallOwner::Caller,
+            // One read is one of C's receive buffers, the unit `read_loop`
+            // counts toward flow control.
+            chunk_size: READ_ROOM,
             ..PumpConfig::default()
         },
     ) {
@@ -8001,6 +8004,41 @@ mod circuit_keepalive_tests {
              and 5 s between probes"
         );
         drop(circuit);
+    }
+}
+
+/// C receives into `comBufSize` buffers (`tcpiiu.cpp:471-475`) and counts
+/// one flow-control frame per buffer filled while bytes are pending, so with
+/// the default trigger EVENTS_OFF goes out after 160 KiB of backlog.
+#[cfg(all(test, any(exec_backend, ca_blocking_client)))]
+mod blocking_read_room_tests {
+    use super::*;
+
+    #[epics_macros_rs::epics_test]
+    async fn a_blocking_circuit_reads_one_receive_buffer_at_a_time() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().unwrap();
+        let (mut circuit, _probe) = dial_blocking(&CA_DIAL_POOL, addr, TEST_CONN_TMO)
+            .await
+            .expect("the dial connects");
+        let (mut server, _) = listener.accept().expect("accept");
+        let sent = 4 * READ_ROOM;
+        server.write_all(&vec![0u8; sent]).expect("send");
+
+        let mut buf = vec![0u8; sent];
+        let (mut got, mut largest) = (0, 0);
+        let read = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while got < sent {
+                let n = circuit.read(&mut buf).await.expect("read");
+                assert!(n > 0, "the circuit closed after {got} bytes");
+                got += n;
+                largest = largest.max(n);
+            }
+        })
+        .await;
+        assert!(read.is_ok(), "{got} of {sent} bytes arrived");
+        assert_eq!(largest, READ_ROOM);
     }
 }
 

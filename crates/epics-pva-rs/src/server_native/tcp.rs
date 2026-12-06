@@ -5159,7 +5159,10 @@ pub(super) async fn handle_connection_io(
 
     // Step 3+: drive the read loop.
     let mut rx = FrameRx::new(PeerRole::Server, config.max_message_size);
-    let mut channels = ChannelTable::new();
+    let mut channels = ConnChannels {
+        table: ChannelTable::new(),
+        peer,
+    };
     // pvxs `ServerConn::nextSID` (`serverconn.h:141`): SIDs are scoped to
     // the connection, like the table they index.
     let mut next_sid = FIRST_SID;
@@ -6129,18 +6132,38 @@ pub(super) async fn handle_connection_io(
         }
     }
     .await;
-
-    // Connection teardown. Drain every still-open channel and run the
-    // same op-cleanup-then-`onClose` sequence DESTROY_CHANNEL uses, so a
-    // source learns about channels closed by disconnect/idle/error
-    // exactly as it learns about explicit destroys (pvxs
-    // `ServerChan::cleanup`, serverchan.cpp:43-60). Draining (rather than
-    // letting the map's `Drop` free the ops silently) is what delivers
-    // the close notification the implicit `Drop` cannot.
-    for (_sid, ch) in channels.drain() {
-        close_channel(ch, peer);
-    }
     conn_result
+}
+
+/// The connection's channel table. Dropping it closes every channel still
+/// open with the same op-cleanup-then-`onClose` sequence DESTROY_CHANNEL
+/// uses (pvxs `ServerChan::cleanup`, serverchan.cpp:43-60), so a source
+/// learns of a channel ended by disconnect, error, panic or an abort of the
+/// connection task as it learns of an explicit destroy.
+struct ConnChannels {
+    table: ChannelTable,
+    peer: SocketAddr,
+}
+
+impl Drop for ConnChannels {
+    fn drop(&mut self) {
+        for (_sid, ch) in self.table.drain() {
+            close_channel(ch, self.peer);
+        }
+    }
+}
+
+impl std::ops::Deref for ConnChannels {
+    type Target = ChannelTable;
+    fn deref(&self) -> &ChannelTable {
+        &self.table
+    }
+}
+
+impl std::ops::DerefMut for ConnChannels {
+    fn deref_mut(&mut self) -> &mut ChannelTable {
+        &mut self.table
+    }
 }
 
 /// Decode the VALUE body of an INIT pvRequest, after its descriptor
@@ -25118,16 +25141,18 @@ mod hosted_subscriber_tests {
 
         use epics_base_rs::types::RecordName;
 
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         use super::*;
         use crate::server_native::PvaServerConfig;
-        use crate::server_native::source::ChannelInvalidator;
+        use crate::server_native::source::{ChannelControl, ChannelInvalidator};
 
         const BATCH: u32 = 8;
 
         /// `dut`, keeping the server's invalidator so a test can drop the
-        /// channel out of band.
+        /// channel out of band, and counting the channels it saw closed.
         #[derive(Default)]
-        struct LoopDut(OnceLock<ChannelInvalidator>);
+        struct LoopDut(OnceLock<ChannelInvalidator>, AtomicUsize);
 
         impl ChannelSource for LoopDut {
             fn list_pvs(&self) -> Vec<RecordName> {
@@ -25156,6 +25181,14 @@ mod hosted_subscriber_tests {
             }
             fn set_channel_invalidator(&self, invalidator: ChannelInvalidator) {
                 let _ = self.0.set(invalidator);
+            }
+            fn notify_channel_close(
+                &self,
+                _: &[u8],
+                _: &crate::server_native::source::ChannelContext,
+                _: &ChannelControl,
+            ) {
+                self.1.fetch_add(1, Ordering::SeqCst);
             }
         }
 
@@ -25360,6 +25393,30 @@ mod hosted_subscriber_tests {
             );
         }
 
+        /// A server stopped with a channel open closes it with its source's
+        /// `onClose`, as a DESTROY_CHANNEL would: the stop ends the
+        /// connection's task without its read loop returning.
+        fn a_stop_closes_the_open_channels(
+            serve: fn(Arc<LoopDut>, PvaServerConfig) -> (Server, TcpStream),
+        ) {
+            let source = Arc::new(LoopDut::default());
+            let (server, mut stream) = serve(source.clone(), isolated_config());
+            create_channel(&mut stream);
+            drop(server);
+            let deadline = epics_libcom_rs::runtime::time::deadline_after(
+                std::time::Instant::now(),
+                fact_budget::FACT_BUDGET,
+            );
+            while source.1.load(Ordering::SeqCst) == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the stopped server never closed the open channel"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(source.1.load(Ordering::SeqCst), 1);
+        }
+
         #[test]
         fn gets_written_together_are_each_answered_on_the_blocking_driver() {
             gets_written_together(blocking_driver);
@@ -25403,6 +25460,18 @@ mod hosted_subscriber_tests {
         #[test]
         fn a_silent_peer_is_reaped_from_a_parked_loop_on_the_reactor_driver() {
             a_silent_peer_is_reaped_from_a_parked_loop(reactor_serve, reactor_live);
+        }
+
+        #[cfg(tokio_backend)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_stop_closes_the_open_channels_on_the_tokio_driver() {
+            a_stop_closes_the_open_channels(tokio_serve);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_stop_closes_the_open_channels_on_the_reactor_driver() {
+            a_stop_closes_the_open_channels(reactor_serve);
         }
     }
 }

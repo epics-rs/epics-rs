@@ -4603,9 +4603,8 @@ fn requeue_create(ch: &mut ChannelInner, search_tx: &mpsc::UnboundedSender<Searc
 }
 
 fn schedule_reconnect(ch: &ChannelInner, search_tx: &mpsc::UnboundedSender<SearchRequest>) {
-    // `placement` puts a `Reconnect` in the current bucket of the search
-    // engine's 30-bucket ring, sent on the next tick, and
-    // `cascade_smoothed_next` spreads its retries.
+    // A `Reconnect` starts on the search engine's first early rung and
+    // joins its 30-bucket ring only if the early rungs go unanswered.
     let _ = search_tx.send(SearchRequest::Schedule {
         cid: ch.cid,
         pv_name: ch.pv_name.clone(),

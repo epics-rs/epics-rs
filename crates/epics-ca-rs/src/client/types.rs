@@ -1699,13 +1699,13 @@ mod id_alloc_tests {
 
 // --- Search Engine messages ---
 
-/// Why a search is being initiated — affects bucket assignment.
+/// Why a search is being initiated — decides where the search engine puts it.
 ///
-/// pvxs-style bucket scheduler dispatches new searches into a 30-bucket
-/// ring. `Initial` and `BeaconAnomaly` searches go into the immediately
-/// next bucket (fire within 1 tick); `Reconnect` searches are hashed by
-/// cid across all buckets so a server-side event disconnecting N channels
-/// doesn't materialize as one burst of N searches per tick.
+/// `Initial` and `Reconnect` searches start on the engine's early rungs
+/// (libca's round-trip-scaled timers below the ring's tick) and join its
+/// pvxs-style 30-bucket ring only if those go unanswered; a new
+/// `BeaconAnomaly` search goes into the next ring bucket for the fast tick;
+/// a `Refused` one waits for the disconnect governor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SearchReason {
     /// Fresh channel creation.

@@ -2250,7 +2250,7 @@ impl CreatedSid {
 
     /// Hands the SID to the channel, which is created only if its
     /// registration is still there: a server DESTROY_CHANNEL routed since
-    /// the reply took it. The caller re-arms its binding first.
+    /// the reply took it.
     pub(crate) fn bind(mut self) -> bool {
         self.unbound.take().is_some_and(|owner| {
             owner
@@ -2266,7 +2266,6 @@ impl Drop for CreatedSid {
         let Some(owner) = self.unbound.take() else {
             return;
         };
-        // The binding stays untouched: the channel's next SID shares it.
         if owner
             .by_sid_close
             .remove_if(&self.sid, |_, e| Arc::ptr_eq(e, &self.binding))

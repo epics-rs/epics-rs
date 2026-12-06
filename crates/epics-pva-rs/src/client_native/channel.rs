@@ -115,12 +115,12 @@ pub struct Channel {
     /// `reconnect_holdoff`). A searched channel is held off in the search
     /// ring instead.
     holdoff_until: parking_lot::Mutex<Option<std::time::Instant>>,
-    /// What each of the channel's SIDs ends through, shared with the
-    /// circuit's registration of it.
-    binding: Arc<Binding>,
-    /// `(sid, server)` the channel last bound (`activate`), released
-    /// (`ServerConn::release_channel`) on the way out of Active.
-    last_close_registration: parking_lot::Mutex<Option<(u32, Arc<ServerConn>)>>,
+    /// What the bindings of the channel's SIDs share.
+    link: Arc<Link>,
+    /// The SID the channel holds (`activate`), released
+    /// (`ServerConn::release_channel`) on the way out of Active. Changed only
+    /// under the state lock.
+    last_close_registration: parking_lot::Mutex<Option<Bound>>,
     /// Latched when a `find()` of this channel first returns. Only the first
     /// search is `SearchReason::Initial` (immediate broadcast); every later
     /// one, after a disconnect or a failed attempt, is
@@ -211,32 +211,50 @@ impl Drop for Channel {
     }
 }
 
-/// The channel's side of each SID it binds, which the circuit's close
-/// registration of the SID holds: whoever ends the SID ends it through here.
+/// The channel's side of one SID it binds, which the circuit's close
+/// registration of the SID holds: whoever ends the SID ends it through here,
+/// and an end or release names the binding it ends, so none reaches a SID
+/// bound since.
 #[derive(Default)]
 pub(crate) struct Binding {
-    /// Set when the bound SID ends on its circuit — a server-initiated
+    /// Set when the SID ends on its circuit — a server-initiated
     /// `CMD_DESTROY_CHANNEL`, the channel's own release or the circuit's
-    /// loss — before any op of the SID is woken. `is_active` consults it so
-    /// the next `ensure_active` falls through to a fresh search even though
-    /// the cached `ChannelState::Active` says otherwise; `activate` re-arms
-    /// it before it binds a SID. Without it monitor streams silently hang
-    /// after a server-side SharedPV close (pvxs e668038).
+    /// loss — before any op of the SID is woken, so the next `ensure_active`
+    /// falls through to a fresh search though the state still says `Active`.
+    /// Without it monitor streams silently hang after a server-side
+    /// SharedPV close (pvxs e668038).
     destroyed: AtomicBool,
-    /// Pulsed at each end, after `destroyed`, even when no state transition
-    /// occurs.
+    /// Pulsed as the SID ends, after `destroyed`.
+    ended: Notify,
+    /// What the channel's bindings share; none for a bare registration.
+    link: Option<Arc<Link>>,
+}
+
+/// What a channel's bindings share.
+#[derive(Default)]
+struct Link {
+    /// Pulsed at each end of the bound SID, after `destroyed`, even when no
+    /// state transition occurs.
     ended: Notify,
     connectors: parking_lot::Mutex<Connectors>,
+}
+
+/// The SID a channel holds on a circuit, and its binding.
+struct Bound {
+    sid: u32,
+    server: Arc<ServerConn>,
+    binding: Arc<Binding>,
 }
 
 /// The channel's `connect()` registrations, pvxs `Channel::connectors`
 /// (`clientimpl.h:206`).
 #[derive(Default)]
 struct Connectors {
-    /// What the connectors were last told: set as the channel enters
-    /// `Active`, cleared as its SID ends, whether or not any is registered.
-    /// pvxs reads `state==Active` on the worker that runs both edges.
-    bound: bool,
+    /// The binding the connectors were last told is up: set as the channel
+    /// enters `Active` on it, cleared as it ends, whether or not any is
+    /// registered. pvxs reads `state==Active` on the worker that runs both
+    /// edges.
+    bound: Option<std::sync::Weak<Binding>>,
     list: Vec<Arc<Connector>>,
     /// Set by the first registration, so an end can resolve the channel again.
     channel: std::sync::Weak<Channel>,
@@ -247,23 +265,51 @@ struct Connectors {
 }
 
 impl Binding {
+    fn of(link: &Arc<Link>) -> Arc<Self> {
+        Arc::new(Self {
+            link: Some(Arc::clone(link)),
+            ..Self::default()
+        })
+    }
+
     pub(crate) fn is_destroyed(&self) -> bool {
         self.destroyed.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     pub(crate) fn ended(&self) -> &Notify {
         &self.ended
     }
 
-    /// Ends the bound SID: marks it destroyed, runs `teardown`, tells each
-    /// connector, resolves a channel connectors hold again, then wakes the
-    /// SID's waiters. Whoever took the SID's close registration calls it.
+    /// Ends the SID: marks it destroyed and runs `teardown`, then, if the
+    /// channel is still bound to it, tells each connector, resolves a channel
+    /// connectors hold again and wakes the SID's waiters. Whoever took the
+    /// SID's close registration calls it.
     pub(crate) fn end<R>(&self, teardown: impl FnOnce() -> R) -> R {
         self.destroyed.store(true, Ordering::Relaxed);
         let r = teardown();
+        if let Some(link) = &self.link {
+            link.ended(self);
+        }
+        self.ended.notify_waiters();
+        r
+    }
+}
+
+impl Link {
+    /// `binding` ended: a late end of a SID the channel has since replaced
+    /// tells no one.
+    fn ended(&self, binding: &Binding) {
         {
             let mut c = self.connectors.lock();
-            c.bound = false;
+            if !c
+                .bound
+                .as_ref()
+                .is_some_and(|b| std::ptr::eq(b.as_ptr(), binding))
+            {
+                return;
+            }
+            c.bound = None;
             if !c.list.is_empty()
                 && let Some(ch) = c.channel.upgrade()
             {
@@ -276,18 +322,17 @@ impl Binding {
             }
         }
         self.ended.notify_waiters();
-        r
     }
 
-    /// The channel entered `Active`, under its state lock so no resolver sees
-    /// it active before its connectors are told.
-    fn entered(&self, ch: &Channel) {
+    /// The channel entered `Active` on `binding`, under its state lock so no
+    /// resolver sees it active before its connectors are told.
+    fn entered(&self, ch: &Channel, binding: &Arc<Binding>) {
         let mut c = self.connectors.lock();
-        // An end since the bind told the connectors already, if anything.
-        if self.is_destroyed() {
+        // An end since the bind found it unbound, and told no one.
+        if binding.is_destroyed() {
             return;
         }
-        c.bound = true;
+        c.bound = Some(Arc::downgrade(binding));
         for k in &c.list {
             if k.edge(true) {
                 ch.deliver(k);
@@ -301,7 +346,7 @@ impl Binding {
         if !matches!(c.resolving, Some((n, _)) if n == id) {
             return false;
         }
-        if closed || c.bound || c.list.is_empty() {
+        if closed || c.bound.is_some() || c.list.is_empty() {
             c.resolving = None;
             return false;
         }
@@ -340,7 +385,7 @@ impl Connectors {
 async fn reconnect_forced(ch: Arc<Channel>, id: u64) {
     loop {
         let failed = ch.ensure_active().await.is_err();
-        if !ch.binding.keep_resolving(id, failed && ch.is_closed()) {
+        if !ch.link.keep_resolving(id, failed && ch.is_closed()) {
             return;
         }
     }
@@ -481,8 +526,8 @@ struct Resolving<'a> {
 
 impl Drop for Resolving<'_> {
     fn drop(&mut self) {
-        let mut c = self.ch.binding.connectors.lock();
-        if !c.bound {
+        let mut c = self.ch.link.connectors.lock();
+        if c.bound.is_none() {
             c.resolve(self.ch);
         }
     }
@@ -1083,7 +1128,7 @@ impl Channel {
             resolver: Resolver::Search(search),
             alternatives: parking_lot::Mutex::new(Vec::new()),
             holdoff_until: parking_lot::Mutex::new(None),
-            binding: Arc::default(),
+            link: Arc::default(),
             last_close_registration: parking_lot::Mutex::new(None),
             searched_before: std::sync::atomic::AtomicBool::new(false),
             search: parking_lot::Mutex::default(),
@@ -1120,7 +1165,7 @@ impl Channel {
             resolver: Resolver::Direct(addr),
             alternatives: parking_lot::Mutex::new(Vec::new()),
             holdoff_until: parking_lot::Mutex::new(None),
-            binding: Arc::default(),
+            link: Arc::default(),
             last_close_registration: parking_lot::Mutex::new(None),
             searched_before: std::sync::atomic::AtomicBool::new(false),
             search: parking_lot::Mutex::default(),
@@ -1146,10 +1191,25 @@ impl Channel {
     }
 
     pub fn is_active(&self) -> bool {
-        if self.binding.is_destroyed() {
-            return false;
-        }
-        matches!(*self.state.read(), ChannelState::Active { ref server, .. } if server.is_alive())
+        matches!(*self.state.read(), ChannelState::Active { ref server, .. }
+            if server.is_alive() && !self.bound_ended())
+    }
+
+    /// Whether the SID the channel holds has ended. Read under the state lock,
+    /// which every change of the held SID takes.
+    fn bound_ended(&self) -> bool {
+        self.last_close_registration
+            .lock()
+            .as_ref()
+            .is_some_and(|b| b.binding.is_destroyed())
+    }
+
+    /// The binding of the SID the channel holds.
+    fn held(&self) -> Option<Arc<Binding>> {
+        self.last_close_registration
+            .lock()
+            .as_ref()
+            .map(|b| Arc::clone(&b.binding))
     }
 
     /// Fast-path check to get the active server and sid without allocating
@@ -1158,7 +1218,7 @@ impl Channel {
     pub fn try_get_active(&self) -> Option<(Arc<ServerConn>, u32)> {
         let s = self.state.read();
         if let ChannelState::Active { server, sid, .. } = &*s
-            && !self.binding.is_destroyed()
+            && !self.bound_ended()
             && server.is_alive()
         {
             return Some((server.clone(), *sid));
@@ -1170,7 +1230,7 @@ impl Channel {
     /// `CMD_DESTROY_CHANNEL`, its release or its circuit's loss. Await it
     /// alongside `state_changed` to observe an end that changes no state.
     pub fn server_destroyed_notify(&self) -> &Notify {
-        self.binding.ended()
+        &self.link.ended
     }
 
     pub fn close(&self) {
@@ -1207,7 +1267,43 @@ impl Channel {
     /// channel and their next `ensure_active` connects it again. Refused on a
     /// closed channel, which stays closed.
     pub(crate) fn disconnect(&self) {
-        let _ = self.set_state(ChannelState::Idle);
+        if let Some(held) = self.held() {
+            let _ = self.unbind(&held);
+        }
+    }
+
+    /// Ends `observed`, if the channel still holds it: a caller that saw it
+    /// end or go stale ends that binding, never one bound since.
+    fn unbind(&self, observed: &Arc<Binding>) -> PvaResult<()> {
+        let state = self.state.write();
+        if self.held().is_some_and(|held| Arc::ptr_eq(&held, observed)) {
+            self.transition(state, ChannelState::Idle)?;
+        }
+        Ok(())
+    }
+
+    /// The SID the channel holds, if it is live; one that ended or whose
+    /// circuit died it ends by name first.
+    fn live_or_unbind(&self) -> PvaResult<Option<(Arc<ServerConn>, u32)>> {
+        let observed = {
+            let s = self.state.read();
+            match &*s {
+                ChannelState::Active { server, sid, .. } => {
+                    if !self.bound_ended() && server.is_alive() {
+                        return Ok(Some((server.clone(), *sid)));
+                    }
+                    self.held()
+                }
+                ChannelState::Closed => {
+                    return Err(PvaError::Protocol("channel closed".into()));
+                }
+                _ => None,
+            }
+        };
+        if let Some(observed) = observed {
+            self.unbind(&observed)?;
+        }
+        Ok(None)
     }
 
     /// Ensure the channel is in `Active` state, transitioning through
@@ -1226,7 +1322,7 @@ impl Channel {
         // op, which the server then rejects with "unknown channel
         // sid" — the whole point of the destroyed-flag plumbing was
         // to avoid that round-trip.
-        let mut force_research = false;
+        let mut force_research = None;
         {
             let s = self.state.read();
             if let ChannelState::Active {
@@ -1235,7 +1331,7 @@ impl Channel {
                 expected_guid,
             } = &*s
             {
-                let destroyed = self.binding.is_destroyed();
+                let destroyed = self.bound_ended();
                 if !destroyed && server.is_alive() {
                     let mismatched = match (
                         expected_guid.as_ref(),
@@ -1255,7 +1351,7 @@ impl Channel {
                         // the re-search to reuse (pvxs connByAddr,
                         // clientconn.cpp:44-56).
                         self.pool.invalidate(server.addr);
-                        force_research = true;
+                        force_research = self.held();
                     } else {
                         return Ok((server.clone(), *sid));
                     }
@@ -1265,15 +1361,15 @@ impl Channel {
                         addr = %server.addr,
                         "channel destroyed by server — re-searching"
                     );
-                    force_research = true;
+                    force_research = self.held();
                 }
             }
             if let ChannelState::Closed = &*s {
                 return Err(PvaError::Protocol("channel closed".into()));
             }
         }
-        if force_research {
-            self.set_state(ChannelState::Idle)?;
+        if let Some(observed) = force_research {
+            self.unbind(&observed)?;
             self.alternatives.lock().clear();
         }
 
@@ -1310,17 +1406,8 @@ impl Channel {
         }
 
         // Re-check after acquiring the lock.
-        {
-            let s = self.state.read();
-            if let ChannelState::Active { server, sid, .. } = &*s
-                && !self.binding.is_destroyed()
-                && server.is_alive()
-            {
-                return Ok((server.clone(), *sid));
-            }
-            if let ChannelState::Closed = &*s {
-                return Err(PvaError::Protocol("channel closed".into()));
-            }
+        if let Some(live) = self.live_or_unbind()? {
+            return Ok(live);
         }
 
         let is_direct = matches!(self.resolver, Resolver::Direct(_));
@@ -1443,9 +1530,10 @@ impl Channel {
                     let bound = match self.do_create_channel(&server).await {
                         // A channel closed meanwhile ends the connect (`?`),
                         // as every other refused transition here does.
-                        Ok(created) => self
+                        Ok((created, binding)) => self
                             .activate(
                                 created,
+                                binding,
                                 &server,
                                 // Capture the GUID the resolving
                                 // SEARCH_RESPONSE carried for this PV
@@ -1642,6 +1730,15 @@ impl Channel {
     /// that holds the transition lock to wait on it takes the answer itself.
     async fn act_on_found(self: &Arc<Self>) {
         let _resolving = self.resolving().await;
+        // pvxs acts on a reply only for a channel still searching
+        // (`client.cpp:926`): one bound since keeps its SID.
+        if !matches!(self.live_or_unbind(), Ok(None)) {
+            let mut slot = self.search.lock();
+            if matches!(*slot, Search::Found(_)) {
+                *slot = Search::None;
+            }
+            return;
+        }
         let hit = {
             let mut slot = self.search.lock();
             match std::mem::take(&mut *slot) {
@@ -1671,8 +1768,8 @@ impl Channel {
     }
 
     /// Binds the SID the router registered on this channel's CREATE_CHANNEL
-    /// reply and enters `Active`, the only way in, returning the SID. It
-    /// refuses a closed channel, and the channel is not created (`None`) if
+    /// reply, with `binding`, and enters `Active`, the only way in, returning
+    /// the SID. It refuses a closed channel, and the channel is not created (`None`) if
     /// its circuit died or the server destroyed the SID since the reply;
     /// `created` dropped unbound ends the SID on the server if it is still
     /// registered, as pvxs answers a reply for a channel no one holds
@@ -1680,45 +1777,54 @@ impl Channel {
     fn activate(
         &self,
         created: CreatedSid,
+        binding: Arc<Binding>,
         server: &Arc<ServerConn>,
         expected_guid: Option<[u8; 12]>,
     ) -> PvaResult<Option<u32>> {
-        let state = self.state.write();
-        if matches!(*state, ChannelState::Closed) {
-            return Err(PvaError::Protocol("channel closed".into()));
+        let mut state = self.state.write();
+        match *state {
+            ChannelState::Connecting => {}
+            ChannelState::Closed => return Err(PvaError::Protocol("channel closed".into())),
+            _ => return Err(PvaError::Protocol("channel left Connecting".into())),
         }
-        // Ending a binding sets the flag, so the previous one ends before the
-        // reset, and the reset precedes the bind check: a server destroy of
-        // the new SID either fails the check or sets the flag after it.
-        self.release_binding();
-        self.binding.destroyed.store(false, Ordering::Relaxed);
         let sid = created.sid();
         if !server.is_alive() || !created.bind() {
             return Ok(None);
         }
-        self.transition(
-            state,
-            ChannelState::Active {
-                server: server.clone(),
-                sid,
-                expected_guid,
-            },
-        )?;
+        // A bound channel leaves the ring, as pvxs drops one that is not
+        // searching from its bucket (`client.cpp:1109-1112`).
+        *self.search.lock() = Search::None;
+        *self.last_close_registration.lock() = Some(Bound {
+            sid,
+            server: server.clone(),
+            binding: Arc::clone(&binding),
+        });
+        *state = ChannelState::Active {
+            server: server.clone(),
+            sid,
+            expected_guid,
+        };
+        self.link.entered(self, &binding);
+        drop(state);
+        self.state_changed.notify_waiters();
         Ok(Some(sid))
     }
 
-    /// Ends the channel's (server, sid) binding on the server, if it has one.
+    /// Ends the SID the channel holds on the server, if it holds one.
     fn release_binding(&self) {
-        let prev_reg = self.last_close_registration.lock().take();
-        if let Some((old_sid, old_server)) = prev_reg {
-            old_server.release_channel(old_sid, self.cid, &self.binding);
+        let held = self.last_close_registration.lock().take();
+        if let Some(b) = held {
+            b.server.release_channel(b.sid, self.cid, &b.binding);
         }
     }
 
     /// `state` is held across the whole transition so no reader is handed
     /// the old binding once its release has begun.
     ///
-    /// `Closed` is terminal: leaving it is refused.
+    /// `Closed` is terminal: leaving it is refused. A held SID ends only by
+    /// name ([`Self::unbind`]) or as the channel closes, so a transition from
+    /// a stale view cannot end a SID bound since; [`Self::activate`] is the
+    /// only way into `Active`.
     fn transition(
         &self,
         mut state: parking_lot::RwLockWriteGuard<'_, ChannelState>,
@@ -1727,37 +1833,32 @@ impl Channel {
         if matches!(*state, ChannelState::Closed) && !matches!(new_state, ChannelState::Closed) {
             return Err(PvaError::Protocol("channel closed".into()));
         }
-
-        // Leaving a (server, sid) binding ends it on the server too.
-        self.release_binding();
-        match new_state {
-            ChannelState::Closed => *self.search.lock() = Search::Closed,
-            // A bound channel leaves the ring, as pvxs drops one that is not
-            // searching from its bucket (`client.cpp:1109-1112`).
-            ChannelState::Active { .. } => *self.search.lock() = Search::None,
+        match (&*state, &new_state) {
+            (_, ChannelState::Active { .. }) => {
+                return Err(PvaError::Protocol(
+                    "a channel binds only in activate".into(),
+                ));
+            }
+            (ChannelState::Active { .. }, ChannelState::Searching | ChannelState::Connecting) => {
+                return Err(PvaError::Protocol("channel bound".into()));
+            }
             _ => {}
         }
 
-        let entered = if let ChannelState::Active {
-            ref server, sid, ..
-        } = new_state
-        {
-            *self.last_close_registration.lock() = Some((sid, server.clone()));
-            true
-        } else {
-            false
-        };
-
-        *state = new_state;
-        if entered {
-            self.binding.entered(self);
+        self.release_binding();
+        if let ChannelState::Closed = new_state {
+            *self.search.lock() = Search::Closed;
         }
+        *state = new_state;
         drop(state);
         self.state_changed.notify_waiters();
         Ok(())
     }
 
-    async fn do_create_channel(&self, server: &Arc<ServerConn>) -> PvaResult<CreatedSid> {
+    async fn do_create_channel(
+        &self,
+        server: &Arc<ServerConn>,
+    ) -> PvaResult<(CreatedSid, Arc<Binding>)> {
         use crate::codec::PvaCodec;
 
         let big_endian = matches!(server.byte_order(), crate::proto::ByteOrder::Big);
@@ -1765,7 +1866,8 @@ impl Channel {
         let req = codec.build_create_channel(self.cid, &self.pv_name);
 
         // The router decodes the reply, counts it and registers its SID.
-        let waiter = server.register_cid_waiter(self.cid, &self.stats, &self.binding);
+        let binding = Binding::of(&self.link);
+        let waiter = server.register_cid_waiter(self.cid, &self.stats, &binding);
         // pvxs counts the request and its reply against the channel before
         // it has a SID (clientconn.cpp:113, :366).
         let req_len = req.len() as u64;
@@ -1778,7 +1880,7 @@ impl Channel {
             .map_err(|_| PvaError::Timeout)?
             .map_err(|_| PvaError::Disconnected)?;
         match reply {
-            CreateReply::Created(created) => Ok(created),
+            CreateReply::Created(created) => Ok((created, binding)),
             CreateReply::Refused(status) => Err(PvaError::Protocol(format!(
                 "create_channel({}) failed: {:?}",
                 self.pv_name, status
@@ -1791,12 +1893,12 @@ impl Channel {
     /// edge, and the channel resolves itself while it is unbound and has
     /// connectors.
     pub(crate) fn add_connector(self: &Arc<Self>, connector: &Arc<Connector>) {
-        let mut c = self.binding.connectors.lock();
+        let mut c = self.link.connectors.lock();
         c.channel = Arc::downgrade(self);
-        connector.first(c.bound);
+        connector.first(c.bound.is_some());
         c.list.push(Arc::clone(connector));
         self.deliver(connector);
-        if !c.bound {
+        if c.bound.is_none() {
             c.resolve(self);
         }
     }
@@ -1805,7 +1907,7 @@ impl Channel {
     /// `connector` after this, and the channel stops resolving itself once its
     /// last connector goes.
     pub(crate) fn remove_connector(&self, connector: &Arc<Connector>) {
-        let mut c = self.binding.connectors.lock();
+        let mut c = self.link.connectors.lock();
         c.list.retain(|k| !Arc::ptr_eq(k, connector));
         if c.list.is_empty()
             && let Some((_, resolving)) = c.resolving.take()
@@ -1830,7 +1932,7 @@ impl Channel {
     pub async fn wait_until_inactive(&self) {
         loop {
             let state_n = self.state_changed.notified();
-            let destroyed_n = self.binding.ended().notified();
+            let destroyed_n = self.link.ended.notified();
             tokio::pin!(state_n);
             tokio::pin!(destroyed_n);
             // enable() registers the waiter eagerly, so a notify_waiters
@@ -2088,22 +2190,6 @@ mod tests {
     fn connection_pool_fresh_is_not_shutdown() {
         let pool = ConnectionPool::new();
         assert!(!pool.is_shutdown());
-    }
-
-    /// `is_active()` must return `false` whenever the binding is destroyed,
-    /// regardless of the cached `ChannelState::Active` — otherwise the quick
-    /// path in `ensure_active` hands stale (server, sid) pairs back to the
-    /// next op (review finding #1).
-    // `async` only for `make_channel`'s executor; the flag itself is sync.
-    #[epics_macros_rs::epics_test]
-    async fn is_active_observes_server_destroyed_flag() {
-        let ch = make_channel();
-        // Idle → not active regardless of flag.
-        assert!(!ch.is_active());
-        ch.binding.destroyed.store(true, Ordering::Relaxed);
-        assert!(!ch.is_active(), "destroyed flag must keep is_active false");
-        ch.binding.destroyed.store(false, Ordering::Relaxed);
-        assert!(!ch.is_active(), "still Idle, still not active");
     }
 
     /// Regression: a fresh channel's initial search must NOT
@@ -2752,6 +2838,102 @@ mod tests {
         }
     }
 
+    /// Binds `ch` through an op on its search, answered with `hit`.
+    #[cfg(tokio_backend)]
+    async fn bind_on(ch: &Arc<Channel>, hit: SearchHit) {
+        let mut op = Box::pin(ch.ensure_active());
+        assert!(futures_poll_once(op.as_mut()).await.is_none());
+        pending_ticket(ch).found(hit);
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, op)
+            .await
+            .expect("the op never took its answer")
+            .expect("the op connected nowhere");
+    }
+
+    /// A late end of a SID the channel has replaced, as a lost circuit's
+    /// teardown delivers it, leaves the new SID bound.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_late_end_of_a_replaced_sid_leaves_the_new_one_bound() {
+        const NAME: &str = "LATE:END:PV";
+        let (_server, hit) = serve_one(NAME);
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel(NAME).await.unwrap();
+        bind_on(&ch, hit.clone()).await;
+        let replaced = ch.held().unwrap();
+        ch.disconnect();
+        bind_on(&ch, hit).await;
+        let second = ch.held().unwrap();
+
+        replaced.end(|| ());
+        assert!(ch.is_active(), "the late end ended the new SID");
+        ch.ensure_active().await.unwrap();
+        assert!(
+            Arc::ptr_eq(&ch.held().unwrap(), &second) && !second.is_destroyed(),
+            "the late end released the new SID"
+        );
+    }
+
+    /// An op that saw the held SID end and releases it after another op has
+    /// bound the next one leaves that one bound.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_release_of_an_ended_sid_leaves_the_next_one_bound() {
+        const NAME: &str = "STALE:RELEASE:PV";
+        let (_server, hit) = serve_one(NAME);
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel(NAME).await.unwrap();
+        bind_on(&ch, hit.clone()).await;
+        let observed = ch.held().unwrap();
+        observed.end(|| ());
+        assert!(!ch.is_active(), "an ended SID read as active");
+        bind_on(&ch, hit).await;
+        let next = ch.held().unwrap();
+
+        ch.unbind(&observed).unwrap();
+        assert!(ch.is_active(), "the stale release ended the next SID");
+        ch.ensure_active().await.unwrap();
+        assert!(
+            Arc::ptr_eq(&ch.held().unwrap(), &next) && !next.is_destroyed(),
+            "the stale release released the next SID"
+        );
+    }
+
+    /// An answer to a search that outlived its channel's bind, as a connect
+    /// added mid-bind leaves one, leaves the bound SID alone.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_answer_for_a_bound_channel_leaves_its_sid_bound() {
+        const NAME: &str = "BOUND:ANSWER:PV";
+        let (_server, hit) = serve_one(NAME);
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel(NAME).await.unwrap();
+        bind_on(&ch, hit.clone()).await;
+        let bound = ch.held().unwrap();
+        let Resolver::Search(engine) = &ch.resolver else {
+            unreachable!("a searched channel")
+        };
+        assert!(ch.ensure_search(engine, Entry::Reason(SearchReason::Reconnect), false));
+        pending_ticket(&ch).found(hit);
+
+        let start = std::time::Instant::now();
+        while matches!(*ch.search.lock(), Search::Found(_)) {
+            assert!(
+                start.elapsed() < fact_budget::FACT_BUDGET,
+                "nothing took the answer"
+            );
+            epics_base_rs::runtime::task::yield_now().await;
+        }
+        assert!(ch.is_active(), "the answer unbound the channel");
+        assert!(
+            Arc::ptr_eq(&ch.held().unwrap(), &bound) && !bound.is_destroyed(),
+            "the answer rebound the channel"
+        );
+    }
+
     /// A failed connect holds the channel's search off in the ring once, at
     /// the failure, as pvxs does: an op or connect that comes during the
     /// holdoff joins that search instead of holding off a new one from its
@@ -3037,13 +3219,13 @@ mod tests {
             .await
             .expect("the connect never connected");
         let bound = std::time::Instant::now();
-        while ch.binding.connectors.lock().resolving.is_some() {
+        while ch.link.connectors.lock().resolving.is_some() {
             assert!(
                 bound.elapsed() < FACT_BUDGET,
                 "the channel still resolves itself once bound"
             );
             epics_base_rs::runtime::task::yield_now().await;
         }
-        assert!(ch.binding.connectors.lock().bound);
+        assert!(ch.link.connectors.lock().bound.is_some());
     }
 }

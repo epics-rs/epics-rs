@@ -201,8 +201,13 @@ async fn receive(io: Arc<Io>, stop: CancellationToken) {
             () = stop.cancelled() => return,
             res = io.recv(&mut buf) => res,
         };
-        let Ok((n, from)) = res else {
-            continue;
+        let (n, from) = match res {
+            Ok(received) => received,
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                tracing::warn!("shared PVA beacon receive stopped: {e}");
+                return;
+            }
+            Err(_) => continue,
         };
         let datagram = BeaconDatagram {
             bytes: Arc::from(&buf[..n]),
@@ -324,6 +329,46 @@ mod tests {
             idle.len() <= LISTENER_BACKLOG,
             "an idle listener holds {} datagrams",
             idle.len()
+        );
+    }
+
+    /// A collector whose socket's poller has stopped ends its receive loop
+    /// rather than re-polling a receive that fails at once.
+    #[cfg(all(exec_backend, unix))]
+    #[test]
+    fn a_collector_whose_poller_stopped_ends_its_receive_loop() {
+        use epics_base_rs::runtime::task::ThreadPriority;
+        use std::future::Future;
+        use std::task::{Context, Waker};
+        let poller =
+            epics_base_rs::runtime::readiness::Poller::new("TPOLL", ThreadPriority::Medium)
+                .expect("poller");
+        let socket = super::super::BeaconUdpSocket::bind_on(0, &poller).expect("beacon socket");
+        let io = Arc::new(Io {
+            socket: CollectorSocket::V4(BeaconListener {
+                socket,
+                #[cfg(not(epics_embedded_target))]
+                forward: None,
+            }),
+            listeners: Mutex::new(Vec::new()),
+            joined: Mutex::new(Vec::new()),
+        });
+        poller.shutdown();
+        let (ended_tx, ended) = std::sync::mpsc::channel();
+        // A thread of its own, never joined: a loop that does not yield
+        // would hold the test's.
+        std::thread::spawn(move || {
+            let mut receive = std::pin::pin!(receive(io, CancellationToken::new()));
+            let poll = receive
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()));
+            let _ = ended_tx.send(poll.is_ready());
+        });
+        assert!(
+            ended
+                .recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("one poll of the receive loop returns"),
+            "the receive loop ends"
         );
     }
 

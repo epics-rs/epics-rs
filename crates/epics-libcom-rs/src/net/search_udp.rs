@@ -128,6 +128,10 @@ impl SearchUdpSocket {
     }
 
     /// The next SEARCH reply datagram.
+    ///
+    /// `BrokenPipe` means the socket's receive path has stopped, its pump
+    /// thread or its poller gone, and every later call fails the same way;
+    /// any other error is about one datagram.
     pub async fn recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
         self.0.recv(buf).await
     }
@@ -219,6 +223,7 @@ impl BeaconUdpSocket {
     }
 
     /// The next datagram, with its `IP_PKTINFO` where the platform reports it.
+    /// Errors as [`SearchUdpSocket::recv`].
     pub async fn recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
         self.0.recv(buf).await
     }
@@ -328,7 +333,7 @@ impl SearchUdpSocketV6 {
         self.0.local_addrs()
     }
 
-    /// The next datagram.
+    /// The next datagram. Errors as [`SearchUdpSocket::recv`].
     pub async fn recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
         self.0.recv(buf).await
     }
@@ -685,17 +690,31 @@ mod sys {
             self.socket.socket()
         }
 
+        /// `op` until it stops reporting `WouldBlock`. A refused park is the
+        /// poller stopping, which fails every later call the same way, so it
+        /// is reported as the Pump arm reports its pump gone: `BrokenPipe`.
         async fn io<T>(
             &self,
             interest: crate::runtime::readiness::Interest,
-            op: impl FnMut(&UdpSocket) -> io::Result<T>,
+            mut op: impl FnMut(&UdpSocket) -> io::Result<T>,
         ) -> io::Result<T> {
             let turn = match interest {
                 crate::runtime::readiness::Interest::Read => &self.recv_turn,
                 crate::runtime::readiness::Interest::Write => &self.send_turn,
             };
             let _turn = turn.lock().await;
-            self.socket.io(interest, op).await
+            self.socket
+                .io(interest, |s| match op(s) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
+                    done => Ok(done),
+                })
+                .await
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        format!("readiness poller stopped: {e}"),
+                    )
+                })?
         }
     }
 
@@ -1688,6 +1707,27 @@ mod tests {
         for s in sent {
             assert_eq!(s.expect("send"), 1);
         }
+    }
+
+    /// A Ready-arm socket whose poller has stopped says so with
+    /// `BrokenPipe`, the kind a Pump arm whose pump is gone reports, in each
+    /// direction.
+    #[cfg(all(exec_backend, unix))]
+    #[epics_macros_rs::epics_test]
+    async fn a_ready_arm_socket_whose_poller_stopped_reports_broken_pipe() {
+        let poller = crate::runtime::readiness::Poller::new("TSRCH", ThreadPriority::Medium)
+            .expect("poller");
+        let sock = SearchUdpSocket::bind_ephemeral_on(false, &poller).expect("Ready-arm socket");
+        poller.shutdown();
+        let mut buf = [0u8; 4];
+        let recv = sock.recv(&mut buf).await.expect_err("nothing to receive");
+        assert_eq!(recv.kind(), io::ErrorKind::BrokenPipe, "{recv}");
+        sys::full_send_buffer::set(1);
+        let send = sock
+            .send_to(&[0], SocketAddr::from((Ipv4Addr::LOCALHOST, 9)))
+            .await
+            .expect_err("the send buffer is full");
+        assert_eq!(send.kind(), io::ErrorKind::BrokenPipe, "{send}");
     }
 
     /// The search socket sets no reuse option, as pvxs `searchTx4` and libca

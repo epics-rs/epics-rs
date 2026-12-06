@@ -1224,6 +1224,18 @@ fn bind_ephemeral_udp() -> PvaResult<SearchUdpSocket> {
     bound.map_err(PvaError::Io)
 }
 
+/// Whether `res` says its UDP socket has stopped receiving for good, in
+/// which case the engine ends: re-polling would fail at once, forever.
+fn receive_stopped<T>(res: &std::io::Result<T>) -> bool {
+    match res {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+            warn!("PVA search engine stopping: UDP receive stopped: {e}");
+            true
+        }
+        _ => false,
+    }
+}
+
 /// `select!`-friendly recv helper: yields the next datagram from the
 /// optional v6 socket, or parks forever when v6 is disabled. Shared by the
 /// v6 search and v6 beacon arms of [`SearchTransport`].
@@ -1936,6 +1948,9 @@ async fn run_engine(
             }
 
             res = transport.recv_search(&mut search_buf) => {
+                if receive_stopped(&res) {
+                    return;
+                }
                 if let Ok((n, peer)) = res {
                     // Multi-message drain: pvxs packs many
                     // SEARCH messages per UDP datagram. Without the
@@ -1963,6 +1978,9 @@ async fn run_engine(
             }
 
             res = transport.recv_search_v6(&mut search_buf_v6) => {
+                if receive_stopped(&res) {
+                    return;
+                }
                 // PR #205 IPv6 Stage 4: v6 SEARCH_RESPONSE arrives
                 // unicast back to this v6 socket. Decode reuses the
                 // same family-agnostic handler.
@@ -1989,6 +2007,9 @@ async fn run_engine(
             }
 
             res = transport.recv_beacon(&mut beacon_buf) => {
+                if receive_stopped(&res) {
+                    return;
+                }
                 if let Ok((n, from, pktinfo)) = res {
                     transport.forward_unicast_search(&beacon_buf[..n], from, pktinfo);
                     let mut poke = false;
@@ -2015,6 +2036,9 @@ async fn run_engine(
             }
 
             res = transport.recv_beacon_v6(&mut beacon_buf_v6) => {
+                if receive_stopped(&res) {
+                    return;
+                }
                 // PR #205 IPv6 Stage 6: v6 multicast beacon recv arm.
                 // Same decode path as the v4 beacon socket — beacon
                 // payloads are family-agnostic (server GUID + TCP port
@@ -3434,6 +3458,57 @@ mod tests {
     use crate::proto::HeaderFlags;
     use crate::proto::{ByteOrder, WriteExt, encode_string_into};
     use tokio::io::AsyncReadExt;
+
+    /// An engine whose UDP socket's poller has stopped ends, so its callers
+    /// see a closed engine, rather than re-polling a receive that fails at
+    /// once.
+    #[cfg(all(exec_backend, unix))]
+    #[epics_macros_rs::epics_test]
+    async fn an_engine_whose_udp_poller_stopped_ends() {
+        use epics_base_rs::runtime::task::ThreadPriority;
+        let poller =
+            epics_base_rs::runtime::readiness::Poller::new("TPOLL", ThreadPriority::Medium)
+                .expect("poller");
+        let search_socket =
+            SearchUdpSocket::bind_ephemeral_on(true, &poller).expect("search socket");
+        let response_port = search_socket.local_addrs()[0].port();
+        let transport = SearchTransport::Udp(Box::new(UdpTransport {
+            search_socket,
+            search_socket_v6: None,
+            beacons: BeaconRx::Own { v4: None, v6: None },
+            extra_targets: Vec::new(),
+            client_interfaces: Vec::new(),
+            broadcast_port: 0,
+            auto_addr_list: false,
+            response_port,
+            response_port_v6: response_port,
+        }));
+        // A thread of its own, never joined: an engine that does not yield
+        // would hold the test's.
+        let exec = Box::leak(Box::new(
+            epics_base_rs::runtime::background::DedicatedExecutor::new(
+                "TENGINE",
+                ThreadPriority::Medium,
+                1,
+            )
+            .expect("engine thread"),
+        ));
+        let reactor = epics_base_rs::runtime::task::Reactor::default().with_executor(exec);
+        let engine = SearchEngine::spawn_inner(
+            &reactor,
+            transport,
+            Vec::new(),
+            Default::default(),
+            Default::default(),
+            heartbeat_timeout(),
+        )
+        .await
+        .expect("engine");
+        poller.shutdown();
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, engine.cmd_tx.closed())
+            .await
+            .expect("the engine ends");
+    }
 
     // ---- name-server dedup (pvxs split_addr_into sort+unique) ----
     //

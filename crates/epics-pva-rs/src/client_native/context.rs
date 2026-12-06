@@ -104,6 +104,7 @@ pub struct AssertedIdentity {
 }
 
 /// Builder for [`PvaClient`].
+#[derive(Clone)]
 pub struct PvaClientBuilder {
     timeout: Duration,
     server_addr: Option<SocketAddr>,
@@ -123,7 +124,8 @@ pub struct PvaClientBuilder {
     name_servers: Vec<SocketAddr>,
     /// Operation priority hint, propagated to TCP `IPTOS_PREC_*` bits
     /// where the OS supports it. pvxs `CommonBuilder::priority(int)`
-    /// (client.h:692) — 0..7, default 0 (BEST_EFFORT).
+    /// (client.h:692) — 0..7, default 0 (BEST_EFFORT). Stored for inspection
+    /// / future TCP TOS wiring.
     priority: u8,
     /// TCP idle timeout for client-side connections. After this long
     /// without traffic the client closes the virtual circuit. pvxs
@@ -322,25 +324,19 @@ impl PvaClientBuilder {
         pool.set_max_message_size(self.max_message_size);
         PvaClient {
             inner: Arc::new(ClientInner {
-                timeout: self.timeout,
-                server_addr: self.server_addr,
                 user: self
                     .user
+                    .clone()
                     .unwrap_or_else(super::super::auth::authnz_default_user),
                 host: self
                     .host
+                    .clone()
                     .unwrap_or_else(super::super::auth::authnz_default_host),
-                pipeline_size: self.pipeline_size,
                 pool,
                 channels: RwLock::new(HashMap::new()),
                 search: tokio::sync::OnceCell::new(),
                 cache_cleaner: std::sync::Once::new(),
-                name_servers: self.name_servers,
-                priority: self.priority,
-                tcp_timeout: self.tcp_timeout,
-                asserted_identity: self.asserted_identity,
-                max_message_size: self.max_message_size,
-                search_config: self.search_config,
+                config: self,
             }),
         }
     }
@@ -353,11 +349,13 @@ impl Default for PvaClientBuilder {
 }
 
 struct ClientInner {
-    timeout: Duration,
-    server_addr: Option<SocketAddr>,
+    /// The builder this client was built from, whole: what a client derived
+    /// from this one (`with_asserted_identity`) starts from, so it carries
+    /// every setting, one added later included.
+    config: PvaClientBuilder,
+    /// `config`'s credentials, defaults filled in.
     user: epics_base_rs::types::PvString,
     host: epics_base_rs::types::PvString,
-    pipeline_size: u32,
     pool: Arc<ConnectionPool>,
     channels: RwLock<HashMap<String, CacheEntry>>,
     /// Lazy: only spawn the search engine when we actually need to resolve.
@@ -368,30 +366,6 @@ struct ClientInner {
     /// the lazy `search` engine spawn above; there is nothing to clean until a
     /// channel exists.
     cache_cleaner: std::sync::Once,
-    /// TCP name servers (EPICS_PVA_NAME_SERVERS). Passed into SearchEngine
-    /// as persistent search peers; also reported by ClientReport::name_servers.
-    name_servers: Vec<SocketAddr>,
-    /// Operation priority hint (0..7). Stored for inspection /
-    /// future TCP TOS wiring. pvxs `CommonBuilder::priority`.
-    #[allow(dead_code)]
-    priority: u8,
-    /// Client TCP idle timeout threaded through to every `ServerConn`
-    /// spawned via this client's `ConnectionPool`. Governs the heartbeat
-    /// task's inactivity threshold. pvxs `Config::tcpTimeout`
-    /// (clientconn.cpp:71-72).
-    tcp_timeout: Duration,
-    /// present when this client's credentials are a gateway
-    /// assertion of a downstream identity. Surfaced through
-    /// [`PvaClient::asserted_identity`].
-    asserted_identity: Option<AssertedIdentity>,
-    /// opt-in inbound message-size cap (`None` = unbounded).
-    /// Stored so `with_asserted_identity` can carry it onto the derived
-    /// client's fresh pool. Set on the pool at `build()` time.
-    max_message_size: Option<usize>,
-    /// Per-client UDP SEARCH config. Passed to
-    /// [`SearchEngine::spawn_with_config`] (pvxs `Config` UDP-discovery
-    /// fields).
-    search_config: ClientSearchConfig,
 }
 
 /// Interval between automatic channel-cache sweeps. pvxs enables a
@@ -557,7 +531,7 @@ pub struct PvaClient {
 impl std::fmt::Debug for PvaClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PvaClient")
-            .field("timeout", &self.inner.timeout)
+            .field("timeout", &self.inner.config.timeout)
             .field("user", &self.inner.user)
             .field("host", &self.inner.host)
             .finish()
@@ -579,7 +553,7 @@ impl PvaClient {
     /// the gateway made on behalf of a downstream peer whose auth
     /// method could not be forwarded verbatim on the pvAccess wire.
     pub fn asserted_identity(&self) -> Option<&AssertedIdentity> {
-        self.inner.asserted_identity.as_ref()
+        self.inner.config.asserted_identity.as_ref()
     }
 
     /// Derive a new client that reaches the **same upstream server over
@@ -594,34 +568,21 @@ impl PvaClient {
     /// `PvaClient::builder()` instead would drop the gateway's
     /// `server_addr` (and timeout / TLS / name-server config), so the
     /// derived client would fall back to UDP search and never reach a
-    /// pinned or discovery-isolated upstream. This carries every
-    /// connection-config field across.
+    /// pinned or discovery-isolated upstream. This one starts from the
+    /// builder `self` was built from, so every setting carries across.
     pub fn with_asserted_identity(
         &self,
         user: impl Into<epics_base_rs::types::PvString>,
         host: impl Into<epics_base_rs::types::PvString>,
         asserted: AssertedIdentity,
     ) -> PvaClient {
-        let mut builder = PvaClientBuilder::new()
-            .timeout(self.inner.timeout)
+        self.inner
+            .config
+            .clone()
             .user(user)
             .host(host)
-            .pipeline_size(self.inner.pipeline_size)
-            .priority(self.inner.priority)
-            .tcp_timeout(self.inner.tcp_timeout)
-            .share_udp(self.inner.search_config.share_udp)
-            .name_servers(self.inner.name_servers.clone())
-            .asserted_identity(asserted);
-        if let Some(cap) = self.inner.max_message_size {
-            builder = builder.max_message_size(cap);
-        }
-        if let Some(addr) = self.inner.server_addr {
-            builder = builder.server_addr(addr);
-        }
-        if let Some(tls) = self.inner.pool.tls() {
-            builder = builder.with_tls(tls);
-        }
-        builder.build()
+            .asserted_identity(asserted)
+            .build()
     }
 
     /// Backwards-compatible: targets a specific TCP port (UDP ignored —
@@ -639,7 +600,7 @@ impl PvaClient {
     /// `ContextImpl::effective` is (`client.cpp:543-547`). Built from the
     /// client's own fields, so a readback never re-reads the environment.
     pub fn config(&self) -> crate::config::env::Config {
-        let search = &self.inner.search_config;
+        let search = &self.inner.config.search_config;
         let mut cfg = crate::config::env::Config {
             udp_port: search.broadcast_port,
             tcp_port: search.server_port,
@@ -647,10 +608,10 @@ impl PvaClient {
             auto_beacon: false,
             interfaces: search.interfaces.clone(),
             address_list: search.addr_list.clone(),
-            name_servers: self.inner.name_servers.clone(),
+            name_servers: self.inner.config.name_servers.clone(),
             beacon_destinations: Vec::new(),
             ignore_addrs: Vec::new(),
-            tcp_timeout: self.inner.tcp_timeout.as_secs_f64(),
+            tcp_timeout: self.inner.config.tcp_timeout.as_secs_f64(),
         };
         cfg.expand_client();
         cfg
@@ -677,12 +638,12 @@ impl PvaClient {
             .get_or_try_init(|| {
                 SearchEngine::spawn_with_config(
                     &reactor,
-                    self.inner.search_config.clone(),
+                    self.inner.config.search_config.clone(),
                     Vec::new(),
-                    self.inner.name_servers.clone(),
+                    self.inner.config.name_servers.clone(),
                     self.inner.user.clone(),
                     self.inner.host.clone(),
-                    self.inner.tcp_timeout,
+                    self.inner.config.tcp_timeout,
                 )
             })
             .await
@@ -737,7 +698,7 @@ impl PvaClient {
             }
         }
 
-        let direct = forced.or(self.inner.server_addr);
+        let direct = forced.or(self.inner.config.server_addr);
         let ch = if let Some(addr) = direct {
             // Direct-server mode: no UDP search at all. Channel will go
             // straight to Connecting → Active using `addr`. Used for
@@ -748,8 +709,8 @@ impl PvaClient {
                 pv_name.to_string(),
                 self.inner.user.clone(),
                 self.inner.host.clone(),
-                self.inner.timeout,
-                self.inner.tcp_timeout,
+                self.inner.config.timeout,
+                self.inner.config.tcp_timeout,
                 self.inner.pool.clone(),
                 addr,
             ))
@@ -760,8 +721,8 @@ impl PvaClient {
                 pv_name.to_string(),
                 self.inner.user.clone(),
                 self.inner.host.clone(),
-                self.inner.timeout,
-                self.inner.tcp_timeout,
+                self.inner.config.timeout,
+                self.inner.config.tcp_timeout,
                 self.inner.pool.clone(),
                 search,
             ))
@@ -800,7 +761,7 @@ impl PvaClient {
     /// known endpoint without affecting the cache for that PV name.
     pub async fn pvget_from(&self, pv_name: &str, server: SocketAddr) -> PvaResult<PvField> {
         let ch = self.channel_with_forced(pv_name, Some(server)).await?;
-        let (_, v) = op_get(&ch, &[], self.inner.timeout).await?;
+        let (_, v) = op_get(&ch, &[], self.inner.config.timeout).await?;
         Ok(v)
     }
 
@@ -812,12 +773,12 @@ impl PvaClient {
         value_str: &str,
     ) -> PvaResult<()> {
         let ch = self.channel_with_forced(pv_name, Some(server)).await?;
-        op_put(&ch, value_str, self.inner.timeout).await
+        op_put(&ch, value_str, self.inner.config.timeout).await
     }
 
     pub async fn pvget(&self, pv_name: &str) -> PvaResult<PvField> {
         let ch = self.channel(pv_name).await?;
-        let (_, v) = op_get(&ch, &[], self.inner.timeout).await?;
+        let (_, v) = op_get(&ch, &[], self.inner.config.timeout).await?;
         Ok(v)
     }
 
@@ -831,7 +792,7 @@ impl PvaClient {
         pv_name: &str,
     ) -> PvaResult<crate::client_native::ops_v2::MarkedRead> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_get_marked(&ch, &[], self.inner.timeout).await
+        crate::client_native::ops_v2::op_get_marked(&ch, &[], self.inner.config.timeout).await
     }
 
     /// [`Self::pvget_pv_field_with_request_value`] keeping the reply's marked
@@ -842,7 +803,8 @@ impl PvaClient {
         pv_request: &crate::pvdata::PvField,
     ) -> PvaResult<crate::client_native::ops_v2::MarkedRead> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_get_raw_marked(&ch, pv_request, self.inner.timeout).await
+        crate::client_native::ops_v2::op_get_raw_marked(&ch, pv_request, self.inner.config.timeout)
+            .await
     }
 
     /// GET carrying the caller's decoded pvRequest (e.g. a PVA gateway's
@@ -865,7 +827,7 @@ impl PvaClient {
         pv_request: &crate::pvdata::PvField,
     ) -> PvaResult<(FieldDesc, PvField)> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_get_raw(&ch, pv_request, self.inner.timeout).await
+        crate::client_native::ops_v2::op_get_raw(&ch, pv_request, self.inner.config.timeout).await
     }
 
     /// I-3: explicit "connect, then return" — wait for the named
@@ -881,9 +843,11 @@ impl PvaClient {
         // so bound the resolve through the single op-timeout owner —
         // never bare `ensure_active`, which would hang forever against
         // a never-existed PV now that the 200 ms inner cap is gone.
-        let (server, _sid) =
-            crate::client_native::ops_v2::ensure_active_with_op_timeout(&ch, self.inner.timeout)
-                .await?;
+        let (server, _sid) = crate::client_native::ops_v2::ensure_active_with_op_timeout(
+            &ch,
+            self.inner.config.timeout,
+        )
+        .await?;
         Ok(server.addr)
     }
 
@@ -895,9 +859,11 @@ impl PvaClient {
         // one-shot user op — bound through the op-timeout
         // owner (see `pvconnect`); a pinned-but-dead server must fail at
         // `op_timeout`, not hang.
-        let (sc, _sid) =
-            crate::client_native::ops_v2::ensure_active_with_op_timeout(&ch, self.inner.timeout)
-                .await?;
+        let (sc, _sid) = crate::client_native::ops_v2::ensure_active_with_op_timeout(
+            &ch,
+            self.inner.config.timeout,
+        )
+        .await?;
         Ok(sc.addr)
     }
 
@@ -920,7 +886,7 @@ impl PvaClient {
     /// ```
     pub async fn pvget_typed<T: crate::nt::TypedNT>(&self, pv_name: &str) -> PvaResult<T> {
         let ch = self.channel(pv_name).await?;
-        let (_, v) = op_get(&ch, &[], self.inner.timeout).await?;
+        let (_, v) = op_get(&ch, &[], self.inner.config.timeout).await?;
         T::from_pv_field(&v).map_err(|e| crate::error::PvaError::InvalidValue(e.to_string()))
     }
 
@@ -936,7 +902,7 @@ impl PvaClient {
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
         let pv_field = value.to_pv_field();
-        crate::client_native::ops_v2::op_put_value(&ch, &pv_field, self.inner.timeout).await
+        crate::client_native::ops_v2::op_put_value(&ch, &pv_field, self.inner.config.timeout).await
     }
 
     /// Like [`Self::pvput`] but takes a pre-built [`PvField`]. Skips
@@ -951,7 +917,7 @@ impl PvaClient {
         value: &crate::pvdata::PvField,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_value(&ch, value, self.inner.timeout).await
+        crate::client_native::ops_v2::op_put_value(&ch, value, self.inner.config.timeout).await
     }
 
     /// Typed `pvmonitor` — every wire event is decoded into `T`
@@ -966,7 +932,7 @@ impl PvaClient {
         crate::client_native::ops_v2::op_monitor(
             &ch,
             &[],
-            self.inner.pipeline_size,
+            self.inner.config.pipeline_size,
             move |_desc, value| {
                 if let Ok(typed) = T::from_pv_field(value) {
                     callback(typed);
@@ -1064,7 +1030,8 @@ impl PvaClient {
     ) -> PvaResult<PvGetResult> {
         let ch = self.channel(pv_name).await?;
         let (introspection, value) =
-            crate::client_native::ops_v2::op_get_raw(&ch, request, self.inner.timeout).await?;
+            crate::client_native::ops_v2::op_get_raw(&ch, request, self.inner.config.timeout)
+                .await?;
         let server_addr = match ch.current_state() {
             super::channel::ChannelState::Active { server, .. } => server.addr,
             _ => SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
@@ -1241,7 +1208,7 @@ impl PvaClient {
 
     pub async fn pvget_full(&self, pv_name: &str) -> PvaResult<PvGetResult> {
         let ch = self.channel(pv_name).await?;
-        let (intro, value) = op_get(&ch, &[], self.inner.timeout).await?;
+        let (intro, value) = op_get(&ch, &[], self.inner.config.timeout).await?;
         let server_addr = match ch.current_state() {
             super::channel::ChannelState::Active { server, .. } => server.addr,
             _ => SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
@@ -1256,7 +1223,7 @@ impl PvaClient {
 
     pub async fn pvget_fields(&self, pv_name: &str, fields: &[&str]) -> PvaResult<PvGetResult> {
         let ch = self.channel(pv_name).await?;
-        let (intro, value) = op_get(&ch, fields, self.inner.timeout).await?;
+        let (intro, value) = op_get(&ch, fields, self.inner.config.timeout).await?;
         let server_addr = match ch.current_state() {
             super::channel::ChannelState::Active { server, .. } => server.addr,
             _ => SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
@@ -1271,7 +1238,7 @@ impl PvaClient {
 
     pub async fn pvput(&self, pv_name: &str, value_str: &str) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        op_put(&ch, value_str, self.inner.timeout).await
+        op_put(&ch, value_str, self.inner.config.timeout).await
     }
 
     /// PUT the legacy pvAccessCPP positional bare-token form
@@ -1293,7 +1260,7 @@ impl PvaClient {
             &ch,
             tokens,
             request.map(|r| r as _),
-            self.inner.timeout,
+            self.inner.config.timeout,
         )
         .await
     }
@@ -1320,7 +1287,7 @@ impl PvaClient {
             &ch,
             tokens,
             request.map(|r| r as _),
-            self.inner.timeout,
+            self.inner.config.timeout,
         )
         .await
     }
@@ -1358,7 +1325,7 @@ impl PvaClient {
         crate::client_native::ops_v2::op_put_inner_build(
             &ch,
             None,
-            self.inner.timeout,
+            self.inner.config.timeout,
             |_| true,
             |intro, previous| {
                 let mut value = match previous {
@@ -1398,8 +1365,13 @@ impl PvaClient {
         value_str: &str,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_field(&ch, field_path, value_str, self.inner.timeout)
-            .await
+        crate::client_native::ops_v2::op_put_field(
+            &ch,
+            field_path,
+            value_str,
+            self.inner.config.timeout,
+        )
+        .await
     }
 
     /// `pvput` with a custom pvRequest. The most common use is
@@ -1413,7 +1385,8 @@ impl PvaClient {
         value_str: &str,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_raw(&ch, request, value_str, self.inner.timeout).await
+        crate::client_native::ops_v2::op_put_raw(&ch, request, value_str, self.inner.config.timeout)
+            .await
     }
 
     /// PUT that writes no field — an empty changed bitset under
@@ -1428,7 +1401,7 @@ impl PvaClient {
         request: &crate::pv_request::PvRequestExpr,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_empty(&ch, request, self.inner.timeout).await
+        crate::client_native::ops_v2::op_put_empty(&ch, request, self.inner.config.timeout).await
     }
 
     /// PUT a dotted-path sub-field using a custom pvRequest. Combines
@@ -1450,7 +1423,7 @@ impl PvaClient {
             field_path,
             request,
             value_str,
-            self.inner.timeout,
+            self.inner.config.timeout,
         )
         .await
     }
@@ -1472,7 +1445,7 @@ impl PvaClient {
             &ch,
             assignments,
             request.map(|r| r as _),
-            self.inner.timeout,
+            self.inner.config.timeout,
         )
         .await
     }
@@ -1500,7 +1473,7 @@ impl PvaClient {
             &ch,
             assignments,
             request.map(|r| r as _),
-            self.inner.timeout,
+            self.inner.config.timeout,
         )
         .await
     }
@@ -1519,8 +1492,13 @@ impl PvaClient {
         fetch_present: bool,
     ) -> PvaResult<PutOp> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_begin(&ch, request, fetch_present, self.inner.timeout)
-            .await
+        crate::client_native::ops_v2::op_put_begin(
+            &ch,
+            request,
+            fetch_present,
+            self.inner.config.timeout,
+        )
+        .await
     }
 
     /// [`Self::pvput_begin`] with no deadline on the put
@@ -1550,7 +1528,7 @@ impl PvaClient {
         pv_request: Option<&PvField>,
     ) -> PvaResult<PutSession> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_open(&ch, pv_request, self.inner.timeout).await
+        crate::client_native::ops_v2::op_put_open(&ch, pv_request, self.inner.config.timeout).await
     }
 
     /// PUT a pre-built [`PvField`] with a custom pvRequest. Like
@@ -1565,8 +1543,13 @@ impl PvaClient {
         value: &crate::pvdata::PvField,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_value_raw(&ch, request, value, self.inner.timeout)
-            .await
+        crate::client_native::ops_v2::op_put_value_raw(
+            &ch,
+            request,
+            value,
+            self.inner.config.timeout,
+        )
+        .await
     }
 
     /// Like [`Self::pvput_pv_field_with_request`] but takes the PUT INIT
@@ -1584,8 +1567,13 @@ impl PvaClient {
         value: &crate::pvdata::PvField,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_value_raw(&ch, pv_request, value, self.inner.timeout)
-            .await
+        crate::client_native::ops_v2::op_put_value_raw(
+            &ch,
+            pv_request,
+            value,
+            self.inner.config.timeout,
+        )
+        .await
     }
 
     /// PUT a pre-built [`PvField`] into a single dotted-path sub-field
@@ -1614,7 +1602,7 @@ impl PvaClient {
             field_path,
             request,
             value,
-            self.inner.timeout,
+            self.inner.config.timeout,
         )
         .await
     }
@@ -1624,9 +1612,12 @@ impl PvaClient {
         F: FnMut(&PvField) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        op_monitor(&ch, &[], self.inner.pipeline_size, move |_desc, value| {
-            callback(value)
-        })
+        op_monitor(
+            &ch,
+            &[],
+            self.inner.config.pipeline_size,
+            move |_desc, value| callback(value),
+        )
         .await
     }
 
@@ -1646,7 +1637,7 @@ impl PvaClient {
         crate::client_native::ops_v2::op_monitor_raw_frames(
             &ch,
             &[],
-            self.inner.pipeline_size,
+            self.inner.config.pipeline_size,
             move |desc, body, order| callback(desc, body, order),
         )
         .await
@@ -1678,7 +1669,7 @@ impl PvaClient {
         Ok(op_monitor_raw_frames_handle(
             ch,
             &[],
-            self.inner.pipeline_size,
+            self.inner.config.pipeline_size,
             callback,
             on_conn,
         ))
@@ -1713,7 +1704,7 @@ impl PvaClient {
         Ok(op_monitor_raw_frames_handle_with_request(
             ch,
             pv_request,
-            self.inner.pipeline_size,
+            self.inner.config.pipeline_size,
             callback,
             on_conn,
         ))
@@ -1745,7 +1736,7 @@ impl PvaClient {
         // request enables pipelining without naming a window.
         let flow = crate::client_native::ops_v2::MonitorFlow::from_record_options(
             &request.record_options,
-            self.inner.pipeline_size,
+            self.inner.config.pipeline_size,
         );
         crate::client_native::ops_v2::op_monitor_raw(
             &ch,
@@ -1767,7 +1758,7 @@ impl PvaClient {
         F: FnMut(&FieldDesc, &PvField) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        op_monitor(&ch, &[], self.inner.pipeline_size, callback).await
+        op_monitor(&ch, &[], self.inner.config.pipeline_size, callback).await
     }
 
     /// Begin a pausable monitor that can be paused/resumed and queried
@@ -1792,7 +1783,7 @@ impl PvaClient {
         Ok(op_monitor_handle(
             ch,
             &[],
-            self.inner.pipeline_size,
+            self.inner.config.pipeline_size,
             callback,
             on_conn,
         ))
@@ -1817,7 +1808,7 @@ impl PvaClient {
         Ok(op_monitor_handle(
             ch,
             &[],
-            self.inner.pipeline_size,
+            self.inner.config.pipeline_size,
             callback,
             on_conn,
         ))
@@ -1852,13 +1843,13 @@ impl PvaClient {
             Some(req) => {
                 let flow = crate::client_native::ops_v2::MonitorFlow::from_record_options(
                     &req.record_options,
-                    self.inner.pipeline_size,
+                    self.inner.config.pipeline_size,
                 );
                 (Some(Box::new(req.clone())), flow)
             }
             None => (
                 None,
-                crate::client_native::ops_v2::MonitorFlow::window(self.inner.pipeline_size),
+                crate::client_native::ops_v2::MonitorFlow::window(self.inner.config.pipeline_size),
             ),
         };
         op_monitor_events(&ch, request, flow, mask, callback).await
@@ -1874,7 +1865,7 @@ impl PvaClient {
     /// cost just to discover the shape.
     pub async fn pvinfo(&self, pv_name: &str) -> PvaResult<FieldDesc> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_get_field(&ch, "", self.inner.timeout).await
+        crate::client_native::ops_v2::op_get_field(&ch, "", self.inner.config.timeout).await
     }
 
     /// Like [`Self::pvinfo`] but also reports which server replied —
@@ -1894,7 +1885,8 @@ impl PvaClient {
         pv_name: &str,
     ) -> PvaResult<(FieldDesc, SocketAddr, Option<crate::auth::X509Credentials>)> {
         let ch = self.channel(pv_name).await?;
-        let intro = crate::client_native::ops_v2::op_get_field(&ch, "", self.inner.timeout).await?;
+        let intro =
+            crate::client_native::ops_v2::op_get_field(&ch, "", self.inner.config.timeout).await?;
         let (server_addr, cred) = match ch.current_state() {
             super::channel::ChannelState::Active { server, .. } => {
                 (server.addr, server.server_identity().cloned())
@@ -1931,7 +1923,7 @@ impl PvaClient {
                 desc: request_desc,
                 value: request_value,
             },
-            self.inner.timeout,
+            self.inner.config.timeout,
         )
         .await
     }
@@ -1960,7 +1952,7 @@ impl PvaClient {
                 desc: arg_desc,
                 value: arg_value,
             },
-            self.inner.timeout,
+            self.inner.config.timeout,
         )
         .await
     }
@@ -1976,7 +1968,14 @@ impl PvaClient {
     pub async fn pvrpc_null(&self, pv_name: &str) -> PvaResult<RpcReply> {
         let ch = self.channel(pv_name).await?;
         let (req_desc, req_value) = empty_pv_request();
-        op_rpc(&ch, &req_desc, &req_value, RpcArg::Null, self.inner.timeout).await
+        op_rpc(
+            &ch,
+            &req_desc,
+            &req_value,
+            RpcArg::Null,
+            self.inner.config.timeout,
+        )
+        .await
     }
 
     /// Same as [`Self::pvrpc`] but pins the operation to a specific
@@ -2003,7 +2002,7 @@ impl PvaClient {
                 desc: request_desc,
                 value: request_value,
             },
-            self.inner.timeout,
+            self.inner.config.timeout,
         )
         .await
     }
@@ -2013,7 +2012,14 @@ impl PvaClient {
     pub async fn pvrpc_from_null(&self, pv_name: &str, server: SocketAddr) -> PvaResult<RpcReply> {
         let ch = self.channel_with_forced(pv_name, Some(server)).await?;
         let (req_desc, req_value) = empty_pv_request();
-        op_rpc(&ch, &req_desc, &req_value, RpcArg::Null, self.inner.timeout).await
+        op_rpc(
+            &ch,
+            &req_desc,
+            &req_value,
+            RpcArg::Null,
+            self.inner.config.timeout,
+        )
+        .await
     }
 
     /// Snapshot of the client's current state — channel cache size,
@@ -2092,8 +2098,8 @@ impl PvaClient {
             channels_searching: searching,
             channels_connecting: connecting,
             channels_closed: closed,
-            name_servers: self.inner.name_servers.len(),
-            direct_mode: self.inner.server_addr.is_some(),
+            name_servers: self.inner.config.name_servers.len(),
+            direct_mode: self.inner.config.server_addr.is_some(),
             connections,
         }
     }
@@ -2177,7 +2183,7 @@ impl PvaClient {
             // Take warm state for batching: an op opened with the default
             // request. With none, the cold GET populates cached_get.
             let Some(warm) = take_cached_get(&channel, sentinel_all_fields()) else {
-                results[idx] = op_get(&channel, &[], self.inner.timeout)
+                results[idx] = op_get(&channel, &[], self.inner.config.timeout)
                     .await
                     .map(|(_, v)| v);
                 continue;
@@ -2194,7 +2200,7 @@ impl PvaClient {
                 Err(_) => {
                     // Stale, or its op went with its channel: run it fresh.
                     drop(warm);
-                    results[idx] = op_get(&channel, &[], self.inner.timeout)
+                    results[idx] = op_get(&channel, &[], self.inner.config.timeout)
                         .await
                         .map(|(_, v)| v);
                     continue;
@@ -2230,7 +2236,7 @@ impl PvaClient {
         // already ready by the time we reach them — sequential is
         // effectively as fast as join_all here without pulling in
         // futures-util as a dep.
-        let op_timeout = self.inner.timeout;
+        let op_timeout = self.inner.config.timeout;
         for req in warm_reqs {
             let WarmReq {
                 idx,

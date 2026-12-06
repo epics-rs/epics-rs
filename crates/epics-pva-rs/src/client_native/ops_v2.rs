@@ -3102,9 +3102,9 @@ where
         // changed set.
         let adapter =
             move |intro: &FieldDesc,
-                  value: &PvField,
-                  _marked: Option<&std::collections::HashSet<String>>| {
-                callback(intro, value)
+                  value: PvField,
+                  _marked: Option<std::collections::HashSet<String>>| {
+                callback(intro, &value)
             };
         run_monitor_loop(
             server,
@@ -3162,12 +3162,12 @@ where
     ) -> impl std::future::Future<Output = Result<(), MonitorEnd>> + Send + 'a {
         let callback = &mut self.callback;
         let data = move |intro: &FieldDesc,
-                         value: &PvField,
-                         marked: Option<&std::collections::HashSet<String>>| {
+                         value: PvField,
+                         marked: Option<std::collections::HashSet<String>>| {
             callback(MonitorEvent::Data {
                 intro: intro.clone(),
-                value: value.clone(),
-                marked: marked.cloned(),
+                value,
+                marked,
             });
         };
         run_monitor_loop(
@@ -3566,7 +3566,7 @@ struct TypedFrameSink<F> {
 
 impl<F> FrameSink for TypedFrameSink<F>
 where
-    F: FnMut(&FieldDesc, &PvField, Option<&std::collections::HashSet<String>>) + Send,
+    F: FnMut(&FieldDesc, PvField, Option<std::collections::HashSet<String>>) + Send,
 {
     #[inline]
     fn on_frame(
@@ -3619,7 +3619,7 @@ where
                     d.value
                 };
                 self.prior = Some(value.clone());
-                (self.callback)(intro, &value, marked.as_ref());
+                (self.callback)(intro, value, marked);
                 Ok(FrameStep::Delivered { srv_squash, last })
             }
             Ok(OpResponse::Status(s)) => {
@@ -4194,7 +4194,7 @@ fn run_monitor_loop<F>(
     state: Option<Arc<SubscriptionState>>,
 ) -> impl std::future::Future<Output = Result<(), MonitorEnd>>
 where
-    F: FnMut(&FieldDesc, &PvField, Option<&std::collections::HashSet<String>>) + Send,
+    F: FnMut(&FieldDesc, PvField, Option<std::collections::HashSet<String>>) + Send,
 {
     let Deliver { callback, on } = deliver;
     let order = server.byte_order();

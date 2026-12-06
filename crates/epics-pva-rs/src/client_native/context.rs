@@ -632,7 +632,7 @@ impl PvaClient {
         // drive the SEARCH path instead of the process environment. One
         // spawn per client, as pvxs's one `ContextImpl`: concurrent first
         // callers wait on it rather than each binding sockets.
-        let reactor = self.inner.pool.bind(reactor);
+        let reactor = self.inner.pool.bind(reactor)?;
         self.inner
             .search
             .get_or_try_init(|| {
@@ -682,7 +682,7 @@ impl PvaClient {
         let reactor = self.inner.pool.bind(
             epics_base_rs::runtime::task::Reactor::current()
                 .expect("channel construction is awaited on the client's executor"),
-        );
+        )?;
         // Forced-server channels skip the cache entirely — pinning is a
         // per-call request, not a global property of the PV name.
         if forced.is_none() {
@@ -2336,10 +2336,21 @@ impl PvaClient {
         // belong to the connection tasks — so it is placeable on any executor
         // and goes on the client's own, as its other tasks do; `JoinSet::spawn` would instead
         // reach for a tokio runtime that a callback-band caller does not have.
-        let reactor = self.inner.pool.bind(
+        let reactor = match self.inner.pool.bind(
             epics_base_rs::runtime::task::Reactor::current()
                 .expect("pvget_many_full_streaming is awaited on an executor"),
-        );
+        ) {
+            Ok(reactor) => reactor,
+            Err(e) => {
+                for idx in 0..pv_names.len() {
+                    on_result(
+                        idx,
+                        Err(std::io::Error::new(e.kind(), e.to_string()).into()),
+                    );
+                }
+                return;
+            }
+        };
         let mut set = epics_base_rs::runtime::task::TaskSet::new();
         for (idx, name) in pv_names.iter().enumerate() {
             let client = self.clone();
@@ -2405,10 +2416,21 @@ impl PvaClient {
         F: FnMut(usize, PvaResult<PvInfoResult>),
     {
         // Same seam as `pvget_many_full_streaming`, for the same reason.
-        let reactor = self.inner.pool.bind(
+        let reactor = match self.inner.pool.bind(
             epics_base_rs::runtime::task::Reactor::current()
                 .expect("pvinfo_many_full_streaming is awaited on an executor"),
-        );
+        ) {
+            Ok(reactor) => reactor,
+            Err(e) => {
+                for idx in 0..pv_names.len() {
+                    on_result(
+                        idx,
+                        Err(std::io::Error::new(e.kind(), e.to_string()).into()),
+                    );
+                }
+                return;
+            }
+        };
         let mut set = epics_base_rs::runtime::task::TaskSet::new();
         for (idx, name) in pv_names.iter().enumerate() {
             let client = self.clone();

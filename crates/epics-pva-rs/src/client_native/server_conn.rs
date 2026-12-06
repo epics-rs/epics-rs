@@ -454,13 +454,17 @@ static PVA_CIRCUIT_POOL: std::sync::LazyLock<epics_base_rs::runtime::worker_pool
 /// runs on its client's own thread, so the socket work stays there as pvxs
 /// keeps it on the context's worker (`client.cpp:1386`).
 #[cfg(all(exec_backend, unix))]
-pub(super) fn client_poller() -> &'static Arc<epics_base_rs::runtime::readiness::Poller> {
-    static POLLER: std::sync::LazyLock<Arc<epics_base_rs::runtime::readiness::Poller>> =
-        std::sync::LazyLock::new(|| {
-            epics_base_rs::runtime::readiness::Poller::new("PVACPOLL", PVA_CLIENT_PRIORITY)
-                .expect("start the PVA client readiness poller")
-        });
-    &POLLER
+pub(super) fn client_poller()
+-> std::io::Result<&'static Arc<epics_base_rs::runtime::readiness::Poller>> {
+    // A start that fails is the next caller's to retry; a `LazyLock` would
+    // poison.
+    static POLLER: std::sync::OnceLock<Arc<epics_base_rs::runtime::readiness::Poller>> =
+        std::sync::OnceLock::new();
+    if let Some(poller) = POLLER.get() {
+        return Ok(poller);
+    }
+    let started = epics_base_rs::runtime::readiness::Poller::new("PVACPOLL", PVA_CLIENT_PRIORITY)?;
+    Ok(POLLER.get_or_init(|| started))
 }
 
 /// BRING-UP PROBE: dial attempts submitted to [`PVA_DIAL_POOL`] since boot.
@@ -588,7 +592,7 @@ async fn dial_ready(target: SocketAddr, tcp_timeout: Duration) -> PvaResult<(Dyn
     let stream = dial_stream(target, tcp_timeout).await?;
     stream.set_nodelay(true).ok();
     let (reader, writer) = client_poller()
-        .stream(stream)
+        .and_then(|poller| poller.stream(stream))
         .map_err(PvaError::Io)?
         .split();
     Ok((Box::new(reader), Box::new(writer)))

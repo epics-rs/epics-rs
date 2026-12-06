@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Weak};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
@@ -102,7 +102,7 @@ async fn collector(family: Family, port: u16) -> Option<Arc<Collector>> {
     if let Some(collector) = open.get(&(family, port)).and_then(Weak::upgrade) {
         return Some(collector);
     }
-    let reactor = reactor();
+    let reactor = reactor()?;
     // Bound there: on tokio a socket joins the runtime it is made in.
     let socket = reactor
         .spawn(async move {
@@ -224,34 +224,49 @@ async fn receive(io: Arc<Io>, stop: CancellationToken) {
 
 /// The collectors' thread, pvxs's `PVXUDP` at its band
 /// (`udp_collector.cpp:93`): it serves every sharing client, so it runs on
-/// none of theirs.
+/// none of theirs. Its one caller holds `COLLECTORS`, so no start races
+/// another, and a start that fails is the next opener's to retry.
 #[cfg(exec_backend)]
-fn reactor() -> Reactor {
+fn reactor() -> Option<Reactor> {
     use epics_base_rs::runtime::background::DedicatedExecutor;
-    static THREAD: LazyLock<DedicatedExecutor> = LazyLock::new(|| {
-        DedicatedExecutor::new("PVAC-beacon", PVA_BEACON_UDP_PRIORITY, 1)
-            .expect("start the shared PVA beacon thread")
-    });
-    Reactor::default().with_executor(&THREAD)
+    static THREAD: OnceLock<DedicatedExecutor> = OnceLock::new();
+    let thread = match THREAD.get() {
+        Some(thread) => thread,
+        None => {
+            let started = DedicatedExecutor::new("PVAC-beacon", PVA_BEACON_UDP_PRIORITY, 1).ok()?;
+            THREAD.get_or_init(|| started)
+        }
+    };
+    Some(Reactor::default().with_executor(thread))
 }
 
 /// A runtime of its own rather than the first sharing client's, whose
-/// runtime may end while other clients still listen.
+/// runtime may end while other clients still listen. On a thread started as
+/// the `exec_backend` twin's is: a multi-thread runtime panics where its
+/// worker cannot start.
 #[cfg(tokio_backend)]
-fn reactor() -> Reactor {
-    static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("PVAC-beacon")
-            .enable_all()
-            .on_thread_start(|| {
+fn reactor() -> Option<Reactor> {
+    static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
+    if RUNTIME.get().is_none() {
+        let (started, handle) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("PVAC-beacon".into())
+            .spawn(move || {
                 let _ = epics_base_rs::runtime::task::enter_ioc_thread(PVA_BEACON_UDP_PRIORITY);
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                let _ = started.send(runtime.handle().clone());
+                runtime.block_on(std::future::pending::<()>());
             })
-            .build()
-            .expect("start the shared PVA beacon runtime")
-    });
-    let _entered = RUNTIME.enter();
-    Reactor::current().expect("entered just above")
+            .ok()?;
+        let _ = RUNTIME.set(handle.recv().ok()?);
+    }
+    let _entered = RUNTIME.get()?.enter();
+    Reactor::current()
 }
 
 #[cfg(test)]
@@ -270,6 +285,32 @@ mod tests {
             v4: Vec::new(),
             v6: Vec::new(),
         }
+    }
+
+    /// The collectors' thread that cannot start leaves its opener with no
+    /// subscription, and the next opener starts it once threads are free.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_collector_thread_that_cannot_start_is_left_to_the_next_opener() {
+        use crate::client_native::channel::thread_limit::{NoThreads, in_own_process};
+        in_own_process(
+            "client_native::search_engine::shared_beacons::tests::\
+             a_collector_thread_that_cannot_start_is_left_to_the_next_opener",
+            || {
+                epics_base_rs::runtime::task::test_block_on(async {
+                    let port = free_port();
+                    let (_rx, refused) = {
+                        let _none = NoThreads::new();
+                        subscribe(port, &no_joins()).await
+                    };
+                    assert!(refused.is_empty(), "a collector opened with no thread");
+                    assert!(
+                        !subscribe(port, &no_joins()).await.1.is_empty(),
+                        "the collectors' thread never started once free"
+                    );
+                });
+            },
+        );
     }
 
     async fn is_open(port: u16) -> bool {

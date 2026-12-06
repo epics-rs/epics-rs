@@ -633,6 +633,26 @@ impl Drop for RemoveSlotOnDrop<'_> {
     }
 }
 
+/// The executor in `cell`, started now if it is not yet. A start that fails
+/// leaves `cell` empty for the next caller, where a `LazyLock` would poison.
+fn start_once<'a>(
+    cell: &'a std::sync::OnceLock<epics_base_rs::runtime::background::DedicatedExecutor>,
+    name: &str,
+) -> std::io::Result<&'a epics_base_rs::runtime::background::DedicatedExecutor> {
+    if let Some(exec) = cell.get() {
+        return Ok(exec);
+    }
+    let started = epics_base_rs::runtime::background::DedicatedExecutor::new(
+        name,
+        super::server_conn::PVA_CLIENT_PRIORITY,
+        1,
+    )?;
+    if let Err(lost) = cell.set(started) {
+        lost.release();
+    }
+    Ok(cell.get_or_init(|| unreachable!("set just above")))
+}
+
 /// The client's threads are released, never joined: the last handle of a
 /// dropped client can go on any thread, among them one its callback waits on.
 impl Drop for ConnectionPool {
@@ -652,34 +672,27 @@ impl ConnectionPool {
         Arc::new(Self::default())
     }
 
+    /// The client's callback thread, which [`Self::bind`] starts before the
+    /// client builds a channel. A pool a channel was built on without `bind`
+    /// starts it here, with no caller to fail.
     fn callbacks(&self) -> &epics_base_rs::runtime::background::DedicatedExecutor {
-        self.callbacks.get_or_init(|| {
-            epics_base_rs::runtime::background::DedicatedExecutor::new(
-                "PVAC-cb",
-                super::server_conn::PVA_CLIENT_PRIORITY,
-                1,
-            )
-            .expect("start the PVA client callback thread")
-        })
+        start_once(&self.callbacks, "PVAC-cb")
+            .unwrap_or_else(|e| panic!("start the PVA client callback thread: {e}"))
     }
 
-    /// `reactor`, spawning onto this client's task thread.
+    /// Starts the client's threads, if they are not yet, and returns
+    /// `reactor` spawning onto its task thread.
     #[cfg(exec_backend)]
-    pub(crate) fn bind(&self, reactor: Reactor) -> Reactor {
-        reactor.with_executor(self.tasks.get_or_init(|| {
-            epics_base_rs::runtime::background::DedicatedExecutor::new(
-                "PVACTASK",
-                super::server_conn::PVA_CLIENT_PRIORITY,
-                1,
-            )
-            .expect("start the PVA client task thread")
-        }))
+    pub(crate) fn bind(&self, reactor: Reactor) -> std::io::Result<Reactor> {
+        start_once(&self.callbacks, "PVAC-cb")?;
+        Ok(reactor.with_executor(start_once(&self.tasks, "PVACTASK")?))
     }
 
     /// See the `exec_backend` twin: the runtime is the executor here.
     #[cfg(tokio_backend)]
-    pub(crate) fn bind(&self, reactor: Reactor) -> Reactor {
-        reactor
+    pub(crate) fn bind(&self, reactor: Reactor) -> std::io::Result<Reactor> {
+        start_once(&self.callbacks, "PVAC-cb")?;
+        Ok(reactor)
     }
 
     /// Enable TLS for every subsequent connect call.
@@ -1854,6 +1867,66 @@ impl Channel {
     }
 }
 
+/// Refused thread starts, for the tests of what a client does when one of
+/// its threads cannot start.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod thread_limit {
+    /// Refuses every thread start of this process while it lives, through
+    /// `RLIMIT_NPROC`, which Linux counts threads against.
+    pub(crate) struct NoThreads(libc::rlimit);
+
+    impl NoThreads {
+        pub(crate) fn new() -> Self {
+            let mut was = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut was) }, 0);
+            let none = libc::rlimit {
+                rlim_cur: 1,
+                rlim_max: was.rlim_max,
+            };
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &none) }, 0);
+            Self(was)
+        }
+    }
+
+    impl Drop for NoThreads {
+        fn drop(&mut self) {
+            unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &self.0) };
+        }
+    }
+
+    /// Runs `body` in a re-exec of this test binary that runs test `name`
+    /// alone: the limit is process-wide, so it must not reach the other
+    /// tests of a shared-process runner.
+    pub(crate) fn in_own_process(name: &str, body: impl FnOnce()) {
+        const CHILD: &str = "EPICS_RS_PVA_THREAD_LIMIT_CHILD";
+        const DONE: &str = "the-own-process-body-returned";
+        if std::env::var_os(CHILD).is_some() {
+            body();
+            println!("{DONE}");
+            return;
+        }
+        assert_ne!(
+            unsafe { libc::geteuid() },
+            0,
+            "root bypasses RLIMIT_NPROC, so no thread start can be refused"
+        );
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("re-exec the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains(DONE),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2718,6 +2791,38 @@ mod tests {
             }
             _ => panic!("the channel left the ring"),
         }
+    }
+
+    /// A client thread that cannot start fails the connect that needed it,
+    /// and the next connect starts it once threads are free.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_client_thread_that_cannot_start_fails_the_connect_and_starts_later() {
+        use super::thread_limit::{NoThreads, in_own_process};
+        in_own_process(
+            "client_native::channel::tests::\
+             a_client_thread_that_cannot_start_fails_the_connect_and_starts_later",
+            || {
+                epics_base_rs::runtime::task::test_block_on(async {
+                    const NAME: &str = "NOTHREAD:PV";
+                    let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
+                    let client = crate::client_native::context::PvaClient::builder()
+                        .timeout(fact_budget::FACT_BUDGET)
+                        .build();
+                    let refused = {
+                        let _none = NoThreads::new();
+                        client.connect(NAME).server(dead).exec().await
+                    };
+                    assert!(refused.is_err(), "a connect ran with no client thread");
+                    client
+                        .connect(NAME)
+                        .server(dead)
+                        .exec()
+                        .await
+                        .expect("the client's threads never started once free");
+                });
+            },
+        );
     }
 
     /// A connect callback runs inside the client's runtime, as its monitor

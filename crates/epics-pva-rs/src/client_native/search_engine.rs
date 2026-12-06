@@ -1137,7 +1137,7 @@ impl SearchEngine {
 /// the embedded targets reach this path like any other.
 fn bind_search_udp_v6() -> Option<SearchUdpSocketV6> {
     #[cfg(all(exec_backend, unix))]
-    let bound = SearchUdpSocketV6::bind_search_on(super::server_conn::client_poller());
+    let bound = super::server_conn::client_poller().and_then(SearchUdpSocketV6::bind_search_on);
     #[cfg(not(all(exec_backend, unix)))]
     let bound = SearchUdpSocketV6::bind_search("PVAC-UDP6", PVA_SEARCH_UDP_PRIORITY);
     match bound {
@@ -1155,7 +1155,8 @@ fn bind_search_udp_v6() -> Option<SearchUdpSocketV6> {
 /// fast-reconnect to the v4 socket.
 fn bind_beacon_udp_v6(port: u16, joins: &[(Ipv6Addr, u32)]) -> Option<SearchUdpSocketV6> {
     #[cfg(all(exec_backend, unix))]
-    let bound = SearchUdpSocketV6::bind_beacon_on(port, super::server_conn::client_poller());
+    let bound = super::server_conn::client_poller()
+        .and_then(|p| SearchUdpSocketV6::bind_beacon_on(port, p));
     #[cfg(not(all(exec_backend, unix)))]
     let bound = SearchUdpSocketV6::bind_beacon(port, "PVAC-BEACON6", PVA_BEACON_UDP_PRIORITY);
     match bound {
@@ -1218,7 +1219,8 @@ fn bind_ephemeral_udp() -> PvaResult<SearchUdpSocket> {
     // in `search_targets` (auto-broadcast generation) and `broadcast`'s
     // limited-broadcast / multicast fanout egress.
     #[cfg(all(exec_backend, unix))]
-    let bound = SearchUdpSocket::bind_ephemeral_on(true, super::server_conn::client_poller());
+    let bound = super::server_conn::client_poller()
+        .and_then(|p| SearchUdpSocket::bind_ephemeral_on(true, p));
     #[cfg(not(all(exec_backend, unix)))]
     let bound = SearchUdpSocket::bind_ephemeral(true, "PVAC-UDP", PVA_SEARCH_UDP_PRIORITY);
     bound.map_err(PvaError::Io)
@@ -1349,7 +1351,7 @@ fn bind_lo_forward() -> Option<LoForward> {
 
 fn bind_beacon_udp(port: u16, joins: &[(Ipv4Addr, Ipv4Addr)]) -> Option<BeaconListener> {
     #[cfg(all(exec_backend, unix))]
-    let bound = BeaconUdpSocket::bind_on(port, super::server_conn::client_poller());
+    let bound = super::server_conn::client_poller().and_then(|p| BeaconUdpSocket::bind_on(port, p));
     #[cfg(not(all(exec_backend, unix)))]
     let bound = BeaconUdpSocket::bind(port, "PVAC-beacon", PVA_BEACON_UDP_PRIORITY);
     let sock = match bound {

@@ -2903,6 +2903,51 @@ mod tests {
             .expect("the create gave up on its reply");
     }
 
+    /// A SID that ends after the bind found its registration but before the
+    /// channel entered `Active` was never told to the connectors, which still
+    /// hold the channel unbound: it goes back in the ring and binds again.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_sid_that_ends_before_the_channel_enters_active_is_resolved_again() {
+        const NAME: &str = "WINDOW:END:PV";
+        let (_server, hit) = serve_one(NAME);
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel(NAME).await.unwrap();
+        let (tx, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        let _handle = client
+            .connect(NAME)
+            .on_connect(move || {
+                let _ = tx.send(());
+            })
+            .exec()
+            .await
+            .unwrap();
+
+        // An attempt on the answer, its SID ended as the reader ends it,
+        // between the bind's check of the registration and `entered`.
+        {
+            let _resolving = ch.resolving().await;
+            *ch.search.lock() = Search::None;
+            ch.set_state(ChannelState::Connecting).unwrap();
+            let server = ch
+                .pool
+                .get_or_connect(&ch.reactor, hit.server, b"u", b"h", ch.tcp_timeout)
+                .await
+                .unwrap();
+            let (created, binding) = ch.do_create_channel(&server).await.unwrap();
+            binding.end(|| ());
+            ch.activate(created, binding, &server, Some(hit.guid))
+                .unwrap();
+        }
+        assert!(!ch.is_active(), "an ended SID read as active");
+        pending_ticket(&ch).found(hit);
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, connected.recv())
+            .await
+            .expect("the connectors' channel never bound again");
+        assert!(ch.is_active());
+    }
+
     /// A connect handle's channel whose connect fails goes back in the ring,
     /// held off as pvxs holds off a channel whose connect failed.
     #[cfg(tokio_backend)]

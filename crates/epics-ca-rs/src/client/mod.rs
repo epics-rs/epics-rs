@@ -2117,6 +2117,15 @@ impl CaChannel {
         f(&snap)
     }
 
+    /// C `ca_client_context::eliminateExcessiveSendBacklog`, which each libca
+    /// request runs before it queues (`oldChannelNotify.cpp:289-291`): every
+    /// async request waits here; one its caller cannot await queues at once,
+    /// as a request from libca's callback thread does.
+    async fn send_backlog_drained(&self) -> CaResult<()> {
+        let io = self.with_snapshot(|snap| Ok(snap.writer.io.clone()))?;
+        io.send_backlog_drained().await
+    }
+
     /// What a request finds on a channel that is not connected.
     fn not_connected(&self) -> CaError {
         if self.refused {
@@ -2328,6 +2337,10 @@ impl CaChannel {
         let mut pending: Vec<Pending> = Vec::new();
 
         for (index, ch) in channels.iter().enumerate() {
+            if let Err(e) = ch.send_backlog_drained().await {
+                results[index] = Some(Err(e));
+                continue;
+            }
             let queued = ch.with_snapshot(|snap| {
                 let admit = admit_read(snap, snap.native_type as u16, snap.element_count)?;
 
@@ -2606,6 +2619,7 @@ impl CaChannel {
         timeout: Duration,
         count: impl Into<ReqCount>,
     ) -> CaResult<(DbFieldType, EpicsValue)> {
+        self.send_backlog_drained().await?;
         within(timeout, self.read_plain(count.into())?).await
     }
 
@@ -2649,6 +2663,7 @@ impl CaChannel {
         count: impl Into<ReqCount>,
         timeout: Duration,
     ) -> CaResult<Snapshot> {
+        self.send_backlog_drained().await?;
         let reply = self.with_snapshot(|snap| {
             let native = DbFieldType::from_u16(snap.native_type as u16)?;
             // `from_u16` only yields the six CA wire types (0..6), so `native`
@@ -2694,6 +2709,7 @@ impl CaChannel {
         count: impl Into<ReqCount>,
         timeout: Duration,
     ) -> CaResult<Snapshot> {
+        self.send_backlog_drained().await?;
         within(timeout, self.get_callback(dbr_type, count)?).await
     }
 
@@ -2804,13 +2820,15 @@ impl CaChannel {
     /// `caTimeout` (`caput.c:546`, `:565`). Every awaitable put takes its
     /// bound; [`Self::put_callback`] is the one without.
     pub async fn put_with_timeout(&self, value: &EpicsValue, timeout: Duration) -> CaResult<()> {
+        self.send_backlog_drained().await?;
         within(timeout, self.issue_write_notify(value)?.reply()).await
     }
 
     /// `ca_array_put_callback`: the request is sent when this returns, and
     /// the returned future resolves with the server's completion — with no
     /// deadline, as libca has none; a disconnect resolves it with
-    /// `CaError::Disconnected`.
+    /// `CaError::Disconnected`. It never waits for the circuit's send
+    /// backlog to drain, as [`Self::put_with_timeout`] does.
     pub fn put_callback(
         &self,
         value: &EpicsValue,
@@ -2892,15 +2910,18 @@ impl CaChannel {
         })
     }
 
-    /// Fire-and-forget put (CA_PROTO_WRITE). Returns immediately without
-    /// waiting for server acknowledgement. Used by ophyd's EpicsMotor.set()
-    /// which monitors DMOV for completion instead.
+    /// Put with no completion (CA_PROTO_WRITE): waits out the circuit's
+    /// send backlog, as libca's `ca_put` does, and never for the server's
+    /// acknowledgement. Used by ophyd's EpicsMotor.set(), which monitors
+    /// DMOV for completion instead.
     pub async fn put_nowait(&self, value: &EpicsValue) -> CaResult<()> {
+        self.send_backlog_drained().await?;
         self.put_no_callback(value)
     }
 
     /// `ca_array_put`: the request is sent when this returns, and nothing
-    /// reports its completion.
+    /// reports its completion. It never waits for the circuit's send
+    /// backlog to drain, as [`Self::put_nowait`] does.
     pub fn put_no_callback(&self, value: &EpicsValue) -> CaResult<()> {
         self.with_snapshot(|snap| {
             // Native encoding to match the native-typed header; see
@@ -2937,6 +2958,7 @@ impl CaChannel {
         value: &EpicsValue,
         timeout: Duration,
     ) -> CaResult<()> {
+        self.send_backlog_drained().await?;
         within(
             timeout,
             self.issue_write_notify_as(dbr_type, value)?.reply(),
@@ -2949,10 +2971,12 @@ impl CaChannel {
         self.with_snapshot(|snap| self.send_write_notify(snap, dbr_type, value))
     }
 
-    /// Fire-and-forget variant of [`Self::put_as_dbr_with_timeout`] —
-    /// sends the payload under `dbr_type` via `CA_PROTO_WRITE` without
-    /// waiting for server acknowledgement.
+    /// [`Self::put_as_dbr_with_timeout`] with no completion — sends the
+    /// payload under `dbr_type` via `CA_PROTO_WRITE`, waiting out the send
+    /// backlog as [`Self::put_nowait`] does and never for the server's
+    /// acknowledgement.
     pub async fn put_as_dbr_nowait(&self, dbr_type: u16, value: &EpicsValue) -> CaResult<()> {
+        self.send_backlog_drained().await?;
         self.put_as_dbr_no_callback(dbr_type, value)
     }
 
@@ -2984,15 +3008,17 @@ impl CaChannel {
         // DBR_STRING = 0; count 1. The server interprets the bytes
         // against its own field type (e.g. ENUM menu resolution).
         let value = EpicsValue::String(value.into());
+        self.send_backlog_drained().await?;
         let write = self.with_snapshot(|snap| self.send_write_notify(snap, 0, &value))?;
         within(timeout, write.reply()).await
     }
 
-    /// Fire-and-forget variant of [`Self::put_string`] — sends the
-    /// value as `DBR_STRING` via `CA_PROTO_WRITE` without waiting for
-    /// server acknowledgement.
+    /// [`Self::put_string`] with no completion — sends the value as
+    /// `DBR_STRING` via `CA_PROTO_WRITE`, waiting out the send backlog as
+    /// [`Self::put_nowait`] does and never for the server's acknowledgement.
     pub async fn put_string_nowait(&self, value: &str) -> CaResult<()> {
         let value = EpicsValue::String(value.into());
+        self.send_backlog_drained().await?;
         self.with_snapshot(|snap| self.send_write_nowait_fast(snap, 0, admit_write(snap, &value)?))
     }
 
@@ -3010,13 +3036,17 @@ impl CaChannel {
         let value = EpicsValue::StringArray(values.iter().map(PvString::from).collect());
         // DBR_STRING = 0. The server interprets each 40-byte element
         // against its own field type (e.g. ENUM menu resolution).
+        self.send_backlog_drained().await?;
         let write = self.with_snapshot(|snap| self.send_write_notify(snap, 0, &value))?;
         within(timeout, write.reply()).await
     }
 
-    /// Fire-and-forget variant of [`Self::put_string_array`].
+    /// [`Self::put_string_array`] with no completion, waiting out the send
+    /// backlog as [`Self::put_nowait`] does and never for the server's
+    /// acknowledgement.
     pub async fn put_string_array_nowait(&self, values: &[String]) -> CaResult<()> {
         let value = EpicsValue::StringArray(values.iter().map(PvString::from).collect());
+        self.send_backlog_drained().await?;
         self.with_snapshot(|snap| self.send_write_nowait_fast(snap, 0, admit_write(snap, &value)?))
     }
 
@@ -3281,6 +3311,9 @@ impl CaChannel {
         if self.refused {
             return Err(self.not_connected());
         }
+        // C `ca_create_subscription` subscribes whatever the wait answers
+        // (`oldChannelNotify.cpp:568-578`).
+        let _ = self.send_backlog_drained().await;
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self.coord_tx.send(CoordRequest::Subscribe {
             cid: self.cid,
@@ -6500,11 +6533,7 @@ mod receive_watchdog_delay_tests {
                     access: AccessRights::from_u32(3),
                     server_addr: addr,
                     priority: 0,
-                    writer: DirectServerWriter {
-                        write_tx: mpsc::unbounded_channel().0,
-                        pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                        io: circuit.clone(),
-                    },
+                    writer: DirectServerWriter::new(mpsc::unbounded_channel().0, circuit.clone()),
                 },
             )))
             .unwrap();
@@ -6817,11 +6846,7 @@ mod disconnect_transition_tests {
                 access: AccessRights::from_u32(3),
                 server_addr: addr(),
                 priority: 0,
-                writer: DirectServerWriter {
-                    write_tx: mpsc::unbounded_channel().0,
-                    pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                    io: io.clone(),
-                },
+                writer: DirectServerWriter::new(mpsc::unbounded_channel().0, io.clone()),
             }))
         };
         let a = types::CircuitIo::new();
@@ -7144,11 +7169,7 @@ mod deadline_tests {
                 server_addr: "127.0.0.1:5064".parse().unwrap(),
                 access_rights: AccessRights::from_u32(3),
                 state: ChannelState::Connected,
-                writer: DirectServerWriter {
-                    write_tx,
-                    pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                    io: types::CircuitIo::new(),
-                },
+                writer: DirectServerWriter::new(write_tx, types::CircuitIo::new()),
                 server_minor: 13,
             },
         );
@@ -7398,11 +7419,8 @@ mod deadline_tests {
         old.close();
         let (write_tx, mut frames) = mpsc::unbounded_channel();
         let new = types::CircuitIo::new();
-        ch.snapshots.get_mut(&ch.cid).unwrap().writer = DirectServerWriter {
-            write_tx,
-            pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            io: new.clone(),
-        };
+        ch.snapshots.get_mut(&ch.cid).unwrap().writer =
+            DirectServerWriter::new(write_tx, new.clone());
         let (many, ()) = tokio::join!(
             CaChannel::get_many_with_timeout(chans, BOUND),
             answer_read(&new, &mut frames)
@@ -7591,7 +7609,6 @@ mod refused_before_queueing_tests {
     //! the refusal to.
     use super::*;
     use epics_base_rs::error::CaOp;
-    use std::sync::atomic::AtomicUsize;
 
     const READ_ONLY: u32 = 1;
     const WRITE_ONLY: u32 = 2;
@@ -7627,11 +7644,7 @@ mod refused_before_queueing_tests {
                 server_addr: "127.0.0.1:5064".parse().unwrap(),
                 access_rights: AccessRights::from_u32(rights),
                 state: ChannelState::Connected,
-                writer: DirectServerWriter {
-                    write_tx,
-                    pending_frames: Arc::new(AtomicUsize::new(0)),
-                    io: types::CircuitIo::new(),
-                },
+                writer: DirectServerWriter::new(write_tx, types::CircuitIo::new()),
                 server_minor: 13,
             },
         );
@@ -8015,11 +8028,7 @@ mod review_race_tests {
             access: AccessRights::from_u32(3),
             server_addr: addr(),
             priority: 0,
-            writer: DirectServerWriter {
-                write_tx: mpsc::unbounded_channel().0,
-                pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                io: io.clone(),
-            },
+            writer: DirectServerWriter::new(mpsc::unbounded_channel().0, io.clone()),
         }))
     }
 

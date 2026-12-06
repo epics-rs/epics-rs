@@ -8,6 +8,7 @@
 //! thread of its own, never a runtime worker nor a thread a circuit or the
 //! coordinator runs on, taking the jobs one at a time in the order queued.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,6 +25,28 @@ const CALLBACK_PRIORITY: ThreadPriority =
     ThreadPriority::Custom(ThreadPriority::Medium.value() - 1);
 
 type Job = Box<dyn FnOnce() + Send>;
+
+thread_local! {
+    static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the calling thread is running a client's user code: libca's
+/// `caClientCallbackThreadId` (`tcpiiu.cpp:459`, `:1719`).
+pub(crate) fn in_callback() -> bool {
+    IN_CALLBACK.get()
+}
+
+/// Run `job` as user code, wherever it runs.
+fn call(job: impl FnOnce()) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IN_CALLBACK.set(self.0);
+        }
+    }
+    let _restore = Restore(IN_CALLBACK.replace(true));
+    job();
+}
 
 enum Msg {
     Run(Job),
@@ -114,7 +137,7 @@ async fn drain(mut rx: mpsc::UnboundedReceiver<Msg>, shared: Arc<Shared>) {
 
 impl Shared {
     fn run(&self, job: Job) {
-        job();
+        call(job);
         self.queued.fetch_sub(1, Ordering::SeqCst);
     }
 

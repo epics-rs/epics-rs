@@ -12,8 +12,8 @@ use futures_util::StreamExt;
 use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::sync::broadcast;
 use epics_base_rs::server::database::{
-    CaClientService, ClientChannel, ClientSubscription, Connection, GetSlot, InProcessEvents,
-    IssuedGet, Ordered, OrderedSubscription, PutCompletion,
+    CaClientService, ClientChannel, ClientFuture, ClientSubscription, Connection, GetSlot,
+    InProcessEvents, IssuedGet, Ordered, OrderedSubscription, PutCompletion,
 };
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
@@ -157,6 +157,14 @@ impl ClientChannel for NetChannel {
                 Err(RecvError::Closed) => return None,
             }
         }
+    }
+
+    fn send_backlog(&self) -> Option<ClientFuture<()>> {
+        let channel = self.channel.clone();
+        Some(Box::pin(async move {
+            // The request's own wait gives the verdict on a lost circuit.
+            let _ = channel.send_backlog_drained().await;
+        }))
     }
 
     fn issue_get<'s>(&self, dbr_type: u16, count: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {

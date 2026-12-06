@@ -124,9 +124,11 @@ impl From<EpicsValue> for PvWrite {
 ///   1180-1187). The hook itself decides whether to update local state on
 ///   rejection.
 ///
-/// The hook's future resolves before the write is sent, so a hook must not
-/// wait on a remote party in it: the CA server awaits it inside the circuit's
-/// dispatch.
+/// The CA server awaits the hook's future inside the circuit's dispatch,
+/// before the write is sent, so a hook must not wait in it for a remote
+/// party's answer. It may wait for an upstream circuit's send backlog to
+/// drain, as the CA gateway's does: libca's `ca_array_put` waits so
+/// (`ca_client_context.cpp:798-820`), and C ca-gateway calls it inline.
 ///
 /// The hook is consulted only on the client → server path. Internal
 /// callers (`ProcessVariable::set`, `put_pv_and_post`) bypass it so

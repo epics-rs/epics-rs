@@ -55,7 +55,7 @@ use epics_libcom_rs::cfmt::CFloat;
 
 use super::types::{
     Answer, CircuitIo, CircuitKey, DirectServerWriter, ReadClaim, ReadDone, ReadReply,
-    ReadReplyMode, ReplySetUp, SEND_BACKPRESSURE_FRAMES, TransportCommand, TransportEvent,
+    ReadReplyMode, ReplySetUp, TransportCommand, TransportEvent,
 };
 
 fn make_read_reply(
@@ -1772,9 +1772,7 @@ pub(crate) fn resolve_tls_handshake_timeout() -> Duration {
 }
 
 struct ServerConnection {
-    write_tx: mpsc::UnboundedSender<Vec<u8>>,
-    pending_frames: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    io: std::sync::Arc<CircuitIo>,
+    writer: DirectServerWriter,
     /// Beacon-arrival notices into `read_loop`'s watchdog inbox.
     /// `BeaconArrival` = healthy beacon (refresh idle watchdog deadline);
     /// `BeaconAnomaly` = anomaly classified by `beacon_monitor` (set the
@@ -1800,8 +1798,8 @@ struct ServerConnection {
 /// [`close::Circuits`] when `run_transport_manager` returns or its
 /// task is aborted) would detach the inner JoinHandles, leaving the
 /// per-server read/write tasks running until process exit. The
-/// `read_task` holds a clone of `write_tx` and the `pending_frames`
-/// Arc, so detaching it keeps the writer alive too. The companion
+/// `read_task` holds a clone of the circuit's writer, so detaching it
+/// keeps the writer alive too. The companion
 /// `CaClient::Drop` only aborts the four top-level tasks
 /// (`coordinator` / `search` / `transport` / `beacon`); without this
 /// `impl Drop`, aborting the transport manager would not cascade to
@@ -1816,8 +1814,7 @@ impl Drop for ServerConnection {
 /// A circuit [`connect_server`] dialed, its pumps not yet running: only
 /// [`close::store`] runs them, as it stores the circuit.
 struct DialedCircuit {
-    write_tx: mpsc::UnboundedSender<Vec<u8>>,
-    pending_frames: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    writer: DirectServerWriter,
     #[cfg(ca_beacon_monitor)]
     beacon_arrival_tx: mpsc::UnboundedSender<WatchdogNotice>,
     close: std::sync::Arc<close::Report>,
@@ -2007,9 +2004,7 @@ pub(super) mod close {
         connections.0.insert(
             dialed.close.key,
             ServerConnection {
-                write_tx: dialed.write_tx,
-                pending_frames: dialed.pending_frames,
-                io: dialed.close.io.clone(),
+                writer: dialed.writer,
                 #[cfg(ca_beacon_monitor)]
                 beacon_arrival_tx: dialed.beacon_arrival_tx,
                 _read_task,
@@ -2172,7 +2167,7 @@ pub(crate) async fn run_transport_manager(
                         // whose death report is not read yet: it retires
                         // here, and the report then finds it gone.
                         if let Some(old) = connections.get(&circuit) {
-                            let dead = (circuit, old.io.clone());
+                            let dead = (circuit, old.writer.io.clone());
                             close::retire(&mut connections, dead);
                         }
                         let (server_addr, priority) = circuit;
@@ -2237,7 +2232,7 @@ pub(crate) async fn run_transport_manager(
                         queued_per_server.insert(circuit, (queued_io, vec![cmd]));
                         continue;
                     }
-                    note_create_queued(&event_tx, &cmd, &connections[&circuit].io);
+                    note_create_queued(&event_tx, &cmd, &connections[&circuit].writer.io);
                 }
 
                 process_command(cmd, &mut connections, &event_tx);
@@ -2389,16 +2384,12 @@ fn process_command(
             let Some(conn) = connections.get(&circuit) else {
                 return;
             };
-            let claim = Claim::for_minor(conn.io.server_minor());
+            let claim = Claim::for_minor(conn.writer.io.server_minor());
             // Ahead of the claim, so ahead of any frame its server answers.
             if let Claim::Connects(access) = claim {
-                let writer = DirectServerWriter {
-                    write_tx: conn.write_tx.clone(),
-                    pending_frames: conn.pending_frames.clone(),
-                    io: conn.io.clone(),
-                };
                 let (type_code, count) = (set_up.type_code, set_up.count);
-                let event = connect_event(cid, None, type_code, count, access, circuit, &writer);
+                let event =
+                    connect_event(cid, None, type_code, count, access, circuit, &conn.writer);
                 let _ = event_tx.send(event);
             }
             let frame = claim.frame(cid, pv_name.as_bytes(), set_up);
@@ -2558,26 +2549,10 @@ fn process_command(
 }
 
 fn send_frame(connections: &mut close::Circuits, circuit: CircuitKey, frame: Vec<u8>) {
-    let server_addr = circuit.0;
-    let failed = if let Some(conn) = connections.get(&circuit) {
-        let pending = conn
-            .pending_frames
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if pending >= SEND_BACKPRESSURE_FRAMES {
-            epics_libcom_rs::stderr_println!(
-                "CA: {server_addr}: send buffer stalled ({pending} frames pending), closing"
-            );
-            true
-        } else {
-            conn.pending_frames
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            conn.write_tx.send(frame).is_err()
-        }
-    } else {
-        false
-    };
-    if failed && let Some(conn) = connections.get(&circuit) {
-        let dead = (circuit, conn.io.clone());
+    if let Some(conn) = connections.get(&circuit)
+        && conn.writer.send_frame(frame).is_err()
+    {
+        let dead = (circuit, conn.writer.io.clone());
         close::retire(connections, dead);
     }
 }
@@ -2614,7 +2589,7 @@ fn rides(
 ) -> bool {
     connections
         .get(&key)
-        .is_some_and(|c| std::sync::Arc::ptr_eq(&c.io, circuit))
+        .is_some_and(|c| std::sync::Arc::ptr_eq(&c.writer.io, circuit))
 }
 
 /// Build one CA identity frame — `CA_PROTO_CLIENT_NAME` (user name) or
@@ -2797,7 +2772,7 @@ async fn connect_server(
     let (stream, bytes_pending_in_os) = dial_ca(server_addr, conn_tmo).await?;
 
     let (write_tx, write_rx) = mpsc::unbounded_channel();
-    let pending_frames = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let direct = DirectServerWriter::new(write_tx, io.clone());
     // C `tcpiiu::unresponsiveCircuit` (`tcpiiu.cpp:899-940`): a single
     // circuit-level flag shared by BOTH the send and receive watchdogs.
     // `sendTimeoutNotify` (send stall) and `receiveTimeoutNotify` /
@@ -2828,8 +2803,7 @@ async fn connect_server(
 
     // Build initial CA handshake.
     let handshake = build_client_handshake(priority, &identity);
-    pending_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let _ = write_tx.send(handshake);
+    let _ = direct.send_frame(handshake);
 
     // Build the read/write pumps; `close::store` starts them. The TLS path
     // wraps the TCP stream in a `tokio_rustls::TlsStream` first; the
@@ -2897,7 +2871,7 @@ async fn connect_server(
             write_loop(
                 writer,
                 write_rx,
-                pending_frames.clone(),
+                io.clone(),
                 CircuitSendWatch {
                     circuit,
                     event_tx: event_tx.clone(),
@@ -2911,11 +2885,7 @@ async fn connect_server(
                 server_addr,
                 priority,
                 event_tx,
-                DirectServerWriter {
-                    write_tx: write_tx.clone(),
-                    pending_frames: pending_frames.clone(),
-                    io: io.clone(),
-                },
+                direct.clone(),
                 watchdog_notices,
                 in_flight.clone(),
                 exception_slot.clone(),
@@ -2933,7 +2903,7 @@ async fn connect_server(
             write_loop(
                 writer,
                 write_rx,
-                pending_frames.clone(),
+                io.clone(),
                 CircuitSendWatch {
                     circuit,
                     event_tx: event_tx.clone(),
@@ -2947,11 +2917,7 @@ async fn connect_server(
                 server_addr,
                 priority,
                 event_tx,
-                DirectServerWriter {
-                    write_tx: write_tx.clone(),
-                    pending_frames: pending_frames.clone(),
-                    io: io.clone(),
-                },
+                direct.clone(),
                 watchdog_notices,
                 in_flight.clone(),
                 exception_slot.clone(),
@@ -2972,7 +2938,7 @@ async fn connect_server(
             write_loop(
                 writer,
                 write_rx,
-                pending_frames.clone(),
+                io.clone(),
                 CircuitSendWatch {
                     circuit,
                     event_tx: event_tx.clone(),
@@ -2986,11 +2952,7 @@ async fn connect_server(
                 server_addr,
                 priority,
                 event_tx,
-                DirectServerWriter {
-                    write_tx: write_tx.clone(),
-                    pending_frames: pending_frames.clone(),
-                    io: io.clone(),
-                },
+                direct.clone(),
                 watchdog_notices,
                 in_flight.clone(),
                 exception_slot.clone(),
@@ -3004,8 +2966,7 @@ async fn connect_server(
     #[cfg(all(test, feature = "client"))]
     dial_hold::wait(server_addr, dial_hold::At::End).await;
     Some(DialedCircuit {
-        write_tx,
-        pending_frames,
+        writer: direct,
         #[cfg(ca_beacon_monitor)]
         beacon_arrival_tx,
         close: report,
@@ -3084,6 +3045,7 @@ impl UnresponsiveGate {
         if newly {
             state.unresponsive = true;
             state.episodes += 1;
+            self.circuit.set_unresponsive(true);
             let _ = event_tx.send(TransportEvent::CircuitUnresponsive {
                 server_addr,
                 priority,
@@ -3164,6 +3126,7 @@ impl UnresponsiveGate {
         let mut state = self.state.lock().unwrap();
         if state.unresponsive {
             state.unresponsive = false;
+            self.circuit.set_unresponsive(false);
             let _ = event_tx.send(TransportEvent::CircuitResponsive {
                 server_addr,
                 priority,
@@ -3253,7 +3216,7 @@ impl SendWatch for CircuitSendWatch {
 async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     mut writer: W,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    pending_frames: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    io: std::sync::Arc<CircuitIo>,
     mut watch: CircuitSendWatch,
     conn_tmo: Duration,
 ) {
@@ -3267,13 +3230,11 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     // `read_loop`).
     let mut batch = Vec::with_capacity(4096);
     while let Some(frame) = rx.recv().await {
-        let mut drained: usize = 1;
         batch.clear();
         batch.extend_from_slice(&frame);
         // Coalesce all queued frames into a single flush.
         while let Ok(frame) = rx.try_recv() {
             batch.extend_from_slice(&frame);
-            drained += 1;
         }
         let end = send_on_circuit(&mut writer, &batch, conn_tmo, &mut watch).await;
         match end {
@@ -3282,17 +3243,7 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
             // practice this arm is the dead socket.
             SendEnd::Dead | SendEnd::Abandoned => return,
         }
-        // Whole batch is on the wire — decrement the backpressure counter.
-        // `pending_frames` decides when `send_frame` should treat a stalled
-        // circuit as disconnected. A saturating `update` never loses a
-        // concurrent `send_frame::fetch_add` (a plain `load`+`store` would)
-        // and never wraps on the occasional `read_loop` echo frame that
-        // bypassed `send_frame`'s increment.
-        pending_frames.update(
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-            |current| current.saturating_sub(drained),
-        );
+        io.sent(batch.len());
     }
 }
 
@@ -3324,11 +3275,11 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     // Helper: emit an echo (or pre-v4.3 READ_SYNC) request. Used on idle
     // expiry, on a send timeout, and on the unresponsive transition (C
     // `unresponsiveCircuitNotify` sets `echoRequestPending`, `tcpiiu.cpp:908`).
-    fn send_echo(write_tx: &mpsc::UnboundedSender<Vec<u8>>, frame: ProbeFrame) -> Result<(), ()> {
-        write_tx.send(frame.bytes().to_vec()).map_err(|_| ())
+    fn send_echo(writer: &DirectServerWriter, frame: ProbeFrame) -> Result<(), ()> {
+        writer.send_frame(frame.bytes().to_vec()).map_err(|_| ())
     }
 
-    let DirectServerWriter { write_tx, io, .. } = &writer;
+    let io = &writer.io;
     // The socket is read straight into `accumulated`. `awaiting` is what the
     // message at its head still lacks once that message's header is in and
     // its body accepted. Room past `READ_ROOM` is earned by bytes that
@@ -3461,8 +3412,8 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 } else {
                     CA_PROTO_EVENTS_ON
                 };
-                if write_tx
-                    .send(CaHeader::new(cmd).to_bytes().to_vec())
+                if writer
+                    .send_frame(CaHeader::new(cmd).to_bytes().to_vec())
                     .is_err()
                 {
                     return;
@@ -3505,7 +3456,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     Some(WatchdogNotice::SendTimeout) => {
                         let frame = ProbeFrame::for_minor(io.server_minor());
                         if unresponsive.answer_send_timeout(&mut watchdog, frame)
-                            && send_echo(write_tx, frame).is_err()
+                            && send_echo(&writer, frame).is_err()
                         {
                             return;
                         }
@@ -3526,7 +3477,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 let frame = ProbeFrame::for_minor(io.server_minor());
                 // A send timeout marked before this expiry moved the deadline.
                 if unresponsive.answer_send_timeout(&mut watchdog, frame) {
-                    if send_echo(write_tx, frame).is_err() {
+                    if send_echo(&writer, frame).is_err() {
                         return;
                     }
                     continue;
@@ -3556,7 +3507,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // for minutes and comes back keeps its circuit, its
                     // channels and its subscriptions, with no re-search.
                     let mark = unresponsive.mark_unresponsive(&event_tx, server_addr, priority);
-                    if mark.newly && send_echo(write_tx, frame).is_err() {
+                    if mark.newly && send_echo(&writer, frame).is_err() {
                         return;
                     }
                     continue;
@@ -3571,7 +3522,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 // long enough for it to expire on the schedule it
                 // would have had without any beacons at all.
                 WatchdogExpiry::SendEcho { suspend_wake, wall_skip } => {
-                    if send_echo(write_tx, frame).is_err() {
+                    if send_echo(&writer, frame).is_err() {
                         return;
                     }
                     if suspend_wake {
@@ -3991,7 +3942,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // opened it. Never echoed back; only the server echoes.
                     let frame = ProbeFrame::for_minor(io.server_minor());
                     if unresponsive.answer_send_timeout(&mut watchdog, frame)
-                        && send_echo(write_tx, frame).is_err()
+                        && send_echo(&writer, frame).is_err()
                     {
                         return;
                     }
@@ -4001,7 +3952,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             unresponsive.mark_responsive(&event_tx, server_addr, priority)
                         }
                         ProbeAnswer::Late => {
-                            if send_echo(write_tx, frame).is_err() {
+                            if send_echo(&writer, frame).is_err() {
                                 return;
                             }
                         }
@@ -4335,11 +4286,7 @@ mod read_loop_tests {
             test_addr(),
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io,
-            },
+            DirectServerWriter::new(write_tx, io),
             beacon_rx,
             crate::client::types::InFlightOps::new(),
             crate::client::types::CaExceptionSlot::default(),
@@ -4690,9 +4637,7 @@ mod server_connection_drop_tests {
 
         let io = crate::client::types::CircuitIo::new();
         let conn = ServerConnection {
-            write_tx,
-            pending_frames: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            io: io.clone(),
+            writer: DirectServerWriter::new(write_tx, io.clone()),
             #[cfg(ca_beacon_monitor)]
             beacon_arrival_tx,
             _read_task: read_task,
@@ -4768,8 +4713,7 @@ mod circuit_bound_command_tests {
         let io = CircuitIo::new();
         let report = close::Report::new(mpsc::unbounded_channel().0, key(), io.clone());
         let dialed = DialedCircuit {
-            write_tx,
-            pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            writer: DirectServerWriter::new(write_tx, io.clone()),
             #[cfg(ca_beacon_monitor)]
             beacon_arrival_tx: mpsc::unbounded_channel().0,
             pumps: close::Pumps::new(
@@ -4902,8 +4846,7 @@ mod circuit_bound_command_tests {
         let report = close::Report::new(event_tx, key(), io.clone());
         let (write_tx, _frames) = mpsc::unbounded_channel();
         let dialed = DialedCircuit {
-            write_tx,
-            pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            writer: DirectServerWriter::new(write_tx, io.clone()),
             #[cfg(ca_beacon_monitor)]
             beacon_arrival_tx: mpsc::unbounded_channel().0,
             pumps: close::Pumps::new(report.clone(), std::future::pending(), async {
@@ -4986,11 +4929,7 @@ fn test_read_loop<R: AsyncRead + Unpin + Send + 'static>(
         "127.0.0.1:5064".parse().unwrap(),
         0,
         event_tx,
-        DirectServerWriter {
-            write_tx,
-            pending_frames: Default::default(),
-            io: io.clone(),
-        },
+        DirectServerWriter::new(write_tx, io.clone()),
         beacon_rx,
         super::types::InFlightOps::new(),
         super::types::CaExceptionSlot::default(),
@@ -5064,8 +5003,7 @@ pub(super) fn spawn_retiring_circuit(
         frame: Some(frame),
     };
     let dialed = DialedCircuit {
-        write_tx: mpsc::unbounded_channel().0,
-        pending_frames: Default::default(),
+        writer: DirectServerWriter::new(mpsc::unbounded_channel().0, io.clone()),
         #[cfg(ca_beacon_monitor)]
         beacon_arrival_tx: mpsc::unbounded_channel().0,
         pumps: close::Pumps::new(
@@ -5211,11 +5149,7 @@ mod recv_body_limit_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
-            },
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
@@ -5272,11 +5206,7 @@ mod recv_body_limit_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
-            },
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
@@ -5364,11 +5294,7 @@ mod split_read_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
-            },
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
             super::super::types::InFlightOps::new(),
             crate::client::types::CaExceptionSlot::default(),
@@ -5469,11 +5395,7 @@ mod malformed_header_close_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
-            },
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
@@ -5520,11 +5442,7 @@ mod malformed_header_close_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
-            },
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
@@ -5644,11 +5562,7 @@ mod error_echo_dispatch_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
-            },
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
@@ -5769,11 +5683,7 @@ mod error_echo_dispatch_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
-            },
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
             in_flight,
             exception_slot,
@@ -5862,11 +5772,7 @@ mod error_echo_dispatch_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: io.clone(),
-            },
+            DirectServerWriter::new(write_tx, io.clone()),
             ba_rx,
             in_flight.clone(),
             crate::client::types::CaExceptionSlot::default(),
@@ -5957,11 +5863,7 @@ mod error_echo_dispatch_tests {
             "127.0.0.1:5064".parse().unwrap(),
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: io.clone(),
-            },
+            DirectServerWriter::new(write_tx, io.clone()),
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
@@ -6078,11 +5980,7 @@ mod write_identity_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
-            },
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
             in_flight,
             exception_slot,
@@ -6194,11 +6092,7 @@ mod flow_control_tests {
             "127.0.0.1:5064".parse().unwrap(),
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
-            },
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
             super::super::types::InFlightOps::new(),
             crate::client::types::CaExceptionSlot::default(),
@@ -6479,11 +6373,10 @@ mod recv_watchdog_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
+            DirectServerWriter::new(
                 write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION),
-            },
+                crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION),
+            ),
             ba_rx,
             super::super::types::InFlightOps::new(),
             crate::client::types::CaExceptionSlot::default(),
@@ -6620,11 +6513,7 @@ mod recv_watchdog_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
-            },
+            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
             super::super::types::InFlightOps::new(),
             crate::client::types::CaExceptionSlot::default(),
@@ -6665,11 +6554,7 @@ mod recv_watchdog_tests {
             "127.0.0.1:5064".parse().unwrap(),
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io,
-            },
+            DirectServerWriter::new(write_tx, io),
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
@@ -6891,21 +6776,22 @@ mod circuit_send_tests {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let pending_frames = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let io = crate::client::types::CircuitIo::new();
+        let write_tx = DirectServerWriter::new(write_tx, io.clone());
         let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
         let socket = Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = BufferedAboveSocketWriter::new(socket.clone());
 
         let frame = vec![0xAAu8; 32];
         write_tx
-            .send(frame.clone())
+            .send_frame(frame.clone())
             .expect("frame enqueue must succeed");
         drop(write_tx);
 
         write_loop(
             writer,
             write_rx,
-            pending_frames.clone(),
+            io.clone(),
             CircuitSendWatch {
                 circuit: (server_addr, 0),
                 event_tx,
@@ -6923,9 +6809,9 @@ mod circuit_send_tests {
              the socket delivers on flush and on nothing else"
         );
         assert_eq!(
-            pending_frames.load(std::sync::atomic::Ordering::SeqCst),
+            io.queued_bytes(),
             0,
-            "the backpressure counter must not drop before the batch is on the wire"
+            "the queued bytes must not drop before the batch is on the wire"
         );
         assert!(
             !unresponsive.is_unresponsive(),
@@ -7057,7 +6943,8 @@ mod write_loop_timeout_tests {
         let server_addr = test_addr();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let pending_frames = Arc::new(AtomicUsize::new(0));
+        let io = crate::client::types::CircuitIo::new();
+        let write_tx = DirectServerWriter::new(write_tx, io.clone());
         let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
         let writer = PartialThenStallWriter {
             first_write: Arc::new(AtomicUsize::new(0)),
@@ -7066,7 +6953,7 @@ mod write_loop_timeout_tests {
         let task = tokio::spawn(write_loop(
             writer,
             write_rx,
-            pending_frames.clone(),
+            io.clone(),
             CircuitSendWatch {
                 circuit: (server_addr, 0),
                 event_tx,
@@ -7076,9 +6963,8 @@ mod write_loop_timeout_tests {
             TEST_CONN_TMO,
         ));
 
-        pending_frames.fetch_add(1, Ordering::SeqCst);
         write_tx
-            .send(vec![0xAAu8; 32])
+            .send_frame(vec![0xAAu8; 32])
             .expect("frame enqueue must succeed");
 
         // First event on the stall must be CircuitUnresponsive (keep the
@@ -7127,6 +7013,8 @@ mod write_loop_timeout_tests {
         let server_addr = test_addr();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let io = crate::client::types::CircuitIo::new();
+        let write_tx = DirectServerWriter::new(write_tx, io.clone());
         let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
         let writer = PartialThenStallWriter {
             first_write: Arc::new(AtomicUsize::new(1)),
@@ -7135,7 +7023,7 @@ mod write_loop_timeout_tests {
         let task = tokio::spawn(write_loop(
             writer,
             write_rx,
-            Arc::new(AtomicUsize::new(1)),
+            io.clone(),
             CircuitSendWatch {
                 circuit: (server_addr, 0),
                 event_tx: event_tx.clone(),
@@ -7144,7 +7032,7 @@ mod write_loop_timeout_tests {
             },
             TEST_CONN_TMO,
         ));
-        write_tx.send(vec![0xAAu8; 32]).unwrap();
+        write_tx.send_frame(vec![0xAAu8; 32]).unwrap();
 
         // not-a-wait: paused clock; steps just past CONN_TMO, the deadline under test.
         tokio::time::sleep(TEST_CONN_TMO + Duration::from_millis(1)).await;
@@ -7176,7 +7064,8 @@ mod write_loop_timeout_tests {
         let server_addr = test_addr();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let pending_frames = Arc::new(AtomicUsize::new(1));
+        let io = crate::client::types::CircuitIo::new();
+        let write_tx = DirectServerWriter::new(write_tx, io.clone());
         let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
         let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = ResumeAfterStallWriter {
@@ -7187,7 +7076,7 @@ mod write_loop_timeout_tests {
         let task = tokio::spawn(write_loop(
             writer,
             write_rx,
-            pending_frames.clone(),
+            io.clone(),
             CircuitSendWatch {
                 circuit: (server_addr, 0),
                 event_tx,
@@ -7199,7 +7088,7 @@ mod write_loop_timeout_tests {
 
         let frame = vec![0xAAu8; 32];
         write_tx
-            .send(frame.clone())
+            .send_frame(frame.clone())
             .expect("frame enqueue must succeed");
 
         // The stall between the partial accept and the resume emits
@@ -7229,9 +7118,9 @@ mod write_loop_timeout_tests {
             "resumed bytes must equal the original frame in order"
         );
         assert_eq!(
-            pending_frames.load(Ordering::SeqCst),
+            io.queued_bytes(),
             0,
-            "the backpressure counter must be decremented once the batch flushed"
+            "the queued bytes must drop once the batch flushed"
         );
         task.abort();
     }
@@ -7248,7 +7137,8 @@ mod write_loop_timeout_tests {
         let server_addr = test_addr();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let pending_frames = Arc::new(AtomicUsize::new(1));
+        let io = crate::client::types::CircuitIo::new();
+        let write_tx = DirectServerWriter::new(write_tx, io.clone());
         let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
         // Recv thread mid-processing when the send stalls.
         unresponsive.set_recv_busy(true);
@@ -7259,7 +7149,7 @@ mod write_loop_timeout_tests {
         let task = tokio::spawn(write_loop(
             writer,
             write_rx,
-            pending_frames.clone(),
+            io.clone(),
             CircuitSendWatch {
                 circuit: (server_addr, 0),
                 event_tx,
@@ -7270,7 +7160,7 @@ mod write_loop_timeout_tests {
         ));
 
         write_tx
-            .send(vec![0xAAu8; 32])
+            .send_frame(vec![0xAAu8; 32])
             .expect("frame enqueue must succeed");
 
         // While recv is busy the stall must restart, not mark unresponsive:
@@ -8329,7 +8219,7 @@ mod priority_circuit_tests {
             .get(&5)
             .expect("the priority-5 channel's circuit writer");
         assert!(
-            !five.write_tx.is_closed(),
+            !five.is_closed(),
             "priority-5 circuit writer must survive the priority-0 teardown"
         );
         cmd_tx
@@ -8538,10 +8428,10 @@ mod circuit_retirement_tests {
         // `retired` stays false → the test fails, as it must on the pre-fix
         // commit.
         let retire_by = epics_libcom_rs::runtime::task::deadline_from_now(Duration::from_secs(5));
-        while tokio::time::Instant::now() < retire_by && !writer.write_tx.is_closed() {
+        while tokio::time::Instant::now() < retire_by && !writer.is_closed() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let retired = writer.write_tx.is_closed();
+        let retired = writer.is_closed();
         // The manager's exit drops its event sender and its circuits, whose
         // drop aborts their pumps, so the channel ends after anything any of
         // them sent.
@@ -9336,11 +9226,7 @@ mod reply_fence_tests {
             "127.0.0.1:5064".parse().unwrap(),
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: io.clone(),
-            },
+            DirectServerWriter::new(write_tx, io.clone()),
             ba_rx,
             in_flight.clone(),
             crate::client::types::CaExceptionSlot::default(),
@@ -9517,11 +9403,7 @@ mod reply_circuit_isolation_tests {
             "127.0.0.1:5064".parse().unwrap(),
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io,
-            },
+            DirectServerWriter::new(write_tx, io),
             beacon_rx,
             crate::client::types::InFlightOps::new(),
             crate::client::types::CaExceptionSlot::default(),
@@ -9774,11 +9656,7 @@ mod send_timeout_watchdog_tests {
                     addr(),
                     0,
                     event_tx.clone(),
-                    DirectServerWriter {
-                        write_tx,
-                        pending_frames: Default::default(),
-                        io: io.clone(),
-                    },
+                    DirectServerWriter::new(write_tx, io.clone()),
                     notices,
                     crate::client::types::InFlightOps::new(),
                     crate::client::types::CaExceptionSlot::default(),
@@ -10224,13 +10102,14 @@ mod send_timeout_watchdog_tests {
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (notice_tx, notice_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
-        let pending_frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let io = crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION);
+        let write_tx = DirectServerWriter::new(write_tx, io.clone());
         let (client_io, mut server_io) = tokio::io::duplex(8192);
         let (client_r, client_w) = tokio::io::split(client_io);
         let writer = reactor.spawn(write_loop(
             client_w,
             write_rx,
-            pending_frames.clone(),
+            io.clone(),
             CircuitSendWatch {
                 circuit: (server_addr, 0),
                 event_tx: event_tx.clone(),
@@ -10246,11 +10125,7 @@ mod send_timeout_watchdog_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx: write_tx.clone(),
-                pending_frames,
-                io: crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION),
-            },
+            write_tx.clone(),
             notice_rx,
             super::super::types::InFlightOps::new(),
             crate::client::types::CaExceptionSlot::default(),
@@ -10281,7 +10156,7 @@ mod send_timeout_watchdog_tests {
                 epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
             }
         });
-        write_tx.send(vec![0u8; PUT]).unwrap();
+        write_tx.send_frame(vec![0u8; PUT]).unwrap();
 
         drained_rx.await.expect("the server reads the whole put");
         assert!(
@@ -10344,11 +10219,12 @@ mod send_timeout_watchdog_tests {
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (notice_tx, notice_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
-        let pending_frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let io = crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION);
+        let write_tx = DirectServerWriter::new(write_tx, io.clone());
         let writer = reactor.spawn(write_loop(
             client_w,
             write_rx,
-            pending_frames.clone(),
+            io.clone(),
             CircuitSendWatch {
                 circuit: (server_addr, 0),
                 event_tx: event_tx.clone(),
@@ -10364,11 +10240,7 @@ mod send_timeout_watchdog_tests {
             server_addr,
             0,
             event_tx,
-            DirectServerWriter {
-                write_tx: write_tx.clone(),
-                pending_frames,
-                io: crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION),
-            },
+            write_tx.clone(),
             notice_rx,
             super::super::types::InFlightOps::new(),
             crate::client::types::CaExceptionSlot::default(),
@@ -10382,7 +10254,7 @@ mod send_timeout_watchdog_tests {
             },
         ));
         let t0 = std::time::Instant::now();
-        write_tx.send(vec![0u8; PUT]).unwrap();
+        write_tx.send_frame(vec![0u8; PUT]).unwrap();
         let drained_at = drained_rx.await.expect("the server reads the whole put");
         assert!(
             event_rx.try_recv().is_err(),

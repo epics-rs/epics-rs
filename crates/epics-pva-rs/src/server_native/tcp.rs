@@ -2179,8 +2179,6 @@ impl MonitorPipelineCredit<'_> {
         // rust#135894, stable since 1.98). `fetch_sub` is not the answer:
         // it wraps to `u32::MAX` at zero, which would hand the emit gate
         // four billion credits at exactly the moment the window is empty.
-        // Same shape `epics-ca-rs` uses to drain `pending_frames`
-        // (`client/transport.rs`).
         if w.update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
             cur.saturating_sub(1)
         }) == 0

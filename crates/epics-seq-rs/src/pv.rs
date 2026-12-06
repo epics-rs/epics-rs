@@ -1060,6 +1060,9 @@ impl Served {
                 if !shared.is_pending(id) {
                     return;
                 }
+                if let Some(wait) = chan.send_backlog() {
+                    wait.await;
+                }
                 // Sent here; the answer is awaited off the dispatcher, so
                 // it holds up nothing.
                 match chan.issue_get(dbr, count, &mut GetSlot::default()) {
@@ -1073,6 +1076,9 @@ impl Served {
             ChanCmd::Put { id, value } => {
                 if id.is_some_and(|id| !shared.is_pending(id)) {
                     return;
+                }
+                if let Some(wait) = chan.send_backlog() {
+                    wait.await;
                 }
                 let put = match (chan.put(value, id.is_some()), id) {
                     (Ok(Some(queued)), None) => queued.await.map(|()| None),

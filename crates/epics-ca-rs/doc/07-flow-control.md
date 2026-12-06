@@ -137,26 +137,23 @@ being dropped.
 
 ## Send-side backpressure (transport)
 
-Distinct from the EVENTS flow control above: the client transport
-also caps its outgoing TCP write queue.
+Distinct from the EVENTS flow control above: a request waits for its
+circuit's outgoing queue, as libca's `eliminateExcessiveSendBacklog`
+waits in `tcpiiu::flush`.
 
-`client/transport.rs::send_frame`, with the threshold in
-`client/types.rs`:
-
-```rust
-pub(crate) const SEND_BACKPRESSURE_FRAMES: usize = 4096;
-
-if pending >= SEND_BACKPRESSURE_FRAMES {
-    stderr_println!("CA: {server_addr}: send buffer stalled ({pending} frames pending), closing");
-    // close::retire the circuit — the coordinator retries from scratch
-}
-```
-
-`pending_frames` counts the number of frames sitting between the
-write_tx mpsc and the OS socket buffer. When it climbs above 4096 the
-write task is stalled (TCP write stuck) and we close the connection
-rather than letting the queue grow without bound. This matches libca
-`flushBlockThreshold` semantics.
+Every frame a circuit sends is queued through
+`DirectServerWriter::send_frame`, which counts its bytes in the
+circuit's `CircuitIo`; `write_loop` subtracts each batch once it is on
+the wire. An async request (`get_with_timeout`, `put_nowait`,
+`subscribe`, ...) that finds more than `0x58000` bytes queued
+(`ca_client_context::flushBlockThreshold`) waits until the queue is
+back at 256 KiB (`comQueSend::flushBlockThreshold`), and fails with
+`Disconnected` only if the circuit turns unresponsive or closes; a
+subscribe goes ahead either way, as `ca_create_subscription` does. A
+request its caller cannot await (`put_no_callback`, `put_callback`,
+`get_callback`, the sync group) and one made from a client callback
+queue at once, as a request from libca's callback thread does. A
+stalled queue never closes the circuit.
 
 Each batch the write loop sends goes through `send_on_circuit`, which
 carries the `EPICS_CA_CONN_TMO` send watchdog (C `tcpSendWatchdog`). A

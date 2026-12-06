@@ -28,6 +28,7 @@ mod a_reconnected_ca_link_serves_no_old_attributes;
 mod a_remote_link_put_that_does_not_convert_alarms;
 mod a_request_behind_a_clear_channel_is_answered_after_it;
 mod a_second_shell_s_as_init_reaches_the_ca_server;
+mod a_send_backlog_waits_for_its_circuit_to_drain;
 mod a_string_put_to_an_enum_link_goes_as_dbr_string;
 mod absence_barrier;
 mod access_rights_spc_nomod;

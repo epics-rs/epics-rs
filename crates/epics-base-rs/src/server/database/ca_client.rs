@@ -71,6 +71,16 @@ pub trait ClientChannel: Send + Sync {
     /// (`iosSynch`, as an in-process channel reads it) lands in `slot`.
     fn issue_get<'s>(&self, dbr_type: u16, count: u32, slot: &'s mut GetSlot) -> IssuedGet<'s>;
 
+    /// The wait libca makes in `eliminateExcessiveSendBacklog` before it
+    /// queues a request (`oldChannelNotify.cpp:289-291`), for a caller that
+    /// awaits it before [`Self::issue_get`], [`Self::put`] or an
+    /// [`OrderedSubscription::read`], whose own wait would block its thread.
+    /// `None` when there is nothing to wait for, as on a channel with no send
+    /// queue.
+    fn send_backlog(&self) -> Option<ClientFuture<()>> {
+        None
+    }
+
     /// `ca_add_masked_array_event` of `count` elements of `dbr_type`: each
     /// value reaches `callback` until the subscription drops, one callback
     /// at a time with the context's others of the channel's kind, in-process
@@ -143,14 +153,15 @@ impl Answered<'_> {
 }
 
 impl dyn ClientChannel + '_ {
-    /// [`issue_get`](ClientChannel::issue_get) on the first poll, waited for.
+    /// [`issue_get`](ClientChannel::issue_get) once its
+    /// [`send_backlog`](ClientChannel::send_backlog) wait is over, waited for.
     #[inline]
     pub fn get(&self, dbr_type: u16, count: u32) -> ClientGet<'_> {
         ClientGet {
             channel: self,
             dbr_type,
             count,
-            reply: None,
+            state: GetState::Unissued,
         }
     }
 }
@@ -161,8 +172,14 @@ pub struct ClientGet<'a> {
     channel: &'a dyn ClientChannel,
     dbr_type: u16,
     count: u32,
-    /// Set once issued, when the answer is not synchronous.
-    reply: Option<ClientFuture<Result<Snapshot, String>>>,
+    state: GetState,
+}
+
+enum GetState {
+    Unissued,
+    Backlogged(ClientFuture<()>),
+    /// Issued, its answer not synchronous.
+    Issued(ClientFuture<Result<Snapshot, String>>),
 }
 
 impl Future for ClientGet<'_> {
@@ -171,19 +188,29 @@ impl Future for ClientGet<'_> {
     #[inline]
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
+        let mut slot = GetSlot::default();
         // Forwarded, not awaited: an async wrapper would copy the answer
         // once more on its way out.
-        let reply = match &mut this.reply {
-            Some(reply) => reply,
-            None => match this
-                .channel
-                .issue_get(this.dbr_type, this.count, &mut GetSlot::default())
-            {
+        loop {
+            let issued = match &mut this.state {
+                GetState::Issued(reply) => return reply.as_mut().poll(cx),
+                GetState::Unissued => match this.channel.send_backlog() {
+                    Some(wait) => {
+                        this.state = GetState::Backlogged(wait);
+                        continue;
+                    }
+                    None => this.channel.issue_get(this.dbr_type, this.count, &mut slot),
+                },
+                GetState::Backlogged(wait) => {
+                    std::task::ready!(wait.as_mut().poll(cx));
+                    this.channel.issue_get(this.dbr_type, this.count, &mut slot)
+                }
+            };
+            match issued {
                 IssuedGet::Ready(got) => return Poll::Ready(got.take()),
-                IssuedGet::Pending(reply) => this.reply.insert(reply),
-            },
-        };
-        reply.as_mut().poll(cx)
+                IssuedGet::Pending(reply) => this.state = GetState::Issued(reply),
+            }
+        }
     }
 }
 

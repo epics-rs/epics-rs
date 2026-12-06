@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use dashmap::DashMap;
 use epics_base_rs::error::{CaError, CaResult};
@@ -31,9 +31,12 @@ pub(crate) type CircuitKey = (SocketAddr, u8);
 
 // --- Direct per-server writer sidecar (Option C, Phase E) ---
 
-/// Send buffer backpressure threshold (matches C EPICS flushBlockThreshold).
-/// If more than this many frames are pending, the connection is stalled.
-pub(crate) const SEND_BACKPRESSURE_FRAMES: usize = 4096;
+/// Queued request bytes past which a request waits for its circuit to drain
+/// before it is queued: C `ca_client_context::flushBlockThreshold`.
+const SEND_BACKLOG_WAIT_ABOVE: usize = 0x58000;
+
+/// How far the wait drains the queue: C `comQueSend::flushBlockThreshold`.
+const SEND_BACKLOG_RESUME_AT: usize = 16 * crate::protocol::COM_BUF_SIZE;
 
 /// Cloneable write handle for an established virtual circuit.
 ///
@@ -44,8 +47,9 @@ pub(crate) const SEND_BACKPRESSURE_FRAMES: usize = 4096;
 /// manager so connection setup/teardown remains centralized.
 #[derive(Clone)]
 pub(crate) struct DirectServerWriter {
-    pub(crate) write_tx: mpsc::UnboundedSender<Vec<u8>>,
-    pub(crate) pending_frames: Arc<AtomicUsize>,
+    /// Private, so a frame reaches the circuit only through
+    /// [`Self::send_frame`], which counts it.
+    write_tx: mpsc::UnboundedSender<Vec<u8>>,
     /// The circuit's own IO table: a request sent through this writer
     /// registers here, so its answer and its disconnect come from the
     /// circuit that carries it.
@@ -53,37 +57,39 @@ pub(crate) struct DirectServerWriter {
 }
 
 impl DirectServerWriter {
-    pub(crate) fn send_frame(&self, frame: Vec<u8>) -> CaResult<()> {
-        let pending = self.pending_frames.load(Ordering::Relaxed);
-        if pending >= SEND_BACKPRESSURE_FRAMES {
-            return Err(CaError::Disconnected);
-        }
+    pub(crate) fn new(write_tx: mpsc::UnboundedSender<Vec<u8>>, io: Arc<CircuitIo>) -> Self {
+        Self { write_tx, io }
+    }
 
-        self.pending_frames.fetch_add(1, Ordering::Relaxed);
+    #[cfg(all(test, tokio_backend))]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.write_tx.is_closed()
+    }
+
+    /// Queue `frame` on the circuit, refused only once its writer is gone.
+    /// Every byte the circuit sends is queued here, so the circuit's backlog
+    /// counts each of them once.
+    pub(crate) fn send_frame(&self, frame: Vec<u8>) -> CaResult<()> {
+        let len = frame.len();
+        self.io.send.bytes.fetch_add(len, Ordering::SeqCst);
         if self.write_tx.send(frame).is_err() {
-            // same accounting fix as write_loop — use atomic
-            // CAS instead of load + store so a concurrent
-            // `send_frame` increment cannot be silently overwritten.
-            // The send-failure rollback decrements exactly one frame
-            // and saturates at zero (a concurrent write_loop drain
-            // may already have driven the counter below 1).
-            let mut current = self.pending_frames.load(Ordering::Relaxed);
-            loop {
-                let next = current.saturating_sub(1);
-                match self.pending_frames.compare_exchange_weak(
-                    current,
-                    next,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(observed) => current = observed,
-                }
-            }
+            // Nothing will drain it: the writer that would has ended.
+            self.io.send.bytes.fetch_sub(len, Ordering::SeqCst);
             return Err(CaError::Disconnected);
         }
         Ok(())
     }
+}
+
+/// A circuit's queued request bytes, C `comQueSend::nBytesPending`, and what
+/// a request waiting for them to drain needs to know.
+#[derive(Default)]
+pub(crate) struct SendBacklog {
+    bytes: AtomicUsize,
+    /// C `tcpiiu::unresponsiveCircuit`, which fails the wait
+    /// (`tcpiiu.cpp:1727-1736`).
+    unresponsive: AtomicBool,
+    changed: epics_base_rs::runtime::sync::Notify,
 }
 
 // --- Channel snapshot sidecar (Option C, Phase B) ---
@@ -997,6 +1003,7 @@ pub(crate) struct CircuitIo {
     /// that found the server (`tcpiiu.cpp:697`) until the server's
     /// `CA_PROTO_VERSION` declares its own (`:2196-2199`).
     server_minor: AtomicU16,
+    send: SendBacklog,
 }
 
 enum IoTable {
@@ -1101,7 +1108,57 @@ impl CircuitIo {
             table: parking_lot::Mutex::new(IoTable::Open(OpenIo::default())),
             watchdog_expiry: parking_lot::Mutex::new(None),
             server_minor: AtomicU16::new(minor),
+            send: SendBacklog::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_bytes(&self) -> usize {
+        self.send.bytes.load(Ordering::SeqCst)
+    }
+
+    /// `bytes` queued through [`DirectServerWriter::send_frame`] are on the
+    /// wire.
+    pub(crate) fn sent(&self, bytes: usize) {
+        let before = self.send.bytes.fetch_sub(bytes, Ordering::SeqCst);
+        if before > SEND_BACKLOG_RESUME_AT && before - bytes <= SEND_BACKLOG_RESUME_AT {
+            self.send.changed.notify_waiters();
+        }
+    }
+
+    /// C `tcpiiu::unresponsiveCircuit`, as the circuit's liveness owner sets
+    /// and clears it.
+    pub(crate) fn set_unresponsive(&self, unresponsive: bool) {
+        self.send.unresponsive.store(unresponsive, Ordering::SeqCst);
+        self.send.changed.notify_waiters();
+    }
+
+    /// C `ca_client_context::eliminateExcessiveSendBacklog`
+    /// (`ca_client_context.cpp:798-820`) with `tcpiiu::flush`
+    /// (`tcpiiu.cpp:1710-1744`): past [`SEND_BACKLOG_WAIT_ABOVE`] queued, a
+    /// request waits until the circuit has drained to
+    /// [`SEND_BACKLOG_RESUME_AT`], failing only once the circuit is
+    /// unresponsive or gone. User code running as a client callback never
+    /// waits, as on libca's callback thread: it would hold up every other
+    /// callback of its client.
+    pub(crate) async fn send_backlog_drained(&self) -> CaResult<()> {
+        if self.send.bytes.load(Ordering::SeqCst) <= SEND_BACKLOG_WAIT_ABOVE
+            || super::callbacks::in_callback()
+        {
+            return Ok(());
+        }
+        loop {
+            let changed = self.send.changed.notified();
+            let mut changed = std::pin::pin!(changed);
+            changed.as_mut().enable();
+            if !self.is_open() || self.send.unresponsive.load(Ordering::SeqCst) {
+                return Err(CaError::Disconnected);
+            }
+            if self.send.bytes.load(Ordering::SeqCst) <= SEND_BACKLOG_RESUME_AT {
+                return Ok(());
+            }
+            changed.await;
+        }
     }
 
     /// A circuit whose server's minor is `CA_UKN_MINOR_VERSION`.
@@ -1277,6 +1334,7 @@ impl CircuitIo {
         else {
             return;
         };
+        self.send.changed.notify_waiters();
         OpenIo::fail(
             open.reads.into_values().filter_map(ReadIo::into_get),
             open.writes.into_values().map(|(_, tx)| tx),
@@ -1659,6 +1717,81 @@ mod default_exception_tests {
             source: ExceptionSite::NullFile,
         };
         assert!(render_default_exception(&exc, "T").is_none());
+    }
+}
+
+#[cfg(test)]
+mod send_backlog_tests {
+    //! The send-backlog wait by its boundaries: the queued bytes against
+    //! `SEND_BACKLOG_WAIT_ABOVE` and `SEND_BACKLOG_RESUME_AT`, the circuit lost
+    //! under a waiting request, and a request from user code.
+    use super::*;
+    use std::pin::{Pin, pin};
+    use std::task::{Context, Poll, Waker};
+
+    fn queued(bytes: usize) -> (Arc<CircuitIo>, mpsc::UnboundedReceiver<Vec<u8>>) {
+        let io = CircuitIo::new();
+        let (tx, rx) = mpsc::unbounded_channel();
+        DirectServerWriter::new(tx, io.clone())
+            .send_frame(vec![0; bytes])
+            .unwrap();
+        (io, rx)
+    }
+
+    fn poll(wait: Pin<&mut impl Future<Output = CaResult<()>>>) -> Poll<CaResult<()>> {
+        wait.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    #[test]
+    fn a_request_waits_only_past_the_bound_and_until_drained() {
+        let (io, _frames) = queued(SEND_BACKLOG_WAIT_ABOVE);
+        assert!(matches!(
+            poll(pin!(io.send_backlog_drained())),
+            Poll::Ready(Ok(()))
+        ));
+
+        let (io, _frames) = queued(SEND_BACKLOG_WAIT_ABOVE + 1);
+        let mut wait = pin!(io.send_backlog_drained());
+        assert!(poll(wait.as_mut()).is_pending());
+        io.sent(SEND_BACKLOG_WAIT_ABOVE - SEND_BACKLOG_RESUME_AT);
+        assert!(poll(wait.as_mut()).is_pending());
+        io.sent(1);
+        assert!(matches!(poll(wait.as_mut()), Poll::Ready(Ok(()))));
+    }
+
+    #[test]
+    fn a_waiting_request_fails_once_the_circuit_is_lost() {
+        let losses: [fn(&CircuitIo); 2] = [|io| io.set_unresponsive(true), |io| io.close()];
+        for lose in losses {
+            let (io, _frames) = queued(SEND_BACKLOG_WAIT_ABOVE + 1);
+            let mut wait = pin!(io.send_backlog_drained());
+            assert!(poll(wait.as_mut()).is_pending());
+            lose(&io);
+            assert!(matches!(
+                poll(wait.as_mut()),
+                Poll::Ready(Err(CaError::Disconnected))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_request_from_user_code_does_not_wait() {
+        let (io, _frames) = queued(SEND_BACKLOG_WAIT_ABOVE + 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::client::callbacks::CallbackLane::inline().run(move || {
+            let _ = tx.send(poll(pin!(io.send_backlog_drained())));
+        });
+        assert!(matches!(rx.recv().unwrap(), Poll::Ready(Ok(()))));
+    }
+
+    #[test]
+    fn a_frame_no_writer_takes_is_not_counted() {
+        let io = CircuitIo::new();
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(rx);
+        let sent = DirectServerWriter::new(tx, io.clone()).send_frame(vec![0; 64]);
+        assert!(matches!(sent, Err(CaError::Disconnected)));
+        assert_eq!(io.queued_bytes(), 0);
     }
 }
 

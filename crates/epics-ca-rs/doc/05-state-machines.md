@@ -356,8 +356,9 @@ A few invariants worth explicitly stating:
    and that circuit's read loop claims from.
 
 2. **Bounded memory**: every per-channel structure has a fixed
-   upper bound. Per-subscription mpsc is bounded (256). Per-server
-   write queue is bounded (4096 frames). Diagnostic history is bounded
+   upper bound. Per-subscription mpsc is bounded (256). Per-circuit
+   send queue holds at most `0x58000` bytes plus one request for an
+   async caller, which waits for it to drain. Diagnostic history is bounded
    (256 events). There is no growth path on long-running soak.
 
 3. **In-flight failure**: every operation that produces a future

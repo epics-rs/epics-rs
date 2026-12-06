@@ -89,6 +89,9 @@ impl Mock {
             while !halt.load(Ordering::SeqCst) {
                 match tcp.accept() {
                     Ok((stream, _)) => {
+                        // macOS and Windows hand it over non-blocking, as the
+                        // listener is.
+                        stream.set_nonblocking(false).expect("a blocking circuit");
                         let (halt, gate, counted) = (halt.clone(), gate.clone(), counted.clone());
                         circuits.push(thread::spawn(move || serve(stream, &halt, &gate, &counted)));
                     }

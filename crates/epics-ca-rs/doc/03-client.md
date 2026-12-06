@@ -263,7 +263,7 @@ Establishes a new TCP connection (`client/transport.rs::connect_server`):
 3. OS keepalive: 15 s idle, 5 s probe interval (`set_circuit_keepalive`)
 4. Build initial handshake frame: VERSION + CLIENT_NAME + HOST_NAME
 5. Build the read and write pumps (`close::Pumps`)
-6. Return `DialedCircuit { write_tx, pending_frames, close, pumps, ... }`;
+6. Return `DialedCircuit { writer, close, pumps, ... }`;
    `close::store` starts the pumps and files the circuit as a
    `ServerConnection`
 
@@ -306,19 +306,19 @@ the circuit's `CircuitIo`; the rest go to the coordinator as a
 ### Write loop (`write_loop`)
 
 Drains outgoing frames from mpsc, batches them into a single
-`writer.write_all`, with a 10-second send timeout
-(`SEND_BACKPRESSURE_FRAMES = 4096` triggers connection close on
-backpressure). On any I/O error it returns. However a pump ends,
+`writer.write_all`, under the `EPICS_CA_CONN_TMO` send watchdog. On
+any I/O error it returns. However a pump ends,
 returning or panicking, its death guard reports the circuit to the
 transport manager, which retires it and emits its one `TcpClosed`
 (`close::retire`); only that module can make the event.
 
 ### Backpressure
 
-`pending_frames: AtomicUsize` is incremented on every queued frame and
-decremented when the writer drains. If it climbs above 4096 the
-connection is closed (rather than allowing the queue to grow without
-bound). This is the same threshold C libca uses.
+`DirectServerWriter::send_frame` counts every queued byte in the
+circuit's `CircuitIo` and `write_loop` subtracts what reaches the
+wire. An async request finding more than `0x58000` bytes queued waits
+until 256 KiB remain, as libca's `eliminateExcessiveSendBacklog` does;
+see `07-flow-control.md`.
 
 ## Subscription registry (`subscription.rs`)
 

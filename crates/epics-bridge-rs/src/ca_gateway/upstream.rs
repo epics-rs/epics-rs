@@ -788,7 +788,8 @@ impl PvTask {
     /// `life()` answers the exist tests at connect (`:512-518`), and the get
     /// is followed by `monitor()` + `propMonitor()` (`:1703-1705`), whose
     /// first event readies it ([`Self::offer`]); no-cache `activate`
-    /// adds the vc with the get's value (`:397-398`).
+    /// adds the vc with the get's value (`:397-398`), or with none a
+    /// placeholder of the type the channel connected with.
     ///
     /// [`pending`]: epics_base_rs::server::pv::ProcessVariable::pending
     async fn revive(&mut self, channel: &CaChannel) {
@@ -831,7 +832,9 @@ impl PvTask {
             if let Some(snap) = &ctrl {
                 dead.set_metadata(ctrl_metadata(snap));
             }
-            let value = ctrl.map_or_else(|| dead.snapshot().value, |snap| snap.value);
+            // The dead value's type is the previous life's: CREATE_CHAN
+            // advertises it, and the IOC may have come back with another.
+            let value = ctrl.map_or_else(|| channel_placeholder(channel), |snap| snap.value);
             let shadow = dead
                 .respawn(value)
                 .with_no_elements(channel_elements(channel));
@@ -4374,6 +4377,64 @@ ASG(NewGroup) {
             "the replacement is seeded by the control get"
         );
 
+        mgr.shutdown().await;
+    }
+
+    /// A no-cache revival with no control get serves the native type the IOC
+    /// came back with, not the type of the value the dead PV held: CREATE_CHAN
+    /// advertises the stored value's type.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_no_cache_revival_without_its_control_get_takes_the_new_native_type() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let name = "C42:retyped";
+        let server = CaServer::builder()
+            .port(0)
+            .pv(name, EpicsValue::Double(1.5))
+            .build()
+            .await
+            .expect("CA server");
+        let port = server.udp_port();
+        let upstream_db = server.database().clone();
+        let _upstream = tokio::spawn(async move { server.run().await });
+        pin_env(port);
+        let db = Arc::new(PvDatabase::new());
+        let mut mgr = pinned_manager_full(
+            db.clone(),
+            Arc::new(RwLock::new(PvCache::new())),
+            CacheMode::NoCache,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        mgr.metadata_seed_timeout = Duration::ZERO;
+        mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+            .await
+            .expect("connects");
+        let first = db.find_pv(name).expect("first life");
+
+        upstream_db
+            .remove_simple_pv(name)
+            .await
+            .expect("upstream PV");
+        until("death", || db.find_pv(name).is_none()).await;
+        upstream_db
+            .add_pv(name, EpicsValue::Enum(3))
+            .await
+            .expect("upstream back as an enum");
+        until("revival", || {
+            db.find_pv(name).is_some_and(|pv| !Arc::ptr_eq(&pv, &first))
+        })
+        .await;
+
+        let revived = db.find_pv(name).expect("revived");
+        assert_eq!(
+            revived.snapshot().value.dbr_type(),
+            DbFieldType::Enum,
+            "{:?}",
+            revived.snapshot().value
+        );
         mgr.shutdown().await;
     }
 

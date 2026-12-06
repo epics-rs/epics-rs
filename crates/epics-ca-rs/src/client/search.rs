@@ -440,6 +440,34 @@ impl RoundTripEstimate {
     }
 }
 
+/// The datagrams one send round carried, C `dgSeqNoAtTimerExpireBegin` /
+/// `End`, and when it went out, C `timeAtLastSend`.
+#[derive(Clone, Copy)]
+struct SendRound {
+    seq_begin: u32,
+    seq_end: u32,
+    at: Instant,
+}
+
+impl SendRound {
+    /// C `searchTimer`'s constructor (`searchTimer.cpp:45-56`).
+    fn new(at: Instant) -> Self {
+        Self {
+            seq_begin: 0,
+            seq_end: 0,
+            at,
+        }
+    }
+
+    /// C `searchTimer::uninstallChanDueToSuccessfulSearchResponse`
+    /// (`searchTimer.cpp:335-346`): the round trip a reply times when it
+    /// echoes one of this round's datagrams, or echoes none.
+    fn round_trip(&self, seq: Option<u32>, now: Instant) -> Option<f64> {
+        seq.is_none_or(|s| self.seq_begin <= s && s <= self.seq_end)
+            .then(|| now.saturating_duration_since(self.at).as_secs_f64())
+    }
+}
+
 /// C `searchTimer::period` (`searchTimer.cpp:391-395`).
 fn rung_period(index: usize, rtte: &RoundTripEstimate) -> Duration {
     crate::estdlib::duration_from_secs(f64::from(1u32 << index) * rtte.get())
@@ -454,15 +482,12 @@ struct EarlyRung {
     /// C `chanListRespPending`.
     resp: BTreeMap<i64, u32>,
     next_expiry: Instant,
-    time_at_last_send: Instant,
+    /// The last expiry's round.
+    last: SendRound,
     frames_per_try: f64,
     frames_per_try_congest_thresh: f64,
     search_attempts: u32,
     search_responses: u32,
-    /// C `dgSeqNoAtTimerExpireBegin` / `End`: the datagrams the last expiry
-    /// sent, one of which a reply must echo to time the round trip.
-    seq_begin: u32,
-    seq_end: u32,
 }
 
 impl EarlyRung {
@@ -471,13 +496,11 @@ impl EarlyRung {
             req: BTreeMap::new(),
             resp: BTreeMap::new(),
             next_expiry: deadline_after(now, rung_period(index, rtte)),
-            time_at_last_send: now,
+            last: SendRound::new(now),
             frames_per_try: INITIAL_TRIES_PER_FRAME,
             frames_per_try_congest_thresh: f64::MAX,
             search_attempts: 0,
             search_responses: 0,
-            seq_begin: 0,
-            seq_end: 0,
         }
     }
 
@@ -583,6 +606,9 @@ struct SearchEngineState {
     head_key: i64,
     buckets: Vec<Vec<u32>>,
     current_bucket: usize,
+    /// The ring's last tick: every tick opens a window, as C
+    /// `searchTimer::expire` does whether or not it sends.
+    ring_last: SendRound,
     /// Shared per-channel SEARCH attempt counter — bumped on every
     /// fanout (each early-rung and bucket-tick send) so
     /// [`super::CaChannel::search_attempts`] (CA-035) returns the
@@ -598,9 +624,9 @@ struct SearchEngineState {
     breakers: CircuitBreakerRegistry,
     /// The last sequence number a SEARCH datagram's VERSION header carried
     /// with the `sequenceNoIsValid` marker (C `udpiiu::sequenceNumber`). The
-    /// server echoes it, and an echo from an early rung's last round times
-    /// the round trip; resolution never depends on it (see
-    /// `handle_search_response`).
+    /// server echoes it, and an echo from the last round of the rung or ring
+    /// holding the search times the round trip; resolution never depends on
+    /// it (see `handle_search_response`).
     dgram_seq: u32,
     /// `EPICS_RS_CLIENT_IGNORE` filter snapshot taken at startup.
     /// Rust-only client-side extension — NOT the C
@@ -676,6 +702,7 @@ impl SearchEngineState {
             head_key: 0,
             buckets: (0..N_SEARCH_BUCKETS).map(|_| Vec::new()).collect(),
             current_bucket: 0,
+            ring_last: SendRound::new(now),
             attempts,
             penalty: HashMap::new(),
             breakers: CircuitBreakerRegistry::new(),
@@ -718,7 +745,8 @@ impl SearchEngineState {
     }
 
     /// Put `cid`, in no list, on early rung `rung`, or in the ring when that
-    /// rung is past the top or as slow as the ring's tick.
+    /// rung is past the top or as slow as the ring's tick, which then sends
+    /// the search no later than the rung would.
     fn enlist_from(&mut self, rung: usize, cid: u32, now: Instant) -> Slot {
         if rung < self.rungs.len() && rung_period(rung, &self.rtte) < self.tick {
             self.install_early(rung, cid, now)
@@ -776,12 +804,14 @@ impl SearchEngineState {
         r.rate_last_round();
         r.search_attempts = 0;
         r.search_responses = 0;
-        r.seq_begin = first_unused;
-        r.seq_end = first_unused.wrapping_sub(1);
         let missed =
             (now.duration_since(r.next_expiry).as_secs_f64() / period.as_secs_f64()) as u32;
-        r.time_at_last_send = deadline_after(r.next_expiry, period * missed);
-        r.next_expiry = deadline_after(r.time_at_last_send, period);
+        r.last = SendRound {
+            seq_begin: first_unused,
+            seq_end: first_unused.wrapping_sub(1),
+            at: deadline_after(r.next_expiry, period * missed),
+        };
+        r.next_expiry = deadline_after(r.last.at, period);
     }
 
     /// When the earliest early rung holding a channel expires.
@@ -817,7 +847,6 @@ impl SearchEngineState {
         for cid in std::mem::take(&mut self.rungs[rung].resp).into_values() {
             self.climb_to(rung + 1, cid, now);
         }
-        self.rungs[rung].time_at_last_send = now;
 
         let Self {
             pending,
@@ -830,11 +859,11 @@ impl SearchEngineState {
         } = self;
         let r = &mut rungs[rung];
         r.rate_last_round();
-        r.seq_begin = dgram_seq.wrapping_add(1);
+        let seq_begin = dgram_seq.wrapping_add(1);
         r.search_attempts = 0;
         r.search_responses = 0;
         let mut frames = Vec::new();
-        let mut frame = Datagram::new(r.seq_begin);
+        let mut frame = Datagram::new(seq_begin);
         let mut frames_sent = 0u32;
         while let Some((_, cid)) = r.req.pop_first() {
             let Some(p) = pending.get_mut(&cid) else {
@@ -870,27 +899,33 @@ impl SearchEngineState {
                 .fetch_add(1, Ordering::Relaxed);
         }
         flush(&mut frame, dgram_seq, &mut frames);
-        r.seq_end = *dgram_seq;
+        r.last = SendRound {
+            seq_begin,
+            seq_end: *dgram_seq,
+            at: now,
+        };
         frames
     }
 
     /// C `uninstallChanDueToSuccessfulSearchResponse` (`udpiiu.cpp:1211-1226`,
-    /// `searchTimer.cpp:310-342`) for a search on an early rung: a reply
-    /// echoing one of the datagrams its rung last sent, or echoing none,
-    /// times the round trip, and the reply completing a fully answered round
-    /// sends the rung's waiting channels at once.
+    /// `searchTimer.cpp:323-361`): a reply echoing one of the datagrams the
+    /// rung or ring holding its search last sent, or echoing none, times the
+    /// round trip, and on a rung the reply completing a fully answered round
+    /// sends the rung's waiting channels at once. A governed search, in no
+    /// timer, times nothing.
     fn take_found(&mut self, cid: u32, seq: Option<u32>, now: Instant) -> Option<PendingSearch> {
         let p = self.take_pending(cid)?;
-        let (Slot::EarlyReq { rung, .. } | Slot::EarlyResp { rung, .. }) = p.slot else {
+        let rung = match p.slot {
+            Slot::EarlyReq { rung, .. } | Slot::EarlyResp { rung, .. } => Some(rung),
+            Slot::Bucket(_) => None,
+            Slot::Governed => return Some(p),
+        };
+        let round = rung.map_or(self.ring_last, |i| self.rungs[i].last);
+        let Some(measured) = round.round_trip(seq, now) else {
             return Some(p);
         };
-        let Self { rungs, rtte, .. } = self;
-        let r = &mut rungs[rung];
-        if seq.is_none_or(|s| r.seq_begin <= s && s <= r.seq_end) {
-            rtte.update(
-                now.saturating_duration_since(r.time_at_last_send)
-                    .as_secs_f64(),
-            );
+        self.rtte.update(measured);
+        if let Some(r) = rung.map(|i| &mut self.rungs[i]) {
             if r.search_responses < u32::MAX {
                 r.search_responses += 1;
                 if r.search_responses == r.search_attempts && !r.req.is_empty() {
@@ -1562,7 +1597,8 @@ async fn run_engine(
             }
 
             _ = tick.tick() => {
-                process_bucket(&mut state, &mut transport, &nameserver_send_txs).await;
+                process_bucket(&mut state, Instant::now(), &mut transport, &nameserver_send_txs)
+                    .await;
             }
 
             _ = governor.tick() => release_governed(&mut state, Instant::now()),
@@ -2618,11 +2654,10 @@ fn handle_search_response(
 /// the fact; the bucket scheduler prevents storms by construction.
 async fn process_bucket(
     state: &mut SearchEngineState,
+    now: Instant,
     transport: &mut SearchTransport,
     nameserver_txs: &[mpsc::Sender<Vec<u8>>],
 ) {
-    let now = Instant::now();
-
     // Expire old penalties.
     state.penalty.retain(|_, entry| entry.until > now);
 
@@ -2677,20 +2712,23 @@ async fn process_bucket(
 
     state.current_bucket = (state.current_bucket + 1) % N_SEARCH_BUCKETS;
 
-    if to_send.is_empty() {
-        return;
+    let seq_begin = state.dgram_seq.wrapping_add(1);
+    if !to_send.is_empty() {
+        fire_searches(state, &to_send, transport, nameserver_txs).await;
     }
-
-    fire_searches(state, &to_send, transport, nameserver_txs).await;
+    state.ring_last = SendRound {
+        seq_begin,
+        seq_end: state.dgram_seq,
+        at: now,
+    };
 }
 
 /// Build batched UDP SEARCH datagrams for `cids` and send via every
 /// destination + nameserver channel. One VERSION header per datagram
 /// carries the rolling sequence number with the `sequenceNoIsValid`
-/// marker (matches C EPICS `dgSeqNo`); libca's server echoes it to
-/// feed libca's `searchTimer` RTT/stale-round scoring. The Rust client
-/// sends it for wire-parity but resolves replies unconditionally (see
-/// `handle_search_response`).
+/// marker (matches C EPICS `dgSeqNo`); the server echoes it, and the
+/// echo times the round trip as libca's `searchTimer` does. Replies
+/// resolve unconditionally (see `handle_search_response`).
 async fn fire_searches(
     state: &mut SearchEngineState,
     cids: &[u32],
@@ -2707,10 +2745,9 @@ async fn fire_searches(
         // must be echoed in the reply VERSION (C `cas_send_dg_msg`,
         // `caserverio.c:194-197`). Pre-fix Rust sent `0x8000`, which
         // libca never recognises — the server then never echoed the
-        // seqno. We send the correct marker for wire-parity; the
-        // echo of a ring datagram falls in no early rung's window
-        // (`take_found`), so it times no round trip, and replies
-        // resolve unconditionally, matching C `searchRespAction`.
+        // seqno. Its echo times the round trip while it falls in the
+        // ring's last window (`take_found`), and replies resolve
+        // unconditionally, matching C `searchRespAction`.
         h.data_type = 1;
         h.cid = state.dgram_seq;
         h.to_bytes()
@@ -3264,6 +3301,94 @@ mod tests {
             state.rtte.get()
         );
         assert!(rung_period(0, &state.rtte) > Duration::from_millis(100));
+    }
+
+    /// Three slow replies push the round-trip estimate to the ring's tick, so
+    /// new searches go to the ring; replies to the ring's searches time the
+    /// round trip too (`searchTimer.cpp:323-361`), and once they come fast
+    /// new searches start on the first early rung again.
+    #[epics_macros_rs::epics_test]
+    async fn ring_replies_bring_new_searches_back_to_the_first_rung() {
+        let tick = MIN_NORMAL_TICK.get();
+        let mut now = Instant::now();
+        let mut state = SearchEngineState::with_attempts(
+            std::sync::Arc::new(dashmap::DashMap::new()),
+            tick,
+            now,
+        );
+        let slow = Duration::from_secs(1);
+        for cid in 1..=3 {
+            schedule(&mut state, cid, SearchReason::Initial, now);
+            let (sent_at, seq) = (0..1_000)
+                .find_map(|_| {
+                    let due = state.next_due()?;
+                    let frames = state.expire_due(due);
+                    let answerable = matches!(
+                        state.pending[&cid].slot,
+                        Slot::EarlyResp { rung, .. } if rung_period(rung, &state.rtte) > slow
+                    );
+                    frames
+                        .iter()
+                        .map(|f| searches(f))
+                        .find(|(_, cids)| answerable && cids.contains(&cid))
+                        .map(|(seq, _)| (due, seq))
+                })
+                .expect("sent on a rung slower than the reply");
+            now = deadline_after(sent_at, slow);
+            state.take_found(cid, Some(seq), now);
+        }
+        assert!(
+            rung_period(0, &state.rtte) >= tick,
+            "{} s",
+            state.rtte.get()
+        );
+
+        let ns: SocketAddr = "127.0.0.1:5064".parse().unwrap();
+        let mut transport =
+            SearchTransport::name_servers_only(&[ns_entry(ns)]).expect("non-empty NS list");
+        let (ns_tx, mut ns_rx) = mpsc::channel(4);
+        let mut cid = 3;
+        let mut fast_replies = 0;
+        loop {
+            cid += 1;
+            schedule(&mut state, cid, SearchReason::Initial, now);
+            if !matches!(state.pending[&cid].slot, Slot::Bucket(_)) {
+                break;
+            }
+            assert!(
+                fast_replies < 10,
+                "{fast_replies} fast replies left the estimate at {} s",
+                state.rtte.get()
+            );
+            now = deadline_after(now, tick);
+            process_bucket(
+                &mut state,
+                now,
+                &mut transport,
+                std::slice::from_ref(&ns_tx),
+            )
+            .await;
+            let (seq, cids) = searches(&ns_rx.try_recv().expect("the ring sent the search"));
+            assert!(cids.contains(&cid));
+            state.take_found(
+                cid,
+                Some(seq),
+                deadline_after(now, Duration::from_millis(1)),
+            );
+            fast_replies += 1;
+        }
+        assert!(matches!(
+            state.pending[&cid].slot,
+            Slot::EarlyReq { rung: 0, .. }
+        ));
+        let due = state.next_due().expect("an early rung holds it");
+        assert!(due < deadline_after(now, tick));
+        assert!(
+            state
+                .expire_due(due)
+                .iter()
+                .any(|f| searches(f).1.contains(&cid))
+        );
     }
 
     /// A beacon anomaly restarts a search on a later early rung or in the

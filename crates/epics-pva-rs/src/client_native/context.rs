@@ -632,8 +632,12 @@ impl PvaClient {
         // drive the SEARCH path instead of the process environment. One
         // spawn per client, as pvxs's one `ContextImpl`: concurrent first
         // callers wait on it rather than each binding sockets.
+        if self.inner.pool.is_shutdown() {
+            return Err(PvaError::Protocol("context closed".into()));
+        }
         let reactor = self.inner.pool.bind(reactor)?;
-        self.inner
+        let engine = self
+            .inner
             .search
             .get_or_try_init(|| {
                 SearchEngine::spawn_with_config(
@@ -646,7 +650,12 @@ impl PvaClient {
                     self.inner.config.tcp_timeout,
                 )
             })
-            .await
+            .await?;
+        // One started by a call that raced `close` stops with it.
+        if self.inner.pool.is_shutdown() {
+            engine.close();
+        }
+        Ok(engine)
     }
 
     pub(crate) async fn channel(&self, pv_name: &str) -> PvaResult<Arc<Channel>> {
@@ -1170,13 +1179,9 @@ impl PvaClient {
     /// boundary (`channel_with_forced`) and the dial boundary
     /// (`ConnectionPool::get_or_connect`).
     ///
-    /// The background search-engine task continues to run idle until the
-    /// last `PvaClient` clone is dropped — the Stopped gate prevents any
-    /// new search from being started, so it has no in-flight work, but
-    /// it is not torn down here because the per-client engine lives in a
-    /// shared `OnceLock` that a `&self` method cannot drain. pvxs removes
-    /// its search/beacon timers in `ContextImpl::close` (src/client.cpp:693-725);
-    /// the Rust idle-until-drop timer is a deliberate divergence.
+    /// It stops the search engine, as pvxs `ContextImpl::close` cancels its
+    /// search timer (src/client.cpp:693-725), so no channel searches again,
+    /// one a handle holds outside the cache included.
     ///
     /// Mirrors pvxs `Context::close` (src/client.cpp:422). Idempotent.
     pub fn close(&self) {
@@ -1205,6 +1210,9 @@ impl PvaClient {
         // connection before it drops the channels, so no channel sends a
         // DESTROY_CHANNEL on a circuit about to close.
         self.inner.pool.clear();
+        if let Some(engine) = self.inner.search.get() {
+            engine.close();
+        }
         for ch in channels {
             ch.close();
         }

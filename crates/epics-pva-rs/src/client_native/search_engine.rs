@@ -772,6 +772,7 @@ pub struct SearchEngine {
     /// Unbounded, so a channel can enter the ring from a lock it holds.
     watch_tx: mpsc::UnboundedSender<Watch>,
     pub beacons: Arc<BeaconTracker>,
+    closed: tokio_util::sync::CancellationToken,
 }
 
 /// Takes a channel's search answer on the reply, as pvxs `procSearchReply`
@@ -934,6 +935,7 @@ impl SearchEngine {
         let beacons = BeaconTracker::new();
         let (cmd_tx, cmd_rx) = mpsc::channel::<SearchCommand>(256);
         let (watch_tx, watch_rx) = mpsc::unbounded_channel::<Watch>();
+        let closed = tokio_util::sync::CancellationToken::new();
 
         // pvxs 8db40be (2025-10): warn loudly when a Context is built with
         // no way to reach anything, because the user otherwise sees nothing
@@ -968,13 +970,22 @@ impl SearchEngine {
             ns_user,
             ns_host,
             ns_tcp_timeout,
+            closed.clone(),
         ));
 
         Ok(Self {
             cmd_tx,
             watch_tx,
             beacons,
+            closed,
         })
+    }
+
+    /// Stops the engine: no search goes out from now on, as pvxs
+    /// `ContextImpl::close` cancels its search timer (`client.cpp:693-725`).
+    /// Searches in flight end unanswered.
+    pub fn close(&self) {
+        self.closed.cancel();
     }
 
     /// Issue a search for `pv_name`. Future resolves to the resolving
@@ -1648,6 +1659,7 @@ async fn run_engine(
     ns_user: epics_base_rs::types::PvString,
     ns_host: epics_base_rs::types::PvString,
     ns_tcp_timeout: Duration,
+    closed: tokio_util::sync::CancellationToken,
 ) {
     // pvxs has no separate search counter: it reuses each channel's CID as
     // its searchID (`clientimpl.h:181`). The port keeps searchInstanceID a
@@ -1796,6 +1808,7 @@ async fn run_engine(
         hold_until(&mut tick_sleep, Some(next_tick));
 
         tokio::select! {
+            () = closed.cancelled() => break,
             cmd = cmd_rx.recv() => match cmd {
                 Some(SearchCommand::Find { pv_name, responder, reason }) => {
                     // A search of its own per request, even for a name
@@ -7793,6 +7806,7 @@ mod tests {
                 Default::default(),
                 Default::default(),
                 heartbeat_timeout(),
+                Default::default(),
             ))
             .expect("a plain thread parks")
         });

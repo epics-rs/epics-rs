@@ -1639,8 +1639,9 @@ impl Channel {
     }
 
     /// Puts the channel in the search ring at `entry` unless a search holds
-    /// it already. False if the channel closed or the engine is gone. It
-    /// takes only the `search` lock, so it can run under the state lock.
+    /// it already. False if the channel or its client closed, or the engine
+    /// is gone. It takes only the `search` lock, so it can run under the
+    /// state lock.
     fn ensure_search(
         self: &Arc<Self>,
         engine: &SearchEngine,
@@ -1650,6 +1651,7 @@ impl Channel {
         let waiter = {
             let mut slot = self.search.lock();
             match &*slot {
+                Search::None if self.pool.is_shutdown() => return false,
                 Search::None => {
                     let ticket = Arc::new(SearchTicket(Arc::downgrade(self)));
                     let waiter = Arc::downgrade(&ticket);
@@ -2452,19 +2454,44 @@ mod tests {
     /// search never goes out again.
     #[epics_macros_rs::epics_test]
     async fn a_client_close_ends_an_unanswered_search() {
-        close_ends_an_unanswered_search(true).await;
+        close_ends_an_unanswered_search(Held::OpWaits).await;
     }
 
     /// An op that gave up leaves the search to its channel, so the close
     /// still ends it.
     #[epics_macros_rs::epics_test]
     async fn a_client_close_ends_a_search_its_op_gave_up() {
-        close_ends_an_unanswered_search(false).await;
+        close_ends_an_unanswered_search(Held::OpGaveUp).await;
     }
 
-    async fn close_ends_an_unanswered_search(op_waits: bool) {
-        use super::super::search_engine::SearchReason;
+    /// The close ends the search of a channel a handle holds outside the
+    /// client's cache, which the close cannot reach.
+    #[epics_macros_rs::epics_test]
+    async fn a_client_close_ends_the_search_of_a_channel_outside_its_cache() {
+        close_ends_an_unanswered_search(Held::HandleOutsideCache).await;
+    }
+
+    /// A channel a handle holds outside the client's cache, bound when the
+    /// close ends its circuit, does not search again.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_client_close_leaves_a_bound_channel_outside_its_cache_unsearched() {
+        close_ends_an_unanswered_search(Held::BoundOutsideCache).await;
+    }
+
+    /// What holds the search a client close ends.
+    #[derive(Clone, Copy)]
+    enum Held {
+        OpWaits,
+        OpGaveUp,
+        HandleOutsideCache,
+        #[cfg(tokio_backend)]
+        BoundOutsideCache,
+    }
+
+    async fn close_ends_an_unanswered_search(held: Held) {
         use fact_budget::FACT_BUDGET;
+        use std::cell::Cell;
         use std::time::Duration;
 
         const NAME: &str = "QUIET:SEARCH:PV";
@@ -2486,50 +2513,87 @@ mod tests {
                 epics_base_rs::runtime::task::sleep(Duration::from_millis(10)).await;
             }
         };
-        let client = crate::client_native::context::PvaClient::builder()
-            .auto_addr_list(false)
-            .addr_list(vec![crate::config::Endpoint::from(
-                sink.local_addr().unwrap(),
-            )])
-            .timeout(FACT_BUDGET)
-            .build();
-        let ch = client.channel(NAME).await.unwrap();
-        let Resolver::Search(engine) = &ch.resolver else {
-            panic!("a searched channel");
+        let client = quiet_client(&sink);
+        // Another client's search, started with the channel's and left
+        // running by the close, paces the claim that the channel's ended.
+        let control = quiet_client(&sink);
+        let _control = control.connect(CONTROL).exec().await.unwrap();
+        let (named, controls) = (Cell::new(false), Cell::new(0));
+        #[cfg(tokio_backend)]
+        let served = matches!(held, Held::BoundOutsideCache).then(|| serve_one(NAME));
+        let (mut active, _handle) = match held {
+            Held::OpWaits | Held::OpGaveUp => {
+                let ch = client.channel(NAME).await.unwrap();
+                let mut active = Box::pin(async move { ch.ensure_active().await });
+                assert!(futures_poll_once(active.as_mut()).await.is_none());
+                (Some(active), None)
+            }
+            Held::HandleOutsideCache => {
+                let handle = client.connect(NAME).exec().await.unwrap();
+                client
+                    .cache_clear_action(NAME, crate::client_native::context::CacheAction::Drop)
+                    .await;
+                (None, Some(handle))
+            }
+            #[cfg(tokio_backend)]
+            Held::BoundOutsideCache => {
+                let hit = served.as_ref().unwrap().1.clone();
+                let handle = client.connect(NAME).exec().await.unwrap();
+                let ch = client.channel(NAME).await.unwrap();
+                pending_ticket(&ch).found(hit);
+                epics_base_rs::runtime::task::timeout(FACT_BUDGET, ch.ensure_active())
+                    .await
+                    .expect("the channel never bound")
+                    .unwrap();
+                // It bound before its search left the engine.
+                named.set(true);
+                client
+                    .cache_clear_action(NAME, crate::client_native::context::CacheAction::Drop)
+                    .await;
+                (None, Some(handle))
+            }
         };
-        let engine = engine.clone();
-        // The control search starts with the channel's, so it rides the
-        // channel's bucket: every search datagram carries both names until
-        // the engine drops the channel's.
-        let mut active = Box::pin(ch.ensure_active());
-        assert!(futures_poll_once(active.as_mut()).await.is_none());
-        let control = engine.find(CONTROL, SearchReason::Initial);
-        tokio::pin!(control);
-        assert!(futures_poll_once(control.as_mut()).await.is_none());
+        let count = |&(name, control): &(bool, bool)| {
+            named.set(named.get() || name);
+            controls.set(controls.get() + usize::from(control));
+        };
         fact_budget::barrier::until_async(
-            "the first search",
+            "the first searches",
             |_| false,
-            |&(name, control)| name && control,
+            |s| {
+                count(s);
+                named.get() && controls.get() > 0
+            },
             next,
         )
         .await;
 
-        if op_waits {
-            client.close();
-            let got = epics_base_rs::runtime::task::timeout(FACT_BUDGET, active)
-                .await
-                .expect("the search outlived the close");
-            assert!(got.is_err());
-        } else {
-            drop(active);
-            client.close();
+        match held {
+            Held::OpWaits => {
+                client.close();
+                let got =
+                    epics_base_rs::runtime::task::timeout(FACT_BUDGET, active.take().unwrap())
+                        .await
+                        .expect("the search outlived the close");
+                assert!(got.is_err());
+            }
+            Held::OpGaveUp => {
+                drop(active.take());
+                client.close();
+            }
+            Held::HandleOutsideCache => client.close(),
+            #[cfg(tokio_backend)]
+            Held::BoundOutsideCache => client.close(),
         }
-        // One in flight at the close may still carry the channel's name; a
-        // search the engine sends after it dropped the channel's does not.
+        // The control's second retry comes a backoff step after the
+        // channel's first would have.
         fact_budget::barrier::until_async(
-            "the closed channel's search ending",
-            |_| false,
-            |&(name, control)| control && !name,
+            "the closed client's search ending",
+            |&(name, _)| name,
+            |s| {
+                count(s);
+                controls.get() >= 3
+            },
             next,
         )
         .await;
@@ -2693,7 +2757,6 @@ mod tests {
     }
 
     /// A client whose searches go to `sink` alone, so only a test answers.
-    #[cfg(tokio_backend)]
     fn quiet_client(sink: &std::net::UdpSocket) -> crate::client_native::context::PvaClient {
         crate::client_native::context::PvaClient::builder()
             .auto_addr_list(false)

@@ -2499,19 +2499,22 @@ impl CaChannel {
                     }
                 };
 
-                let (reply_tx, reply_rx) = oneshot::channel();
-                let (ioid, kind) = if let Some(cached) = warm_taken {
-                    // The dispatcher takes this on response without removing
-                    // the table entry. A circuit gone since the cache was
-                    // filled refuses it, and the cache stays empty.
-                    cached.io.arm_warm_read(cached.ioid, reply_tx)?;
+                // The dispatcher takes an armed waiter's answer without
+                // removing the table entry. One a disconnect has taken out
+                // since the cache was filled is not armed again: the read goes
+                // cold, as libca issues a new IO after a recovery
+                // (`cac.cpp:689-697`).
+                let warm = warm_taken
+                    .and_then(|cached| Some((cached.io.arm_warm_read(cached.ioid)?, cached)));
+                let (ioid, reply_rx, kind) = if let Some((reply_rx, cached)) = warm {
                     let ioid = cached.ioid;
                     let kind = PendingKind::Warm {
                         cached_read_slot: ch.cached_read.clone(),
                         cached,
                     };
-                    (ioid, kind)
+                    (ioid, reply_rx, kind)
                 } else {
+                    let (reply_tx, reply_rx) = oneshot::channel();
                     let ioid = writer.io.register_read(
                         &ch.in_flight,
                         ReadWaiter::OneShot {
@@ -2530,7 +2533,7 @@ impl CaChannel {
                         data_type: snap.native_type as u16,
                         element_count: snap.element_count,
                     };
-                    (ioid, kind)
+                    (ioid, reply_rx, kind)
                 };
                 let frame = match Self::build_read_notify_frame(snap, &admit, ioid) {
                     Ok(f) => f,
@@ -7407,6 +7410,51 @@ mod deadline_tests {
             "the congested read is never sent"
         );
         assert!(circuit(&congested).pending_reads().is_empty());
+    }
+
+    /// `get_many_with_timeout` of `ch` alone, answered `value` once sent.
+    async fn get_one_answered(
+        ch: &CaChannel,
+        frames: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+        value: f64,
+    ) -> Vec<CaResult<(DbFieldType, EpicsValue)>> {
+        let chans = [ch.clone()];
+        let many =
+            tokio::spawn(async move { CaChannel::get_many_with_timeout(&chans, BOUND).await });
+        let sent = task::timeout(BOUND, frames.recv()).await;
+        assert!(matches!(sent, Ok(Some(_))), "the read is sent");
+        let reply = ReadReply::Plain {
+            dbr_type: DbFieldType::Double,
+            value: EpicsValue::Double(value),
+        };
+        let io = circuit(ch);
+        let ioid = *io.pending_reads().last().expect("a waiter");
+        match io.claim_read(ioid) {
+            Some(types::ReadClaim::Get(_, tx)) => {
+                let _ = tx.send(types::Answer::local(Ok(reply)));
+            }
+            _ => panic!("an armed get"),
+        }
+        many.await.expect("get_many_with_timeout ran")
+    }
+
+    /// A disconnect that failed a channel's cached read leaves the channel's
+    /// next `get_many_with_timeout` after recovery to go out cold and be
+    /// answered, not to fail `Disconnected` with nothing sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_cached_read_a_disconnect_failed_goes_cold_after_recovery() {
+        let (ch, mut frames) = connected();
+        let first = get_one_answered(&ch, &mut frames, 1.5).await;
+        assert!(matches!(first[..], [Ok(_)]), "{first:?}");
+        assert!(ch.cached_read.lock().is_some(), "the read is cached");
+
+        circuit(&ch).fail_io_of(&HashSet::from([ch.cid]));
+
+        let next = get_one_answered(&ch, &mut frames, 2.5).await;
+        assert!(
+            matches!(&next[..], [Ok((DbFieldType::Double, EpicsValue::Double(v)))] if *v == 2.5),
+            "{next:?}"
+        );
     }
 
     /// The put-callback counterpart: no completion can come on a dead

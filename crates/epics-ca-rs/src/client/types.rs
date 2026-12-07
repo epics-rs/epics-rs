@@ -1294,23 +1294,23 @@ impl CircuitIo {
         Ok(ioid)
     }
 
-    /// Hand the warm waiter `ioid` this call's `reply_tx`, or
-    /// `Disconnected` when the circuit is gone or has failed the waiter:
-    /// arming is a registration, under the lock its close takes.
-    pub(crate) fn arm_warm_read(&self, ioid: u32, reply_tx: ReadReplyTx) -> CaResult<()> {
+    /// Arm the warm waiter `ioid` for one more answer, or `None` when the
+    /// circuit is gone or a disconnect has failed the waiter: arming is a
+    /// registration, under the lock its close takes.
+    pub(crate) fn arm_warm_read(&self, ioid: u32) -> Option<oneshot::Receiver<Answer<ReadReply>>> {
         let mut table = self.table.lock();
         let IoTable::Open(open) = &mut *table else {
-            return Err(CaError::Disconnected);
+            return None;
         };
-        match open.reads.get_mut(&ioid) {
-            Some(ReadIo::Get(ReadWaiter::Warm {
-                reply_tx: armed, ..
-            })) => {
-                *armed = Some(reply_tx);
-                Ok(())
-            }
-            _ => Err(CaError::Disconnected),
-        }
+        let Some(ReadIo::Get(ReadWaiter::Warm {
+            reply_tx: armed, ..
+        })) = open.reads.get_mut(&ioid)
+        else {
+            return None;
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        *armed = Some(reply_tx);
+        Some(reply_rx)
     }
 
     pub(crate) fn remove_read(&self, ioid: u32) {

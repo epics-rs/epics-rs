@@ -155,8 +155,13 @@ request its caller cannot await (`put_no_callback`, `put_callback`,
 `get_callback`, the sync group) blocks its thread for the same wait, as
 libca's `ca_array_put` does (`oldChannelNotify.cpp:498`). One made from a
 client callback, or from a thread whose executor cannot hand its tasks
-over, queues at once, as a request from libca's callback thread does. A
-stalled queue never closes the circuit.
+over, queues at once, as a request from libca's callback thread does,
+unless the queue is already past the circuit's cap, twice the sum of
+`0x58000` and the largest frame `EPICS_CA_MAX_ARRAY_BYTES` allows: then
+it is refused with `ECA_ALLOCMEM`, unsent, libca's answer to a request it
+cannot allocate (`oldChannelNotify.cpp:530-532`). Clears, cancels, echoes
+and subscriptions are never refused. A stalled queue never closes the
+circuit.
 
 Each batch the write loop sends goes through `send_on_circuit`, which
 carries the `EPICS_CA_CONN_TMO` send watchdog (C `tcpSendWatchdog`). A

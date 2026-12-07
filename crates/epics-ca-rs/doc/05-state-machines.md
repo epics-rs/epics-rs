@@ -357,10 +357,12 @@ A few invariants worth explicitly stating:
    and that circuit's read loop claims from.
 
 2. **Bounded memory**: every per-channel structure has a fixed
-   upper bound. Per-subscription mpsc is bounded (256). Per-circuit
-   send queue holds at most `0x58000` bytes plus one request for an
-   async caller, which waits for it to drain. Diagnostic history is bounded
-   (256 events). There is no growth path on long-running soak.
+   upper bound. Per-subscription mpsc is bounded (256). A request that
+   waits finds at most `0x58000` bytes queued on its circuit; one that
+   cannot wait is refused with `ECA_ALLOCMEM` once the queue is past the
+   circuit's cap, twice the sum of `0x58000` and one largest frame.
+   Diagnostic history is bounded (256 events). There is no growth path
+   on long-running soak.
 
 3. **In-flight failure**: every operation that produces a future
    (read/write/subscribe/wait_connected) returns `Err(Disconnected)`

@@ -10,7 +10,7 @@ use epics_base_rs::types::{DbFieldType, EpicsValue, PvString};
 use crate::channel::AccessRights;
 use crate::client::callbacks::CallbackLane;
 use crate::client::state::ChannelState;
-use crate::protocol::{ECA_NORDACCESS, ECA_NOWTACCESS};
+use crate::protocol::{ECA_ALLOCMEM, ECA_NORDACCESS, ECA_NOWTACCESS};
 
 // --- Virtual-circuit identity ---
 
@@ -83,9 +83,14 @@ impl DirectServerWriter {
 
 /// A circuit's queued request bytes, C `comQueSend::nBytesPending`, and what
 /// a request waiting for them to drain needs to know.
-#[derive(Default)]
 pub(crate) struct SendBacklog {
     bytes: AtomicUsize,
+    /// Queued bytes past which a request that cannot wait is refused with
+    /// `ECA_ALLOCMEM`, where libca queues it until an allocation fails
+    /// (`oldChannelNotify.cpp:530-532`): twice what waiting requests leave
+    /// queued, [`SEND_BACKLOG_WAIT_ABOVE`] and one frame of the largest
+    /// array this client takes.
+    cap: usize,
     /// C `tcpiiu::unresponsiveCircuit`, which fails the wait
     /// (`tcpiiu.cpp:1727-1736`).
     unresponsive: AtomicBool,
@@ -95,6 +100,20 @@ pub(crate) struct SendBacklog {
     /// under the client mutex, each waiter re-checking as it leaves the wait
     /// (`tcpiiu.cpp:1725-1741`).
     admission: parking_lot::Mutex<()>,
+}
+
+impl SendBacklog {
+    fn new() -> Self {
+        Self {
+            bytes: AtomicUsize::new(0),
+            cap: SEND_BACKLOG_WAIT_ABOVE
+                .saturating_add(crate::protocol::max_array_bytes_buffer())
+                .saturating_mul(2),
+            unresponsive: AtomicBool::new(false),
+            changed: Default::default(),
+            admission: parking_lot::Mutex::new(()),
+        }
+    }
 }
 
 /// Proof that a circuit's send queue admitted the request being queued:
@@ -1153,7 +1172,7 @@ impl CircuitIo {
             table: parking_lot::Mutex::new(IoTable::Open(OpenIo::default())),
             watchdog_expiry: parking_lot::Mutex::new(None),
             server_minor: AtomicU16::new(minor),
-            send: SendBacklog::default(),
+            send: SendBacklog::new(),
         })
     }
 
@@ -1187,7 +1206,8 @@ impl CircuitIo {
     /// the same admission, so the reading that admitted it is the one it is
     /// queued on. User code running as a client callback never waits, as on
     /// libca's callback thread (`tcpiiu.cpp:1719`): it would hold up every
-    /// other callback of its client.
+    /// other callback of its client. A request that does not wait is refused
+    /// once the queue is past its cap.
     pub(crate) async fn admit_and_queue<R>(
         &self,
         enqueue: impl FnOnce(&Admission) -> CaResult<R>,
@@ -1223,9 +1243,13 @@ impl CircuitIo {
     }
 
     /// The wait [`Self::admit_and_queue`] makes, for a request queued by
-    /// other means: a subscription, which the coordinator sends.
+    /// other means: a subscription, which the coordinator sends, and which
+    /// no cap refuses.
     pub(crate) async fn send_backlog_drained(&self) -> CaResult<()> {
-        self.admit_and_queue(|_| Ok(())).await
+        if super::callbacks::in_callback() {
+            return Ok(());
+        }
+        self.admit_waiting(&mut Some(|_: &Admission| Ok(()))).await
     }
 
     async fn admit_waiting<R>(
@@ -1248,13 +1272,14 @@ impl CircuitIo {
         }
     }
 
-    /// A request that does not wait.
+    /// A request that does not wait, refused only when the queue is past
+    /// the cap before it, so a frame of any size is taken below it.
     fn admit_at_once<R>(
         &self,
         enqueue: &mut Option<impl FnOnce(&Admission) -> CaResult<R>>,
     ) -> CaResult<R> {
-        self.try_admit(usize::MAX, enqueue)
-            .expect("an unbounded admission admits")
+        self.try_admit(self.send.cap, enqueue)
+            .unwrap_or(Err(CaError::ServerError(ECA_ALLOCMEM)))
     }
 
     /// `enqueue` run under the admission when at most `limit` bytes are
@@ -1901,6 +1926,46 @@ mod send_backlog_tests {
             let _ = tx.send(poll(pin!(io.send_backlog_drained())));
         });
         assert!(matches!(rx.recv().unwrap(), Poll::Ready(Ok(()))));
+    }
+
+    /// A request that cannot wait is refused only once the queue is past the
+    /// cap before it; a subscription's wait is never refused.
+    #[test]
+    fn a_request_that_cannot_wait_is_refused_only_past_the_cap() {
+        let cap = CircuitIo::new().send.cap;
+        for (before, refused) in [
+            (SEND_BACKLOG_WAIT_ABOVE + 1, false),
+            (cap, false),
+            (cap + 1, true),
+        ] {
+            let (io, _frames) = queued(before);
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let writer = DirectServerWriter::new(tx, io.clone());
+            let (got_tx, got_rx) = std::sync::mpsc::channel();
+            crate::client::callbacks::CallbackLane::inline().run(move || {
+                let request = poll(pin!(io.admit_and_queue(|_| writer.send_frame(vec![0; 8]))));
+                let subscription = poll(pin!(io.send_backlog_drained()));
+                let _ = got_tx.send((request, subscription, io.queued_bytes()));
+            });
+            let (request, subscription, after) = got_rx.recv().unwrap();
+            assert!(matches!(subscription, Poll::Ready(Ok(()))), "{before}");
+            if refused {
+                assert!(
+                    matches!(
+                        request,
+                        Poll::Ready(Err(CaError::ServerError(ECA_ALLOCMEM)))
+                    ),
+                    "{before}: {request:?}"
+                );
+                assert_eq!(after, before, "a refused request queues nothing");
+            } else {
+                assert!(
+                    matches!(request, Poll::Ready(Ok(()))),
+                    "{before}: {request:?}"
+                );
+                assert_eq!(after, before + 8);
+            }
+        }
     }
 
     /// A current-thread runtime cannot hand its tasks over, so a request

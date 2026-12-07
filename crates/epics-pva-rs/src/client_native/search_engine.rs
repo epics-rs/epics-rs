@@ -3454,9 +3454,6 @@ async fn ns_run_once(
     }
 }
 
-#[allow(dead_code)]
-fn _suppress(_: PvaHeader) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;

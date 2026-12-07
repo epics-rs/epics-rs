@@ -49,8 +49,8 @@ use tracing::{debug, warn};
 use crate::error::{PvaError, PvaResult};
 use crate::liveness_clock::LivenessClock;
 use crate::proto::{
-    ByteOrder, Command, ControlCommand, HeaderFlags, MessageType, PvaHeader, ReadExt, Status,
-    WriteExt, decode_string, encode_string_into,
+    ByteOrder, Command, ControlCommand, MessageType, PvaHeader, ReadExt, Status, WriteExt,
+    decode_string, encode_string_into,
 };
 
 use super::channel::Binding;
@@ -2480,16 +2480,11 @@ pub(super) fn build_client_connection_validation(
     out
 }
 
-#[allow(unused_imports)]
-use crate::proto::decode_size;
-
-#[allow(dead_code)]
-fn _suppress(_: HeaderFlags, _: Status) {}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::decode::try_parse_frame_role;
+    use crate::proto::HeaderFlags;
     use tokio::io::AsyncReadExt;
 
     /// pvxs `buildCAMethod` stores the `osiGetUserName` and `gethostname`

@@ -2446,15 +2446,8 @@ pub struct SubscriptionStat {
 /// reconnect / event / pause toggle, and [`SubscriptionHandle`] reads
 /// from it.
 struct SubscriptionState {
-    /// Active `(ServerConn, sid, ioid)` triple. Refreshed on every
-    /// reconnect cycle. None when in the gap between connections.
-    active: parking_lot::Mutex<
-        Option<(
-            Arc<super::server_conn::ServerConn>,
-            u32, /*sid*/
-            u32, /*ioid*/
-        )>,
-    >,
+    /// The current cycle's op, from its START until the cycle ends.
+    active: parking_lot::Mutex<Option<Arc<MonitorOp>>>,
     paused: std::sync::atomic::AtomicBool,
     stop: std::sync::atomic::AtomicBool,
     stats: parking_lot::Mutex<SubscriptionStat>,
@@ -2469,28 +2462,95 @@ struct SubscriptionState {
 impl SubscriptionState {
     /// Single teardown owner for an active subscription. Mirrors pvxs
     /// `SubscriptionImpl::_cancel` (clientmon.cpp:295-317): it sets the
-    /// terminal stop flag, atomically takes the live `(server, sid,
-    /// ioid)` triple, ends the op through [`ServerConn::cancel_op`], and
-    /// finally wakes the monitor loop. `cancel_op` sends the
-    /// `DESTROY_REQUEST` only while the IOID is still bound: pvxs sends it
-    /// only from Idle or Running (clientmon.cpp:317-318), and a server's
-    /// DESTROY_CHANNEL has already unbound it.
+    /// terminal stop flag, takes the started cycle's op and cancels it
+    /// ([`MonitorOp::cancel`]), and finally wakes the monitor loop, which
+    /// cancels an op not yet started itself.
     ///
-    /// `cancel_op` does not await, so this is callable from both `Drop`
-    /// (no async context) and the async cancel paths through the same
-    /// owner. The destroy frame is enqueued to the writer task before any
-    /// caller blocks on the loop — pvxs likewise performs the cancel
-    /// operation before `syncCancel(true)` waits.
+    /// Nothing here awaits, so this is callable from both `Drop` (no async
+    /// context) and the async cancel paths through the same owner. The
+    /// destroy frame is enqueued to the writer task before any caller
+    /// blocks on the loop — pvxs likewise performs the cancel operation
+    /// before `syncCancel(true)` waits.
     fn teardown(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let snapshot = self.active.lock().take();
-        if let Some((server, _, ioid)) = snapshot {
-            server.cancel_op(ioid);
+        let op = self.active.lock().take();
+        if let Some(op) = op {
+            op.cancel();
         }
         // Wake any loop parked in `stream.recv().await`. Even if the loop
         // has not reached its `select!` yet, `Notify` holds the permit so
         // the next `notified()` completes at once.
         self.cancel.notify_one();
+    }
+}
+
+/// Where one monitor cycle's op stands: pvxs `SubscriptionImpl::state`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MonStage {
+    /// INIT sent, unanswered: the server holds nothing the client can name.
+    Creating,
+    /// The server holds the op (pvxs `Idle` or `Running`).
+    Live,
+    Ended,
+}
+
+/// One monitor cycle's op on its server, and the one owner of its end: the
+/// drain loop's every exit, a handle's teardown from any thread, and a
+/// dropped future all end it here. The stage the op had decides whether
+/// DESTROY_REQUEST goes out, as pvxs `_cancel` decides on `state`
+/// (`clientmon.cpp:305-318`), whichever of them comes first.
+struct MonitorOp {
+    server: Arc<ServerConn>,
+    sid: u32,
+    ioid: u32,
+    stage: parking_lot::Mutex<MonStage>,
+}
+
+impl MonitorOp {
+    fn new(server: Arc<ServerConn>, sid: u32, ioid: u32) -> Self {
+        Self {
+            server,
+            sid,
+            ioid,
+            stage: parking_lot::Mutex::new(MonStage::Creating),
+        }
+    }
+
+    /// The INIT reply decoded: refused or not, the server holds the op.
+    fn answered(&self) {
+        let mut stage = self.stage.lock();
+        if *stage == MonStage::Creating {
+            *stage = MonStage::Live;
+        }
+    }
+
+    /// The server ended the op (FINISH), or took it with its channel or
+    /// circuit: there is nothing to destroy (`clientmon.cpp:743-753`).
+    fn ended_by_server(&self) {
+        let was = std::mem::replace(&mut *self.stage.lock(), MonStage::Ended);
+        if was != MonStage::Ended {
+            self.server.unregister_ioid(self.ioid);
+        }
+    }
+
+    /// End the op from the client, with a DESTROY_REQUEST when the server
+    /// holds it (`clientmon.cpp:317-318`), a refused INIT's included
+    /// (`:743-753`). [`ServerConn::cancel_op`] sends none once the server's
+    /// DESTROY_CHANNEL took the op (`:420-421`).
+    fn cancel(&self) {
+        let was = std::mem::replace(&mut *self.stage.lock(), MonStage::Ended);
+        match was {
+            MonStage::Ended => {}
+            MonStage::Creating => self.server.unregister_ioid(self.ioid),
+            MonStage::Live => self.server.cancel_op(self.ioid),
+        }
+    }
+}
+
+/// A dropped monitor future ends its op as a stop does.
+impl Drop for MonitorOp {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -2518,11 +2578,12 @@ impl SubscriptionHandle {
             return;
         }
         let snapshot = self.state.active.lock().clone();
-        if let Some((server, sid, ioid)) = snapshot {
-            let big_endian = matches!(server.byte_order(), ByteOrder::Big);
+        if let Some(op) = snapshot {
+            let big_endian = matches!(op.server.byte_order(), ByteOrder::Big);
             let codec = PvaCodec { big_endian };
-            let _ = server
-                .send_for_channel(sid, codec.build_monitor_pause(sid, ioid))
+            let _ = op
+                .server
+                .send_for_channel(op.sid, codec.build_monitor_pause(op.sid, op.ioid))
                 .await;
         }
     }
@@ -2538,11 +2599,12 @@ impl SubscriptionHandle {
             return;
         }
         let snapshot = self.state.active.lock().clone();
-        if let Some((server, sid, ioid)) = snapshot {
-            let big_endian = matches!(server.byte_order(), ByteOrder::Big);
+        if let Some(op) = snapshot {
+            let big_endian = matches!(op.server.byte_order(), ByteOrder::Big);
             let codec = PvaCodec { big_endian };
-            let _ = server
-                .send_for_channel(sid, codec.build_monitor_resume(sid, ioid))
+            let _ = op
+                .server
+                .send_for_channel(op.sid, codec.build_monitor_resume(op.sid, op.ioid))
                 .await;
         }
     }
@@ -2672,11 +2734,12 @@ impl Pauser {
             return;
         }
         let snapshot = self.state.active.lock().clone();
-        if let Some((server, sid, ioid)) = snapshot {
-            let big_endian = matches!(server.byte_order(), ByteOrder::Big);
+        if let Some(op) = snapshot {
+            let big_endian = matches!(op.server.byte_order(), ByteOrder::Big);
             let codec = PvaCodec { big_endian };
-            let _ = server
-                .send_for_channel(sid, codec.build_monitor_pause(sid, ioid))
+            let _ = op
+                .server
+                .send_for_channel(op.sid, codec.build_monitor_pause(op.sid, op.ioid))
                 .await;
         }
     }
@@ -2691,11 +2754,12 @@ impl Pauser {
             return;
         }
         let snapshot = self.state.active.lock().clone();
-        if let Some((server, sid, ioid)) = snapshot {
-            let big_endian = matches!(server.byte_order(), ByteOrder::Big);
+        if let Some(op) = snapshot {
+            let big_endian = matches!(op.server.byte_order(), ByteOrder::Big);
             let codec = PvaCodec { big_endian };
-            let _ = server
-                .send_for_channel(sid, codec.build_monitor_resume(sid, ioid))
+            let _ = op
+                .server
+                .send_for_channel(op.sid, codec.build_monitor_resume(op.sid, op.ioid))
                 .await;
         }
     }
@@ -3500,7 +3564,7 @@ where
             // (`clientmon.cpp:504-511,692-707`), so a downstream subscriber
             // must see it rather than have it dropped with the frame.
             RawMonitorFrameKind::FinishData { body_start } => (body_start, true),
-            // The owner's release clears the handle's `active` tuple on FINISH
+            // The owner's release unpublishes the op on FINISH
             // so a later `pause()` / `resume()` / `drop()` doesn't act on a
             // (sid, ioid) the client has already unregistered and the server
             // has already finalised. pvxs `clientmon.cpp:720-729` treats
@@ -3677,10 +3741,10 @@ where
         flow.queue_size as usize,
         flow.pipeline,
     );
+    let op = Arc::new(MonitorOp::new(server.clone(), sid, ioid));
     // Single teardown owner for every exit below (see `MonitorTeardown`).
     let td = MonitorTeardown {
-        server: &server,
-        ioid,
+        op: &op,
         state: state.as_ref(),
     };
 
@@ -3694,10 +3758,10 @@ where
         .send_for_channel(sid, init_req)
         .await
         .map_err(|_| td.lost())?;
-    // Cancel-aware INIT receive (see `recv_monitor_init`). `active` is not
-    // yet published, so a teardown here only unregisters the local IOID
-    // and ends ChannelClosed — no DESTROY, matching pvxs `_cancel()` in
-    // the Creating phase (clientmon.cpp:810-824).
+    // Cancel-aware INIT receive (see `recv_monitor_init`). A teardown here
+    // finds the op `Creating`, so it only unregisters the local IOID and
+    // ends ChannelClosed — no DESTROY, matching pvxs `_cancel()` in the
+    // Creating phase (clientmon.cpp:810-824).
     let init_frame = match recv_monitor_init(&state, &stream).await {
         MonitorInit::Reply(f) => f,
         MonitorInit::Cancelled => return Err(td.cancelled()),
@@ -3722,15 +3786,16 @@ where
         // one-shot ops (`decode_op_or_reset`).
         Err(e) => return Err(td.invalid(e)),
     };
+    op.answered();
     if !init.status.is_success() {
         // A non-success INIT Status is data, not a wire fault: pvxs sets
         // `update.exc = RemoteError` and leaves the circuit alive
         // (clientmon.cpp:612-614).
-        return Err(td.remote(PvaError::RemoteError(init.status)));
+        return Err(td.refused(PvaError::RemoteError(init.status)));
     }
     let intro = match reply_type(init.introspection, "MONITOR") {
         Ok(d) => Arc::new(d),
-        Err(e) => return Err(td.untyped(e)),
+        Err(e) => return Err(td.refused(e)),
     };
     // The backlog can merge only once it knows the descriptor. Armed
     // HERE — after the INIT reply, before START — so the invariant
@@ -3755,7 +3820,7 @@ where
         .await
         .map_err(|_| td.lost())?;
     if let Some(s) = &state {
-        *s.active.lock() = Some((server.clone(), sid, ioid));
+        *s.active.lock() = Some(op.clone());
     }
     let mut events_since_ack: u32 = 0;
     loop {
@@ -3774,10 +3839,9 @@ where
                 tokio::select! {
                     biased;
                     _ = s.cancel.notified() => {
-                        // The handle's teardown may already have taken
-                        // `active` and unregistered the IOID; the owner's
-                        // release is idempotent, so both this path and the
-                        // no-handle path converge on the same cleanup.
+                        // The handle's teardown may already have ended the
+                        // op; `MonitorOp::cancel` ends it once, so both
+                        // orders send the one DESTROY.
                         return Err(td.cancelled());
                     }
                     f = stream.recv_in_turn(on) => match f {
@@ -4023,7 +4087,7 @@ where
 ///   fault: pvxs turns it into a per-subscription `RemoteError`
 ///   (`clientmon.cpp:612-614`) and leaves the circuit serving. →
 ///   [`MonitorEnd::Remote`]. So does a successful INIT with a NULL type,
-///   after its DESTROY ([`MonitorTeardown::untyped`]).
+///   after its DESTROY ([`MonitorTeardown::refused`]).
 #[derive(Debug)]
 #[allow(dead_code)]
 enum MonitorEnd {
@@ -4038,34 +4102,32 @@ enum MonitorEnd {
 ///
 /// MUST: every exit from [`run_monitor_loop`] / [`run_raw_monitor_loop`] —
 /// clean end, cancel, connection loss, remote error, invalid frame — passes
-/// through exactly one method here, which unregisters the IOID and drops the
-/// handle's `active` tuple.
+/// through exactly one method here, which ends the cycle's [`MonitorOp`] and
+/// unpublishes it from the handle.
 struct MonitorTeardown<'a> {
-    server: &'a ServerConn,
-    ioid: u32,
+    op: &'a MonitorOp,
     state: Option<&'a Arc<SubscriptionState>>,
 }
 
 impl MonitorTeardown<'_> {
-    /// Release this subscription's client-side registrations. Idempotent, and
-    /// a no-op for the `active` tuple before the loop publishes it (the INIT
-    /// phase), matching pvxs `_cancel()` in the `Creating` state
-    /// (`clientmon.cpp:810-824`).
+    /// Unpublish the cycle's op from the handle.
     fn release(&self) {
-        self.server.unregister_ioid(self.ioid);
         if let Some(s) = self.state {
             s.active.lock().take();
         }
     }
 
-    /// Clean end of stream (FINISH with a success Status).
+    /// Clean end of stream (FINISH with a success Status): the server ended
+    /// the op (`clientmon.cpp:720-729`).
     fn finished(&self) -> Result<(), MonitorEnd> {
+        self.op.ended_by_server();
         self.release();
         Ok(())
     }
 
     /// The subscriber cancelled (`stop()` / handle dropped).
     fn cancelled(&self) -> MonitorEnd {
+        self.op.cancel();
         self.release();
         MonitorEnd::ChannelClosed
     }
@@ -4073,28 +4135,30 @@ impl MonitorTeardown<'_> {
     /// The circuit went away underneath us; the driver re-searches and
     /// resubscribes.
     fn lost(&self) -> MonitorEnd {
+        self.op.ended_by_server();
         self.release();
         MonitorEnd::ConnectionLost
     }
 
-    /// Op-local remote error: a well-formed frame carrying a non-success
-    /// `Status`. pvxs delivers it as a `RemoteError` to this subscription and
-    /// keeps the circuit (`clientmon.cpp:612-614`).
+    /// Op-local remote error on the FINISH that ends the stream. pvxs
+    /// delivers it as a `RemoteError` to this subscription and keeps the
+    /// circuit (`clientmon.cpp:612-614`).
     fn remote(&self, e: PvaError) -> MonitorEnd {
+        self.op.ended_by_server();
         self.release();
         MonitorEnd::Remote(e)
     }
 
-    /// Op-local: a successful INIT with a NULL type. pvxs keeps that
-    /// subscription and faults the circuit at its first update, which has no
-    /// type to decode against (`clientmon.cpp:550`, `dataencode.cpp:703-705`);
-    /// ending it here fails it alone, and the DESTROY frees the server's op
-    /// as pvxs `_cancel` does for an accepted one (`clientmon.cpp:305-306`).
-    fn untyped(&self, e: PvaError) -> MonitorEnd {
-        self.server.cancel_op(self.ioid);
-        if let Some(s) = self.state {
-            s.active.lock().take();
-        }
+    /// Op-local: the server refused the INIT, or answered it with a NULL
+    /// type. The server holds the op either way, so it is destroyed, as
+    /// pvxs destroys an op a non-final reply ended (`clientmon.cpp:743-753`).
+    /// pvxs keeps a NULL-typed subscription and faults the circuit at its
+    /// first update, which has no type to decode against
+    /// (`clientmon.cpp:550`, `dataencode.cpp:703-705`); ending it here fails
+    /// it alone.
+    fn refused(&self, e: PvaError) -> MonitorEnd {
+        self.op.cancel();
+        self.release();
         MonitorEnd::Remote(e)
     }
 
@@ -4102,7 +4166,7 @@ impl MonitorTeardown<'_> {
     /// (`clientmon.cpp:601-605`), which this subscription then loses like
     /// every other on it.
     fn invalid(&self, e: PvaError) -> MonitorEnd {
-        fault_circuit(self.server, e);
+        fault_circuit(&self.op.server, e);
         self.lost()
     }
 }
@@ -4405,7 +4469,7 @@ enum MonitorInit {
 /// Race a monitor's INIT reply against the subscription's cancel signal.
 ///
 /// This is the await that sits after `register_ioid_monitor` but before
-/// `active` is published. A stop()/teardown issued in that window must
+/// the op is published. A stop()/teardown issued in that window must
 /// complete the caller's cancel promptly instead of parking forever on a
 /// silent or withholding server — the same hazard the data loops guard.
 /// pvxs `_cancel()` completes synchronously even in the Creating phase and
@@ -8981,7 +9045,7 @@ mod tests {
     }
 
     /// The MONITOR INIT receive is the await between `register_ioid_monitor`
-    /// and publishing `active`. A `stop_sync()`/teardown issued while the
+    /// and publishing the op. A `stop_sync()`/teardown issued while the
     /// server withholds the INIT reply must complete the cancel promptly
     /// (return `Cancelled`) rather than hang the spawned monitor task
     /// forever — the regression this fix closes.

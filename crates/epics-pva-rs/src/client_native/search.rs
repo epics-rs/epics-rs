@@ -166,40 +166,37 @@ pub async fn search(pv_name: &str, total_timeout: Duration) -> PvaResult<SocketA
             }
         }
 
-        let now = Instant::now();
         let backoff = std::cmp::min(
             Duration::from_millis(100 << attempt.min(5)),
             Duration::from_secs(2),
         );
-        let next_send = deadline_after(now, backoff);
-        let wait = std::cmp::min(next_send, deadline).saturating_duration_since(now);
+        let resend_at = std::cmp::min(deadline_after(Instant::now(), backoff), deadline);
 
-        match timeout(wait, socket.recv_from(&mut buf)).await {
-            Ok(Ok((n, peer))) => {
-                // UDP SearchResponse/Beacon are server-originated — enforce
-                // the direction bit (pvxs `conn.cpp:160` parity). A UDP
-                // datagram must not be segmented (segment bits are TCP-only);
-                // pvxs drops a segmented UDP SEARCH_RESPONSE (client.cpp:
-                // 973-982).
-                if let Ok(Some((frame, _))) = try_parse_frame_role(&buf[..n], PeerRole::Client)
-                    && frame.header.flags.unsegmented()
-                {
-                    if let Ok(resp) = decode_search_response(&frame) {
-                        if resp.found && resp.cids.contains(&search_id) {
-                            return Ok(advertised_server(resp.server_addr, peer));
-                        }
+        // Anything but the answer waits on for `resend_at`: pvxs resends only
+        // on its search tick (`client.cpp:961-970`, `:1143-1160`).
+        loop {
+            let wait = resend_at.saturating_duration_since(Instant::now());
+            match timeout(wait, socket.recv_from(&mut buf)).await {
+                Ok(Ok((n, peer))) => {
+                    // UDP SearchResponse/Beacon are server-originated — enforce
+                    // the direction bit (pvxs `conn.cpp:160` parity). A UDP
+                    // datagram must not be segmented (segment bits are TCP-only);
+                    // pvxs drops a segmented UDP SEARCH_RESPONSE (client.cpp:
+                    // 973-982).
+                    if let Ok(Some((frame, _))) = try_parse_frame_role(&buf[..n], PeerRole::Client)
+                        && frame.header.flags.unsegmented()
+                        && let Ok(resp) = decode_search_response(&frame)
+                        && resp.found
+                        && resp.cids.contains(&search_id)
+                    {
+                        return Ok(advertised_server(resp.server_addr, peer));
                     }
                 }
-                // Otherwise: not our response; loop and keep listening.
-            }
-            Ok(Err(e)) => {
-                debug!("search recv error: {e}");
-            }
-            Err(_) => {
-                // Timeout for this attempt — increase backoff and resend.
-                attempt = attempt.saturating_add(1);
+                Ok(Err(e)) => debug!("search recv error: {e}"),
+                Err(_) => break,
             }
         }
+        attempt = attempt.saturating_add(1);
     }
 }
 
@@ -229,6 +226,46 @@ mod tests {
         // A non-numeric "TTL" makes the whole token malformed → dropped,
         // matching pvxs (it does not silently treat the comma as a split).
         assert!(parse_addr_list("1.2.3.4,5.6.7.8").is_empty());
+    }
+
+    /// A datagram that does not answer the search sends nothing: the next
+    /// SEARCH waits for its backoff.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_datagram_that_does_not_answer_brings_no_resend() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_AUTO_ADDR_LIST", "NO")]) {
+            return;
+        }
+        let target = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("target");
+        let list = target.local_addr().expect("target addr").to_string();
+        // SAFETY: this is the test's own process, and nothing else runs yet.
+        unsafe { own_process::set_in_own_process("EPICS_PVA_ADDR_LIST", list) };
+        let mut searching = tokio::spawn(search("unanswered", Duration::from_millis(600)));
+        let mut searches = 0usize;
+        let mut buf = [0u8; 2048];
+        let outcome = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            loop {
+                tokio::select! {
+                    outcome = &mut searching => break outcome.expect("search task"),
+                    got = target.recv_from(&mut buf) => {
+                        let (_, from) = got.expect("recv");
+                        searches += 1;
+                        target.send_to(b"not a reply", from).await.expect("reply");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the search ends at its deadline");
+        // Loopback queues a datagram before its send returns.
+        while target.try_recv_from(&mut buf).is_ok() {
+            searches += 1;
+        }
+        assert!(matches!(outcome, Err(PvaError::Timeout)));
+        // Backoff sends at 0, 100 and 300 ms of a 600 ms search.
+        assert!(searches <= 4, "{searches} SEARCHes in 600 ms");
     }
 
     #[test]

@@ -39,6 +39,18 @@ enum WaitOutcome<T> {
     Cancelled,
 }
 
+/// The op's final result, as `wait` has seen it.
+enum ResultState<T> {
+    /// The task may still send one.
+    Pending(oneshot::Receiver<PvaResult<T>>),
+    /// A `wait` returned it (single-consumer final-result policy).
+    Consumed,
+    /// The task ended without one; the receiver is spent and never polled
+    /// again, as pvxs `ResultWaiter::wait` throws for an aborted outcome on
+    /// every call (`client.cpp:288-299`).
+    Aborted,
+}
+
 /// Handle to an in-flight operation. Pairs with the operation type
 /// returned by `PvaClient::start_*` async methods.
 pub struct PvaOperation<T: Send + 'static> {
@@ -48,16 +60,11 @@ pub struct PvaOperation<T: Send + 'static> {
     /// the only three methods used here (`abort`, `is_finished`, `await`) are
     /// the ones the mirror reproduces.
     join: TaskHandle<()>,
-    /// Receiver for the op's final result. held by value (not
-    /// `take`-n out per wait) and polled by `&mut`, so a `wait` that
-    /// times out or is interrupted leaves the receiver in place and a
-    /// later `wait` can still collect the result — matching pvxs
-    /// `Operation::wait(timeout)`, which can be retried after a timeout.
-    result_rx: oneshot::Receiver<PvaResult<T>>,
-    /// `true` once a result has been successfully consumed; further
-    /// `wait` calls then report "already consumed" (single-consumer
-    /// final-result policy). A timeout/interrupt does NOT set this.
-    done: bool,
+    /// Where the op's final result stands for `wait`. A `wait` that times
+    /// out or is interrupted leaves it `Pending`, so a later `wait` can
+    /// still collect the result — matching pvxs `Operation::wait(timeout)`,
+    /// which can be retried after a timeout.
+    result: ResultState<T>,
     /// Pulsed by [`Self::interrupt`]; `wait*` selects on this and
     /// returns `PvaError::Interrupted` — a distinct variant
     /// from `PvaError::Timeout` so callers can tell an operator-driven
@@ -209,8 +216,7 @@ impl<T: Send + 'static> PvaOperation<T> {
         });
         Self {
             join,
-            result_rx: rx,
-            done: false,
+            result: ResultState::Pending(rx),
             interrupt: Arc::new(Notify::new()),
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             completed,
@@ -248,11 +254,15 @@ impl<T: Send + 'static> PvaOperation<T> {
     ///. Neither consumes the result — a later `wait` can
     /// still collect it.
     pub async fn wait(&mut self, timeout: Option<Duration>) -> PvaResult<T> {
-        if self.done {
-            return Err(PvaError::Protocol(
-                "Operation result already consumed".into(),
-            ));
-        }
+        let rx = match &mut self.result {
+            ResultState::Pending(rx) => rx,
+            ResultState::Consumed => {
+                return Err(PvaError::Protocol(
+                    "Operation result already consumed".into(),
+                ));
+            }
+            ResultState::Aborted => return Err(self.abort_error()),
+        };
         // A produced result is terminal and wins over a later cancellation.
         // pvxs treats a completed `Operation` as final: `cancel()` of it
         // returns false and leaves the buffered reply intact. `cancel()`
@@ -261,15 +271,16 @@ impl<T: Send + 'static> PvaOperation<T> {
         // completion must not replace the already-buffered Ok/Err result
         // with `Operation cancelled`. Read the buffered result *before*
         // honouring the cancellation flag.
-        match self.result_rx.try_recv() {
+        match rx.try_recv() {
             Ok(r) => {
-                self.done = true;
+                self.result = ResultState::Consumed;
                 return r;
             }
-            // `Empty`: still running. `Closed`: the task ended without
-            // sending (aborted — possibly by `cancel()`). Either way, fall
-            // through to the cancellation check and the awaiting select.
-            Err(oneshot::error::TryRecvError::Empty | oneshot::error::TryRecvError::Closed) => {}
+            Err(oneshot::error::TryRecvError::Closed) => {
+                self.result = ResultState::Aborted;
+                return Err(self.abort_error());
+            }
+            Err(oneshot::error::TryRecvError::Empty) => {}
         }
         if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
             return Err(PvaError::Protocol("Operation cancelled".into()));
@@ -280,7 +291,6 @@ impl<T: Send + 'static> PvaOperation<T> {
         // Borrow the receiver by `&mut` so a timeout/interrupt leaves it
         // in place for a later `wait`. `oneshot::Receiver`
         // is `Unpin`, so `&mut rx` is itself a `Future`.
-        let rx = &mut self.result_rx;
         let body = async {
             tokio::select! {
                 v = &mut *rx => match v {
@@ -292,7 +302,7 @@ impl<T: Send + 'static> PvaOperation<T> {
             }
         };
         let outcome = match timeout {
-            // On timeout the body (and its `&mut` borrow of `result_rx`)
+            // On timeout the body (and its `&mut` borrow of the receiver)
             // is dropped, leaving the receiver intact in `self`.
             Some(d) => match epics_base_rs::runtime::task::timeout(d, body).await {
                 Ok(o) => o,
@@ -302,14 +312,26 @@ impl<T: Send + 'static> PvaOperation<T> {
         };
         match outcome {
             WaitOutcome::Completed(r) => {
-                self.done = true;
+                self.result = ResultState::Consumed;
                 r
             }
             // Interrupt/timeout do not consume; a later `wait` retries.
             // interrupt is its own variant, not Timeout.
             WaitOutcome::Interrupted => Err(PvaError::Interrupted),
             WaitOutcome::Cancelled => Err(PvaError::Protocol("Operation cancelled".into())),
-            WaitOutcome::Aborted => Err(PvaError::Protocol("Operation aborted".into())),
+            WaitOutcome::Aborted => {
+                self.result = ResultState::Aborted;
+                Err(self.abort_error())
+            }
+        }
+    }
+
+    /// What `wait` reports for a task that ended without a result.
+    fn abort_error(&self) -> PvaError {
+        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            PvaError::Protocol("Operation cancelled".into())
+        } else {
+            PvaError::Protocol("Operation aborted".into())
         }
     }
 
@@ -531,8 +553,7 @@ mod tests {
         };
         let op = PvaOperation::<i32> {
             join: crate::test_reactor().spawn(std::future::pending::<()>()),
-            result_rx,
-            done: false,
+            result: ResultState::Pending(result_rx),
             interrupt: Arc::new(Notify::new()),
             cancelled: Arc::new(AtomicBool::new(false)),
             completed,
@@ -773,6 +794,43 @@ mod tests {
             matches!(r, Err(PvaError::Protocol(ref m)) if m.contains("boom")),
             "cancel after completion must surface the real error, not `Operation cancelled`, got {r:?}"
         );
+    }
+
+    /// A task that ends without a result, with no `cancel()`, is reported
+    /// as aborted by every `wait`, before or after its end.
+    #[epics_macros_rs::epics_test]
+    async fn every_wait_after_a_resultless_end_reports_the_abort() {
+        let mut op = PvaOperation::<i32>::spawn(
+            &crate::test_reactor(),
+            std::future::pending::<PvaResult<i32>>(),
+        );
+        op.join.abort();
+        while !op.is_done() {
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await;
+        }
+        for _ in 0..2 {
+            let r = op.wait(Some(DONE_WAIT)).await;
+            assert!(
+                matches!(r, Err(PvaError::Protocol(ref m)) if m.contains("aborted")),
+                "{r:?}"
+            );
+        }
+
+        let (tx, result_rx) = oneshot::channel::<PvaResult<i32>>();
+        let (_term_tx, terminated_rx) = watch::channel(());
+        let mut op = PvaOperation::<i32> {
+            join: crate::test_reactor().spawn(std::future::pending::<()>()),
+            result: ResultState::Pending(result_rx),
+            interrupt: Arc::new(Notify::new()),
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            completed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            terminated_rx,
+        };
+        let (pending, ()) =
+            futures_util::future::join(op.wait(Some(DONE_WAIT)), async move { drop(tx) }).await;
+        assert!(matches!(pending, Err(PvaError::Protocol(ref m)) if m.contains("aborted")));
+        let retry = op.wait(Some(DONE_WAIT)).await;
+        assert!(matches!(retry, Err(PvaError::Protocol(ref m)) if m.contains("aborted")));
     }
 
     /// After one successful result read the single-consumer policy

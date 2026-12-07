@@ -64,7 +64,7 @@ circuit back to search through `schedule_reconnect` as
 A `Reconnect` search starts on the first early rung with no holdoff,
 after pvxs `Channel::disconnect` (libca's `installDisconnectedChannel`
 holds it on the disconnect governor instead), climbs the rungs while
-unanswered and then follows `cascade_smoothed_next` in the bucket ring
+unanswered and then follows `escalated_due` in the bucket ring
 like any other search. Only a `Refused` search (a create reply with a
 bad native type) waits on the disconnect governor (`Slot::Governed`,
 released onto the first rung every `DISCONNECT_GOVERNOR_PERIOD`).
@@ -87,7 +87,7 @@ released onto the first rung every `DISCONNECT_GOVERNOR_PERIOD`).
               ┌──────────────────────┐
               │  buckets[slot]       │◀──┐ no response
               │  process_bucket →    │───┘ → attempt += 1
-              │  fire_searches       │     → cascade_smoothed_next
+              │  fire_searches       │     → escalated_due
               └──────────┬───────────┘
                          │ SEARCH response (from a rung or the ring,
                          │ UDP or nameserver)

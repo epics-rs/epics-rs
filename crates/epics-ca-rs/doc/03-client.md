@@ -182,9 +182,9 @@ The search engine combines several layered policies:
    rung hands over as above, moves to the current bucket of a ring of
    `N_SEARCH_BUCKETS` (30), after pvxs `tickSearch`. Each tick sends
    the current bucket; each search sent bumps its `attempt`, and
-   `cascade_smoothed_next` moves it `min(attempt, 30)` buckets ahead,
-   deferring to the following bucket when the chosen one holds more
-   than 100 entries more. The tick is
+   `escalated_due` makes it due `min(attempt, 30)` buckets ahead. `SearchRing::insert` spills a
+   search due in a bucket that holds a fifteenth of the ring, or 100,
+   to the next, whether it enters the ring or is re-armed. The tick is
    `normal_tick_for`: `EPICS_CA_MAX_SEARCH_PERIOD / 30` (default 300 s
    → 10 s, floor `MIN_NORMAL_TICK` 2 s). The ring stands in for libca's
    slower timers; the design note on `normal_tick_for` gives the trade.
@@ -225,8 +225,8 @@ expiry, at most one round-trip estimate away; a rung idle until then
 first catches up the expiries C would have run on it (`catch_up`).
 
 The ring's tick calls `process_bucket`, which expires penalties, takes
-the cids in `buckets[current_bucket]`, reschedules each via
-`cascade_smoothed_next`, advances `current_bucket` and hands the cids
+the cids in the current bucket, re-arms each through `SearchRing::insert`
+at its `escalated_due` bucket, advances `current_bucket` and hands the cids
 to `fire_searches`, which sends them all, with no frames-per-try bound.
 
 Both pack SEARCH payloads behind one VERSION header per datagram under

@@ -194,6 +194,7 @@ mod ring {
             taken
         }
 
+        #[cfg(test)]
         pub(super) fn buckets(&self) -> &[BTreeSet<u32>] {
             &self.buckets
         }
@@ -201,41 +202,14 @@ mod ring {
 }
 use ring::SearchRing;
 
-/// Compute the next-retry bucket for a search that just transmitted.
-/// Mirrors pvxs `tickSearch` (client.cpp:1193-1206):
-///
-///   `next = (idx + nSearch) % nBuckets`, where `nSearch` is the
-///   per-channel attempt counter, capped at `nBuckets`. Each retry
-///   pushes the search forward by one more bucket: 1 s, 2 s, 3 s,
-///   ..., capping at the 30 s ring period.
-///
-/// Cascade smoothing (line 1199-1206 in pvxs): when the chosen
-/// `next` bucket is overloaded relative to the bucket immediately
-/// after it (>100 entries more), defer to that one. Distributes a
-/// mass-disconnect across two ticks instead of one. Threshold is
-/// strictly `>` 100, matching pvxs.
-///
-/// `attempt` is 1-based (1 means "this is the first retransmit
-/// after the initial bucket-fire"). The earlier
-/// `RETRY_HOLDOFF_CYCLES = 10` mechanism conflated pvxs's pre-
-/// CREATE_CHANNEL holdoff (which only applies to the
-/// `Channel::Connecting` state) with the steady-state retry
-/// cadence; pvxs uses the `nSearch` increment for the latter.
-fn cascade_smoothed_next(
-    current_bucket: usize,
-    attempt: u32,
-    bucket_sizes: impl Fn(usize) -> usize,
-) -> usize {
-    let n_search = (attempt as usize).min(N_SEARCH_BUCKETS);
-    let next = (current_bucket + n_search) % N_SEARCH_BUCKETS;
-    let nextnext = (next + 1) % N_SEARCH_BUCKETS;
-    let next_n = bucket_sizes(next);
-    let nextnext_n = bucket_sizes(nextnext);
-    if next_n > nextnext_n && next_n - nextnext_n > 100 {
-        nextnext
-    } else {
-        next
-    }
+/// The bucket a search just sent from `current_bucket` is due in, pvxs
+/// `tickSearch` (`client.cpp:1193-1196`): `attempt` buckets on, at most the
+/// whole ring, so each re-send waits a tick longer than the last, up to the
+/// max search period. `attempt` is 1 for the first re-send. A full bucket is
+/// left to [`SearchRing::insert`] to spill; pvxs's deferral past a bucket
+/// 100 fuller than the next (`client.cpp:1199-1206`) is not kept.
+fn escalated_due(current_bucket: usize, attempt: u32) -> usize {
+    (current_bucket + (attempt as usize).min(N_SEARCH_BUCKETS)) % N_SEARCH_BUCKETS
 }
 
 /// C default for `EPICS_CA_MAX_SEARCH_PERIOD`
@@ -473,7 +447,7 @@ struct PendingSearch {
     slot: Slot,
     /// Number of times this search has been broadcast. 0 before the
     /// first transmit; doubles as the pvxs `nSearch` counter that
-    /// controls retry-bucket escalation in `cascade_smoothed_next`
+    /// controls retry-bucket escalation in [`escalated_due`]
     /// — each retry pushes the search forward by `min(attempt,
     /// nBuckets)` buckets, giving the 1 s, 2 s, 3 s, ..., 30 s
     /// pattern.
@@ -2854,11 +2828,6 @@ fn handle_search_response(
 /// the 10-bucket holdoff for `Channel::Connecting` drops, never
 /// for the steady reconnect cadence.
 ///
-/// Cascade smoothing: when the chosen `next` bucket is overloaded
-/// vs `next+1` by 100+ entries, defer to `next+1` (mirrors pvxs
-/// `client.cpp:1199-1206`). Lets a mass-disconnect spread across
-/// two ticks instead of one.
-///
 /// The re-arm goes through [`SearchRing::insert`], as a search entering
 /// the ring does: one due in a bucket that holds a fifteenth of the ring,
 /// or 100, spills to the next. The previous lane-based scheduler had every
@@ -2889,8 +2858,7 @@ async fn process_bucket(
         // wire.
         to_send.push(sid);
 
-        let due = cascade_smoothed_next(current, attempt, |b| state.ring.buckets()[b].len());
-        let b = state.ring.insert(sid, due);
+        let b = state.ring.insert(sid, escalated_due(current, attempt));
         if let Some(p) = state.pending.get_mut(&sid) {
             p.slot = Slot::Bucket(b);
         }
@@ -4496,6 +4464,8 @@ mod tests {
             busiest.1,
             busiest.0
         );
+        let held: usize = state.ring.buckets().iter().map(BTreeSet::len).sum();
+        assert_eq!(held, N as usize, "searches lost from the ring");
     }
 
     /// A refused channel sits in no list, whatever re-schedules it, until
@@ -4533,211 +4503,72 @@ mod tests {
         assert!(state.ring.buckets().iter().all(BTreeSet::is_empty));
     }
 
-    /// pvxs `tickSearch` line 1193-1196 escalates the retry bucket
-    /// by `nSearch+1` after each transmit. Pattern: 1, 2, 3, ...,
-    /// capping at `N_SEARCH_BUCKETS` (where the cap means "full
-    /// ring", which lands back on the same bucket → 30 s
-    /// steady-state retry cadence).
+    /// pvxs `tickSearch` (`client.cpp:1193-1196`): each re-send is due one
+    /// bucket later than the last, up to the whole ring, where it lands back
+    /// on the bucket it was sent from.
     #[test]
-    fn cascade_next_implements_pvxs_nsearch_escalation() {
-        let no_imbalance = |_| 0usize;
+    fn a_re_send_is_due_one_bucket_later_each_attempt() {
         let current = 7;
-
+        assert_eq!(escalated_due(current, 1), (current + 1) % N_SEARCH_BUCKETS);
+        assert_eq!(escalated_due(current, 2), (current + 2) % N_SEARCH_BUCKETS);
         assert_eq!(
-            cascade_smoothed_next(current, 1, no_imbalance),
-            (current + 1) % N_SEARCH_BUCKETS,
+            escalated_due(current, 10),
+            (current + 10) % N_SEARCH_BUCKETS
         );
-        assert_eq!(
-            cascade_smoothed_next(current, 2, no_imbalance),
-            (current + 2) % N_SEARCH_BUCKETS,
-        );
-        assert_eq!(
-            cascade_smoothed_next(current, 10, no_imbalance),
-            (current + 10) % N_SEARCH_BUCKETS,
-        );
-        assert_eq!(
-            cascade_smoothed_next(current, N_SEARCH_BUCKETS as u32, no_imbalance),
-            current,
-            "attempt at cap wraps to current (full-ring steady state)",
-        );
-        assert_eq!(
-            cascade_smoothed_next(current, 1_000_000, no_imbalance),
-            current,
-            "attempt > cap stays clamped",
-        );
+        assert_eq!(escalated_due(current, N_SEARCH_BUCKETS as u32), current);
+        assert_eq!(escalated_due(current, 1_000_000), current);
     }
 
-    /// pvxs `client.cpp:1199-1206` smoothing: when the chosen
-    /// `next` bucket is overloaded versus `next+1` by 100+ entries,
-    /// defer to `next+1`. Crosses two ticks instead of one.
-    #[test]
-    fn cascade_smoothing_defers_when_next_is_overloaded() {
-        let current = 5;
-        let attempt = 1; // → next=6, nextnext=7
-
-        let overloaded = |idx: usize| if idx == 6 { 200 } else { 0 };
-        assert_eq!(
-            cascade_smoothed_next(current, attempt, overloaded),
-            7,
-            "delta > 100 must defer"
-        );
-
-        let below = |idx: usize| if idx == 6 { 90 } else { 0 };
-        assert_eq!(
-            cascade_smoothed_next(current, attempt, below),
-            6,
-            "delta < 100 stays in next"
-        );
-
-        let balanced = |idx: usize| if idx == 6 || idx == 7 { 200 } else { 0 };
-        assert_eq!(cascade_smoothed_next(current, attempt, balanced), 6);
-
-        let reverse = |idx: usize| if idx == 7 { 200 } else { 0 };
-        assert_eq!(
-            cascade_smoothed_next(current, attempt, reverse),
-            6,
-            "smoothing only defers forward, never backward"
-        );
-    }
-
-    /// Smoothing boundary cases — pvxs's threshold is strictly
-    /// `delta > 100`. Catches the easy-to-introduce off-by-one
-    /// (`>= 100`).
-    #[test]
-    fn cascade_smoothing_boundary_at_delta_100() {
-        let current = 5;
-        let attempt = 1;
-        let exactly_100 = |idx: usize| if idx == 6 { 100 } else { 0 };
-        assert_eq!(
-            cascade_smoothed_next(current, attempt, exactly_100),
-            6,
-            "delta == 100 must NOT trigger"
-        );
-        let just_over_100 = |idx: usize| if idx == 6 { 101 } else { 0 };
-        assert_eq!(
-            cascade_smoothed_next(current, attempt, just_over_100),
-            7,
-            "delta == 101 must trigger"
-        );
-    }
-
-    /// Issue #372 mass-channel scenario, single-tick view: simulate
-    /// the rearm half of one `process_bucket` call against a
-    /// 5000-channel reconnect storm and verify the inline-push
-    /// `cascade_smoothed_next` placement at least bisects the load
-    /// instead of piling every channel into a single bucket.
-    ///
-    /// pvxs's smoothing rule (`client.cpp:1199-1206`) defers ONLY by
-    /// one bucket (`next` → `nextnext`) when the chosen bucket
-    /// exceeds `nextnext + 100`, so within one tick a flat-attempt
-    /// reconnect storm can land in at most two buckets. The
-    /// follow-on test
-    /// `mass_5000_multi_tick_distribution_covers_full_ring`
-    /// pins the ring-wide spread that emerges across multiple ticks.
-    #[test]
-    fn mass_5000_reconnect_spreads_at_least_two_buckets() {
-        const N_CHANNELS: usize = 5000;
-        let current = 0;
-        let attempt = 1; // Reconnect → first retry uses attempt=1
-
-        let mut buckets = vec![0usize; N_SEARCH_BUCKETS];
-        for _sid in 0..N_CHANNELS {
-            let bucket_sizes = |idx: usize| buckets[idx];
-            let next = cascade_smoothed_next(current, attempt, bucket_sizes);
-            buckets[next] += 1;
-        }
-
-        let total: usize = buckets.iter().sum();
-        assert_eq!(
-            total, N_CHANNELS,
-            "every channel must be placed exactly once"
-        );
-
-        let nonempty = buckets.iter().filter(|&&n| n > 0).count();
-        assert!(
-            nonempty >= 2,
-            "smoothing must split the load across ≥2 buckets; got {} non-empty: {buckets:?}",
-            nonempty
-        );
-
-        // No single bucket may carry more than 60% of the total —
-        // a regressed smoothing threshold would let bucket 1 take
-        // all 5000 entries.
-        let max_load = *buckets.iter().max().unwrap();
-        let cap = (N_CHANNELS * 60) / 100;
-        assert!(
-            max_load <= cap,
-            "no single bucket may carry > {cap} entries (60% of {N_CHANNELS}); \
-             got max {max_load} in {buckets:?}"
-        );
-    }
-
-    /// Issue #372 multi-tick scenario: simulate `process_bucket`
-    /// running for `2 * N_SEARCH_BUCKETS` ticks against an initial
-    /// bulk reconnect of 5000 channels, advancing `current_bucket`
-    /// each tick and rearming sids via the inline-push smoothing.
-    /// Verify that across the full ring rotation the load distributes
-    /// across the majority of buckets and no bucket dominates more
-    /// than a fraction of the total — proving the per-tick send rate
-    /// stays bounded under sustained mass-channel load.
-    #[test]
-    fn mass_5000_multi_tick_distribution_covers_full_ring() {
-        const N_CHANNELS: usize = 5000;
-        const TICKS: usize = 2 * N_SEARCH_BUCKETS;
-
-        // Initial state: all sids placed in bucket 0 with attempt=0
-        // (mirrors a fresh Reconnect storm at process_bucket entry).
-        let mut buckets: Vec<Vec<u32>> = (0..N_SEARCH_BUCKETS).map(|_| Vec::new()).collect();
-        buckets[0] = (0..N_CHANNELS as u32).collect();
-        let mut attempts = vec![0u32; N_CHANNELS];
-
-        // Track maximum bucket load observed at the moment of
-        // processing — that is the per-tick send rate ceiling.
-        let mut max_per_tick = 0usize;
-        let mut buckets_visited = [false; N_SEARCH_BUCKETS];
-
-        let mut current = 0;
-        for _ in 0..TICKS {
-            buckets_visited[current] = true;
-            let processing = std::mem::take(&mut buckets[current]);
-            max_per_tick = max_per_tick.max(processing.len());
-
-            // Rearm each sid via inline-push smoothing.
-            for sid in processing {
-                attempts[sid as usize] = attempts[sid as usize].saturating_add(1);
-                let attempt = attempts[sid as usize];
-                let bucket_sizes = |idx: usize| buckets[idx].len();
-                let next = cascade_smoothed_next(current, attempt, bucket_sizes);
-                buckets[next].push(sid);
+    /// A ring holding `n` searches in each `(bucket, n)`, each placed in the
+    /// bucket it was due in.
+    fn ring_holding(buckets: &[(usize, u32)]) -> SearchRing {
+        let mut ring = SearchRing::new();
+        let mut cid = 0;
+        for &(bucket, n) in buckets {
+            for _ in 0..n {
+                assert_eq!(ring.insert(cid, bucket), bucket);
+                cid += 1;
             }
-
-            current = (current + 1) % N_SEARCH_BUCKETS;
         }
+        ring
+    }
 
-        // Across one full ring + extra slack, every bucket should
-        // have been visited as `current` rotates.
-        let visited_count = buckets_visited.iter().filter(|&&v| v).count();
-        assert_eq!(
-            visited_count, N_SEARCH_BUCKETS,
-            "current_bucket must rotate through every slot in {TICKS} ticks; got {visited_count}"
-        );
+    /// A search due in a full bucket spills forward past every full one,
+    /// never back to an earlier bucket, and one due in a bucket with room
+    /// stays there whatever the buckets after it hold.
+    #[test]
+    fn a_search_due_in_a_full_bucket_spills_forward_past_every_full_one() {
+        let floor = RING_BUCKET_FLOOR as u32;
+        let mut ring = ring_holding(&[(6, floor), (7, floor)]);
+        assert_eq!(ring.insert(1_000, 6), 8);
 
-        // The first tick processes the entire 5000-bulk; subsequent
-        // ticks see the smoothed redistribution. Cap is the initial
-        // bulk size — anything over that means the smoothing
-        // accumulated load *back* into a single bucket faster than
-        // the ring could drain it (regression).
-        assert!(
-            max_per_tick <= N_CHANNELS,
-            "per-tick processing load must not exceed initial burst {N_CHANNELS}; got {max_per_tick}"
-        );
+        let mut ring = ring_holding(&[(7, floor)]);
+        assert_eq!(ring.insert(1_000, 6), 6);
+    }
 
-        // Conservation: every sid still accounted for somewhere.
-        let still_pending: usize = buckets.iter().map(|b| b.len()).sum();
-        assert_eq!(
-            still_pending, N_CHANNELS,
-            "sids must not be lost across {TICKS} ticks; got {still_pending} pending of {N_CHANNELS}"
-        );
+    /// A bucket below the cap takes a search due in it; one at the cap
+    /// spills it.
+    #[test]
+    fn a_bucket_spills_at_the_cap() {
+        let mut ring = ring_holding(&[(6, RING_BUCKET_FLOOR as u32 - 1)]);
+        assert_eq!(ring.insert(1_000, 6), 6);
+        assert_eq!(ring.insert(1_001, 6), 7);
+    }
+
+    /// Five thousand re-sends due in one bucket, a reconnect storm's first
+    /// re-arm, spread over the window with no bucket past the cap.
+    #[test]
+    fn a_mass_due_in_one_bucket_spreads_at_the_cap() {
+        const N: u32 = 5_000;
+        let mut ring = SearchRing::new();
+        for cid in 0..N {
+            let b = ring.insert(cid, 1);
+            assert!((1..1 + RING_SPILL_WINDOW).contains(&b), "{cid} in {b}");
+        }
+        let cap = (N as usize).div_ceil(RING_SPILL_WINDOW);
+        let held: Vec<usize> = ring.buckets().iter().map(BTreeSet::len).collect();
+        assert_eq!(held.iter().sum::<usize>(), N as usize);
+        assert!(held.iter().all(|&n| n <= cap), "{held:?} past {cap}");
     }
 
     /// End-to-end Reconnect test. Boots `run_engine` with a sniffer
@@ -4837,7 +4668,7 @@ mod tests {
 
     /// End-to-end retry schedule of a search nothing answers, at the
     /// live scheduler level — unit tests cover the early rungs and
-    /// `cascade_smoothed_next` in isolation, but only this test catches
+    /// [`escalated_due`] in isolation, but only this test catches
     /// a drift between them and the live expiry and tick loops.
     ///
     /// With the engine at C's 60 s lower bound for

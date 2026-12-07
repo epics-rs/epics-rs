@@ -986,10 +986,6 @@ impl CaClient {
         // last callback the coordinator queues.
         let callback_thread = callbacks::CallbackThread::start(&reactor)?;
         let lane = callback_thread.lane().clone();
-        // Built before the transport, because the circuit's receive path — not
-        // the coordinator — is what raises server exceptions (C ref:
-        // `cac::exceptionRespAction`, `cac.cpp:1079-1117`, runs inside
-        // `executeResponse` on the receive thread).
         let exception_slot: types::CaExceptionSlot =
             Arc::new(types::ExceptionHook::new(lane.clone()));
 
@@ -1001,7 +997,6 @@ impl CaClient {
                     transport_rx,
                     transport_evt_tx,
                     in_flight.clone(),
-                    exception_slot.clone(),
                     client_identity.clone(),
                     tls_arc,
                     config.tls_server_name.clone(),
@@ -1017,7 +1012,6 @@ impl CaClient {
                     transport_rx,
                     transport_evt_tx,
                     in_flight.clone(),
-                    exception_slot.clone(),
                     client_identity.clone(),
                     conn_tmo,
                 ))
@@ -4414,6 +4408,10 @@ async fn run_coordinator(
                             MonitorDeliveryOutcome::Filtered
                             | MonitorDeliveryOutcome::NotFound => {}
                         }
+                        lane.release(delivery);
+                    }
+                    TransportEvent::ServerException { exception, delivery, ticket } => {
+                        types::dispatch_server_exception(&exception_slot, *exception, ticket);
                         lane.release(delivery);
                     }
                     TransportEvent::AccessRightsChanged(update) => {

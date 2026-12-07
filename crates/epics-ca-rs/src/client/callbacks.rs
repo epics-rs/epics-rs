@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use epics_base_rs::runtime::background::{DedicatedExecutor, facility};
-use epics_base_rs::runtime::sync::{mpsc, oneshot};
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{Reactor, ThreadPriority};
 
 use super::types::Delivery;
@@ -190,11 +190,12 @@ impl CallbackLane {
         number
     }
 
-    /// [`Self::run`], resolved once `job` has returned.
-    pub(crate) async fn run_and_wait(&self, job: impl FnOnce() + Send + 'static) {
-        let (done, returned) = oneshot::channel();
+    /// Resolved once every job queued before has returned. Test-only: no
+    /// client path waits for user code.
+    #[cfg(test)]
+    pub(crate) async fn drained(&self) {
+        let (done, returned) = epics_base_rs::runtime::sync::oneshot::channel();
         self.run(move || {
-            job();
             let _ = done.send(());
         });
         let _ = returned.await;
@@ -244,6 +245,7 @@ impl CallbackLane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use epics_base_rs::runtime::sync::oneshot;
     use std::sync::Mutex;
     use std::sync::mpsc as std_mpsc;
 
@@ -278,7 +280,7 @@ mod tests {
             .expect("ran")
             .expect("not dropped");
         assert!(on_lane, "the job ran off the lane's thread");
-        timeout(FACT_BUDGET, lane.run_and_wait(|| {}))
+        timeout(FACT_BUDGET, lane.drained())
             .await
             .expect("a job awaited behind the panics never returned");
     }

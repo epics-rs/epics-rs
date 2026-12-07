@@ -2368,7 +2368,7 @@ mod tests {
             post_long(&mut reg, v);
         }
         open.send(()).unwrap();
-        epics_base_rs::runtime::task::timeout(FACT_BUDGET, lane.run_and_wait(|| {}))
+        epics_base_rs::runtime::task::timeout(FACT_BUDGET, lane.drained())
             .await
             .expect("the lane drained");
 

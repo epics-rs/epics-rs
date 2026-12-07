@@ -1713,31 +1713,25 @@ mod default_exception_tests {
     /// channel-write `ctx="%s"` both print its bytes.
     #[epics_macros_rs::epics_test]
     async fn a_non_utf8_server_diagnostic_reaches_the_exception_as_its_bytes() {
-        let got = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let sink = got.clone();
-        let slot = CaExceptionSlot::default();
-        slot.replace(Arc::new(move |exc: &CaException| {
-            sink.lock().push(exc.message.clone())
-        }));
-        for cmd in [
+        let got: Vec<Vec<u8>> = [
             crate::protocol::CA_PROTO_WRITE,
             crate::protocol::CA_PROTO_SEARCH,
-        ] {
-            raise_server_exception(
-                &slot,
-                ServerErrorFrame {
-                    eca_status: crate::protocol::ECA_PUTFAIL,
-                    original_request: cmd,
-                    message: b"bad\xff".to_vec(),
-                    server_addr: "127.0.0.1:5064".parse().unwrap(),
-                    data_type: 0,
-                    count: 1,
-                    pv_name: None,
-                },
-            )
-            .await;
-        }
-        let got = got.lock();
+        ]
+        .into_iter()
+        .map(|cmd| {
+            server_exception(ServerErrorFrame {
+                eca_status: crate::protocol::ECA_PUTFAIL,
+                original_request: cmd,
+                message: b"bad\xff".to_vec(),
+                server_addr: "127.0.0.1:5064".parse().unwrap(),
+                data_type: 0,
+                count: 1,
+                pv_name: None,
+            })
+            .expect("raised")
+            .message
+        })
+        .collect();
         assert_eq!(got[0], b"bad\xff");
         assert!(got[1].starts_with(b"host=") && got[1].ends_with(b" ctx=bad\xff"));
     }
@@ -1755,28 +1749,21 @@ mod default_exception_tests {
         let want = [b"Channel: \"".as_slice(), &name[..64], b"\", Connecting"].concat();
         assert!(exc.message.starts_with(&want));
 
-        let got = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let sink = got.clone();
-        let slot = CaExceptionSlot::default();
-        slot.replace(Arc::new(move |exc: &CaException| {
-            sink.lock().push(exc.message.clone())
-        }));
         let diag: Vec<u8> = (0..450).map(|i| b'a' + (i % 26) as u8).collect();
-        raise_server_exception(
-            &slot,
-            ServerErrorFrame {
-                eca_status: crate::protocol::ECA_PUTFAIL,
-                original_request: crate::protocol::CA_PROTO_SEARCH,
-                message: diag.clone(),
-                server_addr: "127.0.0.1:5064".parse().unwrap(),
-                data_type: 0,
-                count: 1,
-                pv_name: None,
-            },
-        )
-        .await;
-        let got = got.lock();
-        assert!(got[0].ends_with(&[b" ctx=".as_slice(), &diag[..400]].concat()));
+        let exc = server_exception(ServerErrorFrame {
+            eca_status: crate::protocol::ECA_PUTFAIL,
+            original_request: crate::protocol::CA_PROTO_SEARCH,
+            message: diag.clone(),
+            server_addr: "127.0.0.1:5064".parse().unwrap(),
+            data_type: 0,
+            count: 1,
+            pv_name: None,
+        })
+        .expect("raised");
+        assert!(
+            exc.message
+                .ends_with(&[b" ctx=".as_slice(), &diag[..400]].concat())
+        );
     }
 
     /// R18-20: the ECA_UNRESPTMO block. `tcpiiu::unresponsiveCircuitNotify`
@@ -2543,6 +2530,16 @@ pub(crate) enum TransportEvent {
         delivery: Delivery,
     },
     ReadDone(Box<ReadDone>),
+    /// A `CA_PROTO_ERROR` that raises the exception handler. The coordinator
+    /// queues it on the lane among the circuit's other events, and its
+    /// `delivery` holds the replies read after it until the handler has
+    /// returned, as libca runs the handler before it reads on
+    /// (`cac.cpp:1082-1119`).
+    ServerException {
+        exception: Box<CaException>,
+        delivery: Delivery,
+        ticket: ExceptionTicket,
+    },
     AccessRightsChanged(Box<AccessRightsUpdate>),
     ChannelCreateFailed {
         cid: u32,
@@ -2599,28 +2596,10 @@ pub(crate) enum TransportEvent {
     },
 }
 
-/// Raise the exception a `CA_PROTO_ERROR` frame calls for, on the task that
-/// decoded it.
-///
-/// libca does this in `cac::exceptionRespAction` (`cac.cpp:1079-1117`), which
-/// runs on the circuit's receive thread inside `executeResponse` — the
-/// exception is raised in frame order, before the responses that follow it on
-/// the same circuit are dispatched. That ordering is load-bearing for a tool
-/// like `caput`: the readback GET it waits on is queued after the failing
-/// write, and a server answers a circuit in order, so an exception raised at
-/// decode time has already been delivered by the time the readback resolves.
-/// Routing this through the coordinator's event queue instead broke that edge
-/// — the GET completed on the transport's own fast path while the exception
-/// was still queued, and a client that exited on the GET dropped it (measured:
-/// 1 run in 150 printed nothing at all).
-///
-/// A handler installed by the user runs here, i.e. on the circuit, exactly as
-/// it does on libca's receive thread; a handler that blocks stalls its own
-/// circuit in both implementations.
 /// A decoded `CA_PROTO_ERROR` frame, already carrying the identity of the
 /// request it answers.
 ///
-/// This is the argument of [`raise_server_exception`], and it is the shape
+/// This is the argument of [`server_exception`], and it is the shape
 /// the old `TransportEvent::ServerError` variant had — minus the raw cid. It
 /// carried one, and the coordinator resolved the channel name from it against
 /// its live `channels` map, which is the lookup that produced a nameless
@@ -2652,9 +2631,9 @@ pub(crate) struct ServerErrorFrame {
     pub(crate) pv_name: Option<Arc<[u8]>>,
 }
 
-/// Resolved once the exception is raised, so a circuit's later replies
-/// follow it as they do in libca's receive thread.
-pub(crate) async fn raise_server_exception(slot: &CaExceptionSlot, err: ServerErrorFrame) {
+/// The exception a `CA_PROTO_ERROR` frame raises, or `None` when libca
+/// completes the request's own waiter or subscription instead.
+pub(crate) fn server_exception(err: ServerErrorFrame) -> Option<CaException> {
     let ServerErrorFrame {
         eca_status,
         original_request,
@@ -2677,7 +2656,7 @@ pub(crate) async fn raise_server_exception(slot: &CaExceptionSlot, err: ServerEr
             | crate::protocol::CA_PROTO_EVENT_ADD
     );
     if routed_to_a_callback {
-        return;
+        return None;
     }
     // What is left is `cac::writeExcep` (a plain CA_PROTO_WRITE has no
     // callback to complete, so libca takes it to
@@ -2721,7 +2700,7 @@ pub(crate) async fn raise_server_exception(slot: &CaExceptionSlot, err: ServerEr
         ]
         .concat()
     };
-    let exc = CaException {
+    Some(CaException {
         kind: CaExceptionKind::ServerError,
         message,
         server_addr: Some(server_addr),
@@ -2739,8 +2718,100 @@ pub(crate) async fn raise_server_exception(slot: &CaExceptionSlot, err: ServerEr
         } else {
             ExceptionSite::NullFile
         },
-    };
-    slot.lane.run_and_wait(slot.raise(exc)).await;
+    })
+}
+
+/// The exceptions one circuit may have queued on the lane before its read
+/// loop waits for the oldest handler to return, as libca's receive thread
+/// waits for the callback lock (`tcpiiu.cpp:502`). Without a bound, a server
+/// answering a stream of failing requests while a callback blocks would grow
+/// the lane without limit.
+const PENDING_EXCEPTIONS_PER_CIRCUIT: usize = 32;
+
+/// A circuit's server exceptions queued and not yet raised.
+pub(crate) struct ExceptionGate {
+    pending: AtomicUsize,
+    raised: tokio::sync::Notify,
+}
+
+/// One queued exception's place in its circuit's [`ExceptionGate`], given
+/// back once its handler has returned.
+pub(crate) struct ExceptionTicket(Arc<ExceptionGate>);
+
+impl ExceptionGate {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pending: AtomicUsize::new(0),
+            raised: tokio::sync::Notify::new(),
+        })
+    }
+
+    /// A ticket, once fewer than [`PENDING_EXCEPTIONS_PER_CIRCUIT`] are out.
+    pub(crate) async fn admit(self: &Arc<Self>) -> ExceptionTicket {
+        loop {
+            let raised = self.raised.notified();
+            let mut raised = std::pin::pin!(raised);
+            raised.as_mut().enable();
+            let admitted = self
+                .pending
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    (n < PENDING_EXCEPTIONS_PER_CIRCUIT).then_some(n + 1)
+                })
+                .is_ok();
+            if admitted {
+                return ExceptionTicket(self.clone());
+            }
+            raised.await;
+        }
+    }
+}
+
+impl Drop for ExceptionTicket {
+    fn drop(&mut self) {
+        self.0.pending.fetch_sub(1, Ordering::AcqRel);
+        self.0.raised.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod exception_gate_tests {
+    use super::*;
+    use std::future::Future;
+
+    /// A circuit holding its full share of queued exceptions waits for one
+    /// to be raised before it queues the next.
+    #[epics_macros_rs::epics_test]
+    async fn the_gate_admits_the_next_exception_once_one_is_raised() {
+        let gate = ExceptionGate::new();
+        let mut held = Vec::new();
+        for _ in 0..PENDING_EXCEPTIONS_PER_CIRCUIT {
+            held.push(gate.admit().await);
+        }
+        let mut next = std::pin::pin!(gate.admit());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            next.as_mut().poll(&mut cx).is_pending(),
+            "admitted past the cap"
+        );
+        drop(held.pop());
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, next)
+            .await
+            .expect("a raised exception frees its place");
+    }
+}
+
+/// Raise a server's exception on the lane, in its circuit's order, giving
+/// its `ticket` back once the handler has returned.
+pub(crate) fn dispatch_server_exception(
+    slot: &CaExceptionSlot,
+    exc: CaException,
+    ticket: ExceptionTicket,
+) {
+    let raise = slot.raise(exc);
+    slot.lane.run(move || {
+        raise();
+        drop(ticket);
+    });
 }
 
 #[cfg(all(test, not(epics_embedded_target)))]

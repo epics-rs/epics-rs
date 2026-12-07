@@ -4,7 +4,7 @@
 // the runtime seam and `start_paused` cannot advance the seam's clock.
 // Ratcheted DOWN, never up, without running the survivors on that backend.
 
-// RTEMS-EXEC-MODEL-ALLOW(22): the flavored tests drive the TCP transport
+// RTEMS-EXEC-MODEL-ALLOW(20): the flavored tests drive the TCP transport
 // over tokio::net, which needs the reactor. These run and pass in the
 // exec-backend suite on the tokio driver.
 //
@@ -35,6 +35,9 @@
 //
 // 19 -> 20 for `a_servers_eca_disconn_is_disconnected`, run and passing
 // under `EPICS_RS_BUILD_EXEC_BACKEND=thread` before this count moved.
+//
+// 22 -> 20: `write_identity_tests` left with the record it tested, as a
+// plain write's exception is named by its open channel again.
 use std::collections::HashMap;
 use std::net::SocketAddr;
 #[cfg(feature = "experimental-rust-tls")]
@@ -2215,16 +2218,11 @@ pub(super) mod close {
 }
 
 /// Per-task transport manager.
-///
-/// `in_flight` is the client's shared in-flight registry: each spawned
-/// per-server `read_loop` gets a clone for the records a reply on its
-/// circuit is matched against outside the circuit's own [`CircuitIo`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_transport_manager(
     reactor: epics_base_rs::runtime::task::Reactor,
     mut command_rx: mpsc::UnboundedReceiver<TransportCommand>,
     event_tx: mpsc::UnboundedSender<TransportEvent>,
-    in_flight: super::types::InFlightOps,
     // Shared client identity (user / host). Cloned per connect so each
     // new circuit handshakes with the value current at connect time.
     client_identity: super::types::ClientIdentitySlot,
@@ -2352,7 +2350,6 @@ pub(crate) async fn run_transport_manager(
                         let tls_clone = tls.clone();
                         #[cfg(feature = "experimental-rust-tls")]
                         let sni = pick_sni(server_addr);
-                        let in_flight_clone = in_flight.clone();
                         // Made before the dial so a dial that fails still
                         // reports the circuit it was for.
                         let io = CircuitIo::with_minor(set_up.minor);
@@ -2366,7 +2363,6 @@ pub(crate) async fn run_transport_manager(
                                 server_addr,
                                 priority,
                                 event_tx_clone,
-                                in_flight_clone,
                                 io.clone(),
                                 report.clone(),
                                 identity_clone,
@@ -2380,7 +2376,6 @@ pub(crate) async fn run_transport_manager(
                                 server_addr,
                                 priority,
                                 event_tx_clone,
-                                in_flight_clone,
                                 io.clone(),
                                 report.clone(),
                                 identity_clone,
@@ -2911,7 +2906,6 @@ async fn connect_server(
     server_addr: SocketAddr,
     priority: u8,
     event_tx: mpsc::UnboundedSender<TransportEvent>,
-    in_flight: super::types::InFlightOps,
     io: std::sync::Arc<CircuitIo>,
     // The circuit's one close, which [`close::dial`] ends if this fails.
     report: std::sync::Arc<close::Report>,
@@ -3048,7 +3042,6 @@ async fn connect_server(
                 event_tx,
                 direct.clone(),
                 watchdog_notices,
-                in_flight.clone(),
                 unresponsive.clone(),
                 bytes_pending_in_os.clone(),
                 watchdog,
@@ -3079,7 +3072,6 @@ async fn connect_server(
                 event_tx,
                 direct.clone(),
                 watchdog_notices,
-                in_flight.clone(),
                 unresponsive.clone(),
                 bytes_pending_in_os.clone(),
                 watchdog,
@@ -3113,7 +3105,6 @@ async fn connect_server(
                 event_tx,
                 direct.clone(),
                 watchdog_notices,
-                in_flight.clone(),
                 unresponsive.clone(),
                 bytes_pending_in_os.clone(),
                 watchdog,
@@ -3462,7 +3453,6 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     // is handed whole.
     writer: DirectServerWriter,
     mut watchdog_notices: mpsc::UnboundedReceiver<WatchdogNotice>,
-    in_flight: super::types::InFlightOps,
     unresponsive: std::sync::Arc<UnresponsiveGate>,
     bytes_pending_in_os: OsRecvQueueProbe,
     mut watchdog: CircuitWatchdog,
@@ -4289,19 +4279,6 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         msg = %String::from_utf8_lossy(&msg),
                         "CA server error",
                     );
-                    // Identity of the failing request, from the record its
-                    // issuer left behind. The echoed `m_available` on a plain
-                    // `CA_PROTO_WRITE` is the cid the client stamped at issue
-                    // time, and it is the field libca looks the channel up by
-                    // (`cac::writeExcep`, `cac.cpp:1053`), so the request
-                    // names itself and the channel need not still exist. The
-                    // outer header's `m_cid` used to stand in for it when the
-                    // echo was too short to read; a short echo now ends the
-                    // circuit, so there is nothing left to stand in for.
-                    let pv_name = in_flight
-                        .write_identities
-                        .get(&echo.available)
-                        .map(|n| n.clone());
                     // Raised on the lane in this circuit's order, by the
                     // coordinator, which takes this event behind the
                     // updates read before it. Its delivery ticket holds the
@@ -4316,12 +4293,17 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         server_addr,
                         data_type: echo.data_type,
                         count: echo.count,
-                        pv_name,
                     };
                     if let Some(exception) = super::types::server_exception(frame) {
+                        // A plain write's channel is the cid its echoed
+                        // `m_available` carries, which libca looks it up by
+                        // (`cac::writeExcep`, `cac.cpp:1053`).
+                        let channel =
+                            (exception.op == super::types::CaOp::Put).then_some(echo.available);
                         let ticket = exceptions.admit().await;
                         let _ = event_tx.send(TransportEvent::ServerException {
                             exception: Box::new(exception),
+                            channel,
                             delivery: fence.forward(),
                             ticket,
                         });
@@ -4333,10 +4315,6 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // reuse later in the circuit starts fresh.
                     known_cids.remove(&hdr.cid);
                     pending_access.remove(&hdr.cid);
-                    // the server has retired the cid, so nothing it sends
-                    // later can be an answer for it — the write identity's
-                    // window is closed.
-                    in_flight.write_identities.remove(&hdr.cid);
                     let _ = event_tx.send(TransportEvent::ServerDisconnect {
                         cid: hdr.cid,
                         server_addr,
@@ -4366,18 +4344,6 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 //     1000-1003` `clearChannelRespAction` is
                 //     currently a documented no-op in C.
                 CA_PROTO_SEARCH | CA_PROTO_READ | CA_PROTO_CLEAR_CHANNEL => {
-                    if hdr.cmmd == CA_PROTO_CLEAR_CHANNEL {
-                        // Not a no-op for the write identities: rsrv answers
-                        // a CLEAR_CHANNEL by echoing `m_cid`/`m_available`
-                        // (`camessage.c:1912-1914`), and a circuit answers
-                        // its requests in order, so this frame arrives after
-                        // every ERROR the cleared channel could still
-                        // produce. That makes it the exact point at which the
-                        // identity stops being needed — a fence, not a delay.
-                        // Our own CLEAR_CHANNEL puts the cid in `m_available`
-                        // (`hdr.available = cid` where the command is built).
-                        in_flight.write_identities.remove(&hdr.available);
-                    }
                     tracing::trace!(
                         server = %server_addr,
                         cmd = hdr.cmmd,
@@ -4492,7 +4458,6 @@ mod read_loop_tests {
             event_tx,
             DirectServerWriter::new(write_tx, io),
             beacon_rx,
-            crate::client::types::InFlightOps::new(),
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(TEST_CONN_TMO),
@@ -5407,7 +5372,6 @@ fn test_read_loop<R: AsyncRead + Unpin + Send + 'static>(
         event_tx,
         DirectServerWriter::new(write_tx, io.clone()),
         beacon_rx,
-        super::types::InFlightOps::new(),
         std::sync::Arc::new(UnresponsiveGate::new(io)),
         drained_socket_probe(),
         CircuitWatchdog::new(TEST_CONN_TMO),
@@ -5715,7 +5679,6 @@ mod recv_body_limit_tests {
                 event_tx,
                 DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
                 ba_rx,
-                super::super::types::InFlightOps::new(),
                 std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
                 drained_socket_probe(),
                 CircuitWatchdog::new(TEST_CONN_TMO),
@@ -5803,7 +5766,6 @@ mod recv_body_limit_tests {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
-        let in_flight = super::super::types::InFlightOps::new();
         let (client_io, server_io) = tokio::io::duplex(256);
 
         let loop_handle = tokio::spawn(read_loop(
@@ -5813,7 +5775,6 @@ mod recv_body_limit_tests {
             event_tx,
             DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
-            in_flight,
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(TEST_CONN_TMO),
@@ -5859,7 +5820,6 @@ mod recv_body_limit_tests {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
-        let in_flight = super::super::types::InFlightOps::new();
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 
         let loop_handle = tokio::spawn(read_loop(
@@ -5869,7 +5829,6 @@ mod recv_body_limit_tests {
             event_tx,
             DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
-            in_flight,
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(TEST_CONN_TMO),
@@ -5956,7 +5915,6 @@ mod split_read_tests {
             event_tx,
             DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
-            super::super::types::InFlightOps::new(),
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(TEST_CONN_TMO),
@@ -6029,14 +5987,12 @@ mod malformed_header_close_tests {
         mpsc::UnboundedSender<TransportEvent>,
         mpsc::UnboundedSender<Vec<u8>>,
         mpsc::UnboundedReceiver<WatchdogNotice>,
-        super::super::types::InFlightOps,
     ) {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         let (event_tx, event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
-        let in_flight = super::super::types::InFlightOps::new();
-        (server_addr, event_rx, event_tx, write_tx, ba_rx, in_flight)
+        (server_addr, event_rx, event_tx, write_tx, ba_rx)
     }
 
     /// A definitively malformed header must CLOSE the connection, and after
@@ -6046,7 +6002,7 @@ mod malformed_header_close_tests {
     /// postsize is NOT malformed — see `recv_body_limit_tests`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn misaligned_payload_closes_connection() {
-        let (server_addr, mut event_rx, event_tx, write_tx, ba_rx, in_flight) = loop_inputs();
+        let (server_addr, mut event_rx, event_tx, write_tx, ba_rx) = loop_inputs();
         let (client_io, server_io) = tokio::io::duplex(256);
 
         let loop_handle = tokio::spawn(read_loop(
@@ -6056,7 +6012,6 @@ mod malformed_header_close_tests {
             event_tx,
             DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
-            in_flight,
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(TEST_CONN_TMO),
@@ -6088,7 +6043,7 @@ mod malformed_header_close_tests {
     /// segment boundary.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn partial_extended_header_waits_not_closes() {
-        let (server_addr, mut event_rx, event_tx, write_tx, ba_rx, in_flight) = loop_inputs();
+        let (server_addr, mut event_rx, event_tx, write_tx, ba_rx) = loop_inputs();
         // A ONE-byte pipe, so the write below cannot outrun the reader. On a
         // roomier pipe the 20 bytes and whatever follows coalesce and the loop
         // parses them in one read — the 20-byte state under test would never
@@ -6102,7 +6057,6 @@ mod malformed_header_close_tests {
             event_tx,
             DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
-            in_flight,
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(TEST_CONN_TMO),
@@ -6211,7 +6165,6 @@ mod error_echo_dispatch_tests {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
-        let in_flight = super::super::types::InFlightOps::new();
         let (client_io, server_io) = tokio::io::duplex(256);
 
         let loop_handle = tokio::spawn(read_loop(
@@ -6221,7 +6174,6 @@ mod error_echo_dispatch_tests {
             event_tx,
             DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
-            in_flight,
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(TEST_CONN_TMO),
@@ -6327,7 +6279,6 @@ mod error_echo_dispatch_tests {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
-        let in_flight = super::super::types::InFlightOps::new();
         let (client_io, server_io) = tokio::io::duplex(256);
 
         let loop_handle = tokio::spawn(read_loop(
@@ -6337,7 +6288,6 @@ mod error_echo_dispatch_tests {
             event_tx,
             DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
-            in_flight,
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(TEST_CONN_TMO),
@@ -6401,7 +6351,6 @@ mod error_echo_dispatch_tests {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
-        let in_flight = super::super::types::InFlightOps::new();
         let (client_io, server_io) = tokio::io::duplex(256);
 
         const IOID: u32 = 7;
@@ -6423,7 +6372,6 @@ mod error_echo_dispatch_tests {
             event_tx,
             DirectServerWriter::new(write_tx, io.clone()),
             ba_rx,
-            in_flight.clone(),
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(TEST_CONN_TMO),
@@ -6513,7 +6461,6 @@ mod error_echo_dispatch_tests {
             event_tx,
             DirectServerWriter::new(write_tx, io.clone()),
             ba_rx,
-            in_flight,
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(TEST_CONN_TMO),
@@ -6592,7 +6539,6 @@ mod error_echo_dispatch_tests {
             event_tx,
             DirectServerWriter::new(write_tx, io.clone()),
             ba_rx,
-            super::super::types::InFlightOps::new(),
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(TEST_CONN_TMO),
@@ -6645,130 +6591,6 @@ mod error_echo_dispatch_tests {
         assert!(
             matches!(echoed, Err(CaError::Disconnected)),
             "echoed put: {echoed:?}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod write_identity_tests {
-    //! The identity a `CA_PROTO_WRITE` exception carries comes from the
-    //! record its issuer left in `InFlightOps::write_identities`, keyed by
-    //! the cid the ECHOED request header carries — libca's
-    //! `cac::writeExcep` reads the same field (`cac.cpp:1053`). These are
-    //! the boundaries of that record's lifetime, one case each: present,
-    //! and closed by the CLEAR_CHANNEL fence.
-    use super::*;
-    use std::sync::Arc;
-    use tokio::io::AsyncWriteExt;
-
-    const CID: u32 = 0x2A;
-    const ECA_PUTFAIL: u32 = 0xCC;
-
-    fn write_error_frame(cid: u32) -> Vec<u8> {
-        let mut echoed = CaHeader::new(CA_PROTO_WRITE);
-        echoed.postsize = 16;
-        echoed.data_type = epics_base_rs::types::DBR_STRING;
-        echoed.count = 1;
-        echoed.cid = 7; // sid, as the client sent it
-        echoed.available = cid;
-        let echoed = echoed.to_bytes();
-
-        let mut err = CaHeader::new(CA_PROTO_ERROR);
-        err.postsize = echoed.len() as u16;
-        err.cid = cid;
-        err.available = ECA_PUTFAIL;
-
-        let mut frame = err.to_bytes().to_vec();
-        frame.extend_from_slice(&echoed);
-        frame
-    }
-
-    /// rsrv's delete confirmation (`camessage.c:1911-1921`) echoes the
-    /// request's `m_cid`/`m_available`; our CLEAR_CHANNEL puts the sid in
-    /// the first and the cid in the second.
-    fn clear_channel_confirm(cid: u32) -> Vec<u8> {
-        let mut hdr = CaHeader::new(CA_PROTO_CLEAR_CHANNEL);
-        hdr.cid = 7;
-        hdr.available = cid;
-        hdr.to_bytes().to_vec()
-    }
-
-    async fn server_error_pv_name(frames: Vec<Vec<u8>>) -> Option<Vec<u8>> {
-        let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
-        let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
-        let in_flight = super::super::types::InFlightOps::new();
-        // The issuer's record: this channel wrote, so its name is bound to
-        // its cid before any answer can come back.
-        in_flight
-            .write_identities
-            .insert(CID, Arc::from(b"TST:LO.\xff".as_slice()));
-        let (client_io, server_io) = tokio::io::duplex(1024);
-
-        let loop_handle = tokio::spawn(read_loop(
-            server_io,
-            server_addr,
-            0,
-            event_tx,
-            DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
-            ba_rx,
-            in_flight,
-            std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
-            drained_socket_probe(),
-            CircuitWatchdog::new(TEST_CONN_TMO),
-        ));
-
-        let mut client = client_io;
-        for f in frames {
-            client.write_all(&f).await.expect("write frame");
-        }
-        client.flush().await.expect("flush");
-
-        // The exception as the handler is handed it.
-        let name = loop {
-            let event = tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv())
-                .await
-                .expect("an exception must be raised for a CA_PROTO_ERROR")
-                .expect("the loop must hand the exception on, not drop it");
-            if let TransportEvent::ServerException { exception, .. } = event {
-                break exception.pv_name.as_ref().map(|n| n.as_bytes().to_vec());
-            }
-        };
-
-        drop(client);
-        let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, loop_handle).await;
-        name
-    }
-
-    /// The write's own record names the channel. Nothing consults live
-    /// channel state, so the answer does not change with the channel's
-    /// state — which is the whole point: pre-fix the coordinator read the
-    /// name out of its `channels` map, and an ERROR that overtook the
-    /// channel's `DropChannel` printed `Context: "TST:LO.RTYP"` with no
-    /// `channel=` in it at all.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_write_error_is_named_by_the_record_its_issuer_left() {
-        assert_eq!(
-            server_error_pv_name(vec![write_error_frame(CID)])
-                .await
-                .as_deref(),
-            Some(b"TST:LO.\xff".as_slice()),
-        );
-    }
-
-    /// After the server confirms the CLEAR_CHANNEL there is nothing left it
-    /// can answer for that cid, so the record is gone and a later ERROR
-    /// naming the cid carries no channel — it cannot borrow the name of
-    /// whatever channel holds the cid next. C is the same shape:
-    /// `cac::writeExcep` raises nothing when the lookup misses.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_confirmed_clear_closes_the_identity_before_the_cid_can_be_reused() {
-        assert_eq!(
-            server_error_pv_name(vec![clear_channel_confirm(CID), write_error_frame(CID)])
-                .await
-                .as_deref(),
-            None,
         );
     }
 }
@@ -6830,7 +6652,6 @@ mod flow_control_tests {
             event_tx,
             DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
-            super::super::types::InFlightOps::new(),
             Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             probe,
             CircuitWatchdog::new(TEST_CONN_TMO),
@@ -7113,7 +6934,6 @@ mod recv_watchdog_tests {
                 crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION),
             ),
             ba_rx,
-            super::super::types::InFlightOps::new(),
             Arc::clone(&unresponsive),
             drained_socket_probe(),
             CircuitWatchdog::new(TEST_CONN_TMO),
@@ -7249,7 +7069,6 @@ mod recv_watchdog_tests {
             event_tx,
             DirectServerWriter::new(write_tx, crate::client::types::CircuitIo::new()),
             ba_rx,
-            super::super::types::InFlightOps::new(),
             Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(TEST_CONN_TMO),
@@ -7289,7 +7108,6 @@ mod recv_watchdog_tests {
             event_tx,
             DirectServerWriter::new(write_tx, io),
             ba_rx,
-            in_flight,
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(TEST_CONN_TMO),
@@ -8181,7 +7999,6 @@ mod connect_deadline_tests {
     //! loss, congested WAN) was reachable from a C client on the same wire
     //! and unreachable from this one.
     use super::*;
-    use crate::client::types::InFlightOps;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -8232,7 +8049,6 @@ mod connect_deadline_tests {
             addr,
             0,
             event_tx,
-            InFlightOps::new(),
             io,
             report,
             identity,
@@ -8635,7 +8451,6 @@ mod priority_circuit_tests {
     //! tearing one priority circuit down leaves the other connected.
     use super::*;
     #[cfg(tokio_backend)]
-    use crate::client::types::InFlightOps;
     use crate::protocol::{CA_PROTO_VERSION, CaHeader};
     #[cfg(tokio_backend)]
     use std::collections::HashMap;
@@ -8787,7 +8602,6 @@ mod priority_circuit_tests {
     ) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let in_flight = InFlightOps::new();
         let identity = test_identity();
         #[cfg(not(feature = "experimental-rust-tls"))]
         tokio::spawn(run_transport_manager(
@@ -8795,7 +8609,6 @@ mod priority_circuit_tests {
                 .expect("the test driver enters an executor"),
             cmd_rx,
             event_tx,
-            in_flight,
             identity,
             TEST_CONN_TMO,
         ));
@@ -8805,7 +8618,6 @@ mod priority_circuit_tests {
                 .expect("the test driver enters an executor"),
             cmd_rx,
             event_tx,
-            in_flight,
             identity,
             None,
             None,
@@ -9111,7 +8923,6 @@ mod circuit_retirement_tests {
     //! its pumps exits, through the manager (its single owner), independent of
     //! any later `CreateChannel`.
     use super::*;
-    use crate::client::types::InFlightOps;
     use epics_base_rs::runtime::task::{sleep, timeout};
     #[cfg(tokio_backend)]
     use std::io::{Read, Write};
@@ -9147,7 +8958,6 @@ mod circuit_retirement_tests {
     ) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let in_flight = InFlightOps::new();
         let identity = Arc::new(parking_lot::RwLock::new(
             crate::client::types::ClientIdentity::from_os(),
         ));
@@ -9158,7 +8968,6 @@ mod circuit_retirement_tests {
             reactor.clone(),
             cmd_rx,
             event_tx,
-            in_flight,
             identity,
             TEST_CONN_TMO,
         ));
@@ -9167,7 +8976,6 @@ mod circuit_retirement_tests {
             reactor.clone(),
             cmd_rx,
             event_tx,
-            in_flight,
             identity,
             None,
             None,
@@ -10099,7 +9907,6 @@ mod reply_fence_tests {
             event_tx,
             DirectServerWriter::new(write_tx, io.clone()),
             ba_rx,
-            in_flight.clone(),
             Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(TEST_CONN_TMO),
@@ -10348,7 +10155,6 @@ mod reply_circuit_isolation_tests {
             event_tx,
             DirectServerWriter::new(write_tx, io),
             beacon_rx,
-            crate::client::types::InFlightOps::new(),
             Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(TEST_CONN_TMO),
@@ -10600,7 +10406,6 @@ mod send_timeout_watchdog_tests {
                     event_tx.clone(),
                     DirectServerWriter::new(write_tx, io.clone()),
                     notices,
-                    crate::client::types::InFlightOps::new(),
                     gate.clone(),
                     drained_socket_probe(),
                     watchdog,
@@ -11068,7 +10873,6 @@ mod send_timeout_watchdog_tests {
             event_tx,
             write_tx.clone(),
             notice_rx,
-            super::super::types::InFlightOps::new(),
             unresponsive,
             drained_socket_probe(),
             CircuitWatchdog {
@@ -11182,7 +10986,6 @@ mod send_timeout_watchdog_tests {
             event_tx,
             write_tx.clone(),
             notice_rx,
-            super::super::types::InFlightOps::new(),
             unresponsive,
             probe,
             CircuitWatchdog {

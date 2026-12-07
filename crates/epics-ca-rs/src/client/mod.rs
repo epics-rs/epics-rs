@@ -996,7 +996,6 @@ impl CaClient {
                     reactor.clone(),
                     transport_rx,
                     transport_evt_tx,
-                    in_flight.clone(),
                     client_identity.clone(),
                     tls_arc,
                     config.tls_server_name.clone(),
@@ -1011,7 +1010,6 @@ impl CaClient {
                     reactor.clone(),
                     transport_rx,
                     transport_evt_tx,
-                    in_flight.clone(),
                     client_identity.clone(),
                     conn_tmo,
                 ))
@@ -1413,13 +1411,18 @@ impl CaClient {
         CaChannel::get_many_with_timeout(channels, timeout).await
     }
 
-    /// Fire-and-forget write (CA_PROTO_WRITE). Matches C `caput` behavior.
+    /// Fire-and-forget write (CA_PROTO_WRITE). Matches C `caput` behavior:
+    /// the channel is read back before it is dropped (`caput.c:579-583`), so
+    /// a write the server rejects raises its exception before this returns,
+    /// as libca raises a plain write's only while its channel is open
+    /// (`cac.cpp:1050-1060`). A failed readback does not fail the write.
     pub async fn caput(&self, pv_name: impl AsRef<[u8]>, value_str: &str) -> CaResult<()> {
         let ch = self.create_channel(pv_name);
         ch.wait_connected(ONE_SHOT_TIMEOUT).await?;
 
         let (dbr_type, value) = caput_wire_value(&ch, value_str, ONE_SHOT_TIMEOUT).await?;
         ch.put_as_dbr_nowait(dbr_type, &value).await?;
+        let _ = ch.get_with_timeout(ONE_SHOT_TIMEOUT).await;
         let _ = self
             .coord_tx
             .send(CoordRequest::DropChannel { cid: ch.cid });
@@ -2416,14 +2419,6 @@ impl CaChannel {
         // `comQueSend::insertRequestWithPayLoad`, so `ca_array_put` returns
         // ECA_BADTYPE / ECA_BADCOUNT synchronously rather than sending.
         crate::protocol::check_write_request(admit.count(), data_type, snap.server_minor)?;
-        // Bind the identity to the request before the request exists on the
-        // wire, at the one site both routes pass through. A plain write has
-        // no ioid and no completion, so this record is the only thing that
-        // survives to tell a later `CA_PROTO_ERROR` what it is about; libca
-        // gets the same answer from the `nciu` the write was issued through.
-        self.in_flight
-            .write_identities
-            .insert(self.cid, Arc::clone(&self.pv_name));
         let (count, payload) = admit.into_parts();
         snap.writer.send_frame(Self::build_write_frame(
             CA_PROTO_WRITE,
@@ -3921,7 +3916,6 @@ async fn run_coordinator(
                         }
 
                         // Clear channel on server + clean reverse index
-                        let mut cleared_on_server = false;
                         if let Some(ch) = channels.get(&cid) {
                             if let Some(circuit) = ch.link.circuit() {
                                 let _ = transport_tx.send(TransportCommand::ClearChannel {
@@ -3931,7 +3925,6 @@ async fn run_coordinator(
                                     priority: ch.priority,
                                     circuit: circuit.clone(),
                                 });
-                                cleared_on_server = true;
                             }
                             // Cancel search for any non-connected state
                             match ch.state() {
@@ -3950,16 +3943,6 @@ async fn run_coordinator(
                         // authoritative table.
                         cid_alloc.release(cid);
                         snapshots.remove(&cid);
-                        // A channel that never reached the server cannot be
-                        // the subject of a later ERROR, so its write identity
-                        // closes here. When a CLEAR_CHANNEL did go out the
-                        // window stays open until the server confirms it —
-                        // that confirmation is the fence, and dropping the
-                        // identity here instead is exactly the race this
-                        // record exists to remove.
-                        if !cleared_on_server {
-                            in_flight.write_identities.remove(&cid);
-                        }
                         // Drop any in-flight read/write entries for this
                         // cid. Normally the op future's own drop already
                         // cleans up; this catches the case where a caller
@@ -4413,8 +4396,13 @@ async fn run_coordinator(
                         }
                         lane.release(delivery);
                     }
-                    TransportEvent::ServerException { exception, delivery, ticket } => {
-                        types::dispatch_server_exception(&exception_slot, *exception, ticket);
+                    TransportEvent::ServerException {
+                        exception,
+                        channel,
+                        delivery,
+                        ticket,
+                    } => {
+                        raise_server_exception(&channels, &exception_slot, *exception, channel, ticket);
                         lane.release(delivery);
                     }
                     TransportEvent::AccessRightsChanged(update) => {
@@ -4759,6 +4747,25 @@ fn disconnect_channels(
     }
 
     affected
+}
+
+/// Raise a `CA_PROTO_ERROR`'s exception. A plain write's is raised only
+/// for a channel the client still has, named by it: `cac::writeExcep` looks
+/// the echoed cid up and raises nothing when it misses (`cac.cpp:1050-1060`).
+fn raise_server_exception(
+    channels: &HashMap<u32, ChannelInner>,
+    slot: &types::CaExceptionSlot,
+    mut exception: types::CaException,
+    channel: Option<u32>,
+    ticket: types::ExceptionTicket,
+) {
+    if let Some(cid) = channel {
+        let Some(ch) = channels.get(&cid) else {
+            return;
+        };
+        exception.pv_name = Some(ch.pv_name.clone());
+    }
+    types::dispatch_server_exception(slot, exception, ticket);
 }
 
 /// `CA_PROTO_SERVER_DISCONN`: the server retired one cid.
@@ -6731,6 +6738,44 @@ mod disconnect_transition_tests {
             out.push(ev);
         }
         out
+    }
+
+    /// A plain write's server exception is raised only while its channel is
+    /// open, and named by it: `cac::writeExcep` looks the echoed cid up and
+    /// raises nothing when it misses (`cac.cpp:1050-1060`). Any other
+    /// command's goes to `cac::defaultExcep`, which raises it whatever.
+    #[epics_macros_rs::epics_test]
+    async fn a_write_exception_is_raised_only_for_an_open_channel() {
+        let raised: Arc<parking_lot::Mutex<Vec<Option<Vec<u8>>>>> = Arc::default();
+        let sink = raised.clone();
+        let slot = types::CaExceptionSlot::default();
+        slot.replace(Arc::new(move |exc: &types::CaException| {
+            sink.lock()
+                .push(exc.pv_name.as_ref().map(|n| n.as_bytes().to_vec()));
+        }));
+        let gate = types::ExceptionGate::new();
+        let mut channels = HashMap::new();
+        channels.insert(42u32, connected_channel(42, 0).0);
+        let exception = |op| types::CaException {
+            kind: types::CaExceptionKind::ServerError,
+            message: b"ctx".to_vec(),
+            server_addr: Some(addr()),
+            pv_name: None,
+            status: Some(crate::protocol::ECA_PUTFAIL),
+            op,
+            data_type: None,
+            count: None,
+            source: types::ExceptionSite::NullFile,
+        };
+
+        let open = exception(CaOp::Put);
+        raise_server_exception(&channels, &slot, open, Some(42), gate.admit().await);
+        let gone = exception(CaOp::Put);
+        raise_server_exception(&channels, &slot, gone, Some(43), gate.admit().await);
+        let other = exception(CaOp::Other);
+        raise_server_exception(&channels, &slot, other, None, gate.admit().await);
+
+        assert_eq!(*raised.lock(), [Some(b"TEST:PV42".to_vec()), None]);
     }
 
     /// R18-19: a circuit that dies with channels on it raises ECA_DISCONN on

@@ -493,8 +493,8 @@ let snap = client.diagnostics();
 println!("{}", snap);
 
 // Convenience one-shots
-client.caget("PV:NAME").await?;                 // create+connect+get+drop
-client.caput("PV:NAME", value, timeout).await?; // create+connect+put+drop
+client.caget("PV:NAME").await?;        // create+connect+get+drop
+client.caput("PV:NAME", "42").await?;  // create+connect+put+read back+drop
 ```
 
 ## Common pitfalls

@@ -1014,28 +1014,6 @@ impl ReadWaiter {
 /// coordinator's loop.
 #[derive(Clone)]
 pub(crate) struct InFlightOps {
-    /// `cid -> pv_name`, written by the issuer of a fire-and-forget
-    /// `CA_PROTO_WRITE` and read by the circuit's ERROR decoder.
-    ///
-    /// A plain write carries no `ioid` and completes nothing, so unlike
-    /// every other request it leaves no per-op record — which is why the
-    /// exception path used to recover the channel name by looking the
-    /// error's cid up in the coordinator's live `channels` map. That
-    /// lookup answers "is this channel still alive", not "what was this
-    /// request issued against", and a `CA_PROTO_ERROR` that overtakes the
-    /// channel's own `DropChannel` therefore printed a context with no
-    /// channel in it. libca has the record because the name lives on the
-    /// `nciu` the write was issued through (`cac::writeExcep` →
-    /// `chanTable.lookup(hdr.m_available)`, `cac.cpp:1047-1058`, the
-    /// ECHOED request's cid); this map is that record.
-    ///
-    /// Entries outlive the channel on purpose. They are removed when the
-    /// server can no longer answer for the cid: the `CA_PROTO_CLEAR_CHANNEL`
-    /// confirmation (`rsrv/camessage.c:1912-1914` echoes `m_cid`/
-    /// `m_available`, and a circuit answers in order, so it is a fence and
-    /// not a delay), `CA_PROTO_SERVER_DISCONN`, or a `DropChannel` that
-    /// sent no CLEAR_CHANNEL because the channel was not operational.
-    pub(crate) write_identities: Arc<DashMap<u32, Arc<[u8]>>>,
     /// monotonic `ioid` source owned by the same registry
     /// that holds the live ids. Keeping the counter here (rather than
     /// a process-global static) lets [`Self::alloc_ioid`] probe
@@ -1049,7 +1027,6 @@ pub(crate) struct InFlightOps {
 impl InFlightOps {
     pub(crate) fn new() -> Self {
         Self {
-            write_identities: Arc::new(DashMap::new()),
             next_ioid: Arc::new(AtomicU32::new(1)),
         }
     }
@@ -1728,7 +1705,6 @@ mod default_exception_tests {
                 server_addr: "127.0.0.1:5064".parse().unwrap(),
                 data_type: 0,
                 count: 1,
-                pv_name: None,
             })
             .expect("raised")
             .message
@@ -1759,7 +1735,6 @@ mod default_exception_tests {
             server_addr: "127.0.0.1:5064".parse().unwrap(),
             data_type: 0,
             count: 1,
-            pv_name: None,
         })
         .expect("raised");
         assert!(
@@ -2539,6 +2514,9 @@ pub(crate) enum TransportEvent {
     /// (`cac.cpp:1082-1119`).
     ServerException {
         exception: Box<CaException>,
+        /// For a plain write's, the cid its echoed header carries: raised
+        /// only while that channel is open, and named by it.
+        channel: Option<u32>,
         delivery: Delivery,
         ticket: ExceptionTicket,
     },
@@ -2598,16 +2576,10 @@ pub(crate) enum TransportEvent {
     },
 }
 
-/// A decoded `CA_PROTO_ERROR` frame, already carrying the identity of the
-/// request it answers.
-///
-/// This is the argument of [`server_exception`], and it is the shape
-/// the old `TransportEvent::ServerError` variant had — minus the raw cid. It
-/// carried one, and the coordinator resolved the channel name from it against
-/// its live `channels` map, which is the lookup that produced a nameless
-/// exception whenever the error overtook the channel's own teardown. Naming
-/// the channel at decode time and nowhere else makes that outcome
-/// unrepresentable.
+/// A decoded `CA_PROTO_ERROR` frame, the argument of [`server_exception`].
+/// The channel the echoed request names is looked up when the exception is
+/// raised (`raise_server_exception`), not here: one cleared by then raises
+/// nothing, as libca's `cac::writeExcep` finds no channel (`cac.cpp:1049-1061`).
 pub(crate) struct ServerErrorFrame {
     /// ECA status code (caerr.h) — the server's resp.cid carries this in
     /// `CA_PROTO_ERROR`. This is what `ca_extract_msg_no(stat)` would parse
@@ -2625,12 +2597,6 @@ pub(crate) struct ServerErrorFrame {
     /// `hdr.m_dataType` / `hdr.m_count`, which the exception block prints.
     pub(crate) data_type: u16,
     pub(crate) count: u32,
-    /// Channel name the failing request was issued against, taken from
-    /// [`InFlightOps::write_identities`] by the cid the ECHOED request header
-    /// carries. Resolved on the circuit that owns the request, so the
-    /// identity of a request that already failed does not depend on whether
-    /// its channel is still open.
-    pub(crate) pv_name: Option<Arc<[u8]>>,
 }
 
 /// The exception a `CA_PROTO_ERROR` frame raises, or `None` when libca
@@ -2643,7 +2609,6 @@ pub(crate) fn server_exception(err: ServerErrorFrame) -> Option<CaException> {
         server_addr,
         data_type,
         count,
-        pv_name,
     } = err;
     // libca's exception jump table (`cac.cpp:93-124`) sends READ /
     // READ_NOTIFY / WRITE_NOTIFY / EVENT_ADD to the stubs that complete the
@@ -2674,10 +2639,6 @@ pub(crate) fn server_exception(err: ServerErrorFrame) -> Option<CaException> {
         CaOp::Other
     };
     let is_channel_exception = op == CaOp::Put;
-    let pv_name = is_channel_exception
-        .then_some(pv_name)
-        .flatten()
-        .map(|n| PvString::from(&*n));
     // `cac::defaultExcep` folds the host into the ctx text itself
     // (`host=%s ctx=%.400s`, `cac.cpp:1006-1016`) before raising; the channel
     // path passes the server's diagnostic through untouched. `message` stays
@@ -2706,7 +2667,8 @@ pub(crate) fn server_exception(err: ServerErrorFrame) -> Option<CaException> {
         kind: CaExceptionKind::ServerError,
         message,
         server_addr: Some(server_addr),
-        pv_name,
+        // A plain write's names its channel where it is raised.
+        pv_name: None,
         status: Some(eca_status),
         op,
         data_type: is_channel_exception.then_some(data_type),

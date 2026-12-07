@@ -21,7 +21,7 @@
 //! every `pipeline_size` updates.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use epics_base_rs::runtime::task::timeout;
@@ -100,13 +100,6 @@ fn decode_get_field_or_reset(server: &ServerConn, frame: &Frame) -> PvaResult<Ge
 /// `:729-745`); a `FieldDesc` has no empty form, so the op fails alone.
 fn reply_type(desc: Option<FieldDesc>, op: &str) -> PvaResult<FieldDesc> {
     desc.ok_or_else(|| PvaError::Protocol(format!("{op}: a NULL type in a successful reply")))
-}
-
-// pvxs seeds each ID namespace from a distinct non-zero base (commit
-// 3b641bed). IOID base = pvxs `clientimpl.h:106` `nextIOID=0x10002000`.
-static NEXT_IOID: AtomicU32 = AtomicU32::new(0x1000_2000);
-fn alloc_ioid() -> u32 {
-    NEXT_IOID.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Default credit window (`queueSize`) used **once a monitor is
@@ -848,14 +841,13 @@ async fn op_get_field_attempt(channel: &Arc<Channel>, subfield: &str) -> PvaResu
     let order = server.byte_order();
     let big_endian = matches!(order, ByteOrder::Big);
     let codec = PvaCodec { big_endian };
-    let ioid = alloc_ioid();
-    let mut stream = server.register_ioid_stream(sid, ioid, Command::GetField.code());
+    let (ioid, reply) = server.register_ioid_oneshot(sid, Command::GetField.code());
     let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
 
     let req = codec.build_get_field(sid, ioid, subfield);
     server.send_for_channel(sid, req).await?;
     ioid_guard.sent();
-    let frame = await_reply(&mut stream).await?;
+    let frame = await_oneshot_frame(reply).await?;
     ioid_guard.replied();
     let resp = decode_get_field_or_reset(&server, &frame)?;
     // pvxs counts the reply once it decodes (`clientintrospect.cpp:151`).
@@ -1167,9 +1159,7 @@ async fn one_shot_on<O: OneShotOp>(
 ) -> PvaResult<O::Out> {
     let big_endian = matches!(order, ByteOrder::Big);
     let codec = PvaCodec { big_endian };
-    let ioid = alloc_ioid();
-
-    let (init_rx, mut reply_rx) = server.register_ioid_twoshot(sid, ioid, O::COMMAND.code());
+    let (ioid, init_rx, mut reply_rx) = server.register_ioid_twoshot(sid, O::COMMAND.code());
     let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
 
     // INIT alone: the exec goes out only after the INIT reply lands. A pvxs
@@ -1835,7 +1825,6 @@ async fn op_put_begin_attempt(
     let order = server.byte_order();
     let big_endian = matches!(order, ByteOrder::Big);
     let codec = PvaCodec { big_endian };
-    let ioid = alloc_ioid();
 
     // Encoded per attempt: a reconnect may land on a server of the other
     // byte order.
@@ -1843,7 +1832,7 @@ async fn op_put_begin_attempt(
         Some(req) => req.encode_pv_request(order),
         None => sentinel_all_fields().to_vec(),
     };
-    let mut stream = server.register_ioid_stream(sid, ioid, Command::Put.code());
+    let (ioid, mut stream) = server.register_ioid_stream(sid, Command::Put.code());
     let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
 
     let init_req = codec.build_put_init(sid, ioid, &pv_req);
@@ -3774,15 +3763,13 @@ where
     let codec = PvaCodec {
         big_endian: matches!(order, ByteOrder::Big),
     };
-    let ioid = alloc_ioid();
     // MONITOR is the one server-driven slot, so it is the one slot that
     // needs a bound: `queueSize` deep, squashing the tail on overflow
     // (pvxs `clientmon.cpp:52,683-699`). Armed with the INIT
     // introspection below, before START — a squash is a changed-bitset
     // merge and needs the descriptor.
-    let stream = server.register_ioid_monitor(
+    let (ioid, stream) = server.register_ioid_monitor(
         sid,
-        ioid,
         Command::Monitor.code(),
         flow.queue_size as usize,
         flow.pipeline,

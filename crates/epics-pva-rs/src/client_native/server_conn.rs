@@ -27,7 +27,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use dashmap::DashMap;
@@ -114,8 +114,8 @@ pub struct ConnConfig {
 
 /// Routing slot for a registered IOID.
 ///
-/// GET/PUT register a `TwoShot` (2 oneshots for INIT + DATA).
-/// MONITOR registers a `Monitor` — a BOUNDED, tail-squashing backlog.
+/// GET/PUT/RPC register a `TwoShot` (2 oneshots for INIT + DATA), GET_FIELD
+/// one with a single oneshot. MONITOR registers a `Monitor` — a BOUNDED, tail-squashing backlog.
 ///
 /// The bound belongs to MONITOR alone. Every other slot answers a request
 /// the client itself sent, so its frame count is fixed by the op; a
@@ -124,7 +124,9 @@ pub struct ConnConfig {
 /// nothing else (`MonitorOp::queueSize`, `clientmon.cpp:52,683-699`).
 pub(crate) enum IoidSlot {
     /// Ops whose replies each answer one request (GET, the one-call PUT,
-    /// RPC): FIFO queue of oneshots, one per awaited reply.
+    /// RPC, GET_FIELD): FIFO queue of oneshots, one per awaited reply. A
+    /// GET_FIELD's second reply finds none left and is dropped, as pvxs
+    /// drops a stale GET_FIELD (`clientintrospect.cpp:141-150`).
     ///
     /// The registrant owns the entry's lifetime: `unregister_ioid` (the
     /// op's `IoidGuard`) removes it, or the warm-GET path turns it into
@@ -133,8 +135,7 @@ pub(crate) enum IoidSlot {
     /// replacement (the reader's send is what wakes that task) and would
     /// delete the `Reusable` slot the next GET reply is routed to.
     TwoShot(VecDeque<oneshot::Sender<Reply>>),
-    /// Multi-frame ops whose frame count the op itself bounds (GetField,
-    /// `PutOp`): unbounded channel. `outstanding` counts the op's requests
+    /// A `PutOp`, whose requests share one IOID: unbounded channel. `outstanding` counts the op's requests
     /// no reply has answered, so a reply with none faults the circuit
     /// instead of answering the op's next request, as pvxs refuses a reply
     /// its op's state does not expect (`clientget.cpp:494-510`).
@@ -203,6 +204,9 @@ pub struct ServerConn {
     bytes_tx: Arc<AtomicU64>,
     /// Per-IOID routing: DashMap for lock-free access.
     by_ioid: Arc<DashMap<u32, IoidSlot>>,
+    /// Where [`Self::claim_ioid`] tries next, from pvxs's base
+    /// (`clientimpl.h:106`).
+    next_ioid: AtomicU32,
     /// CREATE_CHANNEL response routing by CID.
     by_cid: Arc<DashMap<u32, CidWaiter>>,
     /// Each live SID's close registration: the channel's [`Binding`], which
@@ -1336,6 +1340,7 @@ impl ServerConn {
             bytes_rx,
             bytes_tx,
             by_ioid,
+            next_ioid: AtomicU32::new(0x1000_2000),
             by_cid,
             by_sid_close,
             ioid_to_sid,
@@ -1562,9 +1567,8 @@ impl ServerConn {
     pub fn register_ioid_twoshot(
         &self,
         sid: u32,
-        ioid: u32,
         expected_cmd: u8,
-    ) -> (oneshot::Receiver<Reply>, oneshot::Receiver<Reply>) {
+    ) -> (u32, oneshot::Receiver<Reply>, oneshot::Receiver<Reply>) {
         let (tx1, rx1) = oneshot::channel();
         let (tx2, rx2) = oneshot::channel();
         // Room for a PUT's readback slot (`queue_ioid_reply`): three
@@ -1572,10 +1576,35 @@ impl ServerConn {
         let mut q = VecDeque::with_capacity(3);
         q.push_back(tx1);
         q.push_back(tx2);
-        self.by_ioid.insert(ioid, IoidSlot::TwoShot(q));
+        let ioid = self.claim_ioid(sid, expected_cmd, IoidSlot::TwoShot(q));
+        (ioid, rx1, rx2)
+    }
+
+    /// Register the one reply slot of a GET_FIELD.
+    pub(crate) fn register_ioid_oneshot(
+        &self,
+        sid: u32,
+        expected_cmd: u8,
+    ) -> (u32, oneshot::Receiver<Reply>) {
+        let (tx, rx) = oneshot::channel();
+        let ioid = self.claim_ioid(sid, expected_cmd, IoidSlot::TwoShot(VecDeque::from([tx])));
+        (ioid, rx)
+    }
+
+    /// Route the circuit's next IOID no op holds to `slot`, as pvxs skips
+    /// the IOIDs in `opByIOID` (client.cpp:132-135): a process-wide counter
+    /// wrapped onto a live monitor and replaced its slot.
+    fn claim_ioid(&self, sid: u32, expected_cmd: u8, slot: IoidSlot) -> u32 {
+        let ioid = loop {
+            let ioid = self.next_ioid.fetch_add(1, Ordering::Relaxed);
+            if let dashmap::Entry::Vacant(free) = self.by_ioid.entry(ioid) {
+                free.insert(slot);
+                break ioid;
+            }
+        };
         self.ioid_to_sid.bind(ioid, sid);
         self.ioid_to_cmd.insert(ioid, expected_cmd);
-        (rx1, rx2)
+        ioid
     }
 
     /// Queue one more reply slot behind a [`Self::register_ioid_twoshot`]
@@ -1596,22 +1625,18 @@ impl ServerConn {
         rx
     }
 
-    /// Register a stream of frames matching a particular ioid, for an op
-    /// whose reply count the op itself bounds (GetField, `PutOp`).
+    /// Register a stream of frames matching a particular ioid, for a `PutOp`,
+    /// whose requests share it.
     ///
     /// NOT for MONITOR — see `Self::register_ioid_monitor`.
     pub fn register_ioid_stream(
         &self,
         sid: u32,
-        ioid: u32,
         expected_cmd: u8,
-    ) -> mpsc::UnboundedReceiver<Reply> {
+    ) -> (u32, mpsc::UnboundedReceiver<Reply>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.by_ioid
-            .insert(ioid, IoidSlot::Stream { tx, outstanding: 0 });
-        self.ioid_to_sid.bind(ioid, sid);
-        self.ioid_to_cmd.insert(ioid, expected_cmd);
-        rx
+        let ioid = self.claim_ioid(sid, expected_cmd, IoidSlot::Stream { tx, outstanding: 0 });
+        (ioid, rx)
     }
 
     /// Register the bounded backlog for one MONITOR ioid.
@@ -1629,17 +1654,14 @@ impl ServerConn {
     pub(crate) fn register_ioid_monitor(
         &self,
         sid: u32,
-        ioid: u32,
         expected_cmd: u8,
         limit: usize,
         pipeline: bool,
-    ) -> crate::client_native::monitor_queue::MonitorStream {
+    ) -> (u32, crate::client_native::monitor_queue::MonitorStream) {
         let (sink, backlog) =
             crate::client_native::monitor_queue::MonitorSink::new(limit, pipeline);
-        self.by_ioid.insert(ioid, IoidSlot::Monitor(sink));
-        self.ioid_to_sid.bind(ioid, sid);
-        self.ioid_to_cmd.insert(ioid, expected_cmd);
-        backlog
+        let ioid = self.claim_ioid(sid, expected_cmd, IoidSlot::Monitor(sink));
+        (ioid, backlog)
     }
 
     /// Keep the GET op on `ioid` for warm GETs: its entry becomes a
@@ -4013,17 +4035,17 @@ pub(crate) mod tests {
         use tokio::io::AsyncWriteExt;
         let (conn, mut sock) = validated_circuit().await;
         let _channel = register(&conn, 1, &ChanStat::new("X"));
-        let mut replies = conn.register_ioid_stream(1, 7, Command::Get.code());
+        let (ioid, mut replies) = conn.register_ioid_stream(1, Command::Get.code());
         for _ in 0..4 {
             conn.send_for_channel_sync(
                 1,
-                crate::codec::PvaCodec { big_endian: false }.build_get(1, 7),
+                crate::codec::PvaCodec { big_endian: false }.build_get(1, ioid),
             )
             .unwrap();
         }
         let reply = |len: usize, seed: u8| {
             let mut payload = Vec::new();
-            payload.put_u32(7, ByteOrder::Little);
+            payload.put_u32(ioid, ByteOrder::Little);
             payload.put_u8(0x00);
             payload.extend((0..len).map(|i| (i as u8).wrapping_mul(13).wrapping_add(seed)));
             let mut frame = Vec::new();
@@ -4073,7 +4095,7 @@ pub(crate) mod tests {
         use tokio::io::AsyncWriteExt;
         for (what, fault) in [("server close", false), ("bad-magic header", true)] {
             let (conn, mut sock) = validated_circuit().await;
-            let (rx, _rx2) = conn.register_ioid_twoshot(1, 7, Command::Get.code());
+            let (_, rx, _rx2) = conn.register_ioid_twoshot(1, Command::Get.code());
             if fault {
                 sock.write_all(&[0u8; 8]).await.unwrap();
             } else {
@@ -4183,10 +4205,10 @@ pub(crate) mod tests {
         .await
         .unwrap();
         slot.set(Arc::downgrade(&conn)).unwrap();
-        let (rx, _rx2) = conn.register_ioid_twoshot(1, 7, Command::Get.code());
+        let (ioid, rx, _rx2) = conn.register_ioid_twoshot(1, Command::Get.code());
         let mut reply = Vec::new();
         PvaHeader::application(true, order, Command::Get.code(), 5).write_into(&mut reply);
-        reply.put_u32(7, order);
+        reply.put_u32(ioid, order);
         reply.put_u8(0x08);
         armed.store(true, Ordering::SeqCst);
         server.write_all(&reply).await.unwrap();
@@ -4355,13 +4377,13 @@ pub(crate) mod tests {
         let mut routed = 0;
         for _ in 0..20 {
             let (conn, mut sock) = validated_circuit().await;
-            let (rx, _rx2) = conn.register_ioid_twoshot(1, 7, Command::Get.code());
+            let (ioid, rx, _rx2) = conn.register_ioid_twoshot(1, Command::Get.code());
             let mut bytes = Vec::new();
             // A MESSAGE too short for its IOID.
             PvaHeader::application(true, order, Command::Message.code(), 2).write_into(&mut bytes);
             bytes.extend_from_slice(&[0x01, 0x02]);
             PvaHeader::application(true, order, Command::Get.code(), 5).write_into(&mut bytes);
-            bytes.put_u32(7, order);
+            bytes.put_u32(ioid, order);
             bytes.put_u8(0x08);
             sock.write_all(&bytes).await.unwrap();
             match tokio::time::timeout(fact_budget::FACT_BUDGET, rx).await {
@@ -5856,7 +5878,7 @@ pub(crate) mod tests {
     async fn a_queued_reply_slot_takes_the_next_reply_or_is_closed() {
         use tokio::io::AsyncWriteExt;
         let (conn, mut sock) = validated_circuit().await;
-        let ioid = 9u32;
+        let (ioid, init, data) = conn.register_ioid_twoshot(1, Command::Put.code());
         let put_frame = |subcmd: u8| {
             let mut payload = Vec::new();
             payload.put_u32(ioid, ByteOrder::Little);
@@ -5875,7 +5897,6 @@ pub(crate) mod tests {
         let subcmd = |reply: Reply| reply.frame.payload[4];
         let within = |rx| tokio::time::timeout(fact_budget::FACT_BUDGET, rx);
 
-        let (init, data) = conn.register_ioid_twoshot(1, ioid, Command::Put.code());
         sock.write_all(&put_frame(0x08)).await.unwrap();
         assert_eq!(subcmd(within(init).await.unwrap().unwrap()), 0x08);
         let queued = conn.queue_ioid_reply(ioid);
@@ -5898,9 +5919,9 @@ pub(crate) mod tests {
     async fn an_op_cached_after_its_channel_was_destroyed_stays_gone() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (conn, mut sock) = validated_circuit().await;
-        let (sid, ioid) = (42u32, 9u32);
+        let sid = 42u32;
         let destroyed = register(&conn, sid, &ChanStat::new("GONE:PV"));
-        let _replies = conn.register_ioid_twoshot(sid, ioid, Command::Get.code());
+        let (ioid, _init, _reply) = conn.register_ioid_twoshot(sid, Command::Get.code());
 
         let mut payload = Vec::new();
         payload.put_u32(sid, ByteOrder::Little);
@@ -5988,9 +6009,9 @@ pub(crate) mod tests {
     async fn an_op_cancelled_after_its_sid_left_the_gate_sends_nothing() {
         use tokio::io::AsyncReadExt;
         let (conn, mut sock) = validated_circuit().await;
-        let (sid, ioid) = (42u32, 9u32);
+        let sid = 42u32;
         register(&conn, sid, &ChanStat::new("GATE:PV"));
-        let _replies = conn.register_ioid_twoshot(sid, ioid, Command::Get.code());
+        let (ioid, _init, _reply) = conn.register_ioid_twoshot(sid, Command::Get.code());
         conn.chan_stats.remove(&sid);
         conn.cancel_op(ioid);
 
@@ -6074,13 +6095,13 @@ pub(crate) mod tests {
     async fn a_late_init_reply_stores_no_type_descriptor() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (conn, mut sock) = validated_circuit().await;
-        let _live = conn.register_ioid_twoshot(1, 98, Command::Get.code());
+        let (live, _init, _reply) = conn.register_ioid_twoshot(1, Command::Get.code());
         let desc = crate::pvdata::FieldDesc::Structure {
             struct_id: "epics:nt/NTNDArray:1.0".into(),
             fields: vec![("value".into(), crate::pvdata::FieldDesc::Variant)].into(),
         };
         let mut bytes = Vec::new();
-        for ioid in [98, 99] {
+        for ioid in [live, live + 1] {
             let order = ByteOrder::Little;
             let mut payload = Vec::new();
             payload.put_u32(ioid, order);
@@ -6110,8 +6131,8 @@ pub(crate) mod tests {
         })
         .await
         .expect("the client never answered the CREATE_CHANNEL reply");
-        assert!(conn.op_introspection.contains_key(&98));
-        assert!(!conn.op_introspection.contains_key(&99));
+        assert!(conn.op_introspection.contains_key(&live));
+        assert!(!conn.op_introspection.contains_key(&(live + 1)));
     }
 
     /// A reply a Stream op did not request faults the circuit rather than
@@ -6123,17 +6144,17 @@ pub(crate) mod tests {
         use tokio::io::AsyncWriteExt;
         let (conn, mut sock) = validated_circuit().await;
         let _channel = register(&conn, 1, &ChanStat::new("X"));
-        let mut replies = conn.register_ioid_stream(1, 7, Command::Put.code());
+        let (ioid, mut replies) = conn.register_ioid_stream(1, Command::Put.code());
         conn.send_for_channel_sync(
             1,
-            crate::codec::PvaCodec { big_endian: false }.build_put_get(1, 7),
+            crate::codec::PvaCodec { big_endian: false }.build_put_get(1, ioid),
         )
         .unwrap();
         let order = ByteOrder::Little;
         let mut done = Vec::new();
         for _ in 0..2 {
             let mut payload = Vec::new();
-            payload.put_u32(7, order);
+            payload.put_u32(ioid, order);
             payload.put_u8(0x00);
             Status::ok().write_into(order, &mut payload);
             PvaHeader::application(true, order, Command::Put.code(), payload.len() as u32)
@@ -6490,5 +6511,26 @@ pub(crate) mod tests {
         );
         drop(write);
         server.abort();
+    }
+
+    /// A wrapped IOID counter skips the IOID a live op holds, as pvxs's
+    /// does (client.cpp:132-135), so a new op cannot replace its slot.
+    // RTEMS-EXEC-MODEL-ALLOW(1): unverified - written for the exec-backend
+    // suite (hand-built test runtime, mock TCP server), not yet run there.
+    #[tokio::test]
+    async fn a_wrapped_ioid_counter_skips_a_live_op() {
+        let (conn, _sock) = validated_circuit().await;
+        let (live, _init, _reply) = conn.register_ioid_twoshot(1, Command::Get.code());
+        conn.next_ioid.store(live, Ordering::Relaxed);
+        let (next, _replies) = conn.register_ioid_stream(1, Command::Put.code());
+        assert_ne!(next, live);
+        assert!(matches!(
+            conn.by_ioid.get(&live).as_deref(),
+            Some(IoidSlot::TwoShot(_))
+        ));
+        assert_eq!(
+            conn.ioid_to_cmd.get(&live).map(|c| *c),
+            Some(Command::Get.code())
+        );
     }
 }

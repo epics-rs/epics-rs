@@ -13,8 +13,8 @@
 //! `FieldDesc` has no empty form, so here the op fails alone, and an op the
 //! server accepted is destroyed.
 
-// RTEMS-EXEC-MODEL-ALLOW(7): checked - all seven run and pass under
-// EPICS_RS_BUILD_EXEC_BACKEND=thread (7/7), as on tokio.
+// RTEMS-EXEC-MODEL-ALLOW(8): checked - all eight run and pass under
+// EPICS_RS_BUILD_EXEC_BACKEND=thread (8/8), as on tokio.
 #![cfg(test)]
 #![cfg(feature = "client")]
 
@@ -65,6 +65,8 @@ enum Fault {
     NullType,
     /// Every GET, PUT and MONITOR INIT reply's type is NULL (`0xFF`).
     InitNullType,
+    /// Every GET_FIELD is answered twice, back to back.
+    DuplicateGetField,
 }
 
 async fn serve_conn(
@@ -131,7 +133,12 @@ async fn serve_conn(
                     Fault::NullType => p.put_u8(0xFF),
                     _ => epics_pva_rs::pvdata::encode::encode_type_desc(&pv_type(), ORDER, &mut p),
                 }
-                app_frame(Command::GetField.code(), p)
+                let reply = app_frame(Command::GetField.code(), p);
+                if fault == Fault::DuplicateGetField {
+                    [reply.clone(), reply].concat()
+                } else {
+                    reply
+                }
             } else if [Command::Get, Command::Put, Command::Monitor]
                 .iter()
                 .any(|c| c.code() == cmd)
@@ -220,6 +227,24 @@ async fn a_create_channel_reply_that_does_not_decode_resets_the_circuit() {
         circuits.load(Ordering::SeqCst),
         2,
         "the channel should be created over a second circuit"
+    );
+}
+
+/// A second reply to one GET_FIELD is dropped and the circuit stays up, as
+/// pvxs drops a stale GET_FIELD (`clientintrospect.cpp:141-150`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_reply_to_one_get_field_leaves_the_circuit_up() {
+    let (client, circuits, _) = server(Fault::DuplicateGetField, Fault::None).await;
+    for _ in 0..2 {
+        let got = tokio::time::timeout(FACT_BUDGET, client.pvinfo("F:PV"))
+            .await
+            .expect("the GET_FIELD timed out");
+        assert!(got.is_ok(), "{got:?}");
+    }
+    assert_eq!(
+        circuits.load(Ordering::SeqCst),
+        1,
+        "a second GET_FIELD reply reset the circuit"
     );
 }
 

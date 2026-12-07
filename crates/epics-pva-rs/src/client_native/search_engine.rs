@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 // The v4 UDP SEARCH/beacon transport is bound on **every** backend, through
@@ -1477,6 +1477,31 @@ fn enter_ring(
     Some(b)
 }
 
+/// Enters a search for `pv_name` in `pending` under the next search ID no
+/// pending search holds, as pvxs skips the live CIDs it searches by
+/// (`client.cpp:369-371`): inserting under a reused ID drops a live search.
+fn claim_search<'a>(
+    next: &mut u32,
+    pending: &'a mut HashMap<u32, Pending>,
+    pv_name: String,
+    responder: Responder,
+) -> (u32, &'a mut Pending) {
+    let sid = loop {
+        let sid = *next;
+        *next = next.wrapping_add(1);
+        if !pending.contains_key(&sid) {
+            break sid;
+        }
+    };
+    let p = pending.entry(sid).or_insert(Pending {
+        pv_name,
+        responder,
+        n_search: 0,
+        bucket: None,
+    });
+    (sid, p)
+}
+
 /// Ends the pending searches for `pv_name` (every name when `None`) whose
 /// requester dropped its `find()`. A search still awaited ends only when it
 /// is answered or dropped, so no command can cancel another caller's.
@@ -1672,11 +1697,11 @@ async fn run_engine(
     closed: tokio_util::sync::CancellationToken,
 ) {
     // pvxs has no separate search counter: it reuses each channel's CID as
-    // its searchID (`clientimpl.h:181`). The port keeps searchInstanceID a
+    // its searchID (`clientimpl.h:184`). The port keeps searchInstanceID a
     // distinct namespace, so — in the spirit of pvxs 3b641bed — seed it from
     // its own distinct non-zero base (port-specific, not a pvxs constant) so
     // a searchID can never silently alias a CID/SID/IOID.
-    static NEXT_SEARCH_ID: AtomicU32 = AtomicU32::new(0x5EA5_0000);
+    let mut next_search_id: u32 = 0x5EA5_0000;
 
     let codec = PvaCodec { big_endian: false };
     // The SEARCH response ports live on the transport: they are read back
@@ -1829,8 +1854,13 @@ async fn run_engine(
                     // already pending: a request must not cancel another
                     // caller's, which may be another client's on the shared
                     // engine. A dropped request is reaped on the next tick.
-                    let sid = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
-                    let bucket = enter_ring(
+                    let (sid, p) = claim_search(
+                        &mut next_search_id,
+                        &mut pending,
+                        pv_name,
+                        Responder::Single(responder.into()),
+                    );
+                    p.bucket = enter_ring(
                         sid,
                         Entry::Reason(reason),
                         current_bucket,
@@ -1838,36 +1868,27 @@ async fn run_engine(
                         &mut initial_pending,
                         &mut initial_deadline,
                     );
-                    let p = Pending {
-                        pv_name,
-                        responder: Responder::Single(responder.into()),
-                        n_search: 0,
-                        bucket,
-                    };
-                    pending.insert(sid, p);
                 }
                 Some(SearchCommand::FindAll { pv_name, responder, reason }) => {
                     // A search of its own, as for Find.
-                    let sid = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
-                    let bucket = enter_ring(
-                        sid,
-                        Entry::Reason(reason),
-                        current_bucket,
-                        &mut search_buckets,
-                        &mut initial_pending,
-                        &mut initial_deadline,
-                    );
-                    let p = Pending {
+                    let (sid, p) = claim_search(
+                        &mut next_search_id,
+                        &mut pending,
                         pv_name,
-                        responder: Responder::Multi {
+                        Responder::Multi {
                             responder,
                             accumulated: Vec::new(),
                             deadline: None,
                         },
-                        n_search: 0,
-                        bucket,
-                    };
-                    pending.insert(sid, p);
+                    );
+                    p.bucket = enter_ring(
+                        sid,
+                        Entry::Reason(reason),
+                        current_bucket,
+                        &mut search_buckets,
+                        &mut initial_pending,
+                        &mut initial_deadline,
+                    );
                 }
                 Some(SearchCommand::Cancel { pv_name }) => {
                     drop_abandoned(&mut pending, &mut search_buckets, Some(&pv_name));
@@ -1958,8 +1979,13 @@ async fn run_engine(
 
             Some(Watch { pv_name, waiter, entry }) = watch_rx.recv() => {
                 // A search of its own, as for Find.
-                let sid = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
-                let bucket = enter_ring(
+                let (sid, p) = claim_search(
+                    &mut next_search_id,
+                    &mut pending,
+                    pv_name,
+                    Responder::Single(Once::Waiter(waiter)),
+                );
+                p.bucket = enter_ring(
                     sid,
                     entry,
                     current_bucket,
@@ -1967,13 +1993,6 @@ async fn run_engine(
                     &mut initial_pending,
                     &mut initial_deadline,
                 );
-                let p = Pending {
-                    pv_name,
-                    responder: Responder::Single(Once::Waiter(waiter)),
-                    n_search: 0,
-                    bucket,
-                };
-                pending.insert(sid, p);
             }
 
             res = until_stopped(&mut search_stopped, transport.recv_search(&mut search_buf)) => {
@@ -3680,6 +3699,25 @@ mod tests {
             let v = BACKOFF_SECS[i.min(BACKOFF_SECS.len() - 1)];
             assert!(v <= max);
         }
+    }
+
+    /// A search ID still pending is not claimed again when the counter comes
+    /// round to it, and the search holding it keeps its entry.
+    #[test]
+    fn a_search_id_still_pending_is_not_claimed_again() {
+        let find = || Responder::Single(Once::Find(oneshot::channel().0));
+        let mut pending = HashMap::new();
+        let mut next = u32::MAX;
+        let (last, _) = claim_search(&mut next, &mut pending, "LIVE:A".into(), find());
+        let (first, _) = claim_search(&mut next, &mut pending, "LIVE:B".into(), find());
+        assert_eq!((last, first), (u32::MAX, 0));
+
+        next = u32::MAX;
+        let (sid, _) = claim_search(&mut next, &mut pending, "NEW".into(), find());
+        assert_eq!(sid, 1);
+        assert_eq!(pending[&u32::MAX].pv_name, "LIVE:A");
+        assert_eq!(pending[&0].pv_name, "LIVE:B");
+        assert_eq!(pending[&1].pv_name, "NEW");
     }
 
     #[test]

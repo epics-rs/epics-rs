@@ -188,11 +188,13 @@ The search engine combines several layered policies:
    → 10 s, floor `MIN_NORMAL_TICK` 2 s). The ring stands in for libca's
    slower timers; the design note on `normal_tick_for` gives the trade.
 4. **Beacon anomaly** — a `BeaconAnomaly` for a pending cid
-   (`SearchEngineState::beacon_anomaly`) puts a search on a later rung
-   or in the ring back on the first rung, its `attempt` reset, so a
-   server that came back is found within a round trip and the resends
-   are paced by frames per try. A search on the first rung, or
-   governed, stays where it is.
+   (`SearchEngineState::beacon_anomaly`) moves a search the ring has
+   sent to the tail of rung 8 (`BEACON_ANOMALY_RUNG`), its `attempt`
+   reset, as libca's `beaconAnomalyNotify` moves the channels of its
+   timers above `beaconAnomalyTimerIndex`; while rung 8 is not below
+   the tick, the search enters the ring again. A search on an early
+   rung, one the ring has not sent since it entered, and a governed one
+   stay where they are, so new channels on the first rung go first.
 5. **Disconnect governor** — a `Refused` search waits in
    `Slot::Governed`, in no rung or bucket, until the free-running
    `DISCONNECT_GOVERNOR_PERIOD` (10 s) tick puts it back on the first
@@ -382,9 +384,10 @@ repeater (in case the repeater was restarted).
 `actual_interval < period_estimate / 3 && count > 3`.
 
 Anomaly action: send `CoordRequest::ForceRescanServer` to the
-coordinator, which re-searches every `Disconnected`/`Searching` channel
-(regardless of which server triggered the anomaly — beacons may use
-INADDR_ANY). The circuit watchdog hears of the beacon separately:
+coordinator, which schedules every `Disconnected`/`Searching` channel
+as a `BeaconAnomaly` search (regardless of which server triggered the
+anomaly — beacons may use INADDR_ANY): see "Beacon anomaly" above.
+The circuit watchdog hears of the beacon separately:
 `CoordRequest::BeaconArrival` reaches each circuit to that server as
 `TransportCommand::BeaconArrivalNotify`, and an anomalous one sets the
 sticky flag that stops beacons refreshing its deadline. No echo is sent

@@ -284,23 +284,24 @@ fn resolve_max_search_period_secs() -> f64 {
 /// (32 ms; `epics-base:modules/ca/src/client/udpiiu.h:85`) and doubles
 /// the period per miss — `(1 << index) * RTT`
 /// (`searchTimer.cpp:391-395`) — up to `maxSearchPeriod`. This client
-/// keeps that ladder only for a search's first seconds: a new or
-/// reconnecting channel climbs the early rungs ([`EarlyRung`]), libca's
-/// timers whose period is below this tick, up to 8.192 s, with libca's round-trip
-/// estimate and frames-per-try congestion control, so a lost initial
-/// SEARCH is re-sent within the first second and a burst of new channels
-/// is paced as libca paces it. A search still unanswered on the top early
-/// rung, or one a rung would send only after the ring would, hands over to
-/// the max-period-derived 30-bucket ring, the *normal* cadence: bucketed
-/// load shaping (a bounded, even-rate retransmit volume across many
-/// channels) in place of libca's upper timers. The disconnect
-/// governor releases a channel onto the first early rung, as C installs it
-/// in the first timer. A beacon anomaly restarts every pending search, on a
-/// later rung or in the ring, on the first early rung, so a server that
-/// came back is found within a round trip and the resends it causes are
-/// paced by frames-per-try; C moves only the channels of timers slower than
-/// 8.192 s (`beaconAnomalyTimerIndex`) and so finds such a server only at
-/// that timer.
+/// keeps that ladder only below this tick: a new or reconnecting channel
+/// climbs the early rungs ([`EarlyRung`]), libca's timers whose period is
+/// below the tick, up to 8.192 s, with libca's round-trip estimate and
+/// frames-per-try congestion control, so a lost initial SEARCH is re-sent
+/// within the first second and a burst of new channels is paced as libca
+/// paces it. A search unanswered on the top early rung, or one a rung would
+/// send only after the ring would, goes to the max-period-derived 30-bucket
+/// ring, which re-sends every search it holds within the period, in place
+/// of libca's upper timers: with nothing answering those send one datagram
+/// an expiry and leave a backlog unsearched for hours, past the bound
+/// CAref.html gives `EPICS_CA_MAX_SEARCH_PERIOD`. Searches enter the ring
+/// only through [`SearchEngineState::enter_ring`], spread over half of it.
+/// The disconnect governor releases a channel onto the first early rung,
+/// as C installs it in the first timer. A beacon anomaly moves the searches
+/// the ring has sent to the eighth rung, as `udpiiu::beaconAnomalyNotify`
+/// moves the channels of the timers above it (`udpiiu.cpp:1201-1209`), and
+/// leaves the early rungs, and so new channels, alone; while the eighth rung
+/// is not faster than the tick, they enter the ring again.
 fn normal_tick_for(period_secs: f64) -> Period {
     Period::at_least(
         crate::estdlib::duration_from_secs(period_secs / N_SEARCH_BUCKETS as f64),
@@ -325,8 +326,9 @@ const MAX_TRIES_PER_FRAME: f64 = 64.0;
 const SEQUENCE_NO_IS_VALID: u16 = 1;
 
 /// C `udpiiu::beaconAnomalyTimerIndex` (`udpiiu.cpp:158-162`), 8.192 s at
-/// the round-trip floor: the slowest timer C never boosts
-/// (`searchTimer.cpp:138`, `boostPossible`).
+/// the round-trip floor: where a beacon anomaly moves the ring's searches,
+/// and the slowest timer C never boosts (`searchTimer.cpp:138`,
+/// `boostPossible`).
 const BEACON_ANOMALY_RUNG: usize = 8;
 
 /// The early rungs below the ring's `tick` at the round-trip floor: libca's
@@ -814,25 +816,25 @@ impl SearchEngineState {
         }
     }
 
-    /// A beacon anomaly for a pending `cid` in `slot`: a search on a later
-    /// early rung or in the ring restarts on the first early rung, as C's
-    /// `udpiiu::beaconAnomalyNotify` moves the channels of its slower timers
-    /// to one rung (`searchTimer::moveChannels`), the rung it leaves no
-    /// longer awaiting its last send. One on the first rung, or governed,
-    /// stays.
-    fn beacon_anomaly(&mut self, cid: u32, slot: Slot, now: Instant) {
-        match slot {
-            Slot::EarlyReq { rung: 0, .. } | Slot::EarlyResp { rung: 0, .. } | Slot::Governed => {
-                return;
-            }
-            Slot::EarlyResp { rung, .. } => {
-                let r = &mut self.rungs[rung];
-                r.search_attempts = r.search_attempts.saturating_sub(1);
-            }
-            Slot::EarlyReq { .. } | Slot::Bucket(_) => {}
+    /// A beacon anomaly for a pending `cid`: a search the ring has sent
+    /// moves to the tail of the eighth rung, as C's
+    /// `udpiiu::beaconAnomalyNotify` moves the channels of its timers above
+    /// `beaconAnomalyTimerIndex` (`udpiiu.cpp:1201-1209`), behind no new
+    /// channel. One on an early rung keeps its place, as C's timers up to
+    /// that index keep theirs, and so does one the ring has not sent since
+    /// it entered, a rung's backlog C would hold in place or one the top rung
+    /// just sent, which the ring sends within the spill window. A governed
+    /// one stays governed.
+    fn beacon_anomaly(&mut self, cid: u32, now: Instant) {
+        let Some(&PendingSearch { slot, attempt, .. }) = self.pending.get(&cid) else {
+            return;
+        };
+        if let Slot::Bucket(_) = slot
+            && attempt > 0
+        {
+            self.delist(cid, slot);
+            self.climb_to(BEACON_ANOMALY_RUNG, cid, now);
         }
-        self.delist(cid, slot);
-        self.climb_to(0, cid, now);
     }
 
     /// When the earliest early rung holding a channel expires.
@@ -2229,13 +2231,11 @@ fn handle_request(state: &mut SearchEngineState, req: SearchRequest, now: Instan
             pv_name,
             reason,
         } => {
-            // A beacon anomaly for an ALREADY-pending channel restarts its
-            // search on the first early rung rather than re-creating it
+            // A beacon anomaly for an ALREADY-pending channel moves a search
+            // the ring has sent to the eighth rung rather than re-creating it
             // ([`SearchEngineState::beacon_anomaly`]).
-            if reason == SearchReason::BeaconAnomaly
-                && let Some(slot) = state.pending.get(&cid).map(|p| p.slot)
-            {
-                state.beacon_anomaly(cid, slot, now);
+            if reason == SearchReason::BeaconAnomaly && state.pending.contains_key(&cid) {
+                state.beacon_anomaly(cid, now);
                 return;
             }
 
@@ -3211,23 +3211,27 @@ mod tests {
             }
         }
 
-        /// The earliest rung expiry before the ring's next tick, or else that
-        /// tick: the cids it searched.
-        async fn step(&mut self, state: &mut SearchEngineState) -> Vec<u32> {
+        /// When [`Self::step`] runs next: the earliest rung expiry before the
+        /// ring's next tick, or else that tick.
+        fn next_at(&self, state: &SearchEngineState) -> Instant {
             match state.next_due() {
-                Some(due) if due < self.next_tick => {
-                    self.clock = self.clock.max(due);
-                    state
-                        .expire_due(self.clock)
-                        .iter()
-                        .flat_map(|f| searches(f).1)
-                        .collect()
-                }
-                _ => {
-                    self.clock = self.next_tick;
-                    self.next_tick = deadline_after(self.clock, state.tick);
-                    self.ring.tick(state, self.clock).await
-                }
+                Some(due) if due < self.next_tick => self.clock.max(due),
+                _ => self.next_tick,
+            }
+        }
+
+        /// Runs the next rung expiry or ring tick: the cids it searched.
+        async fn step(&mut self, state: &mut SearchEngineState) -> Vec<u32> {
+            self.clock = self.next_at(state);
+            if self.clock < self.next_tick {
+                state
+                    .expire_due(self.clock)
+                    .iter()
+                    .flat_map(|f| searches(f).1)
+                    .collect()
+            } else {
+                self.next_tick = deadline_after(self.clock, state.tick);
+                self.ring.tick(state, self.clock).await
             }
         }
     }
@@ -3642,65 +3646,170 @@ mod tests {
         );
     }
 
-    /// A beacon anomaly restarts a search on a later early rung or in the
-    /// ring on the first rung, which sends it within a round trip; the rung it leaves no longer awaits its last send. One on the
-    /// first rung, or governed, stays.
-    #[test]
-    fn a_beacon_anomaly_restarts_a_search_on_the_first_rung() {
-        let t0 = Instant::now();
-        let mut state = engine(t0);
-        schedule(&mut state, 1, SearchReason::Initial, t0);
-        schedule(&mut state, 2, SearchReason::Initial, t0);
-        let now = step_until(&mut state, 1, |state, _| {
-            matches!(state.pending[&1].slot, Slot::EarlyResp { rung: 7, .. })
-        });
-        assert_eq!(state.rungs[7].search_attempts, 2);
-        schedule(&mut state, 1, SearchReason::BeaconAnomaly, now);
-        assert!(matches!(
-            state.pending[&1].slot,
-            Slot::EarlyReq { rung: 0, .. }
-        ));
-        assert_eq!(state.rungs[7].search_attempts, 1);
-        let due = state.next_due().unwrap();
-        assert!(
-            due <= deadline_after(now, rung_period(0, &state.rtte, state.tick)),
-            "{:?}",
-            due - now
-        );
-        let sent = state.expire_due(due);
-        assert_eq!(sent.len(), 1);
-        assert_eq!(searches(&sent[0]).1, [1]);
-
-        schedule(&mut state, 1, SearchReason::BeaconAnomaly, due);
-        assert!(matches!(
-            state.pending[&1].slot,
-            Slot::EarlyResp { rung: 0, .. }
-        ));
-
-        state.take_pending(2);
+    /// A ring search with this payload and escalation, in `bucket`.
+    fn ring_search(state: &mut SearchEngineState, cid: u32, bucket: usize, attempt: u32) {
+        let pv_name = format!("PV:{cid}");
         state.pending.insert(
-            2,
+            cid,
             PendingSearch {
-                cid: 2,
-                pv_name: "PV:2".into(),
-                search_payload: build_search_payload(2, b"PV:2"),
-                slot: Slot::Bucket(5),
-                attempt: 4,
+                cid,
+                search_payload: build_search_payload(cid, pv_name.as_bytes()),
+                pv_name: pv_name.into(),
+                slot: Slot::Bucket(bucket),
+                attempt,
                 last_attempt: None,
             },
         );
-        state.buckets[5].insert(2);
-        schedule(&mut state, 2, SearchReason::BeaconAnomaly, due);
-        assert!(matches!(
-            state.pending[&2].slot,
-            Slot::EarlyReq { rung: 0, .. }
-        ));
-        assert!(state.buckets.iter().all(BTreeSet::is_empty));
-        assert_eq!(state.pending[&2].attempt, 0);
+        state.buckets[bucket].insert(cid);
+    }
 
-        schedule(&mut state, 3, SearchReason::Refused, due);
-        schedule(&mut state, 3, SearchReason::BeaconAnomaly, due);
+    /// C `beaconAnomalyNotify` moves only the channels of the timers above
+    /// `beaconAnomalyTimerIndex`: a beacon anomaly moves a search the ring has
+    /// sent to the eighth rung, its escalation starting over, and leaves one
+    /// the ring has not sent yet, one on an early rung, and a governed one,
+    /// where it was.
+    #[test]
+    fn a_beacon_anomaly_moves_only_sent_ring_searches_to_the_eighth_rung() {
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        schedule(&mut state, 1, SearchReason::Initial, t0);
+        let now = step_until(&mut state, 1, |state, _| {
+            matches!(state.pending[&1].slot, Slot::EarlyResp { rung: 3, .. })
+        });
+        let on_rung = state.pending[&1].slot;
+        ring_search(&mut state, 2, 5, 4);
+        schedule(&mut state, 3, SearchReason::Refused, now);
+        ring_search(&mut state, 4, 6, 0);
+
+        for cid in [1, 2, 3, 4] {
+            schedule(&mut state, cid, SearchReason::BeaconAnomaly, now);
+        }
+
+        assert_eq!(state.pending[&1].slot, on_rung);
+        assert_eq!(state.rungs[3].search_attempts, 1);
+        assert!(
+            matches!(
+                state.pending[&2].slot,
+                Slot::EarlyReq {
+                    rung: BEACON_ANOMALY_RUNG,
+                    ..
+                }
+            ),
+            "{:?}",
+            state.pending[&2].slot
+        );
+        assert_eq!(state.pending[&2].attempt, 0);
         assert_eq!(state.pending[&3].slot, Slot::Governed);
+        assert_eq!(state.pending[&4].slot, Slot::Bucket(6));
+        assert_eq!(state.buckets.iter().map(BTreeSet::len).sum::<usize>(), 1);
+    }
+
+    /// An IOC crash-looping under procServ raises a beacon anomaly every
+    /// 30 s over five thousand ring searches nothing answers. The eighth
+    /// rung hands most of them back to the ring, where each keeps its bucket
+    /// until the ring sends it, so none waits past the max search period.
+    #[epics_macros_rs::epics_test]
+    async fn recurring_beacon_anomalies_leave_no_ring_search_unsent() {
+        const N: u32 = 5_000;
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        for cid in 0..N {
+            ring_search(&mut state, cid, cid as usize % N_SEARCH_BUCKETS, 10);
+        }
+        let max_search_period = state.tick * N_SEARCH_BUCKETS as u32;
+        let end = deadline_after(t0, max_search_period * 3);
+        let mut run = Run::new(&state, t0);
+        let mut anomaly = deadline_after(t0, Duration::from_secs(5));
+        let mut last: HashMap<u32, Instant> = (0..N).map(|cid| (cid, t0)).collect();
+        let mut worst = Duration::ZERO;
+        while run.clock < end {
+            if anomaly <= run.next_at(&state) {
+                for cid in 0..N {
+                    schedule(&mut state, cid, SearchReason::BeaconAnomaly, anomaly);
+                }
+                anomaly = deadline_after(anomaly, Duration::from_secs(30));
+                continue;
+            }
+            for cid in run.step(&mut state).await {
+                let before = last.insert(cid, run.clock).expect("a ring search");
+                worst = worst.max(run.clock - before);
+            }
+        }
+        worst = last.values().map(|&at| end - at).fold(worst, Duration::max);
+        assert!(
+            worst <= max_search_period,
+            "a search waited {worst:?} between searches, past {max_search_period:?}"
+        );
+    }
+
+    /// After a beacon anomaly over two thousand unresolved searches, a channel
+    /// created next is searched at the first rung's next expiry: the anomaly
+    /// leaves the first rung, which sends one datagram an expiry once a
+    /// search goes unanswered, to new channels.
+    #[test]
+    fn a_new_channel_is_searched_ahead_of_a_beacon_anomaly() {
+        const N: u32 = 2_000;
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        for cid in 0..N {
+            ring_search(&mut state, cid, cid as usize % N_SEARCH_BUCKETS, 10);
+        }
+        let now = deadline_after(t0, Duration::from_secs(60));
+        for cid in 0..N {
+            schedule(&mut state, cid, SearchReason::BeaconAnomaly, now);
+        }
+        schedule(&mut state, N, SearchReason::Initial, now);
+
+        let due = state.next_due().expect("the early rungs hold searches");
+        assert!(due <= deadline_after(now, rung_period(0, &state.rtte, state.tick)));
+        let sent: Vec<u32> = state
+            .expire_due(due.max(now))
+            .iter()
+            .flat_map(|f| searches(f).1)
+            .collect();
+        assert!(
+            sent.contains(&N),
+            "{} searches went out, the new channel not among them",
+            sent.len()
+        );
+    }
+
+    /// At the 60 s max search period the eighth rung is above the tick, so a
+    /// beacon anomaly's ring searches enter the ring again, through
+    /// `enter_ring`: within the window, no bucket past the cap, their
+    /// escalation starting over.
+    #[test]
+    fn a_beacon_anomaly_above_the_early_rungs_spreads_the_ring_searches() {
+        const N: u32 = 3_000;
+        let t0 = Instant::now();
+        let mut state = SearchEngineState::with_attempts(
+            std::sync::Arc::new(dashmap::DashMap::new()),
+            MIN_NORMAL_TICK.get(),
+            t0,
+        );
+        assert!(state.rungs.len() <= BEACON_ANOMALY_RUNG);
+        let far = (state.current_bucket + 20) % N_SEARCH_BUCKETS;
+        for cid in 0..N {
+            ring_search(&mut state, cid, far, 20);
+        }
+        for cid in 0..N {
+            schedule(&mut state, cid, SearchReason::BeaconAnomaly, t0);
+        }
+
+        let cap = (N as usize).div_ceil(RING_ADMISSION_WINDOW);
+        for cid in 0..N {
+            let p = &state.pending[&cid];
+            let Slot::Bucket(b) = p.slot else {
+                panic!("search {cid} left the ring for {:?}", p.slot);
+            };
+            let ahead = (b + N_SEARCH_BUCKETS - state.current_bucket) % N_SEARCH_BUCKETS;
+            assert!(
+                ahead < RING_ADMISSION_WINDOW,
+                "search {cid} {ahead} ticks ahead"
+            );
+            assert_eq!(p.attempt, 0);
+        }
+        assert!(state.buckets.iter().all(|b| b.len() <= cap));
     }
 
     /// A beacon anomaly takes every search out of the ring, one request per

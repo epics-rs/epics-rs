@@ -104,10 +104,10 @@ Sources:
   `schedule_reconnect` → `SearchRequest::Schedule { reason: Reconnect }`
 - Beacon anomaly: `CoordRequest::ForceRescanServer` →
   `SearchRequest::Schedule { reason: BeaconAnomaly }` for every
-  disconnected or searching channel; a search on a later rung or in
-  the ring restarts on the first rung
-  (`SearchEngineState::beacon_anomaly`), and the resends are paced by
-  that rung's frames per try
+  disconnected or searching channel; a search the ring has sent moves
+  to the tail of rung 8 (`SearchEngineState::beacon_anomaly`), and the
+  resends are paced by that rung's frames per try; every other search
+  keeps its place
 - Refused: a create reply with a bad native type →
   `SearchRequest::Schedule { reason: Refused }` → `Slot::Governed`
   until the next governor tick
@@ -292,10 +292,11 @@ Client                                    Server
 ```
 
 Net effect: an IOC restart is detected within tens of milliseconds via
-the fast beacon ramp, and affected channels are re-searched
-immediately. A surviving TCP circuit is not closed by the anomaly or by
-an echo timeout: an unanswered ECHO marks it Unresponsive, and only EOF
-or a socket error closes it.
+the fast beacon ramp, and the searches the ring has sent are re-sent
+from rung 8, whose next expiry is at most 8.192 s away at the
+round-trip floor. A surviving TCP circuit is not closed by the anomaly
+or by an echo timeout: an unanswered ECHO marks it Unresponsive, and
+only EOF or a socket error closes it.
 
 ## Disconnection paths
 

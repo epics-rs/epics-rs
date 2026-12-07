@@ -180,8 +180,8 @@ ends it at once.
 A separate kind of "flow control" applies to UDP search, in two
 stages (`client/search.rs`).
 
-A new, reconnecting or beacon-restarted search climbs the early rungs,
-libca's search timers below the ring's tick, and there the rate adapts
+A new or reconnecting search climbs the early rungs, libca's search
+timers below the ring's tick, and there the rate adapts
 to responses as in C `searchTimer::expire`: a rung's expiry sends at
 most `frames_per_try` datagrams and leaves the rest of its waiting
 cids in line, except those it would reach only after the ring's
@@ -190,7 +190,8 @@ sooner. A fully answered round doubles `frames_per_try` up to the
 congestion threshold, then raises it by `1 / frames_per_try` a round
 while below 64; any loss halves the threshold and restarts
 from one datagram (`EarlyRung::rate_last_round`). A burst of new
-channels, or of searches a beacon anomaly restarts, is paced this way.
+channels, or of searches a beacon anomaly moves to rung 8, is paced
+this way.
 
 A search the top rung leaves unanswered, or one a rung hands over,
 moves to a fixed `N_SEARCH_BUCKETS = 30` ring that advances one bucket

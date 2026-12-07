@@ -995,24 +995,48 @@ impl PvaClient {
     #[deprecated(
         note = "reports no disconnect, so a server that goes away leaves its last value standing; use `pvmonitor_events` and decode `MonitorEvent::Data`'s value with `T::from_pv_field`"
     )]
-    pub async fn pvmonitor_typed<T, F>(&self, pv_name: &str, mut callback: F) -> PvaResult<()>
+    pub async fn pvmonitor_typed<T, F>(&self, pv_name: &str, callback: F) -> PvaResult<()>
+    where
+        T: crate::nt::TypedNT,
+        F: FnMut(T) + Send + 'static,
+    {
+        self.monitor_typed(pv_name, callback).await
+    }
+
+    /// [`Self::pvmonitor_typed`]'s body, which its test calls.
+    async fn monitor_typed<T, F>(&self, pv_name: &str, mut callback: F) -> PvaResult<()>
     where
         T: crate::nt::TypedNT,
         F: FnMut(T) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        monitor_values(
+        let (failed, decode_error) = tokio::sync::oneshot::channel();
+        let mut failed = Some(failed);
+        let monitor = monitor_values(
             &ch,
             Vec::new(),
             None,
             crate::client_native::ops_v2::MonitorFlow::window(self.inner.config.pipeline_size),
             move |_desc, value| {
-                if let Ok(typed) = T::from_pv_field(value) {
-                    callback(typed);
+                let Some(tx) = failed.take() else {
+                    return;
+                };
+                match T::from_pv_field(value) {
+                    Ok(typed) => {
+                        failed = Some(tx);
+                        callback(typed);
+                    }
+                    Err(e) => {
+                        let _ = tx.send(PvaError::InvalidValue(e.to_string()));
+                    }
                 }
             },
-        )
-        .await
+        );
+        tokio::select! {
+            biased;
+            Ok(e) = decode_error => Err(e),
+            end = monitor => end,
+        }
     }
 
     /// Start a GET and return a [`PvaOperation`](crate::client_native::PvaOperation) handle the caller can
@@ -3563,6 +3587,41 @@ mod tests {
             );
         }
         releaser.join().unwrap();
+    }
+
+    /// The typed monitor ends with `InvalidValue` on the first value that does
+    /// not decode into `T`, and hands the callback nothing.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_typed_monitor_ends_on_a_value_it_cannot_decode() {
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add("TYPED:PV", pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = server.client_config();
+        let end = epics_base_rs::runtime::task::timeout(
+            fact_budget::FACT_BUDGET,
+            client.monitor_typed::<i32, _>("TYPED:PV", |v| {
+                panic!("a Double value decoded as i32: {v}")
+            }),
+        )
+        .await
+        .expect("the monitor ran on past a value it could not decode");
+        assert!(matches!(end, Err(PvaError::InvalidValue(_))), "{end:?}");
     }
 
     /// A connect handle is not closed while its channel retries a refused

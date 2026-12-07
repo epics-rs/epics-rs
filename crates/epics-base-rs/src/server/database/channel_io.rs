@@ -478,7 +478,7 @@ pub async fn put(
             pv.refuse_if_destroyed()?;
             match (pv.write_hook(), write) {
                 (Some(hook), write) => match hook(write, ctx()).await {
-                    Ok(forward) => Ok(pv.forward_write(forward, notify)?),
+                    Ok(forward) => Ok(pv.forward_write(forward, notify).await?),
                     Err(status) => Ok(PutStarted::Failed(status)),
                 },
                 (None, PvWrite::Value(value)) => {
@@ -786,7 +786,7 @@ mod tests {
         let hook: WriteHook = Arc::new(move |_write, _ctx| {
             calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
-                let forward: WriteForward = Box::new(|_| Ok(()));
+                let forward: WriteForward = crate::server::pv::forward_at_once(|_| Ok(()));
                 Ok(forward)
             })
         });

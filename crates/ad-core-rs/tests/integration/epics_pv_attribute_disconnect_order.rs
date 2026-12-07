@@ -1,14 +1,13 @@
-//! An `EPICS_PV` attribute takes its PV's disconnect in order with the
-//! values around it, whenever the connection handler hears of the outage:
-//! a late disconnect never undoes the reconnect's first value, and an
-//! outage too short for the handler to see is still traced. The tests read
-//! the global asyn trace, which is the process's, so each runs in a process
-//! of its own.
+//! An `EPICS_PV` attribute takes its PV's disconnect from the connection
+//! handler, which the channel calls in its place among the values: the
+//! disconnect lands between the values around it, and the subscription's
+//! own disconnect event is left to the handler, as libca keeps it from C's
+//! monitor callback. The tests read the global asyn trace, which is the
+//! process's, so each runs in a process of its own.
 //!
 //! Needs the `ioc` feature.
 #![cfg(feature = "ioc")]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,8 +18,8 @@ use asyn_rs::services::PortServices;
 use asyn_rs::trace::{TraceFile, TraceMask};
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::database::{
-    CaClientService, ClientChannel, ClientSubscription, Connection, GetSlot, InProcessEvents,
-    IssuedGet, LinkRef, LinkSet, PutCompletion, PvDatabase,
+    CaClientService, ClientChannel, ClientSubscription, Connect, Connection, GetSlot,
+    InProcessEvents, IssuedGet, LinkRef, LinkSet, PutCompletion, PvDatabase,
 };
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::snapshot::Snapshot;
@@ -29,15 +28,22 @@ use fact_budget::FACT_BUDGET;
 
 const PV: &str = "ADORDER:Value";
 
-type OnValue = Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>;
+/// What the script's channel's every connect finds.
+const DOUBLE: Connect = Connect {
+    native_type: DbFieldType::Double,
+    element_count: 1,
+    access: (true, true),
+};
 
-/// The one network channel of the IOC: its connection-handler calls and
-/// its subscription's values are what the test hands over, in the order the
-/// test picks.
+type OnValue = Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>;
+type OnConnection = Box<dyn Fn(Connection) + Send + Sync>;
+
+/// The one network channel of the IOC: the test makes its connection
+/// handler's calls and its subscription's values, in the order it picks, as
+/// the context's network thread makes them.
+#[derive(Default)]
 struct Script {
-    edges: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Connection>>,
-    /// Calls of `next_connection` so far.
-    waits: AtomicUsize,
+    on_connection: Mutex<Option<Arc<OnConnection>>>,
     on_value: Mutex<Option<OnValue>>,
 }
 
@@ -55,12 +61,12 @@ impl ClientChannel for Script {
         (true, true)
     }
 
-    async fn next_connection(&self) -> Option<Connection> {
-        self.waits.fetch_add(1, Ordering::SeqCst);
-        self.edges.lock().await.recv().await
+    fn subscribe_connection(&self, handler: OnConnection) -> Result<ClientSubscription, String> {
+        *self.on_connection.lock().unwrap() = Some(Arc::new(handler));
+        Ok(ClientSubscription::new(()))
     }
 
-    fn issue_get<'s>(&self, _: u16, _: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {
+    async fn issue_get<'s>(&self, _: u16, _: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {
         slot.ready(Err("scripted".into()))
     }
 
@@ -75,7 +81,7 @@ impl ClientChannel for Script {
         Ok(ClientSubscription::new(()))
     }
 
-    fn put(&self, _: EpicsValue, _: bool) -> Result<Option<PutCompletion>, String> {
+    async fn put(&self, _: EpicsValue, _: bool) -> Result<Option<PutCompletion>, String> {
         Err("scripted".into())
     }
 }
@@ -112,11 +118,20 @@ impl CaClientService for Network {
 
 struct Monitored {
     script: Arc<Script>,
-    edges: tokio::sync::mpsc::UnboundedSender<Connection>,
+    on_connection: Arc<OnConnection>,
     source: Arc<EpicsPvAttributeSource>,
     log: std::path::PathBuf,
     _task: epics_base_rs::runtime::task::TaskHandle<()>,
     _db: Arc<PvDatabase>,
+}
+
+/// Until `ready` holds, within the budget.
+async fn until(what: &str, ready: impl Fn() -> bool) {
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+    while !ready() {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 impl Monitored {
@@ -134,12 +149,7 @@ impl Monitored {
         );
         trace.set_trace_mask(None, TraceMask::ERROR | TraceMask::FLOW);
 
-        let (edges, rx) = tokio::sync::mpsc::unbounded_channel();
-        let script = Arc::new(Script {
-            edges: tokio::sync::Mutex::new(rx),
-            waits: AtomicUsize::new(0),
-            on_value: Mutex::new(None),
-        });
+        let script = Arc::new(Script::default());
         let network = Network(script.clone());
         let ioc = IocBuilder::new()
             .register_link_type("ca", move |db| async move {
@@ -154,15 +164,19 @@ impl Monitored {
 
         let source = EpicsPvAttributeSource::new(PV, PvAttrDbrType::Native);
         let task = spawn_ca_monitor(&db.ca_client(), &source).expect("the database lives");
-        edges.send(Connection::Connected).unwrap();
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
-        while script.on_value.lock().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "the monitor never subscribed");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        until("no connection handler", || {
+            script.on_connection.lock().unwrap().is_some()
+        })
+        .await;
+        let on_connection = script.on_connection.lock().unwrap().clone().unwrap();
+        on_connection(Connection::Connected(DOUBLE));
+        until("the monitor never subscribed", || {
+            script.on_value.lock().unwrap().is_some()
+        })
+        .await;
         Self {
             script,
-            edges,
+            on_connection,
             source,
             log,
             _task: task,
@@ -185,30 +199,6 @@ impl Monitored {
         )));
     }
 
-    /// The outage the channel delivered in its values: its disconnect, then
-    /// the reconnect's first value.
-    fn flap(&self, v: f64) {
-        self.deliver(Err(CaError::Disconnected));
-        assert_eq!(self.source.evaluate(), NDAttrValue::Undefined);
-        self.value(v);
-    }
-
-    /// The connection handler's late calls for the outage, and the
-    /// monitor done with them.
-    async fn late_edges(&self) {
-        let waits = self.script.waits.load(Ordering::SeqCst);
-        self.edges.send(Connection::Disconnected).unwrap();
-        self.edges.send(Connection::Connected).unwrap();
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
-        while self.script.waits.load(Ordering::SeqCst) < waits + 2 {
-            assert!(
-                Instant::now() < deadline,
-                "the monitor never took the edges"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }
-
     fn traced(&self, prefix: &str) -> Vec<String> {
         std::fs::read_to_string(&self.log)
             .unwrap()
@@ -216,6 +206,12 @@ impl Monitored {
             .filter_map(|l| l.find("PVAttribute:").map(|i| l[i..].to_owned()))
             .filter(|l| l.starts_with(prefix))
             .collect()
+    }
+
+    fn connects(&self) -> Vec<String> {
+        self.traced(&format!(
+            "PVAttribute:connectCallback: Connect event, PV={PV}, chanId="
+        ))
     }
 
     fn disconnects(&self) -> Vec<String> {
@@ -231,51 +227,56 @@ impl Drop for Monitored {
     }
 }
 
+/// The `chanId=` of a trace line.
+fn chan_id(line: &str) -> String {
+    line.split("chanId=")
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
 // RTEMS-EXEC-MODEL-ALLOW(1): no CA server, and its reactor is
 // `#[tokio::test]`'s own, which the exec backend does not remove.
 #[tokio::test]
-async fn a_late_disconnect_leaves_the_reconnect_s_first_value() {
+async fn a_disconnect_lands_between_the_values_around_it() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
     let m = Monitored::start().await;
     m.value(1.5);
     assert_eq!(m.source.evaluate(), NDAttrValue::Float64(1.5));
-    m.flap(2.5);
+    (m.on_connection)(Connection::Disconnected);
+    assert_eq!(m.source.evaluate(), NDAttrValue::Undefined);
+    (m.on_connection)(Connection::Connected(DOUBLE));
+    m.value(2.5);
     assert_eq!(m.source.evaluate(), NDAttrValue::Float64(2.5));
-    m.late_edges().await;
-    assert_eq!(
-        m.source.evaluate(),
-        NDAttrValue::Float64(2.5),
-        "the disconnect came before the value it overwrote"
-    );
     let disconnects = m.disconnects();
     assert_eq!(disconnects.len(), 1, "{disconnects:#?}");
+    let connects = m.connects();
+    assert_eq!(
+        connects.len(),
+        2,
+        "only the first connect is traced: {connects:#?}"
+    );
+    assert_eq!(chan_id(&disconnects[0]), chan_id(&connects[0]));
 }
 
 // RTEMS-EXEC-MODEL-ALLOW(1): as above.
 #[tokio::test]
-async fn an_outage_the_connection_handler_misses_is_traced_once() {
+async fn the_subscriptions_disconnect_is_left_to_the_handler() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
     let m = Monitored::start().await;
     m.value(1.5);
-    m.flap(2.5);
-    let connect = m.traced(&format!(
-        "PVAttribute:connectCallback: Connect event, PV={PV}, chanId="
-    ));
-    let disconnects = m.disconnects();
-    assert_eq!(disconnects.len(), 1, "{disconnects:#?}");
-    let id = |l: &str| {
-        l.split("chanId=")
-            .nth(1)
-            .unwrap()
-            .split(',')
-            .next()
-            .unwrap()
-            .to_owned()
-    };
-    assert_eq!(id(&disconnects[0]), id(&connect[0]));
-    assert_eq!(m.source.evaluate(), NDAttrValue::Float64(2.5));
+    m.deliver(Err(CaError::Disconnected));
+    assert_eq!(m.source.evaluate(), NDAttrValue::Float64(1.5));
+    assert_eq!(m.disconnects(), Vec::<String>::new());
+    assert_eq!(
+        m.traced("PVAttribute:monitorCallback: CA returns"),
+        Vec::<String>::new()
+    );
 }

@@ -45,7 +45,9 @@ state lives behind `CaChannel::wait_connected(timeout)`.
 
 `CaChannel` exposes:
 
-- `wait_connected(Duration)` — block until `state == Connected`
+- `wait_connected(Duration)` — block until the channel is connected and
+  the callback thread has sent its connect to the channel's receivers;
+  from a callback, answer at once (ECA_EVDISALLOW unless connected)
 - `connection_events()` — `broadcast::Receiver<ConnectionEvent>` for
   reactive consumers
 - `info() -> Option<ChannelInfo>` — current snapshot (no IO)
@@ -85,7 +87,7 @@ A single `tokio::select!` multiplexes three input streams:
 | Variant | Producer | Effect |
 |---------|----------|--------|
 | `RegisterChannel` | `create_channel` | Insert `ChannelInner`, drain any early `pending_*` |
-| `WaitConnected` | `wait_connected` | Resolve immediately if already Connected, else stash reply oneshot |
+| `WaitConnected` | `wait_connected` | Hand the reply to the channel's connection sender, which resolves it once its receivers hold the connect; stash it until `RegisterChannel` |
 | `Subscribe` | `subscribe_with_deadband` | Insert into `SubscriptionRegistry`; if Connected, send `TransportCommand::Subscribe` |
 | `Unsubscribe` | `MonitorHandle::drop` | Send EVENT_CANCEL, remove from registry |
 | `DropChannel` | `CaChannel::drop` | Cancel subs + ClearChannel + remove |
@@ -142,9 +144,10 @@ duplicate (libca `tcpiiu::connectNotify`). Otherwise:
 
 1. Update sid, native_type, element_count, server_addr,
    access_rights, last_connected_at
-2. Broadcast `AccessRightsChanged` + `Connected`
-   (`ChannelInner::announce_connected`); sending `Connected` wakes the
-   `wait_connected` callers held in the channel's `ConnEvents`
+2. Queue `AccessRightsChanged` + `Connected` on the channel's
+   `ChannelLane` (`ChannelInner::announce_connected`), behind the
+   circuit's callbacks queued before; the `wait_connected` callers wake
+   once the lane has sent `Connected`
 3. `subscriptions.restore_for_channel(cid, sid, ...)` re-issues
    EVENT_ADD for every subscription whose receiver is still alive,
    purges the rest as stale
@@ -155,8 +158,8 @@ duplicate (libca `tcpiiu::connectNotify`). Otherwise:
 
 The search engine combines several layered policies:
 
-1. **Early rungs** — an `Initial`, `Reconnect` or new `BeaconAnomaly`
-   search starts on the first `EarlyRung`. The early rungs are libca's
+1. **Early rungs** — an `Initial` or `Reconnect` search starts on the
+   first `EarlyRung`. The early rungs are libca's
    search timers (`searchTimer.cpp`) whose period, `(1 << i)` times the
    round-trip estimate (`rung_period`), is below the ring's tick, up to
    rung 8, 8.192 s at the 32 ms floor (`early_rung_count`). Each keeps
@@ -167,28 +170,39 @@ The search engine combines several layered policies:
    (`RoundTripEstimate`, C `rtteMean` + 4 `rtteMeanDev`) starts at
    32 ms, and each timed reply (`take_found`) updates it.
 2. **Frames per try** — a rung's expiry packs its waiting cids into at
-   most `frames_per_try` datagrams and leaves the rest first in line.
+   most `frames_per_try` datagrams and leaves the rest in line. When
+   the round it rates lost a reply, the cids that round held in line
+   which the rung, sending this round's count a period, would reach only
+   after `RING_SPILL_WINDOW` (15) ticks go to the ring, which sends them
+   sooner; a cid that joined since waits through one round first.
    `rate_last_round` doubles that figure after a fully answered round,
    up to the congestion threshold and then by `1 / frames_per_try` a
    round while below `MAX_TRIES_PER_FRAME` (64); after any loss it
    halves the threshold and restarts from one frame, as C
    `searchTimer::expire` does. A reply that completes a fully answered
    round expires its rung at once when cids are still waiting.
-3. **Bucket ring** — a search the top rung leaves unanswered moves to
-   the current bucket of a ring of `N_SEARCH_BUCKETS` (30), after pvxs
-   `tickSearch`. Each tick sends the current bucket; each search sent
-   bumps its `attempt`, and `cascade_smoothed_next` moves it
-   `min(attempt, 30)` buckets ahead, deferring to the following bucket
-   when the chosen one holds more than 100 entries more. The tick is
+3. **Bucket ring** — a search the top rung leaves unanswered, or one a
+   rung hands over as above, moves to the current bucket of a ring of
+   `N_SEARCH_BUCKETS` (30), after pvxs `tickSearch`. Each tick sends
+   the current bucket; each search sent bumps its `attempt`, and
+   `escalated_due` makes it due `min(attempt, 30)` buckets ahead. `SearchRing::insert` spills a
+   search due in a bucket that holds a fifteenth of the ring, or 100,
+   to the next, whether it enters the ring or is re-armed. The tick is
    `normal_tick_for`: `EPICS_CA_MAX_SEARCH_PERIOD / 30` (default 300 s
    → 10 s, floor `MIN_NORMAL_TICK` 2 s). The ring stands in for libca's
    slower timers; the design note on `normal_tick_for` gives the trade.
-4. **Beacon anomaly** — a `BeaconAnomaly` for a pending cid
-   (`SearchEngineState::beacon_anomaly`) puts a search on a later rung
-   or in the ring back on the first rung, its `attempt` reset, so a
-   server that came back is found within a round trip and the resends
-   are paced by frames per try. A search on the first rung, or
-   governed, stays where it is.
+4. **Beacon anomaly** — one `SearchRequest::BeaconAnomaly` for the
+   engine (`SearchEngineState::beacon_anomaly`) moves the ring's
+   searches to the tail of rung 8 (`BEACON_ANOMALY_RUNG`) in the order
+   the ring would send them, each `attempt` reset, as libca's
+   `beaconAnomalyNotify` moves the channels of its timers above
+   `beaconAnomalyTimerIndex`; while rung 8 is not below the tick, they
+   enter the ring again. A search an earlier anomaly moved that nothing
+   has sent since stays in the ring, so recurring anomalies cannot keep
+   it from being sent. A search on an early rung and a governed one stay
+   where they are, so new channels on the first rung go first. Once the
+   server answers, rung 8 doubles its datagrams each round trip and
+   sends the next round at once.
 5. **Disconnect governor** — a `Refused` search waits in
    `Slot::Governed`, in no rung or bucket, until the free-running
    `DISCONNECT_GOVERNOR_PERIOD` (10 s) tick puts it back on the first
@@ -214,8 +228,8 @@ expiry, at most one round-trip estimate away; a rung idle until then
 first catches up the expiries C would have run on it (`catch_up`).
 
 The ring's tick calls `process_bucket`, which expires penalties, takes
-the cids in `buckets[current_bucket]`, reschedules each via
-`cascade_smoothed_next`, advances `current_bucket` and hands the cids
+the cids in the current bucket, re-arms each through `SearchRing::insert`
+at its `escalated_due` bucket, advances `current_bucket` and hands the cids
 to `fire_searches`, which sends them all, with no frames-per-try bound.
 
 Both pack SEARCH payloads behind one VERSION header per datagram under
@@ -378,9 +392,10 @@ repeater (in case the repeater was restarted).
 `actual_interval < period_estimate / 3 && count > 3`.
 
 Anomaly action: send `CoordRequest::ForceRescanServer` to the
-coordinator, which re-searches every `Disconnected`/`Searching` channel
-(regardless of which server triggered the anomaly — beacons may use
-INADDR_ANY). The circuit watchdog hears of the beacon separately:
+coordinator, which sends the search engine one
+`SearchRequest::BeaconAnomaly` (regardless of which server triggered
+the anomaly — beacons may use INADDR_ANY): see "Beacon anomaly" above.
+The circuit watchdog hears of the beacon separately:
 `CoordRequest::BeaconArrival` reaches each circuit to that server as
 `TransportCommand::BeaconArrivalNotify`, and an anomalous one sets the
 sticky flag that stops beacons refreshing its deadline. No echo is sent
@@ -478,8 +493,8 @@ let snap = client.diagnostics();
 println!("{}", snap);
 
 // Convenience one-shots
-client.caget("PV:NAME").await?;                 // create+connect+get+drop
-client.caput("PV:NAME", value, timeout).await?; // create+connect+put+drop
+client.caget("PV:NAME").await?;        // create+connect+get+drop
+client.caput("PV:NAME", "42").await?;  // create+connect+put+read back+drop
 ```
 
 ## Common pitfalls

@@ -124,11 +124,9 @@ impl From<EpicsValue> for PvWrite {
 ///   1180-1187). The hook itself decides whether to update local state on
 ///   rejection.
 ///
-/// The CA server awaits the hook's future inside the circuit's dispatch,
-/// before the write is sent, so a hook must not wait in it for a remote
-/// party's answer. It may wait for an upstream circuit's send backlog to
-/// drain, as the CA gateway's does: libca's `ca_array_put` waits so
-/// (`ca_client_context.cpp:798-820`), and C ca-gateway calls it inline.
+/// The CA server awaits the hook's future, and then the [`WriteForward`]'s,
+/// inside the circuit's dispatch, so neither may wait for a remote party's
+/// answer.
 ///
 /// The hook is consulted only on the client → server path. Internal
 /// callers (`ProcessVariable::set`, `put_pv_and_post`) bypass it so
@@ -172,12 +170,26 @@ pub type WriteHook = Arc<
         + Sync,
 >;
 
-/// Sends a write a [`WriteHook`] accepted. `Some(done)` sends it as a put
-/// callback and ends `done` when upstream answers; `None` sends a plain write,
-/// whose completion nothing reports — C `ca_array_put_callback` and
-/// `ca_array_put`. `Err` is a write that could not be sent; a put callback's
-/// `done`, dropped with it, posts the failure.
-pub type WriteForward = Box<dyn FnOnce(Option<WriteDone>) -> Result<(), CaError> + Send>;
+/// Sends a write a [`WriteHook`] accepted: the write is on its way when the
+/// future it returns resolves, which may first wait for an upstream
+/// circuit's send backlog to drain, as libca's `ca_array_put` waits
+/// (`ca_client_context.cpp:798-820`) where C ca-gateway calls it inline.
+/// `Some(done)` sends it as a put callback and ends `done` when upstream
+/// answers; `None` sends a plain write, whose completion nothing reports —
+/// C `ca_array_put_callback` and `ca_array_put`. `Err` is a write that could
+/// not be sent; a put callback's `done`, dropped with it, posts the failure.
+pub type WriteForward = Box<dyn FnOnce(Option<WriteDone>) -> ForwardSent + Send>;
+
+/// The future a [`WriteForward`] returns.
+pub type ForwardSent =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CaError>> + Send>>;
+
+/// A [`WriteForward`] whose `send` has sent the write when it returns.
+pub fn forward_at_once(
+    send: impl FnOnce(Option<WriteDone>) -> Result<(), CaError> + Send + 'static,
+) -> WriteForward {
+    Box::new(move |done| Box::pin(std::future::ready(send(done))))
+}
 
 /// ca-gateway `maxSimlWriteIO` (gateVc.h:248).
 const MAX_SIMUL_WRITE_IO: usize = 100;
@@ -338,11 +350,11 @@ impl std::future::Future for WriteEnd {
 /// One vc's write IO: ca-gateway's `nrWio` and `pendWio`, and the pcas
 /// `ioBlockedList` a write postponed on their count waits on.
 struct WriteIo {
-    /// `nrWio`, the writes held while the PV is pending. Only
-    /// [`ProcessVariable::forward_write`] adds, and only
-    /// [`ProcessVariable::make_ready`] and [`ProcessVariable::destroy`] empty
-    /// it, each under this lock.
-    held: parking_lot::Mutex<Vec<DeferredWrite>>,
+    /// `nrWio`, the writes not yet sent. Only
+    /// [`ProcessVariable::forward_write`] adds, and only the PV's sender
+    /// ([`WriteIo::send_held`]) and [`ProcessVariable::destroy`] take, each
+    /// under this lock.
+    held: parking_lot::Mutex<Held>,
     /// `pendWio`: one per [`WriteDone`] not yet posted, added only under
     /// `held`.
     in_flight: std::sync::atomic::AtomicUsize,
@@ -351,7 +363,34 @@ struct WriteIo {
     unblocked: tokio::sync::watch::Sender<()>,
 }
 
+/// The writes a PV has not sent, in arrival order. Writes are held while the
+/// PV is pending and while its sender runs, so one made then goes behind
+/// them: `writes` is empty unless the PV is pending or `sending`.
+#[derive(Default)]
+struct Held {
+    writes: std::collections::VecDeque<DeferredWrite>,
+    /// The sender [`ProcessVariable::make_ready`] started still runs.
+    sending: bool,
+}
+
 impl WriteIo {
+    /// The PV's sender: each held write in turn, each sent once the one
+    /// before it is, as ca-gateway's `flushAsyncWriteQueue` puts them in
+    /// order (gateVc.cc:984-1012). It ends when it finds none held.
+    async fn send_held(self: Arc<Self>) {
+        loop {
+            let send = {
+                let mut held = self.held.lock();
+                let Some(write) = held.writes.pop_front() else {
+                    held.sending = false;
+                    return;
+                };
+                write.start(&self)
+            };
+            send.await;
+        }
+    }
+
     /// `ioBlockedList::signal`.
     fn signal(&self) {
         self.unblocked.send_modify(|()| {});
@@ -1228,29 +1267,63 @@ pub struct ProcessVariable {
     declared_elements: u32,
 }
 
-/// A write a pending PV holds until [`ProcessVariable::make_ready`] sends it.
-/// `done` posts its status as C posts a queued write's completion
-/// (gateVc.cc:984-1012).
+/// What [`ProcessVariable::forward_write`] does with a write, decided under
+/// the `held` lock and sent out of it.
+enum Taken {
+    Decided(PutStarted),
+    Plain(WriteForward),
+    Notify(
+        WriteForward,
+        WriteDone,
+        crate::runtime::sync::oneshot::Receiver<DbResult>,
+    ),
+}
+
+/// A write a PV holds until its sender sends it, which posts its status as
+/// C posts a queued write's completion (gateVc.cc:984-1012).
 struct DeferredWrite {
     forward: WriteForward,
-    notify: bool,
-    done: crate::runtime::sync::oneshot::Sender<DbResult>,
+    done: DeferredDone,
+}
+
+enum DeferredDone {
+    /// A plain write, which ends when it is sent.
+    Plain(crate::runtime::sync::oneshot::Sender<DbResult>),
+    /// A put callback held while the PV was pending, in `nrWio`: counted in
+    /// `pendWio` once sent, as `flushAsyncWriteQueue` moves it there.
+    Held(crate::runtime::sync::oneshot::Sender<DbResult>),
+    /// A put callback taken while the PV was ready, counted in `pendWio`
+    /// when taken, as ca-gateway's `write` adds it there and sends it.
+    Counted(WriteDone),
 }
 
 impl DeferredWrite {
-    fn send(self, io: &Arc<WriteIo>) {
-        if self.notify {
+    /// The write's IO, under the `held` lock; it is sent when the returned
+    /// future resolves.
+    fn start(self, io: &Arc<WriteIo>) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let io = io.clone();
+        let (sent, posted) = match self.done {
+            DeferredDone::Plain(done) => ((self.forward)(None), Some(done)),
             // The forward owns `done` from here, and posts through it.
-            let _ = (self.forward)(Some(WriteDone::start(io, self.done)));
-        } else {
-            let status = (self.forward)(None).map_err(|_| DbStatus::FAILED);
-            io.post(self.done, status);
+            DeferredDone::Held(done) => ((self.forward)(Some(WriteDone::start(&io, done))), None),
+            DeferredDone::Counted(done) => ((self.forward)(Some(done)), None),
+        };
+        async move {
+            let status = sent.await.map_err(|_| DbStatus::FAILED);
+            if let Some(done) = posted {
+                io.post(done, status);
+            }
         }
     }
 
     /// `~gateVcData` posting a queued write canceled (gateVc.cc:426-429).
     fn cancel(self, io: &WriteIo) {
-        io.post(self.done, Err(DbStatus::CANCELED_ASYNC_IO));
+        match self.done {
+            DeferredDone::Plain(done) | DeferredDone::Held(done) => {
+                io.post(done, Err(DbStatus::CANCELED_ASYNC_IO))
+            }
+            DeferredDone::Counted(done) => done.fail(DbStatus::CANCELED_ASYNC_IO),
+        }
     }
 }
 
@@ -1269,7 +1342,7 @@ impl ProcessVariable {
             pending: std::sync::atomic::AtomicBool::new(false),
             ready_wake: tokio::sync::Notify::new(),
             writes: Arc::new(WriteIo {
-                held: parking_lot::Mutex::new(Vec::new()),
+                held: parking_lot::Mutex::new(Held::default()),
                 in_flight: std::sync::atomic::AtomicUsize::new(0),
                 unblocked: tokio::sync::watch::Sender::new(()),
             }),
@@ -1306,22 +1379,30 @@ impl ProcessVariable {
     }
 
     /// End [`Self::pending`] with `snapshot`, as ca-gateway's `vcAdd` →
-    /// `vcNew` completes the reads queued while the vc was not ready
-    /// (gateVc.cc:944-962, 1018-1072): each write held meanwhile is sent, then
-    /// each parked GET is answered with `snapshot` and each monitor attached
+    /// `vcNew` sets the vc ready and completes what queued while it was not
+    /// (gateVc.cc:553-557, 944-962, 1018-1072): the writes held meanwhile
+    /// go to a sender spawned on `reactor`, which sends each once its
+    /// upstream admits it and a write made before it is sent, then each
+    /// parked GET is answered with `snapshot` and each monitor attached
     /// meanwhile gets it as its first event. A PV that is not pending ignores
     /// it.
-    pub fn make_ready(&self, snapshot: Snapshot) {
-        // Held across the clear of `pending`, so a write that finds the PV
-        // ready goes after the held ones.
-        let mut deferred = self.writes.held.lock();
+    pub fn make_ready(&self, snapshot: Snapshot, reactor: &crate::runtime::task::Reactor) {
+        let mut held = self.writes.held.lock();
         if !self.is_pending() {
             return;
         }
-        // C sends them before it answers a read (vcNew, gateVc.cc:956).
-        for write in deferred.drain(..) {
-            write.send(&self.writes);
+        // Set in the hold that clears `pending`, so a write that finds the
+        // PV ready goes behind the held ones.
+        let send = !held.writes.is_empty();
+        held.sending = send;
+        self.ready(held, snapshot);
+        if send {
+            reactor.spawn(self.writes.clone().send_held());
         }
+    }
+
+    /// [`Self::make_ready`]'s end, under the `held` lock.
+    fn ready(&self, held: parking_lot::MutexGuard<'_, Held>, snapshot: Snapshot) {
         let mut value = self.value.write();
         *self.posted_meta.write() = Some(PostedMeta {
             alarm: snapshot.alarm.clone(),
@@ -1339,53 +1420,80 @@ impl ProcessVariable {
             sub.post_single(first.clone());
         }
         drop(value);
-        drop(deferred);
+        drop(held);
         self.ready_wake.notify_waiters();
     }
 
     /// Send `forward`, the write a [`WriteHook`] accepted, as a put callback
     /// when `notify`. A pending PV holds it for [`Self::make_ready`] instead,
     /// as ca-gateway queues a write to a vc that is not ready
-    /// (gateVc.cc:1464-1482); a destroyed one refuses it. Past
-    /// `maxSimlWriteIO` held writes, or put callbacks in flight, the write
-    /// is postponed (gateVc.cc:1467, 1483), plain or not.
-    pub(crate) fn forward_write(
+    /// (gateVc.cc:1464-1482), and a PV whose sender still runs holds it
+    /// behind the writes it sends; a destroyed one refuses it. Past
+    /// `maxSimlWriteIO` held writes the write is postponed (gateVc.cc:1467),
+    /// and on a ready PV past `maxSimlWriteIO` put callbacks in flight, the
+    /// ones held behind its sender among them (gateVc.cc:1483), plain or
+    /// not.
+    pub(crate) async fn forward_write(
         &self,
         forward: WriteForward,
         notify: bool,
     ) -> Result<PutStarted, CaError> {
-        let mut held = self.writes.held.lock();
-        self.refuse_if_destroyed()?;
-        if self.is_pending() {
-            // Only this lock's holders change the count, so no wake is lost.
-            if held.len() > MAX_SIMUL_WRITE_IO {
-                return Ok(PutStarted::Postponed(IoBlocked(
-                    self.writes.unblocked.subscribe(),
-                )));
+        let notified = {
+            let held = self.writes.held.lock();
+            self.take_write(held, forward, notify)?
+        };
+        match notified {
+            Taken::Decided(started) => Ok(started),
+            // gatePvData::put's -1, which ca-gateway returns from write().
+            Taken::Plain(forward) => Ok(match forward(None).await {
+                Ok(()) => PutStarted::Started(ProcessCompletion::Unprocessed),
+                Err(_) => PutStarted::Failed(DbStatus::FAILED),
+            }),
+            Taken::Notify(forward, done, posted) => {
+                let _ = forward(Some(done)).await;
+                Ok(PutStarted::Posted(WriteEnd::pending(posted, &self.writes)))
             }
-            let (done, posted) = crate::runtime::sync::oneshot::channel();
-            held.push(DeferredWrite {
-                forward,
-                notify,
-                done,
-            });
-            return Ok(PutStarted::Posted(WriteEnd::pending(posted, &self.writes)));
         }
-        if self.writes.in_flight.load(Ordering::SeqCst) >= MAX_SIMUL_WRITE_IO {
+    }
+
+    /// [`Self::forward_write`]'s decision, under the `held` lock.
+    fn take_write(
+        &self,
+        mut held: parking_lot::MutexGuard<'_, Held>,
+        forward: WriteForward,
+        notify: bool,
+    ) -> Result<Taken, CaError> {
+        self.refuse_if_destroyed()?;
+        let ready = !self.is_pending();
+        if ready && self.writes.in_flight.load(Ordering::SeqCst) >= MAX_SIMUL_WRITE_IO {
             // A put callback that ends after the subscribe wakes it; one that
             // ended before it shows in the second count.
             let blocked = IoBlocked(self.writes.unblocked.subscribe());
             if self.writes.in_flight.load(Ordering::SeqCst) >= MAX_SIMUL_WRITE_IO {
-                return Ok(PutStarted::Postponed(blocked));
+                return Ok(Taken::Decided(PutStarted::Postponed(blocked)));
             }
         }
+        if !ready || held.sending {
+            // Only this lock's holders change the count, so no wake is lost.
+            if held.writes.len() > MAX_SIMUL_WRITE_IO {
+                return Ok(Taken::Decided(PutStarted::Postponed(IoBlocked(
+                    self.writes.unblocked.subscribe(),
+                ))));
+            }
+            let (done, posted) = crate::runtime::sync::oneshot::channel();
+            let done = match (notify, ready) {
+                (false, _) => DeferredDone::Plain(done),
+                (true, false) => DeferredDone::Held(done),
+                (true, true) => DeferredDone::Counted(WriteDone::start(&self.writes, done)),
+            };
+            held.writes.push_back(DeferredWrite { forward, done });
+            return Ok(Taken::Decided(PutStarted::Posted(WriteEnd::pending(
+                posted,
+                &self.writes,
+            ))));
+        }
         if !notify {
-            drop(held);
-            // gatePvData::put's -1, which ca-gateway returns from write().
-            return Ok(match forward(None) {
-                Ok(()) => PutStarted::Started(ProcessCompletion::Unprocessed),
-                Err(_) => PutStarted::Failed(DbStatus::FAILED),
-            });
+            return Ok(Taken::Plain(forward));
         }
         // Counted under the lock, so concurrent writes cannot pass the bound
         // together. A forward that fails has dropped `done`, which posts the
@@ -1393,9 +1501,7 @@ impl ProcessVariable {
         // (gateVc.cc:1504-1510).
         let (done, posted) = crate::runtime::sync::oneshot::channel();
         let done = WriteDone::start(&self.writes, done);
-        drop(held);
-        let _ = forward(Some(done));
-        Ok(PutStarted::Posted(WriteEnd::pending(posted, &self.writes)))
+        Ok(Taken::Notify(forward, done, posted))
     }
 
     /// Park until [`Self::make_ready`]; `Err` if the PV is destroyed first, as
@@ -1967,7 +2073,7 @@ impl ProcessVariable {
         // it and refuses every later add; the monitors end after it.
         let destroyed = self.subscribers.close().map(RemovedMonitors).is_some();
         // C cancels the writes `delete vc` finds queued (gateVc.cc:426-429).
-        let held = std::mem::take(&mut *self.writes.held.lock());
+        let held = std::mem::take(&mut self.writes.held.lock().writes);
         for write in held {
             write.cancel(&self.writes);
         }
@@ -2992,7 +3098,7 @@ mod destruction_tests {
         let pv = ProcessVariable::new("D:respawn", EpicsValue::Double(1.0));
         pv.set_write_hook(Arc::new(|_v, _ctx| {
             Box::pin(async {
-                let sent: WriteForward = Box::new(|_| Ok(()));
+                let sent: WriteForward = forward_at_once(|_| Ok(()));
                 Ok(sent)
             })
         }));
@@ -3094,7 +3200,7 @@ mod pending_tests {
         let mut read = std::pin::pin!(pv.read_snapshot());
         assert!(poll_once(read.as_mut()).await.is_pending());
 
-        pv.make_ready(first(9.0));
+        make_ready_sent(&pv, first(9.0)).await;
         let got = read.await.expect("answered");
         assert_eq!(got.value, EpicsValue::Double(9.0));
         assert_eq!((got.alarm.status, got.alarm.severity), (3, 2));
@@ -3111,7 +3217,7 @@ mod pending_tests {
     /// Records itself in `sent` as `tag`, then completes at once, or fails.
     fn forward(sent: &Sent, tag: u32, ok: bool) -> WriteForward {
         let sent = sent.clone();
-        Box::new(move |done| {
+        forward_at_once(move |done| {
             sent.lock().push((tag, done.is_some()));
             if !ok {
                 return Err(CaError::Disconnected);
@@ -3127,11 +3233,47 @@ mod pending_tests {
     /// flight in `open`.
     fn held_open(sent: &Sent, tag: u32, open: &Open) -> WriteForward {
         let (sent, open) = (sent.clone(), open.clone());
-        Box::new(move |done| {
+        forward_at_once(move |done| {
             sent.lock().push((tag, done.is_some()));
             open.lock().extend(done);
             Ok(())
         })
+    }
+
+    /// [`ProcessVariable::forward_write`], whose forwards here send at once.
+    fn forward_write_now(
+        pv: &ProcessVariable,
+        forward: WriteForward,
+        notify: bool,
+    ) -> Result<PutStarted, CaError> {
+        now(pv.forward_write(forward, notify))
+    }
+
+    /// The test's reactor, for [`ProcessVariable::make_ready`]'s sender.
+    fn reactor() -> crate::runtime::task::Reactor {
+        crate::runtime::task::Reactor::current().expect("the test's runtime")
+    }
+
+    /// Until the PV's sender has sent every write it holds.
+    async fn sender_done(pv: &ProcessVariable) {
+        while pv.writes.held.lock().sending {
+            crate::runtime::task::yield_now().await;
+        }
+    }
+
+    /// [`ProcessVariable::make_ready`], once its sender has sent the writes.
+    async fn make_ready_sent(pv: &ProcessVariable, snapshot: Snapshot) {
+        pv.make_ready(snapshot, &reactor());
+        sender_done(pv).await;
+    }
+
+    fn now<T>(fut: impl std::future::Future<Output = T>) -> T {
+        let mut fut = std::pin::pin!(fut);
+        let cx = &mut std::task::Context::from_waker(std::task::Waker::noop());
+        match fut.as_mut().poll(cx) {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => panic!("a write waited"),
+        }
     }
 
     /// The put callbacks [`held_open`] keeps in flight.
@@ -3158,21 +3300,128 @@ mod pending_tests {
         }
     }
 
+    /// A forward that waits for `room` before it records itself as `tag`.
+    fn waits_for_room(sent: &Sent, tag: u32) -> (WriteForward, tokio::sync::oneshot::Sender<()>) {
+        let (room_tx, room) = tokio::sync::oneshot::channel::<()>();
+        let sent = sent.clone();
+        let forward: WriteForward = Box::new(move |done| {
+            Box::pin(async move {
+                let _ = room.await;
+                sent.lock().push((tag, done.is_some()));
+                if let Some(done) = done {
+                    done.succeed();
+                }
+                Ok(())
+            })
+        });
+        (forward, room_tx)
+    }
+
+    /// `make_ready` readies the PV in the hold that hands its writes to the
+    /// sender: a held write upstream has no room for holds neither the PV
+    /// nor the caller, and a write made meanwhile goes behind it, so a
+    /// steady writer cannot keep the PV pending.
+    #[epics_macros_rs::epics_test]
+    async fn make_ready_readies_at_once_and_holds_later_writes_behind_the_held() {
+        let pv = pending();
+        let sent = Sent::default();
+        let (waits, room) = waits_for_room(&sent, 1);
+        let mut first_end = started(forward_write_now(&pv, waits, false)).expect("held");
+        pv.make_ready(first(1.0), &reactor());
+        assert!(
+            !pv.is_pending(),
+            "ready while its held write waits for room"
+        );
+
+        let mut second =
+            started(forward_write_now(&pv, forward(&sent, 2, true), true)).expect("held");
+        assert!(sent.lock().is_empty(), "nothing overtakes the held write");
+        room.send(()).unwrap();
+        sender_done(&pv).await;
+        assert_eq!(*sent.lock(), [(1, false), (2, true)]);
+        assert_eq!(first_end.try_end(), Some(Ok(())));
+        assert_eq!(second.try_end(), Some(Ok(())));
+
+        started(forward_write_now(&pv, forward(&sent, 3, true), false));
+        assert_eq!(sent.lock().last(), Some(&(3, false)), "sent at once");
+    }
+
+    /// A write to a ready PV meets `maxSimlWriteIO` put callbacks in flight
+    /// though it is held behind the sender, as ca-gateway's `write` checks
+    /// `pendWio` for every write to a ready vc (gateVc.cc:1483).
+    #[epics_macros_rs::epics_test]
+    async fn a_ready_pv_postpones_at_max_simul_write_io_while_its_sender_runs() {
+        let pv = pending();
+        let sent = Sent::default();
+        let (waits, room) = waits_for_room(&sent, 0);
+        let mut first_end = started(forward_write_now(&pv, waits, false)).expect("held");
+        pv.make_ready(first(1.0), &reactor());
+        while !pv.writes.held.lock().writes.is_empty() {
+            crate::runtime::task::yield_now().await;
+        }
+
+        let mut held: Vec<_> = (1..=MAX_SIMUL_WRITE_IO as u32)
+            .map(|tag| {
+                started(forward_write_now(&pv, forward(&sent, tag, true), true)).expect("held")
+            })
+            .collect();
+        for notify in [true, false] {
+            postponed(forward_write_now(&pv, forward(&sent, 0, true), notify));
+        }
+
+        room.send(()).unwrap();
+        sender_done(&pv).await;
+        assert_eq!(first_end.try_end(), Some(Ok(())));
+        assert!(held.iter_mut().all(|end| end.try_end() == Some(Ok(()))));
+        assert_eq!(pv.writes.in_flight.load(Ordering::SeqCst), 0);
+        assert_eq!(sent.lock().len(), MAX_SIMUL_WRITE_IO + 1);
+    }
+
+    /// The sender is the PV's: the caller of `make_ready` may be gone, and a
+    /// destroy cancels only the writes it has not started (gateVc.cc:426-429).
+    #[epics_macros_rs::epics_test]
+    async fn a_destroy_while_sending_cancels_only_the_writes_not_started() {
+        let pv = pending();
+        let sent = Sent::default();
+        let (waits, room) = waits_for_room(&sent, 1);
+        let mut first_end = started(forward_write_now(&pv, waits, true)).expect("held");
+        let readied = {
+            let (pv, reactor) = (pv.clone(), reactor());
+            reactor
+                .clone()
+                .spawn(async move { pv.make_ready(first(1.0), &reactor) })
+        };
+        let _ = readied.await;
+        let mut behind =
+            started(forward_write_now(&pv, forward(&sent, 2, true), true)).expect("held");
+        // Started: the sender took it, and it waits for room.
+        while pv.writes.held.lock().writes.len() > 1 {
+            crate::runtime::task::yield_now().await;
+        }
+
+        assert!(pv.destroy());
+        assert_eq!(behind.try_end(), Some(Err(DbStatus::CANCELED_ASYNC_IO)));
+        room.send(()).unwrap();
+        sender_done(&pv).await;
+        assert_eq!(*sent.lock(), [(1, true)], "the started one is sent");
+        assert_eq!(first_end.try_end(), Some(Ok(())));
+    }
+
     /// A pending PV holds every write until `make_ready` sends them, in
     /// arrival order and ahead of any write after it, each completing as what
     /// it sent did (gateVc.cc:956, 984-1012, 1464-1482).
-    #[test]
-    fn a_pending_pv_holds_its_writes_until_make_ready() {
+    #[epics_macros_rs::epics_test]
+    async fn a_pending_pv_holds_its_writes_until_make_ready() {
         let pv = pending();
         let sent = Sent::default();
         let mut held =
             [(1, true, false), (2, true, true), (3, false, false)].map(|(tag, ok, notify)| {
-                started(pv.forward_write(forward(&sent, tag, ok), notify)).expect("held")
+                started(forward_write_now(&pv, forward(&sent, tag, ok), notify)).expect("held")
             });
         assert!(sent.lock().is_empty(), "nothing is sent while pending");
         assert_eq!(held[0].try_end(), None);
 
-        pv.make_ready(first(1.0));
+        make_ready_sent(&pv, first(1.0)).await;
         assert_eq!(*sent.lock(), [(1, false), (2, true), (3, false)]);
         assert_eq!(held[0].try_end(), Some(Ok(())), "a plain write, sent");
         assert_eq!(held[1].try_end(), Some(Ok(())), "a put callback, completed");
@@ -3182,7 +3431,8 @@ mod pending_tests {
             "a write that failed to send"
         );
 
-        let mut after = started(pv.forward_write(forward(&sent, 4, true), true)).expect("posted");
+        let mut after =
+            started(forward_write_now(&pv, forward(&sent, 4, true), true)).expect("posted");
         assert_eq!(after.try_end(), Some(Ok(())), "completed at once");
         assert_eq!(sent.lock().last(), Some(&(4, true)));
     }
@@ -3194,12 +3444,13 @@ mod pending_tests {
     fn a_put_callback_posts_its_status() {
         let pv = ProcessVariable::new("P:ready", EpicsValue::Double(0.0));
         let (sent, open) = (Sent::default(), Open::default());
-        let mut unsent = started(pv.forward_write(forward(&sent, 1, false), true)).expect("posted");
+        let mut unsent =
+            started(forward_write_now(&pv, forward(&sent, 1, false), true)).expect("posted");
         assert_eq!(unsent.try_end(), Some(Err(DbStatus::FAILED)));
 
         let mut ends: Vec<_> = (2..5)
             .map(|tag| {
-                started(pv.forward_write(held_open(&sent, tag, &open), true)).expect("posted")
+                started(forward_write_now(&pv, held_open(&sent, tag, &open), true)).expect("posted")
             })
             .collect();
         let mut open = std::mem::take(&mut *open.lock()).into_iter();
@@ -3225,11 +3476,12 @@ mod pending_tests {
     fn a_destroy_cancels_the_held_writes() {
         let pv = pending();
         let sent = Sent::default();
-        let mut held = started(pv.forward_write(forward(&sent, 1, true), true)).expect("held");
+        let mut held =
+            started(forward_write_now(&pv, forward(&sent, 1, true), true)).expect("held");
         assert!(pv.destroy());
         assert_eq!(held.try_end(), Some(Err(DbStatus::CANCELED_ASYNC_IO)));
         assert!(matches!(
-            pv.forward_write(forward(&sent, 2, true), false),
+            forward_write_now(&pv, forward(&sent, 2, true), false),
             Err(CaError::ChannelNotFound(name)) if name == "P:pending"
         ));
         assert!(sent.lock().is_empty());
@@ -3243,13 +3495,19 @@ mod pending_tests {
         let pv = pending();
         let sent = Sent::default();
         let mut held: Vec<_> = (0..=MAX_SIMUL_WRITE_IO as u32)
-            .map(|tag| started(pv.forward_write(forward(&sent, tag, true), tag % 2 == 0)))
+            .map(|tag| {
+                started(forward_write_now(
+                    &pv,
+                    forward(&sent, tag, true),
+                    tag % 2 == 0,
+                ))
+            })
             .collect();
-        let mut blocked = postponed(pv.forward_write(forward(&sent, 999, true), false));
+        let mut blocked = postponed(forward_write_now(&pv, forward(&sent, 999, true), false));
         let mut woken = std::pin::pin!(blocked.signalled());
         assert!(poll_once(woken.as_mut()).await.is_pending());
 
-        pv.make_ready(first(1.0));
+        make_ready_sent(&pv, first(1.0)).await;
         assert!(
             poll_once(woken.as_mut()).await.is_pending(),
             "posted, none answered"
@@ -3257,7 +3515,7 @@ mod pending_tests {
         assert_eq!(sent.lock().len(), held.len(), "the postponed one was not");
         drop(held.pop());
         assert!(poll_once(woken.as_mut()).await.is_ready());
-        started(pv.forward_write(forward(&sent, 1000, true), false));
+        started(forward_write_now(&pv, forward(&sent, 1000, true), false));
     }
 
     /// A write IO ends a write postponed on it only once its status is
@@ -3269,10 +3527,10 @@ mod pending_tests {
         let (sent, open) = (Sent::default(), Open::default());
         let mut ends: Vec<_> = (0..MAX_SIMUL_WRITE_IO as u32)
             .map(|tag| {
-                started(pv.forward_write(held_open(&sent, tag, &open), true)).expect("posted")
+                started(forward_write_now(&pv, held_open(&sent, tag, &open), true)).expect("posted")
             })
             .collect();
-        let mut blocked = postponed(pv.forward_write(forward(&sent, 100, true), true));
+        let mut blocked = postponed(forward_write_now(&pv, forward(&sent, 100, true), true));
         let mut woken = std::pin::pin!(blocked.signalled());
 
         open.lock().remove(0).succeed();
@@ -3288,7 +3546,7 @@ mod pending_tests {
         );
         drop(end);
         assert!(poll_once(woken.as_mut()).await.is_ready());
-        started(pv.forward_write(forward(&sent, 101, true), true));
+        started(forward_write_now(&pv, forward(&sent, 101, true), true));
     }
 
     /// With every held write's end already dropped, `make_ready`'s posts
@@ -3299,13 +3557,13 @@ mod pending_tests {
         let pv = pending();
         let sent = Sent::default();
         for tag in 0..=MAX_SIMUL_WRITE_IO as u32 {
-            started(pv.forward_write(forward(&sent, tag, true), false));
+            started(forward_write_now(&pv, forward(&sent, tag, true), false));
         }
-        let mut blocked = postponed(pv.forward_write(forward(&sent, 999, true), false));
+        let mut blocked = postponed(forward_write_now(&pv, forward(&sent, 999, true), false));
         let mut woken = std::pin::pin!(blocked.signalled());
         assert!(poll_once(woken.as_mut()).await.is_pending());
 
-        pv.make_ready(first(1.0));
+        make_ready_sent(&pv, first(1.0)).await;
         assert!(poll_once(woken.as_mut()).await.is_ready());
     }
 
@@ -3317,21 +3575,21 @@ mod pending_tests {
         let pv = ProcessVariable::new("P:ready", EpicsValue::Double(0.0));
         let (sent, open) = (Sent::default(), Open::default());
         for tag in 0..MAX_SIMUL_WRITE_IO as u32 - 1 {
-            started(pv.forward_write(held_open(&sent, tag, &open), true));
+            started(forward_write_now(&pv, held_open(&sent, tag, &open), true));
         }
-        started(pv.forward_write(forward(&sent, 200, true), false));
-        started(pv.forward_write(held_open(&sent, 99, &open), true));
+        started(forward_write_now(&pv, forward(&sent, 200, true), false));
+        started(forward_write_now(&pv, held_open(&sent, 99, &open), true));
         for notify in [false, true] {
-            postponed(pv.forward_write(forward(&sent, 100, true), notify));
+            postponed(forward_write_now(&pv, forward(&sent, 100, true), notify));
         }
 
         for end in [WriteDone::succeed as fn(WriteDone), drop] {
-            let mut blocked = postponed(pv.forward_write(forward(&sent, 100, true), true));
+            let mut blocked = postponed(forward_write_now(&pv, forward(&sent, 100, true), true));
             let mut woken = std::pin::pin!(blocked.signalled());
             assert!(poll_once(woken.as_mut()).await.is_pending());
             end(open.lock().pop().expect("in flight"));
             assert!(poll_once(woken.as_mut()).await.is_ready());
-            started(pv.forward_write(held_open(&sent, 101, &open), true));
+            started(forward_write_now(&pv, held_open(&sent, 101, &open), true));
         }
         assert_eq!(sent.lock().len(), MAX_SIMUL_WRITE_IO + 3);
     }
@@ -3343,15 +3601,15 @@ mod pending_tests {
         let pv = pending();
         let sent = Sent::default();
         for tag in 0..=MAX_SIMUL_WRITE_IO as u32 {
-            started(pv.forward_write(forward(&sent, tag, true), false));
+            started(forward_write_now(&pv, forward(&sent, tag, true), false));
         }
-        let mut blocked = postponed(pv.forward_write(forward(&sent, 999, true), false));
+        let mut blocked = postponed(forward_write_now(&pv, forward(&sent, 999, true), false));
         let mut woken = std::pin::pin!(blocked.signalled());
         assert!(poll_once(woken.as_mut()).await.is_pending());
         assert!(pv.destroy());
         assert!(poll_once(woken.as_mut()).await.is_ready());
         assert!(matches!(
-            pv.forward_write(forward(&sent, 1000, true), false),
+            forward_write_now(&pv, forward(&sent, 1000, true), false),
             Err(CaError::ChannelNotFound(name)) if name == "P:pending"
         ));
     }
@@ -3371,8 +3629,8 @@ mod pending_tests {
     /// A monitor attached while pending gets nothing, re-posts included,
     /// until `make_ready` gives it one first event whatever its mask; one
     /// attached after gets its own.
-    #[test]
-    fn a_monitor_takes_its_first_event_from_make_ready() {
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_takes_its_first_event_from_make_ready() {
         let pv = pending();
         let user = EventUser::new();
         let attach = |sid, mask| {
@@ -3394,7 +3652,7 @@ mod pending_tests {
         assert!(matches!(value.try_recv(), Err(TryRecvError::Empty)));
         assert!(matches!(property.try_recv(), Err(TryRecvError::Empty)));
 
-        pv.make_ready(first(9.0));
+        pv.make_ready(first(9.0), &reactor());
         for reader in [&mut value, &mut property] {
             let event = reader.try_recv().expect("the first event");
             assert_eq!((event.stat(), event.sevr()), (3, 2));
@@ -3412,13 +3670,14 @@ mod pending_tests {
 
     /// An attach racing `make_ready` gets exactly one first event: neither
     /// lost between the two nor posted by both.
-    #[test]
-    fn an_attach_racing_make_ready_gets_one_first_event() {
+    #[epics_macros_rs::epics_test]
+    async fn an_attach_racing_make_ready_gets_one_first_event() {
+        let reactor = reactor();
         for _ in 0..300 {
             let pv = pending();
             let user = EventUser::new();
             let mut reader = std::thread::scope(|s| {
-                let ready = s.spawn(|| pv.make_ready(first(9.0)));
+                let ready = s.spawn(|| pv.make_ready(first(9.0), &reactor));
                 let reader = pv
                     .add_monitor_on(
                         &user,

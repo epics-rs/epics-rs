@@ -22,7 +22,7 @@ use epics_base_rs::runtime::task::{
 };
 use epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime;
 use epics_base_rs::server::database::{
-    CaClientContext, ClientChannel, Connection, QueuedSubscription, SubscriptionQueue,
+    CaClientContext, ClientChannel, QueuedSubscription, SubscriptionQueue,
 };
 use epics_base_rs::server::iocsh::register_command;
 use epics_base_rs::server::iocsh::registry::{
@@ -294,16 +294,7 @@ impl Ca {
         let d = epics_base_rs::runtime::time::duration_from_secs(secs);
         self.run(join_all(chans.iter().map(|ch| async move {
             let Some(ch) = ch else { return false };
-            timeout(d, async {
-                while let Some(c) = ch.next_connection().await {
-                    if c == Connection::Connected {
-                        return true;
-                    }
-                }
-                false
-            })
-            .await
-            .unwrap_or(false)
+            timeout(d, ch.connected()).await.ok().flatten().is_some()
         })))
     }
 
@@ -338,7 +329,7 @@ impl Ca {
     /// `ca_array_put`, issued and not waited on.
     fn put(&self, ch: Option<&Chan>, v: EpicsValue) {
         if let Some(ch) = ch {
-            let _ = ch.put(v, false);
+            let _ = self.run(ch.put(v, false));
         }
     }
 

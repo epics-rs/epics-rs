@@ -4,10 +4,11 @@
 //! (`ca_client_context.cpp:798-820`) until `tcpiiu::flush` sees the queue
 //! back under 256 KiB (`tcpiiu.cpp:1710-1744`). A request from a client
 //! callback does not wait, as `tcpiiu::flush` does not on libca's callback
-//! thread. No request is refused for how many are queued: a client that
-//! counted frames refused reads past 4096 queued, which `caget` of 10k PVs
-//! printed as "not connected". A caller's timeout bounds the wait too: a
-//! request still waiting when it runs out fails with `Timeout`, unsent.
+//! thread, and is refused `ECA_ALLOCMEM` only past the circuit's cap, twice
+//! the sum of `WAIT_ABOVE` and its largest frame, at least
+//! `EPICS_CA_MAX_ARRAY_BYTES`. No request that waits is refused for how many
+//! are queued. A caller's timeout bounds the wait too: a request still
+//! waiting when it runs out fails with `Timeout`, unsent.
 
 #![cfg(feature = "client-core")]
 
@@ -388,7 +389,8 @@ async fn as_a_callback<T: Send + 'static>(
     ch.get_ordered(DBR_DOUBLE, ELEMENTS as u32 + 1, move |refused| {
         assert!(matches!(refused, Err(CaError::BadCount)), "{refused:?}");
         let _ = tx.send(job());
-    });
+    })
+    .await;
     timeout(FACT_BUDGET, ran)
         .await
         .expect("the callback runs inside the budget")
@@ -397,7 +399,7 @@ async fn as_a_callback<T: Send + 'static>(
 
 /// Puts from a client callback, which never wait, of more than the kernel
 /// can hold, so the backlog stays past `WAIT_ABOVE` whatever the kernel
-/// took; how many were queued.
+/// took; how many were queued. [`rerun`] puts the cap past them.
 async fn overfill(ch: &CaChannel, value: &EpicsValue) -> usize {
     let (ch, value) = (ch.clone(), value.clone());
     as_a_callback(&ch.clone(), move || {
@@ -429,11 +431,13 @@ async fn connected(mock: &Mock) -> (CaClient, CaChannel) {
 }
 
 fn rerun() -> bool {
+    let max_array_bytes = kernel_holds_at_most().to_string();
     own_process::rerun_with_env(&[
         ("EPICS_CA_AUTO_ADDR_LIST", Some("NO")),
         // Longer than the test, so the stalled circuit stays connected.
         ("EPICS_CA_CONN_TMO", Some("300")),
         ("EPICS_CA_NAME_SERVERS", None),
+        ("EPICS_CA_MAX_ARRAY_BYTES", Some(&max_array_bytes)),
     ])
 }
 

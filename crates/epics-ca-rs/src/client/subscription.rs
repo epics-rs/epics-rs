@@ -13,7 +13,8 @@ use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue, decode_dbr};
 
-use super::callbacks::CallbackLane;
+use super::callbacks::ChannelLane;
+use super::state::ConnEventsView;
 use super::types::{CircuitIo, TransportCommand};
 
 /// The delivery queue of one [`super::MonitorHandle`], shared between the
@@ -76,19 +77,36 @@ use super::types::{CircuitIo, TransportCommand};
 ///   The producer's drop empties it too, so nothing enters `items` after
 ///   `recv` has seen the end.
 ///
+/// - **I4 — no update overtakes its channel's connects and disconnects.**
+///   Each entry carries the generation of the channel's newest connect or
+///   disconnect when it was read ([`ChannelLane::edge`]), and `recv` takes
+///   it only once the channel's receivers were sent that edge. A value read
+///   after a reconnect is not handed over while a receiver can still be
+///   sent the outage before it; a rights change holds nothing. A callback
+///   takes at once, since the events it would wait for queue behind it.
+///   Entries keep their order, as merging replaces only the newest.
+///
 /// The queue, the cell and the pause flag live under one mutex, so every
 /// producer and consumer operation is atomic against the others.
 pub(crate) struct MonitorQueue {
     inner: StdMutex<QueueInner>,
     notify: Notify,
+    channel: Arc<ChannelLane>,
+}
+
+/// A queued value or error, and the channel's edge generation when it was
+/// read.
+struct Queued {
+    generation: u64,
+    msg: Box<CaResult<Snapshot>>,
 }
 
 struct QueueInner {
-    items: VecDeque<Box<CaResult<Snapshot>>>,
+    items: VecDeque<Queued>,
     capacity: usize,
     merge: Merge,
     /// INVARIANT: `Some` ⟹ `paused` and not `tx_gone`.
-    gated: Option<Box<Snapshot>>,
+    gated: Option<(u64, Box<Snapshot>)>,
     paused: bool,
     /// The [`QueueTx`] was dropped: `recv` ends once `items` is drained.
     tx_gone: bool,
@@ -126,17 +144,21 @@ impl QueueInner {
     /// A value or an error (I2). `Delivered` outside coalescing, `Slotted`
     /// while coalescing. A disconnect, the client's or a server's, is never
     /// merged.
-    fn push(&mut self, entry: CaResult<Snapshot>) -> MonitorDeliveryOutcome {
+    fn push(&mut self, generation: u64, entry: CaResult<Snapshot>) -> MonitorDeliveryOutcome {
         if matches!(entry, Err(CaError::Disconnected)) {
-            return self.push_disconnect();
+            return self.push_disconnect(generation);
         }
+        let entry = Queued {
+            generation,
+            msg: Box::new(entry),
+        };
         if self.has_room() {
-            self.items.push_back(Box::new(entry));
+            self.items.push_back(entry);
             return MonitorDeliveryOutcome::Delivered;
         }
         match self.items.back_mut() {
-            Some(newest) if self.merge == Merge::Open => **newest = entry,
-            _ => self.items.push_back(Box::new(entry)),
+            Some(newest) if self.merge == Merge::Open => *newest = entry,
+            _ => self.items.push_back(entry),
         }
         self.merge = Merge::Open;
         MonitorDeliveryOutcome::Slotted
@@ -144,7 +166,7 @@ impl QueueInner {
 
     /// The disconnect error (I2), never replaced; one not yet taken stands
     /// for the outages after it.
-    fn push_disconnect(&mut self) -> MonitorDeliveryOutcome {
+    fn push_disconnect(&mut self, generation: u64) -> MonitorDeliveryOutcome {
         if self.disconnect_at(0) {
             return MonitorDeliveryOutcome::Slotted;
         }
@@ -159,7 +181,10 @@ impl QueueInner {
             self.merge = Merge::Closed;
             MonitorDeliveryOutcome::Slotted
         };
-        self.items.push_back(Box::new(Err(CaError::Disconnected)));
+        self.items.push_back(Queued {
+            generation,
+            msg: Box::new(Err(CaError::Disconnected)),
+        });
         outcome
     }
 
@@ -170,33 +195,54 @@ impl QueueInner {
             .len()
             .checked_sub(back + 1)
             .and_then(|i| self.items.get(i));
-        matches!(entry.map(|e| &**e), Some(Err(CaError::Disconnected)))
+        matches!(entry.map(|e| &*e.msg), Some(Err(CaError::Disconnected)))
     }
 
-    /// The SOLE taker from `items` (I2); the take that empties it ends
-    /// coalescing.
-    fn pop(&mut self) -> Option<CaResult<Snapshot>> {
+    /// The SOLE taker from `items` (I2), of an entry whose edge was sent by
+    /// `sent` (I4); the take that empties it ends coalescing.
+    fn pop(&mut self, sent: u64) -> Option<CaResult<Snapshot>> {
+        if self.items.front()?.generation > sent {
+            return None;
+        }
         let item = self.items.pop_front()?;
         if self.items.is_empty() {
             self.merge = Merge::Off;
         }
-        Some(*item)
+        Some(*item.msg)
     }
 }
 
 impl MonitorQueue {
-    /// A queue of at most `capacity` updates before it coalesces, and its
-    /// two ends.
-    pub fn pair(capacity: usize) -> (QueueTx, QueueRx) {
+    /// A queue of `channel`'s updates, at most `capacity` before it
+    /// coalesces, and its two ends.
+    pub fn on(channel: &ConnEventsView, capacity: usize) -> (QueueTx, QueueRx) {
         let queue = Arc::new(Self {
             inner: StdMutex::new(QueueInner::new(capacity)),
             notify: Notify::new(),
+            channel: channel.lane().clone(),
         });
         (QueueTx(queue.clone()), QueueRx(queue))
     }
 
+    /// Test-only: [`Self::on`] a channel that never announces.
+    #[cfg(test)]
+    pub fn pair(capacity: usize) -> (QueueTx, QueueRx) {
+        let channel =
+            super::state::ConnEvents::new(1, 256, super::callbacks::CallbackLane::inline()).0;
+        Self::on(&channel.view(), capacity)
+    }
+
     fn lock(&self) -> MutexGuard<'_, QueueInner> {
         self.inner.lock().expect("MonitorQueue mutex poisoned")
+    }
+
+    /// The edge generation sent: every one in a callback (I4).
+    fn sent(&self) -> u64 {
+        if super::callbacks::in_callback() {
+            u64::MAX
+        } else {
+            self.channel.sent_generation()
+        }
     }
 
     /// Set/clear the pause flag. Returns the previous value.
@@ -211,8 +257,8 @@ impl MonitorQueue {
         let prev = g.paused;
         g.paused = paused;
         let resuming = prev && !paused;
-        if resuming && let Some(value) = g.gated.take() {
-            g.push(Ok(*value));
+        if resuming && let Some((generation, value)) = g.gated.take() {
+            g.push(generation, Ok(*value));
         }
         drop(g);
         if resuming {
@@ -228,7 +274,7 @@ impl MonitorQueue {
     /// Test-only: what `recv` would take next, without waiting.
     #[cfg(test)]
     pub(super) fn take_deliverable(&self) -> Option<CaResult<Snapshot>> {
-        self.lock().pop()
+        self.lock().pop(self.sent())
     }
 
     /// Test-only: [`Self::take_deliverable`], then the `gated` value,
@@ -238,7 +284,7 @@ impl MonitorQueue {
         if let Some(msg) = self.take_deliverable() {
             return Some(msg);
         }
-        self.lock().gated.take().map(|v| Ok(*v))
+        self.lock().gated.take().map(|(_, v)| Ok(*v))
     }
 }
 
@@ -257,15 +303,16 @@ impl QueueTx {
     /// `db_queue_event_log`'s replace-last (`dbEvent.c:812-827`), not
     /// `db_post_events`, which only gates on the mask and calls out.
     pub(super) fn value(&self, snapshot: Snapshot) -> MonitorDeliveryOutcome {
+        let generation = self.0.channel.edge();
         let mut g = self.0.lock();
         if g.rx_gone {
             return MonitorDeliveryOutcome::ConsumerGone;
         }
         if g.paused {
-            g.gated = Some(Box::new(snapshot));
+            g.gated = Some((generation, Box::new(snapshot)));
             return MonitorDeliveryOutcome::Slotted;
         }
-        let outcome = g.push(Ok(snapshot));
+        let outcome = g.push(generation, Ok(snapshot));
         drop(g);
         self.0.notify.notify_one();
         outcome
@@ -275,12 +322,13 @@ impl QueueTx {
     /// never merged. A value held by a pause is dropped: released at resume
     /// it would follow the error that arrived after it.
     pub(super) fn error(&self, err: CaError) -> MonitorDeliveryOutcome {
+        let generation = self.0.channel.edge();
         let mut g = self.0.lock();
         if g.rx_gone {
             return MonitorDeliveryOutcome::ConsumerGone;
         }
         g.gated = None;
-        let outcome = g.push(Err(err));
+        let outcome = g.push(generation, Err(err));
         drop(g);
         self.0.notify.notify_one();
         outcome
@@ -311,26 +359,35 @@ impl Drop for QueueTx {
 pub(crate) struct QueueRx(Arc<MonitorQueue>);
 
 impl QueueRx {
-    /// The front of the queue; `None` once the [`QueueTx`] is gone and the
-    /// queue is drained.
+    /// The front of the queue once its channel's events were sent (I4);
+    /// `None` once the [`QueueTx`] is gone and the queue is drained.
     fn take(&self) -> Poll<Option<CaResult<Snapshot>>> {
+        let sent = self.0.sent();
         let mut g = self.0.lock();
-        match g.pop() {
+        match g.pop(sent) {
             Some(item) => Poll::Ready(Some(item)),
-            None if g.tx_gone => Poll::Ready(None),
+            None if g.tx_gone && g.items.is_empty() => Poll::Ready(None),
             None => Poll::Pending,
         }
     }
 
     /// The next update. A write between `take` and the wait leaves the
-    /// `notify_one` permit that ends the wait; a value written while paused
-    /// notifies nobody, so `recv` stays parked until resume or an error.
+    /// `notify_one` permit that ends the wait, and a send of the channel's
+    /// events after the wait was armed ends it too; a value written while
+    /// paused notifies nobody, so `recv` stays parked until resume or an
+    /// error.
     pub(super) async fn recv(&self) -> Option<CaResult<Snapshot>> {
         loop {
+            let sent = self.0.channel.next_sent();
+            let mut sent = std::pin::pin!(sent);
+            sent.as_mut().enable();
             if let Poll::Ready(msg) = self.take() {
                 return msg;
             }
-            self.0.notify.notified().await;
+            tokio::select! {
+                () = self.0.notify.notified() => {}
+                () = sent => {}
+            }
         }
     }
 }
@@ -359,8 +416,8 @@ impl Drop for QueueRx {
 /// from socket occupancy in `transport::read_loop`, never from how far
 /// behind the application is.
 pub(crate) enum MonitorDeliveryOutcome {
-    /// Queued outside coalescing, in a [`MonitorQueue`] or a callback's
-    /// [`CallbackQueue`].
+    /// Queued outside coalescing, in a [`MonitorQueue`] or among a
+    /// callback's channel's deliveries.
     Delivered,
     /// Queued while the queue coalesces, or held in a [`MonitorQueue`]'s
     /// during-pause `gated` cell. Diagnostic only.
@@ -379,116 +436,57 @@ pub(crate) enum MonitorDeliveryOutcome {
 pub(crate) enum Consumer {
     /// A [`super::MonitorHandle`]: its [`MonitorQueue`].
     Handle(QueueTx),
-    /// A [`super::CallbackMonitor`]: its [`CallbackQueue`].
-    Callback(Arc<CallbackQueue>),
+    /// A [`super::CallbackMonitor`]: its callback, among its channel's
+    /// deliveries on the client's lane.
+    Callback(CallbackSub),
+}
+
+/// A subscription callback's place in its [`ChannelLane`], given up when
+/// the subscription's record goes.
+pub(crate) struct CallbackSub {
+    channel: Arc<ChannelLane>,
+    key: u64,
+    gone: Arc<AtomicBool>,
+}
+
+impl Drop for CallbackSub {
+    fn drop(&mut self) {
+        self.channel.remove_sub(self.key);
+    }
 }
 
 impl Consumer {
-    /// A callback's consumer, its queue coalescing past `capacity` updates.
+    /// A callback's consumer on `channel`, its updates coalescing past
+    /// `capacity`.
     pub(crate) fn callback(
         callback: Box<dyn FnMut(CaResult<Snapshot>) + Send>,
         gone: Arc<AtomicBool>,
-        lane: CallbackLane,
+        channel: &ConnEventsView,
         capacity: usize,
     ) -> Self {
-        Consumer::Callback(Arc::new(CallbackQueue {
-            pending: StdMutex::new(Pending {
-                queue: QueueInner::new(capacity),
-                jobs: 0,
-            }),
-            callback: parking_lot::Mutex::new(callback),
-            gone,
-            lane,
-        }))
+        let channel = channel.lane().clone();
+        let key = channel.add_sub(callback, gone.clone(), capacity);
+        Consumer::Callback(CallbackSub { channel, key, gone })
     }
 
     pub(crate) fn is_gone(&self) -> bool {
         match self {
             Consumer::Handle(queue) => queue.is_closed(),
-            Consumer::Callback(queue) => queue.gone.load(Ordering::Acquire),
+            Consumer::Callback(sub) => sub.gone.load(Ordering::Acquire),
         }
     }
 
     fn value(&mut self, snapshot: Snapshot) -> MonitorDeliveryOutcome {
         match self {
             Consumer::Handle(queue) => queue.value(snapshot),
-            Consumer::Callback(queue) => queue.push(Ok(snapshot)),
+            Consumer::Callback(sub) => sub.channel.update(sub.key, Ok(snapshot)),
         }
     }
 
     fn error(&mut self, err: CaError) -> MonitorDeliveryOutcome {
         match self {
             Consumer::Handle(queue) => queue.error(err),
-            Consumer::Callback(queue) => queue.push(Err(err)),
-        }
-    }
-}
-
-/// A subscription callback's updates: queued as a [`MonitorQueue`] queues
-/// them (I2), each with a job on the client's lane that calls the callback
-/// with the oldest. Below `capacity` every update has its job, so the
-/// callbacks of every subscription run in wire order and before a reply
-/// read after them settles; a callback that falls behind is handed the
-/// latest in place of what it missed, and holds at most `capacity + 3`
-/// updates and as many jobs.
-pub(crate) struct CallbackQueue {
-    pending: StdMutex<Pending>,
-    callback: parking_lot::Mutex<Box<dyn FnMut(CaResult<Snapshot>) + Send>>,
-    gone: Arc<AtomicBool>,
-    lane: CallbackLane,
-}
-
-struct Pending {
-    queue: QueueInner,
-    /// Jobs on the lane for this queue not yet run. INVARIANT: never fewer
-    /// than the queued entries; a job finds none when a disconnect took
-    /// its entry's place away.
-    jobs: usize,
-}
-
-impl CallbackQueue {
-    fn lock(&self) -> MutexGuard<'_, Pending> {
-        self.pending.lock().expect("CallbackQueue mutex poisoned")
-    }
-
-    /// The one place a subscription callback is queued.
-    fn push(self: &Arc<Self>, msg: CaResult<Snapshot>) -> MonitorDeliveryOutcome {
-        if self.gone.load(Ordering::Acquire) {
-            return MonitorDeliveryOutcome::ConsumerGone;
-        }
-        let mut pending = self.lock();
-        let outcome = pending.queue.push(msg);
-        let one_more = pending.queue.items.len() > pending.jobs;
-        if one_more {
-            pending.jobs += 1;
-        }
-        drop(pending);
-        if one_more {
-            let queue = self.clone();
-            self.lane.run(move || queue.call_oldest());
-        }
-        outcome
-    }
-
-    /// A job's turn: the oldest update, to a callback not gone. One that
-    /// panics is gone, and the next update cancels its subscription.
-    fn call_oldest(&self) {
-        let msg = {
-            let mut pending = self.lock();
-            pending.jobs -= 1;
-            pending.queue.pop()
-        };
-        let Some(msg) = msg else {
-            return;
-        };
-        if self.gone.load(Ordering::Acquire) {
-            return;
-        }
-        let mut callback = self.callback.lock();
-        let run = std::panic::AssertUnwindSafe(|| (*callback)(msg));
-        if epics_base_rs::runtime::background::facility::contain(run).is_err() {
-            self.gone.store(true, Ordering::Release);
-            tracing::error!("CA monitor callback panicked; cancelling its subscription");
+            Consumer::Callback(sub) => sub.channel.update(sub.key, Err(err)),
         }
     }
 }
@@ -2148,6 +2146,17 @@ mod tests {
 
     type CallLog = Arc<StdMutex<Vec<(u32, CaResult<i32>)>>>;
 
+    /// A channel whose deliveries run where they are queued.
+    fn inline_channel() -> ConnEventsView {
+        crate::client::state::ConnEvents::new(
+            16,
+            256,
+            crate::client::callbacks::CallbackLane::inline(),
+        )
+        .0
+        .view()
+    }
+
     fn callback_record(subid: u32, log: &CallLog) -> (SubscriptionRecord, Arc<AtomicBool>) {
         let gone = Arc::new(AtomicBool::new(false));
         let log = log.clone();
@@ -2158,8 +2167,7 @@ mod tests {
             });
             log.lock().unwrap().push((subid, msg));
         };
-        let consumer =
-            Consumer::callback(Box::new(callback), gone.clone(), CallbackLane::inline(), 8);
+        let consumer = Consumer::callback(Box::new(callback), gone.clone(), &inline_channel(), 8);
         (long_record(subid, consumer), gone)
     }
 
@@ -2230,7 +2238,7 @@ mod tests {
                     panic!("callback bug");
                 }),
                 gone.clone(),
-                CallbackLane::inline(),
+                &inline_channel(),
                 8,
             ),
         ));
@@ -2264,6 +2272,7 @@ mod tests {
         let log = Arc::new(StdMutex::new(Vec::new()));
         let calls = log.clone();
         let mut reg = SubscriptionRegistry::new();
+        let (conn_tx, mut conn_rx) = ConnEvents::new(16, 256, lane.clone());
         reg.add(long_record(
             1,
             Consumer::callback(
@@ -2274,11 +2283,10 @@ mod tests {
                     calls.lock().unwrap().push(msg.map(|snap| snap.value));
                 }),
                 Arc::default(),
-                lane.clone(),
+                &conn_tx.view(),
                 8,
             ),
         ));
-        let (conn_tx, mut conn_rx) = ConnEvents::new(16, lane);
         let mut channels = HashMap::from([(
             100,
             ChannelInner {
@@ -2299,12 +2307,23 @@ mod tests {
             },
         )]);
         let snapshots: crate::client::types::ChannelSnapshots = Arc::new(dashmap::DashMap::new());
+        channels
+            .get_mut(&100)
+            .unwrap()
+            .announce_connected(&snapshots, None);
+        for _ in 0..2 {
+            epics_base_rs::runtime::task::timeout(FACT_BUDGET, conn_rx.recv())
+                .await
+                .expect("the connect is sent")
+                .expect("event");
+        }
 
         post_long(&mut reg, 1);
         crate::client::disconnect_channels(
             &mut channels,
             &mut reg,
             &snapshots,
+            &lane,
             crate::client::DisconnectKind::CircuitGone,
             |_| true,
             |_| {},
@@ -2360,7 +2379,9 @@ mod tests {
                     }
                 }),
                 Arc::default(),
-                lane.clone(),
+                &crate::client::state::ConnEvents::new(16, 256, lane.clone())
+                    .0
+                    .view(),
                 CAPACITY,
             ),
         ));
@@ -2368,7 +2389,7 @@ mod tests {
             post_long(&mut reg, v);
         }
         open.send(()).unwrap();
-        epics_base_rs::runtime::task::timeout(FACT_BUDGET, lane.run_and_wait(|| {}))
+        epics_base_rs::runtime::task::timeout(FACT_BUDGET, lane.drained())
             .await
             .expect("the lane drained");
 
@@ -2377,6 +2398,130 @@ mod tests {
         assert_eq!(log.first(), Some(&0));
         assert_eq!(log.last(), Some(&9_999), "the latest is delivered");
         assert!(log.windows(2).all(|w| w[0] < w[1]), "{log:?}");
+    }
+
+    /// A handle's value read after its channel's reconnect is not handed
+    /// over until the channel's receivers were sent the reconnect (I4).
+    #[epics_macros_rs::epics_test]
+    async fn a_value_waits_for_the_connection_events_before_it() {
+        use crate::channel::AccessRights;
+        use crate::client::callbacks::CallbackThread;
+        use crate::client::state::ConnEvents;
+        use fact_budget::FACT_BUDGET;
+
+        let reactor = epics_base_rs::runtime::task::Reactor::current().expect("reactor");
+        let thread = CallbackThread::start(&reactor).expect("lane");
+        let lane = thread.lane().clone();
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        lane.run(move || {
+            let _ = entered_tx.send(());
+            let _ = gate.recv_timeout(FACT_BUDGET);
+        });
+        entered.await.unwrap();
+        let (conn, mut events) = ConnEvents::new(16, 256, lane);
+        let view = conn.view();
+        let (tx, rx) = MonitorQueue::on(&view, 4);
+        let all = AccessRights {
+            read: true,
+            write: true,
+        };
+        view.lane()
+            .announce(|s| s.connected(all, Some(DbFieldType::Long), 1));
+        tx.value(long_snap(1));
+        assert!(
+            rx.take().is_pending(),
+            "handed over before the connect was sent"
+        );
+        open.send(()).unwrap();
+        let value = epics_base_rs::runtime::task::timeout(FACT_BUDGET, rx.recv())
+            .await
+            .expect("delivered once the connect was sent");
+        assert!(matches!(value, Some(Ok(_))));
+        assert!(events.try_recv().is_ok(), "the connect was sent first");
+    }
+
+    /// A handle's value read after a rights change is handed over while the
+    /// change is still queued behind a busy callback: only connects and
+    /// disconnects hold values (I4).
+    #[epics_macros_rs::epics_test]
+    async fn a_value_is_not_held_by_a_queued_rights_change() {
+        use crate::channel::AccessRights;
+        use crate::client::callbacks::CallbackThread;
+        use crate::client::state::{Announce, ConnEvents};
+        use fact_budget::FACT_BUDGET;
+
+        let reactor = epics_base_rs::runtime::task::Reactor::current().expect("reactor");
+        let thread = CallbackThread::start(&reactor).expect("lane");
+        let lane = thread.lane().clone();
+        let (conn, _events) = ConnEvents::new(16, 256, lane.clone());
+        let view = conn.view();
+        let (tx, rx) = MonitorQueue::on(&view, 4);
+        let all = AccessRights {
+            read: true,
+            write: true,
+        };
+        view.lane()
+            .announce(|s| s.connected(all, Some(DbFieldType::Long), 1));
+        epics_base_rs::runtime::task::timeout(FACT_BUDGET, lane.drained())
+            .await
+            .expect("the connect was sent");
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        lane.run(move || {
+            let _ = entered_tx.send(());
+            let _ = gate.recv_timeout(FACT_BUDGET);
+        });
+        entered.await.unwrap();
+        view.lane().announce(|s| {
+            s.after(Announce::Rights(AccessRights {
+                read: false,
+                write: false,
+            }))
+        });
+        tx.value(long_snap(1));
+        assert!(
+            matches!(rx.take(), Poll::Ready(Some(Ok(_)))),
+            "held by a rights change"
+        );
+        open.send(()).unwrap();
+    }
+
+    /// A callback takes a value read after a reconnect at once: the
+    /// reconnect it would wait for is queued behind the callback (I4).
+    #[epics_macros_rs::epics_test]
+    async fn a_callback_takes_a_value_without_waiting_for_its_reconnect() {
+        use crate::channel::AccessRights;
+        use crate::client::callbacks::{CallbackLane, CallbackThread};
+        use crate::client::state::ConnEvents;
+        use fact_budget::FACT_BUDGET;
+
+        let reactor = epics_base_rs::runtime::task::Reactor::current().expect("reactor");
+        let thread = CallbackThread::start(&reactor).expect("lane");
+        let lane = thread.lane().clone();
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        lane.run(move || {
+            let _ = entered_tx.send(());
+            let _ = gate.recv_timeout(FACT_BUDGET);
+        });
+        entered.await.unwrap();
+        let (conn, _events) = ConnEvents::new(16, 256, lane);
+        let view = conn.view();
+        let (tx, rx) = MonitorQueue::on(&view, 4);
+        let all = AccessRights {
+            read: true,
+            write: true,
+        };
+        view.lane()
+            .announce(|s| s.connected(all, Some(DbFieldType::Long), 1));
+        tx.value(long_snap(1));
+        let (took_tx, took) = std::sync::mpsc::channel();
+        CallbackLane::inline().run(move || {
+            let _ = took_tx.send(matches!(rx.take(), Poll::Ready(Some(Ok(_)))));
+        });
+        assert!(took.recv().unwrap(), "a callback waited for its reconnect");
+        open.send(()).unwrap();
     }
 
     /// A disconnect calls a live callback with `Disconnected`, as libca's

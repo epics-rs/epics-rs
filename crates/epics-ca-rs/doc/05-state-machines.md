@@ -64,7 +64,7 @@ circuit back to search through `schedule_reconnect` as
 A `Reconnect` search starts on the first early rung with no holdoff,
 after pvxs `Channel::disconnect` (libca's `installDisconnectedChannel`
 holds it on the disconnect governor instead), climbs the rungs while
-unanswered and then follows `cascade_smoothed_next` in the bucket ring
+unanswered and then follows `escalated_due` in the bucket ring
 like any other search. Only a `Refused` search (a create reply with a
 bad native type) waits on the disconnect governor (`Slot::Governed`,
 released onto the first rung every `DISCONNECT_GOVERNOR_PERIOD`).
@@ -81,12 +81,13 @@ released onto the first rung every `DISCONNECT_GOVERNOR_PERIOD`).
               │  early rung i        │◀──┐ next expiry
               │  expire → req, resp  │───┘ → climb_to(i + 1)
               └──────────┬───────────┘
-                         │ the top rung unanswered
+                         │ the top rung unanswered, or past what
+                         │ the rung sends within 15 ticks
                          ▼
               ┌──────────────────────┐
               │  buckets[slot]       │◀──┐ no response
               │  process_bucket →    │───┘ → attempt += 1
-              │  fire_searches       │     → cascade_smoothed_next
+              │  fire_searches       │     → escalated_due
               └──────────┬───────────┘
                          │ SEARCH response (from a rung or the ring,
                          │ UDP or nameserver)
@@ -102,11 +103,11 @@ Sources:
 - Reconnect: `handle_disconnect` / `requeue_create` →
   `schedule_reconnect` → `SearchRequest::Schedule { reason: Reconnect }`
 - Beacon anomaly: `CoordRequest::ForceRescanServer` →
-  `SearchRequest::Schedule { reason: BeaconAnomaly }` for every
-  disconnected or searching channel; a search on a later rung or in
-  the ring restarts on the first rung
-  (`SearchEngineState::beacon_anomaly`), and the resends are paced by
-  that rung's frames per try
+  `SearchRequest::BeaconAnomaly`, one for the engine; the ring's
+  searches move to the tail of rung 8 in the order the ring would send
+  them (`SearchEngineState::beacon_anomaly`), but one an earlier anomaly
+  moved that nothing has sent since, and the resends are paced by that
+  rung's frames per try; every other search keeps its place
 - Refused: a create reply with a bad native type →
   `SearchRequest::Schedule { reason: Refused }` → `Slot::Governed`
   until the next governor tick
@@ -281,8 +282,7 @@ Client                                    Server
                      ▼
    coordinator:
      diag.beacon_anomalies++
-     for each channel in (Disconnected | Searching):
-        SearchRequest::Schedule { reason: BeaconAnomaly, lane: 0 }
+     SearchRequest::BeaconAnomaly
 
    transport, per circuit to that server:
      WatchdogNotice::BeaconAnomaly → sticky flag; beacons stop
@@ -291,10 +291,12 @@ Client                                    Server
 ```
 
 Net effect: an IOC restart is detected within tens of milliseconds via
-the fast beacon ramp, and affected channels are re-searched
-immediately. A surviving TCP circuit is not closed by the anomaly or by
-an echo timeout: an unanswered ECHO marks it Unresponsive, and only EOF
-or a socket error closes it.
+the fast beacon ramp, and the ring's searches are re-sent from rung 8,
+whose next expiry is at most 8.192 s away at the round-trip floor; once
+the IOC answers, each answered round sends the next at once with twice
+the datagrams. A surviving TCP circuit is not closed by the anomaly
+or by an echo timeout: an unanswered ECHO marks it Unresponsive, and
+only EOF or a socket error closes it.
 
 ## Disconnection paths
 
@@ -357,10 +359,12 @@ A few invariants worth explicitly stating:
    and that circuit's read loop claims from.
 
 2. **Bounded memory**: every per-channel structure has a fixed
-   upper bound. Per-subscription mpsc is bounded (256). Per-circuit
-   send queue holds at most `0x58000` bytes plus one request for an
-   async caller, which waits for it to drain. Diagnostic history is bounded
-   (256 events). There is no growth path on long-running soak.
+   upper bound. Per-subscription mpsc is bounded (256). A request that
+   waits finds at most `0x58000` bytes queued on its circuit; one that
+   cannot wait is refused with `ECA_ALLOCMEM` once the queue is past the
+   circuit's cap, twice the sum of `0x58000` and one largest frame.
+   Diagnostic history is bounded (256 events). There is no growth path
+   on long-running soak.
 
 3. **In-flight failure**: every operation that produces a future
    (read/write/subscribe/wait_connected) returns `Err(Disconnected)`

@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::calc::engine::string::{escaped_from_raw, raw_from_escaped};
 use crate::runtime::stdlib::{c_isspace, strtod};
-use crate::server::database::{ClientChannel, Connection, PvDatabase};
+use crate::server::database::{ClientChannel, Connect, PvDatabase};
 use crate::server::record::record_instance::value_as_dbr_string;
 use crate::types::c_parse::atoi;
 use crate::types::{
@@ -232,21 +232,16 @@ fn char_string(value: &EpicsValue) -> Vec<u8> {
 }
 
 /// `ca_create_channel` then `ca_pend_io(PEND_TIME)` (verify.c:143-145): the
-/// channel when it connected in time.
-async fn connect(db: &PvDatabase, pv: &[u8]) -> Option<std::sync::Arc<dyn ClientChannel>> {
+/// channel and what its connect found, when it connected in time.
+async fn connect(
+    db: &PvDatabase,
+    pv: &[u8],
+) -> Option<(std::sync::Arc<dyn ClientChannel>, Connect)> {
     let chid = db.ca_client().create_channel(pv).await?;
-    let connected = async {
-        while let Some(c) = chid.next_connection().await {
-            if c == Connection::Connected {
-                return true;
-            }
-        }
-        false
-    };
-    match crate::runtime::task::timeout(PEND_TIME, connected).await {
-        Ok(true) => Some(chid),
-        _ => None,
-    }
+    let connect = crate::runtime::task::timeout(PEND_TIME, chid.connected())
+        .await
+        .ok()??;
+    Some((chid, connect))
 }
 
 fn scalar_line(fr: &mut Vec<u8>, pv: &[u8], value: &[u8]) {
@@ -374,7 +369,7 @@ pub async fn do_as_verify(
             continue;
         }
 
-        let Some(chid) = connect(db, pv).await else {
+        let Some((chid, connect)) = connect(db, pv).await else {
             let tail = [&b"' not connected.  Saved value='"[..], &value, b"'\n"].concat();
             row("asVerify: *** '", pv, 0, &tail);
             num_not_connected += 1;
@@ -384,12 +379,9 @@ pub async fn do_as_verify(
             continue;
         };
         num_pvs += 1;
-        let native = chid.native_type().expect("a connected channel has a type");
+        let native = connect.native_type;
         let is_long_string = native == DbFieldType::Char && pv.ends_with(b"$");
-        let element_count = chid
-            .element_count()
-            .expect("a connected channel has a count")
-            .max(1) as usize;
+        let element_count = connect.element_count.max(1) as usize;
         let is_scalar_in_file = !value.starts_with(ARRAY_MARKER);
         let is_scalar = is_scalar_in_file && element_count <= 1;
         let is_string_waveform =

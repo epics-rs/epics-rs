@@ -19,7 +19,7 @@ use epics_base_rs::runtime::task::{
     BlockingBridge, StackSizeClass, ThreadPriority, spawn_dedicated_thread, timeout,
 };
 use epics_base_rs::server::database::{
-    CaClientContext, ClientChannel, Connection, PvDatabase, QueuedSubscription,
+    CaClientContext, ClientChannel, PvDatabase, QueuedSubscription,
 };
 use epics_base_rs::server::iocsh::registry::*;
 use epics_base_rs::server::snapshot::Snapshot;
@@ -94,16 +94,11 @@ impl Ca {
     fn get_ch_id(&self, name: &str) -> Option<Chan> {
         let ch = self.run(async {
             let ch = self.ctx.create_channel(name).await?;
-            let up = timeout(TIMEOUT, async {
-                while let Some(c) = ch.next_connection().await {
-                    if c == Connection::Connected {
-                        return true;
-                    }
-                }
-                false
-            })
-            .await
-            .unwrap_or(false);
+            let up = timeout(TIMEOUT, ch.connected())
+                .await
+                .ok()
+                .flatten()
+                .is_some();
             up.then_some(ch)
         });
         if ch.is_none() {
@@ -134,7 +129,7 @@ impl Ca {
     /// `ca_put`, issued and not waited on.
     fn put(&self, ch: Option<&Chan>, v: EpicsValue) {
         if let Some(ch) = ch {
-            let _ = ch.put(v, false);
+            let _ = self.run(ch.put(v, false));
         }
     }
 }

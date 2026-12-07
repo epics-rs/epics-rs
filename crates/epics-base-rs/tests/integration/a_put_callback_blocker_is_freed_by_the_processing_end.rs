@@ -51,10 +51,11 @@ async fn a_second_put_callback_behind_a_held_completion_completes() {
         return;
     }
     let (db, chan) = open().await;
-    let first = chan.put(EpicsValue::Double(1.0), true);
+    let first = chan.put(EpicsValue::Double(1.0), true).await;
     let t0 = Instant::now();
     let second = chan
         .put(EpicsValue::Double(2.0), true)
+        .await
         .expect("second")
         .expect("completion");
     let done = second.await;
@@ -80,9 +81,11 @@ async fn a_plain_thread_second_put_callback_is_issued_once_the_first_processing_
     let (_db, chan) = open().await;
     let c = Arc::clone(&chan);
     let plain = std::thread::spawn(move || {
-        let first = c.put(EpicsValue::Double(1.0), true);
+        let first =
+            block_on_sync(c.put(EpicsValue::Double(1.0), true)).expect("plain thread blocks");
         let t0 = Instant::now();
-        let second = c.put(EpicsValue::Double(2.0), true);
+        let second =
+            block_on_sync(c.put(EpicsValue::Double(2.0), true)).expect("plain thread blocks");
         let waited = t0.elapsed();
         drop(first);
         (waited, second.map(|s| s.is_some()))
@@ -107,11 +110,15 @@ async fn a_dropped_completion_holds_the_blocker_until_its_processing_ends() {
         return;
     }
     let (db, chan) = open().await;
-    drop(chan.put(EpicsValue::Double(1.0), true).expect("first"));
+    drop(
+        chan.put(EpicsValue::Double(1.0), true)
+            .await
+            .expect("first"),
+    );
     let c = Arc::clone(&chan);
     let plain = std::thread::spawn(move || {
         let t0 = Instant::now();
-        let put = c.put(EpicsValue::Double(2.0), true);
+        let put = block_on_sync(c.put(EpicsValue::Double(2.0), true)).expect("plain thread blocks");
         let waited = t0.elapsed();
         let done = put.map(|d| d.map(|d| block_on_sync(d).expect("plain thread blocks")));
         (waited, done)
@@ -136,13 +143,14 @@ async fn a_plain_thread_put_callback_behind_a_driven_one_waits_and_lands() {
     let (db, chan) = open().await;
     let first = chan
         .put(EpicsValue::Double(1.0), true)
+        .await
         .expect("first")
         .expect("completion");
     let first = Reactor::current().expect("reactor").spawn(first);
     let c = Arc::clone(&chan);
     let plain = std::thread::spawn(move || {
         let t0 = Instant::now();
-        let put = c.put(EpicsValue::Double(2.0), true);
+        let put = block_on_sync(c.put(EpicsValue::Double(2.0), true)).expect("plain thread blocks");
         let waited = t0.elapsed();
         let done = put.map(|d| d.map(|d| block_on_sync(d).expect("plain thread blocks")));
         let got = block_on_sync(c.get(DBR_DOUBLE, 1)).expect("plain thread blocks");
@@ -169,13 +177,14 @@ async fn a_facility_thread_put_behind_a_driven_put_callback_lands_in_order() {
     let (db, chan) = open().await;
     let first = chan
         .put(EpicsValue::Double(1.0), true)
+        .await
         .expect("first")
         .expect("completion");
     let first = Reactor::current().expect("reactor").spawn(first);
     let c = Arc::clone(&chan);
     let bg = spawn_background(CallbackPriority::Medium, async move {
-        let second = c.put(EpicsValue::Double(2.0), true);
-        let third = c.put(EpicsValue::Double(3.0), false);
+        let second = c.put(EpicsValue::Double(2.0), true).await;
+        let third = c.put(EpicsValue::Double(3.0), false).await;
         let second = match second {
             Ok(Some(done)) => done.await,
             other => Err(format!("second: {:?}", other.map(|o| o.is_some()))),

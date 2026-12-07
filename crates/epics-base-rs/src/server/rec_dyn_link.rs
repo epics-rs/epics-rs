@@ -34,8 +34,9 @@ use epics_base_rs::runtime::task::{
     StackSizeClass, TaskHandle, ThreadPriority, spawn_dedicated_thread,
 };
 use epics_base_rs::server::database::{
-    AsyncDbHandle, CaClientContext, ClientChannel, Connection, GetSlot, InProcessChannel,
-    InProcessOrderedSubscription, IssuedGet, Ordered, OrderedSubscription, PutCompletion,
+    AsyncDbHandle, CaClientContext, ClientChannel, ClientSubscription, Connection, GetSlot,
+    InProcessChannel, InProcessOrderedSubscription, IssuedGet, Ordered, OrderedSubscription,
+    PutCompletion,
 };
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::snapshot::Snapshot;
@@ -327,11 +328,12 @@ impl Drop for Settle<'_> {
     }
 }
 
-/// A network channel and the tasks delivering its events.
+/// A network channel and what delivers its events.
 struct Served {
     channel: Arc<dyn ClientChannel>,
-    _connection: AbortOnDrop,
-    /// Shared with `connection_task`, which fills it, and emptied here, so a
+    /// Its connection handler, then the task its connects are finished on.
+    _connection: (Mutex<ClientSubscription>, AbortOnDrop),
+    /// Shared with `connect_task`, which fills it, and emptied here, so a
     /// cleared link's monitor ends with it, not when the aborted task is
     /// next polled.
     monitor: MonitorSlot,
@@ -653,7 +655,9 @@ impl<K: Copy> RecDynLink<K> {
             LinkEvent::Ctrl(meta) => {
                 p.meta = meta;
                 p.n_request = if p.scalar { 1 } else { p.nelem as usize };
-                p.buffer = vec![0.0; p.n_request];
+                // Sized, not cleared: on a reconnect the monitor is not added
+                // again, and its first value may already be in.
+                p.buffer.resize(p.n_request, 0.0);
                 p.state = State::Connected;
                 p.search_callback
             }
@@ -928,17 +932,27 @@ async fn network(
                 };
                 let monitor = MonitorSlot::default();
                 let (settle, settled) = tokio::sync::watch::channel(false);
-                let connection = connection_task(
-                    channel.clone(),
-                    link.io,
-                    link.ca_type,
-                    link.scalar,
-                    link.deliver.clone(),
-                    monitor.clone(),
+                let (connects, connected) = tokio::sync::mpsc::unbounded_channel();
+                let handler = connect_callback(link.deliver.clone(), connects);
+                let handler = match channel.subscribe_connection(Box::new(handler)) {
+                    Ok(handler) => handler,
+                    Err(e) => {
+                        tracing::error!("recDynLink: ca_create_channel {}: {e}", link.pvname);
+                        continue;
+                    }
+                };
+                let connecting = Connects {
+                    channel: channel.clone(),
+                    io: link.io,
+                    ca_type: link.ca_type,
+                    scalar: link.scalar,
+                    deliver: link.deliver.clone(),
+                    monitor: monitor.clone(),
                     settle,
-                );
+                }
+                .run(connected);
                 let _ = served.set(Served {
-                    _connection: AbortOnDrop(ctx.spawn(connection)),
+                    _connection: (Mutex::new(handler), AbortOnDrop(ctx.spawn(connecting))),
                     channel,
                     monitor,
                     settled,
@@ -954,17 +968,14 @@ async fn network(
 }
 
 impl Served {
-    /// Issue one request; it is on its way when this returns.
+    /// Issue one request; it is on its way when this returns. Past the
+    /// channel's send backlog it waits there, and the requests behind it
+    /// with it, as behind C's calling thread.
     async fn request(&self, ctx: &CaClientContext, link: &LinkChan, request: Request) {
-        // Before the monitor's lock and the send: the requests behind this
-        // one wait with it, as behind C's calling thread.
-        if let Some(wait) = self.channel.send_backlog() {
-            wait.await;
-        }
         let (deliver, ca_type) = (&link.deliver, link.ca_type);
         match request {
             Request::Put(value) => {
-                let put = match self.channel.put(value, false) {
+                let put = match self.channel.put(value, false).await {
                     Ok(Some(queued)) => queued.await,
                     put => put.map(drop),
                 };
@@ -972,7 +983,7 @@ impl Served {
                     tracing::error!("recDynLinkTask pv={} CA Error {e}", link.pvname);
                 }
             }
-            Request::PutCallback(value) => match self.channel.put(value, true) {
+            Request::PutCallback(value) => match self.channel.put(value, true).await {
                 Ok(Some(done)) => {
                     let deliver = deliver.clone();
                     drop(ctx.spawn(async move { deliver(LinkEvent::PutDone(done.await)) }));
@@ -989,16 +1000,23 @@ impl Served {
                 // cleared, whose get answers nothing.
                 let mut settled = self.settled.clone();
                 let _ = settled.wait_for(|settled| *settled).await;
-                let monitor = self.monitor.lock().unwrap();
-                if monitor.as_ref().is_some_and(|sub| sub.read(count)) {
-                    return;
+                // Issued out of the monitor's lock, which the wait for the
+                // send backlog would hold.
+                let read = self
+                    .monitor
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|sub| sub.read(count));
+                if let Some(read) = read {
+                    return read.await;
                 }
-                drop(monitor);
                 // Sent in the dispatcher's order; the answer is awaited off
                 // the dispatcher, so it holds up nothing.
                 match self
                     .channel
                     .issue_get(ca_type.time_dbr(), count, &mut GetSlot::default())
+                    .await
                 {
                     IssuedGet::Ready(got) => deliver_get(&**deliver, ca_type, got.take()),
                     IssuedGet::Pending(reply) => {
@@ -1016,10 +1034,27 @@ impl Served {
 
 type MonitorSlot = Arc<std::sync::Mutex<Option<OrderedSubscription>>>;
 
-/// `connectCallback` → `getCallback` → `ca_add_array_event`, for every
-/// connection change. The monitor is added once per link: C adds another on
-/// every reconnect, each delivering the same value.
-async fn connection_task(
+/// `connectCallback`, called where the monitor's events are, in its place
+/// among them: each connect's element count goes to [`Connects::run`].
+fn connect_callback(
+    deliver: Arc<dyn Fn(LinkEvent) + Send + Sync>,
+    connects: tokio::sync::mpsc::UnboundedSender<u32>,
+) -> impl Fn(Connection) + Send + Sync + 'static {
+    move |state| match state {
+        Connection::Disconnected => deliver(LinkEvent::Down),
+        Connection::Connected(connect) => {
+            let nelem = connect.element_count;
+            deliver(LinkEvent::Up {
+                nelem,
+                access: connect.access,
+            });
+            let _ = connects.send(nelem);
+        }
+    }
+}
+
+/// What finishes a network link's connects.
+struct Connects {
     channel: Arc<dyn ClientChannel>,
     io: Io,
     ca_type: CaType,
@@ -1027,41 +1062,47 @@ async fn connection_task(
     deliver: Arc<dyn Fn(LinkEvent) + Send + Sync>,
     monitor: MonitorSlot,
     settle: tokio::sync::watch::Sender<bool>,
-) {
-    while let Some(state) = channel.next_connection().await {
-        match state {
-            Connection::Disconnected => deliver(LinkEvent::Down),
-            Connection::Connected => {
-                let nelem = channel.element_count().unwrap_or(1);
-                deliver(LinkEvent::Up {
-                    nelem,
-                    access: channel.access(),
-                });
-                // C's `getCallback` returns on a failed get and leaves the
-                // link in `stateGetting` for good; the link connects with
-                // empty metadata instead.
-                let meta = match channel.get(DBR_CTRL_DOUBLE, 1).await {
-                    Ok(snapshot) => metadata_of(&snapshot),
-                    Err(e) => {
-                        tracing::warn!("recDynLink:getCallback: {e}");
-                        Metadata::default()
-                    }
-                };
-                deliver(LinkEvent::Ctrl(meta));
-                if io == Io::Input && monitor.lock().unwrap().is_none() {
-                    let count = if scalar { 1 } else { nelem };
-                    let mask = (EventMask::VALUE | EventMask::ALARM).bits();
-                    let callback = Box::new(ordered_events(ca_type, deliver.clone()));
-                    match channel
-                        .subscribe_ordered(ca_type.time_dbr(), count, mask, callback)
-                        .await
-                    {
-                        Ok(sub) => *monitor.lock().unwrap() = Some(sub),
-                        Err(e) => tracing::error!("ca_add_array_event: {e}"),
-                    }
+}
+
+impl Connects {
+    /// `getCallback` → `ca_add_array_event` for each connect, in turn. The
+    /// monitor is added once per link: C adds another on every reconnect,
+    /// each delivering the same value.
+    async fn run(self, mut connected: tokio::sync::mpsc::UnboundedReceiver<u32>) {
+        let Self {
+            channel,
+            io,
+            ca_type,
+            scalar,
+            deliver,
+            monitor,
+            settle,
+        } = self;
+        while let Some(nelem) = connected.recv().await {
+            // C's `getCallback` returns on a failed get and leaves the link in
+            // `stateGetting` for good; the link connects with empty metadata
+            // instead.
+            let meta = match channel.get(DBR_CTRL_DOUBLE, 1).await {
+                Ok(snapshot) => metadata_of(&snapshot),
+                Err(e) => {
+                    tracing::warn!("recDynLink:getCallback: {e}");
+                    Metadata::default()
                 }
-                settle.send_replace(true);
+            };
+            deliver(LinkEvent::Ctrl(meta));
+            if io == Io::Input && monitor.lock().unwrap().is_none() {
+                let count = if scalar { 1 } else { nelem };
+                let mask = (EventMask::VALUE | EventMask::ALARM).bits();
+                let callback = Box::new(ordered_events(ca_type, deliver.clone()));
+                match channel
+                    .subscribe_ordered(ca_type.time_dbr(), count, mask, callback)
+                    .await
+                {
+                    Ok(sub) => *monitor.lock().unwrap() = Some(sub),
+                    Err(e) => tracing::error!("ca_add_array_event: {e}"),
+                }
             }
+            settle.send_replace(true);
         }
     }
 }
@@ -1071,15 +1112,20 @@ mod tests {
     use super::*;
     use crate::error::{CaError, CaResult};
     use crate::server::database::{
-        CaClientService, ClientFuture, ClientSubscription, InProcessEvents, LinkRef, LinkSet,
-        PvDatabase,
+        CaClientService, ClientSubscription, Connect, InProcessEvents, LinkRef, LinkSet, PvDatabase,
     };
     use crate::server::ioc_builder::IocBuilder;
     use crate::server::record::{FieldDesc, Record};
     use crate::types::RecordName;
     use std::collections::HashMap;
-    use std::sync::atomic::AtomicBool;
     use tokio::sync::watch;
+
+    /// The connect every scripted channel here reports.
+    const DOUBLE: Connect = Connect {
+        native_type: DbFieldType::Double,
+        element_count: 1,
+        access: (true, true),
+    };
 
     /// One circuit's send queue, which both links' channels share, and the
     /// requests it carried, in order.
@@ -1089,10 +1135,23 @@ mod tests {
         sent: watch::Sender<Vec<&'static str>>,
     }
 
+    impl Circuit {
+        /// The wait a request makes for room on the circuit.
+        async fn admit(&self) {
+            if !*self.backlogged.borrow() {
+                return;
+            }
+            self.waits.send_modify(|n| *n += 1);
+            let _ = self
+                .backlogged
+                .subscribe()
+                .wait_for(|backlogged| !backlogged)
+                .await;
+        }
+    }
+
     struct Chan {
         circuit: Arc<Circuit>,
-        connected: AtomicBool,
-        gone: tokio::sync::Notify,
     }
 
     #[async_trait::async_trait]
@@ -1109,26 +1168,16 @@ mod tests {
             (true, true)
         }
 
-        async fn next_connection(&self) -> Option<Connection> {
-            if !self.connected.swap(true, Ordering::SeqCst) {
-                return Some(Connection::Connected);
-            }
-            self.gone.notified().await;
-            None
+        fn subscribe_connection(
+            &self,
+            handler: Box<dyn Fn(Connection) + Send + Sync>,
+        ) -> Result<ClientSubscription, String> {
+            handler(Connection::Connected(DOUBLE));
+            Ok(ClientSubscription::new(()))
         }
 
-        fn send_backlog(&self) -> Option<ClientFuture<()>> {
-            if !*self.circuit.backlogged.borrow() {
-                return None;
-            }
-            self.circuit.waits.send_modify(|n| *n += 1);
-            let mut backlogged = self.circuit.backlogged.subscribe();
-            Some(Box::pin(async move {
-                let _ = backlogged.wait_for(|backlogged| !backlogged).await;
-            }))
-        }
-
-        fn issue_get<'s>(&self, _: u16, _: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {
+        async fn issue_get<'s>(&self, _: u16, _: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {
+            self.circuit.admit().await;
             self.circuit.sent.send_modify(|sent| sent.push("get"));
             let at = std::time::SystemTime::UNIX_EPOCH;
             slot.ready(Ok(Snapshot::new(EpicsValue::Double(0.0), 0, 0, at)))
@@ -1144,7 +1193,8 @@ mod tests {
             Ok(ClientSubscription::new(()))
         }
 
-        fn put(&self, _: EpicsValue, _: bool) -> Result<Option<PutCompletion>, String> {
+        async fn put(&self, _: EpicsValue, _: bool) -> Result<Option<PutCompletion>, String> {
+            self.circuit.admit().await;
             self.circuit.sent.send_modify(|sent| sent.push("put"));
             Ok(None)
         }
@@ -1178,8 +1228,6 @@ mod tests {
         ) -> Option<Arc<dyn ClientChannel>> {
             Some(Arc::new(Chan {
                 circuit: self.0.clone(),
-                connected: AtomicBool::new(false),
-                gone: tokio::sync::Notify::new(),
             }))
         }
     }
@@ -1188,6 +1236,7 @@ mod tests {
     enum Cb {
         Search,
         Get,
+        Monitor,
     }
 
     static FIELDS: &[FieldDesc] = &[FieldDesc::new("VAL", DbFieldType::Double, false)];
@@ -1304,5 +1353,211 @@ mod tests {
         let mut sent = circuit.sent.subscribe();
         let _ = within(sent.wait_for(|sent| sent.len() == 2), "not both sent").await;
         assert_eq!(*circuit.sent.borrow(), ["get", "put"]);
+    }
+
+    type Handler = Box<dyn Fn(Connection) + Send + Sync>;
+    type OnOrdered = Box<dyn Fn(Ordered) + Send + Sync>;
+
+    /// A channel whose connection handler and monitor callback the test
+    /// calls, as the context's network thread calls them.
+    struct Scripted {
+        handler: watch::Sender<Option<Arc<Handler>>>,
+        monitor: watch::Sender<Option<Arc<OnOrdered>>>,
+        /// Whether a get is answered; one asked while not waits.
+        answering: watch::Sender<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl ClientChannel for Scripted {
+        fn native_type(&self) -> Option<DbFieldType> {
+            Some(DbFieldType::Double)
+        }
+
+        fn element_count(&self) -> Option<u32> {
+            Some(1)
+        }
+
+        fn access(&self) -> (bool, bool) {
+            (true, true)
+        }
+
+        fn subscribe_connection(&self, handler: Handler) -> Result<ClientSubscription, String> {
+            self.handler.send_replace(Some(Arc::new(handler)));
+            Ok(ClientSubscription::new(()))
+        }
+
+        async fn issue_get<'s>(&self, _: u16, _: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {
+            let _ = self
+                .answering
+                .subscribe()
+                .wait_for(|answering| *answering)
+                .await;
+            let at = std::time::SystemTime::UNIX_EPOCH;
+            slot.ready(Ok(Snapshot::new(EpicsValue::Double(0.0), 0, 0, at)))
+        }
+
+        async fn subscribe(
+            &self,
+            _: u16,
+            _: u32,
+            _: u16,
+            _: Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>,
+        ) -> Result<ClientSubscription, String> {
+            Ok(ClientSubscription::new(()))
+        }
+
+        async fn subscribe_ordered(
+            &self,
+            _: u16,
+            _: u32,
+            _: u16,
+            callback: OnOrdered,
+        ) -> Result<OrderedSubscription, String> {
+            self.monitor.send_replace(Some(Arc::new(callback)));
+            Ok(OrderedSubscription::new(ClientSubscription::new(()), None))
+        }
+
+        async fn put(&self, _: EpicsValue, _: bool) -> Result<Option<PutCompletion>, String> {
+            Ok(None)
+        }
+    }
+
+    struct ScriptedNet(Arc<Scripted>);
+
+    #[async_trait::async_trait]
+    impl LinkSet for ScriptedNet {
+        fn is_connected(&self, _: LinkRef<'_>) -> bool {
+            false
+        }
+
+        async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+            None
+        }
+
+        fn ca_client_service(&self) -> Option<Arc<dyn CaClientService>> {
+            Some(Arc::new(ScriptedNet(self.0.clone())))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CaClientService for ScriptedNet {
+        async fn create_channel(
+            &self,
+            _: &[u8],
+            _: &InProcessEvents,
+        ) -> Option<Arc<dyn ClientChannel>> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// Record `T` with input link 0 added on a [`Scripted`] channel,
+    /// connected once with its monitor added; the callbacks the link
+    /// answers, from then on.
+    async fn scripted_link() -> (
+        Arc<PvDatabase>,
+        Arc<Scripted>,
+        Arc<Handler>,
+        Arc<OnOrdered>,
+        watch::Receiver<Vec<Cb>>,
+    ) {
+        let chan = Arc::new(Scripted {
+            handler: watch::channel(None).0,
+            monitor: watch::channel(None).0,
+            answering: watch::channel(true).0,
+        });
+        let network = ScriptedNet(chan.clone());
+        let (db, _) = IocBuilder::new()
+            .register_record_type("in_out", || Box::new(InOut::default()))
+            .register_link_type("ca", move |db| async move {
+                db.register_link_set("ca", Arc::new(network)).await;
+                Vec::new()
+            })
+            .db_string(r#"record(in_out, "T") {}"#, &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let (calls, called) = watch::channel(Vec::new());
+        let calls = Arc::new(calls);
+        with_t(&db, |t| {
+            let handle = t.handle.clone().unwrap();
+            let spec = LinkSpec {
+                io: Io::Input,
+                ca_type: CaType::Double,
+                scalar: true,
+                search_callback: Some(Cb::Search),
+                monitor_callback: Some(Cb::Monitor),
+            };
+            let on = handle.clone();
+            let deliver: Deliver = Arc::new(move |generation, event| {
+                on.with_record("T", |r| {
+                    if let Some(cb) = in_out(r).links[0].apply(generation, event) {
+                        calls.send_modify(|calls| calls.push(cb));
+                    }
+                })
+            });
+            let host = LinkHost {
+                handle: &handle,
+                record: b"T",
+            };
+            assert_eq!(t.links[0].add(host, "NET:IN", spec, deliver), 0);
+        });
+        let mut handler = chan.handler.subscribe();
+        let handler = within(handler.wait_for(Option::is_some), "no connection handler")
+            .await
+            .unwrap()
+            .clone()
+            .unwrap();
+        handler(Connection::Connected(DOUBLE));
+        let mut monitor = chan.monitor.subscribe();
+        let monitor = within(monitor.wait_for(Option::is_some), "no monitor")
+            .await
+            .unwrap()
+            .clone()
+            .unwrap();
+        (db, chan, handler, monitor, called)
+    }
+
+    fn value(v: f64) -> Ordered {
+        let at = std::time::SystemTime::UNIX_EPOCH;
+        Ordered::Event(Ok(Snapshot::new(EpicsValue::Double(v), 0, 0, at)))
+    }
+
+    /// A disconnect reaches the record before an event the channel calls
+    /// after it: `connectCallback` runs where the monitor's events do.
+    #[epics_macros_rs::epics_test]
+    async fn a_disconnect_reaches_the_record_before_the_events_after_it() {
+        let (_db, _chan, handler, monitor, called) = scripted_link().await;
+        let before = called.borrow().len();
+
+        handler(Connection::Disconnected);
+        monitor(value(2.0));
+        assert_eq!(called.borrow()[before..], [Cb::Search, Cb::Monitor]);
+    }
+
+    /// The value a reconnected link holds is the remote's, not zero: the
+    /// monitor's first value after a reconnect lands before the connect's
+    /// control get, which sizes the buffer and leaves it.
+    #[epics_macros_rs::epics_test]
+    async fn a_reconnect_keeps_the_value_its_monitor_delivered() {
+        let (db, chan, handler, monitor, mut called) = scripted_link().await;
+        monitor(value(12.3));
+        assert_eq!(
+            with_t(&db, |t| t.links[0].get(1).map(<[f64]>::to_vec)),
+            Some(vec![12.3])
+        );
+
+        handler(Connection::Disconnected);
+        let searched = called.borrow().len();
+        chan.answering.send_replace(false);
+        handler(Connection::Connected(DOUBLE));
+        monitor(value(12.3));
+        chan.answering.send_replace(true);
+        let ctrl = called.wait_for(|calls| calls[searched..].contains(&Cb::Search));
+        let _ = within(ctrl, "the reconnect's control get never answered").await;
+        assert_eq!(
+            with_t(&db, |t| t.links[0].get(1).map(<[f64]>::to_vec)),
+            Some(vec![12.3])
+        );
     }
 }

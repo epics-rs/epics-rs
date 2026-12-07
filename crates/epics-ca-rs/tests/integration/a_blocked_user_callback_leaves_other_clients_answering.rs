@@ -105,7 +105,9 @@ async fn another_client_answers_while(hold: Hold) {
             None
         }
         Hold::OrderedGet => {
-            held_ch.get_ordered(DBR_DOUBLE, 1u32, move |_| block());
+            held_ch
+                .get_ordered(DBR_DOUBLE, 1u32, move |_| block())
+                .await;
             None
         }
     };

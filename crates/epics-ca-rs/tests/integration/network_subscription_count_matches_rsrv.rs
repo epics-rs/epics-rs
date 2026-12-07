@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::thread;
 
 use epics_base_rs::runtime::sync::mpsc;
-use epics_base_rs::server::database::{ClientChannel, Connection, PvDatabase};
+use epics_base_rs::server::database::{ClientChannel, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::{DBR_LONG, EpicsValue};
 use epics_ca_rs::calink::install_calink_resolver;
@@ -35,12 +35,8 @@ async fn build_db(db: &str) -> Arc<PvDatabase> {
 
 async fn connect(db: &PvDatabase, name: &str) -> Arc<dyn ClientChannel> {
     let ch = db.ca_client().create_network(name).await.expect("channel");
-    while let Some(c) = ch.next_connection().await {
-        if c == Connection::Connected {
-            return ch;
-        }
-    }
-    panic!("{name} never connected")
+    assert!(ch.connected().await.is_some(), "{name} never connected");
+    ch
 }
 
 /// The first value of a `DBR_LONG` subscription of `count` elements to
@@ -71,6 +67,7 @@ async fn first_value(count: u32) -> EpicsValue {
     assert_eq!(ch.element_count(), Some(4));
     let done = ch
         .put(EpicsValue::LongArray(vec![7, 8].into()), true)
+        .await
         .expect("issued")
         .expect("a put callback has a completion");
     epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, done)

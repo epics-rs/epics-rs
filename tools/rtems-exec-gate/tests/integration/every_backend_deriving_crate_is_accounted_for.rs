@@ -305,6 +305,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-ca-rs",
+        "tests/integration/a_rejected_caput_raises_its_exception.rs",
+    ),
+    (
+        "epics-ca-rs",
         "tests/integration/a_string_put_to_an_enum_link_goes_as_dbr_string.rs",
     ),
     (

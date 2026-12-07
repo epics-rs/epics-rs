@@ -152,11 +152,18 @@ back at 256 KiB (`comQueSend::flushBlockThreshold`), and fails with
 `Timeout`, unsent, once the wait outlasts a timeout the request takes; a
 subscribe goes ahead either way, as `ca_create_subscription` does. A
 request its caller cannot await (`put_no_callback`, `put_callback`,
-`get_callback`, the sync group) blocks its thread for the same wait, as
+`get_callback`) blocks its thread for the same wait, as
 libca's `ca_array_put` does (`oldChannelNotify.cpp:498`). One made from a
 client callback, or from a thread whose executor cannot hand its tasks
-over, queues at once, as a request from libca's callback thread does. A
-stalled queue never closes the circuit.
+over, queues at once, as a request from libca's callback thread does,
+unless the queue is already past the circuit's cap, twice the sum of
+`0x58000` and the largest frame: one of `EPICS_CA_MAX_ARRAY_BYTES`, or a
+larger one the circuit has queued, as nothing bounds a send by that
+variable. Past it the request is refused with `ECA_ALLOCMEM`, unsent,
+libca's answer to a request it cannot allocate
+(`oldChannelNotify.cpp:530-532`), or with `Disconnected` if the circuit
+is unresponsive or closed. Clears, cancels, echoes and subscriptions are
+never refused. A stalled queue never closes the circuit.
 
 Each batch the write loop sends goes through `send_on_circuit`, which
 carries the `EPICS_CA_CONN_TMO` send watchdog (C `tcpSendWatchdog`). A
@@ -173,21 +180,26 @@ ends it at once.
 A separate kind of "flow control" applies to UDP search, in two
 stages (`client/search.rs`).
 
-A new, reconnecting or beacon-restarted search climbs the early rungs,
-libca's search timers below the ring's tick, and there the rate adapts
+A new or reconnecting search climbs the early rungs, libca's search
+timers below the ring's tick, and there the rate adapts
 to responses as in C `searchTimer::expire`: a rung's expiry sends at
 most `frames_per_try` datagrams and leaves the rest of its waiting
-cids first in line. A fully answered round doubles `frames_per_try`
-up to the congestion threshold, then raises it by `1 / frames_per_try`
-a round while below 64; any loss halves the threshold and restarts
+cids in line. After a round that lost a reply, the cids it held in line
+that the rung would reach only after the ring's `RING_SPILL_WINDOW`
+(15) ticks go to the ring and are sent sooner; while rounds are
+answered in full, the rung keeps its backlog and sends each next round
+at once. A fully answered round doubles `frames_per_try` up to the
+congestion threshold, then raises it by `1 / frames_per_try` a round
+while below 64; any loss halves the threshold and restarts
 from one datagram (`EarlyRung::rate_last_round`). A burst of new
-channels, or of searches a beacon anomaly restarts, is paced this way.
+channels, or of the ring's searches a beacon anomaly moves to rung 8,
+is paced this way.
 
-A search the top rung leaves unanswered moves to a fixed
-`N_SEARCH_BUCKETS = 30` ring that advances one bucket per tick, each
-pending cid in exactly one bucket, so the per-tick datagram count is
-O(N / 30) rather than O(N): there the load shaping is structural
-rather than a response-rate feedback loop
+A search the top rung leaves unanswered, or one a rung hands over,
+moves to a fixed `N_SEARCH_BUCKETS = 30` ring that advances one bucket
+per tick, each pending cid in exactly one bucket, so the per-tick
+datagram count is O(N / 30) rather than O(N): there the load shaping is
+structural rather than a response-rate feedback loop
 (`client/search.rs::process_bucket`). The tick is derived so one full
 revolution equals the resolved `EPICS_CA_MAX_SEARCH_PERIOD`:
 `tick = period / N_SEARCH_BUCKETS` (`client/search.rs::normal_tick_for`),

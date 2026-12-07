@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use epics_base_rs::error::DbStatus;
 use epics_base_rs::server::database::PvDatabase;
-use epics_base_rs::server::pv::{PvWrite, WriteContext, WriteForward, WriteHook};
+use epics_base_rs::server::pv::{PvWrite, WriteContext, WriteForward, WriteHook, forward_at_once};
 use epics_base_rs::types::EpicsValue;
 use tokio::sync::Notify;
 
@@ -179,7 +179,7 @@ fn control_write_hook(trigger: ControlTrigger, flags: Arc<ControlFlags>) -> Writ
             // alarm acknowledgement is no value to it: `smartCopy` refuses the
             // ack gdd (gddAppTable.cc:532-538), so the stat is processed again
             // with the value it holds, which a flag PV here holds at zero.
-            let raise: WriteForward = Box::new(move |done| {
+            let raise: WriteForward = forward_at_once(move |done| {
                 if matches!(&write, PvWrite::Value(value) if is_positive(value)) {
                     flags.raise(trigger);
                 }
@@ -365,6 +365,7 @@ mod tests {
         hook(PvWrite::Value(v), WriteContext::default())
             .await
             .map_err(CaError::ProcessStatus)?(None)
+        .await
     }
 
     /// is_positive matches C's `val > 0` trigger condition across the

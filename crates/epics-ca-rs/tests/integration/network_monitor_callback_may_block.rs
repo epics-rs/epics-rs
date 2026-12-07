@@ -17,7 +17,7 @@ use std::thread;
 
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{background_init, block_on_sync};
-use epics_base_rs::server::database::{ClientChannel, Connection, PvDatabase};
+use epics_base_rs::server::database::{ClientChannel, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DBR_DOUBLE, EpicsValue};
@@ -44,12 +44,8 @@ fn build_db(db: &str) -> Arc<PvDatabase> {
 fn connect(db: &PvDatabase, name: &str) -> Arc<dyn ClientChannel> {
     block_on_sync(async {
         let ch = db.ca_client().create_channel(name).await.expect("channel");
-        while let Some(c) = ch.next_connection().await {
-            if c == Connection::Connected {
-                return ch;
-            }
-        }
-        panic!("{name} never connected")
+        assert!(ch.connected().await.is_some(), "{name} never connected");
+        ch
     })
     .expect("a plain test thread may block")
 }
@@ -134,7 +130,9 @@ fn a_network_monitor_callback_may_wait_for_room() {
 
     // Nothing drains the consumer while the puts go out.
     for k in 1..=PUTS {
-        ch.put(EpicsValue::Double(k as f64), false).expect("put");
+        block_on_sync(ch.put(EpicsValue::Double(k as f64), false))
+            .expect("a plain test thread may block")
+            .expect("put");
         seen(k as f64);
     }
 

@@ -55,9 +55,9 @@ impl Events {
         Events { tx, rx }
     }
 
-    fn conn(&self, pv: &'static str) -> impl Fn(bool) + Send + Sync + 'static {
+    fn conn(&self, pv: &'static str) -> impl Fn(Option<u32>) + Send + Sync + 'static {
         let tx = self.tx.clone();
-        move |up| tx.send(Ev::Conn(pv, up)).unwrap()
+        move |connect: Option<u32>| tx.send(Ev::Conn(pv, connect.is_some())).unwrap()
     }
 
     fn done(&self, pv: &'static str) -> impl FnOnce(PvEvent<'_>) + Send + 'static {

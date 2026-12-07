@@ -4584,10 +4584,11 @@ mod tests {
             move |_value, _ctx| {
                 let open = open.clone();
                 Box::pin(async move {
-                    let forward: WriteForward = Box::new(move |done| {
-                        open.lock().unwrap().extend(done);
-                        Ok(())
-                    });
+                    let forward: WriteForward =
+                        epics_base_rs::server::pv::forward_at_once(move |done| {
+                            open.lock().unwrap().extend(done);
+                            Ok(())
+                        });
                     Ok(forward)
                 })
             }
@@ -6368,10 +6369,11 @@ mod tests {
             move |_value, _ctx| {
                 let open = open.clone();
                 Box::pin(async move {
-                    let forward: WriteForward = Box::new(move |done| {
-                        open.lock().unwrap().extend(done);
-                        Ok(())
-                    });
+                    let forward: WriteForward =
+                        epics_base_rs::server::pv::forward_at_once(move |done| {
+                            open.lock().unwrap().extend(done);
+                            Ok(())
+                        });
                     Ok(forward)
                 })
             }
@@ -6440,10 +6442,11 @@ mod tests {
             move |_value, _ctx| {
                 let open = open.clone();
                 Box::pin(async move {
-                    let forward: WriteForward = Box::new(move |done| {
-                        open.lock().unwrap().extend(done);
-                        Ok(())
-                    });
+                    let forward: WriteForward =
+                        epics_base_rs::server::pv::forward_at_once(move |done| {
+                            open.lock().unwrap().extend(done);
+                            Ok(())
+                        });
                     Ok(forward)
                 })
             }
@@ -6591,11 +6594,12 @@ mod tests {
                 let open = open.clone();
                 let sent_tx = sent_tx.clone();
                 Box::pin(async move {
-                    let forward: WriteForward = Box::new(move |done| {
-                        open.lock().unwrap().extend(done);
-                        let _ = sent_tx.send(());
-                        Ok(())
-                    });
+                    let forward: WriteForward =
+                        epics_base_rs::server::pv::forward_at_once(move |done| {
+                            open.lock().unwrap().extend(done);
+                            let _ = sent_tx.send(());
+                            Ok(())
+                        });
                     Ok(forward)
                 })
             }

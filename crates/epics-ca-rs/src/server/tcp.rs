@@ -15330,6 +15330,14 @@ mod destroyed_channel_teardown_tests {
         (db, pending)
     }
 
+    /// Ready `pv` with [`ready_snapshot`], its held writes sent from the
+    /// test's runtime.
+    #[cfg(tokio_backend)]
+    fn ready(pv: &epics_base_rs::server::pv::ProcessVariable) {
+        let reactor = epics_base_rs::runtime::task::Reactor::current().expect("a runtime");
+        pv.make_ready(ready_snapshot(), &reactor);
+    }
+
     #[cfg(tokio_backend)]
     fn ready_snapshot() -> epics_base_rs::server::snapshot::Snapshot {
         epics_base_rs::server::snapshot::Snapshot::new(
@@ -15433,7 +15441,7 @@ mod destroyed_channel_teardown_tests {
             "the second channel's GET is answered while the first waits"
         );
 
-        pending.make_ready(ready_snapshot());
+        ready(&pending);
         let hdr = read_until_cmmd(&mut client, CA_PROTO_READ_NOTIFY, Duration::from_secs(3)).await;
         assert_eq!(
             hdr.available, 1,
@@ -15509,12 +15517,13 @@ mod destroyed_channel_teardown_tests {
                 let sent = sent.clone();
                 Box::pin(async move {
                     // A put callback completes; a plain write fails.
-                    let forward: WriteForward = Box::new(move |done| {
-                        sent.lock().unwrap().push(done.is_some());
-                        let done = done.ok_or(epics_base_rs::error::CaError::Disconnected)?;
-                        done.succeed();
-                        Ok(())
-                    });
+                    let forward: WriteForward =
+                        epics_base_rs::server::pv::forward_at_once(move |done| {
+                            sent.lock().unwrap().push(done.is_some());
+                            let done = done.ok_or(epics_base_rs::error::CaError::Disconnected)?;
+                            done.succeed();
+                            Ok(())
+                        });
                     Ok(forward)
                 })
             }
@@ -15556,7 +15565,7 @@ mod destroyed_channel_teardown_tests {
             "nothing sent while pending"
         );
 
-        pending.make_ready(ready_snapshot());
+        ready(&pending);
         let done = read_headers_until(&mut client, &[CA_PROTO_ERROR, CA_PROTO_WRITE_NOTIFY], 2)
             .await
             .into_iter()
@@ -15592,17 +15601,18 @@ mod destroyed_channel_teardown_tests {
     async fn a_postponed_write_holds_the_circuit_until_the_pv_signals() {
         use epics_base_rs::server::pv::WriteForward;
         let (db, pv) = parked_read_db().await;
-        pv.make_ready(ready_snapshot());
+        ready(&pv);
         let open = Arc::new(std::sync::Mutex::new(Vec::new()));
         pv.set_write_hook(Arc::new({
             let open = open.clone();
             move |_value, _ctx| {
                 let open = open.clone();
                 Box::pin(async move {
-                    let forward: WriteForward = Box::new(move |done| {
-                        open.lock().unwrap().extend(done);
-                        Ok(())
-                    });
+                    let forward: WriteForward =
+                        epics_base_rs::server::pv::forward_at_once(move |done| {
+                            open.lock().unwrap().extend(done);
+                            Ok(())
+                        });
                     Ok(forward)
                 })
             }
@@ -15675,7 +15685,7 @@ mod destroyed_channel_teardown_tests {
         use epics_base_rs::error::DbStatus;
         use epics_base_rs::server::pv::WriteForward;
         let (db, pv) = parked_read_db().await;
-        pv.make_ready(ready_snapshot());
+        ready(&pv);
         let open = Arc::new(std::sync::Mutex::new(Vec::new()));
         pv.set_write_hook(Arc::new({
             let open = open.clone();
@@ -15684,13 +15694,14 @@ mod destroyed_channel_teardown_tests {
                 let (open, first) = (open.clone(), calls.fetch_add(1, Ordering::SeqCst) == 0);
                 Box::pin(async move {
                     // The first is not sent; the rest stay in flight.
-                    let forward: WriteForward = Box::new(move |done| {
-                        if first {
-                            return Err(epics_base_rs::error::CaError::Disconnected);
-                        }
-                        open.lock().unwrap().extend(done);
-                        Ok(())
-                    });
+                    let forward: WriteForward =
+                        epics_base_rs::server::pv::forward_at_once(move |done| {
+                            if first {
+                                return Err(epics_base_rs::error::CaError::Disconnected);
+                            }
+                            open.lock().unwrap().extend(done);
+                            Ok(())
+                        });
                     Ok(forward)
                 })
             }
@@ -15803,8 +15814,9 @@ mod destroyed_channel_teardown_tests {
         let (db, pending) = parked_read_db().await;
         pending.set_write_hook(Arc::new(|_value, _ctx| {
             Box::pin(async move {
-                let forward: WriteForward =
-                    Box::new(|_done| Err(epics_base_rs::error::CaError::Disconnected));
+                let forward: WriteForward = epics_base_rs::server::pv::forward_at_once(|_done| {
+                    Err(epics_base_rs::error::CaError::Disconnected)
+                });
                 Ok(forward)
             })
         }));
@@ -15853,7 +15865,7 @@ mod destroyed_channel_teardown_tests {
         client.flush().await.expect("flush");
         let early = read_headers_until(&mut client, &[CA_PROTO_READ_NOTIFY], 1).await;
         assert!(early.iter().all(|h| h.cmmd != CA_PROTO_ERROR), "held");
-        pending.make_ready(ready_snapshot());
+        ready(&pending);
         assert_eq!(error(&mut client).await, unsent, "held, then failed");
         assert_eq!(
             logged(),
@@ -15966,7 +15978,7 @@ mod destroyed_channel_teardown_tests {
         use epics_base_rs::server::pv::AccessDecision;
         use epics_base_rs::types::{DBR_DOUBLE, DBR_PUT_ACKT};
         let (db, pv) = parked_read_db().await;
-        pv.make_ready(ready_snapshot());
+        ready(&pv);
         pv.set_access_hook(Arc::new(|_user, _host| AccessDecision {
             read: true,
             write: false,
@@ -16033,7 +16045,7 @@ mod destroyed_channel_teardown_tests {
         use epics_base_rs::server::pv::WriteForward;
         use epics_base_rs::types::DBR_DOUBLE;
         let (db, pv) = parked_read_db().await;
-        pv.make_ready(ready_snapshot());
+        ready(&pv);
         pv.set_write_hook(Arc::new(|_value, _ctx| {
             Box::pin(async { Err::<WriteForward, _>(DbStatus::CAS_NO_WRITE) })
         }));
@@ -16095,7 +16107,7 @@ mod destroyed_channel_teardown_tests {
     async fn an_alarm_ack_to_a_simple_pv_is_a_write() {
         use epics_base_rs::types::{DBR_PUT_ACKS, DBR_PUT_ACKT};
         let (db, pv) = parked_read_db().await;
-        pv.make_ready(ready_snapshot());
+        ready(&pv);
         let peer: SocketAddr = "127.0.0.1:55391".parse().unwrap();
         let (mut client, _conn_rx, _acf_tx, handle) = spawn_server(db.clone(), peer);
 
@@ -16163,17 +16175,18 @@ mod destroyed_channel_teardown_tests {
             return;
         }
         let (db, pv) = parked_read_db().await;
-        pv.make_ready(ready_snapshot());
+        ready(&pv);
         let open = Arc::new(std::sync::Mutex::new(Vec::new()));
         pv.set_write_hook(Arc::new({
             let open = open.clone();
             move |_value, _ctx| {
                 let open = open.clone();
                 Box::pin(async move {
-                    let forward: WriteForward = Box::new(move |done| {
-                        open.lock().unwrap().extend(done);
-                        Ok(())
-                    });
+                    let forward: WriteForward =
+                        epics_base_rs::server::pv::forward_at_once(move |done| {
+                            open.lock().unwrap().extend(done);
+                            Ok(())
+                        });
                     Ok(forward)
                 })
             }
@@ -16259,7 +16272,7 @@ mod destroyed_channel_teardown_tests {
         let (db, pending) = parked_read_db().await;
         pending.set_write_hook(Arc::new(|_value, _ctx| {
             Box::pin(async {
-                let forward: WriteForward = Box::new(|done| {
+                let forward: WriteForward = epics_base_rs::server::pv::forward_at_once(|done| {
                     if let Some(done) = done {
                         done.succeed();
                     }
@@ -16292,7 +16305,7 @@ mod destroyed_channel_teardown_tests {
         }
         client.flush().await.expect("flush");
         read_headers_until(&mut client, &[CA_PROTO_READ_NOTIFY], 1).await;
-        pending.make_ready(ready_snapshot());
+        ready(&pending);
 
         assert_eq!(
             frames_until(&mut client, CA_PROTO_WRITE_NOTIFY).await,
@@ -16314,7 +16327,7 @@ mod destroyed_channel_teardown_tests {
         let (db, pending) = parked_read_db().await;
         pending.set_write_hook(Arc::new(|_value, _ctx| {
             Box::pin(async {
-                let forward: WriteForward = Box::new(|done| {
+                let forward: WriteForward = epics_base_rs::server::pv::forward_at_once(|done| {
                     if let Some(done) = done {
                         done.succeed();
                     }
@@ -16371,17 +16384,18 @@ mod destroyed_channel_teardown_tests {
     async fn a_put_callback_in_flight_on_a_destroyed_pv_is_answered_before_it_retires() {
         use epics_base_rs::server::pv::WriteForward;
         let (db, pending) = parked_read_db().await;
-        pending.make_ready(ready_snapshot());
+        ready(&pending);
         let open = Arc::new(std::sync::Mutex::new(Vec::new()));
         pending.set_write_hook(Arc::new({
             let open = open.clone();
             move |_value, _ctx| {
                 let open = open.clone();
                 Box::pin(async move {
-                    let forward: WriteForward = Box::new(move |done| {
-                        open.lock().unwrap().extend(done);
-                        Ok(())
-                    });
+                    let forward: WriteForward =
+                        epics_base_rs::server::pv::forward_at_once(move |done| {
+                            open.lock().unwrap().extend(done);
+                            Ok(())
+                        });
                     Ok(forward)
                 })
             }
@@ -16432,17 +16446,18 @@ mod destroyed_channel_teardown_tests {
     async fn a_write_postponed_on_a_destroyed_pv_runs_again_after_it_retires() {
         use epics_base_rs::server::pv::WriteForward;
         let (db, pending) = parked_read_db().await;
-        pending.make_ready(ready_snapshot());
+        ready(&pending);
         let open = Arc::new(std::sync::Mutex::new(Vec::new()));
         pending.set_write_hook(Arc::new({
             let open = open.clone();
             move |_value, _ctx| {
                 let open = open.clone();
                 Box::pin(async move {
-                    let forward: WriteForward = Box::new(move |done| {
-                        open.lock().unwrap().extend(done);
-                        Ok(())
-                    });
+                    let forward: WriteForward =
+                        epics_base_rs::server::pv::forward_at_once(move |done| {
+                            open.lock().unwrap().extend(done);
+                            Ok(())
+                        });
                     Ok(forward)
                 })
             }
@@ -16537,7 +16552,7 @@ mod destroyed_channel_teardown_tests {
         dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 1))
             .await
             .expect("parked");
-        pending.make_ready(ready_snapshot());
+        ready(&pending);
         dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 2))
             .await
             .expect("served");
@@ -16630,7 +16645,7 @@ mod destroyed_channel_teardown_tests {
             !state.parked_reads.holds(sid),
             "the channel's reads went with it"
         );
-        pending.make_ready(ready_snapshot());
+        ready(&pending);
 
         assert!(
             tokio::time::timeout(

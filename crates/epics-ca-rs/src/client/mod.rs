@@ -1708,6 +1708,22 @@ impl Drop for PendingWrite {
     }
 }
 
+/// A channel's snapshot on the circuit whose send queue admitted the request
+/// being queued: the request senders take one, so no request reaches a
+/// circuit's queue except through its admission.
+struct Admitted<'a> {
+    snap: &'a ChannelSnapshotPublic,
+    _admission: &'a types::Admission,
+}
+
+impl std::ops::Deref for Admitted<'_> {
+    type Target = ChannelSnapshotPublic;
+
+    fn deref(&self) -> &ChannelSnapshotPublic {
+        self.snap
+    }
+}
+
 /// One read [`CaChannel::get_many_with_timeout`] registered on its circuit.
 /// The waiter is this read's own until its answer settles it: dropped
 /// before that — unsent, timed out, or with the call cancelled — it takes
@@ -2239,13 +2255,6 @@ impl CaChannel {
         Some(async move { io.send_backlog_drained().await })
     }
 
-    /// The same wait for a request its caller cannot await, which blocks the
-    /// calling thread as libca's does ([`CircuitIo::send_backlog_drained_blocking`]).
-    fn send_backlog_drained_blocking(&self) -> CaResult<()> {
-        self.waiting_circuit()?
-            .map_or(Ok(()), |io| io.send_backlog_drained_blocking())
-    }
-
     /// The circuit, when a request made now waits for its send queue.
     fn waiting_circuit(&self) -> CaResult<Option<Arc<CircuitIo>>> {
         self.with_snapshot(|snap| Ok(snap.writer.io.must_wait().then(|| snap.writer.io.clone())))
@@ -2259,17 +2268,49 @@ impl CaChannel {
     async fn within<T, F>(
         &self,
         timeout: Duration,
-        issue: impl FnOnce() -> CaResult<F>,
+        issue: impl FnOnce(&Admitted<'_>) -> CaResult<F>,
     ) -> CaResult<T>
     where
         F: std::future::Future<Output = CaResult<T>>,
     {
-        epics_base_rs::runtime::task::timeout(timeout, async {
-            self.send_backlog_drained().await?;
-            issue()?.await
+        epics_base_rs::runtime::task::timeout(timeout, async { self.admitted(issue).await?.await })
+            .await
+            .unwrap_or(Err(CaError::Timeout))
+    }
+
+    /// The request `send` queues, once the send queue of the channel's
+    /// circuit admits it ([`CircuitIo::admit_and_queue`]).
+    async fn admitted<R>(&self, send: impl FnOnce(&Admitted<'_>) -> CaResult<R>) -> CaResult<R> {
+        let io = self.with_snapshot(|snap| Ok(snap.writer.io.clone()))?;
+        io.admit_and_queue(|admission| self.on_circuit(&io, admission, send))
+            .await
+    }
+
+    /// [`Self::admitted`] for a caller that cannot await
+    /// ([`CircuitIo::admit_and_queue_blocking`]).
+    fn admitted_blocking<R>(&self, send: impl FnOnce(&Admitted<'_>) -> CaResult<R>) -> CaResult<R> {
+        let io = self.with_snapshot(|snap| Ok(snap.writer.io.clone()))?;
+        io.admit_and_queue_blocking(|admission| self.on_circuit(&io, admission, send))
+    }
+
+    /// `send` on the channel's snapshot, under `io`'s `admission`. A channel
+    /// whose requests have moved to another circuit since is refused, as
+    /// libca's wait fails on a circuit gone (`tcpiiu.cpp:1733-1736`).
+    fn on_circuit<R>(
+        &self,
+        io: &Arc<CircuitIo>,
+        admission: &types::Admission,
+        send: impl FnOnce(&Admitted<'_>) -> CaResult<R>,
+    ) -> CaResult<R> {
+        self.with_snapshot(|snap| {
+            if !Arc::ptr_eq(&snap.writer.io, io) {
+                return Err(CaError::Disconnected);
+            }
+            send(&Admitted {
+                snap,
+                _admission: admission,
+            })
         })
-        .await
-        .unwrap_or(Err(CaError::Timeout))
     }
 
     /// What a request finds on a channel that is not connected.
@@ -2377,7 +2418,7 @@ impl CaChannel {
     /// [`Self::send_write_notify`] for the `data_type` contract.
     fn send_write_nowait_fast(
         &self,
-        snap: &ChannelSnapshotPublic,
+        snap: &Admitted<'_>,
         data_type: u16,
         admit: WriteAdmit,
     ) -> CaResult<()> {
@@ -2419,10 +2460,9 @@ impl CaChannel {
         // call) — no `alloc_ioid`, no DashMap insert, dispatcher uses a
         // read-locked `get` instead of a write-locked `remove`. Mirrors PVA
         // `pvget_many` (epics-pva-rs `client_native/context.rs`).
-        struct BulkReadGroup {
+        struct BulkReadGroup<'a> {
             writer: DirectServerWriter,
-            frame: Vec<u8>,
-            pending: Vec<BulkRead>,
+            channels: Vec<(usize, &'a CaChannel)>,
         }
 
         let deadline = epics_base_rs::runtime::task::deadline_from_now(timeout);
@@ -2434,140 +2474,71 @@ impl CaChannel {
         // so do channels of two clients, so their READ_NOTIFY frames must not
         // be coalesced onto one. A group holds its circuit's `Arc`, so the
         // address keying it cannot be reused while the map lives.
-        let mut groups: HashMap<usize, BulkReadGroup> = HashMap::new();
-
+        let mut groups: HashMap<usize, BulkReadGroup<'_>> = HashMap::new();
         for (index, ch) in channels.iter().enumerate() {
-            let queued = ch.with_snapshot(|snap| {
-                let admit = admit_read(snap, snap.native_type as u16, snap.element_count)?;
-
-                let writer = &snap.writer;
-
-                // Warm-path attempt: take the cached entry iff its waiter sits
-                // in the table of the circuit this read goes out on, for the
-                // live sid, type and count. A mismatch (reconnect ⇒ new
-                // circuit, or DB record edit ⇒ new native type / count) evicts
-                // both the channel-side cached_read and the circuit-side
-                // waiter; the next call falls through to cold and re-populates
-                // from scratch.
-                let warm_taken: Option<CachedRead> = {
-                    let mut guard = ch.cached_read.lock();
-                    let matches = matches!(guard.as_ref(), Some(c)
-                        if Arc::ptr_eq(&c.io, &writer.io)
-                            && c.sid == snap.sid
-                            && c.data_type == snap.native_type as u16
-                            && c.element_count == snap.element_count);
-                    if matches {
-                        guard.take()
-                    } else if let Some(stale) = guard.take() {
-                        stale.io.remove_read(stale.ioid);
-                        None
-                    } else {
-                        None
-                    }
-                };
-
-                // The dispatcher takes an armed waiter's answer without
-                // removing the table entry. One a disconnect has taken out
-                // since the cache was filled is not armed again: the read goes
-                // cold, as libca issues a new IO after a recovery
-                // (`cac.cpp:689-697`).
-                let warm = warm_taken
-                    .and_then(|cached| Some((cached.io.arm_warm_read(cached.ioid)?, cached)));
-                let read = if let Some((reply_rx, cached)) = warm {
-                    BulkRead {
-                        index,
-                        io: cached.io.clone(),
-                        ioid: cached.ioid,
-                        reply_rx,
-                        kind: Some(BulkReadKind::Warm {
-                            cache: ch.cached_read.clone(),
-                            cached,
-                        }),
-                    }
-                } else {
-                    let (reply_tx, reply_rx) = oneshot::channel();
-                    let ioid = writer.io.register_read(
-                        &ch.in_flight,
-                        ReadWaiter::OneShot {
-                            cid: ch.cid,
-                            mode: ReadReplyMode::Plain,
-                            reply_tx,
-                        },
-                    )?;
-                    BulkRead {
-                        index,
-                        io: writer.io.clone(),
-                        ioid,
-                        reply_rx,
-                        kind: Some(BulkReadKind::Cold {
-                            in_flight: ch.in_flight.clone(),
-                            cid: ch.cid,
-                            cache: ch.cached_read.clone(),
-                            sid: snap.sid,
-                            data_type: snap.native_type as u16,
-                            element_count: snap.element_count,
-                        }),
-                    }
-                };
-                // Unframeable for this peer: fails locally without touching
-                // the wire, and the drop takes the waiter out.
-                let frame = Self::build_read_notify_frame(snap, &admit, read.ioid)?;
-
-                let group = groups
+            match ch.with_snapshot(|snap| Ok(snap.writer.clone())) {
+                Ok(writer) => groups
                     .entry(Arc::as_ptr(&writer.io) as usize)
                     .or_insert_with(|| BulkReadGroup {
-                        writer: writer.clone(),
-                        frame: Vec::new(),
-                        pending: Vec::new(),
-                    });
-                group.frame.extend_from_slice(&frame);
-                group.pending.push(read);
-                Ok(())
-            });
-            if let Err(e) = queued {
-                results[index] = Some(Err(e));
+                        writer,
+                        channels: Vec::new(),
+                    })
+                    .channels
+                    .push((index, ch)),
+                Err(e) => results[index] = Some(Err(e)),
             }
         }
 
-        // Each circuit waits for its own send backlog, under the bound, and
-        // sends its reads the moment that wait ends: a congested circuit
-        // holds up only its own reads, which are never sent once the bound
-        // has run out.
+        // Each circuit admits its reads on its own send backlog, under the
+        // bound, and registers and sends them the moment it does: a
+        // congested circuit holds up only its own reads, which have neither
+        // waiter nor frame once the bound has run out.
         let circuits = groups.into_values().map(|group| async move {
-            let BulkReadGroup {
-                writer,
-                frame,
-                pending,
-            } = group;
-            let unsent =
-                |pending: Vec<BulkRead>,
-                 result: fn() -> Option<CaResult<(DbFieldType, EpicsValue)>>| {
-                    pending
-                        .into_iter()
-                        .map(|p| (p.index, result()))
-                        .collect::<Vec<_>>()
-                };
-            match epics_base_rs::runtime::task::timeout_at(
+            let BulkReadGroup { writer, channels } = group;
+            let io = &writer.io;
+            let queued = epics_base_rs::runtime::task::timeout_at(
                 deadline,
-                writer.io.send_backlog_drained(),
+                io.admit_and_queue(|admission| {
+                    let mut frame = Vec::new();
+                    let mut reads = Vec::with_capacity(channels.len());
+                    let mut settled = Vec::new();
+                    for &(index, ch) in &channels {
+                        match ch.on_circuit(io, admission, |snap| ch.bulk_read(index, snap)) {
+                            Ok((read, bytes)) => {
+                                frame.extend_from_slice(&bytes);
+                                reads.push(read);
+                            }
+                            Err(e) => settled.push((index, Some(Err(e)))),
+                        }
+                    }
+                    if !reads.is_empty() && writer.send_frame(frame).is_err() {
+                        settled.extend(
+                            reads
+                                .drain(..)
+                                .map(|read| (read.index, Some(Err(CaError::Disconnected)))),
+                        );
+                    }
+                    Ok((reads, settled))
+                }),
             )
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => return unsent(pending, || Some(Err(CaError::Disconnected))),
-                Err(_) => return unsent(pending, || None),
-            }
-            if writer.send_frame(frame).is_err() {
-                return unsent(pending, || Some(Err(CaError::Disconnected)));
-            }
+            .await;
+            let (reads, mut settled) = match queued {
+                Ok(Ok(queued)) => queued,
+                Ok(Err(_)) => {
+                    return channels
+                        .iter()
+                        .map(|&(index, _)| (index, Some(Err(CaError::Disconnected))))
+                        .collect();
+                }
+                Err(_) => return channels.iter().map(|&(index, _)| (index, None)).collect(),
+            };
             // Sequential drain (mirrors PVA `pvget_many`): the read_loop
             // dispatches the circuit's responses back-to-back as the burst
             // arrives, so most rx's are already ready by the time we reach
             // them, and CA answers a circuit's requests in order.
-            let mut settled = Vec::with_capacity(pending.len());
-            for p in pending {
-                let index = p.index;
-                settled.push((index, Some(p.settle(deadline).await)));
+            for read in reads {
+                let index = read.index;
+                settled.push((index, Some(read.settle(deadline).await)));
             }
             settled
         });
@@ -2583,6 +2554,86 @@ impl CaChannel {
             .into_iter()
             .map(|r| r.unwrap_or(Err(CaError::Timeout)))
             .collect()
+    }
+
+    /// Register this channel's read `index` of a
+    /// [`Self::get_many_with_timeout`] on its admitted circuit, and frame it.
+    fn bulk_read(&self, index: usize, snap: &Admitted<'_>) -> CaResult<(BulkRead, Vec<u8>)> {
+        let admit = admit_read(snap, snap.native_type as u16, snap.element_count)?;
+
+        let writer = &snap.writer;
+
+        // Warm-path attempt: take the cached entry iff its waiter sits
+        // in the table of the circuit this read goes out on, for the
+        // live sid, type and count. A mismatch (reconnect ⇒ new
+        // circuit, or DB record edit ⇒ new native type / count) evicts
+        // both the channel-side cached_read and the circuit-side
+        // waiter; the next call falls through to cold and re-populates
+        // from scratch.
+        let warm_taken: Option<CachedRead> = {
+            let mut guard = self.cached_read.lock();
+            let matches = matches!(guard.as_ref(), Some(c)
+                if Arc::ptr_eq(&c.io, &writer.io)
+                    && c.sid == snap.sid
+                    && c.data_type == snap.native_type as u16
+                    && c.element_count == snap.element_count);
+            if matches {
+                guard.take()
+            } else if let Some(stale) = guard.take() {
+                stale.io.remove_read(stale.ioid);
+                None
+            } else {
+                None
+            }
+        };
+
+        // The dispatcher takes an armed waiter's answer without
+        // removing the table entry. One a disconnect has taken out
+        // since the cache was filled is not armed again: the read goes
+        // cold, as libca issues a new IO after a recovery
+        // (`cac.cpp:689-697`).
+        let warm =
+            warm_taken.and_then(|cached| Some((cached.io.arm_warm_read(cached.ioid)?, cached)));
+        let read = if let Some((reply_rx, cached)) = warm {
+            BulkRead {
+                index,
+                io: cached.io.clone(),
+                ioid: cached.ioid,
+                reply_rx,
+                kind: Some(BulkReadKind::Warm {
+                    cache: self.cached_read.clone(),
+                    cached,
+                }),
+            }
+        } else {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let ioid = writer.io.register_read(
+                &self.in_flight,
+                ReadWaiter::OneShot {
+                    cid: self.cid,
+                    mode: ReadReplyMode::Plain,
+                    reply_tx,
+                },
+            )?;
+            BulkRead {
+                index,
+                io: writer.io.clone(),
+                ioid,
+                reply_rx,
+                kind: Some(BulkReadKind::Cold {
+                    in_flight: self.in_flight.clone(),
+                    cid: self.cid,
+                    cache: self.cached_read.clone(),
+                    sid: snap.sid,
+                    data_type: snap.native_type as u16,
+                    element_count: snap.element_count,
+                }),
+            }
+        };
+        // Unframeable for this peer: fails locally without touching
+        // the wire, and the drop takes the waiter out.
+        let frame = Self::build_read_notify_frame(snap, &admit, read.ioid)?;
+        Ok((read, frame))
     }
 
     /// The rights the channel's last `AccessRightsChanged` reported, read
@@ -2644,7 +2695,8 @@ impl CaChannel {
         timeout: Duration,
         count: impl Into<ReqCount>,
     ) -> CaResult<(DbFieldType, EpicsValue)> {
-        self.within(timeout, || self.issue_plain(count.into()))
+        let count = count.into();
+        self.within(timeout, |snap| self.issue_plain(snap, count))
             .await
     }
 
@@ -2657,20 +2709,19 @@ impl CaChannel {
     ) -> CaResult<
         impl std::future::Future<Output = CaResult<(DbFieldType, EpicsValue)>> + Send + 'static,
     > {
-        self.send_backlog_drained_blocking()?;
-        self.issue_plain(count)
+        self.admitted_blocking(|snap| self.issue_plain(snap, count))
     }
 
     /// [`Self::read_plain`] sent at once.
     fn issue_plain(
         &self,
+        snap: &Admitted<'_>,
         count: ReqCount,
     ) -> CaResult<
-        impl std::future::Future<Output = CaResult<(DbFieldType, EpicsValue)>> + Send + 'static,
+        impl std::future::Future<Output = CaResult<(DbFieldType, EpicsValue)>> + Send + 'static + use<>,
     > {
-        let read = self.with_snapshot(|snap| {
-            self.issue_read_notify(snap, snap.native_type as u16, count, ReadReplyMode::Plain)
-        })?;
+        let read =
+            self.issue_read_notify(snap, snap.native_type as u16, count, ReadReplyMode::Plain)?;
         Ok(async move { Self::decode_plain_read_reply(read.reply().await?) })
     }
 
@@ -2699,8 +2750,9 @@ impl CaChannel {
         count: impl Into<ReqCount>,
         timeout: Duration,
     ) -> CaResult<Snapshot> {
-        self.within(timeout, || {
-            self.with_snapshot(|snap| {
+        let count = count.into();
+        self.within(timeout, |snap| {
+            {
                 let native = DbFieldType::from_u16(snap.native_type as u16)?;
                 // `from_u16` only yields the six CA wire types (0..6), so `native`
                 // is never `Int64` on this path; every arm below is therefore
@@ -2717,8 +2769,8 @@ impl CaChannel {
                     DbrClass::Plain => native.to_dbr_type() as u16,
                 };
 
-                self.read_raw(snap, request_type, count.into())
-            })
+                self.read_raw(snap, request_type, count)
+            }
         })
         .await
     }
@@ -2747,10 +2799,8 @@ impl CaChannel {
         timeout: Duration,
     ) -> CaResult<Snapshot> {
         let count = count.into();
-        self.within(timeout, || {
-            self.with_snapshot(|snap| self.read_raw(snap, dbr_type, count))
-        })
-        .await
+        self.within(timeout, |snap| self.read_raw(snap, dbr_type, count))
+            .await
     }
 
     /// `ca_array_get_callback` of exactly `dbr_type`, as
@@ -2768,8 +2818,8 @@ impl CaChannel {
         dbr_type: u16,
         count: impl Into<ReqCount>,
     ) -> CaResult<impl std::future::Future<Output = CaResult<Snapshot>> + Send + 'static> {
-        self.send_backlog_drained_blocking()?;
-        self.with_snapshot(|snap| self.read_raw(snap, dbr_type, count.into()))
+        let count = count.into();
+        self.admitted_blocking(|snap| self.read_raw(snap, dbr_type, count))
     }
 
     /// [`Self::get_callback`] answered on the client's callback thread, in
@@ -2790,11 +2840,8 @@ impl CaChannel {
             types::OrderedRead::new(self.callbacks.clone(), move |reply: CaResult<ReadReply>| {
                 done(reply.and_then(Self::decode_raw_read_reply))
             });
-        if let Err(e) = self.send_backlog_drained_blocking() {
-            return ordered.answer(Err(e));
-        }
         let mut done = Some(ordered);
-        let sent = self.with_snapshot(|snap| {
+        let sent = self.admitted_blocking(|snap| {
             let admit = admit_read(snap, dbr_type, count.resolve(snap.element_count))?;
             let writer = &snap.writer;
             let Some(read) = done.take() else {
@@ -2822,7 +2869,7 @@ impl CaChannel {
     /// The raw READ_NOTIFY of `request_type`, sent before this returns.
     fn read_raw(
         &self,
-        snap: &ChannelSnapshotPublic,
+        snap: &Admitted<'_>,
         request_type: u16,
         count: ReqCount,
     ) -> CaResult<impl std::future::Future<Output = CaResult<Snapshot>> + Send + 'static + use<>>
@@ -2835,7 +2882,7 @@ impl CaChannel {
     /// send `request_type` verbatim as a `CA_PROTO_READ_NOTIFY`.
     fn issue_read_notify(
         &self,
-        snap: &ChannelSnapshotPublic,
+        snap: &Admitted<'_>,
         request_type: u16,
         count: ReqCount,
         mode: ReadReplyMode,
@@ -2872,8 +2919,10 @@ impl CaChannel {
     /// [`Self::put_with_completion`] hand over the completion with no
     /// deadline.
     pub async fn put_with_timeout(&self, value: &EpicsValue, timeout: Duration) -> CaResult<()> {
-        self.within(timeout, || Ok(self.issue_write_notify(value)?.reply()))
-            .await
+        self.within(timeout, |snap| {
+            Ok(self.issue_write_notify(snap, value)?.reply())
+        })
+        .await
     }
 
     /// `ca_array_put_callback`: the request is sent when this returns, and
@@ -2885,8 +2934,7 @@ impl CaChannel {
         &self,
         value: &EpicsValue,
     ) -> CaResult<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
-        self.send_backlog_drained_blocking()?;
-        Ok(self.issue_write_notify(value)?.reply())
+        self.admitted_blocking(|snap| Ok(self.issue_write_notify(snap, value)?.reply()))
     }
 
     /// [`Self::put_callback`] for a caller that can await: it waits for the
@@ -2897,8 +2945,8 @@ impl CaChannel {
         &self,
         value: &EpicsValue,
     ) -> CaResult<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
-        self.send_backlog_drained().await?;
-        Ok(self.issue_write_notify(value)?.reply())
+        self.admitted(|snap| Ok(self.issue_write_notify(snap, value)?.reply()))
+            .await
     }
 
     /// [`Self::put_callback`] under an explicit DBR wire type, as
@@ -2908,8 +2956,7 @@ impl CaChannel {
         dbr_type: u16,
         value: &EpicsValue,
     ) -> CaResult<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
-        self.send_backlog_drained_blocking()?;
-        Ok(self.issue_write_notify_as(dbr_type, value)?.reply())
+        self.admitted_blocking(|snap| Ok(self.send_write_notify(snap, dbr_type, value)?.reply()))
     }
 
     /// Register a write waiter and send `value` as a `dbr_type`
@@ -2919,7 +2966,7 @@ impl CaChannel {
     /// resolves the value (e.g. ENUM menu strings).
     fn send_write_notify(
         &self,
-        snap: &ChannelSnapshotPublic,
+        snap: &Admitted<'_>,
         dbr_type: u16,
         value: &EpicsValue,
     ) -> CaResult<PendingWrite> {
@@ -2957,8 +3004,12 @@ impl CaChannel {
     }
 
     /// Send `value` as a native-typed `CA_PROTO_WRITE_NOTIFY`.
-    fn issue_write_notify(&self, value: &EpicsValue) -> CaResult<PendingWrite> {
-        self.with_snapshot(|snap| {
+    fn issue_write_notify(
+        &self,
+        snap: &Admitted<'_>,
+        value: &EpicsValue,
+    ) -> CaResult<PendingWrite> {
+        {
             // The frame is stamped with the channel's NATIVE type below, so
             // the payload must be the native encoding. A caller variant that
             // differs (e.g. `Long` on an ENUM field) would otherwise ship a
@@ -2973,7 +3024,7 @@ impl CaChannel {
             // conversion can change (String → CHAR-array on a CHAR field).
             let value = value.convert_to(snap.native_type);
             self.send_write_notify(snap, snap.native_type as u16, &value)
-        })
+        }
     }
 
     /// Put with no completion (CA_PROTO_WRITE): waits out the circuit's
@@ -2981,8 +3032,7 @@ impl CaChannel {
     /// acknowledgement. Used by ophyd's EpicsMotor.set(), which monitors
     /// DMOV for completion instead.
     pub async fn put_nowait(&self, value: &EpicsValue) -> CaResult<()> {
-        self.send_backlog_drained().await?;
-        self.write_native(value)
+        self.admitted(|snap| self.write_native(snap, value)).await
     }
 
     /// `ca_array_put`: the request is sent when this returns, and nothing
@@ -2990,18 +3040,15 @@ impl CaChannel {
     /// [`Self::get_callback`] does (`oldChannelNotify.cpp:498`);
     /// [`Self::put_nowait`] awaits it.
     pub fn put_no_callback(&self, value: &EpicsValue) -> CaResult<()> {
-        self.send_backlog_drained_blocking()?;
-        self.write_native(value)
+        self.admitted_blocking(|snap| self.write_native(snap, value))
     }
 
     /// A native-typed `CA_PROTO_WRITE`, sent at once.
-    fn write_native(&self, value: &EpicsValue) -> CaResult<()> {
-        self.with_snapshot(|snap| {
-            // Native encoding to match the native-typed header; see
-            // `issue_write_notify`.
-            let value = value.convert_to(snap.native_type);
-            self.send_write_nowait_fast(snap, snap.native_type as u16, admit_write(snap, &value)?)
-        })
+    fn write_native(&self, snap: &Admitted<'_>, value: &EpicsValue) -> CaResult<()> {
+        // Native encoding to match the native-typed header; see
+        // `issue_write_notify`.
+        let value = value.convert_to(snap.native_type);
+        self.send_write_nowait_fast(snap, snap.native_type as u16, admit_write(snap, &value)?)
     }
 
     /// Write `value`'s payload under an explicit DBR wire type
@@ -3031,15 +3078,10 @@ impl CaChannel {
         value: &EpicsValue,
         timeout: Duration,
     ) -> CaResult<()> {
-        self.within(timeout, || {
-            Ok(self.issue_write_notify_as(dbr_type, value)?.reply())
+        self.within(timeout, |snap| {
+            Ok(self.send_write_notify(snap, dbr_type, value)?.reply())
         })
         .await
-    }
-
-    /// Send `value` under `dbr_type` as a `CA_PROTO_WRITE_NOTIFY`.
-    fn issue_write_notify_as(&self, dbr_type: u16, value: &EpicsValue) -> CaResult<PendingWrite> {
-        self.with_snapshot(|snap| self.send_write_notify(snap, dbr_type, value))
     }
 
     /// [`Self::put_as_dbr_with_timeout`] with no completion — sends the
@@ -3047,23 +3089,20 @@ impl CaChannel {
     /// backlog as [`Self::put_nowait`] does and never for the server's
     /// acknowledgement.
     pub async fn put_as_dbr_nowait(&self, dbr_type: u16, value: &EpicsValue) -> CaResult<()> {
-        self.send_backlog_drained().await?;
-        self.write_as(dbr_type, value)
+        self.admitted(|snap| self.write_as(snap, dbr_type, value))
+            .await
     }
 
     /// [`Self::put_as_dbr_nowait`] for a caller that cannot await, waiting
     /// out the send backlog as [`Self::put_no_callback`] does:
     /// `ca_array_put`'s status is known once the request is queued.
     pub fn put_as_dbr_no_callback(&self, dbr_type: u16, value: &EpicsValue) -> CaResult<()> {
-        self.send_backlog_drained_blocking()?;
-        self.write_as(dbr_type, value)
+        self.admitted_blocking(|snap| self.write_as(snap, dbr_type, value))
     }
 
     /// A `CA_PROTO_WRITE` under `dbr_type`, sent at once.
-    fn write_as(&self, dbr_type: u16, value: &EpicsValue) -> CaResult<()> {
-        self.with_snapshot(|snap| {
-            self.send_write_nowait_fast(snap, dbr_type, admit_write(snap, value)?)
-        })
+    fn write_as(&self, snap: &Admitted<'_>, dbr_type: u16, value: &EpicsValue) -> CaResult<()> {
+        self.send_write_nowait_fast(snap, dbr_type, admit_write(snap, value)?)
     }
 
     /// Write a string value to the channel as `DBR_STRING` (DBR type 0)
@@ -3086,10 +3125,8 @@ impl CaChannel {
         // DBR_STRING = 0; count 1. The server interprets the bytes
         // against its own field type (e.g. ENUM menu resolution).
         let value = EpicsValue::String(value.into());
-        self.within(timeout, || {
-            Ok(self
-                .with_snapshot(|snap| self.send_write_notify(snap, 0, &value))?
-                .reply())
+        self.within(timeout, |snap| {
+            Ok(self.send_write_notify(snap, 0, &value)?.reply())
         })
         .await
     }
@@ -3099,8 +3136,8 @@ impl CaChannel {
     /// [`Self::put_nowait`] does and never for the server's acknowledgement.
     pub async fn put_string_nowait(&self, value: &str) -> CaResult<()> {
         let value = EpicsValue::String(value.into());
-        self.send_backlog_drained().await?;
-        self.with_snapshot(|snap| self.send_write_nowait_fast(snap, 0, admit_write(snap, &value)?))
+        self.admitted(|snap| self.send_write_nowait_fast(snap, 0, admit_write(snap, &value)?))
+            .await
     }
 
     /// Array variant of [`Self::put_string`] — writes `values` as a
@@ -3117,10 +3154,8 @@ impl CaChannel {
         let value = EpicsValue::StringArray(values.iter().map(PvString::from).collect());
         // DBR_STRING = 0. The server interprets each 40-byte element
         // against its own field type (e.g. ENUM menu resolution).
-        self.within(timeout, || {
-            Ok(self
-                .with_snapshot(|snap| self.send_write_notify(snap, 0, &value))?
-                .reply())
+        self.within(timeout, |snap| {
+            Ok(self.send_write_notify(snap, 0, &value)?.reply())
         })
         .await
     }
@@ -3130,8 +3165,8 @@ impl CaChannel {
     /// acknowledgement.
     pub async fn put_string_array_nowait(&self, values: &[String]) -> CaResult<()> {
         let value = EpicsValue::StringArray(values.iter().map(PvString::from).collect());
-        self.send_backlog_drained().await?;
-        self.with_snapshot(|snap| self.send_write_nowait_fast(snap, 0, admit_write(snap, &value)?))
+        self.admitted(|snap| self.send_write_nowait_fast(snap, 0, admit_write(snap, &value)?))
+            .await
     }
 
     pub async fn subscribe(&self) -> CaResult<MonitorHandle> {

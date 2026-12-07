@@ -90,7 +90,17 @@ pub(crate) struct SendBacklog {
     /// (`tcpiiu.cpp:1727-1736`).
     unresponsive: AtomicBool,
     changed: epics_base_rs::runtime::sync::Notify,
+    /// Held from a request's admission through its queuing, so no two
+    /// requests are admitted on one reading of `bytes`: C decides and queues
+    /// under the client mutex, each waiter re-checking as it leaves the wait
+    /// (`tcpiiu.cpp:1725-1741`).
+    admission: parking_lot::Mutex<()>,
 }
+
+/// Proof that a circuit's send queue admitted the request being queued:
+/// only [`CircuitIo::admit_and_queue`] and its blocking form make one, for as
+/// long as their `enqueue` runs.
+pub(crate) struct Admission(());
 
 // --- Channel snapshot sidecar (Option C, Phase B) ---
 
@@ -1170,40 +1180,96 @@ impl CircuitIo {
 
     /// C `ca_client_context::eliminateExcessiveSendBacklog`
     /// (`ca_client_context.cpp:798-820`) with `tcpiiu::flush`
-    /// (`tcpiiu.cpp:1710-1744`): past [`SEND_BACKLOG_WAIT_ABOVE`] queued, a
-    /// request waits until the circuit has drained to
-    /// [`SEND_BACKLOG_RESUME_AT`], failing only once the circuit is
-    /// unresponsive or gone. User code running as a client callback never
-    /// waits, as on libca's callback thread: it would hold up every other
-    /// callback of its client.
-    pub(crate) async fn send_backlog_drained(&self) -> CaResult<()> {
-        if !self.must_wait() {
-            return Ok(());
+    /// (`tcpiiu.cpp:1710-1744`), and the request's queuing: past
+    /// [`SEND_BACKLOG_WAIT_ABOVE`] queued, the request waits until the
+    /// circuit has drained to [`SEND_BACKLOG_RESUME_AT`], failing only once
+    /// the circuit is unresponsive or gone; `enqueue` then queues it under
+    /// the same admission, so the reading that admitted it is the one it is
+    /// queued on. User code running as a client callback never waits, as on
+    /// libca's callback thread (`tcpiiu.cpp:1719`): it would hold up every
+    /// other callback of its client.
+    pub(crate) async fn admit_and_queue<R>(
+        &self,
+        enqueue: impl FnOnce(&Admission) -> CaResult<R>,
+    ) -> CaResult<R> {
+        let mut enqueue = Some(enqueue);
+        if super::callbacks::in_callback() {
+            return self.admit_at_once(&mut enqueue);
         }
+        self.admit_waiting(&mut enqueue).await
+    }
+
+    /// [`Self::admit_and_queue`] for a request its caller cannot await: the
+    /// calling thread blocks, as libca's does, unless blocking it could hold
+    /// up the drain it waits for — user code running as a client callback,
+    /// or a thread whose executor cannot hand its tasks over — which is
+    /// admitted at once, as on libca's callback thread.
+    pub(crate) fn admit_and_queue_blocking<R>(
+        &self,
+        enqueue: impl FnOnce(&Admission) -> CaResult<R>,
+    ) -> CaResult<R> {
+        let mut enqueue = Some(enqueue);
+        if !super::callbacks::in_callback() {
+            if let Some(queued) = self.try_admit(SEND_BACKLOG_WAIT_ABOVE, &mut enqueue) {
+                return queued;
+            }
+            if let Ok(queued) =
+                epics_base_rs::runtime::task::block_on_sync(self.admit_waiting(&mut enqueue))
+            {
+                return queued;
+            }
+        }
+        self.admit_at_once(&mut enqueue)
+    }
+
+    /// The wait [`Self::admit_and_queue`] makes, for a request queued by
+    /// other means: a subscription, which the coordinator sends.
+    pub(crate) async fn send_backlog_drained(&self) -> CaResult<()> {
+        self.admit_and_queue(|_| Ok(())).await
+    }
+
+    async fn admit_waiting<R>(
+        &self,
+        enqueue: &mut Option<impl FnOnce(&Admission) -> CaResult<R>>,
+    ) -> CaResult<R> {
+        let mut limit = SEND_BACKLOG_WAIT_ABOVE;
         loop {
             let changed = self.send.changed.notified();
             let mut changed = std::pin::pin!(changed);
             changed.as_mut().enable();
+            if let Some(queued) = self.try_admit(limit, enqueue) {
+                return queued;
+            }
             if !self.is_open() || self.send.unresponsive.load(Ordering::SeqCst) {
                 return Err(CaError::Disconnected);
             }
-            if self.send.bytes.load(Ordering::SeqCst) <= SEND_BACKLOG_RESUME_AT {
-                return Ok(());
-            }
+            limit = SEND_BACKLOG_RESUME_AT;
             changed.await;
         }
     }
 
-    /// [`Self::send_backlog_drained`] for a request its caller cannot await:
-    /// the calling thread blocks, as libca's does, unless blocking it could
-    /// hold up the drain it waits for — user code running as a client
-    /// callback, or a thread whose executor cannot hand its tasks over —
-    /// which queues at once, as libca's callback thread does.
-    pub(crate) fn send_backlog_drained_blocking(&self) -> CaResult<()> {
-        if !self.must_wait() {
-            return Ok(());
+    /// A request that does not wait.
+    fn admit_at_once<R>(
+        &self,
+        enqueue: &mut Option<impl FnOnce(&Admission) -> CaResult<R>>,
+    ) -> CaResult<R> {
+        self.try_admit(usize::MAX, enqueue)
+            .expect("an unbounded admission admits")
+    }
+
+    /// `enqueue` run under the admission when at most `limit` bytes are
+    /// queued; `None`, and `enqueue` kept, otherwise.
+    fn try_admit<R>(
+        &self,
+        limit: usize,
+        enqueue: &mut Option<impl FnOnce(&Admission) -> CaResult<R>>,
+    ) -> Option<CaResult<R>> {
+        let _admission = self.send.admission.lock();
+        if self.send.bytes.load(Ordering::SeqCst) > limit {
+            return None;
         }
-        epics_base_rs::runtime::task::block_on_sync(self.send_backlog_drained()).unwrap_or(Ok(()))
+        let enqueue = enqueue.take().expect("a request is queued once");
+        Some(enqueue(&Admission(())))
     }
 
     /// Whether a request made now waits in [`Self::send_backlog_drained`]: it
@@ -1838,7 +1904,7 @@ mod send_backlog_tests {
     }
 
     /// A current-thread runtime cannot hand its tasks over, so a request
-    /// that cannot await is sent at once there rather than park the drain.
+    /// that cannot await is queued at once there rather than park the drain.
     #[cfg(tokio_backend)]
     #[test]
     fn a_current_thread_runtime_sends_at_once() {
@@ -1847,8 +1913,80 @@ mod send_backlog_tests {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let got = rt.block_on(async { io.send_backlog_drained_blocking() });
+        let got = rt.block_on(async { io.admit_and_queue_blocking(|_| Ok(())) });
         assert!(matches!(got, Ok(())), "{got:?}");
+    }
+
+    /// Waiters woken together leave the wait one at a time, each on the
+    /// queue the one before it left (`tcpiiu.cpp:1703-1705`, `:1757-1766`).
+    #[test]
+    fn waiters_woken_together_are_admitted_one_at_a_time() {
+        let (io, _frames) = queued(SEND_BACKLOG_WAIT_ABOVE + 1);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let writer = DirectServerWriter::new(tx, io.clone());
+        // Each frame takes the queue one byte past where a waiter resumes.
+        let request =
+            || io.admit_and_queue(|_| writer.send_frame(vec![0; SEND_BACKLOG_RESUME_AT + 1]));
+        let (mut first, mut second) = (pin!(request()), pin!(request()));
+        assert!(poll(first.as_mut()).is_pending());
+        assert!(poll(second.as_mut()).is_pending());
+        io.sent(SEND_BACKLOG_WAIT_ABOVE + 1);
+        assert!(matches!(poll(first.as_mut()), Poll::Ready(Ok(()))));
+        assert!(
+            poll(second.as_mut()).is_pending(),
+            "admitted on the queue before the first's frame"
+        );
+        io.sent(SEND_BACKLOG_RESUME_AT);
+        assert!(matches!(poll(second.as_mut()), Poll::Ready(Ok(()))));
+    }
+
+    /// A request decides on the queue only after the one admitted before it
+    /// has queued: C admits and queues under one mutex (`tcpiiu.cpp:1710-1744`).
+    #[test]
+    fn a_request_is_admitted_only_after_the_one_before_it_queued() {
+        let (io, _frames) = queued(0);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let writer = DirectServerWriter::new(tx, io.clone());
+        let (inside_tx, inside_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let first = std::thread::spawn({
+            let (io, writer) = (io.clone(), writer.clone());
+            move || {
+                io.admit_and_queue_blocking(|_| {
+                    inside_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    writer.send_frame(vec![0; SEND_BACKLOG_WAIT_ABOVE + 1])
+                })
+            }
+        });
+        inside_rx.recv().unwrap();
+        let decided = Arc::new(AtomicBool::new(false));
+        let second = std::thread::spawn({
+            let (io, decided) = (io.clone(), decided.clone());
+            move || {
+                let mut wait = pin!(io.admit_and_queue(|_| {
+                    decided.store(true, Ordering::SeqCst);
+                    Ok(())
+                }));
+                poll(wait.as_mut())
+            }
+        });
+        // absence-window: a request waiting on another's admission marks no
+        // point it has reached, so the second is given time to decide on the
+        // first's reading, which only the admission held across `enqueue`
+        // denies it.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !decided.load(Ordering::SeqCst),
+            "admitted on the first's reading"
+        );
+        release_tx.send(()).unwrap();
+        assert!(matches!(first.join().unwrap(), Ok(())));
+        assert!(
+            second.join().unwrap().is_pending(),
+            "the second waits on the first's frame"
+        );
+        assert!(!decided.load(Ordering::SeqCst));
     }
 
     #[test]

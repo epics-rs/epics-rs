@@ -3876,6 +3876,10 @@ where
         Err(_) => return Err(td.lost()),
     }
     let mut events_since_ack: u32 = 0;
+    // A failed ACK means the channel or circuit is ending, which closes the
+    // stream: the updates already read are still delivered, ahead of the
+    // end read after them (`clientmon.cpp:409-421`, `:743-747`).
+    let mut acking = flow.pipeline;
     loop {
         // Honour stop() — caller dropped the handle or called
         // stop_sync().
@@ -3940,15 +3944,16 @@ where
             // status-only FINISH does (no ACK — the op is over).
             return td.finished();
         }
-        if flow.pipeline && events_since_ack >= flow.ack_at {
+        if acking && events_since_ack >= flow.ack_at {
             let ack = codec.build_monitor_ack(sid, ioid, events_since_ack);
-            if server.send_for_channel(sid, ack).await.is_err() {
-                return Err(td.lost());
+            if server.send_for_channel(sid, ack).await.is_ok() {
+                if let Some(s) = &state {
+                    s.stats.lock().n_acks += 1;
+                }
+                events_since_ack = 0;
+            } else {
+                acking = false;
             }
-            if let Some(s) = &state {
-                s.stats.lock().n_acks += 1;
-            }
-            events_since_ack = 0;
         }
     }
 }

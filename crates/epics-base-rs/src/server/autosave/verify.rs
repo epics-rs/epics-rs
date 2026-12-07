@@ -235,13 +235,17 @@ fn char_string(value: &EpicsValue) -> Vec<u8> {
 /// channel when it connected in time.
 async fn connect(db: &PvDatabase, pv: &[u8]) -> Option<std::sync::Arc<dyn ClientChannel>> {
     let chid = db.ca_client().create_channel(pv).await?;
-    let connected = async {
-        while let Some(c) = chid.next_connection().await {
+    let (connects, connected) = tokio::sync::watch::channel(false);
+    let _handler = chid
+        .subscribe_connection(Box::new(move |c| {
             if c == Connection::Connected {
-                return true;
+                connects.send_replace(true);
             }
-        }
-        false
+        }))
+        .ok()?;
+    let connected = async move {
+        let mut connected = connected;
+        connected.wait_for(|connected| *connected).await.is_ok()
     };
     match crate::runtime::task::timeout(PEND_TIME, connected).await {
         Ok(true) => Some(chid),

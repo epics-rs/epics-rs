@@ -1687,6 +1687,13 @@ mod tests {
             None
         }
 
+        fn subscribe_connection(
+            &self,
+            _: Box<dyn Fn(Connection) + Send + Sync>,
+        ) -> Result<ClientSubscription, String> {
+            Ok(ClientSubscription::new(()))
+        }
+
         async fn issue_get<'s>(&self, _: u16, _: u32, _: &'s mut GetSlot) -> IssuedGet<'s> {
             unreachable!()
         }
@@ -1799,6 +1806,13 @@ mod tests {
 
         async fn next_connection(&self) -> Option<Connection> {
             None
+        }
+
+        fn subscribe_connection(
+            &self,
+            _: Box<dyn Fn(Connection) + Send + Sync>,
+        ) -> Result<ClientSubscription, String> {
+            Ok(ClientSubscription::new(()))
         }
 
         async fn issue_get<'s>(&self, _: u16, _: u32, _: &'s mut GetSlot) -> IssuedGet<'s> {

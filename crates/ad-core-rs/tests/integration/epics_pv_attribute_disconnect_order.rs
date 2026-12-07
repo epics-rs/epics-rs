@@ -60,6 +60,13 @@ impl ClientChannel for Script {
         self.edges.lock().await.recv().await
     }
 
+    fn subscribe_connection(
+        &self,
+        _: Box<dyn Fn(Connection) + Send + Sync>,
+    ) -> Result<ClientSubscription, String> {
+        Ok(ClientSubscription::new(()))
+    }
+
     async fn issue_get<'s>(&self, _: u16, _: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {
         slot.ready(Err("scripted".into()))
     }

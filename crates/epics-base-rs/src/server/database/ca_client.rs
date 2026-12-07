@@ -66,6 +66,21 @@ pub trait ClientChannel: Send + Sync {
     /// is in when it is first asked; `None` once the channel is gone.
     async fn next_connection(&self) -> Option<Connection>;
 
+    /// `ca_create_channel`'s connection handler: called with each change
+    /// [`Self::next_connection`] reports, from the channel's connect (at once
+    /// when it is connected now), until the returned subscription drops. A
+    /// network channel calls it on the thread its subscriptions are called
+    /// on, one call at a time with theirs and in its place among their
+    /// events, as libca calls both from its receive thread: no event after
+    /// a change reaches a subscription before the handler hears of it, nor
+    /// the change before the events ahead of it. An in-process channel calls
+    /// it once, `Connected`, on the calling thread, as `dbChannelIO` connects
+    /// (`dbChannelIO.cpp:43-47`).
+    fn subscribe_connection(
+        &self,
+        handler: Box<dyn Fn(Connection) + Send + Sync>,
+    ) -> Result<ClientSubscription, String>;
+
     /// `ca_array_get_callback` of `count` elements of `dbr_type`, issued
     /// when this resolves: a channel with a send queue first waits, without
     /// blocking the calling thread, for the room libca's
@@ -529,6 +544,16 @@ impl InProcessEvents {
         callback: Box<dyn Fn(Ordered) + Send + Sync>,
     ) -> Result<ClientSubscription, String> {
         self.subscribe_route(NetworkRoute::Ordered(NetworkFlow::new(values, callback)))
+    }
+
+    /// [`Self::subscribe_network`] of a network channel's connection
+    /// handler: each change `changes` yields reaches `handler` there.
+    pub fn subscribe_network_connection(
+        &self,
+        changes: Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<Connection>> + Send>,
+        handler: Box<dyn Fn(Connection) + Send + Sync>,
+    ) -> Result<ClientSubscription, String> {
+        self.subscribe_route(NetworkRoute::Connection(NetworkFlow::new(changes, handler)))
     }
 
     fn subscribe_route(&self, route: NetworkRoute) -> Result<ClientSubscription, String> {
@@ -1009,6 +1034,7 @@ pub type NetworkValues = Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<Ordered>
 enum NetworkRoute {
     Events(NetworkFlow<CaResult<Snapshot>>),
     Ordered(NetworkFlow<Ordered>),
+    Connection(NetworkFlow<Connection>),
 }
 
 impl NetworkRoute {
@@ -1017,6 +1043,7 @@ impl NetworkRoute {
         match self {
             Self::Events(flow) => flow.deliver(cx),
             Self::Ordered(flow) => flow.deliver(cx),
+            Self::Connection(flow) => flow.deliver(cx),
         }
     }
 
@@ -1025,6 +1052,7 @@ impl NetworkRoute {
         match self {
             Self::Events(flow) => flow.end(),
             Self::Ordered(flow) => flow.end(),
+            Self::Connection(flow) => flow.end(),
         }
     }
 }
@@ -1364,6 +1392,14 @@ impl ClientChannel for LocalClientChannel {
             Poll::Pending
         })
         .await
+    }
+
+    fn subscribe_connection(
+        &self,
+        handler: Box<dyn Fn(Connection) + Send + Sync>,
+    ) -> Result<ClientSubscription, String> {
+        handler(Connection::Connected);
+        Ok(ClientSubscription::new(handler))
     }
 
     async fn issue_get<'s>(

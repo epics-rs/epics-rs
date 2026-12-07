@@ -134,8 +134,14 @@ pub(crate) enum IoidSlot {
     /// delete the `Reusable` slot the next GET reply is routed to.
     TwoShot(VecDeque<oneshot::Sender<Reply>>),
     /// Multi-frame ops whose frame count the op itself bounds (GetField,
-    /// `PutOp`): unbounded channel.
-    Stream(mpsc::UnboundedSender<Reply>),
+    /// `PutOp`): unbounded channel. `outstanding` counts the op's requests
+    /// no reply has answered, so a reply with none faults the circuit
+    /// instead of answering the op's next request, as pvxs refuses a reply
+    /// its op's state does not expect (`clientget.cpp:494-510`).
+    Stream {
+        tx: mpsc::UnboundedSender<Reply>,
+        outstanding: u32,
+    },
     /// MONITOR: the server-driven stream, bounded at the subscription's
     /// `queueSize` with pvxs's tail squash
     /// ([`crate::client_native::monitor_queue`]).
@@ -1336,10 +1342,27 @@ impl ServerConn {
     pub fn send_for_channel_sync(&self, sid: u32, frame: Vec<u8>) -> PvaResult<()> {
         self.while_sid_live(sid, |chan| {
             let len = frame.len() as u64;
+            self.count_request(&frame);
             self.send_sync(frame)?;
             chan.count_tx(len);
             Ok(())
         })
+    }
+
+    /// Counts `frame`, when it is a request of an [`IoidSlot::Stream`] op, as
+    /// awaiting the reply the router will take it off for. Counted before it
+    /// is queued, so its reply cannot be routed first.
+    fn count_request(&self, frame: &[u8]) {
+        let Some((cmd, ioid)) = request_ioid(frame) else {
+            return;
+        };
+        let expected = self.ioid_to_cmd.get(&ioid).map(|c| *c);
+        if expected == Some(cmd)
+            && let Some(mut slot) = self.by_ioid.get_mut(&ioid)
+            && let IoidSlot::Stream { outstanding, .. } = slot.value_mut()
+        {
+            *outstanding += 1;
+        }
     }
 
     /// Runs `send` with channel `sid`'s counters while the SID is live; a SID
@@ -1458,7 +1481,8 @@ impl ServerConn {
         expected_cmd: u8,
     ) -> mpsc::UnboundedReceiver<Reply> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.by_ioid.insert(ioid, IoidSlot::Stream(tx));
+        self.by_ioid
+            .insert(ioid, IoidSlot::Stream { tx, outstanding: 0 });
         self.ioid_to_sid.bind(ioid, sid);
         self.ioid_to_cmd.insert(ioid, expected_cmd);
         rx
@@ -2111,7 +2135,13 @@ fn route_frame(
                         let _ = tx.send(reply(frame));
                     }
                 }
-                IoidSlot::Stream(tx) => {
+                IoidSlot::Stream { tx, outstanding } => {
+                    let Some(left) = outstanding.checked_sub(1) else {
+                        return Err(FrameFault(format!(
+                            "reply on IOID {ioid} with no request outstanding"
+                        )));
+                    };
+                    *outstanding = left;
                     let _ = tx.send(reply(frame));
                 }
                 IoidSlot::Monitor(sink) => {
@@ -2184,6 +2214,14 @@ fn log_server_message(payload: &[u8], order: ByteOrder) -> Result<(), FrameFault
         }
     }
     Ok(())
+}
+
+/// The command and IOID of an outbound op request, whose body opens with
+/// `sid, ioid`.
+fn request_ioid(frame: &[u8]) -> Option<(u8, u32)> {
+    let header = PvaHeader::decode(&mut std::io::Cursor::new(frame)).ok()?;
+    let ioid = peek_u32(frame.get(PvaHeader::SIZE..)?, 4, header.flags.byte_order())?;
+    Some((header.command, ioid))
 }
 
 fn peek_u32(payload: &[u8], offset: usize, order: ByteOrder) -> Option<u32> {
@@ -3166,11 +3204,29 @@ pub(crate) mod tests {
         let (tx_a, mut rx_a) = mpsc::unbounded_channel::<Reply>();
         let (tx_b, mut rx_b) = mpsc::unbounded_channel::<Reply>();
         let (tx_c, mut rx_c) = mpsc::unbounded_channel::<Reply>();
-        by_ioid.insert(1001, IoidSlot::Stream(tx_a));
+        by_ioid.insert(
+            1001,
+            IoidSlot::Stream {
+                tx: tx_a,
+                outstanding: 0,
+            },
+        );
         ioid_to_sid.bind(1001, sid);
-        by_ioid.insert(1002, IoidSlot::Stream(tx_b));
+        by_ioid.insert(
+            1002,
+            IoidSlot::Stream {
+                tx: tx_b,
+                outstanding: 0,
+            },
+        );
         ioid_to_sid.bind(1002, sid);
-        by_ioid.insert(1003, IoidSlot::Stream(tx_c));
+        by_ioid.insert(
+            1003,
+            IoidSlot::Stream {
+                tx: tx_c,
+                outstanding: 0,
+            },
+        );
         ioid_to_sid.bind(1003, other_sid);
         by_sid_close.insert(sid, Arc::new(Binding::default()));
 
@@ -3242,13 +3298,31 @@ pub(crate) mod tests {
         let (tx_a, _rx_a) = mpsc::unbounded_channel::<Reply>();
         let (tx_b, _rx_b) = mpsc::unbounded_channel::<Reply>();
         let (tx_c, _rx_c) = mpsc::unbounded_channel::<Reply>();
-        by_ioid.insert(2001, IoidSlot::Stream(tx_a));
+        by_ioid.insert(
+            2001,
+            IoidSlot::Stream {
+                tx: tx_a,
+                outstanding: 0,
+            },
+        );
         ioid_to_sid.bind(2001, sid);
         ioid_to_cmd.insert(2001, Command::Get.code());
-        by_ioid.insert(2002, IoidSlot::Stream(tx_b));
+        by_ioid.insert(
+            2002,
+            IoidSlot::Stream {
+                tx: tx_b,
+                outstanding: 0,
+            },
+        );
         ioid_to_sid.bind(2002, sid);
         ioid_to_cmd.insert(2002, Command::Monitor.code());
-        by_ioid.insert(2003, IoidSlot::Stream(tx_c));
+        by_ioid.insert(
+            2003,
+            IoidSlot::Stream {
+                tx: tx_c,
+                outstanding: 0,
+            },
+        );
         ioid_to_sid.bind(2003, other_sid);
         ioid_to_cmd.insert(2003, Command::Get.code());
         by_sid_close.insert(sid, Arc::new(Binding::default()));
@@ -3831,7 +3905,15 @@ pub(crate) mod tests {
     async fn large_replies_arrive_whole_across_split_writes() {
         use tokio::io::AsyncWriteExt;
         let (conn, mut sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
         let mut replies = conn.register_ioid_stream(1, 7, Command::Get.code());
+        for _ in 0..4 {
+            conn.send_for_channel_sync(
+                1,
+                crate::codec::PvaCodec { big_endian: false }.build_get(1, 7),
+            )
+            .unwrap();
+        }
         let reply = |len: usize, seed: u8| {
             let mut payload = Vec::new();
             payload.put_u32(7, ByteOrder::Little);
@@ -5461,7 +5543,7 @@ pub(crate) mod tests {
         by_ioid.insert(1, IoidSlot::Monitor(sink));
         ioid_to_cmd.insert(1, Command::Monitor.code());
         let (tx, mut rx) = mpsc::unbounded_channel::<Reply>();
-        by_ioid.insert(2, IoidSlot::Stream(tx));
+        by_ioid.insert(2, IoidSlot::Stream { tx, outstanding: 1 });
         ioid_to_cmd.insert(2, Command::Put.code());
 
         route(1, Command::Monitor);
@@ -5920,5 +6002,42 @@ pub(crate) mod tests {
         .expect("the client never answered the CREATE_CHANNEL reply");
         assert!(conn.op_introspection.contains_key(&98));
         assert!(!conn.op_introspection.contains_key(&99));
+    }
+
+    /// A reply a Stream op did not request faults the circuit rather than
+    /// answering the op's next request (pvxs `clientget.cpp:494-510`).
+    // RTEMS-EXEC-MODEL-ALLOW(1): unverified - written for the exec-backend
+    // suite (hand-built test runtime, mock TCP server), not yet run there.
+    #[tokio::test]
+    async fn an_unrequested_stream_reply_closes_the_circuit() {
+        use tokio::io::AsyncWriteExt;
+        let (conn, mut sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        let mut replies = conn.register_ioid_stream(1, 7, Command::Put.code());
+        conn.send_for_channel_sync(
+            1,
+            crate::codec::PvaCodec { big_endian: false }.build_put_get(1, 7),
+        )
+        .unwrap();
+        let order = ByteOrder::Little;
+        let mut done = Vec::new();
+        for _ in 0..2 {
+            let mut payload = Vec::new();
+            payload.put_u32(7, order);
+            payload.put_u8(0x00);
+            Status::ok().write_into(order, &mut payload);
+            PvaHeader::application(true, order, Command::Put.code(), payload.len() as u32)
+                .write_into(&mut done);
+            done.extend_from_slice(&payload);
+        }
+        sock.write_all(&done).await.unwrap();
+        tokio::time::timeout(fact_budget::FACT_BUDGET, conn.wait_closed())
+            .await
+            .expect("a second PUT reply to one request left the circuit open");
+        assert!(
+            replies.recv().await.is_some(),
+            "the requested reply is routed"
+        );
+        assert!(replies.recv().await.is_none(), "the unrequested one is not");
     }
 }

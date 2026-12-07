@@ -88,7 +88,10 @@ pub struct Channel {
     state: RwLock<ChannelState>,
     /// Serializes state transitions so concurrent ops don't open multiple
     /// connections.
-    transition_lock: Mutex<()>,
+    transition_lock: Arc<Mutex<()>>,
+    /// Cancelled as the channel closes, or its client does: a task of the
+    /// channel's, which holds it only weakly, learns of the close here.
+    closed: tokio_util::sync::CancellationToken,
     /// Pulsed whenever the state changes. Monitor loops await this to learn
     /// of disconnect / reconnect.
     pub state_changed: Notify,
@@ -534,21 +537,29 @@ impl Drop for OpWaits<'_> {
     }
 }
 
-/// The transition lock, held to move the channel on: by an op's `resolve` or
-/// the act task. A channel its connectors hold that is left unbound goes
-/// back in the ring, which a failed or abandoned attempt left it out of.
-struct Resolving<'a> {
-    ch: &'a Arc<Channel>,
-    _lock: tokio::sync::MutexGuard<'a, ()>,
+/// The transition lock, held to move the channel on: by an op's `resolve`,
+/// the pass it hands an attempt to, or the act task. A channel its
+/// connectors hold that is left unbound goes back in the ring, which a
+/// failed or abandoned attempt left it out of. It holds the channel weakly,
+/// so a pass waiting on the wire keeps no unused channel alive.
+struct Resolving {
+    ch: std::sync::Weak<Channel>,
+    _lock: tokio::sync::OwnedMutexGuard<()>,
 }
 
-impl Drop for Resolving<'_> {
+impl Drop for Resolving {
     fn drop(&mut self) {
-        let mut c = self.ch.link.connectors.lock();
-        if c.bound.is_none() {
-            c.resolve(self.ch);
+        if let Some(ch) = self.ch.upgrade() {
+            let mut c = ch.link.connectors.lock();
+            if c.bound.is_none() {
+                c.resolve(&ch);
+            }
         }
     }
+}
+
+fn channel_closed() -> PvaError {
+    PvaError::Protocol("channel closed".into())
 }
 
 /// How one pass over a channel's candidates ended.
@@ -1194,7 +1205,8 @@ impl Channel {
             reactor,
             cid: NEXT_CID.fetch_add(1, Ordering::Relaxed),
             state: RwLock::new(ChannelState::Idle),
-            transition_lock: Mutex::new(()),
+            transition_lock: Arc::new(Mutex::new(())),
+            closed: pool.shutdown.child_token(),
             state_changed: Notify::new(),
             user,
             host,
@@ -1228,7 +1240,8 @@ impl Channel {
             reactor,
             cid: NEXT_CID.fetch_add(1, Ordering::Relaxed),
             state: RwLock::new(ChannelState::Idle),
-            transition_lock: Mutex::new(()),
+            transition_lock: Arc::new(Mutex::new(())),
+            closed: pool.shutdown.child_token(),
             state_changed: Notify::new(),
             user,
             host,
@@ -1318,23 +1331,12 @@ impl Channel {
     /// not in the client's map, so `PvaClient::close` reaches it only through
     /// the pool, which refuses every connect from then on.
     pub(crate) fn is_closed(&self) -> bool {
-        matches!(*self.state.read(), ChannelState::Closed) || self.pool.is_shutdown()
+        self.closed.is_cancelled()
     }
 
     /// Resolves once [`Self::is_closed`] holds.
     pub(crate) async fn until_closed(&self) {
-        loop {
-            let changed = self.state_changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if self.is_closed() {
-                return;
-            }
-            tokio::select! {
-                () = changed => {}
-                () = self.pool.shutdown.cancelled() => return,
-            }
-        }
+        self.closed.cancelled().await;
     }
 
     /// pvxs `Channel::disconnect` (`client.cpp:151-228`): end the binding as a
@@ -1478,7 +1480,7 @@ impl Channel {
     /// [`Self::ensure_active`] past its quick path.
     async fn resolve(self: &Arc<Self>) -> PvaResult<(Arc<ServerConn>, u32)> {
         // Serialize transitions across concurrent callers.
-        let _resolving = self.resolving().await;
+        let mut resolving = self.resolving().await;
 
         let is_direct = matches!(self.resolver, Resolver::Direct(_));
         // A searched CREATE_CHANNEL refusal is a channel-state transition (back
@@ -1568,7 +1570,9 @@ impl Channel {
                     }
                 }
             };
-            match self.attempt(&candidates, is_direct).await? {
+            let (back, attempt) = self.pass(resolving, candidates, is_direct).await?;
+            resolving = back;
+            match attempt {
                 Attempt::Bound(server, sid) => return Ok((server, sid)),
                 // A searched CREATE_CHANNEL refusal re-enters the search ring
                 // and keeps the waiting operation pending (pvxs
@@ -1588,16 +1592,46 @@ impl Channel {
         }
     }
 
+    /// [`Self::attempt`] on a task of the channel's, which holds `resolving`
+    /// until it ends: an op that gives up leaves its dial and CREATE_CHANNEL
+    /// to the channel, and a late reply binds it, as pvxs keeps the channel
+    /// creating (`clientconn.cpp:396-404`). A close ends the pass.
+    async fn pass(
+        self: &Arc<Self>,
+        resolving: Resolving,
+        candidates: Vec<Candidate>,
+        is_direct: bool,
+    ) -> PvaResult<(Resolving, Attempt)> {
+        let ch = Arc::downgrade(self);
+        let closed = self.closed.clone();
+        let pass = self.reactor.spawn(async move {
+            let attempt = tokio::select! {
+                biased;
+                () = closed.cancelled() => Err(channel_closed()),
+                r = Self::attempt(&ch, &candidates, is_direct) => r,
+            };
+            (resolving, attempt)
+        });
+        let (resolving, attempt) = pass
+            .await
+            .map_err(|e| PvaError::Protocol(format!("connect attempt ended: {e}")))?;
+        Ok((resolving, attempt?))
+    }
+
     /// One pass over `candidates`: connect, create, bind. A searched channel
     /// that every candidate refused goes back to searching; any other failure
-    /// arms the holdoff its class calls for.
+    /// arms the holdoff its class calls for. It holds `ch` only between waits,
+    /// as pvxs holds a connecting or creating channel weakly
+    /// (`clientimpl.h:100-103`): one nobody else holds is swept meanwhile, and
+    /// its close ends the pass.
     async fn attempt(
-        self: &Arc<Self>,
+        ch: &std::sync::Weak<Self>,
         candidates: &[Candidate],
         is_direct: bool,
     ) -> PvaResult<Attempt> {
+        let held = || ch.upgrade().ok_or_else(channel_closed);
         if candidates.is_empty() {
-            if self.hold_off(reconnect_holdoff(None, is_direct)) {
+            if held()?.hold_off(reconnect_holdoff(None, is_direct)) {
                 return Ok(Attempt::HeldOff);
             }
             return Ok(Attempt::Failed(PvaError::Protocol(
@@ -1609,72 +1643,76 @@ impl Channel {
         let mut last_failure: Option<FailureClass> = None;
         let mut saw_connect_failure = false;
         for (idx, cand) in candidates.iter().enumerate() {
-            self.set_state(ChannelState::Connecting)?;
-            match self
-                .pool
+            let (pool, reactor, user, host, tcp_timeout) = {
+                let this = held()?;
+                this.set_state(ChannelState::Connecting)?;
+                (
+                    Arc::clone(&this.pool),
+                    this.reactor.clone(),
+                    this.user.clone(),
+                    this.host.clone(),
+                    this.tcp_timeout,
+                )
+            };
+            let server = match pool
                 .get_or_connect(
-                    self.reactor(),
+                    &reactor,
                     cand.addr,
-                    self.user.as_bytes(),
-                    self.host.as_bytes(),
-                    self.tcp_timeout,
+                    user.as_bytes(),
+                    host.as_bytes(),
+                    tcp_timeout,
                 )
                 .await
             {
+                Ok(server) => server,
                 Err(e) => {
                     last_err = Some(e);
                     last_failure = Some(FailureClass::Connect);
                     saw_connect_failure = true;
                     continue;
                 }
-                Ok(server) => {
-                    let bound = match self.do_create_channel(&server).await {
-                        // A channel closed meanwhile ends the connect (`?`),
-                        // as every other refused transition here does.
-                        Ok((created, binding)) => self
-                            .activate(
-                                created,
-                                binding,
-                                &server,
-                                // Capture the GUID the resolving
-                                // SEARCH_RESPONSE carried for this PV
-                                // (`cand.guid`), so the stored
-                                // `expected_guid` is the identity of the
-                                // server that actually claimed the name —
-                                // pvxs `procSearchReply` parity, where
-                                // `chan->guid` is set from the reply, not
-                                // from a beacon. For a `Direct` resolver
-                                // (no search) fall back to the beacon
-                                // tracker's last GUID for the address. If a
-                                // future reconnect observes a different
-                                // GUID, the ensure_active path detects it.
-                                cand.guid
-                                    .or_else(|| self.resolver.last_guid_for(server.addr)),
-                            )?
-                            .ok_or(PvaError::Disconnected),
-                        Err(e) => Err(e),
-                    };
-                    match bound {
-                        Ok(sid) => {
-                            // Stash remaining candidates as alternatives.
-                            let leftovers: Vec<_> =
-                                candidates.iter().skip(idx + 1).copied().collect();
-                            *self.alternatives.lock() = leftovers;
-                            // Successful Active — clear any pending reconnect
-                            // holdoff; the next disconnect re-derives its pacing
-                            // from its own failure class.
-                            *self.holdoff_until.lock() = None;
-                            return Ok(Attempt::Bound(server, sid));
-                        }
-                        Err(e) => {
-                            last_failure = Some(match e {
-                                PvaError::Disconnected => FailureClass::CircuitLost,
-                                _ => FailureClass::CreateRefusal,
-                            });
-                            last_err = Some(e);
-                            continue;
-                        }
-                    }
+            };
+            let bound = match Self::create_channel(ch, &server).await {
+                // A channel closed meanwhile ends the connect (`?`), as every
+                // other refused transition here does.
+                Ok((this, created, binding)) => this
+                    .activate(
+                        created,
+                        binding,
+                        &server,
+                        // Capture the GUID the resolving SEARCH_RESPONSE
+                        // carried for this PV (`cand.guid`), so the stored
+                        // `expected_guid` is the identity of the server that
+                        // actually claimed the name — pvxs `procSearchReply`
+                        // parity, where `chan->guid` is set from the reply,
+                        // not from a beacon. For a `Direct` resolver (no
+                        // search) fall back to the beacon tracker's last GUID
+                        // for the address. If a future reconnect observes a
+                        // different GUID, the ensure_active path detects it.
+                        cand.guid
+                            .or_else(|| this.resolver.last_guid_for(server.addr)),
+                    )?
+                    .ok_or(PvaError::Disconnected),
+                Err(e) => Err(e),
+            };
+            match bound {
+                Ok(sid) => {
+                    let this = held()?;
+                    // Stash remaining candidates as alternatives.
+                    let leftovers: Vec<_> = candidates.iter().skip(idx + 1).copied().collect();
+                    *this.alternatives.lock() = leftovers;
+                    // Successful Active — clear any pending reconnect
+                    // holdoff; the next disconnect re-derives its pacing
+                    // from its own failure class.
+                    *this.holdoff_until.lock() = None;
+                    return Ok(Attempt::Bound(server, sid));
+                }
+                Err(e) => {
+                    last_failure = Some(match e {
+                        PvaError::Disconnected => FailureClass::CircuitLost,
+                        _ => FailureClass::CreateRefusal,
+                    });
+                    last_err = Some(e);
                 }
             }
         }
@@ -1685,7 +1723,7 @@ impl Channel {
         if refusal_reenters_search(last_failure, saw_connect_failure, is_direct) {
             return Ok(Attempt::Refused);
         }
-        if self.hold_off(reconnect_holdoff(last_failure, is_direct)) {
+        if held()?.hold_off(reconnect_holdoff(last_failure, is_direct)) {
             return Ok(Attempt::HeldOff);
         }
         Ok(Attempt::Failed(last_err.unwrap_or_else(|| {
@@ -1791,10 +1829,10 @@ impl Channel {
     }
 
     /// Takes the transition lock to move the channel on.
-    async fn resolving(self: &Arc<Self>) -> Resolving<'_> {
+    async fn resolving(self: &Arc<Self>) -> Resolving {
         Resolving {
-            ch: self,
-            _lock: self.transition_lock.lock().await,
+            ch: Arc::downgrade(self),
+            _lock: Arc::clone(&self.transition_lock).lock_owned().await,
         }
     }
 
@@ -1822,52 +1860,65 @@ impl Channel {
         }
     }
 
-    /// The act task: the channel acts on an answer no op took.
+    /// The act task: the channel acts on an answer no op took. It holds the
+    /// channel only weakly, as [`Self::attempt`] does.
     fn spawn_act(self: &Arc<Self>) {
-        let ch = Arc::clone(self);
+        let ch = Arc::downgrade(self);
+        let closed = self.closed.clone();
         self.reactor.spawn(async move {
             tokio::select! {
                 biased;
-                () = ch.until_closed() => {}
-                () = ch.act_on_found() => {}
+                () = closed.cancelled() => {}
+                () = Self::act_on_found(&ch) => {}
             }
         });
     }
 
     /// Acts on an answer no op took, as the op's own pass would have: an op
     /// that holds the transition lock to wait on it takes the answer itself.
-    async fn act_on_found(self: &Arc<Self>) {
-        let _resolving = self.resolving().await;
-        // pvxs acts on a reply only for a channel still searching
-        // (`client.cpp:926`): one bound since keeps its SID.
-        if !matches!(self.live_or_unbind(), Ok(None)) {
-            let mut slot = self.search.lock();
-            if matches!(*slot, Search::Found(_)) {
-                *slot = Search::None;
-            }
+    async fn act_on_found(ch: &std::sync::Weak<Self>) {
+        let Some(lock) = ch.upgrade().map(|this| Arc::clone(&this.transition_lock)) else {
             return;
-        }
-        let hit = {
-            let mut slot = self.search.lock();
-            match std::mem::take(&mut *slot) {
+        };
+        let _resolving = Resolving {
+            ch: ch.clone(),
+            _lock: lock.lock_owned().await,
+        };
+        let candidate = {
+            let Some(this) = ch.upgrade() else {
+                return;
+            };
+            // pvxs acts on a reply only for a channel still searching
+            // (`client.cpp:926`): one bound since keeps its SID.
+            if !matches!(this.live_or_unbind(), Ok(None)) {
+                let mut slot = this.search.lock();
+                if matches!(*slot, Search::Found(_)) {
+                    *slot = Search::None;
+                }
+                return;
+            }
+            let mut slot = this.search.lock();
+            let hit = match std::mem::take(&mut *slot) {
                 Search::Found(hit) => hit,
                 other => {
                     *slot = other;
                     return;
                 }
+            };
+            if !matches!(this.resolver, Resolver::Search(_)) {
+                return;
+            }
+            Candidate {
+                addr: hit.server,
+                guid: Some(hit.guid),
             }
         };
-        let Resolver::Search(engine) = &self.resolver else {
-            return;
-        };
-        let candidate = Candidate {
-            addr: hit.server,
-            guid: Some(hit.guid),
-        };
-        if let Ok(Attempt::Refused) = self.attempt(&[candidate], false).await
-            && self.set_state(ChannelState::Searching).is_ok()
+        if let Ok(Attempt::Refused) = Self::attempt(ch, &[candidate], false).await
+            && let Some(this) = ch.upgrade()
+            && let Resolver::Search(engine) = &this.resolver
+            && this.set_state(ChannelState::Searching).is_ok()
         {
-            self.ensure_search(engine, Entry::Reason(SearchReason::CreateRefused), false);
+            this.ensure_search(engine, Entry::Reason(SearchReason::CreateRefused), false);
         }
     }
 
@@ -1960,6 +2011,7 @@ impl Channel {
         self.release_binding();
         if let ChannelState::Closed = new_state {
             *self.search.lock() = Search::Closed;
+            self.closed.cancel();
         }
         *state = new_state;
         drop(state);
@@ -1967,35 +2019,41 @@ impl Channel {
         Ok(())
     }
 
-    async fn do_create_channel(
-        &self,
+    /// `ch`'s CREATE_CHANNEL on `server`, handing the channel back with the
+    /// reply. The wait holds it only weakly.
+    async fn create_channel(
+        ch: &std::sync::Weak<Self>,
         server: &Arc<ServerConn>,
-    ) -> PvaResult<(CreatedSid, Arc<Binding>)> {
+    ) -> PvaResult<(Arc<Self>, CreatedSid, Arc<Binding>)> {
         use crate::codec::PvaCodec;
 
-        let big_endian = matches!(server.byte_order(), crate::proto::ByteOrder::Big);
-        let codec = PvaCodec { big_endian };
-        let req = codec.build_create_channel(self.cid, &self.pv_name);
+        let (binding, waiter) = {
+            let this = ch.upgrade().ok_or_else(channel_closed)?;
+            let big_endian = matches!(server.byte_order(), crate::proto::ByteOrder::Big);
+            let codec = PvaCodec { big_endian };
+            let req = codec.build_create_channel(this.cid, &this.pv_name);
 
-        // The router decodes the reply, counts it and registers its SID.
-        let binding = Binding::of(&self.link);
-        let waiter = server.register_cid_waiter(self.cid, &self.stats, &binding);
-        // pvxs counts the request and its reply against the channel before
-        // it has a SID (clientconn.cpp:113, :366).
-        let req_len = req.len() as u64;
-        server.send(req).await?;
-        self.stats.count_tx(req_len);
+            // The router decodes the reply, counts it and registers its SID.
+            let binding = Binding::of(&this.link);
+            let waiter = server.register_cid_waiter(this.cid, &this.stats, &binding);
+            // pvxs counts the request and its reply against the channel before
+            // it has a SID (clientconn.cpp:113, :366).
+            let req_len = req.len() as u64;
+            server.send_sync(req)?;
+            this.stats.count_tx(req_len);
+            (binding, waiter)
+        };
 
         // The channel creates until the reply comes, as in pvxs
-        // (`clientconn.cpp:341-400`); only an op's deadline or the channel's
-        // close ends the wait early. A dropped waiter means the circuit went
-        // down mid-create.
+        // (`clientconn.cpp:341-400`); only the channel's close ends the wait
+        // early. A dropped waiter means the circuit went down mid-create.
         let reply = waiter.await.map_err(|_| PvaError::Disconnected)?;
+        let this = ch.upgrade().ok_or_else(channel_closed)?;
         match reply {
-            CreateReply::Created(created) => Ok((created, binding)),
+            CreateReply::Created(created) => Ok((this, created, binding)),
             CreateReply::Refused(status) => Err(PvaError::Protocol(format!(
                 "create_channel({}) failed: {:?}",
-                self.pv_name, status
+                this.pv_name, status
             ))),
         }
     }
@@ -3219,6 +3277,55 @@ mod tests {
         );
     }
 
+    /// A CREATE_CHANNEL its server never answers holds the channel only
+    /// weakly, as pvxs `creatingByCID` does (`clientimpl.h:103`): once its op
+    /// gives up, the cache sweep frees the channel, and the next op creates a
+    /// fresh one.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unanswered_create_leaves_the_channel_to_the_cache_sweep() {
+        const NAME: &str = "UNANSWERED:CREATE:PV";
+        let (addr, mut creates) = scripted_creates(Vec::new()).await;
+        let hit = super::super::search_engine::SearchHit {
+            server: addr,
+            guid: [0; 12],
+            proto: "tcp".into(),
+            peer_version: crate::proto::PVA_VERSION,
+        };
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+
+        let ch = client.channel(NAME).await.unwrap();
+        let op = tokio::spawn({
+            let ch = ch.clone();
+            async move { ch.ensure_active().await.map(|_| ()) }
+        });
+        answer_search(&ch, hit.clone()).await;
+        let first = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, creates.recv())
+            .await
+            .expect("no CREATE_CHANNEL")
+            .unwrap();
+        op.abort();
+        let _ = op.await;
+        drop(ch);
+        client
+            .cache_clear_action(NAME, crate::client_native::context::CacheAction::Clean)
+            .await;
+
+        let ch = client.channel(NAME).await.unwrap();
+        let _op = tokio::spawn({
+            let ch = ch.clone();
+            async move { ch.ensure_active().await.map(|_| ()) }
+        });
+        answer_search(&ch, hit).await;
+        let second =
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, creates.recv())
+                .await
+                .expect("the next op sent no CREATE_CHANNEL: the unanswered one kept the channel")
+                .unwrap();
+        assert_ne!(first, second, "the next op reused the unanswered channel");
+    }
+
     #[cfg(tokio_backend)]
     fn alive_tasks() -> usize {
         tokio::runtime::Handle::current()
@@ -3344,6 +3451,114 @@ mod tests {
             .expect("the create gave up on its reply");
     }
 
+    /// An op that gives up while its CREATE_CHANNEL is out leaves the create
+    /// to the channel: the late reply binds it, and the server's channel is
+    /// not destroyed.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_create_reply_after_its_op_gave_up_binds_the_channel() {
+        use crate::proto::{
+            ByteOrder, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,
+            encode_string_into,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const ORDER: ByteOrder = ByteOrder::Little;
+        let frame = |cmd: Command, payload: Vec<u8>| {
+            let mut out = Vec::new();
+            PvaHeader::application(true, ORDER, cmd.code(), payload.len() as u32)
+                .write_into(&mut out);
+            out.extend_from_slice(&payload);
+            out
+        };
+        let u32_at = |p: &[u8], at: usize| u32::from_le_bytes(p[at..at + 4].try_into().unwrap());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (created_tx, created) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = tokio::sync::oneshot::channel::<()>();
+        let (destroyed_tx, mut destroyed) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut hello = Vec::new();
+            PvaHeader::control(true, ORDER, ControlCommand::SetByteOrder.code(), 0)
+                .write_into(&mut hello);
+            let mut p = Vec::new();
+            p.put_u32(0x10000, ORDER);
+            p.put_u16(32_767, ORDER);
+            encode_size_into(1, ORDER, &mut p);
+            encode_string_into("anonymous", ORDER, &mut p);
+            hello.extend(frame(Command::ConnectionValidation, p));
+            sock.write_all(&hello).await.unwrap();
+            let (mut created_tx, mut release) = (Some(created_tx), Some(release));
+            let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                while buf.len() >= 8 {
+                    if buf[2] & 1 != 0 {
+                        buf.drain(..8);
+                        continue;
+                    }
+                    let len = u32_at(&buf, 4) as usize;
+                    if buf.len() < 8 + len {
+                        break;
+                    }
+                    let (cmd, payload) = (buf[3], buf[8..8 + len].to_vec());
+                    buf.drain(..8 + len);
+                    let reply = if cmd == Command::ConnectionValidation.code() {
+                        frame(Command::ConnectionValidated, vec![0xFF])
+                    } else if cmd == Command::CreateChannel.code() {
+                        let _ = created_tx.take().map(|t| t.send(()));
+                        if let Some(release) = release.take() {
+                            let _ = release.await;
+                        }
+                        let mut p = Vec::new();
+                        p.put_u32(u32_at(&payload, 2), ORDER);
+                        p.put_u32(7, ORDER);
+                        Status::ok().write_into(ORDER, &mut p);
+                        frame(Command::CreateChannel, p)
+                    } else {
+                        if cmd == Command::DestroyChannel.code() {
+                            let _ = destroyed_tx.send(());
+                        }
+                        continue;
+                    };
+                    sock.write_all(&reply).await.unwrap();
+                }
+            }
+        });
+
+        let ch = Arc::new(Channel::new_direct(
+            crate::test_reactor(),
+            "LATE:CREATE:PV".into(),
+            "u".into(),
+            "h".into(),
+            fact_budget::FACT_BUDGET,
+            ConnectionPool::new(),
+            addr,
+        ));
+        tokio::select! {
+            r = ch.ensure_active() => panic!("ended before the server replied: {:?}", r.err()),
+            _ = created => {}
+        }
+        release_tx.send(()).unwrap();
+        let start = std::time::Instant::now();
+        while !ch.is_active() {
+            assert!(
+                start.elapsed() < fact_budget::FACT_BUDGET,
+                "the late reply did not bind the channel"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            destroyed.try_recv().is_err(),
+            "the late reply was answered with DESTROY_CHANNEL"
+        );
+    }
+
     /// A SID that ends after the bind found its registration but before the
     /// channel entered `Active` is not handed to the attempt's op, and the
     /// connectors, never told of it, still hold the channel unbound: it goes
@@ -3377,7 +3592,9 @@ mod tests {
                 .get_or_connect(&ch.reactor, hit.server, b"u", b"h", ch.tcp_timeout)
                 .await
                 .unwrap();
-            let (created, binding) = ch.do_create_channel(&server).await.unwrap();
+            let (_, created, binding) = Channel::create_channel(&Arc::downgrade(&ch), &server)
+                .await
+                .unwrap();
             binding.end(|| ());
             let handed = ch
                 .activate(created, binding, &server, Some(hit.guid))

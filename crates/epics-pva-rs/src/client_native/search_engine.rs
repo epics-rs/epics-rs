@@ -291,14 +291,15 @@ pub struct SearchHit {
     pub peer_version: u8,
 }
 
-/// Maximum age of a beacon before the server is treated as offline.
-/// pvxs uses 2× the beacon-clean interval (default 360s); we match.
+/// Maximum age of a beacon before the server is treated as offline: pvxs
+/// `2*beaconCleanInterval`, 360 s (`client.cpp:1290`).
 pub const BEACON_TIMEOUT: Duration = Duration::from_secs(360);
 
-/// Period of the beacon-cleanup tick. pvxs runs `tickBeaconClean` every
-/// 180s; we match.
-pub const BEACON_CLEAN_INTERVAL: Period =
-    Period::from_secs(std::num::NonZeroU64::new(180).unwrap());
+/// Period of the beacon-cleanup tick. pvxs runs `tickBeaconClean` from its
+/// 10 s channel-cache cleaner as well as its 180 s beacon cleaner
+/// (`client.cpp:1379`, `:1312`), so a server times out within 10 s of
+/// [`BEACON_TIMEOUT`].
+pub const BEACON_CLEAN_INTERVAL: Period = Period::from_secs(std::num::NonZeroU64::new(10).unwrap());
 
 /// How long the engine collects extra SEARCH_RESPONSE entries after the
 /// first one for a given pv name (used by [`SearchCommand::FindAll`]).

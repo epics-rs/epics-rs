@@ -84,8 +84,8 @@ fresh search.
 | Constant | Default | Source |
 |----------|---------|--------|
 | `BACKOFF_SECS` | `[1, 1, 2, 5, 10, 15, 30, 60, 120, 210]` | R67: unused by engine; actual retry uses 30-bucket ring (~29 s cap) |
-| `BEACON_TIMEOUT` | 360s | 2× pvxs beacon clean interval |
-| `BEACON_CLEAN_INTERVAL` | 180s | matches pvxs `tickBeaconClean` |
+| `BEACON_TIMEOUT` | 360s | 2× pvxs `beaconCleanInterval` (180 s) |
+| `BEACON_CLEAN_INTERVAL` | 10s | pvxs's 10 s cache cleaner also runs `tickBeaconClean` (`client.cpp:1379`) |
 | `MULTI_SERVER_WINDOW` | 200ms | per-search collection window |
 
 The engine listens on:

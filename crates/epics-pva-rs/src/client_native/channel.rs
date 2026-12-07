@@ -25,7 +25,6 @@
 // RTEMS-EXEC-MODEL-ALLOW(3): checked - these run and pass in the exec-backend
 // suite.
 use epics_base_rs::runtime::task::Reactor;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -1020,13 +1019,18 @@ impl ConnectionPool {
         map.retain(|_, w| w.upgrade().is_some_and(|c| c.is_alive()));
     }
 
-    /// Drop the cached connection for `addr` regardless of liveness
-    ///. Called when a GUID mismatch is detected at the same
-    /// address — the previous code cleared its own Channel state but
-    /// left the pool entry, so subsequent channels resolving to the
-    /// same addr re-used the stale (wrong-GUID) ServerConn.
-    pub fn invalidate(&self, addr: SocketAddr) {
-        self.inner.lock().remove(&addr);
+    /// Drop `server` from the pool regardless of liveness, so no channel
+    /// resolving to its address reuses it after a GUID mismatch there. Only
+    /// if it is still the circuit pooled for that address: a channel bound
+    /// to an older circuit must not evict the one another channel rebound to.
+    pub fn invalidate(&self, server: &Arc<ServerConn>) {
+        let mut inner = self.inner.lock();
+        if inner
+            .get(&server.addr)
+            .is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(server)))
+        {
+            inner.remove(&server.addr);
+        }
     }
 
     /// Terminal teardown: close and drop every cached connection. Used by
@@ -1416,7 +1420,7 @@ impl Channel {
                         // server's DESTROY_CHANNEL leaves its circuit live for
                         // the re-search to reuse (pvxs connByAddr,
                         // clientconn.cpp:44-56).
-                        self.pool.invalidate(server.addr);
+                        self.pool.invalidate(server);
                         force_research = self.held();
                     } else {
                         return Ok((server.clone(), *sid));
@@ -2117,6 +2121,7 @@ pub(crate) mod thread_limit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
 
     /// One poll of `f`: its output, or `None` while it is pending.
     async fn futures_poll_once<F: std::future::Future + Unpin>(mut f: F) -> Option<F::Output> {
@@ -2285,6 +2290,30 @@ mod tests {
     /// which guards the same invariant for the `Reconnect` reason at the
     /// engine layer; this guards the `Initial` reason at the
     /// `ensure_active` layer where the cap actually lived.
+    /// `invalidate` drops only the circuit it is handed: one bound to an
+    /// older circuit at the same address leaves the newer pooled one alone.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn invalidate_keeps_a_newer_circuit_at_the_same_address() {
+        use crate::server_native::{PvaServer, SharedSource};
+        let server =
+            PvaServer::isolated(Arc::new(SharedSource::new())).expect("test PVA server must start");
+        let addr = server.tcp_addr();
+        let pool = ConnectionPool::new();
+        let reactor = crate::test_reactor();
+        let dial = || pool.get_or_connect(&reactor, addr, b"u", b"h", fact_budget::FACT_BUDGET);
+        let old = dial().await.expect("first circuit");
+        pool.invalidate(&old);
+        let new = dial().await.expect("second circuit");
+        assert!(!Arc::ptr_eq(&old, &new), "the first was invalidated");
+        pool.invalidate(&old);
+        let pooled = dial().await.expect("pooled circuit");
+        assert!(
+            Arc::ptr_eq(&pooled, &new),
+            "the older circuit's invalidate evicted the newer one"
+        );
+    }
+
     // Drives a search that never resolves and asserts the op-timeout owner
     // fires; the search engine's spawned tick `interval` now runs on the
     // reactor-less callback pool under `exec_backend` (§4.2 UDP search is

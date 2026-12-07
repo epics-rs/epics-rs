@@ -55,6 +55,7 @@ mod local_cp_link_on_pva_server_builder;
 mod monitor_conn_events;
 mod monitor_decode_fault_resets_circuit;
 mod monitor_finish_body;
+mod monitor_stats_reset_sticks;
 mod monitor_stop_destroy_request;
 mod multi_pv_streaming;
 mod put_bench;

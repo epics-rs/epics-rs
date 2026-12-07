@@ -1,0 +1,274 @@
+//! A subscription's `nCliSquash` and `queueMax` stay zero after
+//! `stats(true)` until the queue squashes or grows again, as pvxs resets them
+//! in place (`clientmon.cpp:153-164`), and `nQueue` is the queue's depth
+//! when read, which the reset leaves alone.
+//!
+//! The first update's callback is held while the server sends five more into
+//! a two-deep queue, so the last three squash onto its tail.
+
+#![cfg(test)]
+#![cfg(feature = "client")]
+
+#[cfg(tokio_backend)]
+mod scripted {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::mpsc;
+
+    use epics_pva_rs::proto::{
+        BitSet, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,
+        encode_string_into,
+    };
+    use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+    use fact_budget::FACT_BUDGET;
+
+    const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
+    const SID: u32 = 42;
+    /// The SID of [`barrier`]'s channel, which no client channel waits for.
+    const BARRIER_SID: u32 = 0xB0;
+
+    fn app_frame(cmd: u8, payload: Vec<u8>) -> Vec<u8> {
+        let mut out = Vec::new();
+        PvaHeader::application(true, ORDER, cmd, payload.len() as u32).write_into(&mut out);
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    fn u32_at(p: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]])
+    }
+
+    fn pv_type() -> FieldDesc {
+        FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+        }
+    }
+
+    fn update(ioid: u32, value: f64) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.put_u32(ioid, ORDER);
+        p.put_u8(0x00);
+        let mut changed = BitSet::new();
+        changed.set(1);
+        p.extend_from_slice(&changed.encode(ORDER));
+        let mut s = PvStructure::new("epics:nt/NTScalar:1.0");
+        s.set("value", PvField::Scalar(ScalarValue::Double(value)));
+        epics_pva_rs::pvdata::encode::encode_pv_field_with_bitset(
+            &PvField::Structure(s),
+            &pv_type(),
+            &changed,
+            0,
+            ORDER,
+            &mut p,
+        );
+        p.extend_from_slice(&BitSet::new().encode(ORDER));
+        app_frame(Command::Monitor.code(), p)
+    }
+
+    /// A CREATE_CHANNEL reply for a CID no channel waits for, which the
+    /// client's reader answers with DESTROY_CHANNEL (pvxs
+    /// `clientconn.cpp:341-362`) only after handling what came before it.
+    fn barrier() -> Vec<u8> {
+        let mut p = Vec::new();
+        p.put_u32(u32::MAX - 1, ORDER);
+        p.put_u32(BARRIER_SID, ORDER);
+        Status::ok().write_into(ORDER, &mut p);
+        app_frame(Command::CreateChannel.code(), p)
+    }
+
+    /// Answers INIT, and START with update 1; then sends updates
+    /// `pokes` names, each batch followed by a [`barrier`] whose answer it
+    /// reports on `passed`.
+    pub(super) async fn serve(
+        mut sock: tokio::net::TcpStream,
+        mut pokes: mpsc::UnboundedReceiver<Vec<f64>>,
+        passed: mpsc::UnboundedSender<()>,
+    ) {
+        let mut hello = Vec::new();
+        PvaHeader::control(true, ORDER, ControlCommand::SetByteOrder.code(), 0)
+            .write_into(&mut hello);
+        let mut p = Vec::new();
+        p.put_u32(0x10000, ORDER);
+        p.put_u16(32_767, ORDER);
+        encode_size_into(1, ORDER, &mut p);
+        encode_string_into("anonymous", ORDER, &mut p);
+        hello.extend_from_slice(&app_frame(Command::ConnectionValidation.code(), p));
+        if sock.write_all(&hello).await.is_err() {
+            return;
+        }
+        let mut ioid = None;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let got = tokio::select! {
+                got = sock.read(&mut chunk) => got,
+                Some(values) = pokes.recv() => {
+                    let ioid = ioid.expect("poked before the monitor started");
+                    let mut out: Vec<u8> = values.into_iter().flat_map(|v| update(ioid, v)).collect();
+                    out.extend_from_slice(&barrier());
+                    if sock.write_all(&out).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            let Ok(got) = got else {
+                return;
+            };
+            if got == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..got]);
+            while buf.len() >= 8 {
+                if buf[2] & 0x01 != 0 {
+                    buf.drain(..8);
+                    continue;
+                }
+                let len = u32_at(&buf, 4) as usize;
+                if buf.len() < 8 + len {
+                    break;
+                }
+                let cmd = buf[3];
+                let payload = buf[8..8 + len].to_vec();
+                buf.drain(..8 + len);
+                let reply = if cmd == Command::ConnectionValidation.code() {
+                    Some(app_frame(Command::ConnectionValidated.code(), vec![0xFF]))
+                } else if cmd == Command::CreateChannel.code() {
+                    let mut p = Vec::new();
+                    p.put_u32(u32_at(&payload, 2), ORDER);
+                    p.put_u32(SID, ORDER);
+                    Status::ok().write_into(ORDER, &mut p);
+                    Some(app_frame(Command::CreateChannel.code(), p))
+                } else if cmd == Command::Monitor.code() {
+                    let op = u32_at(&payload, 4);
+                    let subcmd = payload[8];
+                    if subcmd & 0x08 != 0 {
+                        let mut p = Vec::new();
+                        p.put_u32(op, ORDER);
+                        p.put_u8(0x08);
+                        Status::ok().write_into(ORDER, &mut p);
+                        epics_pva_rs::pvdata::encode::encode_type_desc(&pv_type(), ORDER, &mut p);
+                        Some(app_frame(Command::Monitor.code(), p))
+                    } else if subcmd & 0x40 != 0 {
+                        ioid = Some(op);
+                        Some(update(op, 1.0))
+                    } else {
+                        None
+                    }
+                } else if cmd == Command::DestroyChannel.code()
+                    && u32_at(&payload, 0) == BARRIER_SID
+                {
+                    let _ = passed.send(());
+                    None
+                } else {
+                    None
+                };
+                if let Some(out) = reply
+                    && sock.write_all(&out).await.is_err()
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(super) async fn next(delivered: &mut mpsc::UnboundedReceiver<()>) {
+        tokio::time::timeout(FACT_BUDGET, delivered.recv())
+            .await
+            .expect("an update never reached the callback")
+            .expect("the callback was dropped");
+    }
+
+    /// The reader has queued every update poked before the barrier.
+    pub(super) async fn barrier_passed(passed: &mut mpsc::UnboundedReceiver<()>) {
+        tokio::time::timeout(FACT_BUDGET, passed.recv())
+            .await
+            .expect("the client never answered the barrier")
+            .expect("the scripted server stopped");
+    }
+}
+
+#[cfg(tokio_backend)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn monitor_stats_reset_sticks() {
+    use tokio::sync::mpsc;
+
+    use epics_pva_rs::client_native::context::PvaClient;
+    use epics_pva_rs::pv_request::PvRequestExpr;
+    use fact_budget::FACT_BUDGET;
+    use scripted::{barrier_passed, next, serve};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind scripted server");
+    let addr = listener.local_addr().expect("scripted server addr");
+    let (poke, pokes) = mpsc::unbounded_channel();
+    let (passed_tx, mut passed) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        if let Ok((sock, _)) = listener.accept().await {
+            serve(sock, pokes, passed_tx).await;
+        }
+    });
+    let client = PvaClient::builder()
+        .server_addr(addr)
+        .timeout(FACT_BUDGET)
+        .build();
+
+    let (delivered_tx, mut delivered) = mpsc::unbounded_channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let mut held = Some(held);
+    let request = PvRequestExpr::parse("record[queueSize=2]")
+        .expect("pvRequest")
+        .to_pv_field();
+    let handle = tokio::time::timeout(
+        FACT_BUDGET,
+        client.pvmonitor_raw_frames_handle_with_request(
+            "MON:PV",
+            request,
+            move |_, _, _| {
+                let _ = delivered_tx.send(());
+                if let Some(held) = held.take() {
+                    let _ = held.recv();
+                }
+            },
+            |_| {},
+        ),
+    )
+    .await
+    .expect("monitor setup timed out")
+    .expect("subscribe");
+    next(&mut delivered).await;
+    poke.send(vec![2.0, 3.0, 4.0, 5.0, 6.0])
+        .expect("server running");
+    barrier_passed(&mut passed).await;
+    let s = handle.stats(true);
+    assert_eq!(
+        (s.n_cli_squash, s.max_queue, s.n_queue),
+        (3, 2, 2),
+        "three updates squash onto the tail of a two-deep queue"
+    );
+    let s = handle.stats(false);
+    assert_eq!(
+        (s.n_cli_squash, s.max_queue, s.n_queue),
+        (0, 0, 2),
+        "the reset leaves the two updates still queued"
+    );
+    drop(release);
+    // Update 2, then 3 with 4, 5 and 6 squashed onto it.
+    next(&mut delivered).await;
+    next(&mut delivered).await;
+    assert_eq!(handle.stats(false).n_queue, 0, "both were taken");
+
+    poke.send(vec![7.0]).expect("server running");
+    barrier_passed(&mut passed).await;
+    next(&mut delivered).await;
+    let s = handle.stats(false);
+    assert_eq!(
+        (s.n_cli_squash, s.max_queue),
+        (0, 1),
+        "after stats(true), one unsquashed update queued alone (pvxs resets \
+         in place, clientmon.cpp:162)"
+    );
+    handle.stop_sync().await;
+    drop(client);
+}

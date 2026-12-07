@@ -36,6 +36,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::task::{Poll, Waker};
 
 use epics_base_rs::runtime::background::JoinFuture;
@@ -63,6 +64,44 @@ fn is_data(frame: &Frame) -> bool {
     frame.payload.len() > BODY_AT && frame.payload[4] == 0x00
 }
 
+/// A subscription's queue counters, kept across its cycles and reset in
+/// place: pvxs `nCliSquash` and `queueMax` (`clientmon.cpp:73-74`,
+/// `:153-164`), and the armed backlog's depth, `queue.size()`.
+#[derive(Default)]
+pub(crate) struct MonitorCounters {
+    n_squash: AtomicU64,
+    max_queue: AtomicU32,
+    depth: AtomicU32,
+}
+
+impl MonitorCounters {
+    /// `(n_cli_squash, max_queue, n_queue)`; `reset` zeroes the first two
+    /// and leaves the depth, as pvxs does.
+    pub(crate) fn read(&self, reset: bool) -> (u64, u32, u32) {
+        let depth = self.depth.load(Ordering::Relaxed);
+        if reset {
+            (
+                self.n_squash.swap(0, Ordering::Relaxed),
+                self.max_queue.swap(0, Ordering::Relaxed),
+                depth,
+            )
+        } else {
+            (
+                self.n_squash.load(Ordering::Relaxed),
+                self.max_queue.load(Ordering::Relaxed),
+                depth,
+            )
+        }
+    }
+}
+
+/// What the drain loop installs once the INIT reply is in.
+#[derive(Clone)]
+struct Armed {
+    intro: Arc<FieldDesc>,
+    counters: Arc<MonitorCounters>,
+}
+
 struct Inner {
     q: VecDeque<(Frame, Delivery)>,
     /// pvxs `MonitorOp::queueSize` (`clientmon.cpp:52`, set from
@@ -70,23 +109,31 @@ struct Inner {
     limit: usize,
     /// pvxs `MonitorOp::pipeline`. See rule 2 in the module docs.
     pipeline: bool,
-    /// Introspection from the MONITOR INIT reply, installed by the drain
-    /// loop ([`MonitorBacklog::arm`]) before it sends START.
+    /// Introspection from the MONITOR INIT reply and the subscription's
+    /// counters, installed by the drain loop ([`MonitorBacklog::arm`])
+    /// before it sends START.
     ///
     /// A DATA frame cannot legally arrive before START, and a server that
     /// sends one anyway is rejected by the loop's INIT-expected check
     /// (`decode_op_response` → `td.invalid`), which resets the circuit on
     /// that first frame. So "unarmed" is not a window in which the
-    /// queue can grow: it holds the INIT reply and nothing else.
-    intro: Option<Arc<FieldDesc>>,
-    /// pvxs `nCliSquash` (`clientmon.cpp:73`).
-    n_squash: u64,
-    /// pvxs `queueMax` (`clientmon.cpp:74`, `:715-716`).
-    max_queue: usize,
+    /// queue can grow: it holds the INIT reply and nothing else, which
+    /// pvxs does not queue either.
+    armed: Option<Armed>,
     closed: bool,
 }
 
 impl Inner {
+    /// Every change to `q` ends here, under the lock that made it.
+    fn publish_depth(&self) {
+        if let Some(armed) = &self.armed {
+            armed
+                .counters
+                .depth
+                .store(self.q.len() as u32, Ordering::Relaxed);
+        }
+    }
+
     /// A squash drops the new frame's ticket: the tail keeps its own, which
     /// is older, so a reply routed after either still waits for the merge.
     fn push(&mut self, frame: Frame, delivery: Delivery) {
@@ -101,10 +148,10 @@ impl Inner {
         // frame — the queue re-converges on the next DATA whose tail is
         // mergeable.
         let mergeable = self
-            .intro
+            .armed
             .clone()
             .filter(|_| self.q.back().is_some_and(|(tail, _)| is_data(tail)));
-        let Some(intro) = mergeable else {
+        let Some(Armed { intro, counters }) = mergeable else {
             self.q.push_back((frame, delivery));
             return;
         };
@@ -125,7 +172,7 @@ impl Inner {
             Ok(Squashed::Newer) => {
                 let tail = self.q.back_mut().expect("filtered on `back().is_some_and`");
                 tail.0 = frame;
-                self.n_squash += 1;
+                counters.n_squash.fetch_add(1, Ordering::Relaxed);
             }
             Ok(Squashed::Body(body)) => {
                 let mut payload = Vec::with_capacity(BODY_AT + body.len());
@@ -142,7 +189,7 @@ impl Inner {
                     header,
                     payload: payload.into(),
                 };
-                self.n_squash += 1;
+                counters.n_squash.fetch_add(1, Ordering::Relaxed);
             }
             Err(reason) => {
                 // A malformed body cannot be merged. Deliver it: the drain
@@ -170,19 +217,20 @@ impl MonitorBacklog {
                 q: VecDeque::new(),
                 limit: limit.max(1),
                 pipeline,
-                intro: None,
-                n_squash: 0,
-                max_queue: 0,
+                armed: None,
                 closed: false,
             }),
             notify: Notify::new(),
         }
     }
 
-    /// Install the INIT reply's introspection. Until this runs the queue
-    /// cannot merge (see [`Inner::intro`]).
-    pub(crate) fn arm(&self, intro: Arc<FieldDesc>) {
-        self.inner.lock().intro = Some(intro);
+    /// Install the INIT reply's introspection and the counters this cycle
+    /// adds to. Until this runs the queue cannot merge (see
+    /// [`Inner::armed`]).
+    pub(crate) fn arm(&self, intro: Arc<FieldDesc>, counters: Arc<MonitorCounters>) {
+        let mut g = self.inner.lock();
+        g.armed = Some(Armed { intro, counters });
+        g.publish_depth();
     }
 
     /// Producer side, called from the connection reader task.
@@ -193,9 +241,12 @@ impl MonitorBacklog {
                 return;
             }
             g.push(frame, delivery);
-            let depth = g.q.len();
-            if depth > g.max_queue {
-                g.max_queue = depth;
+            g.publish_depth();
+            if let Some(armed) = &g.armed {
+                armed
+                    .counters
+                    .max_queue
+                    .fetch_max(g.q.len() as u32, Ordering::Relaxed);
             }
         }
         self.notify.notify_one();
@@ -213,7 +264,9 @@ impl MonitorBacklog {
         let queued = {
             let mut g = self.inner.lock();
             g.closed = true;
-            std::mem::take(&mut g.q)
+            let queued = std::mem::take(&mut g.q);
+            g.publish_depth();
+            queued
         };
         drop(queued);
     }
@@ -233,6 +286,7 @@ impl MonitorBacklog {
             {
                 let mut g = self.inner.lock();
                 if let Some(f) = g.q.pop_front() {
+                    g.publish_depth();
                     return Some(f);
                 }
                 if g.closed {
@@ -253,11 +307,15 @@ impl MonitorBacklog {
         Some((frame, delivery))
     }
 
-    /// `(n_cli_squash, max_queue, n_queue)` — pvxs `nCliSquash`,
-    /// `queueMax` and `nQueue`.
+    /// `(n_cli_squash, max_queue, n_queue)` as this backlog counts them.
+    #[cfg(test)]
     pub(crate) fn counters(&self) -> (u64, u32, u32) {
         let g = self.inner.lock();
-        (g.n_squash, g.max_queue as u32, g.q.len() as u32)
+        let (n_squash, max_queue, _) = g
+            .armed
+            .as_ref()
+            .map_or((0, 0, 0), |a| a.counters.read(false));
+        (n_squash, max_queue, g.q.len() as u32)
     }
 }
 
@@ -545,7 +603,7 @@ mod tests {
 
     fn armed(limit: usize, pipeline: bool) -> (MonitorSink, MonitorStream) {
         let (sink, q) = MonitorSink::new(limit, pipeline);
-        q.arm(Arc::new(intro()));
+        q.arm(Arc::new(intro()), Arc::default());
         (sink, q)
     }
 
@@ -604,10 +662,10 @@ mod tests {
         sink.push(data(&["a"], (2, 0, 0)), untracked());
         sink.push(frame(0x10, Vec::new()), untracked()); // FINISH, queue already full
         sink.push(data(&["a"], (3, 0, 0)), untracked()); // tail is the FINISH
+        assert_eq!(q.counters().0, 0);
         let g = q.inner.lock();
         assert_eq!(g.q.len(), 4, "the FINISH and the post-FINISH DATA append");
         assert_eq!(g.q[2].0.payload[4], 0x10, "the FINISH survives in place");
-        assert_eq!(g.n_squash, 0);
     }
 
     /// pvxs disables the squash under `pipeline` (`clientmon.cpp:686`) —

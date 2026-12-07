@@ -2411,8 +2411,7 @@ impl ConnEventOwner<fn(MonitorConnEvent)> {
 pub struct SubscriptionStat {
     // ── pvxs `SubscriptionStat` surface ──
     /// pvxs `nQueue`: updates currently queued awaiting delivery — the
-    /// depth of this subscription's bounded backlog, sampled as each
-    /// update is handed to the callback.
+    /// depth of this subscription's bounded backlog when `stats` reads it.
     pub n_queue: u32,
     /// pvxs `nSrvSquash`: count of value updates where the server reported
     /// at least one update dropped/squashed (overrun bitset non-empty).
@@ -2452,6 +2451,8 @@ struct SubscriptionState {
     control: parking_lot::Mutex<Control>,
     stop: std::sync::atomic::AtomicBool,
     stats: parking_lot::Mutex<SubscriptionStat>,
+    /// Kept across cycles, which each count into them.
+    counters: Arc<super::monitor_queue::MonitorCounters>,
     /// Wakes a monitor loop that is parked in `stream.recv().await` so a
     /// cancel issued while no server data is arriving takes effect
     /// immediately instead of waiting for the next (possibly never)
@@ -2477,6 +2478,7 @@ impl SubscriptionState {
                 limit_queue,
                 ..Default::default()
             }),
+            counters: Arc::default(),
             cancel: tokio::sync::Notify::new(),
         }
     }
@@ -2662,7 +2664,8 @@ impl SubscriptionHandle {
     /// counters after read.
     pub fn stats(&self, reset: bool) -> SubscriptionStat {
         let mut lock = self.state.stats.lock();
-        let snap = lock.clone();
+        let mut snap = lock.clone();
+        (snap.n_cli_squash, snap.max_queue, snap.n_queue) = self.state.counters.read(reset);
         if reset {
             *lock = SubscriptionStat {
                 limit_queue: lock.limit_queue,
@@ -3851,7 +3854,10 @@ where
     // "a squashable DATA frame implies an armed backlog" holds by the
     // protocol handshake, not by timing: the server may not send DATA
     // before it receives the START below.
-    stream.arm(intro.clone());
+    let counters = state
+        .as_ref()
+        .map_or_else(Arc::default, |s| s.counters.clone());
+    stream.arm(intro.clone(), counters);
     // START with pipeline ack window — unless the handle was paused
     // before this cycle, which leaves the op Idle for resume() to start.
     // The op is published to pause()/resume() and teardown() in one step.
@@ -3926,15 +3932,11 @@ where
         drop(delivered);
         events_since_ack += 1;
         if let Some(s) = &state {
-            let (n_cli_squash, max_queue, n_queue) = stream.counters();
             let mut st = s.stats.lock();
             st.n_delivered += 1;
             if srv_squash {
                 st.n_srv_squash += 1;
             }
-            st.n_cli_squash = n_cli_squash;
-            st.max_queue = max_queue;
-            st.n_queue = n_queue;
             if events_since_ack > st.max_events_per_ack {
                 st.max_events_per_ack = events_since_ack;
             }

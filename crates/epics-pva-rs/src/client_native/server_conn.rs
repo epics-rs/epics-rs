@@ -1085,11 +1085,20 @@ impl ServerConn {
                                 // never decode a 0xFE reference ahead of
                                 // its 0xFD define (cross-op decode order
                                 // is not guaranteed).
-                                crate::client_native::decode::flatten_type_cache_markers(
-                                    &mut dispatch_frame,
-                                    &mut reader_type_cache,
-                                    &circuit.op_introspection,
-                                );
+                                if let Some((ioid, desc)) =
+                                    crate::client_native::decode::flatten_type_cache_markers(
+                                        &mut dispatch_frame,
+                                        &mut reader_type_cache,
+                                        &circuit.op_introspection,
+                                    )
+                                {
+                                    // Stored under the slot's guard: `forget_ioid`
+                                    // removes the slot before the descriptor, so a
+                                    // descriptor stored here is removed with it.
+                                    if let Some(_slot) = circuit.by_ioid.get(&ioid) {
+                                        circuit.op_introspection.insert(ioid, desc);
+                                    }
+                                }
                                 let validation = handle_validation_frame(
                                     &dispatch_frame,
                                     target,
@@ -5862,5 +5871,54 @@ pub(crate) mod tests {
             !first.flags.is_control() && first.command == Command::DestroyChannel.code(),
             "the first frame after 64 ECHO_REQUESTs is {first:?}"
         );
+    }
+
+    /// An INIT reply whose op is gone stores no type descriptor: pvxs stores
+    /// nothing for an IOID with no op (`clientget.cpp:445-456`), and only the
+    /// circuit's end would have removed it.
+    // RTEMS-EXEC-MODEL-ALLOW(1): unverified - written for the exec-backend
+    // suite (hand-built test runtime, mock TCP server), not yet run there.
+    #[tokio::test]
+    async fn a_late_init_reply_stores_no_type_descriptor() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (conn, mut sock) = validated_circuit().await;
+        let _live = conn.register_ioid_twoshot(1, 98, Command::Get.code());
+        let desc = crate::pvdata::FieldDesc::Structure {
+            struct_id: "epics:nt/NTNDArray:1.0".into(),
+            fields: vec![("value".into(), crate::pvdata::FieldDesc::Variant)].into(),
+        };
+        let mut bytes = Vec::new();
+        for ioid in [98, 99] {
+            let order = ByteOrder::Little;
+            let mut payload = Vec::new();
+            payload.put_u32(ioid, order);
+            payload.put_u8(0x08);
+            Status::ok().write_into(order, &mut payload);
+            crate::pvdata::encode::encode_type_desc(&desc, order, &mut payload);
+            PvaHeader::application(true, order, Command::Get.code(), payload.len() as u32)
+                .write_into(&mut bytes);
+            bytes.extend_from_slice(&payload);
+        }
+        bytes.extend_from_slice(&unclaimed_create_reply(3));
+        sock.write_all(&bytes).await.unwrap();
+        let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            loop {
+                if let Ok(Some((frame, n))) = try_parse_frame_role(&buf, PeerRole::Server) {
+                    buf.drain(..n);
+                    if frame.header.command == Command::DestroyChannel.code() {
+                        return;
+                    }
+                    continue;
+                }
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "the client closed the circuit");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        })
+        .await
+        .expect("the client never answered the CREATE_CHANNEL reply");
+        assert!(conn.op_introspection.contains_key(&98));
+        assert!(!conn.op_introspection.contains_key(&99));
     }
 }

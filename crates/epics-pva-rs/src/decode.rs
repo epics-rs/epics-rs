@@ -788,9 +788,11 @@ pub fn decode_op_response_cached(
 /// when that type can hold a variant, so a later DATA frame's `any`-bearing
 /// value can be walked. Both are
 /// owned by the reader task and threaded across every frame in wire order.
-/// The introspection entry is dropped on MONITOR FINISH here, and on any
-/// op's teardown via
-/// `ServerConn::unregister_ioid`.
+/// An INIT's descriptor is returned with its IOID rather than stored, for
+/// the caller to store only while the op is still registered: pvxs stores
+/// nothing for an IOID with no op (`clientget.cpp:445-456`). The
+/// introspection entry is dropped on MONITOR FINISH here, and on any op's
+/// teardown via `ServerConn::unregister_ioid`.
 ///
 /// On any parse difficulty the frame payload is left untouched — the per-op
 /// decoder will then surface a precise error rather than this masking it.
@@ -801,14 +803,10 @@ pub fn flatten_type_cache_markers(
     frame: &mut Frame,
     cache: &mut crate::pvdata::encode::TypeCache,
     introspection: &dashmap::DashMap<u32, FieldDesc>,
-) {
+) -> Option<(u32, FieldDesc)> {
     let order = frame.header.flags.byte_order();
-    let Some(cmd) = Command::from_code(frame.header.command) else {
-        return;
-    };
-    let Some(ioid) = peek_u32(&frame.payload, 0, order) else {
-        return;
-    };
+    let cmd = Command::from_code(frame.header.command)?;
+    let ioid = peek_u32(&frame.payload, 0, order)?;
 
     match cmd {
         Command::GetField => {
@@ -818,11 +816,10 @@ pub fn flatten_type_cache_markers(
             if any_after(&frame.payload, 4, is_cache_marker) {
                 rewrite_after_status(frame, order, cache, 4, 1);
             }
+            None
         }
         Command::Get | Command::Put | Command::Monitor => {
-            let Some(subcmd) = peek_u8(&frame.payload, 4) else {
-                return;
-            };
+            let subcmd = peek_u8(&frame.payload, 4)?;
             // INIT first, as `decode_op_response_cached` reads it.
             if subcmd & 0x08 != 0 {
                 // INIT: flatten the single introspection descriptor and
@@ -831,16 +828,12 @@ pub fn flatten_type_cache_markers(
                 if !any_after(&frame.payload, 5, |b| {
                     is_cache_marker(b) || is_variant_code(b)
                 }) {
-                    return;
+                    return None;
                 }
-                if let Some(descs) = rewrite_after_status(frame, order, cache, 5, 1) {
-                    if let Some(d) = descs.into_iter().next() {
-                        if crate::pvdata::encode::desc_contains_variant(&d) {
-                            introspection.insert(ioid, d);
-                        }
-                    }
-                }
-                return;
+                let d = rewrite_after_status(frame, order, cache, 5, 1)?
+                    .into_iter()
+                    .next()?;
+                return crate::pvdata::encode::desc_contains_variant(&d).then_some((ioid, d));
             }
             // MONITOR FINISH (MONITOR-specific) ends the op. It may still
             // carry one last update ([`monitor_finish_body`]) whose `any`
@@ -853,27 +846,27 @@ pub fn flatten_type_cache_markers(
             if cmd == Command::Monitor && subcmd & 0x10 != 0 {
                 flatten_op_data_value(frame, order, cache, cmd, subcmd, ioid, introspection);
                 introspection.remove(&ioid);
-                return;
+                return None;
             }
             // DATA: flatten markers inside the value using captured intro.
             flatten_op_data_value(frame, order, cache, cmd, subcmd, ioid, introspection);
+            None
         }
         Command::Rpc => {
-            let Some(subcmd) = peek_u8(&frame.payload, 4) else {
-                return;
-            };
+            let subcmd = peek_u8(&frame.payload, 4)?;
             if subcmd & 0x10 != 0 {
                 introspection.remove(&ioid);
-                return; // FINISH/DESTROY
+                return None; // FINISH/DESTROY
             }
             if subcmd & 0x08 != 0 {
-                return; // RPC INIT carries no type descriptor
+                return None; // RPC INIT carries no type descriptor
             }
             // RPC DATA: ioid+subcmd+status+type+full_value. The type is in
             // the frame; flatten it, then walk the fully-present value.
             flatten_rpc_data_value(frame, order, cache);
+            None
         }
-        _ => {}
+        _ => None,
     }
 }
 
@@ -1145,6 +1138,18 @@ pub fn is_server_frame(flags: HeaderFlags) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`flatten_type_cache_markers`], storing an INIT's descriptor as the
+    /// reader does for an op that is still registered.
+    fn flatten(
+        frame: &mut Frame,
+        cache: &mut crate::pvdata::encode::TypeCache,
+        introspection: &dashmap::DashMap<u32, FieldDesc>,
+    ) {
+        if let Some((ioid, desc)) = flatten_type_cache_markers(frame, cache, introspection) {
+            introspection.insert(ioid, desc);
+        }
+    }
     use crate::codec::PvaCodec;
 
     /// A slice of a reassembled message, such as a raw MONITOR body a
@@ -1422,8 +1427,8 @@ mod tests {
         // Reader task flattens both frames in strict WIRE order: A then B.
         let mut reader_cache = crate::pvdata::encode::TypeCache::new();
         let reader_intro = dashmap::DashMap::new();
-        flatten_type_cache_markers(&mut frame_a, &mut reader_cache, &reader_intro);
-        flatten_type_cache_markers(&mut frame_b, &mut reader_cache, &reader_intro);
+        flatten(&mut frame_a, &mut reader_cache, &reader_intro);
+        flatten(&mut frame_b, &mut reader_cache, &reader_intro);
 
         // After flattening neither frame carries a marker — both are
         // self-contained inline descriptors.
@@ -1588,7 +1593,7 @@ mod tests {
             header: PvaHeader::application(true, order, Command::Get.code(), init.len() as u32),
             payload: init.into(),
         };
-        flatten_type_cache_markers(&mut init_frame, &mut reader_cache, &reader_intro);
+        flatten(&mut init_frame, &mut reader_cache, &reader_intro);
         assert!(
             reader_intro.contains_key(&ioid),
             "reader must capture INIT introspection per-IOID"
@@ -1609,7 +1614,7 @@ mod tests {
             payload: data.into(),
         };
         let pre = data_frame.payload.clone();
-        flatten_type_cache_markers(&mut data_frame, &mut reader_cache, &reader_intro);
+        flatten(&mut data_frame, &mut reader_cache, &reader_intro);
         assert_ne!(
             data_frame.payload, pre,
             "reader must rewrite the variant value marker inline"
@@ -1671,7 +1676,7 @@ mod tests {
                 header: PvaHeader::application(true, order, Command::Get.code(), init.len() as u32),
                 payload: init.into(),
             };
-            flatten_type_cache_markers(&mut init_frame, &mut reader_cache, &reader_intro);
+            flatten(&mut init_frame, &mut reader_cache, &reader_intro);
             assert!(
                 reader_intro.is_empty(),
                 "ioid {ioid}: a plain type was captured"
@@ -1690,7 +1695,7 @@ mod tests {
                 payload: data.into(),
             };
             let pre = data_frame.payload.clone();
-            flatten_type_cache_markers(&mut data_frame, &mut reader_cache, &reader_intro);
+            flatten(&mut data_frame, &mut reader_cache, &reader_intro);
             assert_eq!(data_frame.payload, pre);
             match decode_op_response(&data_frame, Some(&intro)).unwrap() {
                 OpResponse::Data(d) => match d.value {
@@ -1780,10 +1785,10 @@ mod tests {
         let mut f_init10 = init_frame(10, &intro_b);
         let mut f_data10 = data_frame(10, &def_body);
         let mut f_data9 = data_frame(9, &ref_body);
-        flatten_type_cache_markers(&mut f_init9, &mut reader_cache, &reader_intro);
-        flatten_type_cache_markers(&mut f_init10, &mut reader_cache, &reader_intro);
-        flatten_type_cache_markers(&mut f_data10, &mut reader_cache, &reader_intro);
-        flatten_type_cache_markers(&mut f_data9, &mut reader_cache, &reader_intro);
+        flatten(&mut f_init9, &mut reader_cache, &reader_intro);
+        flatten(&mut f_init10, &mut reader_cache, &reader_intro);
+        flatten(&mut f_data10, &mut reader_cache, &reader_intro);
+        flatten(&mut f_data9, &mut reader_cache, &reader_intro);
 
         // Per-op decode in REVERSE order (9 before 10) with empty caches:
         // both routed frames are self-contained, so order does not matter.
@@ -2140,7 +2145,7 @@ mod tests {
         let mut cache = crate::pvdata::encode::TypeCache::new();
         let captured = dashmap::DashMap::new();
         captured.insert(7, intro.clone());
-        flatten_type_cache_markers(&mut frame, &mut cache, &captured);
+        flatten(&mut frame, &mut cache, &captured);
         assert!(captured.contains_key(&7), "an INIT is not an end of stream");
         match decode_op_response(&frame, None).unwrap() {
             OpResponse::Init(i) => assert_eq!(i.introspection, Some(intro)),
@@ -2210,7 +2215,7 @@ mod tests {
 
         let mut reader_cache = crate::pvdata::encode::TypeCache::new();
         let reader_intro = dashmap::DashMap::new();
-        flatten_type_cache_markers(&mut frame, &mut reader_cache, &reader_intro);
+        flatten(&mut frame, &mut reader_cache, &reader_intro);
         assert_eq!(
             frame.payload, payload,
             "marker-free frame must be unchanged"
@@ -2253,7 +2258,7 @@ mod tests {
             };
             let mut reader_cache = crate::pvdata::encode::TypeCache::new();
             let reader_intro = dashmap::DashMap::new();
-            flatten_type_cache_markers(&mut frame, &mut reader_cache, &reader_intro);
+            flatten(&mut frame, &mut reader_cache, &reader_intro);
             assert_eq!(frame.payload, payload, "{cmd:?}");
             assert!(
                 reader_intro.is_empty() && reader_cache.is_empty(),
@@ -2340,8 +2345,8 @@ mod tests {
         // Reader task flattens both frames in strict WIRE order: A then B.
         let mut reader_cache = crate::pvdata::encode::TypeCache::new();
         let reader_intro = dashmap::DashMap::new();
-        flatten_type_cache_markers(&mut frame_a, &mut reader_cache, &reader_intro);
-        flatten_type_cache_markers(&mut frame_b, &mut reader_cache, &reader_intro);
+        flatten(&mut frame_a, &mut reader_cache, &reader_intro);
+        flatten(&mut frame_b, &mut reader_cache, &reader_intro);
 
         // After flattening neither frame carries a marker.
         assert_ne!(frame_a.payload[5], 0xFD);
@@ -2404,7 +2409,7 @@ mod tests {
 
         let mut reader_cache = crate::pvdata::encode::TypeCache::new();
         let reader_intro = dashmap::DashMap::new();
-        flatten_type_cache_markers(&mut frame, &mut reader_cache, &reader_intro);
+        flatten(&mut frame, &mut reader_cache, &reader_intro);
         assert_eq!(
             frame.payload, payload,
             "marker-free GetField frame must be unchanged"
@@ -2433,7 +2438,7 @@ mod tests {
         };
         let mut reader_cache = crate::pvdata::encode::TypeCache::new();
         let reader_intro = dashmap::DashMap::new();
-        flatten_type_cache_markers(&mut frame, &mut reader_cache, &reader_intro);
+        flatten(&mut frame, &mut reader_cache, &reader_intro);
         assert_eq!(frame.payload, payload);
     }
 }

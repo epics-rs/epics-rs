@@ -1,5 +1,4 @@
-//! pvxs `Value::copyIn` into a field, for the client's typed put
-//! (`typed_leaf_into_field`), its only caller.
+//! pvxs `Value::copyIn` into a field, for the client's put.
 
 use super::{Src, copy_in, same_type};
 use crate::pvdata::{FieldDesc, PvField, PvStructure, value_matches_descriptor};

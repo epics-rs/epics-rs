@@ -4510,10 +4510,11 @@ fn value_target_desc(intro: &FieldDesc) -> &FieldDesc {
 /// against the prototype and lower it to a full [`PvField`] via
 /// [`build_put_value`]. pvAccessCPP `pvtoolsSrc/pvput.cpp:144-178`:
 ///
-/// - scalar-array `.value`: a lone `[...]` token is the JSON-array
-///   shortcut (`value=[...]`); otherwise the first token is the
-///   compatibility length and is dropped (`bare.slice(1)`), the rest
-///   are the elements.
+/// - a lone `[...]` token is `value=[...]` whatever `.value` is, parsed as
+///   JSON as pvxs `put.cpp:132-133` does, so `"a,b"` is one element and a
+///   union takes its member as `json.cpp:362-399` assigns one.
+/// - scalar-array `.value`: the first token is the compatibility length
+///   and is dropped (`bare.slice(1)`), the rest are the elements.
 /// - scalar `.value`: exactly one token (more than one is rejected,
 ///   matching upstream's "Can't assign multiple values to scalar").
 /// - any other shape: tokens are space-joined and lowered as-is; a
@@ -4522,19 +4523,17 @@ fn value_target_desc(intro: &FieldDesc) -> &FieldDesc {
 /// The decision needs the prototype, so this runs from inside the PUT
 /// op after INIT (see [`op_put_inner_build`]).
 fn build_put_value_from_tokens(intro: &FieldDesc, tokens: &[String]) -> PvaResult<PvField> {
+    // The first character, untrimmed, as pvput.cpp:144 tests it.
+    if let [token] = tokens
+        && token.starts_with('[')
+    {
+        let json = parse_pvput_json(token.trim()).map_err(PvaError::InvalidValue)?;
+        return with_value(intro, |desc| {
+            parse_json_into_field(desc, &json, 0, &mut BitSet::new())
+        });
+    }
     match value_target_desc(intro) {
         FieldDesc::ScalarArray(st) => {
-            // The first character, untrimmed, as pvput.cpp:144 tests it.
-            if tokens.len() == 1 && tokens[0].starts_with('[') {
-                // JSON-array shortcut: `value=[...]`. Strip the outer
-                // brackets; the inner is already comma-separated scalars.
-                let t = tokens[0].trim();
-                let inner = t
-                    .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .unwrap_or(t);
-                return plain_value(intro, inner);
-            }
             // Legacy positional: the first token is the length, ignored, and
             // each one after it is an element, whole, as pvput.cpp:172-176
             // hands `bare` to putFrom: `a,b` is one string and ` a` keeps
@@ -5121,8 +5120,8 @@ fn json_to_variant(j: &serde_json::Value) -> PvaResult<(FieldDesc, PvField)> {
 /// assigned leaf (not the container — so unmentioned siblings keep
 /// their server value); a scalar / scalar-array / array element marks its
 /// own bit. An unknown JSON key is an error, like pvData's
-/// `getSubFieldT` (parseinto.cpp:212). Union targets are rejected (pvData's
-/// member auto-select is ambiguous from a bare CLI token).
+/// `getSubFieldT` (parseinto.cpp:212). A union is assigned as pvxs
+/// `json::Parse().into()` assigns one ([`json_into_union`]).
 fn parse_json_into_field(
     desc: &FieldDesc,
     j: &serde_json::Value,
@@ -5229,9 +5228,91 @@ fn parse_json_into_field(
             changed.set(base_bit);
             Ok(PvField::VariantArray(items))
         }
-        FieldDesc::Union { .. } | FieldDesc::UnionArray { .. } => Err(PvaError::InvalidValue(
-            "JSON assignment to a union field is not supported".to_string(),
-        )),
+        FieldDesc::Union { .. } => {
+            let u = json_into_union(desc, j)?;
+            changed.set(base_bit);
+            Ok(u)
+        }
+        FieldDesc::UnionArray {
+            struct_id,
+            variants,
+        } => {
+            let arr = j.as_array().ok_or_else(|| {
+                PvaError::InvalidValue(format!(
+                    "expected a JSON array for a union[] field, got {j}"
+                ))
+            })?;
+            let elem_desc = FieldDesc::Union {
+                struct_id: struct_id.clone(),
+                variants: variants.clone(),
+            };
+            let mut items = Vec::with_capacity(arr.len());
+            for e in arr {
+                // A `null` is a null element (json.cpp:392).
+                if e.is_null() {
+                    items.push(None);
+                    continue;
+                }
+                match json_into_union(&elem_desc, e)? {
+                    PvField::Union {
+                        selector,
+                        variant_name,
+                        value,
+                    } => items.push(Some(UnionItem {
+                        selector,
+                        variant_name,
+                        value: *value,
+                    })),
+                    other => {
+                        return Err(PvaError::InvalidValue(format!(
+                            "internal: union element built as {other:?}"
+                        )));
+                    }
+                }
+            }
+            changed.set(base_bit);
+            Ok(PvField::UnionArray(items))
+        }
+    }
+}
+
+/// pvxs `apply_ast` into an unselected union (`json.cpp:362-380`): `null`
+/// leaves it unselected, each key of an object selects that member and
+/// assigns into it, so the last one stands, and a scalar goes to the first
+/// member it converts into (`data.cpp:708-719`). An array assigns none.
+fn json_into_union(desc: &FieldDesc, j: &serde_json::Value) -> PvaResult<PvField> {
+    let FieldDesc::Union { variants, .. } = desc else {
+        return Err(PvaError::InvalidValue(format!(
+            "internal: json_into_union on {desc}"
+        )));
+    };
+    if let Some(members) = j.as_object() {
+        let mut u = default_value_for(desc);
+        for (name, jv) in members {
+            let (selector, (_, member)) = variants
+                .iter()
+                .enumerate()
+                .find(|(_, (n, _))| n == name)
+                .ok_or_else(|| PvaError::InvalidValue(format!("no member '{name}' in union")))?;
+            let value = parse_json_into_field(member, jv, 0, &mut BitSet::new())?;
+            u = PvField::Union {
+                selector: selector as i32,
+                variant_name: name.clone(),
+                value: Box::new(value),
+            };
+        }
+        return Ok(u);
+    }
+    match j {
+        serde_json::Value::Null => Ok(default_value_for(desc)),
+        serde_json::Value::Array(_) => Err(PvaError::InvalidValue(format!(
+            "a JSON array assigns no member of a union, got {j}"
+        ))),
+        _ => {
+            let (src_ty, src) = json_to_variant(j)?;
+            crate::pvdata::copy_in_field(desc, None, Some(&src_ty), &src)
+                .ok_or_else(|| PvaError::InvalidValue(format!("no member of the union takes {j}")))
+        }
     }
 }
 
@@ -5321,11 +5402,11 @@ fn build_put_field_pairs(
 /// - bare values and field pairs both present → "Can't mix" (pvput.cpp:139-140);
 /// - everything ignored → "No valid value(s)" (pvput.cpp:141-143).
 ///
-/// A lone `[...]` is the `value=[...]` shorthand and a lone `{...}` is JSON
-/// top mode (the whole object parsed into the root structure with
-/// leaf-level marking); every other bare value lowers through
-/// [`build_put_value_from_tokens`] (legacy positional array length-drop)
-/// and field pairs lower through [`build_put_field_pairs`] (JSON-aware).
+/// A lone `{...}` is JSON top mode (the whole object parsed into the root
+/// structure with leaf-level marking); every other bare value, the lone
+/// `[...]` shorthand among them, lowers through
+/// [`build_put_value_from_tokens`] and field pairs lower through
+/// [`build_put_field_pairs`] (JSON-aware).
 fn build_put_from_args(
     intro: &FieldDesc,
     tokens: &[String],
@@ -5374,22 +5455,12 @@ fn build_put_from_args(
         ));
     }
 
-    // pvput.cpp:144-148: a lone `[...]` is shorthand for `value=[...]`, so it
-    // lowers through the same JSON-array field path. Only when the prototype
-    // exposes a `.value` member — a bare-leaf prototype keeps the legacy
-    // positional handling in `build_put_value_from_tokens`, where pvput's
-    // root is always a structure.
-    //
-    // Both tests read the untrimmed first character, as pvput.cpp's
-    // `bare[0][0]` does: a value led by a space is a plain value.
-    if bare.len() == 1 && bare[0].starts_with('[') && intro.bit_for_path("value").is_some() {
-        pairs.push(("value".to_string(), bare.remove(0)));
-    }
-
     // pvput.cpp:150-153: a lone `{...}` is JSON top mode — parse the whole
     // object into the root structure, marking each assigned leaf
     // (`parseJSON(strm, root, &args.tosend)`). pvput's root is always a
-    // structure, so this only applies to a structure prototype.
+    // structure, so this only applies to a structure prototype. The test
+    // reads the untrimmed first character, as pvput.cpp's `bare[0][0]`
+    // does: a value led by a space is a plain value.
     if bare.len() == 1 && bare[0].starts_with('{') && matches!(intro, FieldDesc::Structure { .. }) {
         let json = parse_pvput_json(bare[0].trim()).map_err(PvaError::InvalidValue)?;
         let mut changed = BitSet::new();
@@ -5887,6 +5958,143 @@ mod tests {
             let v = build_put_value_from_tokens(&nt_string_array(), &t(&["3", " a", "b ", ""]))
                 .unwrap();
             assert_eq!(string_array(&v), [" a", "b ", ""]);
+        }
+
+        /// A lone `[...]` is JSON into `.value` whatever its shape, as pvxs
+        /// parses it (`put.cpp:132-133`, `json.cpp:389-412`), on both input
+        /// routes: never the text split, or held whole, as elements.
+        #[test]
+        fn a_bracket_token_is_json_for_every_array_shape() {
+            let nt = |value: FieldDesc| FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalarArray:1.0".to_string(),
+                fields: vec![("value".to_string(), value)].into(),
+            };
+            let value_of = |v: PvField| match v {
+                PvField::Structure(mut s) => s.fields.remove(0).1,
+                other => panic!("expected Structure, got {other:?}"),
+            };
+            let any = nt(FieldDesc::VariantArray);
+            let tok = t(&["[1,2]"]);
+            for v in [
+                build_put_value_from_tokens(&any, &tok).unwrap(),
+                build_put_from_args(&any, &tok, None).unwrap().0,
+            ] {
+                let PvField::VariantArray(items) = value_of(v) else {
+                    panic!("expected any[]")
+                };
+                let held: Vec<PvField> = items.into_iter().map(|i| i.unwrap().value).collect();
+                assert_eq!(
+                    held,
+                    [
+                        PvField::Scalar(ScalarValue::Long(1)),
+                        PvField::Scalar(ScalarValue::Long(2))
+                    ]
+                );
+            }
+            let structs = nt(FieldDesc::StructureArray {
+                struct_id: "s".to_string(),
+                fields: vec![("x".to_string(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            });
+            let PvField::StructureArray(items) =
+                value_of(build_put_value_from_tokens(&structs, &t(&["[{x:1.5}]"])).unwrap())
+            else {
+                panic!("expected struct[]")
+            };
+            assert_eq!(
+                items[0].as_ref().unwrap().fields,
+                [("x".to_string(), PvField::Scalar(ScalarValue::Double(1.5)))]
+            );
+        }
+
+        /// A lone `[...]` assigns a union[] as pvxs `json::Parse().into()`
+        /// does (`json.cpp:362-399`, the case `test/testjson.cpp:157-183`
+        /// pins): an object selects its member, a scalar goes to the first
+        /// member it converts into, `null` is a null element. A `value=`
+        /// pair assigns it the same way, as pvxs `put.cpp:131-133` does.
+        #[test]
+        fn a_bracket_token_assigns_union_elements_as_pvxs_does() {
+            use ScalarValue as S;
+            let unions = FieldDesc::Structure {
+                struct_id: "epics:nt/NTUnionArray:1.0".to_string(),
+                fields: vec![(
+                    "value".to_string(),
+                    FieldDesc::UnionArray {
+                        struct_id: String::new(),
+                        variants: vec![
+                            ("bval".to_string(), FieldDesc::Scalar(ScalarType::Boolean)),
+                            ("ival".to_string(), FieldDesc::Scalar(ScalarType::Int)),
+                            ("sval".to_string(), FieldDesc::Scalar(ScalarType::String)),
+                            ("aval".to_string(), FieldDesc::ScalarArray(ScalarType::Int)),
+                        ],
+                    },
+                )]
+                .into(),
+            };
+            let elems = |v: PvField| -> Vec<Option<(i32, PvField)>> {
+                let PvField::Structure(mut s) = v else {
+                    panic!("expected Structure")
+                };
+                let PvField::UnionArray(items) = s.fields.remove(0).1 else {
+                    panic!("expected union[]")
+                };
+                items
+                    .into_iter()
+                    .map(|i| i.map(|u| (u.selector, u.value)))
+                    .collect()
+            };
+            let one = |js: &str| {
+                let tok = t(&[js]);
+                let got = elems(build_put_value_from_tokens(&unions, &tok).unwrap());
+                for args in [tok, t(&[&format!("value={js}")])] {
+                    let sent = build_put_from_args(&unions, &args, None).unwrap().0;
+                    assert_eq!(got, elems(sent), "{args:?}");
+                }
+                got
+            };
+            assert_eq!(
+                one(r#"[{"ival":1},true,null,{"aval":[4,5,6]}]"#),
+                [
+                    Some((1, PvField::Scalar(S::Int(1)))),
+                    Some((0, PvField::Scalar(S::Boolean(true)))),
+                    None,
+                    Some((
+                        3,
+                        PvField::ScalarArray(vec![S::Int(4), S::Int(5), S::Int(6)])
+                    )),
+                ]
+            );
+            assert_eq!(
+                one(r#"[1, 2.5, "x", "7", {"ival":1,"sval":"z"}]"#),
+                [
+                    Some((0, PvField::Scalar(S::Boolean(true)))),
+                    Some((1, PvField::Scalar(S::Int(2)))),
+                    Some((2, PvField::Scalar(S::String("x".into())))),
+                    Some((1, PvField::Scalar(S::Int(7)))),
+                    Some((2, PvField::Scalar(S::String("z".into())))),
+                ]
+            );
+            assert_eq!(one("[{}]"), [Some((-1, PvField::Null))]);
+            for refused in [r#"[{"nope":1}]"#, r#"[{"ival":"abc"}]"#, "[[1]]"] {
+                build_put_value_from_tokens(&unions, &t(&[refused])).unwrap_err();
+            }
+        }
+
+        /// The lone `[...]` token is JSON, not a comma list: `"a,b"` is one
+        /// element, with or without a `.value` member to hold it.
+        #[test]
+        fn a_bracket_token_is_parsed_as_json() {
+            let tok = t(&[r#"["a,b","c"]"#]);
+            let v = build_put_value_from_tokens(&nt_string_array(), &tok).unwrap();
+            assert_eq!(string_array(&v), ["a,b", "c"]);
+            let bare = FieldDesc::ScalarArray(ScalarType::String);
+            let v = build_put_value_from_tokens(&bare, &tok).unwrap();
+            assert_eq!(
+                v,
+                PvField::ScalarArray(vec![
+                    ScalarValue::String("a,b".into()),
+                    ScalarValue::String("c".into()),
+                ])
+            );
         }
 
         /// A numeric element is one token too: `1,2` and an empty token do

@@ -1,13 +1,12 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use epics_base_rs::runtime::sync::broadcast;
 
 use crate::channel::AccessRights;
-use crate::client::callbacks::CallbackLane;
+use crate::client::callbacks::{CallbackLane, ChannelLane};
 use crate::client::types::{ChannelSnapshotPublic, ChannelSnapshots, CircuitIo};
 use epics_base_rs::types::{DbFieldType, PvString};
 
@@ -177,78 +176,87 @@ impl ChannelInner {
         self.link.state()
     }
 
-    /// The only way a connection event leaves the coordinator. The snapshot
-    /// `CaChannel` reads takes this channel's state first, and the rights of
-    /// an `AccessRightsChanged`, so a receiver woken by `evt`, on any
-    /// thread, reads what it announces or newer; the event itself goes out
-    /// on the client's lane. This is the only writer of the snapshot's
-    /// rights, so `access_rights()` reports what the last rights event
-    /// said, whatever the circuit's state.
-    pub fn announce(&mut self, snapshots: &ChannelSnapshots, evt: ConnectionEvent) {
-        if self.state().is_installed() {
-            if let Some(mut snap) = snapshots.get_mut(&self.cid) {
-                snap.state = self.state();
-                if let ConnectionEvent::AccessRightsChanged { read, write } = evt {
-                    snap.access_rights = AccessRights { read, write };
-                }
-            }
-        } else {
-            snapshots.remove(&self.cid);
-        }
-        self.conn_tx.send(evt);
+    /// The only way a disconnect or a rights change leaves the coordinator.
+    /// The snapshot `CaChannel` reads takes this channel's state first, and
+    /// the rights of a rights change, so a receiver woken by the event, on
+    /// any thread, reads what it announces or newer; the event itself goes
+    /// out on the client's lane. This and [`Self::announce_connected`] are
+    /// the only writers of the snapshot's rights, so `access_rights()`
+    /// reports what the last rights event said, whatever the circuit's
+    /// state.
+    pub fn announce(&mut self, snapshots: &ChannelSnapshots, what: Announce) {
+        let rights = match what {
+            Announce::Rights(rights) => Some(rights),
+            Announce::Disconnected => None,
+        };
+        self.publish(snapshots, rights);
+        self.conn_tx.send(what);
     }
 
     /// The one place a channel becomes connected to its callers — first
     /// connect and unresponsive-circuit recovery alike: rights ahead of
     /// `Connected` (`nciu.cpp:145-158`), which also wakes every
-    /// `wait_connected`. A first connect publishes its `fresh` snapshot here,
-    /// holding the rights announced next.
+    /// `wait_connected`, then `NativeTypeChanged` when the native type is
+    /// not the one the last connect announced. A first connect publishes its
+    /// `fresh` snapshot here, holding the rights announced with it.
     pub fn announce_connected(
         &mut self,
         snapshots: &ChannelSnapshots,
         fresh: Option<ChannelSnapshotPublic>,
     ) {
-        if let Some(mut snap) = fresh {
-            snap.access_rights = self.access_rights;
+        if let Some(snap) = fresh {
             snapshots.insert(self.cid, snap);
         }
-        let rights = ConnectionEvent::AccessRightsChanged {
-            read: self.access_rights.read,
-            write: self.access_rights.write,
-        };
-        self.announce(snapshots, rights);
-        self.announce(snapshots, ConnectionEvent::Connected);
+        self.publish(snapshots, Some(self.access_rights));
+        self.conn_tx.connected(self.access_rights, self.last_native);
+    }
+
+    fn publish(&self, snapshots: &ChannelSnapshots, rights: Option<AccessRights>) {
+        if self.state().is_installed() {
+            if let Some(mut snap) = snapshots.get_mut(&self.cid) {
+                snap.state = self.state();
+                if let Some(rights) = rights {
+                    snap.access_rights = rights;
+                }
+            }
+        } else {
+            snapshots.remove(&self.cid);
+        }
     }
 }
 
-/// A channel's connection-event sender, owned by the coordinator (its only
-/// writer). Every event is folded into [`ConnFold`] before it is sent, so a
-/// receiver that lagged can take the state it would hold had it lost
-/// nothing — an outage it never saw included — rather than a guess from the
-/// channel's current state, which cannot show an outage that is over.
-///
-/// Events are sent on the client's [`CallbackLane`], after the callbacks
-/// queued before them, as libca runs the connection handler under the
-/// callback lock with the subscription and get callbacks
-/// (`nciu.cpp:168-177`): a callback still running the disconnect it was
-/// handed sees no reconnect announced ahead of it.
-pub(crate) struct ConnEvents {
-    tx: broadcast::Sender<ConnectionEvent>,
-    fold: Arc<AtomicU64>,
-    /// `wait_connected` callers, woken by the next `Connected` sent — so,
-    /// like a receiver, only after [`ChannelInner::announce`] published it.
-    waiters: Vec<epics_base_rs::runtime::sync::oneshot::Sender<()>>,
-    lane: CallbackLane,
+/// What the coordinator announces of a channel besides its connect, which
+/// goes through [`ChannelInner::announce_connected`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Announce {
+    Disconnected,
+    Rights(AccessRights),
 }
 
-/// The receiving side of [`ConnEvents`], held by every `CaChannel`.
+/// A channel's connection announcements, owned by the coordinator (their
+/// only writer). Each is queued among the channel's deliveries on the
+/// client's [`CallbackLane`], after the callbacks queued before it, as
+/// libca runs the connection handler under the callback lock with the
+/// subscription and get callbacks (`nciu.cpp:168-177`): a callback still
+/// running the disconnect it was handed sees no reconnect announced ahead
+/// of it. What a receiver is sent is the fewest events from the state it
+/// was last sent to the state announced ([`ConnState::events_to`]), so a
+/// channel whose callbacks lag holds a state, not a backlog of events.
+pub(crate) struct ConnEvents {
+    lane: Arc<ChannelLane>,
+}
+
+/// The receiving side of [`ConnEvents`], held by every `CaChannel`: its
+/// events, their fold, and the channel's deliveries.
 #[derive(Clone)]
 pub(crate) struct ConnEventsView {
-    tx: broadcast::Sender<ConnectionEvent>,
-    fold: Arc<AtomicU64>,
+    lane: Arc<ChannelLane>,
 }
 
-/// The fold of every event a [`ConnEvents`] has sent.
+/// The fold of every event a channel's receivers have been sent, so a
+/// receiver that lagged can take the state it would hold had it lost
+/// nothing — an outage it never saw included — rather than a guess from
+/// the channel's current state, which cannot show an outage that is over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ConnFold {
     pub connected: bool,
@@ -267,7 +275,14 @@ impl ConnFold {
     const WRITE: u64 = 4;
     const OUTAGE: u64 = 8;
 
-    fn unpack(v: u64) -> Self {
+    const INITIAL: Self = Self {
+        connected: false,
+        read: true,
+        write: true,
+        outages: 0,
+    };
+
+    pub(crate) fn unpack(v: u64) -> Self {
         Self {
             connected: v & Self::CONNECTED != 0,
             read: v & Self::READ != 0,
@@ -276,14 +291,14 @@ impl ConnFold {
         }
     }
 
-    fn pack(self) -> u64 {
+    pub(crate) fn pack(self) -> u64 {
         (self.outages * Self::OUTAGE)
             | if self.connected { Self::CONNECTED } else { 0 }
             | if self.read { Self::READ } else { 0 }
             | if self.write { Self::WRITE } else { 0 }
     }
 
-    fn after(mut self, evt: &ConnectionEvent) -> Self {
+    pub(crate) fn after(mut self, evt: &ConnectionEvent) -> Self {
         match *evt {
             ConnectionEvent::Connected => self.connected = true,
             ConnectionEvent::Disconnected => {
@@ -302,70 +317,161 @@ impl ConnFold {
     }
 }
 
+/// A channel's connection as its events describe it: the state the
+/// coordinator announced last, or the state a channel's receivers have been
+/// sent to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConnState {
+    pub fold: ConnFold,
+    /// The native type of the last connect, `None` before the first.
+    native: Option<DbFieldType>,
+    /// The rights the last connect was announced with.
+    connected_with: (bool, bool),
+}
+
+impl ConnState {
+    pub(crate) const INITIAL: Self = Self {
+        fold: ConnFold::INITIAL,
+        native: None,
+        connected_with: (true, true),
+    };
+
+    pub(crate) fn after(mut self, what: Announce) -> Self {
+        match what {
+            // An outage takes the rights with it, as libca follows
+            // `disconnectNotify` with `accessRightsNotify(noRights)`
+            // (`nciu.cpp:169-176`) and [`Self::events_to`] sends it.
+            Announce::Disconnected if self.fold.connected => {
+                self.fold = self.fold.after(&ConnectionEvent::Disconnected).after(
+                    &ConnectionEvent::AccessRightsChanged {
+                        read: false,
+                        write: false,
+                    },
+                );
+            }
+            Announce::Disconnected => {}
+            Announce::Rights(AccessRights { read, write }) => {
+                self.fold = self
+                    .fold
+                    .after(&ConnectionEvent::AccessRightsChanged { read, write });
+            }
+        }
+        self
+    }
+
+    pub(crate) fn connected(mut self, rights: AccessRights, native: Option<DbFieldType>) -> Self {
+        self.fold.read = rights.read;
+        self.fold.write = rights.write;
+        self.fold.connected = true;
+        self.connected_with = (rights.read, rights.write);
+        self.native = native;
+        self
+    }
+
+    /// The fewest events that take a receiver from this state to `target`,
+    /// every outage between them once: a connection that came and went in
+    /// between is sent as a connect with the rights and type of the last
+    /// one announced. A disconnect announced while not connected changes
+    /// nothing and sends nothing.
+    pub(crate) fn events_to(self, target: Self) -> Vec<ConnectionEvent> {
+        let mut path = Path {
+            at: self,
+            events: Vec::new(),
+        };
+        while path.at.fold.outages < target.fold.outages {
+            if !path.at.fold.connected {
+                path.connect(target);
+            }
+            path.send(ConnectionEvent::Disconnected);
+            path.send(ConnectionEvent::AccessRightsChanged {
+                read: false,
+                write: false,
+            });
+        }
+        if target.fold.connected && !path.at.fold.connected {
+            path.connect(target);
+        }
+        let (read, write) = (target.fold.read, target.fold.write);
+        if (path.at.fold.read, path.at.fold.write) != (read, write) {
+            path.send(ConnectionEvent::AccessRightsChanged { read, write });
+        }
+        path.events
+    }
+}
+
+struct Path {
+    at: ConnState,
+    events: Vec<ConnectionEvent>,
+}
+
+impl Path {
+    fn send(&mut self, evt: ConnectionEvent) {
+        self.at.fold = self.at.fold.after(&evt);
+        self.events.push(evt);
+    }
+
+    /// Rights, `Connected`, then the type change a consumer rebuilds its
+    /// decoders on (`nciu.cpp:145-158`).
+    fn connect(&mut self, target: ConnState) {
+        let (read, write) = target.connected_with;
+        self.send(ConnectionEvent::AccessRightsChanged { read, write });
+        self.send(ConnectionEvent::Connected);
+        if let (Some(previous), Some(current)) = (self.at.native, target.native)
+            && previous != current
+        {
+            self.send(ConnectionEvent::NativeTypeChanged {
+                previous: Some(previous),
+                current,
+            });
+        }
+        self.at.native = target.native;
+    }
+}
+
 impl ConnEvents {
     pub fn new(
         capacity: usize,
         lane: CallbackLane,
     ) -> (Self, broadcast::Receiver<ConnectionEvent>) {
-        let (tx, rx) = broadcast::channel(capacity);
-        let fold = ConnFold {
-            connected: false,
-            read: true,
-            write: true,
-            outages: 0,
-        };
-        let fold = Arc::new(AtomicU64::new(fold.pack()));
-        (
-            Self {
-                tx,
-                fold,
-                waiters: Vec::new(),
-                lane,
-            },
-            rx,
-        )
+        let (lane, rx) = ChannelLane::new(capacity, lane);
+        (Self { lane }, rx)
     }
 
     pub fn view(&self) -> ConnEventsView {
         ConnEventsView {
-            tx: self.tx.clone(),
-            fold: self.fold.clone(),
+            lane: self.lane.clone(),
         }
     }
 
-    /// Wake `reply` at the next `Connected`.
+    /// Wake `reply` once a connected state announced from now on has been
+    /// sent.
     pub fn add_waiter(&mut self, reply: epics_base_rs::runtime::sync::oneshot::Sender<()>) {
-        self.waiters.push(reply);
+        self.lane.add_waiter(reply);
     }
 
-    /// Fold `evt`, then send it: a receiver woken by it reads a fold that
-    /// already includes it. Private: the coordinator sends through
-    /// [`ChannelInner::announce`].
-    fn send(&mut self, evt: ConnectionEvent) {
-        let waiters = if evt == ConnectionEvent::Connected {
-            std::mem::take(&mut self.waiters)
-        } else {
-            Vec::new()
-        };
-        let (tx, fold) = (self.tx.clone(), self.fold.clone());
-        self.lane.run(move || {
-            let now = ConnFold::unpack(fold.load(Ordering::Relaxed)).after(&evt);
-            fold.store(now.pack(), Ordering::Release);
-            let _ = tx.send(evt);
-            for waiter in waiters {
-                let _ = waiter.send(());
-            }
-        });
+    /// Private: the coordinator announces through [`ChannelInner`].
+    fn send(&mut self, what: Announce) {
+        self.lane.announce(|state| state.after(what));
+    }
+
+    fn connected(&mut self, rights: AccessRights, native: Option<DbFieldType>) {
+        self.lane.announce(|state| state.connected(rights, native));
     }
 }
 
 impl ConnEventsView {
     pub fn subscribe(&self) -> broadcast::Receiver<ConnectionEvent> {
-        self.tx.subscribe()
+        self.lane.subscribe()
     }
 
     pub fn fold(&self) -> ConnFold {
-        ConnFold::unpack(self.fold.load(Ordering::Acquire))
+        self.lane.fold()
+    }
+
+    /// The channel's deliveries, where its subscription callbacks and
+    /// ordered gets queue theirs.
+    pub(crate) fn lane(&self) -> &Arc<ChannelLane> {
+        &self.lane
     }
 }
 
@@ -405,6 +511,24 @@ pub enum ConnectionEvent {
 mod conn_fold_tests {
     use super::*;
 
+    const NONE: AccessRights = AccessRights {
+        read: false,
+        write: false,
+    };
+    const ALL: AccessRights = AccessRights {
+        read: true,
+        write: true,
+    };
+
+    fn at(connected: bool, read: bool, write: bool, outages: u64) -> ConnFold {
+        ConnFold {
+            connected,
+            read,
+            write,
+            outages,
+        }
+    }
+
     /// One case per boundary of the fold: a disconnect counts only from
     /// connected, and the rights are the last ones sent, which for a
     /// connected fold are the ones its connect sent ahead of `Connected`.
@@ -412,38 +536,103 @@ mod conn_fold_tests {
     fn the_fold_counts_edges_and_connected_rights() {
         let (mut tx, _rx) = ConnEvents::new(4, CallbackLane::inline());
         let view = tx.view();
-        let at = |connected, read, write, outages| ConnFold {
-            connected,
-            read,
-            write,
-            outages,
-        };
         assert_eq!(view.fold(), at(false, true, true, 0));
 
-        tx.send(ConnectionEvent::Disconnected);
+        tx.send(Announce::Disconnected);
         assert_eq!(view.fold().outages, 0, "never connected: no edge");
 
-        tx.send(ConnectionEvent::AccessRightsChanged {
+        let read_only = AccessRights {
             read: true,
             write: false,
-        });
-        tx.send(ConnectionEvent::Connected);
+        };
+        tx.connected(read_only, Some(DbFieldType::Double));
         assert_eq!(view.fold(), at(true, true, false, 0));
 
-        tx.send(ConnectionEvent::Disconnected);
-        tx.send(ConnectionEvent::AccessRightsChanged {
-            read: false,
-            write: false,
-        });
-        tx.send(ConnectionEvent::Disconnected);
+        tx.send(Announce::Disconnected);
+        tx.send(Announce::Rights(NONE));
+        tx.send(Announce::Disconnected);
         assert_eq!(view.fold(), at(false, false, false, 1), "one edge");
 
-        tx.send(ConnectionEvent::AccessRightsChanged {
+        tx.connected(ALL, Some(DbFieldType::Double));
+        assert_eq!(view.fold(), at(true, true, true, 1));
+    }
+
+    /// Two outages merged into one state still send two edges, the type
+    /// change of the connection between them once, and end on the last
+    /// connect's rights.
+    #[test]
+    fn a_merged_state_sends_every_outage_once() {
+        let connected = ConnState::INITIAL.connected(ALL, Some(DbFieldType::Double));
+        let target = connected
+            .after(Announce::Disconnected)
+            .after(Announce::Rights(NONE))
+            .connected(ALL, Some(DbFieldType::Long))
+            .after(Announce::Disconnected)
+            .after(Announce::Rights(NONE))
+            .connected(ALL, Some(DbFieldType::Long));
+        use ConnectionEvent::{AccessRightsChanged as Rights, Connected, Disconnected};
+        let none = Rights {
+            read: false,
+            write: false,
+        };
+        let all = Rights {
             read: true,
             write: true,
-        });
-        tx.send(ConnectionEvent::Connected);
-        assert_eq!(view.fold(), at(true, true, true, 1));
+        };
+        assert_eq!(
+            connected.events_to(target),
+            vec![
+                Disconnected,
+                none,
+                all,
+                Connected,
+                ConnectionEvent::NativeTypeChanged {
+                    previous: Some(DbFieldType::Double),
+                    current: DbFieldType::Long,
+                },
+                Disconnected,
+                none,
+                all,
+                Connected,
+            ]
+        );
+    }
+
+    /// An outage sent before the no-rights announced after it is not sent
+    /// back to the rights it took: the outage holds them, as libca's
+    /// disconnect is `disconnectNotify` then `accessRightsNotify(noRights)`.
+    #[test]
+    fn an_outage_takes_the_rights_with_it() {
+        let connected = ConnState::INITIAL.connected(ALL, Some(DbFieldType::Double));
+        let down = connected.after(Announce::Disconnected);
+        assert_eq!(
+            connected.events_to(down),
+            [
+                ConnectionEvent::Disconnected,
+                ConnectionEvent::AccessRightsChanged {
+                    read: false,
+                    write: false,
+                },
+            ]
+        );
+        assert_eq!(down.after(Announce::Rights(NONE)), down);
+    }
+
+    /// A disconnect announced while not connected, and anything that
+    /// returns to the state a receiver holds, sends nothing.
+    #[test]
+    fn a_state_already_held_sends_nothing() {
+        let initial = ConnState::INITIAL;
+        assert!(
+            initial
+                .events_to(initial.after(Announce::Disconnected))
+                .is_empty()
+        );
+        let connected = initial.connected(ALL, Some(DbFieldType::Double));
+        let back = connected
+            .after(Announce::Rights(NONE))
+            .after(Announce::Rights(ALL));
+        assert!(connected.events_to(back).is_empty());
     }
 }
 
@@ -458,7 +647,10 @@ mod announce_tests {
         write: true,
     };
 
+    /// A channel whose receivers were last sent `Connected`.
     fn channel(link: Link, access_rights: AccessRights) -> ChannelInner {
+        let mut conn_tx = ConnEvents::new(4, CallbackLane::inline()).0;
+        conn_tx.connected(GRANTED, Some(DbFieldType::Double));
         ChannelInner {
             cid: 1,
             pv_name: "TEST:PV".into(),
@@ -469,7 +661,7 @@ mod announce_tests {
             element_count: 1,
             server_addr: Some("127.0.0.1:5064".parse().unwrap()),
             access_rights,
-            conn_tx: ConnEvents::new(4, CallbackLane::inline()).0,
+            conn_tx,
             last_connected_at: None,
         }
     }
@@ -553,10 +745,10 @@ mod announce_tests {
             |ch, snapshots| {
                 ch.announce(
                     snapshots,
-                    ConnectionEvent::AccessRightsChanged {
+                    Announce::Rights(AccessRights {
                         read: true,
                         write: false,
-                    },
+                    }),
                 )
             },
         );
@@ -578,13 +770,13 @@ mod announce_tests {
             ),
             ChannelState::Connected,
             |ch, snapshots| {
-                ch.announce(snapshots, ConnectionEvent::Disconnected);
+                ch.announce(snapshots, Announce::Disconnected);
                 ch.announce(
                     snapshots,
-                    ConnectionEvent::AccessRightsChanged {
+                    Announce::Rights(AccessRights {
                         read: false,
                         write: false,
-                    },
+                    }),
                 );
             },
         );
@@ -605,7 +797,7 @@ mod announce_tests {
         let seen = announce_under_a_held_snapshot(
             channel(Link::Disconnected, none),
             ChannelState::Connected,
-            |ch, snapshots| ch.announce(snapshots, ConnectionEvent::Disconnected),
+            |ch, snapshots| ch.announce(snapshots, Announce::Disconnected),
         );
         assert_eq!(
             seen.event, None,
@@ -619,14 +811,20 @@ mod announce_tests {
     /// still reads Unresponsive (and `access_rights()` none).
     #[test]
     fn recovery_is_published_before_a_waiter_wakes() {
-        let seen = announce_under_a_held_snapshot(
-            channel(
-                Link::Connected(DbFieldType::Double, CircuitIo::new()),
-                GRANTED,
-            ),
-            ChannelState::Unresponsive,
-            |ch, snapshots| ch.announce_connected(snapshots, None),
+        let mut ch = channel(
+            Link::Connected(DbFieldType::Double, CircuitIo::new()),
+            GRANTED,
         );
+        // Its receivers were sent the unresponsive edge.
+        ch.conn_tx.send(Announce::Disconnected);
+        ch.conn_tx.send(Announce::Rights(AccessRights {
+            read: false,
+            write: false,
+        }));
+        let seen =
+            announce_under_a_held_snapshot(ch, ChannelState::Unresponsive, |ch, snapshots| {
+                ch.announce_connected(snapshots, None)
+            });
         assert!(
             !seen.waiter_woke,
             "waiter woke while the snapshot read Unresponsive"
@@ -666,10 +864,10 @@ mod announce_tests {
         );
         ch.announce(
             &snapshots,
-            ConnectionEvent::AccessRightsChanged {
+            Announce::Rights(AccessRights {
                 read: true,
                 write: true,
-            },
+            }),
         );
         let snap = snapshots.get(&ch.cid).unwrap();
         assert_eq!(snap.state, ChannelState::Unresponsive);

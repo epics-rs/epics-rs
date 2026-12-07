@@ -9,14 +9,18 @@
 //! coordinator runs on, taking the jobs one at a time in the order queued.
 
 use std::cell::Cell;
-use std::collections::VecDeque;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 
+use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::background::{DedicatedExecutor, facility};
-use epics_base_rs::runtime::sync::mpsc;
+use epics_base_rs::runtime::sync::{broadcast, mpsc, oneshot};
 use epics_base_rs::runtime::task::{Reactor, ThreadPriority};
+use epics_base_rs::server::snapshot::Snapshot;
 
+use super::state::{ConnFold, ConnState, ConnectionEvent};
+use super::subscription::MonitorDeliveryOutcome;
 use super::types::Delivery;
 
 /// libca runs the callbacks on `CAC-TCP-recv`, one band below the thread
@@ -88,6 +92,18 @@ struct Tail {
     /// A thread is running `jobs`: the lane's own from `Msg::End` until it
     /// has run every job queued, then the first caller to find none running.
     running: bool,
+}
+
+/// The ended lane's tail, for the caller that found no thread running it.
+#[must_use]
+struct TailDue(Option<Arc<Shared>>);
+
+impl TailDue {
+    fn run(self) {
+        if let Some(shared) = self.0 {
+            shared.run_tail();
+        }
+    }
 }
 
 /// The owner of a client's lane: dropping it ends the lane once the jobs
@@ -177,17 +193,29 @@ impl CallbackLane {
 
     /// [`Self::run`], returning the job's number.
     fn queue(&self, job: Job) -> u64 {
+        let (number, tail) = self.enqueue(job);
+        tail.run();
+        number
+    }
+
+    /// Queue `job` while holding a lock it takes: the ended lane's tail,
+    /// when the caller is to run it, runs once [`TailDue::run`] is called
+    /// with the lock released.
+    fn run_locked(&self, job: impl FnOnce() + Send + 'static) -> TailDue {
+        self.enqueue(Box::new(job)).1
+    }
+
+    fn enqueue(&self, job: Job) -> (u64, TailDue) {
         self.shared.queued.fetch_add(1, Ordering::SeqCst);
         let number = self.shared.sent.fetch_add(1, Ordering::SeqCst) + 1;
         if let Err(mpsc::error::SendError(Msg::Run(job))) = self.tx.send(Msg::Run(job)) {
             let mut tail = self.shared.tail.lock();
             tail.jobs.push_back(job);
             if !std::mem::replace(&mut tail.running, true) {
-                drop(tail);
-                self.shared.run_tail();
+                return (number, TailDue(Some(self.shared.clone())));
             }
         }
-        number
+        (number, TailDue(None))
     }
 
     /// Resolved once every job queued before has returned. Test-only: no
@@ -242,6 +270,442 @@ impl CallbackLane {
     }
 }
 
+/// One channel's deliveries to user code — its subscription callbacks'
+/// updates, its ordered gets' answers and its connection events — in the
+/// order they were handed over, each run by a job on the client's
+/// [`CallbackLane`]. libca orders them all by the wire under one lock; here
+/// a channel orders its own, and a reply fenced behind one of them settles
+/// only once it has run.
+///
+/// # Merging
+///
+/// A channel whose callbacks lag keeps a bounded queue by merging, never by
+/// reordering: an arrival takes the place of an older one of its own kind
+/// only where nothing that must stay between them lies between them.
+///
+/// - An update queues as a [`super::subscription::MonitorQueue`] queues it
+///   (I2): in order up to its subscription's capacity, then into the
+///   subscription's slot, the latest replacing it. A slot takes no update
+///   across a barrier — an ordered get's answer, or a connection entry that
+///   connects or disconnects the channel — so no update runs ahead of one
+///   of those it followed; the update opens a slot behind it instead. A
+///   subscription's disconnect not yet taken, with no barrier behind it,
+///   stands for the next one, which adds nothing and drops what the
+///   subscription queued since.
+/// - A connection entry holds a state the coordinator announced, and its
+///   job sends the fewest events that take receivers there
+///   ([`ConnState::events_to`]), every outage once. A rights change merges
+///   into the newest connection entry no answer follows; a connect into the
+///   newest entry if it is a connection entry; an outage into the oldest
+///   entry carrying an outage that no answer follows, dropping the updates
+///   and connection entries behind it: they belong to a connection that is
+///   gone, and the next connect sends the subscriptions their values again.
+///
+/// So between two answers a channel holds at most three connection
+/// entries, and per subscription its capacity plus a slot and a disconnect
+/// per barrier; the answers are the gets the user issued.
+///
+/// # Jobs
+///
+/// Each entry queued has a job on the lane, and each job runs the oldest
+/// entry, so an entry dropped leaves its job to run the next one and no
+/// entry runs after its own job.
+pub(crate) struct ChannelLane {
+    pending: StdMutex<Pending>,
+    events: broadcast::Sender<ConnectionEvent>,
+    /// The fold of the events sent, written only by this channel's jobs.
+    fold: AtomicU64,
+    lane: CallbackLane,
+}
+
+type Callback = Box<dyn FnMut(CaResult<Snapshot>) + Send>;
+
+struct Pending {
+    entries: VecDeque<Entry>,
+    /// Jobs on the lane for this channel not yet run. INVARIANT: never
+    /// fewer than `entries`.
+    jobs: usize,
+    next_seq: u64,
+    /// The newest barrier queued.
+    barrier: u64,
+    /// The newest connection entry no answer follows.
+    conn: Option<u64>,
+    /// The connection entry carrying an outage that no answer follows.
+    outage: Option<u64>,
+    subs: HashMap<u64, Sub>,
+    next_sub: u64,
+    /// The state the coordinator announced last, and how many it has.
+    announced: ConnState,
+    generation: u64,
+    /// The state the receivers were sent to.
+    sent: ConnState,
+    /// `wait_connected` callers, each with the generation it waits past.
+    waiters: Vec<(u64, oneshot::Sender<()>)>,
+}
+
+struct Entry {
+    seq: u64,
+    item: Item,
+}
+
+enum Item {
+    Update {
+        sub: u64,
+        msg: Box<CaResult<Snapshot>>,
+    },
+    Answer(Job),
+    Conn {
+        target: ConnState,
+        generation: u64,
+    },
+}
+
+/// A subscription callback of the channel.
+struct Sub {
+    callback: Arc<parking_lot::Mutex<Callback>>,
+    gone: Arc<AtomicBool>,
+    capacity: usize,
+    /// Its updates queued.
+    queued: usize,
+    /// Coalescing: from the arrival that finds `capacity` queued until its
+    /// last update is taken.
+    merging: bool,
+    /// Its newest update queued while coalescing.
+    slot: Option<u64>,
+    /// Its newest disconnect queued.
+    disconnect: Option<u64>,
+}
+
+/// One job's turn, run with the channel unlocked.
+enum Turn {
+    Update(
+        Arc<parking_lot::Mutex<Callback>>,
+        Arc<AtomicBool>,
+        Box<CaResult<Snapshot>>,
+    ),
+    Answer(Job),
+    Conn(ConnState, u64, Vec<ConnectionEvent>),
+}
+
+impl Pending {
+    fn push(&mut self, item: Item) -> u64 {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        self.entries.push_back(Entry { seq, item });
+        seq
+    }
+
+    fn position(&self, seq: u64) -> Option<usize> {
+        self.entries.binary_search_by_key(&seq, |e| e.seq).ok()
+    }
+
+    /// Drop the entries `drop` picks, keeping each subscription's count.
+    fn drop_where(&mut self, drop: impl Fn(&Entry) -> bool) {
+        let Self { entries, subs, .. } = self;
+        entries.retain(|entry| {
+            if !drop(entry) {
+                return true;
+            }
+            if let Item::Update { sub, .. } = entry.item {
+                taken(subs, sub, entry.seq);
+            }
+            false
+        });
+    }
+}
+
+/// `sub`'s update `seq` leaves the queue.
+fn taken(subs: &mut HashMap<u64, Sub>, sub: u64, seq: u64) -> Option<&mut Sub> {
+    let sub = subs.get_mut(&sub)?;
+    sub.queued -= 1;
+    if sub.slot == Some(seq) {
+        sub.slot = None;
+    }
+    if sub.disconnect == Some(seq) {
+        sub.disconnect = None;
+    }
+    if sub.queued == 0 {
+        sub.merging = false;
+    }
+    Some(sub)
+}
+
+impl ChannelLane {
+    pub(crate) fn new(
+        capacity: usize,
+        lane: CallbackLane,
+    ) -> (Arc<Self>, broadcast::Receiver<ConnectionEvent>) {
+        let (events, rx) = broadcast::channel(capacity);
+        let channel = Arc::new(Self {
+            pending: StdMutex::new(Pending {
+                entries: VecDeque::new(),
+                jobs: 0,
+                next_seq: 0,
+                barrier: 0,
+                conn: None,
+                outage: None,
+                subs: HashMap::new(),
+                next_sub: 0,
+                announced: ConnState::INITIAL,
+                generation: 0,
+                sent: ConnState::INITIAL,
+                waiters: Vec::new(),
+            }),
+            events,
+            fold: AtomicU64::new(ConnState::INITIAL.fold.pack()),
+            lane,
+        });
+        (channel, rx)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Pending> {
+        self.pending.lock().expect("ChannelLane mutex poisoned")
+    }
+
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<ConnectionEvent> {
+        self.events.subscribe()
+    }
+
+    pub(crate) fn fold(&self) -> ConnFold {
+        ConnFold::unpack(self.fold.load(Ordering::Acquire))
+    }
+
+    /// Unlock, with a job queued for an entry that has none. The job is on
+    /// the lane before the lock is released, so the channel's jobs keep the
+    /// order of its entries whichever thread queues them.
+    fn queue(self: &Arc<Self>, mut pending: MutexGuard<'_, Pending>) {
+        let tail = (pending.entries.len() > pending.jobs).then(|| {
+            pending.jobs += 1;
+            let channel = self.clone();
+            self.lane.run_locked(move || channel.run_oldest())
+        });
+        drop(pending);
+        #[cfg(test)]
+        tests::after_unlock();
+        if let Some(tail) = tail {
+            tail.run();
+        }
+    }
+
+    /// A subscription callback, its updates coalescing past `capacity`.
+    pub(crate) fn add_sub(
+        &self,
+        callback: Callback,
+        gone: Arc<AtomicBool>,
+        capacity: usize,
+    ) -> u64 {
+        let mut pending = self.lock();
+        pending.next_sub += 1;
+        let key = pending.next_sub;
+        pending.subs.insert(
+            key,
+            Sub {
+                callback: Arc::new(parking_lot::Mutex::new(callback)),
+                gone,
+                capacity,
+                queued: 0,
+                merging: false,
+                slot: None,
+                disconnect: None,
+            },
+        );
+        key
+    }
+
+    /// The updates still queued for `key` are passed over. Its callback
+    /// drops unlocked, as its captures may reach back into the channel.
+    pub(crate) fn remove_sub(&self, key: u64) {
+        let removed = self.lock().subs.remove(&key);
+        drop(removed);
+    }
+
+    /// Queue `msg` for subscription `key`.
+    pub(crate) fn update(
+        self: &Arc<Self>,
+        key: u64,
+        msg: CaResult<Snapshot>,
+    ) -> MonitorDeliveryOutcome {
+        let mut pending = self.lock();
+        let barrier = pending.barrier;
+        let Some(sub) = pending.subs.get_mut(&key) else {
+            return MonitorDeliveryOutcome::ConsumerGone;
+        };
+        if sub.gone.load(Ordering::Acquire) {
+            return MonitorDeliveryOutcome::ConsumerGone;
+        }
+        let disconnect = matches!(msg, Err(CaError::Disconnected));
+        let merging = sub.merging || sub.queued >= sub.capacity;
+        if disconnect {
+            if let Some(standing) = sub.disconnect.filter(|d| *d > barrier) {
+                pending.drop_where(|e| {
+                    e.seq > standing && matches!(e.item, Item::Update { sub, .. } if sub == key)
+                });
+                return MonitorDeliveryOutcome::Slotted;
+            }
+        } else if merging
+            && let Some(i) = sub
+                .slot
+                .filter(|slot| *slot > barrier)
+                .and_then(|slot| pending.position(slot))
+        {
+            pending.entries[i].item = Item::Update {
+                sub: key,
+                msg: Box::new(msg),
+            };
+            return MonitorDeliveryOutcome::Slotted;
+        }
+        let seq = pending.push(Item::Update {
+            sub: key,
+            msg: Box::new(msg),
+        });
+        let sub = pending.subs.get_mut(&key).expect("looked up above");
+        sub.queued += 1;
+        sub.merging = merging;
+        if disconnect {
+            sub.slot = None;
+            sub.disconnect = Some(seq);
+        } else if merging {
+            sub.slot = Some(seq);
+        }
+        self.queue(pending);
+        if merging {
+            MonitorDeliveryOutcome::Slotted
+        } else {
+            MonitorDeliveryOutcome::Delivered
+        }
+    }
+
+    /// Queue an ordered get's answer: a barrier.
+    pub(crate) fn answer(self: &Arc<Self>, job: impl FnOnce() + Send + 'static) {
+        let mut pending = self.lock();
+        let seq = pending.push(Item::Answer(Box::new(job)));
+        pending.barrier = seq;
+        pending.conn = None;
+        pending.outage = None;
+        self.queue(pending);
+    }
+
+    /// Queue the state `change` makes of the one announced last.
+    pub(crate) fn announce(self: &Arc<Self>, change: impl FnOnce(ConnState) -> ConnState) {
+        let mut pending = self.lock();
+        let before = pending.announced;
+        let target = change(before);
+        if target == before {
+            return;
+        }
+        pending.announced = target;
+        pending.generation += 1;
+        let generation = pending.generation;
+        let outage = target.fold.outages > before.fold.outages;
+        let edge = outage || target.fold.connected != before.fold.connected;
+        let newest = pending.entries.back().map(|e| e.seq);
+        let newest_conn = pending.conn.filter(|conn| Some(*conn) == newest);
+        let into = match (outage, edge) {
+            (true, _) => match pending.outage {
+                Some(standing) => {
+                    pending.drop_where(|e| e.seq > standing);
+                    pending.conn = Some(standing);
+                    Some(standing)
+                }
+                None => newest_conn,
+            },
+            (false, true) => newest_conn,
+            (false, false) => pending.conn,
+        };
+        let seq = match into.and_then(|seq| Some((seq, pending.position(seq)?))) {
+            Some((seq, i)) => {
+                pending.entries[i].item = Item::Conn { target, generation };
+                seq
+            }
+            None => {
+                let seq = pending.push(Item::Conn { target, generation });
+                pending.conn = Some(seq);
+                seq
+            }
+        };
+        if edge {
+            pending.barrier = seq;
+        }
+        if outage && pending.outage.is_none() {
+            pending.outage = Some(seq);
+        }
+        self.queue(pending);
+    }
+
+    /// Wake `reply` once a connected state announced from now on is sent.
+    pub(crate) fn add_waiter(&self, reply: oneshot::Sender<()>) {
+        let mut pending = self.lock();
+        let generation = pending.generation;
+        pending.waiters.push((generation, reply));
+    }
+
+    /// A job's turn: the oldest entry.
+    fn run_oldest(&self) {
+        let turn = {
+            let mut pending = self.lock();
+            pending.jobs -= 1;
+            let Some(Entry { seq, item }) = pending.entries.pop_front() else {
+                return;
+            };
+            if pending.conn == Some(seq) {
+                pending.conn = None;
+            }
+            if pending.outage == Some(seq) {
+                pending.outage = None;
+            }
+            match item {
+                Item::Update { sub, msg } => {
+                    let Some(sub) = taken(&mut pending.subs, sub, seq) else {
+                        return;
+                    };
+                    Turn::Update(sub.callback.clone(), sub.gone.clone(), msg)
+                }
+                Item::Answer(job) => Turn::Answer(job),
+                Item::Conn { target, generation } => {
+                    let events = pending.sent.events_to(target);
+                    pending.sent = target;
+                    Turn::Conn(target, generation, events)
+                }
+            }
+        };
+        match turn {
+            Turn::Update(callback, gone, msg) => {
+                if gone.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut callback = callback.lock();
+                let run = std::panic::AssertUnwindSafe(|| (*callback)(*msg));
+                if facility::contain(run).is_err() {
+                    gone.store(true, Ordering::Release);
+                    tracing::error!("CA monitor callback panicked; cancelling its subscription");
+                }
+            }
+            Turn::Answer(job) => job(),
+            Turn::Conn(target, generation, events) => {
+                for evt in events {
+                    let fold = self.fold().after(&evt);
+                    self.fold.store(fold.pack(), Ordering::Release);
+                    let _ = self.events.send(evt);
+                }
+                let woken: Vec<_> = {
+                    let mut pending = self.lock();
+                    if target.fold.connected {
+                        pending
+                            .waiters
+                            .extract_if(.., |(waits_past, _)| *waits_past <= generation)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                for (_, waiter) in woken {
+                    let _ = waiter.send(());
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +715,209 @@ mod tests {
 
     use epics_base_rs::runtime::task::timeout;
     use fact_budget::FACT_BUDGET;
+
+    thread_local! {
+        static AFTER_UNLOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// What a thread does in the gap after a channel unlocks, as another
+    /// thread scheduled in that gap would.
+    pub(super) fn after_unlock() {
+        if let Some(then) = AFTER_UNLOCK.take() {
+            then();
+        }
+    }
+
+    mod channel_lane {
+        use super::*;
+        use crate::channel::AccessRights;
+        use crate::client::state::Announce;
+        use epics_base_rs::types::{DbFieldType, EpicsValue};
+
+        const ALL: AccessRights = AccessRights {
+            read: true,
+            write: true,
+        };
+        const NONE: AccessRights = AccessRights {
+            read: false,
+            write: false,
+        };
+
+        /// A lane whose thread is held in a job until the sender is used.
+        async fn held_lane() -> (CallbackThread, CallbackLane, std_mpsc::Sender<()>) {
+            let reactor = Reactor::current().expect("reactor");
+            let thread = CallbackThread::start(&reactor).expect("lane");
+            let lane = thread.lane().clone();
+            let (entered_tx, entered) = oneshot::channel();
+            let (open, gate) = std_mpsc::channel::<()>();
+            lane.run(move || {
+                let _ = entered_tx.send(());
+                let _ = gate.recv_timeout(FACT_BUDGET);
+            });
+            timeout(FACT_BUDGET, entered).await.unwrap().unwrap();
+            (thread, lane, open)
+        }
+
+        fn long(v: i32) -> CaResult<Snapshot> {
+            Ok(Snapshot::new(
+                EpicsValue::Long(v),
+                0,
+                0,
+                std::time::SystemTime::UNIX_EPOCH,
+            ))
+        }
+
+        type Log = Arc<Mutex<Vec<String>>>;
+
+        fn logging(log: &Log) -> Callback {
+            let log = log.clone();
+            Box::new(move |msg: CaResult<Snapshot>| {
+                log.lock().unwrap().push(match msg {
+                    Ok(snap) => format!("{:?}", snap.value),
+                    Err(e) => format!("{e:?}"),
+                })
+            })
+        }
+
+        fn connect(channel: &Arc<ChannelLane>) {
+            channel.announce(|s| s.connected(ALL, Some(DbFieldType::Long)));
+        }
+
+        /// What `disconnect_channels` does to one channel with one callback.
+        fn outage(channel: &Arc<ChannelLane>, sub: u64) {
+            channel.update(sub, Err(CaError::Disconnected));
+            channel.announce(|s| s.after(Announce::Disconnected));
+            channel.announce(|s| s.after(Announce::Rights(NONE)));
+        }
+
+        /// An update read after an ordered get's answer is not merged into a
+        /// slot ahead of it, so the answer runs before it, as it did on the
+        /// wire; the update after that merges behind the answer.
+        #[epics_macros_rs::epics_test]
+        async fn an_update_never_runs_ahead_of_an_answer_it_followed() {
+            let (_thread, lane, open) = held_lane().await;
+            let (channel, _rx) = ChannelLane::new(16, lane.clone());
+            let log = Log::default();
+            let sub = channel.add_sub(logging(&log), Arc::default(), 1);
+            channel.update(sub, long(0));
+            channel.update(sub, long(1));
+            channel.answer({
+                let log = log.clone();
+                move || log.lock().unwrap().push("answer".into())
+            });
+            channel.update(sub, long(2));
+            channel.update(sub, long(3));
+            open.send(()).unwrap();
+            timeout(FACT_BUDGET, lane.drained()).await.unwrap();
+            assert_eq!(
+                *log.lock().unwrap(),
+                ["Long(0)", "Long(1)", "answer", "Long(3)"]
+            );
+        }
+
+        /// An answer queued off the coordinator runs before an update the
+        /// coordinator queues after it, even when the coordinator queues the
+        /// update and a reply's release in the gap after the answer's thread
+        /// unlocked: the reply settles after the update's callback.
+        #[epics_macros_rs::epics_test]
+        async fn a_reply_released_after_an_update_settles_after_its_callback() {
+            use crate::client::types::{Answer, DeliveryFence};
+
+            let (_thread, lane, open) = held_lane().await;
+            let (channel, _rx) = ChannelLane::new(16, lane.clone());
+            let log = Log::default();
+            let fence = DeliveryFence::new();
+            let delivery = fence.forward();
+            let reply = Box::pin(Answer::new(Ok(()), fence.point()).settle());
+            let reply = Mutex::new(reply);
+            let sub = channel.add_sub(
+                Box::new({
+                    let log = log.clone();
+                    move |_| {
+                        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                        let settled = reply.lock().unwrap().as_mut().poll(&mut cx).is_ready();
+                        log.lock()
+                            .unwrap()
+                            .push(format!("update, reply settled: {settled}"));
+                    }
+                }),
+                Arc::default(),
+                8,
+            );
+            AFTER_UNLOCK.set(Some(Box::new({
+                let (channel, lane) = (channel.clone(), lane.clone());
+                move || {
+                    std::thread::scope(|s| {
+                        s.spawn(move || {
+                            channel.update(sub, long(1));
+                            lane.release(delivery);
+                        });
+                    });
+                }
+            })));
+            channel.answer({
+                let log = log.clone();
+                move || log.lock().unwrap().push("answer".into())
+            });
+            open.send(()).unwrap();
+            timeout(FACT_BUDGET, lane.drained()).await.unwrap();
+            assert_eq!(
+                *log.lock().unwrap(),
+                ["answer", "update, reply settled: false"]
+            );
+        }
+
+        /// A channel that flaps while its callbacks are held keeps a bounded
+        /// queue, and its receivers are still sent every outage.
+        #[epics_macros_rs::epics_test]
+        async fn a_flapping_channel_keeps_a_bounded_queue_and_every_outage() {
+            const FLAPS: usize = 1000;
+            let (_thread, lane, open) = held_lane().await;
+            let (channel, mut rx) = ChannelLane::new(8 * FLAPS, lane.clone());
+            let log = Log::default();
+            let sub = channel.add_sub(logging(&log), Arc::default(), 4);
+            connect(&channel);
+            for v in 0..FLAPS {
+                channel.update(sub, long(v as i32));
+                outage(&channel, sub);
+                connect(&channel);
+            }
+            let queued = channel.lock().entries.len();
+            assert!(queued <= 5, "{queued} entries queued");
+            open.send(()).unwrap();
+            timeout(FACT_BUDGET, lane.drained()).await.unwrap();
+            let mut outages = 0;
+            while let Ok(evt) = rx.try_recv() {
+                outages += usize::from(evt == ConnectionEvent::Disconnected);
+            }
+            assert_eq!(outages, FLAPS);
+            assert_eq!(channel.fold().outages, FLAPS as u64);
+            assert!(channel.fold().connected);
+        }
+
+        /// An outage merged into an earlier one drops the updates of the
+        /// connection between them, never the updates read before the
+        /// first.
+        #[epics_macros_rs::epics_test]
+        async fn a_merged_outage_drops_only_the_connection_it_ends() {
+            let (_thread, lane, open) = held_lane().await;
+            let (channel, _rx) = ChannelLane::new(16, lane.clone());
+            let log = Log::default();
+            let sub = channel.add_sub(logging(&log), Arc::default(), 8);
+            connect(&channel);
+            channel.update(sub, long(1));
+            outage(&channel, sub);
+            connect(&channel);
+            channel.update(sub, long(2));
+            outage(&channel, sub);
+            connect(&channel);
+            channel.update(sub, long(3));
+            open.send(()).unwrap();
+            timeout(FACT_BUDGET, lane.drained()).await.unwrap();
+            assert_eq!(*log.lock().unwrap(), ["Long(1)", "Disconnected", "Long(3)"]);
+        }
+    }
 
     /// A job whose captures panic as they drop is the job's own failure: the
     /// lane goes on running the jobs after it on its thread, and a job

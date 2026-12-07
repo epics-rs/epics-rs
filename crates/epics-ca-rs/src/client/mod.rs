@@ -1267,7 +1267,6 @@ impl CaClient {
             user_data: Arc::new(Mutex::new(None)),
             _lifecycle: lifecycle,
             reactor: self.reactor.clone(),
-            callbacks: self.callbacks.clone(),
             refused,
         };
         (channel, conn_rx)
@@ -1989,8 +1988,6 @@ pub struct CaChannel {
     /// channel's own tasks (`sync_group`) start from a thread that has
     /// entered no runtime.
     reactor: epics_base_rs::runtime::task::Reactor,
-    /// The owning client's lane, where this channel's callbacks run.
-    callbacks: callbacks::CallbackLane,
     /// Its name is one `ca_create_channel` refuses: every request answers
     /// ECA_BADSTR at once.
     refused: bool,
@@ -2076,7 +2073,6 @@ impl CaChannel {
             // one would be testing an object that cannot exist.
             reactor: epics_base_rs::runtime::task::Reactor::current()
                 .expect("`CaChannel::for_test` must be called from an async test body"),
-            callbacks: callbacks::CallbackLane::inline(),
             refused: false,
         }
     }
@@ -2818,12 +2814,14 @@ impl CaChannel {
     }
 
     /// [`Self::get_callback`] answered on the client's callback thread, in
-    /// this channel's circuit order among the updates a callback subscription
-    /// ([`Self::subscribe_callback`]) takes there: `done` runs after the
-    /// callback of every update read before the answer and before any read
-    /// after it. Called exactly once, with the refusal when nothing was
-    /// sent and `Disconnected` when the get ends unanswered. The get is sent
-    /// when this resolves, once the send backlog allows, as
+    /// order among this channel's connection events and the updates its
+    /// callback subscriptions ([`Self::subscribe_callback`]) take there:
+    /// `done` runs after the callback of every update of this channel read
+    /// before the answer and before any read after it. Another channel's
+    /// updates, on the same circuit included, are not ordered against it.
+    /// Called exactly once, with the refusal when nothing was sent and
+    /// `Disconnected` when the get ends unanswered. The get is sent when this
+    /// resolves, once the send backlog allows, as
     /// [`Self::get_with_completion`] waits for it.
     pub async fn get_ordered(
         &self,
@@ -2832,10 +2830,9 @@ impl CaChannel {
         done: impl FnOnce(CaResult<Snapshot>) + Send + 'static,
     ) {
         let count = count.into();
-        let ordered =
-            types::OrderedRead::new(self.callbacks.clone(), move |reply: CaResult<ReadReply>| {
-                done(reply.and_then(Self::decode_raw_read_reply))
-            });
+        let ordered = types::OrderedRead::new(&self.conn_tx, move |reply: CaResult<ReadReply>| {
+            done(reply.and_then(Self::decode_raw_read_reply))
+        });
         let mut done = Some(ordered);
         // A get that ends refused is handed out of the admission and answered
         // after it, as `done` may run here and send on the same circuit.
@@ -3342,10 +3339,11 @@ impl CaChannel {
     /// autosize, as `ca_create_subscription` calls its handler.
     ///
     /// The callback runs on the client's own callback thread, where its
-    /// ordered gets and exception handler also run, so the callbacks of
-    /// every subscription of this client run in wire order, and a get or put
-    /// reply read after an update settles after its callback has returned —
-    /// libca's order (`tcpiiu.cpp:1263`). While it runs it holds up the
+    /// ordered gets, connection events and exception handler also run, so
+    /// the callbacks of this channel's subscriptions run in wire order with
+    /// its connection events and ordered gets, and a get or put reply read
+    /// after an update settles after its callback has returned — libca's
+    /// order (`tcpiiu.cpp:1263`). While it runs it holds up the
     /// client's other callbacks and those replies, never another client, so
     /// it must return promptly: hand the update off, never block on this
     /// client.
@@ -3394,7 +3392,7 @@ impl CaChannel {
         let consumer = subscription::Consumer::callback(
             callback,
             monitor.gone.clone(),
-            self.callbacks.clone(),
+            &self.conn_tx,
             resolve_monitor_queue_size(env),
         );
         monitor.subid = self.subscribe_consumer(0.0, mask, kind, consumer).await?;
@@ -4204,30 +4202,12 @@ async fn run_coordinator(
                             // `:1170`) and `nciu::connect` notifies in that order
                             // (`nciu.cpp:145-158`), so dbCa's rights handler sees
                             // the channel unconnected and dispatches nothing.
+                            // `NativeTypeChanged` follows `Connected` when the
+                            // type differs from the last connect's: a first
+                            // connect discovers the type, it does not change it
+                            // (epics-base `16877577`).
                             ch.announce_connected(&snapshots, Some(fresh));
-                            // epics-base `16877577` parity: surface native
-                            // DBR type changes so consumers can react before
-                            // the next event flows. Only a transition from a
-                            // *known* prior native type counts: on the first
-                            // connect `previous_native` is `None` — the type is
-                            // being discovered, not changed, and the `Connected`
-                            // event already carries it. Firing NativeTypeChanged
-                            // here too would make every first connect look like a
-                            // type change and push consumers into a redundant
-                            // metadata refetch (and, if their connect handler is
-                            // not idempotent, a duplicate initial value). The
-                            // `native_changed` flag itself is left as-is — it
-                            // still drives the auto-derived decoder reset in
-                            // `restore_for_channel`; only the consumer-facing
-                            // event is gated on a real prior type.
                             if native_changed && previous_native.is_some() {
-                                ch.announce(
-                                    &snapshots,
-                                    ConnectionEvent::NativeTypeChanged {
-                                        previous: previous_native,
-                                        current: native_type,
-                                    },
-                                );
                                 tracing::info!(
                                     pv = %ch.pv_name,
                                     previous = ?previous_native,
@@ -4421,13 +4401,7 @@ async fn run_coordinator(
                             .filter(|ch| ch.link.installed_on(&circuit))
                         {
                             ch.access_rights = access;
-                            ch.announce(
-                                &snapshots,
-                                ConnectionEvent::AccessRightsChanged {
-                                    read: access.read,
-                                    write: access.write,
-                                },
-                            );
+                            ch.announce(&snapshots, state::Announce::Rights(access));
                         }
                     }
                     TransportEvent::ChannelCreateFailed { cid, circuit } => {
@@ -4441,7 +4415,7 @@ async fn run_coordinator(
                             // search, so only the penalty remains.
                             if ch.link.awaits_reply_on(&circuit) {
                                 ch.link = Link::Disconnected;
-                                ch.announce(&snapshots, ConnectionEvent::Disconnected);
+                                ch.announce(&snapshots, state::Announce::Disconnected);
                                 let _ = search_tx.send(SearchRequest::Schedule {
                                     cid,
                                     pv_name: ch.pv_name.clone(),
@@ -4756,14 +4730,8 @@ fn disconnect_channels(
         // order. Both kinds emit `Disconnected`: C has no third connection
         // state, and an event only the port can emit is an event no
         // consumer handles.
-        ch.announce(snapshots, ConnectionEvent::Disconnected);
-        ch.announce(
-            snapshots,
-            ConnectionEvent::AccessRightsChanged {
-                read: false,
-                write: false,
-            },
-        );
+        ch.announce(snapshots, state::Announce::Disconnected);
+        ch.announce(snapshots, state::Announce::Rights(NO_RIGHTS));
         per_channel(ch);
     }
 
@@ -6683,8 +6651,8 @@ mod disconnect_transition_tests {
         cid: u32,
         priority: u8,
     ) -> (ChannelInner, broadcast::Receiver<ConnectionEvent>) {
-        let (conn_tx, conn_rx) = state::ConnEvents::new(16, callbacks::CallbackLane::inline());
-        let ch = ChannelInner {
+        let (conn_tx, _) = state::ConnEvents::new(16, callbacks::CallbackLane::inline());
+        let mut ch = ChannelInner {
             cid,
             pv_name: format!("TEST:PV{cid}").into(),
             priority,
@@ -6700,6 +6668,9 @@ mod disconnect_transition_tests {
             conn_tx,
             last_connected_at: None,
         };
+        // Its receivers hold the connect, so a disconnect is an edge.
+        ch.announce_connected(&ChannelSnapshots::default(), None);
+        let conn_rx = ch.conn_tx.view().subscribe();
         (ch, conn_rx)
     }
 
@@ -9079,7 +9050,9 @@ mod review_race_tests {
                         })
                     }),
                     Arc::default(),
-                    callbacks::CallbackLane::inline(),
+                    &state::ConnEvents::new(16, callbacks::CallbackLane::inline())
+                        .0
+                        .view(),
                     4,
                 ),
                 kind: subscription::SubscribeType::Fixed {

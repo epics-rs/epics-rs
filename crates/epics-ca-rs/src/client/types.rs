@@ -938,21 +938,23 @@ pub(crate) enum ReadWaiter {
     Ordered { cid: u32, done: OrderedRead },
 }
 
-/// The completion of a get answered in its circuit's order: called once,
-/// on its client's lane, with `Disconnected` when the get ends unanswered.
+/// The completion of a get answered in its channel's order: called once,
+/// among its channel's deliveries on the client's lane, with
+/// `Disconnected` when the get ends unanswered.
 pub(crate) struct OrderedRead {
     done: Option<Box<dyn FnOnce(CaResult<ReadReply>) + Send>>,
-    lane: CallbackLane,
+    channel: Arc<super::callbacks::ChannelLane>,
 }
 
 impl OrderedRead {
+    /// `done` runs among `channel`'s deliveries.
     pub(crate) fn new(
-        lane: CallbackLane,
+        channel: &super::state::ConnEventsView,
         done: impl FnOnce(CaResult<ReadReply>) + Send + 'static,
     ) -> Self {
         Self {
             done: Some(Box::new(done)),
-            lane,
+            channel: channel.lane().clone(),
         }
     }
 
@@ -964,7 +966,7 @@ impl OrderedRead {
         let Some(done) = self.done.take() else {
             return;
         };
-        self.lane.run(move || {
+        self.channel.answer(move || {
             let call = std::panic::AssertUnwindSafe(move || done(result));
             if epics_base_rs::runtime::background::facility::contain(call).is_err() {
                 tracing::error!("CA ordered get callback panicked");

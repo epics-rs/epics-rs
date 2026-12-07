@@ -13,7 +13,8 @@ use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue, decode_dbr};
 
-use super::callbacks::CallbackLane;
+use super::callbacks::ChannelLane;
+use super::state::ConnEventsView;
 use super::types::{CircuitIo, TransportCommand};
 
 /// The delivery queue of one [`super::MonitorHandle`], shared between the
@@ -359,8 +360,8 @@ impl Drop for QueueRx {
 /// from socket occupancy in `transport::read_loop`, never from how far
 /// behind the application is.
 pub(crate) enum MonitorDeliveryOutcome {
-    /// Queued outside coalescing, in a [`MonitorQueue`] or a callback's
-    /// [`CallbackQueue`].
+    /// Queued outside coalescing, in a [`MonitorQueue`] or among a
+    /// callback's channel's deliveries.
     Delivered,
     /// Queued while the queue coalesces, or held in a [`MonitorQueue`]'s
     /// during-pause `gated` cell. Diagnostic only.
@@ -379,116 +380,57 @@ pub(crate) enum MonitorDeliveryOutcome {
 pub(crate) enum Consumer {
     /// A [`super::MonitorHandle`]: its [`MonitorQueue`].
     Handle(QueueTx),
-    /// A [`super::CallbackMonitor`]: its [`CallbackQueue`].
-    Callback(Arc<CallbackQueue>),
+    /// A [`super::CallbackMonitor`]: its callback, among its channel's
+    /// deliveries on the client's lane.
+    Callback(CallbackSub),
+}
+
+/// A subscription callback's place in its [`ChannelLane`], given up when
+/// the subscription's record goes.
+pub(crate) struct CallbackSub {
+    channel: Arc<ChannelLane>,
+    key: u64,
+    gone: Arc<AtomicBool>,
+}
+
+impl Drop for CallbackSub {
+    fn drop(&mut self) {
+        self.channel.remove_sub(self.key);
+    }
 }
 
 impl Consumer {
-    /// A callback's consumer, its queue coalescing past `capacity` updates.
+    /// A callback's consumer on `channel`, its updates coalescing past
+    /// `capacity`.
     pub(crate) fn callback(
         callback: Box<dyn FnMut(CaResult<Snapshot>) + Send>,
         gone: Arc<AtomicBool>,
-        lane: CallbackLane,
+        channel: &ConnEventsView,
         capacity: usize,
     ) -> Self {
-        Consumer::Callback(Arc::new(CallbackQueue {
-            pending: StdMutex::new(Pending {
-                queue: QueueInner::new(capacity),
-                jobs: 0,
-            }),
-            callback: parking_lot::Mutex::new(callback),
-            gone,
-            lane,
-        }))
+        let channel = channel.lane().clone();
+        let key = channel.add_sub(callback, gone.clone(), capacity);
+        Consumer::Callback(CallbackSub { channel, key, gone })
     }
 
     pub(crate) fn is_gone(&self) -> bool {
         match self {
             Consumer::Handle(queue) => queue.is_closed(),
-            Consumer::Callback(queue) => queue.gone.load(Ordering::Acquire),
+            Consumer::Callback(sub) => sub.gone.load(Ordering::Acquire),
         }
     }
 
     fn value(&mut self, snapshot: Snapshot) -> MonitorDeliveryOutcome {
         match self {
             Consumer::Handle(queue) => queue.value(snapshot),
-            Consumer::Callback(queue) => queue.push(Ok(snapshot)),
+            Consumer::Callback(sub) => sub.channel.update(sub.key, Ok(snapshot)),
         }
     }
 
     fn error(&mut self, err: CaError) -> MonitorDeliveryOutcome {
         match self {
             Consumer::Handle(queue) => queue.error(err),
-            Consumer::Callback(queue) => queue.push(Err(err)),
-        }
-    }
-}
-
-/// A subscription callback's updates: queued as a [`MonitorQueue`] queues
-/// them (I2), each with a job on the client's lane that calls the callback
-/// with the oldest. Below `capacity` every update has its job, so the
-/// callbacks of every subscription run in wire order and before a reply
-/// read after them settles; a callback that falls behind is handed the
-/// latest in place of what it missed, and holds at most `capacity + 3`
-/// updates and as many jobs.
-pub(crate) struct CallbackQueue {
-    pending: StdMutex<Pending>,
-    callback: parking_lot::Mutex<Box<dyn FnMut(CaResult<Snapshot>) + Send>>,
-    gone: Arc<AtomicBool>,
-    lane: CallbackLane,
-}
-
-struct Pending {
-    queue: QueueInner,
-    /// Jobs on the lane for this queue not yet run. INVARIANT: never fewer
-    /// than the queued entries; a job finds none when a disconnect took
-    /// its entry's place away.
-    jobs: usize,
-}
-
-impl CallbackQueue {
-    fn lock(&self) -> MutexGuard<'_, Pending> {
-        self.pending.lock().expect("CallbackQueue mutex poisoned")
-    }
-
-    /// The one place a subscription callback is queued.
-    fn push(self: &Arc<Self>, msg: CaResult<Snapshot>) -> MonitorDeliveryOutcome {
-        if self.gone.load(Ordering::Acquire) {
-            return MonitorDeliveryOutcome::ConsumerGone;
-        }
-        let mut pending = self.lock();
-        let outcome = pending.queue.push(msg);
-        let one_more = pending.queue.items.len() > pending.jobs;
-        if one_more {
-            pending.jobs += 1;
-        }
-        drop(pending);
-        if one_more {
-            let queue = self.clone();
-            self.lane.run(move || queue.call_oldest());
-        }
-        outcome
-    }
-
-    /// A job's turn: the oldest update, to a callback not gone. One that
-    /// panics is gone, and the next update cancels its subscription.
-    fn call_oldest(&self) {
-        let msg = {
-            let mut pending = self.lock();
-            pending.jobs -= 1;
-            pending.queue.pop()
-        };
-        let Some(msg) = msg else {
-            return;
-        };
-        if self.gone.load(Ordering::Acquire) {
-            return;
-        }
-        let mut callback = self.callback.lock();
-        let run = std::panic::AssertUnwindSafe(|| (*callback)(msg));
-        if epics_base_rs::runtime::background::facility::contain(run).is_err() {
-            self.gone.store(true, Ordering::Release);
-            tracing::error!("CA monitor callback panicked; cancelling its subscription");
+            Consumer::Callback(sub) => sub.channel.update(sub.key, Err(err)),
         }
     }
 }
@@ -2148,6 +2090,13 @@ mod tests {
 
     type CallLog = Arc<StdMutex<Vec<(u32, CaResult<i32>)>>>;
 
+    /// A channel whose deliveries run where they are queued.
+    fn inline_channel() -> ConnEventsView {
+        crate::client::state::ConnEvents::new(16, crate::client::callbacks::CallbackLane::inline())
+            .0
+            .view()
+    }
+
     fn callback_record(subid: u32, log: &CallLog) -> (SubscriptionRecord, Arc<AtomicBool>) {
         let gone = Arc::new(AtomicBool::new(false));
         let log = log.clone();
@@ -2158,8 +2107,7 @@ mod tests {
             });
             log.lock().unwrap().push((subid, msg));
         };
-        let consumer =
-            Consumer::callback(Box::new(callback), gone.clone(), CallbackLane::inline(), 8);
+        let consumer = Consumer::callback(Box::new(callback), gone.clone(), &inline_channel(), 8);
         (long_record(subid, consumer), gone)
     }
 
@@ -2230,7 +2178,7 @@ mod tests {
                     panic!("callback bug");
                 }),
                 gone.clone(),
-                CallbackLane::inline(),
+                &inline_channel(),
                 8,
             ),
         ));
@@ -2264,6 +2212,7 @@ mod tests {
         let log = Arc::new(StdMutex::new(Vec::new()));
         let calls = log.clone();
         let mut reg = SubscriptionRegistry::new();
+        let (conn_tx, mut conn_rx) = ConnEvents::new(16, lane);
         reg.add(long_record(
             1,
             Consumer::callback(
@@ -2274,11 +2223,10 @@ mod tests {
                     calls.lock().unwrap().push(msg.map(|snap| snap.value));
                 }),
                 Arc::default(),
-                lane.clone(),
+                &conn_tx.view(),
                 8,
             ),
         ));
-        let (conn_tx, mut conn_rx) = ConnEvents::new(16, lane);
         let mut channels = HashMap::from([(
             100,
             ChannelInner {
@@ -2299,6 +2247,16 @@ mod tests {
             },
         )]);
         let snapshots: crate::client::types::ChannelSnapshots = Arc::new(dashmap::DashMap::new());
+        channels
+            .get_mut(&100)
+            .unwrap()
+            .announce_connected(&snapshots, None);
+        for _ in 0..2 {
+            epics_base_rs::runtime::task::timeout(FACT_BUDGET, conn_rx.recv())
+                .await
+                .expect("the connect is sent")
+                .expect("event");
+        }
 
         post_long(&mut reg, 1);
         crate::client::disconnect_channels(
@@ -2360,7 +2318,9 @@ mod tests {
                     }
                 }),
                 Arc::default(),
-                lane.clone(),
+                &crate::client::state::ConnEvents::new(16, lane.clone())
+                    .0
+                    .view(),
                 CAPACITY,
             ),
         ));

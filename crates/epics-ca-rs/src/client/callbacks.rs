@@ -315,6 +315,16 @@ pub(crate) struct ChannelLane {
     events: broadcast::Sender<ConnectionEvent>,
     /// The fold of the events sent, written only by this channel's jobs.
     fold: AtomicU64,
+    /// Announcements the coordinator made that changed the state, written
+    /// under `pending`.
+    generation: AtomicU64,
+    /// The generation of the newest connect or disconnect announced, written
+    /// under `pending`.
+    edge: AtomicU64,
+    /// The newest generation whose events were sent, written under
+    /// `pending` and notified on `sent`.
+    sent_generation: AtomicU64,
+    sent: tokio::sync::Notify,
     lane: CallbackLane,
 }
 
@@ -334,9 +344,8 @@ struct Pending {
     outage: Option<u64>,
     subs: HashMap<u64, Sub>,
     next_sub: u64,
-    /// The state the coordinator announced last, and how many it has.
+    /// The state the coordinator announced last.
     announced: ConnState,
-    generation: u64,
     /// The state the receivers were sent to.
     sent: ConnState,
     /// `wait_connected` callers, each with the generation it waits past.
@@ -447,12 +456,15 @@ impl ChannelLane {
                 subs: HashMap::new(),
                 next_sub: 0,
                 announced: ConnState::INITIAL,
-                generation: 0,
                 sent: ConnState::INITIAL,
                 waiters: Vec::new(),
             }),
             events,
             fold: AtomicU64::new(ConnState::INITIAL.fold.pack()),
+            generation: AtomicU64::new(0),
+            edge: AtomicU64::new(0),
+            sent_generation: AtomicU64::new(0),
+            sent: tokio::sync::Notify::new(),
             lane,
         });
         (channel, rx)
@@ -594,10 +606,13 @@ impl ChannelLane {
             return;
         }
         pending.announced = target;
-        pending.generation += 1;
-        let generation = pending.generation;
+        let generation = self.generation.load(Ordering::Relaxed) + 1;
+        self.generation.store(generation, Ordering::Release);
         let outage = target.fold.outages > before.fold.outages;
         let edge = outage || target.fold.connected != before.fold.connected;
+        if edge {
+            self.edge.store(generation, Ordering::Release);
+        }
         let newest = pending.entries.back().map(|e| e.seq);
         let newest_conn = pending.conn.filter(|conn| Some(*conn) == newest);
         let into = match (outage, edge) {
@@ -632,11 +647,45 @@ impl ChannelLane {
         self.queue(pending);
     }
 
-    /// Wake `reply` once a connected state announced from now on is sent.
-    pub(crate) fn add_waiter(&self, reply: oneshot::Sender<()>) {
+    /// Answer `reply` once the channel is connected and its receivers were
+    /// sent the connect or disconnect announced last: at once when they
+    /// were, else from the job that sends a connected state announced from
+    /// now on. A rights change still queued does not hold it, as libca's
+    /// `ca_pend_io` waits for no channel that is connected.
+    pub(crate) fn wait_connected(&self, reply: oneshot::Sender<()>) {
         let mut pending = self.lock();
-        let generation = pending.generation;
-        pending.waiters.push((generation, reply));
+        let edge = self.edge();
+        if pending.announced.fold.connected && self.sent_generation() >= edge {
+            drop(pending);
+            let _ = reply.send(());
+            return;
+        }
+        pending.waiters.retain(|(_, waiter)| !waiter.is_closed());
+        pending.waiters.push((edge, reply));
+    }
+
+    /// The channel's announcer is gone: every `wait_connected` caller is
+    /// answered with nothing, so it fails rather than waits on a
+    /// connect nobody will announce.
+    pub(crate) fn end_waits(&self) {
+        let waiters = std::mem::take(&mut self.lock().waiters);
+        drop(waiters);
+    }
+
+    /// The generation of the newest connect or disconnect announced: an
+    /// update read now is not handed over before it is sent.
+    pub(crate) fn edge(&self) -> u64 {
+        self.edge.load(Ordering::Acquire)
+    }
+
+    /// The newest generation whose events were sent.
+    pub(crate) fn sent_generation(&self) -> u64 {
+        self.sent_generation.load(Ordering::Acquire)
+    }
+
+    /// Resolved at the next send of a connection entry's events.
+    pub(crate) fn next_sent(&self) -> tokio::sync::futures::Notified<'_> {
+        self.sent.notified()
     }
 
     /// A job's turn: the oldest entry.
@@ -689,6 +738,7 @@ impl ChannelLane {
                 }
                 let woken: Vec<_> = {
                     let mut pending = self.lock();
+                    self.sent_generation.fetch_max(generation, Ordering::AcqRel);
                     if target.fold.connected {
                         pending
                             .waiters
@@ -698,6 +748,7 @@ impl ChannelLane {
                         Vec::new()
                     }
                 };
+                self.sent.notify_waiters();
                 for (_, waiter) in woken {
                     let _ = waiter.send(());
                 }
@@ -749,6 +800,12 @@ mod tests {
             let reactor = Reactor::current().expect("reactor");
             let thread = CallbackThread::start(&reactor).expect("lane");
             let lane = thread.lane().clone();
+            let open = hold(&lane).await;
+            (thread, lane, open)
+        }
+
+        /// Hold `lane`'s thread in a job until the sender is used.
+        async fn hold(lane: &CallbackLane) -> std_mpsc::Sender<()> {
             let (entered_tx, entered) = oneshot::channel();
             let (open, gate) = std_mpsc::channel::<()>();
             lane.run(move || {
@@ -756,7 +813,7 @@ mod tests {
                 let _ = gate.recv_timeout(FACT_BUDGET);
             });
             timeout(FACT_BUDGET, entered).await.unwrap().unwrap();
-            (thread, lane, open)
+            open
         }
 
         fn long(v: i32) -> CaResult<Snapshot> {
@@ -789,6 +846,70 @@ mod tests {
             channel.update(sub, Err(CaError::Disconnected));
             channel.announce(|s| s.after(Announce::Disconnected));
             channel.announce(|s| s.after(Announce::Rights(NONE)));
+        }
+
+        /// A `wait_connected` on a connected channel is answered only once
+        /// its receivers were sent the connect, and at once after.
+        #[epics_macros_rs::epics_test]
+        async fn wait_connected_is_answered_once_the_connect_is_sent() {
+            let (_thread, lane, open) = held_lane().await;
+            let (channel, mut rx) = ChannelLane::new(16, lane.clone());
+            connect(&channel);
+            let (reply, mut answered) = oneshot::channel();
+            channel.wait_connected(reply);
+            assert!(
+                answered.try_recv().is_err(),
+                "answered before the connect was sent"
+            );
+            open.send(()).unwrap();
+            timeout(FACT_BUDGET, answered).await.unwrap().unwrap();
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                ConnectionEvent::AccessRightsChanged {
+                    read: true,
+                    write: true,
+                }
+            );
+            assert_eq!(rx.try_recv().unwrap(), ConnectionEvent::Connected);
+            let (reply, answered) = oneshot::channel();
+            channel.wait_connected(reply);
+            timeout(FACT_BUDGET, answered).await.unwrap().unwrap();
+        }
+
+        /// A `wait_connected` on a channel whose connect was sent is answered
+        /// at once while a rights change is still queued behind a busy
+        /// callback.
+        #[epics_macros_rs::epics_test]
+        async fn wait_connected_is_not_held_by_a_queued_rights_change() {
+            let (_thread, lane, open) = held_lane().await;
+            let (channel, _rx) = ChannelLane::new(16, lane.clone());
+            connect(&channel);
+            open.send(()).unwrap();
+            timeout(FACT_BUDGET, lane.drained()).await.unwrap();
+            let open = hold(&lane).await;
+            channel.announce(|s| s.after(Announce::Rights(NONE)));
+            let (reply, mut answered) = oneshot::channel();
+            channel.wait_connected(reply);
+            assert!(
+                answered.try_recv().is_ok(),
+                "held by a rights change on a connected channel"
+            );
+            open.send(()).unwrap();
+        }
+
+        /// A `wait_connected` caller that gave up leaves nothing behind: a
+        /// channel that never connects keeps only the waiters still waiting.
+        #[test]
+        fn wait_connected_keeps_only_the_callers_still_waiting() {
+            let (channel, _rx) = ChannelLane::new(16, CallbackLane::inline());
+            for _ in 0..100 {
+                let (reply, gave_up) = oneshot::channel();
+                channel.wait_connected(reply);
+                drop(gave_up);
+            }
+            let (reply, _waiting) = oneshot::channel();
+            channel.wait_connected(reply);
+            assert_eq!(channel.lock().waiters.len(), 1);
         }
 
         /// An update read after an ordered get's answer is not merged into a

@@ -443,10 +443,10 @@ impl ConnEvents {
         }
     }
 
-    /// Wake `reply` once a connected state announced from now on has been
-    /// sent.
-    pub fn add_waiter(&mut self, reply: epics_base_rs::runtime::sync::oneshot::Sender<()>) {
-        self.lane.add_waiter(reply);
+    /// Answer `reply` once the channel is connected and its receivers
+    /// were sent everything announced up to now.
+    pub fn wait_connected(&self, reply: epics_base_rs::runtime::sync::oneshot::Sender<()>) {
+        self.lane.wait_connected(reply);
     }
 
     /// Private: the coordinator announces through [`ChannelInner`].
@@ -456,6 +456,14 @@ impl ConnEvents {
 
     fn connected(&mut self, rights: AccessRights, native: Option<DbFieldType>) {
         self.lane.announce(|state| state.connected(rights, native));
+    }
+}
+
+/// The coordinator dropped the channel, or ended: its `wait_connected`
+/// callers fail with `Shutdown` rather than wait for a connect.
+impl Drop for ConnEvents {
+    fn drop(&mut self) {
+        self.lane.end_waits();
     }
 }
 
@@ -527,6 +535,27 @@ mod conn_fold_tests {
             write,
             outages,
         }
+    }
+
+    /// A `wait_connected` caller still waiting when its channel's announcer
+    /// drops, as it does when the client shuts down, is answered with
+    /// nothing rather than left waiting.
+    #[test]
+    fn dropping_the_announcer_ends_its_waits() {
+        let (tx, _rx) = ConnEvents::new(4, CallbackLane::inline());
+        let (reply, mut waiting) = epics_base_rs::runtime::sync::oneshot::channel();
+        tx.wait_connected(reply);
+        assert!(matches!(
+            waiting.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        let view = tx.view();
+        drop(tx);
+        assert!(matches!(
+            waiting.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        drop(view);
     }
 
     /// One case per boundary of the fold: a disconnect counts only from
@@ -676,7 +705,8 @@ mod announce_tests {
 
     /// Run `announce` on another thread while this one holds the channel's
     /// snapshot entry, which reads `held_state` with `GRANTED`, and a
-    /// `wait_connected` is pending. Published first, nothing is seen early.
+    /// `wait_connected` is pending on a channel not connected. Published
+    /// first, nothing is seen early.
     fn announce_under_a_held_snapshot(
         mut ch: ChannelInner,
         held_state: ChannelState,
@@ -702,7 +732,9 @@ mod announce_tests {
         let cid = ch.cid;
         let mut rx = ch.conn_tx.view().subscribe();
         let (reply, mut woke) = epics_base_rs::runtime::sync::oneshot::channel();
-        ch.conn_tx.add_waiter(reply);
+        if !ch.conn_tx.view().fold().connected {
+            ch.conn_tx.wait_connected(reply);
+        }
         let held = snapshots.get(&cid).unwrap();
         let announcer = std::thread::spawn({
             let snapshots = snapshots.clone();

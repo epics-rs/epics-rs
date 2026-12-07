@@ -2153,9 +2153,25 @@ impl DbrType {
 }
 
 impl CaChannel {
+    /// Resolved once the channel is connected and its connection events
+    /// were sent, or with `ChannelNotFound` after `timeout`.
+    ///
+    /// From a callback, which would wait behind itself, it answers at once
+    /// from the events this client's callbacks were sent: `Ok` when they
+    /// left the channel connected, else ECA_EVDISALLOW, as libca's
+    /// `ca_pend_io` refuses a callback (`ca_client_context.cpp:530-533`).
     pub async fn wait_connected(&self, timeout: Duration) -> CaResult<()> {
         if self.refused {
             return Err(self.not_connected());
+        }
+        if callbacks::in_callback() {
+            return if self.conn_tx.fold().connected {
+                Ok(())
+            } else {
+                Err(CaError::ServerError(
+                    epics_base_rs::error::eca::ECA_EVDISALLOW,
+                ))
+            };
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self.coord_tx.send(CoordRequest::WaitConnected {
@@ -3322,7 +3338,8 @@ impl CaChannel {
     ) -> CaResult<MonitorHandle> {
         let env = epics_base_rs::runtime::env::get_lossy("EPICS_CA_MONITOR_QUEUE")
             .and_then(|s| s.parse::<usize>().ok());
-        let (tx, queue) = subscription::MonitorQueue::pair(resolve_monitor_queue_size(env));
+        let (tx, queue) =
+            subscription::MonitorQueue::on(&self.conn_tx, resolve_monitor_queue_size(env));
         let subid = self
             .subscribe_consumer(deadband, mask, kind, subscription::Consumer::Handle(tx))
             .await?;
@@ -3620,7 +3637,10 @@ impl MonitorHandle {
     /// drained, so the latest state wins; a lost circuit's disconnect is
     /// never merged. A disconnect is [`CaError::Disconnected`], and the
     /// subscription resumes with the channel.
-    /// With nothing queued this blocks until the producer writes.
+    /// With nothing queued this blocks until the producer writes. A value
+    /// read after a connection change waits until the channel's connection
+    /// events were sent, so it never comes ahead of the outage or reconnect
+    /// a [`CaChannel::connection_events`] receiver is sent before it.
     ///
     /// `None` means the producer side closed (subscription cancelled
     /// or coordinator shut down).
@@ -3751,9 +3771,8 @@ async fn run_coordinator(
                 match req {
                     CoordRequest::RegisterChannel { cid, pv_name, priority, conn_tx } => {
                         // Drain any waiters that arrived before registration.
-                        let mut conn_tx = conn_tx;
                         for waiter in pending_wait_connected.remove(&cid).unwrap_or_default() {
-                            conn_tx.add_waiter(waiter);
+                            conn_tx.wait_connected(waiter);
                         }
                         let link = if channel_name_is_creatable(pv_name.as_bytes()) {
                             Link::Searching
@@ -3781,12 +3800,11 @@ async fn run_coordinator(
                         }
                     }
                     CoordRequest::WaitConnected { cid, reply } => {
-                        if let Some(ch) = channels.get_mut(&cid) {
-                            if ch.state() == ChannelState::Connected {
-                                let _ = reply.send(());
-                            } else {
-                                ch.conn_tx.add_waiter(reply);
-                            }
+                        if let Some(ch) = channels.get(&cid) {
+                            // Answered once its receivers hold the connect,
+                            // as libca's `ca_pend_io` wakes from the connect
+                            // callback's path (`oldChannelNotify.cpp:80-97`).
+                            ch.conn_tx.wait_connected(reply);
                         } else {
                             // Channel not yet registered — stash the waiter
                             // so RegisterChannel can drain it when it arrives.
@@ -6397,6 +6415,33 @@ mod user_data_tests {
         assert!(ch.clear_user_data().is_some());
         assert!(ch.user_data::<u32>().is_none());
         assert!(ch2.user_data::<u32>().is_none());
+    }
+}
+
+#[cfg(test)]
+mod wait_connected_tests {
+    use super::*;
+    use std::future::Future;
+    use std::task::Poll;
+
+    /// A callback that waits for its channel to connect would wait behind
+    /// itself; it is refused at once, as libca's `ca_pend_io` is.
+    #[epics_macros_rs::epics_test]
+    async fn a_callback_waiting_for_a_channel_not_connected_is_refused_at_once() {
+        let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
+        let ch = CaChannel::for_test(coord_tx);
+        let (done, answered) = std::sync::mpsc::channel();
+        callbacks::CallbackLane::inline().run(move || {
+            let mut wait = std::pin::pin!(ch.wait_connected(fact_budget::FACT_BUDGET));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let _ = done.send(wait.as_mut().poll(&mut cx));
+        });
+        assert!(matches!(
+            answered.recv().unwrap(),
+            Poll::Ready(Err(CaError::ServerError(
+                epics_base_rs::error::eca::ECA_EVDISALLOW
+            )))
+        ));
     }
 }
 

@@ -45,7 +45,9 @@ state lives behind `CaChannel::wait_connected(timeout)`.
 
 `CaChannel` exposes:
 
-- `wait_connected(Duration)` — block until `state == Connected`
+- `wait_connected(Duration)` — block until the channel is connected and
+  the callback thread has sent its connect to the channel's receivers;
+  from a callback, answer at once (ECA_EVDISALLOW unless connected)
 - `connection_events()` — `broadcast::Receiver<ConnectionEvent>` for
   reactive consumers
 - `info() -> Option<ChannelInfo>` — current snapshot (no IO)
@@ -85,7 +87,7 @@ A single `tokio::select!` multiplexes three input streams:
 | Variant | Producer | Effect |
 |---------|----------|--------|
 | `RegisterChannel` | `create_channel` | Insert `ChannelInner`, drain any early `pending_*` |
-| `WaitConnected` | `wait_connected` | Resolve immediately if already Connected, else stash reply oneshot |
+| `WaitConnected` | `wait_connected` | Hand the reply to the channel's connection sender, which resolves it once its receivers hold the connect; stash it until `RegisterChannel` |
 | `Subscribe` | `subscribe_with_deadband` | Insert into `SubscriptionRegistry`; if Connected, send `TransportCommand::Subscribe` |
 | `Unsubscribe` | `MonitorHandle::drop` | Send EVENT_CANCEL, remove from registry |
 | `DropChannel` | `CaChannel::drop` | Cancel subs + ClearChannel + remove |
@@ -142,9 +144,10 @@ duplicate (libca `tcpiiu::connectNotify`). Otherwise:
 
 1. Update sid, native_type, element_count, server_addr,
    access_rights, last_connected_at
-2. Broadcast `AccessRightsChanged` + `Connected`
-   (`ChannelInner::announce_connected`); sending `Connected` wakes the
-   `wait_connected` callers held in the channel's `ConnEvents`
+2. Queue `AccessRightsChanged` + `Connected` on the channel's
+   `ChannelLane` (`ChannelInner::announce_connected`), behind the
+   circuit's callbacks queued before; the `wait_connected` callers wake
+   once the lane has sent `Connected`
 3. `subscriptions.restore_for_channel(cid, sid, ...)` re-issues
    EVENT_ADD for every subscription whose receiver is still alive,
    purges the rest as stale

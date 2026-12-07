@@ -175,19 +175,20 @@ impl MonitorFlow {
     /// (`clientmon.cpp:52`), and it is what `stats()` reports. So the
     /// `pipeline_size == 0` arm keeps [`DEFAULT_PIPELINE_SIZE`] as the depth
     /// rather than reporting `0`.
+    ///
+    /// A window of 1 takes the same depth: servers refuse a pipelined
+    /// `queueSize` below 2 (`servermon.cpp:533-540`), and
+    /// [`Self::from_record_options`] applies the same `Q > 1` rule.
     pub fn window(pipeline_size: u32) -> Self {
-        if pipeline_size > 0 {
-            Self {
-                pipeline: true,
-                queue_size: pipeline_size,
-                ack_at: ack_threshold(pipeline_size),
-            }
+        let queue_size = if pipeline_size > 1 {
+            pipeline_size
         } else {
-            Self {
-                pipeline: false,
-                queue_size: DEFAULT_PIPELINE_SIZE,
-                ack_at: ack_threshold(DEFAULT_PIPELINE_SIZE),
-            }
+            DEFAULT_PIPELINE_SIZE
+        };
+        Self {
+            pipeline: pipeline_size > 0,
+            queue_size,
+            ack_at: ack_threshold(queue_size),
         }
     }
 
@@ -8511,6 +8512,16 @@ mod tests {
         assert!(f.pipeline);
         assert_eq!(f.queue_size, 4);
         assert_eq!(f.ack_at, ack_threshold(4));
+    }
+
+    /// `pipeline_size(1)` must not put a pipelined `queueSize=1` on the wire:
+    /// pvxs and this crate's server refuse it (`servermon.cpp:533-540`).
+    #[test]
+    fn monitor_flow_window_of_one_is_raised_to_the_default_depth() {
+        let f = MonitorFlow::window(1);
+        assert!(f.pipeline);
+        assert_eq!(f.queue_size, DEFAULT_PIPELINE_SIZE);
+        assert_eq!(f.ack_at, ack_threshold(DEFAULT_PIPELINE_SIZE));
     }
 
     /// Build a decoded pvRequest VALUE carrying `record._options.<pairs>`,

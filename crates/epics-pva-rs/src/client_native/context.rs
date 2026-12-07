@@ -60,6 +60,17 @@ pub struct PvGetResult {
     pub server_addr: SocketAddr,
 }
 
+impl PvGetResult {
+    fn of(pv_name: &str, read: super::ops_v2::MarkedRead) -> Self {
+        Self {
+            pv_name: pv_name.to_string(),
+            value: read.value,
+            introspection: Arc::unwrap_or_clone(read.desc),
+            server_addr: read.server_addr,
+        }
+    }
+}
+
 /// A single `pvinfo` describe result: the channel's introspection, the
 /// server that replied, and the server's verified X.509 identity (the
 /// credentials pvxs `pvxinfo -v` prints; `None` for a plain `pva://`
@@ -1128,19 +1139,13 @@ impl PvaClient {
         request: &crate::pv_request::PvRequestExpr,
     ) -> PvaResult<PvGetResult> {
         let ch = self.channel(pv_name).await?;
-        let (introspection, value) =
-            crate::client_native::ops_v2::op_get_raw(&ch, request, self.inner.config.timeout)
-                .await?;
-        let server_addr = match ch.current_state() {
-            super::channel::ChannelState::Active { server, .. } => server.addr,
-            _ => SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
-        };
-        Ok(PvGetResult {
-            pv_name: pv_name.to_string(),
-            value,
-            introspection,
-            server_addr,
-        })
+        let read = crate::client_native::ops_v2::op_get_raw_marked(
+            &ch,
+            request,
+            self.inner.config.timeout,
+        )
+        .await?;
+        Ok(PvGetResult::of(pv_name, read))
     }
 
     /// Force the search engine into fast-tick mode for one revolution
@@ -1299,33 +1304,15 @@ impl PvaClient {
     }
 
     pub async fn pvget_full(&self, pv_name: &str) -> PvaResult<PvGetResult> {
-        let ch = self.channel(pv_name).await?;
-        let (intro, value) = op_get(&ch, &[], self.inner.config.timeout).await?;
-        let server_addr = match ch.current_state() {
-            super::channel::ChannelState::Active { server, .. } => server.addr,
-            _ => SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
-        };
-        Ok(PvGetResult {
-            pv_name: pv_name.to_string(),
-            value,
-            introspection: intro,
-            server_addr,
-        })
+        self.pvget_fields(pv_name, &[]).await
     }
 
     pub async fn pvget_fields(&self, pv_name: &str, fields: &[&str]) -> PvaResult<PvGetResult> {
         let ch = self.channel(pv_name).await?;
-        let (intro, value) = op_get(&ch, fields, self.inner.config.timeout).await?;
-        let server_addr = match ch.current_state() {
-            super::channel::ChannelState::Active { server, .. } => server.addr,
-            _ => SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
-        };
-        Ok(PvGetResult {
-            pv_name: pv_name.to_string(),
-            value,
-            introspection: intro,
-            server_addr,
-        })
+        let read =
+            crate::client_native::ops_v2::op_get_marked(&ch, fields, self.inner.config.timeout)
+                .await?;
+        Ok(PvGetResult::of(pv_name, read))
     }
 
     pub async fn pvput(&self, pv_name: &str, value_str: &str) -> PvaResult<()> {
@@ -1976,18 +1963,10 @@ impl PvaClient {
         pv_name: &str,
     ) -> PvaResult<(FieldDesc, SocketAddr, Option<crate::auth::X509Credentials>)> {
         let ch = self.channel(pv_name).await?;
-        let intro =
-            crate::client_native::ops_v2::op_get_field(&ch, "", self.inner.config.timeout).await?;
-        let (server_addr, cred) = match ch.current_state() {
-            super::channel::ChannelState::Active { server, .. } => {
-                (server.addr, server.server_identity().cloned())
-            }
-            _ => (
-                SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
-                None,
-            ),
-        };
-        Ok((intro, server_addr, cred))
+        let info =
+            crate::client_native::ops_v2::op_get_field_info(&ch, "", self.inner.config.timeout)
+                .await?;
+        Ok((info.desc, info.server_addr, info.server_identity))
     }
 
     pub async fn pvrpc(
@@ -3615,6 +3594,62 @@ mod tests {
             "{} GETs took {took:?} against a {tmo:?} timeout",
             names.len()
         );
+    }
+
+    /// A GET's and a GET_FIELD's result name the server that answered, cold
+    /// and warm, and keep naming it after the channel has moved on.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn an_op_result_names_the_server_that_answered_it() {
+        use crate::client_native::ops_v2::{op_get_field_info, op_get_marked};
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+        use fact_budget::FACT_BUDGET;
+        const NAME: &str = "ANSWER:PV";
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add(NAME, pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let addr = server.tcp_addr();
+        let client = PvaClient::builder()
+            .server_addr(addr)
+            .timeout(FACT_BUDGET)
+            .build();
+
+        for pass in ["cold", "warm"] {
+            let got = client.pvget_full(NAME).await.unwrap();
+            assert_eq!(got.server_addr, addr, "{pass} pvget_full");
+            let got = client.pvget_fields(NAME, &["value"]).await.unwrap();
+            assert_eq!(got.server_addr, addr, "{pass} pvget_fields");
+            let request = crate::pv_request::PvRequestExpr::parse("field(value)").unwrap();
+            let got = client
+                .pvget_with_request_full(NAME, &request)
+                .await
+                .unwrap();
+            assert_eq!(got.server_addr, addr, "{pass} pvget_with_request_full");
+        }
+        let (_, info_addr, identity) = client.pvinfo_full_with_credentials(NAME).await.unwrap();
+        assert_eq!(info_addr, addr, "pvinfo_full_with_credentials");
+        assert!(identity.is_none(), "a pva:// server has no X.509 identity");
+
+        let ch = client.channel(NAME).await.unwrap();
+        let read = op_get_marked(&ch, &[], FACT_BUDGET).await.unwrap();
+        let info = op_get_field_info(&ch, "", FACT_BUDGET).await.unwrap();
+        ch.close();
+        assert_eq!(read.server_addr, addr);
+        assert_eq!(info.server_addr, addr);
     }
 
     /// The typed monitor ends with `InvalidValue` on the first value that does

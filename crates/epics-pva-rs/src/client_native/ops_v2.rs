@@ -461,6 +461,9 @@ pub struct MarkedRead {
     /// the root bit (0) was set — the wire's way of saying "the whole
     /// structure".
     pub marked: Option<BitSet>,
+    /// The server that answered, pvxs `Result::peerName`
+    /// (`clientget.cpp:568`): the channel may be bound elsewhere by now.
+    pub server_addr: std::net::SocketAddr,
 }
 
 impl MarkedRead {
@@ -623,7 +626,7 @@ async fn op_get_attempt(channel: &Arc<Channel>, get: OneShotGet<'_>) -> PvaResul
         // (`serverget.cpp:421-428`), so a cold retry would run the source's
         // GET twice. The op is not kept, and its drop ends it as `_cancel`.
         let d = try_warm_get(&server, &codec, &warm).await??;
-        let read = marked_read(&warm.intro, d);
+        let read = marked_read(&warm.intro, d, server.addr);
         channel.cached_get.lock().keep(warm);
         return Ok(read);
     }
@@ -685,7 +688,7 @@ impl<'a> OneShotOp for OneShotGet<'a> {
         frame: &Frame,
         intro: &Arc<FieldDesc>,
     ) -> PvaResult<PvaResult<MarkedRead>> {
-        Ok(get_exec_reply(server, sid, frame, intro)?.map(|d| marked_read(intro, d)))
+        Ok(get_exec_reply(server, sid, frame, intro)?.map(|d| marked_read(intro, d, server.addr)))
     }
 
     /// Cache (sid, ioid, intro, pvRequest) so the next GET on this channel
@@ -803,13 +806,18 @@ fn accept_op_reply<T>(
     }
 }
 
-fn marked_read(intro: &Arc<FieldDesc>, d: OpDataResponse) -> MarkedRead {
+fn marked_read(
+    intro: &Arc<FieldDesc>,
+    d: OpDataResponse,
+    server_addr: std::net::SocketAddr,
+) -> MarkedRead {
     // Root bit ⇒ `None` (whole structure), matching the gateway's
     // monitor-cache decode of the same wire field.
     MarkedRead {
         marked: (!d.changed.get(0)).then_some(d.changed),
         desc: intro.clone(),
         value: d.value,
+        server_addr,
     }
 }
 
@@ -828,15 +836,38 @@ pub async fn op_get_field(
     subfield: &str,
     op_timeout: Duration,
 ) -> PvaResult<FieldDesc> {
+    op_get_field_info(channel, subfield, op_timeout)
+        .await
+        .map(|info| info.desc)
+}
+
+/// A GET_FIELD reply and the server that answered it, pvxs
+/// `Result::peerName` (`clientintrospect.cpp:167`): the channel may be bound
+/// elsewhere by now.
+#[derive(Debug, Clone)]
+pub struct FieldInfo {
+    pub desc: FieldDesc,
+    pub server_addr: std::net::SocketAddr,
+    /// The answering server's verified X.509 identity, on a `pvas://`
+    /// circuit.
+    pub server_identity: Option<crate::auth::X509Credentials>,
+}
+
+/// [`op_get_field`] keeping the server that answered.
+pub async fn op_get_field_info(
+    channel: &Arc<Channel>,
+    subfield: &str,
+    op_timeout: Duration,
+) -> PvaResult<FieldInfo> {
     requeue_on_disconnect(channel, op_timeout, || {
         op_get_field_attempt(channel, subfield)
     })
     .await
 }
 
-/// One attempt of [`op_get_field`]; [`requeue_on_disconnect`] runs it
+/// One attempt of [`op_get_field_info`]; [`requeue_on_disconnect`] runs it
 /// again from the top when the channel is lost mid-op.
-async fn op_get_field_attempt(channel: &Arc<Channel>, subfield: &str) -> PvaResult<FieldDesc> {
+async fn op_get_field_attempt(channel: &Arc<Channel>, subfield: &str) -> PvaResult<FieldInfo> {
     let (server, sid) = channel.ensure_active().await?;
     let order = server.byte_order();
     let big_endian = matches!(order, ByteOrder::Big);
@@ -857,7 +888,11 @@ async fn op_get_field_attempt(channel: &Arc<Channel>, subfield: &str) -> PvaResu
     }
     // pvxs hands a NULL type to the caller as an empty `Value`
     // (`clientintrospect.cpp:165-166`).
-    reply_type(resp.introspection, "GET_FIELD")
+    Ok(FieldInfo {
+        desc: reply_type(resp.introspection, "GET_FIELD")?,
+        server_addr: server.addr,
+        server_identity: server.server_identity().cloned(),
+    })
 }
 
 // ── PUT ────────────────────────────────────────────────────────────────

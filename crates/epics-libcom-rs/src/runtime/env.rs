@@ -415,35 +415,11 @@ pub fn ca_local_host_name() -> Vec<u8> {
 /// whose fallback each caller picks (libca `""`, pvxs `"nobody"`).
 pub fn user_name() -> Option<Vec<u8>> {
     #[cfg(all(unix, not(epics_embedded_target)))]
-    let name = {
-        let mut buf = vec![0 as libc::c_char; 1024];
-        loop {
-            let mut pw = std::mem::MaybeUninit::<libc::passwd>::uninit();
-            let mut out: *mut libc::passwd = std::ptr::null_mut();
-            // SAFETY: `pw`, `buf` and `out` outlive the call; `buf.len()` is
-            // the buffer's real size.
-            let rc = unsafe {
-                libc::getpwuid_r(
-                    libc::getuid(),
-                    pw.as_mut_ptr(),
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                    &mut out,
-                )
-            };
-            if rc == libc::ERANGE && buf.len() < 1 << 20 {
-                buf.resize(buf.len() * 2, 0);
-                continue;
-            }
-            if rc != 0 || out.is_null() {
-                return None;
-            }
-            // SAFETY: a non-null `out` is `pw`, filled with pointers into `buf`.
-            break unsafe { std::ffi::CStr::from_ptr((*out).pw_name) }
-                .to_bytes()
-                .to_vec();
-        }
-    };
+    let name = passwd_name(|pw, buf, len, out| {
+        // SAFETY: `passwd_name` passes its own live `pw`, `buf` of `len`
+        // bytes, and `out`.
+        unsafe { libc::getpwuid_r(libc::getuid(), pw, buf, len, out) }
+    })?;
     #[cfg(windows)]
     let name = {
         let mut buf = [0u8; 256];
@@ -467,6 +443,39 @@ pub fn user_name() -> Option<Vec<u8>> {
     let name: Vec<u8> = Vec::new();
     // `osdProcess.c`: empty, or no room for the NUL in 256 bytes, fails.
     (!name.is_empty() && name.len() + 1 < 256).then_some(name)
+}
+
+/// The name in the passwd entry `lookup` fills. The buffer doubles on
+/// `ERANGE` until the entry fits or cannot be allocated, as glibc's
+/// `getpwuid`, which C calls, grows its own.
+#[cfg(all(unix, not(epics_embedded_target)))]
+fn passwd_name(
+    lookup: impl Fn(
+        *mut libc::passwd,
+        *mut libc::c_char,
+        libc::size_t,
+        *mut *mut libc::passwd,
+    ) -> libc::c_int,
+) -> Option<Vec<u8>> {
+    let mut buf = vec![0 as libc::c_char; 1024];
+    loop {
+        let mut pw = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut out: *mut libc::passwd = std::ptr::null_mut();
+        let rc = lookup(pw.as_mut_ptr(), buf.as_mut_ptr(), buf.len(), &mut out);
+        if rc == libc::ERANGE && buf.try_reserve_exact(buf.len()).is_ok() {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || out.is_null() {
+            return None;
+        }
+        // SAFETY: a non-null `out` is `pw`, filled with pointers into `buf`.
+        return Some(
+            unsafe { std::ffi::CStr::from_ptr((*out).pw_name) }
+                .to_bytes()
+                .to_vec(),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -876,6 +885,29 @@ mod tests {
             std::ffi::CStr::from_ptr((*pw).pw_name).to_bytes().to_vec()
         };
         assert_eq!(got, Some(want));
+    }
+
+    /// A passwd entry whose lookup needs a buffer of several MiB is still
+    /// read, as C's `getpwuid` reads it.
+    #[cfg(all(unix, not(epics_embedded_target)))]
+    #[test]
+    fn a_passwd_entry_that_needs_several_mebibytes_is_read() {
+        const NEEDS: usize = 4 << 20;
+        let name = passwd_name(|pw, buf, len, out| {
+            if len < NEEDS {
+                return libc::ERANGE;
+            }
+            // SAFETY: `passwd_name` passes its own live `pw`, `buf` of `len`
+            // bytes, and `out`; the entry is zeroed before its name is set.
+            unsafe {
+                std::ptr::copy_nonoverlapping(c"op".as_ptr(), buf, 3);
+                pw.write(std::mem::zeroed());
+                (*pw).pw_name = buf;
+                *out = pw;
+            }
+            0
+        });
+        assert_eq!(name.as_deref(), Some(&b"op"[..]));
     }
 
     /// A Windows process has a user, so a CA client there is not nameless.

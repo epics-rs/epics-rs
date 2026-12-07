@@ -184,14 +184,16 @@ A new or reconnecting search climbs the early rungs, libca's search
 timers below the ring's tick, and there the rate adapts
 to responses as in C `searchTimer::expire`: a rung's expiry sends at
 most `frames_per_try` datagrams and leaves the rest of its waiting
-cids in line, except those it would reach only after the ring's
-`RING_ADMISSION_WINDOW` (15) ticks, which go to the ring and are sent
-sooner. A fully answered round doubles `frames_per_try` up to the
+cids in line. After a round that lost a reply, the cids it held in line
+that the rung would reach only after the ring's `RING_SPILL_WINDOW`
+(15) ticks go to the ring and are sent sooner; while rounds are
+answered in full, the rung keeps its backlog and sends each next round
+at once. A fully answered round doubles `frames_per_try` up to the
 congestion threshold, then raises it by `1 / frames_per_try` a round
 while below 64; any loss halves the threshold and restarts
 from one datagram (`EarlyRung::rate_last_round`). A burst of new
-channels, or of searches a beacon anomaly moves to rung 8, is paced
-this way.
+channels, or of the ring's searches a beacon anomaly moves to rung 8,
+is paced this way.
 
 A search the top rung leaves unanswered, or one a rung hands over,
 moves to a fixed `N_SEARCH_BUCKETS = 30` ring that advances one bucket

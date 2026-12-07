@@ -2266,7 +2266,7 @@ mod id_alloc_tests {
 
 /// Why a search is being initiated — decides where the search engine puts it.
 ///
-/// `Initial`, `Reconnect` and `BeaconAnomaly` searches start on the engine's
+/// `Initial` and `Reconnect` searches start on the engine's
 /// early rungs (libca's round-trip-scaled timers below the ring's tick) and
 /// join its pvxs-style 30-bucket ring only if those go unanswered; a
 /// `Refused` one waits for the disconnect governor.
@@ -2276,8 +2276,6 @@ pub(crate) enum SearchReason {
     Initial,
     /// Re-search after TCP disconnect / server disconnect.
     Reconnect,
-    /// Beacon anomaly detected for the server this channel was on.
-    BeaconAnomaly,
     /// The server refused the channel it announced; it would refuse again.
     Refused,
 }
@@ -2291,6 +2289,10 @@ pub(crate) enum SearchRequest {
     },
     /// Cancel searching for a PV (channel dropped or connected).
     Cancel { cid: u32 },
+    /// A beacon anomaly, C `udpiiu::beaconAnomalyNotify`: one event for the
+    /// whole engine (`SearchEngineState::beacon_anomaly`).
+    #[cfg(ca_beacon_monitor)]
+    BeaconAnomaly,
     /// Feedback from coordinator about TCP connection outcome.
     ConnectResult {
         cid: u32,

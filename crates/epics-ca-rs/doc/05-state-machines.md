@@ -103,11 +103,11 @@ Sources:
 - Reconnect: `handle_disconnect` / `requeue_create` →
   `schedule_reconnect` → `SearchRequest::Schedule { reason: Reconnect }`
 - Beacon anomaly: `CoordRequest::ForceRescanServer` →
-  `SearchRequest::Schedule { reason: BeaconAnomaly }` for every
-  disconnected or searching channel; a search the ring has sent moves
-  to the tail of rung 8 (`SearchEngineState::beacon_anomaly`), and the
-  resends are paced by that rung's frames per try; every other search
-  keeps its place
+  `SearchRequest::BeaconAnomaly`, one for the engine; the ring's
+  searches move to the tail of rung 8 in the order the ring would send
+  them (`SearchEngineState::beacon_anomaly`), but one an earlier anomaly
+  moved that nothing has sent since, and the resends are paced by that
+  rung's frames per try; every other search keeps its place
 - Refused: a create reply with a bad native type →
   `SearchRequest::Schedule { reason: Refused }` → `Slot::Governed`
   until the next governor tick
@@ -282,8 +282,7 @@ Client                                    Server
                      ▼
    coordinator:
      diag.beacon_anomalies++
-     for each channel in (Disconnected | Searching):
-        SearchRequest::Schedule { reason: BeaconAnomaly, lane: 0 }
+     SearchRequest::BeaconAnomaly
 
    transport, per circuit to that server:
      WatchdogNotice::BeaconAnomaly → sticky flag; beacons stop
@@ -292,9 +291,10 @@ Client                                    Server
 ```
 
 Net effect: an IOC restart is detected within tens of milliseconds via
-the fast beacon ramp, and the searches the ring has sent are re-sent
-from rung 8, whose next expiry is at most 8.192 s away at the
-round-trip floor. A surviving TCP circuit is not closed by the anomaly
+the fast beacon ramp, and the ring's searches are re-sent from rung 8,
+whose next expiry is at most 8.192 s away at the round-trip floor; once
+the IOC answers, each answered round sends the next at once with twice
+the datagrams. A surviving TCP circuit is not closed by the anomaly
 or by an echo timeout: an unanswered ECHO marks it Unresponsive, and
 only EOF or a socket error closes it.
 

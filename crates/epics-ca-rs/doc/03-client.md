@@ -155,8 +155,8 @@ duplicate (libca `tcpiiu::connectNotify`). Otherwise:
 
 The search engine combines several layered policies:
 
-1. **Early rungs** — an `Initial`, `Reconnect` or new `BeaconAnomaly`
-   search starts on the first `EarlyRung`. The early rungs are libca's
+1. **Early rungs** — an `Initial` or `Reconnect` search starts on the
+   first `EarlyRung`. The early rungs are libca's
    search timers (`searchTimer.cpp`) whose period, `(1 << i)` times the
    round-trip estimate (`rung_period`), is below the ring's tick, up to
    rung 8, 8.192 s at the 32 ms floor (`early_rung_count`). Each keeps
@@ -167,10 +167,11 @@ The search engine combines several layered policies:
    (`RoundTripEstimate`, C `rtteMean` + 4 `rtteMeanDev`) starts at
    32 ms, and each timed reply (`take_found`) updates it.
 2. **Frames per try** — a rung's expiry packs its waiting cids into at
-   most `frames_per_try` datagrams and leaves the rest in line, except
-   those the rung, sending that many a period, would reach only after
-   `RING_ADMISSION_WINDOW` (15) ticks: they go to the ring, which sends
-   them sooner.
+   most `frames_per_try` datagrams and leaves the rest in line. When
+   the round it rates lost a reply, the cids that round held in line
+   which the rung, sending this round's count a period, would reach only
+   after `RING_SPILL_WINDOW` (15) ticks go to the ring, which sends them
+   sooner; a cid that joined since waits through one round first.
    `rate_last_round` doubles that figure after a fully answered round,
    up to the congestion threshold and then by `1 / frames_per_try` a
    round while below `MAX_TRIES_PER_FRAME` (64); after any loss it
@@ -187,14 +188,18 @@ The search engine combines several layered policies:
    `normal_tick_for`: `EPICS_CA_MAX_SEARCH_PERIOD / 30` (default 300 s
    → 10 s, floor `MIN_NORMAL_TICK` 2 s). The ring stands in for libca's
    slower timers; the design note on `normal_tick_for` gives the trade.
-4. **Beacon anomaly** — a `BeaconAnomaly` for a pending cid
-   (`SearchEngineState::beacon_anomaly`) moves a search the ring has
-   sent to the tail of rung 8 (`BEACON_ANOMALY_RUNG`), its `attempt`
-   reset, as libca's `beaconAnomalyNotify` moves the channels of its
-   timers above `beaconAnomalyTimerIndex`; while rung 8 is not below
-   the tick, the search enters the ring again. A search on an early
-   rung, one the ring has not sent since it entered, and a governed one
-   stay where they are, so new channels on the first rung go first.
+4. **Beacon anomaly** — one `SearchRequest::BeaconAnomaly` for the
+   engine (`SearchEngineState::beacon_anomaly`) moves the ring's
+   searches to the tail of rung 8 (`BEACON_ANOMALY_RUNG`) in the order
+   the ring would send them, each `attempt` reset, as libca's
+   `beaconAnomalyNotify` moves the channels of its timers above
+   `beaconAnomalyTimerIndex`; while rung 8 is not below the tick, they
+   enter the ring again. A search an earlier anomaly moved that nothing
+   has sent since stays in the ring, so recurring anomalies cannot keep
+   it from being sent. A search on an early rung and a governed one stay
+   where they are, so new channels on the first rung go first. Once the
+   server answers, rung 8 doubles its datagrams each round trip and
+   sends the next round at once.
 5. **Disconnect governor** — a `Refused` search waits in
    `Slot::Governed`, in no rung or bucket, until the free-running
    `DISCONNECT_GOVERNOR_PERIOD` (10 s) tick puts it back on the first
@@ -384,9 +389,9 @@ repeater (in case the repeater was restarted).
 `actual_interval < period_estimate / 3 && count > 3`.
 
 Anomaly action: send `CoordRequest::ForceRescanServer` to the
-coordinator, which schedules every `Disconnected`/`Searching` channel
-as a `BeaconAnomaly` search (regardless of which server triggered the
-anomaly — beacons may use INADDR_ANY): see "Beacon anomaly" above.
+coordinator, which sends the search engine one
+`SearchRequest::BeaconAnomaly` (regardless of which server triggered
+the anomaly — beacons may use INADDR_ANY): see "Beacon anomaly" above.
 The circuit watchdog hears of the beacon separately:
 `CoordRequest::BeaconArrival` reaches each circuit to that server as
 `TransportCommand::BeaconArrivalNotify`, and an anomalous one sets the

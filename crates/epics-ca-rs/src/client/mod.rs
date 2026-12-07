@@ -4050,27 +4050,12 @@ async fn run_coordinator(
                             .increment(1);
                         }
 
-                        // Rescan all disconnected/searching channels.
-                        // The beacon's announced address may use
-                        // INADDR_ANY and won't match our stored
-                        // server_addr, so a per-server lookup would
-                        // be unreliable. Operational circuits get
-                        // their watchdog state updated through the
-                        // separate `BeaconArrival` path — this branch
-                        // no longer issues EchoProbe directly, mirror-
-                        // ing libca's split between udpiiu (search
-                        // wake) and tcpRecvWatchdog (lazy probe).
-                        for ch in channels.values() {
-                            if ch.state() == ChannelState::Disconnected
-                                || ch.state() == ChannelState::Searching
-                            {
-                                let _ = search_tx.send(SearchRequest::Schedule {
-                                    cid: ch.cid,
-                                    pv_name: ch.pv_name.clone(),
-                                    reason: SearchReason::BeaconAnomaly,
-                                });
-                            }
-                        }
+                        // Every search, whatever server it is for: the
+                        // beacon's announced address may use INADDR_ANY.
+                        // Circuits hear of the beacon through
+                        // `BeaconArrival`, as libca splits udpiiu (search
+                        // wake) from tcpRecvWatchdog (lazy probe).
+                        let _ = search_tx.send(SearchRequest::BeaconAnomaly);
                     }
                     #[cfg(ca_beacon_monitor)]
                     CoordRequest::BeaconArrival { server_addr, anomaly } => {
@@ -9281,8 +9266,8 @@ mod review_race_tests {
             .unwrap();
     }
 
-    /// A beacon's first sighting rescans the channels waiting on the
-    /// search, and a name `create_channel` refuses is none of them.
+    /// A beacon's first sighting reaches the search engine as one anomaly
+    /// and schedules no channel, so none whose name `create_channel` refused.
     #[cfg(ca_beacon_monitor)]
     #[epics_macros_rs::epics_test]
     async fn a_first_sighting_rescan_searches_no_refused_name() {
@@ -9314,14 +9299,8 @@ mod review_race_tests {
         )
         .await;
         assert!(
-            seen.iter().any(|s| matches!(
-                s.0,
-                SearchRequest::Schedule {
-                    cid: 12,
-                    reason: SearchReason::BeaconAnomaly,
-                    ..
-                }
-            )),
+            seen.iter()
+                .any(|s| matches!(s.0, SearchRequest::BeaconAnomaly)),
             "the rescan ran: {seen:?}"
         );
     }

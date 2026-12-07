@@ -382,8 +382,9 @@ fn chan_tx(client: &PvaClient, name: &str) -> u64 {
         .bytes_tx
 }
 
-/// A warm GET the server refuses: the client abandons the cached op and
-/// re-runs the GET cold. The abandoned op's DESTROY is sent but not counted.
+/// A warm GET the server refuses: the client returns the refusal, as pvxs
+/// hands a refused re-exec its RemoteError (`clientget.cpp:520-526`), and
+/// drops the cached op, whose DESTROY is sent but not counted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_warm_get_leaves_its_destroy_out_of_the_channel_tx() {
     let (addr, mut seen) = spawn_server(|n| match n {
@@ -398,15 +399,20 @@ async fn a_refused_warm_get_leaves_its_destroy_out_of_the_channel_tx() {
             tokio::time::timeout(FACT_BUDGET, client.pvget("B25:PV"))
                 .await
                 .unwrap_or_else(|_| panic!("pvget #{n} timed out"))
-                .unwrap_or_else(|e| panic!("pvget #{n}: {e}"))
         }
     };
-    pvget(1).await;
+    pvget(1).await.expect("pvget #1");
     chan_tx(&client, "B25:PV");
     // The server recorded the first GET before answering it.
     while seen.try_recv().is_ok() {}
 
-    pvget(2).await;
+    let refused = pvget(2).await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("refused")),
+        "pvget #2 must return the warm GET's refusal: {refused:?}"
+    );
     let counted = chan_tx(&client, "B25:PV");
     let first = tokio::time::timeout(FACT_BUDGET, seen.recv())
         .await
@@ -440,8 +446,8 @@ async fn a_refused_warm_get_leaves_its_destroy_out_of_the_channel_tx() {
         .sum();
     assert_eq!(
         counted, sent as u64,
-        "the channel's tx must count the warm GET and the cold INIT and EXEC, and not \
-         the abandoned op's DESTROY (pvxs _cancel, clientget.cpp:201-203). Frames: {frames:?}"
+        "the channel's tx must count the warm GET, and not the dropped op's DESTROY \
+         (pvxs _cancel, clientget.cpp:201-203). Frames: {frames:?}"
     );
 }
 
@@ -551,13 +557,16 @@ async fn a_warm_get_on_a_destroyed_channel_runs_again_at_once() {
     );
 }
 
-/// A warm GET whose connection closes mid-flight.
+/// A warm GET whose connection closes mid-flight. Its forced server is
+/// dialed again once the reconnect holdoff pvxs starts at the loss ends
+/// (`client.cpp:219-224`, `clientconn.cpp:25-31`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_warm_get_on_a_closed_circuit_runs_again_at_once() {
+async fn a_warm_get_on_a_closed_circuit_runs_again_after_the_holdoff() {
+    const RECONNECT_HOLDOFF: Duration = Duration::from_secs(2);
     let (addr, mut seen) = spawn_server(close_second).await;
     let client = client(addr);
     cache_op(&client, "B51:PV", &mut seen).await;
-    let got = tokio::time::timeout(PROMPT, client.pvget("B51:PV"))
+    let got = tokio::time::timeout(RECONNECT_HOLDOFF + PROMPT, client.pvget("B51:PV"))
         .await
         .expect("the warm GET waited out its op after its connection closed");
     assert!(got.is_ok(), "{got:?}");

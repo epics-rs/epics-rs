@@ -23,23 +23,27 @@
 //! multicast group join, on the forward side it selects the outbound
 //! multicast interface. `,ttl#` sets `IP_MULTICAST_TTL` on forwarded
 //! multicast packets.
-// On `exec_backend` this program's `main` refuses instead of running, so
-// everything below it is unreachable in that configuration by construction.
-// The lint is reporting the intent, not dead code: the default build still
-// lints this file in full.
-#![cfg_attr(exec_backend, allow(dead_code, unused_imports))]
 
+#[cfg(tokio_backend)]
 use std::collections::HashSet;
+#[cfg(tokio_backend)]
 use std::io::ErrorKind;
+#[cfg(tokio_backend)]
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+#[cfg(tokio_backend)]
 use std::sync::Arc;
 
+#[cfg(tokio_backend)]
 use clap::Parser;
+#[cfg(tokio_backend)]
 use epics_base_rs::net::{IfaceMap, PortOrigin, PortUse};
+#[cfg(tokio_backend)]
 use epics_pva_rs::cli;
 #[cfg(tokio_backend)]
 use epics_pva_rs::server_native::udp::ForwardableDatagram;
+#[cfg(tokio_backend)]
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
+#[cfg(tokio_backend)]
 use tokio::net::UdpSocket;
 
 #[derive(Parser)]
@@ -48,6 +52,7 @@ use tokio::net::UdpSocket;
     about = "PVA beacon/search multicast shim",
     disable_version_flag = true
 )]
+#[cfg(tokio_backend)]
 struct Args {
     /// Print version information (pvxs `version_information`, tools
     /// `case 'V'`) and exit. Routed through `cli::version_information`
@@ -73,6 +78,7 @@ struct Args {
 }
 
 #[derive(Debug)]
+#[cfg(tokio_backend)]
 struct Endpoint {
     ip: IpAddr,
     port: u16,
@@ -87,6 +93,7 @@ struct Endpoint {
 /// Parse the pvxs `<ip>[:port][,ttl#][@iface]` endpoint syntax. The
 /// `,ttl#` and `@iface` suffixes may appear in either order after the
 /// `ip[:port]` head.
+#[cfg(tokio_backend)]
 fn parse_endpoint(s: &str, default_port: u16) -> Result<Endpoint, String> {
     // Peel `@iface` and `,ttl#` suffixes off the end. Either may come
     // first; the head (`ip[:port]`) is whatever remains.
@@ -142,6 +149,7 @@ fn parse_endpoint(s: &str, default_port: u16) -> Result<Endpoint, String> {
     })
 }
 
+#[cfg(tokio_backend)]
 fn bind_listen(ep: &Endpoint) -> std::io::Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_broadcast(true)?;
@@ -171,6 +179,7 @@ fn bind_listen(ep: &Endpoint) -> std::io::Result<UdpSocket> {
 /// A resolved forward destination plus its per-destination multicast
 /// settings (TTL, outbound interface).
 #[derive(Clone)]
+#[cfg(tokio_backend)]
 struct ForwardTarget {
     addr: SocketAddr,
     ttl: Option<u32>,
@@ -188,6 +197,7 @@ struct ForwardTarget {
 /// reset the shared socket so a prior destination's state cannot
 /// bleed through. Mirrors pvxs `mcast_prep_sendto`, which runs for
 /// every multicast destination.
+#[cfg(tokio_backend)]
 fn multicast_opts_for(tgt: &ForwardTarget) -> Option<(u32, Ipv4Addr)> {
     if !tgt.addr.ip().is_multicast() {
         return None;
@@ -212,6 +222,7 @@ fn multicast_opts_for(tgt: &ForwardTarget) -> Option<(u32, Ipv4Addr)> {
 /// Without that set a SEARCH forwarded to a subnet broadcast is
 /// mislabeled unicast, and the limited-broadcast case is kept because
 /// `255.255.255.255` is a broadcast target too.
+#[cfg(tokio_backend)]
 fn dest_is_unicast(dest: SocketAddr, host_broadcasts: &HashSet<Ipv4Addr>) -> bool {
     match dest.ip() {
         IpAddr::V4(v4) => {
@@ -223,6 +234,7 @@ fn dest_is_unicast(dest: SocketAddr, host_broadcasts: &HashSet<Ipv4Addr>) -> boo
 
 /// Snapshot the host's interface subnet-broadcast addresses once at
 /// startup (pvxs `IfaceMap::instance()`). Used by [`dest_is_unicast`].
+#[cfg(tokio_backend)]
 fn host_broadcast_addrs() -> std::io::Result<HashSet<Ipv4Addr>> {
     Ok(IfaceMap::new()?
         .all()
@@ -504,6 +516,7 @@ async fn main() {
     }
 }
 
+#[cfg(tokio_backend)]
 async fn futures_join_all(handles: Vec<tokio::task::JoinHandle<()>>) {
     for h in handles {
         let _ = h.await;
@@ -523,7 +536,7 @@ fn main() -> std::process::ExitCode {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, tokio_backend))]
 mod tests {
     use super::*;
 
@@ -751,7 +764,6 @@ mod tests {
         ));
     }
 
-    #[cfg(tokio_backend)]
     /// End-to-end wire.
     ///
     /// A real SEARCH datagram forwarded to a `-F <subnet-broadcast>`

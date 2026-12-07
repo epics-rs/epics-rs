@@ -11,9 +11,6 @@
 //!   channel instance.
 //! - [`super::ops_v2`] — GET / PUT / MONITOR / RPC; MONITOR transparently
 //!   re-issues INIT + START on every reconnect.
-//!
-//! Public API stays compatible with the previous shape so existing callers
-//! (pvget-rs, pvput-rs, pvmonitor-rs, pvinfo-rs) keep working.
 
 // (1 search-timeout test gated out on the exec backend below; §4.2 UDP search,
 // stage 3.)
@@ -31,7 +28,7 @@ use parking_lot::RwLock;
 use crate::error::{PvaError, PvaResult};
 use crate::pvdata::{FieldDesc, PvField, RpcReply};
 
-use super::channel::{Channel, ConnectCb, ConnectionPool, Connector};
+use super::channel::{Channel, ClientThread, ConnectCb, ConnectionPool, Connector};
 use super::ops_v2::{
     MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, PutSession, RpcArg,
     SubscriptionHandle, get_exec_reply, monitor_values, op_get, op_monitor_events,
@@ -61,6 +58,17 @@ pub struct PvGetResult {
     pub value: PvField,
     pub introspection: FieldDesc,
     pub server_addr: SocketAddr,
+}
+
+impl PvGetResult {
+    fn of(pv_name: &str, read: super::ops_v2::MarkedRead) -> Self {
+        Self {
+            pv_name: pv_name.to_string(),
+            value: read.value,
+            introspection: Arc::unwrap_or_clone(read.desc),
+            server_addr: read.server_addr,
+        }
+    }
 }
 
 /// A single `pvinfo` describe result: the channel's introspection, the
@@ -336,6 +344,7 @@ impl PvaClientBuilder {
                 channels: RwLock::new(HashMap::new()),
                 search: tokio::sync::OnceCell::new(),
                 cache_cleaner: std::sync::Once::new(),
+                closing: std::sync::Once::new(),
                 config: self,
             }),
         }
@@ -366,6 +375,62 @@ struct ClientInner {
     /// the lazy `search` engine spawn above; there is nothing to clean until a
     /// channel exists.
     cache_cleaner: std::sync::Once,
+    /// Runs the teardown once, a concurrent close waiting for it to end, as
+    /// pvxs runs close on its loop thread and blocks every caller on it
+    /// (`client.cpp:698-700`).
+    closing: std::sync::Once,
+}
+
+impl ClientInner {
+    /// [`PvaClient::close`]'s teardown, run once. A teardown that panicked runs
+    /// again rather than poisoning every later close, `Drop`'s included.
+    fn close(&self) {
+        self.closing.call_once_force(|_| self.teardown());
+    }
+
+    fn teardown(&self) {
+        // pvxs `ContextImpl::close` (src/client.cpp:693-718) is the single
+        // owner of terminal teardown: it moves out the channel and
+        // connection maps and runs `Connection::cleanup()` on each
+        // connection, which resets the socket and disconnects every channel
+        // — existing operations are orphaned, not left running on a hidden
+        // circuit. Clearing the maps alone is not enough: a live monitor
+        // handle holds an `Arc<Channel>` and its subscription state holds
+        // `(Arc<ServerConn>, sid, ioid)`, so dropping the maps leaves the
+        // monitor receiving data and the TCP circuit alive until that handle
+        // is separately dropped or the peer disconnects.
+        //
+        // Collect the cached channels under the lock, release it, then
+        // `close()` each so the `set_state(Closed)` transition (which
+        // touches the connection router) never runs while the channel-map
+        // lock is held.
+        let mut channels: Vec<Arc<Channel>> = {
+            let mut map = self.channels.write();
+            map.drain().map(|(_, e)| e.chan).collect()
+        };
+        // `pool.clear()` closes every pooled connection (waking active
+        // monitor streams via the router drain) before dropping the map and
+        // setting the shutdown gate. It goes first, as pvxs cleans up each
+        // connection before it drops the channels, so no channel sends a
+        // DESTROY_CHANNEL on a circuit about to close.
+        self.pool.clear();
+        if let Some(engine) = self.search.get() {
+            engine.close();
+        }
+        // A forced-server channel a `connect()` holds is not in the map. Each
+        // channel's close tells its connectors it is down.
+        channels.extend(self.pool.take_watched());
+        for ch in channels {
+            ch.close();
+        }
+    }
+}
+
+impl Drop for ClientInner {
+    fn drop(&mut self) {
+        self.close();
+        self.pool.release_threads();
+    }
 }
 
 /// Interval between automatic channel-cache sweeps. pvxs enables a
@@ -942,28 +1007,53 @@ impl PvaClient {
     #[deprecated(
         note = "reports no disconnect, so a server that goes away leaves its last value standing; use `pvmonitor_events` and decode `MonitorEvent::Data`'s value with `T::from_pv_field`"
     )]
-    pub async fn pvmonitor_typed<T, F>(&self, pv_name: &str, mut callback: F) -> PvaResult<()>
+    pub async fn pvmonitor_typed<T, F>(&self, pv_name: &str, callback: F) -> PvaResult<()>
+    where
+        T: crate::nt::TypedNT,
+        F: FnMut(T) + Send + 'static,
+    {
+        self.monitor_typed(pv_name, callback).await
+    }
+
+    /// [`Self::pvmonitor_typed`]'s body, which its test calls.
+    async fn monitor_typed<T, F>(&self, pv_name: &str, mut callback: F) -> PvaResult<()>
     where
         T: crate::nt::TypedNT,
         F: FnMut(T) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        monitor_values(
+        let (failed, decode_error) = tokio::sync::oneshot::channel();
+        let mut failed = Some(failed);
+        let monitor = monitor_values(
             &ch,
             Vec::new(),
             None,
             crate::client_native::ops_v2::MonitorFlow::window(self.inner.config.pipeline_size),
             move |_desc, value| {
-                if let Ok(typed) = T::from_pv_field(value) {
-                    callback(typed);
+                let Some(tx) = failed.take() else {
+                    return;
+                };
+                match T::from_pv_field(value) {
+                    Ok(typed) => {
+                        failed = Some(tx);
+                        callback(typed);
+                    }
+                    Err(e) => {
+                        let _ = tx.send(PvaError::InvalidValue(e.to_string()));
+                    }
                 }
             },
-        )
-        .await
+        );
+        tokio::select! {
+            biased;
+            Ok(e) = decode_error => Err(e),
+            end = monitor => end,
+        }
     }
 
     /// Start a GET and return a [`PvaOperation`](crate::client_native::PvaOperation) handle the caller can
-    /// `wait()`, `cancel()`, or `interrupt()` from any task.
+    /// `wait()` on or `cancel()`; another task interrupts that wait through
+    /// [`interrupter()`](crate::client_native::PvaOperation::interrupter).
     /// pvxs `Operation` parity for callers that need to start now and
     /// wait later from a different context, or be able to cancel from
     /// outside the awaiting task.
@@ -1049,19 +1139,13 @@ impl PvaClient {
         request: &crate::pv_request::PvRequestExpr,
     ) -> PvaResult<PvGetResult> {
         let ch = self.channel(pv_name).await?;
-        let (introspection, value) =
-            crate::client_native::ops_v2::op_get_raw(&ch, request, self.inner.config.timeout)
-                .await?;
-        let server_addr = match ch.current_state() {
-            super::channel::ChannelState::Active { server, .. } => server.addr,
-            _ => SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
-        };
-        Ok(PvGetResult {
-            pv_name: pv_name.to_string(),
-            value,
-            introspection,
-            server_addr,
-        })
+        let read = crate::client_native::ops_v2::op_get_raw_marked(
+            &ch,
+            request,
+            self.inner.config.timeout,
+        )
+        .await?;
+        Ok(PvGetResult::of(pv_name, read))
     }
 
     /// Force the search engine into fast-tick mode for one revolution
@@ -1080,8 +1164,8 @@ impl PvaClient {
     }
 
     /// Drop cached state for `pv_name` using the default pvxs `Clean` action:
-    /// only channels with no live external reference are removed, and in-use
-    /// channels are preserved and keep searching. Mirrors pvxs
+    /// channels with no live external reference are removed by this call, and
+    /// in-use channels are preserved and keep searching. Mirrors pvxs
     /// `Context::cacheClear` (src/client.cpp:441-451), whose default
     /// `cacheAction` is `Clean`.
     ///
@@ -1107,7 +1191,11 @@ impl PvaClient {
         // lock, and we must not hold the map write-lock across it.
         let removed: Vec<Arc<Channel>> = {
             let mut chans = self.inner.channels.write();
-            apply_cache_action(&mut chans, pv_name, action)
+            // Two passes, as pvxs `cacheClear` runs: `Clean`'s first pass only
+            // marks an unused entry, and the second sweeps it.
+            let mut removed = apply_cache_action(&mut chans, pv_name, action);
+            removed.extend(apply_cache_action(&mut chans, pv_name, action));
+            removed
         };
         if action == CacheAction::Disconnect {
             for ch in &removed {
@@ -1133,11 +1221,9 @@ impl PvaClient {
     /// stream from the search engine to learn about servers without
     /// waiting for the next beacon. Mirrors pvxs
     /// `Context::discover().pingAll(true)`. A client bound to one server
-    /// sends none.
+    /// sends none and fails, as [`Self::discover`] does.
     pub async fn ping_all(&self) -> PvaResult<()> {
-        if let Some(engine) = self.search_engine().await? {
-            engine.ping_all().await;
-        }
+        self.searching_engine().await?.ping_all().await;
         Ok(())
     }
 
@@ -1169,13 +1255,14 @@ impl PvaClient {
     ) -> PvaResult<
         tokio::sync::mpsc::UnboundedReceiver<crate::client_native::search_engine::Discovered>,
     > {
-        self.search_engine()
-            .await?
-            .ok_or_else(|| {
-                PvaError::Protocol("a client bound to one server does not search".into())
-            })?
-            .discover()
-            .await
+        self.searching_engine().await?.discover().await
+    }
+
+    /// [`Self::search_engine`] for a call that cannot be served without one.
+    async fn searching_engine(&self) -> PvaResult<&SearchEngine> {
+        self.search_engine().await?.ok_or_else(|| {
+            PvaError::Protocol("a client bound to one server does not search".into())
+        })
     }
 
     /// Resolves once [`Self::close`] has run: no channel of this client
@@ -1185,9 +1272,8 @@ impl PvaClient {
     }
 
     /// Terminal shutdown: move the context to a Stopped state. Drops the
-    /// channel cache and closes pooled connections, and — unlike the
-    /// previous behavior — **refuses** all subsequent operations rather
-    /// than transparently re-resolving. After `close()`, every
+    /// channel cache and closes pooled connections, and **refuses** all
+    /// subsequent operations rather than transparently re-resolving. After `close()`, every
     /// `pvget` / `pvput` / `monitor` / `connect` fails with
     /// `Protocol("context closed")` and no new socket is opened, matching
     /// pvxs `Channel::build()`'s refusal once the context has left
@@ -1201,69 +1287,32 @@ impl PvaClient {
     /// search timer (src/client.cpp:693-725), so no channel searches again,
     /// one a handle holds outside the cache included.
     ///
-    /// Mirrors pvxs `Context::close` (src/client.cpp:422). Idempotent.
+    /// It returns once every `connect()`'s `on_disconnect` for the close has
+    /// run, as pvxs runs them during close and then syncs its callback worker
+    /// (src/client.cpp:718-733). Called from one of this client's callbacks it
+    /// does not wait: those run after the caller's. Then it lets go of the
+    /// client's threads, which an operation outliving the client does not
+    /// keep; the callback thread ends once the monitors and connects on it have.
+    ///
+    /// Mirrors pvxs `Context::close` (src/client.cpp:422). Idempotent. Dropping
+    /// the last clone of the client runs it too, as pvxs `~Pvt` does
+    /// (src/client.cpp:1390-1393), but without the wait.
     pub fn close(&self) {
-        // pvxs `ContextImpl::close` (src/client.cpp:693-718) is the single
-        // owner of terminal teardown: it moves out the channel and
-        // connection maps and runs `Connection::cleanup()` on each
-        // connection, which resets the socket and disconnects every channel
-        // — existing operations are orphaned, not left running on a hidden
-        // circuit. Clearing the maps alone is not enough: a live monitor
-        // handle holds an `Arc<Channel>` and its subscription state holds
-        // `(Arc<ServerConn>, sid, ioid)`, so dropping the maps leaves the
-        // monitor receiving data and the TCP circuit alive until that handle
-        // is separately dropped or the peer disconnects.
-        //
-        // Collect the cached channels under the lock, release it, then
-        // `close()` each so the `set_state(Closed)` transition (which
-        // touches the connection router) never runs while the channel-map
-        // lock is held.
-        let channels: Vec<Arc<Channel>> = {
-            let mut map = self.inner.channels.write();
-            map.drain().map(|(_, e)| e.chan).collect()
-        };
-        // `pool.clear()` closes every pooled connection (waking active
-        // monitor streams via the router drain) before dropping the map and
-        // setting the shutdown gate. It goes first, as pvxs cleans up each
-        // connection before it drops the channels, so no channel sends a
-        // DESTROY_CHANNEL on a circuit about to close.
-        self.inner.pool.clear();
-        if let Some(engine) = self.inner.search.get() {
-            engine.close();
-        }
-        for ch in channels {
-            ch.close();
-        }
+        self.inner.close();
+        self.inner.pool.sync_callbacks();
+        self.inner.pool.release_threads();
     }
 
     pub async fn pvget_full(&self, pv_name: &str) -> PvaResult<PvGetResult> {
-        let ch = self.channel(pv_name).await?;
-        let (intro, value) = op_get(&ch, &[], self.inner.config.timeout).await?;
-        let server_addr = match ch.current_state() {
-            super::channel::ChannelState::Active { server, .. } => server.addr,
-            _ => SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
-        };
-        Ok(PvGetResult {
-            pv_name: pv_name.to_string(),
-            value,
-            introspection: intro,
-            server_addr,
-        })
+        self.pvget_fields(pv_name, &[]).await
     }
 
     pub async fn pvget_fields(&self, pv_name: &str, fields: &[&str]) -> PvaResult<PvGetResult> {
         let ch = self.channel(pv_name).await?;
-        let (intro, value) = op_get(&ch, fields, self.inner.config.timeout).await?;
-        let server_addr = match ch.current_state() {
-            super::channel::ChannelState::Active { server, .. } => server.addr,
-            _ => SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
-        };
-        Ok(PvGetResult {
-            pv_name: pv_name.to_string(),
-            value,
-            introspection: intro,
-            server_addr,
-        })
+        let read =
+            crate::client_native::ops_v2::op_get_marked(&ch, fields, self.inner.config.timeout)
+                .await?;
+        Ok(PvGetResult::of(pv_name, read))
     }
 
     pub async fn pvput(&self, pv_name: &str, value_str: &str) -> PvaResult<()> {
@@ -1890,12 +1939,8 @@ impl PvaClient {
 
     /// Fetch the channel's introspection (FieldDesc) using PVA's
     /// dedicated GET_FIELD message — cheaper than [`Self::pvget`]
-    /// because no value bytes are transferred. Previously
-    /// it was implemented as a full GET that discarded the value;
-    /// now uses the proper introspection-only path matching pvxs
-    /// `Context::info(name).exec()`. Critical for large NTNDArray /
-    /// NTTable PVs where pvinfo() was paying a multi-MiB transfer
-    /// cost just to discover the shape.
+    /// because no value bytes are transferred, which matters for large
+    /// NTNDArray / NTTable PVs. Matches pvxs `Context::info(name).exec()`.
     pub async fn pvinfo(&self, pv_name: &str) -> PvaResult<FieldDesc> {
         let ch = self.channel(pv_name).await?;
         crate::client_native::ops_v2::op_get_field(&ch, "", self.inner.config.timeout).await
@@ -1918,18 +1963,10 @@ impl PvaClient {
         pv_name: &str,
     ) -> PvaResult<(FieldDesc, SocketAddr, Option<crate::auth::X509Credentials>)> {
         let ch = self.channel(pv_name).await?;
-        let intro =
-            crate::client_native::ops_v2::op_get_field(&ch, "", self.inner.config.timeout).await?;
-        let (server_addr, cred) = match ch.current_state() {
-            super::channel::ChannelState::Active { server, .. } => {
-                (server.addr, server.server_identity().cloned())
-            }
-            _ => (
-                SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
-                None,
-            ),
-        };
-        Ok((intro, server_addr, cred))
+        let info =
+            crate::client_native::ops_v2::op_get_field_info(&ch, "", self.inner.config.timeout)
+                .await?;
+        Ok((info.desc, info.server_addr, info.server_identity))
     }
 
     pub async fn pvrpc(
@@ -2170,6 +2207,7 @@ impl PvaClient {
     /// so true wire-level batching (like CA's caget_many) isn't possible.
     /// Instead we dispatch N independent GETs concurrently — channels
     /// are cached, so PVs on the same server share one TCP connection.
+    /// One timeout bounds the whole batch.
     ///
     /// ```ignore
     /// let results = client.pvget_many(&["PV:A", "PV:B", "PV:C"]).await;
@@ -2181,44 +2219,40 @@ impl PvaClient {
     /// }
     /// ```
     pub async fn pvget_many(&self, pv_names: &[&str]) -> Vec<PvaResult<PvField>> {
-        let n = pv_names.len();
-        let mut results: Vec<PvaResult<PvField>> = (0..n).map(|_| Err(PvaError::Timeout)).collect();
+        use epics_base_rs::runtime::task::{Instant, deadline_from_now, timeout_at};
 
-        // Phase 1: ensure each channel has a warm-GET cache populated.
-        // The first call per channel pays the full INIT+GET cost
-        // (op_get does it transparently); subsequent calls only need
-        // a single GET frame.
-        //
-        // We do this serially on the first miss per name to keep code
-        // simple — the overwhelming common case is "all channels are
-        // already warm from a previous bulk call", in which case this
-        // loop is a fast vec-build.
         struct WarmReq {
-            idx: usize,
             channel: Arc<Channel>,
             warm: super::channel::CachedGet,
             // oneshot the writer-task signal will fulfil
             rx: tokio::sync::oneshot::Receiver<super::server_conn::Reply>,
             server: Arc<super::server_conn::ServerConn>,
         }
-        let mut warm_reqs: Vec<WarmReq> = Vec::with_capacity(n);
+        enum Get {
+            Failed(PvaError),
+            /// No warm op to reuse: a full GET, which leaves one behind.
+            Cold(Arc<Channel>),
+            Warm(WarmReq),
+        }
 
-        for (idx, name) in pv_names.iter().enumerate() {
-            // Resolve channel.
+        // One deadline bounds the whole batch: every wait below runs at once.
+        let op_timeout = self.inner.config.timeout;
+        let deadline = deadline_from_now(op_timeout);
+        let remaining = move || deadline.saturating_duration_since(Instant::now());
+
+        // Phase 1: resolve each channel and arm its warm GET, an op opened
+        // with the default request, if it has one.
+        let mut gets: Vec<Get> = Vec::with_capacity(pv_names.len());
+        for name in pv_names {
             let channel = match self.channel(name).await {
                 Ok(c) => c,
                 Err(e) => {
-                    results[idx] = Err(e);
+                    gets.push(Get::Failed(e));
                     continue;
                 }
             };
-
-            // Take warm state for batching: an op opened with the default
-            // request. With none, the cold GET populates cached_get.
             let Some(warm) = take_cached_get(&channel, sentinel_all_fields()) else {
-                results[idx] = op_get(&channel, &[], self.inner.config.timeout)
-                    .await
-                    .map(|(_, v)| v);
+                gets.push(Get::Cold(channel));
                 continue;
             };
             let armed = match warm.server.upgrade() {
@@ -2228,32 +2262,25 @@ impl PvaClient {
                 }
                 _ => Err(PvaError::Disconnected),
             };
-            let (server, rx) = match armed {
-                Ok(armed) => armed,
-                Err(_) => {
-                    // Stale, or its op went with its channel: run it fresh.
-                    drop(warm);
-                    results[idx] = op_get(&channel, &[], self.inner.config.timeout)
-                        .await
-                        .map(|(_, v)| v);
-                    continue;
-                }
-            };
-            warm_reqs.push(WarmReq {
-                idx,
-                channel,
-                warm,
-                rx,
-                server,
+            gets.push(match armed {
+                Ok((server, rx)) => Get::Warm(WarmReq {
+                    channel,
+                    warm,
+                    rx,
+                    server,
+                }),
+                // Stale, or its op went with its channel: run it fresh.
+                Err(_) => Get::Cold(channel),
             });
         }
 
         // Phase 2: queue the GETs back to back, each through its channel's
         // send gate; a circuit's writer drains what is queued into one
-        // write, and the reader routes each reply to its ioid's Reusable
+        // write, and the reader routes each reply to its ioid's armed
         // slot. A refused send closes its receiver, so Phase 3 runs that
         // GET again.
-        for req in &mut warm_reqs {
+        for get in &mut gets {
+            let Get::Warm(req) = get else { continue };
             let codec = crate::codec::PvaCodec {
                 big_endian: matches!(req.server.byte_order(), crate::proto::ByteOrder::Big),
             };
@@ -2263,51 +2290,52 @@ impl PvaClient {
             }
         }
 
-        // Phase 3: sequential await over the per-server signalled
-        // oneshots. The reader task fires all oneshots back-to-back
-        // as the per-server response burst arrives, so most rx's are
-        // already ready by the time we reach them — sequential is
-        // effectively as fast as join_all here without pulling in
-        // futures-util as a dep.
-        let op_timeout = self.inner.config.timeout;
-        for req in warm_reqs {
-            let WarmReq {
-                idx,
-                channel,
-                warm,
-                rx,
-                server,
-            } = req;
-            let frame = epics_base_rs::runtime::task::timeout(op_timeout, async {
-                match rx.await {
-                    Ok(reply) => Ok(reply.settle().await),
-                    Err(closed) => Err(closed),
+        // Phase 3: await every reply, cold GET and fallback together.
+        futures_util::future::join_all(gets.into_iter().map(|get| async move {
+            let end = timeout_at(deadline, async move {
+                let WarmReq {
+                    channel,
+                    warm,
+                    rx,
+                    server,
+                } = match get {
+                    Get::Failed(e) => return Err(e),
+                    Get::Cold(channel) => {
+                        return op_get(&channel, &[], remaining()).await.map(|(_, v)| v);
+                    }
+                    Get::Warm(req) => req,
+                };
+                let reply = match rx.await {
+                    Ok(reply) => {
+                        let frame = reply.settle().await;
+                        get_exec_reply(&server, warm.sid, &frame, &warm.intro)
+                    }
+                    Err(_) => Err(PvaError::Disconnected),
+                };
+                match reply {
+                    Ok(Ok(d)) => {
+                        channel.cached_get.lock().keep(warm);
+                        Ok(d.value)
+                    }
+                    // A refusal is the GET's answer, as pvxs hands a refused
+                    // re-exec its RemoteError (clientget.cpp:520-526); the op
+                    // is not kept, and its drop ends it as `_cancel`.
+                    Ok(Err(e)) => Err(e),
+                    // Its op went with its channel or circuit (a fault
+                    // included): drop the warm GET, which ends its op, and run
+                    // the GET again as a fresh one, which re-queues as pvxs
+                    // puts a GET back on its channel (clientget.cpp:380-404).
+                    Err(PvaError::Disconnected) => {
+                        drop(warm);
+                        op_get(&channel, &[], remaining()).await.map(|(_, v)| v)
+                    }
+                    Err(e) => Err(e),
                 }
             })
             .await;
-            let reply = match frame {
-                Ok(Ok(frame)) => get_exec_reply(&server, warm.sid, &frame, &warm.intro),
-                Ok(Err(_)) => Err(PvaError::Disconnected),
-                Err(_) => Err(PvaError::Timeout),
-            };
-            results[idx] = match reply {
-                Ok(Ok(d)) => {
-                    channel.cached_get.lock().keep(warm);
-                    Ok(d.value)
-                }
-                // Refused, or its op went with its channel or circuit (a
-                // fault included): drop the warm GET, which ends its op, and
-                // run the GET again as a fresh one, which re-queues as pvxs
-                // puts a GET back on its channel (clientget.cpp:380-404).
-                Ok(Err(_)) | Err(PvaError::Disconnected) => {
-                    drop(warm);
-                    op_get(&channel, &[], op_timeout).await.map(|(_, v)| v)
-                }
-                Err(e) => Err(e),
-            };
-        }
-
-        results
+            end.unwrap_or(Err(PvaError::Timeout))
+        }))
+        .await
     }
 
     /// Streaming multi-PV `pvget`: every GET is *started* before any is
@@ -2316,7 +2344,7 @@ impl PvaClient {
     /// handed to `on_result(idx, result)` the instant *its* task
     /// completes — in completion order, not after the whole batch joins.
     /// `idx` is the PV's position in `pv_names` so the caller can recover
-    /// the name. A slow or missing PV no longer blocks its siblings from
+    /// the name. A slow or missing PV does not block its siblings from
     /// starting *or* from being reported, and the batch is bounded by one
     /// timeout instead of N.
     ///
@@ -2614,10 +2642,11 @@ impl<'a> ConnectBuilder<'a> {
             None => self.client.channel(&self.pv_name).await?,
         };
         let connector = Arc::new(Connector::new(self.on_connect, self.on_disconnect));
-        ch.add_connector(&connector)?;
+        let callbacks = Arc::downgrade(&ch.add_connector(&connector)?);
         Ok(ConnectHandle {
             ch,
             connector,
+            callbacks,
             sync_cancel: self.sync_cancel,
         })
     }
@@ -2644,6 +2673,11 @@ impl<'a> ConnectBuilder<'a> {
 pub struct ConnectHandle {
     ch: Arc<Channel>,
     connector: Arc<Connector>,
+    /// The thread its callbacks run on, which each run holds: gone, none is
+    /// queued or running. Weak, so a handle kept past its client's close
+    /// does not keep the thread, as a pvxs `Connect` does not keep its
+    /// context's worker.
+    callbacks: std::sync::Weak<ClientThread>,
     sync_cancel: bool,
 }
 
@@ -2663,10 +2697,9 @@ impl ConnectHandle {
         self.connector.stop();
         self.ch.remove_connector(&self.connector);
         // One worker runs the callback thread's queue in order, so this runs
-        // after any run of the connector queued before it; with no thread
-        // nothing is queued.
-        if let Ok(callbacks) = self.ch.callbacks() {
-            let _ = self.ch.reactor().spawn_on(callbacks, async {}).await;
+        // after any run of the connector queued before it.
+        if let Some(callbacks) = self.callbacks.upgrade() {
+            let _ = callbacks.spawn(self.ch.reactor(), async {}).await;
         }
     }
 }
@@ -2684,13 +2717,11 @@ impl Drop for ConnectHandle {
 mod tests {
     use super::*;
 
-    // PVX-42: the default monitor must be non-pipelined, matching pvxs
+    // The default monitor must be non-pipelined, matching pvxs
     // `MonitorBuilder` (`clientmon.cpp:50` `pipeline=false`). The builder
     // default `pipeline_size` is the single origin of the default-path
     // `MonitorFlow::window(..)` decision, so pinning it to 0 keeps every
     // default monitor INIT a plain `0x08` (no credit trailer / ACKs).
-    // Pre-fix this defaulted to DEFAULT_PIPELINE_SIZE (4) → every default
-    // subscription went out pipelined (`0x88`).
     #[test]
     fn default_monitor_is_non_pipelined() {
         let b = PvaClientBuilder::new();
@@ -2754,8 +2785,10 @@ mod tests {
             "a cache or hurry call started one"
         );
         client.start().await.unwrap();
-        client.ping_all().await.unwrap();
-        assert!(client.discover().await.is_err());
+        let ping = client.ping_all().await.err().map(|e| e.to_string());
+        let discover = client.discover().await.err().map(|e| e.to_string());
+        assert!(ping.is_some(), "ping_all sent nothing yet returned Ok");
+        assert_eq!(ping, discover, "ping_all fails as discover does");
         assert!(
             client.inner.search.get().is_none(),
             "a search call started one"
@@ -2871,6 +2904,40 @@ mod tests {
         };
         assert!(removed.is_empty(), "the grace period restarted");
         assert!(client.inner.channels.read().contains_key("pv"));
+    }
+
+    /// Dropping the last clone of a client closes it, as `close()` does, so a
+    /// channel a handle still holds stops searching and reconnecting.
+    #[epics_macros_rs::epics_test]
+    async fn dropping_the_last_client_clone_closes_it() {
+        let client = PvaClient::builder()
+            .server_addr("127.0.0.1:5075".parse().unwrap())
+            .build();
+        let held = client.channel("pv").await.expect("channel");
+        let clone = client.clone();
+        drop(client);
+        assert!(!held.is_closed(), "a clone still holds the client");
+        drop(clone);
+        assert!(held.is_closed(), "the last drop closed it");
+    }
+
+    /// `cache_clear` evicts an unused channel in one call, whether or not a
+    /// periodic sweep has marked it, and still keeps an in-use one.
+    #[epics_macros_rs::epics_test]
+    async fn one_cache_clear_evicts_an_unused_channel() {
+        let client = PvaClient::builder()
+            .server_addr("127.0.0.1:5075".parse().unwrap())
+            .build();
+        let held = cache_test_channel("held");
+        {
+            let mut chans = client.inner.channels.write();
+            chans.insert("unused".into(), cache_test_entry("unused"));
+            chans.insert("held".into(), CacheEntry::new(Arc::clone(&held)));
+        }
+        client.cache_clear("").await;
+        let chans = client.inner.channels.read();
+        assert!(!chans.contains_key("unused"), "one call evicts it");
+        assert!(chans.contains_key("held"), "an in-use channel stays");
     }
 
     #[epics_macros_rs::epics_test]
@@ -2994,7 +3061,7 @@ mod tests {
         );
     }
 
-    // Regression: a client built with both `share_udp(true)` and a
+    // A client built with both `share_udp(true)` and a
     // non-empty `name_servers` list must keep its name servers, which only
     // its own engine carries.
     #[epics_macros_rs::epics_test]
@@ -3130,16 +3197,11 @@ mod tests {
         }
     }
 
-    /// Regression at the *context* layer: a one-shot client op
-    /// against a never-resolving server must fail at the operation-level
-    /// timeout, NOT hang. This is the bypass the 200 ms
-    /// `MULTI_SERVER_WINDOW` removal exposed — `pvconnect` (connect-and-
-    /// return) and `pvget*`/`pvput*` (then a byte-order pre-read before
-    /// encoding the pvRequest) each awaited a bare `ensure_active()`, which has no
-    /// timeout once the inner cap is gone. The fix routes every one-shot
-    /// resolve through `ops_v2::ensure_active_with_op_timeout`. Pre-fix
-    /// these hung indefinitely (the original symptom was four pvalink
-    /// `b4_*` tests timing out at 120 s in epics-bridge-rs).
+    /// At the *context* layer: a one-shot client op against a
+    /// never-resolving server must fail at the operation-level timeout, NOT
+    /// hang. `ensure_active()` has no timeout of its own, so `pvconnect`
+    /// and `pvget*`/`pvput*` resolve through
+    /// `ops_v2::ensure_active_with_op_timeout`.
     ///
     /// Companion to `channel::tests::initial_search_failure_is_owned_by_op_timeout_not_200ms`,
     /// which guards the same invariant at the `ensure_active` layer; this
@@ -3247,7 +3309,7 @@ mod tests {
             .expect("connect builder");
 
         // No pvget/pvput/monitor is issued. The initial on_disconnect
-        // must still fire promptly. Pre-fix `fired` stayed 0 forever.
+        // must still fire promptly.
         epics_base_rs::runtime::task::timeout(Duration::from_secs(2), async {
             loop {
                 if fired.load(Ordering::SeqCst) >= 1 {
@@ -3267,7 +3329,7 @@ mod tests {
     async fn hold_callback_thread(ch: &Arc<Channel>) -> std::sync::mpsc::Sender<()> {
         let (release, held) = std::sync::mpsc::channel::<()>();
         let (started, running) = tokio::sync::oneshot::channel();
-        drop(ch.reactor().spawn_on(ch.callbacks().unwrap(), async move {
+        drop(ch.callbacks().unwrap().spawn(ch.reactor(), async move {
             let _ = started.send(());
             let _ = held.recv();
         }));
@@ -3282,7 +3344,7 @@ mod tests {
     async fn callback_thread_drained(ch: &Arc<Channel>) {
         epics_base_rs::runtime::task::timeout(
             fact_budget::FACT_BUDGET,
-            ch.reactor().spawn_on(ch.callbacks().unwrap(), async {}),
+            ch.callbacks().unwrap().spawn(ch.reactor(), async {}),
         )
         .await
         .expect("the callback thread never drained")
@@ -3429,6 +3491,200 @@ mod tests {
                 "sync_cancel({sync_cancel}): the queued initial on_disconnect"
             );
         }
+    }
+
+    /// `close()` returns once each connect's `on_disconnect` for it has run,
+    /// a forced-server connect's included, so dropping the handles at once
+    /// loses neither. The callback thread is held while `close()` starts.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn close_runs_on_disconnect_before_it_returns() {
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add("CLOSE:PV", pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = server.client_config();
+        let mut watched = Vec::new();
+        for forced in [None, Some(server.tcp_addr())] {
+            let ups = Arc::new(AtomicUsize::new(0));
+            let downs = Arc::new(AtomicUsize::new(0));
+            let mut builder = client
+                .connect("CLOSE:PV")
+                .on_connect({
+                    let ups = ups.clone();
+                    move || {
+                        ups.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+                .on_disconnect({
+                    let downs = downs.clone();
+                    move || {
+                        downs.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            if let Some(addr) = forced {
+                builder = builder.server(addr);
+            }
+            let handle = builder.exec().await.expect("connect builder");
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                while ups.load(Ordering::SeqCst) == 0 {
+                    epics_base_rs::runtime::task::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the connect never connected");
+            watched.push((forced, handle, downs));
+        }
+        let release = hold_callback_thread(&watched[0].1.ch).await;
+        let releaser = std::thread::spawn(move || {
+            // absence-window: close returning while its on_disconnects wait
+            // behind the held callback thread.
+            std::thread::sleep(Duration::from_millis(200));
+            drop(release);
+        });
+        client.close();
+        for (forced, handle, downs) in watched {
+            drop(handle);
+            assert_eq!(
+                downs.load(Ordering::SeqCst),
+                2,
+                "forced server {forced:?}: the initial on_disconnect and the close's"
+            );
+        }
+        releaser.join().unwrap();
+    }
+
+    /// `pvget_many` bounds the whole batch by one timeout: GETs against a
+    /// server that accepts but never answers end together, not one after
+    /// another.
+    #[epics_macros_rs::epics_test]
+    async fn pvget_many_waits_once_for_the_whole_batch() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for sock in listener.incoming() {
+                held.push(sock);
+            }
+        });
+        let tmo = Duration::from_millis(500);
+        let client = PvaClient::builder().server_addr(addr).timeout(tmo).build();
+        let names = ["MANY:A", "MANY:B", "MANY:C", "MANY:D"];
+        let started = std::time::Instant::now();
+        let results = client.pvget_many(&names).await;
+        let took = started.elapsed();
+        assert!(results.iter().all(|r| r.is_err()), "{results:?}");
+        assert!(
+            took < tmo * 3,
+            "{} GETs took {took:?} against a {tmo:?} timeout",
+            names.len()
+        );
+    }
+
+    /// A GET's and a GET_FIELD's result name the server that answered, cold
+    /// and warm, and keep naming it after the channel has moved on.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn an_op_result_names_the_server_that_answered_it() {
+        use crate::client_native::ops_v2::{op_get_field_info, op_get_marked};
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+        use fact_budget::FACT_BUDGET;
+        const NAME: &str = "ANSWER:PV";
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add(NAME, pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let addr = server.tcp_addr();
+        let client = PvaClient::builder()
+            .server_addr(addr)
+            .timeout(FACT_BUDGET)
+            .build();
+
+        for pass in ["cold", "warm"] {
+            let got = client.pvget_full(NAME).await.unwrap();
+            assert_eq!(got.server_addr, addr, "{pass} pvget_full");
+            let got = client.pvget_fields(NAME, &["value"]).await.unwrap();
+            assert_eq!(got.server_addr, addr, "{pass} pvget_fields");
+            let request = crate::pv_request::PvRequestExpr::parse("field(value)").unwrap();
+            let got = client
+                .pvget_with_request_full(NAME, &request)
+                .await
+                .unwrap();
+            assert_eq!(got.server_addr, addr, "{pass} pvget_with_request_full");
+        }
+        let (_, info_addr, identity) = client.pvinfo_full_with_credentials(NAME).await.unwrap();
+        assert_eq!(info_addr, addr, "pvinfo_full_with_credentials");
+        assert!(identity.is_none(), "a pva:// server has no X.509 identity");
+
+        let ch = client.channel(NAME).await.unwrap();
+        let read = op_get_marked(&ch, &[], FACT_BUDGET).await.unwrap();
+        let info = op_get_field_info(&ch, "", FACT_BUDGET).await.unwrap();
+        ch.close();
+        assert_eq!(read.server_addr, addr);
+        assert_eq!(info.server_addr, addr);
+    }
+
+    /// The typed monitor ends with `InvalidValue` on the first value that does
+    /// not decode into `T`, and hands the callback nothing.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_typed_monitor_ends_on_a_value_it_cannot_decode() {
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add("TYPED:PV", pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = server.client_config();
+        let end = epics_base_rs::runtime::task::timeout(
+            fact_budget::FACT_BUDGET,
+            client.monitor_typed::<i32, _>("TYPED:PV", |v| {
+                panic!("a Double value decoded as i32: {v}")
+            }),
+        )
+        .await
+        .expect("the monitor ran on past a value it could not decode");
+        assert!(matches!(end, Err(PvaError::InvalidValue(_))), "{end:?}");
     }
 
     /// A connect handle is not closed while its channel retries a refused

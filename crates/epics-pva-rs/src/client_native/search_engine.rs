@@ -18,11 +18,9 @@
 //!   that channel immediately.
 //! - Beacon anomaly throttling via [`super::beacon_throttle::BeaconTracker`].
 
-// The tests that spin a live UDP search engine now run on the exec backend
-// too: the engine binds a `SearchUdpSocket` on every backend, so a mock UDP
-// responder receives the SEARCH on the exec backend exactly as it does on the
-// host. The three that stay gated are the IPv6 ones, whose subject is
-// uninhabited there.
+// The engine binds a `SearchUdpSocket` on every backend, so a mock UDP
+// responder receives a live engine's SEARCH on the exec backend as it does on
+// the host.
 
 // RTEMS-EXEC-MODEL-ALLOW(8): checked - these run and pass in the exec-backend
 // suite.
@@ -30,31 +28,17 @@ use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 // The v4 UDP SEARCH/beacon transport is bound on **every** backend, through
 // `SearchUdpSocket` — one type whose `exec_backend` arm is a single wildcard
 // socket with a receive-pump thread, because there is no reactor to register
-// a `tokio::net::UdpSocket` with there.
-//
-// It used to be compiled out on `exec_backend` entirely, for two stated
-// reasons. The second was real and is what `SearchUdpSocket` answers: this
-// engine runs on a callback-pool worker (`runtime::task::spawn`), and
-// `tokio::net::UdpSocket` panics there — "there is no reactor running" — even
-// when the process has a runtime somewhere else, because it is not entered on
-// that worker. Gating on `not(target_os = "rtems")` missed exactly that, so a
-// hosted `exec_backend` build compiled the transport in, selected it, and
-// panicked at `realtime-pva-ioc`'s first search.
-//
-// The first reason was that RTEMS could not read `local_addr()` back to stamp
-// a SEARCH response port, so it would advertise port 0 and never be answered.
-// That premise is false: it was the `sin_len` libc defect, fixed in the pinned
-// `libc` patch, and a bound socket on RTEMS 6 now reports its port — MEASURED
-// on target, `UDPSEARCH bound=[0.0.0.0:55153]`.
-//
-// The IPv6 half is no longer target-shaped either: it binds through
-// `SearchUdpSocketV6` on both backends, over the same receive pump.
+// a `tokio::net::UdpSocket` with there: this engine runs on a callback-pool
+// worker (`runtime::task::spawn`), where `tokio::net::UdpSocket` panics with
+// "there is no reactor running" even when the process has a runtime elsewhere.
+// The IPv6 half binds through `SearchUdpSocketV6` on both backends, over the
+// same receive pump.
 use crate::config::Endpoint;
 use crate::server_native::search_engine::McastJoins;
 use epics_base_rs::net::search_udp::{BeaconUdpSocket, SearchUdpSocket, SearchUdpSocketV6};
@@ -89,7 +73,7 @@ use super::decode::{
     PeerRole, SearchResponse, SegmentAssembler, decode_search_response, try_parse_frame_role,
 };
 use super::server_conn::{
-    Progress, Stalled, accept_connection_validated, answer_connection_validation,
+    Progress, ReadSide, Stalled, accept_connection_validated, answer_connection_validation,
     heartbeat_timeout, read_handshake_init, wait_for_validated, within_progress,
 };
 use crate::frame_rx::FrameRx;
@@ -167,8 +151,8 @@ pub enum SearchReason {
     /// be served, an ACL deny), so the re-search is parked in the
     /// furthest future bucket — one full ring revolution, ~30 s — rather
     /// than the current one (pvxs 084336bb, `clientconn.cpp:376-381`).
-    /// Riding the current bucket here is what produced a ~1 s
-    /// SEARCH → CREATE → refuse loop against the same server, forever.
+    /// Riding the current bucket would loop SEARCH → CREATE → refuse
+    /// against the same server every ~1 s, forever.
     CreateRefused,
 }
 
@@ -291,14 +275,15 @@ pub struct SearchHit {
     pub peer_version: u8,
 }
 
-/// Maximum age of a beacon before the server is treated as offline.
-/// pvxs uses 2× the beacon-clean interval (default 360s); we match.
+/// Maximum age of a beacon before the server is treated as offline: pvxs
+/// `2*beaconCleanInterval`, 360 s (`client.cpp:1290`).
 pub const BEACON_TIMEOUT: Duration = Duration::from_secs(360);
 
-/// Period of the beacon-cleanup tick. pvxs runs `tickBeaconClean` every
-/// 180s; we match.
-pub const BEACON_CLEAN_INTERVAL: Period =
-    Period::from_secs(std::num::NonZeroU64::new(180).unwrap());
+/// Period of the beacon-cleanup tick. pvxs runs `tickBeaconClean` from its
+/// 10 s channel-cache cleaner as well as its 180 s beacon cleaner
+/// (`client.cpp:1379`, `:1312`), so a server times out within 10 s of
+/// [`BEACON_TIMEOUT`].
+pub const BEACON_CLEAN_INTERVAL: Period = Period::from_secs(std::num::NonZeroU64::new(10).unwrap());
 
 /// How long the engine collects extra SEARCH_RESPONSE entries after the
 /// first one for a given pv name (used by [`SearchCommand::FindAll`]).
@@ -385,11 +370,9 @@ struct UdpTransport {
     /// `exec_backend`; either way one port, which is what
     /// [`Self::response_port`] advertises.
     search_socket: SearchUdpSocket,
-    /// PR #205 IPv6 Stage 4: optional v6 SEARCH socket. `None` when the
-    /// target has no usable IPv6 stack — which is a runtime fact on every
-    /// backend now, not a compile-time one: the socket is
-    /// [`SearchUdpSocketV6`], which binds on the embedded targets through the
-    /// same receive pump the v4 socket uses.
+    /// Optional v6 SEARCH socket, `None` when the host or target has no
+    /// usable IPv6 stack. [`SearchUdpSocketV6`] binds on the embedded targets
+    /// through the same receive pump the v4 socket uses.
     search_socket_v6: Option<SearchUdpSocketV6>,
     /// Where beacons on [`Self::broadcast_port`] arrive from.
     beacons: BeaconRx,
@@ -427,7 +410,7 @@ enum BeaconRx {
         /// `None` when the bind failed — beacon-driven fast reconnect is
         /// best-effort.
         v4: Option<BeaconListener>,
-        /// PR #205 IPv6 Stage 6: optional v6 multicast beacon listener.
+        /// Optional v6 multicast beacon listener.
         v6: Option<SearchUdpSocketV6>,
     },
     Shared {
@@ -508,8 +491,7 @@ impl SearchTransport {
         }
 
         let search_socket = bind_ephemeral_udp()?;
-        // PR #205 IPv6 Stage 4: optional v6 send/recv socket. Used
-        // alongside the v4 socket — graceful degradation when the
+        // Optional v6 send/recv socket alongside the v4 one, absent when the
         // host has no usable IPv6 stack.
         let search_socket_v6 = bind_search_udp_v6();
         // pvxs `Config::expand` (`config.cpp:640-643`): the address list's
@@ -523,7 +505,7 @@ impl SearchTransport {
         // config-build time via the shared `parse_endpoints_with_port`, so
         // `IP`, `IP:port`, `hostname`, and `hostname:port` all work.
         //
-        // PR #205 IPv6 Stage 4: v6 entries are routable only when
+        // v6 entries are routable only when
         // `search_socket_v6` bound. On a host with no v6 stack, drop them
         // (avoiding the InvalidInput retry storm on the v4 socket) with a
         // one-shot warning rather than silently.
@@ -937,17 +919,10 @@ impl SearchEngine {
         let (watch_tx, watch_rx) = mpsc::unbounded_channel::<Watch>();
         let closed = tokio_util::sync::CancellationToken::new();
 
-        // pvxs 8db40be (2025-10): warn loudly when a Context is built with
-        // no way to reach anything, because the user otherwise sees nothing
-        // but timeouts.
-        //
-        // pvxs gates this on `searchDest.empty() && nameServers.empty()`
-        // (src/client.cpp:633) — BOTH clauses. Our port carried only the first,
-        // so a client with TCP name servers, an empty `addr_list` and
-        // `AUTO_ADDR_LIST=NO` was told "All searches will time out" while it
-        // was about to resolve every one of them over TCP. That is exactly
-        // the name-servers-only configuration, so the missing clause is
-        // restored here rather than left to misreport the stage-1 path.
+        // pvxs warns when a Context can reach nothing, as the user otherwise
+        // sees only timeouts, and only when `searchDest` and `nameServers`
+        // are both empty (src/client.cpp:633): a name-servers-only client
+        // resolves every search over TCP.
         if transport.has_no_udp_destinations() && name_servers.is_empty() {
             crate::pvxs_log::log(
                 crate::pvxs_log::CLIENT_SETUP,
@@ -966,10 +941,12 @@ impl SearchEngine {
             watch_rx,
             transport,
             beacons_clone,
-            name_servers,
-            ns_user,
-            ns_host,
-            ns_tcp_timeout,
+            NameServerConfig {
+                addrs: name_servers,
+                user: ns_user,
+                host: ns_host,
+                tcp_timeout: ns_tcp_timeout,
+            },
             closed.clone(),
         ));
 
@@ -1138,14 +1115,11 @@ impl SearchEngine {
 
 /// Bind the client's ephemeral IPv6 SEARCH socket, or report why not.
 ///
-/// `None` is the ordinary answer on a host or target with no usable IPv6
-/// stack; the engine then runs IPv4-only. It is no longer the *only* answer
-/// on `exec_backend`: this used to be a `V6Socket` that was an uninhabited
-/// enum there, because both binders were `socket2` and the receive was
-/// `tokio::net::UdpSocket`. [`SearchUdpSocketV6`] owes neither — it binds
-/// `AF_INET6` through `libc` for the `IPV6_V6ONLY`-before-bind ordering and
-/// receives on the same pump thread the v4 SEARCH socket already uses — so
-/// the embedded targets reach this path like any other.
+/// `None` on a host or target with no usable IPv6 stack; the engine then
+/// runs IPv4-only. [`SearchUdpSocketV6`] binds `AF_INET6` through `libc` for
+/// the `IPV6_V6ONLY`-before-bind ordering and receives on the pump thread the
+/// v4 SEARCH socket uses, so the embedded targets reach this path like any
+/// other.
 fn bind_search_udp_v6() -> Option<SearchUdpSocketV6> {
     #[cfg(all(exec_backend, unix))]
     let bound = super::server_conn::client_poller().and_then(SearchUdpSocketV6::bind_search_on);
@@ -1224,10 +1198,10 @@ fn bind_ephemeral_udp() -> PvaResult<SearchUdpSocket> {
     // applies the interface list only to auto-broadcast expansion
     // (`config.cpp:624-651`) and beacon receive, and sends every explicit
     // `EPICS_PVA_ADDR_LIST` unicast target through the wildcard socket via
-    // the OS route. Reducing the bundle to the interface list forced an
+    // the OS route. Reducing the bundle to the interface list would force an
     // explicit non-loopback target onto a loopback-only socket under
-    // `INTF_ADDR_LIST=127.0.0.1`; the interface constraint now lives only
-    // in `search_targets` (auto-broadcast generation) and `broadcast`'s
+    // `INTF_ADDR_LIST=127.0.0.1`; the interface constraint lives only in
+    // `search_targets` (auto-broadcast generation) and `broadcast`'s
     // limited-broadcast / multicast fanout egress.
     #[cfg(all(exec_backend, unix))]
     let bound = super::server_conn::client_poller()
@@ -1237,16 +1211,25 @@ fn bind_ephemeral_udp() -> PvaResult<SearchUdpSocket> {
     bound.map_err(PvaError::Io)
 }
 
-/// Whether `res` says its UDP socket has stopped receiving for good, in
-/// which case the engine ends: re-polling would fail at once, forever.
-fn receive_stopped<T>(res: &std::io::Result<T>) -> bool {
-    match res {
-        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
-            warn!("PVA search engine stopping: UDP receive stopped: {e}");
-            true
+/// `recv`, until its socket stops receiving for good (`BrokenPipe`); the arm
+/// then parks. The engine searches on over its other sockets and name
+/// servers, as pvxs carries on after a UDP receive error
+/// (`client.cpp:961-970`), so the searches it holds end only with
+/// [`SearchEngine::close`] or its last handle.
+async fn until_stopped<T>(
+    stopped: &mut bool,
+    recv: impl std::future::Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    if !*stopped {
+        match recv.await {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                warn!("PVA search engine: a UDP receive stopped, searching on without it: {e}");
+                *stopped = true;
+            }
+            res => return res,
         }
-        _ => false,
     }
+    std::future::pending().await
 }
 
 /// `select!`-friendly recv helper: yields the next datagram from the
@@ -1467,6 +1450,31 @@ fn enter_ring(
     Some(b)
 }
 
+/// Enters a search for `pv_name` in `pending` under the next search ID no
+/// pending search holds, as pvxs skips the live CIDs it searches by
+/// (`client.cpp:369-371`): inserting under a reused ID drops a live search.
+fn claim_search<'a>(
+    next: &mut u32,
+    pending: &'a mut HashMap<u32, Pending>,
+    pv_name: String,
+    responder: Responder,
+) -> (u32, &'a mut Pending) {
+    let sid = loop {
+        let sid = *next;
+        *next = next.wrapping_add(1);
+        if !pending.contains_key(&sid) {
+            break sid;
+        }
+    };
+    let p = pending.entry(sid).or_insert(Pending {
+        pv_name,
+        responder,
+        n_search: 0,
+        bucket: None,
+    });
+    (sid, p)
+}
+
 /// Ends the pending searches for `pv_name` (every name when `None`) whose
 /// requester dropped its `find()`. A search still awaited ends only when it
 /// is answered or dropped, so no command can cancel another caller's.
@@ -1630,11 +1638,11 @@ fn rearm_after_send(
 /// duplicate token (`"host:5075 host:5075"`) collapses to ONE entry and
 /// `startNS` (src/client.cpp:651-667) opens exactly one persistent TCP
 /// connection per unique target. The parsed env list keeps a duplicate,
-/// so without this a duplicate token spawned two `ns_task`s and
-/// double-forwarded every SEARCH. Dedup at the spawn gate — the single
-/// owner of the list→connections transition — restores one-connection-per-
-/// unique-target for both env-derived and programmatic
-/// `PvaClientBuilder::name_servers()` lists. Order is preserved rather than
+/// which would spawn two `ns_task`s and forward every SEARCH twice;
+/// deduplicating at the spawn gate, the single owner of the
+/// list→connections transition, keeps one connection per unique target for
+/// both env-derived and programmatic `PvaClientBuilder::name_servers()`
+/// lists. Order is preserved rather than
 /// sorted: name servers are queried in parallel, so pvxs's canonical sort is
 /// not observable, and first-seen order keeps the config's intent.
 fn dedup_name_servers(name_servers: Vec<SocketAddr>) -> Vec<SocketAddr> {
@@ -1645,7 +1653,14 @@ fn dedup_name_servers(name_servers: Vec<SocketAddr>) -> Vec<SocketAddr> {
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)] // the `reactor` capability is the 8th
+/// The TCP name servers, and the credentials and timeout of their circuits.
+struct NameServerConfig {
+    addrs: Vec<SocketAddr>,
+    user: epics_base_rs::types::PvString,
+    host: epics_base_rs::types::PvString,
+    tcp_timeout: Duration,
+}
+
 async fn run_engine(
     reactor: epics_base_rs::runtime::task::Reactor,
     mut cmd_rx: mpsc::Receiver<SearchCommand>,
@@ -1655,18 +1670,15 @@ async fn run_engine(
     // and SEARCH leaves only over the TCP name-server connections.
     transport: SearchTransport,
     beacons: Arc<BeaconTracker>,
-    name_servers: Vec<SocketAddr>,
-    ns_user: epics_base_rs::types::PvString,
-    ns_host: epics_base_rs::types::PvString,
-    ns_tcp_timeout: Duration,
+    name_servers: NameServerConfig,
     closed: tokio_util::sync::CancellationToken,
 ) {
     // pvxs has no separate search counter: it reuses each channel's CID as
-    // its searchID (`clientimpl.h:181`). The port keeps searchInstanceID a
+    // its searchID (`clientimpl.h:184`). The port keeps searchInstanceID a
     // distinct namespace, so — in the spirit of pvxs 3b641bed — seed it from
     // its own distinct non-zero base (port-specific, not a pvxs constant) so
     // a searchID can never silently alias a CID/SID/IOID.
-    static NEXT_SEARCH_ID: AtomicU32 = AtomicU32::new(0x5EA5_0000);
+    let mut next_search_id: u32 = 0x5EA5_0000;
 
     let codec = PvaCodec { big_endian: false };
     // The SEARCH response ports live on the transport: they are read back
@@ -1718,21 +1730,21 @@ async fn run_engine(
     // Collapse duplicate name-server targets to one TCP connection each, matching
     // pvxs `split_addr_into` sort+unique (config.cpp:180-182). See
     // `dedup_name_servers`.
-    let name_servers = dedup_name_servers(name_servers);
+    let ns_addrs = dedup_name_servers(name_servers.addrs);
     let (ns_response_tx, mut ns_response_rx) = mpsc::channel::<NsReply>(64);
     // pvxs `Connection` pokes the search ring when a name server validates
     // (clientconn.cpp:315-317); one slot, since pokes coalesce anyway.
     let (ns_ready_tx, mut ns_ready_rx) = mpsc::channel::<()>(1);
-    let mut ns_senders: Vec<NsHandle> = Vec::with_capacity(name_servers.len());
-    for ns_addr in name_servers {
+    let mut ns_senders: Vec<NsHandle> = Vec::with_capacity(ns_addrs.len());
+    for ns_addr in ns_addrs {
         let (search_tx, search_rx) = mpsc::channel::<Vec<u8>>(64);
         // Per-NS readiness gate. pvxs (src/client.cpp:1221-1225) skips a name
         // server during a search tick unless `serv->ready && serv->connection()`
         // are both true, and keeps no disconnected-side queue (src/client.cpp:1227-1235).
         // The flag is owned by `ns_task`: false until CONNECTION_VALIDATED, false
         // again the instant the connection drops. Without it, the bounded channel
-        // buffered up to 64 stale SEARCH frames while the NS was offline or still
-        // handshaking and replayed them as a burst on reconnect.
+        // would buffer up to 64 stale SEARCH frames while the NS is offline or
+        // handshaking and replay them as a burst on reconnect.
         let ready = Arc::new(AtomicBool::new(false));
         let queued_bytes = Arc::new(AtomicUsize::new(0));
         ns_senders.push(NsHandle {
@@ -1749,9 +1761,9 @@ async fn run_engine(
             ready,
             queued_bytes,
             NsConnParams {
-                user: ns_user.clone(),
-                host: ns_host.clone(),
-                tcp_timeout: ns_tcp_timeout,
+                user: name_servers.user.clone(),
+                host: name_servers.host.clone(),
+                tcp_timeout: name_servers.tcp_timeout,
                 ignore_guids: Arc::clone(&ignore_guids),
             },
         ));
@@ -1782,6 +1794,10 @@ async fn run_engine(
     let mut search_buf_v6 = vec![0u8; 64 * 1024];
     let mut beacon_buf = vec![0u8; 64 * 1024];
     let mut beacon_buf_v6 = vec![0u8; 64 * 1024];
+    let mut search_stopped = false;
+    let mut search_v6_stopped = false;
+    let mut beacon_stopped = false;
+    let mut beacon_v6_stopped = false;
     let mut search_send_errs: HashSet<SocketAddr> = HashSet::new();
 
     loop {
@@ -1815,8 +1831,13 @@ async fn run_engine(
                     // already pending: a request must not cancel another
                     // caller's, which may be another client's on the shared
                     // engine. A dropped request is reaped on the next tick.
-                    let sid = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
-                    let bucket = enter_ring(
+                    let (sid, p) = claim_search(
+                        &mut next_search_id,
+                        &mut pending,
+                        pv_name,
+                        Responder::Single(responder.into()),
+                    );
+                    p.bucket = enter_ring(
                         sid,
                         Entry::Reason(reason),
                         current_bucket,
@@ -1824,36 +1845,27 @@ async fn run_engine(
                         &mut initial_pending,
                         &mut initial_deadline,
                     );
-                    let p = Pending {
-                        pv_name,
-                        responder: Responder::Single(responder.into()),
-                        n_search: 0,
-                        bucket,
-                    };
-                    pending.insert(sid, p);
                 }
                 Some(SearchCommand::FindAll { pv_name, responder, reason }) => {
                     // A search of its own, as for Find.
-                    let sid = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
-                    let bucket = enter_ring(
-                        sid,
-                        Entry::Reason(reason),
-                        current_bucket,
-                        &mut search_buckets,
-                        &mut initial_pending,
-                        &mut initial_deadline,
-                    );
-                    let p = Pending {
+                    let (sid, p) = claim_search(
+                        &mut next_search_id,
+                        &mut pending,
                         pv_name,
-                        responder: Responder::Multi {
+                        Responder::Multi {
                             responder,
                             accumulated: Vec::new(),
                             deadline: None,
                         },
-                        n_search: 0,
-                        bucket,
-                    };
-                    pending.insert(sid, p);
+                    );
+                    p.bucket = enter_ring(
+                        sid,
+                        Entry::Reason(reason),
+                        current_bucket,
+                        &mut search_buckets,
+                        &mut initial_pending,
+                        &mut initial_deadline,
+                    );
                 }
                 Some(SearchCommand::Cancel { pv_name }) => {
                     drop_abandoned(&mut pending, &mut search_buckets, Some(&pv_name));
@@ -1944,8 +1956,13 @@ async fn run_engine(
 
             Some(Watch { pv_name, waiter, entry }) = watch_rx.recv() => {
                 // A search of its own, as for Find.
-                let sid = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
-                let bucket = enter_ring(
+                let (sid, p) = claim_search(
+                    &mut next_search_id,
+                    &mut pending,
+                    pv_name,
+                    Responder::Single(Once::Waiter(waiter)),
+                );
+                p.bucket = enter_ring(
                     sid,
                     entry,
                     current_bucket,
@@ -1953,19 +1970,9 @@ async fn run_engine(
                     &mut initial_pending,
                     &mut initial_deadline,
                 );
-                let p = Pending {
-                    pv_name,
-                    responder: Responder::Single(Once::Waiter(waiter)),
-                    n_search: 0,
-                    bucket,
-                };
-                pending.insert(sid, p);
             }
 
-            res = transport.recv_search(&mut search_buf) => {
-                if receive_stopped(&res) {
-                    return;
-                }
+            res = until_stopped(&mut search_stopped, transport.recv_search(&mut search_buf)) => {
                 if let Ok((n, peer)) = res {
                     // Multi-message drain: pvxs packs many
                     // SEARCH messages per UDP datagram. Without the
@@ -1992,11 +1999,8 @@ async fn run_engine(
                 }
             }
 
-            res = transport.recv_search_v6(&mut search_buf_v6) => {
-                if receive_stopped(&res) {
-                    return;
-                }
-                // PR #205 IPv6 Stage 4: v6 SEARCH_RESPONSE arrives
+            res = until_stopped(&mut search_v6_stopped, transport.recv_search_v6(&mut search_buf_v6)) => {
+                // A v6 SEARCH_RESPONSE arrives
                 // unicast back to this v6 socket. Decode reuses the
                 // same family-agnostic handler.
                 if let Ok((n, peer)) = res {
@@ -2021,10 +2025,7 @@ async fn run_engine(
                 }
             }
 
-            res = transport.recv_beacon(&mut beacon_buf) => {
-                if receive_stopped(&res) {
-                    return;
-                }
+            res = until_stopped(&mut beacon_stopped, transport.recv_beacon(&mut beacon_buf)) => {
                 if let Ok((n, from, pktinfo)) = res {
                     transport.forward_unicast_search(&beacon_buf[..n], from, pktinfo);
                     let mut poke = false;
@@ -2050,11 +2051,8 @@ async fn run_engine(
                 }
             }
 
-            res = transport.recv_beacon_v6(&mut beacon_buf_v6) => {
-                if receive_stopped(&res) {
-                    return;
-                }
-                // PR #205 IPv6 Stage 6: v6 multicast beacon recv arm.
+            res = until_stopped(&mut beacon_v6_stopped, transport.recv_beacon_v6(&mut beacon_buf_v6)) => {
+                // The v6 multicast beacon recv arm.
                 // Same decode path as the v4 beacon socket — beacon
                 // payloads are family-agnostic (server GUID + TCP port
                 // + 16-byte IPv4-mapped server address).
@@ -2100,21 +2098,14 @@ async fn run_engine(
                     let mut poke = false;
                     apply_search_response(
                         resp, version, &mut pending, &beacons,
-                        &mut subscribers, &mut poke, from, true,
+                        &mut subscribers, &mut poke, ReplyVia::NameServer(from),
                     );
                 }
             }
 
             _ = held(&mut multi_sleep) => {
                 // The earliest unfired `Multi` deadline elapsed —
-                // flush it (and any others now past). Without this
-                // arm, deadlines were only checked at the 1 Hz tick,
-                // so a SEARCH_RESPONSE that arrived in 5 ms still
-                // sat in `accumulated` until the next tick (up to
-                // 1 s of dead time). With it the common single-
-                // server case resolves at `MULTI_SERVER_WINDOW`
-                // (200 ms), regardless of where the tick happens
-                // to fall.
+                // flush it (and any others now past).
                 flush_expired_pending(&mut pending, &mut search_buckets);
             }
 
@@ -2662,7 +2653,6 @@ fn emit_beacon_action(
 
 /// Returns bytes consumed from `bytes` so the caller can advance to
 /// the next chained message in the same datagram.
-#[allow(clippy::too_many_arguments)]
 fn handle_search_response(
     bytes: &[u8],
     pending: &mut HashMap<u32, Pending>,
@@ -2696,18 +2686,31 @@ fn handle_search_response(
             beacons,
             subscribers,
             poke_request,
-            peer,
-            false,
+            ReplyVia::Udp(peer),
         );
     }
     consumed
 }
 
+/// The path a SEARCH_RESPONSE came in on, and its sender.
+#[derive(Clone, Copy)]
+enum ReplyVia {
+    Udp(SocketAddr),
+    /// A name-server circuit, which takes the port-0 rule
+    /// (src/client.cpp:868) and never a discovery pong (:889).
+    NameServer(SocketAddr),
+}
+
+impl ReplyVia {
+    fn peer(self) -> SocketAddr {
+        match self {
+            Self::Udp(peer) | Self::NameServer(peer) => peer,
+        }
+    }
+}
+
 /// pvxs `procSearchReply` (src/client.cpp:851-946) on a decoded reply from a
-/// server that is not ignored. `is_tcp`: the reply came over a name-server
-/// circuit, which takes the port-0 rule (:868) and never a discovery pong
-/// (:889).
-#[allow(clippy::too_many_arguments)]
+/// server that is not ignored.
 fn apply_search_response(
     resp: SearchResponse,
     peer_version: u8,
@@ -2715,16 +2718,14 @@ fn apply_search_response(
     beacons: &Arc<BeaconTracker>,
     subscribers: &mut Vec<mpsc::UnboundedSender<Discovered>>,
     poke_request: &mut bool,
-    peer: SocketAddr,
-    is_tcp: bool,
+    via: ReplyVia,
 ) {
     // pvxs src/client.cpp:889 — when a UDP SEARCH_RESPONSE arrives with
     // found=false and no channel IDs it is a discovery pong: the server
     // acknowledged a DiscoverPing (MustReply SEARCH with zero channels).
     // Treat it as a fake beacon so the server enters the tracker and
     // Discovered::Online fires for subscribers — mirrors pvxs's
-    // `self.onBeacon(fakebeacon)` path. Pre-fix this returned unconditionally
-    // on any found=false response, leaving DiscoverPing completely broken.
+    // `self.onBeacon(fakebeacon)` path.
     //
     // The discovery-pong branch MUST only fire when a discovery is actually
     // outstanding. pvxs gates it on `!self.discoverers.empty()` (src/client.cpp:889);
@@ -2741,8 +2742,12 @@ fn apply_search_response(
     // other sequence is some other server's SEARCH_RESPONSE, not a reply to
     // our DiscoverPing, and must NOT be promoted to a fake beacon.
     if !resp.found {
-        if !subscribers.is_empty() && !is_tcp && resp.count == 0 && resp.seq == SEARCH_SEQ {
-            let server = rewrite_loopback(resp.server_addr, peer);
+        if let ReplyVia::Udp(peer) = via
+            && !subscribers.is_empty()
+            && resp.count == 0
+            && resp.seq == SEARCH_SEQ
+        {
+            let server = advertised_server(resp.server_addr, peer);
             // pvxs converts the pong into a fake beacon and runs it through
             // onBeacon (src/client.cpp:889-899); the tracker classifies it and
             // emit_beacon_action produces Online (or Timeout+Online on a
@@ -2773,7 +2778,7 @@ fn apply_search_response(
                 // bucket). So this handler only signals the poke; the run
                 // loop's single `maybe_poke()` + `rearm_after_send()` owner
                 // decides cadence and retry. Resetting per-search backoff here
-                // converted every pending search into a fresh first-retry,
+                // would turn every pending search into a fresh first retry,
                 // amplifying UDP search load on a mass beacon/discovery event.
                 *poke_request = true;
             }
@@ -2795,11 +2800,13 @@ fn apply_search_response(
         return;
     }
     for cid in resp.cids {
-        let mut server = rewrite_loopback(resp.server_addr, peer);
+        let mut server = advertised_server(resp.server_addr, via.peer());
         // pvxs src/client.cpp:828-846: TCP NS with port=0 → use the NS connection port.
         // Covers the gateway self-serve case where the NS IS the data server.
-        if is_tcp && server.port() == 0 {
-            server.set_port(peer.port());
+        if let ReplyVia::NameServer(ns) = via
+            && server.port() == 0
+        {
+            server.set_port(ns.port());
         }
         // The full server identity decoded from this reply — pvxs stores
         // exactly this on the channel while Searching (src/client.cpp:925-927).
@@ -2924,17 +2931,9 @@ fn handle_beacon(
     addr_arr.copy_from_slice(&addr_bytes);
     // accept all-zero (IPv6 unspecified) too — pvxs
     // `udp_collector.cpp:471-476` substitutes the UDP source for any
-    // wildcard BEACON. Pre-fix Rust returned early and dropped the
-    // beacon, so an IPv6-capable server advertising wildcard via the
-    // raw-zero encoding never entered the tracker.
+    // wildcard BEACON, which an IPv6-capable server sends as raw zeros.
     let ip = ip_from_bytes_allow_unspec(&addr_arr);
-    // pvxs udp_collector.cpp:480: when the beacon's advertised server
-    // address is 0.0.0.0 (server bound wildcard), substitute the UDP
-    // datagram's source address. Without this, we'd try to connect
-    // back to 0.0.0.0:port — only valid loopback substitution catches
-    // the same-host case.
-    let resolved_ip = if ip.is_unspecified() { peer.ip() } else { ip };
-    let server = SocketAddr::new(resolved_ip, port);
+    let server = advertised_server(SocketAddr::new(ip, port), peer);
 
     // NOTE: pvxs `ignoreServerGUIDs` does NOT filter beacons. `onBeacon()`
     // (src/client.cpp:773-847) keys the tracker by (server, proto), fires
@@ -2977,31 +2976,17 @@ fn handle_beacon(
     consumed
 }
 
-fn rewrite_loopback(addr: SocketAddr, peer: SocketAddr) -> SocketAddr {
-    // pvxs `procSearchReply` (src/client.cpp:851-870) substitutes the
-    // datagram source address ONLY when the advertised server address is
-    // wildcard/unspecified (`serv.isAny()`). An explicit address is taken
-    // verbatim — there is no `is_loopback()` rewrite upstream. Rewriting
-    // an explicit `127.0.0.1` / `::1` would turn a deliberately
-    // loopback-only advertisement into a remote connection attempt that
-    // pvxs never makes, and would diverge the chosen endpoint on hosts
-    // where the peer also listens on the rewritten address.
+/// The server a SEARCH_RESPONSE or BEACON names: `addr` as advertised, or
+/// for the wildcard the whole `peer`, IPv6 scope included, at `addr`'s port.
+/// pvxs `if(serv.isAny()) serv = src; serv.setPort(port)`
+/// (`client.cpp:865-869`, `udp_collector.cpp:474-477`).
+pub(crate) fn advertised_server(addr: SocketAddr, peer: SocketAddr) -> SocketAddr {
     if !addr.ip().is_unspecified() {
         return addr;
     }
-    if !peer.ip().is_loopback() {
-        SocketAddr::new(peer.ip(), addr.port())
-    } else {
-        // PR #205 IPv6 Stage 4: a wildcard advertisement from a loopback
-        // peer resolves to loopback of the peer's family rather than a
-        // hard-coded `127.0.0.1`, so a v6 SEARCH from `[::1]` targets the
-        // v6 listener.
-        let lo = match peer.ip() {
-            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        };
-        SocketAddr::new(lo, addr.port())
-    }
+    let mut server = peer;
+    server.set_port(addr.port());
+    server
 }
 
 // ── TCP name-server tasks ───────────────────────────────────────────────
@@ -3266,12 +3251,17 @@ async fn ns_run_once(
     //
     // `tcp_timeout` bounds the dial, the handshake and the idle circuit, as
     // pvxs's one `tcpTimeout` does for every connection.
-    let (mut reader, writer) = super::server_conn::dial_pva(ns_addr, tcp_timeout)
+    let (reader, writer) = super::server_conn::dial_pva(ns_addr, tcp_timeout)
         .await
         .map_err(std::io::Error::other)?;
     let stall_after = writer.writer_owns_stall().then_some(tcp_timeout);
     let (mut writer, written) = Progress::new(writer);
     let clock = LivenessClock::System;
+    let ReadSide {
+        mut reader,
+        last_rx: arrived,
+        ..
+    } = ReadSide::plain(reader, &clock);
 
     // `None` message cap = pvxs-parity unbounded; the handshake read is
     // deadlined by `tcp_timeout`.
@@ -3284,7 +3274,7 @@ async fn ns_run_once(
     // client handshake helpers so the NS sees the same "ca"-preferred user/host
     // identity a regular server connection presents, instead of forced anonymous.
     let (mut byte_order, validation) =
-        read_handshake_init(&mut reader, &mut rx, &clock, tcp_timeout)
+        read_handshake_init(&mut reader, &mut rx, &clock, &arrived, tcp_timeout)
             .await
             .map_err(std::io::Error::other)?;
     let reply = answer_connection_validation(
@@ -3296,7 +3286,7 @@ async fn ns_run_once(
     )
     .map_err(std::io::Error::other)?;
     ns_write_all(&mut writer, &written, &reply, stall_after).await?;
-    wait_for_validated(ns_addr, &mut reader, &mut rx, &clock, tcp_timeout)
+    wait_for_validated(ns_addr, &mut reader, &mut rx, &clock, &arrived, tcp_timeout)
         .await
         .map_err(std::io::Error::other)?;
 
@@ -3472,9 +3462,6 @@ async fn ns_run_once(
     }
 }
 
-#[allow(dead_code)]
-fn _suppress(_: PvaHeader) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3483,13 +3470,20 @@ mod tests {
     use crate::proto::{ByteOrder, WriteExt, encode_string_into};
     use tokio::io::AsyncReadExt;
 
-    /// An engine whose UDP socket's poller has stopped ends, so its callers
-    /// see a closed engine, rather than re-polling a receive that fails at
-    /// once.
+    /// An engine whose UDP socket's poller has stopped still searches: a
+    /// search it is handed afterwards goes out.
     #[cfg(all(exec_backend, unix))]
     #[epics_macros_rs::epics_test]
-    async fn an_engine_whose_udp_poller_stopped_ends() {
+    async fn an_engine_whose_udp_poller_stopped_still_searches() {
         use epics_base_rs::runtime::task::ThreadPriority;
+        struct Unanswered;
+        impl SearchWaiter for Unanswered {
+            fn found(&self, _hit: SearchHit) {}
+        }
+        let target = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("target");
+        target
+            .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("read timeout");
         let poller =
             epics_base_rs::runtime::readiness::Poller::new("TPOLL", ThreadPriority::Medium)
                 .expect("poller");
@@ -3500,7 +3494,7 @@ mod tests {
             search_socket,
             search_socket_v6: None,
             beacons: BeaconRx::Own { v4: None, v6: None },
-            extra_targets: Vec::new(),
+            extra_targets: vec![Endpoint::from(target.local_addr().expect("target addr"))],
             client_interfaces: Vec::new(),
             broadcast_port: 0,
             auto_addr_list: false,
@@ -3529,9 +3523,19 @@ mod tests {
         .await
         .expect("engine");
         poller.shutdown();
-        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, engine.cmd_tx.closed())
-            .await
-            .expect("the engine ends");
+        let waiter: Arc<dyn SearchWaiter> = Arc::new(Unanswered);
+        assert!(engine.watch(
+            "after:poller:stop",
+            Arc::downgrade(&waiter),
+            Entry::Reason(SearchReason::Initial),
+        ));
+        let mut buf = [0u8; 2048];
+        loop {
+            let (n, _) = target.recv_from(&mut buf).expect("the search goes out");
+            if buf[..n].windows(17).any(|w| w == b"after:poller:stop") {
+                break;
+            }
+        }
     }
 
     // ---- name-server dedup (pvxs split_addr_into sort+unique) ----
@@ -3681,30 +3685,40 @@ mod tests {
         }
     }
 
+    /// A search ID still pending is not claimed again when the counter comes
+    /// round to it, and the search holding it keeps its entry.
     #[test]
-    fn rewrite_loopback_preserves_real_addr() {
+    fn a_search_id_still_pending_is_not_claimed_again() {
+        let find = || Responder::Single(Once::Find(oneshot::channel().0));
+        let mut pending = HashMap::new();
+        let mut next = u32::MAX;
+        let (last, _) = claim_search(&mut next, &mut pending, "LIVE:A".into(), find());
+        let (first, _) = claim_search(&mut next, &mut pending, "LIVE:B".into(), find());
+        assert_eq!((last, first), (u32::MAX, 0));
+
+        next = u32::MAX;
+        let (sid, _) = claim_search(&mut next, &mut pending, "NEW".into(), find());
+        assert_eq!(sid, 1);
+        assert_eq!(pending[&u32::MAX].pv_name, "LIVE:A");
+        assert_eq!(pending[&0].pv_name, "LIVE:B");
+        assert_eq!(pending[&1].pv_name, "NEW");
+    }
+
+    #[test]
+    fn advertised_server_keeps_an_explicit_address() {
         let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 5075);
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)), 5076);
-        assert_eq!(rewrite_loopback(a, peer), a);
+        assert_eq!(advertised_server(a, peer), a);
     }
 
     #[test]
-    fn rewrite_loopback_unspecified_uses_remote_peer() {
+    fn advertised_server_takes_a_wildcard_from_a_remote_peer() {
         let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 5075);
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)), 5076);
-        let r = rewrite_loopback(a, peer);
         assert_eq!(
-            r,
+            advertised_server(a, peer),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)), 5075)
         );
-    }
-
-    #[test]
-    fn rewrite_loopback_unspecified_with_loopback_peer_falls_back_to_localhost() {
-        let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 5075);
-        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5076);
-        let r = rewrite_loopback(a, peer);
-        assert_eq!(r, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5075));
     }
 
     // pvxs `procSearchReply` rewrites ONLY
@@ -3712,25 +3726,79 @@ mod tests {
     // explicit `127.0.0.1` advertised in a SEARCH_RESPONSE that arrives
     // from a non-loopback peer must be PRESERVED, not rewritten to the
     // packet source; rewriting it would dial a remote endpoint pvxs
-    // would not. (This previously asserted the opposite, divergent
-    // behavior.)
+    // would not.
     #[test]
-    fn rewrite_loopback_explicit_loopback_preserved_from_remote_peer() {
+    fn advertised_server_keeps_an_explicit_loopback_from_a_remote_peer() {
         let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5075);
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)), 5076);
-        let r = rewrite_loopback(a, peer);
         assert_eq!(
-            r, a,
+            advertised_server(a, peer),
+            a,
             "an explicit loopback advertisement must be used verbatim (pvxs parity)"
         );
     }
 
     #[test]
-    fn rewrite_loopback_explicit_loopback_kept_for_loopback_peer() {
+    fn advertised_server_keeps_an_explicit_loopback_from_a_loopback_peer() {
         let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5075);
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5076);
-        let r = rewrite_loopback(a, peer);
-        assert_eq!(r, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5075));
+        assert_eq!(advertised_server(a, peer), a);
+    }
+
+    /// A wildcard reply or beacon names its peer whole, as pvxs
+    /// `serv = src; serv.setPort(port)`: a loopback peer other than
+    /// 127.0.0.1, and a link-local IPv6 peer with its scope.
+    #[test]
+    fn a_wildcard_reply_or_beacon_names_its_peer_whole() {
+        let peers = [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 5076),
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                "fe80::1".parse().expect("link-local"),
+                5076,
+                0,
+                2,
+            )),
+        ];
+        for peer in peers {
+            let mut server = peer;
+            server.set_port(5075);
+
+            let frame = crate::server_native::search::build_search_response_proto(
+                [0x42u8; 12],
+                1,
+                5075,
+                &[7],
+                ByteOrder::Little,
+                "tcp",
+            );
+            let (tx, mut rx) = oneshot::channel();
+            let mut pending: HashMap<u32, Pending> = HashMap::new();
+            pending.insert(
+                7,
+                Pending {
+                    pv_name: "pv".into(),
+                    responder: Responder::Single(Once::Find(tx)),
+                    n_search: 0,
+                    bucket: None,
+                },
+            );
+            handle_search_response(
+                &frame,
+                &mut pending,
+                &BeaconTracker::new(),
+                &std::collections::HashSet::new(),
+                &mut Vec::new(),
+                &mut false,
+                peer,
+            );
+            assert_eq!(rx.try_recv().expect("the reply answers").server, server);
+
+            let beacons = BeaconTracker::new();
+            let beacon =
+                crate::server_native::beacon::build_beacon([0x43u8; 12], 5075, 0, 0, "tcp");
+            handle_beacon(&beacon, &beacons, &mut Vec::new(), &mut false, peer);
+            assert_eq!(beacons.guid_for(server), Some([0x43u8; 12]), "{peer}");
+        }
     }
 
     #[cfg(tokio_backend)]
@@ -3751,7 +3819,7 @@ mod tests {
     }
 
     #[cfg(tokio_backend)]
-    /// Regression: a `found=false` UDP `SEARCH_RESPONSE` must NOT be
+    /// A `found=false` UDP `SEARCH_RESPONSE` must NOT be
     /// treated as a discovery pong when no `discover()` is outstanding.
     /// pvxs gates the fake-beacon branch on `!self.discoverers.empty()`
     /// (src/client.cpp:889); the analog here is `!subscribers.is_empty()`.
@@ -4241,12 +4309,6 @@ mod tests {
     /// (src/client.cpp:925-927); the Rust engine hands the resolving `SearchHit`
     /// (carrying `resp.guid`) to `find()` so the channel's `expected_guid`
     /// comes from the search reply, not a (possibly absent) beacon.
-    ///
-    /// FAIL-proof: structural. Before the fix `Responder::Single` carried a
-    /// bare `oneshot::Sender<SocketAddr>`, so the reply GUID never left the
-    /// engine and this assertion could not be written (no `.guid` on the
-    /// delivered value). Reverting the hit threading reverts the responder
-    /// type and breaks compilation.
     #[test]
     fn found_reply_delivers_search_hit_guid_without_beacon() {
         use tokio::sync::oneshot;
@@ -4308,16 +4370,13 @@ mod tests {
     /// `tls` beacon recorded for the *same server address* with a different
     /// GUID must NOT influence the GUID a `tcp` `SEARCH_RESPONSE` resolves
     /// with. The beacon tracker is keyed by `(server, proto)` and
-    /// `guid_for(addr)` collapses by address alone (the 4912f4bc hazard), so
-    /// before the fix the channel re-derived `expected_guid` from
-    /// `last_guid_for(addr)` and could pick up the tls beacon's GUID. The
-    /// resolving `SearchHit` now carries the reply's own GUID, and the channel
+    /// `guid_for(addr)` collapses by address alone, so an `expected_guid`
+    /// taken from `last_guid_for(addr)` could be the tls beacon's GUID. The
+    /// resolving `SearchHit` carries the reply's own GUID, and the channel
     /// sets `expected_guid: cand.guid.or_else(|| last_guid_for(..))` — so with
-    /// a present hit GUID the beacon fallback is never consulted.
-    ///
-    /// FAIL-proof: structural, as above — the reply GUID flows through
-    /// `SearchHit`; reverting breaks the type. The `guid_for` precondition
-    /// documents the contrast: address-only lookup yields the *tls* GUID.
+    /// a present hit GUID the beacon fallback is never consulted. The
+    /// `guid_for` precondition shows the contrast: address-only lookup yields
+    /// the *tls* GUID.
     #[test]
     fn found_tcp_reply_guid_unaffected_by_tls_beacon_same_addr() {
         use tokio::sync::oneshot;
@@ -4333,7 +4392,7 @@ mod tests {
             beacons.guid_for(server),
             Some(G_TLS),
             "precondition: address-only beacon lookup yields the tls GUID — \
-             the wrong source the fix must bypass"
+             a source the resolving GUID must not come from"
         );
 
         let (tx, mut rx) = oneshot::channel::<SearchHit>();
@@ -4532,10 +4591,9 @@ mod tests {
     /// drops an event; a discovery operation is removed only when the caller
     /// cancels it (clientdiscover.cpp:103-112), never because a consumer is
     /// slow. The unbounded per-subscriber queue gives the same guarantee: a
-    /// burst far larger than any former bounded capacity is delivered in
-    /// full and in publish order without draining, and the subscriber is
-    /// removed only when its receiver is dropped (`Closed`). Regression for
-    /// the prior bounded queue that silently dropped events on `Full`.
+    /// burst is delivered in full and in publish order without draining, and
+    /// the subscriber is removed only when its receiver is dropped
+    /// (`Closed`).
     #[test]
     fn unbounded_discovery_delivers_every_event_then_closed_removes_subscriber() {
         let sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 5075);
@@ -4548,10 +4606,8 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel::<Discovered>();
         let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = vec![tx];
 
-        // Publish a burst far larger than the former 64-slot bounded
-        // capacity WITHOUT draining. The old bounded queue dropped every
-        // event past the cap; the unbounded queue keeps them all and the
-        // subscriber stays live throughout.
+        // Publish the whole burst WITHOUT draining: every event is kept and
+        // the subscriber stays live throughout.
         const BURST: u8 = 200;
         for n in 1..=BURST {
             publish_discovery(&mut subs, mk(n));
@@ -4585,9 +4641,8 @@ mod tests {
     /// A GUID/peerVersion change on the `tls` identity must emit
     /// `Timeout{proto:"tls", ..}` carrying the OLD GUID + peerVersion, then
     /// `Online{proto:"tls", ..}` for the new incarnation — mirroring pvxs
-    /// `onBeacon` (src/client.cpp:814-844). Before the fix the Timeout carried
-    /// no proto, so a consumer could not tell which protocol's incarnation
-    /// expired and a `tls` change was indistinguishable from a `tcp` one.
+    /// `onBeacon` (src/client.cpp:814-844), so a consumer can tell which
+    /// protocol's incarnation expired.
     #[test]
     fn changed_emits_proto_scoped_timeout_then_online() {
         let server = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)), 5075);
@@ -4731,8 +4786,7 @@ mod tests {
     /// `Discovered::Online`. pvxs faults the decode buffer only on that
     /// truncation (`!buf.ensure(len)`, pvaproto.h:399-400) and invokes the
     /// beacon callbacks only while the buffer is good
-    /// (udp_collector.cpp:478-488). The pre-fix code coerced any decode
-    /// failure to a fabricated `"tcp"` protocol and proceeded.
+    /// (udp_collector.cpp:478-488).
     ///
     /// An *invalid-UTF8 but length-complete* protocol string is, by
     /// contrast, well-formed on the wire: pvxs copies the raw bytes with no
@@ -5014,10 +5068,9 @@ mod tests {
     /// (`tickSearch(..., poked=true)` skips the `nSearch++` increment,
     /// src/client.cpp:1141-1143). A real discovery pong must therefore leave a
     /// pending search's `n_search`/`bucket` untouched and only signal the
-    /// poke. Before, the UDP discovery-pong handler reset every pending
-    /// search to `attempt = 0` / `last_attempt = now-60s`, converting an
-    /// escalated backoff into a fresh 1-bucket retry on each beacon — a
-    /// search-broadcast amplifier on a mass IOC restart.
+    /// poke; resetting it would turn an escalated backoff into a fresh
+    /// 1-bucket retry on each beacon, a search-broadcast amplifier on a mass
+    /// IOC restart.
     #[test]
     fn discovery_pong_preserves_pending_search_backoff() {
         use tokio::sync::oneshot;
@@ -5073,7 +5126,7 @@ mod tests {
     }
 
     /// `find_all` must NOT hang indefinitely when no server claims the
-    /// PV — review finding #3. With the fix, the tick handler flushes
+    /// PV: the tick handler flushes
     /// the Multi responder at deadline even with empty `accumulated`,
     /// so the user-visible future resolves to `Vec::new()` and any
     /// outer `PvaClient::timeout` gets a chance to apply.
@@ -5101,7 +5154,7 @@ mod tests {
             engine.find_all("MISSING:PV", SearchReason::Initial),
         )
         .await
-        .expect("find_all must complete (not hang) — review finding #3")
+        .expect("find_all must complete (not hang)")
         .expect("find_all should not error");
         let elapsed = started.elapsed();
 
@@ -5121,10 +5174,7 @@ mod tests {
     /// asserts that a SEARCH packet for the right PV name lands on
     /// the sniffer within ~1.1 s — i.e. the next tick after `Find`
     /// arrival, mirroring pvxs `Channel::disconnect` recovery
-    /// timing. Without the v0.13.x fix the search would have been
-    /// placed in a sid-hashed bucket up to 30 s away and never
-    /// fired (the channel-layer timeout would have cancelled the
-    /// caller's oneshot before any tick processed it).
+    /// timing.
     // `tokio::test` for the flavor, not for the transport: the engine binds a
     // `SearchUdpSocket` on either backend. What is `tokio_backend` is the
     // sniffer this test reads the wire through — `AsyncUdpV4` — so the test
@@ -5211,27 +5261,19 @@ mod tests {
             n > 0,
             "received an empty datagram — Reconnect SEARCH path is broken"
         );
-        // Tight assertion catches the regression we're guarding
-        // against (5-30 s pre-fix latency) without being flaky on a
-        // loaded CI runner. 2.5 s gives ~1.5 s of slack on top of
+        // 2.5 s gives a loaded CI runner ~1.5 s of slack on top of
         // the ≤ 1.1 s pvxs-parity target.
         assert!(
             elapsed < Duration::from_millis(2500),
             "Reconnect should broadcast within ~1.1 s (one tick); \
-             took {elapsed:?} — bucket placement / tick handler may \
-             have regressed (review decision \
-             bc7a1203-cac5-4ba1-a5b6-194e1a564482)"
+             took {elapsed:?}"
         );
     }
 
-    /// Regression guard for the `RECONNECT_FIND_TIMEOUT` removal:
-    /// the engine's `find(Reconnect)` future must NOT resolve early
+    /// The engine's `find(Reconnect)` future must NOT resolve early
     /// when no server is responding. It must stay pending until
     /// either (a) a SEARCH_RESPONSE arrives, (b) the caller drops
-    /// the future. Without this guard a future PR could
-    /// reintroduce a caller-side timeout (or change `find_all`'s
-    /// empty-deadline behaviour to fire for `find` too) and
-    /// silently revive the disconnect-storm bug.
+    /// the future.
     // `tokio::test` for the flavor, not for the transport: the engine binds a
     // `SearchUdpSocket` on either backend, and this runs in the exec-backend
     // suite (counted by the file's census marker).
@@ -5407,15 +5449,14 @@ mod tests {
             }
         })
         .await
-        .expect("HurryUp-kicked SEARCH must arrive within 1 s — fast-tick mode regressed");
+        .expect("HurryUp-kicked SEARCH must arrive within 1 s");
 
-        // Pre-fix slow tick would have given ~1 s here. Fast tick
-        // (200 ms) plus jitter is well under 700 ms even on a
-        // loaded CI runner.
+        // A fast tick (200 ms) plus jitter is well under 700 ms even on a
+        // loaded CI runner; a slow tick takes ~1 s.
         assert!(
             elapsed < Duration::from_millis(700),
             "HurryUp should fire next SEARCH within one fast tick (~200 ms); \
-             took {elapsed:?} — fast-tick mode may have regressed"
+             took {elapsed:?}"
         );
     }
 
@@ -5701,15 +5742,13 @@ mod tests {
         );
     }
 
-    /// PR #205 IPv6 Stage 4: client SEARCH must reach a v6 server.
-    /// Sets up a v6-bound PVA server (TCP via Stage 1, UDP via Stage
-    /// 2), spawns a SearchEngine with the server's v6 UDP address in
+    /// Client SEARCH must reach a v6 server. Sets up a v6-bound PVA
+    /// server, spawns a SearchEngine with the server's v6 UDP address in
     /// `extra_targets`, and verifies `find()` resolves to the server's
-    /// TCP endpoint. Regression guard against the v6 send path being
-    /// dropped or the v6 recv arm losing the SEARCH_RESPONSE.
+    /// TCP endpoint through the v6 send path and the v6 recv arm.
     // Gated to `tokio_backend` because this arm drives a whole PVA *server*
     // over the reactor, not because the client's v6 socket is unavailable:
-    // `SearchUdpSocketV6` binds on both backends now. The exec arm's v6 socket
+    // `SearchUdpSocketV6` binds on both backends. The exec arm's v6 socket
     // is covered at the primitive instead, by `search_udp`'s own tests.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5794,14 +5833,13 @@ mod tests {
     /// advertising the wrong (v4) port routes the reply to a port nothing
     /// listens on over IPv6.
     ///
-    /// FAIL-proof: capture the discover SEARCH the engine emits to a v6
-    /// target. The datagram's source port is the engine's live v6 socket
+    /// The test captures the discover SEARCH the engine emits to a v6
+    /// target: the datagram's source port is the engine's live v6 socket
     /// port, and the advertised `response_port` inside the frame must
-    /// equal it. Before the fix the v6 frame carried the v4 socket port
-    /// (≠ source) and this assertion fails.
+    /// equal it.
     // Gated to `tokio_backend` because this arm drives a whole PVA *server*
     // over the reactor, not because the client's v6 socket is unavailable:
-    // `SearchUdpSocketV6` binds on both backends now. The exec arm's v6 socket
+    // `SearchUdpSocketV6` binds on both backends. The exec arm's v6 socket
     // is covered at the primitive instead, by `search_udp`'s own tests.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5900,14 +5938,14 @@ mod tests {
         drop(sock);
     }
 
-    /// PR #205 IPv6 Stage 6 end-to-end: spawn a SearchEngine and emit
+    /// End to end: spawn a SearchEngine and emit
     /// a synthetic v6 beacon to its v6 beacon socket. The engine's
     /// recv arm decodes the beacon, the BeaconTracker observes the
     /// (server_addr, guid) pair, and `beacon_guid_for(addr)` returns
     /// the GUID we sent. Guards the full recv-decode-track chain.
     // Gated to `tokio_backend` because this arm drives a whole PVA *server*
     // over the reactor, not because the client's v6 socket is unavailable:
-    // `SearchUdpSocketV6` binds on both backends now. The exec arm's v6 socket
+    // `SearchUdpSocketV6` binds on both backends. The exec arm's v6 socket
     // is covered at the primitive instead, by `search_udp`'s own tests.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6017,7 +6055,7 @@ mod tests {
     /// the handshake byte layout is written once. The caller owns the returned
     /// handle and is expected to `abort()` it.
     // Every caller is a gated TCP-name-server test, so it carries the same
-    // predicate — otherwise dead code on the exec backend (stage 3).
+    // predicate — otherwise dead code on the exec backend.
     #[cfg(tokio_backend)]
     fn spawn_mock_name_server(
         ns_listener: tokio::net::TcpListener,
@@ -6031,8 +6069,7 @@ mod tests {
     /// `Connection` puts on every circuit, name-server ones included
     /// (clientconn.cpp:160-165, 494).
     // Same predicate as its wrapper: every caller is a gated
-    // TCP-name-server test — otherwise dead code on the exec backend
-    // (stage 3).
+    // TCP-name-server test — otherwise dead code on the exec backend.
     #[cfg(tokio_backend)]
     fn spawn_mock_name_server_watch(
         ns_listener: tokio::net::TcpListener,
@@ -6205,7 +6242,7 @@ mod tests {
     /// assertion does not have to wait out the 15 s default.
     // Reactor-dependent: `interval`/`sleep` inside `ns_task` land on the
     // reactor-less callback pool on the exec backend. Gated out on the exec
-    // backend (stage 3).
+    // backend.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn ns_circuit_echoes_like_an_ordinary_connection() {
@@ -6256,18 +6293,16 @@ mod tests {
 
     /// Shutdown: when the engine drops its `search_tx`, `ns_task` must
     /// terminate — not treat the closed channel like a disconnect and
-    /// re-dial every `RECONNECT_INTERVAL` forever. Pre-fix, `ns_run_once`'s
-    /// `Ok(())` ("engine gone, shut down cleanly") fell into the same
-    /// reconnect arm as an error, so every dropped client leaked one
-    /// permanently re-dialling task per configured name server.
+    /// re-dial every `RECONNECT_INTERVAL` forever, which would leak one
+    /// re-dialling task per configured name server for every dropped client.
     ///
     /// Exit is observed at the task's own boundary: `ns_task` holds the only
     /// `response_tx`, so `response_rx` yielding `None` *is* the task having
-    /// returned. Pre-fix the recv times out instead (the looping task keeps
-    /// the sender alive through its 10 s sleep).
+    /// returned. A looping task keeps the sender alive through its 10 s
+    /// sleep, so the recv times out instead.
     // Reactor-dependent: `dial_pva`'s tokio arm and `sleep` inside `ns_task`
     // land on the reactor-less callback pool on the exec backend. Gated out
-    // on the exec backend (stage 3).
+    // on the exec backend.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn ns_task_exits_when_the_engine_is_gone() {
@@ -6374,12 +6409,11 @@ mod tests {
         );
     }
 
-    /// Regression: TCP name servers must resolve PVs via persistent
+    /// TCP name servers must resolve PVs via persistent
     /// SEARCH/SEARCH_RESPONSE, not merely as direct-connect fallbacks.
     ///
     /// With EPICS_PVA_AUTO_ADDR_LIST=NO the only resolution path is the TCP
-    /// NS — pre-fix find() would time out because the NS was never wired into
-    /// the search path; post-fix it resolves within the timeout.
+    /// NS, so `find()` resolves within the timeout only through it.
     // `tokio::test` for the flavor, not for the transport: the engine binds a
     // `SearchUdpSocket` on either backend. What is `tokio_backend` is the mock
     // name server this test stands up — a `tokio::net::TcpListener` — so the
@@ -6430,11 +6464,11 @@ mod tests {
         assert_eq!(
             resolved.server.ip(),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
-            "resolved IP must be 127.0.0.1 (rewrite_loopback from unspecified)"
+            "resolved IP must be 127.0.0.1 (advertised_server from unspecified)"
         );
     }
 
-    /// Stage 1 gate: an engine must resolve a PV with `EPICS_PVA_ADDR_LIST`
+    /// An engine must resolve a PV with `EPICS_PVA_ADDR_LIST`
     /// empty and auto-address-list OFF, reaching the server **only** through
     /// `EPICS_PVA_NAME_SERVERS`, having bound **no UDP socket at all**.
     ///
@@ -6526,7 +6560,7 @@ mod tests {
         assert_eq!(
             resolved.server.ip(),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
-            "resolved IP must be 127.0.0.1 (rewrite_loopback from unspecified)"
+            "resolved IP must be 127.0.0.1 (advertised_server from unspecified)"
         );
     }
 
@@ -7150,9 +7184,8 @@ mod tests {
 
     /// AUTO_ADDR_LIST=NO with an empty configured address list must yield
     /// NO destinations — pvxs skips expandAddrList and sends only to the
-    /// (empty) addressList, so no SEARCH is emitted at all. The pre-fix
-    /// code unconditionally pushed 255.255.255.255, leaking broadcast onto
-    /// a LAN the operator intentionally restricted.
+    /// (empty) addressList, so no SEARCH is emitted at all, not even to
+    /// 255.255.255.255 on a LAN the operator restricted.
     #[cfg(tokio_backend)]
     #[test]
     fn search_targets_empty_when_auto_off_and_no_extras() {
@@ -7168,22 +7201,22 @@ mod tests {
     /// (`src/client.cpp:578-590`) and applies the interface list only to
     /// auto-broadcast generation + beacon receive; explicit unicast
     /// `EPICS_PVA_ADDR_LIST` targets route via the OS from the full bundle.
-    /// Before the fix, a loopback-only interface list bound a loopback-only
-    /// bundle, so `pick_nic` forced an explicit non-loopback target onto the
-    /// loopback socket (last-resort) where it could never reach the IOC.
+    /// A loopback-only bundle would make `pick_nic` force an explicit
+    /// non-loopback target onto the loopback socket (last resort), where it
+    /// could never reach the IOC.
     #[cfg(tokio_backend)]
     #[epics_macros_rs::epics_test]
     async fn search_socket_bundle_not_reduced_by_intf_addr_list() {
         // The defect can only manifest where the host actually has a
         // non-loopback IPv4 NIC; on a loopback-only host the bundle is
-        // loopback-only on either code path, so the boundary is absent.
+        // loopback-only whatever the interface list, so the boundary is absent.
         let host_has_non_loopback = epics_base_rs::net::iface_v4::enumerate()
             .map(|v| v.iter().any(|i| i.is_eligible()))
             .unwrap_or(false);
         if !host_has_non_loopback {
             return;
         }
-        // The interface list is irrelevant to the bundle now — bind the
+        // The interface list is irrelevant to the bundle — bind the
         // search socket the way `spawn_inner` does and require a
         // non-loopback bind addr to be present.
         let sock = bind_ephemeral_udp().expect("search socket bind");
@@ -7803,10 +7836,12 @@ mod tests {
                 mpsc::unbounded_channel().1,
                 SearchTransport::NameServersOnly,
                 BeaconTracker::new(),
-                Vec::new(),
-                Default::default(),
-                Default::default(),
-                heartbeat_timeout(),
+                NameServerConfig {
+                    addrs: Vec::new(),
+                    user: Default::default(),
+                    host: Default::default(),
+                    tcp_timeout: heartbeat_timeout(),
+                },
                 Default::default(),
             ))
             .expect("a plain thread parks")

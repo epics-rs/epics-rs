@@ -96,7 +96,7 @@ itself or any descendant bit is set. This matches pvxs
 
 Variant arrays are length-prefixed and each element is encoded the
 same way. Used inside CONNECTION_VALIDATION authnz payloads (variant
-of struct{user, host, groups}) and for RPC requests where the schema
+of struct{user, host}) and for RPC requests where the schema
 is per-call.
 
 ## NormativeTypes (NT)

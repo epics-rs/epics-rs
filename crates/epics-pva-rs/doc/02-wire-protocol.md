@@ -216,7 +216,7 @@ buffer_size:u32
 introspection_registry_size:u16
 qos:u16
 String auth_method
-<auth_method-specific payload>     ; "ca" → struct{user, host, groups}
+<auth_method-specific payload>     ; "ca" → struct{user, host}
 ```
 
 Server → client final ack:

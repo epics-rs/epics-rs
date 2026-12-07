@@ -27,13 +27,12 @@ use crate::codec::PvaCodec;
 use crate::config::Endpoint;
 use crate::error::{PvaError, PvaResult};
 
-use super::decode::{PeerRole, SearchResponse, decode_search_response, try_parse_frame_role};
+use super::decode::{PeerRole, decode_search_response, try_parse_frame_role};
+use super::search_engine::advertised_server;
 
 /// Parse `EPICS_PVA_ADDR_LIST` style strings into a list of `SocketAddr`.
 ///
-/// Thin wrapper over [`crate::config::env::parse_addr_list`], the single
-/// owner of the address-list grammar — so this legacy public entry point
-/// can never diverge from the config path. Entries are
+/// The grammar of [`crate::config::env::parse_addr_list`]: entries are
 /// **whitespace-separated** (pvxs `split_addr_into`, config.cpp:151-183);
 /// the comma is per-entry multicast-TTL syntax (`<addr>,<ttl>@<iface>`),
 /// never a list separator. Plain IPs get `EPICS_PVA_BROADCAST_PORT`
@@ -44,24 +43,14 @@ pub fn parse_addr_list(env: &str) -> Vec<SocketAddr> {
 }
 
 pub fn default_broadcast_port() -> u16 {
-    // Single owner applies the client zero->5076 rule (pvxs config.cpp:563),
-    // so this legacy search path cannot send SEARCH to UDP port 0.
     crate::config::env::broadcast_port()
 }
 
 pub fn default_server_port() -> u16 {
-    // Single owner applies pvxs-compatible port parsing (uint64 + low-16
-    // truncate, whitespace-tolerant) and the client zero->5075 rule
-    // (pvxs `config.cpp` Config::expand), so this legacy search path
-    // cannot drift from `env::server_port()` — mirrors how
-    // `default_broadcast_port` above already delegates.
     crate::config::env::server_port()
 }
 
 fn auto_addr_list_enabled() -> bool {
-    // Delegate to the single owner so this legacy module cannot drift back
-    // to collapsing an invalid value to `false` (it must preserve the
-    // enabled default, matching pvxs).
     crate::config::env::auto_addr_list_enabled()
 }
 
@@ -165,60 +154,37 @@ pub async fn search(pv_name: &str, total_timeout: Duration) -> PvaResult<SocketA
             }
         }
 
-        let now = Instant::now();
         let backoff = std::cmp::min(
             Duration::from_millis(100 << attempt.min(5)),
             Duration::from_secs(2),
         );
-        let next_send = deadline_after(now, backoff);
-        let wait = std::cmp::min(next_send, deadline).saturating_duration_since(now);
+        let resend_at = std::cmp::min(deadline_after(Instant::now(), backoff), deadline);
 
-        match timeout(wait, socket.recv_from(&mut buf)).await {
-            Ok(Ok((n, peer))) => {
-                // UDP SearchResponse/Beacon are server-originated — enforce
-                // the direction bit (pvxs `conn.cpp:160` parity). A UDP
-                // datagram must not be segmented (segment bits are TCP-only);
-                // pvxs drops a segmented UDP SEARCH_RESPONSE (client.cpp:
-                // 973-982).
-                if let Ok(Some((frame, _))) = try_parse_frame_role(&buf[..n], PeerRole::Client)
-                    && frame.header.flags.unsegmented()
-                {
-                    if let Ok(resp) = decode_search_response(&frame) {
-                        if resp.found && resp.cids.contains(&search_id) {
-                            return Ok(rewrite_loopback_target(&resp, peer));
-                        }
+        // Anything but the answer waits on for `resend_at`: pvxs resends only
+        // on its search tick (`client.cpp:961-970`, `:1143-1160`).
+        loop {
+            let wait = resend_at.saturating_duration_since(Instant::now());
+            match timeout(wait, socket.recv_from(&mut buf)).await {
+                Ok(Ok((n, peer))) => {
+                    // UDP SearchResponse/Beacon are server-originated — enforce
+                    // the direction bit (pvxs `conn.cpp:160` parity). A UDP
+                    // datagram must not be segmented (segment bits are TCP-only);
+                    // pvxs drops a segmented UDP SEARCH_RESPONSE (client.cpp:
+                    // 973-982).
+                    if let Ok(Some((frame, _))) = try_parse_frame_role(&buf[..n], PeerRole::Client)
+                        && frame.header.flags.unsegmented()
+                        && let Ok(resp) = decode_search_response(&frame)
+                        && resp.found
+                        && resp.cids.contains(&search_id)
+                    {
+                        return Ok(advertised_server(resp.server_addr, peer));
                     }
                 }
-                // Otherwise: not our response; loop and keep listening.
-            }
-            Ok(Err(e)) => {
-                debug!("search recv error: {e}");
-            }
-            Err(_) => {
-                // Timeout for this attempt — increase backoff and resend.
-                attempt = attempt.saturating_add(1);
+                Ok(Err(e)) => debug!("search recv error: {e}"),
+                Err(_) => break,
             }
         }
-    }
-}
-
-/// Some servers report 0.0.0.0 as their TCP address (meaning "use the source
-/// address of this UDP packet"); rewrite that to the actual UDP peer so we
-/// connect to a routable address. Falls back to a loopback whose family
-/// matches the peer when the peer itself is loopback (PR #205 IPv6 Stage 4).
-fn rewrite_loopback_target(resp: &SearchResponse, peer: SocketAddr) -> SocketAddr {
-    if resp.server_addr.ip().is_unspecified() {
-        let target_ip = if peer.ip().is_loopback() {
-            match peer.ip() {
-                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-            }
-        } else {
-            peer.ip()
-        };
-        SocketAddr::new(target_ip, resp.server_addr.port())
-    } else {
-        resp.server_addr
+        attempt = attempt.saturating_add(1);
     }
 }
 
@@ -248,6 +214,46 @@ mod tests {
         // A non-numeric "TTL" makes the whole token malformed → dropped,
         // matching pvxs (it does not silently treat the comma as a split).
         assert!(parse_addr_list("1.2.3.4,5.6.7.8").is_empty());
+    }
+
+    /// A datagram that does not answer the search sends nothing: the next
+    /// SEARCH waits for its backoff.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_datagram_that_does_not_answer_brings_no_resend() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_AUTO_ADDR_LIST", "NO")]) {
+            return;
+        }
+        let target = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("target");
+        let list = target.local_addr().expect("target addr").to_string();
+        // SAFETY: this is the test's own process, and nothing else runs yet.
+        unsafe { own_process::set_in_own_process("EPICS_PVA_ADDR_LIST", list) };
+        let mut searching = tokio::spawn(search("unanswered", Duration::from_millis(600)));
+        let mut searches = 0usize;
+        let mut buf = [0u8; 2048];
+        let outcome = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            loop {
+                tokio::select! {
+                    outcome = &mut searching => break outcome.expect("search task"),
+                    got = target.recv_from(&mut buf) => {
+                        let (_, from) = got.expect("recv");
+                        searches += 1;
+                        target.send_to(b"not a reply", from).await.expect("reply");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the search ends at its deadline");
+        // Loopback queues a datagram before its send returns.
+        while target.try_recv_from(&mut buf).is_ok() {
+            searches += 1;
+        }
+        assert!(matches!(outcome, Err(PvaError::Timeout)));
+        // Backoff sends at 0, 100 and 300 ms of a 600 ms search.
+        assert!(searches <= 4, "{searches} SEARCHes in 600 ms");
     }
 
     #[test]

@@ -21,7 +21,7 @@
 //! every `pipeline_size` updates.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use epics_base_rs::runtime::task::timeout;
@@ -32,9 +32,7 @@ use crate::codec::PvaCodec;
 use crate::error::{PvaError, PvaResult};
 use crate::proto::{BitSet, ByteOrder, Command, PvaHeader, QosFlags, WriteExt};
 use crate::pv_request::{build_pv_request_fields, build_pv_request_value_only};
-use crate::pvdata::encode::{
-    default_value_for, encode_pv_field, encode_pv_field_with_bitset, encode_type_desc,
-};
+use crate::pvdata::encode::{default_value_for, encode_pv_field, encode_type_desc};
 use crate::pvdata::{
     FieldDesc, PvField, PvStructure, RpcReply, ScalarType, ScalarValue, UnionItem, VariantValue,
 };
@@ -102,13 +100,6 @@ fn reply_type(desc: Option<FieldDesc>, op: &str) -> PvaResult<FieldDesc> {
     desc.ok_or_else(|| PvaError::Protocol(format!("{op}: a NULL type in a successful reply")))
 }
 
-// pvxs seeds each ID namespace from a distinct non-zero base (commit
-// 3b641bed). IOID base = pvxs `clientimpl.h:106` `nextIOID=0x10002000`.
-static NEXT_IOID: AtomicU32 = AtomicU32::new(0x1000_2000);
-fn alloc_ioid() -> u32 {
-    NEXT_IOID.fetch_add(1, Ordering::Relaxed)
-}
-
 /// Default credit window (`queueSize`) used **once a monitor is
 /// pipelined** but the pvRequest names no `queueSize` — pvxs
 /// `MonitorBuilder`'s `queueSize=4` default (`clientmon.cpp:50`). This is
@@ -132,15 +123,14 @@ fn ack_threshold(pipeline_size: u32) -> u32 {
 
 /// Negotiated monitor flow control for one subscription cycle.
 ///
-/// Replaces the bare `pipeline_size: u32` that used to drive three
-/// distinct wire decisions at once — whether the MONITOR INIT carries
-/// the pipeline bit, the initial `nack` (credit window) trailer value,
-/// and the MONITOR_ACK refill cadence. When a caller supplies a custom
-/// pvRequest those three must come from the request's
-/// `record._options` (pvxs `clientmon.cpp:761-808`), not from the
-/// builder default, or the wire `queueSize`/`pipeline` and the client's
-/// local accounting disagree. Deriving all three into one struct, once,
-/// makes that disagreement unrepresentable.
+/// It holds three wire decisions: whether the MONITOR INIT carries the
+/// pipeline bit, the initial `nack` (credit window) trailer value, and the
+/// MONITOR_ACK refill cadence. When a caller supplies a custom pvRequest
+/// all three come from the request's `record._options` (pvxs
+/// `clientmon.cpp:761-808`), not from the builder default, or the wire
+/// `queueSize`/`pipeline` and the client's local accounting disagree.
+/// Deriving them into one struct, once, makes that disagreement
+/// unrepresentable.
 #[derive(Clone, Copy, Debug)]
 pub struct MonitorFlow {
     /// pvxs `op->pipeline`. When false no credit window is negotiated:
@@ -153,10 +143,8 @@ pub struct MonitorFlow {
     ///
     /// This is resolved whether or not pipelining is on, exactly as pvxs
     /// resolves it — the `queueSize` block sits outside any `if(pipeline)`
-    /// (`clientmon.cpp:761-773`). It used to collapse to `0` for a
-    /// non-pipelined monitor, which gave the field two meanings ("no pipeline"
-    /// vs. a real depth) and made a `record[queueSize=16]` monitor report
-    /// `limit_queue = 0` (R10-35). `pipeline` alone gates the wire.
+    /// (`clientmon.cpp:761-773`), so a non-pipelined `record[queueSize=16]`
+    /// monitor reports `limit_queue = 16`. `pipeline` alone gates the wire.
     pub queue_size: u32,
     /// pvxs `op->ackAt` (`clientmon.cpp:796-808`) — refill the server's window
     /// after this many delivered events. Resolved unconditionally, as pvxs
@@ -175,19 +163,20 @@ impl MonitorFlow {
     /// (`clientmon.cpp:52`), and it is what `stats()` reports. So the
     /// `pipeline_size == 0` arm keeps [`DEFAULT_PIPELINE_SIZE`] as the depth
     /// rather than reporting `0`.
+    ///
+    /// A window of 1 takes the same depth: servers refuse a pipelined
+    /// `queueSize` below 2 (`servermon.cpp:533-540`), and
+    /// [`Self::from_record_options`] applies the same `Q > 1` rule.
     pub fn window(pipeline_size: u32) -> Self {
-        if pipeline_size > 0 {
-            Self {
-                pipeline: true,
-                queue_size: pipeline_size,
-                ack_at: ack_threshold(pipeline_size),
-            }
+        let queue_size = if pipeline_size > 1 {
+            pipeline_size
         } else {
-            Self {
-                pipeline: false,
-                queue_size: DEFAULT_PIPELINE_SIZE,
-                ack_at: ack_threshold(DEFAULT_PIPELINE_SIZE),
-            }
+            DEFAULT_PIPELINE_SIZE
+        };
+        Self {
+            pipeline: pipeline_size > 0,
+            queue_size,
+            ack_at: ack_threshold(queue_size),
         }
     }
 
@@ -208,21 +197,17 @@ impl MonitorFlow {
     ///
     /// Every option is read through the CONVERSION owner
     /// ([`crate::pvdata::convert`], the port's `Value::copyOut`), because that
-    /// is what pvxs's `Value::as<T>()` is. This used to normalise each option
-    /// to its DISPLAY STRING and then string-match, which diverged three ways
-    /// (R10-35):
+    /// is what pvxs's `Value::as<T>()` is, never through its display string:
     ///
-    /// * `pipeline` matched the texts `"true"`/`"1"`/`"yes"`. pvxs runs
-    ///   `as(bool)`: bool, ANY non-zero integer or real is true
+    /// * `pipeline` is `as(bool)`: bool, ANY non-zero integer or real is true
     ///   (`data.cpp:405`), while a STRING converts only as the exact tokens
-    ///   `"true"`/`"false"` (`data.cpp:466-469`). So `pipeline = Int(2)` ran a
-    ///   pipelined monitor against pvxs and a plain one here, and `"yes"` did
-    ///   the reverse.
-    /// * `queueSize` was parsed as a DECIMAL string. pvxs runs `as(uint32)`,
-    ///   which casts a real and parses a string with `parseTo<uint64_t>` =
-    ///   `stoull(s, &idx, 0)` — BASE 0. `"0x10"` is 16 and `Double(8.5)` is 8.
-    /// * `ackAny` took the percent branch off the RENDERED text. pvxs gates it
-    ///   on `ackAny.type()==TypeCode::String` (`clientmon.cpp:777`) and only
+    ///   `"true"`/`"false"` (`data.cpp:466-469`). `Int(2)` is true and `"yes"`
+    ///   is not.
+    /// * `queueSize` is `as(uint32)`, which casts a real and parses a string
+    ///   with `parseTo<uint64_t>` = `stoull(s, &idx, 0)` — BASE 0. `"0x10"` is
+    ///   16 and `Double(8.5)` is 8.
+    /// * `ackAny` takes the percent branch only when
+    ///   `ackAny.type()==TypeCode::String` (`clientmon.cpp:777`), and only
     ///   then reads the `"N%"` form.
     ///
     /// Note this is the CLIENT's conversion topology, which is NOT the
@@ -290,13 +275,11 @@ impl MonitorFlow {
 ///    take the percent branch, and only in the `"N%"` shape (`size()>1` and a
 ///    trailing `%`). The percent must land in `(0, 100]`, else pvxs throws to
 ///    its own `catch` and leaves `ackAt` at 0. Note the branch is chosen by
-///    STORAGE, not by how the value happens to render — the port used to strip
-///    a `%` off the displayed text of any value.
+///    STORAGE, not by how the value happens to render.
 /// 2. `if(ackAt==0) { if(ackAny.as(count)) ackAt = count; }` — the integer
 ///    conversion, run for EVERY storage including string. That is `as(uint32)`,
 ///    so a string parses BASE 0 (`"0x10"` → 16), a real casts (`Double(3.7)` →
-///    3), and a bool converts (`true` → 1). The port used a decimal-only
-///    `str::parse::<u32>`, which refused all three.
+///    3), and a bool converts (`true` → 1).
 /// 3. `if(ackAt==0) ackAt = queueSize/2;` then clamp to `[1, queueSize]`.
 ///
 /// The distinction between the string that FAILS the percent parse and one
@@ -467,6 +450,9 @@ pub struct MarkedRead {
     /// the root bit (0) was set — the wire's way of saying "the whole
     /// structure".
     pub marked: Option<BitSet>,
+    /// The server that answered, pvxs `Result::peerName`
+    /// (`clientget.cpp:568`): the channel may be bound elsewhere by now.
+    pub server_addr: std::net::SocketAddr,
 }
 
 impl MarkedRead {
@@ -522,28 +508,16 @@ pub async fn op_get_raw(
         .map(|r| (Arc::unwrap_or_clone(r.desc), r.value))
 }
 
-/// Bound the search-and-connect phase by the operation's overall
-/// timeout. Now that `Channel::ensure_active` has no caller-side
-/// timeout for *any* reason (`Initial` and `Reconnect`
-/// both stay pending until a SEARCH_RESPONSE arrives — pvxs
-/// `Channel::disconnect` parity, the search engine drives recovery
-/// indefinitely), one-shot ops like `pvget` / `pvput` / `pvrpc` /
-/// `pvconnect` need an outer cap so a permanently-vanished or
-/// never-existed server doesn't make the user-facing future hang
-/// forever.
-///
-/// This is the single owner of that cap: it is the ONLY one-shot
-/// resolve path. Every one-shot op routes its search-and-connect —
-/// including the byte-order pre-read that `context.rs` does to
-/// encode a custom `pvRequest` before the op proper — through here,
-/// so the invariant "a one-shot op's resolve is bounded by
-/// `op_timeout`" holds at every call site. (Previously, the
-/// 200 ms `MULTI_SERVER_WINDOW` cap inside `ensure_active` masked
-/// those pre-reads; removing it exposed every bare-`ensure_active`
-/// one-shot site as an unbounded hang.) `pvmonitor*` loops keep
-/// using the bare `ensure_active` because their natural cancel path
-/// is `SubscriptionHandle` drop, not a timeout; so does
-/// `op_put_begin_unbounded`, which its owner drops at the disconnect.
+/// Bound a resolve by `op_timeout`, for an op that is nothing but the
+/// resolve (`pvconnect`). `Channel::ensure_active` has no timeout of its
+/// own: `Initial` and `Reconnect` both stay pending until a
+/// SEARCH_RESPONSE arrives (pvxs `Channel::disconnect` parity), so a
+/// never-existed server would hang the caller forever. An op with phases
+/// after the resolve resolves inside [`requeue_on_disconnect`]'s deadline
+/// instead, which bounds them all. `pvmonitor*` loops use the bare
+/// `ensure_active` because their cancel path is `SubscriptionHandle`
+/// drop, not a timeout; so does `op_put_begin_unbounded`, which its owner
+/// drops at the disconnect.
 pub(crate) async fn ensure_active_with_op_timeout(
     channel: &Arc<Channel>,
     op_timeout: Duration,
@@ -576,37 +550,39 @@ pub(crate) async fn ensure_active_with_op_timeout(
 /// is re-issued exactly as pvxs re-issues it.
 ///
 /// `attempt` is re-run from the top, including its
-/// [`ensure_active_with_op_timeout`] — that is what re-searches, since
+/// `Channel::ensure_active` — that is what re-searches, since
 /// `Channel::ensure_active` forces a fresh search once the server has
 /// destroyed the SID. Only [`PvaError::Disconnected`] re-queues, a reply
 /// that faulted the circuit ([`fault_circuit`]) among them: a remote
 /// `Status` or an expired deadline is the op's answer.
-/// `op_timeout` is the whole operation's budget, not one attempt's, so a
-/// server that keeps dropping the channel still ends at the caller's
-/// deadline rather than looping forever.
+/// `op_timeout` is the whole operation's budget, as pvxs waits once per op
+/// (`client.cpp:288-299`): one deadline, fixed here, bounds every attempt
+/// and every phase in it, so neither a server that keeps dropping the
+/// channel nor one that answers each phase just in time outlasts it.
 pub(crate) async fn requeue_on_disconnect<F, Fut, T>(
     channel: &Arc<Channel>,
     op_timeout: Duration,
     attempt: F,
 ) -> PvaResult<T>
 where
-    F: Fn(Duration) -> Fut,
+    F: Fn() -> Fut,
     Fut: std::future::Future<Output = PvaResult<T>>,
 {
-    let deadline = epics_base_rs::runtime::time::deadline_from_now(op_timeout);
+    use epics_base_rs::runtime::task::{Instant, deadline_from_now, timeout_at};
+    let deadline = deadline_from_now(op_timeout);
     loop {
-        let budget = deadline.saturating_duration_since(std::time::Instant::now());
-        if budget.is_zero() {
+        if deadline <= Instant::now() {
             return Err(PvaError::Timeout);
         }
-        match attempt(budget).await {
-            Err(PvaError::Disconnected) => {
+        match timeout_at(deadline, attempt()).await {
+            Err(_) => return Err(PvaError::Timeout),
+            Ok(Err(PvaError::Disconnected)) => {
                 debug!(
                     pv = %channel.pv_name,
                     "channel lost mid-op — re-queueing (pvxs GPROp::disconnected)"
                 );
             }
-            other => return other,
+            Ok(other) => return other,
         }
     }
 }
@@ -618,21 +594,14 @@ async fn op_get_inner(
     op_timeout: Duration,
 ) -> PvaResult<MarkedRead> {
     let get = OneShotGet { fields, request };
-    requeue_on_disconnect(channel, op_timeout, |budget| {
-        op_get_attempt(channel, budget, get)
-    })
-    .await
+    requeue_on_disconnect(channel, op_timeout, || op_get_attempt(channel, get)).await
 }
 
 /// One attempt of [`op_get_inner`]: the warm GET when the channel holds an
 /// op opened with this GET's INIT pvRequest, else the cold op, which
 /// caches the next warm GET.
-async fn op_get_attempt(
-    channel: &Arc<Channel>,
-    op_timeout: Duration,
-    get: OneShotGet<'_>,
-) -> PvaResult<MarkedRead> {
-    let (server, sid) = ensure_active_with_op_timeout(channel, op_timeout).await?;
+async fn op_get_attempt(channel: &Arc<Channel>, get: OneShotGet<'_>) -> PvaResult<MarkedRead> {
+    let (server, sid) = channel.ensure_active().await?;
     let order = server.byte_order();
     let pv_req = get.pv_request(order);
 
@@ -640,20 +609,17 @@ async fn op_get_attempt(
         let codec = PvaCodec {
             big_endian: matches!(order, ByteOrder::Big),
         };
-        // Arm the route with a fresh oneshot, send GET, await
-        // single response.
-        if let Some(d) = try_warm_get(&server, &codec, &warm, op_timeout).await? {
-            let read = marked_read(&warm.intro, d);
-            // Re-cache so the next call also takes the fast path.
-            channel.cached_get.lock().keep(warm);
-            return Ok(read);
-        }
-        // Refused (the server forgot the ioid): run cold; the next cold
-        // success refills the cache. Dropping `warm` here abandons the op
-        // before the cold INIT allocates a new one, as pvxs `_cancel` drops
-        // an op a refused re-exec left `Idle` (`clientget.cpp:524`).
+        // A refusal is the caller's answer, as pvxs hands a refused re-exec
+        // its RemoteError and keeps the op `Idle` (`clientget.cpp:520-526`):
+        // neither pvxs nor this crate's server answers an ioid it forgot
+        // (`serverget.cpp:421-428`), so a cold retry would run the source's
+        // GET twice. The op is not kept, and its drop ends it as `_cancel`.
+        let d = try_warm_get(&server, &codec, &warm).await??;
+        let read = marked_read(&warm.intro, d, server.addr);
+        channel.cached_get.lock().keep(warm);
+        return Ok(read);
     }
-    one_shot_on(channel, server, sid, order, op_timeout, get, &pv_req).await
+    one_shot_on(channel, server, sid, order, get, &pv_req).await
 }
 
 /// The GET through [`one_shot_on`]. `request` wins over `fields`; with
@@ -711,13 +677,13 @@ impl<'a> OneShotOp for OneShotGet<'a> {
         frame: &Frame,
         intro: &Arc<FieldDesc>,
     ) -> PvaResult<PvaResult<MarkedRead>> {
-        Ok(get_exec_reply(server, sid, frame, intro)?.map(|d| marked_read(intro, d)))
+        Ok(get_exec_reply(server, sid, frame, intro)?.map(|d| marked_read(intro, d, server.addr)))
     }
 
     /// Cache (sid, ioid, intro, pvRequest) so the next GET on this channel
-    /// with the same INIT pvRequest can take the warm path: the TwoShot slot
-    /// becomes a Reusable slot the warm path arms, and the server keeps the
-    /// binding alive for our reuse.
+    /// with the same INIT pvRequest can take the warm path: the op's slot is
+    /// re-armed for it, and the server keeps the binding alive for our
+    /// reuse.
     fn keep(
         &self,
         channel: &Arc<Channel>,
@@ -770,20 +736,19 @@ fn take_warm_get(
 }
 
 /// Warm-GET fast path: send GET only (no INIT) and await its reply, which
-/// takes the cold GET's own check ([`get_exec_reply`]). `Ok(None)` is a
-/// refusal, after which the GET runs cold; a reply of another kind faults
-/// the circuit and the GET re-queues.
+/// takes the cold GET's own check ([`get_exec_reply`]); the inner error is
+/// the server's refusal. A reply of another kind faults the circuit and the
+/// GET re-queues.
 async fn try_warm_get(
     server: &Arc<super::server_conn::ServerConn>,
     codec: &PvaCodec,
     warm: &super::channel::CachedGet,
-    op_timeout: Duration,
-) -> PvaResult<Option<OpDataResponse>> {
+) -> PvaResult<PvaResult<OpDataResponse>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     server.arm_ioid_reusable(warm.ioid, tx)?;
     server.send_for_channel_sync(warm.sid, codec.build_get(warm.sid, warm.ioid))?;
-    let frame = await_oneshot_frame(rx, op_timeout).await?;
-    Ok(get_exec_reply(server, warm.sid, &frame, &warm.intro)?.ok())
+    let frame = await_oneshot_frame(rx).await?;
+    get_exec_reply(server, warm.sid, &frame, &warm.intro)
 }
 
 /// The one check of a GET exec reply, cold or warm: pvxs takes only a data
@@ -830,13 +795,18 @@ fn accept_op_reply<T>(
     }
 }
 
-fn marked_read(intro: &Arc<FieldDesc>, d: OpDataResponse) -> MarkedRead {
+fn marked_read(
+    intro: &Arc<FieldDesc>,
+    d: OpDataResponse,
+    server_addr: std::net::SocketAddr,
+) -> MarkedRead {
     // Root bit ⇒ `None` (whole structure), matching the gateway's
     // monitor-cache decode of the same wire field.
     MarkedRead {
         marked: (!d.changed.get(0)).then_some(d.changed),
         desc: intro.clone(),
         value: d.value,
+        server_addr,
     }
 }
 
@@ -855,31 +825,49 @@ pub async fn op_get_field(
     subfield: &str,
     op_timeout: Duration,
 ) -> PvaResult<FieldDesc> {
-    requeue_on_disconnect(channel, op_timeout, |budget| {
-        op_get_field_attempt(channel, subfield, budget)
+    op_get_field_info(channel, subfield, op_timeout)
+        .await
+        .map(|info| info.desc)
+}
+
+/// A GET_FIELD reply and the server that answered it, pvxs
+/// `Result::peerName` (`clientintrospect.cpp:167`): the channel may be bound
+/// elsewhere by now.
+#[derive(Debug, Clone)]
+pub struct FieldInfo {
+    pub desc: FieldDesc,
+    pub server_addr: std::net::SocketAddr,
+    /// The answering server's verified X.509 identity, on a `pvas://`
+    /// circuit.
+    pub server_identity: Option<crate::auth::X509Credentials>,
+}
+
+/// [`op_get_field`] keeping the server that answered.
+pub async fn op_get_field_info(
+    channel: &Arc<Channel>,
+    subfield: &str,
+    op_timeout: Duration,
+) -> PvaResult<FieldInfo> {
+    requeue_on_disconnect(channel, op_timeout, || {
+        op_get_field_attempt(channel, subfield)
     })
     .await
 }
 
-/// One attempt of [`op_get_field`]; [`requeue_on_disconnect`] runs it
+/// One attempt of [`op_get_field_info`]; [`requeue_on_disconnect`] runs it
 /// again from the top when the channel is lost mid-op.
-async fn op_get_field_attempt(
-    channel: &Arc<Channel>,
-    subfield: &str,
-    op_timeout: Duration,
-) -> PvaResult<FieldDesc> {
-    let (server, sid) = ensure_active_with_op_timeout(channel, op_timeout).await?;
+async fn op_get_field_attempt(channel: &Arc<Channel>, subfield: &str) -> PvaResult<FieldInfo> {
+    let (server, sid) = channel.ensure_active().await?;
     let order = server.byte_order();
     let big_endian = matches!(order, ByteOrder::Big);
     let codec = PvaCodec { big_endian };
-    let ioid = alloc_ioid();
-    let mut stream = server.register_ioid_stream(sid, ioid, Command::GetField.code());
+    let (ioid, reply) = server.register_ioid_oneshot(sid, Command::GetField.code());
     let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
 
     let req = codec.build_get_field(sid, ioid, subfield);
     server.send_for_channel(sid, req).await?;
     ioid_guard.sent();
-    let frame = await_frame(&mut stream, op_timeout).await?;
+    let frame = await_oneshot_frame(reply).await?;
     ioid_guard.replied();
     let resp = decode_get_field_or_reset(&server, &frame)?;
     // pvxs counts the reply once it decodes (`clientintrospect.cpp:151`).
@@ -889,7 +877,11 @@ async fn op_get_field_attempt(
     }
     // pvxs hands a NULL type to the caller as an empty `Value`
     // (`clientintrospect.cpp:165-166`).
-    reply_type(resp.introspection, "GET_FIELD")
+    Ok(FieldInfo {
+        desc: reply_type(resp.introspection, "GET_FIELD")?,
+        server_addr: server.addr,
+        server_identity: server.server_identity().cloned(),
+    })
 }
 
 // ── PUT ────────────────────────────────────────────────────────────────
@@ -1078,7 +1070,7 @@ where
         present: Option<&PvField>,
     ) -> PvaResult<Vec<u8>> {
         let (value, changed) = (self.delta)(intro, present)?;
-        Ok(put_data_frame(sid, ioid, order, intro, &value, &changed))
+        put_data_frame(sid, ioid, order, intro, &value, &changed)
     }
 
     fn exec_reply(
@@ -1168,21 +1160,15 @@ fn run_one_shot<O: OneShotOp>(
     op_timeout: Duration,
     op: O,
 ) -> impl Future<Output = PvaResult<O::Out>> {
-    requeue_on_disconnect(channel, op_timeout, move |budget| {
-        one_shot_attempt(channel, budget, op)
-    })
+    requeue_on_disconnect(channel, op_timeout, move || one_shot_attempt(channel, op))
 }
 
 /// One attempt of [`run_one_shot`].
-async fn one_shot_attempt<O: OneShotOp>(
-    channel: &Arc<Channel>,
-    op_timeout: Duration,
-    op: O,
-) -> PvaResult<O::Out> {
-    let (server, sid) = ensure_active_with_op_timeout(channel, op_timeout).await?;
+async fn one_shot_attempt<O: OneShotOp>(channel: &Arc<Channel>, op: O) -> PvaResult<O::Out> {
+    let (server, sid) = channel.ensure_active().await?;
     let order = server.byte_order();
     let pv_req = op.pv_request(order);
-    one_shot_on(channel, server, sid, order, op_timeout, op, pv_req.as_ref()).await
+    one_shot_on(channel, server, sid, order, op, pv_req.as_ref()).await
 }
 
 /// The op on the circuit and SID the attempt resolved, with its INIT
@@ -1192,15 +1178,12 @@ async fn one_shot_on<O: OneShotOp>(
     server: Arc<ServerConn>,
     sid: u32,
     order: ByteOrder,
-    op_timeout: Duration,
     op: O,
     pv_req: &[u8],
 ) -> PvaResult<O::Out> {
     let big_endian = matches!(order, ByteOrder::Big);
     let codec = PvaCodec { big_endian };
-    let ioid = alloc_ioid();
-
-    let (init_rx, mut reply_rx) = server.register_ioid_twoshot(sid, ioid, O::COMMAND.code());
+    let (ioid, init_rx, mut reply_rx) = server.register_ioid_twoshot(sid, O::COMMAND.code());
     let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
 
     // INIT alone: the exec goes out only after the INIT reply lands. A pvxs
@@ -1212,7 +1195,7 @@ async fn one_shot_on<O: OneShotOp>(
     // (serverget.cpp:429-434). The INIT reply is the proof the op left
     // `Creating`.
     server.send_for_channel_sync(sid, O::init_frame(&codec, sid, ioid, order, pv_req))?;
-    let init_frame = await_oneshot_frame(init_rx, op_timeout).await?;
+    let init_frame = await_oneshot_frame(init_rx).await?;
     let init = op_init_reply(&server, sid, &init_frame, O::NAME)?;
     ioid_guard.answered();
     let intro = ioid_guard.done_on_err(init.and_then(O::intro))?;
@@ -1223,7 +1206,7 @@ async fn one_shot_on<O: OneShotOp>(
     let present = if let Some(desc) = op.fetch_present(&intro) {
         let readback_rx = std::mem::replace(&mut reply_rx, server.queue_ioid_reply(ioid));
         server.send_for_channel_sync(sid, codec.build_put_get(sid, ioid))?;
-        let snap_frame = await_oneshot_frame(readback_rx, op_timeout).await?;
+        let snap_frame = await_oneshot_frame(readback_rx).await?;
         let readback = put_readback_reply(&server, sid, &snap_frame, desc)?;
         Some(ioid_guard.done_on_err(readback)?.value)
     } else {
@@ -1240,7 +1223,7 @@ async fn one_shot_on<O: OneShotOp>(
     ))?;
     server.send_for_channel_sync(sid, exec)?;
 
-    let reply_frame = await_oneshot_frame(reply_rx, op_timeout).await?;
+    let reply_frame = await_oneshot_frame(reply_rx).await?;
     let result = O::exec_reply(&server, sid, &reply_frame, &intro)?;
 
     // Free the router slot before this attempt's frames: freed after them,
@@ -1317,7 +1300,7 @@ fn put_data_frame(
     intro: &FieldDesc,
     value: &PvField,
     changed: &BitSet,
-) -> Vec<u8> {
+) -> PvaResult<Vec<u8>> {
     let mut payload = crate::proto::FrameBuf::new();
     payload.put_u32(sid, order);
     payload.put_u32(ioid, order);
@@ -1326,8 +1309,9 @@ fn put_data_frame(
     // pvxs `from_wire_valid` (serverget.cpp:451) decodes a BitSet delta —
     // only the fields whose bit is set. Encode consistently so a desync
     // does not corrupt the server-side decode.
-    encode_pv_field_with_bitset(value, intro, changed, 0, order, &mut payload);
-    payload.seal(false, order, Command::Put.code())
+    crate::pvdata::encode::encode_put_delta(value, intro, changed, order, &mut payload)
+        .map_err(PvaError::InvalidValue)?;
+    Ok(payload.seal(false, order, Command::Put.code()))
 }
 
 /// A PUT's completion reply. The outer error is a reply that faulted the
@@ -1388,10 +1372,14 @@ pub async fn op_put_field(
 
 /// Clone the sub-value at a dotted path out of a value tree.
 fn value_at_path(root: &PvField, parts: &[&str]) -> Option<PvField> {
+    field_at_path(root, parts).cloned()
+}
+
+fn field_at_path<'a>(root: &'a PvField, parts: &[&str]) -> Option<&'a PvField> {
     match parts.split_first() {
-        None => Some(root.clone()),
+        None => Some(root),
         Some((head, tail)) => match root {
-            PvField::Structure(s) => s.get_field(head).and_then(|c| value_at_path(c, tail)),
+            PvField::Structure(s) => s.get_field(head).and_then(|c| field_at_path(c, tail)),
             _ => None,
         },
     }
@@ -1794,6 +1782,9 @@ pub struct PutOp {
     present: Option<(PvField, BitSet)>,
     /// `None` for `op_put_begin_unbounded`'s op.
     op_timeout: Option<Duration>,
+    /// Held as pvxs's `OperationBase::chan` is (`clientimpl.h:50`): the
+    /// cache sweep collects only a channel no op holds.
+    channel: Arc<Channel>,
 }
 
 impl std::fmt::Debug for PutOp {
@@ -1817,12 +1808,12 @@ pub async fn op_put_begin(
     fetch_present: bool,
     op_timeout: Duration,
 ) -> PvaResult<PutOp> {
-    requeue_on_disconnect(channel, op_timeout, |budget| {
+    requeue_on_disconnect(channel, op_timeout, || {
         op_put_begin_attempt(
             channel,
             request.map(|r| r as &dyn EncodePvRequest),
             fetch_present,
-            Some(budget),
+            Some(op_timeout),
         )
     })
     .await
@@ -1847,21 +1838,18 @@ pub(crate) async fn op_put_begin_unbounded(
 }
 
 /// One attempt of [`op_put_begin`]; [`requeue_on_disconnect`] runs it again
-/// from the top when the channel is lost mid-INIT or mid-readback.
+/// from the top when the channel is lost mid-INIT or mid-readback, and
+/// bounds it. `commit_timeout` is the [`PutOp`]'s own, for its commit.
 async fn op_put_begin_attempt(
     channel: &Arc<Channel>,
     request: Option<&dyn EncodePvRequest>,
     fetch_present: bool,
-    op_timeout: Option<Duration>,
+    commit_timeout: Option<Duration>,
 ) -> PvaResult<PutOp> {
-    let (server, sid) = match op_timeout {
-        Some(op_timeout) => ensure_active_with_op_timeout(channel, op_timeout).await?,
-        None => channel.ensure_active().await?,
-    };
+    let (server, sid) = channel.ensure_active().await?;
     let order = server.byte_order();
     let big_endian = matches!(order, ByteOrder::Big);
     let codec = PvaCodec { big_endian };
-    let ioid = alloc_ioid();
 
     // Encoded per attempt: a reconnect may land on a server of the other
     // byte order.
@@ -1869,12 +1857,12 @@ async fn op_put_begin_attempt(
         Some(req) => req.encode_pv_request(order),
         None => sentinel_all_fields().to_vec(),
     };
-    let mut stream = server.register_ioid_stream(sid, ioid, Command::Put.code());
+    let (ioid, mut stream) = server.register_ioid_stream(sid, Command::Put.code());
     let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
 
     let init_req = codec.build_put_init(sid, ioid, &pv_req);
     server.send_for_channel(sid, init_req).await?;
-    let init_frame = await_frame_within(&mut stream, op_timeout).await?;
+    let init_frame = await_reply(&mut stream).await?;
     let init = op_init_reply(&server, sid, &init_frame, "PUT")?;
     ioid_guard.answered();
     let intro = Arc::new(ioid_guard.done_on_err(init.and_then(|d| reply_type(d, "PUT")))?);
@@ -1882,7 +1870,7 @@ async fn op_put_begin_attempt(
     let present = if fetch_present {
         let get_oput = codec.build_put_get(sid, ioid);
         server.send_for_channel(sid, get_oput).await?;
-        let snap_frame = await_frame_within(&mut stream, op_timeout).await?;
+        let snap_frame = await_reply(&mut stream).await?;
         let readback = put_readback_reply(&server, sid, &snap_frame, &intro)?;
         let d = ioid_guard.done_on_err(readback)?;
         Some((d.value, d.changed))
@@ -1899,7 +1887,8 @@ async fn op_put_begin_attempt(
         order,
         intro,
         present,
-        op_timeout,
+        op_timeout: commit_timeout,
+        channel: channel.clone(),
     })
 }
 
@@ -1937,12 +1926,13 @@ impl PutOp {
             order,
             intro,
             op_timeout,
+            channel,
             ..
         } = self;
 
-        let frame = put_data_frame(sid, ioid, order, &intro, value, changed);
         // A `?` here drops `held`, which sends DESTROY and releases the
         // ioid — the same finalizer every abandoned op reaches.
+        let frame = put_data_frame(sid, ioid, order, &intro, value, changed)?;
         server.send_for_channel(sid, frame).await?;
         Ok(PutSent {
             server,
@@ -1952,6 +1942,7 @@ impl PutOp {
             held,
             intro,
             op_timeout,
+            _channel: channel,
         })
     }
 
@@ -1998,6 +1989,8 @@ pub struct PutSent {
     intro: Arc<FieldDesc>,
     /// `None` for `op_put_begin_unbounded`'s op.
     op_timeout: Option<Duration>,
+    /// See [`PutOp`]'s.
+    _channel: Arc<Channel>,
 }
 
 impl std::fmt::Debug for PutSent {
@@ -2042,12 +2035,12 @@ pub async fn op_put_open(
     pv_request: Option<&PvField>,
     op_timeout: Duration,
 ) -> PvaResult<PutSession> {
-    let op = requeue_on_disconnect(channel, op_timeout, |budget| {
+    let op = requeue_on_disconnect(channel, op_timeout, || {
         op_put_begin_attempt(
             channel,
             pv_request.map(|r| r as &dyn EncodePvRequest),
             false,
-            Some(budget),
+            None,
         )
     })
     .await?;
@@ -2059,6 +2052,7 @@ pub async fn op_put_open(
         held,
         order,
         intro,
+        channel,
         ..
     } = op;
     Ok(PutSession {
@@ -2070,6 +2064,7 @@ pub async fn op_put_open(
         order,
         intro,
         unanswered: None,
+        _channel: channel,
     })
 }
 
@@ -2091,6 +2086,8 @@ pub struct PutSession {
     /// [`PutSession::send_request`] and [`PutSession::take_reply`], each in
     /// the same step as the send or the take it records.
     unanswered: Option<Unanswered>,
+    /// See [`PutOp`]'s.
+    _channel: Arc<Channel>,
 }
 
 /// Which request a [`PutSession`] left unanswered.
@@ -2119,8 +2116,9 @@ impl PutSession {
     /// so exactly the marked leaves are sent; returns the completion status
     /// and leaves the op open for the next put.
     pub async fn put(&mut self, value: &PvField, changed: &BitSet) -> Result<(), PutError> {
+        let frame = put_data_frame(self.sid, self.ioid, self.order, &self.intro, value, changed)
+            .map_err(PutError::FixValue)?;
         self.read_past_unanswered().await?;
-        let frame = put_data_frame(self.sid, self.ioid, self.order, &self.intro, value, changed);
         self.send_request(frame, Unanswered::Put)?;
         let done = self
             .take_reply()
@@ -2198,13 +2196,18 @@ impl PutSession {
 }
 
 /// A failed [`PutSession::put`], by whether its DATA went out: one that did
-/// not can be retried on a reopened session without writing twice.
+/// not can be retried without writing twice.
 #[derive(Debug, thiserror::Error)]
 pub enum PutError {
     /// Nothing went out: the op ended first, with its channel or circuit,
-    /// and the session is spent.
+    /// and the session is spent. A reopened session can take the put.
     #[error(transparent)]
     NotSent(PvaError),
+    /// Nothing went out and the session stays open: the value does not
+    /// convert into the op's type (pvxs `copyIn` throws `NoConvert`,
+    /// `data.cpp:442-463`). A value that does can be put on this session.
+    #[error(transparent)]
+    FixValue(PvaError),
     /// DATA was queued on the circuit: the server refused the put, or its
     /// answer was lost and the put may have been applied.
     #[error(transparent)]
@@ -2214,7 +2217,7 @@ pub enum PutError {
 impl From<PutError> for PvaError {
     fn from(e: PutError) -> Self {
         match e {
-            PutError::NotSent(e) | PutError::Sent(e) => e,
+            PutError::NotSent(e) | PutError::FixValue(e) | PutError::Sent(e) => e,
         }
     }
 }
@@ -2428,8 +2431,7 @@ impl ConnEventOwner<fn(MonitorConnEvent)> {
 pub struct SubscriptionStat {
     // ── pvxs `SubscriptionStat` surface ──
     /// pvxs `nQueue`: updates currently queued awaiting delivery — the
-    /// depth of this subscription's bounded backlog, sampled as each
-    /// update is handed to the callback.
+    /// depth of this subscription's bounded backlog when `stats` reads it.
     pub n_queue: u32,
     /// pvxs `nSrvSquash`: count of value updates where the server reported
     /// at least one update dropped/squashed (overrun bitset non-empty).
@@ -2463,18 +2465,14 @@ pub struct SubscriptionStat {
 /// reconnect / event / pause toggle, and [`SubscriptionHandle`] reads
 /// from it.
 struct SubscriptionState {
-    /// Active `(ServerConn, sid, ioid)` triple. Refreshed on every
-    /// reconnect cycle. None when in the gap between connections.
-    active: parking_lot::Mutex<
-        Option<(
-            Arc<super::server_conn::ServerConn>,
-            u32, /*sid*/
-            u32, /*ioid*/
-        )>,
-    >,
-    paused: std::sync::atomic::AtomicBool,
+    /// The handle's pause wish and the started cycle's op, under one lock:
+    /// a pause or resume and a cycle's START take one order, as pvxs runs
+    /// both on its loop (`clientmon.cpp:125-152`).
+    control: parking_lot::Mutex<Control>,
     stop: std::sync::atomic::AtomicBool,
     stats: parking_lot::Mutex<SubscriptionStat>,
+    /// Kept across cycles, which each count into them.
+    counters: Arc<super::monitor_queue::MonitorCounters>,
     /// Wakes a monitor loop that is parked in `stream.recv().await` so a
     /// cancel issued while no server data is arriving takes effect
     /// immediately instead of waiting for the next (possibly never)
@@ -2483,31 +2481,176 @@ struct SubscriptionState {
     cancel: tokio::sync::Notify,
 }
 
+/// See [`SubscriptionState::control`].
+#[derive(Default)]
+struct Control {
+    paused: bool,
+    /// The current cycle's op, from its START until the cycle ends.
+    op: Option<Arc<MonitorOp>>,
+}
+
 impl SubscriptionState {
+    fn new(limit_queue: u32) -> Self {
+        Self {
+            control: parking_lot::Mutex::new(Control::default()),
+            stop: std::sync::atomic::AtomicBool::new(false),
+            stats: parking_lot::Mutex::new(SubscriptionStat {
+                limit_queue,
+                ..Default::default()
+            }),
+            counters: Arc::default(),
+            cancel: tokio::sync::Notify::new(),
+        }
+    }
+
     /// Single teardown owner for an active subscription. Mirrors pvxs
     /// `SubscriptionImpl::_cancel` (clientmon.cpp:295-317): it sets the
-    /// terminal stop flag, atomically takes the live `(server, sid,
-    /// ioid)` triple, ends the op through [`ServerConn::cancel_op`], and
-    /// finally wakes the monitor loop. `cancel_op` sends the
-    /// `DESTROY_REQUEST` only while the IOID is still bound: pvxs sends it
-    /// only from Idle or Running (clientmon.cpp:317-318), and a server's
-    /// DESTROY_CHANNEL has already unbound it.
+    /// terminal stop flag, takes the started cycle's op and cancels it
+    /// ([`MonitorOp::cancel`]), and finally wakes the monitor loop, which
+    /// cancels an op not yet started itself.
     ///
-    /// `cancel_op` does not await, so this is callable from both `Drop`
-    /// (no async context) and the async cancel paths through the same
-    /// owner. The destroy frame is enqueued to the writer task before any
-    /// caller blocks on the loop — pvxs likewise performs the cancel
-    /// operation before `syncCancel(true)` waits.
+    /// Nothing here awaits, so this is callable from both `Drop` (no async
+    /// context) and the async cancel paths through the same owner. The
+    /// destroy frame is enqueued to the writer task before any caller
+    /// blocks on the loop — pvxs likewise performs the cancel operation
+    /// before `syncCancel(true)` waits.
     fn teardown(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let snapshot = self.active.lock().take();
-        if let Some((server, _, ioid)) = snapshot {
-            server.cancel_op(ioid);
+        let op = self.control.lock().op.take();
+        if let Some(op) = op {
+            op.cancel();
         }
         // Wake any loop parked in `stream.recv().await`. Even if the loop
         // has not reached its `select!` yet, `Notify` holds the permit so
         // the next `notified()` completes at once.
         self.cancel.notify_one();
+    }
+
+    /// pvxs `pause(p)` (`clientmon.cpp:125-152`): record the wish, and move
+    /// a started op to it.
+    fn set_paused(&self, paused: bool) {
+        let mut c = self.control.lock();
+        if c.paused == paused {
+            return;
+        }
+        c.paused = paused;
+        if let Some(op) = &c.op {
+            op.run(!paused);
+        }
+    }
+}
+
+/// Where one monitor cycle's op stands: pvxs `SubscriptionImpl::state`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MonStage {
+    /// INIT sent, unanswered: the server holds nothing the client can name.
+    Creating,
+    /// The server holds the op, stopped (pvxs `Idle`).
+    Idle,
+    /// The server holds the op, started (pvxs `Running`).
+    Running,
+    Ended,
+}
+
+/// One monitor cycle's op on its server, and the one owner of its end: the
+/// drain loop's every exit, a handle's teardown from any thread, and a
+/// dropped future all end it here. The stage the op had decides whether
+/// DESTROY_REQUEST goes out, as pvxs `_cancel` decides on `state`
+/// (`clientmon.cpp:305-318`), whichever of them comes first.
+struct MonitorOp {
+    server: Arc<ServerConn>,
+    sid: u32,
+    ioid: u32,
+    stage: parking_lot::Mutex<MonStage>,
+}
+
+impl MonitorOp {
+    fn new(server: Arc<ServerConn>, sid: u32, ioid: u32) -> Self {
+        Self {
+            server,
+            sid,
+            ioid,
+            stage: parking_lot::Mutex::new(MonStage::Creating),
+        }
+    }
+
+    fn codec(&self) -> PvaCodec {
+        PvaCodec {
+            big_endian: self.server.byte_order().is_big(),
+        }
+    }
+
+    /// The INIT reply decoded: refused or not, the server holds the op.
+    fn answered(&self) {
+        let mut stage = self.stage.lock();
+        if *stage == MonStage::Creating {
+            *stage = MonStage::Idle;
+        }
+    }
+
+    /// The cycle's START. A paused subscription leaves the op `Idle` for its
+    /// resume to start: the server holds it stopped, and pvxs sends STOP
+    /// only from `Running` (`clientmon.cpp:133`). `Ok(false)` when the op
+    /// was cancelled first.
+    fn start(&self, paused: bool) -> PvaResult<bool> {
+        let mut stage = self.stage.lock();
+        if *stage != MonStage::Idle {
+            return Ok(false);
+        }
+        if !paused {
+            let frame = self.codec().build_monitor_start(self.sid, self.ioid);
+            self.server.send_for_channel_sync(self.sid, frame)?;
+            *stage = MonStage::Running;
+        }
+        Ok(true)
+    }
+
+    /// Start or stop a started op: pvxs sends only from `Idle` to start and
+    /// from `Running` to stop (`clientmon.cpp:131-150`).
+    fn run(&self, running: bool) {
+        let mut stage = self.stage.lock();
+        let codec = self.codec();
+        let frame = match (*stage, running) {
+            (MonStage::Idle, true) => codec.build_monitor_resume(self.sid, self.ioid),
+            (MonStage::Running, false) => codec.build_monitor_pause(self.sid, self.ioid),
+            _ => return,
+        };
+        if self.server.send_for_channel_sync(self.sid, frame).is_ok() {
+            *stage = if running {
+                MonStage::Running
+            } else {
+                MonStage::Idle
+            };
+        }
+    }
+
+    /// The server ended the op (FINISH), or took it with its channel or
+    /// circuit: there is nothing to destroy (`clientmon.cpp:743-753`).
+    fn ended_by_server(&self) {
+        let was = std::mem::replace(&mut *self.stage.lock(), MonStage::Ended);
+        if was != MonStage::Ended {
+            self.server.unregister_ioid(self.ioid);
+        }
+    }
+
+    /// End the op from the client, with a DESTROY_REQUEST when the server
+    /// holds it (`clientmon.cpp:317-318`), a refused INIT's included
+    /// (`:743-753`). [`ServerConn::cancel_op`] sends none once the server's
+    /// DESTROY_CHANNEL took the op (`:420-421`).
+    fn cancel(&self) {
+        let was = std::mem::replace(&mut *self.stage.lock(), MonStage::Ended);
+        match was {
+            MonStage::Ended => {}
+            MonStage::Creating => self.server.unregister_ioid(self.ioid),
+            MonStage::Idle | MonStage::Running => self.server.cancel_op(self.ioid),
+        }
+    }
+}
+
+/// A dropped monitor future ends its op as a stop does.
+impl Drop for MonitorOp {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -2527,41 +2670,13 @@ impl SubscriptionHandle {
     /// Best-effort — if the underlying connection is gone we set the
     /// flag and the loop applies it on next reconnect.
     pub async fn pause(&self) {
-        let was_paused = self
-            .state
-            .paused
-            .swap(true, std::sync::atomic::Ordering::Relaxed);
-        if was_paused {
-            return;
-        }
-        let snapshot = self.state.active.lock().clone();
-        if let Some((server, sid, ioid)) = snapshot {
-            let big_endian = matches!(server.byte_order(), ByteOrder::Big);
-            let codec = PvaCodec { big_endian };
-            let _ = server
-                .send_for_channel(sid, codec.build_monitor_pause(sid, ioid))
-                .await;
-        }
+        self.state.set_paused(true);
     }
 
     /// Resume a paused subscription. Mirrors pvxs
     /// `Subscription::pause(false)`.
     pub async fn resume(&self) {
-        let was_paused = self
-            .state
-            .paused
-            .swap(false, std::sync::atomic::Ordering::Relaxed);
-        if !was_paused {
-            return;
-        }
-        let snapshot = self.state.active.lock().clone();
-        if let Some((server, sid, ioid)) = snapshot {
-            let big_endian = matches!(server.byte_order(), ByteOrder::Big);
-            let codec = PvaCodec { big_endian };
-            let _ = server
-                .send_for_channel(sid, codec.build_monitor_resume(sid, ioid))
-                .await;
-        }
+        self.state.set_paused(false);
     }
 
     /// Snapshot the per-subscription metrics. pvxs `Subscription::stats`
@@ -2569,7 +2684,8 @@ impl SubscriptionHandle {
     /// counters after read.
     pub fn stats(&self, reset: bool) -> SubscriptionStat {
         let mut lock = self.state.stats.lock();
-        let snap = lock.clone();
+        let mut snap = lock.clone();
+        (snap.n_cli_squash, snap.max_queue, snap.n_queue) = self.state.counters.read(reset);
         if reset {
             *lock = SubscriptionStat {
                 limit_queue: lock.limit_queue,
@@ -2681,50 +2797,21 @@ impl Pauser {
     /// Same semantics as [`SubscriptionHandle::pause`]. Async because
     /// it sends a control message to the server.
     pub async fn pause(&self) {
-        let was_paused = self
-            .state
-            .paused
-            .swap(true, std::sync::atomic::Ordering::Relaxed);
-        if was_paused {
-            return;
-        }
-        let snapshot = self.state.active.lock().clone();
-        if let Some((server, sid, ioid)) = snapshot {
-            let big_endian = matches!(server.byte_order(), ByteOrder::Big);
-            let codec = PvaCodec { big_endian };
-            let _ = server
-                .send_for_channel(sid, codec.build_monitor_pause(sid, ioid))
-                .await;
-        }
+        self.state.set_paused(true);
     }
 
     /// Same semantics as [`SubscriptionHandle::resume`].
     pub async fn resume(&self) {
-        let was_paused = self
-            .state
-            .paused
-            .swap(false, std::sync::atomic::Ordering::Relaxed);
-        if !was_paused {
-            return;
-        }
-        let snapshot = self.state.active.lock().clone();
-        if let Some((server, sid, ioid)) = snapshot {
-            let big_endian = matches!(server.byte_order(), ByteOrder::Big);
-            let codec = PvaCodec { big_endian };
-            let _ = server
-                .send_for_channel(sid, codec.build_monitor_resume(sid, ioid))
-                .await;
-        }
+        self.state.set_paused(false);
     }
 }
 
 /// classification of a frame arriving on the raw MONITOR
 /// stream. The control-frame policy lives here as one pure, testable
 /// decision so a malformed or out-of-state control frame cannot be
-/// silently skipped or reported as a clean end-of-stream — the swallow
-/// bugs the raw loop previously had (`payload.len() < 5 => continue`, a
-/// FINISH `Status::decode` failure falling through to `Ok(())`, and a
-/// second INIT or any unexpected subcmd treated as a benign skip).
+/// silently skipped or reported as a clean end-of-stream: a frame shorter
+/// than `ioid + subcmd`, a FINISH whose Status does not decode, and a second
+/// INIT or any unexpected subcmd are each invalid.
 #[derive(Debug)]
 enum RawMonitorFrameKind {
     /// subcmd `0x00` — a DATA frame; the caller forwards `payload[5..]`.
@@ -2919,6 +3006,34 @@ where
     }
 }
 
+/// `fut`, or `None` once `channel` is closed or the handle owning `state` is
+/// stopped: a session's waits between cycles end there, as pvxs `_cancel`
+/// ends an op in any state (`clientmon.cpp:305-330`).
+async fn until_cancelled<T>(
+    channel: &Channel,
+    state: &Option<Arc<SubscriptionState>>,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if state
+        .as_ref()
+        .is_some_and(|s| s.stop.load(Ordering::Relaxed))
+    {
+        return None;
+    }
+    let stopped = async {
+        match state {
+            Some(s) => s.cancel.notified().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = channel.until_closed() => None,
+        () = stopped => None,
+        v = fut => Some(v),
+    }
+}
+
 /// One kind of monitor subscription as [`run_monitor_session`] drives it: the
 /// MONITOR cycle it runs on each connection, and what it announces as the
 /// session moves between connections.
@@ -2964,26 +3079,32 @@ async fn run_monitor_session<M>(
 where
     M: MonitorCycle + Send,
 {
-    let closed = || channel.is_closed();
     loop {
+        let Some(resolved) = until_cancelled(&channel, &state, channel.ensure_active()).await
+        else {
+            return Ok(());
+        };
+        let (server, sid) = match resolved {
+            Ok(p) => p,
+            Err(e) => {
+                if channel.is_closed() {
+                    return Ok(());
+                }
+                debug!(pv = %channel.pv_name, err = %e,
+                    "{} reconnect failed; retrying in 500ms", M::LABEL);
+                let pause = epics_base_rs::runtime::task::sleep(Duration::from_millis(500));
+                if until_cancelled(&channel, &state, pause).await.is_none() {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
         if state
             .as_ref()
             .is_some_and(|s| s.stop.load(Ordering::Relaxed))
         {
             return Ok(());
         }
-        let (server, sid) = match channel.ensure_active().await {
-            Ok(p) => p,
-            Err(e) => {
-                if closed() {
-                    return Ok(());
-                }
-                debug!(pv = %channel.pv_name, err = %e,
-                    "{} reconnect failed; retrying in 500ms", M::LABEL);
-                epics_base_rs::runtime::task::sleep(Duration::from_millis(500)).await;
-                continue;
-            }
-        };
         cycle.connected(server.addr);
         match cycle.run(server, sid, &on, state.clone()).await {
             Ok(()) => {
@@ -2997,10 +3118,10 @@ where
             Err(MonitorEnd::ConnectionLost) => {
                 debug!(pv = %channel.pv_name, "{} lost connection; will retry", M::LABEL);
                 cycle.disconnected();
-                if closed() {
+                let pause = epics_base_rs::runtime::task::sleep(Duration::from_millis(200));
+                if until_cancelled(&channel, &state, pause).await.is_none() {
                     return Ok(());
                 }
-                epics_base_rs::runtime::task::sleep(Duration::from_millis(200)).await;
             }
             // The only error that ends the subscription: pvxs `RemoteError`
             // sets it Done (`clientmon.cpp:612-614`); an invalid frame took the
@@ -3357,16 +3478,7 @@ where
         }
         None => MonitorFlow::window(pipeline_size),
     };
-    let state = Arc::new(SubscriptionState {
-        active: parking_lot::Mutex::new(None),
-        paused: std::sync::atomic::AtomicBool::new(false),
-        stop: std::sync::atomic::AtomicBool::new(false),
-        stats: parking_lot::Mutex::new(SubscriptionStat {
-            limit_queue: flow.queue_size,
-            ..Default::default()
-        }),
-        cancel: tokio::sync::Notify::new(),
-    });
+    let state = Arc::new(SubscriptionState::new(flow.queue_size));
     let state_for_task = state.clone();
 
     let task = DeliveryTask::spawn(&Arc::clone(&channel), move |on| {
@@ -3517,7 +3629,7 @@ where
             // (`clientmon.cpp:504-511,692-707`), so a downstream subscriber
             // must see it rather than have it dropped with the frame.
             RawMonitorFrameKind::FinishData { body_start } => (body_start, true),
-            // The owner's release clears the handle's `active` tuple on FINISH
+            // The owner's release unpublishes the op on FINISH
             // so a later `pause()` / `resume()` / `drop()` doesn't act on a
             // (sid, ioid) the client has already unregistered and the server
             // has already finalised. pvxs `clientmon.cpp:720-729` treats
@@ -3681,25 +3793,29 @@ where
     let codec = PvaCodec {
         big_endian: matches!(order, ByteOrder::Big),
     };
-    let ioid = alloc_ioid();
     // MONITOR is the one server-driven slot, so it is the one slot that
     // needs a bound: `queueSize` deep, squashing the tail on overflow
     // (pvxs `clientmon.cpp:52,683-699`). Armed with the INIT
     // introspection below, before START — a squash is a changed-bitset
     // merge and needs the descriptor.
-    let stream = server.register_ioid_monitor(
+    let (ioid, stream) = server.register_ioid_monitor(
         sid,
-        ioid,
         Command::Monitor.code(),
         flow.queue_size as usize,
         flow.pipeline,
     );
+    let op = Arc::new(MonitorOp::new(server.clone(), sid, ioid));
     // Single teardown owner for every exit below (see `MonitorTeardown`).
     let td = MonitorTeardown {
-        server: &server,
-        ioid,
+        op: &op,
         state: state.as_ref(),
     };
+    if state
+        .as_ref()
+        .is_some_and(|s| s.stop.load(Ordering::Relaxed))
+    {
+        return Err(td.cancelled());
+    }
 
     // INIT — the pipeline bit + initial `nack` (credit window) trailer
     // are written iff `flow.pipeline`, carrying the negotiated
@@ -3711,10 +3827,10 @@ where
         .send_for_channel(sid, init_req)
         .await
         .map_err(|_| td.lost())?;
-    // Cancel-aware INIT receive (see `recv_monitor_init`). `active` is not
-    // yet published, so a teardown here only unregisters the local IOID
-    // and ends ChannelClosed — no DESTROY, matching pvxs `_cancel()` in
-    // the Creating phase (clientmon.cpp:810-824).
+    // Cancel-aware INIT receive (see `recv_monitor_init`). A teardown here
+    // finds the op `Creating`, so it only unregisters the local IOID and
+    // ends ChannelClosed — no DESTROY, matching pvxs `_cancel()` in the
+    // Creating phase (clientmon.cpp:810-824).
     let init_frame = match recv_monitor_init(&state, &stream).await {
         MonitorInit::Reply(f) => f,
         MonitorInit::Cancelled => return Err(td.cancelled()),
@@ -3739,42 +3855,61 @@ where
         // one-shot ops (`decode_op_or_reset`).
         Err(e) => return Err(td.invalid(e)),
     };
+    op.answered();
+    // A reply carrying FINISH ends the op on the server, which pvxs then
+    // does not destroy (`clientmon.cpp:743-753`).
+    let last = init.subcmd & 0x10 != 0;
     if !init.status.is_success() {
         // A non-success INIT Status is data, not a wire fault: pvxs sets
         // `update.exc = RemoteError` and leaves the circuit alive
         // (clientmon.cpp:612-614).
-        return Err(td.remote(PvaError::RemoteError(init.status)));
+        let e = PvaError::RemoteError(init.status);
+        return Err(if last { td.remote(e) } else { td.refused(e) });
+    }
+    if last {
+        return td.finished();
     }
     let intro = match reply_type(init.introspection, "MONITOR") {
         Ok(d) => Arc::new(d),
-        Err(e) => return Err(td.untyped(e)),
+        Err(e) => return Err(td.refused(e)),
     };
     // The backlog can merge only once it knows the descriptor. Armed
     // HERE — after the INIT reply, before START — so the invariant
     // "a squashable DATA frame implies an armed backlog" holds by the
     // protocol handshake, not by timing: the server may not send DATA
     // before it receives the START below.
-    stream.arm(intro.clone());
-    // START with pipeline ack window — unless the handle was paused
-    // before this reconnect cycle, in which case start in STOP state
-    // so the server doesn't begin emitting until resume() is called.
-    let initially_paused = state
+    let counters = state
         .as_ref()
-        .map(|s| s.paused.load(std::sync::atomic::Ordering::Relaxed))
-        .unwrap_or(false);
-    let start = if initially_paused {
-        codec.build_monitor_pause(sid, ioid)
-    } else {
-        codec.build_monitor_start(sid, ioid)
+        .map_or_else(Arc::default, |s| s.counters.clone());
+    stream.arm(intro.clone(), counters);
+    // START with pipeline ack window — unless the handle was paused
+    // before this cycle, which leaves the op Idle for resume() to start.
+    // The op is published to pause()/resume() and teardown() in one step.
+    let started = match &state {
+        Some(s) => {
+            let mut c = s.control.lock();
+            if s.stop.load(Ordering::Relaxed) {
+                Ok(false)
+            } else {
+                let started = op.start(c.paused);
+                if matches!(started, Ok(true)) {
+                    c.op = Some(op.clone());
+                }
+                started
+            }
+        }
+        None => op.start(false),
     };
-    server
-        .send_for_channel(sid, start)
-        .await
-        .map_err(|_| td.lost())?;
-    if let Some(s) = &state {
-        *s.active.lock() = Some((server.clone(), sid, ioid));
+    match started {
+        Ok(true) => {}
+        Ok(false) => return Err(td.cancelled()),
+        Err(_) => return Err(td.lost()),
     }
     let mut events_since_ack: u32 = 0;
+    // A failed ACK means the channel or circuit is ending, which closes the
+    // stream: the updates already read are still delivered, ahead of the
+    // end read after them (`clientmon.cpp:409-421`, `:743-747`).
+    let mut acking = flow.pipeline;
     loop {
         // Honour stop() — caller dropped the handle or called
         // stop_sync().
@@ -3791,10 +3926,9 @@ where
                 tokio::select! {
                     biased;
                     _ = s.cancel.notified() => {
-                        // The handle's teardown may already have taken
-                        // `active` and unregistered the IOID; the owner's
-                        // release is idempotent, so both this path and the
-                        // no-handle path converge on the same cleanup.
+                        // The handle's teardown may already have ended the
+                        // op; `MonitorOp::cancel` ends it once, so both
+                        // orders send the one DESTROY.
                         return Err(td.cancelled());
                     }
                     f = stream.recv_in_turn(on) => match f {
@@ -3822,15 +3956,11 @@ where
         drop(delivered);
         events_since_ack += 1;
         if let Some(s) = &state {
-            let (n_cli_squash, max_queue, n_queue) = stream.counters();
             let mut st = s.stats.lock();
             st.n_delivered += 1;
             if srv_squash {
                 st.n_srv_squash += 1;
             }
-            st.n_cli_squash = n_cli_squash;
-            st.max_queue = max_queue;
-            st.n_queue = n_queue;
             if events_since_ack > st.max_events_per_ack {
                 st.max_events_per_ack = events_since_ack;
             }
@@ -3840,15 +3970,16 @@ where
             // status-only FINISH does (no ACK — the op is over).
             return td.finished();
         }
-        if flow.pipeline && events_since_ack >= flow.ack_at {
+        if acking && events_since_ack >= flow.ack_at {
             let ack = codec.build_monitor_ack(sid, ioid, events_since_ack);
-            if server.send_for_channel(sid, ack).await.is_err() {
-                return Err(td.lost());
+            if server.send_for_channel(sid, ack).await.is_ok() {
+                if let Some(s) = &state {
+                    s.stats.lock().n_acks += 1;
+                }
+                events_since_ack = 0;
+            } else {
+                acking = false;
             }
-            if let Some(s) = &state {
-                s.stats.lock().n_acks += 1;
-            }
-            events_since_ack = 0;
         }
     }
 }
@@ -3950,16 +4081,7 @@ where
 {
     let fields_owned: Vec<String> = fields.iter().map(|s| s.to_string()).collect();
     let flow = MonitorFlow::window(pipeline_size);
-    let state = Arc::new(SubscriptionState {
-        active: parking_lot::Mutex::new(None),
-        paused: std::sync::atomic::AtomicBool::new(false),
-        stop: std::sync::atomic::AtomicBool::new(false),
-        stats: parking_lot::Mutex::new(SubscriptionStat {
-            limit_queue: flow.queue_size,
-            ..Default::default()
-        }),
-        cancel: tokio::sync::Notify::new(),
-    });
+    let state = Arc::new(SubscriptionState::new(flow.queue_size));
     let state_for_task = state.clone();
 
     let task = DeliveryTask::spawn(&Arc::clone(&channel), move |on| {
@@ -4040,9 +4162,8 @@ where
 ///   fault: pvxs turns it into a per-subscription `RemoteError`
 ///   (`clientmon.cpp:612-614`) and leaves the circuit serving. →
 ///   [`MonitorEnd::Remote`]. So does a successful INIT with a NULL type,
-///   after its DESTROY ([`MonitorTeardown::untyped`]).
+///   after its DESTROY ([`MonitorTeardown::refused`]).
 #[derive(Debug)]
-#[allow(dead_code)]
 enum MonitorEnd {
     ChannelClosed,
     ConnectionLost,
@@ -4055,34 +4176,32 @@ enum MonitorEnd {
 ///
 /// MUST: every exit from [`run_monitor_loop`] / [`run_raw_monitor_loop`] —
 /// clean end, cancel, connection loss, remote error, invalid frame — passes
-/// through exactly one method here, which unregisters the IOID and drops the
-/// handle's `active` tuple.
+/// through exactly one method here, which ends the cycle's [`MonitorOp`] and
+/// unpublishes it from the handle.
 struct MonitorTeardown<'a> {
-    server: &'a ServerConn,
-    ioid: u32,
+    op: &'a MonitorOp,
     state: Option<&'a Arc<SubscriptionState>>,
 }
 
 impl MonitorTeardown<'_> {
-    /// Release this subscription's client-side registrations. Idempotent, and
-    /// a no-op for the `active` tuple before the loop publishes it (the INIT
-    /// phase), matching pvxs `_cancel()` in the `Creating` state
-    /// (`clientmon.cpp:810-824`).
+    /// Unpublish the cycle's op from the handle.
     fn release(&self) {
-        self.server.unregister_ioid(self.ioid);
         if let Some(s) = self.state {
-            s.active.lock().take();
+            s.control.lock().op.take();
         }
     }
 
-    /// Clean end of stream (FINISH with a success Status).
+    /// Clean end of stream (FINISH with a success Status): the server ended
+    /// the op (`clientmon.cpp:720-729`).
     fn finished(&self) -> Result<(), MonitorEnd> {
+        self.op.ended_by_server();
         self.release();
         Ok(())
     }
 
     /// The subscriber cancelled (`stop()` / handle dropped).
     fn cancelled(&self) -> MonitorEnd {
+        self.op.cancel();
         self.release();
         MonitorEnd::ChannelClosed
     }
@@ -4090,28 +4209,30 @@ impl MonitorTeardown<'_> {
     /// The circuit went away underneath us; the driver re-searches and
     /// resubscribes.
     fn lost(&self) -> MonitorEnd {
+        self.op.ended_by_server();
         self.release();
         MonitorEnd::ConnectionLost
     }
 
-    /// Op-local remote error: a well-formed frame carrying a non-success
-    /// `Status`. pvxs delivers it as a `RemoteError` to this subscription and
-    /// keeps the circuit (`clientmon.cpp:612-614`).
+    /// Op-local remote error on the FINISH that ends the stream. pvxs
+    /// delivers it as a `RemoteError` to this subscription and keeps the
+    /// circuit (`clientmon.cpp:612-614`).
     fn remote(&self, e: PvaError) -> MonitorEnd {
+        self.op.ended_by_server();
         self.release();
         MonitorEnd::Remote(e)
     }
 
-    /// Op-local: a successful INIT with a NULL type. pvxs keeps that
-    /// subscription and faults the circuit at its first update, which has no
-    /// type to decode against (`clientmon.cpp:550`, `dataencode.cpp:703-705`);
-    /// ending it here fails it alone, and the DESTROY frees the server's op
-    /// as pvxs `_cancel` does for an accepted one (`clientmon.cpp:305-306`).
-    fn untyped(&self, e: PvaError) -> MonitorEnd {
-        self.server.cancel_op(self.ioid);
-        if let Some(s) = self.state {
-            s.active.lock().take();
-        }
+    /// Op-local: the server refused the INIT, or answered it with a NULL
+    /// type. The server holds the op either way, so it is destroyed, as
+    /// pvxs destroys an op a non-final reply ended (`clientmon.cpp:743-753`).
+    /// pvxs keeps a NULL-typed subscription and faults the circuit at its
+    /// first update, which has no type to decode against
+    /// (`clientmon.cpp:550`, `dataencode.cpp:703-705`); ending it here fails
+    /// it alone.
+    fn refused(&self, e: PvaError) -> MonitorEnd {
+        self.op.cancel();
+        self.release();
         MonitorEnd::Remote(e)
     }
 
@@ -4119,7 +4240,7 @@ impl MonitorTeardown<'_> {
     /// (`clientmon.cpp:601-605`), which this subscription then loses like
     /// every other on it.
     fn invalid(&self, e: PvaError) -> MonitorEnd {
-        fault_circuit(self.server, e);
+        fault_circuit(&self.op.server, e);
         self.lost()
     }
 }
@@ -4377,32 +4498,15 @@ impl OneShotOp for OneShotRpc<'_> {
 
 // ── Helpers ────────────────────────────────────────────────────────────
 
-/// Await one frame for an op's IOID.
-///
-/// A closed router slot means this op lost its transport, and that is
-/// [`PvaError::Disconnected`] — pvxs's `Disconnect` exception — not a
-/// protocol error. The two producers are `Channel::disconnect`
-/// (`src/client.cpp:198-204`), which drops the IOID maps on a server-initiated
-/// `CMD_DESTROY_CHANNEL`, and the reader task's exit. The DESTROY case
-/// leaves the TCP circuit up and still serving this connection's other
-/// channels, so the old "connection closed" text was wrong on its face.
-/// [`requeue_on_disconnect`] is what acts on this variant.
-async fn await_frame(
-    stream: &mut mpsc::UnboundedReceiver<Reply>,
-    op_timeout: Duration,
-) -> PvaResult<super::decode::Frame> {
-    timeout(op_timeout, await_reply(stream))
-        .await
-        .map_err(|_| PvaError::Timeout)?
-}
-
-/// [`await_frame`], with no deadline when `op_timeout` is `None`.
+/// [`await_reply`], failing at `op_timeout` when it is `Some`.
 async fn await_frame_within(
     stream: &mut mpsc::UnboundedReceiver<Reply>,
     op_timeout: Option<Duration>,
 ) -> PvaResult<super::decode::Frame> {
     match op_timeout {
-        Some(op_timeout) => await_frame(stream, op_timeout).await,
+        Some(op_timeout) => timeout(op_timeout, await_reply(stream))
+            .await
+            .map_err(|_| PvaError::Timeout)?,
         None => await_reply(stream).await,
     }
 }
@@ -4410,6 +4514,14 @@ async fn await_frame_within(
 /// The next reply, settled behind the monitor frames read before it. The
 /// op's deadline covers the settle: pvxs runs the result callback on the
 /// same loop as the monitor callbacks, so a waiter times out the same way.
+///
+/// A closed router slot means this op lost its transport, and that is
+/// [`PvaError::Disconnected`] — pvxs's `Disconnect` exception — not a
+/// protocol error. The two producers are `Channel::disconnect`
+/// (`src/client.cpp:198-204`), which drops the IOID maps on a server-initiated
+/// `CMD_DESTROY_CHANNEL`, and the reader task's exit. The DESTROY case
+/// leaves the TCP circuit up and still serving this connection's other
+/// channels. [`requeue_on_disconnect`] is what acts on this variant.
 async fn await_reply(
     stream: &mut mpsc::UnboundedReceiver<Reply>,
 ) -> PvaResult<super::decode::Frame> {
@@ -4431,7 +4543,7 @@ enum MonitorInit {
 /// Race a monitor's INIT reply against the subscription's cancel signal.
 ///
 /// This is the await that sits after `register_ioid_monitor` but before
-/// `active` is published. A stop()/teardown issued in that window must
+/// the op is published. A stop()/teardown issued in that window must
 /// complete the caller's cancel promptly instead of parking forever on a
 /// silent or withholding server — the same hazard the data loops guard.
 /// pvxs `_cancel()` completes synchronously even in the Creating phase and
@@ -4467,21 +4579,15 @@ async fn recv_monitor_init(
     }
 }
 
-/// Single-shot variant of [`await_frame`] for the new TwoShot ioid
-/// router path. Avoids the per-op `unbounded_channel` allocation —
-/// the reader task pops oneshots FIFO from `IoidSlot::TwoShot`'s
-/// VecDeque, so each pipelined GET / PUT response lands directly on
-/// a stack-allocated oneshot future.
+/// Single-shot variant of [`await_reply`]. Avoids the per-op
+/// `unbounded_channel` allocation — the reader task pops oneshots FIFO
+/// from the op's `ReplyTo::Each` VecDeque, so each GET / PUT response
+/// lands directly on a stack-allocated oneshot future.
 async fn await_oneshot_frame(
     rx: tokio::sync::oneshot::Receiver<Reply>,
-    op_timeout: Duration,
 ) -> PvaResult<super::decode::Frame> {
-    timeout(op_timeout, async {
-        let reply = rx.await.map_err(|_| PvaError::Disconnected)?;
-        Ok(reply.settle().await)
-    })
-    .await
-    .map_err(|_| PvaError::Timeout)?
+    let reply = rx.await.map_err(|_| PvaError::Disconnected)?;
+    Ok(reply.settle().await)
 }
 
 pub(super) fn sentinel_all_fields() -> &'static [u8] {
@@ -4505,10 +4611,11 @@ fn value_target_desc(intro: &FieldDesc) -> &FieldDesc {
 /// against the prototype and lower it to a full [`PvField`] via
 /// [`build_put_value`]. pvAccessCPP `pvtoolsSrc/pvput.cpp:144-178`:
 ///
-/// - scalar-array `.value`: a lone `[...]` token is the JSON-array
-///   shortcut (`value=[...]`); otherwise the first token is the
-///   compatibility length and is dropped (`bare.slice(1)`), the rest
-///   are the elements.
+/// - a lone `[...]` token is `value=[...]` whatever `.value` is, parsed as
+///   JSON as pvxs `put.cpp:132-133` does, so `"a,b"` is one element and a
+///   union takes its member as `json.cpp:362-399` assigns one.
+/// - scalar-array `.value`: the first token is the compatibility length
+///   and is dropped (`bare.slice(1)`), the rest are the elements.
 /// - scalar `.value`: exactly one token (more than one is rejected,
 ///   matching upstream's "Can't assign multiple values to scalar").
 /// - any other shape: tokens are space-joined and lowered as-is; a
@@ -4517,19 +4624,17 @@ fn value_target_desc(intro: &FieldDesc) -> &FieldDesc {
 /// The decision needs the prototype, so this runs from inside the PUT
 /// op after INIT (see [`op_put_inner_build`]).
 fn build_put_value_from_tokens(intro: &FieldDesc, tokens: &[String]) -> PvaResult<PvField> {
+    // The first character, untrimmed, as pvput.cpp:144 tests it.
+    if let [token] = tokens
+        && token.starts_with('[')
+    {
+        let json = parse_pvput_json(token.trim()).map_err(PvaError::InvalidValue)?;
+        return with_value(intro, |desc| {
+            parse_json_into_field(desc, &json, 0, &mut BitSet::new())
+        });
+    }
     match value_target_desc(intro) {
         FieldDesc::ScalarArray(st) => {
-            // The first character, untrimmed, as pvput.cpp:144 tests it.
-            if tokens.len() == 1 && tokens[0].starts_with('[') {
-                // JSON-array shortcut: `value=[...]`. Strip the outer
-                // brackets; the inner is already comma-separated scalars.
-                let t = tokens[0].trim();
-                let inner = t
-                    .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .unwrap_or(t);
-                return plain_value(intro, inner);
-            }
             // Legacy positional: the first token is the length, ignored, and
             // each one after it is an element, whole, as pvput.cpp:172-176
             // hands `bare` to putFrom: `a,b` is one string and ` a` keeps
@@ -4793,7 +4898,8 @@ fn assign_fields(
         let (path, leaf) = &assignments[i];
         let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
         let desc = field_desc_at_path(intro, &parts).ok_or_else(|| missing(path))?;
-        let Some(pv) = leaf_into_field(desc, leaf, bit, &mut changed)? else {
+        let cur = field_at_path(&value, &parts);
+        let Some(pv) = leaf_into_field(desc, cur, leaf, bit, &mut changed)? else {
             continue;
         };
         assign_at_path(&mut value, intro, &parts, pv);
@@ -4801,26 +4907,31 @@ fn assign_fields(
     Ok((value, changed))
 }
 
-/// What `leaf` assigns into a field of shape `desc` at `bit`, marking in
-/// `changed` each leaf it writes: pvxs `Value::copyIn` on the field a PUT
-/// addresses, which the put builder rethrows for a named field
-/// (`clientget.cpp:31-38`). A structure takes no scalar, array or text
-/// (`data.cpp:765`), so naming one is an error, never its defaults. Text
-/// parses as the CLI does; typed pvData as [`typed_into_field`].
+/// What `leaf` assigns into a field of shape `desc` at `bit`, holding
+/// `cur`, marking in `changed` each leaf it writes: pvxs `Value::copyIn` on
+/// the field a PUT addresses, which the put builder rethrows for a named
+/// field (`clientget.cpp:31-38`). A structure takes no scalar, array or
+/// text (`data.cpp:765`), so naming one is an error, never its defaults.
+/// Text parses as the CLI does, into a union as [`build_put_union`] puts
+/// it; typed pvData as [`typed_into_field`].
 fn leaf_into_field(
     desc: &FieldDesc,
+    cur: Option<&PvField>,
     leaf: &PutLeaf,
     bit: usize,
     changed: &mut BitSet,
 ) -> PvaResult<Option<PvField>> {
     match leaf {
         PutLeaf::Str(text) => {
-            let pv = build_put_value(desc, text)?;
+            let pv = match desc {
+                FieldDesc::Union { .. } => build_put_union(desc, cur, text)?,
+                _ => build_put_value(desc, text)?,
+            };
             changed.set(bit);
             Ok(Some(pv))
         }
-        PutLeaf::Typed(pv) => typed_into_field(desc, pv, None, bit, changed),
-        PutLeaf::Declared(ty, pv) => typed_into_field(desc, pv, Some(ty), bit, changed),
+        PutLeaf::Typed(pv) => typed_into_field(desc, cur, pv, None, bit, changed),
+        PutLeaf::Declared(ty, pv) => typed_into_field(desc, cur, pv, Some(ty), bit, changed),
     }
 }
 
@@ -4839,6 +4950,7 @@ fn struct_refuses(source: &FieldDesc) -> PvaError {
 fn members_into(
     struct_id: &str,
     fields: &[(String, FieldDesc)],
+    cur: Option<&PvField>,
     src: &PvStructure,
     src_ty: Option<&FieldDesc>,
     bit: usize,
@@ -4864,10 +4976,14 @@ fn members_into(
                 None
             }
         });
+        let child_cur = match cur {
+            Some(PvField::Structure(c)) => c.get_field(name),
+            _ => None,
+        };
         let value = match (child, member) {
             (Some(FieldDesc::Structure { struct_id, fields }), PvField::Structure(s)) => {
                 PvField::Structure(members_into(
-                    struct_id, fields, s, member_ty, child_bit, changed,
+                    struct_id, fields, child_cur, s, member_ty, child_bit, changed,
                 )?)
             }
             (_, PvField::Structure(s)) => match first_leaf(s) {
@@ -4876,7 +4992,7 @@ fn members_into(
             },
             (None, _) => return Err(absent(name)),
             (Some(child), _) => {
-                match typed_into_field(child, member, member_ty, child_bit, changed)? {
+                match typed_into_field(child, child_cur, member, member_ty, child_bit, changed)? {
                     Some(v) => v,
                     None => continue,
                 }
@@ -4900,6 +5016,7 @@ fn first_leaf(s: &PvStructure) -> Option<&str> {
 /// ([`members_into`]), a leaf as [`typed_leaf_into_field`] converts it.
 fn typed_into_field(
     desc: &FieldDesc,
+    cur: Option<&PvField>,
     pv: &PvField,
     src_ty: Option<&FieldDesc>,
     bit: usize,
@@ -4907,12 +5024,12 @@ fn typed_into_field(
 ) -> PvaResult<Option<PvField>> {
     match (desc, pv) {
         (FieldDesc::Structure { struct_id, fields }, PvField::Structure(src)) => {
-            members_into(struct_id, fields, src, src_ty, bit, changed)
+            members_into(struct_id, fields, cur, src, src_ty, bit, changed)
                 .map(|s| Some(PvField::Structure(s)))
         }
         (FieldDesc::Structure { .. }, _) => Err(struct_refuses(&pv.descriptor())),
         _ => {
-            let out = typed_leaf_into_field(desc, pv, src_ty)?;
+            let out = typed_leaf_into_field(desc, cur, pv, src_ty)?;
             if out.is_some() {
                 changed.set(bit);
             }
@@ -4926,19 +5043,25 @@ fn typed_into_field(
 /// (`pvalink_channel.cpp:147-178`): an array field takes the array, a
 /// scalar field the first element converted (`data.cpp:535-593`), and
 /// `None` for an empty array, which pvxs skips. A scalar field takes no
-/// compound (`data.cpp:518-532`); any other field takes `pv` as pvxs
-/// `copyIn` copies it ([`copy_in_field`](crate::pvdata::copy_in_field)),
-/// a scalar into an array field as a one-element array.
+/// compound (`data.cpp:518-532`); any other field, holding `cur`, takes
+/// `pv` as pvxs `copyIn` copies it
+/// ([`copy_in_field`](crate::pvdata::copy_in_field)), a scalar into an
+/// array field as the one-element array a pvalink's put queue holds
+/// (`pvalink_channel.cpp:149`).
 fn typed_leaf_into_field(
     desc: &FieldDesc,
+    cur: Option<&PvField>,
     pv: &PvField,
     src_ty: Option<&FieldDesc>,
 ) -> PvaResult<Option<PvField>> {
     let FieldDesc::Scalar(t) = desc else {
         if let (FieldDesc::ScalarArray(_), PvField::Scalar(sv)) = (desc, pv) {
-            return Ok(Some(PvField::ScalarArray(vec![sv.clone()])));
+            let one = PvField::ScalarArray(vec![sv.clone()]);
+            return crate::pvdata::copy_in_field(desc, cur, None, &one)
+                .map(Some)
+                .ok_or_else(|| refused(desc, &one));
         }
-        return crate::pvdata::copy_in_field(desc, src_ty, pv)
+        return crate::pvdata::copy_in_field(desc, cur, src_ty, pv)
             .map(Some)
             .ok_or_else(|| refused(desc, pv));
     };
@@ -4998,95 +5121,120 @@ fn field_desc_at_path<'a>(desc: &'a FieldDesc, parts: &[&str]) -> Option<&'a Fie
     }
 }
 
-/// Coerce one JSON scalar to a [`ScalarValue`] of the target type, the
-/// pvData `PVScalar::putFrom` coercion the JSON parser applies per token
-/// (parseinto.cpp:60-66, `valueAssign` → `castUnsafe`): a JSON number
-/// lands in any numeric type (float→int truncates, like a C++ static
-/// cast), and a JSON bool maps to 0/1 for numerics. A JSON string is
+/// One JSON scalar into a field of type `st` as pvxs converts what
+/// `apply_ast` hands it: by `copyIn` into a scalar field (`data.cpp:536-603`),
+/// which refuses a real into a bool, and by `convertArr` into an array
+/// element (`json.cpp:415-431`); `side` says which. A JSON string is
 /// `Value::from(std::string)` (pvxs `json.cpp:375`).
-fn json_scalar_to_value(st: ScalarType, j: &serde_json::Value) -> PvaResult<ScalarValue> {
-    use ScalarType as T;
-    use serde_json::Value as J;
-    if let J::String(s) = j {
+fn json_scalar_to_value(
+    st: ScalarType,
+    j: &PutJson,
+    side: crate::pvdata::ScalarCopy,
+) -> PvaResult<ScalarValue> {
+    if let PutJson::String(s) = j {
         return crate::pvdata::convert::scalar_from_str(st, s)
             .map_err(|e| PvaError::InvalidValue(e.to_string()));
     }
-    // Any JSON scalar as a wide integer (i128 holds every i64/u64 exactly;
-    // a float source truncates toward zero, matching `static_cast`).
-    let as_int = || -> Option<i128> {
-        match j {
-            J::Number(n) => n
-                .as_i64()
-                .map(|v| v as i128)
-                .or_else(|| n.as_u64().map(|v| v as i128))
-                .or_else(|| n.as_f64().map(|f| f as i128)),
-            J::Bool(b) => Some(*b as i128),
-            _ => None,
-        }
-    };
-    let as_float = || -> Option<f64> {
-        match j {
-            J::Number(n) => n.as_f64(),
-            J::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-            _ => None,
-        }
-    };
-    let int_err = || PvaError::InvalidValue(format!("cannot assign JSON {j} to an integer field"));
-    let float_err =
-        || PvaError::InvalidValue(format!("cannot assign JSON {j} to a floating field"));
-    Ok(match st {
-        T::Boolean => match j {
-            J::Bool(b) => ScalarValue::Boolean(*b),
-            J::Number(n) => ScalarValue::Boolean(n.as_f64().map(|f| f != 0.0).unwrap_or(false)),
-            _ => {
-                return Err(PvaError::InvalidValue(format!(
-                    "cannot assign JSON {j} to a bool field"
-                )));
-            }
-        },
-        T::Byte => ScalarValue::Byte(as_int().ok_or_else(int_err)? as i8),
-        T::Short => ScalarValue::Short(as_int().ok_or_else(int_err)? as i16),
-        T::Int => ScalarValue::Int(as_int().ok_or_else(int_err)? as i32),
-        T::Long => ScalarValue::Long(as_int().ok_or_else(int_err)? as i64),
-        T::UByte => ScalarValue::UByte(as_int().ok_or_else(int_err)? as u8),
-        T::UShort => ScalarValue::UShort(as_int().ok_or_else(int_err)? as u16),
-        T::UInt => ScalarValue::UInt(as_int().ok_or_else(int_err)? as u32),
-        T::ULong => ScalarValue::ULong(as_int().ok_or_else(int_err)? as u64),
-        T::Float => ScalarValue::Float(as_float().ok_or_else(float_err)? as f32),
-        T::Double => ScalarValue::Double(as_float().ok_or_else(float_err)?),
-        T::String => match j {
-            J::Number(n) => ScalarValue::String(n.to_string().into()),
-            J::Bool(b) => ScalarValue::String(b.to_string().into()),
-            _ => {
-                return Err(PvaError::InvalidValue(format!(
-                    "cannot assign JSON {j} to a string field"
-                )));
-            }
-        },
-    })
+    json_scalar(j)
+        .and_then(|v| crate::pvdata::coerce_scalar(&v, st, side))
+        .ok_or_else(|| PvaError::InvalidValue(format!("cannot assign JSON {j} to a {st:?} field")))
 }
 
 /// Infer an `any` (variant) value from a JSON scalar — narrowest type that
 /// holds it, mirroring pvData's variant-union assignment which wraps the
 /// JSON token's native scalar type (parseinto.cpp:99-104).
-fn json_to_variant(j: &serde_json::Value) -> PvaResult<(FieldDesc, PvField)> {
-    use serde_json::Value as J;
-    let (st, sv) = match j {
-        J::Bool(b) => (ScalarType::Boolean, ScalarValue::Boolean(*b)),
-        J::Number(n) if n.is_i64() => (ScalarType::Long, ScalarValue::Long(n.as_i64().unwrap())),
-        J::Number(n) if n.is_u64() => (ScalarType::ULong, ScalarValue::ULong(n.as_u64().unwrap())),
-        J::Number(n) => (
-            ScalarType::Double,
-            ScalarValue::Double(n.as_f64().unwrap_or(0.0)),
-        ),
-        J::String(s) => (ScalarType::String, ScalarValue::String(s.clone().into())),
-        _ => {
-            return Err(PvaError::InvalidValue(
-                "cannot infer an 'any' value from a JSON array, object, or null".to_string(),
-            ));
-        }
+fn json_to_variant(j: &PutJson) -> PvaResult<(FieldDesc, PvField)> {
+    let sv = json_scalar(j).ok_or_else(|| {
+        PvaError::InvalidValue(
+            "cannot infer an 'any' value from a JSON array, object, or null".to_string(),
+        )
+    })?;
+    Ok((FieldDesc::Scalar(sv.scalar_type()), PvField::Scalar(sv)))
+}
+
+/// A JSON bool, number or string as the scalar of its own type.
+fn json_scalar(j: &PutJson) -> Option<ScalarValue> {
+    use epics_base_rs::json5::Number as N;
+    Some(match j {
+        PutJson::Bool(b) => ScalarValue::Boolean(*b),
+        PutJson::Number(N::Int(v)) => ScalarValue::Long(*v),
+        PutJson::Number(N::Float(f)) => ScalarValue::Double(*f),
+        PutJson::String(s) => ScalarValue::String(s.clone().into()),
+        _ => return None,
+    })
+}
+
+/// pvxs `type_from_ast` and `apply_ast` of a JSON value with no field type
+/// to go by (`json.cpp:274-350`): a scalar as its own type, `null` as a null
+/// `any`, an object as a structure of its keys, and an array as the scalar
+/// array of its widest element, a double above an integer above a bool
+/// (an empty one is a double[]). An array holding a null, an array, an
+/// object or a string beside a number has no type, nor has an object with
+/// a repeated key, on which pvxs asserts.
+fn json_infer(j: &PutJson) -> PvaResult<(FieldDesc, PvField)> {
+    let untyped = |why: &str| {
+        Err(PvaError::InvalidValue(format!(
+            "no type for JSON {j}: {why}"
+        )))
     };
-    Ok((FieldDesc::Scalar(st), PvField::Scalar(sv)))
+    match j {
+        PutJson::Null => Ok((
+            FieldDesc::Variant,
+            PvField::Variant(Box::new(VariantValue {
+                desc: None,
+                value: PvField::Null,
+            })),
+        )),
+        PutJson::Object(pairs) => {
+            let mut fields = Vec::with_capacity(pairs.len());
+            let mut s = PvStructure::new("");
+            for (name, v) in pairs {
+                if fields.iter().any(|(n, _)| n == name) {
+                    return untyped(&format!("key '{name}' repeats"));
+                }
+                let (d, value) = json_infer(v)?;
+                fields.push((name.clone(), d));
+                s.fields.push((name.clone(), value));
+            }
+            Ok((
+                FieldDesc::Structure {
+                    struct_id: String::new(),
+                    fields: fields.into(),
+                },
+                PvField::Structure(s),
+            ))
+        }
+        PutJson::Array(items) => {
+            let mut elems = Vec::with_capacity(items.len());
+            let mut widest = ScalarType::Double;
+            for (i, e) in items.iter().enumerate() {
+                let Some(v) = json_scalar(e) else {
+                    return untyped("an array of a null, an array or an object");
+                };
+                let t = v.scalar_type();
+                widest = match (i, widest, t) {
+                    (0, _, t) => t,
+                    (_, w, t) if w == t => w,
+                    (_, ScalarType::String, _) | (_, _, ScalarType::String) => {
+                        return untyped("an array of a string beside a number");
+                    }
+                    (_, ScalarType::Double, _) | (_, _, ScalarType::Double) => ScalarType::Double,
+                    (_, ScalarType::Boolean, t) | (_, t, ScalarType::Boolean) => t,
+                    (_, w, _) => w,
+                };
+                elems.push(v);
+            }
+            let elems = elems
+                .iter()
+                .map(|v| crate::pvdata::coerce_scalar(v, widest, crate::pvdata::ScalarCopy::Array))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| {
+                    PvaError::InvalidValue(format!("JSON {j} does not convert into {widest:?}[]"))
+                })?;
+            Ok((FieldDesc::ScalarArray(widest), PvField::ScalarArray(elems)))
+        }
+        _ => json_to_variant(j),
+    }
 }
 
 /// Lower a parsed JSON value into a [`PvField`] matching `desc`, marking
@@ -5098,17 +5246,17 @@ fn json_to_variant(j: &serde_json::Value) -> PvaResult<(FieldDesc, PvField)> {
 /// assigned leaf (not the container — so unmentioned siblings keep
 /// their server value); a scalar / scalar-array / array element marks its
 /// own bit. An unknown JSON key is an error, like pvData's
-/// `getSubFieldT` (parseinto.cpp:212). Union targets are rejected (pvData's
-/// member auto-select is ambiguous from a bare CLI token).
+/// `getSubFieldT` (parseinto.cpp:212). A union is assigned as pvxs
+/// `json::Parse().into()` assigns one ([`json_into_union`]).
 fn parse_json_into_field(
     desc: &FieldDesc,
-    j: &serde_json::Value,
+    j: &PutJson,
     base_bit: usize,
     changed: &mut BitSet,
 ) -> PvaResult<PvField> {
     match desc {
         FieldDesc::Scalar(st) => {
-            let v = json_scalar_to_value(*st, j)?;
+            let v = json_scalar_to_value(*st, j, crate::pvdata::ScalarCopy::In)?;
             changed.set(base_bit);
             Ok(PvField::Scalar(v))
         }
@@ -5120,7 +5268,11 @@ fn parse_json_into_field(
             })?;
             let mut items = Vec::with_capacity(arr.len());
             for e in arr {
-                items.push(json_scalar_to_value(*st, e)?);
+                items.push(json_scalar_to_value(
+                    *st,
+                    e,
+                    crate::pvdata::ScalarCopy::Array,
+                )?);
             }
             changed.set(base_bit);
             Ok(PvField::ScalarArray(items))
@@ -5131,26 +5283,8 @@ fn parse_json_into_field(
                     "expected a JSON object for a structure field, got {j}"
                 ))
             })?;
-            // pvData `getSubFieldT` throws on an unknown key (parseinto.cpp:212).
-            for k in obj.keys() {
-                if !fields.iter().any(|(n, _)| n == k) {
-                    return Err(PvaError::InvalidValue(format!(
-                        "JSON field '{k}' not present in target structure"
-                    )));
-                }
-            }
-            let mut s = PvStructure::new(struct_id);
-            let mut child_bit = base_bit + 1;
-            for (name, child) in fields {
-                if let Some(jv) = obj.get(name) {
-                    let cv = parse_json_into_field(child, jv, child_bit, changed)?;
-                    s.fields.push((name.clone(), cv));
-                }
-                child_bit += child.total_bits();
-            }
-            // The container's own bit stays clear — only assigned leaves are
-            // marked, so unmentioned siblings keep their server-side value.
-            Ok(PvField::Structure(s))
+            json_into_struct(struct_id, fields, obj, None, base_bit, changed)
+                .map(PvField::Structure)
         }
         FieldDesc::StructureArray { struct_id, fields } => {
             let arr = j.as_array().ok_or_else(|| {
@@ -5197,18 +5331,186 @@ fn parse_json_into_field(
             })?;
             let mut items = Vec::with_capacity(arr.len());
             for e in arr {
-                let (vd, vv) = json_to_variant(e)?;
-                items.push(Some(VariantValue {
-                    desc: Some(vd),
-                    value: vv,
-                }));
+                // pvxs leaves a `null` element empty, and its parser asserts
+                // on an array directly in an array (`json.cpp:240`).
+                let item = match e {
+                    PutJson::Null => None,
+                    PutJson::Array(_) => {
+                        return Err(PvaError::InvalidValue(format!(
+                            "an any[] element cannot be a JSON array, got {e}"
+                        )));
+                    }
+                    _ => {
+                        let (desc, value) = json_infer(e)?;
+                        Some(VariantValue {
+                            desc: Some(desc),
+                            value,
+                        })
+                    }
+                };
+                items.push(item);
             }
             changed.set(base_bit);
             Ok(PvField::VariantArray(items))
         }
-        FieldDesc::Union { .. } | FieldDesc::UnionArray { .. } => Err(PvaError::InvalidValue(
-            "JSON assignment to a union field is not supported".to_string(),
-        )),
+        FieldDesc::Union { .. } => {
+            let u = json_into_union(desc, j, None)?;
+            changed.set(base_bit);
+            Ok(u)
+        }
+        FieldDesc::UnionArray {
+            struct_id,
+            variants,
+        } => {
+            let arr = j.as_array().ok_or_else(|| {
+                PvaError::InvalidValue(format!(
+                    "expected a JSON array for a union[] field, got {j}"
+                ))
+            })?;
+            let elem_desc = FieldDesc::Union {
+                struct_id: struct_id.clone(),
+                variants: variants.clone(),
+            };
+            let mut items = Vec::with_capacity(arr.len());
+            for e in arr {
+                // A `null` is a null element (json.cpp:392).
+                if matches!(e, PutJson::Null) {
+                    items.push(None);
+                    continue;
+                }
+                match json_into_union(&elem_desc, e, None)? {
+                    PvField::Union {
+                        selector,
+                        variant_name,
+                        value,
+                    } => items.push(Some(UnionItem {
+                        selector,
+                        variant_name,
+                        value: *value,
+                    })),
+                    other => {
+                        return Err(PvaError::InvalidValue(format!(
+                            "internal: union element built as {other:?}"
+                        )));
+                    }
+                }
+            }
+            changed.set(base_bit);
+            Ok(PvField::UnionArray(items))
+        }
+    }
+}
+
+/// pvxs `apply_ast` of an object into a structure (`json.cpp:377-383`): each
+/// key in document order assigns its member over `cur`, a repeated one over
+/// what it assigned before. An unknown key is an error, as pvData
+/// `getSubFieldT` throws (`parseinto.cpp:212`). Only assigned leaves are
+/// marked, so unmentioned siblings keep their server-side value.
+fn json_into_struct(
+    struct_id: &str,
+    fields: &[(String, FieldDesc)],
+    obj: &[(String, PutJson)],
+    cur: Option<PvStructure>,
+    base_bit: usize,
+    changed: &mut BitSet,
+) -> PvaResult<PvStructure> {
+    let mut held: Vec<Option<PvField>> = fields
+        .iter()
+        .map(|(n, _)| cur.as_ref().and_then(|c| c.get_field(n).cloned()))
+        .collect();
+    for (key, jv) in obj {
+        let i = fields.iter().position(|(n, _)| n == key).ok_or_else(|| {
+            PvaError::InvalidValue(format!(
+                "JSON field '{key}' not present in target structure"
+            ))
+        })?;
+        let bit = base_bit
+            + 1
+            + fields[..i]
+                .iter()
+                .map(|(_, d)| d.total_bits())
+                .sum::<usize>();
+        held[i] = Some(json_onto(&fields[i].1, jv, held[i].take(), bit, changed)?);
+    }
+    let mut s = PvStructure::new(struct_id);
+    s.fields = fields
+        .iter()
+        .zip(held)
+        .filter_map(|((name, _), v)| Some((name.clone(), v?)))
+        .collect();
+    Ok(s)
+}
+
+/// [`parse_json_into_field`] over `cur`, what an earlier key of the same name
+/// assigned to the field: a structure or union takes the later one into what
+/// it holds, anything else is overwritten.
+fn json_onto(
+    desc: &FieldDesc,
+    j: &PutJson,
+    cur: Option<PvField>,
+    base_bit: usize,
+    changed: &mut BitSet,
+) -> PvaResult<PvField> {
+    match (desc, cur, j) {
+        (
+            FieldDesc::Structure { struct_id, fields },
+            Some(PvField::Structure(c)),
+            PutJson::Object(obj),
+        ) => json_into_struct(struct_id, fields, obj, Some(c), base_bit, changed)
+            .map(PvField::Structure),
+        (FieldDesc::Union { .. }, Some(c), _) => {
+            let u = json_into_union(desc, j, Some(&c))?;
+            changed.set(base_bit);
+            Ok(u)
+        }
+        _ => parse_json_into_field(desc, j, base_bit, changed),
+    }
+}
+
+/// pvxs `apply_ast` into a union holding `cur` (`json.cpp:362-380`): `null`
+/// unselects it, each key of an object selects that member, keeping what it
+/// held if it was selected, and assigns into it, so the last key stands, and
+/// a scalar goes into the selected member, or else the first member it
+/// converts into (`data.cpp:708-727`). An array assigns none.
+fn json_into_union(desc: &FieldDesc, j: &PutJson, cur: Option<&PvField>) -> PvaResult<PvField> {
+    let FieldDesc::Union { variants, .. } = desc else {
+        return Err(PvaError::InvalidValue(format!(
+            "internal: json_into_union on {desc}"
+        )));
+    };
+    if let Some(members) = j.as_object() {
+        let mut u = cur.cloned().unwrap_or_else(|| default_value_for(desc));
+        for (name, jv) in members {
+            let (selector, (_, member)) = variants
+                .iter()
+                .enumerate()
+                .find(|(_, (n, _))| n == name)
+                .ok_or_else(|| PvaError::InvalidValue(format!("no member '{name}' in union")))?;
+            let held = match std::mem::replace(&mut u, PvField::Null) {
+                PvField::Union {
+                    selector: s, value, ..
+                } if s == selector as i32 => Some(*value),
+                _ => None,
+            };
+            let value = json_onto(member, jv, held, 0, &mut BitSet::new())?;
+            u = PvField::Union {
+                selector: selector as i32,
+                variant_name: name.clone(),
+                value: Box::new(value),
+            };
+        }
+        return Ok(u);
+    }
+    match j {
+        PutJson::Null => Ok(default_value_for(desc)),
+        PutJson::Array(_) => Err(PvaError::InvalidValue(format!(
+            "a JSON array assigns no member of a union, got {j}"
+        ))),
+        _ => {
+            let (src_ty, src) = json_to_variant(j)?;
+            crate::pvdata::copy_in_field(desc, cur, Some(&src_ty), &src)
+                .ok_or_else(|| PvaError::InvalidValue(format!("no member of the union takes {j}")))
+        }
     }
 }
 
@@ -5231,12 +5533,13 @@ fn parse_json_into_field(
 /// `{value:1}`, a `// comment` or a single-quoted string are input C
 /// accepts, and `serde_json` alone rejected every one of them. The
 /// conversion is `epics_base_rs::json5`, the workspace's single reader of
-/// that dialect.
-fn parse_pvput_json(raw: &str) -> Result<serde_json::Value, String> {
-    let strict = epics_base_rs::json5::relaxed_to_strict(raw)
-        .map_err(|e| format!("invalid JSON value: {e}"))?;
-    serde_json::from_str(&strict).map_err(|e| format!("invalid JSON value: {e}"))
+/// that dialect, read whole so `NaN` and `Infinity` stay doubles as yajl
+/// lexes them (`yajl_lex.c:673-693`).
+fn parse_pvput_json(raw: &str) -> Result<PutJson, String> {
+    epics_base_rs::json5::parse(raw).map_err(|e| format!("invalid JSON value: {e}"))
 }
+
+type PutJson = epics_base_rs::json5::Value;
 
 fn build_put_field_pairs(
     intro: &FieldDesc,
@@ -5283,10 +5586,9 @@ fn build_put_field_pairs(
 /// Classify the raw CLI PUT tokens against the server prototype and
 /// build the `(value, changed-bits)` delta — deferring every
 /// field-vs-bare decision until the prototype is known, exactly like
-/// pvAccessCPP `pvtoolsSrc/pvput.cpp:109-235`. The pre-fix CLI guessed
-/// at parse time (any `=` token forced field mode, mixed input was
-/// rejected before contacting the server); this runs from inside the
-/// PUT op after INIT, where `intro` is the real structure.
+/// pvAccessCPP `pvtoolsSrc/pvput.cpp:109-235`. It runs inside the PUT op
+/// after INIT, where `intro` is the real structure, so no `=` token is
+/// judged before the server's type is known.
 ///
 /// Rules (pvput.cpp:109-148):
 /// - a token without `=` is a bare value;
@@ -5298,11 +5600,11 @@ fn build_put_field_pairs(
 /// - bare values and field pairs both present → "Can't mix" (pvput.cpp:139-140);
 /// - everything ignored → "No valid value(s)" (pvput.cpp:141-143).
 ///
-/// A lone `[...]` is the `value=[...]` shorthand and a lone `{...}` is JSON
-/// top mode (the whole object parsed into the root structure with
-/// leaf-level marking); every other bare value lowers through
-/// [`build_put_value_from_tokens`] (legacy positional array length-drop)
-/// and field pairs lower through [`build_put_field_pairs`] (JSON-aware).
+/// A lone `{...}` is JSON top mode (the whole object parsed into the root
+/// structure with leaf-level marking); every other bare value, the lone
+/// `[...]` shorthand among them, lowers through
+/// [`build_put_value_from_tokens`] and field pairs lower through
+/// [`build_put_field_pairs`] (JSON-aware).
 fn build_put_from_args(
     intro: &FieldDesc,
     tokens: &[String],
@@ -5351,22 +5653,12 @@ fn build_put_from_args(
         ));
     }
 
-    // pvput.cpp:144-148: a lone `[...]` is shorthand for `value=[...]`, so it
-    // lowers through the same JSON-array field path. Only when the prototype
-    // exposes a `.value` member — a bare-leaf prototype keeps the legacy
-    // positional handling in `build_put_value_from_tokens`, where pvput's
-    // root is always a structure.
-    //
-    // Both tests read the untrimmed first character, as pvput.cpp's
-    // `bare[0][0]` does: a value led by a space is a plain value.
-    if bare.len() == 1 && bare[0].starts_with('[') && intro.bit_for_path("value").is_some() {
-        pairs.push(("value".to_string(), bare.remove(0)));
-    }
-
     // pvput.cpp:150-153: a lone `{...}` is JSON top mode — parse the whole
     // object into the root structure, marking each assigned leaf
     // (`parseJSON(strm, root, &args.tosend)`). pvput's root is always a
-    // structure, so this only applies to a structure prototype.
+    // structure, so this only applies to a structure prototype. The test
+    // reads the untrimmed first character, as pvput.cpp's `bare[0][0]`
+    // does: a value led by a space is a plain value.
     if bare.len() == 1 && bare[0].starts_with('{') && matches!(intro, FieldDesc::Structure { .. }) {
         let json = parse_pvput_json(bare[0].trim()).map_err(PvaError::InvalidValue)?;
         let mut changed = BitSet::new();
@@ -5404,18 +5696,25 @@ fn build_put_value(desc: &FieldDesc, value_str: &str) -> PvaResult<PvField> {
         // pvxs `copyIn` takes no text into a structure (`data.cpp:765`);
         // filling one member would send the rest at their defaults.
         FieldDesc::Structure { .. } => Err(struct_refuses(&FieldDesc::Scalar(ScalarType::String))),
-        FieldDesc::Union { variants, .. } => build_put_union(variants, value_str),
-        FieldDesc::UnionArray { variants, .. } => {
+        FieldDesc::Union { .. } => build_put_union(desc, None, value_str),
+        FieldDesc::UnionArray {
+            struct_id,
+            variants,
+        } => {
             // Element-per-token: each `;`-separated token becomes one
             // union element built via `build_put_union`. An empty input
             // is a legal zero-length array.
+            let element = FieldDesc::Union {
+                struct_id: struct_id.clone(),
+                variants: variants.clone(),
+            };
             let mut items = Vec::new();
             for tok in value_str
                 .split(';')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let elem = build_put_union(variants, tok)?;
+                let elem = build_put_union(&element, None, tok)?;
                 match elem {
                     PvField::Union {
                         selector,
@@ -5475,55 +5774,17 @@ fn build_put_value(desc: &FieldDesc, value_str: &str) -> PvaResult<PvField> {
     }
 }
 
-/// Build a union PUT value. The variant is selected either
-/// explicitly — `value_str` of the form `variantName=payload` (or
-/// `variantName:payload`) — or implicitly by picking the first variant
-/// whose descriptor the bare payload parses against. An empty
-/// `value_str` produces the null union (`selector == -1`).
-fn build_put_union(variants: &[(String, FieldDesc)], value_str: &str) -> PvaResult<PvField> {
-    let trimmed = value_str.trim();
-    if trimmed.is_empty() {
-        return Ok(PvField::Union {
-            selector: -1,
-            variant_name: String::new(),
-            value: Box::new(PvField::Null),
-        });
-    }
-
-    // Explicit `name=payload` / `name:payload` selection. The split
-    // point is the first `=` or `:`; a leading variant name that itself
-    // contains neither is required for the explicit form to engage.
-    let explicit = trimmed
-        .find(['=', ':'])
-        .map(|i| (trimmed[..i].trim(), trimmed[i + 1..].trim()));
-    if let Some((name, payload)) = explicit {
-        if let Some(idx) = variants.iter().position(|(n, _)| n == name) {
-            let (_, vdesc) = &variants[idx];
-            let value = build_put_value(vdesc, payload)?;
-            return Ok(PvField::Union {
-                selector: idx as i32,
-                variant_name: name.to_string(),
-                value: Box::new(value),
-            });
-        }
-        // Name not found — fall through to implicit matching against the
-        // whole `value_str` so e.g. a timestamp "1:2:3" still parses.
-    }
-
-    // Implicit: first variant the bare payload builds against cleanly.
-    for (idx, (name, vdesc)) in variants.iter().enumerate() {
-        if let Ok(value) = build_put_value(vdesc, trimmed) {
-            return Ok(PvField::Union {
-                selector: idx as i32,
-                variant_name: name.clone(),
-                value: Box::new(value),
-            });
-        }
-    }
-    Err(PvaError::InvalidValue(format!(
-        "value '{value_str}' does not match any union variant; \
-         use 'variantName=value' to select explicitly"
-    )))
+/// A union PUT value from text: pvxs `copyIn` of a string into the put's
+/// union holding `cur`, which converts it into the member `cur` selects,
+/// else selects the first member it converts into (`data.cpp:708-727`).
+/// The text is never split and never null.
+fn build_put_union(
+    union: &FieldDesc,
+    cur: Option<&PvField>,
+    value_str: &str,
+) -> PvaResult<PvField> {
+    let text = PvField::Scalar(ScalarValue::String(value_str.into()));
+    crate::pvdata::copy_in_field(union, cur, None, &text).ok_or_else(|| refused(union, &text))
 }
 
 /// Build a variant ("any") PUT value. pvxs `put.cpp:135` assigns the text
@@ -5570,7 +5831,7 @@ fn build_put_struct_element(desc: &FieldDesc, value_str: &str) -> PvaResult<PvFi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pvdata::encode::{decode_pv_field, encode_pv_field};
+    use crate::pvdata::encode::{decode_pv_field, encode_pv_field, encode_pv_field_with_bitset};
     use std::io::Cursor;
 
     /// Monitor `-F delta` must mark only the leaves the server flagged
@@ -5897,6 +6158,417 @@ mod tests {
             assert_eq!(string_array(&v), [" a", "b ", ""]);
         }
 
+        /// A lone `[...]` is JSON into `.value` whatever its shape, as pvxs
+        /// parses it (`put.cpp:132-133`, `json.cpp:389-412`), on both input
+        /// routes: never the text split, or held whole, as elements.
+        #[test]
+        fn a_bracket_token_is_json_for_every_array_shape() {
+            let nt = |value: FieldDesc| FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalarArray:1.0".to_string(),
+                fields: vec![("value".to_string(), value)].into(),
+            };
+            let value_of = |v: PvField| match v {
+                PvField::Structure(mut s) => s.fields.remove(0).1,
+                other => panic!("expected Structure, got {other:?}"),
+            };
+            let any = nt(FieldDesc::VariantArray);
+            let tok = t(&["[1,2]"]);
+            for v in [
+                build_put_value_from_tokens(&any, &tok).unwrap(),
+                build_put_from_args(&any, &tok, None).unwrap().0,
+            ] {
+                let PvField::VariantArray(items) = value_of(v) else {
+                    panic!("expected any[]")
+                };
+                let held: Vec<PvField> = items.into_iter().map(|i| i.unwrap().value).collect();
+                assert_eq!(
+                    held,
+                    [
+                        PvField::Scalar(ScalarValue::Long(1)),
+                        PvField::Scalar(ScalarValue::Long(2))
+                    ]
+                );
+            }
+            let structs = nt(FieldDesc::StructureArray {
+                struct_id: "s".to_string(),
+                fields: vec![("x".to_string(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            });
+            let PvField::StructureArray(items) =
+                value_of(build_put_value_from_tokens(&structs, &t(&["[{x:1.5}]"])).unwrap())
+            else {
+                panic!("expected struct[]")
+            };
+            assert_eq!(
+                items[0].as_ref().unwrap().fields,
+                [("x".to_string(), PvField::Scalar(ScalarValue::Double(1.5)))]
+            );
+        }
+
+        /// A lone `[...]` assigns a union[] as pvxs `json::Parse().into()`
+        /// does (`json.cpp:362-399`, the case `test/testjson.cpp:157-183`
+        /// pins): an object selects its member, a scalar goes to the first
+        /// member it converts into, `null` is a null element. A `value=`
+        /// pair assigns it the same way, as pvxs `put.cpp:131-133` does.
+        #[test]
+        fn a_bracket_token_assigns_union_elements_as_pvxs_does() {
+            use ScalarValue as S;
+            let unions = FieldDesc::Structure {
+                struct_id: "epics:nt/NTUnionArray:1.0".to_string(),
+                fields: vec![(
+                    "value".to_string(),
+                    FieldDesc::UnionArray {
+                        struct_id: String::new(),
+                        variants: vec![
+                            ("bval".to_string(), FieldDesc::Scalar(ScalarType::Boolean)),
+                            ("ival".to_string(), FieldDesc::Scalar(ScalarType::Int)),
+                            ("sval".to_string(), FieldDesc::Scalar(ScalarType::String)),
+                            ("aval".to_string(), FieldDesc::ScalarArray(ScalarType::Int)),
+                        ],
+                    },
+                )]
+                .into(),
+            };
+            let elems = |v: PvField| -> Vec<Option<(i32, PvField)>> {
+                let PvField::Structure(mut s) = v else {
+                    panic!("expected Structure")
+                };
+                let PvField::UnionArray(items) = s.fields.remove(0).1 else {
+                    panic!("expected union[]")
+                };
+                items
+                    .into_iter()
+                    .map(|i| i.map(|u| (u.selector, u.value)))
+                    .collect()
+            };
+            let one = |js: &str| {
+                let tok = t(&[js]);
+                let got = elems(build_put_value_from_tokens(&unions, &tok).unwrap());
+                for args in [tok, t(&[&format!("value={js}")])] {
+                    let sent = build_put_from_args(&unions, &args, None).unwrap().0;
+                    assert_eq!(got, elems(sent), "{args:?}");
+                }
+                got
+            };
+            assert_eq!(
+                one(r#"[{"ival":1},true,null,{"aval":[4,5,6]}]"#),
+                [
+                    Some((1, PvField::Scalar(S::Int(1)))),
+                    Some((0, PvField::Scalar(S::Boolean(true)))),
+                    None,
+                    Some((
+                        3,
+                        PvField::ScalarArray(vec![S::Int(4), S::Int(5), S::Int(6)])
+                    )),
+                ]
+            );
+            assert_eq!(
+                one(r#"[1, 2.5, "x", "7", {"ival":1,"sval":"z"}]"#),
+                [
+                    Some((0, PvField::Scalar(S::Boolean(true)))),
+                    Some((1, PvField::Scalar(S::Int(2)))),
+                    Some((2, PvField::Scalar(S::String("x".into())))),
+                    Some((1, PvField::Scalar(S::Int(7)))),
+                    Some((2, PvField::Scalar(S::String("z".into())))),
+                ]
+            );
+            assert_eq!(one("[{}]"), [Some((-1, PvField::Null))]);
+            for refused in [r#"[{"nope":1}]"#, r#"[{"ival":"abc"}]"#, "[[1]]"] {
+                build_put_value_from_tokens(&unions, &t(&[refused])).unwrap_err();
+            }
+        }
+
+        /// A lone `[...]` on an any[] types each element as pvxs
+        /// `type_from_ast` does (`json.cpp:274-350`, `:401-412`): `null` is
+        /// an empty element, an object a structure of its keys, and an array
+        /// member the scalar array of its widest element.
+        #[test]
+        fn a_bracket_token_types_any_elements_as_pvxs_does() {
+            use ScalarValue as S;
+            let anys = FieldDesc::Structure {
+                struct_id: "s".to_string(),
+                fields: vec![("value".to_string(), FieldDesc::VariantArray)].into(),
+            };
+            let elems = |js: &str| -> PvaResult<Vec<Option<(FieldDesc, PvField)>>> {
+                let PvField::Structure(mut s) = build_put_value_from_tokens(&anys, &t(&[js]))?
+                else {
+                    panic!("expected Structure")
+                };
+                let PvField::VariantArray(items) = s.fields.remove(0).1 else {
+                    panic!("expected any[]")
+                };
+                Ok(items
+                    .into_iter()
+                    .map(|i| i.map(|v| (v.desc.expect("typed"), v.value)))
+                    .collect())
+            };
+            let scalar = |v: S| Some((FieldDesc::Scalar(v.scalar_type()), PvField::Scalar(v)));
+            let member = |js: &str| -> (FieldDesc, PvField) {
+                let mut got = elems(js).unwrap();
+                let Some((FieldDesc::Structure { fields, .. }, PvField::Structure(mut s))) =
+                    got.remove(0)
+                else {
+                    panic!("{js}: not a structure")
+                };
+                (fields.to_vec().remove(0).1, s.fields.remove(0).1)
+            };
+            let array =
+                |t: ScalarType, v: Vec<S>| (FieldDesc::ScalarArray(t), PvField::ScalarArray(v));
+            assert_eq!(elems("[1,null]").unwrap(), [scalar(S::Long(1)), None]);
+            assert_eq!(
+                elems(r#"[1.5,true,"s"]"#).unwrap(),
+                [
+                    scalar(S::Double(1.5)),
+                    scalar(S::Boolean(true)),
+                    scalar(S::String("s".into()))
+                ]
+            );
+            assert_eq!(
+                member(r#"[{"l":[1,2.5]}]"#),
+                array(ScalarType::Double, vec![S::Double(1.0), S::Double(2.5)])
+            );
+            assert_eq!(
+                member(r#"[{"l":[true,2]}]"#),
+                array(ScalarType::Long, vec![S::Long(1), S::Long(2)])
+            );
+            assert_eq!(member(r#"[{"l":[]}]"#), array(ScalarType::Double, vec![]));
+            assert_eq!(
+                member(r#"[{"n":null}]"#),
+                (
+                    FieldDesc::Variant,
+                    PvField::Variant(Box::new(VariantValue {
+                        desc: None,
+                        value: PvField::Null
+                    }))
+                )
+            );
+            let (d, v) = member(r#"[{"s":{"x":1,"y":"z"}}]"#);
+            assert_eq!(
+                d,
+                FieldDesc::Structure {
+                    struct_id: String::new(),
+                    fields: vec![
+                        ("x".to_string(), FieldDesc::Scalar(ScalarType::Long)),
+                        ("y".to_string(), FieldDesc::Scalar(ScalarType::String)),
+                    ]
+                    .into(),
+                }
+            );
+            let PvField::Structure(s) = v else {
+                panic!("{v:?}")
+            };
+            assert_eq!(
+                s.fields,
+                [
+                    ("x".to_string(), PvField::Scalar(S::Long(1))),
+                    ("y".to_string(), PvField::Scalar(S::String("z".into()))),
+                ]
+            );
+            for refused in [
+                r#"[{"l":[1,"x"]}]"#,
+                r#"[{"l":[null]}]"#,
+                r#"[{"l":[{"a":1}]}]"#,
+                "[[1,2]]",
+            ] {
+                assert!(elems(refused).is_err(), "{refused}");
+            }
+        }
+
+        /// A JSON number goes into an integer as pvxs casts it, measured
+        /// against its `json::Parse().into()`: a scalar field through
+        /// `copyIn`'s 64-bit store (`data.cpp:536-578`), an array element
+        /// by `convertArr`'s direct cast (`sharedarray.cpp:161-167`); a real
+        /// into a bool field is refused (`data.cpp:579-593`).
+        #[test]
+        fn a_json_number_converts_as_pvxs_casts_it() {
+            use ScalarValue as S;
+            let one = |t: FieldDesc| FieldDesc::Structure {
+                struct_id: "s".to_string(),
+                fields: vec![("value".to_string(), t)].into(),
+            };
+            let value = |t: FieldDesc, tok: &str| -> PvaResult<PvField> {
+                let PvField::Structure(mut s) = build_put_from_args(&one(t), &t_(tok), None)?.0
+                else {
+                    panic!("expected Structure")
+                };
+                Ok(s.fields.remove(0).1)
+            };
+            fn t_(tok: &str) -> Vec<String> {
+                vec![tok.to_string()]
+            }
+            let reals = "[1,Infinity,NaN,-Infinity,300.7,-1.5,1e10]";
+            let array = |t: ScalarType| value(FieldDesc::ScalarArray(t), reals).unwrap();
+            let min32 = S::Int(i32::MIN);
+            let min64 = S::Long(i64::MIN);
+            let cases = [
+                (
+                    array(ScalarType::Int),
+                    vec![
+                        S::Int(1),
+                        min32.clone(),
+                        min32.clone(),
+                        min32.clone(),
+                        S::Int(300),
+                        S::Int(-1),
+                        min32,
+                    ],
+                ),
+                (
+                    array(ScalarType::UByte),
+                    [1, 0, 0, 0, 44, 255, 0].map(S::UByte).to_vec(),
+                ),
+                (
+                    array(ScalarType::UInt),
+                    [1, 0, 0, 0, 300, u32::MAX, 1410065408]
+                        .map(S::UInt)
+                        .to_vec(),
+                ),
+                (
+                    array(ScalarType::Long),
+                    vec![
+                        S::Long(1),
+                        min64.clone(),
+                        min64.clone(),
+                        min64,
+                        S::Long(300),
+                        S::Long(-1),
+                        S::Long(10_000_000_000),
+                    ],
+                ),
+                (
+                    array(ScalarType::ULong),
+                    [1, 0, 1 << 63, 1 << 63, 300, u64::MAX, 10_000_000_000]
+                        .map(S::ULong)
+                        .to_vec(),
+                ),
+                (
+                    value(FieldDesc::ScalarArray(ScalarType::Boolean), "[2.5,0,NaN]").unwrap(),
+                    [true, false, true].map(S::Boolean).to_vec(),
+                ),
+            ];
+            for (got, want) in cases {
+                assert_eq!(got, PvField::ScalarArray(want));
+            }
+            let scalar = |t: ScalarType, json: &str| {
+                value(FieldDesc::Scalar(t), &format!(r#"{{"value":{json}}}"#))
+            };
+            let fields = [
+                (scalar(ScalarType::Int, "Infinity"), S::Int(0)),
+                (scalar(ScalarType::Int, "1e10"), S::Int(1410065408)),
+                (scalar(ScalarType::Long, "1e21"), S::Long(i64::MIN)),
+                (scalar(ScalarType::ULong, "NaN"), S::ULong(1 << 63)),
+                (scalar(ScalarType::UByte, "-1.5"), S::UByte(255)),
+                (
+                    scalar(ScalarType::String, "1e10"),
+                    S::String("1e+10".into()),
+                ),
+            ];
+            for (got, want) in fields {
+                assert_eq!(got.unwrap(), PvField::Scalar(want));
+            }
+            scalar(ScalarType::Boolean, "2.5").unwrap_err();
+        }
+
+        /// A repeated JSON key assigns its field again, in document order,
+        /// as pvxs applies each pair it keeps (`json.cpp:33`, `:377-383`): a
+        /// union ends on the last key's member, a structure takes both
+        /// objects, and a scalar goes into the member the earlier key
+        /// selected. An `any[]` element with a repeated key has no type.
+        #[test]
+        fn a_repeated_json_key_assigns_its_field_again() {
+            use ScalarValue as S;
+            let int = || FieldDesc::Scalar(ScalarType::Int);
+            let desc = FieldDesc::Structure {
+                struct_id: "top".to_string(),
+                fields: vec![
+                    (
+                        "value".to_string(),
+                        FieldDesc::Union {
+                            struct_id: String::new(),
+                            variants: vec![("a".to_string(), int()), ("b".to_string(), int())],
+                        },
+                    ),
+                    (
+                        "s".to_string(),
+                        FieldDesc::Structure {
+                            struct_id: "xy".to_string(),
+                            fields: vec![("x".to_string(), int()), ("y".to_string(), int())].into(),
+                        },
+                    ),
+                    ("v".to_string(), int()),
+                    ("anys".to_string(), FieldDesc::VariantArray),
+                ]
+                .into(),
+            };
+            let sent = |tok: &str| {
+                let (v, changed) = build_put_from_args(&desc, &t(&[tok]), None).unwrap();
+                let PvField::Structure(s) = v else {
+                    panic!("{v:?}")
+                };
+                (s, changed.iter().collect::<Vec<_>>())
+            };
+            let held = |s: &PvStructure| match s.get_field("value") {
+                Some(PvField::Union {
+                    selector, value, ..
+                }) => (*selector, (**value).clone()),
+                other => panic!("{other:?}"),
+            };
+            let (s, _) = sent("value={a:1,b:2,a:3}");
+            assert_eq!(held(&s), (0, PvField::Scalar(S::Int(3))));
+            let (s, _) = sent(r#"{"value":{"b":1},"value":5}"#);
+            assert_eq!(held(&s), (1, PvField::Scalar(S::Int(5))));
+            let (s, changed) = sent(r#"{"s":{"x":1},"s":{"y":2},"v":1,"v":2}"#);
+            let mut xy = PvStructure::new("xy");
+            xy.fields
+                .push(("x".to_string(), PvField::Scalar(S::Int(1))));
+            xy.fields
+                .push(("y".to_string(), PvField::Scalar(S::Int(2))));
+            assert_eq!(s.get_field("s"), Some(&PvField::Structure(xy)));
+            assert_eq!(s.get_field("v"), Some(&PvField::Scalar(S::Int(2))));
+            assert_eq!(changed, [3, 4, 5]);
+            build_put_from_args(&desc, &t(&[r#"anys=[{"a":1,"a":"x"}]"#]), None).unwrap_err();
+        }
+
+        /// The lone `[...]` token is JSON, not a comma list: `"a,b"` is one
+        /// element, with or without a `.value` member to hold it.
+        #[test]
+        fn a_bracket_token_is_parsed_as_json() {
+            let tok = t(&[r#"["a,b","c"]"#]);
+            let v = build_put_value_from_tokens(&nt_string_array(), &tok).unwrap();
+            assert_eq!(string_array(&v), ["a,b", "c"]);
+            let bare = FieldDesc::ScalarArray(ScalarType::String);
+            let v = build_put_value_from_tokens(&bare, &tok).unwrap();
+            assert_eq!(
+                v,
+                PvField::ScalarArray(vec![
+                    ScalarValue::String("a,b".into()),
+                    ScalarValue::String("c".into()),
+                ])
+            );
+        }
+
+        /// yajl lexes `NaN` and `Infinity` as doubles (`yajl_lex.c:673-693`),
+        /// so a JSON array carries them whole, on both input routes; a
+        /// bareword is no JSON value (`yajl_lex.c:740-744`).
+        #[test]
+        fn a_bracket_token_keeps_non_finite_doubles() {
+            let all = |v: &[f64]| {
+                assert_eq!(v.len(), 4, "{v:?}");
+                assert_eq!(v[0], 1.0);
+                assert!(v[1].is_nan());
+                assert_eq!(v[2], f64::INFINITY);
+                assert_eq!(v[3], f64::NEG_INFINITY);
+            };
+            let text = "[1,NaN,Infinity,-Infinity]";
+            let v = build_put_value_from_tokens(&nt_scalar_array(), &t(&[text])).unwrap();
+            all(&value_array(&v));
+            let (v, _) = build_put_from_args(&nt_scalar_array(), &t(&[text]), None).unwrap();
+            all(&value_array(&v));
+            let pair = format!("value={text}");
+            let (v, _) = build_put_from_args(&nt_scalar_array(), &t(&[&pair]), None).unwrap();
+            all(&value_array(&v));
+            build_put_value_from_tokens(&nt_string_array(), &t(&["[a,b]"])).unwrap_err();
+        }
+
         /// A numeric element is one token too: `1,2` and an empty token do
         /// not parse, as C's `epicsParseDouble` refuses them; spaces around
         /// a number are skipped as it skips them.
@@ -6042,7 +6714,7 @@ mod tests {
         /// THE PVA-08 case: `a=b` where `a` is not a field and `.value`
         /// is a string scalar is a bare string value, not a field
         /// assignment — `pvput STR:PV a=b` writes the literal `"a=b"`
-        /// (pvput.cpp:123-130). The pre-fix CLI rejected this outright.
+        /// (pvput.cpp:123-130).
         #[test]
         fn equals_token_on_string_value_is_bare_string() {
             let intro = nt(ScalarType::String);
@@ -6770,10 +7442,9 @@ mod tests {
 
         /// A typed array leaf is assigned verbatim — its element type and
         /// values survive intact — while a sibling text leaf is parsed.
-        /// This is exactly what stringifying the array (the pre-fix
-        /// `queued_to_string` path) would destroy: `Display` renders the
-        /// array as `[1, 2, 3]`, which the field parser then splits on
-        /// commas into `"[1"`, `"2"`, `"3]"` and fails/corrupts.
+        /// Stringifying the array would destroy it: `Display` renders it as
+        /// `[1, 2, 3]`, which the field parser splits on commas into `"[1"`,
+        /// `"2"`, `"3]"`.
         #[test]
         fn typed_array_leaf_assigned_verbatim_with_str_sibling() {
             let intro = proto();
@@ -6867,6 +7538,25 @@ mod tests {
 
             let boolean = nt(FieldDesc::Scalar(ScalarType::Boolean));
             assert!(put(&boolean, PvField::Scalar(ScalarValue::Double(1.0))).is_err());
+        }
+
+        /// A scalar into an array field is converted to the element type,
+        /// and one that does not convert is refused rather than put as 0.
+        #[test]
+        fn typed_scalar_into_an_array_field_converts_or_is_refused() {
+            let intro = FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalarArray:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::ScalarArray(ScalarType::Double))].into(),
+            };
+            let put = |pv: PvField| {
+                build_field_delta(&intro, &[("value".to_string(), PutLeaf::Typed(pv))])
+            };
+            let (value, _) = put(PvField::Scalar(ScalarValue::Int(3))).unwrap();
+            assert_eq!(
+                value_at_path(&value, &["value"]),
+                Some(PvField::ScalarArray(vec![ScalarValue::Double(3.0)]))
+            );
+            assert!(put(PvField::Scalar(ScalarValue::String("abc".into()))).is_err());
         }
 
         /// A union or `any` field is no structure: it still takes a
@@ -7165,7 +7855,8 @@ mod tests {
             for (path, leaf) in assignments {
                 let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
                 let desc = field_desc_at_path(intro, &parts).unwrap();
-                if let Some(pv) = leaf_into_field(desc, leaf, 0, &mut BitSet::new()).unwrap() {
+                if let Some(pv) = leaf_into_field(desc, None, leaf, 0, &mut BitSet::new()).unwrap()
+                {
                     let mut slot = &mut value;
                     for part in &parts {
                         let PvField::Structure(s) = slot else {
@@ -7367,6 +8058,51 @@ mod tests {
         .unwrap();
         assert_eq!(value_at_path(&value, &["alarm", "severity"]), Some(int(1)));
         assert_eq!(value_at_path(&value, &["alarm", "status"]), Some(int(3)));
+    }
+
+    /// A union the readback holds selected takes a scalar or text into that
+    /// member (data.cpp:724-727), as pvalink's `linkBuildPut` assigns into
+    /// its readback (`pvalink_channel.cpp:147-178`); one nothing selects
+    /// takes it into the first member it converts into (`:708-719`).
+    #[test]
+    fn a_scalar_onto_a_readback_union_goes_into_its_selected_member() {
+        let s = |n: &str| n.to_string();
+        let intro = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![(
+                s("value"),
+                FieldDesc::Union {
+                    struct_id: String::new(),
+                    variants: vec![
+                        (s("s"), FieldDesc::Scalar(ScalarType::String)),
+                        (s("d"), FieldDesc::Scalar(ScalarType::Double)),
+                    ],
+                },
+            )]
+            .into(),
+        };
+        let d = |v: f64| PvField::Union {
+            selector: 1,
+            variant_name: s("d"),
+            value: Box::new(PvField::Scalar(ScalarValue::Double(v))),
+        };
+        let mut base = PvStructure::new("");
+        base.fields.push((s("value"), d(1.0)));
+        let base = PvField::Structure(base);
+        let two_and_a_half = PvField::Scalar(ScalarValue::Double(2.5));
+        for leaf in [
+            PutLeaf::Typed(two_and_a_half.clone()),
+            PutLeaf::Str(s("2.5")),
+        ] {
+            let (value, _) =
+                assign_fields(&intro, base.clone(), BitSet::new(), &[(s("value"), leaf)]).unwrap();
+            assert_eq!(value_at_path(&value, &["value"]), Some(d(2.5)));
+        }
+        let (value, _) =
+            build_field_delta(&intro, &[(s("value"), PutLeaf::Typed(two_and_a_half))]).unwrap();
+        let Some(PvField::Union { selector: 0, .. }) = value_at_path(&value, &["value"]) else {
+            panic!("an unselected union takes 2.5 into `s`: {value:?}")
+        };
     }
 
     /// A typed structure leaf the prototype lacks, at any depth (under a
@@ -7901,42 +8637,24 @@ mod tests {
         }
     }
 
+    /// Text is never split on a member name: pvxs `copyIn` gives the whole
+    /// string to the first member it converts into (`data.cpp:708-719`).
     #[test]
-    fn put_union_explicit_variant_selection() {
+    fn put_union_text_is_not_split_on_a_member_name() {
         let desc = union_desc();
-        let v = build_put_value(&desc, "doubleValue=2.5").unwrap();
-        match &v {
-            PvField::Union {
-                selector,
-                variant_name,
-                value,
-            } => {
-                assert_eq!(*selector, 1);
-                assert_eq!(variant_name, "doubleValue");
-                assert_eq!(**value, PvField::Scalar(ScalarValue::Double(2.5)));
+        for text in ["doubleValue=2.5", "stringValue:hello world", "d:n/a"] {
+            let v = build_put_value(&desc, text).unwrap();
+            match &v {
+                PvField::Union {
+                    selector, value, ..
+                } => {
+                    assert_eq!(*selector, 2, "{text}");
+                    assert_eq!(**value, PvField::Scalar(ScalarValue::String(text.into())));
+                }
+                other => panic!("expected union, got {other:?}"),
             }
-            other => panic!("expected union, got {other:?}"),
+            assert_round_trips(&desc, &v);
         }
-        assert_round_trips(&desc, &v);
-    }
-
-    #[test]
-    fn put_union_explicit_colon_form() {
-        let desc = union_desc();
-        let v = build_put_value(&desc, "stringValue:hello world").unwrap();
-        match &v {
-            PvField::Union {
-                selector, value, ..
-            } => {
-                assert_eq!(*selector, 2);
-                assert_eq!(
-                    **value,
-                    PvField::Scalar(ScalarValue::String("hello world".into()))
-                );
-            }
-            other => panic!("expected union, got {other:?}"),
-        }
-        assert_round_trips(&desc, &v);
     }
 
     #[test]
@@ -7951,11 +8669,21 @@ mod tests {
         assert_round_trips(&desc, &v);
     }
 
+    /// Empty text selects the first member it converts into, as any text
+    /// does; it is not a null union.
     #[test]
-    fn put_union_empty_is_null() {
+    fn put_union_empty_text_selects_the_string_member() {
         let desc = union_desc();
         let v = build_put_value(&desc, "").unwrap();
-        assert!(matches!(v, PvField::Union { selector: -1, .. }));
+        match &v {
+            PvField::Union {
+                selector, value, ..
+            } => {
+                assert_eq!(*selector, 2);
+                assert_eq!(**value, PvField::Scalar(ScalarValue::String("".into())));
+            }
+            other => panic!("expected union, got {other:?}"),
+        }
         assert_round_trips(&desc, &v);
     }
 
@@ -8086,7 +8814,7 @@ mod tests {
                 ("s".into(), FieldDesc::Scalar(ScalarType::String)),
             ],
         };
-        let v = build_put_value(&desc, "i=1; s=hi; 2").unwrap();
+        let v = build_put_value(&desc, "1; hi; 2").unwrap();
         match &v {
             PvField::UnionArray(items) => {
                 assert_eq!(items.len(), 3);
@@ -8146,7 +8874,7 @@ mod tests {
             ]
             .into(),
         };
-        let (v, _) = build_put_value_mode(&desc, PlainValue::Text("intValue=99"), None).unwrap();
+        let (v, _) = build_put_value_mode(&desc, PlainValue::Text("99"), None).unwrap();
         match &v {
             PvField::Structure(s) => match s.get_field("value") {
                 Some(PvField::Union {
@@ -8162,12 +8890,191 @@ mod tests {
         assert_round_trips(&desc, &v);
     }
 
-    /// Regression: the PUT EXEC DATA frame must encode a BitSet *delta*
-    /// — only the fields whose bit is set — so a pvxs server's
-    /// `from_wire_valid` (serverget.cpp:451) decodes the exact bytes the
-    /// client emitted. Previously the BitSet marked only `value` while
-    /// `encode_pv_field` wrote the *full* NT structure, desyncing the
-    /// server-side decode.
+    /// A marked field goes out as pvxs `copyIn` makes it of the value
+    /// (`data.cpp:536-772`): an empty array of any kind clears, a structure
+    /// selects the union member of its type, a scalar the first member it
+    /// converts into, and an `any` takes an array whose elements all convert
+    /// into its first one's type.
+    #[test]
+    fn put_data_frame_sends_what_copy_in_makes_of_a_marked_field() {
+        let int = |x: i32| PvField::Scalar(ScalarValue::Int(x));
+        let pt = |id: &str, a: &str, b: &str| FieldDesc::Structure {
+            struct_id: id.into(),
+            fields: vec![
+                (a.into(), FieldDesc::Scalar(ScalarType::Int)),
+                (b.into(), FieldDesc::Scalar(ScalarType::Int)),
+            ]
+            .into(),
+        };
+        let structs = FieldDesc::Union {
+            struct_id: String::new(),
+            variants: vec![
+                ("p".into(), pt("p_t", "a", "b")),
+                ("q".into(), pt("q_t", "x", "y")),
+            ],
+        };
+        let scalars = FieldDesc::Union {
+            struct_id: String::new(),
+            variants: vec![
+                ("d".into(), FieldDesc::Scalar(ScalarType::Double)),
+                ("i".into(), FieldDesc::Scalar(ScalarType::Int)),
+            ],
+        };
+        let sent = |field: FieldDesc, value: PvField| {
+            let desc = FieldDesc::Structure {
+                struct_id: "s".into(),
+                fields: vec![("value".into(), field.clone())].into(),
+            };
+            let mut s = PvStructure::new("s");
+            s.fields.push(("value".into(), value));
+            let mut changed = BitSet::new();
+            changed.set(1);
+            let frame = put_data_frame(
+                1,
+                2,
+                ByteOrder::Little,
+                &desc,
+                &PvField::Structure(s),
+                &changed,
+            )?;
+            let mut cur = Cursor::new(&frame[17..]);
+            let marks = BitSet::decode(&mut cur, ByteOrder::Little).unwrap();
+            match crate::pvdata::encode::decode_pv_field_with_bitset(
+                &desc,
+                &marks,
+                0,
+                &mut cur,
+                ByteOrder::Little,
+            )
+            .unwrap()
+            {
+                PvField::Structure(mut s) => Ok(s.fields.remove(0).1),
+                other => panic!("not a structure: {other:?}"),
+            }
+        };
+        let empty = || PvField::ScalarArray(Vec::new());
+        let mut q = PvStructure::new("");
+        q.fields.push(("x".into(), int(1)));
+        q.fields.push(("y".into(), int(2)));
+        let mut q_sent = q.clone();
+        q_sent.struct_id = "q_t".into();
+        let cases = [
+            (
+                "empty into struct[]",
+                sent(
+                    FieldDesc::StructureArray {
+                        struct_id: "p_t".into(),
+                        fields: Vec::new().into(),
+                    },
+                    empty(),
+                ),
+                PvField::StructureArray(Vec::new()),
+            ),
+            (
+                "empty into union[]",
+                sent(
+                    FieldDesc::UnionArray {
+                        struct_id: String::new(),
+                        variants: Vec::new(),
+                    },
+                    empty(),
+                ),
+                PvField::UnionArray(Vec::new()),
+            ),
+            (
+                "structure into a union of structures",
+                sent(structs, PvField::Structure(q)),
+                PvField::Union {
+                    selector: 1,
+                    variant_name: "q".into(),
+                    value: Box::new(PvField::Structure(q_sent)),
+                },
+            ),
+            (
+                "int into a union of double and int",
+                sent(scalars, int(1)),
+                PvField::Union {
+                    selector: 0,
+                    variant_name: "d".into(),
+                    value: Box::new(PvField::Scalar(ScalarValue::Double(1.0))),
+                },
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (what, got, want) in cases {
+            match got {
+                Ok(got) if got == want => {}
+                got => wrong.push(format!("{what}: {got:?}")),
+            }
+        }
+        let mixed = PvField::ScalarArray(vec![
+            ScalarValue::Double(1.0),
+            ScalarValue::String("x".into()),
+        ]);
+        match sent(FieldDesc::Variant, mixed) {
+            Err(PvaError::InvalidValue(_)) => {}
+            got => wrong.push(format!("mixed array into an any: {got:?}")),
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A marked leaf whose value does not convert into its field is
+    /// refused, where the encoder sent a zero or an empty array; pvxs
+    /// `copyIn` throws `NoConvert` (`data.cpp:442-463`, `:614-659`). One
+    /// that converts goes out converted, and an unmarked one is not read.
+    #[test]
+    fn put_data_frame_refuses_a_marked_leaf_that_does_not_convert() {
+        let desc = FieldDesc::Structure {
+            struct_id: "s".into(),
+            fields: vec![
+                ("value".into(), FieldDesc::Scalar(ScalarType::Double)),
+                ("arr".into(), FieldDesc::ScalarArray(ScalarType::Int)),
+            ]
+            .into(),
+        };
+        let frame = |value: PvField, arr: PvField, bit: usize| {
+            let mut s = PvStructure::new("s");
+            s.fields.push(("value".into(), value));
+            s.fields.push(("arr".into(), arr));
+            let mut changed = BitSet::new();
+            changed.set(bit);
+            put_data_frame(
+                1,
+                2,
+                ByteOrder::Little,
+                &desc,
+                &PvField::Structure(s),
+                &changed,
+            )
+        };
+        let text = |t: &str| PvField::Scalar(ScalarValue::String(t.into()));
+        let ints = PvField::ScalarArray(vec![ScalarValue::Int(1)]);
+        let refused = [
+            ("text into a double", frame(text("abc"), ints.clone(), 1)),
+            ("scalar into an int[]", frame(text("1"), text("1"), 2)),
+            (
+                "unparsable element",
+                frame(
+                    text("1"),
+                    PvField::ScalarArray(vec![ScalarValue::String("x".into())]),
+                    2,
+                ),
+            ),
+        ];
+        for (what, got) in refused {
+            assert!(
+                matches!(got, Err(PvaError::InvalidValue(_))),
+                "{what}: {got:?}"
+            );
+        }
+        frame(PvField::Scalar(ScalarValue::Int(3)), text("unread"), 1).unwrap();
+        frame(text("2.5"), ints, 1).unwrap();
+    }
+
+    /// The PUT EXEC DATA frame encodes a BitSet *delta* — only the fields
+    /// whose bit is set — so a pvxs server's `from_wire_valid`
+    /// (serverget.cpp:451) decodes the exact bytes the client emitted; a
+    /// full structure under a `value`-only BitSet desyncs that decode.
     #[test]
     fn put_data_frame_bitset_matches_encoded_field_set() {
         use crate::pvdata::encode::decode_pv_field_with_bitset;
@@ -8256,11 +9163,10 @@ mod tests {
 
     // ---- raw monitor control-frame classification ----------
     //
-    // The raw loop previously had two swallow bugs: a frame shorter than
-    // `ioid + subcmd` was skipped (`continue`), and a FINISH whose
-    // required Status failed to decode fell through to a clean `Ok(())`
-    // end-of-stream. `classify_raw_monitor_frame` is the single owner of
-    // that policy; both malformed cases must be `Invalid` (circuit-fatal).
+    // `classify_raw_monitor_frame` is the single owner of that policy: a
+    // frame shorter than `ioid + subcmd`, and a FINISH whose required Status
+    // fails to decode, are both `Invalid` (circuit-fatal), never a skip or a
+    // clean end-of-stream.
 
     #[test]
     fn bfr11_too_short_frame_is_invalid_decode() {
@@ -8380,8 +9286,8 @@ mod tests {
     /// Structural. A
     /// server emits only DATA (0x00), INIT (0x08), and FINISH (0x10) on a
     /// monitor stream (servermon.cpp:133-149); START/STOP/ACK are
-    /// client->server only. The classifier no longer treats an unexpected
-    /// subcmd as a benign skip — it is a protocol violation, matching
+    /// client->server only. An unexpected subcmd is a protocol violation,
+    /// not a benign skip, matching
     /// pvxs's decode-fault + reset on an out-of-state monitor frame.
     #[test]
     fn raw_monitor_unexpected_subcmd_is_invalid_protocol() {
@@ -8448,7 +9354,7 @@ mod tests {
         // pipeline=false → no trailer and no ACK, but the queue depth is
         // still resolved: pvxs's `queueSize` block sits outside any pipeline
         // gate (clientmon.cpp:761-773) and its value is what `stats()` reports
-        // as `limitQueue` (:156). R10-35 — this used to answer 0.
+        // as `limitQueue` (:156).
         let f = MonitorFlow::from_record_options(&opts(&[("pipeline", "false")]), 4);
         assert!(!f.pipeline);
         assert_eq!(f.queue_size, 4, "the builder default depth still stands");
@@ -8499,9 +9405,8 @@ mod tests {
         assert_eq!(f.ack_at, 2);
     }
 
-    /// The default (no-custom-request) path is unchanged: the builder
-    /// window is the single source of truth, matching the pre-fix
-    /// `pipeline_size`-driven behavior exactly.
+    /// On the default (no-custom-request) path the builder window is the
+    /// single source of truth.
     #[test]
     fn monitor_flow_window_preserves_default_behavior() {
         let f = MonitorFlow::window(0);
@@ -8511,6 +9416,16 @@ mod tests {
         assert!(f.pipeline);
         assert_eq!(f.queue_size, 4);
         assert_eq!(f.ack_at, ack_threshold(4));
+    }
+
+    /// `pipeline_size(1)` must not put a pipelined `queueSize=1` on the wire:
+    /// pvxs and this crate's server refuse it (`servermon.cpp:533-540`).
+    #[test]
+    fn monitor_flow_window_of_one_is_raised_to_the_default_depth() {
+        let f = MonitorFlow::window(1);
+        assert!(f.pipeline);
+        assert_eq!(f.queue_size, DEFAULT_PIPELINE_SIZE);
+        assert_eq!(f.ack_at, ack_threshold(DEFAULT_PIPELINE_SIZE));
     }
 
     /// Build a decoded pvRequest VALUE carrying `record._options.<pairs>`,
@@ -8592,14 +9507,12 @@ mod tests {
         assert_eq!(flow.queue_size, 16);
     }
 
-    /// R10-35 — the option values are CONVERTED (pvxs `Value::as<T>()`), not
-    /// string-matched against a display-normalized rendering. Each case here
-    /// fails on the pre-fix parser, which compared `v.to_string()` to the
-    /// literals `"true"`/`"1"` and ran `str::parse::<u32>()`.
+    /// The option values are CONVERTED (pvxs `Value::as<T>()`), not
+    /// string-matched against a display-normalized rendering.
     #[test]
     fn record_options_convert_like_pvxs_value_as() {
         // `pipeline` goes through `as(bool)`: any non-zero integer or real is
-        // true. The old parser saw "2"/"-1"/"0.5" and answered false.
+        // true.
         for truthy in [
             ScalarValue::Int(2),
             ScalarValue::Int(-1),
@@ -8650,8 +9563,7 @@ mod tests {
         let flow = MonitorFlow::from_record_options(&record_options_from_request(&req), 4);
         assert_eq!(flow.ack_at, 2);
 
-        // A typed real ackAny converts too — the old parser only handled a
-        // decimal string.
+        // A typed real ackAny converts too.
         let req = pv_request_with_options(&[
             ("queueSize", PvField::Scalar(ScalarValue::UInt(16))),
             ("ackAny", PvField::Scalar(ScalarValue::Double(3.0))),
@@ -8673,13 +9585,7 @@ mod tests {
     }
 
     fn idle_sub_state() -> Arc<SubscriptionState> {
-        Arc::new(SubscriptionState {
-            active: parking_lot::Mutex::new(None),
-            paused: std::sync::atomic::AtomicBool::new(false),
-            stop: std::sync::atomic::AtomicBool::new(false),
-            stats: parking_lot::Mutex::new(SubscriptionStat::default()),
-            cancel: tokio::sync::Notify::new(),
-        })
+        Arc::new(SubscriptionState::new(0))
     }
 
     /// A monitor loop parked in
@@ -8732,7 +9638,7 @@ mod tests {
         state.teardown();
         state.teardown();
         assert!(state.stop.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(state.active.lock().is_none());
+        assert!(state.control.lock().op.is_none());
     }
 
     fn dummy_monitor_frame() -> Frame {
@@ -8750,10 +9656,10 @@ mod tests {
     }
 
     /// The MONITOR INIT receive is the await between `register_ioid_monitor`
-    /// and publishing `active`. A `stop_sync()`/teardown issued while the
+    /// and publishing the op. A `stop_sync()`/teardown issued while the
     /// server withholds the INIT reply must complete the cancel promptly
     /// (return `Cancelled`) rather than hang the spawned monitor task
-    /// forever — the regression this fix closes.
+    /// forever.
     #[epics_macros_rs::epics_test]
     async fn recv_monitor_init_cancels_on_teardown_during_wait() {
         let state = idle_sub_state();

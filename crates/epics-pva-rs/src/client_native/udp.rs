@@ -36,14 +36,10 @@
 //! destination, which is all the fan-out predicate needs. This keeps the
 //! receive core independent of the wire codec.
 
-// (1 live-UDP recv_loop test carries its own feature gate below — now
-// redundant, and kept only so the census marker's count stays the reviewable
-// number it was; §4.2 UDP search, stage 3.)
-
-// RTEMS-EXEC-MODEL-ALLOW(5): this file does not build on the exec backend at
+// RTEMS-EXEC-MODEL-ALLOW(10): this file does not build on the exec backend at
 // all — `client_native/mod.rs` declares it `#[cfg(tokio_backend)]` because its
-// `UdpSocket::readable` waits need a reactor the exec backend has not got. The
-// five are counted, not run.
+// `UdpSocket::readable` waits need a reactor the exec backend has not got. They
+// are counted, not run.
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -54,7 +50,7 @@ use epics_base_rs::net::{PortOrigin, PortUse};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::config::Endpoint;
 
@@ -90,10 +86,18 @@ struct CollectorState {
     /// broadcast/multicast/unicast destination — that is the whole point.
     bind_addr: SocketAddr,
     sock: Arc<UdpSocket>,
-    /// Multicast groups already joined on `sock`, deduplicated so a second
-    /// listener on the same group does not re-join (pvxs `mcast_grps`).
-    mcast: Mutex<HashSet<IpAddr>>,
+    /// Memberships already joined on `sock`, so a second listener on the
+    /// same group and interface does not re-join (pvxs `mcast_grps`).
+    mcast: Mutex<HashSet<Membership>>,
     listeners: Mutex<Vec<ListenerSlot>>,
+}
+
+/// A multicast group and the interface it is joined on: pvxs
+/// `MCastMembership` (`osiSockExt.h:121-129`), the `ip_mreq` / `ipv6_mreq`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Membership {
+    V4(Ipv4Addr, Ipv4Addr),
+    V6(Ipv6Addr, u32),
 }
 
 /// A reference-counted handle to a wildcard UDP collector. Cloning shares
@@ -127,10 +131,10 @@ impl UdpCollector {
     /// honouring any `@iface` modifier so the group is received on that one
     /// interface. A broadcast or unicast `dest` joins nothing — it is
     /// already served by the wildcard bind.
-    pub fn add_listener(&self, dest: &Endpoint) -> io::Result<mpsc::Receiver<CollectedDatagram>> {
+    pub fn add_listener(&self, dest: &Endpoint) -> mpsc::Receiver<CollectedDatagram> {
         let dest_ip = dest.addr.ip();
         if dest_ip.is_multicast() {
-            self.join_multicast(dest)?;
+            self.join_multicast(dest);
         }
         // 64 buffered datagrams per listener: discovery traffic is bursty
         // but small, and a slow consumer drops the oldest rather than
@@ -141,54 +145,51 @@ impl UdpCollector {
             .lock()
             .expect("collector listeners mutex poisoned")
             .push(ListenerSlot { dest_ip, tx });
-        Ok(rx)
+        rx
     }
 
-    /// Join the multicast group named by `dest`, deduplicated against the
-    /// groups already joined on this socket.
-    fn join_multicast(&self, dest: &Endpoint) -> io::Result<()> {
-        let group = dest.addr.ip();
-        {
-            let joined = self
-                .state
-                .mcast
-                .lock()
-                .expect("collector mcast mutex poisoned");
-            if joined.contains(&group) {
-                return Ok(());
-            }
-        }
+    /// Join the multicast group named by `dest` on its interface, unless
+    /// this socket has joined that pair already (pvxs `addListener`,
+    /// `udp_collector.cpp:186-196`). A refused join is logged and not
+    /// recorded, as pvxs's `mcast_join` does (`evhelper.cpp:536-552`): the
+    /// kernel keys a membership by interface index, so `group` and
+    /// `group@iface` on the route's interface are one membership already.
+    fn join_multicast(&self, dest: &Endpoint) {
         // pvxs `SockEndpoint::resolve` (`config.cpp:88-120`): the `@iface`
         // interface, the wildcard when it names none or none that resolves.
         let ifmap = crate::config::IfaceMap::for_endpoints(std::iter::once(dest));
-        match (group, dest.addr) {
-            (IpAddr::V4(g), SocketAddr::V4(_)) => {
-                self.state
-                    .sock
-                    .join_multicast_v4(g, dest.mcast_iface_v4(&ifmap))?;
-            }
-            (IpAddr::V6(g), SocketAddr::V6(_)) => {
-                self.state
-                    .sock
-                    .join_multicast_v6(&g, dest.mcast_iface_v6(&ifmap))?;
-            }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "multicast group family does not match collector family",
-                ));
-            }
-        }
-        self.state
+        let membership = match dest.addr {
+            SocketAddr::V4(a) => Membership::V4(*a.ip(), dest.mcast_iface_v4(&ifmap)),
+            SocketAddr::V6(a) => Membership::V6(*a.ip(), dest.mcast_iface_v6(&ifmap)),
+        };
+        let mut joined = self
+            .state
             .mcast
             .lock()
-            .expect("collector mcast mutex poisoned")
-            .insert(group);
-        debug!(group = %group, "UDP collector joined multicast group");
-        Ok(())
+            .expect("collector mcast mutex poisoned");
+        if joined.contains(&membership) {
+            return;
+        }
+        let joining = match membership {
+            Membership::V4(group, iface) => self.state.sock.join_multicast_v4(group, iface),
+            Membership::V6(group, index) => self.state.sock.join_multicast_v6(&group, index),
+        };
+        match joining {
+            Ok(()) => {
+                joined.insert(membership);
+                debug!(group = %dest.addr.ip(), "UDP collector joined multicast group");
+            }
+            Err(e) => warn!(
+                group = %dest.addr.ip(),
+                iface = dest.iface.as_deref().unwrap_or("default"),
+                error = %e,
+                "UDP collector unable to join multicast group"
+            ),
+        }
     }
 
-    /// Number of multicast groups currently joined (test/inspection).
+    /// Number of multicast memberships, group and interface, currently
+    /// joined (test/inspection).
     pub fn joined_group_count(&self) -> usize {
         self.state
             .mcast
@@ -399,10 +400,11 @@ async fn recv_loop(sock: Arc<UdpSocket>, weak: Weak<CollectorState>) {
             }
             // Spurious wakeup / would-block: re-arm.
             Ok(None) => {}
-            Err(e) => {
-                debug!(error = %e, "UDP collector recv error; stopping");
-                break;
-            }
+            // pvxs logs it and waits for more (`udp_collector.cpp:252-258`):
+            // the listeners still hold their senders, so ending here would
+            // leave them waiting silently.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => warn!(error = %e, "UDP collector recv error"),
         }
     }
 }
@@ -514,16 +516,14 @@ mod tests {
         let c = mgr
             .collect(&crate::test_reactor(), &ep("0.0.0.0:0"))
             .expect("bind");
-        let _u = c.add_listener(&ep("0.0.0.0:0")).expect("wildcard listener");
+        let _u = c.add_listener(&ep("0.0.0.0:0"));
         assert_eq!(
             c.joined_group_count(),
             0,
             "wildcard listener joins no group"
         );
 
-        let _m = c
-            .add_listener(&ep("224.0.2.3:0"))
-            .expect("multicast listener");
+        let _m = c.add_listener(&ep("224.0.2.3:0"));
         assert_eq!(
             c.joined_group_count(),
             1,
@@ -531,15 +531,63 @@ mod tests {
         );
 
         // A second listener on the same group must not re-join.
-        let _m2 = c
-            .add_listener(&ep("224.0.2.3:0"))
-            .expect("second multicast listener");
+        let _m2 = c.add_listener(&ep("224.0.2.3:0"));
         assert_eq!(
             c.joined_group_count(),
             1,
             "duplicate multicast group must be deduplicated"
         );
         assert_eq!(c.listener_count(), 3);
+    }
+
+    /// One group on a second interface is joined there too: pvxs keys
+    /// `mcast_grps` by group and interface (`udp_collector.cpp:43`).
+    #[tokio::test]
+    async fn a_group_on_a_second_interface_is_joined_there_too() {
+        let ifmap = crate::config::IfaceMap::current();
+        let lo = ifmap
+            .name_of_v4(Ipv4Addr::LOCALHOST)
+            .expect("the loopback interface");
+        let other = ifmap
+            .names()
+            .into_iter()
+            .find(|n| n != lo && !ifmap.address_of_v4(n).is_unspecified())
+            .expect("a v4 interface besides loopback");
+        let on = |iface: &str| Endpoint {
+            iface: Some(iface.to_string()),
+            ..ep("224.0.2.3:0")
+        };
+        let mgr = UdpManager::new();
+        let c = mgr
+            .collect(&crate::test_reactor(), &ep("0.0.0.0:0"))
+            .expect("bind");
+        let _other = c.add_listener(&on(&other));
+        let _lo = c.add_listener(&on(lo));
+        let _lo_again = c.add_listener(&on(lo));
+        assert_eq!(c.joined_group_count(), 2);
+    }
+
+    /// Linux refuses a bare v6 join of a group the socket holds on any
+    /// interface (`ipv6_sock_mc_join`); the listener is added all the same,
+    /// as pvxs's `addListener` does (`udp_collector.cpp:186-197`).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_refused_join_still_adds_the_listener() {
+        let lo = crate::config::IfaceMap::current()
+            .name_of_v4(Ipv4Addr::LOCALHOST)
+            .expect("the loopback interface")
+            .to_string();
+        let mgr = UdpManager::new();
+        let c = mgr
+            .collect(&crate::test_reactor(), &ep("[::]:0"))
+            .expect("bind");
+        let on_lo = Endpoint {
+            iface: Some(lo),
+            ..ep("[ff02::4242]:0")
+        };
+        let _lo = c.add_listener(&on_lo);
+        let _bare = c.add_listener(&ep("[ff02::4242]:0"));
+        assert_eq!((c.listener_count(), c.joined_group_count()), (2, 1));
     }
 
     /// IPv4 sockets on UDP `port`, the collector's own included, from one
@@ -615,9 +663,7 @@ mod tests {
             .collect(&crate::test_reactor(), &ep("0.0.0.0:0"))
             .expect("bind wildcard collector");
         let port = collector.local_addr().unwrap().port();
-        let mut rx = collector
-            .add_listener(&ep("0.0.0.0:0"))
-            .expect("wildcard listener");
+        let mut rx = collector.add_listener(&ep("0.0.0.0:0"));
         let (stranger, target) = fate.stage(port);
         // Send from fresh source ports until the stranger's share of the
         // reuse hash takes one, so the loss is not left to chance.
@@ -684,12 +730,8 @@ mod tests {
     // Asserts a recovered original destination. Unix uses `recvmsg`/cmsg,
     // Windows uses `WSARecvMsg`/`IP_PKTINFO`; only other targets report
     // `orig_dest == None` by construction (see `crate::udp_rx`), so
-    // the assertion is gated to the two that actually recover it. Binds a real
-    // `tokio::net` UDP socket and drives `recv_loop`, whose spawn now lands on
-    // the reactor-less callback pool under `exec_backend` (§4.2 UDP search is
-    // deferred). Reactor-dependent — gated out on the exec backend (stage 3).
+    // the assertion is gated to the two that actually recover it.
     #[cfg(any(unix, windows))]
-    #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wildcard_listener_receives_with_orig_dest() {
         // Send a unicast datagram to loopback; the collector must recover
@@ -699,7 +741,6 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stranger_on_the_collectors_number_costs_a_fresh_collector_not_the_test() {
         let got = first_delivery(&[Fate::TakenByStranger], Duration::from_secs(1)).await;
@@ -707,7 +748,6 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[should_panic(expected = "no other socket holds the number")]
     async fn a_collector_that_never_delivers_still_fails_the_test() {
@@ -750,9 +790,7 @@ mod tests {
         let port = collector.local_addr().unwrap().port();
         // Listener wants datagrams destined to 10.255.255.255 — loopback
         // traffic must NOT reach it.
-        let mut rx = collector
-            .add_listener(&ep("10.255.255.255:0"))
-            .expect("specific listener");
+        let mut rx = collector.add_listener(&ep("10.255.255.255:0"));
 
         let sender = UdpSocket::bind("127.0.0.1:0").await.expect("sender bind");
         sender

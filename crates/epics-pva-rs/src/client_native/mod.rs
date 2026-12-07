@@ -32,16 +32,9 @@ pub mod ops_v2;
 // seam. `search` is the legacy standalone search path and `udp` is the client
 // UDP manager.
 //
-// The gate that states that is `tokio_backend`, not
-// `not(epics_embedded_target)` — the predicate `eb873800c` named as wrong
-// while it was fixing the timer half of the same two files. Both modules wait
-// on a reactor: `search.rs` on `AsyncUdpV4::recv_from` and `udp.rs` on
-// `UdpSocket::readable`, each inside a future started through `runtime::task`.
-// `exec_backend` — the backend with no reactor — is selected on a *host* build
-// too, by `EPICS_RS_BUILD_EXEC_BACKEND=thread`, so the target gate let both
-// compile into a build whose workers panic the moment either is driven. The
-// seam's own question is which backend runs the code, never which triple built
-// it.
+// The gate is the backend, not the target triple: both modules wait on a
+// reactor, and `exec_backend` has none, also on a host build with
+// `EPICS_RS_BUILD_EXEC_BACKEND=thread`.
 #[cfg(tokio_backend)]
 pub mod search;
 pub mod search_engine;
@@ -52,10 +45,8 @@ pub mod udp;
 pub use context::{AssertedIdentity, CacheAction, PvGetResult, PvaClient, PvaClientBuilder};
 pub use operation::PvaOperation;
 
-/// The wire decoder, re-exported at its historical path. It moved to
-/// [`crate::decode`] when the server stopped importing it through the client
-/// (design doc §9 phase 6, item 2); this keeps `client_native::decode::…`
-/// resolving for existing callers.
+/// The wire decoder, [`crate::decode`], for callers that name it through
+/// `client_native`.
 pub use crate::decode;
 
 #[cfg(test)]
@@ -63,18 +54,10 @@ mod seam_guard {
     //! Both halves of the runtime-seam rule for the native client, over one
     //! covered set that the module derives rather than lists.
     //!
-    //! The two guards below used to carry a file list each, for one question
-    //! asked twice. They disagreed: the spawn half swept `udp.rs` and not
-    //! `channel.rs`, the timer half swept `channel.rs` and not `udp.rs`, and
-    //! between them they named 7 of this module's 11 files. `search.rs`,
-    //! `beacon_throttle.rs`, `monitor_queue.rs` and `mod.rs` were in neither.
-    //! A hand-written subject list is default-out — a file added to the module
-    //! is invisible to every guard over it, and nothing says so.
-    //!
-    //! [`ANCHORS`] inverts that. The files come from the directory, and a file
-    //! with no entry here fails the sweep by name, so classifying a new file
-    //! is a step someone takes deliberately instead of one that happens by
-    //! omission.
+    //! A hand-written subject list is default-out: a file added to the module
+    //! is invisible to every guard over it. So the files come from the
+    //! directory, and a file with no entry in [`ANCHORS`] fails the sweep by
+    //! name.
     //!
     //! Needles are assembled with `concat!` so this module's own text cannot
     //! satisfy the checks it performs.
@@ -164,15 +147,9 @@ mod seam_guard {
     /// backoff). A task moved onto the callback pool takes its timer calls with
     /// it, so pinning where tasks *start* says nothing about what they wait on.
     ///
-    /// The scope used to be "files that compile for `armv7-rtems-eabihf`",
-    /// which excused `search.rs` and `udp.rs` because both are
-    /// `#[cfg(not(epics_embedded_target))]`. That is the wrong predicate:
-    /// `exec_backend` — the runtime-free backend whose workers have no reactor
-    /// — is also selected on a *host* build by
-    /// `EPICS_RS_BUILD_EXEC_BACKEND=thread` (`epics-libcom-rs/build.rs`), and
-    /// a host build compiles both files. The question is which backend the
-    /// code can run on, not which target it is built for, so every file is
-    /// swept.
+    /// Every file is swept, whatever target compiles it: the question is which
+    /// backend the code can run on, and `exec_backend` is also selected on a
+    /// host build by `EPICS_RS_BUILD_EXEC_BACKEND=thread`.
     #[test]
     fn client_scope_timers_go_through_the_runtime_seam() {
         let literal = concat!("tokio", "::time::");

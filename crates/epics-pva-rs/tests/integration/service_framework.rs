@@ -1,23 +1,23 @@
 //! Smoke test for `#[pva_service]` + `add_rpc_service`. Spins up
 //! an in-process server with a service that exposes two RPC
 //! methods, then drives them via `PvaClient::pvrpc`.
-// The tests that drive a live server are `tokio_backend`-only, so on
-// `exec_backend` the fixtures and imports they share go unreferenced while the
-// rest of this file still runs. The default build lints it in full.
-#![cfg_attr(exec_backend, allow(dead_code, unused_imports))]
 #![cfg(feature = "client")]
 
 // RTEMS-EXEC-MODEL-ALLOW(1): checked - these run and pass in the exec-backend
 // suite.
+#[cfg(tokio_backend)]
 use epics_base_rs::types::RecordName;
+#[cfg(tokio_backend)]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+#[cfg(tokio_backend)]
 use std::time::Duration;
 
-use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 #[cfg(tokio_backend)]
-use epics_pva_rs::server_native::PvaServer;
-use epics_pva_rs::server_native::{ChannelSource, OpError, SharedSource};
+use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+use epics_pva_rs::server_native::{ChannelSource, SharedSource};
+#[cfg(tokio_backend)]
+use epics_pva_rs::server_native::{OpError, PvaServer};
 use epics_pva_rs::service::{Status, pva_service};
 
 #[derive(Default)]
@@ -80,6 +80,7 @@ impl Counter {
     }
 }
 
+#[cfg(tokio_backend)]
 fn nturi_request(args: &[(&str, ScalarValue)]) -> (FieldDesc, PvField) {
     let mut query_fields = Vec::new();
     let mut query_desc = Vec::new();
@@ -311,6 +312,7 @@ async fn pva_service_method_err_surfaces_as_rpc_error() {
 /// pvAccessJava both send NTURI by default, but custom services
 /// (RPCBuilder.set("name", val).build() in pvxs) emit a flat
 /// struct. The `Args::from_pv_field` fallback handles this.
+#[cfg(tokio_backend)]
 fn direct_struct_request(args: &[(&str, ScalarValue)]) -> (FieldDesc, PvField) {
     let mut fields = Vec::new();
     let mut desc_fields = Vec::new();
@@ -434,7 +436,9 @@ async fn add_rpc_service_rejects_colliding_registration() {
 /// fix (server echoes the request subcmd `0x00`; client decodes the
 /// status-only body and `op_get` maps it to an error) makes `pvget`
 /// surface the server's data-phase status instead.
+#[cfg(tokio_backend)]
 struct FailAtDataSource;
+#[cfg(tokio_backend)]
 impl ChannelSource for FailAtDataSource {
     fn list_pvs(&self) -> Vec<epics_base_rs::types::RecordName> {
         vec!["dut".into()]
@@ -508,7 +512,9 @@ async fn bfr13_client_get_surfaces_data_phase_error() {
 /// The panic is deliberate and is caught inside the server's exec task; the
 /// test process does not abort. A panic backtrace on stderr during this test
 /// is expected.
+#[cfg(tokio_backend)]
 struct PanicSource;
+#[cfg(tokio_backend)]
 impl ChannelSource for PanicSource {
     fn list_pvs(&self) -> Vec<epics_base_rs::types::RecordName> {
         vec!["boom".into()]

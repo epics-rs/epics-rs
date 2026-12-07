@@ -51,6 +51,17 @@ pub(crate) fn double_to_i64(v: f64) -> i64 {
     }
 }
 
+/// C++ `int32_t(v)` as x86-64 emits it, one `cvttsd2si` into a 32-bit
+/// register, which `int8_t(v)`, `int16_t(v)`, `uint8_t(v)` and `uint16_t(v)`
+/// then truncate: the integer-indefinite `i32::MIN` out of range or NaN.
+pub(crate) fn double_to_i32(v: f64) -> i32 {
+    if v > -2147483649.0 && v < 2147483648.0 {
+        v as i32
+    } else {
+        i32::MIN
+    }
+}
+
 /// C++ `uint64_t(v)` as x86-64/aarch64 emit it.
 ///
 /// The compiler cannot convert doubles at or above 2^63 with a single

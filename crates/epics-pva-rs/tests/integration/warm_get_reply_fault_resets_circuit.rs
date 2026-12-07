@@ -4,9 +4,8 @@
 //! data reply for an op in `Exec` and answers any other kind with
 //! `M.fault()` and `bev.reset()` (`clientget.cpp:487-503`), as it does a
 //! reply whose value does not decode (`:466`, `:507-511`); the GET then runs
-//! again on the next circuit (`:380-404`). A refused exec is the one outcome
-//! that runs the GET cold on the same circuit, for `pvget` and `pvget_many`
-//! alike.
+//! again on the next circuit (`:380-404`). A refused exec is the GET's
+//! answer (`:520-530`), for `pvget` and `pvget_many` alike.
 //!
 //! On its first circuit the scripted server answers the first GET normally
 //! and gets the second exec (the warm one) wrong; later circuits answer
@@ -264,20 +263,43 @@ async fn a_pvget_many_warm_reply_that_does_not_decode_resets_the_circuit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_pvget_many_warm_get_the_server_refused_runs_cold() {
+async fn a_pvget_many_warm_get_the_server_refused_returns_the_refusal() {
     let s = server(WarmReply::Refused).await;
     pvget_value(&s.client, true)
         .await
         .unwrap_or_else(|e| panic!("the first GET: {e}"));
     let got = pvget_value(&s.client, true).await;
     assert!(
-        got.is_ok(),
-        "a refused warm GET should run cold, as pvget's does: {got:?}"
+        got.as_ref().is_err_and(|e| e.contains("binding gone")),
+        "a refused warm GET should return the server's refusal: {got:?}"
     );
     assert_eq!(
         s.inits_after_warm.load(Ordering::SeqCst),
-        1,
-        "the cold GET should go out on the same circuit"
+        0,
+        "a refused warm GET must not run again cold"
+    );
+    assert_eq!(s.circuits.load(Ordering::SeqCst), 1);
+}
+
+/// A refused warm exec is the GET's answer: running it cold would run the
+/// source's GET twice, since pvxs and this crate's server never answer an
+/// ioid they forgot (`serverget.cpp:421-428`).
+#[cfg(tokio_backend)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pvget_warm_get_the_server_refused_returns_the_refusal() {
+    let s = server(WarmReply::Refused).await;
+    pvget_value(&s.client, false)
+        .await
+        .unwrap_or_else(|e| panic!("the first GET: {e}"));
+    let got = pvget_value(&s.client, false).await;
+    assert!(
+        got.as_ref().is_err_and(|e| e.contains("binding gone")),
+        "a refused warm GET should return the server's refusal: {got:?}"
+    );
+    assert_eq!(
+        s.inits_after_warm.load(Ordering::SeqCst),
+        0,
+        "a refused warm GET must not run again cold"
     );
     assert_eq!(s.circuits.load(Ordering::SeqCst), 1);
 }

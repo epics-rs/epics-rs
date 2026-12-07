@@ -22,23 +22,25 @@
 // The tests that drive a live server are `tokio_backend`-only, so on
 // `exec_backend` the fixtures and imports they share go unreferenced while the
 // rest of this file still runs. The default build lints it in full.
-#![cfg_attr(exec_backend, allow(dead_code, unused_imports))]
 
 // RTEMS-EXEC-MODEL-ALLOW(1): not run by the default nextest profile - this file is a module of `interop_pvxs` in the `integration` binary, whose tests `.config/nextest.toml`'s default-filter excludes.
 
-use super::interop_helpers::PvxsOutput;
+#[cfg(tokio_backend)]
 use super::interop_helpers::pv_builders::complex_pv_matrix;
-use super::interop_helpers::{PVXGET, pvxs_command, pvxs_lib_dir, require_pvxs};
+#[cfg(tokio_backend)]
+use super::interop_helpers::{PVXGET, PvxsOutput, pvxs_command, pvxs_lib_dir, require_pvxs};
 
 use epics_pva_rs::pvdata::ScalarValue;
 #[cfg(tokio_backend)]
-use epics_pva_rs::server_native::PvaServer;
-use epics_pva_rs::server_native::SharedSource;
+use epics_pva_rs::server_native::{PvaServer, SharedSource};
 
+#[cfg(tokio_backend)]
 use std::process::Stdio;
+#[cfg(tokio_backend)]
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(tokio_backend)]
 fn env_key() -> &'static str {
     if cfg!(target_os = "macos") {
         "DYLD_LIBRARY_PATH"

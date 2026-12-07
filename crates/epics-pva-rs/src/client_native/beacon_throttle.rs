@@ -119,7 +119,7 @@ impl BeaconTracker {
                         tracing::warn!(
                             cap = BEACON_TRACK_LIMIT,
                             "beacon tracker cap reached — new servers temporarily \
-                             ignored until existing entries age out (180s). Further \
+                             ignored until existing entries age out (360s). Further \
                              cap hits will log at debug only."
                         );
                     } else {

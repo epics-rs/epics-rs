@@ -177,9 +177,9 @@ tokio = { version = "1", default-features = false, features = [
     "parking_lot",
 ] }
 
-# POSIX getgrouplist / getpwuid / getgrgid for posix_groups() — pvxs
-# osdGetRoles parity. The auth::plain::posix_groups() path is
-# cfg-gated to return [] on non-Unix targets.
+# getpwnam_r / getgrouplist / getgrgid_r for auth::plain::osd_get_roles,
+# the server's pvxs osdGetRoles; targets without a local account database
+# (build.rs local_account_db) skip the lookup.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

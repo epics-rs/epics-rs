@@ -958,10 +958,19 @@ fn copy_in(dst: &FieldDesc, cur: Option<&PvField>, src: Src<'_>) -> Result<PvFie
                 desc: None,
                 value: PvField::Null,
             },
-            _ => VariantValue {
-                desc: Some(src.ty().ok_or(Miss::NoConvert)?.into_owned()),
-                value: src.value(),
-            },
+            _ => {
+                let ty = src.ty().ok_or(Miss::NoConvert)?.into_owned();
+                // An undeclared array is typed by its first element, which
+                // the rest must convert into.
+                let value = match src {
+                    Src::Plain(None, _) | Src::Struct(None, _) => copy_in(&ty, None, src)?,
+                    _ => src.value(),
+                };
+                VariantValue {
+                    desc: Some(ty),
+                    value,
+                }
+            }
         }))),
         FieldDesc::StructureArray { struct_id, fields } => {
             let (decl, arr) = array_src(src)?;
@@ -1225,7 +1234,7 @@ fn map_elems<T>(
 fn cast_elems(elems: &[ScalarValue], t: ScalarType) -> Option<PvField> {
     elems
         .iter()
-        .map(|e| coerce_scalar(e, t, ScalarCopy::Out))
+        .map(|e| coerce_scalar(e, t, ScalarCopy::Array))
         .collect::<Option<Vec<_>>>()
         .map(PvField::ScalarArray)
 }
@@ -1266,11 +1275,13 @@ fn same_type(a: &FieldDesc, b: &FieldDesc) -> bool {
 
 /// Which way a scalar crosses a pvxs `Value`: `In` is `copyIn`, a store into
 /// a field (`set`, `assign`, a put); `Out` is `copyOut`, a read of one
-/// (`get_as`, pvxs `as<T>()`).
+/// (`get_as`, pvxs `as<T>()`); `Array` is `convertArr`, an element cast into
+/// an array of another type (`sharedarray.cpp:161-167`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ScalarCopy {
     In,
     Out,
+    Array,
 }
 
 /// Coerce one scalar value into another scalar type. Returns `None`
@@ -1316,6 +1327,28 @@ pub(crate) fn coerce_scalar(
         Double(x) => Some(crate::pvdata::cpp_cast::double_to_u64(*x)),
         _ => as_i64.map(|i| i as u64),
     };
+    // `convertArr` casts a real straight into the element type, not through
+    // a 64-bit store: a narrower signed one, and `uint8_t`/`uint16_t`, come
+    // from a 32-bit conversion, `uint32_t` from a 64-bit one.
+    let real = match sv {
+        Float(x) => Some(f64::from(*x)),
+        Double(x) => Some(*x),
+        _ => None,
+    };
+    if side == ScalarCopy::Array
+        && let Some(x) = real
+    {
+        let narrow = crate::pvdata::cpp_cast::double_to_i32(x);
+        match target {
+            ScalarType::Byte => return Some(Byte(narrow as i8)),
+            ScalarType::Short => return Some(Short(narrow as i16)),
+            ScalarType::Int => return Some(Int(narrow)),
+            ScalarType::UByte => return Some(UByte(narrow as u8)),
+            ScalarType::UShort => return Some(UShort(narrow as u16)),
+            ScalarType::UInt => return Some(UInt(as_i64? as u32)),
+            _ => {}
+        }
+    }
     let as_f64: Option<f64> = match sv {
         Float(x) => Some(*x as f64),
         Double(x) => Some(*x),

@@ -1,21 +1,34 @@
-//! pvxs `Value::copyIn` into a field, for the client's typed put
-//! (`typed_leaf_into_field`), its only caller.
+//! pvxs `Value::copyIn` into a field, for the client's put.
+
+use std::borrow::Cow;
 
 use super::{Src, copy_in, same_type};
 use crate::pvdata::{FieldDesc, PvField, PvStructure, value_matches_descriptor};
 
-/// pvxs `Value::copyIn` of `src`, of type `src_ty`, into an empty field of
-/// type `dst`, not a structure (`data.cpp:544-729`); `None` is its
-/// `NoConvert`. A union, `any` or structure is copied in as the value it
-/// holds ([`Src::of`]). An undeclared `src` is of type `dst` when it is a
-/// value of it, else of the type its value names.
+/// pvxs `Value::copyIn` of `src`, of type `src_ty`, into a field of type
+/// `dst`, not a structure, that holds `cur` (`data.cpp:544-729`): a union
+/// holding a member takes a scalar or array into it (`:724-727`). `None` is
+/// its `NoConvert`. A union, `any` or structure is copied in as the value
+/// it holds ([`Src::of`]). An undeclared `src` is of type `dst` when it is
+/// a value of it, else of the type its value names.
 pub(crate) fn copy_in_field(
     dst: &FieldDesc,
+    cur: Option<&PvField>,
     src_ty: Option<&FieldDesc>,
     src: &PvField,
 ) -> Option<PvField> {
+    copied_in(dst, cur, src_ty, src).map(Cow::into_owned)
+}
+
+/// [`copy_in_field`], borrowing `src` when it copies in as itself.
+pub(crate) fn copied_in<'a>(
+    dst: &FieldDesc,
+    cur: Option<&PvField>,
+    src_ty: Option<&FieldDesc>,
+    src: &'a PvField,
+) -> Option<Cow<'a, PvField>> {
     if src_ty.is_none_or(|t| t == dst) && copies_as_is(src, dst) {
-        return Some(src.clone());
+        return Some(Cow::Borrowed(src));
     }
     // A scalar array is copied by its elements' type whatever it is
     // declared, so it is not walked for one.
@@ -23,7 +36,7 @@ pub(crate) fn copy_in_field(
         (!matches!(dst, FieldDesc::ScalarArray(_)) && value_matches_descriptor(src, dst).is_ok())
             .then_some(dst)
     });
-    copy_in(dst, None, Src::of(src_ty, src)).ok()
+    copy_in(dst, cur, Src::of(src_ty, src)).ok().map(Cow::Owned)
 }
 
 /// Whether `v`, of type `d`, copies into a field of type `d` as itself:
@@ -139,7 +152,7 @@ mod tests {
         };
         let src = PvField::UnionArray(vec![item(0), None]);
         assert_eq!(
-            copy_in_field(&dst, None, &src),
+            copy_in_field(&dst, None, None, &src),
             Some(PvField::UnionArray(vec![item(1), None]))
         );
     }
@@ -158,7 +171,7 @@ mod tests {
         let mut want = pt(PvField::Scalar(ScalarValue::Double(1.0)));
         want.fields.push(("y".into(), int(0)));
         assert_eq!(
-            copy_in_field(&dst, None, &src),
+            copy_in_field(&dst, None, None, &src),
             Some(PvField::StructureArray(vec![Some(want), None]))
         );
     }
@@ -215,7 +228,7 @@ mod tests {
         ];
         let mut wrong = Vec::new();
         for (what, dst, src, want) in &cases {
-            let got = copy_in_field(dst, None, src);
+            let got = copy_in_field(dst, None, None, src);
             if got.as_ref() != Some(want) {
                 wrong.push(format!("{what}: {got:?}"));
             }
@@ -292,7 +305,7 @@ mod tests {
         ];
         let mut wrong = Vec::new();
         for (what, dst, ty, src, want) in &cases {
-            let got = copy_in_field(dst, Some(ty), src);
+            let got = copy_in_field(dst, None, Some(ty), src);
             if got.as_ref() != Some(want) {
                 wrong.push(format!("{what}: {got:?}"));
             }

@@ -2774,9 +2774,6 @@ fn scalar_to_epics(v: &ScalarValue) -> EpicsValue {
     }
 }
 
-#[allow(unused_imports)]
-use crate::error::PvaError;
-
 #[cfg(test)]
 #[path = "post_ring_alloc_tests.rs"]
 mod post_ring_alloc_tests;

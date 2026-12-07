@@ -39,8 +39,8 @@ use crate::error::{PvaError, PvaResult};
 use crate::frame_rx::FrameRx;
 use crate::frame_tx::WireBatch;
 use crate::proto::{
-    BitSet, ByteOrder, Command, ControlCommand, FrameBuf, MessageType, PVA_VERSION, PvaHeader,
-    QosFlags, Status, WriteExt, encode_size_into, encode_string_into,
+    BitSet, ByteOrder, Command, ControlCommand, FrameBuf, MessageType, PvaHeader, QosFlags,
+    ReadExt, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use crate::pvdata::encode::{
     EncodeTypeCache, TypeCache, decode_pv_field_cached, decode_pv_field_with_bitset_into,
@@ -8982,10 +8982,6 @@ async fn flush_remote_log(
         }
     }
 }
-
-#[allow(unused_imports)]
-use crate::proto::ReadExt;
-const _: u8 = PVA_VERSION;
 
 /// **The one wire changed-bitset rule**, shared by every framed value the
 /// server sends — MONITOR data, the MONITOR seed, the GET reply, the PUT
@@ -19715,8 +19711,7 @@ mod tests {
         let fake_account = "pvxs_nobody_zz";
         let wire_groups = ["admin", "wheel"];
 
-        // Mirror `build_client_connection_validation`'s inline AuthZ
-        // structure: user(str) + host(str) + groups(str[]).
+        // An inline AuthZ structure: user(str) + host(str) + groups(str[]).
         let mut payload = Vec::new();
         payload.put_u32(0x10000, order); // buffer_size
         payload.put_u16(1, order); // intro_size

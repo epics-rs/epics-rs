@@ -439,6 +439,9 @@ async fn main() {
         return;
     }
 
+    // pvxs `logger_config_env()` (`tools/pvxvct.cpp:176`); pvxvct has no `-d`.
+    epics_pva_rs::log::install_cli_logging(false);
+
     let default_port = default_bind_port(args.port);
 
     let peers = match args
@@ -566,13 +569,7 @@ async fn sniff(endpoints: Vec<BindEndpoint>, filters: Arc<Filters>) {
                 std::process::exit(1);
             }
         };
-        let rx = match collector.add_listener(&dest) {
-            Ok(rx) => rx,
-            Err(e) => {
-                epics_libcom_rs::stderr_println!("pvxvct-rs: listen {}:{}: {e}", ep.addr, ep.port);
-                std::process::exit(1);
-            }
-        };
+        let rx = collector.add_listener(&dest);
         if ep.addr.is_multicast() {
             epics_libcom_rs::stderr_println!(
                 "pvxvct-rs: listening on {}:{} (multicast, iface {})",

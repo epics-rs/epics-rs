@@ -5,8 +5,6 @@
 //! encoder or PV definition would show up as a fixture mismatch
 //! against the goldens captured during the last interop run.
 
-#![allow(dead_code)]
-
 use epics_pva_rs::nt::nd_array::{
     NdAlarm, NdArrayBuffer, NdAttribute, NdCodec, NdDimension, NdDisplay, NdTimeStamp, NtNdArray,
     nt_nd_array_desc, nt_nd_array_value,
@@ -15,6 +13,7 @@ use epics_pva_rs::nt::{NTEnum, NTScalar, NTTable, meta};
 use epics_pva_rs::pvdata::{
     FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, VariantValue,
 };
+#[cfg(all(unix, tokio_backend))]
 use epics_pva_rs::server_native::SharedPV;
 
 #[derive(Clone)]
@@ -25,6 +24,7 @@ pub struct PvBuild {
 }
 
 impl PvBuild {
+    #[cfg(all(unix, tokio_backend))]
     pub fn open(&self) -> SharedPV {
         let pv = SharedPV::new();
         pv.open(self.desc.clone(), self.value.clone())

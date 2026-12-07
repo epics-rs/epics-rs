@@ -1719,15 +1719,27 @@ async fn run_nameserver_connection(
         // which is a property of a *data* circuit — a name-service circuit
         // carries only SEARCH and its reply, so it is dropped here rather than
         // threaded through the inline reader below.
-        let Some((stream, _bytes_pending_in_os)) = super::transport::dial_ca(addr, conn_tmo).await
+        let Some(dialled) =
+            dropping_searches(&mut outgoing_rx, super::transport::dial_ca(addr, conn_tmo)).await
         else {
+            return;
+        };
+        let Some((stream, _bytes_pending_in_os)) = dialled else {
             // `dial_ca` already logged the OS error.
             tracing::debug!(
                 target: "epics_ca_rs::client::search",
                 nameserver = %addr,
                 "EPICS_CA_NAME_SERVERS connect failed; retrying after EPICS_CA_CONN_TMO"
             );
-            epics_base_rs::runtime::task::sleep(conn_tmo).await;
+            if dropping_searches(
+                &mut outgoing_rx,
+                epics_base_rs::runtime::task::sleep(conn_tmo),
+            )
+            .await
+            .is_none()
+            {
+                return;
+            }
             continue;
         };
 
@@ -1762,7 +1774,34 @@ async fn run_nameserver_connection(
         // Applied to the read-side exits too since the watchdog started
         // producing them; before that, only a failed write waited, and a peer
         // that closed on us was redialled at once.
-        epics_base_rs::runtime::task::sleep(conn_tmo).await;
+        if dropping_searches(
+            &mut outgoing_rx,
+            epics_base_rs::runtime::task::sleep(conn_tmo),
+        )
+        .await
+        .is_none()
+        {
+            return;
+        }
+    }
+}
+
+/// `wait`, dropping every search queued for this name server meanwhile:
+/// libca queues a search on a name server only over a connected circuit
+/// (`SearchDestTCP::searchRequest`, `tcpiiu.cpp:2163-2187`). Replayed on
+/// the next circuit, searches queued while there was none are answered at
+/// once and time the round trip from rounds up to a tick old. `None` once
+/// the engine is gone.
+async fn dropping_searches<T>(
+    outgoing_rx: &mut mpsc::Receiver<Vec<u8>>,
+    wait: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let mut wait = std::pin::pin!(wait);
+    loop {
+        tokio::select! {
+            out = &mut wait => return Some(out),
+            frame = outgoing_rx.recv() => drop(frame?),
+        }
     }
 }
 
@@ -4722,6 +4761,92 @@ mod tests {
     /// quiet plus `ECHO_TIMEOUT_SECS` for the `CA_PROTO_ECHO` probe to come
     /// back.
     ///
+    /// One CA message read off a name-server circuit, body included.
+    #[cfg(tokio_backend)]
+    async fn read_ca_message(stream: &mut tokio::net::TcpStream) -> CaHeader {
+        use tokio::io::AsyncReadExt;
+        let mut head = [0u8; CaHeader::SIZE];
+        stream.read_exact(&mut head).await.expect("a CA header");
+        let hdr = CaHeader::from_bytes(&head).expect("a CA header");
+        let mut body = vec![0u8; hdr.postsize as usize];
+        stream.read_exact(&mut body).await.expect("its body");
+        hdr
+    }
+
+    /// libca queues a search on a name server only over a connected circuit
+    /// (`tcpiiu.cpp:2163-2187`): one queued while the circuit is down is
+    /// dropped, and the next circuit carries only the searches queued on it.
+    /// A replayed backlog would be answered at once and timed from rounds up
+    /// to a tick old, lifting the round-trip estimate past the early rungs.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_search_queued_while_the_name_server_is_down_is_not_replayed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        const STALE: u32 = 7;
+        const FRESH: u32 = 8;
+        let budget = fact_budget::FACT_BUDGET;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock name-server listener bind");
+        let addr = listener.local_addr().expect("mock name-server addr");
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(8);
+        let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
+        let circuit = tokio::spawn(run_nameserver_connection(
+            epics_base_rs::runtime::task::Reactor::current()
+                .expect("the test driver enters an executor"),
+            ns_entry(addr),
+            out_rx,
+            resp_tx,
+            Duration::from_secs(1),
+        ));
+
+        let (mut first, _) = tokio::time::timeout(budget, listener.accept())
+            .await
+            .expect("the first dial")
+            .expect("accept");
+        for _ in 0..3 {
+            read_ca_message(&mut first).await;
+        }
+        first.shutdown().await.expect("close our half");
+        // On our EOF the client retires the circuit and closes its socket,
+        // which ends this read.
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(budget, first.read_to_end(&mut rest))
+            .await
+            .expect("the client closes the circuit");
+        out_tx
+            .send(build_search_payload(STALE, b"STALE"))
+            .await
+            .expect("queue a search while the circuit is down");
+
+        let (mut second, _) = tokio::time::timeout(budget, listener.accept())
+            .await
+            .expect("the redial")
+            .expect("accept");
+        for _ in 0..3 {
+            read_ca_message(&mut second).await;
+        }
+        out_tx
+            .send(build_search_payload(FRESH, b"FRESH"))
+            .await
+            .expect("queue a search on the new circuit");
+        let next = loop {
+            let hdr = tokio::time::timeout(budget, read_ca_message(&mut second))
+                .await
+                .expect("a search on the new circuit");
+            if hdr.cmmd != CA_PROTO_ECHO {
+                break hdr;
+            }
+        };
+        circuit.abort();
+        assert_eq!(
+            (next.cmmd, next.cid),
+            (CA_PROTO_SEARCH, FRESH),
+            "the new circuit replayed a search queued while it was down"
+        );
+    }
+
     /// Before this rule existed the reader
     /// wrote `CA_PROTO_ECHO` on a hardcoded 60 s tick and never looked for the
     /// reply, so nothing could ever end the circuit short of TCP itself giving

@@ -366,9 +366,15 @@ enum Slot {
     /// list position `key`: sent at one of the rung's next expiries, or
     /// moved to the ring if the ring would send it sooner.
     EarlyReq { rung: usize, key: i64 },
-    /// Sent at early rung `rung`'s last expiry and not answered yet (C
-    /// `cs_searchRespPending<n>`).
-    EarlyResp { rung: usize, key: i64 },
+    /// Sent at early rung `rung`'s last expiry (C `cs_searchRespPending<n>`),
+    /// and `replied` once a reply has counted toward that round: a reply
+    /// this client drops leaves the search here, and a later one must not
+    /// count again.
+    EarlyResp {
+        rung: usize,
+        key: i64,
+        replied: bool,
+    },
     /// In `buckets[i]`: sent when the bucket tick reaches it.
     Bucket(usize),
     /// Held by the disconnect governor (C `cs_disconnGov`): in no bucket, so
@@ -750,7 +756,7 @@ impl SearchEngineState {
             Slot::EarlyReq { rung, key } => {
                 self.rungs[rung].req.remove(&key);
             }
-            Slot::EarlyResp { rung, key } => {
+            Slot::EarlyResp { rung, key, .. } => {
                 self.rungs[rung].resp.remove(&key);
             }
             Slot::Bucket(b) => {
@@ -919,7 +925,11 @@ impl SearchEngineState {
             let key = *tail_key;
             *tail_key += 1;
             r.resp.insert(key, cid);
-            p.slot = Slot::EarlyResp { rung, key };
+            p.slot = Slot::EarlyResp {
+                rung,
+                key,
+                replied: false,
+            };
             p.last_attempt = Some(now);
             r.search_attempts = r.search_attempts.saturating_add(1);
             attempts
@@ -944,31 +954,55 @@ impl SearchEngineState {
     }
 
     /// C `uninstallChanDueToSuccessfulSearchResponse` (`udpiiu.cpp:1211-1226`,
-    /// `searchTimer.cpp:323-361`): a reply echoing one of the datagrams the
-    /// rung or ring holding its search last sent, or echoing none, times the
-    /// round trip, and on a rung the reply completing a fully answered round
-    /// sends the rung's waiting channels at once. A governed search, in no
-    /// timer, times nothing.
+    /// `searchTimer.cpp:323-361`): a reply resolving its search. One to a ring
+    /// search echoing the ring's last datagrams, or echoing none, times the
+    /// round trip; one to a search on a rung counts as [`Self::count_reply`]
+    /// says. A governed search, in no timer, times nothing.
     fn take_found(&mut self, cid: u32, seq: Option<u32>, now: Instant) -> Option<PendingSearch> {
-        let p = self.take_pending(cid)?;
-        let rung = match p.slot {
-            Slot::EarlyReq { rung, .. } | Slot::EarlyResp { rung, .. } => Some(rung),
-            Slot::Bucket(_) => None,
-            Slot::Governed => return Some(p),
+        if let Slot::Bucket(_) = self.pending.get(&cid)?.slot {
+            if let Some(measured) = self.ring_last.round_trip(seq, now) {
+                self.rtte.update(measured);
+            }
+        } else {
+            self.count_reply(cid, seq, now);
+        }
+        self.take_pending(cid)
+    }
+
+    /// A reply to `cid`'s search on a rung, found or dropped. One echoing a
+    /// datagram of the round that sent the search, or echoing none, times the
+    /// round trip and counts toward the round (`searchTimer.cpp:335-361`),
+    /// and the one completing a fully answered round sends the rung's
+    /// waiting channels at once. A dropped reply, from a server in the
+    /// penalty box, behind an open breaker or on `EPICS_RS_CLIENT_IGNORE`,
+    /// counts too: it came back, and C, which drops none, counts every one.
+    /// Only a search sent in the round counts, and once, so a round never
+    /// counts more replies than searches.
+    fn count_reply(&mut self, cid: u32, seq: Option<u32>, now: Instant) {
+        let Some(p) = self.pending.get_mut(&cid) else {
+            return;
         };
-        let round = rung.map_or(self.ring_last, |i| self.rungs[i].last);
-        let Some(measured) = round.round_trip(seq, now) else {
-            return Some(p);
+        let Slot::EarlyResp {
+            rung,
+            key,
+            replied: false,
+        } = p.slot
+        else {
+            return;
+        };
+        let r = &mut self.rungs[rung];
+        let Some(measured) = r.last.round_trip(seq, now) else {
+            return;
+        };
+        p.slot = Slot::EarlyResp {
+            rung,
+            key,
+            replied: true,
         };
         self.rtte.update(measured);
-        if let Some(r) = rung.map(|i| &mut self.rungs[i]) {
-            if r.search_responses < u32::MAX {
-                r.search_responses += 1;
-                r.answered |= r.search_responses == r.search_attempts;
-                r.restart_if_answered(now);
-            }
-        }
-        Some(p)
+        r.search_responses += 1;
+        r.answered |= r.search_responses == r.search_attempts;
+        r.restart_if_answered(now);
     }
 
     /// Remove a channel entirely (Cancel, channel drop).
@@ -2549,12 +2583,14 @@ fn handle_search_response(
                 // client::epics_rs_client_ignore docstring.
                 if let std::net::IpAddr::V4(v4) = server_ip {
                     if state.ignored_servers.contains(&v4) {
+                        state.count_reply(cid, seq, recv_time);
                         offset += CaHeader::SIZE + align8(hdr.postsize as usize);
                         continue;
                     }
                 }
                 if let std::net::IpAddr::V4(v4) = src.ip() {
                     if state.ignored_servers.contains(&v4) {
+                        state.count_reply(cid, seq, recv_time);
                         offset += CaHeader::SIZE + align8(hdr.postsize as usize);
                         continue;
                     }
@@ -2633,6 +2669,7 @@ fn handle_search_response(
                 if penalized || state.breakers.is_blocking(server_addr) {
                     // Don't consume this response — let the channel keep
                     // searching for a better server.
+                    state.count_reply(cid, seq, recv_time);
                     offset += CaHeader::SIZE + align8(hdr.postsize as usize);
                     continue;
                 }
@@ -2652,6 +2689,7 @@ fn handle_search_response(
                     // probe after 30s, so the breaker is delayed, not
                     // stranded.
                     if !state.breakers.allow(server_addr) {
+                        state.count_reply(cid, seq, recv_time);
                         offset += CaHeader::SIZE + align8(hdr.postsize as usize);
                         continue;
                     }
@@ -3567,6 +3605,69 @@ mod tests {
             state.pending[&lost].slot,
             Slot::EarlyResp { rung: 1, .. }
         ));
+    }
+
+    /// A reply this client drops, from a server in the penalty box or on
+    /// `EPICS_RS_CLIENT_IGNORE`, still came back: it counts toward the round
+    /// that sent its search, once however many arrive, so a round every
+    /// search came back from doubles the rung's datagrams. Counted as lost,
+    /// it would halve the threshold and send new channels one datagram at a
+    /// time.
+    #[test]
+    fn a_dropped_reply_counts_once_toward_its_round() {
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        let penalized: SocketAddr = "10.0.0.1:5064".parse().unwrap();
+        let ignored: SocketAddr = "10.0.0.2:5064".parse().unwrap();
+        let open: SocketAddr = "10.0.0.3:5064".parse().unwrap();
+        state.penalty.insert(
+            penalized,
+            PenaltyEntry {
+                until: deadline_after(t0, Duration::from_secs(60)),
+            },
+        );
+        state.ignored_servers.insert(Ipv4Addr::new(10, 0, 0, 2));
+        for cid in 1..=3 {
+            schedule(&mut state, cid, SearchReason::Initial, t0);
+        }
+        let frames = state.expire_due(t0);
+        assert_eq!(frames.len(), 1);
+        let (seq, cids) = searches(&frames[0]);
+        assert_eq!(cids, [1, 2, 3]);
+
+        let (resp_tx, mut resp_rx) = mpsc::unbounded_channel();
+        for (cid, server) in [
+            (1, penalized),
+            (1, penalized),
+            (1, ignored),
+            (2, ignored),
+            (3, open),
+        ] {
+            let mut version = CaHeader::new(CA_PROTO_VERSION);
+            version.data_type = SEQUENCE_NO_IS_VALID;
+            version.cid = seq;
+            version.count = CA_MINOR_VERSION;
+            let mut dgram = version.to_bytes().to_vec();
+            dgram.extend_from_slice(&search_reply(cid, server));
+            handle_udp_response(&mut state, &dgram, server, &resp_tx);
+        }
+        assert!(matches!(
+            resp_rx.try_recv(),
+            Ok(SearchResponse::Found { cid: 3, .. })
+        ));
+        assert!(resp_rx.try_recv().is_err());
+
+        let t1 = deadline_after(t0, Duration::from_millis(1));
+        for cid in 10..210 {
+            schedule(&mut state, cid, SearchReason::Initial, t1);
+        }
+        assert_eq!(state.next_due(), Some(t1));
+        let new_searched: usize = state
+            .expire_due(t1)
+            .iter()
+            .map(|f| searches(f).1.into_iter().filter(|&cid| cid >= 10).count())
+            .sum();
+        assert_eq!(new_searched, 2 * 42, "two datagrams of new channels");
     }
 
     /// C `updateRTTE`: a reply echoing one of the datagrams its rung last

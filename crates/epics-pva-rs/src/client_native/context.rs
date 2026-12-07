@@ -1077,8 +1077,8 @@ impl PvaClient {
     }
 
     /// Drop cached state for `pv_name` using the default pvxs `Clean` action:
-    /// only channels with no live external reference are removed, and in-use
-    /// channels are preserved and keep searching. Mirrors pvxs
+    /// channels with no live external reference are removed by this call, and
+    /// in-use channels are preserved and keep searching. Mirrors pvxs
     /// `Context::cacheClear` (src/client.cpp:441-451), whose default
     /// `cacheAction` is `Clean`.
     ///
@@ -1104,7 +1104,11 @@ impl PvaClient {
         // lock, and we must not hold the map write-lock across it.
         let removed: Vec<Arc<Channel>> = {
             let mut chans = self.inner.channels.write();
-            apply_cache_action(&mut chans, pv_name, action)
+            // Two passes, as pvxs `cacheClear` runs: `Clean`'s first pass only
+            // marks an unused entry, and the second sweeps it.
+            let mut removed = apply_cache_action(&mut chans, pv_name, action);
+            removed.extend(apply_cache_action(&mut chans, pv_name, action));
+            removed
         };
         if action == CacheAction::Disconnect {
             for ch in &removed {
@@ -2861,6 +2865,25 @@ mod tests {
         };
         assert!(removed.is_empty(), "the grace period restarted");
         assert!(client.inner.channels.read().contains_key("pv"));
+    }
+
+    /// `cache_clear` evicts an unused channel in one call, whether or not a
+    /// periodic sweep has marked it, and still keeps an in-use one.
+    #[epics_macros_rs::epics_test]
+    async fn one_cache_clear_evicts_an_unused_channel() {
+        let client = PvaClient::builder()
+            .server_addr("127.0.0.1:5075".parse().unwrap())
+            .build();
+        let held = cache_test_channel("held");
+        {
+            let mut chans = client.inner.channels.write();
+            chans.insert("unused".into(), cache_test_entry("unused"));
+            chans.insert("held".into(), CacheEntry::new(Arc::clone(&held)));
+        }
+        client.cache_clear("").await;
+        let chans = client.inner.channels.read();
+        assert!(!chans.contains_key("unused"), "one call evicts it");
+        assert!(chans.contains_key("held"), "an in-use channel stays");
     }
 
     #[epics_macros_rs::epics_test]

@@ -83,6 +83,7 @@ mod set_byte_order_monitor_relatch;
 mod set_byte_order_renegotiate;
 mod stability;
 mod subscription_callbacks_run_in_wire_order;
+mod subscription_paused_before_its_start_sends_no_stop;
 mod testudpfwd;
 mod tls;
 mod two_phase_put_release_is_uncounted;

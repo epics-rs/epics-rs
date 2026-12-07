@@ -2446,9 +2446,10 @@ pub struct SubscriptionStat {
 /// reconnect / event / pause toggle, and [`SubscriptionHandle`] reads
 /// from it.
 struct SubscriptionState {
-    /// The current cycle's op, from its START until the cycle ends.
-    active: parking_lot::Mutex<Option<Arc<MonitorOp>>>,
-    paused: std::sync::atomic::AtomicBool,
+    /// The handle's pause wish and the started cycle's op, under one lock:
+    /// a pause or resume and a cycle's START take one order, as pvxs runs
+    /// both on its loop (`clientmon.cpp:125-152`).
+    control: parking_lot::Mutex<Control>,
     stop: std::sync::atomic::AtomicBool,
     stats: parking_lot::Mutex<SubscriptionStat>,
     /// Wakes a monitor loop that is parked in `stream.recv().await` so a
@@ -2459,7 +2460,27 @@ struct SubscriptionState {
     cancel: tokio::sync::Notify,
 }
 
+/// See [`SubscriptionState::control`].
+#[derive(Default)]
+struct Control {
+    paused: bool,
+    /// The current cycle's op, from its START until the cycle ends.
+    op: Option<Arc<MonitorOp>>,
+}
+
 impl SubscriptionState {
+    fn new(limit_queue: u32) -> Self {
+        Self {
+            control: parking_lot::Mutex::new(Control::default()),
+            stop: std::sync::atomic::AtomicBool::new(false),
+            stats: parking_lot::Mutex::new(SubscriptionStat {
+                limit_queue,
+                ..Default::default()
+            }),
+            cancel: tokio::sync::Notify::new(),
+        }
+    }
+
     /// Single teardown owner for an active subscription. Mirrors pvxs
     /// `SubscriptionImpl::_cancel` (clientmon.cpp:295-317): it sets the
     /// terminal stop flag, takes the started cycle's op and cancels it
@@ -2473,7 +2494,7 @@ impl SubscriptionState {
     /// before `syncCancel(true)` waits.
     fn teardown(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let op = self.active.lock().take();
+        let op = self.control.lock().op.take();
         if let Some(op) = op {
             op.cancel();
         }
@@ -2482,6 +2503,19 @@ impl SubscriptionState {
         // the next `notified()` completes at once.
         self.cancel.notify_one();
     }
+
+    /// pvxs `pause(p)` (`clientmon.cpp:125-152`): record the wish, and move
+    /// a started op to it.
+    fn set_paused(&self, paused: bool) {
+        let mut c = self.control.lock();
+        if c.paused == paused {
+            return;
+        }
+        c.paused = paused;
+        if let Some(op) = &c.op {
+            op.run(!paused);
+        }
+    }
 }
 
 /// Where one monitor cycle's op stands: pvxs `SubscriptionImpl::state`.
@@ -2489,8 +2523,10 @@ impl SubscriptionState {
 enum MonStage {
     /// INIT sent, unanswered: the server holds nothing the client can name.
     Creating,
-    /// The server holds the op (pvxs `Idle` or `Running`).
-    Live,
+    /// The server holds the op, stopped (pvxs `Idle`).
+    Idle,
+    /// The server holds the op, started (pvxs `Running`).
+    Running,
     Ended,
 }
 
@@ -2516,11 +2552,53 @@ impl MonitorOp {
         }
     }
 
+    fn codec(&self) -> PvaCodec {
+        PvaCodec {
+            big_endian: self.server.byte_order().is_big(),
+        }
+    }
+
     /// The INIT reply decoded: refused or not, the server holds the op.
     fn answered(&self) {
         let mut stage = self.stage.lock();
         if *stage == MonStage::Creating {
-            *stage = MonStage::Live;
+            *stage = MonStage::Idle;
+        }
+    }
+
+    /// The cycle's START. A paused subscription leaves the op `Idle` for its
+    /// resume to start: the server holds it stopped, and pvxs sends STOP
+    /// only from `Running` (`clientmon.cpp:133`). `Ok(false)` when the op
+    /// was cancelled first.
+    fn start(&self, paused: bool) -> PvaResult<bool> {
+        let mut stage = self.stage.lock();
+        if *stage != MonStage::Idle {
+            return Ok(false);
+        }
+        if !paused {
+            let frame = self.codec().build_monitor_start(self.sid, self.ioid);
+            self.server.send_for_channel_sync(self.sid, frame)?;
+            *stage = MonStage::Running;
+        }
+        Ok(true)
+    }
+
+    /// Start or stop a started op: pvxs sends only from `Idle` to start and
+    /// from `Running` to stop (`clientmon.cpp:131-150`).
+    fn run(&self, running: bool) {
+        let mut stage = self.stage.lock();
+        let codec = self.codec();
+        let frame = match (*stage, running) {
+            (MonStage::Idle, true) => codec.build_monitor_resume(self.sid, self.ioid),
+            (MonStage::Running, false) => codec.build_monitor_pause(self.sid, self.ioid),
+            _ => return,
+        };
+        if self.server.send_for_channel_sync(self.sid, frame).is_ok() {
+            *stage = if running {
+                MonStage::Running
+            } else {
+                MonStage::Idle
+            };
         }
     }
 
@@ -2542,7 +2620,7 @@ impl MonitorOp {
         match was {
             MonStage::Ended => {}
             MonStage::Creating => self.server.unregister_ioid(self.ioid),
-            MonStage::Live => self.server.cancel_op(self.ioid),
+            MonStage::Idle | MonStage::Running => self.server.cancel_op(self.ioid),
         }
     }
 }
@@ -2570,43 +2648,13 @@ impl SubscriptionHandle {
     /// Best-effort — if the underlying connection is gone we set the
     /// flag and the loop applies it on next reconnect.
     pub async fn pause(&self) {
-        let was_paused = self
-            .state
-            .paused
-            .swap(true, std::sync::atomic::Ordering::Relaxed);
-        if was_paused {
-            return;
-        }
-        let snapshot = self.state.active.lock().clone();
-        if let Some(op) = snapshot {
-            let big_endian = matches!(op.server.byte_order(), ByteOrder::Big);
-            let codec = PvaCodec { big_endian };
-            let _ = op
-                .server
-                .send_for_channel(op.sid, codec.build_monitor_pause(op.sid, op.ioid))
-                .await;
-        }
+        self.state.set_paused(true);
     }
 
     /// Resume a paused subscription. Mirrors pvxs
     /// `Subscription::pause(false)`.
     pub async fn resume(&self) {
-        let was_paused = self
-            .state
-            .paused
-            .swap(false, std::sync::atomic::Ordering::Relaxed);
-        if !was_paused {
-            return;
-        }
-        let snapshot = self.state.active.lock().clone();
-        if let Some(op) = snapshot {
-            let big_endian = matches!(op.server.byte_order(), ByteOrder::Big);
-            let codec = PvaCodec { big_endian };
-            let _ = op
-                .server
-                .send_for_channel(op.sid, codec.build_monitor_resume(op.sid, op.ioid))
-                .await;
-        }
+        self.state.set_paused(false);
     }
 
     /// Snapshot the per-subscription metrics. pvxs `Subscription::stats`
@@ -2726,42 +2774,12 @@ impl Pauser {
     /// Same semantics as [`SubscriptionHandle::pause`]. Async because
     /// it sends a control message to the server.
     pub async fn pause(&self) {
-        let was_paused = self
-            .state
-            .paused
-            .swap(true, std::sync::atomic::Ordering::Relaxed);
-        if was_paused {
-            return;
-        }
-        let snapshot = self.state.active.lock().clone();
-        if let Some(op) = snapshot {
-            let big_endian = matches!(op.server.byte_order(), ByteOrder::Big);
-            let codec = PvaCodec { big_endian };
-            let _ = op
-                .server
-                .send_for_channel(op.sid, codec.build_monitor_pause(op.sid, op.ioid))
-                .await;
-        }
+        self.state.set_paused(true);
     }
 
     /// Same semantics as [`SubscriptionHandle::resume`].
     pub async fn resume(&self) {
-        let was_paused = self
-            .state
-            .paused
-            .swap(false, std::sync::atomic::Ordering::Relaxed);
-        if !was_paused {
-            return;
-        }
-        let snapshot = self.state.active.lock().clone();
-        if let Some(op) = snapshot {
-            let big_endian = matches!(op.server.byte_order(), ByteOrder::Big);
-            let codec = PvaCodec { big_endian };
-            let _ = op
-                .server
-                .send_for_channel(op.sid, codec.build_monitor_resume(op.sid, op.ioid))
-                .await;
-        }
+        self.state.set_paused(false);
     }
 }
 
@@ -3404,16 +3422,7 @@ where
         }
         None => MonitorFlow::window(pipeline_size),
     };
-    let state = Arc::new(SubscriptionState {
-        active: parking_lot::Mutex::new(None),
-        paused: std::sync::atomic::AtomicBool::new(false),
-        stop: std::sync::atomic::AtomicBool::new(false),
-        stats: parking_lot::Mutex::new(SubscriptionStat {
-            limit_queue: flow.queue_size,
-            ..Default::default()
-        }),
-        cancel: tokio::sync::Notify::new(),
-    });
+    let state = Arc::new(SubscriptionState::new(flow.queue_size));
     let state_for_task = state.clone();
 
     let task = DeliveryTask::spawn(&Arc::clone(&channel), move |on| {
@@ -3804,23 +3813,27 @@ where
     // before it receives the START below.
     stream.arm(intro.clone());
     // START with pipeline ack window — unless the handle was paused
-    // before this reconnect cycle, in which case start in STOP state
-    // so the server doesn't begin emitting until resume() is called.
-    let initially_paused = state
-        .as_ref()
-        .map(|s| s.paused.load(std::sync::atomic::Ordering::Relaxed))
-        .unwrap_or(false);
-    let start = if initially_paused {
-        codec.build_monitor_pause(sid, ioid)
-    } else {
-        codec.build_monitor_start(sid, ioid)
+    // before this cycle, which leaves the op Idle for resume() to start.
+    // The op is published to pause()/resume() and teardown() in one step.
+    let started = match &state {
+        Some(s) => {
+            let mut c = s.control.lock();
+            if s.stop.load(Ordering::Relaxed) {
+                Ok(false)
+            } else {
+                let started = op.start(c.paused);
+                if matches!(started, Ok(true)) {
+                    c.op = Some(op.clone());
+                }
+                started
+            }
+        }
+        None => op.start(false),
     };
-    server
-        .send_for_channel(sid, start)
-        .await
-        .map_err(|_| td.lost())?;
-    if let Some(s) = &state {
-        *s.active.lock() = Some(op.clone());
+    match started {
+        Ok(true) => {}
+        Ok(false) => return Err(td.cancelled()),
+        Err(_) => return Err(td.lost()),
     }
     let mut events_since_ack: u32 = 0;
     loop {
@@ -3997,16 +4010,7 @@ where
 {
     let fields_owned: Vec<String> = fields.iter().map(|s| s.to_string()).collect();
     let flow = MonitorFlow::window(pipeline_size);
-    let state = Arc::new(SubscriptionState {
-        active: parking_lot::Mutex::new(None),
-        paused: std::sync::atomic::AtomicBool::new(false),
-        stop: std::sync::atomic::AtomicBool::new(false),
-        stats: parking_lot::Mutex::new(SubscriptionStat {
-            limit_queue: flow.queue_size,
-            ..Default::default()
-        }),
-        cancel: tokio::sync::Notify::new(),
-    });
+    let state = Arc::new(SubscriptionState::new(flow.queue_size));
     let state_for_task = state.clone();
 
     let task = DeliveryTask::spawn(&Arc::clone(&channel), move |on| {
@@ -4113,7 +4117,7 @@ impl MonitorTeardown<'_> {
     /// Unpublish the cycle's op from the handle.
     fn release(&self) {
         if let Some(s) = self.state {
-            s.active.lock().take();
+            s.control.lock().op.take();
         }
     }
 
@@ -8968,13 +8972,7 @@ mod tests {
     }
 
     fn idle_sub_state() -> Arc<SubscriptionState> {
-        Arc::new(SubscriptionState {
-            active: parking_lot::Mutex::new(None),
-            paused: std::sync::atomic::AtomicBool::new(false),
-            stop: std::sync::atomic::AtomicBool::new(false),
-            stats: parking_lot::Mutex::new(SubscriptionStat::default()),
-            cancel: tokio::sync::Notify::new(),
-        })
+        Arc::new(SubscriptionState::new(0))
     }
 
     /// A monitor loop parked in
@@ -9027,7 +9025,7 @@ mod tests {
         state.teardown();
         state.teardown();
         assert!(state.stop.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(state.active.lock().is_none());
+        assert!(state.control.lock().op.is_none());
     }
 
     fn dummy_monitor_frame() -> Frame {

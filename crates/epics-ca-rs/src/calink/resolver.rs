@@ -16,6 +16,7 @@ use crate::DbFieldType;
 use crate::client::{CaChannel, CaClient, ConnFold, EnumReadback};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use epics_base_rs::error::CaOp;
+use epics_base_rs::runtime::sync::{broadcast, mpsc};
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::{
     CaLinkGet, CaLinkInit, CpWorker, EnumString, ExternalCpProcess, LinkDiagnostics,
@@ -160,7 +161,7 @@ pub struct CaLink {
     /// channel's current native description (see [`CaLinkGet::cached`]).
     events: Arc<LinkEvents>,
     /// Live-connection flag, mirroring `pvalink`'s
-    /// `PvaLink::monitor_connected`. The connection-event watcher task
+    /// `PvaLink::monitor_connected`. [`run_link`]
     /// flips this `true` on `ConnectionEvent::Connected` and `false`
     /// on `Disconnected` / `Unresponsive`. `is_connected()` reads it
     /// so a downstream IOC restart is reflected as a real disconnect
@@ -192,11 +193,11 @@ pub struct CaLink {
     /// input ([`Self::monitor_native`]). Dropping the `CaLink` stops the
     /// task and (via `MonitorHandle::drop`) unsubscribes the remote monitor.
     monitor: std::sync::OnceLock<AbortOnDrop>,
+    /// Where the link's monitors hand their events to [`run_link`].
+    inputs: mpsc::Sender<LinkInput>,
     reactor: task::Reactor,
     pv_name: RecordName,
-    /// Abort-on-drop handle for the connection-event watcher task.
-    /// Drains `CaChannel::connection_events()` and keeps `connected`
-    /// in sync with the real circuit state.
+    /// The link's [`run_link`].
     _conn_task: AbortOnDrop,
     /// The link's one processor of CP/CPP holders ([`run_processor`]), on
     /// the attached database's `dbCaLink` thread; none with no database.
@@ -275,21 +276,19 @@ impl LinkAttributes {
 /// its last good value with `SEVR=NO_ALARM` for the whole outage — measured
 /// on target, stage C6 criterion 4 (§11.4).
 ///
-/// **Owner.** This type. The flag is private, so the three sites that used
-/// to `store` into it directly (the connection watcher's two arms and
-/// `run_monitor`'s subscription-ended tail) now have to go through
-/// [`Self::mark_connected`] / [`Self::mark_disconnected`], and the dispatch
-/// cannot be forgotten at a new fourth site.
+/// **Owner.** This type. The flag is private, so its writers in
+/// [`run_link`] ([`Self::sync`]'s two arms and the subscription-ended
+/// input) go through [`Self::mark_connected`] / [`Self::mark_disconnected`],
+/// and the dispatch cannot be forgotten at a new site.
 ///
 /// Only the true→false EDGE dispatches: `Disconnected` can arrive repeatedly
-/// (the watcher sees it, then the subscription ends), and C reaches
+/// (a connection wake, then the subscription's end), and C reaches
 /// `CA_DBPROCESS` once per `connectionCallback` with a real state change.
-/// The `swap` makes that an atomic test-and-set rather than a load-then-store
-/// race between the watcher task and the monitor task.
 ///
 /// Reconnect does NOT dispatch here, matching C: `connectionCallback`'s
 /// connect arm schedules attribute and monitor work, and it is the monitor
-/// event that drives processing — which [`run_monitor`] already does.
+/// event that drives processing — which [`run_link`] applies after the
+/// connect.
 ///
 /// The same owner also carries the read half of C's cached access rights
 /// (`pca->hasReadAccess`, `dbCa.c:831`/`:1027`). [`Self::note_access_rights`]
@@ -311,13 +310,8 @@ struct LinkConnState {
     /// `true` at rest, NOT C's calloc-FALSE. C sets `isConnected` and both
     /// access flags inside one `pca->lock` critical section
     /// (`dbCa.c:817-832`), so a connected link never shows the calloc
-    /// default. Here `Connected` and the rights that follow it are two
-    /// broadcast events, and [`run_monitor`] may open the connected gate
-    /// first (a delivered event is proof of liveness), so a `false` default
-    /// would refuse the first monitor value of every ordinary full-rights
-    /// link until the watcher caught up — a spurious startup LINK alarm C
-    /// never shows. The coordinator broadcasts the real rights immediately
-    /// after every `Connected`, so the default only lives for that gap.
+    /// default. Here [`Self::sync`] sets the flag just before it stores a
+    /// connect's rights, and `true` refuses nothing in that gap.
     read_access: AtomicBool,
     /// C `pca->hasWriteAccess` (`dbCa.c:832`, `:1028`) — the write half of
     /// the same rights event, consulted by `CaResolver::put_admission`
@@ -339,13 +333,13 @@ struct LinkConnState {
     /// has no holders to process.
     /// C `pca->nDisconnect` (`dbCa.c:822`), which `dbcar` prints per link
     /// and sums into its trailing `(%lu disconnects, ...)` total
-    /// (`dbCaTest.c:99`, `:115`, `:153`). Counted HERE and not at the
-    /// watcher, for the reason the CP dispatch is: `mark_disconnected` is
+    /// (`dbCaTest.c:99`, `:115`, `:153`). Counted HERE and not in
+    /// [`run_link`], for the reason the CP dispatch is: `mark_disconnected` is
     /// the only true→false edge, so the count cannot double under a
     /// `Disconnected` that arrives twice.
     n_disconnect: AtomicU64,
-    /// The connects ([`ConnFold`] outages plus the live one) the watcher has
-    /// refetched attributes for. Written only by [`Self::sync`].
+    /// The connects ([`ConnFold`] outages plus the live one) [`run_link`] has
+    /// fetched attributes for. Written only by [`Self::sync`].
     connects_seen: AtomicU64,
     /// C `pvlOptInpNative` (`dbCa.c:456`) — the link has served a native
     /// input transfer. Set by [`CaLink::value`], the port's `dbCaGetLink`.
@@ -437,7 +431,7 @@ impl LinkConnState {
         self.used_input_native.load(Ordering::Relaxed)
     }
 
-    /// THE connection transition, run on every watcher wake — an event and
+    /// THE connection transition, run on every wake of [`run_link`] — an event and
     /// a lag alike: bring the link to `fold`, the state of a receiver that
     /// lost nothing. Every outage the link has not counted is replayed as
     /// the edge it was, dispatch included, so an outage that began and
@@ -445,7 +439,7 @@ impl LinkConnState {
     /// connect not yet seen takes its rights without a dispatch, C
     /// `connectionCallback` reading `ca_read_access` (`dbCa.c:875-876`); a
     /// later change goes through [`Self::note_access_rights`]. The connect
-    /// is counted, not read off `flag`, which a monitor event may set first.
+    /// is counted, not read off `flag`.
     /// Returns the connect, numbered from 1, when `fold` holds one not yet
     /// refetched for.
     fn sync(&self, fold: ConnFold) -> Option<u64> {
@@ -507,7 +501,7 @@ impl LinkConnState {
 
 /// Abort the wrapped task when dropped. A bare handle detaches on drop
 /// and would leak the monitor task. Typed on the `runtime::task` spawn
-/// seam ([`task::TaskHandle`]) so the monitor/watcher tasks route through
+/// seam ([`task::TaskHandle`]) so the monitor and link tasks route through
 /// the same executor on both backends — the tokio reactor on the host, the
 /// callback-band future executor on RTEMS — rather than a bare
 /// `tokio::task::JoinHandle` that pins calink to the tokio runtime.
@@ -683,8 +677,9 @@ impl CaLinkGet for CaLink {
         self.connected.is_set() && self.connected.has_read_access()
     }
 
-    /// Read-side and decided from the value, so it does not depend on the
-    /// connection watcher running before the new description's first event.
+    /// Read-side and decided from the value, so it does not depend on
+    /// `run_link` applying the connect before the new description's first
+    /// event.
     fn cached<R>(&self, f: impl FnOnce(&Snapshot) -> R) -> Option<R> {
         let (cur_type, cur_count) = channel_native(&self.channel)?;
         self.events
@@ -702,8 +697,7 @@ impl CaLinkGet for CaLink {
         self.monitor.get_or_init(|| {
             AbortOnDrop(self.reactor.spawn(run_monitor(
                 self.channel.clone(),
-                self.events.clone(),
-                self.connected.clone(),
+                self.inputs.clone(),
                 self.pv_name.clone(),
             )))
         });
@@ -714,9 +708,8 @@ impl CaLinkGet for CaLink {
         self.events.read_string(native, |monitor| {
             AbortOnDrop(self.reactor.spawn(run_string_monitor(
                 self.channel.clone(),
-                self.events.clone(),
+                self.inputs.clone(),
                 monitor,
-                self.connected.clone(),
                 self.pv_name.clone(),
             )))
         })
@@ -873,8 +866,8 @@ impl CaLinkResolver {
     /// `links` lock.
     fn start_net(&self, client: &CaClient, pv_name: RecordName, link: LinkRef<'_>) -> Arc<CaLink> {
         // The receiver is taken with the channel, before its search starts:
-        // an `AccessRightsChanged` / `Connected` pair published ahead of the
-        // watcher is lost for good — no attributes are fetched and the write
+        // an `AccessRightsChanged` / `Connected` pair published ahead of
+        // `run_link` is lost for good — no attributes are fetched and the write
         // right stays at its default `true` (C `connectionCallback` scheduling
         // `CA_GET_ATTRIBUTES` and reading `ca_write_access`).
         let (channel, conn_rx) = client.create_channel_with_events(&pv_name, 0);
@@ -882,19 +875,21 @@ impl CaLinkResolver {
         let events = Arc::new(LinkEvents::new());
         let connected = Arc::new(LinkConnState::new(self.db.clone(), link));
         let attributes = Arc::new(LinkAttributes::new());
-        // Connection-event watcher: keeps `connected` in sync with the
-        // real circuit state so `is_connected()` reflects upstream
-        // disconnects (mirrors `pvalink`'s `monitor_connected` flag), and
-        // fetches each connect's remote CTRL attributes.
+        // The link's one consumer of its connection and monitor events.
         // On the exec backend the link's tasks are the client's, as C dbCa's
         // callbacks run on libca's threads.
         #[cfg(exec_backend)]
         let reactor = client.reactor();
         #[cfg(not(exec_backend))]
         let reactor = &self.reactor;
-        let conn_task = reactor.spawn(run_connection_watcher(
+        // Capacity 1: a monitor's queue coalesces while the link catches up.
+        let (inputs, inputs_rx) = mpsc::channel(1);
+        let conn_task = reactor.spawn(run_link(
             reactor.clone(),
-            conn_rx,
+            LinkWakes {
+                connection: Some(conn_rx),
+                inputs: inputs_rx,
+            },
             connected.clone(),
             channel.clone(),
             events.clone(),
@@ -912,6 +907,7 @@ impl CaLinkResolver {
             attributes,
             channel,
             monitor: std::sync::OnceLock::new(),
+            inputs,
             reactor: reactor.clone(),
             pv_name,
             _conn_task: AbortOnDrop(conn_task),
@@ -1035,10 +1031,6 @@ fn note_monitor_value(
     snapshot: Snapshot,
     native_count: u32,
 ) {
-    // A delivered monitor event is itself proof of liveness — mark the link
-    // connected even if the `Connected` lifecycle event has not been observed
-    // yet (race-free, mirrors `pvalink`'s callback).
-    connected.mark_connected();
     if events
         .store
         .note_native(snapshot, native_count, events.string_wanted())
@@ -1047,16 +1039,12 @@ fn note_monitor_value(
     }
 }
 
-/// Monitor task: subscribe, then drain the subscription, refresh the cache
-/// on every event. Ends when the channel is dropped (`recv` returns `None`).
-///
-/// Mirrors C `dbCa.c` `eventCallback` (`dbCa.c:891`) — every CA
-/// monitor event overwrites the cached value/severity/timestamp that
-/// `dbCaGetLink` later serves.
+/// C `evidNative` (`dbCa.c:1225-1229`): subscribe, then hand every event
+/// to the link's [`run_link`]. Ends when the channel is dropped (`recv`
+/// returns `None`).
 async fn run_monitor(
     channel: Arc<CaChannel>,
-    events: Arc<LinkEvents>,
-    connected: Arc<LinkConnState>,
+    inputs: mpsc::Sender<LinkInput>,
     pv_name: RecordName,
 ) {
     // C `dbCa` opens the record-link monitor with `ca_add_array_event`
@@ -1080,17 +1068,9 @@ async fn run_monitor(
     while let Some(event) = monitor.recv().await {
         match event {
             Ok(snapshot) => {
-                // Capture the channel's native element count this event was
-                // produced under, so a later type/count change makes the
-                // cache unservable (the DBR type is intrinsic to the
-                // value). The channel is connected here — we just received
-                // an event — so `element_count()` is `Ok`; fall back to the
-                // payload count only if the description is momentarily
-                // unavailable.
-                let native_count = channel
-                    .element_count()
-                    .unwrap_or_else(|_| snapshot.value.count());
-                note_monitor_value(&events, &connected, snapshot, native_count);
+                if inputs.send(LinkInput::Native(snapshot)).await.is_err() {
+                    return;
+                }
             }
             // A monitor error event (e.g. a transient server-side
             // problem) leaves the last cached value in place — the
@@ -1105,19 +1085,16 @@ async fn run_monitor(
             }
         }
     }
-    // Subscription ended (channel dropped). Reflect the disconnect —
-    // through the owner, so the CP holders are processed here too.
-    connected.mark_disconnected();
+    let _ = inputs.send(LinkInput::Ended).await;
 }
 
 /// C `dbCaTask`'s `CA_MONITOR_STRING` (`dbCa.c:1236-1248`): one element of
-/// `DBR_TIME_STRING`, each event stored as `pgetString` and processing the
-/// holder (`dbCa.c:927-929`).
+/// `DBR_TIME_STRING`, each event handed to the link's [`run_link`], which
+/// stores it as `pgetString` and processes the holder (`dbCa.c:927-929`).
 async fn run_string_monitor(
     channel: Arc<CaChannel>,
-    events: Arc<LinkEvents>,
+    inputs: mpsc::Sender<LinkInput>,
     this: std::sync::Weak<StringMonitor>,
-    connected: Arc<LinkConnState>,
     pv_name: RecordName,
 ) {
     let mut monitor = match channel
@@ -1139,8 +1116,10 @@ async fn run_string_monitor(
     while let Some(event) = monitor.recv().await {
         match event {
             Ok(snapshot) => {
-                let Some(this) = this.upgrade() else { return };
-                events.note_string(&this, channel_native(&channel), &connected, snapshot);
+                let input = LinkInput::String(this.clone(), snapshot);
+                if inputs.send(input).await.is_err() {
+                    return;
+                }
             }
             Err(e) => {
                 tracing::debug!(pv = %pv_name, error = %e, "calink: string monitor error ignored");
@@ -1149,76 +1128,115 @@ async fn run_string_monitor(
     }
 }
 
-/// Connection-event watcher: keep `connected` in sync with the CA
-/// circuit state. `Connected` flips it `true`; `Disconnected` /
-/// `Unresponsive` flip it `false` so a downstream IOC restart is
-/// reflected by `CaLink::is_connected()`. Mirrors `dbCa.c`'s
-/// `connectionCallback` setting `pca->connected`.
-///
-/// on every `Connected` the watcher also fetches the remote CTRL
-/// attributes into that connect's slot of `attributes`, mirroring
-/// `connectionCallback` scheduling `CA_GET_ATTRIBUTES` (`dbCa.c:880`). The
-/// fetch is detached so a slow or hung CTRL get never delays the watcher
-/// from observing a later disconnect — the metadata is best-effort and the
-/// read path gates on `connected` regardless.
-async fn run_connection_watcher(
+/// What wakes a link's [`run_link`].
+enum LinkInput {
+    /// A connection event, or a lag of them.
+    Connection,
+    /// A native monitor event, C `eventCallback` (`dbCa.c:891`).
+    Native(Snapshot),
+    /// A string monitor's event, taken only while it is the open one.
+    String(std::sync::Weak<StringMonitor>, Snapshot),
+    /// The native subscription ended with its channel.
+    Ended,
+}
+
+/// The one consumer of a link's connection and monitor events, as C's
+/// `connectionCallback` and `eventCallback` run in the circuit's order on
+/// libca's thread. Keeps `connected` in sync with the circuit, so a
+/// downstream IOC restart is reflected by `CaLink::is_connected()`, and on
+/// every connect fetches the remote CTRL attributes into that connect's
+/// slot of `attributes`, as `connectionCallback` schedules
+/// `CA_GET_ATTRIBUTES` (`dbCa.c:880`). The fetch is detached so a hung CTRL
+/// get never delays a later disconnect.
+async fn run_link(
     reactor: epics_base_rs::runtime::task::Reactor,
-    mut conn_rx: epics_base_rs::runtime::sync::broadcast::Receiver<crate::client::ConnectionEvent>,
+    mut wakes: LinkWakes,
     connected: Arc<LinkConnState>,
     channel: Arc<CaChannel>,
     events: Arc<LinkEvents>,
     attributes: Arc<LinkAttributes>,
     pv_name: RecordName,
 ) {
-    loop {
-        let step = watch_step(&mut conn_rx, &connected, || channel.conn_fold()).await;
-        match step {
-            WatchStep::Closed => return,
-            WatchStep::Applied => {}
-            // Detached so a hung CTRL get never stalls the watcher from
-            // seeing a later disconnect.
-            WatchStep::Refetch(connect) => {
-                if let Some(native) = channel_native(&channel) {
-                    events.drop_stale_string(native);
-                }
-                reactor.spawn(fetch_link_metadata(
-                    channel.clone(),
-                    attributes.begin(connect),
-                    pv_name.clone(),
-                ));
+    while let Some(input) = wakes.next().await {
+        let fold = channel.conn_fold();
+        let native = channel_native(&channel);
+        if let Some(connect) = apply_link_input(&connected, &events, fold, native, input) {
+            reactor.spawn(fetch_link_metadata(
+                channel.clone(),
+                attributes.begin(connect),
+                pv_name.clone(),
+            ));
+        }
+    }
+}
+
+/// What a link's [`run_link`] waits on: its channel's connection events
+/// and its monitors' events.
+struct LinkWakes {
+    /// `None` once the channel's events closed.
+    connection: Option<broadcast::Receiver<crate::client::ConnectionEvent>>,
+    inputs: mpsc::Receiver<LinkInput>,
+}
+
+impl LinkWakes {
+    /// The next input, a connection wake first.
+    async fn next(&mut self) -> Option<LinkInput> {
+        use broadcast::error::RecvError;
+        loop {
+            let Some(rx) = &mut self.connection else {
+                return self.inputs.recv().await;
+            };
+            let woke = epics_base_rs::runtime::select! {
+                biased;
+                woke = rx.recv() => woke,
+                input = self.inputs.recv() => return input,
+            };
+            match woke {
+                Ok(_) | Err(RecvError::Lagged(_)) => return Some(LinkInput::Connection),
+                Err(RecvError::Closed) => self.connection = None,
             }
         }
     }
 }
 
-/// What one [`watch_step`] left for the watcher to do.
-#[derive(Debug, PartialEq, Eq)]
-enum WatchStep {
-    Applied,
-    /// The link is (or may have become) newly connected on this connect:
-    /// refetch the CTRL attributes, C `connectionCallback` scheduling
-    /// `CA_GET_ATTRIBUTES`.
-    Refetch(u64),
-    /// The channel is gone; the watcher's job is done.
-    Closed,
-}
-
-/// Wait for one connection event, then [`LinkConnState::sync`] to `fold`.
-/// The event is only the wake: a lag wakes the same way, and the fold holds
-/// what the dropped events would have done.
-async fn watch_step(
-    conn_rx: &mut epics_base_rs::runtime::sync::broadcast::Receiver<crate::client::ConnectionEvent>,
-    state: &LinkConnState,
-    fold: impl Fn() -> ConnFold,
-) -> WatchStep {
-    use epics_base_rs::runtime::sync::broadcast::error::RecvError;
-    match conn_rx.recv().await {
-        Ok(_) | Err(RecvError::Lagged(_)) => match state.sync(fold()) {
-            Some(connect) => WatchStep::Refetch(connect),
-            None => WatchStep::Applied,
-        },
-        Err(RecvError::Closed) => WatchStep::Closed,
+/// Bring the link to `fold`, the channel's state with its description
+/// `native`, then apply `input`. The client hands an event over only once
+/// the connection events before it were sent, and `fold` is read after,
+/// so the link takes an outage before the value that followed it. Returns
+/// the connect, numbered from 1, to fetch attributes for.
+fn apply_link_input(
+    connected: &LinkConnState,
+    events: &LinkEvents,
+    fold: ConnFold,
+    native: Option<(DbFieldType, u32)>,
+    input: LinkInput,
+) -> Option<u64> {
+    let connect = connected.sync(fold);
+    if connect.is_some()
+        && let Some(native) = native
+    {
+        events.drop_stale_string(native);
     }
+    match input {
+        LinkInput::Connection => {}
+        // The native element count this event was produced under, so a
+        // later type/count change makes the cache unservable; the payload
+        // count only if the description is unavailable.
+        LinkInput::Native(snapshot) => {
+            let native_count = native.map_or_else(|| snapshot.value.count(), |(_, count)| count);
+            note_monitor_value(events, connected, snapshot, native_count);
+        }
+        LinkInput::String(monitor, snapshot) => {
+            if let Some(monitor) = monitor.upgrade() {
+                events.note_string(&monitor, native, connected, snapshot);
+            }
+        }
+        // Through the owner, so the CP holders are processed here too.
+        LinkInput::Ended => {
+            connected.mark_disconnected();
+        }
+    }
+    connect
 }
 
 /// One-shot CTRL attribute fetch for a CA link, mirroring C `dbCa.c`'s
@@ -1309,7 +1327,7 @@ impl LinkSet for CaLinkResolver {
 
     /// C `dbCaGetLink` (`dbCa.c:419-506`): copy out of the buffer the CA
     /// monitor keeps fresh, never open and never wait. Here that buffer is
-    /// [`CaLink::value`], refreshed by `run_monitor` on every subscription
+    /// [`CaLink::value`], refreshed by `run_link` on every subscription
     /// event (the `eventCallback` analogue, `dbCa.c:891`).
     ///
     /// The difference from [`Self::get_value`] is the missing
@@ -1608,7 +1626,7 @@ mod tests {
     /// C `pca->nDisconnect` counts EDGES, not events: `connectionCallback`
     /// bumps it inside `if (!pca->isConnected)` after the flag was
     /// recomputed (`dbCa.c:817-822`), so a repeated disconnect — the
-    /// watcher's, then the subscription-ended tail's — adds nothing, and a
+    /// connection's, then the subscription's end — adds nothing, and a
     /// reconnect followed by a second drop adds one more.
     #[test]
     fn the_disconnect_count_moves_once_per_edge() {
@@ -1635,7 +1653,7 @@ mod tests {
     /// once any event had been cached. `sync` returns the number of each
     /// connect it has not refetched attributes for, the C
     /// `connectionCallback` scheduling `CA_GET_ATTRIBUTES` per connect, and
-    /// that includes a connect `run_monitor` flagged first.
+    /// that includes a connect whose flag was set first.
     #[test]
     fn bug1_connection_event_tracks_disconnect() {
         let connected = cp_link_state();
@@ -2122,7 +2140,17 @@ mod tests {
         let one = reads() - before;
         let before = reads();
 
-        let (tx, mut rx) = broadcast::channel(2);
+        let (tx, rx) = broadcast::channel(2);
+        let (_inputs, inputs) = epics_base_rs::runtime::sync::mpsc::channel(1);
+        let mut wakes = LinkWakes {
+            connection: Some(rx),
+            inputs,
+        };
+        let events = LinkEvents::new();
+        let mut wake = || {
+            let input = block(wakes.next()).unwrap();
+            apply_link_input(&state, &events, fold(true, RW, 1), None, input)
+        };
         for evt in [
             ConnectionEvent::Disconnected,
             ConnectionEvent::AccessRightsChanged {
@@ -2137,11 +2165,7 @@ mod tests {
         ] {
             tx.send(evt).unwrap();
         }
-        let now = fold(true, RW, 1);
-        assert_eq!(
-            block(watch_step(&mut rx, &state, || now)),
-            WatchStep::Refetch(2)
-        );
+        assert_eq!(wake(), Some(2));
         assert_eq!(state.disconnect_count(), 1);
         assert!(state.is_set());
 
@@ -2149,14 +2173,67 @@ mod tests {
         assert_eq!(reads(), before + one, "the lost outage requested a process");
         assert_eq!(alarm(), (0, 0), "the holder read the reconnected link");
 
-        // The retained tail wakes the watcher again; the outage is counted.
-        assert_eq!(
-            block(watch_step(&mut rx, &state, || now)),
-            WatchStep::Applied
-        );
+        // The retained tail wakes the link again; the outage is counted.
+        assert_eq!(wake(), None);
         assert_eq!(state.disconnect_count(), 1);
         step(&state);
         assert_eq!(reads(), before + one);
+    }
+
+    /// The value read after a reconnect reaches the link before the
+    /// connection wakes of the outage it followed. The link takes the
+    /// outage first, so the holder reads the reconnected link once, and
+    /// the wakes that follow request nothing: the record is not left in
+    /// LINK/INVALID on a PV that does not post again.
+    #[test]
+    fn a_value_after_a_reconnect_lands_after_its_outage() {
+        let (state, lset, db) = cp_holder();
+        let reads = || lset.reads.load(Ordering::Relaxed);
+        let alarm = || {
+            let rec = db.get_record("HOLDER").unwrap();
+            let inst = rec.read();
+            (inst.common.stat, inst.common.sevr as u16)
+        };
+        state.sync(fold(true, RW, 0));
+        let before = reads();
+        process_once(&db);
+        let one = reads() - before;
+        let before = reads();
+        let events = LinkEvents::new();
+        let reconnected = fold(true, RW, 1);
+        let native = Some((DbFieldType::Double, 1));
+        let value = Snapshot::new(
+            EpicsValue::Double(2.0),
+            0,
+            0,
+            std::time::SystemTime::UNIX_EPOCH,
+        );
+
+        let connect = apply_link_input(
+            &state,
+            &events,
+            reconnected,
+            native,
+            LinkInput::Native(value),
+        );
+        assert_eq!(connect, Some(2));
+        assert_eq!(state.disconnect_count(), 1);
+        step(&state);
+        assert_eq!(
+            reads(),
+            before + one,
+            "the outage and the value are one process"
+        );
+        assert_eq!(alarm(), (0, 0));
+
+        for _ in 0..2 {
+            let connect =
+                apply_link_input(&state, &events, reconnected, native, LinkInput::Connection);
+            assert_eq!(connect, None);
+        }
+        step(&state);
+        assert_eq!(reads(), before + one, "the late wakes requested nothing");
+        assert_eq!(alarm(), (0, 0));
     }
 
     /// Stage C6 criterion 4 regression, at the level the invariant is
@@ -2183,8 +2260,8 @@ mod tests {
 
         // The outage. One edge...
         assert!(state.mark_disconnected());
-        // ...and every repeat (watcher event, then `run_monitor`'s
-        // subscription-ended tail) is not.
+        // ...and every repeat (a connection wake, then the subscription's
+        // end) is not.
         assert!(!state.mark_disconnected());
         assert!(!state.mark_disconnected());
 

@@ -37,11 +37,13 @@ use fact_budget::FACT_BUDGET;
 
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 const SID: u32 = 42;
+/// The SID of [`barrier`]'s channel, which no client channel waits for.
+const BARRIER_SID: u32 = 0xB0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Seen {
     MonitorInit { ioid: u32 },
-    EchoResponse,
+    Barrier,
     Destroy { sid: u32, ioid: u32 },
 }
 
@@ -90,13 +92,16 @@ fn destroy_channel() -> Vec<u8> {
     app_frame(Command::DestroyChannel.code(), p)
 }
 
-/// A control ECHO_REQUEST. The client's reader answers it only after
-/// handling what came before it, on the circuit's one send queue.
+/// A CREATE_CHANNEL reply for a CID no channel waits for. The client's
+/// reader answers it with DESTROY_CHANNEL only after handling what came
+/// before it, on the circuit's one send queue.
 #[cfg(tokio_backend)]
-fn echo_request() -> Vec<u8> {
-    let mut out = Vec::new();
-    PvaHeader::control(true, ORDER, ControlCommand::EchoRequest.code(), 0).write_into(&mut out);
-    out
+fn barrier() -> Vec<u8> {
+    let mut p = Vec::new();
+    p.put_u32(u32::MAX - 1, ORDER);
+    p.put_u32(BARRIER_SID, ORDER);
+    Status::ok().write_into(ORDER, &mut p);
+    app_frame(Command::CreateChannel.code(), p)
 }
 
 /// Serves the one circuit the client opens, and writes each frame `pokes`
@@ -141,9 +146,6 @@ async fn serve_conn(
         buf.extend_from_slice(&chunk[..got]);
         while buf.len() >= 8 {
             if buf[2] & 0x01 != 0 {
-                if buf[3] == ControlCommand::EchoResponse.code() {
-                    let _ = seen.send(Seen::EchoResponse);
-                }
                 buf.drain(..8);
                 continue;
             }
@@ -196,6 +198,9 @@ async fn serve_conn(
                 } else {
                     None
                 }
+            } else if cmd == Command::DestroyChannel.code() && u32_at(&payload, 0) == BARRIER_SID {
+                let _ = seen.send(Seen::Barrier);
+                None
             } else if cmd == Command::DestroyRequest.code() {
                 let _ = seen.send(Seen::Destroy {
                     sid: u32_at(&payload, 0),
@@ -350,12 +355,12 @@ async fn a_stopped_monitor_destroys_its_op() {
 async fn a_monitor_stopped_after_its_channel_is_destroyed_sends_no_destroy() {
     let (poke, pokes) = mpsc::unbounded_channel();
     let mut h = held_subscription(pokes).await;
-    poke.send([destroy_channel(), echo_request()].concat())
+    poke.send([destroy_channel(), barrier()].concat())
         .expect("server running");
     let wait = async {
         loop {
             match h.seen.recv().await {
-                Some(Seen::EchoResponse) => break,
+                Some(Seen::Barrier) => break,
                 Some(_) => {}
                 None => panic!("the scripted server stopped"),
             }
@@ -363,20 +368,20 @@ async fn a_monitor_stopped_after_its_channel_is_destroyed_sends_no_destroy() {
     };
     tokio::time::timeout(FACT_BUDGET, wait)
         .await
-        .expect("the client never answered the ECHO_REQUEST after DESTROY_CHANNEL");
+        .expect("the client never answered the barrier after DESTROY_CHANNEL");
     h.handle.stop();
     drop(h.release);
     let _ = tokio::time::timeout(FACT_BUDGET, h.handle.wait_terminal())
         .await
         .expect("the stopped monitor's task never ended");
-    // Every frame the stopped op sent is queued ahead of this echo's answer.
-    poke.send(echo_request()).expect("server running");
+    // Every frame the stopped op sent is queued ahead of the barrier's answer.
+    poke.send(barrier()).expect("server running");
     fact_budget::barrier::until_async(
         "a monitor whose channel the server destroyed sent DESTROY_REQUEST (pvxs \
          moved it to Connecting, clientmon.cpp:420-421, and _cancel sends only from \
          Idle or Running, :317-318)",
         |f| matches!(f, Seen::Destroy { .. }),
-        |f| *f == Seen::EchoResponse,
+        |f| *f == Seen::Barrier,
         async |remaining| {
             tokio::time::timeout(remaining, h.seen.recv())
                 .await

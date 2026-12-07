@@ -1068,11 +1068,7 @@ impl ServerConn {
                                     }
                                 };
                                 if frame.header.flags.is_control() {
-                                    handle_control_frame(
-                                        &frame,
-                                        &writer_tx_reader,
-                                        &out_order_reader,
-                                    );
+                                    handle_control_frame(&frame, &out_order_reader);
                                     continue;
                                 }
                                 let mut dispatch_frame =
@@ -1164,8 +1160,7 @@ impl ServerConn {
                         // Rust-client→pvxs-server link the probe drew no
                         // reply and `last_rx` went stale, tearing down a
                         // healthy connection. Any inbound frame — including
-                        // the echo reply — moves the read deadline; control echo
-                        // stays supported inbound as a Rust-only extension.
+                        // the echo reply — moves the read deadline.
                         // Read the current outbound order — the server may
                         // have re-negotiated it via a mid-stream
                         // SET_BYTE_ORDER (pvxs conn.cpp:169-188).
@@ -1827,45 +1822,24 @@ async fn read_one_frame<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-fn handle_control_frame(
-    frame: &Frame,
-    writer_tx: &mpsc::UnboundedSender<Vec<u8>>,
-    out_order: &Arc<AtomicBool>,
-) {
+/// A control frame: SET_BYTE_ORDER latches the outbound order, and every
+/// other one, an ECHO_REQUEST included, is drained with no reply, as pvxs
+/// drains them (conn.cpp:189-191). A reply per request would let a server
+/// queue unbounded writes on this circuit.
+fn handle_control_frame(frame: &Frame, out_order: &Arc<AtomicBool>) {
     // A server may re-negotiate the connection byte order mid-stream with
     // another SET_BYTE_ORDER control frame. pvxs latches
     // `sendBE = header[2] & pva_flags::MSB` on every received SetEndian
     // (conn.cpp:169-188) and uses it for all subsequent sends; old
     // pvAccess accepts it from either peer at any time. Latch it here so
-    // every later outbound frame (echo response, ops, heartbeat) adopts
+    // every later outbound frame (ops, heartbeat) adopts
     // the new order. The flag is read from the control frame's own header
     // bit 7 (`frame.order()`), not the size field — pvAccessCPP/Java
     // ignore the size field and assume the 0x00000000 ("use this order")
     // behaviour.
     if frame.header.command == ControlCommand::SetByteOrder.code() {
         out_order.store(frame.order().is_big(), Ordering::Relaxed);
-        return;
     }
-    if frame.header.command == ControlCommand::EchoRequest.code() {
-        // Server pinged us — bounce back. Direct unbounded send: no
-        // scheduler hop, mirrors the CA `DirectServerWriter` pattern.
-        let order = if out_order.load(Ordering::Relaxed) {
-            ByteOrder::Big
-        } else {
-            ByteOrder::Little
-        };
-        let resp = PvaHeader::control(
-            false,
-            order,
-            ControlCommand::EchoResponse.code(),
-            frame.header.payload_length,
-        );
-        let mut bytes = Vec::with_capacity(8);
-        resp.write_into(&mut bytes);
-        let _ = writer_tx.send(bytes);
-    }
-    // Other control messages (SetMarker, AckMarker, EchoResponse) update
-    // last_rx implicitly; no further action.
 }
 
 /// The reader task's handles on its circuit's shared state. Dropping it is
@@ -2690,8 +2664,8 @@ pub(crate) mod tests {
 
     /// Frames that come in the read that brings CONNECTION_VALIDATED are
     /// routed with the server silent after them: here a staging buffer's
-    /// worth of control echo requests, each answered in order, the circuit
-    /// left open.
+    /// worth of unclaimed CREATE_CHANNEL replies, each answered in order, the
+    /// circuit left open.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn frames_read_with_connection_validated_are_routed_at_once() {
@@ -2699,21 +2673,16 @@ pub(crate) mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let mut tail = validated(&[0xFF]);
+        let each = unclaimed_create_reply(0).len();
         let rest = crate::frame_rx::STAGING - tail.len() - PvaHeader::SIZE;
-        let (pings, pad) = ((rest / PvaHeader::SIZE) as u32, rest % PvaHeader::SIZE);
+        let (pings, pad) = ((rest / each) as u32, rest % each);
         // An application ECHO, which the client ignores, pads the write to
         // the buffer's size.
         PvaHeader::application(true, ByteOrder::Little, Command::Echo.code(), pad as u32)
             .write_into(&mut tail);
         tail.resize(tail.len() + pad, 0);
-        for i in 0..pings {
-            PvaHeader::control(
-                true,
-                ByteOrder::Little,
-                ControlCommand::EchoRequest.code(),
-                i,
-            )
-            .write_into(&mut tail);
+        for sid in 0..pings {
+            tail.extend_from_slice(&unclaimed_create_reply(sid));
         }
         assert_eq!(tail.len(), crate::frame_rx::STAGING);
 
@@ -2739,11 +2708,14 @@ pub(crate) mod tests {
                     .await
                     .expect("the client closed the circuit");
                 let h = PvaHeader::decode(&mut std::io::Cursor::new(&hdr[..])).unwrap();
-                if !h.flags.is_control() {
-                    let mut body = vec![0; h.payload_length as usize];
-                    sock.read_exact(&mut body).await.unwrap();
-                } else if h.command == ControlCommand::EchoResponse.code() {
-                    assert_eq!(h.payload_length, answered, "answered out of order");
+                if h.flags.is_control() {
+                    continue;
+                }
+                let mut body = vec![0; h.payload_length as usize];
+                sock.read_exact(&mut body).await.unwrap();
+                if h.command == Command::DestroyChannel.code() {
+                    let sid = u32::from_le_bytes(body[..4].try_into().unwrap());
+                    assert_eq!(sid, answered, "answered out of order");
                     answered += 1;
                 }
             }
@@ -2765,7 +2737,7 @@ pub(crate) mod tests {
         .expect("handshake must succeed");
         let _sock = tokio::time::timeout(FACT_BUDGET, server)
             .await
-            .expect("the echo requests read with CONNECTION_VALIDATED were never answered")
+            .expect("the replies read with CONNECTION_VALIDATED were never answered")
             .unwrap();
         assert!(conn.is_alive(), "the circuit closed");
     }
@@ -3682,77 +3654,33 @@ pub(crate) mod tests {
     /// pvxs latches `sendBE = header[2] & pva_flags::MSB` on every received
     /// SetEndian (conn.cpp:169-188) and uses it for all subsequent sends.
     /// `handle_control_frame` is the single owner of that latch on the
-    /// client side: it updates the shared outbound-order cell on
-    /// SET_BYTE_ORDER, and every later outbound frame (here, the echo
-    /// response it emits) must adopt the new order. Drives two
-    /// SET_BYTE_ORDER frames (LE → BE → LE) and asserts both the latched
-    /// cell and the echo-response frame order follow each.
+    /// client side. Drives two SET_BYTE_ORDER frames (LE → BE → LE), each
+    /// followed by an ECHO_REQUEST of the opposite order, which latches
+    /// nothing.
     #[test]
     fn handle_control_frame_latches_mid_stream_set_byte_order() {
-        let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         // Seeded little-endian (the handshake default).
         let out_order = Arc::new(AtomicBool::new(false));
-
-        // Build an 8-byte control frame carrying `order` in its header.
         let control = |cmd: u8, order: ByteOrder| Frame {
             header: PvaHeader::control(true, order, cmd, 0),
             payload: bytes::Bytes::new(),
         };
-        // Decode the byte order of the next frame the writer emitted.
-        let sent_order = |rx: &mut mpsc::UnboundedReceiver<Vec<u8>>| -> ByteOrder {
-            let bytes = rx.try_recv().expect("a response frame must be queued");
-            let hdr = PvaHeader::decode(&mut std::io::Cursor::new(&bytes[..]))
-                .expect("decode response header");
-            hdr.flags.byte_order()
-        };
-
-        // 1st SET_BYTE_ORDER: Big. Latch flips LE → BE.
-        handle_control_frame(
-            &control(ControlCommand::SetByteOrder.code(), ByteOrder::Big),
-            &writer_tx,
-            &out_order,
-        );
-        assert!(
-            out_order.load(Ordering::Relaxed),
-            "SET_BYTE_ORDER(Big) must latch the outbound order to Big"
-        );
-
-        // EchoRequest → response must use the latched Big order. The
-        // request's own header order is intentionally the OPPOSITE (Little)
-        // to prove the response order comes from the latch, not the request.
-        handle_control_frame(
-            &control(ControlCommand::EchoRequest.code(), ByteOrder::Little),
-            &writer_tx,
-            &out_order,
-        );
-        assert_eq!(
-            sent_order(&mut writer_rx),
-            ByteOrder::Big,
-            "echo response must adopt the latched Big order, not the request frame's order"
-        );
-
-        // 2nd SET_BYTE_ORDER: Little. Latch flips BE → LE.
-        handle_control_frame(
-            &control(ControlCommand::SetByteOrder.code(), ByteOrder::Little),
-            &writer_tx,
-            &out_order,
-        );
-        assert!(
-            !out_order.load(Ordering::Relaxed),
-            "a 2nd SET_BYTE_ORDER(Little) must re-latch the outbound order to Little"
-        );
-
-        // EchoRequest with an opposite (Big) request header → response Little.
-        handle_control_frame(
-            &control(ControlCommand::EchoRequest.code(), ByteOrder::Big),
-            &writer_tx,
-            &out_order,
-        );
-        assert_eq!(
-            sent_order(&mut writer_rx),
-            ByteOrder::Little,
-            "echo response must follow the re-latched Little order after the 2nd SET_BYTE_ORDER"
-        );
+        for big in [true, false] {
+            let (set, other) = if big {
+                (ByteOrder::Big, ByteOrder::Little)
+            } else {
+                (ByteOrder::Little, ByteOrder::Big)
+            };
+            handle_control_frame(
+                &control(ControlCommand::SetByteOrder.code(), set),
+                &out_order,
+            );
+            handle_control_frame(
+                &control(ControlCommand::EchoRequest.code(), other),
+                &out_order,
+            );
+            assert_eq!(out_order.load(Ordering::Relaxed), big);
+        }
     }
 
     /// A server's CONNECTION_VALIDATION frame offering `methods`.
@@ -3789,6 +3717,26 @@ pub(crate) mod tests {
         )
         .write_into(&mut buf);
         buf.extend_from_slice(payload);
+        buf
+    }
+
+    /// A server's CREATE_CHANNEL reply creating `sid` for a CID no channel
+    /// waits for, which the client answers with a DESTROY_CHANNEL.
+    pub(crate) fn unclaimed_create_reply(sid: u32) -> Vec<u8> {
+        let order = ByteOrder::Little;
+        let mut payload = Vec::new();
+        payload.put_u32(sid, order);
+        payload.put_u32(sid, order);
+        Status::ok().write_into(order, &mut payload);
+        let mut buf = Vec::new();
+        PvaHeader::application(
+            true,
+            order,
+            Command::CreateChannel.code(),
+            payload.len() as u32,
+        )
+        .write_into(&mut buf);
+        buf.extend_from_slice(&payload);
         buf
     }
 
@@ -3942,8 +3890,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A reader fault ends the writer too: the echo reply queued from the
-    /// same read never reaches the wire and the socket closes, as pvxs frees
+    /// A reader fault ends the writer too: the DESTROY_CHANNEL queued from
+    /// the same read never reaches the wire and the socket closes, as pvxs frees
     /// the bufferevent with its output buffer (clientconn.cpp:183-184). The
     /// writer used to race the teardown, and won about half the time.
     #[tokio::test]
@@ -3952,14 +3900,7 @@ pub(crate) mod tests {
         let mut wrote = 0;
         for _ in 0..20 {
             let (_conn, mut sock) = validated_circuit().await;
-            let mut bytes = Vec::new();
-            PvaHeader::control(
-                true,
-                ByteOrder::Little,
-                ControlCommand::EchoRequest.code(),
-                0,
-            )
-            .write_into(&mut bytes);
+            let mut bytes = unclaimed_create_reply(1);
             bytes.extend_from_slice(&[0u8; 8]);
             sock.write_all(&bytes).await.unwrap();
             let mut written = Vec::new();
@@ -5549,15 +5490,9 @@ pub(crate) mod tests {
             .expect("no reply to a mid-stream CONNECTION_VALIDATION");
         assert_eq!(auth, "ca");
         // Only a reader the CONNECTION_VALIDATED left running answers the
-        // echo behind it.
+        // reply behind it.
         let mut frames = validated(&[0xFF]);
-        PvaHeader::control(
-            true,
-            ByteOrder::Little,
-            ControlCommand::EchoRequest.code(),
-            0,
-        )
-        .write_into(&mut frames);
+        frames.extend_from_slice(&unclaimed_create_reply(5));
         sock.write_all(&frames).await.unwrap();
         #[derive(Debug, PartialEq)]
         enum Seen {
@@ -5570,8 +5505,8 @@ pub(crate) mod tests {
             |s| *s == Seen::Closed,
             |s| {
                 *s == Seen::Frame {
-                    control: true,
-                    command: ControlCommand::EchoResponse.code(),
+                    control: false,
+                    command: Command::DestroyChannel.code(),
                 }
             },
             async |remaining| loop {
@@ -5887,6 +5822,45 @@ pub(crate) mod tests {
         assert!(
             sent.is_empty(),
             "DESTROY_REQUEST for a SID that left the gate: {sent:?}"
+        );
+    }
+
+    /// Control ECHO_REQUESTs are drained with no reply, as pvxs drains them
+    /// (conn.cpp:189-191), so a flood of them queues nothing.
+    // RTEMS-EXEC-MODEL-ALLOW(1): unverified - written for the exec-backend
+    // suite (hand-built test runtime, mock TCP server), not yet run there.
+    #[tokio::test]
+    async fn control_echo_requests_draw_no_reply() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (_conn, mut sock) = validated_circuit().await;
+        let mut bytes = Vec::new();
+        for i in 0..64 {
+            PvaHeader::control(
+                true,
+                ByteOrder::Little,
+                ControlCommand::EchoRequest.code(),
+                i,
+            )
+            .write_into(&mut bytes);
+        }
+        bytes.extend_from_slice(&unclaimed_create_reply(1));
+        sock.write_all(&bytes).await.unwrap();
+        let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
+        let first = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            loop {
+                if let Ok(Some((frame, _))) = try_parse_frame_role(&buf, PeerRole::Server) {
+                    return frame.header;
+                }
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "the client closed the circuit");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        })
+        .await
+        .expect("the client never answered the CREATE_CHANNEL reply");
+        assert!(
+            !first.flags.is_control() && first.command == Command::DestroyChannel.code(),
+            "the first frame after 64 ECHO_REQUESTs is {first:?}"
         );
     }
 }

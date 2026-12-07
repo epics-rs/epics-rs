@@ -1437,22 +1437,33 @@ impl RecvBodyPolicy {
     /// fails. A message the allocator cannot hold is ignored as C
     /// ignores one whose body cache it cannot allocate (`tcpiiu.cpp:1246-1249`):
     /// its bytes held dropped, the rest drained.
-    pub(super) fn make_room(&mut self, peer: SocketAddr, buf: &mut BytesMut, awaiting: &mut usize) {
+    ///
+    /// `false` when not even `READ_ROOM` can be had: the caller ends the
+    /// circuit, as C's receive thread does when it cannot allocate a receive
+    /// buffer (`tcpiiu.cpp:580-586`).
+    pub(super) fn make_room(
+        &mut self,
+        peer: SocketAddr,
+        buf: &mut BytesMut,
+        awaiting: &mut usize,
+    ) -> bool {
         let additional = READ_ROOM + (*awaiting).min(buf.len().max(self.earned));
-        if buf.try_reclaim(additional) {
-            return;
+        if buf.try_reclaim(additional) || regrow(buf, additional) {
+            return true;
         }
-        let mut grown = Vec::from(std::mem::take(buf));
-        if grown.try_reserve_exact(additional).is_err() {
-            if *awaiting > 0 {
-                self.log_no_body_cache(peer);
-                self.bytes_to_drain = *awaiting as u64;
-                *awaiting = 0;
-                grown = Vec::new();
+        if *awaiting > 0 {
+            self.log_no_body_cache(peer);
+            self.bytes_to_drain = *awaiting as u64;
+            *awaiting = 0;
+            if regrow(buf, READ_ROOM) {
+                return true;
             }
-            grown.reserve(READ_ROOM);
         }
-        *buf = BytesMut::from(Bytes::from(grown));
+        epics_libcom_rs::stderr_println!(
+            "CA: {peer}: client library tcp receive thread terminating \
+             due to no space in pool"
+        );
+        false
     }
 
     fn log_no_body_cache(&mut self, peer: SocketAddr) {
@@ -3417,6 +3428,32 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
 /// The least room a data circuit's read gets — C libca's `comBufSize`.
 const READ_ROOM: usize = crate::protocol::COM_BUF_SIZE;
 
+/// `buf` with `room` to spare: grown in its own allocation when nothing else
+/// holds a view of it, and copied into a new one only while a body split off
+/// it is held, as `Vec::from` would copy it there by an allocation that cannot
+/// fail softly. `false` when the allocator refuses, `buf` then released.
+fn regrow(buf: &mut BytesMut, room: usize) -> bool {
+    let mut grown = match std::mem::take(buf).freeze().try_into_mut() {
+        Ok(unique) => Vec::from(unique),
+        Err(shared) => {
+            let mut copy = Vec::new();
+            let Some(want) = shared.len().checked_add(room) else {
+                return false;
+            };
+            if copy.try_reserve_exact(want).is_err() {
+                return false;
+            }
+            copy.extend_from_slice(&shared);
+            copy
+        }
+    };
+    if grown.try_reserve_exact(room).is_err() {
+        return false;
+    }
+    *buf = BytesMut::from(Bytes::from(grown));
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
@@ -3586,7 +3623,9 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 flow_control_active = want_flow_control;
             }
         }
-        body_policy.make_room(server_addr, &mut accumulated, &mut awaiting);
+        if !body_policy.make_room(server_addr, &mut accumulated, &mut awaiting) {
+            return;
+        }
         let read = tokio::select! {
             // No `biased;` — let tokio randomize. With three
             // branches (watchdog notices, sleep expiry, data read)
@@ -9752,11 +9791,45 @@ mod recv_body_policy_tests {
     //! (`with_limit`) rather than read from `EPICS_CA_AUTO_ARRAY_BYTES` /
     //! `EPICS_CA_MAX_ARRAY_BYTES`, because these run under a parallel test
     //! runner and the environment is process-global.
-    use super::RecvBodyPolicy;
+    use super::{READ_ROOM, RecvBodyPolicy};
+    use bytes::{Buf, BytesMut};
     use std::net::SocketAddr;
 
     fn peer() -> SocketAddr {
         "127.0.0.1:5064".parse().unwrap()
+    }
+
+    /// A buffer nothing else holds grows in its own allocation: here one
+    /// that has the room once its bytes move to its front, which
+    /// `try_reclaim` leaves for them overlapping.
+    #[test]
+    fn make_room_grows_an_unshared_buffer_where_it_is() {
+        let mut policy = RecvBodyPolicy::with_limit(None);
+        let mut buf = BytesMut::with_capacity(4 * READ_ROOM);
+        let base = buf.as_ptr();
+        buf.extend_from_slice(&[7; 3 * READ_ROOM]);
+        buf.advance(READ_ROOM);
+        let mut awaiting = READ_ROOM / 2;
+        assert!(policy.make_room(peer(), &mut buf, &mut awaiting));
+        assert_eq!(buf.as_ptr(), base, "copied into another allocation");
+        assert_eq!(buf[..], [7; 2 * READ_ROOM]);
+        assert!(buf.capacity() - buf.len() >= READ_ROOM + READ_ROOM / 2);
+    }
+
+    /// A buffer a body split off it still shares grows into a copy, the
+    /// body left whole.
+    #[test]
+    fn make_room_copies_a_buffer_a_body_still_shares() {
+        let mut policy = RecvBodyPolicy::with_limit(None);
+        let mut buf = BytesMut::with_capacity(2 * READ_ROOM);
+        buf.extend_from_slice(&[1; READ_ROOM]);
+        buf.extend_from_slice(&[2; READ_ROOM]);
+        let body = buf.split_to(READ_ROOM).freeze();
+        let mut awaiting = 2 * READ_ROOM;
+        assert!(policy.make_room(peer(), &mut buf, &mut awaiting));
+        assert_eq!(body[..], [1; READ_ROOM]);
+        assert_eq!(buf[..], [2; READ_ROOM]);
+        assert!(buf.capacity() - buf.len() >= 2 * READ_ROOM);
     }
 
     /// `None` is C's default (`EPICS_CA_AUTO_ARRAY_BYTES=YES`): no body a

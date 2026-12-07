@@ -91,21 +91,71 @@ fn getgrouplist_ids(name: &std::ffi::CStr, basegid: libc::gid_t) -> Vec<libc::gi
     gids
 }
 
-/// `getgrgid(3)` each gid into its `gr_name` (osgroups.cpp:120-124); a gid
+/// What `read` takes from the entry a reentrant NSS `lookup` fills; `None`
+/// for an unknown entry or a failed lookup. The buffer doubles on `ERANGE`
+/// until the entry fits or cannot be allocated, as glibc's `getpwnam` and
+/// `getgrgid`, which pvxs calls (osgroups.cpp:55,122), grow theirs: a
+/// group entry carries its whole member list.
+#[cfg(local_account_db)]
+fn nss_entry<E, R>(
+    lookup: impl Fn(*mut E, *mut libc::c_char, libc::size_t, *mut *mut E) -> libc::c_int,
+    read: impl FnOnce(&E) -> R,
+) -> Option<R> {
+    let mut buf = vec![0 as libc::c_char; 1024];
+    loop {
+        let mut entry = std::mem::MaybeUninit::<E>::uninit();
+        let mut out: *mut E = std::ptr::null_mut();
+        let rc = lookup(entry.as_mut_ptr(), buf.as_mut_ptr(), buf.len(), &mut out);
+        if rc == libc::ERANGE && buf.try_reserve_exact(buf.len()).is_ok() {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || out.is_null() {
+            return None;
+        }
+        // SAFETY: a non-null `out` is `entry`, filled with pointers into
+        // `buf`, which outlives `read`.
+        return Some(read(unsafe { &*out }));
+    }
+}
+
+/// A passwd entry's name and primary group through the reentrant lookup
+/// `lookup` calls; `None` for an unknown account. pvxs calls `getpwnam`
+/// (osgroups.cpp:55), whose static result two threads here share.
+#[cfg(local_account_db)]
+fn passwd_entry(
+    lookup: impl Fn(
+        *mut libc::passwd,
+        *mut libc::c_char,
+        libc::size_t,
+        *mut *mut libc::passwd,
+    ) -> libc::c_int,
+) -> Option<(std::ffi::CString, libc::gid_t)> {
+    nss_entry(lookup, |pw: &libc::passwd| {
+        // SAFETY: the lookup points `pw_name` at a NUL-terminated name.
+        let name = unsafe { std::ffi::CStr::from_ptr(pw.pw_name) };
+        (name.to_owned(), pw.pw_gid)
+    })
+}
+
+/// `getgrgid_r(3)` each gid into its `gr_name` (osgroups.cpp:120-124); a gid
 /// with no group entry names no role.
 #[cfg(local_account_db)]
 fn group_names(gids: &[libc::gid_t]) -> Vec<PvString> {
-    let mut names = Vec::with_capacity(gids.len());
-    for &gid in gids {
-        // SAFETY: getgrgid returns a pointer valid until the next NSS call;
-        // the name is copied out before the next iteration.
-        unsafe {
-            let gr = libc::getgrgid(gid);
-            if !gr.is_null() {
-                names.push(std::ffi::CStr::from_ptr((*gr).gr_name).to_owned());
-            }
-        }
-    }
+    let names: Vec<std::ffi::CString> = gids
+        .iter()
+        .filter_map(|&gid| {
+            nss_entry(
+                |gr, buf, len, out| {
+                    // SAFETY: `nss_entry` passes its own live `gr`, `buf` of
+                    // `len` bytes, and `out`.
+                    unsafe { libc::getgrgid_r(gid, gr, buf, len, out) }
+                },
+                // SAFETY: the lookup points `gr_name` at a NUL-terminated name.
+                |gr: &libc::group| unsafe { std::ffi::CStr::from_ptr(gr.gr_name) }.to_owned(),
+            )
+        })
+        .collect();
     roles_from_gr_names(names.iter().map(|n| n.as_c_str()))
 }
 
@@ -124,10 +174,7 @@ fn roles_from_gr_names<'a>(names: impl IntoIterator<Item = &'a std::ffi::CStr>) 
 
 /// Enumerate the current process's POSIX group names. Mirrors pvxs
 /// `osdGetRoles()` (osgroups.cpp:54). On targets with no local account
-/// database returns an empty list. The `ca` auth method advertises these as
-/// the user's "roles" claim so server-side ACF rules of the form
-/// `R member group:engineers` can match against the actual group
-/// membership of the requesting user.
+/// database returns an empty list.
 ///
 /// Calls `getgrouplist(3)` directly via `libc` — same data libca
 /// gathers on the C side. Result is sorted + deduped for stable
@@ -135,19 +182,15 @@ fn roles_from_gr_names<'a>(names: impl IntoIterator<Item = &'a std::ffi::CStr>) 
 pub fn posix_groups() -> Vec<PvString> {
     #[cfg(local_account_db)]
     {
-        use std::ffi::CStr;
-        // Step 1: get this process's effective uid + login name.
-        // SAFETY: getuid is always safe; geteuid returns the
-        // current effective uid.
+        // SAFETY: getuid cannot fail.
         let uid = unsafe { libc::getuid() };
-        // Copy the login name and passwd primary group (`pw_gid`) out while
-        // the returned pointer is valid; no passwd entry means no groups.
-        let (user_cstr, primary) = unsafe {
-            let pw = libc::getpwuid(uid);
-            if pw.is_null() {
-                return Vec::new();
-            }
-            (CStr::from_ptr((*pw).pw_name).to_owned(), (*pw).pw_gid)
+        // No passwd entry means no groups.
+        let Some((user_cstr, primary)) = passwd_entry(|pw, buf, len, out| {
+            // SAFETY: `passwd_entry` passes its own live `pw`, `buf` of
+            // `len` bytes, and `out`.
+            unsafe { libc::getpwuid_r(uid, pw, buf, len, out) }
+        }) else {
+            return Vec::new();
         };
         if user_cstr.is_empty() {
             return Vec::new();
@@ -156,7 +199,6 @@ pub fn posix_groups() -> Vec<PvString> {
         // doubling loop, seeded with `pw_gid` as pvxs `osdGetRoles`
         // (osgroups.cpp:65,88) does.
         let gids = getgrouplist_ids(&user_cstr, primary);
-        // Step 3: gid → group name via getgrgid.
         group_names(&gids)
     }
     #[cfg(not(local_account_db))]
@@ -184,14 +226,13 @@ pub fn posix_groups() -> Vec<PvString> {
 /// re-derives them here from the account against its OWN group DB.
 ///
 /// Distinct from [`posix_groups`]: that resolves the CURRENT process's
-/// groups via `getpwuid(getuid())` (the client advertising its own
-/// identity); this resolves an ARBITRARY named account via
-/// `getpwnam(account)` and uses the account's `pw_gid` (not the process
-/// `getgid()`).
+/// groups via `getpwuid_r(getuid())`; this resolves an ARBITRARY named
+/// account via `getpwnam_r(account)` and uses the account's `pw_gid` (not
+/// the process `getgid()`).
 pub fn osd_get_roles(account: &[u8]) -> Vec<PvString> {
     #[cfg(local_account_db)]
     {
-        use std::ffi::{CStr, CString};
+        use std::ffi::CString;
 
         // `getpwnam(account.c_str())` (osgroups.cpp:55): the name ends at the
         // first NUL, while the unknown-account fallback keeps all of it.
@@ -200,18 +241,14 @@ pub fn osd_get_roles(account: &[u8]) -> Vec<PvString> {
             .position(|&b| b == 0)
             .unwrap_or(account.len());
         let account_cstr = CString::new(&account[..len]).expect("NUL-free prefix");
-        // getpwnam(account): the named account's passwd entry. A NULL
-        // result means the account is unknown locally — pvxs returns
-        // {account} ("don't know who this is").
-        // SAFETY: `account_cstr` is a valid NUL-terminated C string. We
-        // read the returned passwd's fields only while the pointer is
-        // valid (before any further NSS call) and copy them out at once.
-        let (name_cstr, pw_gid) = unsafe {
-            let pw = libc::getpwnam(account_cstr.as_ptr());
-            if pw.is_null() {
-                return vec![PvString::from(account)];
-            }
-            (CStr::from_ptr((*pw).pw_name).to_owned(), (*pw).pw_gid)
+        // An account unknown locally: pvxs returns {account} ("don't know
+        // who this is").
+        let Some((name_cstr, pw_gid)) = passwd_entry(|pw, buf, len, out| {
+            // SAFETY: `account_cstr` is NUL-terminated, and `passwd_entry`
+            // passes its own live `pw`, `buf` of `len` bytes, and `out`.
+            unsafe { libc::getpwnam_r(account_cstr.as_ptr(), pw, buf, len, out) }
+        }) else {
+            return vec![PvString::from(account)];
         };
 
         // gids = primary `pw_gid` + supplementary groups, via the shared
@@ -279,7 +316,7 @@ mod tests {
         // Both halves of the capability must exist: the implementation and the
         // no-database fallback. A count check rather than a mere `contains`, so
         // deleting one arm and leaving the other cannot pass.
-        assert_eq!(prod.matches("#[cfg(local_account_db)]").count(), 5);
+        assert_eq!(prod.matches("#[cfg(local_account_db)]").count(), 7);
         assert_eq!(prod.matches("#[cfg(not(local_account_db))]").count(), 2);
     }
 
@@ -416,6 +453,38 @@ mod tests {
             vec![PvString::from(&b"no\xffsuch"[..])]
         );
         assert_eq!(osd_get_roles(b"root\0x"), osd_get_roles(b"root"));
+    }
+
+    /// An entry whose lookup needs a buffer of several MiB, as a group with
+    /// tens of thousands of members does, is still read: glibc's
+    /// `getgrgid`, which pvxs calls (osgroups.cpp:122), has no size limit.
+    #[cfg(local_account_db)]
+    #[test]
+    fn an_entry_that_needs_several_mebibytes_is_read() {
+        const NEEDS: usize = 4 << 20;
+        let name = nss_entry(
+            |gr: *mut libc::group, buf: *mut libc::c_char, len, out: *mut *mut libc::group| {
+                if len < NEEDS {
+                    return libc::ERANGE;
+                }
+                // SAFETY: `nss_entry` passes its own live `gr`, `buf` of
+                // `len` bytes, and `out`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(c"staff".as_ptr(), buf, 6);
+                    gr.write(libc::group {
+                        gr_name: buf,
+                        gr_passwd: std::ptr::null_mut(),
+                        gr_gid: 0,
+                        gr_mem: std::ptr::null_mut(),
+                    });
+                    *out = gr;
+                }
+                0
+            },
+            // SAFETY: the lookup points `gr_name` at a NUL-terminated name.
+            |gr: &libc::group| unsafe { std::ffi::CStr::from_ptr(gr.gr_name) }.to_owned(),
+        );
+        assert_eq!(name.as_deref(), Some(c"staff"));
     }
 
     /// A group name that is not UTF-8 is still a role, byte for byte.

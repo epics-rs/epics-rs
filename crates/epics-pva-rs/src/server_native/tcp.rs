@@ -19715,8 +19715,7 @@ mod tests {
         let fake_account = "pvxs_nobody_zz";
         let wire_groups = ["admin", "wheel"];
 
-        // Mirror `build_client_connection_validation`'s inline AuthZ
-        // structure: user(str) + host(str) + groups(str[]).
+        // An inline AuthZ structure: user(str) + host(str) + groups(str[]).
         let mut payload = Vec::new();
         payload.put_u32(0x10000, order); // buffer_size
         payload.put_u16(1, order); // intro_size

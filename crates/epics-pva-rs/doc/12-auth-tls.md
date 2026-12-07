@@ -4,8 +4,8 @@ PVA has a two-stage authentication model:
 
 1. **CONNECTION_VALIDATION** — over the (possibly TLS-protected) TCP
    handshake, the client advertises the auth method it will use and
-   any authentication payload (e.g. `user`, `host`, `groups` for
-   the `ca` method).
+   any authentication payload (e.g. `user` and `host` for the `ca`
+   method).
 2. **TLS** (optional) — when the connection itself is wrapped in
    TLS, the server may *additionally* require a verified client
    certificate (mTLS) and use the certificate's identity for
@@ -17,7 +17,7 @@ PVA has a two-stage authentication model:
 
 | Module | Role |
 |--------|------|
-| `auth/mod.rs` | `ClientCredentials` types; `posix_groups()` for `ca` auth |
+| `auth/mod.rs` | `ClientCredentials` types; `osd_get_roles()`, the server's group lookup |
 | `auth/tls.rs` | `TlsClientConfig` / `TlsServerConfig`, env-driven loaders |
 | `client_native/conn.rs` (legacy, deleted) — was the dev-time TLS test harness | removed in v0.10.5 |
 | `client_native/server_conn.rs::connect_tls` | client-side `pvas://` TCP wrapper |
@@ -35,11 +35,11 @@ For `"ca"`, the payload is a Variant of:
 struct {
     string user
     string host
-    string[] groups   (optional; this client advertises its own POSIX
-                       groups via getgrouplist(3), but the SERVER ignores
-                       the field — see below. pvxs sends no groups field.)
 }
 ```
+
+as pvxs `buildCAMethod` builds it (`client.cpp:513-516`); neither client
+sends the user's groups.
 
 `server_native/tcp.rs::parse_client_credentials` extracts `user` and
 `host` only. It deliberately does **not** read the wire `groups`/`roles`

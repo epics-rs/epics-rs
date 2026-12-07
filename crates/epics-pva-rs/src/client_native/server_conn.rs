@@ -1862,7 +1862,6 @@ pub(super) fn answer_connection_validation(
         auth,
         user,
         host,
-        &auth_groups(auth),
     ))
 }
 
@@ -2555,21 +2554,11 @@ impl IoidBindings {
     }
 }
 
-/// The POSIX groups a `ca` AuthZ carries; no account lookup for any other.
-pub(super) fn auth_groups(auth: &str) -> Vec<epics_base_rs::types::PvString> {
-    if auth == "ca" {
-        crate::auth::posix_groups()
-    } else {
-        Vec::new()
-    }
-}
-
 pub(super) fn build_client_connection_validation(
     order: ByteOrder,
     auth: &str,
     user: &[u8],
     host: &[u8],
-    groups: &[epics_base_rs::types::PvString],
 ) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.put_u32(DEFAULT_BUFFER_SIZE, order);
@@ -2579,40 +2568,23 @@ pub(super) fn build_client_connection_validation(
 
     // pvxs always reads a Variant payload after the auth method string —
     // even for "anonymous". Send the null-variant marker (0xFF) for
-    // anonymous, or an inline structure with user/host[/groups] for
-    // "ca". The optional `groups` field carries POSIX group names so
-    // server-side ACF can match `group:foo` rules — pvxs ca-auth
-    // parity (osgroups.cpp).
+    // anonymous, or for "ca" the inline structure pvxs `buildCAMethod`
+    // builds (client.cpp:513-516): user and host, no groups, which a server
+    // derives from the account itself.
     if auth == "ca" {
-        // Variant tag (0xFD) + inline AuthZ structure carrying
-        // user (str) + host (str) [+ groups (str[])].
         payload.put_u8(0xFD);
         payload.put_u16(1, order);
         payload.put_u8(0x80);
         payload.put_u8(0x00);
-        let n_fields = if groups.is_empty() { 2u8 } else { 3u8 };
-        payload.put_u8(n_fields);
+        payload.put_u8(2); // fields
         payload.put_u8(0x04);
         payload.extend_from_slice(b"user");
         payload.put_u8(0x60); // string
         payload.put_u8(0x04);
         payload.extend_from_slice(b"host");
         payload.put_u8(0x60); // string
-        if !groups.is_empty() {
-            payload.put_u8(0x06);
-            payload.extend_from_slice(b"groups");
-            payload.put_u8(0x68); // string[]
-        }
         crate::proto::encode_string_bytes_into(user, order, &mut payload);
         crate::proto::encode_string_bytes_into(host, order, &mut payload);
-        if !groups.is_empty() {
-            // string-array length prefix (size_t encoding) + each
-            // string.
-            crate::proto::encode_size_into(groups.len() as u32, order, &mut payload);
-            for g in groups {
-                crate::proto::encode_string_bytes_into(g.as_bytes(), order, &mut payload);
-            }
-        }
     } else {
         // Null variant — pvxs `readVariant` returns `Value()` for 0xFF.
         payload.put_u8(0xFF);
@@ -2642,23 +2614,28 @@ pub(crate) mod tests {
     #[test]
     fn a_non_utf8_user_and_host_are_sent_byte_for_byte() {
         let reply =
-            build_client_connection_validation(ByteOrder::Little, "ca", b"op\xff", b"h\xfe", &[]);
+            build_client_connection_validation(ByteOrder::Little, "ca", b"op\xff", b"h\xfe");
         assert!(
             reply.windows(7).any(|w| w == b"\x03op\xff\x02h\xfe"),
             "{reply:?}"
         );
     }
 
+    /// pvxs `buildCAMethod` puts only `user` and `host` in the `ca` AuthZ
+    /// (client.cpp:513-516), so no handshake waits on a group lookup.
     #[test]
-    fn a_non_utf8_group_is_sent_byte_for_byte() {
-        let reply = build_client_connection_validation(
-            ByteOrder::Little,
-            "ca",
-            b"op",
-            b"h",
-            &[epics_base_rs::types::PvString::from(&b"gr\xff"[..])],
+    fn the_ca_authz_carries_only_user_and_host() {
+        let request = validation_request(&["ca"]);
+        let (frame, _) = try_parse_frame_role(&request, PeerRole::Client)
+            .unwrap()
+            .unwrap();
+        let reply =
+            answer_connection_validation(ROUTER_PEER, &frame, ByteOrder::Little, b"op", b"h")
+                .unwrap();
+        assert!(
+            reply.ends_with(b"\x02\x04user\x60\x04host\x60\x02op\x01h"),
+            "{reply:?}"
         );
-        assert!(reply.ends_with(b"\x01\x03gr\xff"));
     }
 
     // The auth-selection rule shared by the normal TCP connection path and the

@@ -1237,16 +1237,25 @@ fn bind_ephemeral_udp() -> PvaResult<SearchUdpSocket> {
     bound.map_err(PvaError::Io)
 }
 
-/// Whether `res` says its UDP socket has stopped receiving for good, in
-/// which case the engine ends: re-polling would fail at once, forever.
-fn receive_stopped<T>(res: &std::io::Result<T>) -> bool {
-    match res {
-        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
-            warn!("PVA search engine stopping: UDP receive stopped: {e}");
-            true
+/// `recv`, until its socket stops receiving for good (`BrokenPipe`); the arm
+/// then parks. The engine searches on over its other sockets and name
+/// servers, as pvxs carries on after a UDP receive error
+/// (`client.cpp:961-970`), so the searches it holds end only with
+/// [`SearchEngine::close`] or its last handle.
+async fn until_stopped<T>(
+    stopped: &mut bool,
+    recv: impl std::future::Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    if !*stopped {
+        match recv.await {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                warn!("PVA search engine: a UDP receive stopped, searching on without it: {e}");
+                *stopped = true;
+            }
+            res => return res,
         }
-        _ => false,
     }
+    std::future::pending().await
 }
 
 /// `select!`-friendly recv helper: yields the next datagram from the
@@ -1782,6 +1791,10 @@ async fn run_engine(
     let mut search_buf_v6 = vec![0u8; 64 * 1024];
     let mut beacon_buf = vec![0u8; 64 * 1024];
     let mut beacon_buf_v6 = vec![0u8; 64 * 1024];
+    let mut search_stopped = false;
+    let mut search_v6_stopped = false;
+    let mut beacon_stopped = false;
+    let mut beacon_v6_stopped = false;
     let mut search_send_errs: HashSet<SocketAddr> = HashSet::new();
 
     loop {
@@ -1962,10 +1975,7 @@ async fn run_engine(
                 pending.insert(sid, p);
             }
 
-            res = transport.recv_search(&mut search_buf) => {
-                if receive_stopped(&res) {
-                    return;
-                }
+            res = until_stopped(&mut search_stopped, transport.recv_search(&mut search_buf)) => {
                 if let Ok((n, peer)) = res {
                     // Multi-message drain: pvxs packs many
                     // SEARCH messages per UDP datagram. Without the
@@ -1992,10 +2002,7 @@ async fn run_engine(
                 }
             }
 
-            res = transport.recv_search_v6(&mut search_buf_v6) => {
-                if receive_stopped(&res) {
-                    return;
-                }
+            res = until_stopped(&mut search_v6_stopped, transport.recv_search_v6(&mut search_buf_v6)) => {
                 // PR #205 IPv6 Stage 4: v6 SEARCH_RESPONSE arrives
                 // unicast back to this v6 socket. Decode reuses the
                 // same family-agnostic handler.
@@ -2021,10 +2028,7 @@ async fn run_engine(
                 }
             }
 
-            res = transport.recv_beacon(&mut beacon_buf) => {
-                if receive_stopped(&res) {
-                    return;
-                }
+            res = until_stopped(&mut beacon_stopped, transport.recv_beacon(&mut beacon_buf)) => {
                 if let Ok((n, from, pktinfo)) = res {
                     transport.forward_unicast_search(&beacon_buf[..n], from, pktinfo);
                     let mut poke = false;
@@ -2050,10 +2054,7 @@ async fn run_engine(
                 }
             }
 
-            res = transport.recv_beacon_v6(&mut beacon_buf_v6) => {
-                if receive_stopped(&res) {
-                    return;
-                }
+            res = until_stopped(&mut beacon_v6_stopped, transport.recv_beacon_v6(&mut beacon_buf_v6)) => {
                 // PR #205 IPv6 Stage 6: v6 multicast beacon recv arm.
                 // Same decode path as the v4 beacon socket — beacon
                 // payloads are family-agnostic (server GUID + TCP port
@@ -3483,13 +3484,20 @@ mod tests {
     use crate::proto::{ByteOrder, WriteExt, encode_string_into};
     use tokio::io::AsyncReadExt;
 
-    /// An engine whose UDP socket's poller has stopped ends, so its callers
-    /// see a closed engine, rather than re-polling a receive that fails at
-    /// once.
+    /// An engine whose UDP socket's poller has stopped still searches: a
+    /// search it is handed afterwards goes out.
     #[cfg(all(exec_backend, unix))]
     #[epics_macros_rs::epics_test]
-    async fn an_engine_whose_udp_poller_stopped_ends() {
+    async fn an_engine_whose_udp_poller_stopped_still_searches() {
         use epics_base_rs::runtime::task::ThreadPriority;
+        struct Unanswered;
+        impl SearchWaiter for Unanswered {
+            fn found(&self, _hit: SearchHit) {}
+        }
+        let target = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("target");
+        target
+            .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("read timeout");
         let poller =
             epics_base_rs::runtime::readiness::Poller::new("TPOLL", ThreadPriority::Medium)
                 .expect("poller");
@@ -3500,7 +3508,7 @@ mod tests {
             search_socket,
             search_socket_v6: None,
             beacons: BeaconRx::Own { v4: None, v6: None },
-            extra_targets: Vec::new(),
+            extra_targets: vec![Endpoint::from(target.local_addr().expect("target addr"))],
             client_interfaces: Vec::new(),
             broadcast_port: 0,
             auto_addr_list: false,
@@ -3529,9 +3537,19 @@ mod tests {
         .await
         .expect("engine");
         poller.shutdown();
-        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, engine.cmd_tx.closed())
-            .await
-            .expect("the engine ends");
+        let waiter: Arc<dyn SearchWaiter> = Arc::new(Unanswered);
+        assert!(engine.watch(
+            "after:poller:stop",
+            Arc::downgrade(&waiter),
+            Entry::Reason(SearchReason::Initial),
+        ));
+        let mut buf = [0u8; 2048];
+        loop {
+            let (n, _) = target.recv_from(&mut buf).expect("the search goes out");
+            if buf[..n].windows(17).any(|w| w == b"after:poller:stop") {
+                break;
+            }
+        }
     }
 
     // ---- name-server dedup (pvxs split_addr_into sort+unique) ----

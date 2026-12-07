@@ -13,11 +13,11 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::os::fd::{OwnedFd, RawFd};
+use std::os::fd::RawFd;
 use std::sync::Mutex;
 
 use super::wake_pipe::WakePipe;
-use super::{Action, Backend, Change, Interest};
+use super::{Action, Backend, Change, Interest, Leaving};
 
 pub(super) struct PollBackend {
     wake: WakePipe,
@@ -95,7 +95,7 @@ impl Backend for PollBackend {
     fn wait(
         &self,
         changes: &[Change],
-        closing: &mut Vec<OwnedFd>,
+        closing: &mut Vec<Leaving>,
         ready: &mut Vec<(RawFd, Interest)>,
     ) -> io::Result<()> {
         // Checked before anything is applied, as the `select` backend checks:
@@ -114,8 +114,9 @@ impl Backend for PollBackend {
         for change in changes {
             entries.apply(change);
         }
-        // The sockets given back with this changelist close here, with their
-        // entries already gone, so the `poll` below never names a closed fd.
+        // The sockets given back with this changelist leave here — closed, or
+        // handed to their detach — with their entries already gone, so the
+        // `poll` below never names a closed fd.
         closing.clear();
 
         let fds = &mut entries.fds;

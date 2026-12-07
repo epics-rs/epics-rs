@@ -187,7 +187,7 @@ The crate builds 8 binaries, declared in `Cargo.toml` and gated on the
 | `client` (default) | the native client — `client_native`, the `client` re-export, `PvaServer::client_config()`, and the `pv*` binaries. Off leaves a server-only build; the wire decoder the server needs is `crate::decode`, which is always compiled |
 | `tls` (default) | `pvas://` over rustls. Off drops rustls and with it `ring`/`getrandom 0.2`, which do not build for RTEMS — and `auth::TlsServerConfig`/`TlsClientConfig` become uninhabited, so the `tls` config fields still compile and are provably `None` |
 | `pkcs12` (default) | PKCS#12 keychains in `auth::tls` (implies `tls`). Off is PEM-only. Closes the second `getrandom 0.2` path |
-| `bringup-probes` | the client-side dial-attempt counter and `client_native::dial_pool_probe()` the RTEMS bring-up measurements read |
+| `bringup-probes` | the client-side dial-attempt counter and `client_native::server_conn::dial_attempts()` the RTEMS bring-up measurements read |
 
 An RTEMS target build is `--no-default-features`, which is why each of the
 three defaults states what it costs that target.

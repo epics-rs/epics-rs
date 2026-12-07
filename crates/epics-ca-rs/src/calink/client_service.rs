@@ -19,7 +19,7 @@ use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 
 use super::CaLinkResolver;
-use crate::client::{CaChannel, ConnectionEvent, DbrType, MonitorHandle};
+use crate::client::{CaChannel, ConnFold, ConnectionEvent, DbrType, MonitorHandle};
 
 #[async_trait::async_trait]
 impl CaClientService for CaLinkResolver {
@@ -51,9 +51,36 @@ struct NetChannel {
 
 struct Watch {
     events: broadcast::Receiver<ConnectionEvent>,
-    /// The state the connection handler last reported: libca calls it per
-    /// edge.
-    reported: Option<Connection>,
+    /// The state the connection handler was last called with and the
+    /// outages counted up to it; `None` before the first call.
+    reported: Option<(Connection, u64)>,
+}
+
+/// The next connection-handler call that brings `reported` to `fold`: one
+/// per edge, as libca calls it, so an outage that began and ended before
+/// the fold was read is still a `Disconnected` then a `Connected`. The
+/// first call is the state the channel is in, a disconnected one waiting
+/// for its connect.
+fn next_edge(reported: &mut Option<(Connection, u64)>, fold: ConnFold) -> Option<Connection> {
+    let (state, outages) = match *reported {
+        None => {
+            *reported = Some((Connection::Disconnected, fold.outages));
+            if !fold.connected {
+                return None;
+            }
+            (Connection::Disconnected, fold.outages)
+        }
+        Some(now) => now,
+    };
+    let next = match state {
+        Connection::Connected if fold.outages > outages => (Connection::Disconnected, outages + 1),
+        Connection::Disconnected if fold.connected || fold.outages > outages => {
+            (Connection::Connected, outages)
+        }
+        _ => return None,
+    };
+    *reported = Some(next);
+    Some(next.0)
 }
 
 /// The base DBF of a CA `DBR_*` request type.
@@ -142,15 +169,8 @@ impl ClientChannel for NetChannel {
         loop {
             // The fold, not the event, is the state: an event is only the
             // wake, and a lag wakes the same way.
-            let now = if self.channel.conn_fold().connected {
-                Connection::Connected
-            } else {
-                Connection::Disconnected
-            };
-            let first_disconnected = watch.reported.is_none() && now == Connection::Disconnected;
-            if watch.reported != Some(now) && !first_disconnected {
-                watch.reported = Some(now);
-                return Some(now);
+            if let Some(edge) = next_edge(&mut watch.reported, self.channel.conn_fold()) {
+                return Some(edge);
             }
             match watch.events.recv().await {
                 Ok(_) | Err(RecvError::Lagged(_)) => {}
@@ -263,4 +283,50 @@ fn values(handle: MonitorHandle) -> impl futures_util::Stream<Item = CaResult<Sn
     futures_util::stream::unfold(handle, |mut handle| async move {
         handle.recv().await.map(|event| (event, handle))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fold(connected: bool, outages: u64) -> ConnFold {
+        ConnFold {
+            connected,
+            read: true,
+            write: true,
+            outages,
+        }
+    }
+
+    fn edges(reported: &mut Option<(Connection, u64)>, now: ConnFold) -> Vec<Connection> {
+        std::iter::from_fn(|| next_edge(reported, now)).collect()
+    }
+
+    /// An outage the fold already holds as over is still the handler's two
+    /// calls: before, a connected link read a reconnected fold and was
+    /// called with nothing.
+    #[test]
+    fn an_outage_over_before_the_fold_is_read_is_two_calls() {
+        use Connection::{Connected, Disconnected};
+        let mut reported = None;
+        assert_eq!(edges(&mut reported, fold(false, 0)), []);
+        assert_eq!(edges(&mut reported, fold(true, 0)), [Connected]);
+        assert_eq!(
+            edges(&mut reported, fold(true, 2)),
+            [Disconnected, Connected, Disconnected, Connected]
+        );
+        assert_eq!(edges(&mut reported, fold(false, 3)), [Disconnected]);
+        assert_eq!(edges(&mut reported, fold(false, 3)), []);
+    }
+
+    /// The first call is the state the channel is in when first asked, not
+    /// the outages before it.
+    #[test]
+    fn the_first_call_is_the_state_when_asked() {
+        let mut reported = None;
+        assert_eq!(edges(&mut reported, fold(true, 2)), [Connection::Connected]);
+        let mut reported = None;
+        assert_eq!(edges(&mut reported, fold(false, 2)), []);
+        assert_eq!(edges(&mut reported, fold(true, 2)), [Connection::Connected]);
+    }
 }

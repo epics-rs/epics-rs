@@ -1256,10 +1256,7 @@ async fn fetch_link_metadata(
         // FALSE and every getter returns -1. Skipping it is that gate.
         None
     } else {
-        // As a link put does: the get's own backlog wait would block this
-        // runtime thread, and gives the verdict.
-        let _ = channel.send_backlog_drained().await;
-        match async { channel.get_callback(DBR_CTRL_DOUBLE, 1)?.await }.await {
+        match async { channel.get_with_completion(DBR_CTRL_DOUBLE, 1).await?.await }.await {
             Ok(snap) => Some(snap),
             Err(e) => {
                 tracing::debug!(
@@ -1475,12 +1472,11 @@ impl LinkSet for CaLinkResolver {
                 .put_as_dbr_nowait(dbr_type, &value)
                 .await
                 .map(|()| None),
-            LinkPutOp::Async => {
-                // The backlog wait is awaited here, as the put's own would
-                // block this runtime thread; the put's wait gives the verdict.
-                let _ = link.channel.send_backlog_drained().await;
-                link.channel.put_as_dbr_callback(dbr_type, &value).map(Some)
-            }
+            LinkPutOp::Async => link
+                .channel
+                .put_as_dbr_with_completion(dbr_type, &value)
+                .await
+                .map(Some),
         };
         match issued {
             Err(e) => {

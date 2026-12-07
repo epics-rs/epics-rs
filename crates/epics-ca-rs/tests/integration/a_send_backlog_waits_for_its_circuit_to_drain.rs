@@ -5,10 +5,9 @@
 //! back under 256 KiB (`tcpiiu.cpp:1710-1744`). A request from a client
 //! callback does not wait, as `tcpiiu::flush` does not on libca's callback
 //! thread, and is refused `ECA_ALLOCMEM` only past the circuit's cap, twice
-//! `WAIT_ABOVE` and `EPICS_CA_MAX_ARRAY_BYTES`. No request that waits is
-//! refused for how many are queued: a client that counted frames refused
-//! reads past 4096 queued, which `caget` of 10k PVs printed as "not
-//! connected". A caller's timeout bounds the wait too: a request still
+//! the sum of `WAIT_ABOVE` and its largest frame, at least
+//! `EPICS_CA_MAX_ARRAY_BYTES`. No request that waits is refused for how many
+//! are queued. A caller's timeout bounds the wait too: a request still
 //! waiting when it runs out fails with `Timeout`, unsent.
 
 #![cfg(feature = "client-core")]
@@ -390,7 +389,8 @@ async fn as_a_callback<T: Send + 'static>(
     ch.get_ordered(DBR_DOUBLE, ELEMENTS as u32 + 1, move |refused| {
         assert!(matches!(refused, Err(CaError::BadCount)), "{refused:?}");
         let _ = tx.send(job());
-    });
+    })
+    .await;
     timeout(FACT_BUDGET, ran)
         .await
         .expect("the callback runs inside the budget")

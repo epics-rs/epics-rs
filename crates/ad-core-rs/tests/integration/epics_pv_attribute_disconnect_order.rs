@@ -60,7 +60,7 @@ impl ClientChannel for Script {
         self.edges.lock().await.recv().await
     }
 
-    fn issue_get<'s>(&self, _: u16, _: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {
+    async fn issue_get<'s>(&self, _: u16, _: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {
         slot.ready(Err("scripted".into()))
     }
 
@@ -75,7 +75,7 @@ impl ClientChannel for Script {
         Ok(ClientSubscription::new(()))
     }
 
-    fn put(&self, _: EpicsValue, _: bool) -> Result<Option<PutCompletion>, String> {
+    async fn put(&self, _: EpicsValue, _: bool) -> Result<Option<PutCompletion>, String> {
         Err("scripted".into())
     }
 }

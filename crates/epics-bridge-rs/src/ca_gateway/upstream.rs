@@ -154,12 +154,14 @@ fn channel_elements(channel: &CaChannel) -> u32 {
 /// The C gateway's `ca_array_get_callback` of a `class` of the native type
 /// (`gatePv.cc:954`, `:979`) and its `DBE_PROPERTY` event data (`:859`): no
 /// deadline, so it ends on the answer or a disconnect. The request is sent
-/// before this returns.
-fn class_get(
+/// when this resolves, once the upstream circuit's send backlog allows.
+async fn class_get(
     channel: &CaChannel,
     class: fn(&DbFieldType) -> u16,
 ) -> CaResult<impl std::future::Future<Output = CaResult<Snapshot>> + Send + 'static> {
-    channel.get_callback(class(&channel.native_field_type()?), 0)
+    channel
+        .get_with_completion(class(&channel.native_field_type()?), 0)
+        .await
 }
 
 /// The shadow metadata a `DBR_CTRL_*` get carries (C `setPvData`).
@@ -657,6 +659,8 @@ struct PvTask {
     /// Whether the connect-time control get seeded the metadata.
     seed_succeeded: bool,
     wants: Option<Arc<Wants>>,
+    /// Where a shadow PV's held writes are sent from once it is ready.
+    reactor: epics_base_rs::runtime::task::Reactor,
 }
 
 #[cfg(tokio_backend)]
@@ -1022,18 +1026,14 @@ impl PvTask {
         let Some(channel) = self.channel.upgrade() else {
             return;
         };
-        match class_get(&channel, DbFieldType::ctrl_dbr_type) {
-            Ok(get) => self.refresh = Some((Box::pin(get), initial)),
-            Err(e) => {
-                tracing::debug!(
-                    pv = %self.name,
-                    error = %e,
-                    "ca-gateway-rs: property-event CTRL get failed; \
-                     shadow metadata not refreshed this event"
-                );
-                self.property.backoff = MIN_BACKOFF;
-            }
-        }
+        // Sent once the upstream circuit's send backlog allows, which the
+        // task awaits with its other events, not on its thread.
+        let get = async move {
+            let reply = class_get(&channel, DbFieldType::ctrl_dbr_type).await;
+            drop(channel);
+            reply?.await
+        };
+        self.refresh = Some((Box::pin(get), initial));
     }
 
     /// `setPvData` and `propertyEventMask()` posting for the control get a
@@ -1086,7 +1086,7 @@ impl PvTask {
                     if property {
                         pv.set_metadata(ctrl_metadata(&snapshot));
                     }
-                    pv.make_ready(snapshot);
+                    pv.make_ready(snapshot, &self.reactor);
                 }
                 self.life.revive();
                 None
@@ -1617,11 +1617,7 @@ impl UpstreamManager {
             let ch = channel.clone();
             pv.set_read_hook(Arc::new(move || {
                 let ch = ch.clone();
-                Box::pin(async move {
-                    // As the write hook does: the get's own wait gives the verdict.
-                    let _ = ch.send_backlog_drained().await;
-                    class_get(&ch, DbFieldType::time_dbr_type)?.await
-                })
+                Box::pin(async move { class_get(&ch, DbFieldType::time_dbr_type).await?.await })
             }));
         }
 
@@ -1786,6 +1782,7 @@ impl UpstreamManager {
                     initial_property: true,
                     seed_succeeded,
                     wants: wants.clone(),
+                    reactor: self.reactor.clone(),
                 }
                 .run(conn_rx),
             ),
@@ -2242,46 +2239,49 @@ fn build_write_hook(
             // answered when upstream answers (gatePv.cc:1100-1135,
             // gateVc.cc:1497-1514). An alarm acknowledgement goes as the
             // request type it came in (gatePv.cc:1033-1039). Both wait out
-            // the upstream circuit's send backlog, as libca's do; awaiting it
-            // here holds this circuit's dispatch rather than its thread, and
-            // the forward's own wait still gives the verdict.
-            let _ = channel.send_backlog_drained().await;
+            // the upstream circuit's send backlog, as libca's do, in the
+            // forward's future: the dispatch awaiting it is held, not its
+            // thread.
             let forward: WriteForward = Box::new(move |done| {
-                let outcome = SentWrite {
-                    env,
-                    ctx,
-                    pv_name,
-                    value_str,
-                    old_str,
-                };
-                let ack_type = |ack| match ack {
-                    AlarmAck::Transient => DBR_PUT_ACKT,
-                    AlarmAck::Severity => DBR_PUT_ACKS,
-                };
-                let Some(done) = done else {
-                    let sent = match &write {
-                        PvWrite::Value(value) => channel.put_no_callback(value),
-                        PvWrite::AlarmAck(ack, levels) => {
-                            channel.put_as_dbr_no_callback(ack_type(*ack), levels)
-                        }
+                Box::pin(async move {
+                    let outcome = SentWrite {
+                        env,
+                        ctx,
+                        pv_name,
+                        value_str,
+                        old_str,
                     };
-                    reactor.spawn(outcome.record(sent.is_ok()));
-                    return sent;
-                };
-                match &write {
-                    PvWrite::Value(value) => answer_when_upstream_does(
-                        channel.put_callback(value),
-                        outcome,
-                        done,
-                        &reactor,
-                    ),
-                    PvWrite::AlarmAck(ack, levels) => answer_when_upstream_does(
-                        channel.put_as_dbr_callback(ack_type(*ack), levels),
-                        outcome,
-                        done,
-                        &reactor,
-                    ),
-                }
+                    let ack_type = |ack| match ack {
+                        AlarmAck::Transient => DBR_PUT_ACKT,
+                        AlarmAck::Severity => DBR_PUT_ACKS,
+                    };
+                    let Some(done) = done else {
+                        let sent = match &write {
+                            PvWrite::Value(value) => channel.put_nowait(value).await,
+                            PvWrite::AlarmAck(ack, levels) => {
+                                channel.put_as_dbr_nowait(ack_type(*ack), levels).await
+                            }
+                        };
+                        reactor.spawn(outcome.record(sent.is_ok()));
+                        return sent;
+                    };
+                    match &write {
+                        PvWrite::Value(value) => answer_when_upstream_does(
+                            channel.put_with_completion(value).await,
+                            outcome,
+                            done,
+                            &reactor,
+                        ),
+                        PvWrite::AlarmAck(ack, levels) => answer_when_upstream_does(
+                            channel
+                                .put_as_dbr_with_completion(ack_type(*ack), levels)
+                                .await,
+                            outcome,
+                            done,
+                            &reactor,
+                        ),
+                    }
+                })
             });
             Ok(forward)
         })
@@ -3772,10 +3772,11 @@ ASG(NewGroup) {
         let hook: WriteHook = Arc::new(move |write, _ctx| {
             let writes = writes.clone();
             Box::pin(async move {
-                let report: WriteForward = Box::new(move |done| {
-                    let _ = writes.send((write, done));
-                    Ok(())
-                });
+                let report: WriteForward =
+                    epics_base_rs::server::pv::forward_at_once(move |done| {
+                        let _ = writes.send((write, done));
+                        Ok(())
+                    });
                 Ok(report)
             })
         });
@@ -3829,10 +3830,11 @@ ASG(NewGroup) {
         let hook: WriteHook = Arc::new(move |_value, _ctx| {
             let dones = dones.clone();
             Box::pin(async move {
-                let forward: WriteForward = Box::new(move |done| {
-                    let _ = dones.send(done);
-                    Ok(())
-                });
+                let forward: WriteForward =
+                    epics_base_rs::server::pv::forward_at_once(move |done| {
+                        let _ = dones.send(done);
+                        Ok(())
+                    });
                 Ok(forward)
             })
         });
@@ -4672,6 +4674,8 @@ ASG(NewGroup) {
             initial_property: true,
             seed_succeeded: true,
             wants: None,
+            reactor: epics_base_rs::runtime::task::Reactor::current()
+                .expect("the gateway tests run on a reactor"),
         }
     }
 
@@ -4692,7 +4696,11 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     async fn upstream_caught_up(mgr: &UpstreamManager, name: &str) {
         let channel = mgr.subs.lock()[name.as_bytes()].channel.clone();
-        let mut read = Box::pin(class_get(&channel, DbFieldType::time_dbr_type).expect("read"));
+        let mut read = Box::pin(
+            class_get(&channel, DbFieldType::time_dbr_type)
+                .await
+                .expect("read"),
+        );
         fact_budget::barrier::until_async(
             "the upstream never answered the read behind the gateway's requests",
             |_| false,

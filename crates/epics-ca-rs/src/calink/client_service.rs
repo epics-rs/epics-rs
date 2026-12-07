@@ -12,8 +12,8 @@ use futures_util::StreamExt;
 use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::sync::broadcast;
 use epics_base_rs::server::database::{
-    CaClientService, ClientChannel, ClientFuture, ClientSubscription, Connection, GetSlot,
-    InProcessEvents, IssuedGet, Ordered, OrderedSubscription, PutCompletion,
+    CaClientService, ClientChannel, ClientSubscription, Connection, GetSlot, InProcessEvents,
+    IssuedGet, Ordered, OrderedReads, OrderedSubscription, PutCompletion,
 };
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
@@ -159,16 +159,13 @@ impl ClientChannel for NetChannel {
         }
     }
 
-    fn send_backlog(&self) -> Option<ClientFuture<()>> {
-        let wait = self.channel.send_backlog()?;
-        Some(Box::pin(async move {
-            // The request's own wait gives the verdict on a lost circuit.
-            let _ = wait.await;
-        }))
-    }
-
-    fn issue_get<'s>(&self, dbr_type: u16, count: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {
-        let reply = match self.channel.get_callback(dbr_type, count) {
+    async fn issue_get<'s>(
+        &self,
+        dbr_type: u16,
+        count: u32,
+        slot: &'s mut GetSlot,
+    ) -> IssuedGet<'s> {
+        let reply = match self.channel.get_with_completion(dbr_type, count).await {
             Ok(reply) => reply,
             Err(e) => return slot.ready(Err(e.to_string())),
         };
@@ -225,25 +222,35 @@ impl ClientChannel for NetChannel {
             .events
             .subscribe_network_ordered(Box::new(move |cx| values.poll_next(cx)), callback)?;
         let channel = self.channel.clone();
-        let reads = Box::new(move |count: u32| {
-            let queue = queue.clone();
-            channel.get_ordered(dbr_type, count, move |got| queue.push_read(dbr_type, got));
+        let reads: OrderedReads = Box::new(move |count: u32| {
+            let (channel, queue) = (channel.clone(), queue.clone());
+            Box::pin(async move {
+                channel
+                    .get_ordered(dbr_type, count, move |got| queue.push_read(dbr_type, got))
+                    .await
+            })
         });
         let held = ClientSubscription::new((subscription, monitor));
         Ok(OrderedSubscription::new(held, Some(reads)))
     }
 
-    fn put(&self, value: EpicsValue, callback: bool) -> Result<Option<PutCompletion>, String> {
+    async fn put(
+        &self,
+        value: EpicsValue,
+        callback: bool,
+    ) -> Result<Option<PutCompletion>, String> {
         if !callback {
             return self
                 .channel
-                .put_no_callback(&value)
+                .put_nowait(&value)
+                .await
                 .map(|()| None)
                 .map_err(|e| e.to_string());
         }
         let done = self
             .channel
-            .put_callback(&value)
+            .put_with_completion(&value)
+            .await
             .map_err(|e| e.to_string())?;
         Ok(Some(Box::pin(async move {
             done.await.map_err(|e| e.to_string())

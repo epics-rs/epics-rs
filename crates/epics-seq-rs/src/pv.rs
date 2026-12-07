@@ -1060,12 +1060,9 @@ impl Served {
                 if !shared.is_pending(id) {
                     return;
                 }
-                if let Some(wait) = chan.send_backlog() {
-                    wait.await;
-                }
-                // Sent here; the answer is awaited off the dispatcher, so
-                // it holds up nothing.
-                match chan.issue_get(dbr, count, &mut GetSlot::default()) {
+                // Sent here, past the send backlog once it drains; the answer
+                // is awaited off the dispatcher, so it holds up nothing.
+                match chan.issue_get(dbr, count, &mut GetSlot::default()).await {
                     IssuedGet::Ready(got) => shared.complete(id, got.take().map(Some)),
                     IssuedGet::Pending(reply) => {
                         let shared = shared.clone();
@@ -1077,10 +1074,7 @@ impl Served {
                 if id.is_some_and(|id| !shared.is_pending(id)) {
                     return;
                 }
-                if let Some(wait) = chan.send_backlog() {
-                    wait.await;
-                }
-                let put = match (chan.put(value, id.is_some()), id) {
+                let put = match (chan.put(value, id.is_some()).await, id) {
                     (Ok(Some(queued)), None) => queued.await.map(|()| None),
                     (put, _) => put,
                 };
@@ -1693,7 +1687,7 @@ mod tests {
             None
         }
 
-        fn issue_get<'s>(&self, _: u16, _: u32, _: &'s mut GetSlot) -> IssuedGet<'s> {
+        async fn issue_get<'s>(&self, _: u16, _: u32, _: &'s mut GetSlot) -> IssuedGet<'s> {
             unreachable!()
         }
 
@@ -1707,7 +1701,7 @@ mod tests {
             Err("refused".into())
         }
 
-        fn put(
+        async fn put(
             &self,
             _: EpicsValue,
             _: bool,
@@ -1807,7 +1801,7 @@ mod tests {
             None
         }
 
-        fn issue_get<'s>(&self, _: u16, _: u32, _: &'s mut GetSlot) -> IssuedGet<'s> {
+        async fn issue_get<'s>(&self, _: u16, _: u32, _: &'s mut GetSlot) -> IssuedGet<'s> {
             self.log.lock().push(format!("get {}", self.name));
             IssuedGet::Pending(Box::pin(std::future::pending()))
         }
@@ -1822,7 +1816,7 @@ mod tests {
             unreachable!()
         }
 
-        fn put(
+        async fn put(
             &self,
             _: EpicsValue,
             _: bool,

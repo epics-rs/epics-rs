@@ -67,19 +67,17 @@ pub trait ClientChannel: Send + Sync {
     async fn next_connection(&self) -> Option<Connection>;
 
     /// `ca_array_get_callback` of `count` elements of `dbr_type`, issued
-    /// when this returns. An answer made on the calling thread
-    /// (`iosSynch`, as an in-process channel reads it) lands in `slot`.
-    fn issue_get<'s>(&self, dbr_type: u16, count: u32, slot: &'s mut GetSlot) -> IssuedGet<'s>;
-
-    /// The wait libca makes in `eliminateExcessiveSendBacklog` before it
-    /// queues a request (`oldChannelNotify.cpp:289-291`), for a caller that
-    /// awaits it before [`Self::issue_get`], [`Self::put`] or an
-    /// [`OrderedSubscription::read`], whose own wait would block its thread.
-    /// `None` when there is nothing to wait for, as on a channel with no send
-    /// queue.
-    fn send_backlog(&self) -> Option<ClientFuture<()>> {
-        None
-    }
+    /// when this resolves: a channel with a send queue first waits, without
+    /// blocking the calling thread, for the room libca's
+    /// `eliminateExcessiveSendBacklog` waits for (`oldChannelNotify.cpp:289-291`).
+    /// An answer made on the calling thread (`iosSynch`, as an in-process
+    /// channel reads it) lands in `slot`.
+    async fn issue_get<'s>(
+        &self,
+        dbr_type: u16,
+        count: u32,
+        slot: &'s mut GetSlot,
+    ) -> IssuedGet<'s>;
 
     /// `ca_add_masked_array_event` of `count` elements of `dbr_type`: each
     /// value reaches `callback` until the subscription drops, one callback
@@ -99,7 +97,7 @@ pub trait ClientChannel: Send + Sync {
     /// [`Self::subscribe`] whose callback also takes each read
     /// [`OrderedSubscription::read`] makes, in its place among the events,
     /// then that read's end. A channel that cannot place a read there makes
-    /// none: its subscription's `read` returns `false`.
+    /// none: its subscription's `read` returns `None`.
     async fn subscribe_ordered(
         &self,
         dbr_type: u16,
@@ -113,13 +111,15 @@ pub trait ClientChannel: Send + Sync {
     }
 
     /// `ca_array_put` (`callback == false`) or `ca_array_put_callback`: the
-    /// put is issued when this returns, and its completion is the returned
-    /// future, `None` for a plain put done. An in-process put runs on the
+    /// put is issued when this resolves, past a send backlog as
+    /// [`Self::issue_get`] is, and its completion is the returned future,
+    /// `None` for a plain put done. An in-process put runs on the
     /// calling thread, as `dbContext` runs it; one that must wait there (a put
     /// callback behind the channel's in flight) waits on a plain thread, and
     /// on any other is queued on the caller's executor in the channel's
     /// order, its completion then returned for a plain put too.
-    fn put(&self, value: EpicsValue, callback: bool) -> Result<Option<PutCompletion>, String>;
+    async fn put(&self, value: EpicsValue, callback: bool)
+    -> Result<Option<PutCompletion>, String>;
 }
 
 /// The caller's place for an answer [`ClientChannel::issue_get`] makes on
@@ -153,63 +153,12 @@ impl Answered<'_> {
 }
 
 impl dyn ClientChannel + '_ {
-    /// [`issue_get`](ClientChannel::issue_get) once its
-    /// [`send_backlog`](ClientChannel::send_backlog) wait is over, waited for.
-    #[inline]
-    pub fn get(&self, dbr_type: u16, count: u32) -> ClientGet<'_> {
-        ClientGet {
-            channel: self,
-            dbr_type,
-            count,
-            state: GetState::Unissued,
-        }
-    }
-}
-
-/// The future of `dyn ClientChannel`'s `get`.
-#[must_use = "futures do nothing unless you `.await` or poll them"]
-pub struct ClientGet<'a> {
-    channel: &'a dyn ClientChannel,
-    dbr_type: u16,
-    count: u32,
-    state: GetState,
-}
-
-enum GetState {
-    Unissued,
-    Backlogged(ClientFuture<()>),
-    /// Issued, its answer not synchronous.
-    Issued(ClientFuture<Result<Snapshot, String>>),
-}
-
-impl Future for ClientGet<'_> {
-    type Output = Result<Snapshot, String>;
-
-    #[inline]
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = &mut *self;
+    /// [`issue_get`](ClientChannel::issue_get), its answer awaited.
+    pub async fn get(&self, dbr_type: u16, count: u32) -> Result<Snapshot, String> {
         let mut slot = GetSlot::default();
-        // Forwarded, not awaited: an async wrapper would copy the answer
-        // once more on its way out.
-        loop {
-            let issued = match &mut this.state {
-                GetState::Issued(reply) => return reply.as_mut().poll(cx),
-                GetState::Unissued => match this.channel.send_backlog() {
-                    Some(wait) => {
-                        this.state = GetState::Backlogged(wait);
-                        continue;
-                    }
-                    None => this.channel.issue_get(this.dbr_type, this.count, &mut slot),
-                },
-                GetState::Backlogged(wait) => {
-                    std::task::ready!(wait.as_mut().poll(cx));
-                    this.channel.issue_get(this.dbr_type, this.count, &mut slot)
-                }
-            };
-            match issued {
-                IssuedGet::Ready(got) => return Poll::Ready(got.take()),
-                IssuedGet::Pending(reply) => this.state = GetState::Issued(reply),
-            }
+        match self.issue_get(dbr_type, count, &mut slot).await {
+            IssuedGet::Ready(got) => got.take(),
+            IssuedGet::Pending(reply) => reply.await,
         }
     }
 }
@@ -243,32 +192,31 @@ pub enum Ordered {
     ReadDone(Result<(), String>),
 }
 
+/// Issues a read of an [`OrderedSubscription`]: issued when the future it
+/// returns resolves, as [`ClientChannel::issue_get`] is.
+pub type OrderedReads = Box<dyn Fn(u32) -> ClientFuture<()> + Send + Sync>;
+
 /// A [`ClientSubscription`] and the reads it places among its events.
 pub struct OrderedSubscription {
     _subscription: ClientSubscription,
-    reads: Option<Box<dyn Fn(u32) + Send + Sync>>,
+    reads: Option<OrderedReads>,
 }
 
 impl OrderedSubscription {
     /// `reads` issues a read of `count` elements whose value and end reach
     /// `subscription`'s callback in their place; `None` when none can.
-    pub fn new(
-        subscription: ClientSubscription,
-        reads: Option<Box<dyn Fn(u32) + Send + Sync>>,
-    ) -> Self {
+    pub fn new(subscription: ClientSubscription, reads: Option<OrderedReads>) -> Self {
         Self {
             _subscription: subscription,
             reads,
         }
     }
 
-    /// Issue a read of `count` elements, answered through the callback;
-    /// `false` when this subscription makes no reads.
-    pub fn read(&self, count: u32) -> bool {
-        self.reads.as_ref().is_some_and(|read| {
-            read(count);
-            true
-        })
+    /// A read of `count` elements, answered through the callback and issued
+    /// when the returned future resolves; `None` when this subscription
+    /// makes no reads. The future holds nothing of the subscription.
+    pub fn read(&self, count: u32) -> Option<ClientFuture<()>> {
+        self.reads.as_ref().map(|read| read(count))
     }
 }
 
@@ -1418,7 +1366,12 @@ impl ClientChannel for LocalClientChannel {
         .await
     }
 
-    fn issue_get<'s>(&self, dbr_type: u16, count: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {
+    async fn issue_get<'s>(
+        &self,
+        dbr_type: u16,
+        count: u32,
+        slot: &'s mut GetSlot,
+    ) -> IssuedGet<'s> {
         slot.ready(self.local.chan.get(dbr_type, count))
     }
 
@@ -1435,7 +1388,11 @@ impl ClientChannel for LocalClientChannel {
             .map(ClientSubscription::new)
     }
 
-    fn put(&self, value: EpicsValue, callback: bool) -> Result<Option<PutCompletion>, String> {
+    async fn put(
+        &self,
+        value: EpicsValue,
+        callback: bool,
+    ) -> Result<Option<PutCompletion>, String> {
         if on_plain_thread() {
             let put = self.local.chan.put(value, callback);
             return match &self.bridge {

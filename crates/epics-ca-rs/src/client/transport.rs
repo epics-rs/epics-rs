@@ -5197,7 +5197,7 @@ mod circuit_bound_command_tests {
         assert_eq!(closes(events, &io).await, 0);
         let waited = tokio::time::timeout(fact_budget::FACT_BUDGET, wait).await;
         assert!(
-            matches!(waited, Ok(Err(epics_base_rs::error::CaError::Disconnected))),
+            matches!(waited, Ok(Err(crate::client::types::Refused::Gone))),
             "the abandoned circuit's waiter: {waited:?}"
         );
     }

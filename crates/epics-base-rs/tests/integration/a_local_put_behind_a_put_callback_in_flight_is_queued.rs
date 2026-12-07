@@ -33,6 +33,7 @@ async fn a_put_behind_a_put_callback_in_flight_is_issued_in_order() {
 
     let first = chan
         .put(EpicsValue::Double(1.0), true)
+        .await
         .expect("the first put callback")
         .expect("a put callback's completion");
     // Driven as every caller drives it: the channel's blocker is released
@@ -40,10 +41,12 @@ async fn a_put_behind_a_put_callback_in_flight_is_issued_in_order() {
     let first = Reactor::current().expect("a reactor").spawn(first);
     let second = chan
         .put(EpicsValue::Double(2.0), true)
+        .await
         .expect("a put callback behind one in flight")
         .expect("a put callback's completion");
     let third = chan
         .put(EpicsValue::Double(3.0), false)
+        .await
         .expect("a plain put behind a waiting put callback");
 
     first.await.unwrap().expect("the first completion");
@@ -77,15 +80,18 @@ async fn a_queued_put_whose_completion_is_dropped_still_lands() {
 
     let first = chan
         .put(EpicsValue::Double(1.0), true)
+        .await
         .expect("the first put callback")
         .expect("a put callback's completion");
     let first = Reactor::current().expect("a reactor").spawn(first);
     drop(
         chan.put(EpicsValue::Double(2.0), true)
+            .await
             .expect("a put callback behind one in flight"),
     );
     drop(
         chan.put(EpicsValue::Double(3.0), false)
+            .await
             .expect("a plain put behind it"),
     );
 

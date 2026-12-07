@@ -4,7 +4,7 @@
 //! ```text
 //! CA_SYNC_GID gid;
 //! ca_sg_create(&gid);
-//! ca_sg_array_get(gid, ...);   // schedule a get (issued immediately)
+//! ca_sg_array_get(gid, ...);   // schedule a get
 //! ca_sg_array_put(gid, ...);   // schedule a put
 //! ca_sg_block(gid, 5.0);       // wait for THIS batch
 //! ca_sg_test(gid);             // poll completion without consuming
@@ -13,9 +13,10 @@
 //! ca_sg_delete(gid);
 //! ```
 //!
-//! each scheduled `get`/`put` sends its request the moment it is
-//! scheduled, as libca queues it (`CASG.cpp:212-232`), and the group
-//! tracks only the wait for each answer. [`SyncGroup::block`] takes `&mut self`
+//! A scheduled `get`/`put` sends its request when its call resolves, once
+//! the channel's send backlog allows, where libca queues it at once
+//! (`CASG.cpp:212-232`); one never awaited sends nothing. The group tracks
+//! only the wait for each answer. [`SyncGroup::block`] takes `&mut self`
 //! and waits only for the requests issued since the last `block`/`reset`.
 //! libca `ca_sg_block` ends the batch on **every** return — success
 //! *and* timeout — because it unconditionally calls `sync_group_reset`
@@ -128,20 +129,22 @@ impl SyncGroup {
         Self::default()
     }
 
-    /// Schedule a get: the READ_NOTIFY is sent now, and the group tracks
-    /// its answer until [`Self::block`].
-    pub fn get(&mut self, ch: &CaChannel) {
-        let read = ch.read_plain(ReqCount::Fixed(0));
+    /// Schedule a get: the READ_NOTIFY is sent when this resolves, once the
+    /// channel's send backlog allows, and the group tracks its answer until
+    /// [`Self::block`].
+    pub async fn get(&mut self, ch: &CaChannel) {
+        let read = ch.read_plain(ReqCount::Fixed(0)).await;
         self.track(ch, OpKind::Get, async move {
             Outcome::Get(async { read?.await }.await)
         });
     }
 
-    /// Schedule a put: the WRITE_NOTIFY is sent now, so ending the batch
-    /// drops its completion and never the write. A `ca_sg_array_put` has
-    /// no deadline of its own, only [`Self::block`]'s.
-    pub fn put(&mut self, ch: &CaChannel, value: EpicsValue) {
-        let reply = ch.put_callback(&value);
+    /// Schedule a put: the WRITE_NOTIFY is sent when this resolves, once the
+    /// channel's send backlog allows, so ending the batch drops its
+    /// completion and never the write. A `ca_sg_array_put` has no deadline
+    /// of its own, only [`Self::block`]'s.
+    pub async fn put(&mut self, ch: &CaChannel, value: EpicsValue) {
+        let reply = ch.put_with_completion(&value).await;
         self.track(ch, OpKind::Put, async move {
             Outcome::Put(async { reply?.await }.await)
         });

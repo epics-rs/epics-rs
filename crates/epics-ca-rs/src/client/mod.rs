@@ -2234,30 +2234,12 @@ impl CaChannel {
         f(&snap)
     }
 
-    /// C `ca_client_context::eliminateExcessiveSendBacklog`, which each libca
-    /// request runs before it queues (`oldChannelNotify.cpp:289-291`): every
-    /// async request waits here. A caller about to send through a form that
-    /// cannot await, such as a proxy forwarding a write, awaits it first so
-    /// that form's own wait does not block its thread.
-    pub async fn send_backlog_drained(&self) -> CaResult<()> {
+    /// C `ca_client_context::eliminateExcessiveSendBacklog` for a request
+    /// the coordinator queues: a subscription, whose wait libca makes before
+    /// it subscribes (`oldChannelNotify.cpp:568-578`).
+    async fn send_backlog_drained(&self) -> CaResult<()> {
         let io = self.with_snapshot(|snap| Ok(snap.writer.io.clone()))?;
-        io.send_backlog_drained().await
-    }
-
-    /// [`Self::send_backlog_drained`] when a request made now would wait in
-    /// it; `None`, at no cost, while the circuit's send queue is under the
-    /// limit or the channel is down, whose verdict the request's own call
-    /// gives.
-    pub fn send_backlog(
-        &self,
-    ) -> Option<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
-        let io = self.waiting_circuit().ok().flatten()?;
-        Some(async move { io.send_backlog_drained().await })
-    }
-
-    /// The circuit, when a request made now waits for its send queue.
-    fn waiting_circuit(&self) -> CaResult<Option<Arc<CircuitIo>>> {
-        self.with_snapshot(|snap| Ok(snap.writer.io.must_wait().then(|| snap.writer.io.clone())))
+        Ok(io.send_backlog_drained().await?)
     }
 
     /// The request `issue` sends, and its answer, under
@@ -2283,14 +2265,14 @@ impl CaChannel {
     async fn admitted<R>(&self, send: impl FnOnce(&Admitted<'_>) -> CaResult<R>) -> CaResult<R> {
         let io = self.with_snapshot(|snap| Ok(snap.writer.io.clone()))?;
         io.admit_and_queue(|admission| self.on_circuit(&io, admission, send))
-            .await
+            .await?
     }
 
     /// [`Self::admitted`] for a caller that cannot await
     /// ([`CircuitIo::admit_and_queue_blocking`]).
     fn admitted_blocking<R>(&self, send: impl FnOnce(&Admitted<'_>) -> CaResult<R>) -> CaResult<R> {
         let io = self.with_snapshot(|snap| Ok(snap.writer.io.clone()))?;
-        io.admit_and_queue_blocking(|admission| self.on_circuit(&io, admission, send))
+        io.admit_and_queue_blocking(|admission| self.on_circuit(&io, admission, send))?
     }
 
     /// `send` on the channel's snapshot, under `io`'s `admission`. A channel
@@ -2518,16 +2500,16 @@ impl CaChannel {
                                 .map(|read| (read.index, Some(Err(CaError::Disconnected)))),
                         );
                     }
-                    Ok((reads, settled))
+                    (reads, settled)
                 }),
             )
             .await;
             let (reads, mut settled) = match queued {
                 Ok(Ok(queued)) => queued,
-                Ok(Err(_)) => {
+                Ok(Err(refused)) => {
                     return channels
                         .iter()
-                        .map(|&(index, _)| (index, Some(Err(CaError::Disconnected))))
+                        .map(|&(index, _)| (index, Some(Err(refused.into()))))
                         .collect();
                 }
                 Err(_) => return channels.iter().map(|&(index, _)| (index, None)).collect(),
@@ -2607,14 +2589,17 @@ impl CaChannel {
             }
         } else {
             let (reply_tx, reply_rx) = oneshot::channel();
-            let ioid = writer.io.register_read(
-                &self.in_flight,
-                ReadWaiter::OneShot {
-                    cid: self.cid,
-                    mode: ReadReplyMode::Plain,
-                    reply_tx,
-                },
-            )?;
+            let ioid = writer
+                .io
+                .register_read(
+                    &self.in_flight,
+                    ReadWaiter::OneShot {
+                        cid: self.cid,
+                        mode: ReadReplyMode::Plain,
+                        reply_tx,
+                    },
+                )
+                .map_err(|_| CaError::Disconnected)?;
             BulkRead {
                 index,
                 io: writer.io.clone(),
@@ -2700,16 +2685,16 @@ impl CaChannel {
             .await
     }
 
-    /// The plain READ_NOTIFY of the native type, sent when this returns once
+    /// The plain READ_NOTIFY of the native type, sent when this resolves once
     /// the send backlog allows, its answer with no deadline: the sync
     /// group's, whose bound is `ca_sg_block`'s.
-    pub(super) fn read_plain(
+    pub(super) async fn read_plain(
         &self,
         count: ReqCount,
     ) -> CaResult<
         impl std::future::Future<Output = CaResult<(DbFieldType, EpicsValue)>> + Send + 'static,
     > {
-        self.admitted_blocking(|snap| self.issue_plain(snap, count))
+        self.admitted(|snap| self.issue_plain(snap, count)).await
     }
 
     /// [`Self::read_plain`] sent at once.
@@ -2811,8 +2796,8 @@ impl CaChannel {
     /// first blocks the calling thread until the circuit drains, failing
     /// with `Disconnected` if the circuit turns unresponsive, as libca's
     /// does; a client callback, and a thread whose executor cannot hand its
-    /// tasks over, sends at once. An async caller awaits
-    /// [`Self::send_backlog_drained`] first.
+    /// tasks over, sends at once. [`Self::get_with_completion`] is its form
+    /// for a caller that can await.
     pub fn get_callback(
         &self,
         dbr_type: u16,
@@ -2822,14 +2807,29 @@ impl CaChannel {
         self.admitted_blocking(|snap| self.read_raw(snap, dbr_type, count))
     }
 
+    /// [`Self::get_callback`] for a caller that can await: it waits for the
+    /// circuit's send backlog, as libca's `ca_array_get_callback` does
+    /// (`ca_client_context.cpp:798-820`), then sends, and the returned
+    /// future resolves with the server's answer, with no deadline.
+    pub async fn get_with_completion(
+        &self,
+        dbr_type: u16,
+        count: impl Into<ReqCount>,
+    ) -> CaResult<impl std::future::Future<Output = CaResult<Snapshot>> + Send + 'static> {
+        let count = count.into();
+        self.admitted(|snap| self.read_raw(snap, dbr_type, count))
+            .await
+    }
+
     /// [`Self::get_callback`] answered on the client's callback thread, in
     /// this channel's circuit order among the updates a callback subscription
     /// ([`Self::subscribe_callback`]) takes there: `done` runs after the
     /// callback of every update read before the answer and before any read
     /// after it. Called exactly once, with the refusal when nothing was
-    /// sent and `Disconnected` when the get ends unanswered. It waits out
-    /// the send backlog as [`Self::get_callback`] does.
-    pub fn get_ordered(
+    /// sent and `Disconnected` when the get ends unanswered. The get is sent
+    /// when this resolves, once the send backlog allows, as
+    /// [`Self::get_with_completion`] waits for it.
+    pub async fn get_ordered(
         &self,
         dbr_type: u16,
         count: impl Into<ReqCount>,
@@ -2841,28 +2841,36 @@ impl CaChannel {
                 done(reply.and_then(Self::decode_raw_read_reply))
             });
         let mut done = Some(ordered);
-        let sent = self.admitted_blocking(|snap| {
-            let admit = admit_read(snap, dbr_type, count.resolve(snap.element_count))?;
-            let writer = &snap.writer;
-            let Some(read) = done.take() else {
-                return Ok(());
-            };
-            let waiter = ReadWaiter::Ordered {
-                cid: self.cid,
-                done: read,
-            };
-            let ioid = writer.io.register_read(&self.in_flight, waiter)?;
-            let sent = Self::build_read_notify_frame(snap, &admit, ioid)
-                .and_then(|frame| writer.send_frame(frame));
-            if let Err(e) = sent
-                && let Some(waiter) = writer.io.take_read(ioid)
-            {
-                waiter.send(types::Answer::local(Err(e)));
-            }
-            Ok(())
-        });
-        if let (Err(e), Some(done)) = (sent, done) {
-            done.answer(Err(e));
+        // A get that ends refused is handed out of the admission and answered
+        // after it, as `done` may run here and send on the same circuit.
+        let refused = self
+            .admitted(|snap| {
+                let admit = admit_read(snap, dbr_type, count.resolve(snap.element_count))?;
+                let writer = &snap.writer;
+                let Some(read) = done.take() else {
+                    return Ok(None);
+                };
+                let waiter = ReadWaiter::Ordered {
+                    cid: self.cid,
+                    done: read,
+                };
+                let ioid = match writer.io.register_read(&self.in_flight, waiter) {
+                    Ok(ioid) => ioid,
+                    Err(types::Unregistered(waiter)) => {
+                        return Ok(Some((CaError::Disconnected, waiter)));
+                    }
+                };
+                let sent = Self::build_read_notify_frame(snap, &admit, ioid)
+                    .and_then(|frame| writer.send_frame(frame));
+                Ok(sent
+                    .err()
+                    .and_then(|e| Some((e, writer.io.take_read(ioid)?))))
+            })
+            .await;
+        match (refused, done) {
+            (Ok(Some((e, waiter))), _) => waiter.send(types::Answer::local(Err(e))),
+            (Err(e), Some(done)) => done.answer(Err(e)),
+            _ => {}
         }
     }
 
@@ -2896,14 +2904,17 @@ impl CaChannel {
         // refuses it here rather than leaving it to its caller's timeout.
         let writer = &snap.writer;
         let (reply_tx, reply_rx) = oneshot::channel();
-        let ioid = writer.io.register_read(
-            &self.in_flight,
-            ReadWaiter::OneShot {
-                cid: self.cid,
-                mode,
-                reply_tx,
-            },
-        )?;
+        let ioid = writer
+            .io
+            .register_read(
+                &self.in_flight,
+                ReadWaiter::OneShot {
+                    cid: self.cid,
+                    mode,
+                    reply_tx,
+                },
+            )
+            .map_err(|_| CaError::Disconnected)?;
         let read = PendingRead {
             io: writer.io.clone(),
             ioid,
@@ -2957,6 +2968,17 @@ impl CaChannel {
         value: &EpicsValue,
     ) -> CaResult<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
         self.admitted_blocking(|snap| Ok(self.send_write_notify(snap, dbr_type, value)?.reply()))
+    }
+
+    /// [`Self::put_as_dbr_callback`] for a caller that can await, as
+    /// [`Self::put_with_completion`] is [`Self::put_callback`]'s.
+    pub async fn put_as_dbr_with_completion(
+        &self,
+        dbr_type: u16,
+        value: &EpicsValue,
+    ) -> CaResult<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
+        self.admitted(|snap| Ok(self.send_write_notify(snap, dbr_type, value)?.reply()))
+            .await
     }
 
     /// Register a write waiter and send `value` as a `dbr_type`
@@ -6292,7 +6314,7 @@ mod waiter_drain_tests {
                 reply_tx: tx,
             },
         );
-        assert!(matches!(late, Err(CaError::Disconnected)));
+        assert!(matches!(late, Err(types::Unregistered(_))));
         assert!(io.pending_reads().is_empty());
     }
 }
@@ -7487,6 +7509,39 @@ mod deadline_tests {
         assert_eq!(circuit(&ch).pending_reads(), vec![cached]);
     }
 
+    /// A `get_many_with_timeout` that cannot wait, refused past its
+    /// circuit's cap, ends each read with that refusal, not a disconnect its
+    /// channels did not have.
+    #[tokio::test(start_paused = true)]
+    async fn a_get_many_refused_past_the_cap_ends_with_eca_allocmem() {
+        let (ch, mut frames) = connected();
+        let io = circuit(&ch);
+        while io.queued_bytes() <= io.send_cap() {
+            let frame = vec![0; types::SEND_BACKLOG_WAIT_ABOVE];
+            ch.with_snapshot(|s| s.writer.send_frame(frame))
+                .expect("the backlog");
+            frames.try_recv().expect("the backlog");
+        }
+        let (tx, got) = std::sync::mpsc::channel();
+        let chans = [ch.clone()];
+        callbacks::CallbackLane::inline().run(move || {
+            let many = std::pin::pin!(CaChannel::get_many_with_timeout(&chans, BOUND));
+            let cx = &mut std::task::Context::from_waker(std::task::Waker::noop());
+            let _ = tx.send(many.poll(cx));
+        });
+        let got = got.recv().expect("the callback ran");
+        let std::task::Poll::Ready(got) = got else {
+            panic!("a request that cannot wait waited");
+        };
+        assert!(
+            matches!(
+                got[..],
+                [Err(CaError::ServerError(crate::protocol::ECA_ALLOCMEM))]
+            ),
+            "{got:?}"
+        );
+    }
+
     /// Queue more than the send-backlog limit on `ch`'s circuit.
     fn congest(ch: &CaChannel, frames: &mut mpsc::UnboundedReceiver<Vec<u8>>) {
         ch.with_snapshot(|s| {
@@ -7599,12 +7654,13 @@ mod deadline_tests {
     #[tokio::test(start_paused = true)]
     async fn an_ordered_get_answers_once_however_it_fails() {
         type Answers = Arc<std::sync::Mutex<Vec<Option<CaError>>>>;
-        fn ask(ch: &CaChannel) -> Answers {
+        async fn ask(ch: &CaChannel) -> Answers {
             let answers = Answers::default();
             let to = answers.clone();
             ch.get_ordered(epics_base_rs::types::DBR_TIME_DOUBLE, 1, move |got| {
                 to.lock().unwrap().push(got.err())
-            });
+            })
+            .await;
             answers
         }
         fn once(answers: &Answers, how: &str) {
@@ -7616,7 +7672,7 @@ mod deadline_tests {
         }
 
         let (ch, mut frames) = connected();
-        let closed_under = ask(&ch);
+        let closed_under = ask(&ch).await;
         assert_eq!(next_command(&mut frames), Some(CA_PROTO_READ_NOTIFY));
         assert!(closed_under.lock().unwrap().is_empty());
         circuit(&ch).close();
@@ -7625,12 +7681,32 @@ mod deadline_tests {
 
         let (ch, _frames) = connected();
         circuit(&ch).close();
-        once(&ask(&ch), "closed before it");
+        once(&ask(&ch).await, "closed before it");
 
         let (ch, frames) = connected();
         drop(frames);
-        once(&ask(&ch), "retired before it");
+        once(&ask(&ch).await, "retired before it");
         assert!(circuit(&ch).pending_reads().is_empty());
+    }
+
+    /// An ordered get refused on its circuit answers `done` after the
+    /// circuit's admission is released: a `done` run inline, as an ended
+    /// lane runs it, that sends on the same circuit is not hung.
+    #[tokio::test]
+    async fn an_ordered_get_answers_out_of_its_circuits_admission() {
+        let (ch, _frames) = connected();
+        circuit(&ch).close();
+        let (tx, answered) = std::sync::mpsc::channel();
+        let again = ch.clone();
+        std::thread::spawn(move || {
+            let get = ch.get_ordered(epics_base_rs::types::DBR_TIME_DOUBLE, 1, move |got| {
+                let _ = again.put_no_callback(&EpicsValue::Double(1.0));
+                let _ = tx.send(got.err());
+            });
+            epics_base_rs::runtime::task::block_on_sync(get).expect("a plain thread blocks");
+        });
+        let got = answered.recv_timeout(fact_budget::FACT_BUDGET);
+        assert!(matches!(got, Ok(Some(CaError::Disconnected))), "{got:?}");
     }
 
     /// The transport retired the channel's circuit before the coordinator
@@ -7752,8 +7828,8 @@ mod deadline_tests {
         let (ch, mut frames) = connected();
         for end in ["drop", "reset"] {
             let mut group = SyncGroup::new();
-            group.put(&ch, EpicsValue::Double(1.0));
-            group.get(&ch);
+            group.put(&ch, EpicsValue::Double(1.0)).await;
+            group.get(&ch).await;
             if end == "drop" {
                 drop(group);
             } else {
@@ -7775,7 +7851,7 @@ mod deadline_tests {
     #[tokio::test(start_paused = true)]
     async fn an_answer_an_hour_late_still_ends_the_sync_group_get() {
         let (ch, _rx) = connected();
-        let get = tokio::spawn(ch.read_plain(ReqCount::Fixed(0)).expect("sent"));
+        let get = tokio::spawn(ch.read_plain(ReqCount::Fixed(0)).await.expect("sent"));
         tokio::time::sleep(AN_HOUR).await;
         let reply = ReadReply::Plain {
             dbr_type: DbFieldType::Double,
@@ -7830,7 +7906,7 @@ mod deadline_tests {
     async fn an_answer_an_hour_late_still_ends_the_sync_group_put() {
         let (ch, _rx) = connected();
         let mut group = SyncGroup::new();
-        group.put(&ch, EpicsValue::Double(1.0));
+        group.put(&ch, EpicsValue::Double(1.0)).await;
         let block = tokio::spawn(async move { group.block(2 * AN_HOUR).await });
         tokio::time::sleep(AN_HOUR).await;
         let ioid = *circuit(&ch)
@@ -8150,9 +8226,10 @@ mod refused_before_queueing_tests {
 mod blocking_backlog_tests {
     //! A request its caller cannot await waits out its circuit's send backlog
     //! by blocking its thread, as libca's do (`oldChannelNotify.cpp:498`,
-    //! `tcpiiu.cpp:1710-1744`), by the boundaries of that wait: the queued
-    //! bytes against the limit, the circuit lost under the wait, the drain
-    //! that ends it, and a request from a client callback.
+    //! `tcpiiu.cpp:1710-1744`), and one it can await without its thread, by
+    //! the boundaries of that wait: the queued bytes against the limit, the
+    //! circuit lost under the wait, the drain that ends it, and a request
+    //! from a client callback.
     use super::*;
     use epics_base_rs::types::DBR_DOUBLE;
     use types::{SEND_BACKLOG_RESUME_AT, SEND_BACKLOG_WAIT_ABOVE};
@@ -8161,8 +8238,8 @@ mod blocking_backlog_tests {
 
     type Form = fn(&CaChannel) -> CaResult<()>;
 
-    /// Every form a caller cannot await, the sync group's read included.
-    const FORMS: [(&str, Form); 7] = [
+    /// Every form a caller cannot await.
+    const FORMS: [(&str, Form); 5] = [
         ("put_no_callback", |ch| {
             ch.put_no_callback(&EpicsValue::Double(1.0))
         }),
@@ -8179,15 +8256,55 @@ mod blocking_backlog_tests {
         ("get_callback", |ch| {
             ch.get_callback(DBR_TIME_DOUBLE, 1).map(drop)
         }),
+    ];
+
+    type AsyncForm = for<'a> fn(
+        &'a CaChannel,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaResult<()>> + 'a>,
+    >;
+
+    /// Every form a caller awaits, the sync group's and the ordered read's
+    /// included.
+    const ASYNC_FORMS: [(&str, AsyncForm); 7] = [
+        ("put_nowait", |ch| {
+            Box::pin(async move { ch.put_nowait(&EpicsValue::Double(1.0)).await })
+        }),
+        ("put_as_dbr_nowait", |ch| {
+            Box::pin(async move {
+                ch.put_as_dbr_nowait(DBR_DOUBLE, &EpicsValue::Double(1.0))
+                    .await
+            })
+        }),
+        ("put_with_completion", |ch| {
+            Box::pin(async move {
+                ch.put_with_completion(&EpicsValue::Double(1.0))
+                    .await
+                    .map(drop)
+            })
+        }),
+        ("put_as_dbr_with_completion", |ch| {
+            Box::pin(async move {
+                ch.put_as_dbr_with_completion(DBR_DOUBLE, &EpicsValue::Double(1.0))
+                    .await
+                    .map(drop)
+            })
+        }),
+        ("get_with_completion", |ch| {
+            Box::pin(async move { ch.get_with_completion(DBR_TIME_DOUBLE, 1).await.map(drop) })
+        }),
         ("read_plain", |ch| {
-            ch.read_plain(ReqCount::Fixed(0)).map(drop)
+            Box::pin(async move { ch.read_plain(ReqCount::Fixed(0)).await.map(drop) })
         }),
         ("get_ordered", |ch| {
-            let (tx, refused) = std::sync::mpsc::channel();
-            ch.get_ordered(DBR_TIME_DOUBLE, 1, move |got| {
-                let _ = tx.send(got.map(drop));
-            });
-            refused.try_recv().unwrap_or(Ok(()))
+            Box::pin(async move {
+                let (tx, refused) = std::sync::mpsc::channel();
+                ch.get_ordered(DBR_TIME_DOUBLE, 1, move |got| {
+                    let _ = tx.send(got.map(drop));
+                })
+                .await;
+                refused.try_recv().unwrap_or(Ok(()))
+            })
         }),
     ];
 
@@ -8263,23 +8380,34 @@ mod blocking_backlog_tests {
         }
     }
 
-    /// What an async caller awaits before such a request: nothing at the
-    /// limit, and past it a wait that ends once the circuit drains to
-    /// `SEND_BACKLOG_RESUME_AT`.
+    /// A request its caller awaits is sent at once at the limit; past it,
+    /// it waits without its thread, which a blocking form would hold, and is
+    /// sent once the circuit drains to `SEND_BACKLOG_RESUME_AT`.
     #[epics_macros_rs::epics_test]
-    async fn send_backlog_is_a_wait_only_past_the_limit() {
-        let (ch, _io, _frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE);
-        assert!(ch.send_backlog().is_none(), "a wait at the limit");
+    async fn past_the_limit_an_async_form_waits_without_its_thread() {
+        use std::task::{Context, Poll, Waker};
+        let cx = &mut Context::from_waker(Waker::noop());
+        for (what, form) in ASYNC_FORMS {
+            let (ch, _io, mut frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE);
+            let got = form(&ch).as_mut().poll(cx);
+            assert!(
+                matches!(got, Poll::Ready(Ok(()))),
+                "{what} at the limit: {got:?}"
+            );
+            assert!(frames.try_recv().is_ok(), "{what} at the limit is sent");
 
-        let (ch, io, _frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE + 1);
-        let mut wait = std::pin::pin!(ch.send_backlog().expect("a wait past the limit"));
-        let cx = &mut std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(wait.as_mut().poll(cx).is_pending());
-        io.sent(SEND_BACKLOG_WAIT_ABOVE + 1 - SEND_BACKLOG_RESUME_AT);
-        assert!(matches!(
-            wait.as_mut().poll(cx),
-            std::task::Poll::Ready(Ok(()))
-        ));
+            let (ch, io, mut frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE + 1);
+            let mut request = form(&ch);
+            assert!(
+                request.as_mut().poll(cx).is_pending(),
+                "{what} past the limit"
+            );
+            assert!(frames.try_recv().is_err(), "{what} past the limit is sent");
+            io.sent(SEND_BACKLOG_WAIT_ABOVE + 1 - SEND_BACKLOG_RESUME_AT);
+            let got = request.as_mut().poll(cx);
+            assert!(matches!(got, Poll::Ready(Ok(()))), "{what}: {got:?}");
+            assert!(frames.try_recv().is_ok(), "{what} is sent");
+        }
     }
 
     /// A client callback never waits, as on libca's callback thread: its

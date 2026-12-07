@@ -954,17 +954,14 @@ async fn network(
 }
 
 impl Served {
-    /// Issue one request; it is on its way when this returns.
+    /// Issue one request; it is on its way when this returns. Past the
+    /// channel's send backlog it waits there, and the requests behind it
+    /// with it, as behind C's calling thread.
     async fn request(&self, ctx: &CaClientContext, link: &LinkChan, request: Request) {
-        // Before the monitor's lock and the send: the requests behind this
-        // one wait with it, as behind C's calling thread.
-        if let Some(wait) = self.channel.send_backlog() {
-            wait.await;
-        }
         let (deliver, ca_type) = (&link.deliver, link.ca_type);
         match request {
             Request::Put(value) => {
-                let put = match self.channel.put(value, false) {
+                let put = match self.channel.put(value, false).await {
                     Ok(Some(queued)) => queued.await,
                     put => put.map(drop),
                 };
@@ -972,7 +969,7 @@ impl Served {
                     tracing::error!("recDynLinkTask pv={} CA Error {e}", link.pvname);
                 }
             }
-            Request::PutCallback(value) => match self.channel.put(value, true) {
+            Request::PutCallback(value) => match self.channel.put(value, true).await {
                 Ok(Some(done)) => {
                     let deliver = deliver.clone();
                     drop(ctx.spawn(async move { deliver(LinkEvent::PutDone(done.await)) }));
@@ -989,16 +986,23 @@ impl Served {
                 // cleared, whose get answers nothing.
                 let mut settled = self.settled.clone();
                 let _ = settled.wait_for(|settled| *settled).await;
-                let monitor = self.monitor.lock().unwrap();
-                if monitor.as_ref().is_some_and(|sub| sub.read(count)) {
-                    return;
+                // Issued out of the monitor's lock, which the wait for the
+                // send backlog would hold.
+                let read = self
+                    .monitor
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|sub| sub.read(count));
+                if let Some(read) = read {
+                    return read.await;
                 }
-                drop(monitor);
                 // Sent in the dispatcher's order; the answer is awaited off
                 // the dispatcher, so it holds up nothing.
                 match self
                     .channel
                     .issue_get(ca_type.time_dbr(), count, &mut GetSlot::default())
+                    .await
                 {
                     IssuedGet::Ready(got) => deliver_get(&**deliver, ca_type, got.take()),
                     IssuedGet::Pending(reply) => {
@@ -1071,8 +1075,7 @@ mod tests {
     use super::*;
     use crate::error::{CaError, CaResult};
     use crate::server::database::{
-        CaClientService, ClientFuture, ClientSubscription, InProcessEvents, LinkRef, LinkSet,
-        PvDatabase,
+        CaClientService, ClientSubscription, InProcessEvents, LinkRef, LinkSet, PvDatabase,
     };
     use crate::server::ioc_builder::IocBuilder;
     use crate::server::record::{FieldDesc, Record};
@@ -1087,6 +1090,21 @@ mod tests {
         backlogged: watch::Sender<bool>,
         waits: watch::Sender<usize>,
         sent: watch::Sender<Vec<&'static str>>,
+    }
+
+    impl Circuit {
+        /// The wait a request makes for room on the circuit.
+        async fn admit(&self) {
+            if !*self.backlogged.borrow() {
+                return;
+            }
+            self.waits.send_modify(|n| *n += 1);
+            let _ = self
+                .backlogged
+                .subscribe()
+                .wait_for(|backlogged| !backlogged)
+                .await;
+        }
     }
 
     struct Chan {
@@ -1117,18 +1135,8 @@ mod tests {
             None
         }
 
-        fn send_backlog(&self) -> Option<ClientFuture<()>> {
-            if !*self.circuit.backlogged.borrow() {
-                return None;
-            }
-            self.circuit.waits.send_modify(|n| *n += 1);
-            let mut backlogged = self.circuit.backlogged.subscribe();
-            Some(Box::pin(async move {
-                let _ = backlogged.wait_for(|backlogged| !backlogged).await;
-            }))
-        }
-
-        fn issue_get<'s>(&self, _: u16, _: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {
+        async fn issue_get<'s>(&self, _: u16, _: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {
+            self.circuit.admit().await;
             self.circuit.sent.send_modify(|sent| sent.push("get"));
             let at = std::time::SystemTime::UNIX_EPOCH;
             slot.ready(Ok(Snapshot::new(EpicsValue::Double(0.0), 0, 0, at)))
@@ -1144,7 +1152,8 @@ mod tests {
             Ok(ClientSubscription::new(()))
         }
 
-        fn put(&self, _: EpicsValue, _: bool) -> Result<Option<PutCompletion>, String> {
+        async fn put(&self, _: EpicsValue, _: bool) -> Result<Option<PutCompletion>, String> {
+            self.circuit.admit().await;
             self.circuit.sent.send_modify(|sent| sent.push("put"));
             Ok(None)
         }

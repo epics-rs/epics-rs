@@ -28,10 +28,10 @@ mod subroutine_context;
 
 pub use crate::server::record::OwnRecord;
 pub use ca_client::{
-    Answered, CaClientContext, CaClientService, ClientChannel, ClientFuture, ClientGet,
-    ClientSubscription, Connection, EvDisallow, GetSlot, InProcessChannel, InProcessEvents,
+    Answered, CaClientContext, CaClientService, ClientChannel, ClientFuture, ClientSubscription,
+    Connection, EvDisallow, GetSlot, InProcessChannel, InProcessEvents,
     InProcessOrderedSubscription, InProcessSubscription, IssuedGet, NetworkValues, Ordered,
-    OrderedSubscription, PutCompletion,
+    OrderedReads, OrderedSubscription, PutCompletion,
 };
 pub use ca_link::CA_LINK_EVENT_MASK;
 pub use ca_link_core::{CaLinkGet, LinkEventStore, LinkStamp};
@@ -5390,7 +5390,7 @@ mod tests {
         assert!(db.add_pv("A", EpicsValue::Double(2.0)).await.is_err());
         let noop_hook: crate::server::pv::WriteHook = std::sync::Arc::new(|_v, _ctx| {
             Box::pin(async {
-                let sent: crate::server::pv::WriteForward = Box::new(|_| Ok(()));
+                let sent = crate::server::pv::forward_at_once(|_| Ok(()));
                 Ok(sent)
             })
         });

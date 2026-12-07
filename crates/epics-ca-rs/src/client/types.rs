@@ -71,6 +71,7 @@ impl DirectServerWriter {
     /// counts each of them once.
     pub(crate) fn send_frame(&self, frame: Vec<u8>) -> CaResult<()> {
         let len = frame.len();
+        self.io.send.largest.fetch_max(len, Ordering::SeqCst);
         self.io.send.bytes.fetch_add(len, Ordering::SeqCst);
         if self.write_tx.send(frame).is_err() {
             // Nothing will drain it: the writer that would has ended.
@@ -85,12 +86,10 @@ impl DirectServerWriter {
 /// a request waiting for them to drain needs to know.
 pub(crate) struct SendBacklog {
     bytes: AtomicUsize,
-    /// Queued bytes past which a request that cannot wait is refused with
-    /// `ECA_ALLOCMEM`, where libca queues it until an allocation fails
-    /// (`oldChannelNotify.cpp:530-532`): twice what waiting requests leave
-    /// queued, [`SEND_BACKLOG_WAIT_ABOVE`] and one frame of the largest
-    /// array this client takes.
-    cap: usize,
+    /// The largest frame [`Self::cap`] allows for: one of the largest array
+    /// this client takes, or a larger one the circuit has queued, as a send
+    /// is not bounded by `EPICS_CA_MAX_ARRAY_BYTES`.
+    largest: AtomicUsize,
     /// C `tcpiiu::unresponsiveCircuit`, which fails the wait
     /// (`tcpiiu.cpp:1727-1736`).
     unresponsive: AtomicBool,
@@ -106,13 +105,22 @@ impl SendBacklog {
     fn new() -> Self {
         Self {
             bytes: AtomicUsize::new(0),
-            cap: SEND_BACKLOG_WAIT_ABOVE
-                .saturating_add(crate::protocol::max_array_bytes_buffer())
-                .saturating_mul(2),
+            largest: AtomicUsize::new(crate::protocol::max_array_bytes_buffer()),
             unresponsive: AtomicBool::new(false),
             changed: Default::default(),
             admission: parking_lot::Mutex::new(()),
         }
+    }
+
+    /// Queued bytes past which a request that cannot wait is refused with
+    /// `ECA_ALLOCMEM`, where libca queues it until an allocation fails
+    /// (`oldChannelNotify.cpp:530-532`): twice what waiting requests leave
+    /// queued, [`SEND_BACKLOG_WAIT_ABOVE`] and one largest frame, so no
+    /// frame, the one being written included, reaches it alone.
+    fn cap(&self) -> usize {
+        SEND_BACKLOG_WAIT_ABOVE
+            .saturating_add(self.largest.load(Ordering::SeqCst))
+            .saturating_mul(2)
     }
 }
 
@@ -120,6 +128,25 @@ impl SendBacklog {
 /// only [`CircuitIo::admit_and_queue`] and its blocking form make one, for as
 /// long as their `enqueue` runs.
 pub(crate) struct Admission(());
+
+/// Why a circuit's send queue refused a request, which nothing queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// The circuit is gone or unresponsive (`tcpiiu::flush`'s
+    /// `notConnected`).
+    Gone,
+    /// A request that cannot wait, past the cap: `ECA_ALLOCMEM`.
+    Full,
+}
+
+impl From<Refused> for CaError {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::Gone => CaError::Disconnected,
+            Refused::Full => CaError::ServerError(ECA_ALLOCMEM),
+        }
+    }
+}
 
 // --- Channel snapshot sidecar (Option C, Phase B) ---
 
@@ -1181,6 +1208,11 @@ impl CircuitIo {
         self.send.bytes.load(Ordering::SeqCst)
     }
 
+    #[cfg(all(test, tokio_backend))]
+    pub(crate) fn send_cap(&self) -> usize {
+        self.send.cap()
+    }
+
     /// `bytes` queued through [`DirectServerWriter::send_frame`] are on the
     /// wire.
     pub(crate) fn sent(&self, bytes: usize) {
@@ -1210,8 +1242,8 @@ impl CircuitIo {
     /// once the queue is past its cap.
     pub(crate) async fn admit_and_queue<R>(
         &self,
-        enqueue: impl FnOnce(&Admission) -> CaResult<R>,
-    ) -> CaResult<R> {
+        enqueue: impl FnOnce(&Admission) -> R,
+    ) -> Result<R, Refused> {
         let mut enqueue = Some(enqueue);
         if super::callbacks::in_callback() {
             return self.admit_at_once(&mut enqueue);
@@ -1226,12 +1258,12 @@ impl CircuitIo {
     /// admitted at once, as on libca's callback thread.
     pub(crate) fn admit_and_queue_blocking<R>(
         &self,
-        enqueue: impl FnOnce(&Admission) -> CaResult<R>,
-    ) -> CaResult<R> {
+        enqueue: impl FnOnce(&Admission) -> R,
+    ) -> Result<R, Refused> {
         let mut enqueue = Some(enqueue);
         if !super::callbacks::in_callback() {
             if let Some(queued) = self.try_admit(SEND_BACKLOG_WAIT_ABOVE, &mut enqueue) {
-                return queued;
+                return Ok(queued);
             }
             if let Ok(queued) =
                 epics_base_rs::runtime::task::block_on_sync(self.admit_waiting(&mut enqueue))
@@ -1245,27 +1277,27 @@ impl CircuitIo {
     /// The wait [`Self::admit_and_queue`] makes, for a request queued by
     /// other means: a subscription, which the coordinator sends, and which
     /// no cap refuses.
-    pub(crate) async fn send_backlog_drained(&self) -> CaResult<()> {
+    pub(crate) async fn send_backlog_drained(&self) -> Result<(), Refused> {
         if super::callbacks::in_callback() {
             return Ok(());
         }
-        self.admit_waiting(&mut Some(|_: &Admission| Ok(()))).await
+        self.admit_waiting(&mut Some(|_: &Admission| ())).await
     }
 
     async fn admit_waiting<R>(
         &self,
-        enqueue: &mut Option<impl FnOnce(&Admission) -> CaResult<R>>,
-    ) -> CaResult<R> {
+        enqueue: &mut Option<impl FnOnce(&Admission) -> R>,
+    ) -> Result<R, Refused> {
         let mut limit = SEND_BACKLOG_WAIT_ABOVE;
         loop {
             let changed = self.send.changed.notified();
             let mut changed = std::pin::pin!(changed);
             changed.as_mut().enable();
             if let Some(queued) = self.try_admit(limit, enqueue) {
-                return queued;
+                return Ok(queued);
             }
-            if !self.is_open() || self.send.unresponsive.load(Ordering::SeqCst) {
-                return Err(CaError::Disconnected);
+            if self.lost() {
+                return Err(Refused::Gone);
             }
             limit = SEND_BACKLOG_RESUME_AT;
             changed.await;
@@ -1276,10 +1308,22 @@ impl CircuitIo {
     /// the cap before it, so a frame of any size is taken below it.
     fn admit_at_once<R>(
         &self,
-        enqueue: &mut Option<impl FnOnce(&Admission) -> CaResult<R>>,
-    ) -> CaResult<R> {
-        self.try_admit(self.send.cap, enqueue)
-            .unwrap_or(Err(CaError::ServerError(ECA_ALLOCMEM)))
+        enqueue: &mut Option<impl FnOnce(&Admission) -> R>,
+    ) -> Result<R, Refused> {
+        let queued = self.try_admit(self.send.cap(), enqueue);
+        queued.ok_or_else(|| {
+            if self.lost() {
+                Refused::Gone
+            } else {
+                Refused::Full
+            }
+        })
+    }
+
+    /// The circuit can take no request until it recovers, if ever:
+    /// `tcpiiu::flush`'s `notConnected` (`tcpiiu.cpp:1727-1736`).
+    fn lost(&self) -> bool {
+        !self.is_open() || self.send.unresponsive.load(Ordering::SeqCst)
     }
 
     /// `enqueue` run under the admission when at most `limit` bytes are
@@ -1287,22 +1331,14 @@ impl CircuitIo {
     fn try_admit<R>(
         &self,
         limit: usize,
-        enqueue: &mut Option<impl FnOnce(&Admission) -> CaResult<R>>,
-    ) -> Option<CaResult<R>> {
+        enqueue: &mut Option<impl FnOnce(&Admission) -> R>,
+    ) -> Option<R> {
         let _admission = self.send.admission.lock();
         if self.send.bytes.load(Ordering::SeqCst) > limit {
             return None;
         }
         let enqueue = enqueue.take().expect("a request is queued once");
         Some(enqueue(&Admission(())))
-    }
-
-    /// Whether a request made now waits in [`Self::send_backlog_drained`]: it
-    /// finds more than [`SEND_BACKLOG_WAIT_ABOVE`] queued, and is not made
-    /// from a client callback.
-    pub(crate) fn must_wait(&self) -> bool {
-        self.send.bytes.load(Ordering::SeqCst) > SEND_BACKLOG_WAIT_ABOVE
-            && !super::callbacks::in_callback()
     }
 
     /// A circuit whose server's minor is `CA_UKN_MINOR_VERSION`.
@@ -1336,15 +1372,21 @@ impl CircuitIo {
             .map(|at| at.saturating_duration_since(now))
     }
 
-    /// Register `waiter` under a fresh `ioid`, or `Disconnected` when the
+    /// Register `waiter` under a fresh `ioid`, or hand it back when the
     /// circuit is gone — the check and the insert share the lock its close
     /// takes, so no get lands after the close has failed the rest.
     pub(crate) fn register_read(
         &self,
         in_flight: &InFlightOps,
         waiter: ReadWaiter,
-    ) -> CaResult<u32> {
-        self.register_read_io(in_flight, ReadIo::Get(waiter))
+    ) -> Result<u32, Unregistered> {
+        let mut table = self.table.lock();
+        let IoTable::Open(open) = &mut *table else {
+            return Err(Unregistered(waiter));
+        };
+        let ioid = open.alloc_read_ioid(in_flight);
+        open.reads.insert(ioid, ReadIo::Get(waiter));
+        Ok(ioid)
     }
 
     /// [`Self::register_read`] for the re-read a circuit recovery issues
@@ -1355,10 +1397,7 @@ impl CircuitIo {
         cid: u32,
         subid: u32,
     ) -> CaResult<u32> {
-        self.register_read_io(in_flight, ReadIo::SubscriptionUpdate { cid, subid })
-    }
-
-    fn register_read_io(&self, in_flight: &InFlightOps, io: ReadIo) -> CaResult<u32> {
+        let io = ReadIo::SubscriptionUpdate { cid, subid };
         let mut table = self.table.lock();
         let IoTable::Open(open) = &mut *table else {
             return Err(CaError::Disconnected);
@@ -1530,6 +1569,17 @@ impl CircuitIo {
         if let IoTable::Open(open) = &mut *self.table.lock() {
             open.writes.insert(ioid, (cid, reply_tx));
         }
+    }
+}
+
+/// A get [`CircuitIo::register_read`] could not register, its circuit gone,
+/// handed back so its caller ends it out of every lock it holds: an ordered
+/// get's `done` is user code, which may send on the same circuit.
+pub(crate) struct Unregistered(pub(crate) ReadWaiter);
+
+impl std::fmt::Debug for Unregistered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Unregistered")
     }
 }
 
@@ -1882,7 +1932,7 @@ mod send_backlog_tests {
         (io, rx)
     }
 
-    fn poll(wait: Pin<&mut impl Future<Output = CaResult<()>>>) -> Poll<CaResult<()>> {
+    fn poll<T>(wait: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
         wait.poll(&mut Context::from_waker(Waker::noop()))
     }
 
@@ -1913,7 +1963,7 @@ mod send_backlog_tests {
             lose(&io);
             assert!(matches!(
                 poll(wait.as_mut()),
-                Poll::Ready(Err(CaError::Disconnected))
+                Poll::Ready(Err(Refused::Gone))
             ));
         }
     }
@@ -1928,43 +1978,97 @@ mod send_backlog_tests {
         assert!(matches!(rx.recv().unwrap(), Poll::Ready(Ok(()))));
     }
 
-    /// A request that cannot wait is refused only once the queue is past the
-    /// cap before it; a subscription's wait is never refused.
+    /// `frames` queued on one circuit, which nothing drains.
+    fn queued_frames(frames: &[usize]) -> (Arc<CircuitIo>, mpsc::UnboundedReceiver<Vec<u8>>) {
+        let io = CircuitIo::new();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let writer = DirectServerWriter::new(tx, io.clone());
+        for &frame in frames {
+            writer.send_frame(vec![0; frame]).unwrap();
+        }
+        (io, rx)
+    }
+
+    /// An 8-byte request from a client callback on `io`, and a subscription's
+    /// wait there; then the bytes queued.
+    fn from_a_callback(
+        io: Arc<CircuitIo>,
+    ) -> (
+        Poll<Result<CaResult<()>, Refused>>,
+        Poll<Result<(), Refused>>,
+        usize,
+    ) {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let writer = DirectServerWriter::new(tx, io.clone());
+        let (got_tx, got_rx) = std::sync::mpsc::channel();
+        crate::client::callbacks::CallbackLane::inline().run(move || {
+            let request = poll(pin!(io.admit_and_queue(|_| writer.send_frame(vec![0; 8]))));
+            let subscription = poll(pin!(io.send_backlog_drained()));
+            let _ = got_tx.send((request, subscription, io.queued_bytes()));
+        });
+        got_rx.recv().unwrap()
+    }
+
+    /// Frames, none larger than a new circuit's largest, filling its cap.
+    fn at_cap() -> Vec<usize> {
+        let io = CircuitIo::new();
+        let (frame, cap) = (io.send.largest.load(Ordering::SeqCst), io.send.cap());
+        let mut frames = vec![frame; cap / frame];
+        frames.extend((cap % frame != 0).then_some(cap % frame));
+        frames
+    }
+
+    /// A request that cannot wait is refused only once the queue before it
+    /// is past the cap, which no frame reaches alone however large; a
+    /// subscription's wait is never refused.
     #[test]
     fn a_request_that_cannot_wait_is_refused_only_past_the_cap() {
-        let cap = CircuitIo::new().send.cap;
-        for (before, refused) in [
-            (SEND_BACKLOG_WAIT_ABOVE + 1, false),
-            (cap, false),
-            (cap + 1, true),
+        let huge = 4 * CircuitIo::new().send.cap();
+        let past_huge = 2 * SEND_BACKLOG_WAIT_ABOVE + 1;
+        for (frames, refused) in [
+            (vec![SEND_BACKLOG_WAIT_ABOVE + 1], false),
+            (at_cap(), false),
+            ([at_cap(), vec![1]].concat(), true),
+            (vec![huge], false),
+            (vec![huge, huge, past_huge - 1], false),
+            (vec![huge, huge, past_huge], true),
         ] {
-            let (io, _frames) = queued(before);
-            let (tx, _rx) = mpsc::unbounded_channel();
-            let writer = DirectServerWriter::new(tx, io.clone());
-            let (got_tx, got_rx) = std::sync::mpsc::channel();
-            crate::client::callbacks::CallbackLane::inline().run(move || {
-                let request = poll(pin!(io.admit_and_queue(|_| writer.send_frame(vec![0; 8]))));
-                let subscription = poll(pin!(io.send_backlog_drained()));
-                let _ = got_tx.send((request, subscription, io.queued_bytes()));
-            });
-            let (request, subscription, after) = got_rx.recv().unwrap();
+            let (io, _frames) = queued_frames(&frames);
+            let before = io.queued_bytes();
+            let (request, subscription, after) = from_a_callback(io);
             assert!(matches!(subscription, Poll::Ready(Ok(()))), "{before}");
             if refused {
                 assert!(
-                    matches!(
-                        request,
-                        Poll::Ready(Err(CaError::ServerError(ECA_ALLOCMEM)))
-                    ),
+                    matches!(request, Poll::Ready(Err(Refused::Full))),
                     "{before}: {request:?}"
                 );
                 assert_eq!(after, before, "a refused request queues nothing");
             } else {
                 assert!(
-                    matches!(request, Poll::Ready(Ok(()))),
+                    matches!(request, Poll::Ready(Ok(Ok(())))),
                     "{before}: {request:?}"
                 );
                 assert_eq!(after, before + 8);
             }
+        }
+    }
+
+    /// A request that cannot wait on a circuit that is lost or unresponsive
+    /// is refused as one, however much it holds queued.
+    #[test]
+    fn a_request_that_cannot_wait_on_a_lost_circuit_is_refused_as_gone() {
+        let losses: [fn(&CircuitIo); 2] = [
+            |io| io.set_unresponsive(true),
+            |io| io.close(FencePoint::none()),
+        ];
+        for lose in losses {
+            let (io, _frames) = queued_frames(&[at_cap(), vec![1]].concat());
+            lose(&io);
+            let (request, _, _) = from_a_callback(io);
+            assert!(
+                matches!(request, Poll::Ready(Err(Refused::Gone))),
+                "{request:?}"
+            );
         }
     }
 
@@ -1978,7 +2082,7 @@ mod send_backlog_tests {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let got = rt.block_on(async { io.admit_and_queue_blocking(|_| Ok(())) });
+        let got = rt.block_on(async { io.admit_and_queue_blocking(|_| ()) });
         assert!(matches!(got, Ok(())), "{got:?}");
     }
 
@@ -1996,13 +2100,13 @@ mod send_backlog_tests {
         assert!(poll(first.as_mut()).is_pending());
         assert!(poll(second.as_mut()).is_pending());
         io.sent(SEND_BACKLOG_WAIT_ABOVE + 1);
-        assert!(matches!(poll(first.as_mut()), Poll::Ready(Ok(()))));
+        assert!(matches!(poll(first.as_mut()), Poll::Ready(Ok(Ok(())))));
         assert!(
             poll(second.as_mut()).is_pending(),
             "admitted on the queue before the first's frame"
         );
         io.sent(SEND_BACKLOG_RESUME_AT);
-        assert!(matches!(poll(second.as_mut()), Poll::Ready(Ok(()))));
+        assert!(matches!(poll(second.as_mut()), Poll::Ready(Ok(Ok(())))));
     }
 
     /// A request decides on the queue only after the one admitted before it
@@ -2031,7 +2135,6 @@ mod send_backlog_tests {
             move || {
                 let mut wait = pin!(io.admit_and_queue(|_| {
                     decided.store(true, Ordering::SeqCst);
-                    Ok(())
                 }));
                 poll(wait.as_mut())
             }
@@ -2046,7 +2149,7 @@ mod send_backlog_tests {
             "admitted on the first's reading"
         );
         release_tx.send(()).unwrap();
-        assert!(matches!(first.join().unwrap(), Ok(())));
+        assert!(matches!(first.join().unwrap(), Ok(Ok(()))));
         assert!(
             second.join().unwrap().is_pending(),
             "the second waits on the first's frame"

@@ -338,7 +338,7 @@ impl Ca {
     /// `ca_array_put`, issued and not waited on.
     fn put(&self, ch: Option<&Chan>, v: EpicsValue) {
         if let Some(ch) = ch {
-            let _ = ch.put(v, false);
+            let _ = self.run(ch.put(v, false));
         }
     }
 

@@ -365,6 +365,49 @@ struct ClientInner {
     cache_cleaner: std::sync::Once,
 }
 
+impl ClientInner {
+    /// [`PvaClient::close`]'s teardown.
+    fn close(&self) {
+        // pvxs `ContextImpl::close` (src/client.cpp:693-718) is the single
+        // owner of terminal teardown: it moves out the channel and
+        // connection maps and runs `Connection::cleanup()` on each
+        // connection, which resets the socket and disconnects every channel
+        // — existing operations are orphaned, not left running on a hidden
+        // circuit. Clearing the maps alone is not enough: a live monitor
+        // handle holds an `Arc<Channel>` and its subscription state holds
+        // `(Arc<ServerConn>, sid, ioid)`, so dropping the maps leaves the
+        // monitor receiving data and the TCP circuit alive until that handle
+        // is separately dropped or the peer disconnects.
+        //
+        // Collect the cached channels under the lock, release it, then
+        // `close()` each so the `set_state(Closed)` transition (which
+        // touches the connection router) never runs while the channel-map
+        // lock is held.
+        let channels: Vec<Arc<Channel>> = {
+            let mut map = self.channels.write();
+            map.drain().map(|(_, e)| e.chan).collect()
+        };
+        // `pool.clear()` closes every pooled connection (waking active
+        // monitor streams via the router drain) before dropping the map and
+        // setting the shutdown gate. It goes first, as pvxs cleans up each
+        // connection before it drops the channels, so no channel sends a
+        // DESTROY_CHANNEL on a circuit about to close.
+        self.pool.clear();
+        if let Some(engine) = self.search.get() {
+            engine.close();
+        }
+        for ch in channels {
+            ch.close();
+        }
+    }
+}
+
+impl Drop for ClientInner {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// Interval between automatic channel-cache sweeps. pvxs enables a
 /// per-`ContextImpl` `cacheCleaner` timer at `channelCacheCleanInterval{10,0}`
 /// (src/client.cpp:57, 666) that runs `cacheClean("", Context::Clean)` over the
@@ -1200,39 +1243,11 @@ impl PvaClient {
     /// search timer (src/client.cpp:693-725), so no channel searches again,
     /// one a handle holds outside the cache included.
     ///
-    /// Mirrors pvxs `Context::close` (src/client.cpp:422). Idempotent.
+    /// Mirrors pvxs `Context::close` (src/client.cpp:422). Idempotent. Dropping
+    /// the last clone of the client runs it too, as pvxs `~Pvt` does
+    /// (src/client.cpp:1390-1393).
     pub fn close(&self) {
-        // pvxs `ContextImpl::close` (src/client.cpp:693-718) is the single
-        // owner of terminal teardown: it moves out the channel and
-        // connection maps and runs `Connection::cleanup()` on each
-        // connection, which resets the socket and disconnects every channel
-        // — existing operations are orphaned, not left running on a hidden
-        // circuit. Clearing the maps alone is not enough: a live monitor
-        // handle holds an `Arc<Channel>` and its subscription state holds
-        // `(Arc<ServerConn>, sid, ioid)`, so dropping the maps leaves the
-        // monitor receiving data and the TCP circuit alive until that handle
-        // is separately dropped or the peer disconnects.
-        //
-        // Collect the cached channels under the lock, release it, then
-        // `close()` each so the `set_state(Closed)` transition (which
-        // touches the connection router) never runs while the channel-map
-        // lock is held.
-        let channels: Vec<Arc<Channel>> = {
-            let mut map = self.inner.channels.write();
-            map.drain().map(|(_, e)| e.chan).collect()
-        };
-        // `pool.clear()` closes every pooled connection (waking active
-        // monitor streams via the router drain) before dropping the map and
-        // setting the shutdown gate. It goes first, as pvxs cleans up each
-        // connection before it drops the channels, so no channel sends a
-        // DESTROY_CHANNEL on a circuit about to close.
-        self.inner.pool.clear();
-        if let Some(engine) = self.inner.search.get() {
-            engine.close();
-        }
-        for ch in channels {
-            ch.close();
-        }
+        self.inner.close();
     }
 
     pub async fn pvget_full(&self, pv_name: &str) -> PvaResult<PvGetResult> {
@@ -2866,6 +2881,21 @@ mod tests {
         };
         assert!(removed.is_empty(), "the grace period restarted");
         assert!(client.inner.channels.read().contains_key("pv"));
+    }
+
+    /// Dropping the last clone of a client closes it, as `close()` does, so a
+    /// channel a handle still holds stops searching and reconnecting.
+    #[epics_macros_rs::epics_test]
+    async fn dropping_the_last_client_clone_closes_it() {
+        let client = PvaClient::builder()
+            .server_addr("127.0.0.1:5075".parse().unwrap())
+            .build();
+        let held = client.channel("pv").await.expect("channel");
+        let clone = client.clone();
+        drop(client);
+        assert!(!held.is_closed(), "a clone still holds the client");
+        drop(clone);
+        assert!(held.is_closed(), "the last drop closed it");
     }
 
     /// `cache_clear` evicts an unused channel in one call, whether or not a

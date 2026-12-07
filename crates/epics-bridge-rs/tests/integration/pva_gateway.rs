@@ -762,8 +762,8 @@ async fn a_default_request_monitor_shares_the_prefetched_upstream_monitor() {
         .fields
         .push(("field".into(), PvField::Structure(PvStructure::new(""))));
     let (tx, mut updates) = tokio::sync::mpsc::unbounded_channel();
-    let _monitor = gw
-        .client_config()
+    let downstream = gw.client_config();
+    let _monitor = downstream
         .pvmonitor_raw_frames_handle_with_request(
             PV,
             PvField::Structure(pvxs_default),
@@ -776,7 +776,8 @@ async fn a_default_request_monitor_shares_the_prefetched_upstream_monitor() {
         .expect("downstream monitor");
     tokio::time::timeout(FACT_BUDGET, updates.recv())
         .await
-        .expect("the downstream monitor gets its first update");
+        .expect("the downstream monitor gets its first update")
+        .expect("the downstream monitor ended before its first update");
     assert_eq!(
         monitor_frames(),
         prefetched,

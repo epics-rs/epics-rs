@@ -494,6 +494,11 @@ impl ChannelLane {
         ConnFold::unpack(self.fold.load(Ordering::Acquire))
     }
 
+    /// The state the receivers were last sent, from the job sending it.
+    pub(crate) fn sent(&self) -> ConnState {
+        self.lock().sent
+    }
+
     /// Unlock, with a job queued for an entry that has none. The job is on
     /// the lane before the lock is released, so the channel's jobs keep the
     /// order of its entries whichever thread queues them.
@@ -856,7 +861,7 @@ mod tests {
         }
 
         fn connect(channel: &Arc<ChannelLane>) {
-            channel.announce(|s| s.connected(ALL, Some(DbFieldType::Long)));
+            channel.announce(|s| s.connected(ALL, Some(DbFieldType::Long), 1));
         }
 
         /// What `disconnect_channels` does to one channel with one callback.

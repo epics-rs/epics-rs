@@ -931,7 +931,7 @@ async fn network(
                 let monitor = MonitorSlot::default();
                 let (settle, settled) = tokio::sync::watch::channel(false);
                 let (connects, connected) = tokio::sync::mpsc::unbounded_channel();
-                let handler = connect_callback(channel.clone(), link.deliver.clone(), connects);
+                let handler = connect_callback(link.deliver.clone(), connects);
                 let handler = match channel.subscribe_connection(Box::new(handler)) {
                     Ok(handler) => handler,
                     Err(e) => {
@@ -1035,17 +1035,16 @@ type MonitorSlot = Arc<std::sync::Mutex<Option<OrderedSubscription>>>;
 /// `connectCallback`, called where the monitor's events are, in its place
 /// among them: each connect's element count goes to [`Connects::run`].
 fn connect_callback(
-    channel: Arc<dyn ClientChannel>,
     deliver: Arc<dyn Fn(LinkEvent) + Send + Sync>,
     connects: tokio::sync::mpsc::UnboundedSender<u32>,
 ) -> impl Fn(Connection) + Send + Sync + 'static {
     move |state| match state {
         Connection::Disconnected => deliver(LinkEvent::Down),
-        Connection::Connected => {
-            let nelem = channel.element_count().unwrap_or(1);
+        Connection::Connected(connect) => {
+            let nelem = connect.element_count;
             deliver(LinkEvent::Up {
                 nelem,
-                access: channel.access(),
+                access: connect.access,
             });
             let _ = connects.send(nelem);
         }
@@ -1111,14 +1110,20 @@ mod tests {
     use super::*;
     use crate::error::{CaError, CaResult};
     use crate::server::database::{
-        CaClientService, ClientSubscription, InProcessEvents, LinkRef, LinkSet, PvDatabase,
+        CaClientService, ClientSubscription, Connect, InProcessEvents, LinkRef, LinkSet, PvDatabase,
     };
     use crate::server::ioc_builder::IocBuilder;
     use crate::server::record::{FieldDesc, Record};
     use crate::types::RecordName;
     use std::collections::HashMap;
-    use std::sync::atomic::AtomicBool;
     use tokio::sync::watch;
+
+    /// The connect every scripted channel here reports.
+    const DOUBLE: Connect = Connect {
+        native_type: DbFieldType::Double,
+        element_count: 1,
+        access: (true, true),
+    };
 
     /// One circuit's send queue, which both links' channels share, and the
     /// requests it carried, in order.
@@ -1145,8 +1150,6 @@ mod tests {
 
     struct Chan {
         circuit: Arc<Circuit>,
-        connected: AtomicBool,
-        gone: tokio::sync::Notify,
     }
 
     #[async_trait::async_trait]
@@ -1163,19 +1166,11 @@ mod tests {
             (true, true)
         }
 
-        async fn next_connection(&self) -> Option<Connection> {
-            if !self.connected.swap(true, Ordering::SeqCst) {
-                return Some(Connection::Connected);
-            }
-            self.gone.notified().await;
-            None
-        }
-
         fn subscribe_connection(
             &self,
             handler: Box<dyn Fn(Connection) + Send + Sync>,
         ) -> Result<ClientSubscription, String> {
-            handler(Connection::Connected);
+            handler(Connection::Connected(DOUBLE));
             Ok(ClientSubscription::new(()))
         }
 
@@ -1231,8 +1226,6 @@ mod tests {
         ) -> Option<Arc<dyn ClientChannel>> {
             Some(Arc::new(Chan {
                 circuit: self.0.clone(),
-                connected: AtomicBool::new(false),
-                gone: tokio::sync::Notify::new(),
             }))
         }
     }
@@ -1384,10 +1377,6 @@ mod tests {
             (true, true)
         }
 
-        async fn next_connection(&self) -> Option<Connection> {
-            std::future::pending().await
-        }
-
         fn subscribe_connection(&self, handler: Handler) -> Result<ClientSubscription, String> {
             self.handler.send_replace(Some(Arc::new(handler)));
             Ok(ClientSubscription::new(()))
@@ -1502,7 +1491,7 @@ mod tests {
             .unwrap()
             .clone()
             .unwrap();
-        handler(Connection::Connected);
+        handler(Connection::Connected(DOUBLE));
         let mut monitor = chan.monitor.subscribe();
         let monitor = within(monitor.wait_for(Option::is_some), "no monitor")
             .await

@@ -662,7 +662,7 @@ pub fn spawn_ca_monitor(
     let ctx = context.clone();
     context.spawn(async move {
         use asyn_rs::trace::TraceMask;
-        use epics_base_rs::server::database::Connection;
+        use epics_base_rs::server::database::{Connect, Connection};
         use epics_base_rs::server::snapshot::Snapshot;
         use epics_ca_rs::protocol::{DBE_VALUE, ECA_DISCONN};
         // C prints through an asynUser on no port, which reads the global
@@ -675,19 +675,18 @@ pub fn spawn_ca_monitor(
         let chan_id = std::sync::Arc::as_ptr(&channel).cast::<()>() as usize;
         let (requests, mut requested) = tokio::sync::mpsc::unbounded_channel();
         let connect_callback = {
-            let (channel, trace, pv_name, cell) =
-                (channel.clone(), trace.clone(), pv_name.clone(), cell.clone());
+            let (trace, pv_name, cell) = (trace.clone(), pv_name.clone(), cell.clone());
             let connected_once = std::sync::atomic::AtomicBool::new(false);
             move |state| match state {
-                Connection::Connected => {
+                Connection::Connected(connect) => {
                     if connected_once.swap(true, std::sync::atomic::Ordering::AcqRel) {
                         return;
                     }
-                    let (Some(native_type), Some(element_count)) =
-                        (channel.native_type(), channel.element_count())
-                    else {
-                        return;
-                    };
+                    let Connect {
+                        native_type,
+                        element_count,
+                        ..
+                    } = connect;
                     let dbf_type = native_type as u16;
                     trace.print(
                         None,

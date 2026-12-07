@@ -208,7 +208,8 @@ impl ChannelInner {
             snapshots.insert(self.cid, snap);
         }
         self.publish(snapshots, Some(self.access_rights));
-        self.conn_tx.connected(self.access_rights, self.last_native);
+        self.conn_tx
+            .connected(self.access_rights, self.last_native, self.element_count);
     }
 
     fn publish(&self, snapshots: &ChannelSnapshots, rights: Option<AccessRights>) {
@@ -325,6 +326,8 @@ pub(crate) struct ConnState {
     pub fold: ConnFold,
     /// The native type of the last connect, `None` before the first.
     native: Option<DbFieldType>,
+    /// The element count of the last connect.
+    count: u32,
     /// The rights the last connect was announced with.
     connected_with: (bool, bool),
 }
@@ -333,8 +336,18 @@ impl ConnState {
     pub(crate) const INITIAL: Self = Self {
         fold: ConnFold::INITIAL,
         native: None,
+        count: 0,
         connected_with: (true, true),
     };
+
+    /// The native type and element count of the connection this state
+    /// holds, `None` while it holds none.
+    pub(crate) fn connection(&self) -> Option<(DbFieldType, u32)> {
+        if !self.fold.connected {
+            return None;
+        }
+        Some((self.native?, self.count))
+    }
 
     pub(crate) fn after(mut self, what: Announce) -> Self {
         match what {
@@ -359,12 +372,18 @@ impl ConnState {
         self
     }
 
-    pub(crate) fn connected(mut self, rights: AccessRights, native: Option<DbFieldType>) -> Self {
+    pub(crate) fn connected(
+        mut self,
+        rights: AccessRights,
+        native: Option<DbFieldType>,
+        count: u32,
+    ) -> Self {
         self.fold.read = rights.read;
         self.fold.write = rights.write;
         self.fold.connected = true;
         self.connected_with = (rights.read, rights.write);
         self.native = native;
+        self.count = count;
         self
     }
 
@@ -455,8 +474,9 @@ impl ConnEvents {
         self.lane.announce(|state| state.after(what));
     }
 
-    fn connected(&mut self, rights: AccessRights, native: Option<DbFieldType>) {
-        self.lane.announce(|state| state.connected(rights, native));
+    fn connected(&mut self, rights: AccessRights, native: Option<DbFieldType>, count: u32) {
+        self.lane
+            .announce(|state| state.connected(rights, native, count));
     }
 }
 
@@ -475,6 +495,11 @@ impl ConnEventsView {
 
     pub fn fold(&self) -> ConnFold {
         self.lane.fold()
+    }
+
+    /// The state the channel's receivers were last sent.
+    pub(crate) fn sent(&self) -> ConnState {
+        self.lane.sent()
     }
 
     /// The channel's deliveries, where its subscription callbacks and
@@ -575,7 +600,7 @@ mod conn_fold_tests {
             read: true,
             write: false,
         };
-        tx.connected(read_only, Some(DbFieldType::Double));
+        tx.connected(read_only, Some(DbFieldType::Double), 1);
         assert_eq!(view.fold(), at(true, true, false, 0));
 
         tx.send(Announce::Disconnected);
@@ -583,7 +608,7 @@ mod conn_fold_tests {
         tx.send(Announce::Disconnected);
         assert_eq!(view.fold(), at(false, false, false, 1), "one edge");
 
-        tx.connected(ALL, Some(DbFieldType::Double));
+        tx.connected(ALL, Some(DbFieldType::Double), 1);
         assert_eq!(view.fold(), at(true, true, true, 1));
     }
 
@@ -592,14 +617,14 @@ mod conn_fold_tests {
     /// connect's rights.
     #[test]
     fn a_merged_state_sends_every_outage_once() {
-        let connected = ConnState::INITIAL.connected(ALL, Some(DbFieldType::Double));
+        let connected = ConnState::INITIAL.connected(ALL, Some(DbFieldType::Double), 1);
         let target = connected
             .after(Announce::Disconnected)
             .after(Announce::Rights(NONE))
-            .connected(ALL, Some(DbFieldType::Long))
+            .connected(ALL, Some(DbFieldType::Long), 1)
             .after(Announce::Disconnected)
             .after(Announce::Rights(NONE))
-            .connected(ALL, Some(DbFieldType::Long));
+            .connected(ALL, Some(DbFieldType::Long), 1);
         use ConnectionEvent::{AccessRightsChanged as Rights, Connected, Disconnected};
         let none = Rights {
             read: false,
@@ -633,7 +658,7 @@ mod conn_fold_tests {
     /// disconnect is `disconnectNotify` then `accessRightsNotify(noRights)`.
     #[test]
     fn an_outage_takes_the_rights_with_it() {
-        let connected = ConnState::INITIAL.connected(ALL, Some(DbFieldType::Double));
+        let connected = ConnState::INITIAL.connected(ALL, Some(DbFieldType::Double), 1);
         let down = connected.after(Announce::Disconnected);
         assert_eq!(
             connected.events_to(down),
@@ -658,7 +683,7 @@ mod conn_fold_tests {
                 .events_to(initial.after(Announce::Disconnected))
                 .is_empty()
         );
-        let connected = initial.connected(ALL, Some(DbFieldType::Double));
+        let connected = initial.connected(ALL, Some(DbFieldType::Double), 1);
         let back = connected
             .after(Announce::Rights(NONE))
             .after(Announce::Rights(ALL));
@@ -680,7 +705,7 @@ mod announce_tests {
     /// A channel whose receivers were last sent `Connected`.
     fn channel(link: Link, access_rights: AccessRights) -> ChannelInner {
         let mut conn_tx = ConnEvents::new(4, 256, CallbackLane::inline()).0;
-        conn_tx.connected(GRANTED, Some(DbFieldType::Double));
+        conn_tx.connected(GRANTED, Some(DbFieldType::Double), 1);
         ChannelInner {
             cid: 1,
             pv_name: "TEST:PV".into(),

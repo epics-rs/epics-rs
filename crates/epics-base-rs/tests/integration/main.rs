@@ -735,7 +735,6 @@ mod local_async_put_completes_on_the_low_band;
 mod local_ca_client_monitors_run_in_post_order;
 mod local_ca_client_put_holds_back_only_its_record;
 mod local_ca_client_reads_count_elements;
-mod local_ca_client_waiting_task_keeps_its_subscription;
 mod local_cp_link_on_build_ioc;
 mod lock_sets_match_c;
 mod long_string_constant_link_load;

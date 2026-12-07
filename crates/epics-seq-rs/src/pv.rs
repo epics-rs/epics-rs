@@ -306,7 +306,9 @@ pub fn pv_size_n(ty: PvType, count: u32) -> usize {
 
 type Done = Box<dyn FnOnce(PvEvent<'_>) + Send>;
 type MonitorFn = Arc<dyn Fn(PvEvent<'_>) + Send + Sync>;
-type ConnFn = Arc<dyn Fn(bool) + Send + Sync>;
+/// A var's connection handler, called with the element count of the
+/// connect it reports, `None` for a disconnect.
+type ConnFn = Arc<dyn Fn(Option<u32>) + Send + Sync>;
 
 /// One monitor-on: its `monid`, its request and its callback.
 #[derive(Clone)]
@@ -384,7 +386,8 @@ impl Shared {
     /// One connection change. A disconnect first completes each accepted get
     /// and put with `ECA_DISCONN`, in the order they were made
     /// (`cac::disconnectAllIO`), then calls the handler.
-    fn connection_change(&self, up: bool, conn: &dyn Fn(bool)) {
+    fn connection_change(&self, connect: Option<u32>, conn: &dyn Fn(Option<u32>)) {
+        let up = connect.is_some();
         let mut lost: Vec<_> = {
             let mut st = self.state.lock();
             st.connected = up;
@@ -398,7 +401,7 @@ impl Shared {
         for (_, p) in lost {
             self.deliver(p, None, Eca::Disconn);
         }
-        self.callback(None, |_| true, || conn(up));
+        self.callback(None, |_| true, || conn(connect));
     }
 
     /// Refuse a request as libca does before queueing it (`INVOKE`).
@@ -625,7 +628,7 @@ impl PvVar {
     pub fn create(
         sys: &PvSystem,
         name: &str,
-        conn: impl Fn(bool) + Send + Sync + 'static,
+        conn: impl Fn(Option<u32>) + Send + Sync + 'static,
     ) -> Result<PvVar, PvStat> {
         let name: Arc<str> = Arc::from(name);
         let shared = Arc::new(Shared::new());
@@ -734,14 +737,6 @@ impl PvVar {
     #[cfg(test)]
     pub(crate) fn unconnected(name: &str) -> PvVar {
         PvVar::queued(name, 0, mpsc::unbounded_channel().0)
-    }
-
-    /// [`Self::unconnected`] on `chan`, whose element count it reports.
-    #[cfg(test)]
-    pub(crate) fn on_channel(name: &str, chan: Arc<dyn ClientChannel>) -> PvVar {
-        let var = PvVar::unconnected(name);
-        let _ = var.shared.chan.set(chan);
-        var
     }
 
     /// The checks `nciu::read` and `nciu::write` make before queueing.
@@ -1120,9 +1115,17 @@ impl Served {
 }
 
 /// `pvCaConnectionHandler`, called where the monitor's events are, in its
-/// place among them.
+/// place among them, with the element count of the connect it reports:
+/// C's handler reads `ca_element_count` inside libca's callback, for that
+/// connection, which a handler run after it ended can no longer read.
 fn connection_handler(shared: Arc<Shared>, conn: ConnFn) -> impl Fn(Connection) + Send + Sync {
-    move |state| shared.connection_change(state == Connection::Connected, &*conn)
+    move |state| {
+        let connect = match state {
+            Connection::Connected(connect) => Some(connect.element_count),
+            Connection::Disconnected => None,
+        };
+        shared.connection_change(connect, &*conn)
+    }
 }
 
 /// `pvTimeGetCurrentDouble`: seconds since the EPICS epoch.
@@ -1171,8 +1174,9 @@ mod tests {
         accept(&var, PvEventType::Get, &log, "get");
         accept(&var, PvEventType::Put, &log, "put");
         let conn_log = log.clone();
-        var.shared
-            .connection_change(false, &move |up| conn_log.lock().push(format!("conn {up}")));
+        var.shared.connection_change(None, &move |connect| {
+            conn_log.lock().push(format!("conn {}", connect.is_some()))
+        });
         assert_eq!(
             *log.lock(),
             [
@@ -1189,7 +1193,7 @@ mod tests {
         let (var, _rx) = var();
         let log = Log::default();
         let id = accept(&var, PvEventType::Get, &log, "get");
-        var.shared.connection_change(false, &|_| {});
+        var.shared.connection_change(None, &|_| {});
         var.shared.complete(id, Ok(None));
         assert_eq!(*log.lock(), ["get Minor Virtual circuit disconnect"]);
     }
@@ -1207,7 +1211,7 @@ mod tests {
         );
         var.shared.complete(id, Ok(None));
         var.shared
-            .connection_change(true, &|_| ran.store(true, Ordering::SeqCst));
+            .connection_change(Some(1), &|_| ran.store(true, Ordering::SeqCst));
         var.shared.callback(
             Some(Eca::Normal),
             |_| true,
@@ -1680,10 +1684,6 @@ mod tests {
             (true, true)
         }
 
-        async fn next_connection(&self) -> Option<Connection> {
-            None
-        }
-
         fn subscribe_connection(
             &self,
             _: Box<dyn Fn(Connection) + Send + Sync>,
@@ -1801,10 +1801,6 @@ mod tests {
             (true, true)
         }
 
-        async fn next_connection(&self) -> Option<Connection> {
-            None
-        }
-
         fn subscribe_connection(
             &self,
             _: Box<dyn Fn(Connection) + Send + Sync>,
@@ -1862,10 +1858,6 @@ mod tests {
             (true, true)
         }
 
-        async fn next_connection(&self) -> Option<Connection> {
-            None
-        }
-
         fn subscribe_connection(
             &self,
             handler: OnConnection,
@@ -1912,10 +1904,18 @@ mod tests {
         let log = Log::default();
         let chan = Arc::new(Scripted::default());
         let conn_log = log.clone();
-        let conn: ConnFn = Arc::new(move |up| conn_log.lock().push(format!("conn {up}")));
+        let conn: ConnFn = Arc::new(move |connect: Option<u32>| {
+            conn_log.lock().push(format!("conn {}", connect.is_some()))
+        });
         d.attach(1, chan.clone(), var.shared.clone(), conn);
         let handler = chan.handler.lock().clone().expect("a connection handler");
-        handler(Connection::Connected);
+        handler(Connection::Connected(
+            epics_base_rs::server::database::Connect {
+                native_type: DbFieldType::Double,
+                element_count: 1,
+                access: (true, true),
+            },
+        ));
         let monitor_log = log.clone();
         let on = var.monitor_on(PvType::Double, 1, move |_| {
             monitor_log.lock().push("monitor".to_string())
@@ -1932,6 +1932,34 @@ mod tests {
         let at = std::time::SystemTime::UNIX_EPOCH;
         monitor(Ok(Snapshot::new(EpicsValue::Double(1.0), 0, 0, at)));
         assert_eq!(*log.lock(), ["conn true", "conn false", "monitor"]);
+    }
+
+    /// The connection handler is given the element count of the connect
+    /// it reports, which a handler that runs after that connection ended
+    /// can no longer read from the channel.
+    #[test]
+    fn a_connect_reaches_the_handler_with_its_own_element_count() {
+        let db = PvDatabase::new();
+        let mut d = Dispatcher {
+            ctx: db.ca_client(),
+            chans: HashMap::new(),
+        };
+        let (var, _rx) = var();
+        let log = Log::default();
+        let chan = Arc::new(Scripted::default());
+        let conn_log = log.clone();
+        let conn: ConnFn = Arc::new(move |connect| conn_log.lock().push(format!("{connect:?}")));
+        d.attach(1, chan.clone(), var.shared.clone(), conn);
+        let handler = chan.handler.lock().clone().expect("a connection handler");
+        handler(Connection::Connected(
+            epics_base_rs::server::database::Connect {
+                native_type: DbFieldType::Double,
+                element_count: 5,
+                access: (true, true),
+            },
+        ));
+        handler(Connection::Disconnected);
+        assert_eq!(*log.lock(), ["Some(5)", "None"]);
     }
 
     /// pvGetSync's `pvPut(p, ASYNC)` then `pvGet(x, SYNC)`: the get reads

@@ -12,14 +12,14 @@ use futures_util::StreamExt;
 use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::sync::broadcast;
 use epics_base_rs::server::database::{
-    CaClientService, ClientChannel, ClientSubscription, Connection, GetSlot, InProcessEvents,
-    IssuedGet, Ordered, OrderedReads, OrderedSubscription, PutCompletion,
+    CaClientService, ClientChannel, ClientSubscription, Connect, Connection, GetSlot,
+    InProcessEvents, IssuedGet, Ordered, OrderedReads, OrderedSubscription, PutCompletion,
 };
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 
 use super::CaLinkResolver;
-use crate::client::{CaChannel, ConnFold, ConnectionEvent, DbrType};
+use crate::client::{CaChannel, ConnState, ConnectionEvent, DbrType};
 
 #[async_trait::async_trait]
 impl CaClientService for CaLinkResolver {
@@ -30,16 +30,11 @@ impl CaClientService for CaLinkResolver {
     ) -> Option<Arc<dyn ClientChannel>> {
         let client = self.client().await.ok()?;
         let channel = client.create_channel(name);
-        let connection = channel.connection_events();
-        let fold = channel.clone();
+        let sent = channel.clone();
         Some(Arc::new(NetChannel {
             events: events.clone(),
-            turns: Turns::new(move || fold.conn_fold()),
+            turns: Turns::new(move || Sent::from(sent.conn_sent())),
             channel,
-            watch: tokio::sync::Mutex::new(Watch {
-                events: connection,
-                reported: None,
-            }),
         }))
     }
 }
@@ -50,41 +45,51 @@ struct NetChannel {
     /// What its handlers and monitors are called with, in turn.
     turns: Arc<Turns>,
     channel: CaChannel,
-    watch: tokio::sync::Mutex<Watch>,
 }
 
-struct Watch {
-    events: broadcast::Receiver<ConnectionEvent>,
-    /// The state the connection handler was last called with and the
-    /// outages counted up to it; `None` before the first call.
-    reported: Option<(Connection, u64)>,
+/// What a channel's callbacks were last sent: its outages, and what the
+/// connect of the connection it holds found.
+#[derive(Clone, Copy)]
+struct Sent {
+    outages: u64,
+    connection: Option<Connect>,
 }
 
-/// The next connection-handler call that brings `reported` to `fold`: one
-/// per edge, as libca calls it, so an outage that began and ended before
-/// the fold was read is still a `Disconnected` then a `Connected`. The
-/// first call is the state the channel is in, a disconnected one waiting
-/// for its connect.
-fn next_edge(reported: &mut Option<(Connection, u64)>, fold: ConnFold) -> Option<Connection> {
-    let (state, outages) = match *reported {
-        None => {
-            *reported = Some((Connection::Disconnected, fold.outages));
-            if !fold.connected {
-                return None;
-            }
-            (Connection::Disconnected, fold.outages)
+impl From<ConnState> for Sent {
+    fn from(state: ConnState) -> Self {
+        let (read, write) = (state.fold.read, state.fold.write);
+        Self {
+            outages: state.fold.outages,
+            connection: state
+                .connection()
+                .map(|(native_type, element_count)| Connect {
+                    native_type,
+                    element_count,
+                    access: (read, write),
+                }),
         }
-        Some(now) => now,
-    };
-    let next = match state {
-        Connection::Connected if fold.outages > outages => (Connection::Disconnected, outages + 1),
-        Connection::Disconnected if fold.connected || fold.outages > outages => {
-            (Connection::Connected, outages)
+    }
+}
+
+/// The next connection-handler call that brings `reported` (whether the
+/// handler was last told connected, and the outages it was told of) to
+/// `sent`. A handler told connected is told of any outage since, the
+/// connection back or not; a `Connected` is made only for the connection
+/// `sent` holds, with what its connect found, so a connection that came
+/// and went between two reads is not reported, as nothing read from it
+/// would still hold. The first call is the state the channel is in, a
+/// disconnected one waiting for its connect.
+fn next_edge(reported: &mut Option<(bool, u64)>, sent: Sent) -> Option<Connection> {
+    let (connected, outages) = reported.unwrap_or((false, sent.outages));
+    let (next, call) = match sent.connection {
+        _ if connected && sent.outages > outages => {
+            ((false, sent.outages), Some(Connection::Disconnected))
         }
-        _ => return None,
+        Some(connect) if !connected => ((true, sent.outages), Some(Connection::Connected(connect))),
+        _ => ((connected, sent.outages.max(outages)), None),
     };
     *reported = Some(next);
-    Some(next.0)
+    call
 }
 
 /// The base DBF of a CA `DBR_*` request type.
@@ -108,12 +113,12 @@ fn got_as(dbr_type: u16, got: CaResult<Snapshot>) -> Result<Snapshot, String> {
 /// whichever route it polls first, as libca makes them all on its receive
 /// thread.
 ///
-/// A connection change is queued from the channel's fold whenever the state
-/// is locked: the fold moves only on the callback thread, between the calls
-/// queued there, so every call made before a change is queued before the
-/// lock that reads it.
+/// A connection change is queued from the state the channel's callbacks
+/// were sent whenever the turns are locked: that state moves only on the
+/// callback thread, between the calls queued there, so every call made
+/// before a change is queued before the lock that reads it.
 struct Turns {
-    fold: Box<dyn Fn() -> ConnFold + Send + Sync>,
+    sent: Box<dyn Fn() -> Sent + Send + Sync>,
     state: parking_lot::Mutex<TurnState>,
 }
 
@@ -149,7 +154,7 @@ impl Order {
 #[derive(Default)]
 struct Handler {
     /// What [`next_edge`] last queued.
-    reported: Option<(Connection, u64)>,
+    reported: Option<(bool, u64)>,
     calls: VecDeque<Connection>,
 }
 
@@ -192,14 +197,14 @@ impl<T> Calls<T> {
 }
 
 impl TurnState {
-    /// Queue each handler's calls up to `fold`; whether any was.
-    fn catch_up(&mut self, fold: ConnFold) -> bool {
+    /// Queue each handler's calls up to `sent`; whether any was.
+    fn catch_up(&mut self, sent: Sent) -> bool {
         let queued = self.order.queued;
         let Self {
             order, handlers, ..
         } = self;
         for (&target, handler) in handlers.iter_mut() {
-            while let Some(edge) = next_edge(&mut handler.reported, fold) {
+            while let Some(edge) = next_edge(&mut handler.reported, sent) {
                 order.last_change = order.next(target);
                 handler.calls.push_back(edge);
             }
@@ -221,9 +226,9 @@ impl TurnState {
 }
 
 impl Turns {
-    fn new(fold: impl Fn() -> ConnFold + Send + Sync + 'static) -> Arc<Self> {
+    fn new(sent: impl Fn() -> Sent + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
-            fold: Box::new(fold),
+            sent: Box::new(sent),
             state: parking_lot::Mutex::default(),
         })
     }
@@ -232,7 +237,7 @@ impl Turns {
     /// thread to what it queued.
     fn change<R>(&self, change: impl FnOnce(&mut TurnState) -> R) -> R {
         let mut state = self.state.lock();
-        state.catch_up((self.fold)());
+        state.catch_up((self.sent)());
         let made = change(&mut state);
         let waker = state.waker.take();
         drop(state);
@@ -264,7 +269,7 @@ impl Turns {
         calls: impl FnOnce(&mut TurnState) -> Option<&mut VecDeque<T>>,
     ) -> Poll<Option<T>> {
         let mut state = self.state.lock();
-        if state.catch_up((self.fold)()) {
+        if state.catch_up((self.sent)()) {
             // Another route may have been passed over before its call was.
             cx.waker().wake_by_ref();
         }
@@ -360,22 +365,6 @@ impl ClientChannel for NetChannel {
     fn access(&self) -> (bool, bool) {
         let rights = self.channel.access_rights();
         (rights.read, rights.write)
-    }
-
-    async fn next_connection(&self) -> Option<Connection> {
-        use broadcast::error::RecvError;
-        let mut watch = self.watch.lock().await;
-        loop {
-            // The fold, not the event, is the state: an event is only the
-            // wake, and a lag wakes the same way.
-            if let Some(edge) = next_edge(&mut watch.reported, self.channel.conn_fold()) {
-                return Some(edge);
-            }
-            match watch.events.recv().await {
-                Ok(_) | Err(RecvError::Lagged(_)) => {}
-                Err(RecvError::Closed) => return None,
-            }
-        }
     }
 
     fn subscribe_connection(
@@ -518,45 +507,71 @@ impl ClientChannel for NetChannel {
 mod tests {
     use super::*;
 
-    fn fold(connected: bool, outages: u64) -> ConnFold {
-        ConnFold {
-            connected,
-            read: true,
-            write: true,
+    const CONNECT: Connect = Connect {
+        native_type: DbFieldType::Double,
+        element_count: 1,
+        access: (true, true),
+    };
+
+    fn sent(connected: bool, outages: u64) -> Sent {
+        Sent {
             outages,
+            connection: connected.then_some(CONNECT),
         }
     }
 
-    fn edges(reported: &mut Option<(Connection, u64)>, now: ConnFold) -> Vec<Connection> {
+    fn edges(reported: &mut Option<(bool, u64)>, now: Sent) -> Vec<Connection> {
         std::iter::from_fn(|| next_edge(reported, now)).collect()
     }
 
-    /// An outage the fold already holds as over is still the handler's two
-    /// calls: before, a connected link read a reconnected fold and was
-    /// called with nothing.
+    /// An outage over before the state is read is still a `Disconnected`
+    /// then a `Connected`.
     #[test]
-    fn an_outage_over_before_the_fold_is_read_is_two_calls() {
+    fn an_outage_over_before_the_state_is_read_is_two_calls() {
         use Connection::{Connected, Disconnected};
         let mut reported = None;
-        assert_eq!(edges(&mut reported, fold(false, 0)), []);
-        assert_eq!(edges(&mut reported, fold(true, 0)), [Connected]);
+        assert_eq!(edges(&mut reported, sent(false, 0)), []);
+        assert_eq!(edges(&mut reported, sent(true, 0)), [Connected(CONNECT)]);
         assert_eq!(
-            edges(&mut reported, fold(true, 2)),
-            [Disconnected, Connected, Disconnected, Connected]
+            edges(&mut reported, sent(true, 2)),
+            [Disconnected, Connected(CONNECT)]
         );
-        assert_eq!(edges(&mut reported, fold(false, 3)), [Disconnected]);
-        assert_eq!(edges(&mut reported, fold(false, 3)), []);
+        assert_eq!(edges(&mut reported, sent(false, 3)), [Disconnected]);
+        assert_eq!(edges(&mut reported, sent(false, 3)), []);
+    }
+
+    /// A connection that came and went before the state is read is not
+    /// reported: the handler reads what its connect found from the call,
+    /// and an ended connection has nothing left to read.
+    #[test]
+    fn a_connection_ended_before_the_state_is_read_is_not_reported() {
+        use Connection::{Connected, Disconnected};
+        let mut reported = None;
+        assert_eq!(edges(&mut reported, sent(false, 0)), []);
+        assert_eq!(edges(&mut reported, sent(false, 1)), []);
+        assert_eq!(edges(&mut reported, sent(true, 1)), [Connected(CONNECT)]);
+        assert_eq!(edges(&mut reported, sent(false, 3)), [Disconnected]);
+        let array = Connect {
+            element_count: 8,
+            ..CONNECT
+        };
+        let now = Sent {
+            outages: 3,
+            connection: Some(array),
+        };
+        assert_eq!(edges(&mut reported, now), [Connected(array)]);
     }
 
     /// The first call is the state the channel is in when first asked, not
     /// the outages before it.
     #[test]
     fn the_first_call_is_the_state_when_asked() {
+        let connected = Connection::Connected(CONNECT);
         let mut reported = None;
-        assert_eq!(edges(&mut reported, fold(true, 2)), [Connection::Connected]);
+        assert_eq!(edges(&mut reported, sent(true, 2)), [connected]);
         let mut reported = None;
-        assert_eq!(edges(&mut reported, fold(false, 2)), []);
-        assert_eq!(edges(&mut reported, fold(true, 2)), [Connection::Connected]);
+        assert_eq!(edges(&mut reported, sent(false, 2)), []);
+        assert_eq!(edges(&mut reported, sent(true, 2)), [connected]);
     }
     mod turns {
         use super::*;
@@ -569,18 +584,18 @@ mod tests {
             Value(f64),
         }
 
-        /// A channel's turns, its fold moved by the test as the callback
-        /// thread moves it, with a handler and a subscription.
+        /// A channel's turns, its sent state moved by the test as the
+        /// callback thread moves it, with a handler and a subscription.
         struct Channel {
             turns: Arc<Turns>,
-            fold: Arc<parking_lot::Mutex<ConnFold>>,
+            sent: Arc<parking_lot::Mutex<Sent>>,
             handler: Target,
             sub: Option<Target>,
         }
 
         fn channel() -> Channel {
-            let fold = Arc::new(parking_lot::Mutex::new(super::fold(true, 0)));
-            let read = fold.clone();
+            let sent = Arc::new(parking_lot::Mutex::new(super::sent(true, 0)));
+            let read = sent.clone();
             let turns = Turns::new(move || *read.lock());
             let handler = turns.add(|state, target| {
                 state.handlers.insert(target, Handler::default());
@@ -590,7 +605,7 @@ mod tests {
             });
             Channel {
                 turns,
-                fold,
+                sent,
                 handler,
                 sub: Some(sub),
             }
@@ -602,9 +617,9 @@ mod tests {
         }
 
         impl Channel {
-            /// The callback thread: the fold moves, then `v` is called.
-            fn event(&self, fold: ConnFold, v: f64) {
-                *self.fold.lock() = fold;
+            /// The callback thread: the sent state moves, then `v` is called.
+            fn event(&self, sent: Sent, v: f64) {
+                *self.sent.lock() = sent;
                 self.turns.event(self.sub().target, value(v));
             }
 
@@ -663,15 +678,15 @@ mod tests {
         fn a_change_is_called_in_its_place_among_the_values() {
             for handler_first in [false, true] {
                 let ch = channel();
-                ch.event(fold(true, 0), 1.0);
-                ch.event(fold(true, 1), 2.0);
+                ch.event(sent(true, 0), 1.0);
+                ch.event(sent(true, 1), 2.0);
                 assert_eq!(
                     ch.network(handler_first),
                     [
-                        Call::Conn(Connected),
+                        Call::Conn(Connected(CONNECT)),
                         Call::Value(1.0),
                         Call::Conn(Disconnected),
-                        Call::Conn(Connected),
+                        Call::Conn(Connected(CONNECT)),
                         Call::Value(2.0),
                     ],
                     "handler first: {handler_first}"
@@ -684,9 +699,9 @@ mod tests {
         #[test]
         fn a_change_read_by_the_network_thread_waits_for_the_values_before_it() {
             let ch = channel();
-            assert_eq!(ch.take_conn(), Some(Call::Conn(Connected)));
-            ch.event(fold(true, 0), 1.0);
-            *ch.fold.lock() = fold(false, 1);
+            assert_eq!(ch.take_conn(), Some(Call::Conn(Connected(CONNECT))));
+            ch.event(sent(true, 0), 1.0);
+            *ch.sent.lock() = sent(false, 1);
             assert_eq!(ch.take_conn(), None, "called before the value ahead of it");
             assert_eq!(
                 ch.network(true),
@@ -698,9 +713,9 @@ mod tests {
         #[test]
         fn a_dropped_targets_calls_hold_up_no_other() {
             let mut ch = channel();
-            assert_eq!(ch.take_conn(), Some(Call::Conn(Connected)));
-            ch.event(fold(true, 0), 1.0);
-            *ch.fold.lock() = fold(false, 1);
+            assert_eq!(ch.take_conn(), Some(Call::Conn(Connected(CONNECT))));
+            ch.event(sent(true, 0), 1.0);
+            *ch.sent.lock() = sent(false, 1);
             assert_eq!(ch.take_conn(), None);
             drop(ch.sub.take());
             assert_eq!(ch.take_conn(), Some(Call::Conn(Disconnected)));

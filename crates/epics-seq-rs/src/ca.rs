@@ -202,23 +202,24 @@ impl<V: ProgramVars> Program<V> {
         store: impl FnOnce(&mut ProgDyn, Arc<PvVar>),
     ) -> Result<(), (PvStat, &'static str)> {
         let prog = Arc::downgrade(self);
-        let pvid = PvVar::create(&self.pv_sys, name, move |connected| {
+        let pvid = PvVar::create(&self.pv_sys, name, move |connect| {
             if let Some(prog) = prog.upgrade() {
-                prog.seq_conn_handler(ch, connected)
+                prog.seq_conn_handler(ch, connect)
             }
         })
         .map_err(|status| (status, NO_CONTEXT))?;
-        let in_process = pvid.in_process();
+        let in_process = pvid.in_process().then(|| pvid.count());
         store(d, Arc::new(pvid));
-        if in_process && self.conn_change(d, ch, true) {
+        if in_process.is_some() && self.conn_change(d, ch, in_process) {
             self.ss_wakeup(0);
         }
         Ok(())
     }
 
-    /// `seq_conn_handler`.
-    fn seq_conn_handler(self: &Arc<Self>, ch: ChId, connected: bool) {
-        if self.conn_change(&mut self.dynamic.lock(), ch, connected) {
+    /// `seq_conn_handler`, with the element count of the connect it
+    /// reports, `None` for a disconnect.
+    fn seq_conn_handler(self: &Arc<Self>, ch: ChId, connect: Option<u32>) {
+        if self.conn_change(&mut self.dynamic.lock(), ch, connect) {
             // Every state set: the connect and monitor counts act as
             // monitored anonymous channels in when-conditions.
             self.ss_wakeup(0);
@@ -227,7 +228,8 @@ impl<V: ProgramVars> Program<V> {
 
     /// The `sp->lock` half of `seq_conn_handler`: false, waking nobody, when
     /// the channel is anonymous.
-    fn conn_change(self: &Arc<Self>, d: &mut ProgDyn, ch: ChId, connected: bool) -> bool {
+    fn conn_change(self: &Arc<Self>, d: &mut ProgDyn, ch: ChId, connect: Option<u32>) -> bool {
+        let connected = connect.is_some();
         let n = ch.index();
         let chan = &self.chans[n];
         let Some(changed) = d.set_connected(ch, connected) else {
@@ -250,12 +252,7 @@ impl<V: ProgramVars> Program<V> {
             return true;
         }
         let monitored = chan.monitored.load(Ordering::Relaxed);
-        if connected {
-            let db_count = d
-                .dbch(ch)
-                .and_then(|dbch| dbch.pvid.as_ref())
-                .expect("seq_conn_handler: a connect before the pv was stored")
-                .count();
+        if let Some(db_count) = connect {
             self.signal_if_ready(d);
             chan.db_count
                 .store(chan.def.count.min(db_count), Ordering::Relaxed);
@@ -460,10 +457,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
     use std::time::Duration;
 
-    use epics_base_rs::runtime::task::test_block_on;
     use epics_base_rs::server::database::PvDatabase;
-    use epics_base_rs::server::records::waveform::WaveformRecord;
-    use epics_base_rs::types::{DbFieldType, EpicsValue, WallTime};
+    use epics_base_rs::types::{EpicsValue, WallTime};
 
     use super::*;
     use crate::program::{
@@ -623,8 +618,9 @@ mod tests {
 
     const X: ChId = ChId(0);
 
-    fn conn(p: &Arc<Program<Vars>>, connected: bool) {
-        assert!(p.conn_change(&mut p.dynamic.lock(), X, connected));
+    /// A connect of `count` elements; `None`, a disconnect.
+    fn conn(p: &Arc<Program<Vars>>, count: Option<u32>) {
+        assert!(p.conn_change(&mut p.dynamic.lock(), X, count));
     }
 
     fn counts(p: &Program<Vars>) -> (u32, u32) {
@@ -702,28 +698,18 @@ mod tests {
     #[test]
     fn a_connect_counts_once_and_takes_the_smaller_count() {
         let p = prog(false);
-        conn(&p, true);
+        // A pv of no elements.
+        conn(&p, Some(0));
         assert_eq!(counts(&p), (1, 0));
         assert!(p.ready.wait_timeout(0.0), "all channels are in");
-        // The pv reports 0 elements until its server answers.
         assert_eq!(p.chans[0].db_count.load(Ordering::Relaxed), 0);
-        conn(&p, true);
+        conn(&p, Some(0));
         assert_eq!(counts(&p), (1, 0), "a second connect changes nothing");
         assert!(!p.ready.wait_timeout(0.0));
 
         // A pv of more elements than the variable's one.
-        let db = PvDatabase::new();
-        let wf = test_block_on(async {
-            db.add_record("WF", Box::new(WaveformRecord::new(10, DbFieldType::Double)))
-                .await
-                .unwrap();
-            db.ca_client().create_channel("WF").await.unwrap()
-        });
-        conn(&p, false);
-        p.dynamic
-            .lock()
-            .set_pvid(X, Arc::new(PvVar::on_channel("WF", wf)));
-        conn(&p, true);
+        conn(&p, None);
+        conn(&p, Some(10));
         assert_eq!(p.chans[0].db_count.load(Ordering::Relaxed), 1);
     }
 
@@ -731,8 +717,8 @@ mod tests {
     fn a_connection_change_of_an_anonymous_channel_wakes_nobody() {
         let p = prog(false);
         drop(p.dynamic.lock().unassign_dbch(X));
-        p.seq_conn_handler(X, true);
-        p.seq_conn_handler(X, false);
+        p.seq_conn_handler(X, Some(1));
+        p.seq_conn_handler(X, None);
         for ss in &p.ss {
             assert!(!ss.sync_sem.wait_timeout(0.0));
         }
@@ -741,31 +727,31 @@ mod tests {
     #[test]
     fn a_disconnect_ends_every_state_sets_pending_requests() {
         let p = prog(false);
-        conn(&p, true);
+        conn(&p, Some(1));
         p.ready.wait_timeout(0.0);
         for (ss, slot) in [(0, &p.ss[0].get_req[0]), (1, &p.ss[1].put_req[0])] {
             *slot.lock() = Some(Arc::new(PvReq { ch: X, ss }));
         }
-        conn(&p, false);
+        conn(&p, None);
         assert_eq!(counts(&p), (0, 0));
         for ss in &p.ss {
             assert!(ss.get_req[0].lock().is_none() && ss.put_req[0].lock().is_none());
             assert!(ss.sync_sem.wait_timeout(0.0));
         }
-        conn(&p, false);
+        conn(&p, None);
         assert_eq!(counts(&p), (0, 0), "a second disconnect changes nothing");
     }
 
     #[test]
     fn a_monitored_channel_is_ready_after_its_first_event() {
         let p = prog(true);
-        conn(&p, true);
+        conn(&p, Some(1));
         assert!(pvid(&p).monitor_is_on());
         assert!(!p.ready.wait_timeout(0.0), "no monitor yet");
         first_event(&p);
         assert_eq!(counts(&p), (1, 1));
         assert!(p.ready.wait_timeout(0.0));
-        conn(&p, false);
+        conn(&p, None);
         assert!(!pvid(&p).monitor_is_on());
         assert_eq!(counts(&p), (0, 0));
     }
@@ -773,10 +759,10 @@ mod tests {
     #[test]
     fn a_disconnect_before_the_first_event_leaves_the_count_at_zero() {
         let p = prog(true);
-        conn(&p, true);
-        conn(&p, false);
+        conn(&p, Some(1));
+        conn(&p, None);
         assert_eq!(counts(&p), (0, 0), "C wraps it below zero here");
-        conn(&p, true);
+        conn(&p, Some(1));
         first_event(&p);
         assert_eq!(counts(&p), (1, 1));
         assert!(p.ready.wait_timeout(0.0));
@@ -785,7 +771,7 @@ mod tests {
     #[test]
     fn monitor_on_again_counts_the_next_event_once() {
         let p = prog(true);
-        conn(&p, true);
+        conn(&p, Some(1));
         first_event(&p);
         assert_eq!(p.seq_camonitor(X, true), PvStat::Ok);
         assert!(pvid(&p).monitor_is_on());
@@ -829,7 +815,7 @@ mod tests {
     #[test]
     fn the_first_monitor_event_makes_the_program_ready() {
         let p = prog(true);
-        conn(&p, true);
+        conn(&p, Some(1));
         assert!(!p.ready.wait_timeout(0.0));
         deliver(&p, PvEventType::Monitor, Some(&value(2.5, 0)));
         assert_eq!(counts(&p), (1, 1));
@@ -913,9 +899,9 @@ mod tests {
     #[test]
     fn the_connect_wait_lasts_until_each_channel_and_first_monitor_is_in() {
         let p = prog(false);
-        waits_until(&p, || conn(&p, true));
+        waits_until(&p, || conn(&p, Some(1)));
         let p = prog(true);
-        conn(&p, true);
+        conn(&p, Some(1));
         waits_until(&p, || first_event(&p));
     }
 

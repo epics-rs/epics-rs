@@ -10,11 +10,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use epics_base_rs::error::CaResult;
-use epics_base_rs::server::database::{ClientChannel, ClientSubscription, Connection, PvDatabase};
+use epics_base_rs::server::database::{
+    ClientChannel, ClientSubscription, Connect, Connection, PvDatabase,
+};
 use epics_base_rs::server::ioc_app::{IocApplication, RunOutcome};
 use epics_base_rs::server::records::ai::AiRecord;
 use epics_base_rs::server::snapshot::Snapshot;
-use epics_base_rs::types::{DBR_CTRL_DOUBLE, DBR_STRING, DBR_TIME_DOUBLE, EpicsValue};
+use epics_base_rs::types::{DBR_CTRL_DOUBLE, DBR_STRING, DBR_TIME_DOUBLE, DbFieldType, EpicsValue};
 use epics_ca_rs::calink::{install_calink_resolver, register_calink_commands};
 use epics_ca_rs::protocol::{CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CaHeader};
 use epics_ca_rs::server::CaServer;
@@ -103,7 +105,7 @@ async fn a_served_name_is_an_in_process_channel() {
         |db| async move {
             let ctx = db.ca_client();
             let ao = ctx.create_channel("CC:AO").await.expect("served name");
-            assert_eq!(ao.next_connection().await, Some(Connection::Connected));
+            assert!(ao.connected().await.is_some());
             assert_eq!(ao.element_count(), Some(1));
 
             let ctrl = ao.get(DBR_CTRL_DOUBLE, 1).await.expect("ctrl get");
@@ -190,9 +192,19 @@ async fn an_unserved_name_goes_to_the_network_context() {
                 .create_channel("CCNET:AI")
                 .await
                 .expect("a network half is registered");
+            let (changes, mut changed) = tokio::sync::mpsc::unbounded_channel();
+            let _handler = ai
+                .subscribe_connection(Box::new(move |c| {
+                    let _ = changes.send(c);
+                }))
+                .expect("a connection handler");
             assert_eq!(
-                within("never connected", ai.next_connection()).await,
-                Some(Connection::Connected)
+                within("never connected", changed.recv()).await,
+                Some(Connection::Connected(Connect {
+                    native_type: DbFieldType::Double,
+                    element_count: 1,
+                    access: (true, true),
+                }))
             );
             let ctrl = ai.get(DBR_CTRL_DOUBLE, 1).await.expect("ctrl get");
             assert_eq!(ctrl.value.to_f64(), Some(3.0));
@@ -213,7 +225,7 @@ async fn an_unserved_name_goes_to_the_network_context() {
 
             stop_tx.send(()).unwrap();
             assert_eq!(
-                within("the disconnect was not reported", ai.next_connection()).await,
+                within("the disconnect was not reported", changed.recv()).await,
                 Some(Connection::Disconnected)
             );
         },
@@ -254,10 +266,7 @@ async fn a_network_string_monitor_of_an_enum_delivers_its_state_string() {
                 .create_channel("CCNET:BI")
                 .await
                 .expect("a network half is registered");
-            assert_eq!(
-                within("never connected", bi.next_connection()).await,
-                Some(Connection::Connected)
-            );
+            assert!(within("never connected", bi.connected()).await.is_some());
             let (tx, mut monitor) = tokio::sync::mpsc::unbounded_channel();
             let callback = Box::new(move |event: CaResult<Snapshot>| {
                 if let Ok(s) = event {
@@ -391,10 +400,7 @@ async fn a_network_get_waits_for_its_answer_with_no_deadline() {
         .create_channel("CCGET:AI")
         .await
         .expect("a network half is registered");
-    assert_eq!(
-        within("never connected", ai.next_connection()).await,
-        Some(Connection::Connected)
-    );
+    assert!(within("never connected", ai.connected()).await.is_some());
     let mut got = std::pin::pin!(ai.get(DBR_TIME_DOUBLE, 1));
     let early = tokio::time::timeout(Duration::from_secs(31), got.as_mut()).await;
     assert!(early.is_err(), "the get ended unanswered: {early:?}");

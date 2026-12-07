@@ -66,8 +66,8 @@ use epics_base_rs::types::{
     DBR_STRING, DBR_TIME_INT, DBR_TIME_STRING, DbFieldType, EpicsValue, PvString, decode_dbr,
 };
 
-pub(crate) use state::ConnFold;
 pub use state::{ChannelState, ConnectionEvent};
+pub(crate) use state::{ConnFold, ConnState};
 
 /// DBR type code to request for an ENUM field's *default* readback,
 /// mirroring the C CLI tools (`caget.c:177-182`, `camonitor.c:156-160`,
@@ -3496,6 +3496,11 @@ impl CaChannel {
     /// receiver that lost nothing holds (see [`state::ConnFold`]).
     pub(crate) fn conn_fold(&self) -> state::ConnFold {
         self.conn_tx.fold()
+    }
+
+    /// The connection state this channel's receivers were last sent.
+    pub(crate) fn conn_sent(&self) -> state::ConnState {
+        self.conn_tx.sent()
     }
 
     /// The owning client's reactor.

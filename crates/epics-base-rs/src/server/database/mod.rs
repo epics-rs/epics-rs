@@ -29,7 +29,7 @@ mod subroutine_context;
 pub use crate::server::record::OwnRecord;
 pub use ca_client::{
     Answered, CaClientContext, CaClientService, ClientChannel, ClientFuture, ClientSubscription,
-    Connection, EvDisallow, GetSlot, InProcessChannel, InProcessEvents,
+    Connect, Connection, EvDisallow, GetSlot, InProcessChannel, InProcessEvents,
     InProcessOrderedSubscription, InProcessSubscription, IssuedGet, NetworkValues, Ordered,
     OrderedReads, OrderedSubscription, PutCompletion,
 };

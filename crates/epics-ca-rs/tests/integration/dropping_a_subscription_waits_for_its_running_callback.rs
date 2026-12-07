@@ -24,8 +24,7 @@ use std::time::{Duration, Instant};
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::task::{background_init, block_on_sync};
 use epics_base_rs::server::database::{
-    CaClientContext, ClientChannel, ClientSubscription, Connection, InProcessSubscription,
-    PvDatabase,
+    CaClientContext, ClientChannel, ClientSubscription, InProcessSubscription, PvDatabase,
 };
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::{FieldDesc, FieldMetadataOverride, Record};
@@ -250,12 +249,8 @@ fn on_a_blocking_thread(body: impl FnOnce() + Send + 'static) {
 fn connect(ctx: &CaClientContext, name: &str) -> Arc<dyn ClientChannel> {
     block_on_sync(async {
         let ch = ctx.create_network(name).await.expect("channel");
-        while let Some(c) = ch.next_connection().await {
-            if c == Connection::Connected {
-                return ch;
-            }
-        }
-        panic!("{name} never connected")
+        assert!(ch.connected().await.is_some(), "{name} never connected");
+        ch
     })
     .expect("a plain test thread may block")
 }

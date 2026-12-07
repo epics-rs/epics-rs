@@ -2426,7 +2426,7 @@ mod tests {
             write: true,
         };
         view.lane()
-            .announce(|s| s.connected(all, Some(DbFieldType::Long)));
+            .announce(|s| s.connected(all, Some(DbFieldType::Long), 1));
         tx.value(long_snap(1));
         assert!(
             rx.take().is_pending(),
@@ -2461,7 +2461,7 @@ mod tests {
             write: true,
         };
         view.lane()
-            .announce(|s| s.connected(all, Some(DbFieldType::Long)));
+            .announce(|s| s.connected(all, Some(DbFieldType::Long), 1));
         epics_base_rs::runtime::task::timeout(FACT_BUDGET, lane.drained())
             .await
             .expect("the connect was sent");
@@ -2513,7 +2513,7 @@ mod tests {
             write: true,
         };
         view.lane()
-            .announce(|s| s.connected(all, Some(DbFieldType::Long)));
+            .announce(|s| s.connected(all, Some(DbFieldType::Long), 1));
         tx.value(long_snap(1));
         let (took_tx, took) = std::sync::mpsc::channel();
         CallbackLane::inline().run(move || {

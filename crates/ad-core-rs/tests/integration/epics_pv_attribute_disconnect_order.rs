@@ -18,8 +18,8 @@ use asyn_rs::services::PortServices;
 use asyn_rs::trace::{TraceFile, TraceMask};
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::database::{
-    CaClientService, ClientChannel, ClientSubscription, Connection, GetSlot, InProcessEvents,
-    IssuedGet, LinkRef, LinkSet, PutCompletion, PvDatabase,
+    CaClientService, ClientChannel, ClientSubscription, Connect, Connection, GetSlot,
+    InProcessEvents, IssuedGet, LinkRef, LinkSet, PutCompletion, PvDatabase,
 };
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::snapshot::Snapshot;
@@ -27,6 +27,13 @@ use epics_base_rs::types::{DbFieldType, EpicsValue};
 use fact_budget::FACT_BUDGET;
 
 const PV: &str = "ADORDER:Value";
+
+/// What the script's channel's every connect finds.
+const DOUBLE: Connect = Connect {
+    native_type: DbFieldType::Double,
+    element_count: 1,
+    access: (true, true),
+};
 
 type OnValue = Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>;
 type OnConnection = Box<dyn Fn(Connection) + Send + Sync>;
@@ -52,10 +59,6 @@ impl ClientChannel for Script {
 
     fn access(&self) -> (bool, bool) {
         (true, true)
-    }
-
-    async fn next_connection(&self) -> Option<Connection> {
-        None
     }
 
     fn subscribe_connection(&self, handler: OnConnection) -> Result<ClientSubscription, String> {
@@ -166,7 +169,7 @@ impl Monitored {
         })
         .await;
         let on_connection = script.on_connection.lock().unwrap().clone().unwrap();
-        on_connection(Connection::Connected);
+        on_connection(Connection::Connected(DOUBLE));
         until("the monitor never subscribed", || {
             script.on_value.lock().unwrap().is_some()
         })
@@ -247,7 +250,7 @@ async fn a_disconnect_lands_between_the_values_around_it() {
     assert_eq!(m.source.evaluate(), NDAttrValue::Float64(1.5));
     (m.on_connection)(Connection::Disconnected);
     assert_eq!(m.source.evaluate(), NDAttrValue::Undefined);
-    (m.on_connection)(Connection::Connected);
+    (m.on_connection)(Connection::Connected(DOUBLE));
     m.value(2.5);
     assert_eq!(m.source.evaluate(), NDAttrValue::Float64(2.5));
     let disconnects = m.disconnects();

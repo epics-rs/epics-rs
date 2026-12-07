@@ -46,36 +46,45 @@ pub type PutCompletion = ClientFuture<Result<(), String>>;
 /// (`cs_conn` / `cs_prev_conn`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Connection {
-    Connected,
+    Connected(Connect),
     Disconnected,
+}
+
+/// What a connect found, as libca's connection handler reads it with
+/// `ca_field_type`, `ca_element_count` and `ca_read_access` /
+/// `ca_write_access` under the callback lock, where the connection it is
+/// called for still holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Connect {
+    pub native_type: DbFieldType,
+    pub element_count: u32,
+    pub access: (bool, bool),
 }
 
 /// One `chid`.
 #[async_trait::async_trait]
 pub trait ClientChannel: Send + Sync {
-    /// `ca_field_type`; `None` while the channel has never connected.
+    /// `ca_field_type`; `None` while the channel is not connected.
     fn native_type(&self) -> Option<DbFieldType>;
 
-    /// `ca_element_count`; `None` while the channel has never connected.
+    /// `ca_element_count`; `None` while the channel is not connected.
     fn element_count(&self) -> Option<u32>;
 
     /// `ca_read_access` / `ca_write_access`.
     fn access(&self) -> (bool, bool);
 
-    /// The next connection-handler call. The first is the state the channel
-    /// is in when it is first asked; `None` once the channel is gone.
-    async fn next_connection(&self) -> Option<Connection>;
-
-    /// `ca_create_channel`'s connection handler: called with each change
-    /// [`Self::next_connection`] reports, from the channel's connect (at once
-    /// when it is connected now), until the returned subscription drops. A
+    /// `ca_create_channel`'s connection handler: called with each connect
+    /// and disconnect, from the channel's connect (at once when it is
+    /// connected now), until the returned subscription drops. A
     /// network channel calls it on the thread its subscriptions are called
     /// on, one call at a time with theirs and in its place among their
     /// events, as libca calls both from its receive thread: no event after
     /// a change reaches a subscription before the handler hears of it, nor
-    /// the change before the events ahead of it. An in-process channel calls
-    /// it once, `Connected`, on the calling thread, as `dbChannelIO` connects
-    /// (`dbChannelIO.cpp:43-47`).
+    /// the change before the events ahead of it. A connect is reported only
+    /// while its connection holds, with what it found, which the channel's
+    /// own reads may no longer show by the time the handler runs. An
+    /// in-process channel calls it once, `Connected`, on the calling
+    /// thread, as `dbChannelIO` connects (`dbChannelIO.cpp:43-47`).
     fn subscribe_connection(
         &self,
         handler: Box<dyn Fn(Connection) + Send + Sync>,
@@ -175,6 +184,23 @@ impl dyn ClientChannel + '_ {
             IssuedGet::Ready(got) => got.take(),
             IssuedGet::Pending(reply) => reply.await,
         }
+    }
+
+    /// Until the channel connects, as `ca_pend_io` waits for a search: what
+    /// the connect found, `None` when the channel refuses the handler or
+    /// drops it unconnected. A channel that never connects is waited on for
+    /// good; the caller bounds it.
+    pub async fn connected(&self) -> Option<Connect> {
+        let (connects, mut connected) = tokio::sync::watch::channel(None);
+        let handler = self.subscribe_connection(Box::new(move |c| {
+            if let Connection::Connected(connect) = c {
+                connects.send_replace(Some(connect));
+            }
+        }));
+        let Ok(_handler) = handler else {
+            return None;
+        };
+        *connected.wait_for(Option::is_some).await.ok()?
     }
 }
 
@@ -341,7 +367,6 @@ impl CaClientContext {
                     queued: AtomicBool::new(false),
                 }),
                 bridge: db.inner.link_puts.network().cloned(),
-                announced: std::sync::atomic::AtomicBool::new(false),
             }));
         }
         let service = db.inner.ca_links.client_service()?;
@@ -1275,7 +1300,6 @@ struct LocalClientChannel {
     local: Arc<LocalPuts>,
     /// The database's reactor, `None` when it captured none.
     bridge: Option<BlockingBridge>,
-    announced: std::sync::atomic::AtomicBool,
 }
 
 struct LocalPuts {
@@ -1374,31 +1398,15 @@ impl ClientChannel for LocalClientChannel {
         (true, true)
     }
 
-    async fn next_connection(&self) -> Option<Connection> {
-        if !self
-            .announced
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            return Some(Connection::Connected);
-        }
-        // `dbChannelIO` never disconnects. The wait keeps its waker, so the
-        // exec backend, which drops a task no waker reaches, keeps the task
-        // and what it holds until it is aborted.
-        let mut held: Option<std::task::Waker> = None;
-        std::future::poll_fn(|cx| {
-            if !held.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
-                held = Some(cx.waker().clone());
-            }
-            Poll::Pending
-        })
-        .await
-    }
-
     fn subscribe_connection(
         &self,
         handler: Box<dyn Fn(Connection) + Send + Sync>,
     ) -> Result<ClientSubscription, String> {
-        handler(Connection::Connected);
+        handler(Connection::Connected(Connect {
+            native_type: self.local.chan.native_type(),
+            element_count: self.local.chan.element_count(),
+            access: (true, true),
+        }));
         Ok(ClientSubscription::new(handler))
     }
 

@@ -1041,7 +1041,8 @@ impl PvaClient {
     }
 
     /// Start a GET and return a [`PvaOperation`](crate::client_native::PvaOperation) handle the caller can
-    /// `wait()`, `cancel()`, or `interrupt()` from any task.
+    /// `wait()` on or `cancel()`; another task interrupts that wait through
+    /// [`interrupter()`](crate::client_native::PvaOperation::interrupter).
     /// pvxs `Operation` parity for callers that need to start now and
     /// wait later from a different context, or be able to cancel from
     /// outside the awaiting task.

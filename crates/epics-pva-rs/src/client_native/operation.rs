@@ -10,8 +10,9 @@
 //!   reports whether the operation was still active and acts as a
 //!   synchronization point, blocking until the spawned task has fully
 //!   torn down before it returns (pvxs `client.h:127-130`).
-//! - You want a thread-safe `interrupt()` that wakes a `wait()`
-//!   without cancelling the underlying operation, mirroring pvxs
+//! - You want an `interrupt()`, callable from any task through
+//!   [`PvaOperation::interrupter`], that wakes a `wait()` without
+//!   cancelling the underlying operation, mirroring pvxs
 //!   `Operation::interrupt`.
 //!
 //! The handle is constructed from any future that returns
@@ -26,7 +27,7 @@ use tokio::sync::{Notify, oneshot, watch};
 use crate::error::{PvaError, PvaResult};
 
 /// Outcome of a single `wait` body, computed while the result receiver
-/// is borrowed; the `done` flag is updated afterwards so the borrow
+/// is borrowed; the result state is updated afterwards so the borrow
 /// never overlaps the `&mut self` write.
 enum WaitOutcome<T> {
     /// The operation completed and produced a result.
@@ -35,8 +36,18 @@ enum WaitOutcome<T> {
     Aborted,
     /// `interrupt()` woke the waiter; the operation keeps running.
     Interrupted,
-    /// `cancel()` fired.
-    Cancelled,
+}
+
+/// Interrupts one operation's current or next [`PvaOperation::wait`], from
+/// any task: the handle's `wait` borrows it mutably for the whole await.
+#[derive(Clone)]
+pub struct Interrupter(Arc<Notify>);
+
+impl Interrupter {
+    /// See [`PvaOperation::interrupt`].
+    pub fn interrupt(&self) {
+        self.0.notify_one();
+    }
 }
 
 /// The op's final result, as `wait` has seen it.
@@ -65,8 +76,8 @@ pub struct PvaOperation<T: Send + 'static> {
     /// still collect the result — matching pvxs `Operation::wait(timeout)`,
     /// which can be retried after a timeout.
     result: ResultState<T>,
-    /// Pulsed by [`Self::interrupt`]; `wait*` selects on this and
-    /// returns `PvaError::Interrupted` — a distinct variant
+    /// Holds at most one interrupt no `wait` has taken yet; `wait` selects
+    /// on it and returns `PvaError::Interrupted` — a distinct variant
     /// from `PvaError::Timeout` so callers can tell an operator-driven
     /// wake-up from a real deadline.
     interrupt: Arc<Notify>,
@@ -287,18 +298,17 @@ impl<T: Send + 'static> PvaOperation<T> {
         }
 
         let interrupt = self.interrupt.clone();
-        let cancelled = self.cancelled.clone();
         // Borrow the receiver by `&mut` so a timeout/interrupt leaves it
         // in place for a later `wait`. `oneshot::Receiver`
         // is `Unpin`, so `&mut rx` is itself a `Future`.
         let body = async {
             tokio::select! {
+                biased;
                 v = &mut *rx => match v {
                     Ok(r) => WaitOutcome::Completed(r),
                     Err(_) => WaitOutcome::Aborted,
                 },
                 _ = interrupt.notified() => WaitOutcome::Interrupted,
-                _ = wait_for_cancel(cancelled) => WaitOutcome::Cancelled,
             }
         };
         let outcome = match timeout {
@@ -318,7 +328,6 @@ impl<T: Send + 'static> PvaOperation<T> {
             // Interrupt/timeout do not consume; a later `wait` retries.
             // interrupt is its own variant, not Timeout.
             WaitOutcome::Interrupted => Err(PvaError::Interrupted),
-            WaitOutcome::Cancelled => Err(PvaError::Protocol("Operation cancelled".into())),
             WaitOutcome::Aborted => {
                 self.result = ResultState::Aborted;
                 Err(self.abort_error())
@@ -368,11 +377,19 @@ impl<T: Send + 'static> PvaOperation<T> {
         was_active
     }
 
-    /// Wake a pending [`Self::wait`] without cancelling the operation
-    /// — the wait returns `PvaError::Interrupted` and the
-    /// underlying op keeps running. Mirrors pvxs `Operation::interrupt`.
+    /// Wake the pending [`Self::wait`], or the next one, without cancelling
+    /// the operation — that wait returns `PvaError::Interrupted` and the
+    /// underlying op keeps running. Latched as pvxs `Operation::interrupt`
+    /// is (`client.cpp:302-311,334-338`), but taken by the one wait it
+    /// wakes, so a later wait can still collect the result.
     pub fn interrupt(&self) {
-        self.interrupt.notify_waiters();
+        self.interrupter().interrupt();
+    }
+
+    /// An [`Interrupter`] for this operation, for a task other than the
+    /// one waiting.
+    pub fn interrupter(&self) -> Interrupter {
+        Interrupter(self.interrupt.clone())
     }
 
     /// True iff the operation has reached a terminal state — it produced a
@@ -403,12 +420,6 @@ impl<T: Send + 'static> Drop for PvaOperation<T> {
         // background work. pvxs's RAII `~Operation` does the same
         // (calls cancel internally).
         self.join.abort();
-    }
-}
-
-async fn wait_for_cancel(flag: Arc<std::sync::atomic::AtomicBool>) {
-    while !flag.load(std::sync::atomic::Ordering::Acquire) {
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -443,11 +454,13 @@ mod tests {
             let _ = gate.await;
             Ok(7)
         });
-        let interrupter = op.interrupt.clone();
-        let (r, ()) = futures_util::future::join(op.wait(Some(DONE_WAIT)), async move {
-            interrupter.notify_waiters()
-        })
-        .await;
+        let interrupter = op.interrupter();
+        let (r, ()) =
+            futures_util::future::join(
+                op.wait(Some(DONE_WAIT)),
+                async move { interrupter.interrupt() },
+            )
+            .await;
         // interrupt is its own variant, not Timeout.
         assert!(matches!(r, Err(PvaError::Interrupted)));
         assert!(
@@ -460,6 +473,25 @@ mod tests {
         let v = op.wait(Some(DONE_WAIT)).await.unwrap();
         assert_eq!(v, 7);
         assert!(op.is_done());
+    }
+
+    /// An interrupt with no wait pending is kept for the next wait, and only
+    /// for that one.
+    #[epics_macros_rs::epics_test]
+    async fn an_interrupt_before_wait_interrupts_the_next_wait() {
+        let (release, gate) = oneshot::channel::<()>();
+        let mut op = PvaOperation::<i32>::spawn(&crate::test_reactor(), async move {
+            let _ = gate.await;
+            Ok(3)
+        });
+        op.interrupt();
+        op.interrupt();
+        assert!(matches!(
+            op.wait(Some(DONE_WAIT)).await,
+            Err(PvaError::Interrupted)
+        ));
+        release.send(()).unwrap();
+        assert_eq!(op.wait(Some(DONE_WAIT)).await.unwrap(), 3);
     }
 
     /// a real deadline expiry and an explicit interrupt must
@@ -482,11 +514,13 @@ mod tests {
             let _ = gate.await;
             Ok(1)
         });
-        let interrupter = op.interrupt.clone();
-        let (interrupted, ()) = futures_util::future::join(op.wait(Some(DONE_WAIT)), async move {
-            interrupter.notify_waiters()
-        })
-        .await;
+        let interrupter = op.interrupter();
+        let (interrupted, ()) =
+            futures_util::future::join(
+                op.wait(Some(DONE_WAIT)),
+                async move { interrupter.interrupt() },
+            )
+            .await;
         assert!(matches!(interrupted, Err(PvaError::Interrupted)));
         assert!(!matches!(interrupted, Err(PvaError::Timeout)));
     }

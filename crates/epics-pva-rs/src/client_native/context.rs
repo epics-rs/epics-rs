@@ -2333,12 +2333,15 @@ impl PvaClient {
                         channel.cached_get.lock().keep(warm);
                         Ok(d.value)
                     }
-                    // Refused, or its op went with its channel or circuit (a
-                    // fault included): drop the warm GET, which ends its op,
-                    // and run the GET again as a fresh one, which re-queues as
-                    // pvxs puts a GET back on its channel
-                    // (clientget.cpp:380-404).
-                    Ok(Err(_)) | Err(PvaError::Disconnected) => {
+                    // A refusal is the GET's answer, as pvxs hands a refused
+                    // re-exec its RemoteError (clientget.cpp:520-526); the op
+                    // is not kept, and its drop ends it as `_cancel`.
+                    Ok(Err(e)) => Err(e),
+                    // Its op went with its channel or circuit (a fault
+                    // included): drop the warm GET, which ends its op, and run
+                    // the GET again as a fresh one, which re-queues as pvxs
+                    // puts a GET back on its channel (clientget.cpp:380-404).
+                    Err(PvaError::Disconnected) => {
                         drop(warm);
                         op_get(&channel, &[], remaining()).await.map(|(_, v)| v)
                     }

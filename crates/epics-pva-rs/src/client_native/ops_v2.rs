@@ -641,18 +641,15 @@ async fn op_get_attempt(
         let codec = PvaCodec {
             big_endian: matches!(order, ByteOrder::Big),
         };
-        // Arm the route with a fresh oneshot, send GET, await
-        // single response.
-        if let Some(d) = try_warm_get(&server, &codec, &warm, op_timeout).await? {
-            let read = marked_read(&warm.intro, d);
-            // Re-cache so the next call also takes the fast path.
-            channel.cached_get.lock().keep(warm);
-            return Ok(read);
-        }
-        // Refused (the server forgot the ioid): run cold; the next cold
-        // success refills the cache. Dropping `warm` here abandons the op
-        // before the cold INIT allocates a new one, as pvxs `_cancel` drops
-        // an op a refused re-exec left `Idle` (`clientget.cpp:524`).
+        // A refusal is the caller's answer, as pvxs hands a refused re-exec
+        // its RemoteError and keeps the op `Idle` (`clientget.cpp:520-526`):
+        // neither pvxs nor this crate's server answers an ioid it forgot
+        // (`serverget.cpp:421-428`), so a cold retry would run the source's
+        // GET twice. The op is not kept, and its drop ends it as `_cancel`.
+        let d = try_warm_get(&server, &codec, &warm, op_timeout).await??;
+        let read = marked_read(&warm.intro, d);
+        channel.cached_get.lock().keep(warm);
+        return Ok(read);
     }
     one_shot_on(channel, server, sid, order, op_timeout, get, &pv_req).await
 }
@@ -771,20 +768,20 @@ fn take_warm_get(
 }
 
 /// Warm-GET fast path: send GET only (no INIT) and await its reply, which
-/// takes the cold GET's own check ([`get_exec_reply`]). `Ok(None)` is a
-/// refusal, after which the GET runs cold; a reply of another kind faults
-/// the circuit and the GET re-queues.
+/// takes the cold GET's own check ([`get_exec_reply`]); the inner error is
+/// the server's refusal. A reply of another kind faults the circuit and the
+/// GET re-queues.
 async fn try_warm_get(
     server: &Arc<super::server_conn::ServerConn>,
     codec: &PvaCodec,
     warm: &super::channel::CachedGet,
     op_timeout: Duration,
-) -> PvaResult<Option<OpDataResponse>> {
+) -> PvaResult<PvaResult<OpDataResponse>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     server.arm_ioid_reusable(warm.ioid, tx)?;
     server.send_for_channel_sync(warm.sid, codec.build_get(warm.sid, warm.ioid))?;
     let frame = await_oneshot_frame(rx, op_timeout).await?;
-    Ok(get_exec_reply(server, warm.sid, &frame, &warm.intro)?.ok())
+    get_exec_reply(server, warm.sid, &frame, &warm.intro)
 }
 
 /// The one check of a GET exec reply, cold or warm: pvxs takes only a data

@@ -1626,8 +1626,17 @@ impl ServerConn {
     }
 
     /// Route the circuit's next IOID no op holds to `slot`, as pvxs skips
-    /// the IOIDs in `opByIOID` (client.cpp:132-135).
+    /// the IOIDs in `opByIOID` (client.cpp:132-135). An op claimed on a SID
+    /// whose end already ran is [`IoidSlot::Ended`] from the start.
     fn claim_ioid(&self, sid: u32, expected_cmd: u8, slot: IoidSlot) -> u32 {
+        // Held across the bind: `end_sid` removes it before it detaches the
+        // SID's ops, so it either takes this binding or ran before it.
+        let live = self.circuit.chan_stats.get(&sid);
+        let slot = if live.is_some() {
+            slot
+        } else {
+            IoidSlot::Ended
+        };
         let ioid = loop {
             let ioid = self.next_ioid.fetch_add(1, Ordering::Relaxed);
             if let dashmap::Entry::Vacant(free) = self.circuit.by_ioid.entry(ioid) {
@@ -1635,8 +1644,10 @@ impl ServerConn {
                 break ioid;
             }
         };
-        self.circuit.ioid_to_sid.bind(ioid, sid);
-        self.circuit.ioid_to_cmd.insert(ioid, expected_cmd);
+        if live.is_some() {
+            self.circuit.ioid_to_sid.bind(ioid, sid);
+            self.circuit.ioid_to_cmd.insert(ioid, expected_cmd);
+        }
         ioid
     }
 
@@ -2643,14 +2654,9 @@ struct IoidBindings {
 }
 
 impl IoidBindings {
+    /// Binds the unbound `ioid` to the live `sid`.
     fn bind(&self, ioid: u32, sid: u32) {
-        let old = self.sid.insert(ioid, sid);
-        if old == Some(sid) {
-            return;
-        }
-        if let Some(old) = old {
-            self.unlist(old, ioid);
-        }
+        self.sid.insert(ioid, sid);
         self.ioids.entry(sid).or_default().push(ioid);
     }
 
@@ -3580,13 +3586,11 @@ pub(crate) mod tests {
         assert!(ioid_to_cmd.contains_key(&2003));
     }
 
-    /// A channel's end takes only the bindings still there: an op rebound
-    /// to its SID (a warm GET's reusable slot) once, an op that ended first
-    /// not at all.
+    /// A channel's end takes only the bindings still there: an op that
+    /// ended first not at all.
     #[test]
     fn detach_takes_each_live_binding_of_its_sid_once() {
         let b = IoidBindings::default();
-        b.bind(1, 7);
         b.bind(1, 7);
         b.bind(2, 7);
         b.bind(3, 8);
@@ -6738,6 +6742,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_wrapped_ioid_counter_skips_a_live_op() {
         let (conn, _sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
         let (live, _init, _reply) = conn.register_ioid_twoshot(1, Command::Get.code());
         conn.next_ioid.store(live, Ordering::Relaxed);
         let (next, _replies) = conn.register_ioid_stream(1, Command::Put.code());
@@ -6775,6 +6780,26 @@ pub(crate) mod tests {
         .await
         .expect("the client sent no DESTROY_CHANNEL");
         sent
+    }
+
+    /// An op claimed on a channel whose end already ran is ended from the
+    /// start: a binding would list it under a SID nothing ends again.
+    // RTEMS-EXEC-MODEL-ALLOW(1): unverified - written for the exec-backend
+    // suite (hand-built test runtime, mock TCP server), not yet run there.
+    #[tokio::test]
+    async fn an_op_claimed_on_an_ended_channel_binds_nothing() {
+        let (conn, _sock) = validated_circuit().await;
+        let close = registered(&conn, 1);
+        conn.release_channel(1, 1, &close);
+        let (ioid, mut replies) = conn.register_ioid_stream(1, Command::Put.code());
+        assert!(matches!(
+            replies.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert_eq!(conn.circuit.ioid_to_sid.sid_of(ioid), None);
+        assert!(!conn.circuit.ioid_to_sid.ioids.contains_key(&1));
+        conn.unregister_ioid(ioid);
+        assert!(!conn.circuit.by_ioid.contains_key(&ioid));
     }
 
     /// The server's DESTROY_CHANNEL leaves its ops' IOIDs held until each

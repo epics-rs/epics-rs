@@ -655,7 +655,9 @@ impl<K: Copy> RecDynLink<K> {
             LinkEvent::Ctrl(meta) => {
                 p.meta = meta;
                 p.n_request = if p.scalar { 1 } else { p.nelem as usize };
-                p.buffer = vec![0.0; p.n_request];
+                // Sized, not cleared: on a reconnect the monitor is not added
+                // again, and its first value may already be in.
+                p.buffer.resize(p.n_request, 0.0);
                 p.state = State::Connected;
                 p.search_callback
             }
@@ -1361,6 +1363,8 @@ mod tests {
     struct Scripted {
         handler: watch::Sender<Option<Arc<Handler>>>,
         monitor: watch::Sender<Option<Arc<OnOrdered>>>,
+        /// Whether a get is answered; one asked while not waits.
+        answering: watch::Sender<bool>,
     }
 
     #[async_trait::async_trait]
@@ -1383,6 +1387,11 @@ mod tests {
         }
 
         async fn issue_get<'s>(&self, _: u16, _: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {
+            let _ = self
+                .answering
+                .subscribe()
+                .wait_for(|answering| *answering)
+                .await;
             let at = std::time::SystemTime::UNIX_EPOCH;
             slot.ready(Ok(Snapshot::new(EpicsValue::Double(0.0), 0, 0, at)))
         }
@@ -1441,13 +1450,20 @@ mod tests {
         }
     }
 
-    /// A disconnect reaches the record before an event the channel calls
-    /// after it: `connectCallback` runs where the monitor's events do.
-    #[epics_macros_rs::epics_test]
-    async fn a_disconnect_reaches_the_record_before_the_events_after_it() {
+    /// Record `T` with input link 0 added on a [`Scripted`] channel,
+    /// connected once with its monitor added; the callbacks the link
+    /// answers, from then on.
+    async fn scripted_link() -> (
+        Arc<PvDatabase>,
+        Arc<Scripted>,
+        Arc<Handler>,
+        Arc<OnOrdered>,
+        watch::Receiver<Vec<Cb>>,
+    ) {
         let chan = Arc::new(Scripted {
             handler: watch::channel(None).0,
             monitor: watch::channel(None).0,
+            answering: watch::channel(true).0,
         });
         let network = ScriptedNet(chan.clone());
         let (db, _) = IocBuilder::new()
@@ -1461,7 +1477,8 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let called = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (calls, called) = watch::channel(Vec::new());
+        let calls = Arc::new(calls);
         with_t(&db, |t| {
             let handle = t.handle.clone().unwrap();
             let spec = LinkSpec {
@@ -1471,11 +1488,11 @@ mod tests {
                 search_callback: Some(Cb::Search),
                 monitor_callback: Some(Cb::Monitor),
             };
-            let (on, called) = (handle.clone(), called.clone());
+            let on = handle.clone();
             let deliver: Deliver = Arc::new(move |generation, event| {
                 on.with_record("T", |r| {
                     if let Some(cb) = in_out(r).links[0].apply(generation, event) {
-                        called.lock().unwrap().push(cb);
+                        calls.send_modify(|calls| calls.push(cb));
                     }
                 })
             });
@@ -1498,16 +1515,49 @@ mod tests {
             .unwrap()
             .clone()
             .unwrap();
-        called.lock().unwrap().clear();
+        (db, chan, handler, monitor, called)
+    }
+
+    fn value(v: f64) -> Ordered {
+        let at = std::time::SystemTime::UNIX_EPOCH;
+        Ordered::Event(Ok(Snapshot::new(EpicsValue::Double(v), 0, 0, at)))
+    }
+
+    /// A disconnect reaches the record before an event the channel calls
+    /// after it: `connectCallback` runs where the monitor's events do.
+    #[epics_macros_rs::epics_test]
+    async fn a_disconnect_reaches_the_record_before_the_events_after_it() {
+        let (_db, _chan, handler, monitor, called) = scripted_link().await;
+        let before = called.borrow().len();
 
         handler(Connection::Disconnected);
-        let at = std::time::SystemTime::UNIX_EPOCH;
-        monitor(Ordered::Event(Ok(Snapshot::new(
-            EpicsValue::Double(2.0),
-            0,
-            0,
-            at,
-        ))));
-        assert_eq!(*called.lock().unwrap(), [Cb::Search, Cb::Monitor]);
+        monitor(value(2.0));
+        assert_eq!(called.borrow()[before..], [Cb::Search, Cb::Monitor]);
+    }
+
+    /// The value a reconnected link holds is the remote's, not zero: the
+    /// monitor's first value after a reconnect lands before the connect's
+    /// control get, which sizes the buffer and leaves it.
+    #[epics_macros_rs::epics_test]
+    async fn a_reconnect_keeps_the_value_its_monitor_delivered() {
+        let (db, chan, handler, monitor, mut called) = scripted_link().await;
+        monitor(value(12.3));
+        assert_eq!(
+            with_t(&db, |t| t.links[0].get(1).map(<[f64]>::to_vec)),
+            Some(vec![12.3])
+        );
+
+        handler(Connection::Disconnected);
+        let searched = called.borrow().len();
+        chan.answering.send_replace(false);
+        handler(Connection::Connected(DOUBLE));
+        monitor(value(12.3));
+        chan.answering.send_replace(true);
+        let ctrl = called.wait_for(|calls| calls[searched..].contains(&Cb::Search));
+        let _ = within(ctrl, "the reconnect's control get never answered").await;
+        assert_eq!(
+            with_t(&db, |t| t.links[0].get(1).map(<[f64]>::to_vec)),
+            Some(vec![12.3])
+        );
     }
 }

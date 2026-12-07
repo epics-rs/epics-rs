@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 // with a blocking receive pump — libca's own model (one `epicsSocketCreate` at
 // `udpiiu.cpp:171`, one blocking `recvfrom` at `:409`) — so
 // nothing here needs a reactor and nothing here needs a gate.
-// `SearchTransport::NameServersOnly` remains for C's documented UDP-free mode
-// (design §4.2, §4.5); it is no longer the only mode the target has.
+// `SearchTransport::NameServersOnly` is C's documented UDP-free mode
+// (design §4.2, §4.5).
 use bytes::{Buf, BytesMut};
 use epics_base_rs::net::search_udp::{SearchDatagram, SearchUdpSocket};
 use epics_base_rs::runtime::sync::mpsc;
@@ -758,12 +758,8 @@ struct SearchEngineState {
     /// the channel's currently-resolved circuit address on EVERY
     /// SEARCH reply for a known cid — the detection window extends
     /// until the `nciu` is destroyed (Cancel / channel drop), not
-    /// just until first CREATE_CHAN ack. Earlier Rust cleared this
-    /// map on `remove_channel` which fired from `ConnectResult{
-    /// success:true}` too, closing the detection window at the very
-    /// moment the duplicate-detect was most useful (a slower second
-    /// IOC replying after the connect handshake completed). Now
-    /// `Cancel`-only clears. Bounded at
+    /// just until first CREATE_CHAN ack: a slower second IOC replies
+    /// after the connect handshake. Only `Cancel` clears it. Bounded at
     /// `MULTIPLY_DEFINED_RESOLVED_CAP` to cap memory.
     resolved: HashMap<u32, Resolved>,
     /// EPICS_CA_SERVER_PORT at engine start (C `udpiiu::serverPort`): the
@@ -1099,7 +1095,7 @@ impl SearchEngineState {
         // channel destruction. A new CREATE_CHAN for the same cid
         // (which only happens via reuse after cancel) is a fresh
         // lifecycle. NOT cleared on `ConnectResult{success:true}`
-        // alone — that path now calls `mark_connected` instead so
+        // alone — that path calls `mark_connected`, so
         // the duplicate-detect window stays open for the channel's
         // connected lifetime (matches libca
         // `cac.cpp:621-641`).
@@ -1179,15 +1175,12 @@ struct UdpTransport {
 /// piece of state lives inside the variant that owns the sockets, and every
 /// UDP operation is a method on this type — so "a UDP socket is bound" and
 /// "the arm that reads it is armed" are the same match rather than two facts
-/// that can disagree. An `Option<SearchUdpSocket>` plus an `if let` at each of
-/// the fanout sites is the patch; this is the fix, mirroring the PVA client's
-/// `SearchTransport`.
+/// that can disagree. It mirrors the PVA client's `SearchTransport`.
 ///
 /// The configuration that needs the second variant is C's documented
 /// TCP-only name resolution mode (`modules/ca/src/client/CAref.html:515-520`):
 /// `EPICS_CA_NAME_SERVERS` set, `EPICS_CA_ADDR_LIST` empty and
-/// `EPICS_CA_AUTO_ADDR_LIST=NO`. It is a configuration on every backend now;
-/// it used to be the only mode `exec_backend` had.
+/// `EPICS_CA_AUTO_ADDR_LIST=NO`, on every backend.
 enum SearchTransport {
     /// UDP SEARCH fanout and reply receive, alongside any TCP name servers.
     Udp(Box<UdpTransport>),
@@ -1240,9 +1233,7 @@ impl SearchTransport {
     /// Bind the SEARCH socket and take ownership of the UDP destination list,
     /// so that binding a socket and deciding where it transmits are one step.
     ///
-    /// `None` when the bind fails — the caller's only sane response is to
-    /// abandon the engine, which is what `run_search_engine` did before this
-    /// type existed.
+    /// `None` when the bind fails; the caller abandons the engine.
     fn bind_udp(addr_list: Vec<super::AddrEntry>) -> Option<Self> {
         // SO_REUSEADDR + (Linux) IP_MULTICAST_ALL=0 are applied to every
         // per-NIC socket inside the host arm's `AsyncUdpV4::bind`.
@@ -1525,11 +1516,9 @@ impl SearchTransport {
 /// The ordinary client engine: bind the UDP SEARCH socket and additionally
 /// use any `EPICS_CA_NAME_SERVERS` TCP circuits.
 ///
-/// Available on every backend since `SearchUdpSocket` existed. It used to be
-/// host-only, and the embedded targets took [`name_servers_only_search_engine`]
-/// whatever their configuration said (design §4.5) — which resolved a PV only
-/// if an operator had named its server in `EPICS_CA_NAME_SERVERS`, and
-/// silently never resolved one reachable by broadcast alone.
+/// Available on every backend: [`name_servers_only_search_engine`] resolves
+/// a PV only if its server is named in `EPICS_CA_NAME_SERVERS`, never one
+/// reachable by broadcast alone (design §4.5).
 pub(crate) async fn run_search_engine(
     reactor: epics_base_rs::runtime::task::Reactor,
     addr_list: Vec<super::AddrEntry>,
@@ -1645,12 +1634,11 @@ async fn run_engine(
     // queued via tcp_response_tx for the main loop to process through
     // the shared handle_udp_response parser.
     let (tcp_response_tx, mut tcp_response_rx) = mpsc::unbounded_channel::<ParsedDatagram>();
-    // Reproducer for Launchpad bug #739789: pre-fix, this was an
-    // unbounded mpsc — when the nameserver TCP socket was unresponsive
-    // the per-tick search frames piled up indefinitely (each frame
-    // ~MAX_UDP_SEND bytes), eventually consuming process memory. Use
-    // a bounded mpsc so a stuck TCP peer drops messages instead of
-    // leaking. Cap is per-nameserver, not global. Override via
+    // Launchpad bug #739789: while a name server's TCP socket is
+    // unresponsive, an unbounded queue piles up the per-tick search
+    // frames (each ~MAX_UDP_SEND bytes) until memory runs out. A
+    // bounded mpsc drops them to a stuck peer instead. Cap is
+    // per-nameserver, not global. Override via
     // EPICS_CA_NAMESERVER_QUEUE_DEPTH; default 256 is large enough to
     // ride out a few-second TCP stall without observable search loss
     // and small enough to bound RSS at a few MB worst-case.
@@ -2020,12 +2008,11 @@ where
         // (`transport::RecvBodyPolicy`), shared with the upstream
         // circuit's `read_loop`. C applies `processIncoming`'s
         // over-`EPICS_CA_MAX_ARRAY_BYTES` ignore-and-drain to a
-        // name-service `tcpiiu` exactly as to a data one; pre-fix this
-        // reader had no limit at all, so with
-        // `EPICS_CA_AUTO_ARRAY_BYTES=NO` one 24-byte extended header
-        // from a misbehaving name server could grow `accumulated`
-        // toward the announced 4 GiB while the data circuit refused
-        // the same frame.
+        // name-service `tcpiiu` exactly as to a data one. Without it,
+        // with `EPICS_CA_AUTO_ARRAY_BYTES=NO` one 24-byte extended
+        // header from a misbehaving name server would grow
+        // `accumulated` toward the announced 4 GiB while the data
+        // circuit refused the same frame.
         let mut body_policy = super::transport::RecvBodyPolicy::new();
         // libca `tcpiiu::minorProtocolVersion` of a name-service circuit:
         // 11 until its VERSION, as `cac::cac` creates it (`cac.cpp:269-276`).
@@ -2132,12 +2119,9 @@ where
             // whole messages it can hand on.
             let mut consumed = 0usize;
             // Distinguishes "wait for more bytes" from "the bytes we
-            // have are definitively malformed". Pre-fix every exit path
-            // used the same `break`, so a parse error or a misaligned
-            // `m_postsize` left the bad prefix sitting at the head of
-            // `accumulated`; the next socket read appended fresh bytes
-            // but the inner loop re-parsed the same bad prefix on every
-            // iteration, wedging the circuit. C client
+            // have are definitively malformed": a bad prefix left at the
+            // head of `accumulated` would be re-parsed after every read,
+            // wedging the circuit. C client
             // `tcpiiu.cpp::processIncoming:1197-1202` returns `false` on
             // a misaligned payload — the surrounding tcpiiu shuts the
             // connection. We mirror by exiting the outer read loop,
@@ -2253,10 +2237,7 @@ where
                 }
             }
             probe = echo_rx.recv() => {
-                // The reader's watchdog asked for a probe. Pre-fix this
-                // arm was a hardcoded 60 s `sleep` whose echo nobody ever
-                // looked for a reply to, which is why a name server that
-                // accepted and went silent was held indefinitely.
+                // The reader's watchdog asked for a probe.
                 let Some(probe) = probe else {
                     // Reader gone; the `read_task.is_finished()` check
                     // below ends the pump.
@@ -2675,11 +2656,10 @@ fn handle_search_response(
                 // BEFORE the penalty / breaker gates. libca
                 // `cac.cpp:589-659` runs this check on
                 // every SEARCH reply for a known cid with no per-
-                // server filtering and no seq-number gating between.
-                // Pre-fix Rust put the duplicate-detect after those
-                // gates, so a flaky/penalized duplicate server's
-                // reply was silently discarded — exactly when the
-                // diagnostic is most operationally valuable. Emit
+                // server filtering and no seq-number gating between:
+                // behind those gates, a flaky/penalized duplicate
+                // server's reply would be discarded unreported, exactly
+                // when the diagnostic matters most. Emit
                 // does not consume any reply state, so it is safe to
                 // fire even on stale/penalized datagrams. Note:
                 // resolved entries live past `ConnectResult{success}`
@@ -2901,11 +2881,9 @@ async fn fire_searches(
         // marker in the per-datagram VERSION header's `m_dataType`
         // tells the server its `m_cid` carries a valid seqno that
         // must be echoed in the reply VERSION (C `cas_send_dg_msg`,
-        // `caserverio.c:194-197`). Pre-fix Rust sent `0x8000`, which
-        // libca never recognises — the server then never echoed the
-        // seqno. Its echo times the round trip while it falls in the
-        // ring's last window (`take_found`), and replies resolve
-        // unconditionally, matching C `searchRespAction`.
+        // `caserverio.c:194-197`). Its echo times the round trip while
+        // it falls in the ring's last window (`take_found`), and replies
+        // resolve unconditionally, matching C `searchRespAction`.
         h.data_type = 1;
         h.cid = state.dgram_seq;
         h.to_bytes()
@@ -3006,9 +2984,7 @@ fn build_search_payload(cid: u32, pv_name: &[u8]) -> Vec<u8> {
     // `m_dataType = DONTREPLY`. The TCP search path on the server
     // only sends CA_PROTO_NOT_FOUND when `DOREPLY` is set, and
     // libca's TCP response table treats CA_PROTO_NOT_FOUND as a
-    // bad TCP response. Pre-fix Rust used `CA_DO_REPLY` for every
-    // search, eliciting negative replies that libca never asks
-    // for and that the Rust parser then ignores.
+    // bad TCP response.
     search_hdr.data_type = CA_DONT_REPLY;
     search_hdr.count = CA_MINOR_VERSION;
     search_hdr.cid = cid;
@@ -3077,24 +3053,18 @@ mod tests {
     /// `udpiiu.cpp::getMaxPeriod` semantics — default 300 s when
     /// unset, lower-limited at 60 s when explicitly set below it,
     /// default kept on a value that is not a finite positive number.
-    ///
-    /// Pre-fix Rust defaulted to 30 s when unset (not the documented
-    /// C 300 s) and accepted any positive value verbatim, so a
-    /// configured `45` was honoured as 45 s instead of being clamped
-    /// up to C's 60 s lower bound. `normal_tick` is the consumer:
-    /// `tick = period / N_SEARCH_BUCKETS`.
+    /// `normal_tick` is the consumer: `tick = period / N_SEARCH_BUCKETS`.
     #[test]
     fn ex_r2_max_search_period_matches_c_default_and_lower_bound() {
         if own_process::rerun_with_env(&[("EPICS_CA_MAX_SEARCH_PERIOD", None)]) {
             return;
         }
 
-        // Unset → documented C default of 300 s (NOT the pre-fix
-        // historical Rust 30 s). tick = 300/30 = 10 s.
+        // Unset → documented C default of 300 s. tick = 300/30 = 10 s.
         assert_eq!(
             resolve_max_search_period_secs(),
             300.0,
-            "unset env must default to C's 300 s, not the old 30 s"
+            "unset env must default to C's 300 s"
         );
         assert_eq!(
             normal_tick_for(resolve_max_search_period_secs()).get(),
@@ -3152,7 +3122,7 @@ mod tests {
     /// Reproducer for Launchpad bug #739789 (TCP nameserver send queue
     /// memory leak): a stuck/slow TCP peer caused libca's `sendQue` to
     /// grow unbounded as the UDP search agent kept pushing frames.
-    /// In epics-rs the nameserver-send channel is now bounded via
+    /// In epics-rs the nameserver-send channel is bounded via
     /// `EPICS_CA_NAMESERVER_QUEUE_DEPTH` (default 256), and
     /// `ns_try_send` drops the frame instead of blocking or queuing.
     /// This test exercises the helper directly: with a 2-slot channel
@@ -4272,7 +4242,7 @@ mod tests {
     /// backend's `DiscoveryEvent::Removed` feeds. A removal for an
     /// address not in the list is a silent no-op.
     ///
-    /// Async because the destination list now lives inside `UdpTransport`,
+    /// Async because the destination list lives inside `UdpTransport`,
     /// whose construction binds the SEARCH socket — the point of the sum type
     /// is that there is no way to hold UDP destinations without the socket
     /// that would transmit to them. Runs on both backends, which is what makes
@@ -4828,8 +4798,7 @@ mod tests {
     /// must use the entry's *current* DNS resolution, not the one cached at
     /// startup. The entry's cached sock points at TEST-NET-1 (unroutable), the
     /// hostname still names this host — only a redial that re-resolves can
-    /// reach the listener. Pre-fix, the circuit redialled the cached
-    /// `SocketAddr` forever and this accept times out.
+    /// reach the listener.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "current_thread")]
     async fn a_nameserver_dial_uses_the_fresh_dns_resolution() {
@@ -5073,15 +5042,13 @@ mod tests {
         );
     }
 
-    /// Before this rule existed the reader
-    /// wrote `CA_PROTO_ECHO` on a hardcoded 60 s tick and never looked for the
-    /// reply, so nothing could ever end the circuit short of TCP itself giving
-    /// up — which a *silent but reachable* peer never makes happen.
+    /// A name server that accepts and goes silent is retired on the circuit
+    /// bound: TCP itself never gives up on a *silent but reachable* peer.
     ///
     /// Retirement is observed from the peer's side, as a SECOND accept: the
     /// per-name-server task redials after the same `CONN_TMO` a failed connect
-    /// waits. Against the pre-fix reader the first accept is the only one there
-    /// will ever be, so this test times out instead of passing.
+    /// waits. Against a reader that never retires the circuit the first accept
+    /// is the only one there will ever be, so this test times out.
     ///
     /// Real time on a shrunk `conn_tmo`, not a paused clock. Tokio
     /// auto-advances a paused clock whenever the runtime idles, and it idles
@@ -5182,12 +5149,12 @@ mod tests {
     /// interval later.
     ///
     /// The watchdog ends the reader, but a CA circuit's descriptor lives until
-    /// **both** halves are gone. While the reconnect backoff sat in the same
-    /// scope as the halves, the send half stayed alive across
+    /// **both** halves are gone. With the reconnect backoff in the same scope
+    /// as the halves, the send half would stay alive across
     /// `EPICS_CA_CONN_TMO`: on a hosted build (`into_split`, which has no
-    /// shutdown-on-reader-drop) the connection stayed ESTABLISHED for 30 s
-    /// after the peer had been declared unresponsive, and on the blocking
-    /// backend the descriptor stayed allocated for the same 30 s after
+    /// shutdown-on-reader-drop) the connection would stay ESTABLISHED for
+    /// 30 s after the peer had been declared unresponsive, and on the blocking
+    /// backend the descriptor would stay allocated for the same 30 s after
     /// `ReaderPumpGuard` had already shut the socket down — which is what a
     /// descriptor census on target sees. `serve_nameserver_circuit` owns the
     /// halves and the backoff is in its caller, so returning releases them.
@@ -5205,9 +5172,9 @@ mod tests {
         use tokio::net::TcpListener;
 
         // The margin this test lives on IS the backoff, so the timeout cannot
-        // shrink to the 1 s floor its sibling uses: 3 s puts the fixed bound
-        // at 8 s and the pre-fix hold at 11 s, three seconds apart, and the
-        // slack below is spent inside that gap.
+        // shrink to the 1 s floor its sibling uses: 3 s puts the bound at
+        // 8 s and the bound plus the backoff at 11 s, three seconds apart,
+        // and the slack below is spent inside that gap.
         let conn_tmo = Duration::from_secs(3);
 
         let ns_listener = TcpListener::bind("127.0.0.1:0")
@@ -5249,7 +5216,7 @@ mod tests {
         let bound = crate::client::transport::CircuitWatchdog::retire_bound(conn_tmo);
         let backoff = conn_tmo;
         // Generous enough to absorb the dial and the probe round trip, and
-        // still far below the `bound + backoff` the pre-fix scope produced.
+        // still far below `bound + backoff`.
         let allowed = bound + Duration::from_millis(1_500);
         let held = tokio::time::timeout(bound + backoff + Duration::from_secs(30), eof_rx.recv())
             .await
@@ -5664,9 +5631,7 @@ mod tests {
     /// the circuit resolves, but it lets the mock name server write the reply
     /// in one `write_all`, so it passes against a reader with **no framing at
     /// all**: one read delivers the whole 24-byte message and the dispatcher
-    /// parses it. That is why the inline framing loop's rules had no
-    /// regression cover, and why fixing them twice (once per copy) was
-    /// possible.
+    /// parses it.
     ///
     /// Here the mock writes byte by byte with a yield between each, so the
     /// reader is guaranteed to observe every prefix length: 0..15 (short of a
@@ -5929,7 +5894,7 @@ mod tests {
         buf
     }
 
-    /// Regression: after a channel connected to server A is torn
+    /// After a channel connected to server A is torn
     /// down (ServerDisconnect / TcpClosed) and re-searched, a SEARCH
     /// reply from a legitimately-different server B must resolve as a
     /// normal `Found`, NOT a false `MultiplyDefined` (`ECA_DBLCHNL`).
@@ -5937,17 +5902,16 @@ mod tests {
     /// The coordinator enqueues `Schedule{Reconnect}` on disconnect;
     /// the search-engine task and the coordinator are decoupled, and
     /// `tokio::select!` can pick a ready UDP/TCP reply arm before the
-    /// queued request arm. The fix drains `request_rx` (via
+    /// queued request arm. The engine drains `request_rx` (via
     /// `drain_pending_requests`) at the top of every reply arm so the
     /// `Schedule{Reconnect}` — which invalidates `resolved` through
     /// `remove_channel` — is always applied before the reply is
     /// parsed, matching libca's single-thread ordering
     /// (`cac.cpp:589-659`).
     ///
-    /// Pre-fix (reply parsed before the drain), the stale `resolved`
-    /// entry for server A is still present, so the server-B reply
-    /// trips the `prev_addr != server_addr` branch and emits
-    /// `MultiplyDefined`.
+    /// Parsed before the drain, the server-B reply would find server
+    /// A's stale `resolved` entry, trip the `prev_addr != server_addr`
+    /// branch and emit `MultiplyDefined`.
     #[test]
     fn mr_r3_reconnect_to_new_server_no_false_multiply_defined() {
         let server_a: SocketAddr = "10.0.0.1:5064".parse().unwrap();
@@ -6009,7 +5973,7 @@ mod tests {
             .expect("reconnect schedule send");
 
         // 3. A SEARCH reply from the NEW server B is ready at the same
-        //    time. The fix drains queued requests before parsing it.
+        //    time. The engine drains queued requests before parsing it.
         drain_pending_requests(&mut state, &mut transport, &mut req_rx);
         assert!(
             !state.resolved.contains_key(&cid),
@@ -6125,16 +6089,13 @@ mod tests {
         assert_eq!(reported, expected);
     }
 
-    /// R2-26 regression: a UDP SEARCH reply that arrives WITHOUT a
+    /// A UDP SEARCH reply that arrives WITHOUT a
     /// leading `CA_PROTO_VERSION` in its datagram must still resolve the
     /// channel. C `udpiiu.cpp::searchRespAction` transfers the channel
     /// to its virtual circuit on every reply, and `cac.cpp:649-650` /
     /// `searchTimer.cpp:323` uninstall it from the search list
     /// unconditionally — the per-datagram sequence marker gates only
-    /// libca's RTT/timer tuning, never resolution. Pre-fix Rust gated
-    /// resolution on a same-datagram VERSION (`last_valid_seq.is_none()`
-    /// → drop), silently dropping legacy / third-party replies and never
-    /// connecting the channel.
+    /// libca's RTT/timer tuning, never resolution.
     #[test]
     fn r2_26_unsequenced_udp_search_reply_resolves() {
         let server: SocketAddr = "10.0.0.7:5064".parse().unwrap();
@@ -6145,7 +6106,7 @@ mod tests {
 
         schedule_initial(&mut state, cid, "R2:26:PV");
         // `search_reply` builds a SEARCH-only datagram — no VERSION
-        // header precedes it, exactly the case the pre-fix gate dropped.
+        // header precedes it.
         handle_udp_response(&mut state, &search_reply(cid, server), server, &resp_tx);
 
         match resp_rx.try_recv() {
@@ -6173,11 +6134,9 @@ mod tests {
         );
     }
 
-    /// R2-26 companion: the modern common case — a UDP datagram that
-    /// DOES carry a leading `CA_PROTO_VERSION` before the SEARCH reply —
-    /// must still resolve after the VERSION arm became a no-op. Guards
-    /// against the VERSION message being mis-parsed or its payload
-    /// mis-skipped now that it no longer records a sequence number.
+    /// The modern common case — a UDP datagram that DOES carry a
+    /// leading `CA_PROTO_VERSION` before the SEARCH reply — resolves
+    /// too: the VERSION message is parsed and its payload skipped.
     #[test]
     fn r2_26_version_prefixed_udp_search_reply_still_resolves() {
         let server: SocketAddr = "10.0.0.8:5064".parse().unwrap();

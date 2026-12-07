@@ -36,11 +36,7 @@
 //! destination, which is all the fan-out predicate needs. This keeps the
 //! receive core independent of the wire codec.
 
-// (1 live-UDP recv_loop test carries its own feature gate below — now
-// redundant, and kept only so the census marker's count stays the reviewable
-// number it was; §4.2 UDP search, stage 3.)
-
-// RTEMS-EXEC-MODEL-ALLOW(6): this file does not build on the exec backend at
+// RTEMS-EXEC-MODEL-ALLOW(10): this file does not build on the exec backend at
 // all — `client_native/mod.rs` declares it `#[cfg(tokio_backend)]` because its
 // `UdpSocket::readable` waits need a reactor the exec backend has not got. They
 // are counted, not run.
@@ -546,7 +542,6 @@ mod tests {
 
     /// One group on a second interface is joined there too: pvxs keys
     /// `mcast_grps` by group and interface (`udp_collector.cpp:43`).
-    #[cfg(tokio_backend)]
     #[tokio::test]
     async fn a_group_on_a_second_interface_is_joined_there_too() {
         let ifmap = crate::config::IfaceMap::current();
@@ -735,12 +730,8 @@ mod tests {
     // Asserts a recovered original destination. Unix uses `recvmsg`/cmsg,
     // Windows uses `WSARecvMsg`/`IP_PKTINFO`; only other targets report
     // `orig_dest == None` by construction (see `crate::udp_rx`), so
-    // the assertion is gated to the two that actually recover it. Binds a real
-    // `tokio::net` UDP socket and drives `recv_loop`, whose spawn now lands on
-    // the reactor-less callback pool under `exec_backend` (§4.2 UDP search is
-    // deferred). Reactor-dependent — gated out on the exec backend (stage 3).
+    // the assertion is gated to the two that actually recover it.
     #[cfg(any(unix, windows))]
-    #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wildcard_listener_receives_with_orig_dest() {
         // Send a unicast datagram to loopback; the collector must recover
@@ -750,7 +741,6 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stranger_on_the_collectors_number_costs_a_fresh_collector_not_the_test() {
         let got = first_delivery(&[Fate::TakenByStranger], Duration::from_secs(1)).await;
@@ -758,7 +748,6 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[should_panic(expected = "no other socket holds the number")]
     async fn a_collector_that_never_delivers_still_fails_the_test() {

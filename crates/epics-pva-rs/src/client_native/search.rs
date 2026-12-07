@@ -32,9 +32,7 @@ use super::search_engine::advertised_server;
 
 /// Parse `EPICS_PVA_ADDR_LIST` style strings into a list of `SocketAddr`.
 ///
-/// Thin wrapper over [`crate::config::env::parse_addr_list`], the single
-/// owner of the address-list grammar — so this legacy public entry point
-/// can never diverge from the config path. Entries are
+/// The grammar of [`crate::config::env::parse_addr_list`]: entries are
 /// **whitespace-separated** (pvxs `split_addr_into`, config.cpp:151-183);
 /// the comma is per-entry multicast-TTL syntax (`<addr>,<ttl>@<iface>`),
 /// never a list separator. Plain IPs get `EPICS_PVA_BROADCAST_PORT`
@@ -45,24 +43,14 @@ pub fn parse_addr_list(env: &str) -> Vec<SocketAddr> {
 }
 
 pub fn default_broadcast_port() -> u16 {
-    // Single owner applies the client zero->5076 rule (pvxs config.cpp:563),
-    // so this legacy search path cannot send SEARCH to UDP port 0.
     crate::config::env::broadcast_port()
 }
 
 pub fn default_server_port() -> u16 {
-    // Single owner applies pvxs-compatible port parsing (uint64 + low-16
-    // truncate, whitespace-tolerant) and the client zero->5075 rule
-    // (pvxs `config.cpp` Config::expand), so this legacy search path
-    // cannot drift from `env::server_port()` — mirrors how
-    // `default_broadcast_port` above already delegates.
     crate::config::env::server_port()
 }
 
 fn auto_addr_list_enabled() -> bool {
-    // Delegate to the single owner so this legacy module cannot drift back
-    // to collapsing an invalid value to `false` (it must preserve the
-    // enabled default, matching pvxs).
     crate::config::env::auto_addr_list_enabled()
 }
 

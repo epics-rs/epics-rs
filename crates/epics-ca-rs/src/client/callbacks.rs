@@ -1035,21 +1035,18 @@ mod tests {
         /// unlocked: the reply settles after the update's callback.
         #[epics_macros_rs::epics_test]
         async fn a_reply_released_after_an_update_settles_after_its_callback() {
-            use crate::client::types::{Answer, DeliveryFence};
+            use crate::client::types::DeliveryFence;
 
             let (_thread, lane, open) = held_lane().await;
             let (channel, _rx) = ChannelLane::new(16, 256, lane.clone());
             let log = Log::default();
             let fence = DeliveryFence::new();
             let delivery = fence.forward();
-            let reply = Box::pin(Answer::new(Ok(()), fence.point()).settle());
-            let reply = Mutex::new(reply);
             let sub = channel.add_sub(
                 Box::new({
-                    let log = log.clone();
+                    let (log, fence) = (log.clone(), fence.clone());
                     move |_| {
-                        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-                        let settled = reply.lock().unwrap().as_mut().poll(&mut cx).is_ready();
+                        let settled = fence.delivered() == 1;
                         log.lock()
                             .unwrap()
                             .push(format!("update, reply settled: {settled}"));
@@ -1293,6 +1290,30 @@ mod tests {
             .await
             .expect("settled once the job returned")
             .unwrap();
+    }
+
+    /// A reply a callback awaits settles at once: the updates it is fenced
+    /// behind queue their releases behind the callback.
+    #[epics_macros_rs::epics_test]
+    async fn a_callback_takes_a_reply_without_waiting_for_itself() {
+        use crate::client::types::{Answer, DeliveryFence};
+
+        let reactor = Reactor::current().expect("reactor");
+        let thread = CallbackThread::start(&reactor).expect("lane");
+        let lane = thread.lane().clone();
+        let (settled_tx, settled) = oneshot::channel();
+        lane.run({
+            let lane = lane.clone();
+            move || {
+                let fence = DeliveryFence::new();
+                lane.release(fence.forward());
+                let mut reply = std::pin::pin!(Answer::new(Ok(()), fence.point()).settle());
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                let _ = settled_tx.send(reply.as_mut().poll(&mut cx).is_ready());
+            }
+        });
+        let settled = timeout(FACT_BUDGET, settled).await.unwrap().unwrap();
+        assert!(settled, "a callback waited for releases queued behind it");
     }
 
     /// Every job queued while the lane ends runs: a send the channel took

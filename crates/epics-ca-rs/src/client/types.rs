@@ -816,8 +816,12 @@ impl<T> Answer<T> {
     }
 
     /// The result, once every update read before it is in its subscription.
+    /// A callback takes it at once: those updates' callbacks queue behind
+    /// it, so it would wait for itself.
     pub(crate) async fn settle(self) -> CaResult<T> {
-        self.after.reached().await;
+        if !super::callbacks::in_callback() {
+            self.after.reached().await;
+        }
         self.result
     }
 }
@@ -850,6 +854,11 @@ impl DeliveryFence {
             fence: self.clone(),
             updates: 1,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delivered(&self) -> u64 {
+        self.delivered.load(Ordering::Acquire)
     }
 
     /// The position of a reply the read loop reads now: behind every update

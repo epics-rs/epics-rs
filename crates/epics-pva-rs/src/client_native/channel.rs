@@ -222,6 +222,8 @@ pub(crate) struct Binding {
     /// Without it monitor streams silently hang after a server-side
     /// SharedPV close (pvxs e668038).
     destroyed: AtomicBool,
+    /// When the SID ended: for a lost circuit, the loss.
+    ended_at: std::sync::OnceLock<std::time::Instant>,
     /// Pulsed as the SID ends, after `destroyed`.
     ended: Notify,
     /// What the channel's bindings share; none for a bare registration.
@@ -284,6 +286,7 @@ impl Binding {
     /// connectors hold again and wakes the SID's waiters. Whoever took the
     /// SID's close registration calls it.
     pub(crate) fn end<R>(&self, teardown: impl FnOnce() -> R) -> R {
+        let _ = self.ended_at.set(std::time::Instant::now());
         self.destroyed.store(true, Ordering::Relaxed);
         let r = teardown();
         if let Some(link) = &self.link {
@@ -1343,13 +1346,30 @@ impl Channel {
     }
 
     /// Ends `observed`, if the channel still holds it: a caller that saw it
-    /// end or go stale ends that binding, never one bound since.
+    /// end or go stale ends that binding, never one bound since. A forced
+    /// server whose circuit was lost is dialed again
+    /// [`DIRECT_RECONNECT_HOLDOFF`] after the loss, as pvxs rebuilds that
+    /// circuit through a reconnect timer started as it cleans up the lost one
+    /// (`client.cpp:219-223`, `clientconn.cpp:26-32`); one that only destroyed
+    /// the channel is asked again at once.
     fn unbind(&self, observed: &Arc<Binding>) -> PvaResult<()> {
         let state = self.state.write();
-        if self.held().is_some_and(|held| Arc::ptr_eq(&held, observed)) {
-            self.transition(state, ChannelState::Idle)?;
+        let lost = match &*self.last_close_registration.lock() {
+            Some(b) if Arc::ptr_eq(&b.binding, observed) => !b.server.is_alive(),
+            _ => return Ok(()),
+        };
+        if lost && matches!(self.resolver, Resolver::Direct(_)) {
+            let lost_at = observed
+                .ended_at
+                .get()
+                .copied()
+                .unwrap_or_else(std::time::Instant::now);
+            *self.holdoff_until.lock() = Some(epics_base_rs::runtime::time::deadline_after(
+                lost_at,
+                DIRECT_RECONNECT_HOLDOFF,
+            ));
         }
-        Ok(())
+        self.transition(state, ChannelState::Idle)
     }
 
     /// The SID the channel holds, if it is live; one that ended or whose
@@ -1458,6 +1478,12 @@ impl Channel {
         // Serialize transitions across concurrent callers.
         let _resolving = self.resolving().await;
 
+        // Re-check after acquiring the lock. Before the holdoff: ending a
+        // binding whose circuit was lost arms one.
+        if let Some(live) = self.live_or_unbind()? {
+            return Ok(live);
+        }
+
         // A forced-server channel sleeps out the holdoff its last failure
         // armed; a searched one waits in the ring instead.
         let now = std::time::Instant::now();
@@ -1473,11 +1499,6 @@ impl Channel {
         };
         if let Some(d) = wait {
             epics_base_rs::runtime::task::sleep(d).await;
-        }
-
-        // Re-check after acquiring the lock.
-        if let Some(live) = self.live_or_unbind()? {
-            return Ok(live);
         }
 
         let is_direct = matches!(self.resolver, Resolver::Direct(_));
@@ -2280,16 +2301,53 @@ mod tests {
         assert!(!pool.is_shutdown());
     }
 
-    /// A fresh channel's initial search must NOT
-    /// fail with "no servers found" at the 200 ms `MULTI_SERVER_WINDOW`:
-    /// `ensure_active` stays pending until a SEARCH_RESPONSE arrives or the
-    /// caller's operation-level timeout fires, so the failure lands at the
-    /// *operation* timeout.
-    ///
-    /// Companion to `search_engine::reconnect_find_does_not_complete_without_response`,
-    /// which guards the same invariant for the `Reconnect` reason at the
-    /// engine layer; this guards the `Initial` reason at the
-    /// `ensure_active` layer where the cap actually lived.
+    /// A forced-server channel that loses its bound circuit waits out the
+    /// reconnect holdoff before it dials again, rather than at once.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_lost_bound_circuit_arms_the_direct_holdoff() {
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add("LOST:PV", pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let ch = Arc::new(Channel::new_direct(
+            crate::test_reactor(),
+            "LOST:PV".into(),
+            "u".into(),
+            "h".into(),
+            fact_budget::FACT_BUDGET,
+            ConnectionPool::new(),
+            server.tcp_addr(),
+        ));
+        let (conn, _) = ch.ensure_active().await.expect("bound");
+        assert!(!ch.holdoff_armed());
+        let lost = std::time::Instant::now();
+        conn.close();
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, ch.ensure_active())
+            .await
+            .expect("never dialed again")
+            .expect("the redial failed");
+        assert!(
+            lost.elapsed() >= DIRECT_RECONNECT_HOLDOFF,
+            "dialed again {:?} after losing its circuit",
+            lost.elapsed()
+        );
+    }
+
     /// `invalidate` drops only the circuit it is handed: one bound to an
     /// older circuit at the same address leaves the newer pooled one alone.
     #[cfg(tokio_backend)]
@@ -2314,6 +2372,16 @@ mod tests {
         );
     }
 
+    /// A fresh channel's initial search must NOT
+    /// fail with "no servers found" at the 200 ms `MULTI_SERVER_WINDOW`:
+    /// `ensure_active` stays pending until a SEARCH_RESPONSE arrives or the
+    /// caller's operation-level timeout fires, so the failure lands at the
+    /// *operation* timeout.
+    ///
+    /// Companion to `search_engine::reconnect_find_does_not_complete_without_response`,
+    /// which guards the same invariant for the `Reconnect` reason at the
+    /// engine layer; this guards the `Initial` reason at the
+    /// `ensure_active` layer where the cap actually lived.
     // Drives a search that never resolves and asserts the op-timeout owner
     // fires; the search engine's spawned tick `interval` now runs on the
     // reactor-less callback pool under `exec_backend` (§4.2 UDP search is

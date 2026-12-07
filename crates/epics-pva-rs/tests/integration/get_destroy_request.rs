@@ -551,13 +551,16 @@ async fn a_warm_get_on_a_destroyed_channel_runs_again_at_once() {
     );
 }
 
-/// A warm GET whose connection closes mid-flight.
+/// A warm GET whose connection closes mid-flight. Its forced server is
+/// dialed again once the reconnect holdoff pvxs starts at the loss ends
+/// (`client.cpp:219-224`, `clientconn.cpp:25-31`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_warm_get_on_a_closed_circuit_runs_again_at_once() {
+async fn a_warm_get_on_a_closed_circuit_runs_again_after_the_holdoff() {
+    const RECONNECT_HOLDOFF: Duration = Duration::from_secs(2);
     let (addr, mut seen) = spawn_server(close_second).await;
     let client = client(addr);
     cache_op(&client, "B51:PV", &mut seen).await;
-    let got = tokio::time::timeout(PROMPT, client.pvget("B51:PV"))
+    let got = tokio::time::timeout(RECONNECT_HOLDOFF + PROMPT, client.pvget("B51:PV"))
         .await
         .expect("the warm GET waited out its op after its connection closed");
     assert!(got.is_ok(), "{got:?}");

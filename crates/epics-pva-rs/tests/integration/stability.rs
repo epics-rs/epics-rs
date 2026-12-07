@@ -421,7 +421,16 @@ async fn reconnects_across_a_restart(
         ..Default::default()
     };
     let server1 = start_on_named_ports(source, &config)?;
-    let client = client_for(config.tcp_port);
+    // The post-restart GET waits out the reconnect holdoff pvxs starts at the
+    // circuit's loss (`client.cpp:219-224`, `clientconn.cpp:25-31`), which
+    // `client_for`'s 2 s op timeout does not cover.
+    let client = PvaClient::builder()
+        .timeout(fact_budget::FACT_BUDGET)
+        .server_addr(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            config.tcp_port,
+        )))
+        .build();
 
     let v = tokio::time::timeout(Duration::from_secs(3), client.pvget("STAB:RECON"))
         .await
@@ -441,7 +450,7 @@ async fn reconnects_across_a_restart(
     let server2 = start_on_named_ports(source, &config)?;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let v = tokio::time::timeout(Duration::from_secs(5), client.pvget("STAB:RECON"))
+    let v = tokio::time::timeout(fact_budget::FACT_BUDGET, client.pvget("STAB:RECON"))
         .await
         .expect("post-restart pvget timed out")
         .expect("post-restart pvget failed");

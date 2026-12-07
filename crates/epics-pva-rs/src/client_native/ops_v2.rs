@@ -123,15 +123,14 @@ fn ack_threshold(pipeline_size: u32) -> u32 {
 
 /// Negotiated monitor flow control for one subscription cycle.
 ///
-/// Replaces the bare `pipeline_size: u32` that used to drive three
-/// distinct wire decisions at once — whether the MONITOR INIT carries
-/// the pipeline bit, the initial `nack` (credit window) trailer value,
-/// and the MONITOR_ACK refill cadence. When a caller supplies a custom
-/// pvRequest those three must come from the request's
-/// `record._options` (pvxs `clientmon.cpp:761-808`), not from the
-/// builder default, or the wire `queueSize`/`pipeline` and the client's
-/// local accounting disagree. Deriving all three into one struct, once,
-/// makes that disagreement unrepresentable.
+/// It holds three wire decisions: whether the MONITOR INIT carries the
+/// pipeline bit, the initial `nack` (credit window) trailer value, and the
+/// MONITOR_ACK refill cadence. When a caller supplies a custom pvRequest
+/// all three come from the request's `record._options` (pvxs
+/// `clientmon.cpp:761-808`), not from the builder default, or the wire
+/// `queueSize`/`pipeline` and the client's local accounting disagree.
+/// Deriving them into one struct, once, makes that disagreement
+/// unrepresentable.
 #[derive(Clone, Copy, Debug)]
 pub struct MonitorFlow {
     /// pvxs `op->pipeline`. When false no credit window is negotiated:
@@ -144,10 +143,8 @@ pub struct MonitorFlow {
     ///
     /// This is resolved whether or not pipelining is on, exactly as pvxs
     /// resolves it — the `queueSize` block sits outside any `if(pipeline)`
-    /// (`clientmon.cpp:761-773`). It used to collapse to `0` for a
-    /// non-pipelined monitor, which gave the field two meanings ("no pipeline"
-    /// vs. a real depth) and made a `record[queueSize=16]` monitor report
-    /// `limit_queue = 0` (R10-35). `pipeline` alone gates the wire.
+    /// (`clientmon.cpp:761-773`), so a non-pipelined `record[queueSize=16]`
+    /// monitor reports `limit_queue = 16`. `pipeline` alone gates the wire.
     pub queue_size: u32,
     /// pvxs `op->ackAt` (`clientmon.cpp:796-808`) — refill the server's window
     /// after this many delivered events. Resolved unconditionally, as pvxs
@@ -200,21 +197,17 @@ impl MonitorFlow {
     ///
     /// Every option is read through the CONVERSION owner
     /// ([`crate::pvdata::convert`], the port's `Value::copyOut`), because that
-    /// is what pvxs's `Value::as<T>()` is. This used to normalise each option
-    /// to its DISPLAY STRING and then string-match, which diverged three ways
-    /// (R10-35):
+    /// is what pvxs's `Value::as<T>()` is, never through its display string:
     ///
-    /// * `pipeline` matched the texts `"true"`/`"1"`/`"yes"`. pvxs runs
-    ///   `as(bool)`: bool, ANY non-zero integer or real is true
+    /// * `pipeline` is `as(bool)`: bool, ANY non-zero integer or real is true
     ///   (`data.cpp:405`), while a STRING converts only as the exact tokens
-    ///   `"true"`/`"false"` (`data.cpp:466-469`). So `pipeline = Int(2)` ran a
-    ///   pipelined monitor against pvxs and a plain one here, and `"yes"` did
-    ///   the reverse.
-    /// * `queueSize` was parsed as a DECIMAL string. pvxs runs `as(uint32)`,
-    ///   which casts a real and parses a string with `parseTo<uint64_t>` =
-    ///   `stoull(s, &idx, 0)` — BASE 0. `"0x10"` is 16 and `Double(8.5)` is 8.
-    /// * `ackAny` took the percent branch off the RENDERED text. pvxs gates it
-    ///   on `ackAny.type()==TypeCode::String` (`clientmon.cpp:777`) and only
+    ///   `"true"`/`"false"` (`data.cpp:466-469`). `Int(2)` is true and `"yes"`
+    ///   is not.
+    /// * `queueSize` is `as(uint32)`, which casts a real and parses a string
+    ///   with `parseTo<uint64_t>` = `stoull(s, &idx, 0)` — BASE 0. `"0x10"` is
+    ///   16 and `Double(8.5)` is 8.
+    /// * `ackAny` takes the percent branch only when
+    ///   `ackAny.type()==TypeCode::String` (`clientmon.cpp:777`), and only
     ///   then reads the `"N%"` form.
     ///
     /// Note this is the CLIENT's conversion topology, which is NOT the
@@ -282,13 +275,11 @@ impl MonitorFlow {
 ///    take the percent branch, and only in the `"N%"` shape (`size()>1` and a
 ///    trailing `%`). The percent must land in `(0, 100]`, else pvxs throws to
 ///    its own `catch` and leaves `ackAt` at 0. Note the branch is chosen by
-///    STORAGE, not by how the value happens to render — the port used to strip
-///    a `%` off the displayed text of any value.
+///    STORAGE, not by how the value happens to render.
 /// 2. `if(ackAt==0) { if(ackAny.as(count)) ackAt = count; }` — the integer
 ///    conversion, run for EVERY storage including string. That is `as(uint32)`,
 ///    so a string parses BASE 0 (`"0x10"` → 16), a real casts (`Double(3.7)` →
-///    3), and a bool converts (`true` → 1). The port used a decimal-only
-///    `str::parse::<u32>`, which refused all three.
+///    3), and a bool converts (`true` → 1).
 /// 3. `if(ackAt==0) ackAt = queueSize/2;` then clamp to `[1, queueSize]`.
 ///
 /// The distinction between the string that FAILS the percent parse and one
@@ -2818,10 +2809,9 @@ impl Pauser {
 /// classification of a frame arriving on the raw MONITOR
 /// stream. The control-frame policy lives here as one pure, testable
 /// decision so a malformed or out-of-state control frame cannot be
-/// silently skipped or reported as a clean end-of-stream — the swallow
-/// bugs the raw loop previously had (`payload.len() < 5 => continue`, a
-/// FINISH `Status::decode` failure falling through to `Ok(())`, and a
-/// second INIT or any unexpected subcmd treated as a benign skip).
+/// silently skipped or reported as a clean end-of-stream: a frame shorter
+/// than `ioid + subcmd`, a FINISH whose Status does not decode, and a second
+/// INIT or any unexpected subcmd are each invalid.
 #[derive(Debug)]
 enum RawMonitorFrameKind {
     /// subcmd `0x00` — a DATA frame; the caller forwards `payload[5..]`.
@@ -5597,10 +5587,9 @@ fn build_put_field_pairs(
 /// Classify the raw CLI PUT tokens against the server prototype and
 /// build the `(value, changed-bits)` delta — deferring every
 /// field-vs-bare decision until the prototype is known, exactly like
-/// pvAccessCPP `pvtoolsSrc/pvput.cpp:109-235`. The pre-fix CLI guessed
-/// at parse time (any `=` token forced field mode, mixed input was
-/// rejected before contacting the server); this runs from inside the
-/// PUT op after INIT, where `intro` is the real structure.
+/// pvAccessCPP `pvtoolsSrc/pvput.cpp:109-235`. It runs inside the PUT op
+/// after INIT, where `intro` is the real structure, so no `=` token is
+/// judged before the server's type is known.
 ///
 /// Rules (pvput.cpp:109-148):
 /// - a token without `=` is a bare value;
@@ -6726,7 +6715,7 @@ mod tests {
         /// THE PVA-08 case: `a=b` where `a` is not a field and `.value`
         /// is a string scalar is a bare string value, not a field
         /// assignment — `pvput STR:PV a=b` writes the literal `"a=b"`
-        /// (pvput.cpp:123-130). The pre-fix CLI rejected this outright.
+        /// (pvput.cpp:123-130).
         #[test]
         fn equals_token_on_string_value_is_bare_string() {
             let intro = nt(ScalarType::String);
@@ -7454,10 +7443,9 @@ mod tests {
 
         /// A typed array leaf is assigned verbatim — its element type and
         /// values survive intact — while a sibling text leaf is parsed.
-        /// This is exactly what stringifying the array (the pre-fix
-        /// `queued_to_string` path) would destroy: `Display` renders the
-        /// array as `[1, 2, 3]`, which the field parser then splits on
-        /// commas into `"[1"`, `"2"`, `"3]"` and fails/corrupts.
+        /// Stringifying the array would destroy it: `Display` renders it as
+        /// `[1, 2, 3]`, which the field parser splits on commas into `"[1"`,
+        /// `"2"`, `"3]"`.
         #[test]
         fn typed_array_leaf_assigned_verbatim_with_str_sibling() {
             let intro = proto();
@@ -9084,12 +9072,10 @@ mod tests {
         frame(text("2.5"), ints, 1).unwrap();
     }
 
-    /// Regression: the PUT EXEC DATA frame must encode a BitSet *delta*
-    /// — only the fields whose bit is set — so a pvxs server's
-    /// `from_wire_valid` (serverget.cpp:451) decodes the exact bytes the
-    /// client emitted. Previously the BitSet marked only `value` while
-    /// `encode_pv_field` wrote the *full* NT structure, desyncing the
-    /// server-side decode.
+    /// The PUT EXEC DATA frame encodes a BitSet *delta* — only the fields
+    /// whose bit is set — so a pvxs server's `from_wire_valid`
+    /// (serverget.cpp:451) decodes the exact bytes the client emitted; a
+    /// full structure under a `value`-only BitSet desyncs that decode.
     #[test]
     fn put_data_frame_bitset_matches_encoded_field_set() {
         use crate::pvdata::encode::decode_pv_field_with_bitset;
@@ -9178,11 +9164,10 @@ mod tests {
 
     // ---- raw monitor control-frame classification ----------
     //
-    // The raw loop previously had two swallow bugs: a frame shorter than
-    // `ioid + subcmd` was skipped (`continue`), and a FINISH whose
-    // required Status failed to decode fell through to a clean `Ok(())`
-    // end-of-stream. `classify_raw_monitor_frame` is the single owner of
-    // that policy; both malformed cases must be `Invalid` (circuit-fatal).
+    // `classify_raw_monitor_frame` is the single owner of that policy: a
+    // frame shorter than `ioid + subcmd`, and a FINISH whose required Status
+    // fails to decode, are both `Invalid` (circuit-fatal), never a skip or a
+    // clean end-of-stream.
 
     #[test]
     fn bfr11_too_short_frame_is_invalid_decode() {
@@ -9302,8 +9287,8 @@ mod tests {
     /// Structural. A
     /// server emits only DATA (0x00), INIT (0x08), and FINISH (0x10) on a
     /// monitor stream (servermon.cpp:133-149); START/STOP/ACK are
-    /// client->server only. The classifier no longer treats an unexpected
-    /// subcmd as a benign skip — it is a protocol violation, matching
+    /// client->server only. An unexpected subcmd is a protocol violation,
+    /// not a benign skip, matching
     /// pvxs's decode-fault + reset on an out-of-state monitor frame.
     #[test]
     fn raw_monitor_unexpected_subcmd_is_invalid_protocol() {
@@ -9370,7 +9355,7 @@ mod tests {
         // pipeline=false → no trailer and no ACK, but the queue depth is
         // still resolved: pvxs's `queueSize` block sits outside any pipeline
         // gate (clientmon.cpp:761-773) and its value is what `stats()` reports
-        // as `limitQueue` (:156). R10-35 — this used to answer 0.
+        // as `limitQueue` (:156).
         let f = MonitorFlow::from_record_options(&opts(&[("pipeline", "false")]), 4);
         assert!(!f.pipeline);
         assert_eq!(f.queue_size, 4, "the builder default depth still stands");
@@ -9421,9 +9406,8 @@ mod tests {
         assert_eq!(f.ack_at, 2);
     }
 
-    /// The default (no-custom-request) path is unchanged: the builder
-    /// window is the single source of truth, matching the pre-fix
-    /// `pipeline_size`-driven behavior exactly.
+    /// On the default (no-custom-request) path the builder window is the
+    /// single source of truth.
     #[test]
     fn monitor_flow_window_preserves_default_behavior() {
         let f = MonitorFlow::window(0);
@@ -9524,14 +9508,12 @@ mod tests {
         assert_eq!(flow.queue_size, 16);
     }
 
-    /// R10-35 — the option values are CONVERTED (pvxs `Value::as<T>()`), not
-    /// string-matched against a display-normalized rendering. Each case here
-    /// fails on the pre-fix parser, which compared `v.to_string()` to the
-    /// literals `"true"`/`"1"` and ran `str::parse::<u32>()`.
+    /// The option values are CONVERTED (pvxs `Value::as<T>()`), not
+    /// string-matched against a display-normalized rendering.
     #[test]
     fn record_options_convert_like_pvxs_value_as() {
         // `pipeline` goes through `as(bool)`: any non-zero integer or real is
-        // true. The old parser saw "2"/"-1"/"0.5" and answered false.
+        // true.
         for truthy in [
             ScalarValue::Int(2),
             ScalarValue::Int(-1),
@@ -9582,8 +9564,7 @@ mod tests {
         let flow = MonitorFlow::from_record_options(&record_options_from_request(&req), 4);
         assert_eq!(flow.ack_at, 2);
 
-        // A typed real ackAny converts too — the old parser only handled a
-        // decimal string.
+        // A typed real ackAny converts too.
         let req = pv_request_with_options(&[
             ("queueSize", PvField::Scalar(ScalarValue::UInt(16))),
             ("ackAny", PvField::Scalar(ScalarValue::Double(3.0))),
@@ -9679,7 +9660,7 @@ mod tests {
     /// and publishing the op. A `stop_sync()`/teardown issued while the
     /// server withholds the INIT reply must complete the cancel promptly
     /// (return `Cancelled`) rather than hang the spawned monitor task
-    /// forever — the regression this fix closes.
+    /// forever.
     #[epics_macros_rs::epics_test]
     async fn recv_monitor_init_cancels_on_teardown_during_wait() {
         let state = idle_sub_state();

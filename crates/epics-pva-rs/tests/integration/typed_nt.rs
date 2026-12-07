@@ -9,13 +9,11 @@
 //! builders (which mirror pvxs `nt.cpp`). A derive that emits only
 //! `value` (+ one user meta) under a normative ID is the bug those
 //! tests guard against.
-// The tests that drive a live server are `tokio_backend`-only, so on
-// `exec_backend` the fixtures and imports they share go unreferenced while the
-// rest of this file still runs. The default build lints it in full.
-#![cfg_attr(exec_backend, allow(dead_code, unused_imports))]
 #![cfg(feature = "client")]
 
+#[cfg(tokio_backend)]
 use std::sync::Arc;
+#[cfg(tokio_backend)]
 use std::time::Duration;
 
 use epics_pva_rs::nt::derive::{NTScalar, NTTable};
@@ -23,8 +21,7 @@ use epics_pva_rs::nt::typed::EnumValue;
 use epics_pva_rs::nt::{Alarm, NTScalar as NTScalarBuilder, TypedNT, meta};
 use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
 #[cfg(tokio_backend)]
-use epics_pva_rs::server_native::PvaServer;
-use epics_pva_rs::server_native::{SharedPV, SharedSource};
+use epics_pva_rs::server_native::{PvaServer, SharedPV, SharedSource};
 // PVA listener tests run in parallel: PvaServer::start now binds
 // the TCP listener synchronously inside `start()` so the
 // pick-and-drop race that motivated file_serial is gone. CA-side

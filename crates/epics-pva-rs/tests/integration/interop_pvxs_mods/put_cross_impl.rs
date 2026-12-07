@@ -14,19 +14,21 @@
 // The tests that drive a live server are `tokio_backend`-only, so on
 // `exec_backend` the fixtures and imports they share go unreferenced while the
 // rest of this file still runs. The default build lints it in full.
-#![cfg_attr(exec_backend, allow(dead_code, unused_imports))]
 
 // RTEMS-EXEC-MODEL-ALLOW(1): not run by the default nextest profile - this file is a module of `interop_pvxs` in the `integration` binary, whose tests `.config/nextest.toml`'s default-filter excludes.
 
 use super::interop_helpers::PvxsOutput;
-use super::interop_helpers::{LogCapture, PVXGET, PVXPUT, pvxs_command, require_pvxs};
+#[cfg(tokio_backend)]
+use super::interop_helpers::{LogCapture, PVXPUT};
+use super::interop_helpers::{PVXGET, pvxs_command, require_pvxs};
 
+#[cfg(tokio_backend)]
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 #[cfg(tokio_backend)]
-use epics_pva_rs::server_native::PvaServer;
-use epics_pva_rs::server_native::{SharedPV, SharedSource};
+use epics_pva_rs::server_native::{PvaServer, SharedPV, SharedSource};
 
 use std::process::Stdio;
+#[cfg(tokio_backend)]
 use std::sync::Arc;
 use std::time::Duration;
 

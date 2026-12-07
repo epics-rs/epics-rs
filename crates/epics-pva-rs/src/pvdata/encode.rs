@@ -498,14 +498,13 @@ impl CachedType {
 
 /// Hard ceiling on FieldDesc / PvField nesting depth during decode.
 /// Matches pvxs `dataencode.cpp:71` (`from_wire(... depth) { if(depth>20)
-/// fault; }`) — without parity here, a Rust-emitted FieldDesc with depth
-/// 21..=64 would round-trip through Rust but be rejected by pvxs as an
+/// fault; }`) — without parity here, a Rust-emitted FieldDesc deeper than
+/// 20 would round-trip through Rust but be rejected by pvxs as an
 /// invalid descriptor, breaking interop with the reference client/server.
 /// 20 is also the value the spec doc implies (typical NT* trees nest ≤6).
-/// An adversarial peer can no longer craft a deeply-nested Structure
-/// tree to blow the per-task stack (tokio default 2 MB / ~256 KB on
-/// macOS — well within reach of the previous 64-level cap at ~50K
-/// recursion frames).
+/// The cap also keeps an adversarial peer's deeply-nested Structure
+/// tree from blowing the per-task stack (tokio default 2 MB / ~256 KB on
+/// macOS).
 ///
 /// On embedded targets the limit drops to 10, matching pvxs's lower cap
 /// there (`dataencode.cpp:69-73`: `#if __rtems__ || vxWorks` → 10): the
@@ -2566,7 +2565,7 @@ fn decode_pv_field_at_depth(
                 // pvxs `dataencode.cpp:624-650` reads a per-
                 // element presence byte before the union body. 0x00
                 // = null element; 0x01 = present (then selector +
-                // value). Pre-fix Rust read the selector directly.
+                // value).
                 let presence = cur.get_u8()?;
                 match presence {
                     // 0x00 = null (absent) element → `None`.
@@ -2637,10 +2636,8 @@ fn decode_pv_field_at_depth(
                 // pvxs `dataencode.cpp:656-674` reads a per-
                 // element presence byte before the inner descriptor.
                 // 0x00 = null element; 0x01 = present (then descriptor
-                // + value). Pre-fix Rust read the descriptor tag
-                // directly with `0xFF` repurposed as "null", which a
-                // pvxs peer reads as the presence byte (≠ 0/1 →
-                // protocol fault).
+                // + value). A `0xFF` "null" tag in its place is a
+                // presence byte ≠ 0/1 to a pvxs peer, a protocol fault.
                 let presence = cur.get_u8()?;
                 match presence {
                     // 0x00 = null (absent) element → `None`.
@@ -3044,9 +3041,8 @@ mod tests {
     /// pvxs `dataencode.cpp:130-137` (which decodes the element through a full
     /// recursive `from_wire`, then validates the resolved code is `Struct`). A
     /// pvData-family peer (pvAccessCPP/Java, pva2pva) can cache an element
-    /// struct independently of the array carrying it; the pre-fix decoder
-    /// hard-required the literal element tag `0x80` and faulted the whole
-    /// descriptor on a marker.
+    /// struct independently of the array carrying it, so the element tag is
+    /// not always the literal `0x80`.
     #[test]
     fn struct_array_element_accepts_type_cache_markers() {
         let element = FieldDesc::Structure {
@@ -3084,7 +3080,7 @@ mod tests {
             );
 
             // (b) `0x88 0xFE <key>` — the StructA element references the slot
-            //     just cached. Pre-fix this faulted with "expected 0x80".
+            //     just cached.
             let mut reference = vec![TAG_STRUCTURE_ARRAY, 0xFE];
             reference.extend_from_slice(&key_bytes);
             let mut cur = Cursor::new(reference.as_slice());

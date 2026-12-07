@@ -19,7 +19,7 @@ use crate::client_native::ops_v2::{
 };
 use crate::error::{PvaError, PvaResult};
 use crate::pv_request::PvRequestExpr;
-use crate::pvdata::{PvField, PvStructure, ScalarValue};
+use crate::pvdata::{PvField, ScalarValue};
 use epics_base_rs::runtime::background::{
     CallbackBody, CallbackCell, CallbackHandle, CallbackPriority,
 };
@@ -1160,9 +1160,8 @@ impl PvaLink {
     /// monitor task's live-connection flag — it goes `false` the
     /// moment the upstream subscription ends (IOC restart / transient
     /// I/O) and back `true` once the re-subscribe loop delivers a
-    /// fresh value. Pre-fix this returned `latest.is_some()`, which
-    /// stayed `true` forever once any value had been cached, so an
-    /// IOC restart was never reflected. A test link built without a
+    /// fresh value, so a cached value alone never reads as connected.
+    /// A test link built without a
     /// monitor falls back to "a value has been cached".
     pub fn is_connected(&self) -> bool {
         self.channel.is_up()
@@ -1833,9 +1832,8 @@ fn is_disconnect(e: &crate::error::PvaError) -> bool {
 ///   - `block`                   → `"true"` / `"false"` (pvxs `wait`)
 ///
 /// the process value is the three-way wire string the
-/// `ProcMode` enum derives, not a two-way bool — `Default` and `Npp`
-/// were previously indistinguishable (`"passive"` for both), and
-/// `Cp`/`Cpp` could not request remote processing on PUT.
+/// `ProcMode` enum derives, not a two-way bool, so `Default` and `Npp`
+/// stay distinct and `Cp`/`Cpp` can request remote processing on PUT.
 fn build_put_request(proc: ProcMode, block: bool) -> PvRequestExpr {
     PvRequestExpr {
         fields: vec![],
@@ -2180,13 +2178,10 @@ fn string_field(root: &PvField, path: &str) -> Option<String> {
     }
 }
 
-// Suppress unused warning for fields used only via accessors.
-#[allow(dead_code)]
-fn _suppress(_: &PvStructure) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pvdata::PvStructure;
 
     /// pvxs reads a string field as a double with `parseTo<double>`
     /// (`data.cpp:455`); one that does not parse is no number at all.
@@ -2346,9 +2341,7 @@ mod tests {
 
     /// `link_metadata` derives the DBF type from the selected value. A
     /// link whose `field` selects a nested NTScalar-shaped structure
-    /// must report that structure's `.value` DBF type. Pre-fix the
-    /// metadata path read the selected target *as* the value, so a
-    /// structure selection produced no DBF type at all.
+    /// must report that structure's `.value` DBF type.
     #[test]
     fn link_metadata_dbf_drills_selected_substructure_value() {
         use epics_base_rs::server::database::LinkDbfType;
@@ -2414,7 +2407,7 @@ mod tests {
         );
 
         // DBF type / element count map the dereferenced array, not the
-        // union (pre-fix both were `None` for a `PvField::Union`).
+        // union.
         let meta = link.link_metadata().expect("metadata present");
         assert_eq!(
             meta.dbf_type,
@@ -2430,9 +2423,8 @@ mod tests {
 
     /// pvxs `pvaGetDBFtype` returns `DBF_LONG` and `pvaGetElements`
     /// returns `1` for any *connected* but unmappable value
-    /// (`pvxs/ioc/pvalink_lset.cpp:199-257` default arms). The Rust getters
-    /// previously returned `None` for those shapes, which the DB link
-    /// API reads as "not connected". The connected fallback must be
+    /// (`pvxs/ioc/pvalink_lset.cpp:199-257` default arms). The DB link API
+    /// reads `None` as "not connected", so the connected fallback must be
     /// distinct from the genuine no-cache (disconnected) case, which
     /// alone yields `None`.
     #[test]
@@ -2492,10 +2484,7 @@ mod tests {
     /// (`pvxs/ioc/pvalink_link.cpp:90-110`) and then resolves
     /// `fld_severity`/`fld_message`/`fld_seconds`/`fld_nanoseconds`/
     /// `fld_usertag` relative to that root
-    /// (`pvxs/ioc/pvalink_lset.cpp:399-430`). Pre-fix every one of
-    /// these getters read the top-level alarm/timeStamp regardless of
-    /// the selected field, so a link selecting a nested member adopted
-    /// the wrong member's (or the container's) alarm and time.
+    /// (`pvxs/ioc/pvalink_lset.cpp:399-430`).
     #[test]
     fn alarm_and_timestamp_resolve_at_selected_field_root() {
         // Top-level alarm is NO_ALARM and timeStamp is secs=1; the
@@ -3117,10 +3106,6 @@ mod tests {
     /// (`pvxs/ioc/pvalink_channel.cpp:257-263`) whose `linkBuildPut` returns
     /// the fetched present value untouched (`:127-184`,
     /// `src/clientget.cpp:678-692`).
-    ///
-    /// Pre-fix `scan_forward` sent cmd 16; the switch above drained it and
-    /// the op blocked to the client timeout, so the remote record never
-    /// processed and no in-tree epics-rs-to-epics-rs test could see it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn forward_link_puts_the_present_value_with_process_true() {
         use crate::proto::ByteOrder;
@@ -3237,7 +3222,7 @@ mod tests {
         link.put_landed().await;
     }
 
-    #[cfg_attr(exec_backend, allow(dead_code))]
+    #[cfg(tokio_backend)]
     /// A record that counts its `process()` calls and holds a VAL, so a
     /// test can see both halves of a forward link: the remote record ran,
     /// and the value it held was not disturbed.
@@ -3246,6 +3231,7 @@ mod tests {
         processed: Arc<std::sync::atomic::AtomicUsize>,
     }
 
+    #[cfg(tokio_backend)]
     impl epics_base_rs::server::record::Record for ProcCountRecord {
         fn record_type(&self) -> &'static str {
             "ai"
@@ -3402,8 +3388,7 @@ mod tests {
     /// MINOR (pvalink string-PUT): a deferred string `write` is staged
     /// as a `QueuedPut::Str`, NOT a `PvField::Scalar(String)`. The
     /// replay then goes through the string `pvput` path, which coerces
-    /// the text against the channel's native scalar type — replaying a
-    /// String field to a numeric record was the bug. A typed
+    /// the text against the channel's native scalar type. A typed
     /// `write_pv_field` is staged as `QueuedPut::Field` verbatim.
     #[tokio::test]
     async fn minor_deferred_string_put_keeps_string_form() {
@@ -3450,15 +3435,13 @@ mod tests {
         assert!(!link.put_in_flight());
     }
 
-    /// BRPVALINK-2 regression: a DEFERRED non-retry write to a
+    /// A DEFERRED non-retry write to a
     /// disconnected channel must error and stage NOTHING — pvxs gates
     /// every put, deferred or not, on `!retry && !valid()` at the very
     /// top of `pvaPutValueX`, BEFORE the `if(!defer) lchan->put()`
-    /// branch (`pvxs/ioc/pvalink_lset.cpp:609,653`). Pre-fix this Rust path had
-    /// no such gate: a deferred write returned `Ok` and left a value in
-    /// the scratch even though the upstream was unreachable, so a value
-    /// that could never be delivered sat queued forever and the owning
-    /// record never saw the disconnect alarm. The non-deferred sibling
+    /// branch (`pvxs/ioc/pvalink_lset.cpp:609,653`); a staged value that can
+    /// never be delivered would sit queued forever and the owning record
+    /// would never see the disconnect alarm. The non-deferred sibling
     /// is covered by `b4_no_retry_surfaces_disconnect_error`.
     #[tokio::test]
     async fn defer_no_retry_to_disconnected_upstream_errors() {
@@ -3583,12 +3566,9 @@ mod tests {
 
     // ---- B-pvalink-restart: INP monitor disconnect reflection ----
 
-    /// BUG 2 regression: `is_connected()` for an INP+monitor link is
-    /// driven by the monitor task's live-connection flag, so an
-    /// upstream disconnect (IOC restart / transient I/O) is reflected
-    /// even though a value is still cached. Pre-fix `is_connected()`
-    /// returned `latest.is_some()`, which stayed `true` forever once
-    /// any value had been cached.
+    /// `is_connected()` for an INP+monitor link is driven by the monitor
+    /// task's live-connection flag, so an upstream disconnect (IOC restart /
+    /// transient I/O) is reflected even though a value is still cached.
     #[test]
     fn bug2_is_connected_reflects_monitor_disconnect() {
         // Link with a cached value (a prior event) but the monitor
@@ -3729,8 +3709,7 @@ mod tests {
     /// disconnected monitor's `time_stamp` (`pvaGetTimeStampTag`) and
     /// `link_metadata` (`pvaGetGraphicLimits`/`pvaGetDBFtype`/…) must
     /// report no-data while the snapshot is retained — exactly like the
-    /// value read. Pre-fix these two getters served the stale latched
-    /// metadata/timestamp. The existing `for_test(None)` case
+    /// value read. The existing `for_test(None)` case
     /// only covers cached=None; this covers cached=Some+disconnected.
     #[tokio::test]
     async fn fr13_disconnected_monitor_metadata_and_timestamp_refuse_stale() {
@@ -4017,9 +3996,7 @@ mod tests {
     /// The cached NT value carries the same metadata shape and the
     /// same numbers `pvxs/test/testpvalink.cpp:437-454` asserts (graphic -9/9,
     /// control -10/10, alarm -8/-7/7/8, precision 2, units "arb",
-    /// scalar element count 1). Pre-fix `PvaLink` had no
-    /// `link_metadata` accessor and `LinkSet` had no metadata hook, so
-    /// every one of these was invisible to DB link callers.
+    /// scalar element count 1).
     #[test]
     fn br_r24_link_metadata_surfaces_remote_display_control_valuealarm() {
         use epics_base_rs::server::database::LinkDbfType;
@@ -4061,11 +4038,7 @@ mod tests {
     /// member's display/control/valueAlarm metadata, not the parent
     /// PV's. pvxs derives `fld_meta` from the same selected root as
     /// `fld_value` (`pvxs/ioc/pvalink_link.cpp:90-110`,
-    /// `pvxs/ioc/pvalink_lset.cpp:444-540`). Pre-fix `link_metadata_with`
-    /// used the selected field only for DBF type/element count and read
-    /// every metadata limit/unit/precision from the top-level root,
-    /// mixing the container's engineering metadata with the member's
-    /// value domain.
+    /// `pvxs/ioc/pvalink_lset.cpp:444-540`).
     #[test]
     fn link_metadata_resolves_display_control_valuealarm_at_selected_field_root() {
         use epics_base_rs::server::database::LinkDbfType;
@@ -4374,10 +4347,7 @@ mod tests {
     #[cfg(tokio_backend)]
     /// a typed (`PvField`) OUT write to a query-bearing link
     /// `pva://PV?field=<subfield>` must land the typed value on the
-    /// selected sub-field, not on the root `value`. Pre-fix
-    /// `write_pv_field` always routed through `pvput_pv_field_*`
-    /// (root-targeted), so a typed array write clobbered `value` and
-    /// left the requested sub-field untouched. pvxs `linkBuildPut`
+    /// selected sub-field, not on the root `value`. pvxs `linkBuildPut`
     /// (`pvxs/ioc/pvalink_channel.cpp:138`) targets `top[fieldName]`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn mr_r4_typed_field_put_targets_subfield() {

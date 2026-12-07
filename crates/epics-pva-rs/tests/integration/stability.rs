@@ -15,40 +15,44 @@
 //!   we never crash (queue squashes).
 //! - **P8 channel coalescing** — multiple concurrent pvget on the same PV
 //!   share a single channel/connection.
-// The tests that drive a live server are `tokio_backend`-only, so on
-// `exec_backend` the fixtures and imports they share go unreferenced while the
-// rest of this file still runs. The default build lints it in full.
-#![cfg_attr(exec_backend, allow(dead_code, unused_imports))]
 #![allow(clippy::manual_async_fn)]
 #![cfg(feature = "client")]
 
 // (5 live client↔server monitor tests gated out on the exec backend above;
 // stage 3.)
 
+#[cfg(tokio_backend)]
 use epics_base_rs::types::RecordName;
+#[cfg(tokio_backend)]
 use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
+#[cfg(tokio_backend)]
 use epics_pva_rs::server_native::{MonitorOutbox, MonitorRing, MonitorStream};
+#[cfg(tokio_backend)]
 use std::sync::Arc;
+#[cfg(tokio_backend)]
 use std::time::Duration;
 
+#[cfg(tokio_backend)]
 use tokio::sync::{Mutex, mpsc};
 
+#[cfg(tokio_backend)]
 use epics_pva_rs::client_native::context::PvaClient;
+#[cfg(tokio_backend)]
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 #[cfg(tokio_backend)]
-use epics_pva_rs::server_native::PvaServer;
-use epics_pva_rs::server_native::{ChannelSource, OpError, PvaServerConfig};
-// Used only by the gated live client↔server monitor tests (stage 3).
-#[cfg(tokio_backend)]
-use epics_pva_rs::server_native::{SharedPV, SharedSource};
+use epics_pva_rs::server_native::{
+    ChannelSource, OpError, PvaServer, PvaServerConfig, SharedPV, SharedSource,
+};
 
 // ── A tiny in-memory ChannelSource we can pump events into ───────────
 
 #[derive(Clone)]
+#[cfg(tokio_backend)]
 struct MemSource {
     inner: Arc<MemSourceInner>,
 }
 
+#[cfg(tokio_backend)]
 struct MemSourceInner {
     state: parking_lot::Mutex<MemState>,
     /// Subscribers per PV — every push fans out to all of them.
@@ -59,6 +63,7 @@ struct MemSourceInner {
     monitor_starts: parking_lot::Mutex<Vec<(String, bool)>>,
 }
 
+#[cfg(tokio_backend)]
 struct MemState {
     values: std::collections::HashMap<RecordName, PvField>,
 }
@@ -69,10 +74,12 @@ struct MemState {
 /// its tail once full, as every source's queue must: the server takes an
 /// update only for the frame it sends next. A full ring is a live subscriber
 /// that has not drained yet, never a dead one.
+#[cfg(tokio_backend)]
 fn fan_out(list: &mut Vec<MonitorOutbox<PvField>>, value: &PvField) {
     list.retain(|out| out.post(value.clone(), false));
 }
 
+#[cfg(tokio_backend)]
 impl MemSource {
     fn subscribe_ring(
         &self,
@@ -166,6 +173,7 @@ impl MemSource {
     }
 }
 
+#[cfg(tokio_backend)]
 fn make_nt_scalar(v: f64) -> PvField {
     let mut s = PvStructure::new("epics:nt/NTScalar:1.0");
     s.fields
@@ -173,6 +181,7 @@ fn make_nt_scalar(v: f64) -> PvField {
     PvField::Structure(s)
 }
 
+#[cfg(tokio_backend)]
 fn nt_scalar_desc() -> FieldDesc {
     FieldDesc::Structure {
         struct_id: "epics:nt/NTScalar:1.0".into(),
@@ -180,6 +189,7 @@ fn nt_scalar_desc() -> FieldDesc {
     }
 }
 
+#[cfg(tokio_backend)]
 fn make_nt_double_array(vals: &[f64]) -> PvField {
     let mut s = PvStructure::new("epics:nt/NTScalarArray:1.0");
     s.fields.push((
@@ -189,6 +199,7 @@ fn make_nt_double_array(vals: &[f64]) -> PvField {
     PvField::Structure(s)
 }
 
+#[cfg(tokio_backend)]
 fn nt_double_array_desc() -> FieldDesc {
     FieldDesc::Structure {
         struct_id: "epics:nt/NTScalarArray:1.0".into(),
@@ -196,6 +207,7 @@ fn nt_double_array_desc() -> FieldDesc {
     }
 }
 
+#[cfg(tokio_backend)]
 impl ChannelSource for MemSource {
     fn list_pvs(&self) -> Vec<RecordName> {
         self.inner
@@ -320,6 +332,7 @@ async fn spawn_server(source: Arc<MemSource>) -> (u16, u16, tokio::task::JoinHan
     (tcp, udp, h)
 }
 
+#[cfg(tokio_backend)]
 fn client_for(tcp_port: u16) -> PvaClient {
     let addr = std::net::SocketAddr::new(
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -335,6 +348,7 @@ fn client_for(tcp_port: u16) -> PvaClient {
 /// Any real PVA frame (even the server's CONNECTION_VALIDATION) carries a
 /// payload over 1 byte, so the reader drops the connection and every
 /// operation fails — proving the opt-in cap is enforced.
+#[cfg(tokio_backend)]
 fn capped_client_for(tcp_port: u16, cap: usize) -> PvaClient {
     let addr = std::net::SocketAddr::new(
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -1939,6 +1953,7 @@ async fn monitor_command_destroy_subcmd_frees_op_for_reinit() {
 /// SET_BYTE_ORDER + CONNECTION_VALIDATION prologue. Polls for up to
 /// one second so the per-thread spawn race doesn't surface as a
 /// `WouldBlock` on a freshly accepted socket.
+#[cfg(tokio_backend)]
 fn read_handshake_prelude(server_addr: std::net::SocketAddr) -> std::net::TcpStream {
     use std::io::Read;
     let mut sock = std::net::TcpStream::connect(server_addr).unwrap();
@@ -1978,10 +1993,12 @@ fn read_handshake_prelude(server_addr: std::net::SocketAddr) -> std::net::TcpStr
 /// leftover bytes across [`read_one_frame_buf`] calls so a frame
 /// burst (e.g. multiple CREATE_CHANNEL responses in one syscall)
 /// doesn't get truncated after the first parse.
+#[cfg(tokio_backend)]
 struct FrameReader {
     buf: Vec<u8>,
 }
 
+#[cfg(tokio_backend)]
 impl FrameReader {
     fn new() -> Self {
         Self { buf: Vec::new() }
@@ -2020,6 +2037,7 @@ impl FrameReader {
 
 /// Shorthand for tests that read exactly one frame and discard the
 /// caller-side buffer (handshake-style "read the next reply").
+#[cfg(tokio_backend)]
 fn read_one_frame(sock: &mut std::net::TcpStream) -> epics_pva_rs::client_native::decode::Frame {
     FrameReader::new().read(sock)
 }

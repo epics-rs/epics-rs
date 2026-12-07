@@ -7,10 +7,8 @@
 //! `DYLD_LIBRARY_PATH` (mac) / `LD_LIBRARY_PATH` (linux) so the
 //! bundled libpvxs is found.
 
-#![allow(dead_code)]
-
 // main.rs declares it once: the wire_golden modules use it too.
-#[cfg(unix)]
+#[cfg(tokio_backend)]
 pub(crate) use crate::interop_helpers_pv_builders as pv_builders;
 
 use std::path::{Path, PathBuf};
@@ -52,6 +50,7 @@ fn epics_base_home() -> PathBuf {
 /// rather than the `$HOME/codes/pvxs-tls` that `tls_interop` and
 /// `tls_mtls` each hard-coded — on a host that keeps it anywhere else
 /// both tests skipped, and nextest prints a skip as a pass.
+#[cfg(all(feature = "tls", tokio_backend))]
 pub fn pvxs_tls_home() -> Option<PathBuf> {
     const CANDIDATES: &[&str] = &[
         "pvxs-tls",
@@ -380,6 +379,7 @@ pub fn soft_ioc_pvx_command(ioc_bin: &Path, db: &Path, tcp: u16, ca: u16) -> Com
 /// and the PVA TCP port it serves. A released port can be taken before the
 /// IOC binds it, so each attempt takes fresh ones and [`port_collision`]
 /// reruns a lost one.
+#[cfg(tokio_backend)]
 pub fn spawn_soft_ioc_pvx(ioc_bin: &Path, db: &Path, dir: &Path) -> (DropChild, u16) {
     let logs = PvxsLogs::in_dir(dir, "ioc");
     let build = || {
@@ -503,13 +503,16 @@ impl Drop for ReadyFile {
 /// instance), so a capture can see another test's server too. That direction
 /// can only produce a false PASS, never the false FAILURE this type exists
 /// to remove.
+#[cfg(tokio_backend)]
 pub struct LogCapture {
     id: u64,
     buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
+#[cfg(tokio_backend)]
 type CaptureList = std::sync::Mutex<Vec<(u64, std::sync::Arc<std::sync::Mutex<Vec<u8>>>)>>;
 
+#[cfg(tokio_backend)]
 fn live_captures() -> &'static CaptureList {
     static LIVE: std::sync::OnceLock<CaptureList> = std::sync::OnceLock::new();
     LIVE.get_or_init(Default::default)
@@ -517,8 +520,10 @@ fn live_captures() -> &'static CaptureList {
 
 /// Writes each formatted event into every live capture.
 #[derive(Clone, Copy)]
+#[cfg(tokio_backend)]
 struct FanOut;
 
+#[cfg(tokio_backend)]
 impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FanOut {
     type Writer = FanOut;
     fn make_writer(&'a self) -> Self::Writer {
@@ -526,6 +531,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FanOut {
     }
 }
 
+#[cfg(tokio_backend)]
 impl std::io::Write for FanOut {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         // One `write` per formatted event, and the registry lock is held
@@ -544,6 +550,7 @@ impl std::io::Write for FanOut {
     }
 }
 
+#[cfg(tokio_backend)]
 impl LogCapture {
     /// Begin capturing `epics_pva_rs` debug output for this test.
     pub fn start() -> Self {
@@ -588,6 +595,7 @@ impl LogCapture {
     }
 }
 
+#[cfg(tokio_backend)]
 impl Drop for LogCapture {
     fn drop(&mut self) {
         let mut live = live_captures().lock().unwrap_or_else(|e| e.into_inner());
@@ -610,8 +618,8 @@ impl Drop for DropChild {
 // Convenience aliases — pvxs binary names actually used.
 pub const PVXGET: &str = "pvxget";
 pub const PVXPUT: &str = "pvxput";
+#[cfg(tokio_backend)]
 pub const PVXMONITOR: &str = "pvxmonitor";
-pub const PVXLIST: &str = "pvxlist";
 pub const SOFT_IOC_PVX: &str = "softIocPVX";
 
 // ─── C++ interop helpers ─────────────────────────────────────────────

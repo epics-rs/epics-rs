@@ -26,34 +26,36 @@
 //! IS measured (it is the per-channel connect work).
 
 #![allow(clippy::disallowed_macros, reason = "tests may keep eprintln!")]
-// The tests that drive a live server are `tokio_backend`-only, so on
-// `exec_backend` the fixtures and imports they share go unreferenced while the
-// rest of this file still runs. The default build lints it in full.
-#![cfg_attr(exec_backend, allow(dead_code, unused_imports))]
 #![cfg(feature = "client")]
 
 // RTEMS-EXEC-MODEL-ALLOW(1): checked - these run and pass in the exec-backend
 // suite.
+#[cfg(tokio_backend)]
 use epics_base_rs::types::RecordName;
+#[cfg(tokio_backend)]
 use std::collections::HashMap;
+#[cfg(tokio_backend)]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(tokio_backend)]
 use parking_lot::Mutex;
 
 use epics_pva_rs::client_native::context::PvaClient;
+#[cfg(tokio_backend)]
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 #[cfg(tokio_backend)]
-use epics_pva_rs::server_native::PvaServer;
-use epics_pva_rs::server_native::{ChannelSource, OpError, PvaServerConfig};
+use epics_pva_rs::server_native::{ChannelSource, OpError, PvaServer, PvaServerConfig};
 
 // ── A minimal put-capable in-memory source ───────────────────────────
 
 #[derive(Clone)]
+#[cfg(tokio_backend)]
 struct BenchSource {
     values: Arc<Mutex<HashMap<RecordName, PvField>>>,
 }
 
+#[cfg(tokio_backend)]
 impl BenchSource {
     fn with_scalars(names: &[String], v: f64) -> Self {
         let mut m = HashMap::with_capacity(names.len());
@@ -66,6 +68,7 @@ impl BenchSource {
     }
 }
 
+#[cfg(tokio_backend)]
 fn make_nt_scalar(v: f64) -> PvField {
     let mut s = PvStructure::new("epics:nt/NTScalar:1.0");
     s.fields
@@ -73,6 +76,7 @@ fn make_nt_scalar(v: f64) -> PvField {
     PvField::Structure(s)
 }
 
+#[cfg(tokio_backend)]
 fn nt_scalar_desc() -> FieldDesc {
     FieldDesc::Structure {
         struct_id: "epics:nt/NTScalar:1.0".into(),
@@ -80,6 +84,7 @@ fn nt_scalar_desc() -> FieldDesc {
     }
 }
 
+#[cfg(tokio_backend)]
 impl ChannelSource for BenchSource {
     fn list_pvs(&self) -> Vec<RecordName> {
         self.values.lock().keys().cloned().collect()
@@ -136,6 +141,7 @@ impl ChannelSource for BenchSource {
 
 const N: usize = 1000;
 
+#[cfg(tokio_backend)]
 fn pv_names() -> Vec<String> {
     (0..N).map(|i| format!("BENCH:PV{i}")).collect()
 }

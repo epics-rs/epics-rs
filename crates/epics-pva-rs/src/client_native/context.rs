@@ -2223,6 +2223,7 @@ impl PvaClient {
     /// so true wire-level batching (like CA's caget_many) isn't possible.
     /// Instead we dispatch N independent GETs concurrently — channels
     /// are cached, so PVs on the same server share one TCP connection.
+    /// One timeout bounds the whole batch.
     ///
     /// ```ignore
     /// let results = client.pvget_many(&["PV:A", "PV:B", "PV:C"]).await;
@@ -2234,44 +2235,40 @@ impl PvaClient {
     /// }
     /// ```
     pub async fn pvget_many(&self, pv_names: &[&str]) -> Vec<PvaResult<PvField>> {
-        let n = pv_names.len();
-        let mut results: Vec<PvaResult<PvField>> = (0..n).map(|_| Err(PvaError::Timeout)).collect();
+        use epics_base_rs::runtime::task::{Instant, deadline_from_now, timeout_at};
 
-        // Phase 1: ensure each channel has a warm-GET cache populated.
-        // The first call per channel pays the full INIT+GET cost
-        // (op_get does it transparently); subsequent calls only need
-        // a single GET frame.
-        //
-        // We do this serially on the first miss per name to keep code
-        // simple — the overwhelming common case is "all channels are
-        // already warm from a previous bulk call", in which case this
-        // loop is a fast vec-build.
         struct WarmReq {
-            idx: usize,
             channel: Arc<Channel>,
             warm: super::channel::CachedGet,
             // oneshot the writer-task signal will fulfil
             rx: tokio::sync::oneshot::Receiver<super::server_conn::Reply>,
             server: Arc<super::server_conn::ServerConn>,
         }
-        let mut warm_reqs: Vec<WarmReq> = Vec::with_capacity(n);
+        enum Get {
+            Failed(PvaError),
+            /// No warm op to reuse: a full GET, which leaves one behind.
+            Cold(Arc<Channel>),
+            Warm(WarmReq),
+        }
 
-        for (idx, name) in pv_names.iter().enumerate() {
-            // Resolve channel.
+        // One deadline bounds the whole batch: every wait below runs at once.
+        let op_timeout = self.inner.config.timeout;
+        let deadline = deadline_from_now(op_timeout);
+        let remaining = move || deadline.saturating_duration_since(Instant::now());
+
+        // Phase 1: resolve each channel and arm its warm GET, an op opened
+        // with the default request, if it has one.
+        let mut gets: Vec<Get> = Vec::with_capacity(pv_names.len());
+        for name in pv_names {
             let channel = match self.channel(name).await {
                 Ok(c) => c,
                 Err(e) => {
-                    results[idx] = Err(e);
+                    gets.push(Get::Failed(e));
                     continue;
                 }
             };
-
-            // Take warm state for batching: an op opened with the default
-            // request. With none, the cold GET populates cached_get.
             let Some(warm) = take_cached_get(&channel, sentinel_all_fields()) else {
-                results[idx] = op_get(&channel, &[], self.inner.config.timeout)
-                    .await
-                    .map(|(_, v)| v);
+                gets.push(Get::Cold(channel));
                 continue;
             };
             let armed = match warm.server.upgrade() {
@@ -2281,23 +2278,15 @@ impl PvaClient {
                 }
                 _ => Err(PvaError::Disconnected),
             };
-            let (server, rx) = match armed {
-                Ok(armed) => armed,
-                Err(_) => {
-                    // Stale, or its op went with its channel: run it fresh.
-                    drop(warm);
-                    results[idx] = op_get(&channel, &[], self.inner.config.timeout)
-                        .await
-                        .map(|(_, v)| v);
-                    continue;
-                }
-            };
-            warm_reqs.push(WarmReq {
-                idx,
-                channel,
-                warm,
-                rx,
-                server,
+            gets.push(match armed {
+                Ok((server, rx)) => Get::Warm(WarmReq {
+                    channel,
+                    warm,
+                    rx,
+                    server,
+                }),
+                // Stale, or its op went with its channel: run it fresh.
+                Err(_) => Get::Cold(channel),
             });
         }
 
@@ -2306,7 +2295,8 @@ impl PvaClient {
         // write, and the reader routes each reply to its ioid's Reusable
         // slot. A refused send closes its receiver, so Phase 3 runs that
         // GET again.
-        for req in &mut warm_reqs {
+        for get in &mut gets {
+            let Get::Warm(req) = get else { continue };
             let codec = crate::codec::PvaCodec {
                 big_endian: matches!(req.server.byte_order(), crate::proto::ByteOrder::Big),
             };
@@ -2316,51 +2306,49 @@ impl PvaClient {
             }
         }
 
-        // Phase 3: sequential await over the per-server signalled
-        // oneshots. The reader task fires all oneshots back-to-back
-        // as the per-server response burst arrives, so most rx's are
-        // already ready by the time we reach them — sequential is
-        // effectively as fast as join_all here without pulling in
-        // futures-util as a dep.
-        let op_timeout = self.inner.config.timeout;
-        for req in warm_reqs {
-            let WarmReq {
-                idx,
-                channel,
-                warm,
-                rx,
-                server,
-            } = req;
-            let frame = epics_base_rs::runtime::task::timeout(op_timeout, async {
-                match rx.await {
-                    Ok(reply) => Ok(reply.settle().await),
-                    Err(closed) => Err(closed),
+        // Phase 3: await every reply, cold GET and fallback together.
+        futures_util::future::join_all(gets.into_iter().map(|get| async move {
+            let end = timeout_at(deadline, async move {
+                let WarmReq {
+                    channel,
+                    warm,
+                    rx,
+                    server,
+                } = match get {
+                    Get::Failed(e) => return Err(e),
+                    Get::Cold(channel) => {
+                        return op_get(&channel, &[], remaining()).await.map(|(_, v)| v);
+                    }
+                    Get::Warm(req) => req,
+                };
+                let reply = match rx.await {
+                    Ok(reply) => {
+                        let frame = reply.settle().await;
+                        get_exec_reply(&server, warm.sid, &frame, &warm.intro)
+                    }
+                    Err(_) => Err(PvaError::Disconnected),
+                };
+                match reply {
+                    Ok(Ok(d)) => {
+                        channel.cached_get.lock().keep(warm);
+                        Ok(d.value)
+                    }
+                    // Refused, or its op went with its channel or circuit (a
+                    // fault included): drop the warm GET, which ends its op,
+                    // and run the GET again as a fresh one, which re-queues as
+                    // pvxs puts a GET back on its channel
+                    // (clientget.cpp:380-404).
+                    Ok(Err(_)) | Err(PvaError::Disconnected) => {
+                        drop(warm);
+                        op_get(&channel, &[], remaining()).await.map(|(_, v)| v)
+                    }
+                    Err(e) => Err(e),
                 }
             })
             .await;
-            let reply = match frame {
-                Ok(Ok(frame)) => get_exec_reply(&server, warm.sid, &frame, &warm.intro),
-                Ok(Err(_)) => Err(PvaError::Disconnected),
-                Err(_) => Err(PvaError::Timeout),
-            };
-            results[idx] = match reply {
-                Ok(Ok(d)) => {
-                    channel.cached_get.lock().keep(warm);
-                    Ok(d.value)
-                }
-                // Refused, or its op went with its channel or circuit (a
-                // fault included): drop the warm GET, which ends its op, and
-                // run the GET again as a fresh one, which re-queues as pvxs
-                // puts a GET back on its channel (clientget.cpp:380-404).
-                Ok(Err(_)) | Err(PvaError::Disconnected) => {
-                    drop(warm);
-                    op_get(&channel, &[], op_timeout).await.map(|(_, v)| v)
-                }
-                Err(e) => Err(e),
-            };
-        }
-
-        results
+            end.unwrap_or(Err(PvaError::Timeout))
+        }))
+        .await
     }
 
     /// Streaming multi-PV `pvget`: every GET is *started* before any is
@@ -3587,6 +3575,33 @@ mod tests {
             );
         }
         releaser.join().unwrap();
+    }
+
+    /// `pvget_many` bounds the whole batch by one timeout: GETs against a
+    /// server that accepts but never answers end together, not one after
+    /// another.
+    #[epics_macros_rs::epics_test]
+    async fn pvget_many_waits_once_for_the_whole_batch() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for sock in listener.incoming() {
+                held.push(sock);
+            }
+        });
+        let tmo = Duration::from_millis(500);
+        let client = PvaClient::builder().server_addr(addr).timeout(tmo).build();
+        let names = ["MANY:A", "MANY:B", "MANY:C", "MANY:D"];
+        let started = std::time::Instant::now();
+        let results = client.pvget_many(&names).await;
+        let took = started.elapsed();
+        assert!(results.iter().all(|r| r.is_err()), "{results:?}");
+        assert!(
+            took < tmo * 3,
+            "{} GETs took {took:?} against a {tmo:?} timeout",
+            names.len()
+        );
     }
 
     /// The typed monitor ends with `InvalidValue` on the first value that does

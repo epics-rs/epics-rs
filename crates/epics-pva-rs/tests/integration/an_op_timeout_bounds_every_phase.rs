@@ -1,0 +1,141 @@
+//! A one-call op's timeout is the whole op's budget, as pvxs waits once per
+//! op (`client.cpp:288-299`), not a fresh one per phase.
+//!
+//! The scripted server answers a GET's INIT and its exec each after 60% of
+//! the client's timeout, so every phase alone fits and the op does not.
+
+#![cfg(test)]
+#![cfg(feature = "client")]
+
+#[cfg(tokio_backend)]
+mod scripted {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use epics_pva_rs::proto::{
+        Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into, encode_string_into,
+    };
+    use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
+
+    const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
+    pub(super) const TIMEOUT: Duration = Duration::from_secs(2);
+    pub(super) const PHASE: Duration = Duration::from_millis(1200);
+
+    fn app_frame(cmd: u8, payload: Vec<u8>) -> Vec<u8> {
+        let mut out = Vec::new();
+        PvaHeader::application(true, ORDER, cmd, payload.len() as u32).write_into(&mut out);
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    fn u32_at(p: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]])
+    }
+
+    fn get_reply(ioid: u32, subcmd: u8) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.put_u32(ioid, ORDER);
+        p.put_u8(subcmd);
+        Status::ok().write_into(ORDER, &mut p);
+        if subcmd & 0x08 != 0 {
+            let desc = FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            };
+            epics_pva_rs::pvdata::encode::encode_type_desc(&desc, ORDER, &mut p);
+        } else {
+            p.put_u8(0x01); // bitset: one byte follows
+            p.put_u8(0x02); // bit 1 = `value`
+            p.extend_from_slice(&1.0f64.to_le_bytes());
+        }
+        app_frame(Command::Get.code(), p)
+    }
+
+    pub(super) async fn serve_conn(mut sock: tokio::net::TcpStream) {
+        let mut hello = Vec::new();
+        PvaHeader::control(true, ORDER, ControlCommand::SetByteOrder.code(), 0)
+            .write_into(&mut hello);
+        let mut p = Vec::new();
+        p.put_u32(0x10000, ORDER);
+        p.put_u16(32_767, ORDER);
+        encode_size_into(1, ORDER, &mut p);
+        encode_string_into("anonymous", ORDER, &mut p);
+        hello.extend_from_slice(&app_frame(Command::ConnectionValidation.code(), p));
+        if sock.write_all(&hello).await.is_err() {
+            return;
+        }
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let Ok(got) = sock.read(&mut chunk).await else {
+                return;
+            };
+            if got == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..got]);
+            while buf.len() >= 8 {
+                let len = u32_at(&buf, 4) as usize;
+                if buf.len() < 8 + len {
+                    break;
+                }
+                let cmd = buf[3];
+                let payload = buf[8..8 + len].to_vec();
+                buf.drain(..8 + len);
+
+                let reply = if cmd == Command::ConnectionValidation.code() {
+                    app_frame(Command::ConnectionValidated.code(), vec![0xFF])
+                } else if cmd == Command::CreateChannel.code() {
+                    let mut p = Vec::new();
+                    p.put_u32(u32_at(&payload, 2), ORDER);
+                    p.put_u32(7, ORDER);
+                    Status::ok().write_into(ORDER, &mut p);
+                    app_frame(Command::CreateChannel.code(), p)
+                } else if cmd == Command::Get.code() {
+                    tokio::time::sleep(PHASE).await;
+                    get_reply(u32_at(&payload, 4), payload[8])
+                } else {
+                    continue;
+                };
+                if sock.write_all(&reply).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(tokio_backend)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_whose_phases_each_fit_the_timeout_still_times_out() {
+    use std::time::Instant;
+
+    use epics_pva_rs::client_native::context::PvaClient;
+    use epics_pva_rs::error::PvaError;
+    use scripted::{PHASE, TIMEOUT, serve_conn};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind scripted server");
+    let addr = listener.local_addr().expect("scripted server addr");
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            tokio::spawn(serve_conn(sock));
+        }
+    });
+    let client = PvaClient::builder()
+        .server_addr(addr)
+        .timeout(TIMEOUT)
+        .build();
+    let started = Instant::now();
+    let got = tokio::time::timeout(TIMEOUT * 4, client.pvget("T:PV"))
+        .await
+        .expect("pvget never returned");
+    assert!(
+        matches!(got, Err(PvaError::Timeout)),
+        "INIT and exec each took {PHASE:?} of a {TIMEOUT:?} timeout: {got:?} after {:?}",
+        started.elapsed()
+    );
+}

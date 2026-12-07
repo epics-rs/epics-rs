@@ -523,28 +523,16 @@ pub async fn op_get_raw(
         .map(|r| (Arc::unwrap_or_clone(r.desc), r.value))
 }
 
-/// Bound the search-and-connect phase by the operation's overall
-/// timeout. Now that `Channel::ensure_active` has no caller-side
-/// timeout for *any* reason (`Initial` and `Reconnect`
-/// both stay pending until a SEARCH_RESPONSE arrives — pvxs
-/// `Channel::disconnect` parity, the search engine drives recovery
-/// indefinitely), one-shot ops like `pvget` / `pvput` / `pvrpc` /
-/// `pvconnect` need an outer cap so a permanently-vanished or
-/// never-existed server doesn't make the user-facing future hang
-/// forever.
-///
-/// This is the single owner of that cap: it is the ONLY one-shot
-/// resolve path. Every one-shot op routes its search-and-connect —
-/// including the byte-order pre-read that `context.rs` does to
-/// encode a custom `pvRequest` before the op proper — through here,
-/// so the invariant "a one-shot op's resolve is bounded by
-/// `op_timeout`" holds at every call site. (Previously, the
-/// 200 ms `MULTI_SERVER_WINDOW` cap inside `ensure_active` masked
-/// those pre-reads; removing it exposed every bare-`ensure_active`
-/// one-shot site as an unbounded hang.) `pvmonitor*` loops keep
-/// using the bare `ensure_active` because their natural cancel path
-/// is `SubscriptionHandle` drop, not a timeout; so does
-/// `op_put_begin_unbounded`, which its owner drops at the disconnect.
+/// Bound a resolve by `op_timeout`, for an op that is nothing but the
+/// resolve (`pvconnect`). `Channel::ensure_active` has no timeout of its
+/// own: `Initial` and `Reconnect` both stay pending until a
+/// SEARCH_RESPONSE arrives (pvxs `Channel::disconnect` parity), so a
+/// never-existed server would hang the caller forever. An op with phases
+/// after the resolve resolves inside [`requeue_on_disconnect`]'s deadline
+/// instead, which bounds them all. `pvmonitor*` loops use the bare
+/// `ensure_active` because their cancel path is `SubscriptionHandle`
+/// drop, not a timeout; so does `op_put_begin_unbounded`, which its owner
+/// drops at the disconnect.
 pub(crate) async fn ensure_active_with_op_timeout(
     channel: &Arc<Channel>,
     op_timeout: Duration,
@@ -577,37 +565,39 @@ pub(crate) async fn ensure_active_with_op_timeout(
 /// is re-issued exactly as pvxs re-issues it.
 ///
 /// `attempt` is re-run from the top, including its
-/// [`ensure_active_with_op_timeout`] — that is what re-searches, since
+/// `Channel::ensure_active` — that is what re-searches, since
 /// `Channel::ensure_active` forces a fresh search once the server has
 /// destroyed the SID. Only [`PvaError::Disconnected`] re-queues, a reply
 /// that faulted the circuit ([`fault_circuit`]) among them: a remote
 /// `Status` or an expired deadline is the op's answer.
-/// `op_timeout` is the whole operation's budget, not one attempt's, so a
-/// server that keeps dropping the channel still ends at the caller's
-/// deadline rather than looping forever.
+/// `op_timeout` is the whole operation's budget, as pvxs waits once per op
+/// (`client.cpp:288-299`): one deadline, fixed here, bounds every attempt
+/// and every phase in it, so neither a server that keeps dropping the
+/// channel nor one that answers each phase just in time outlasts it.
 pub(crate) async fn requeue_on_disconnect<F, Fut, T>(
     channel: &Arc<Channel>,
     op_timeout: Duration,
     attempt: F,
 ) -> PvaResult<T>
 where
-    F: Fn(Duration) -> Fut,
+    F: Fn() -> Fut,
     Fut: std::future::Future<Output = PvaResult<T>>,
 {
-    let deadline = epics_base_rs::runtime::time::deadline_from_now(op_timeout);
+    use epics_base_rs::runtime::task::{Instant, deadline_from_now, timeout_at};
+    let deadline = deadline_from_now(op_timeout);
     loop {
-        let budget = deadline.saturating_duration_since(std::time::Instant::now());
-        if budget.is_zero() {
+        if deadline <= Instant::now() {
             return Err(PvaError::Timeout);
         }
-        match attempt(budget).await {
-            Err(PvaError::Disconnected) => {
+        match timeout_at(deadline, attempt()).await {
+            Err(_) => return Err(PvaError::Timeout),
+            Ok(Err(PvaError::Disconnected)) => {
                 debug!(
                     pv = %channel.pv_name,
                     "channel lost mid-op — re-queueing (pvxs GPROp::disconnected)"
                 );
             }
-            other => return other,
+            Ok(other) => return other,
         }
     }
 }
@@ -619,21 +609,14 @@ async fn op_get_inner(
     op_timeout: Duration,
 ) -> PvaResult<MarkedRead> {
     let get = OneShotGet { fields, request };
-    requeue_on_disconnect(channel, op_timeout, |budget| {
-        op_get_attempt(channel, budget, get)
-    })
-    .await
+    requeue_on_disconnect(channel, op_timeout, || op_get_attempt(channel, get)).await
 }
 
 /// One attempt of [`op_get_inner`]: the warm GET when the channel holds an
 /// op opened with this GET's INIT pvRequest, else the cold op, which
 /// caches the next warm GET.
-async fn op_get_attempt(
-    channel: &Arc<Channel>,
-    op_timeout: Duration,
-    get: OneShotGet<'_>,
-) -> PvaResult<MarkedRead> {
-    let (server, sid) = ensure_active_with_op_timeout(channel, op_timeout).await?;
+async fn op_get_attempt(channel: &Arc<Channel>, get: OneShotGet<'_>) -> PvaResult<MarkedRead> {
+    let (server, sid) = channel.ensure_active().await?;
     let order = server.byte_order();
     let pv_req = get.pv_request(order);
 
@@ -646,12 +629,12 @@ async fn op_get_attempt(
         // neither pvxs nor this crate's server answers an ioid it forgot
         // (`serverget.cpp:421-428`), so a cold retry would run the source's
         // GET twice. The op is not kept, and its drop ends it as `_cancel`.
-        let d = try_warm_get(&server, &codec, &warm, op_timeout).await??;
+        let d = try_warm_get(&server, &codec, &warm).await??;
         let read = marked_read(&warm.intro, d);
         channel.cached_get.lock().keep(warm);
         return Ok(read);
     }
-    one_shot_on(channel, server, sid, order, op_timeout, get, &pv_req).await
+    one_shot_on(channel, server, sid, order, get, &pv_req).await
 }
 
 /// The GET through [`one_shot_on`]. `request` wins over `fields`; with
@@ -775,12 +758,11 @@ async fn try_warm_get(
     server: &Arc<super::server_conn::ServerConn>,
     codec: &PvaCodec,
     warm: &super::channel::CachedGet,
-    op_timeout: Duration,
 ) -> PvaResult<PvaResult<OpDataResponse>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     server.arm_ioid_reusable(warm.ioid, tx)?;
     server.send_for_channel_sync(warm.sid, codec.build_get(warm.sid, warm.ioid))?;
-    let frame = await_oneshot_frame(rx, op_timeout).await?;
+    let frame = await_oneshot_frame(rx).await?;
     get_exec_reply(server, warm.sid, &frame, &warm.intro)
 }
 
@@ -853,20 +835,16 @@ pub async fn op_get_field(
     subfield: &str,
     op_timeout: Duration,
 ) -> PvaResult<FieldDesc> {
-    requeue_on_disconnect(channel, op_timeout, |budget| {
-        op_get_field_attempt(channel, subfield, budget)
+    requeue_on_disconnect(channel, op_timeout, || {
+        op_get_field_attempt(channel, subfield)
     })
     .await
 }
 
 /// One attempt of [`op_get_field`]; [`requeue_on_disconnect`] runs it
 /// again from the top when the channel is lost mid-op.
-async fn op_get_field_attempt(
-    channel: &Arc<Channel>,
-    subfield: &str,
-    op_timeout: Duration,
-) -> PvaResult<FieldDesc> {
-    let (server, sid) = ensure_active_with_op_timeout(channel, op_timeout).await?;
+async fn op_get_field_attempt(channel: &Arc<Channel>, subfield: &str) -> PvaResult<FieldDesc> {
+    let (server, sid) = channel.ensure_active().await?;
     let order = server.byte_order();
     let big_endian = matches!(order, ByteOrder::Big);
     let codec = PvaCodec { big_endian };
@@ -877,7 +855,7 @@ async fn op_get_field_attempt(
     let req = codec.build_get_field(sid, ioid, subfield);
     server.send_for_channel(sid, req).await?;
     ioid_guard.sent();
-    let frame = await_frame(&mut stream, op_timeout).await?;
+    let frame = await_reply(&mut stream).await?;
     ioid_guard.replied();
     let resp = decode_get_field_or_reset(&server, &frame)?;
     // pvxs counts the reply once it decodes (`clientintrospect.cpp:151`).
@@ -1166,21 +1144,15 @@ fn run_one_shot<O: OneShotOp>(
     op_timeout: Duration,
     op: O,
 ) -> impl Future<Output = PvaResult<O::Out>> {
-    requeue_on_disconnect(channel, op_timeout, move |budget| {
-        one_shot_attempt(channel, budget, op)
-    })
+    requeue_on_disconnect(channel, op_timeout, move || one_shot_attempt(channel, op))
 }
 
 /// One attempt of [`run_one_shot`].
-async fn one_shot_attempt<O: OneShotOp>(
-    channel: &Arc<Channel>,
-    op_timeout: Duration,
-    op: O,
-) -> PvaResult<O::Out> {
-    let (server, sid) = ensure_active_with_op_timeout(channel, op_timeout).await?;
+async fn one_shot_attempt<O: OneShotOp>(channel: &Arc<Channel>, op: O) -> PvaResult<O::Out> {
+    let (server, sid) = channel.ensure_active().await?;
     let order = server.byte_order();
     let pv_req = op.pv_request(order);
-    one_shot_on(channel, server, sid, order, op_timeout, op, pv_req.as_ref()).await
+    one_shot_on(channel, server, sid, order, op, pv_req.as_ref()).await
 }
 
 /// The op on the circuit and SID the attempt resolved, with its INIT
@@ -1190,7 +1162,6 @@ async fn one_shot_on<O: OneShotOp>(
     server: Arc<ServerConn>,
     sid: u32,
     order: ByteOrder,
-    op_timeout: Duration,
     op: O,
     pv_req: &[u8],
 ) -> PvaResult<O::Out> {
@@ -1210,7 +1181,7 @@ async fn one_shot_on<O: OneShotOp>(
     // (serverget.cpp:429-434). The INIT reply is the proof the op left
     // `Creating`.
     server.send_for_channel_sync(sid, O::init_frame(&codec, sid, ioid, order, pv_req))?;
-    let init_frame = await_oneshot_frame(init_rx, op_timeout).await?;
+    let init_frame = await_oneshot_frame(init_rx).await?;
     let init = op_init_reply(&server, sid, &init_frame, O::NAME)?;
     ioid_guard.answered();
     let intro = ioid_guard.done_on_err(init.and_then(O::intro))?;
@@ -1221,7 +1192,7 @@ async fn one_shot_on<O: OneShotOp>(
     let present = if let Some(desc) = op.fetch_present(&intro) {
         let readback_rx = std::mem::replace(&mut reply_rx, server.queue_ioid_reply(ioid));
         server.send_for_channel_sync(sid, codec.build_put_get(sid, ioid))?;
-        let snap_frame = await_oneshot_frame(readback_rx, op_timeout).await?;
+        let snap_frame = await_oneshot_frame(readback_rx).await?;
         let readback = put_readback_reply(&server, sid, &snap_frame, desc)?;
         Some(ioid_guard.done_on_err(readback)?.value)
     } else {
@@ -1238,7 +1209,7 @@ async fn one_shot_on<O: OneShotOp>(
     ))?;
     server.send_for_channel_sync(sid, exec)?;
 
-    let reply_frame = await_oneshot_frame(reply_rx, op_timeout).await?;
+    let reply_frame = await_oneshot_frame(reply_rx).await?;
     let result = O::exec_reply(&server, sid, &reply_frame, &intro)?;
 
     // Free the router slot before this attempt's frames: freed after them,
@@ -1819,12 +1790,12 @@ pub async fn op_put_begin(
     fetch_present: bool,
     op_timeout: Duration,
 ) -> PvaResult<PutOp> {
-    requeue_on_disconnect(channel, op_timeout, |budget| {
+    requeue_on_disconnect(channel, op_timeout, || {
         op_put_begin_attempt(
             channel,
             request.map(|r| r as &dyn EncodePvRequest),
             fetch_present,
-            Some(budget),
+            Some(op_timeout),
         )
     })
     .await
@@ -1849,17 +1820,15 @@ pub(crate) async fn op_put_begin_unbounded(
 }
 
 /// One attempt of [`op_put_begin`]; [`requeue_on_disconnect`] runs it again
-/// from the top when the channel is lost mid-INIT or mid-readback.
+/// from the top when the channel is lost mid-INIT or mid-readback, and
+/// bounds it. `commit_timeout` is the [`PutOp`]'s own, for its commit.
 async fn op_put_begin_attempt(
     channel: &Arc<Channel>,
     request: Option<&dyn EncodePvRequest>,
     fetch_present: bool,
-    op_timeout: Option<Duration>,
+    commit_timeout: Option<Duration>,
 ) -> PvaResult<PutOp> {
-    let (server, sid) = match op_timeout {
-        Some(op_timeout) => ensure_active_with_op_timeout(channel, op_timeout).await?,
-        None => channel.ensure_active().await?,
-    };
+    let (server, sid) = channel.ensure_active().await?;
     let order = server.byte_order();
     let big_endian = matches!(order, ByteOrder::Big);
     let codec = PvaCodec { big_endian };
@@ -1876,7 +1845,7 @@ async fn op_put_begin_attempt(
 
     let init_req = codec.build_put_init(sid, ioid, &pv_req);
     server.send_for_channel(sid, init_req).await?;
-    let init_frame = await_frame_within(&mut stream, op_timeout).await?;
+    let init_frame = await_reply(&mut stream).await?;
     let init = op_init_reply(&server, sid, &init_frame, "PUT")?;
     ioid_guard.answered();
     let intro = Arc::new(ioid_guard.done_on_err(init.and_then(|d| reply_type(d, "PUT")))?);
@@ -1884,7 +1853,7 @@ async fn op_put_begin_attempt(
     let present = if fetch_present {
         let get_oput = codec.build_put_get(sid, ioid);
         server.send_for_channel(sid, get_oput).await?;
-        let snap_frame = await_frame_within(&mut stream, op_timeout).await?;
+        let snap_frame = await_reply(&mut stream).await?;
         let readback = put_readback_reply(&server, sid, &snap_frame, &intro)?;
         let d = ioid_guard.done_on_err(readback)?;
         Some((d.value, d.changed))
@@ -1901,7 +1870,7 @@ async fn op_put_begin_attempt(
         order,
         intro,
         present,
-        op_timeout,
+        op_timeout: commit_timeout,
     })
 }
 
@@ -2044,12 +2013,12 @@ pub async fn op_put_open(
     pv_request: Option<&PvField>,
     op_timeout: Duration,
 ) -> PvaResult<PutSession> {
-    let op = requeue_on_disconnect(channel, op_timeout, |budget| {
+    let op = requeue_on_disconnect(channel, op_timeout, || {
         op_put_begin_attempt(
             channel,
             pv_request.map(|r| r as &dyn EncodePvRequest),
             false,
-            Some(budget),
+            None,
         )
     })
     .await?;
@@ -4379,32 +4348,15 @@ impl OneShotOp for OneShotRpc<'_> {
 
 // ── Helpers ────────────────────────────────────────────────────────────
 
-/// Await one frame for an op's IOID.
-///
-/// A closed router slot means this op lost its transport, and that is
-/// [`PvaError::Disconnected`] — pvxs's `Disconnect` exception — not a
-/// protocol error. The two producers are `Channel::disconnect`
-/// (`src/client.cpp:198-204`), which drops the IOID maps on a server-initiated
-/// `CMD_DESTROY_CHANNEL`, and the reader task's exit. The DESTROY case
-/// leaves the TCP circuit up and still serving this connection's other
-/// channels, so the old "connection closed" text was wrong on its face.
-/// [`requeue_on_disconnect`] is what acts on this variant.
-async fn await_frame(
-    stream: &mut mpsc::UnboundedReceiver<Reply>,
-    op_timeout: Duration,
-) -> PvaResult<super::decode::Frame> {
-    timeout(op_timeout, await_reply(stream))
-        .await
-        .map_err(|_| PvaError::Timeout)?
-}
-
-/// [`await_frame`], with no deadline when `op_timeout` is `None`.
+/// [`await_reply`], failing at `op_timeout` when it is `Some`.
 async fn await_frame_within(
     stream: &mut mpsc::UnboundedReceiver<Reply>,
     op_timeout: Option<Duration>,
 ) -> PvaResult<super::decode::Frame> {
     match op_timeout {
-        Some(op_timeout) => await_frame(stream, op_timeout).await,
+        Some(op_timeout) => timeout(op_timeout, await_reply(stream))
+            .await
+            .map_err(|_| PvaError::Timeout)?,
         None => await_reply(stream).await,
     }
 }
@@ -4412,6 +4364,14 @@ async fn await_frame_within(
 /// The next reply, settled behind the monitor frames read before it. The
 /// op's deadline covers the settle: pvxs runs the result callback on the
 /// same loop as the monitor callbacks, so a waiter times out the same way.
+///
+/// A closed router slot means this op lost its transport, and that is
+/// [`PvaError::Disconnected`] — pvxs's `Disconnect` exception — not a
+/// protocol error. The two producers are `Channel::disconnect`
+/// (`src/client.cpp:198-204`), which drops the IOID maps on a server-initiated
+/// `CMD_DESTROY_CHANNEL`, and the reader task's exit. The DESTROY case
+/// leaves the TCP circuit up and still serving this connection's other
+/// channels. [`requeue_on_disconnect`] is what acts on this variant.
 async fn await_reply(
     stream: &mut mpsc::UnboundedReceiver<Reply>,
 ) -> PvaResult<super::decode::Frame> {
@@ -4469,21 +4429,16 @@ async fn recv_monitor_init(
     }
 }
 
-/// Single-shot variant of [`await_frame`] for the new TwoShot ioid
+/// Single-shot variant of [`await_reply`] for the new TwoShot ioid
 /// router path. Avoids the per-op `unbounded_channel` allocation —
 /// the reader task pops oneshots FIFO from `IoidSlot::TwoShot`'s
 /// VecDeque, so each pipelined GET / PUT response lands directly on
 /// a stack-allocated oneshot future.
 async fn await_oneshot_frame(
     rx: tokio::sync::oneshot::Receiver<Reply>,
-    op_timeout: Duration,
 ) -> PvaResult<super::decode::Frame> {
-    timeout(op_timeout, async {
-        let reply = rx.await.map_err(|_| PvaError::Disconnected)?;
-        Ok(reply.settle().await)
-    })
-    .await
-    .map_err(|_| PvaError::Timeout)?
+    let reply = rx.await.map_err(|_| PvaError::Disconnected)?;
+    Ok(reply.settle().await)
 }
 
 pub(super) fn sentinel_all_fields() -> &'static [u8] {

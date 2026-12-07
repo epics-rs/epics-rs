@@ -20,6 +20,7 @@ mod a_text_put_into_a_structured_value_is_refused;
 mod a_typed_value_put_leaves_absent_members_alone;
 mod a_union_array_root_pv_keeps_its_variants_on_the_wire;
 mod an_identity_client_searches_where_its_parent_does;
+mod an_op_timeout_bounds_every_phase;
 mod b108_value_assign_mismatch;
 mod b110_string_copy_in_lossy;
 mod b116_copy_in_compound;

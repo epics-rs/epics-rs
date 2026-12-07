@@ -120,17 +120,13 @@ impl std::error::Error for Json5Error {}
 ///     has no spelling for one — `1e999` is `number out of range` — so `null`
 ///     is the token `serde_json`'s own serialiser writes for `f64::NAN`, and
 ///     using it keeps every text the generator can emit READABLE. The value
-///     does not survive; a consumer that needs the distinction must read the
-///     text before this pass. The one consumer where that costs parity is the
-///     channel-filter parser: C accepts a non-finite filter argument all the
-///     way to the option (`yajl_lex.c:673-682`/`:684-693` lex it as
+///     does not survive here; [`parse`] keeps it. The channel-filter parser
+///     reads this strict text, so where C accepts a non-finite filter argument
+///     all the way to the option (`yajl_lex.c:673-682`/`:684-693` lex it as
 ///     `yajl_tok_double`, `yajl_parser.c:329-353` converts it without tripping
 ///     the `ERANGE` guard, and `store_double_value` writes the raw double with
-///     no finite check, `chfPlugin.c:206-209`), so `{"dbnd":{"d":Infinity}}`
-///     builds a channel there and is refused here. That refusal is a recorded
-///     deviation, not an oversight — reversing it needs a second reader for
-///     that one path, which is the split this module exists to close. Pinned
-///     by `filters::parser`'s
+///     no finite check, `chfPlugin.c:206-209`), `{"dbnd":{"d":Infinity}}`
+///     is refused here. Pinned by `filters::parser`'s
 ///     `a_non_finite_filter_argument_is_refused_where_c_accepts_it`.
 ///
 /// Callers get strict JSON and nothing else. No call site dequotes, unescapes
@@ -146,7 +142,296 @@ impl std::error::Error for Json5Error {}
 /// scanned for the `:` while also consuming comments would have to
 /// special-case that. Removing them first makes the key rule uniform.
 pub fn relaxed_to_strict(src: &str) -> Result<String, Json5Error> {
-    Ok(rewrite_tokens(&strip_comments(src)?))
+    Ok(rewrite_tokens(&strip_comments(src)?, NonFinite::Null))
+}
+
+/// How the rewriter spells a non-finite number.
+#[derive(Debug, Clone, Copy)]
+enum NonFinite {
+    /// `null`, the strict token for one: [`relaxed_to_strict`].
+    Null,
+    /// `NaN`, `Infinity` or `-Infinity`, which [`parse`] reads back.
+    Spelled,
+}
+
+/// A number as yajl lexes it: an integer, or a double, which may be `NaN`
+/// or infinite (`yajl_lex.c:673-693`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Number {
+    Int(i64),
+    Float(f64),
+}
+
+impl Number {
+    pub fn as_f64(self) -> f64 {
+        match self {
+            Self::Int(v) => v as f64,
+            Self::Float(v) => v,
+        }
+    }
+}
+
+impl fmt::Display for Number {
+    /// `serde_json`'s spelling, and `yajl_gen_double`'s for a non-finite
+    /// double (`yajl_gen.c:228-232`).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Int(v) => write!(f, "{v}"),
+            Self::Float(v) => match serde_json::Number::from_f64(v) {
+                Some(n) => write!(f, "{n}"),
+                None if v.is_nan() => f.write_str("NaN"),
+                None => f.write_str(if v > 0.0 { "Infinity" } else { "-Infinity" }),
+            },
+        }
+    }
+}
+
+/// A relaxed-JSON document, read by [`parse`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Number(Number),
+    String(String),
+    Array(Vec<Value>),
+    /// Every pair in document order, a repeated key each time it appears, as
+    /// pvxs keeps them (`json.cpp:33`, `:213`).
+    Object(Vec<(String, Value)>),
+}
+
+impl Value {
+    pub fn as_array(&self) -> Option<&[Value]> {
+        match self {
+            Self::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    pub fn as_object(&self) -> Option<&[(String, Value)]> {
+        match self {
+            Self::Object(members) => Some(members),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Null => f.write_str("null"),
+            Self::Bool(b) => write!(f, "{b}"),
+            Self::Number(n) => write!(f, "{n}"),
+            Self::String(s) => write!(f, "{}", serde_json::Value::from(s.as_str())),
+            Self::Array(items) => {
+                f.write_str("[")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                f.write_str("]")
+            }
+            Self::Object(members) => {
+                f.write_str("{")?;
+                for (i, (key, value)) in members.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{}:{value}", serde_json::Value::from(key.as_str()))?;
+                }
+                f.write_str("}")
+            }
+        }
+    }
+}
+
+/// Why [`parse`] refused a text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError(String);
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+impl From<Json5Error> for ParseError {
+    fn from(e: Json5Error) -> Self {
+        Self(e.to_string())
+    }
+}
+
+/// Read a relaxed-JSON text into a [`Value`], the dialect accepted as
+/// [`relaxed_to_strict`] accepts it, but losslessly: a non-finite number is
+/// kept, where the strict text can only say `null`.
+pub fn parse(src: &str) -> Result<Value, ParseError> {
+    let text = rewrite_tokens(&strip_comments(src)?, NonFinite::Spelled);
+    let mut reader = Reader { text: &text, at: 0 };
+    let value = reader.value(0)?;
+    reader.skip_ws();
+    if reader.at < text.len() {
+        return Err(reader.error("trailing characters"));
+    }
+    Ok(value)
+}
+
+/// `serde_json`'s nesting limit, so a text it refused for depth is still
+/// refused.
+const MAX_DEPTH: usize = 128;
+
+/// Reads the rewriter's strict text, in which a non-finite number is
+/// spelled. Strings and finite numbers are each one token `serde_json`
+/// reads; this walks only the structure between them.
+struct Reader<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl Reader<'_> {
+    fn value(&mut self, depth: usize) -> Result<Value, ParseError> {
+        if depth > MAX_DEPTH {
+            return Err(self.error("recursion limit exceeded"));
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.object(depth),
+            Some(b'[') => self.array(depth),
+            Some(b'"') => self.string().map(Value::String),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            Some(c) if is_ident_start_byte(c) => self.word(),
+            _ => Err(self.error("expected value")),
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Result<Value, ParseError> {
+        self.at += 1;
+        let mut members: Vec<(String, Value)> = Vec::new();
+        self.skip_ws();
+        if self.eat(b'}') {
+            return Ok(Value::Object(members));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(self.error("expected key"));
+            }
+            let key = self.string()?;
+            self.skip_ws();
+            if !self.eat(b':') {
+                return Err(self.error("expected ':'"));
+            }
+            members.push((key, self.value(depth + 1)?));
+            self.skip_ws();
+            if self.eat(b'}') {
+                return Ok(Value::Object(members));
+            }
+            if !self.eat(b',') {
+                return Err(self.error("expected ',' or '}'"));
+            }
+        }
+    }
+
+    fn array(&mut self, depth: usize) -> Result<Value, ParseError> {
+        self.at += 1;
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.eat(b']') {
+            return Ok(Value::Array(items));
+        }
+        loop {
+            items.push(self.value(depth + 1)?);
+            self.skip_ws();
+            if self.eat(b']') {
+                return Ok(Value::Array(items));
+            }
+            if !self.eat(b',') {
+                return Err(self.error("expected ',' or ']'"));
+            }
+        }
+    }
+
+    fn string(&mut self) -> Result<String, ParseError> {
+        let b = self.text.as_bytes();
+        let start = self.at;
+        let mut i = start + 1;
+        while i < b.len() && b[i] != b'"' {
+            i += if b[i] == b'\\' { 2 } else { 1 };
+        }
+        if i >= b.len() {
+            return Err(self.error("unterminated string"));
+        }
+        self.at = i + 1;
+        serde_json::from_str(&self.text[start..self.at]).map_err(|e| ParseError(e.to_string()))
+    }
+
+    fn number(&mut self) -> Result<Value, ParseError> {
+        if self.text[self.at..].starts_with("-Infinity") {
+            self.at += "-Infinity".len();
+            return Ok(Value::Number(Number::Float(f64::NEG_INFINITY)));
+        }
+        let b = self.text.as_bytes();
+        let start = self.at;
+        while self.at < b.len()
+            && matches!(b[self.at], b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E')
+        {
+            self.at += 1;
+        }
+        let token = &self.text[start..self.at];
+        let n: serde_json::Number =
+            serde_json::from_str(token).map_err(|e| ParseError(format!("invalid number: {e}")))?;
+        // yajl types a number by its token, and refuses an integer past
+        // `long long` (`yajl_lex.c:497-523`, `yajl_parser.c:318-328`).
+        Ok(Value::Number(if token.contains(['.', 'e', 'E']) {
+            Number::Float(n.as_f64().unwrap_or(f64::NAN))
+        } else {
+            Number::Int(token.parse().map_err(|_| self.error("integer overflow"))?)
+        }))
+    }
+
+    fn word(&mut self) -> Result<Value, ParseError> {
+        let b = self.text.as_bytes();
+        let start = self.at;
+        while self.at < b.len() && is_ident_continue_byte(b[self.at]) {
+            self.at += 1;
+        }
+        Ok(match &self.text[start..self.at] {
+            "null" => Value::Null,
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            "NaN" => Value::Number(Number::Float(f64::NAN)),
+            "Infinity" => Value::Number(Number::Float(f64::INFINITY)),
+            _ => {
+                self.at = start;
+                return Err(self.error("expected value"));
+            }
+        })
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.at).copied()
+    }
+
+    fn eat(&mut self, c: u8) -> bool {
+        let hit = self.peek() == Some(c);
+        if hit {
+            self.at += 1;
+        }
+        hit
+    }
+
+    fn skip_ws(&mut self) {
+        while self.peek().is_some_and(is_yajl_space) {
+            self.at += 1;
+        }
+    }
+
+    fn error(&self, what: &str) -> ParseError {
+        let near: String = self.text[self.at..].chars().take(16).collect();
+        ParseError(format!("{what} at {near:?}"))
+    }
 }
 
 /// Replace every comment with a single space, leaving string literals alone.
@@ -223,26 +508,38 @@ fn strip_comments(src: &str) -> Result<String, Json5Error> {
 /// of each. Structural characters, whitespace and anything unrecognised are
 /// copied through: this is a rewriter, not a validator, and a text yajl would
 /// reject must still reach `serde_json` for the diagnosis.
-fn rewrite_tokens(src: &str) -> String {
+fn rewrite_tokens(src: &str, non_finite: NonFinite) -> String {
     let b = src.as_bytes();
     let mut out = String::with_capacity(src.len() + 16);
-    // Byte offset in `out` of a `,` with nothing but whitespace emitted after
-    // it, i.e. one that is still a candidate trailing comma. Cleared by any
-    // other token.
+    // Byte offset in `out` of a `,` that followed a value with nothing but
+    // whitespace emitted after it, i.e. one that is still a candidate
+    // trailing comma. Cleared by any other token.
     let mut pending_comma: Option<usize> = None;
+    // The last token was a value, which a `,` may follow.
+    let mut after_value = false;
+    // The last token was a number or a word that ends here: yajl lexes what
+    // follows as a token of its own, so it must not run into it.
+    let mut touching = false;
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
-        if c.is_ascii_whitespace() {
-            out.push(c as char);
+        if is_yajl_space(c) {
+            // Strict JSON has no `\v` or `\f`.
+            out.push(if matches!(c, 0x0B | 0x0C) {
+                ' '
+            } else {
+                c as char
+            });
+            touching = false;
             i += 1;
             continue;
         }
-        match c {
+        let word = match c {
             b',' => {
-                pending_comma = Some(out.len());
+                pending_comma = after_value.then_some(out.len());
                 out.push(',');
                 i += 1;
+                false
             }
             b'}' | b']' => {
                 // JSON5 lets the last element carry a comma
@@ -252,34 +549,45 @@ fn rewrite_tokens(src: &str) -> String {
                 }
                 out.push(c as char);
                 i += 1;
+                false
             }
             b'"' | b'\'' => {
                 pending_comma = None;
                 i = push_string(&mut out, src, i);
+                false
             }
-            // `+` opens a number token in yajl, but the QSRV option keys are
-            // written `+channel:`; the identifier after it decides which.
-            b'+' if b.get(i + 1).copied().is_some_and(is_ident_start_byte) => {
+            _ if is_ident_start_byte(c) || matches!(c, b'0'..=b'9' | b'+' | b'-' | b'.') => {
                 pending_comma = None;
-                i = push_word(&mut out, src, i);
-            }
-            b'0'..=b'9' | b'+' | b'-' | b'.' => {
-                pending_comma = None;
-                i = push_number(&mut out, src, i);
-            }
-            _ if is_ident_start_byte(c) => {
-                pending_comma = None;
-                i = push_word(&mut out, src, i);
+                if touching {
+                    out.push(' ');
+                }
+                // `+` opens a number token in yajl, but the QSRV option keys
+                // are written `+channel:`; the identifier after it decides.
+                let key = c == b'+' && b.get(i + 1).copied().is_some_and(is_ident_start_byte);
+                i = if key || is_ident_start_byte(c) {
+                    push_word(&mut out, src, i, non_finite)
+                } else {
+                    push_number(&mut out, src, i, non_finite)
+                };
+                true
             }
             _ => {
                 pending_comma = None;
                 let ch = src[i..].chars().next().expect("index is a char boundary");
                 out.push(ch);
                 i += ch.len_utf8();
+                false
             }
-        }
+        };
+        touching = word;
+        after_value = word || matches!(c, b'"' | b'\'' | b'}' | b']');
     }
     out
+}
+
+/// yajl's whitespace (`yajl_lex.c:655`, `:815`).
+fn is_yajl_space(c: u8) -> bool {
+    matches!(c, b'\t' | b'\n' | 0x0B | 0x0C | b'\r' | b' ')
 }
 
 /// Emit one string literal as a strict double-quoted token, whichever quote
@@ -408,7 +716,7 @@ fn push_json_char(out: &mut String, c: char) {
 ///
 /// `start` may be the `+` of a QSRV option key. Key position is decided the way
 /// yajl's parser decides it, by the `:` that follows.
-fn push_word(out: &mut String, src: &str, start: usize) -> usize {
+fn push_word(out: &mut String, src: &str, start: usize, non_finite: NonFinite) -> usize {
     let b = src.as_bytes();
     let mut i = start;
     if b[i] == b'+' {
@@ -422,7 +730,7 @@ fn push_word(out: &mut String, src: &str, start: usize) -> usize {
     // Look past whitespace for the `:`, without consuming it: the caller's loop
     // copies that whitespace on the next turn.
     let mut j = i;
-    while j < b.len() && b[j].is_ascii_whitespace() {
+    while j < b.len() && is_yajl_space(b[j]) {
         j += 1;
     }
     // A lone `+` is a number sign, not a key.
@@ -433,7 +741,10 @@ fn push_word(out: &mut String, src: &str, start: usize) -> usize {
         return i;
     }
     if body == "Infinity" || body == "NaN" {
-        out.push_str("null");
+        out.push_str(match non_finite {
+            NonFinite::Null => "null",
+            NonFinite::Spelled => body,
+        });
         return i;
     }
     out.push_str(&src[start..i]);
@@ -443,7 +754,7 @@ fn push_word(out: &mut String, src: &str, start: usize) -> usize {
 /// Emit one number token in its strict spelling and return the offset just past
 /// it. A token that turns out not to be a number at all — a lone sign, a stray
 /// `.` — yields one character so the caller's loop makes progress.
-fn push_number(out: &mut String, src: &str, start: usize) -> usize {
+fn push_number(out: &mut String, src: &str, start: usize, non_finite: NonFinite) -> usize {
     let b = src.as_bytes();
     let mut i = start;
     let negative = b[i] == b'-';
@@ -453,7 +764,11 @@ fn push_number(out: &mut String, src: &str, start: usize) -> usize {
     // `-Infinity` / `+Infinity` (`yajl_lex.c:438`, `:443-459`), the spelling
     // `yajl_gen_double` writes for an infinite double (`yajl_gen.c:232`).
     if src[i..].starts_with("Infinity") {
-        out.push_str("null");
+        out.push_str(match (non_finite, negative) {
+            (NonFinite::Null, _) => "null",
+            (NonFinite::Spelled, false) => "Infinity",
+            (NonFinite::Spelled, true) => "-Infinity",
+        });
         return i + "Infinity".len();
     }
     // Hex integer (`yajl_lex.c:467-468`), converted at base 16 by
@@ -815,6 +1130,83 @@ mod tests {
             r#"{"a":null, "b":null, "c":null, "d":null}"#
         );
         assert!(parses("{a:NaN}")["a"].is_null());
+    }
+
+    /// `parse` keeps what the strict text turns into `null`, in every
+    /// spelling yajl lexes as a double (`yajl_lex.c:438-459`, `:673-693`).
+    #[test]
+    fn parse_keeps_non_finite_numbers() {
+        use super::{Number, Value, parse};
+        let v = parse("[NaN, Infinity, -Infinity, +Infinity, null, 1, 0x10, 2.5]").unwrap();
+        let Value::Array(items) = v else {
+            panic!("{v:?}")
+        };
+        assert!(matches!(items[0], Value::Number(Number::Float(f)) if f.is_nan()));
+        assert_eq!(items[1], Value::Number(Number::Float(f64::INFINITY)));
+        assert_eq!(items[2], Value::Number(Number::Float(f64::NEG_INFINITY)));
+        assert_eq!(items[3], Value::Number(Number::Float(f64::INFINITY)));
+        assert_eq!(items[4], Value::Null);
+        assert_eq!(items[5], Value::Number(Number::Int(1)));
+        assert_eq!(items[6], Value::Number(Number::Int(16)));
+        assert_eq!(items[7], Value::Number(Number::Float(2.5)));
+    }
+
+    /// `parse` reads the dialect `relaxed_to_strict` rewrites, and refuses
+    /// what yajl refuses: a bareword value (`yajl_lex.c:740-744`; only a key
+    /// may be an identifier, `:854-856`).
+    #[test]
+    fn parse_reads_the_same_dialect() {
+        use super::{Number, Value, parse};
+        assert_eq!(
+            parse("{a:'x', /* c */ \"b\":[1,], a:2} // end").unwrap(),
+            Value::Object(vec![
+                ("a".into(), Value::String("x".into())),
+                (
+                    "b".into(),
+                    Value::Array(vec![Value::Number(Number::Int(1))])
+                ),
+                ("a".into(), Value::Number(Number::Int(2))),
+            ])
+        );
+        assert!(parse("[a,b]").is_err());
+        assert!(parse("[1] 2").is_err());
+        assert!(parse("[1 /* open").is_err());
+        assert!(parse(&format!("{}{}", "[".repeat(200), "]".repeat(200))).is_err());
+    }
+
+    /// `parse` sees yajl's tokens (`yajl_lex.c:423-553`, `:655`): a number
+    /// that touches the next one does not run into it, a comma is trailing
+    /// only after a value, `\v` and `\f` are whitespace, and a number is an
+    /// integer by its token, refused past `long long` (`yajl_parser.c:318-328`).
+    #[test]
+    fn parse_lexes_as_yajl_lexes() {
+        use super::{Number, Value, parse};
+        let ints =
+            |v: &[i64]| Value::Array(v.iter().map(|&i| Value::Number(Number::Int(i))).collect());
+        for refused in [
+            "[1.5+2]",
+            "[0x1.8]",
+            "[1e5+3]",
+            "[1.5.5]",
+            "[,]",
+            "[1,,]",
+            "{,}",
+            "[9223372036854775808]",
+            "[0x8000000000000000]",
+        ] {
+            assert!(parse(refused).is_err(), "{refused}: {:?}", parse(refused));
+        }
+        assert_eq!(parse("[1,\u{b}2,\u{c}3]").unwrap(), ints(&[1, 2, 3]));
+        assert_eq!(
+            parse("[-0, 0x7fffffffffffffff]").unwrap(),
+            ints(&[0, i64::MAX])
+        );
+        assert_eq!(parse("[1,]").unwrap(), ints(&[1]));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&strict("[1,\u{b}2]")).unwrap(),
+            serde_json::json!([1, 2])
+        );
+        assert!(serde_json::from_str::<serde_json::Value>(&strict("[1.5+2]")).is_err());
     }
 
     /// BOUNDARY: `Infinity` and `NaN` in KEY position are keys, not numbers.

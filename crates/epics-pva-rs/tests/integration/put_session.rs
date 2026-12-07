@@ -12,7 +12,7 @@
 use std::io::Cursor;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 use epics_pva_rs::client_native::context::{CacheAction, PvaClient};
 use epics_pva_rs::client_native::ops_v2::{PutError, encode_pv_request_value};
@@ -112,23 +112,41 @@ enum Exec {
 const REFUSAL: &str = "first put refused";
 
 async fn spawn_server(exec: Exec) -> (std::net::SocketAddr, mpsc::UnboundedReceiver<Seen>) {
+    let (addr, seen, replies) = spawn_held_server(exec).await;
+    replies.add_permits(Semaphore::MAX_PERMITS);
+    (addr, seen)
+}
+
+/// The server holds each reply to a PUT or readback request until `replies`
+/// gives it a permit, so a test can drop the call that sent the request
+/// before the reply can reach it.
+async fn spawn_held_server(
+    exec: Exec,
+) -> (
+    std::net::SocketAddr,
+    mpsc::UnboundedReceiver<Seen>,
+    std::sync::Arc<Semaphore>,
+) {
+    let replies = std::sync::Arc::new(Semaphore::new(0));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind scripted server");
     let addr = listener.local_addr().expect("scripted server addr");
     let (tx, rx) = mpsc::unbounded_channel();
+    let gate = replies.clone();
     tokio::spawn(async move {
         while let Ok((sock, _)) = listener.accept().await {
-            tokio::spawn(serve_conn(sock, tx.clone(), exec));
+            tokio::spawn(serve_conn(sock, tx.clone(), exec, gate.clone()));
         }
     });
-    (addr, rx)
+    (addr, rx, replies)
 }
 
 async fn serve_conn(
     mut sock: tokio::net::TcpStream,
     seen: mpsc::UnboundedSender<Seen>,
     exec: Exec,
+    replies: std::sync::Arc<Semaphore>,
 ) {
     let mut execs = 0;
     let mut hello = Vec::new();
@@ -205,6 +223,9 @@ async fn serve_conn(
                         return;
                     }
                 }
+                if subcmd & 0x08 == 0 {
+                    replies.acquire().await.expect("never closed").forget();
+                }
                 Some(app_frame(Command::Put.code(), p))
             } else if cmd == Command::DestroyRequest.code() {
                 let _ = seen.send(Seen::Destroy {
@@ -278,10 +299,15 @@ async fn n_puts_on_one_session_ride_one_op() {
 /// dropped is read past by the next put.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_readback_rides_the_sessions_op() {
-    let (addr, mut seen) = spawn_server(Exec::Answer).await;
+    let (addr, mut seen, replies) = spawn_held_server(Exec::Answer).await;
     let client = client(addr);
     let mut session = client.pvput_open("PS:PV", None).await.unwrap();
+    let Seen::PutInit { ioid, .. } = next(&mut seen).await else {
+        panic!("expected the PUT INIT first");
+    };
+    replies.add_permits(1);
     let (present, marked) = session.get().await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::PutGet { ioid });
     let PvField::Structure(s) = &present else {
         panic!("not a structure: {present:?}");
     };
@@ -293,15 +319,14 @@ async fn a_readback_rides_the_sessions_op() {
     {
         let get = session.get();
         tokio::pin!(get);
-        assert!(futures_poll_once(get.as_mut()).await.is_none());
+        let sent = tokio::select! {
+            r = get.as_mut() => panic!("the readback took a reply still held: {r:?}"),
+            sent = next(&mut seen) => sent,
+        };
+        assert_eq!(sent, Seen::PutGet { ioid });
     }
+    replies.add_permits(2);
     session.put(&value(1.0, 0), &bits(&[1])).await.unwrap();
-
-    let Seen::PutInit { ioid, .. } = next(&mut seen).await else {
-        panic!("expected the PUT INIT first");
-    };
-    assert_eq!(next(&mut seen).await, Seen::PutGet { ioid });
-    assert_eq!(next(&mut seen).await, Seen::PutGet { ioid });
     assert_eq!(
         next(&mut seen).await,
         Seen::PutExec {
@@ -467,30 +492,30 @@ async fn a_held_put_keeps_its_channel_through_cache_sweeps() {
 /// its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_put_does_not_answer_the_next() {
-    let (addr, mut seen) = spawn_server(Exec::RefuseFirst).await;
+    let (addr, mut seen, replies) = spawn_held_server(Exec::RefuseFirst).await;
     let client = client(addr);
     let mut session = client.pvput_open("PS:PV", None).await.unwrap();
     let Seen::PutInit { ioid, .. } = next(&mut seen).await else {
         panic!("expected the PUT INIT first");
     };
+    let exec = |v: f64| Seen::PutExec {
+        ioid,
+        changed: vec![1],
+        value: v.to_le_bytes().to_vec(),
+    };
     let (first, mark) = (value(1.0, 0), bits(&[1]));
     {
         let put = session.put(&first, &mark);
         tokio::pin!(put);
-        // One poll sends DATA; dropping it then leaves the reply unread.
-        assert!(futures_poll_once(put.as_mut()).await.is_none());
+        let sent = tokio::select! {
+            r = put.as_mut() => panic!("the put took a reply still held: {r:?}"),
+            sent = next(&mut seen) => sent,
+        };
+        assert_eq!(sent, exec(1.0));
     }
+    replies.add_permits(2);
     session.put(&value(2.0, 0), &bits(&[1])).await.unwrap();
-    for v in [1.0f64, 2.0] {
-        assert_eq!(
-            next(&mut seen).await,
-            Seen::PutExec {
-                ioid,
-                changed: vec![1],
-                value: v.to_le_bytes().to_vec(),
-            }
-        );
-    }
+    assert_eq!(next(&mut seen).await, exec(2.0));
     drop(session);
     assert_eq!(next(&mut seen).await, Seen::Destroy { ioid });
     drop(client);

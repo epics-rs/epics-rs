@@ -1134,11 +1134,9 @@ impl PvaClient {
     /// stream from the search engine to learn about servers without
     /// waiting for the next beacon. Mirrors pvxs
     /// `Context::discover().pingAll(true)`. A client bound to one server
-    /// sends none.
+    /// sends none and fails, as [`Self::discover`] does.
     pub async fn ping_all(&self) -> PvaResult<()> {
-        if let Some(engine) = self.search_engine().await? {
-            engine.ping_all().await;
-        }
+        self.searching_engine().await?.ping_all().await;
         Ok(())
     }
 
@@ -1170,13 +1168,14 @@ impl PvaClient {
     ) -> PvaResult<
         tokio::sync::mpsc::UnboundedReceiver<crate::client_native::search_engine::Discovered>,
     > {
-        self.search_engine()
-            .await?
-            .ok_or_else(|| {
-                PvaError::Protocol("a client bound to one server does not search".into())
-            })?
-            .discover()
-            .await
+        self.searching_engine().await?.discover().await
+    }
+
+    /// [`Self::search_engine`] for a call that cannot be served without one.
+    async fn searching_engine(&self) -> PvaResult<&SearchEngine> {
+        self.search_engine().await?.ok_or_else(|| {
+            PvaError::Protocol("a client bound to one server does not search".into())
+        })
     }
 
     /// Resolves once [`Self::close`] has run: no channel of this client
@@ -2748,8 +2747,10 @@ mod tests {
             "a cache or hurry call started one"
         );
         client.start().await.unwrap();
-        client.ping_all().await.unwrap();
-        assert!(client.discover().await.is_err());
+        let ping = client.ping_all().await.err().map(|e| e.to_string());
+        let discover = client.discover().await.err().map(|e| e.to_string());
+        assert!(ping.is_some(), "ping_all sent nothing yet returned Ok");
+        assert_eq!(ping, discover, "ping_all fails as discover does");
         assert!(
             client.inner.search.get().is_none(),
             "a search call started one"

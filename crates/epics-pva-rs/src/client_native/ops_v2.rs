@@ -2984,6 +2984,34 @@ where
     }
 }
 
+/// `fut`, or `None` once `channel` is closed or the handle owning `state` is
+/// stopped: a session's waits between cycles end there, as pvxs `_cancel`
+/// ends an op in any state (`clientmon.cpp:305-330`).
+async fn until_cancelled<T>(
+    channel: &Channel,
+    state: &Option<Arc<SubscriptionState>>,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if state
+        .as_ref()
+        .is_some_and(|s| s.stop.load(Ordering::Relaxed))
+    {
+        return None;
+    }
+    let stopped = async {
+        match state {
+            Some(s) => s.cancel.notified().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = channel.until_closed() => None,
+        () = stopped => None,
+        v = fut => Some(v),
+    }
+}
+
 /// One kind of monitor subscription as [`run_monitor_session`] drives it: the
 /// MONITOR cycle it runs on each connection, and what it announces as the
 /// session moves between connections.
@@ -3029,26 +3057,32 @@ async fn run_monitor_session<M>(
 where
     M: MonitorCycle + Send,
 {
-    let closed = || channel.is_closed();
     loop {
+        let Some(resolved) = until_cancelled(&channel, &state, channel.ensure_active()).await
+        else {
+            return Ok(());
+        };
+        let (server, sid) = match resolved {
+            Ok(p) => p,
+            Err(e) => {
+                if channel.is_closed() {
+                    return Ok(());
+                }
+                debug!(pv = %channel.pv_name, err = %e,
+                    "{} reconnect failed; retrying in 500ms", M::LABEL);
+                let pause = epics_base_rs::runtime::task::sleep(Duration::from_millis(500));
+                if until_cancelled(&channel, &state, pause).await.is_none() {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
         if state
             .as_ref()
             .is_some_and(|s| s.stop.load(Ordering::Relaxed))
         {
             return Ok(());
         }
-        let (server, sid) = match channel.ensure_active().await {
-            Ok(p) => p,
-            Err(e) => {
-                if closed() {
-                    return Ok(());
-                }
-                debug!(pv = %channel.pv_name, err = %e,
-                    "{} reconnect failed; retrying in 500ms", M::LABEL);
-                epics_base_rs::runtime::task::sleep(Duration::from_millis(500)).await;
-                continue;
-            }
-        };
         cycle.connected(server.addr);
         match cycle.run(server, sid, &on, state.clone()).await {
             Ok(()) => {
@@ -3062,10 +3096,10 @@ where
             Err(MonitorEnd::ConnectionLost) => {
                 debug!(pv = %channel.pv_name, "{} lost connection; will retry", M::LABEL);
                 cycle.disconnected();
-                if closed() {
+                let pause = epics_base_rs::runtime::task::sleep(Duration::from_millis(200));
+                if until_cancelled(&channel, &state, pause).await.is_none() {
                     return Ok(());
                 }
-                epics_base_rs::runtime::task::sleep(Duration::from_millis(200)).await;
             }
             // The only error that ends the subscription: pvxs `RemoteError`
             // sets it Done (`clientmon.cpp:612-614`); an invalid frame took the
@@ -3756,6 +3790,12 @@ where
         op: &op,
         state: state.as_ref(),
     };
+    if state
+        .as_ref()
+        .is_some_and(|s| s.stop.load(Ordering::Relaxed))
+    {
+        return Err(td.cancelled());
+    }
 
     // INIT — the pipeline bit + initial `nack` (credit window) trailer
     // are written iff `flow.pipeline`, carrying the negotiated

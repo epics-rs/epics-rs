@@ -117,29 +117,14 @@ async fn send_with_fanout(
 /// second instead of letting every channel fire on its own backoff.
 const N_SEARCH_BUCKETS: usize = 30;
 
-/// Decide where a fresh search waits based on the caller's intent. Pure
-/// function so the production handler and the unit tests share the
-/// formula and can't drift apart.
-///
-/// - `Initial` / `Reconnect` / `BeaconAnomaly`: these start on the early
-///   rungs ([`SearchEngineState::enlist_from`]) and reach the ring only if
-///   the early rungs leave them unanswered, in `current_bucket`, which the
-///   next tick sends.
-/// - `Refused`: no bucket; the disconnect governor holds it (see
-///   [`Slot::Governed`]).
-///
-/// Cascade-spread (5000 channels disconnecting simultaneously) is
-/// handled by the natural O(N / nBuckets) per-tick rate-limit and
-/// the runtime-side smoothing in `cascade_smoothed_next` — no
-/// per-channel cid hashing needed for the first attempt.
-fn placement(current_bucket: usize, reason: SearchReason) -> Slot {
-    match reason {
-        SearchReason::Initial | SearchReason::Reconnect | SearchReason::BeaconAnomaly => {
-            Slot::Bucket(current_bucket)
-        }
-        SearchReason::Refused => Slot::Governed,
-    }
-}
+/// The buckets a search entering the ring may take, from the one the next
+/// tick sends: half the ring, so an admitted search goes out within half the
+/// max search period.
+const RING_ADMISSION_WINDOW: usize = N_SEARCH_BUCKETS / 2;
+
+/// The admissions a bucket takes before the next one is used, whatever the
+/// ring holds: about five datagrams.
+const RING_BUCKET_FLOOR: usize = 100;
 
 /// Compute the next-retry bucket for a search that just transmitted.
 /// Mirrors pvxs `tickSearch` (client.cpp:1193-1206):
@@ -773,18 +758,32 @@ impl SearchEngineState {
     }
 
     /// Put `cid`, in no list, on early rung `rung`, or in the ring when that
-    /// rung is past the top or as slow as the ring's tick, which then sends
-    /// the search no later than the rung would.
+    /// rung is past the top or as slow as the ring's tick.
     fn enlist_from(&mut self, rung: usize, cid: u32, now: Instant) -> Slot {
         if rung < self.rungs.len() && rung_period(rung, &self.rtte, self.tick) < self.tick {
             self.install_early(rung, cid, now)
         } else {
-            let slot = placement(self.current_bucket, SearchReason::Reconnect);
-            if let Slot::Bucket(b) = slot {
-                self.buckets[b].insert(cid);
-            }
-            slot
+            self.enter_ring(cid)
         }
+    }
+
+    /// The one way into the ring other than its own re-arm: `cid`, in no
+    /// list, takes the first bucket from the one the next tick sends that
+    /// holds fewer than the cap. A tick sends its bucket all at once, so a
+    /// mass of searches entering together is spread over the window instead
+    /// of going out in one burst. The cap leaves room in the window: its
+    /// buckets cannot all hold `ceil((ring + 1) / window)`.
+    fn enter_ring(&mut self, cid: u32) -> Slot {
+        let ring: usize = self.buckets.iter().map(BTreeSet::len).sum();
+        let cap = (ring + 1)
+            .div_ceil(RING_ADMISSION_WINDOW)
+            .max(RING_BUCKET_FLOOR);
+        let b = (0..RING_ADMISSION_WINDOW)
+            .map(|k| (self.current_bucket + k) % N_SEARCH_BUCKETS)
+            .find(|&b| self.buckets[b].len() < cap)
+            .expect("the window's buckets hold at most the ring, below window * cap");
+        self.buckets[b].insert(cid);
+        Slot::Bucket(b)
     }
 
     /// [`Self::enlist_from`] for a pending `cid`, its ring escalation
@@ -3131,6 +3130,42 @@ mod tests {
         }
     }
 
+    /// The ring's ticks, sent to a name server's queue that the test reads.
+    struct TestRing {
+        transport: SearchTransport,
+        ns_tx: mpsc::Sender<Vec<u8>>,
+        ns_rx: mpsc::Receiver<Vec<u8>>,
+    }
+
+    impl TestRing {
+        fn new() -> Self {
+            let ns: SocketAddr = "127.0.0.1:5064".parse().unwrap();
+            let (ns_tx, ns_rx) = mpsc::channel(4096);
+            Self {
+                transport: SearchTransport::name_servers_only(&[ns_entry(ns)])
+                    .expect("non-empty NS list"),
+                ns_tx,
+                ns_rx,
+            }
+        }
+
+        /// One ring tick at `now`: the cids it searched.
+        async fn tick(&mut self, state: &mut SearchEngineState, now: Instant) -> Vec<u32> {
+            process_bucket(
+                state,
+                now,
+                &mut self.transport,
+                std::slice::from_ref(&self.ns_tx),
+            )
+            .await;
+            let mut cids = Vec::new();
+            while let Ok(frame) = self.ns_rx.try_recv() {
+                cids.extend(searches(&frame).1);
+            }
+            cids
+        }
+    }
+
     /// C `installNewChannel`: a new channel goes on the first early rung, as
     /// does a reconnecting one, and a rung that has sent nothing sends them
     /// at once.
@@ -3763,26 +3798,45 @@ mod tests {
         assert_eq!(N_SEARCH_BUCKETS, 30);
     }
 
-    /// pvxs `Channel::disconnect` parity: an `Initial`, `Reconnect` or
-    /// `BeaconAnomaly` search the early rungs left unanswered joins the ring in
-    /// `current_bucket` (zero holdoff — `client.cpp:213`), so the next
-    /// tick sends it. Cascade-spread is achieved by the natural
-    /// one-bucket-per-tick rate-limit, not by per-cid hashing.
-    #[test]
-    fn placement_initial_and_reconnect_use_current_bucket() {
-        for reason in [
-            SearchReason::Initial,
-            SearchReason::Reconnect,
-            SearchReason::BeaconAnomaly,
-        ] {
-            for current in 0..N_SEARCH_BUCKETS {
-                assert_eq!(
-                    placement(current, reason),
-                    Slot::Bucket(current),
-                    "{reason:?} must drop in current bucket (got {current})"
-                );
-            }
+    /// Ten thousand new channels while the round-trip estimate holds every
+    /// early rung at the tick all enter the ring at once. No tick searches
+    /// more of them for the first time than the cap, and each is searched
+    /// within the window; the next tick's bucket alone would take them all,
+    /// a burst of 239 datagrams per destination.
+    #[epics_macros_rs::epics_test]
+    async fn searches_entering_the_ring_together_are_spread_over_the_window() {
+        const N: u32 = 10_000;
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        state.rtte.update(MAX_ROUND_TRIP_ESTIMATE_SECS);
+        assert!(rung_period(0, &state.rtte, state.tick) >= state.tick);
+        for cid in 0..N {
+            schedule(&mut state, cid, SearchReason::Initial, t0);
         }
+        assert!(state.rungs.iter().all(EarlyRung::is_idle));
+
+        let mut ring = TestRing::new();
+        let cap = (N as usize).div_ceil(RING_ADMISSION_WINDOW);
+        let mut unsearched: std::collections::HashSet<u32> = (0..N).collect();
+        let mut now = t0;
+        for tick in 1..=RING_ADMISSION_WINDOW {
+            now = deadline_after(now, state.tick);
+            let first = ring
+                .tick(&mut state, now)
+                .await
+                .into_iter()
+                .filter(|cid| unsearched.remove(cid))
+                .count();
+            assert!(
+                first <= cap,
+                "tick {tick} searched {first} first, past {cap}"
+            );
+        }
+        assert!(
+            unsearched.is_empty(),
+            "{} not searched within the window",
+            unsearched.len()
+        );
     }
 
     /// A refused channel sits in no list, whatever re-schedules it, until

@@ -3407,23 +3407,41 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     // permanently dead one is closed by the RECEIVE watchdog (echo timeout in
     // `read_loop`).
     let mut batch = Vec::with_capacity(4096);
-    while let Some(frame) = rx.recv().await {
-        batch.clear();
-        batch.extend_from_slice(&frame);
-        // Coalesce all queued frames into a single flush.
-        while let Ok(frame) = rx.try_recv() {
+    let mut next = rx.recv().await;
+    while let Some(frame) = next.take() {
+        let bytes = if frame.len() >= WRITE_BATCH {
+            &frame
+        } else {
+            batch.clear();
             batch.extend_from_slice(&frame);
-        }
-        let end = send_on_circuit(&mut writer, &batch, conn_tmo, &mut watch).await;
+            while let Ok(more) = rx.try_recv() {
+                if batch.len() + more.len() > WRITE_BATCH {
+                    next = Some(more);
+                    break;
+                }
+                batch.extend_from_slice(&more);
+            }
+            &batch
+        };
+        let end = send_on_circuit(&mut writer, bytes, conn_tmo, &mut watch).await;
         match end {
             SendEnd::OnWire => {}
             // Both end the circuit. This policy never returns `Stop`, so in
             // practice this arm is the dead socket.
             SendEnd::Dead | SendEnd::Abandoned => return,
         }
-        io.sent(batch.len());
+        io.sent(bytes.len());
+        if next.is_none() {
+            next = rx.recv().await;
+        }
     }
 }
+
+/// The most queued frames `write_loop` copies into one write: C's early
+/// flush threshold, four `comBuf`s (`comQueSend.h:227-230`). C writes its
+/// queue one `comBuf` at a time and counts each off as it goes
+/// (`tcpiiu.cpp:1671-1699`); a frame this long goes out on its own, uncopied.
+const WRITE_BATCH: usize = 4 * crate::protocol::COM_BUF_SIZE;
 
 /// The least room a data circuit's read gets — C libca's `comBufSize`.
 const READ_ROOM: usize = crate::protocol::COM_BUF_SIZE;
@@ -7586,6 +7604,78 @@ mod circuit_send_tests {
             event_rx.try_recv().is_err(),
             "a clean send emits no transport event"
         );
+    }
+
+    /// Takes every byte at once and records each write's length and the
+    /// circuit's queued bytes at that moment.
+    struct QueuedAtEachWrite {
+        io: Arc<crate::client::types::CircuitIo>,
+        seen: Arc<std::sync::Mutex<Vec<(usize, usize)>>>,
+    }
+
+    impl AsyncWrite for QueuedAtEachWrite {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let queued = self.io.queued_bytes();
+            self.seen.lock().unwrap().push((buf.len(), queued));
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A backlog is written and counted off a bounded batch at a time, not
+    /// copied whole into one buffer that is counted off only at its end.
+    #[epics_macros_rs::epics_test]
+    async fn a_backlog_is_counted_off_one_bounded_batch_at_a_time() {
+        let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let io = crate::client::types::CircuitIo::new();
+        let write_tx = DirectServerWriter::new(write_tx, io.clone());
+        let frame = 40 * 1024;
+        for _ in 0..3 {
+            write_tx.send_frame(vec![0x55u8; frame]).expect("queued");
+        }
+        drop(write_tx);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = QueuedAtEachWrite {
+            io: io.clone(),
+            seen: seen.clone(),
+        };
+
+        write_loop(
+            writer,
+            write_rx,
+            io.clone(),
+            CircuitSendWatch {
+                circuit: ("127.0.0.1:5064".parse().unwrap(), 0),
+                event_tx: mpsc::unbounded_channel().0,
+                unresponsive: Arc::new(UnresponsiveGate::new(
+                    crate::client::types::CircuitIo::new(),
+                )),
+                watchdog_tx: mpsc::unbounded_channel::<WatchdogNotice>().0,
+            },
+            TEST_CONN_TMO,
+        )
+        .await;
+
+        let seen = seen.lock().unwrap();
+        let written: usize = seen.iter().map(|(len, _)| len).sum();
+        assert_eq!(written, 3 * frame);
+        let last_queued = seen.last().expect("written").1;
+        assert_eq!(
+            last_queued, frame,
+            "the last frame's write sees only itself still queued; {seen:?}"
+        );
+        assert_eq!(io.queued_bytes(), 0);
     }
 }
 

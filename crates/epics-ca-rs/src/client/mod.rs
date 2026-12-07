@@ -1218,7 +1218,8 @@ impl CaClient {
         // reserve the cid against the live-set. Released by the
         // coordinator at `DropChannel` (the single channel-removal site).
         let cid = self.cid_alloc.allocate();
-        let (conn_tx, conn_rx) = state::ConnEvents::new(16, self.callbacks.clone());
+        let (conn_tx, conn_rx) =
+            state::ConnEvents::new(16, monitor_queue_size(), self.callbacks.clone());
         let conn_view = conn_tx.view();
 
         // A name `ca_create_channel` refuses never reaches the wire. The
@@ -2047,7 +2048,7 @@ impl CaChannel {
     /// itself. Wires the provided `coord_tx` (so the lifecycle guard
     /// targets a live receiver) and leaves every sidecar empty.
     fn for_test(coord_tx: mpsc::UnboundedSender<CoordRequest>) -> Self {
-        let conn_tx = state::ConnEvents::new(1, callbacks::CallbackLane::inline())
+        let conn_tx = state::ConnEvents::new(1, 256, callbacks::CallbackLane::inline())
             .0
             .view();
         let cid = 0;
@@ -3336,10 +3337,7 @@ impl CaChannel {
         mask: u16,
         kind: subscription::SubscribeType,
     ) -> CaResult<MonitorHandle> {
-        let env = epics_base_rs::runtime::env::get_lossy("EPICS_CA_MONITOR_QUEUE")
-            .and_then(|s| s.parse::<usize>().ok());
-        let (tx, queue) =
-            subscription::MonitorQueue::on(&self.conn_tx, resolve_monitor_queue_size(env));
+        let (tx, queue) = subscription::MonitorQueue::on(&self.conn_tx, monitor_queue_size());
         let subid = self
             .subscribe_consumer(deadband, mask, kind, subscription::Consumer::Handle(tx))
             .await?;
@@ -3404,13 +3402,11 @@ impl CaChannel {
             coord_tx: self.coord_tx.clone(),
             _channel: self.clone(),
         };
-        let env = epics_base_rs::runtime::env::get_lossy("EPICS_CA_MONITOR_QUEUE")
-            .and_then(|s| s.parse::<usize>().ok());
         let consumer = subscription::Consumer::callback(
             callback,
             monitor.gone.clone(),
             &self.conn_tx,
-            resolve_monitor_queue_size(env),
+            monitor_queue_size(),
         );
         monitor.subid = self.subscribe_consumer(0.0, mask, kind, consumer).await?;
         Ok(monitor)
@@ -3738,6 +3734,15 @@ const MIN_MONITOR_QUEUE_SIZE: usize = 10;
 /// [`MIN_MONITOR_QUEUE_SIZE`].
 fn resolve_monitor_queue_size(env: Option<usize>) -> usize {
     env.unwrap_or(256).max(MIN_MONITOR_QUEUE_SIZE)
+}
+
+/// [`resolve_monitor_queue_size`] of the environment's
+/// `EPICS_CA_MONITOR_QUEUE`: a subscription's queue, and the entries below
+/// which a channel's rights changes keep their place.
+fn monitor_queue_size() -> usize {
+    let env = epics_base_rs::runtime::env::get_lossy("EPICS_CA_MONITOR_QUEUE")
+        .and_then(|s| s.parse::<usize>().ok());
+    resolve_monitor_queue_size(env)
 }
 #[allow(clippy::too_many_arguments)]
 async fn run_coordinator(
@@ -6607,7 +6612,8 @@ mod receive_watchdog_delay_tests {
             beacon_ctrl_tx,
         ));
         let ch = CaChannel::for_test(coord_tx.clone());
-        let (conn_tx, mut conn_rx) = state::ConnEvents::new(16, callbacks::CallbackLane::inline());
+        let (conn_tx, mut conn_rx) =
+            state::ConnEvents::new(16, 256, callbacks::CallbackLane::inline());
         coord_tx
             .send(CoordRequest::RegisterChannel {
                 cid: ch.cid,
@@ -6696,7 +6702,7 @@ mod disconnect_transition_tests {
         cid: u32,
         priority: u8,
     ) -> (ChannelInner, broadcast::Receiver<ConnectionEvent>) {
-        let (conn_tx, _) = state::ConnEvents::new(16, callbacks::CallbackLane::inline());
+        let (conn_tx, _) = state::ConnEvents::new(16, 256, callbacks::CallbackLane::inline());
         let mut ch = ChannelInner {
             cid,
             pv_name: format!("TEST:PV{cid}").into(),
@@ -6925,7 +6931,8 @@ mod disconnect_transition_tests {
             #[cfg(ca_beacon_monitor)]
             beacon_ctrl_tx,
         ));
-        let (conn_tx, mut conn_rx) = state::ConnEvents::new(16, callbacks::CallbackLane::inline());
+        let (conn_tx, mut conn_rx) =
+            state::ConnEvents::new(16, 256, callbacks::CallbackLane::inline());
         coord_tx
             .send(CoordRequest::RegisterChannel {
                 cid: 1,
@@ -8627,7 +8634,8 @@ mod review_race_tests {
     }
 
     async fn register_and_find(r: &mut Rig) {
-        let (conn_tx, _conn_rx) = state::ConnEvents::new(16, callbacks::CallbackLane::inline());
+        let (conn_tx, _conn_rx) =
+            state::ConnEvents::new(16, 256, callbacks::CallbackLane::inline());
         std::mem::forget(_conn_rx);
         r.coord_tx
             .send(CoordRequest::RegisterChannel {
@@ -8717,7 +8725,8 @@ mod review_race_tests {
     #[epics_macros_rs::epics_test]
     async fn as_close_tells_a_channel_that_never_connected_nothing() {
         let mut r = rig();
-        let (conn_tx, mut conn_rx) = state::ConnEvents::new(16, callbacks::CallbackLane::inline());
+        let (conn_tx, mut conn_rx) =
+            state::ConnEvents::new(16, 256, callbacks::CallbackLane::inline());
         r.coord_tx
             .send(CoordRequest::RegisterChannel {
                 cid: 1,
@@ -8766,7 +8775,8 @@ mod review_race_tests {
     }
 
     async fn register_found(r: &mut Rig) -> broadcast::Receiver<ConnectionEvent> {
-        let (conn_tx, mut conn_rx) = state::ConnEvents::new(16, callbacks::CallbackLane::inline());
+        let (conn_tx, mut conn_rx) =
+            state::ConnEvents::new(16, 256, callbacks::CallbackLane::inline());
         r.coord_tx
             .send(CoordRequest::RegisterChannel {
                 cid: 1,
@@ -9095,7 +9105,7 @@ mod review_race_tests {
                         })
                     }),
                     Arc::default(),
-                    &state::ConnEvents::new(16, callbacks::CallbackLane::inline())
+                    &state::ConnEvents::new(16, 256, callbacks::CallbackLane::inline())
                         .0
                         .view(),
                     4,
@@ -9249,7 +9259,7 @@ mod review_race_tests {
     }
 
     fn register(r: &Rig, cid: u32, name: &str) {
-        let (conn_tx, conn_rx) = state::ConnEvents::new(16, callbacks::CallbackLane::inline());
+        let (conn_tx, conn_rx) = state::ConnEvents::new(16, 256, callbacks::CallbackLane::inline());
         std::mem::forget(conn_rx);
         r.coord_tx
             .send(CoordRequest::RegisterChannel {

@@ -290,20 +290,26 @@ impl CallbackLane {
 ///   connects or disconnects the channel — so no update runs ahead of one
 ///   of those it followed; the update opens a slot behind it instead. A
 ///   subscription's disconnect not yet taken, with no barrier behind it,
-///   stands for the next one, which adds nothing and drops what the
-///   subscription queued since.
+///   stands for the next one when nothing of the subscription lies between
+///   them, and, while it coalesces, drops what it queued since.
 /// - A connection entry holds a state the coordinator announced, and its
 ///   job sends the fewest events that take receivers there
-///   ([`ConnState::events_to`]), every outage once. A rights change merges
-///   into the newest connection entry no answer follows; a connect into the
-///   newest entry if it is a connection entry; an outage into the oldest
-///   entry carrying an outage that no answer follows, dropping the updates
-///   and connection entries behind it: they belong to a connection that is
-///   gone, and the next connect sends the subscriptions their values again.
+///   ([`ConnState::events_to`]), every outage once. Connection entries
+///   queue by the channel's `capacity` (`EPICS_CA_MONITOR_QUEUE`), as
+///   updates do. With fewer entries queued, each keeps its place, merging
+///   only into the newest entry if that is a connection entry, and is a
+///   barrier. Past it, a connect still merges only into the newest entry;
+///   an outage merges into the oldest entry carrying an outage that no
+///   answer follows, dropping the updates and connection entries behind
+///   it, which belong to a connection that is gone (the next connect sends
+///   the subscriptions their values again); a rights change merges into the
+///   newest connection entry no answer follows. Each queues when it finds
+///   none to merge into.
 ///
-/// So between two answers a channel holds at most three connection
-/// entries, and per subscription its capacity plus a slot and a disconnect
-/// per barrier; the answers are the gets the user issued.
+/// So past `capacity` a channel holds, between two answers, an outage
+/// entry and a connect on either side of it, and per subscription its
+/// capacity plus a slot and a disconnect per barrier. The answers are the
+/// gets the user issued.
 ///
 /// # Jobs
 ///
@@ -325,6 +331,8 @@ pub(crate) struct ChannelLane {
     /// `pending` and notified on `sent`.
     sent_generation: AtomicU64,
     sent: tokio::sync::Notify,
+    /// The entries past which a rights change merges out of its place.
+    capacity: usize,
     lane: CallbackLane,
 }
 
@@ -440,11 +448,14 @@ fn taken(subs: &mut HashMap<u64, Sub>, sub: u64, seq: u64) -> Option<&mut Sub> {
 }
 
 impl ChannelLane {
+    /// A channel whose receivers hold `events` connection events and whose
+    /// rights changes keep their place below `capacity` entries.
     pub(crate) fn new(
+        events: usize,
         capacity: usize,
         lane: CallbackLane,
     ) -> (Arc<Self>, broadcast::Receiver<ConnectionEvent>) {
-        let (events, rx) = broadcast::channel(capacity);
+        let (events, rx) = broadcast::channel(events);
         let channel = Arc::new(Self {
             pending: StdMutex::new(Pending {
                 entries: VecDeque::new(),
@@ -465,6 +476,7 @@ impl ChannelLane {
             edge: AtomicU64::new(0),
             sent_generation: AtomicU64::new(0),
             sent: tokio::sync::Notify::new(),
+            capacity,
             lane,
         });
         (channel, rx)
@@ -549,10 +561,13 @@ impl ChannelLane {
         let merging = sub.merging || sub.queued >= sub.capacity;
         if disconnect {
             if let Some(standing) = sub.disconnect.filter(|d| *d > barrier) {
-                pending.drop_where(|e| {
+                let since = |e: &Entry| {
                     e.seq > standing && matches!(e.item, Item::Update { sub, .. } if sub == key)
-                });
-                return MonitorDeliveryOutcome::Slotted;
+                };
+                if merging || !pending.entries.iter().any(since) {
+                    pending.drop_where(since);
+                    return MonitorDeliveryOutcome::Slotted;
+                }
             }
         } else if merging
             && let Some(i) = sub
@@ -613,10 +628,12 @@ impl ChannelLane {
         if edge {
             self.edge.store(generation, Ordering::Release);
         }
+        let room = pending.entries.len() < self.capacity;
+        let in_place = !edge && room;
         let newest = pending.entries.back().map(|e| e.seq);
         let newest_conn = pending.conn.filter(|conn| Some(*conn) == newest);
         let into = match (outage, edge) {
-            (true, _) => match pending.outage {
+            (true, _) => match pending.outage.filter(|_| !room) {
                 Some(standing) => {
                     pending.drop_where(|e| e.seq > standing);
                     pending.conn = Some(standing);
@@ -625,6 +642,7 @@ impl ChannelLane {
                 None => newest_conn,
             },
             (false, true) => newest_conn,
+            (false, false) if in_place => newest_conn,
             (false, false) => pending.conn,
         };
         let seq = match into.and_then(|seq| Some((seq, pending.position(seq)?))) {
@@ -638,7 +656,7 @@ impl ChannelLane {
                 seq
             }
         };
-        if edge {
+        if edge || in_place {
             pending.barrier = seq;
         }
         if outage && pending.outage.is_none() {
@@ -848,12 +866,81 @@ mod tests {
             channel.announce(|s| s.after(Announce::Rights(NONE)));
         }
 
+        /// [`logging`], each call first logging the read right of every
+        /// rights change `rx` was sent before it.
+        fn logging_rights(log: &Log, mut rx: broadcast::Receiver<ConnectionEvent>) -> Callback {
+            let log = log.clone();
+            Box::new(move |msg: CaResult<Snapshot>| {
+                let mut log = log.lock().unwrap();
+                while let Ok(evt) = rx.try_recv() {
+                    if let ConnectionEvent::AccessRightsChanged { read, .. } = evt {
+                        log.push(format!("read={read}"));
+                    }
+                }
+                log.push(match msg {
+                    Ok(snap) => format!("{:?}", snap.value),
+                    Err(e) => format!("{e:?}"),
+                })
+            })
+        }
+
+        /// Below its capacity a channel keeps a rights change in its wire
+        /// place, as libca delivers ACCESS_RIGHTS among EVENT_ADD replies:
+        /// the updates read before it run before it is sent, and the one
+        /// read after it does not merge ahead of it.
+        #[epics_macros_rs::epics_test]
+        async fn a_rights_change_below_capacity_keeps_its_place() {
+            let (_thread, lane, open) = held_lane().await;
+            let (channel, rx) = ChannelLane::new(16, 8, lane.clone());
+            let log = Log::default();
+            let sub = channel.add_sub(logging_rights(&log, rx), Arc::default(), 1);
+            connect(&channel);
+            channel.update(sub, long(1));
+            channel.update(sub, long(2));
+            channel.announce(|s| s.after(Announce::Rights(NONE)));
+            channel.update(sub, long(3));
+            open.send(()).unwrap();
+            timeout(FACT_BUDGET, lane.drained()).await.unwrap();
+            assert_eq!(
+                *log.lock().unwrap(),
+                ["read=true", "Long(1)", "Long(2)", "read=false", "Long(3)"]
+            );
+        }
+
+        /// At its capacity a channel merges a rights change into its newest
+        /// connection entry, so rights that flap among updates while the
+        /// callbacks are held stop growing the queue: it holds the capacity
+        /// and the slot the update after the last rights change kept in
+        /// place opened behind it. The last rights are still the ones sent.
+        #[epics_macros_rs::epics_test]
+        async fn a_rights_change_at_capacity_merges_and_the_queue_stays_bounded() {
+            const CAPACITY: usize = 4;
+            let (_thread, lane, open) = held_lane().await;
+            let (channel, _rx) = ChannelLane::new(16, CAPACITY, lane.clone());
+            let log = Log::default();
+            let sub = channel.add_sub(logging(&log), Arc::default(), 1);
+            connect(&channel);
+            let mut most = 0;
+            for v in 0..1000 {
+                channel.update(sub, long(v));
+                let rights = if v % 2 == 0 { ALL } else { NONE };
+                channel.announce(|s| s.after(Announce::Rights(rights)));
+                most = most.max(channel.lock().entries.len());
+            }
+            assert_eq!(most, CAPACITY + 1, "entries queued at the most");
+            open.send(()).unwrap();
+            timeout(FACT_BUDGET, lane.drained()).await.unwrap();
+            assert_eq!(*log.lock().unwrap(), ["Long(0)", "Long(1)", "Long(999)"]);
+            let fold = channel.fold();
+            assert!(fold.connected && !fold.read && !fold.write);
+        }
+
         /// A `wait_connected` on a connected channel is answered only once
         /// its receivers were sent the connect, and at once after.
         #[epics_macros_rs::epics_test]
         async fn wait_connected_is_answered_once_the_connect_is_sent() {
             let (_thread, lane, open) = held_lane().await;
-            let (channel, mut rx) = ChannelLane::new(16, lane.clone());
+            let (channel, mut rx) = ChannelLane::new(16, 256, lane.clone());
             connect(&channel);
             let (reply, mut answered) = oneshot::channel();
             channel.wait_connected(reply);
@@ -882,7 +969,7 @@ mod tests {
         #[epics_macros_rs::epics_test]
         async fn wait_connected_is_not_held_by_a_queued_rights_change() {
             let (_thread, lane, open) = held_lane().await;
-            let (channel, _rx) = ChannelLane::new(16, lane.clone());
+            let (channel, _rx) = ChannelLane::new(16, 256, lane.clone());
             connect(&channel);
             open.send(()).unwrap();
             timeout(FACT_BUDGET, lane.drained()).await.unwrap();
@@ -901,7 +988,7 @@ mod tests {
         /// channel that never connects keeps only the waiters still waiting.
         #[test]
         fn wait_connected_keeps_only_the_callers_still_waiting() {
-            let (channel, _rx) = ChannelLane::new(16, CallbackLane::inline());
+            let (channel, _rx) = ChannelLane::new(16, 256, CallbackLane::inline());
             for _ in 0..100 {
                 let (reply, gave_up) = oneshot::channel();
                 channel.wait_connected(reply);
@@ -918,7 +1005,7 @@ mod tests {
         #[epics_macros_rs::epics_test]
         async fn an_update_never_runs_ahead_of_an_answer_it_followed() {
             let (_thread, lane, open) = held_lane().await;
-            let (channel, _rx) = ChannelLane::new(16, lane.clone());
+            let (channel, _rx) = ChannelLane::new(16, 256, lane.clone());
             let log = Log::default();
             let sub = channel.add_sub(logging(&log), Arc::default(), 1);
             channel.update(sub, long(0));
@@ -946,7 +1033,7 @@ mod tests {
             use crate::client::types::{Answer, DeliveryFence};
 
             let (_thread, lane, open) = held_lane().await;
-            let (channel, _rx) = ChannelLane::new(16, lane.clone());
+            let (channel, _rx) = ChannelLane::new(16, 256, lane.clone());
             let log = Log::default();
             let fence = DeliveryFence::new();
             let delivery = fence.forward();
@@ -989,23 +1076,26 @@ mod tests {
             );
         }
 
-        /// A channel that flaps while its callbacks are held keeps a bounded
-        /// queue, and its receivers are still sent every outage.
+        /// A channel that flaps while its callbacks are held keeps a queue
+        /// bounded by its capacity, and its receivers are still sent every
+        /// outage.
         #[epics_macros_rs::epics_test]
         async fn a_flapping_channel_keeps_a_bounded_queue_and_every_outage() {
             const FLAPS: usize = 1000;
+            const CAPACITY: usize = 16;
             let (_thread, lane, open) = held_lane().await;
-            let (channel, mut rx) = ChannelLane::new(8 * FLAPS, lane.clone());
+            let (channel, mut rx) = ChannelLane::new(8 * FLAPS, CAPACITY, lane.clone());
             let log = Log::default();
             let sub = channel.add_sub(logging(&log), Arc::default(), 4);
             connect(&channel);
+            let mut most = 0;
             for v in 0..FLAPS {
                 channel.update(sub, long(v as i32));
                 outage(&channel, sub);
                 connect(&channel);
+                most = most.max(channel.lock().entries.len());
             }
-            let queued = channel.lock().entries.len();
-            assert!(queued <= 5, "{queued} entries queued");
+            assert!(most <= CAPACITY, "{most} entries queued at the most");
             open.send(()).unwrap();
             timeout(FACT_BUDGET, lane.drained()).await.unwrap();
             let mut outages = 0;
@@ -1017,13 +1107,69 @@ mod tests {
             assert!(channel.fold().connected);
         }
 
-        /// An outage merged into an earlier one drops the updates of the
-        /// connection between them, never the updates read before the
-        /// first.
+        /// Below its capacity a channel queues each outage in its place, as
+        /// an update queues: a callback held across two outages is called
+        /// with the value between them and with each disconnect.
+        #[epics_macros_rs::epics_test]
+        async fn outages_below_capacity_keep_every_value_and_disconnect() {
+            let (_thread, lane, open) = held_lane().await;
+            let (channel, mut rx) = ChannelLane::new(16, 256, lane.clone());
+            let log = Log::default();
+            let sub = channel.add_sub(logging(&log), Arc::default(), 8);
+            connect(&channel);
+            channel.update(sub, long(1));
+            outage(&channel, sub);
+            connect(&channel);
+            channel.update(sub, long(2));
+            outage(&channel, sub);
+            connect(&channel);
+            channel.update(sub, long(3));
+            open.send(()).unwrap();
+            timeout(FACT_BUDGET, lane.drained()).await.unwrap();
+            assert_eq!(
+                *log.lock().unwrap(),
+                [
+                    "Long(1)",
+                    "Disconnected",
+                    "Long(2)",
+                    "Disconnected",
+                    "Long(3)"
+                ]
+            );
+            let mut outages = 0;
+            while let Ok(evt) = rx.try_recv() {
+                outages += usize::from(evt == ConnectionEvent::Disconnected);
+            }
+            assert_eq!(outages, 2);
+        }
+
+        /// A subscription's disconnects keep the values between them below its
+        /// capacity, and stand for each other with none between.
+        #[epics_macros_rs::epics_test]
+        async fn a_disconnect_keeps_the_values_before_it_below_capacity() {
+            let (_thread, lane, open) = held_lane().await;
+            let (channel, _rx) = ChannelLane::new(16, 256, lane.clone());
+            let log = Log::default();
+            let sub = channel.add_sub(logging(&log), Arc::default(), 8);
+            channel.update(sub, Err(CaError::Disconnected));
+            channel.update(sub, long(1));
+            channel.update(sub, Err(CaError::Disconnected));
+            channel.update(sub, Err(CaError::Disconnected));
+            open.send(()).unwrap();
+            timeout(FACT_BUDGET, lane.drained()).await.unwrap();
+            assert_eq!(
+                *log.lock().unwrap(),
+                ["Disconnected", "Long(1)", "Disconnected"]
+            );
+        }
+
+        /// Past its capacity an outage merged into an earlier one drops the
+        /// updates of the connection between them, never the updates read
+        /// before the first.
         #[epics_macros_rs::epics_test]
         async fn a_merged_outage_drops_only_the_connection_it_ends() {
             let (_thread, lane, open) = held_lane().await;
-            let (channel, _rx) = ChannelLane::new(16, lane.clone());
+            let (channel, _rx) = ChannelLane::new(16, 3, lane.clone());
             let log = Log::default();
             let sub = channel.add_sub(logging(&log), Arc::default(), 8);
             connect(&channel);
@@ -1037,6 +1183,38 @@ mod tests {
             open.send(()).unwrap();
             timeout(FACT_BUDGET, lane.drained()).await.unwrap();
             assert_eq!(*log.lock().unwrap(), ["Long(1)", "Disconnected", "Long(3)"]);
+        }
+
+        /// Past its capacity a rights change read after an ordered get's
+        /// reply does not merge into a connection entry ahead of its answer:
+        /// the answer runs before receivers are sent the change.
+        #[epics_macros_rs::epics_test]
+        async fn a_rights_change_past_capacity_stays_behind_an_answer() {
+            let (_thread, lane, open) = held_lane().await;
+            let (channel, _rx) = ChannelLane::new(16, 2, lane.clone());
+            let log = Log::default();
+            let sub = channel.add_sub(logging(&log), Arc::default(), 8);
+            connect(&channel);
+            channel.update(sub, long(1));
+            let mut rx = channel.subscribe();
+            channel.answer({
+                let log = log.clone();
+                move || {
+                    let mut log = log.lock().unwrap();
+                    while let Ok(evt) = rx.try_recv() {
+                        if let ConnectionEvent::AccessRightsChanged { read, .. } = evt {
+                            log.push(format!("read={read}"));
+                        }
+                    }
+                    log.push("answer".into());
+                }
+            });
+            channel.announce(|s| s.after(Announce::Rights(NONE)));
+            open.send(()).unwrap();
+            timeout(FACT_BUDGET, lane.drained()).await.unwrap();
+            assert_eq!(*log.lock().unwrap(), ["Long(1)", "read=true", "answer"]);
+            let fold = channel.fold();
+            assert!(fold.connected && !fold.read);
         }
     }
 

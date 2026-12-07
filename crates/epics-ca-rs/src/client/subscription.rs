@@ -227,7 +227,8 @@ impl MonitorQueue {
     /// Test-only: [`Self::on`] a channel that never announces.
     #[cfg(test)]
     pub fn pair(capacity: usize) -> (QueueTx, QueueRx) {
-        let channel = super::state::ConnEvents::new(1, super::callbacks::CallbackLane::inline()).0;
+        let channel =
+            super::state::ConnEvents::new(1, 256, super::callbacks::CallbackLane::inline()).0;
         Self::on(&channel.view(), capacity)
     }
 
@@ -2147,9 +2148,13 @@ mod tests {
 
     /// A channel whose deliveries run where they are queued.
     fn inline_channel() -> ConnEventsView {
-        crate::client::state::ConnEvents::new(16, crate::client::callbacks::CallbackLane::inline())
-            .0
-            .view()
+        crate::client::state::ConnEvents::new(
+            16,
+            256,
+            crate::client::callbacks::CallbackLane::inline(),
+        )
+        .0
+        .view()
     }
 
     fn callback_record(subid: u32, log: &CallLog) -> (SubscriptionRecord, Arc<AtomicBool>) {
@@ -2267,7 +2272,7 @@ mod tests {
         let log = Arc::new(StdMutex::new(Vec::new()));
         let calls = log.clone();
         let mut reg = SubscriptionRegistry::new();
-        let (conn_tx, mut conn_rx) = ConnEvents::new(16, lane);
+        let (conn_tx, mut conn_rx) = ConnEvents::new(16, 256, lane);
         reg.add(long_record(
             1,
             Consumer::callback(
@@ -2373,7 +2378,7 @@ mod tests {
                     }
                 }),
                 Arc::default(),
-                &crate::client::state::ConnEvents::new(16, lane.clone())
+                &crate::client::state::ConnEvents::new(16, 256, lane.clone())
                     .0
                     .view(),
                 CAPACITY,
@@ -2413,7 +2418,7 @@ mod tests {
             let _ = gate.recv_timeout(FACT_BUDGET);
         });
         entered.await.unwrap();
-        let (conn, mut events) = ConnEvents::new(16, lane);
+        let (conn, mut events) = ConnEvents::new(16, 256, lane);
         let view = conn.view();
         let (tx, rx) = MonitorQueue::on(&view, 4);
         let all = AccessRights {
@@ -2448,7 +2453,7 @@ mod tests {
         let reactor = epics_base_rs::runtime::task::Reactor::current().expect("reactor");
         let thread = CallbackThread::start(&reactor).expect("lane");
         let lane = thread.lane().clone();
-        let (conn, _events) = ConnEvents::new(16, lane.clone());
+        let (conn, _events) = ConnEvents::new(16, 256, lane.clone());
         let view = conn.view();
         let (tx, rx) = MonitorQueue::on(&view, 4);
         let all = AccessRights {
@@ -2500,7 +2505,7 @@ mod tests {
             let _ = gate.recv_timeout(FACT_BUDGET);
         });
         entered.await.unwrap();
-        let (conn, _events) = ConnEvents::new(16, lane);
+        let (conn, _events) = ConnEvents::new(16, 256, lane);
         let view = conn.view();
         let (tx, rx) = MonitorQueue::on(&view, 4);
         let all = AccessRights {

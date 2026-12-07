@@ -430,10 +430,11 @@ impl Path {
 
 impl ConnEvents {
     pub fn new(
+        events: usize,
         capacity: usize,
         lane: CallbackLane,
     ) -> (Self, broadcast::Receiver<ConnectionEvent>) {
-        let (lane, rx) = ChannelLane::new(capacity, lane);
+        let (lane, rx) = ChannelLane::new(events, capacity, lane);
         (Self { lane }, rx)
     }
 
@@ -542,7 +543,7 @@ mod conn_fold_tests {
     /// nothing rather than left waiting.
     #[test]
     fn dropping_the_announcer_ends_its_waits() {
-        let (tx, _rx) = ConnEvents::new(4, CallbackLane::inline());
+        let (tx, _rx) = ConnEvents::new(4, 256, CallbackLane::inline());
         let (reply, mut waiting) = epics_base_rs::runtime::sync::oneshot::channel();
         tx.wait_connected(reply);
         assert!(matches!(
@@ -563,7 +564,7 @@ mod conn_fold_tests {
     /// connected fold are the ones its connect sent ahead of `Connected`.
     #[test]
     fn the_fold_counts_edges_and_connected_rights() {
-        let (mut tx, _rx) = ConnEvents::new(4, CallbackLane::inline());
+        let (mut tx, _rx) = ConnEvents::new(4, 256, CallbackLane::inline());
         let view = tx.view();
         assert_eq!(view.fold(), at(false, true, true, 0));
 
@@ -678,7 +679,7 @@ mod announce_tests {
 
     /// A channel whose receivers were last sent `Connected`.
     fn channel(link: Link, access_rights: AccessRights) -> ChannelInner {
-        let mut conn_tx = ConnEvents::new(4, CallbackLane::inline()).0;
+        let mut conn_tx = ConnEvents::new(4, 256, CallbackLane::inline()).0;
         conn_tx.connected(GRANTED, Some(DbFieldType::Double));
         ChannelInner {
             cid: 1,

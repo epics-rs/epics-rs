@@ -8,7 +8,7 @@ use epics_base_rs::runtime::sync::broadcast;
 
 use crate::channel::AccessRights;
 use crate::client::callbacks::CallbackLane;
-use crate::client::types::{ChannelSnapshots, CircuitIo};
+use crate::client::types::{ChannelSnapshotPublic, ChannelSnapshots, CircuitIo};
 use epics_base_rs::types::{DbFieldType, PvString};
 
 /// Channel lifecycle states
@@ -163,8 +163,8 @@ pub(crate) struct ChannelInner {
     /// Server address (known after search)
     pub server_addr: Option<SocketAddr>,
     /// The rights the server granted on the circuit the channel is
-    /// installed on. Callers read the snapshot's, which are none while that
-    /// circuit is unresponsive.
+    /// installed on. Callers read the snapshot's, which are the rights of
+    /// the last `AccessRightsChanged` announced.
     pub access_rights: AccessRights,
     /// Connection event broadcaster
     pub conn_tx: ConnEvents,
@@ -178,20 +178,19 @@ impl ChannelInner {
     }
 
     /// The only way a connection event leaves the coordinator. The snapshot
-    /// `CaChannel` reads takes this channel's state and rights first, so a
-    /// receiver woken by `evt`, on any thread, reads what it announces or
-    /// newer; the event itself goes out on the client's lane.
+    /// `CaChannel` reads takes this channel's state first, and the rights of
+    /// an `AccessRightsChanged`, so a receiver woken by `evt`, on any
+    /// thread, reads what it announces or newer; the event itself goes out
+    /// on the client's lane. This is the only writer of the snapshot's
+    /// rights, so `access_rights()` reports what the last rights event
+    /// said, whatever the circuit's state.
     pub fn announce(&mut self, snapshots: &ChannelSnapshots, evt: ConnectionEvent) {
         if self.state().is_installed() {
             if let Some(mut snap) = snapshots.get_mut(&self.cid) {
                 snap.state = self.state();
-                // The down edge tells callers no rights (`nciu.cpp:170-177`),
-                // so the rights they read agree until the circuit recovers.
-                snap.access_rights = if self.state().is_operational() {
-                    self.access_rights
-                } else {
-                    AccessRights::from_u32(0)
-                };
+                if let ConnectionEvent::AccessRightsChanged { read, write } = evt {
+                    snap.access_rights = AccessRights { read, write };
+                }
             }
         } else {
             snapshots.remove(&self.cid);
@@ -202,8 +201,17 @@ impl ChannelInner {
     /// The one place a channel becomes connected to its callers — first
     /// connect and unresponsive-circuit recovery alike: rights ahead of
     /// `Connected` (`nciu.cpp:145-158`), which also wakes every
-    /// `wait_connected`.
-    pub fn announce_connected(&mut self, snapshots: &ChannelSnapshots) {
+    /// `wait_connected`. A first connect publishes its `fresh` snapshot here,
+    /// holding the rights announced next.
+    pub fn announce_connected(
+        &mut self,
+        snapshots: &ChannelSnapshots,
+        fresh: Option<ChannelSnapshotPublic>,
+    ) {
+        if let Some(mut snap) = fresh {
+            snap.access_rights = self.access_rights;
+            snapshots.insert(self.cid, snap);
+        }
         let rights = ConnectionEvent::AccessRightsChanged {
             read: self.access_rights.read,
             write: self.access_rights.write,
@@ -569,7 +577,16 @@ mod announce_tests {
                 GRANTED,
             ),
             ChannelState::Connected,
-            |ch, snapshots| ch.announce(snapshots, ConnectionEvent::Disconnected),
+            |ch, snapshots| {
+                ch.announce(snapshots, ConnectionEvent::Disconnected);
+                ch.announce(
+                    snapshots,
+                    ConnectionEvent::AccessRightsChanged {
+                        read: false,
+                        write: false,
+                    },
+                );
+            },
         );
         assert_eq!(
             seen.event, None,
@@ -608,7 +625,7 @@ mod announce_tests {
                 GRANTED,
             ),
             ChannelState::Unresponsive,
-            |ch, snapshots| ch.announce_connected(snapshots),
+            |ch, snapshots| ch.announce_connected(snapshots, None),
         );
         assert!(
             !seen.waiter_woke,
@@ -619,5 +636,43 @@ mod announce_tests {
             "announced while the snapshot read Unresponsive"
         );
         assert_eq!(seen.after, Some((ChannelState::Connected, true, true)));
+    }
+
+    /// A rights frame read while the circuit is unresponsive is announced
+    /// with the server's rights, so the channel reports those rights too,
+    /// as libca's `ca_read_access` does after `accessRightsStateChange`.
+    #[test]
+    fn rights_announced_while_unresponsive_are_the_rights_reported() {
+        let mut ch = channel(
+            Link::Unresponsive(DbFieldType::Double, CircuitIo::new()),
+            GRANTED,
+        );
+        let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
+        snapshots.insert(
+            ch.cid,
+            ChannelSnapshotPublic {
+                sid: ch.sid,
+                native_type: DbFieldType::Double,
+                element_count: 1,
+                server_addr: ch.server_addr.unwrap(),
+                access_rights: AccessRights::from_u32(0),
+                state: ChannelState::Unresponsive,
+                writer: crate::client::types::DirectServerWriter::new(
+                    epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
+                    crate::client::types::CircuitIo::new(),
+                ),
+                server_minor: 13,
+            },
+        );
+        ch.announce(
+            &snapshots,
+            ConnectionEvent::AccessRightsChanged {
+                read: true,
+                write: true,
+            },
+        );
+        let snap = snapshots.get(&ch.cid).unwrap();
+        assert_eq!(snap.state, ChannelState::Unresponsive);
+        assert!(snap.access_rights.read && snap.access_rights.write);
     }
 }

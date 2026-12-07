@@ -2622,12 +2622,14 @@ impl CaChannel {
     }
 
     /// The rights the channel's last `AccessRightsChanged` reported, read
-    /// from the coordinator's state rather than a receiver: none unless
-    /// `Connected`, so an unresponsive channel answers no-rights like the
-    /// event C sends at that edge (`nciu.cpp:170-177`), not its held
-    /// permits as `ca_write_access` would. The coordinator stores a frame's
-    /// rights before it dispatches the frames after it, so a monitor event
-    /// never sees older rights here than the stream carried ahead of it.
+    /// from the coordinator's state rather than a receiver, so never older
+    /// than the event a receiver is handling. An unresponsive channel
+    /// answers the no-rights its down edge reported (`nciu.cpp:170-177`),
+    /// not its held permits as `ca_write_access` would, until a rights
+    /// frame or the recovery reports others. The coordinator stores a
+    /// frame's rights before it dispatches the frames after it, so a monitor
+    /// event never sees older rights here than the stream carried ahead of
+    /// it.
     pub fn access_rights(&self) -> AccessRights {
         self.snapshots
             .get(&self.cid)
@@ -4168,20 +4170,18 @@ async fn run_coordinator(
                             ch.access_rights = access;
                             ch.last_connected_at = Some(std::time::Instant::now());
 
-                            // Phase B: publish snapshot for fast-path readers.
-                            snapshots.insert(
-                                cid,
-                                types::ChannelSnapshotPublic {
-                                    sid,
-                                    native_type,
-                                    element_count,
-                                    server_addr,
-                                    access_rights: access,
-                                    state: ChannelState::Connected,
-                                    writer,
-                                    server_minor,
-                                },
-                            );
+                            // Phase B: the snapshot fast-path readers take,
+                            // published with the rights it announces.
+                            let fresh = types::ChannelSnapshotPublic {
+                                sid,
+                                native_type,
+                                element_count,
+                                server_addr,
+                                access_rights: access,
+                                state: ChannelState::Connected,
+                                writer,
+                                server_minor,
+                            };
 
                             if was_disconnected {
                                 tracing::info!(pv = %ch.pv_name, cid, sid, server = %server_addr, "channel reconnected");
@@ -4210,7 +4210,7 @@ async fn run_coordinator(
                             // `:1170`) and `nciu::connect` notifies in that order
                             // (`nciu.cpp:145-158`), so dbCa's rights handler sees
                             // the channel unconnected and dispatches nothing.
-                            ch.announce_connected(&snapshots);
+                            ch.announce_connected(&snapshots, Some(fresh));
                             // epics-base `16877577` parity: surface native
                             // DBR type changes so consumers can react before
                             // the next event flows. Only a transition from a
@@ -4539,7 +4539,7 @@ async fn run_coordinator(
                                 // `Connected`, as on a first connect; a
                                 // `wait_connected` begun in the window
                                 // returns here too.
-                                ch.announce_connected(&snapshots);
+                                ch.announce_connected(&snapshots, None);
                                 recovered_cids.push(ch.cid);
                             }
                         }

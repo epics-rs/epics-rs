@@ -4140,7 +4140,6 @@ where
 ///   [`MonitorEnd::Remote`]. So does a successful INIT with a NULL type,
 ///   after its DESTROY ([`MonitorTeardown::refused`]).
 #[derive(Debug)]
-#[allow(dead_code)]
 enum MonitorEnd {
     ChannelClosed,
     ConnectionLost,

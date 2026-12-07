@@ -556,7 +556,9 @@ enum Attempt {
     Bound(Arc<ServerConn>, u32),
     /// A searched channel every candidate refused: back to searching.
     Refused,
-    /// Its failure class's holdoff is armed.
+    /// Its failure class's holdoff is armed, after which it tries again.
+    HeldOff,
+    /// It cannot try again: its search cannot re-enter the ring.
     Failed(PvaError),
 }
 
@@ -1478,29 +1480,6 @@ impl Channel {
         // Serialize transitions across concurrent callers.
         let _resolving = self.resolving().await;
 
-        // Re-check after acquiring the lock. Before the holdoff: ending a
-        // binding whose circuit was lost arms one.
-        if let Some(live) = self.live_or_unbind()? {
-            return Ok(live);
-        }
-
-        // A forced-server channel sleeps out the holdoff its last failure
-        // armed; a searched one waits in the ring instead.
-        let now = std::time::Instant::now();
-        let wait = {
-            let mut h = self.holdoff_until.lock();
-            match *h {
-                Some(t) if t > now => Some(t - now),
-                _ => {
-                    *h = None;
-                    None
-                }
-            }
-        };
-        if let Some(d) = wait {
-            epics_base_rs::runtime::task::sleep(d).await;
-        }
-
         let is_direct = matches!(self.resolver, Resolver::Direct(_));
         // A searched CREATE_CHANNEL refusal is a channel-state transition (back
         // to Searching), not a terminal operation error: pvxs re-pushes the
@@ -1510,8 +1489,33 @@ impl Channel {
         // search ring and retrying here; the op-level timeout in
         // ops_v2::ensure_active_with_op_timeout (and SubscriptionHandle drop
         // for monitors) owns the user-visible deadline.
-        let mut researched_after_refusal = false;
+        // Whether the last pass ended refused: only that pass's re-search
+        // parks one ring revolution out.
+        let mut refused = false;
         loop {
+            // Re-check under the lock. Before the holdoff: ending a binding
+            // whose circuit was lost arms one.
+            if let Some(live) = self.live_or_unbind()? {
+                return Ok(live);
+            }
+
+            // A forced-server channel sleeps out the holdoff its last failure
+            // armed; a searched one waits in the ring instead.
+            let now = std::time::Instant::now();
+            let wait = {
+                let mut h = self.holdoff_until.lock();
+                match *h {
+                    Some(t) if t > now => Some(t - now),
+                    _ => {
+                        *h = None;
+                        None
+                    }
+                }
+            };
+            if let Some(d) = wait {
+                epics_base_rs::runtime::task::sleep(d).await;
+            }
+
             // Pull a candidate server. Prefer cached alternatives from the
             // most recent multi-window search; otherwise issue a fresh search.
             // The lock guard from parking_lot is !Send, so we drop it before
@@ -1533,7 +1537,7 @@ impl Channel {
                     // waits for the next 1 Hz tick (pvxs `Channel::disconnect`
                     // parity); a fresh resolve is `Initial`, which earns the
                     // immediate broadcast for fast first-attempt latency.
-                    let entry = if researched_after_refusal {
+                    let entry = if refused {
                         // A refused CREATE_CHANNEL usually recurs on retry, so
                         // the re-search parks in the furthest future bucket —
                         // one ring revolution, ~30 s — instead of riding the
@@ -1571,7 +1575,14 @@ impl Channel {
                 // clientconn.cpp:368-381); the next pass issues a
                 // CreateRefused search parked one ring revolution out (pvxs
                 // 084336bb).
-                Attempt::Refused => researched_after_refusal = true,
+                Attempt::Refused => refused = true,
+                // The op stays pending across the holdoff and tries again, as
+                // pvxs keeps it on a channel it rebuilds or re-searches
+                // (`client.cpp:206-224`); only its own deadline ends it. Its
+                // search enters the ring as any other re-search, as pvxs
+                // re-searches a channel whose circuit was lost while creating
+                // on the next tick (`client.cpp:166-168`, :211-213).
+                Attempt::HeldOff => refused = false,
                 Attempt::Failed(e) => return Err(e),
             }
         }
@@ -1586,7 +1597,9 @@ impl Channel {
         is_direct: bool,
     ) -> PvaResult<Attempt> {
         if candidates.is_empty() {
-            self.hold_off(reconnect_holdoff(None, is_direct));
+            if self.hold_off(reconnect_holdoff(None, is_direct)) {
+                return Ok(Attempt::HeldOff);
+            }
             return Ok(Attempt::Failed(PvaError::Protocol(
                 "no servers found for PV".into(),
             )));
@@ -1672,21 +1685,26 @@ impl Channel {
         if refusal_reenters_search(last_failure, saw_connect_failure, is_direct) {
             return Ok(Attempt::Refused);
         }
-        self.hold_off(reconnect_holdoff(last_failure, is_direct));
+        if self.hold_off(reconnect_holdoff(last_failure, is_direct)) {
+            return Ok(Attempt::HeldOff);
+        }
         Ok(Attempt::Failed(last_err.unwrap_or_else(|| {
             PvaError::Protocol("connect failed".into())
         })))
     }
 
-    fn hold_off(self: &Arc<Self>, holdoff: Option<Holdoff>) {
+    /// Arms `holdoff`; false if the channel cannot try again: its search
+    /// cannot re-enter the ring.
+    fn hold_off(self: &Arc<Self>, holdoff: Option<Holdoff>) -> bool {
         *self.holdoff_until.lock() = match holdoff {
             Some(Holdoff::Wait(d)) => Some(epics_base_rs::runtime::time::deadline_from_now(d)),
             _ => None,
         };
-        if holdoff == Some(Holdoff::Ring)
-            && let Resolver::Search(engine) = &self.resolver
-        {
-            self.ensure_search(engine, Entry::Holdoff, false);
+        match (holdoff, &self.resolver) {
+            (Some(Holdoff::Ring), Resolver::Search(engine)) => {
+                self.ensure_search(engine, Entry::Holdoff, false)
+            }
+            _ => true,
         }
     }
 
@@ -2601,14 +2619,19 @@ mod tests {
             .timeout(FACT_BUDGET)
             .build();
         let ch = client.channel("HOLD:PV").await.unwrap();
-        assert!(ch.ensure_active().await.is_err());
-        let holdoff_end = ch
-            .holdoff_until
-            .lock()
-            .expect("a refused connect arms the holdoff");
-
         let active = ch.ensure_active();
         tokio::pin!(active);
+        // A refused connect arms the holdoff, and the op waits it out.
+        let tried = std::time::Instant::now();
+        while !ch.holdoff_armed() {
+            assert!(tried.elapsed() < FACT_BUDGET, "no connect was refused");
+            assert!(
+                futures_poll_once(active.as_mut()).await.is_none(),
+                "the op ended at the refused connect"
+            );
+            epics_base_rs::runtime::task::yield_now().await;
+        }
+        let holdoff_end = ch.holdoff_until.lock().expect("armed just above");
         assert!(
             futures_poll_once(active.as_mut()).await.is_none(),
             "a channel in its holdoff connected"
@@ -3021,6 +3044,181 @@ mod tests {
         }
     }
 
+    /// How a scripted server answers one CREATE_CHANNEL.
+    #[cfg(tokio_backend)]
+    #[derive(Clone, Copy)]
+    enum CreateAnswer {
+        Refuse,
+        /// Closes the circuit.
+        Drop,
+        /// Leaves it unanswered, the circuit up.
+        Never,
+    }
+
+    /// A server that validates every client and answers its CREATE_CHANNELs
+    /// in turn from `answers`, then leaves the rest unanswered, telling the
+    /// test each CID it reads.
+    #[cfg(tokio_backend)]
+    async fn scripted_creates(
+        answers: Vec<CreateAnswer>,
+    ) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<u32>) {
+        use crate::proto::{
+            ByteOrder, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,
+            encode_string_into,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const ORDER: ByteOrder = ByteOrder::Little;
+        fn frame(cmd: Command, payload: Vec<u8>) -> Vec<u8> {
+            let mut out = Vec::new();
+            PvaHeader::application(true, ORDER, cmd.code(), payload.len() as u32)
+                .write_into(&mut out);
+            out.extend_from_slice(&payload);
+            out
+        }
+        let u32_at = |p: &[u8], at: usize| u32::from_le_bytes(p[at..at + 4].try_into().unwrap());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, seen) = tokio::sync::mpsc::unbounded_channel();
+        let answers = Arc::new(parking_lot::Mutex::new(
+            answers
+                .into_iter()
+                .collect::<std::collections::VecDeque<_>>(),
+        ));
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (seen_tx, answers) = (seen_tx.clone(), answers.clone());
+                tokio::spawn(async move {
+                    let mut hello = Vec::new();
+                    PvaHeader::control(true, ORDER, ControlCommand::SetByteOrder.code(), 0)
+                        .write_into(&mut hello);
+                    let mut p = Vec::new();
+                    p.put_u32(0x10000, ORDER);
+                    p.put_u16(32_767, ORDER);
+                    encode_size_into(1, ORDER, &mut p);
+                    encode_string_into("anonymous", ORDER, &mut p);
+                    hello.extend(frame(Command::ConnectionValidation, p));
+                    sock.write_all(&hello).await.unwrap();
+                    let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        while buf.len() >= 8 {
+                            if buf[2] & 1 != 0 {
+                                buf.drain(..8);
+                                continue;
+                            }
+                            let len = u32_at(&buf, 4) as usize;
+                            if buf.len() < 8 + len {
+                                break;
+                            }
+                            let (cmd, payload) = (buf[3], buf[8..8 + len].to_vec());
+                            buf.drain(..8 + len);
+                            let reply = if cmd == Command::ConnectionValidation.code() {
+                                frame(Command::ConnectionValidated, vec![0xFF])
+                            } else if cmd == Command::CreateChannel.code() {
+                                let cid = u32_at(&payload, 2);
+                                let _ = seen_tx.send(cid);
+                                let answer = answers.lock().pop_front();
+                                match answer.unwrap_or(CreateAnswer::Never) {
+                                    CreateAnswer::Refuse => {
+                                        let mut p = Vec::new();
+                                        p.put_u32(cid, ORDER);
+                                        p.put_u32(0, ORDER);
+                                        Status::error("refused").write_into(ORDER, &mut p);
+                                        frame(Command::CreateChannel, p)
+                                    }
+                                    CreateAnswer::Drop => return,
+                                    CreateAnswer::Never => continue,
+                                }
+                            } else {
+                                continue;
+                            };
+                            sock.write_all(&reply).await.unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    /// Waits for `ch`'s search to be in the ring, and answers it with `hit`.
+    #[cfg(tokio_backend)]
+    async fn answer_search(ch: &Channel, hit: super::super::search_engine::SearchHit) {
+        let start = std::time::Instant::now();
+        while !matches!(*ch.search.lock(), Search::Pending { .. }) {
+            assert!(
+                start.elapsed() < fact_budget::FACT_BUDGET,
+                "the channel never searched"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        pending_ticket(ch).found(hit);
+    }
+
+    /// The search after a pass whose circuit was lost while creating rides
+    /// the next tick, as pvxs re-searches such a channel in the current bucket
+    /// (`client.cpp:166-168`, :211-213), though an earlier pass was refused.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lost_create_after_a_refused_one_searches_on_the_next_tick() {
+        const NAME: &str = "REFUSED:THEN:LOST:PV";
+        let (addr, mut creates) =
+            scripted_creates(vec![CreateAnswer::Refuse, CreateAnswer::Drop]).await;
+        let hit = super::super::search_engine::SearchHit {
+            server: addr,
+            guid: [0; 12],
+            proto: "tcp".into(),
+            peer_version: crate::proto::PVA_VERSION,
+        };
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel(NAME).await.unwrap();
+        let _op = tokio::spawn({
+            let ch = ch.clone();
+            async move { ch.ensure_active().await.map(|_| ()) }
+        });
+
+        answer_search(&ch, hit.clone()).await;
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, creates.recv())
+            .await
+            .expect("no CREATE_CHANNEL")
+            .unwrap();
+        // The SEARCHes sent so far. The refused pass's re-search waits a ring
+        // revolution out, and is answered before it goes.
+        sink.set_nonblocking(true).unwrap();
+        while sink.recv(&mut [0u8; 2048]).is_ok() {}
+        sink.set_nonblocking(false).unwrap();
+        answer_search(&ch, hit).await;
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, creates.recv())
+            .await
+            .expect("no second CREATE_CHANNEL")
+            .unwrap();
+
+        let start = std::time::Instant::now();
+        let searched = tokio::task::spawn_blocking(move || {
+            sink.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+                .unwrap();
+            let mut buf = [0u8; 2048];
+            loop {
+                let n = sink.recv(&mut buf).expect("the channel never searched");
+                if buf[..n].windows(NAME.len()).any(|w| w == NAME.as_bytes()) {
+                    return;
+                }
+            }
+        });
+        searched.await.unwrap();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "the search after the lost circuit waited {:?}, a refusal's bucket",
+            start.elapsed()
+        );
+    }
+
     #[cfg(tokio_backend)]
     fn alive_tasks() -> usize {
         tokio::runtime::Handle::current()
@@ -3342,11 +3540,21 @@ mod tests {
         let mut op = Box::pin(ch.ensure_active());
         assert!(futures_poll_once(op.as_mut()).await.is_none());
         pending_ticket(&ch).found(hit);
-        let failed = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, op)
-            .await
-            .expect("the op never took its answer")
-            .is_err();
-        assert!(failed, "connected to a closed port");
+        // The op takes the answer, fails to connect and stays pending while
+        // the failure puts the search back in the ring.
+        let start = std::time::Instant::now();
+        while !matches!(*ch.search.lock(), Search::Pending { .. }) {
+            assert!(
+                start.elapsed() < fact_budget::FACT_BUDGET,
+                "the failure left the channel out of the ring"
+            );
+            assert!(
+                futures_poll_once(op.as_mut()).await.is_none(),
+                "the op ended at the failed connect"
+            );
+            epics_base_rs::runtime::task::yield_now().await;
+        }
+        drop(op);
 
         let held = match &*ch.search.lock() {
             Search::Pending { ticket, .. } => ticket.clone(),

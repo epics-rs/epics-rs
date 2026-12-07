@@ -333,6 +333,7 @@ impl PvaClientBuilder {
                 channels: RwLock::new(HashMap::new()),
                 search: tokio::sync::OnceCell::new(),
                 cache_cleaner: std::sync::Once::new(),
+                closing: std::sync::Once::new(),
                 config: self,
             }),
         }
@@ -363,11 +364,20 @@ struct ClientInner {
     /// the lazy `search` engine spawn above; there is nothing to clean until a
     /// channel exists.
     cache_cleaner: std::sync::Once,
+    /// Runs the teardown once, a concurrent close waiting for it to end, as
+    /// pvxs runs close on its loop thread and blocks every caller on it
+    /// (`client.cpp:698-700`).
+    closing: std::sync::Once,
 }
 
 impl ClientInner {
-    /// [`PvaClient::close`]'s teardown.
+    /// [`PvaClient::close`]'s teardown, run once. A teardown that panicked runs
+    /// again rather than poisoning every later close, `Drop`'s included.
     fn close(&self) {
+        self.closing.call_once_force(|_| self.teardown());
+    }
+
+    fn teardown(&self) {
         // pvxs `ContextImpl::close` (src/client.cpp:693-718) is the single
         // owner of terminal teardown: it moves out the channel and
         // connection maps and runs `Connection::cleanup()` on each
@@ -383,7 +393,7 @@ impl ClientInner {
         // `close()` each so the `set_state(Closed)` transition (which
         // touches the connection router) never runs while the channel-map
         // lock is held.
-        let channels: Vec<Arc<Channel>> = {
+        let mut channels: Vec<Arc<Channel>> = {
             let mut map = self.channels.write();
             map.drain().map(|(_, e)| e.chan).collect()
         };
@@ -396,6 +406,9 @@ impl ClientInner {
         if let Some(engine) = self.search.get() {
             engine.close();
         }
+        // A forced-server channel a `connect()` holds is not in the map. Each
+        // channel's close tells its connectors it is down.
+        channels.extend(self.pool.take_watched());
         for ch in channels {
             ch.close();
         }
@@ -1243,11 +1256,17 @@ impl PvaClient {
     /// search timer (src/client.cpp:693-725), so no channel searches again,
     /// one a handle holds outside the cache included.
     ///
+    /// It returns once every `connect()`'s `on_disconnect` for the close has
+    /// run, as pvxs runs them during close and then syncs its callback worker
+    /// (src/client.cpp:718-733). Called from one of this client's callbacks it
+    /// does not wait: those run after the caller's.
+    ///
     /// Mirrors pvxs `Context::close` (src/client.cpp:422). Idempotent. Dropping
     /// the last clone of the client runs it too, as pvxs `~Pvt` does
-    /// (src/client.cpp:1390-1393).
+    /// (src/client.cpp:1390-1393), but without the wait.
     pub fn close(&self) {
         self.inner.close();
+        self.inner.pool.sync_callbacks();
     }
 
     pub async fn pvget_full(&self, pv_name: &str) -> PvaResult<PvGetResult> {
@@ -3468,6 +3487,82 @@ mod tests {
                 "sync_cancel({sync_cancel}): the queued initial on_disconnect"
             );
         }
+    }
+
+    /// `close()` returns once each connect's `on_disconnect` for it has run,
+    /// a forced-server connect's included, so dropping the handles at once
+    /// loses neither. The callback thread is held while `close()` starts.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn close_runs_on_disconnect_before_it_returns() {
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(PvStructure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add("CLOSE:PV", pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = server.client_config();
+        let mut watched = Vec::new();
+        for forced in [None, Some(server.tcp_addr())] {
+            let ups = Arc::new(AtomicUsize::new(0));
+            let downs = Arc::new(AtomicUsize::new(0));
+            let mut builder = client
+                .connect("CLOSE:PV")
+                .on_connect({
+                    let ups = ups.clone();
+                    move || {
+                        ups.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+                .on_disconnect({
+                    let downs = downs.clone();
+                    move || {
+                        downs.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            if let Some(addr) = forced {
+                builder = builder.server(addr);
+            }
+            let handle = builder.exec().await.expect("connect builder");
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                while ups.load(Ordering::SeqCst) == 0 {
+                    epics_base_rs::runtime::task::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the connect never connected");
+            watched.push((forced, handle, downs));
+        }
+        let release = hold_callback_thread(&watched[0].1.ch).await;
+        let releaser = std::thread::spawn(move || {
+            // absence-window: close returning while its on_disconnects wait
+            // behind the held callback thread.
+            std::thread::sleep(Duration::from_millis(200));
+            drop(release);
+        });
+        client.close();
+        for (forced, handle, downs) in watched {
+            drop(handle);
+            assert_eq!(
+                downs.load(Ordering::SeqCst),
+                2,
+                "forced server {forced:?}: the initial on_disconnect and the close's"
+            );
+        }
+        releaser.join().unwrap();
     }
 
     /// A connect handle is not closed while its channel retries a refused

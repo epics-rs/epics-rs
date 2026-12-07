@@ -805,15 +805,13 @@ impl ServerConn {
         host: &[u8],
         conn: ConnConfig,
     ) -> PvaResult<Arc<Self>> {
-        let stream = timeout(conn.tcp_timeout, tokio::net::TcpStream::connect(target))
-            .await
-            .map_err(|_| PvaError::Timeout)?
-            .map_err(PvaError::Io)?;
-        stream.set_nodelay(true).ok();
-
         let connector = tokio_rustls::TlsConnector::from(tls.config.clone());
         let dnsname = rustls::pki_types::ServerName::try_from(server_name.to_string())
             .map_err(|e| PvaError::Protocol(format!("invalid TLS server name: {e}")))?;
+        // The plain circuit's dial, which a build with no tokio reactor can
+        // run, as pvxs has one connect for both (clientconn.cpp:58-80).
+        let (reader, writer) = dial_pva(target, conn.tcp_timeout).await?;
+        let stream = tokio::io::join(reader, writer);
         let tls_stream = timeout(conn.tcp_timeout, connector.connect(dnsname, stream))
             .await
             .map_err(|_| PvaError::Timeout)?
@@ -6039,5 +6037,38 @@ pub(crate) mod tests {
             "the requested reply is routed"
         );
         assert!(replies.recv().await.is_none(), "the unrequested one is not");
+    }
+
+    /// A `pvas://` dial goes through the backend's own dial: on a build with
+    /// no tokio reactor, `tokio::net` panicked instead of failing the
+    /// handshake a non-TLS server cannot complete.
+    #[cfg(feature = "tls")]
+    #[epics_macros_rs::epics_test]
+    async fn connect_tls_dials_on_every_backend() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || drop(listener.accept()));
+        let tls = Arc::new(crate::auth::TlsClientConfig {
+            config: Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(rustls::RootCertStore::empty())
+                    .with_no_client_auth(),
+            ),
+        });
+        let res = ServerConn::connect_tls(
+            &crate::test_reactor(),
+            addr,
+            "localhost",
+            tls,
+            b"op",
+            b"box",
+            ConnConfig {
+                tcp_timeout: fact_budget::FACT_BUDGET,
+                max_message_size: None,
+            },
+        )
+        .await;
+        assert!(res.is_err(), "a closed peer completed a TLS handshake");
+        server.join().unwrap();
     }
 }

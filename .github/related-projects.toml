@@ -1,0 +1,30 @@
+# Projects that build on epics-rs. When a release is published,
+# workflows/related-projects.yml reads each project's epics-rs pin from
+# `file` on its default branch with the regex `pin` (one group: the
+# version) and opens one issue listing the projects pinned below the
+# release.
+
+[[project]]
+repo = "epics-rs/epics-rs-iocs"
+file = "Cargo.toml"
+pin = '(?m)^epics-rs = "([^"]+)"'
+
+[[project]]
+repo = "epics-rs/repics"
+file = ".github/workflows/ci.yml"
+pin = 'EPICS_RS_REF: (\S+)'
+
+[[project]]
+repo = "physwkim/ophyd-epicsrs"
+file = "crates/ophyd-epicsrs/Cargo.toml"
+pin = '(?m)^epics-rs = \{ version = "([^"]+)"'
+
+[[project]]
+repo = "physwkim/bsrs"
+file = "crates/bsrs/Cargo.toml"
+pin = '(?m)^epics-ca-rs = \{ version = "([^"]+)"'
+
+[[project]]
+repo = "physwkim/archiver-rs"
+file = "Cargo.toml"
+pin = '(?m)^epics-rs = \{ version = "([^"]+)"'

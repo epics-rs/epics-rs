@@ -1,0 +1,44 @@
+name: Related projects
+
+# After a release is published, open one issue recommending an update to
+# each project in .github/related-projects.toml that still pins an older
+# epics-rs. It only reads the projects; it changes nothing in them.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release to compare against, e.g. 0.37.0
+        required: true
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  recommend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+      - name: Open the update issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ github.event.release.tag_name || inputs.version }}
+        run: |
+          body="$RUNNER_TEMP/body.md"
+          python3 .github/related-projects.py "$VERSION" > "$body"
+          if [ ! -s "$body" ]; then
+            echo "Every related project pins v${VERSION#v} or later."
+            exit 0
+          fi
+          title="Update related projects to epics-rs v${VERSION#v}"
+          open=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq length)
+          if [ "$open" -gt 0 ]; then
+            echo "An open issue already carries: $title"
+            exit 0
+          fi
+          gh issue create --title "$title" --body-file "$body"

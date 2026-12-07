@@ -81,7 +81,8 @@ released onto the first rung every `DISCONNECT_GOVERNOR_PERIOD`).
               │  early rung i        │◀──┐ next expiry
               │  expire → req, resp  │───┘ → climb_to(i + 1)
               └──────────┬───────────┘
-                         │ the top rung unanswered
+                         │ the top rung unanswered, or past what
+                         │ the rung sends within 15 ticks
                          ▼
               ┌──────────────────────┐
               │  buckets[slot]       │◀──┐ no response

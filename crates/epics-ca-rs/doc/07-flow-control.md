@@ -184,17 +184,19 @@ A new, reconnecting or beacon-restarted search climbs the early rungs,
 libca's search timers below the ring's tick, and there the rate adapts
 to responses as in C `searchTimer::expire`: a rung's expiry sends at
 most `frames_per_try` datagrams and leaves the rest of its waiting
-cids first in line. A fully answered round doubles `frames_per_try`
-up to the congestion threshold, then raises it by `1 / frames_per_try`
-a round while below 64; any loss halves the threshold and restarts
+cids in line, except those it would reach only after the ring's
+`RING_ADMISSION_WINDOW` (15) ticks, which go to the ring and are sent
+sooner. A fully answered round doubles `frames_per_try` up to the
+congestion threshold, then raises it by `1 / frames_per_try` a round
+while below 64; any loss halves the threshold and restarts
 from one datagram (`EarlyRung::rate_last_round`). A burst of new
 channels, or of searches a beacon anomaly restarts, is paced this way.
 
-A search the top rung leaves unanswered moves to a fixed
-`N_SEARCH_BUCKETS = 30` ring that advances one bucket per tick, each
-pending cid in exactly one bucket, so the per-tick datagram count is
-O(N / 30) rather than O(N): there the load shaping is structural
-rather than a response-rate feedback loop
+A search the top rung leaves unanswered, or one a rung hands over,
+moves to a fixed `N_SEARCH_BUCKETS = 30` ring that advances one bucket
+per tick, each pending cid in exactly one bucket, so the per-tick
+datagram count is O(N / 30) rather than O(N): there the load shaping is
+structural rather than a response-rate feedback loop
 (`client/search.rs::process_bucket`). The tick is derived so one full
 revolution equals the resolved `EPICS_CA_MAX_SEARCH_PERIOD`:
 `tick = period / N_SEARCH_BUCKETS` (`client/search.rs::normal_tick_for`),

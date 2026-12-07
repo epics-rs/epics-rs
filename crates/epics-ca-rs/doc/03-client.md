@@ -167,19 +167,23 @@ The search engine combines several layered policies:
    (`RoundTripEstimate`, C `rtteMean` + 4 `rtteMeanDev`) starts at
    32 ms, and each timed reply (`take_found`) updates it.
 2. **Frames per try** — a rung's expiry packs its waiting cids into at
-   most `frames_per_try` datagrams and leaves the rest first in line.
+   most `frames_per_try` datagrams and leaves the rest in line, except
+   those the rung, sending that many a period, would reach only after
+   `RING_ADMISSION_WINDOW` (15) ticks: they go to the ring, which sends
+   them sooner.
    `rate_last_round` doubles that figure after a fully answered round,
    up to the congestion threshold and then by `1 / frames_per_try` a
    round while below `MAX_TRIES_PER_FRAME` (64); after any loss it
    halves the threshold and restarts from one frame, as C
    `searchTimer::expire` does. A reply that completes a fully answered
    round expires its rung at once when cids are still waiting.
-3. **Bucket ring** — a search the top rung leaves unanswered moves to
-   the current bucket of a ring of `N_SEARCH_BUCKETS` (30), after pvxs
-   `tickSearch`. Each tick sends the current bucket; each search sent
-   bumps its `attempt`, and `cascade_smoothed_next` moves it
-   `min(attempt, 30)` buckets ahead, deferring to the following bucket
-   when the chosen one holds more than 100 entries more. The tick is
+3. **Bucket ring** — a search the top rung leaves unanswered, or one a
+   rung hands over as above, moves to the current bucket of a ring of
+   `N_SEARCH_BUCKETS` (30), after pvxs `tickSearch`. Each tick sends
+   the current bucket; each search sent bumps its `attempt`, and
+   `cascade_smoothed_next` moves it `min(attempt, 30)` buckets ahead,
+   deferring to the following bucket when the chosen one holds more
+   than 100 entries more. The tick is
    `normal_tick_for`: `EPICS_CA_MAX_SEARCH_PERIOD / 30` (default 300 s
    → 10 s, floor `MIN_NORMAL_TICK` 2 s). The ring stands in for libca's
    slower timers; the design note on `normal_tick_for` gives the trade.

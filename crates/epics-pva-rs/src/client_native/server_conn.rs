@@ -189,11 +189,8 @@ pub struct ServerConn {
     /// [`ServerConn::connect_tls`] before the TLS stream is split.
     server_identity: Option<crate::auth::X509Credentials>,
     writer_tx: mpsc::UnboundedSender<Vec<u8>>,
-    cancel: CancellationToken,
-    /// Held by the reader while it routes one read and by [`Self::close`]
-    /// while it cancels, so nothing is routed once `close` returns.
-    route_gate: Arc<Mutex<()>>,
-    alive: Arc<AtomicBool>,
+    /// The routing state the reader shares, and its teardown.
+    circuit: Arc<Circuit>,
     last_rx_nanos: Arc<AtomicU64>,
     /// What `last_rx_nanos` and the heartbeat read time from.
     liveness_clock: LivenessClock,
@@ -202,47 +199,9 @@ pub struct ServerConn {
     /// tasks.
     bytes_rx: Arc<AtomicU64>,
     bytes_tx: Arc<AtomicU64>,
-    /// Per-IOID routing: DashMap for lock-free access.
-    by_ioid: Arc<DashMap<u32, IoidSlot>>,
     /// Where [`Self::claim_ioid`] tries next, from pvxs's base
     /// (`clientimpl.h:106`).
     next_ioid: AtomicU32,
-    /// CREATE_CHANNEL response routing by CID.
-    by_cid: Arc<DashMap<u32, CidWaiter>>,
-    /// Each live SID's close registration: the channel's [`Binding`], which
-    /// [`end_sid`] ends for whoever takes the entry.
-    by_sid_close: Arc<DashMap<u32, CloseEntry>>,
-    /// Each op's channel, both ways, for a channel's end.
-    ioid_to_sid: Arc<IoidBindings>,
-    /// command (`Command` code) the IOID was opened with.
-    /// Set on every `register_ioid_*` call; consulted in
-    /// `route_frame` so an inbound frame's command must match the
-    /// expected one before the payload is delivered to the sink. A
-    /// mismatch closes the connection — mirrors pvxs
-    /// `clientget.cpp:463-470` / `clientmon.cpp:570-579` per-op
-    /// command checks. Without this gate a buggy or malicious
-    /// server could satisfy a GET with a MONITOR-shaped frame
-    /// because IOID alone is enough to find a registered sink.
-    ioid_to_cmd: Arc<DashMap<u32, u8>>,
-    /// Per-IOID introspection captured by the reader task from each op's
-    /// INIT response (Get/Put/Monitor → the single descriptor). The reader consults it to value-flatten 0xFD/0xFE markers
-    /// embedded in an `any` DATA value (see
-    /// [`flatten_type_cache_markers`](crate::client_native::decode::flatten_type_cache_markers)).
-    /// Inserted on INIT, dropped on MONITOR FINISH and on
-    /// [`Self::unregister_ioid`]. The connection's single 0xFD/0xFE type-
-    /// cache lives reader-task-local (`reader_type_cache`) — there is no
-    /// shared decode-time cache, so per-op decoders never race over it.
-    op_introspection: Arc<DashMap<u32, crate::pvdata::FieldDesc>>,
-    /// Per-channel (by server-assigned SID) byte counters + PV name, for
-    /// pvxs `Context::report` per-channel `Report::Channel` parity
-    /// (src/client.cpp:464-501). pvxs bumps `chan->statTx` on each op-body send
-    /// (clientget.cpp:321, clientmon.cpp:143, …) and `chan->statRx` on each
-    /// op reply decode (clientget.cpp:496, clientmon.cpp:608); we mirror that
-    /// via [`Self::send_for_channel`] and the IOID→SID attribution in
-    /// `route_frame`. Connection-level `bytes_rx`/`bytes_tx` stay the socket
-    /// aggregate — the per-channel counters are a subset, exactly as pvxs
-    /// keeps both `Connection::statTx` and `Channel::statTx`.
-    chan_stats: Arc<DashMap<u32, Arc<ChanStat>>>,
 }
 
 /// A channel's byte counters and PV name: pvxs `Channel::statTx` /
@@ -1118,18 +1077,19 @@ impl ServerConn {
         });
 
         // Reader task
-        let circuit = ReaderCircuit {
+        let shared = Arc::new(Circuit {
             alive: alive.clone(),
             cancel: cancel.clone(),
-            route_gate: route_gate.clone(),
-            by_ioid: by_ioid.clone(),
-            by_cid: by_cid.clone(),
-            by_sid_close: by_sid_close.clone(),
-            ioid_to_sid: ioid_to_sid.clone(),
-            ioid_to_cmd: ioid_to_cmd.clone(),
-            op_introspection: op_introspection.clone(),
-            chan_stats: chan_stats.clone(),
-        };
+            route_gate,
+            by_ioid,
+            by_cid,
+            by_sid_close,
+            ioid_to_sid,
+            ioid_to_cmd,
+            op_introspection,
+            chan_stats,
+        });
+        let circuit = ReaderCircuit(Arc::clone(&shared));
         let last_rx_reader = last_rx_nanos.clone();
         let reader_clock = liveness_clock.clone();
         let bytes_rx_reader = bytes_rx.clone();
@@ -1332,26 +1292,17 @@ impl ServerConn {
             out_order,
             server_identity,
             writer_tx,
-            cancel,
-            route_gate,
-            alive,
+            circuit: shared,
             last_rx_nanos,
             liveness_clock,
             bytes_rx,
             bytes_tx,
-            by_ioid,
             next_ioid: AtomicU32::new(0x1000_2000),
-            by_cid,
-            by_sid_close,
-            ioid_to_sid,
-            ioid_to_cmd,
-            op_introspection,
-            chan_stats,
         }))
     }
 
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::SeqCst)
+        self.circuit.alive.load(Ordering::SeqCst)
     }
 
     /// Current negotiated outbound byte order. Latched from the server's
@@ -1395,7 +1346,8 @@ impl ServerConn {
     /// [`Self::byte_counters`] delta semantics and pvxs
     /// `Context::report(zero)` (src/client.cpp:499).
     pub fn channel_reports(&self, zero: bool) -> Vec<(String, u32, u64, u64)> {
-        self.chan_stats
+        self.circuit
+            .chan_stats
             .iter()
             .map(|e| {
                 let s = e.value();
@@ -1429,9 +1381,7 @@ impl ServerConn {
     }
 
     pub fn close(&self) {
-        let _routing = self.route_gate.lock();
-        self.cancel.cancel();
-        self.alive.store(false, Ordering::SeqCst);
+        self.circuit.end();
     }
 
     /// Send a fully-built frame (synchronous — no .await needed).
@@ -1487,9 +1437,9 @@ impl ServerConn {
         let Some((cmd, ioid)) = request_ioid(frame) else {
             return;
         };
-        let expected = self.ioid_to_cmd.get(&ioid).map(|c| *c);
+        let expected = self.circuit.ioid_to_cmd.get(&ioid).map(|c| *c);
         if expected == Some(cmd)
-            && let Some(mut slot) = self.by_ioid.get_mut(&ioid)
+            && let Some(mut slot) = self.circuit.by_ioid.get_mut(&ioid)
             && let IoidSlot::Stream { outstanding, .. } = slot.value_mut()
         {
             *outstanding += 1;
@@ -1507,7 +1457,7 @@ impl ServerConn {
         sid: u32,
         send: impl FnOnce(&ChanStat) -> PvaResult<()>,
     ) -> PvaResult<()> {
-        let Some(chan) = self.chan_stats.get(&sid) else {
+        let Some(chan) = self.circuit.chan_stats.get(&sid) else {
             return Err(PvaError::Disconnected);
         };
         send(&chan)
@@ -1519,7 +1469,7 @@ impl ServerConn {
     /// clientmon.cpp:608, clientintrospect.cpp:151), so one that faults the
     /// circuit never counts.
     pub(crate) fn count_chan_rx(&self, sid: u32, frame: &Frame) {
-        if let Some(s) = self.chan_stats.get(&sid) {
+        if let Some(s) = self.circuit.chan_stats.get(&sid) {
             s.count_rx((PvaHeader::SIZE + frame.payload.len()) as u64);
         }
     }
@@ -1547,7 +1497,7 @@ impl ServerConn {
         binding: &Arc<Binding>,
     ) -> oneshot::Receiver<CreateReply> {
         let (reply, rx) = oneshot::channel();
-        self.by_cid.insert(
+        self.circuit.by_cid.insert(
             cid,
             CidWaiter {
                 reply,
@@ -1597,13 +1547,13 @@ impl ServerConn {
     fn claim_ioid(&self, sid: u32, expected_cmd: u8, slot: IoidSlot) -> u32 {
         let ioid = loop {
             let ioid = self.next_ioid.fetch_add(1, Ordering::Relaxed);
-            if let dashmap::Entry::Vacant(free) = self.by_ioid.entry(ioid) {
+            if let dashmap::Entry::Vacant(free) = self.circuit.by_ioid.entry(ioid) {
                 free.insert(slot);
                 break ioid;
             }
         };
-        self.ioid_to_sid.bind(ioid, sid);
-        self.ioid_to_cmd.insert(ioid, expected_cmd);
+        self.circuit.ioid_to_sid.bind(ioid, sid);
+        self.circuit.ioid_to_cmd.insert(ioid, expected_cmd);
         ioid
     }
 
@@ -1617,7 +1567,7 @@ impl ServerConn {
         let (tx, rx) = oneshot::channel();
         // `entry`, not `get_mut`: a second `get_mut` caller takes the
         // reader's per-frame lookup out of line.
-        if let dashmap::Entry::Occupied(mut entry) = self.by_ioid.entry(ioid) {
+        if let dashmap::Entry::Occupied(mut entry) = self.circuit.by_ioid.entry(ioid) {
             if let IoidSlot::TwoShot(q) = entry.get_mut() {
                 q.push_back(tx);
             }
@@ -1669,7 +1619,7 @@ impl ServerConn {
     /// took the op, which this never re-registers.
     pub(crate) fn make_ioid_reusable(&self, ioid: u32) -> bool {
         // `entry`, not `get_mut`, as in `queue_ioid_reply`.
-        match self.by_ioid.entry(ioid) {
+        match self.circuit.by_ioid.entry(ioid) {
             dashmap::Entry::Occupied(mut entry) => {
                 entry.insert(IoidSlot::Reusable(None));
                 true
@@ -1683,7 +1633,7 @@ impl ServerConn {
     /// the op: pvxs puts such an op back to pending (`GPROp::disconnected`,
     /// `clientget.cpp:392-396`).
     pub(crate) fn arm_ioid_reusable(&self, ioid: u32, tx: oneshot::Sender<Reply>) -> PvaResult<()> {
-        if let dashmap::Entry::Occupied(mut entry) = self.by_ioid.entry(ioid) {
+        if let dashmap::Entry::Occupied(mut entry) = self.circuit.by_ioid.entry(ioid) {
             if let IoidSlot::Reusable(slot) = entry.get_mut() {
                 *slot = Some(tx);
                 return Ok(());
@@ -1723,17 +1673,17 @@ impl ServerConn {
     /// channel's destruction took (`GPROp::disconnected`,
     /// `clientget.cpp:380-404`), and the first end takes the binding.
     fn take_binding(&self, ioid: u32) -> Option<u32> {
-        self.ioid_to_sid.take(ioid)
+        self.circuit.ioid_to_sid.take(ioid)
     }
 
     fn forget_ioid(&self, ioid: u32) {
-        self.by_ioid.remove(&ioid);
-        self.ioid_to_cmd.remove(&ioid);
+        self.circuit.by_ioid.remove(&ioid);
+        self.circuit.ioid_to_cmd.remove(&ioid);
         // Drop the reader-captured introspection for this op. The reader is
         // otherwise the only mutator (insert on INIT, remove on MONITOR
         // FINISH); this covers GET/PUT/RPC and any op torn down before a
         // FINISH so the map cannot leak across the op's lifetime.
-        self.op_introspection.remove(&ioid);
+        self.circuit.op_introspection.remove(&ioid);
     }
 
     fn destroy_request(&self, sid: u32, ioid: u32) -> Vec<u8> {
@@ -1752,6 +1702,7 @@ impl ServerConn {
     /// another channel's registration.
     pub(crate) fn release_channel(&self, sid: u32, cid: u32, binding: &Arc<Binding>) {
         let Some(taken) = self
+            .circuit
             .by_sid_close
             .remove_if(&sid, |_, b| Arc::ptr_eq(b, binding))
         else {
@@ -1764,17 +1715,17 @@ impl ServerConn {
             taken,
             codec.build_destroy_channel(sid, cid),
             |frame| self.try_send(frame),
-            &self.by_ioid,
-            &self.ioid_to_sid,
-            &self.ioid_to_cmd,
-            &self.chan_stats,
+            &self.circuit.by_ioid,
+            &self.circuit.ioid_to_sid,
+            &self.circuit.ioid_to_cmd,
+            &self.circuit.chan_stats,
         );
     }
 
     /// Wait for the connection to terminate (returns when reader/writer/heartbeat
     /// all have stopped).
     pub async fn wait_closed(&self) {
-        self.cancel.cancelled().await;
+        self.circuit.cancel.cancelled().await;
     }
 
     /// Time elapsed since the last incoming byte.
@@ -2025,26 +1976,62 @@ fn handle_control_frame(frame: &Frame, out_order: &Arc<AtomicBool>) {
     }
 }
 
-/// The reader task's handles on its circuit's shared state. Dropping it is
-/// the circuit's teardown, so every way the reader ends — end of stream, a
-/// fault, a panic, the task dropped with its reactor — fails the ops in
-/// flight at once and ends the writer, unsent frames discarded and the socket
-/// shut, as pvxs `Connection::cleanup` does (clientconn.cpp:176-205).
-struct ReaderCircuit {
-    alive: Arc<AtomicBool>,
+/// A circuit's routing state, shared by its [`ServerConn`] and its reader.
+/// [`Self::end`] is its one teardown, run by whichever ends the circuit first:
+/// [`ServerConn::close`] or the reader's end.
+struct Circuit {
     cancel: CancellationToken,
+    /// Held by the reader while it routes one read and by [`Self::end`]
+    /// throughout, so nothing is routed once an end begins and a second end
+    /// returns after the first.
     route_gate: Arc<Mutex<()>>,
+    alive: Arc<AtomicBool>,
+    /// Per-IOID routing: DashMap for lock-free access.
     by_ioid: Arc<DashMap<u32, IoidSlot>>,
+    /// CREATE_CHANNEL response routing by CID.
     by_cid: Arc<DashMap<u32, CidWaiter>>,
+    /// Each live SID's close registration: the channel's [`Binding`], which
+    /// [`end_sid`] ends for whoever takes the entry.
     by_sid_close: Arc<DashMap<u32, CloseEntry>>,
+    /// Each op's channel, both ways, for a channel's end.
     ioid_to_sid: Arc<IoidBindings>,
+    /// command (`Command` code) the IOID was opened with.
+    /// Set on every `register_ioid_*` call; consulted in
+    /// `route_frame` so an inbound frame's command must match the
+    /// expected one before the payload is delivered to the sink. A
+    /// mismatch closes the connection — mirrors pvxs
+    /// `clientget.cpp:463-470` / `clientmon.cpp:570-579` per-op
+    /// command checks. Without this gate a buggy or malicious
+    /// server could satisfy a GET with a MONITOR-shaped frame
+    /// because IOID alone is enough to find a registered sink.
     ioid_to_cmd: Arc<DashMap<u32, u8>>,
+    /// Per-IOID introspection captured by the reader task from each op's
+    /// INIT response (Get/Put/Monitor → the single descriptor). The reader consults it to value-flatten 0xFD/0xFE markers
+    /// embedded in an `any` DATA value (see
+    /// [`flatten_type_cache_markers`](crate::client_native::decode::flatten_type_cache_markers)).
+    /// Inserted on INIT, dropped on MONITOR FINISH and on
+    /// [`ServerConn::unregister_ioid`]. The connection's single 0xFD/0xFE type-
+    /// cache lives reader-task-local (`reader_type_cache`) — there is no
+    /// shared decode-time cache, so per-op decoders never race over it.
     op_introspection: Arc<DashMap<u32, crate::pvdata::FieldDesc>>,
+    /// Per-channel (by server-assigned SID) byte counters + PV name, for
+    /// pvxs `Context::report` per-channel `Report::Channel` parity
+    /// (src/client.cpp:464-501). pvxs bumps `chan->statTx` on each op-body send
+    /// (clientget.cpp:321, clientmon.cpp:143, …) and `chan->statRx` on each
+    /// op reply decode (clientget.cpp:496, clientmon.cpp:608); we mirror that
+    /// via [`ServerConn::send_for_channel`] and the IOID→SID attribution in
+    /// `route_frame`. Connection-level `bytes_rx`/`bytes_tx` stay the socket
+    /// aggregate — the per-channel counters are a subset, exactly as pvxs
+    /// keeps both `Connection::statTx` and `Channel::statTx`.
     chan_stats: Arc<DashMap<u32, Arc<ChanStat>>>,
 }
 
-impl Drop for ReaderCircuit {
-    fn drop(&mut self) {
+impl Circuit {
+    /// Fails every op in flight at once, each queue closed behind what it
+    /// holds, and ends the writer, unsent frames discarded and the socket
+    /// shut, as pvxs `Connection::cleanup` does (clientconn.cpp:176-205).
+    fn end(&self) {
+        let _routing = self.route_gate.lock();
         self.alive.store(false, Ordering::SeqCst);
         self.cancel.cancel();
         // Each channel's SID ends here as at any other end, so its waiters
@@ -2078,6 +2065,24 @@ impl Drop for ReaderCircuit {
     }
 }
 
+/// The reader task's hold on its circuit: every way the reader ends — end of
+/// stream, a fault, a panic, the task dropped with its reactor — ends it.
+struct ReaderCircuit(Arc<Circuit>);
+
+impl std::ops::Deref for ReaderCircuit {
+    type Target = Circuit;
+
+    fn deref(&self) -> &Circuit {
+        &self.0
+    }
+}
+
+impl Drop for ReaderCircuit {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
 /// A server frame pvxs would refuse to process: its handler hits
 /// `!M.good()` (or an explicit `M.fault()`) and the connection is torn down
 /// (`bev.reset()` at each client handler, or the `catch` around the command
@@ -2092,7 +2097,7 @@ struct FrameFault(String);
 /// 454-455`, `clientget.cpp:490-494`), so the port must too, or a
 /// non-conforming server keeps a half-understood circuit alive. Every handler
 /// below reports the fault as [`FrameFault`] and never cancels on its own; the
-/// reader ends on it, so [`ReaderCircuit`] is the one teardown and nothing
+/// reader ends on it, so [`Circuit::end`] is the one teardown and nothing
 /// behind the bad frame is routed (`conn.cpp:277-285`).
 #[allow(clippy::too_many_arguments)]
 fn route_frame(
@@ -3983,8 +3988,8 @@ pub(crate) mod tests {
             sid,
             stats,
             destroyed.clone(),
-            &conn.by_sid_close,
-            &conn.chan_stats,
+            &conn.circuit.by_sid_close,
+            &conn.circuit.chan_stats,
         );
         destroyed
     }
@@ -4105,7 +4110,7 @@ pub(crate) mod tests {
             assert!(
                 matches!(r, Ok(Err(_))),
                 "after a {what} the GET in flight still waits (circuit cancelled: {})",
-                conn.cancel.is_cancelled()
+                conn.circuit.cancel.is_cancelled()
             );
         }
     }
@@ -4857,8 +4862,8 @@ pub(crate) mod tests {
             sid,
             &ChanStat::new("CLOSE:PV"),
             close.clone(),
-            &conn.by_sid_close,
-            &conn.chan_stats,
+            &conn.circuit.by_sid_close,
+            &conn.circuit.chan_stats,
         );
         close
     }
@@ -5869,6 +5874,25 @@ pub(crate) mod tests {
         }
     }
 
+    /// `close` ends every op in flight before it returns, as pvxs
+    /// `Connection::cleanup` disconnects each op (`clientconn.cpp:176-205`):
+    /// a GET's reply waiters and a PUT's stream read the lost circuit without
+    /// waiting for the reader task.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn close_ends_the_ops_in_flight_before_it_returns() {
+        let (conn, _sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        let (_, mut get_init, mut get_data) = conn.register_ioid_twoshot(1, Command::Get.code());
+        let (_, mut put) = conn.register_ioid_stream(1, Command::Put.code());
+        conn.close();
+        use tokio::sync::{mpsc::error::TryRecvError as Stream, oneshot::error::TryRecvError};
+        assert!(matches!(get_init.try_recv(), Err(TryRecvError::Closed)));
+        assert!(matches!(get_data.try_recv(), Err(TryRecvError::Closed)));
+        assert!(matches!(put.try_recv(), Err(Stream::Disconnected)));
+    }
+
     /// A slot `queue_ioid_reply` adds takes the reply after the two
     /// `register_ioid_twoshot` queued; once the ioid is gone it is closed,
     /// so its await reads a lost connection instead of hanging.
@@ -6012,7 +6036,7 @@ pub(crate) mod tests {
         let sid = 42u32;
         register(&conn, sid, &ChanStat::new("GATE:PV"));
         let (ioid, _init, _reply) = conn.register_ioid_twoshot(sid, Command::Get.code());
-        conn.chan_stats.remove(&sid);
+        conn.circuit.chan_stats.remove(&sid);
         conn.cancel_op(ioid);
 
         conn.send_sync(conn.destroy_request(u32::MAX, u32::MAX))
@@ -6131,8 +6155,8 @@ pub(crate) mod tests {
         })
         .await
         .expect("the client never answered the CREATE_CHANNEL reply");
-        assert!(conn.op_introspection.contains_key(&live));
-        assert!(!conn.op_introspection.contains_key(&(live + 1)));
+        assert!(conn.circuit.op_introspection.contains_key(&live));
+        assert!(!conn.circuit.op_introspection.contains_key(&(live + 1)));
     }
 
     /// A reply a Stream op did not request faults the circuit rather than
@@ -6525,11 +6549,11 @@ pub(crate) mod tests {
         let (next, _replies) = conn.register_ioid_stream(1, Command::Put.code());
         assert_ne!(next, live);
         assert!(matches!(
-            conn.by_ioid.get(&live).as_deref(),
+            conn.circuit.by_ioid.get(&live).as_deref(),
             Some(IoidSlot::TwoShot(_))
         ));
         assert_eq!(
-            conn.ioid_to_cmd.get(&live).map(|c| *c),
+            conn.circuit.ioid_to_cmd.get(&live).map(|c| *c),
             Some(Command::Get.code())
         );
     }

@@ -321,7 +321,7 @@ impl MonitorBacklog {
 
 /// Producer handle held by the IOID routing slot. Dropping it closes the
 /// backlog, so a slot removal — `unregister_ioid`, the channel-destroy
-/// sweep, or the reader task's `by_ioid.clear()` on connection death —
+/// sweep, or the circuit's end (`ServerConn::close` or its reader's exit) —
 /// ends the consumer exactly as dropping an `mpsc::UnboundedSender` did.
 pub(crate) struct MonitorSink(Arc<MonitorBacklog>);
 

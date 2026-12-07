@@ -1109,10 +1109,10 @@ impl ConnectionPool {
     /// `(Arc<ServerConn>, sid, ioid)` — keeps its own `Arc`, so dropping
     /// the map's `Arc` alone would leave the reader/writer tasks running
     /// and the monitor receiving data until idle timeout or peer
-    /// disconnect. `close()` cancels the connection token, which drains the
-    /// router (drops every per-ioid sender) so active monitor streams wake
-    /// with `None`. Mirrors pvxs `Connection::cleanup()` resetting the
-    /// socket on context close (clientconn.cpp:176-204).
+    /// disconnect. `close()` ends the circuit before it returns: it drops
+    /// every per-ioid sender, so each op in flight wakes and each monitor
+    /// stream ends behind the updates it holds. Mirrors pvxs
+    /// `Connection::cleanup()` on context close (clientconn.cpp:176-204).
     pub fn clear(&self) {
         self.shutdown.cancel();
         // Drain under the lock, then close after releasing it so a

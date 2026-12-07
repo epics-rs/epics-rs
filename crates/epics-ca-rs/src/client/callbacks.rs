@@ -6,7 +6,8 @@
 //! `tcpRecvWatchdog.cpp:75`), so one that blocks holds that context and no
 //! other. Here each of them is a job on the client's [`CallbackLane`]: one
 //! thread of its own, never a runtime worker nor a thread a circuit or the
-//! coordinator runs on, taking the jobs one at a time in the order queued.
+//! coordinator runs on, taking the jobs one at a time, each circuit's in
+//! the order queued and the circuits in turn.
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -52,43 +53,70 @@ fn call(job: impl FnOnce()) {
     job();
 }
 
+/// Where a job queues on its client's lane: a circuit's own queue, or the
+/// client's for work of no circuit. libca reads each circuit on a thread
+/// of its own, which takes the callback lock for a batch in turn with the
+/// others (`tcpiiu.cpp:502`); here the lane serves its queues in turn, one
+/// job of each, so a circuit's callbacks wait for another circuit's one
+/// job at a time, never for its whole backlog.
+pub(crate) struct LaneQueue {
+    id: u64,
+    /// Jobs queued here and not yet returned.
+    queued: AtomicUsize,
+    /// Jobs ever queued here: the number of the newest.
+    sent: AtomicU64,
+    /// The release job queued here last, by number, with the deliveries it
+    /// holds until it runs.
+    releasing: parking_lot::Mutex<Option<(u64, Arc<Releases>)>>,
+}
+
+/// The deliveries a release job drops, at most one per fence; `None` once
+/// the job has taken them.
+type Releases = parking_lot::Mutex<Option<Vec<Delivery>>>;
+
+/// Queue ids, unique for the process.
+static NEXT_QUEUE: AtomicU64 = AtomicU64::new(0);
+
+impl LaneQueue {
+    /// A circuit's queue, or a lane's own.
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            id: NEXT_QUEUE.fetch_add(1, Ordering::Relaxed),
+            queued: AtomicUsize::new(0),
+            sent: AtomicU64::new(0),
+            releasing: parking_lot::Mutex::new(None),
+        })
+    }
+}
+
 enum Msg {
-    Run(Job),
+    Run(Arc<LaneQueue>, Job),
     /// The executor the lane runs on, so the lane drops it on its own
     /// thread when it ends, where dropping it joins nothing.
     Hold(DedicatedExecutor),
     End,
 }
 
-/// A client's queue of user code. Jobs run one at a time in the order
-/// queued; once the lane has ended and run every job queued before, a job
-/// runs where it is queued.
+/// A client's queue of user code: jobs queue on a [`LaneQueue`] each, and
+/// run one at a time, those of a queue in the order queued, the queues
+/// taking turns a job at a time. Once the lane has ended and run every job
+/// queued before, a job runs where it is queued.
 #[derive(Clone)]
 pub(crate) struct CallbackLane {
     tx: mpsc::UnboundedSender<Msg>,
     shared: Arc<Shared>,
 }
 
-#[derive(Default)]
 struct Shared {
-    /// Jobs queued and not yet returned.
-    queued: AtomicUsize,
-    /// Jobs ever queued: the number of the newest.
-    sent: AtomicU64,
-    /// The release job queued last, by number, with the deliveries it
-    /// holds until it runs.
-    releasing: parking_lot::Mutex<Option<(u64, Arc<Releases>)>>,
+    /// The queue of the client's work of no circuit.
+    client: Arc<LaneQueue>,
     /// The jobs the closed channel refuses.
     tail: parking_lot::Mutex<Tail>,
 }
 
-/// The deliveries a release job drops, at most one per circuit; `None` once
-/// the job has taken them.
-type Releases = parking_lot::Mutex<Option<Vec<Delivery>>>;
-
 #[derive(Default)]
 struct Tail {
-    jobs: VecDeque<Job>,
+    jobs: VecDeque<(Arc<LaneQueue>, Job)>,
     /// A thread is running `jobs`: the lane's own from `Msg::End` until it
     /// has run every job queued, then the first caller to find none running.
     running: bool,
@@ -106,6 +134,42 @@ impl TailDue {
     }
 }
 
+/// The lane thread's jobs taken off the channel, by queue, and the queues
+/// holding some in the order they are served.
+#[derive(Default)]
+struct Turns {
+    queues: HashMap<u64, (Arc<LaneQueue>, VecDeque<Job>)>,
+    turns: VecDeque<u64>,
+}
+
+impl Turns {
+    fn push(&mut self, queue: Arc<LaneQueue>, job: Job) {
+        let id = queue.id;
+        let (_, jobs) = self
+            .queues
+            .entry(id)
+            .or_insert_with(|| (queue, VecDeque::new()));
+        if jobs.is_empty() {
+            self.turns.push_back(id);
+        }
+        jobs.push_back(job);
+    }
+
+    /// The oldest job of the queue whose turn it is.
+    fn next(&mut self) -> Option<(Arc<LaneQueue>, Job)> {
+        let id = self.turns.pop_front()?;
+        let (queue, jobs) = self.queues.get_mut(&id).expect("a queue in turn");
+        let job = jobs.pop_front().expect("a queue in turn has a job");
+        let queue = queue.clone();
+        if jobs.is_empty() {
+            self.queues.remove(&id);
+        } else {
+            self.turns.push_back(id);
+        }
+        Some((queue, job))
+    }
+}
+
 /// The owner of a client's lane: dropping it ends the lane once the jobs
 /// queued before have run.
 pub(crate) struct CallbackThread(CallbackLane);
@@ -116,7 +180,10 @@ impl CallbackThread {
     pub(crate) fn start(reactor: &Reactor) -> std::io::Result<Self> {
         let exec = DedicatedExecutor::new("CAC-cb", CALLBACK_PRIORITY, 1)?;
         let (tx, rx) = mpsc::unbounded_channel();
-        let shared = Arc::<Shared>::default();
+        let shared = Arc::new(Shared {
+            client: LaneQueue::new(),
+            tail: parking_lot::Mutex::default(),
+        });
         drop(reactor.spawn_on(&exec, drain(rx, shared.clone())));
         let _ = tx.send(Msg::Hold(exec));
         Ok(Self(CallbackLane { tx, shared }))
@@ -141,11 +208,35 @@ impl Drop for CallbackThread {
 
 async fn drain(mut rx: mpsc::UnboundedReceiver<Msg>, shared: Arc<Shared>) {
     let mut _exec = None;
-    while let Some(msg) = rx.recv().await {
-        match msg {
-            Msg::Run(job) => shared.run(job),
-            Msg::Hold(exec) => _exec = Some(exec),
-            Msg::End => break,
+    let mut turns = Turns::default();
+    let mut take = |msg, turns: &mut Turns| match msg {
+        Msg::Run(queue, job) => {
+            turns.push(queue, job);
+            true
+        }
+        Msg::Hold(exec) => {
+            _exec = Some(exec);
+            true
+        }
+        Msg::End => false,
+    };
+    'serve: loop {
+        // Every job queued by now takes part in the turns.
+        while let Ok(msg) = rx.try_recv() {
+            if !take(msg, &mut turns) {
+                break 'serve;
+            }
+        }
+        match turns.next() {
+            Some((queue, job)) => shared.run(&queue, job),
+            None => match rx.recv().await {
+                Some(msg) => {
+                    if !take(msg, &mut turns) {
+                        break;
+                    }
+                }
+                None => break,
+            },
         }
     }
     // Every job the channel refuses from here joins the tail, which this
@@ -155,9 +246,10 @@ async fn drain(mut rx: mpsc::UnboundedReceiver<Msg>, shared: Arc<Shared>) {
     // Not `try_recv`: it finds the channel empty while a send the channel
     // took is still claiming its slot.
     while let Some(msg) = rx.recv().await {
-        if let Msg::Run(job) = msg {
-            shared.run(job);
-        }
+        take(msg, &mut turns);
+    }
+    while let Some((queue, job)) = turns.next() {
+        shared.run(&queue, job);
     }
     shared.run_tail();
 }
@@ -166,51 +258,58 @@ impl Shared {
     /// The one place a job runs. Its captures drop inside it, so a panic
     /// from its body or their destructors ends here, and the lane's counts
     /// and the thread draining it go on.
-    fn run(&self, job: Job) {
+    fn run(&self, queue: &LaneQueue, job: Job) {
         let _ = facility::contain(std::panic::AssertUnwindSafe(|| call(job)));
-        self.queued.fetch_sub(1, Ordering::SeqCst);
+        queue.queued.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// Run the tail until it is empty, for the thread that set `running`.
     fn run_tail(&self) {
         loop {
             let mut tail = self.tail.lock();
-            let Some(job) = tail.jobs.pop_front() else {
+            let Some((queue, job)) = tail.jobs.pop_front() else {
                 tail.running = false;
                 return;
             };
             drop(tail);
-            self.run(job);
+            self.run(&queue, job);
         }
     }
 }
 
 impl CallbackLane {
-    /// Run `job` after every job queued before it.
+    /// The queue of the client's work of no circuit.
+    pub(crate) fn client(&self) -> &Arc<LaneQueue> {
+        &self.shared.client
+    }
+
+    /// Run `job` on the client's queue, after every job queued there before.
     pub(crate) fn run(&self, job: impl FnOnce() + Send + 'static) {
-        self.queue(Box::new(job));
+        let client = self.shared.client.clone();
+        self.enqueue(client, Box::new(job)).1.run();
     }
 
-    /// [`Self::run`], returning the job's number.
-    fn queue(&self, job: Job) -> u64 {
-        let (number, tail) = self.enqueue(job);
-        tail.run();
-        number
+    /// Run `job` on `queue`, after every job queued there before.
+    pub(crate) fn run_on(&self, queue: &Arc<LaneQueue>, job: impl FnOnce() + Send + 'static) {
+        self.enqueue(queue.clone(), Box::new(job)).1.run();
     }
 
-    /// Queue `job` while holding a lock it takes: the ended lane's tail,
-    /// when the caller is to run it, runs once [`TailDue::run`] is called
-    /// with the lock released.
-    fn run_locked(&self, job: impl FnOnce() + Send + 'static) -> TailDue {
-        self.enqueue(Box::new(job)).1
+    /// Queue `job` on `queue` while holding a lock it takes: the ended
+    /// lane's tail, when the caller is to run it, runs once
+    /// [`TailDue::run`] is called with the lock released.
+    fn run_locked(&self, queue: Arc<LaneQueue>, job: impl FnOnce() + Send + 'static) -> TailDue {
+        self.enqueue(queue, Box::new(job)).1
     }
 
-    fn enqueue(&self, job: Job) -> (u64, TailDue) {
-        self.shared.queued.fetch_add(1, Ordering::SeqCst);
-        let number = self.shared.sent.fetch_add(1, Ordering::SeqCst) + 1;
-        if let Err(mpsc::error::SendError(Msg::Run(job))) = self.tx.send(Msg::Run(job)) {
+    /// Queue `job`, returning its number on `queue`.
+    fn enqueue(&self, queue: Arc<LaneQueue>, job: Job) -> (u64, TailDue) {
+        queue.queued.fetch_add(1, Ordering::SeqCst);
+        let number = queue.sent.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Err(mpsc::error::SendError(Msg::Run(queue, job))) =
+            self.tx.send(Msg::Run(queue, job))
+        {
             let mut tail = self.shared.tail.lock();
-            tail.jobs.push_back(job);
+            tail.jobs.push_back((queue, job));
             if !std::mem::replace(&mut tail.running, true) {
                 return (number, TailDue(Some(self.shared.clone())));
             }
@@ -218,34 +317,42 @@ impl CallbackLane {
         (number, TailDue(None))
     }
 
-    /// Resolved once every job queued before has returned. Test-only: no
-    /// client path waits for user code.
+    /// Resolved once every job queued before on `queue` has returned.
+    /// Test-only: no client path waits for user code.
     #[cfg(test)]
-    pub(crate) async fn drained(&self) {
+    pub(crate) async fn drained_on(&self, queue: &Arc<LaneQueue>) {
         let (done, returned) = epics_base_rs::runtime::sync::oneshot::channel();
-        self.run(move || {
+        self.run_on(queue, move || {
             let _ = done.send(());
         });
         let _ = returned.await;
     }
 
-    /// Drop `delivery` once every job queued before it has returned, so the
-    /// replies it fences settle after the callbacks of the updates before
-    /// them. With none queued that is now. A release job no other job has
-    /// been queued behind takes it in, so releases add at most one job for
-    /// each job they wait on.
+    /// [`Self::drained_on`] the client's queue.
+    #[cfg(test)]
+    pub(crate) async fn drained(&self) {
+        self.drained_on(&self.shared.client.clone()).await;
+    }
+
+    /// Drop `delivery` once every job queued before it on its circuit's
+    /// queue has returned, so the replies it fences settle after the
+    /// callbacks of the updates before them, and wait for no other
+    /// circuit's backlog. With none queued that is now. A release job no
+    /// other job has been queued behind takes it in, so releases add at
+    /// most one job for each job they wait on.
     pub(crate) fn release(&self, delivery: Delivery) {
-        if self.shared.queued.load(Ordering::SeqCst) == 0 {
+        let queue = delivery.queue().clone();
+        if queue.queued.load(Ordering::SeqCst) == 0 {
             return;
         }
-        let mut releasing = self.shared.releasing.lock();
+        let mut releasing = queue.releasing.lock();
         if let Some((number, releases)) = releasing.as_ref()
-            && *number == self.shared.sent.load(Ordering::SeqCst)
+            && *number == queue.sent.load(Ordering::SeqCst)
             && let Some(held) = releases.lock().as_mut()
         {
             let mut delivery = delivery;
-            for same_circuit in held.iter_mut() {
-                match same_circuit.merge(delivery) {
+            for same_fence in held.iter_mut() {
+                match same_fence.merge(delivery) {
                     None => return,
                     Some(other) => delivery = other,
                 }
@@ -255,8 +362,11 @@ impl CallbackLane {
         }
         let releases = Arc::new(parking_lot::Mutex::new(Some(vec![delivery])));
         let taken = releases.clone();
-        let number = self.queue(Box::new(move || drop(taken.lock().take())));
+        let (number, tail) =
+            self.enqueue(queue.clone(), Box::new(move || drop(taken.lock().take())));
         *releasing = Some((number, releases));
+        drop(releasing);
+        tail.run();
     }
 
     /// A lane with no thread: each job runs where it is queued.
@@ -265,7 +375,10 @@ impl CallbackLane {
         let (tx, _) = mpsc::unbounded_channel();
         Self {
             tx,
-            shared: Arc::default(),
+            shared: Arc::new(Shared {
+                client: LaneQueue::new(),
+                tail: parking_lot::Mutex::default(),
+            }),
         }
     }
 }
@@ -313,9 +426,13 @@ impl CallbackLane {
 ///
 /// # Jobs
 ///
-/// Each entry queued has a job on the lane, and each job runs the oldest
-/// entry, so an entry dropped leaves its job to run the next one and no
-/// entry runs after its own job.
+/// Each entry queues on the [`LaneQueue`] of the circuit the channel is on
+/// when it is queued, with a job there; a job runs the channel's entries
+/// from the oldest up to the oldest of its own queue, if one is left. So no
+/// entry runs after its own job, or before an entry queued ahead of it on
+/// another queue, and a job queued on a circuit's queue runs after the
+/// entries queued there before it. An entry dropped, or run ahead by
+/// another queue's job, leaves its job to run a later entry of its queue.
 pub(crate) struct ChannelLane {
     pending: StdMutex<Pending>,
     events: broadcast::Sender<ConnectionEvent>,
@@ -340,9 +457,12 @@ type Callback = Box<dyn FnMut(CaResult<Snapshot>) + Send>;
 
 struct Pending {
     entries: VecDeque<Entry>,
-    /// Jobs on the lane for this channel not yet run. INVARIANT: never
-    /// fewer than `entries`.
-    jobs: usize,
+    /// Per lane queue, this channel's jobs there not yet run and its
+    /// entries queued there. INVARIANT: no fewer jobs than entries.
+    places: HashMap<u64, Place>,
+    /// The queue the channel's entries go to: its circuit's, the client's
+    /// before its first connect.
+    queue: Arc<LaneQueue>,
     next_seq: u64,
     /// The newest barrier queued.
     barrier: u64,
@@ -362,7 +482,15 @@ struct Pending {
 
 struct Entry {
     seq: u64,
+    /// The lane queue it was queued on.
+    queue: u64,
     item: Item,
+}
+
+#[derive(Default)]
+struct Place {
+    jobs: usize,
+    entries: usize,
 }
 
 enum Item {
@@ -408,8 +536,19 @@ impl Pending {
     fn push(&mut self, item: Item) -> u64 {
         self.next_seq += 1;
         let seq = self.next_seq;
-        self.entries.push_back(Entry { seq, item });
+        let queue = self.queue.id;
+        self.places.entry(queue).or_default().entries += 1;
+        self.entries.push_back(Entry { seq, queue, item });
         seq
+    }
+
+    /// An entry queued on `queue` left the queue.
+    fn left(&mut self, queue: u64) {
+        let place = self.places.get_mut(&queue).expect("an entry's place");
+        place.entries -= 1;
+        if place.entries == 0 && place.jobs == 0 {
+            self.places.remove(&queue);
+        }
     }
 
     fn position(&self, seq: u64) -> Option<usize> {
@@ -418,7 +557,12 @@ impl Pending {
 
     /// Drop the entries `drop` picks, keeping each subscription's count.
     fn drop_where(&mut self, drop: impl Fn(&Entry) -> bool) {
-        let Self { entries, subs, .. } = self;
+        let Self {
+            entries,
+            subs,
+            places,
+            ..
+        } = self;
         entries.retain(|entry| {
             if !drop(entry) {
                 return true;
@@ -426,8 +570,37 @@ impl Pending {
             if let Item::Update { sub, .. } = entry.item {
                 taken(subs, sub, entry.seq);
             }
+            let place = places.get_mut(&entry.queue).expect("an entry's place");
+            place.entries -= 1;
+            if place.entries == 0 && place.jobs == 0 {
+                places.remove(&entry.queue);
+            }
             false
         });
+    }
+}
+
+impl Pending {
+    /// The turn of entry `seq`, just taken off the queue.
+    fn take(&mut self, seq: u64, item: Item) -> Option<Turn> {
+        if self.conn == Some(seq) {
+            self.conn = None;
+        }
+        if self.outage == Some(seq) {
+            self.outage = None;
+        }
+        Some(match item {
+            Item::Update { sub, msg } => {
+                let sub = taken(&mut self.subs, sub, seq)?;
+                Turn::Update(sub.callback.clone(), sub.gone.clone(), msg)
+            }
+            Item::Answer(job) => Turn::Answer(job),
+            Item::Conn { target, generation } => {
+                let events = self.sent.events_to(target);
+                self.sent = target;
+                Turn::Conn(target, generation, events)
+            }
+        })
     }
 }
 
@@ -459,7 +632,8 @@ impl ChannelLane {
         let channel = Arc::new(Self {
             pending: StdMutex::new(Pending {
                 entries: VecDeque::new(),
-                jobs: 0,
+                places: HashMap::new(),
+                queue: lane.client().clone(),
                 next_seq: 0,
                 barrier: 0,
                 conn: None,
@@ -499,14 +673,22 @@ impl ChannelLane {
         self.lock().sent
     }
 
+    /// The circuit the channel's entries go to from now on.
+    pub(crate) fn on(&self, queue: Arc<LaneQueue>) {
+        self.lock().queue = queue;
+    }
+
     /// Unlock, with a job queued for an entry that has none. The job is on
     /// the lane before the lock is released, so the channel's jobs keep the
     /// order of its entries whichever thread queues them.
     fn queue(self: &Arc<Self>, mut pending: MutexGuard<'_, Pending>) {
-        let tail = (pending.entries.len() > pending.jobs).then(|| {
-            pending.jobs += 1;
+        let queue = pending.queue.clone();
+        let place = pending.places.entry(queue.id).or_default();
+        let tail = (place.entries > place.jobs).then(|| {
+            place.jobs += 1;
             let channel = self.clone();
-            self.lane.run_locked(move || channel.run_oldest())
+            let id = queue.id;
+            self.lane.run_locked(queue, move || channel.run_turn(id))
         });
         drop(pending);
         #[cfg(test)]
@@ -711,35 +893,46 @@ impl ChannelLane {
         self.sent.notified()
     }
 
-    /// A job's turn: the oldest entry.
-    fn run_oldest(&self) {
-        let turn = {
-            let mut pending = self.lock();
-            pending.jobs -= 1;
-            let Some(Entry { seq, item }) = pending.entries.pop_front() else {
-                return;
-            };
-            if pending.conn == Some(seq) {
-                pending.conn = None;
-            }
-            if pending.outage == Some(seq) {
-                pending.outage = None;
-            }
-            match item {
-                Item::Update { sub, msg } => {
-                    let Some(sub) = taken(&mut pending.subs, sub, seq) else {
+    /// A job of `queue`: the entries up to the oldest of `queue`.
+    fn run_turn(&self, queue: u64) {
+        let mut job = Some(queue);
+        loop {
+            let (turn, last) = {
+                let mut pending = self.lock();
+                if let Some(queue) = job.take() {
+                    pending.places.get_mut(&queue).expect("a job's place").jobs -= 1;
+                }
+                match pending.places.get(&queue) {
+                    Some(place) if place.entries > 0 => {}
+                    Some(place) => {
+                        if place.jobs == 0 {
+                            pending.places.remove(&queue);
+                        }
                         return;
-                    };
-                    Turn::Update(sub.callback.clone(), sub.gone.clone(), msg)
+                    }
+                    None => return,
                 }
-                Item::Answer(job) => Turn::Answer(job),
-                Item::Conn { target, generation } => {
-                    let events = pending.sent.events_to(target);
-                    pending.sent = target;
-                    Turn::Conn(target, generation, events)
-                }
+                let Entry {
+                    seq,
+                    queue: on,
+                    item,
+                } = pending
+                    .entries
+                    .pop_front()
+                    .expect("an entry of the job's queue is left");
+                pending.left(on);
+                (pending.take(seq, item), on == queue)
+            };
+            if let Some(turn) = turn {
+                self.run(turn);
             }
-        };
+            if last {
+                return;
+            }
+        }
+    }
+
+    fn run(&self, turn: Turn) {
         match turn {
             Turn::Update(callback, gone, msg) => {
                 if gone.load(Ordering::Acquire) {
@@ -1040,7 +1233,7 @@ mod tests {
             let (_thread, lane, open) = held_lane().await;
             let (channel, _rx) = ChannelLane::new(16, 256, lane.clone());
             let log = Log::default();
-            let fence = DeliveryFence::new();
+            let fence = DeliveryFence::new(lane.client().clone());
             let delivery = fence.forward();
             let sub = channel.add_sub(
                 Box::new({
@@ -1253,6 +1446,88 @@ mod tests {
             .expect("a job awaited behind the panics never returned");
     }
 
+    /// A job held until its sender is used, sent its number as it starts.
+    fn gated(
+        lane: &CallbackLane,
+        queue: &Arc<LaneQueue>,
+        n: usize,
+        entered: &epics_base_rs::runtime::sync::mpsc::UnboundedSender<usize>,
+    ) -> std_mpsc::Sender<()> {
+        let (open, gate) = std_mpsc::channel::<()>();
+        let entered = entered.clone();
+        lane.run_on(queue, move || {
+            let _ = entered.send(n);
+            let _ = gate.recv_timeout(FACT_BUDGET);
+        });
+        open
+    }
+
+    /// The circuits' queues take turns a job at a time, as libca's receive
+    /// threads take the callback lock in turn (`tcpiiu.cpp:502`): a job of
+    /// one circuit runs after the job of another running when it was
+    /// queued and the one that took its turn, not after its whole backlog.
+    #[epics_macros_rs::epics_test]
+    async fn the_circuits_take_turns_a_job_at_a_time() {
+        let reactor = Reactor::current().expect("reactor");
+        let thread = CallbackThread::start(&reactor).expect("lane");
+        let lane = thread.lane().clone();
+        let (a, b) = (LaneQueue::new(), LaneQueue::new());
+        let (entered_tx, mut entered) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
+        let open = gated(&lane, &a, 0, &entered_tx);
+        timeout(FACT_BUDGET, entered.recv()).await.unwrap().unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let logging = |name: &'static str| {
+            let log = log.clone();
+            move || log.lock().unwrap().push(name)
+        };
+        for name in ["a1", "a2", "a3"] {
+            lane.run_on(&a, logging(name));
+        }
+        lane.run_on(&b, logging("b"));
+        open.send(()).unwrap();
+        timeout(FACT_BUDGET, lane.drained_on(&a)).await.unwrap();
+        timeout(FACT_BUDGET, lane.drained_on(&b)).await.unwrap();
+        assert_eq!(*log.lock().unwrap(), ["a1", "b", "a2", "a3"]);
+    }
+
+    /// A release waits for the jobs queued on its circuit before it, and for
+    /// another circuit's backlog only a job at a time, as the circuits take
+    /// turns: it settles after its own circuit's job and the other's job
+    /// that took the turn between, ahead of the rest of that backlog.
+    #[epics_macros_rs::epics_test]
+    async fn a_release_waits_for_another_circuits_backlog_a_job_at_a_time() {
+        use crate::client::types::{Answer, DeliveryFence};
+
+        let reactor = Reactor::current().expect("reactor");
+        let thread = CallbackThread::start(&reactor).expect("lane");
+        let lane = thread.lane().clone();
+        let (a, b) = (LaneQueue::new(), LaneQueue::new());
+        let (entered_tx, mut entered) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
+        let opens: Vec<_> = (0..4).map(|n| gated(&lane, &a, n, &entered_tx)).collect();
+        assert_eq!(timeout(FACT_BUDGET, entered.recv()).await.unwrap(), Some(0));
+        lane.run_on(&b, || {});
+        let fence = DeliveryFence::new(b);
+        lane.release(fence.forward());
+        let mut settled = std::pin::pin!(Answer::new(Ok(()), fence.point()).settle());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        opens[0].send(()).unwrap();
+        assert_eq!(timeout(FACT_BUDGET, entered.recv()).await.unwrap(), Some(1));
+        assert!(
+            settled.as_mut().poll(&mut cx).is_pending(),
+            "settled before the job queued ahead of it on its circuit"
+        );
+        opens[1].send(()).unwrap();
+        assert_eq!(timeout(FACT_BUDGET, entered.recv()).await.unwrap(), Some(2));
+        opens[2].send(()).unwrap();
+        assert_eq!(timeout(FACT_BUDGET, entered.recv()).await.unwrap(), Some(3));
+        assert!(
+            settled.as_mut().poll(&mut cx).is_ready(),
+            "the release waited for the other circuit's whole backlog"
+        );
+        opens[3].send(()).unwrap();
+        timeout(FACT_BUDGET, lane.drained_on(&a)).await.unwrap();
+    }
+
     /// Releases behind a busy job are held together: they queue one job, not
     /// one each, and none settles before the busy job returns.
     #[epics_macros_rs::epics_test]
@@ -1270,12 +1545,12 @@ mod tests {
         });
         timeout(FACT_BUDGET, entered).await.unwrap().unwrap();
 
-        let fence = DeliveryFence::new();
+        let fence = DeliveryFence::new(lane.client().clone());
         for _ in 0..1000 {
             lane.release(fence.forward());
         }
         assert_eq!(
-            lane.shared.queued.load(Ordering::SeqCst),
+            lane.client().queued.load(Ordering::SeqCst),
             2,
             "the busy job and one release"
         );
@@ -1305,7 +1580,7 @@ mod tests {
         lane.run({
             let lane = lane.clone();
             move || {
-                let fence = DeliveryFence::new();
+                let fence = DeliveryFence::new(lane.client().clone());
                 lane.release(fence.forward());
                 let mut reply = std::pin::pin!(Answer::new(Ok(()), fence.point()).settle());
                 let mut cx = std::task::Context::from_waker(std::task::Waker::noop());

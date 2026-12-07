@@ -8,7 +8,7 @@ use epics_base_rs::runtime::sync::{mpsc, oneshot};
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString};
 
 use crate::channel::AccessRights;
-use crate::client::callbacks::CallbackLane;
+use crate::client::callbacks::{CallbackLane, LaneQueue};
 use crate::client::state::ChannelState;
 use crate::protocol::{ECA_ALLOCMEM, ECA_NORDACCESS, ECA_NOWTACCESS};
 
@@ -586,9 +586,21 @@ impl Default for ExceptionHook {
 /// server-rejected `caput` printed nothing at all (R13-24).
 ///
 /// It is raised on the client's lane, after the callbacks queued before it,
-/// as libca raises it under the callback lock.
+/// as libca raises it under the callback lock: on the client's queue here,
+/// and a circuit's exception on the circuit's
+/// ([`dispatch_circuit_exception`]).
 pub(crate) fn dispatch_exception(slot: &CaExceptionSlot, exc: CaException) {
     slot.lane.run(slot.raise(exc));
+}
+
+/// [`dispatch_exception`] for an exception circuit `queue` raises, after
+/// the callbacks the circuit queued before it and none of another's.
+pub(crate) fn dispatch_circuit_exception(
+    slot: &CaExceptionSlot,
+    queue: &Arc<LaneQueue>,
+    exc: CaException,
+) {
+    slot.lane.run_on(queue, slot.raise(exc));
 }
 
 /// libca's default exception handler: `ca_client_context::vSignal`
@@ -831,16 +843,20 @@ impl<T> Answer<T> {
 /// counter of the first and a [`Delivery`] dropping the only counter of the
 /// second, so each forwarded update is counted delivered exactly once,
 /// whether the coordinator handles its event or drops it unhandled. The
-/// coordinator takes events in order, so the delivered count is a position.
+/// coordinator takes events in order and releases them on the circuit's
+/// lane queue in order, so the delivered count is a position.
 pub(crate) struct DeliveryFence {
+    queue: Arc<LaneQueue>,
     forwarded: AtomicU64,
     delivered: AtomicU64,
     progressed: tokio::sync::Notify,
 }
 
 impl DeliveryFence {
-    pub(crate) fn new() -> Arc<Self> {
+    /// The fence of the circuit whose lane queue is `queue`.
+    pub(crate) fn new(queue: Arc<LaneQueue>) -> Arc<Self> {
         Arc::new(Self {
+            queue,
             forwarded: AtomicU64::new(0),
             delivered: AtomicU64::new(0),
             progressed: tokio::sync::Notify::new(),
@@ -881,6 +897,11 @@ pub(crate) struct Delivery {
 }
 
 impl Delivery {
+    /// The lane queue of its circuit.
+    pub(crate) fn queue(&self) -> &Arc<LaneQueue> {
+        &self.fence.queue
+    }
+
     /// Stand for `other` too when it is of the same circuit, so the two
     /// are counted delivered together; `other` is handed back otherwise.
     pub(crate) fn merge(&mut self, mut other: Delivery) -> Option<Delivery> {
@@ -1072,6 +1093,9 @@ impl InFlightOps {
 /// table, on threads of their own under the blocking transport, so it sits
 /// behind one lock rather than inside an actor.
 pub(crate) struct CircuitIo {
+    /// Its queue on its client's lane, where the callbacks of what it reads
+    /// and the exceptions it raises run.
+    queue: Arc<LaneQueue>,
     table: parking_lot::Mutex<IoTable>,
     /// When the circuit's receive watchdog next acts, `None` while it is
     /// cancelled: libca's per-circuit `tcpRecvWatchdog` timer, read by
@@ -1184,11 +1208,16 @@ impl CircuitIo {
     /// A circuit to the server a search reply carrying `minor` found.
     pub(crate) fn with_minor(minor: u16) -> Arc<Self> {
         Arc::new(Self {
+            queue: LaneQueue::new(),
             table: parking_lot::Mutex::new(IoTable::Open(OpenIo::default())),
             watchdog_expiry: parking_lot::Mutex::new(None),
             server_minor: AtomicU16::new(minor),
             send: SendBacklog::new(),
         })
+    }
+
+    pub(crate) fn queue(&self) -> &Arc<LaneQueue> {
+        &self.queue
     }
 
     #[cfg(test)]
@@ -2694,94 +2723,157 @@ pub(crate) fn server_exception(err: ServerErrorFrame) -> Option<CaException> {
     })
 }
 
-/// The exceptions one circuit may have queued on the lane before its read
-/// loop waits for the oldest handler to return, as libca's receive thread
-/// waits for the callback lock (`tcpiiu.cpp:502`). Without a bound, a server
-/// answering a stream of failing requests while a callback blocks would grow
-/// the lane without limit.
-const PENDING_EXCEPTIONS_PER_CIRCUIT: usize = 32;
+/// The reads whose server exceptions one circuit may have queued on the
+/// lane. Past it the circuit folds a read's exceptions into a count rather
+/// than queue them: without a bound a server answering a stream of failing
+/// requests while a callback blocks would grow the lane without limit, and
+/// the read loop that waited for room instead, as libca's receive thread
+/// waits for the callback lock (`tcpiiu.cpp:502`), would read no reply,
+/// echo or watchdog notice until the callbacks ahead of it drained, not
+/// one batch. A read's exceptions are admitted together, so a burst that
+/// arrives in one read is raised whole, as libca raises each
+/// (`cac.cpp:1082-1119`).
+const PENDING_EXCEPTION_READS_PER_CIRCUIT: usize = 32;
 
-/// A circuit's server exceptions queued and not yet raised.
+/// A circuit's reads with server exceptions queued and not yet all raised,
+/// and the exceptions it folded since it last admitted a read.
 pub(crate) struct ExceptionGate {
+    server_addr: SocketAddr,
     pending: AtomicUsize,
-    raised: tokio::sync::Notify,
+    folded: AtomicU64,
 }
 
-/// One queued exception's place in its circuit's [`ExceptionGate`], given
-/// back once its handler has returned.
-pub(crate) struct ExceptionTicket(Arc<ExceptionGate>);
+/// The place in its circuit's [`ExceptionGate`] that one read's exceptions
+/// hold, given back once the last of them has been raised.
+pub(crate) type ExceptionTicket = Arc<ReadPlace>;
+
+pub(crate) struct ReadPlace(Arc<ExceptionGate>);
+
+/// One read's answer from the gate, asked at its first exception.
+#[derive(Default)]
+pub(crate) enum ReadAdmission {
+    #[default]
+    Unasked,
+    Admitted(ExceptionTicket),
+    Folded,
+}
 
 impl ExceptionGate {
-    pub(crate) fn new() -> Arc<Self> {
+    pub(crate) fn new(server_addr: SocketAddr) -> Arc<Self> {
         Arc::new(Self {
+            server_addr,
             pending: AtomicUsize::new(0),
-            raised: tokio::sync::Notify::new(),
+            folded: AtomicU64::new(0),
         })
     }
 
-    /// A ticket, once fewer than [`PENDING_EXCEPTIONS_PER_CIRCUIT`] are out.
-    pub(crate) async fn admit(self: &Arc<Self>) -> ExceptionTicket {
-        loop {
-            let raised = self.raised.notified();
-            let mut raised = std::pin::pin!(raised);
-            raised.as_mut().enable();
+    /// The ticket for an exception of the read `read` answers for, and the
+    /// count folded before that read, to be raised ahead of it; `None`, the
+    /// exception counted folded, for a read that came while
+    /// [`PENDING_EXCEPTION_READS_PER_CIRCUIT`] reads were queued.
+    pub(crate) fn admit(
+        self: &Arc<Self>,
+        read: &mut ReadAdmission,
+    ) -> Option<(ExceptionTicket, u64)> {
+        let mut folded_before = 0;
+        if let ReadAdmission::Unasked = read {
             let admitted = self
                 .pending
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                    (n < PENDING_EXCEPTIONS_PER_CIRCUIT).then_some(n + 1)
+                    (n < PENDING_EXCEPTION_READS_PER_CIRCUIT).then_some(n + 1)
                 })
                 .is_ok();
-            if admitted {
-                return ExceptionTicket(self.clone());
+            *read = if admitted {
+                folded_before = self.folded.swap(0, Ordering::AcqRel);
+                ReadAdmission::Admitted(Arc::new(ReadPlace(self.clone())))
+            } else {
+                ReadAdmission::Folded
+            };
+        }
+        match read {
+            ReadAdmission::Admitted(ticket) => Some((ticket.clone(), folded_before)),
+            _ => {
+                self.folded.fetch_add(1, Ordering::AcqRel);
+                metrics::counter!("ca_client_exceptions_folded_total").increment(1);
+                None
             }
-            raised.await;
+        }
+    }
+
+    /// The count folded since the last read admitted, with a ticket to
+    /// raise it under as the circuit's reading ends; `None` when none was.
+    pub(crate) fn end(self: &Arc<Self>) -> Option<(ExceptionTicket, u64)> {
+        let folded = self.folded.swap(0, Ordering::AcqRel);
+        (folded > 0).then(|| {
+            self.pending.fetch_add(1, Ordering::AcqRel);
+            (Arc::new(ReadPlace(self.clone())), folded)
+        })
+    }
+
+    /// The exception that raises `folded` exceptions the gate did not.
+    pub(crate) fn folded_exception(&self, folded: u64) -> CaException {
+        CaException {
+            kind: CaExceptionKind::ServerError,
+            message: format!("{folded} server exceptions not raised: the exception handler lagged")
+                .into_bytes(),
+            server_addr: Some(self.server_addr),
+            pv_name: None,
+            status: Some(ECA_ALLOCMEM),
+            op: CaOp::Other,
+            data_type: None,
+            count: None,
+            source: ExceptionSite::NullFile,
         }
     }
 }
 
-impl Drop for ExceptionTicket {
+impl Drop for ReadPlace {
     fn drop(&mut self) {
         self.0.pending.fetch_sub(1, Ordering::AcqRel);
-        self.0.raised.notify_waiters();
     }
 }
 
 #[cfg(test)]
 mod exception_gate_tests {
     use super::*;
-    use std::future::Future;
 
-    /// A circuit holding its full share of queued exceptions waits for one
-    /// to be raised before it queues the next.
-    #[epics_macros_rs::epics_test]
-    async fn the_gate_admits_the_next_exception_once_one_is_raised() {
-        let gate = ExceptionGate::new();
-        let mut held = Vec::new();
-        for _ in 0..PENDING_EXCEPTIONS_PER_CIRCUIT {
-            held.push(gate.admit().await);
-        }
-        let mut next = std::pin::pin!(gate.admit());
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(
-            next.as_mut().poll(&mut cx).is_pending(),
-            "admitted past the cap"
-        );
+    /// A read's exceptions take one place, however many. A circuit holding
+    /// its full share of reads folds the next read's, and raises their
+    /// count ahead of the next read it admits once one is raised.
+    #[test]
+    fn the_gate_admits_a_read_whole_and_raises_what_it_folds() {
+        let gate = ExceptionGate::new("127.0.0.1:5064".parse().unwrap());
+        let mut held: Vec<_> = (0..PENDING_EXCEPTION_READS_PER_CIRCUIT)
+            .map(|_| {
+                let mut read = ReadAdmission::default();
+                (0..100)
+                    .map(|_| gate.admit(&mut read).expect("within its share").0)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut late = ReadAdmission::default();
+        assert!(gate.admit(&mut late).is_none(), "admitted past its share");
+        assert!(gate.admit(&mut late).is_none(), "a folded read admitted");
         drop(held.pop());
-        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, next)
-            .await
-            .expect("a raised exception frees its place");
+        let mut next = ReadAdmission::default();
+        let (_ticket, folded) = gate
+            .admit(&mut next)
+            .expect("a raised read frees its place");
+        assert_eq!(folded, 2, "the folded count is raised ahead of the read");
+        assert!(gate.end().is_none(), "the count raised twice");
     }
 }
 
-/// Raise a server's exception on the lane, in its circuit's order, giving
-/// its `ticket` back once the handler has returned.
+/// Raise a server's exception on circuit `queue`'s lane queue, in its
+/// order, giving its `ticket` back once the handler has returned.
 pub(crate) fn dispatch_server_exception(
     slot: &CaExceptionSlot,
+    queue: &Arc<LaneQueue>,
     exc: CaException,
     ticket: ExceptionTicket,
 ) {
     let raise = slot.raise(exc);
-    slot.lane.run(move || {
+    slot.lane.run_on(queue, move || {
         raise();
         drop(ticket);
     });

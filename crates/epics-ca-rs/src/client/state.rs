@@ -6,7 +6,7 @@ use std::time::Instant;
 use epics_base_rs::runtime::sync::broadcast;
 
 use crate::channel::AccessRights;
-use crate::client::callbacks::{CallbackLane, ChannelLane};
+use crate::client::callbacks::{CallbackLane, ChannelLane, LaneQueue};
 use crate::client::types::{ChannelSnapshotPublic, ChannelSnapshots, CircuitIo};
 use epics_base_rs::types::{DbFieldType, PvString};
 
@@ -208,6 +208,9 @@ impl ChannelInner {
             snapshots.insert(self.cid, snap);
         }
         self.publish(snapshots, Some(self.access_rights));
+        if let Some(circuit) = self.link.circuit() {
+            self.conn_tx.on(circuit.queue().clone());
+        }
         self.conn_tx
             .connected(self.access_rights, self.last_native, self.element_count);
     }
@@ -477,6 +480,11 @@ impl ConnEvents {
     fn connected(&mut self, rights: AccessRights, native: Option<DbFieldType>, count: u32) {
         self.lane
             .announce(|state| state.connected(rights, native, count));
+    }
+
+    /// The circuit whose lane queue the channel's deliveries go to.
+    fn on(&mut self, queue: Arc<LaneQueue>) {
+        self.lane.on(queue);
     }
 }
 

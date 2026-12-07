@@ -4407,7 +4407,7 @@ async fn run_coordinator(
                         delivery,
                         ticket,
                     } => {
-                        raise_server_exception(&channels, &exception_slot, *exception, channel, ticket);
+                        raise_server_exception(&channels, &exception_slot, *exception, channel, ticket, delivery.queue());
                         lane.release(delivery);
                     }
                     TransportEvent::AccessRightsChanged(update) => {
@@ -4480,8 +4480,9 @@ async fn run_coordinator(
                         let connected_on =
                             |ch: &ChannelInner| matches!(&ch.link, Link::Connected(_, on) if Arc::ptr_eq(on, &circuit));
                         if channels.values().any(connected_on) {
-                            types::dispatch_exception(
+                            types::dispatch_circuit_exception(
                                 &exception_slot,
+                                circuit.queue(),
                                 types::unresponsive_circuit_exception(server_addr),
                             );
                         }
@@ -4763,6 +4764,7 @@ fn raise_server_exception(
     mut exception: types::CaException,
     channel: Option<u32>,
     ticket: types::ExceptionTicket,
+    queue: &Arc<callbacks::LaneQueue>,
 ) {
     if let Some(cid) = channel {
         let Some(ch) = channels.get(&cid) else {
@@ -4770,7 +4772,7 @@ fn raise_server_exception(
         };
         exception.pv_name = Some(ch.pv_name.clone());
     }
-    types::dispatch_server_exception(slot, exception, ticket);
+    types::dispatch_server_exception(slot, queue, exception, ticket);
 }
 
 /// `CA_PROTO_SERVER_DISCONN`: the server retired one cid.
@@ -4811,8 +4813,9 @@ fn handle_server_disconnect(
         return;
     }
     // CA-130: surface to per-client handler.
-    types::dispatch_exception(
+    types::dispatch_circuit_exception(
         exception_slot,
+        circuit.queue(),
         types::CaException {
             kind: types::CaExceptionKind::ServerDisconnect,
             message: b"server-initiated channel close".to_vec(),
@@ -4909,8 +4912,9 @@ fn handle_disconnect(
     // It belongs here, in the circuit-gone owner, not at one call site: every
     // path that destroys a circuit is a path C raises this on.
     if carried > 0 {
-        types::dispatch_exception(
+        types::dispatch_circuit_exception(
             exception_slot,
+            io.queue(),
             types::circuit_disconnect_exception(server_addr),
         );
     }
@@ -6758,7 +6762,8 @@ mod disconnect_transition_tests {
             sink.lock()
                 .push(exc.pv_name.as_ref().map(|n| n.as_bytes().to_vec()));
         }));
-        let gate = types::ExceptionGate::new();
+        let gate = types::ExceptionGate::new(addr());
+        let queue = callbacks::LaneQueue::new();
         let mut channels = HashMap::new();
         channels.insert(42u32, connected_channel(42, 0).0);
         let exception = |op| types::CaException {
@@ -6773,12 +6778,16 @@ mod disconnect_transition_tests {
             source: types::ExceptionSite::NullFile,
         };
 
+        let admit = || {
+            let mut read = types::ReadAdmission::default();
+            gate.admit(&mut read).expect("within the circuit's share").0
+        };
         let open = exception(CaOp::Put);
-        raise_server_exception(&channels, &slot, open, Some(42), gate.admit().await);
+        raise_server_exception(&channels, &slot, open, Some(42), admit(), &queue);
         let gone = exception(CaOp::Put);
-        raise_server_exception(&channels, &slot, gone, Some(43), gate.admit().await);
+        raise_server_exception(&channels, &slot, gone, Some(43), admit(), &queue);
         let other = exception(CaOp::Other);
-        raise_server_exception(&channels, &slot, other, None, gate.admit().await);
+        raise_server_exception(&channels, &slot, other, None, admit(), &queue);
 
         assert_eq!(*raised.lock(), [Some(b"TEST:PV42".to_vec()), None]);
     }

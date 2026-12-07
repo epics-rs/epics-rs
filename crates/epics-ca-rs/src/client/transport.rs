@@ -3443,6 +3443,27 @@ fn regrow(buf: &mut BytesMut, room: usize) -> bool {
     true
 }
 
+/// Raises, as a circuit's read loop ends however it ends, the count of
+/// server exceptions its gate folded since it last admitted a read.
+struct RaiseFolded<'a> {
+    exceptions: &'a std::sync::Arc<super::types::ExceptionGate>,
+    event_tx: &'a mpsc::UnboundedSender<TransportEvent>,
+    fence: &'a std::sync::Arc<super::types::DeliveryFence>,
+}
+
+impl Drop for RaiseFolded<'_> {
+    fn drop(&mut self) {
+        if let Some((ticket, folded)) = self.exceptions.end() {
+            let _ = self.event_tx.send(TransportEvent::ServerException {
+                exception: Box::new(self.exceptions.folded_exception(folded)),
+                channel: None,
+                delivery: self.fence.forward(),
+                ticket,
+            });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
@@ -3472,9 +3493,14 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     let mut awaiting = 0usize;
     // Every subscription update this circuit forwards, so a reply read after
     // it waits for its delivery ([`super::types::Answer`]).
-    let fence = super::types::DeliveryFence::new();
+    let fence = super::types::DeliveryFence::new(io.queue().clone());
     // Server exceptions queued on the lane and not yet raised.
-    let exceptions = super::types::ExceptionGate::new();
+    let exceptions = super::types::ExceptionGate::new(server_addr);
+    let _raise_folded = RaiseFolded {
+        exceptions: &exceptions,
+        event_tx: &event_tx,
+        fence: &fence,
+    };
     // C `tcpiiu::processIncoming`'s receive-side body limit and its
     // ignore-don't-close policy — see [`RecvBodyPolicy`], shared with the
     // name-service circuit's reader.
@@ -3775,6 +3801,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
 
         let mut offset = 0;
         awaiting = 0;
+        let mut admission = super::types::ReadAdmission::default();
         loop {
             // The shared framing step (`next_frame`) — "await more bytes" and
             // "this peer is definitively malformed" are its answer, not this
@@ -4279,13 +4306,15 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         msg = %String::from_utf8_lossy(&msg),
                         "CA server error",
                     );
-                    // Raised on the lane in this circuit's order, by the
-                    // coordinator, which takes this event behind the
+                    // Raised on this circuit's lane queue, in its order, by
+                    // the coordinator, which takes this event behind the
                     // updates read before it. Its delivery ticket holds the
                     // replies read after it until the handler has returned:
                     // libca raises it inside `executeResponse`
                     // (`cac.cpp:1082-1119`) before the next response, and a
-                    // tool like `caput` exits on that readback.
+                    // tool like `caput` exits on that readback. Past the
+                    // circuit's share of queued reads it is folded and
+                    // counted, so the loop never waits on user code.
                     let frame = super::types::ServerErrorFrame {
                         eca_status,
                         original_request: echo.cmmd,
@@ -4300,13 +4329,22 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         // (`cac::writeExcep`, `cac.cpp:1053`).
                         let channel =
                             (exception.op == super::types::CaOp::Put).then_some(echo.available);
-                        let ticket = exceptions.admit().await;
-                        let _ = event_tx.send(TransportEvent::ServerException {
-                            exception: Box::new(exception),
-                            channel,
-                            delivery: fence.forward(),
-                            ticket,
-                        });
+                        if let Some((ticket, folded)) = exceptions.admit(&mut admission) {
+                            if folded > 0 {
+                                let _ = event_tx.send(TransportEvent::ServerException {
+                                    exception: Box::new(exceptions.folded_exception(folded)),
+                                    channel: None,
+                                    delivery: fence.forward(),
+                                    ticket: ticket.clone(),
+                                });
+                            }
+                            let _ = event_tx.send(TransportEvent::ServerException {
+                                exception: Box::new(exception),
+                                channel,
+                                delivery: fence.forward(),
+                                ticket,
+                            });
+                        }
                     }
                 }
                 CA_PROTO_SERVER_DISCONN => {
@@ -10001,6 +10039,82 @@ mod reply_fence_tests {
         let mut frame = err.to_bytes().to_vec();
         frame.extend_from_slice(&echoed);
         frame
+    }
+
+    /// A burst of server exceptions past the circuit's share of queued reads
+    /// is handed on whole: the gate admits its reads, not each exception, as
+    /// libca raises every one (`cac.cpp:1082-1119`).
+    #[tokio::test]
+    async fn a_burst_of_server_exceptions_is_handed_on_whole() {
+        let (mut client, mut event_rx, _in_flight, io) = circuit();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        io.insert_read(
+            IOID,
+            super::super::types::ReadWaiter::OneShot {
+                cid: 0x2A,
+                mode: super::super::types::ReadReplyMode::Plain,
+                reply_tx,
+            },
+        );
+        let mut frames = vec![write_refused(); 100];
+        frames.push(frame(CA_PROTO_READ_NOTIFY, IOID, Some(2.5)));
+        send(&mut client, &frames).await;
+        tokio::time::timeout(fact_budget::FACT_BUDGET, reply_rx)
+            .await
+            .expect("the read loop waited for an exception handler")
+            .expect("answered, not dropped");
+        let mut raised = 0;
+        while let Ok(event) = event_rx.try_recv() {
+            raised += usize::from(matches!(event, TransportEvent::ServerException { .. }));
+        }
+        assert_eq!(raised, 100);
+    }
+
+    /// A circuit with its share of reads queued and none raised folds the
+    /// next read's exceptions and reads on, and raises their count as its
+    /// reading ends.
+    #[tokio::test]
+    async fn exceptions_past_the_share_are_folded_and_the_circuit_reads_on() {
+        let (mut client, mut event_rx, _in_flight, io) = circuit();
+        let mut held = Vec::new();
+        for n in 0..40 {
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            io.insert_read(
+                IOID + n,
+                super::super::types::ReadWaiter::OneShot {
+                    cid: 0x2A,
+                    mode: super::super::types::ReadReplyMode::Plain,
+                    reply_tx,
+                },
+            );
+            let read = [
+                write_refused(),
+                frame(CA_PROTO_READ_NOTIFY, IOID + n, Some(2.5)),
+            ];
+            send(&mut client, &read).await;
+            let answer = tokio::time::timeout(fact_budget::FACT_BUDGET, reply_rx)
+                .await
+                .expect("the read loop waited for an exception handler")
+                .expect("answered, not dropped");
+            held.push(answer);
+        }
+        let mut raised = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            raised.push(event);
+        }
+        assert_eq!(raised.len(), 32, "the circuit's share is handed on");
+        drop(client);
+        let folded = tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv())
+            .await
+            .expect("the fold is raised as the circuit ends")
+            .expect("an event");
+        let TransportEvent::ServerException { exception, .. } = folded else {
+            panic!("not an exception");
+        };
+        assert_eq!(
+            exception.message,
+            b"8 server exceptions not raised: the exception handler lagged"
+        );
     }
 
     /// The circuit reads on past a server exception whose handler has not

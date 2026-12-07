@@ -2743,7 +2743,7 @@ fn apply_search_response(
     // our DiscoverPing, and must NOT be promoted to a fake beacon.
     if !resp.found {
         if !subscribers.is_empty() && !is_tcp && resp.count == 0 && resp.seq == SEARCH_SEQ {
-            let server = rewrite_loopback(resp.server_addr, peer);
+            let server = advertised_server(resp.server_addr, peer);
             // pvxs converts the pong into a fake beacon and runs it through
             // onBeacon (src/client.cpp:889-899); the tracker classifies it and
             // emit_beacon_action produces Online (or Timeout+Online on a
@@ -2796,7 +2796,7 @@ fn apply_search_response(
         return;
     }
     for cid in resp.cids {
-        let mut server = rewrite_loopback(resp.server_addr, peer);
+        let mut server = advertised_server(resp.server_addr, peer);
         // pvxs src/client.cpp:828-846: TCP NS with port=0 → use the NS connection port.
         // Covers the gateway self-serve case where the NS IS the data server.
         if is_tcp && server.port() == 0 {
@@ -2929,13 +2929,7 @@ fn handle_beacon(
     // beacon, so an IPv6-capable server advertising wildcard via the
     // raw-zero encoding never entered the tracker.
     let ip = ip_from_bytes_allow_unspec(&addr_arr);
-    // pvxs udp_collector.cpp:480: when the beacon's advertised server
-    // address is 0.0.0.0 (server bound wildcard), substitute the UDP
-    // datagram's source address. Without this, we'd try to connect
-    // back to 0.0.0.0:port — only valid loopback substitution catches
-    // the same-host case.
-    let resolved_ip = if ip.is_unspecified() { peer.ip() } else { ip };
-    let server = SocketAddr::new(resolved_ip, port);
+    let server = advertised_server(SocketAddr::new(ip, port), peer);
 
     // NOTE: pvxs `ignoreServerGUIDs` does NOT filter beacons. `onBeacon()`
     // (src/client.cpp:773-847) keys the tracker by (server, proto), fires
@@ -2978,31 +2972,17 @@ fn handle_beacon(
     consumed
 }
 
-fn rewrite_loopback(addr: SocketAddr, peer: SocketAddr) -> SocketAddr {
-    // pvxs `procSearchReply` (src/client.cpp:851-870) substitutes the
-    // datagram source address ONLY when the advertised server address is
-    // wildcard/unspecified (`serv.isAny()`). An explicit address is taken
-    // verbatim — there is no `is_loopback()` rewrite upstream. Rewriting
-    // an explicit `127.0.0.1` / `::1` would turn a deliberately
-    // loopback-only advertisement into a remote connection attempt that
-    // pvxs never makes, and would diverge the chosen endpoint on hosts
-    // where the peer also listens on the rewritten address.
+/// The server a SEARCH_RESPONSE or BEACON names: `addr` as advertised, or
+/// for the wildcard the whole `peer`, IPv6 scope included, at `addr`'s port.
+/// pvxs `if(serv.isAny()) serv = src; serv.setPort(port)`
+/// (`client.cpp:865-869`, `udp_collector.cpp:474-477`).
+pub(crate) fn advertised_server(addr: SocketAddr, peer: SocketAddr) -> SocketAddr {
     if !addr.ip().is_unspecified() {
         return addr;
     }
-    if !peer.ip().is_loopback() {
-        SocketAddr::new(peer.ip(), addr.port())
-    } else {
-        // PR #205 IPv6 Stage 4: a wildcard advertisement from a loopback
-        // peer resolves to loopback of the peer's family rather than a
-        // hard-coded `127.0.0.1`, so a v6 SEARCH from `[::1]` targets the
-        // v6 listener.
-        let lo = match peer.ip() {
-            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        };
-        SocketAddr::new(lo, addr.port())
-    }
+    let mut server = peer;
+    server.set_port(addr.port());
+    server
 }
 
 // ── TCP name-server tasks ───────────────────────────────────────────────
@@ -3700,29 +3680,20 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_loopback_preserves_real_addr() {
+    fn advertised_server_keeps_an_explicit_address() {
         let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 5075);
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)), 5076);
-        assert_eq!(rewrite_loopback(a, peer), a);
+        assert_eq!(advertised_server(a, peer), a);
     }
 
     #[test]
-    fn rewrite_loopback_unspecified_uses_remote_peer() {
+    fn advertised_server_takes_a_wildcard_from_a_remote_peer() {
         let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 5075);
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)), 5076);
-        let r = rewrite_loopback(a, peer);
         assert_eq!(
-            r,
+            advertised_server(a, peer),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)), 5075)
         );
-    }
-
-    #[test]
-    fn rewrite_loopback_unspecified_with_loopback_peer_falls_back_to_localhost() {
-        let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 5075);
-        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5076);
-        let r = rewrite_loopback(a, peer);
-        assert_eq!(r, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5075));
     }
 
     // pvxs `procSearchReply` rewrites ONLY
@@ -3730,25 +3701,79 @@ mod tests {
     // explicit `127.0.0.1` advertised in a SEARCH_RESPONSE that arrives
     // from a non-loopback peer must be PRESERVED, not rewritten to the
     // packet source; rewriting it would dial a remote endpoint pvxs
-    // would not. (This previously asserted the opposite, divergent
-    // behavior.)
+    // would not.
     #[test]
-    fn rewrite_loopback_explicit_loopback_preserved_from_remote_peer() {
+    fn advertised_server_keeps_an_explicit_loopback_from_a_remote_peer() {
         let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5075);
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)), 5076);
-        let r = rewrite_loopback(a, peer);
         assert_eq!(
-            r, a,
+            advertised_server(a, peer),
+            a,
             "an explicit loopback advertisement must be used verbatim (pvxs parity)"
         );
     }
 
     #[test]
-    fn rewrite_loopback_explicit_loopback_kept_for_loopback_peer() {
+    fn advertised_server_keeps_an_explicit_loopback_from_a_loopback_peer() {
         let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5075);
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5076);
-        let r = rewrite_loopback(a, peer);
-        assert_eq!(r, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5075));
+        assert_eq!(advertised_server(a, peer), a);
+    }
+
+    /// A wildcard reply or beacon names its peer whole, as pvxs
+    /// `serv = src; serv.setPort(port)`: a loopback peer other than
+    /// 127.0.0.1, and a link-local IPv6 peer with its scope.
+    #[test]
+    fn a_wildcard_reply_or_beacon_names_its_peer_whole() {
+        let peers = [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 5076),
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                "fe80::1".parse().expect("link-local"),
+                5076,
+                0,
+                2,
+            )),
+        ];
+        for peer in peers {
+            let mut server = peer;
+            server.set_port(5075);
+
+            let frame = crate::server_native::search::build_search_response_proto(
+                [0x42u8; 12],
+                1,
+                5075,
+                &[7],
+                ByteOrder::Little,
+                "tcp",
+            );
+            let (tx, mut rx) = oneshot::channel();
+            let mut pending: HashMap<u32, Pending> = HashMap::new();
+            pending.insert(
+                7,
+                Pending {
+                    pv_name: "pv".into(),
+                    responder: Responder::Single(Once::Find(tx)),
+                    n_search: 0,
+                    bucket: None,
+                },
+            );
+            handle_search_response(
+                &frame,
+                &mut pending,
+                &BeaconTracker::new(),
+                &std::collections::HashSet::new(),
+                &mut Vec::new(),
+                &mut false,
+                peer,
+            );
+            assert_eq!(rx.try_recv().expect("the reply answers").server, server);
+
+            let beacons = BeaconTracker::new();
+            let beacon =
+                crate::server_native::beacon::build_beacon([0x43u8; 12], 5075, 0, 0, "tcp");
+            handle_beacon(&beacon, &beacons, &mut Vec::new(), &mut false, peer);
+            assert_eq!(beacons.guid_for(server), Some([0x43u8; 12]), "{peer}");
+        }
     }
 
     #[cfg(tokio_backend)]
@@ -6448,7 +6473,7 @@ mod tests {
         assert_eq!(
             resolved.server.ip(),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
-            "resolved IP must be 127.0.0.1 (rewrite_loopback from unspecified)"
+            "resolved IP must be 127.0.0.1 (advertised_server from unspecified)"
         );
     }
 
@@ -6544,7 +6569,7 @@ mod tests {
         assert_eq!(
             resolved.server.ip(),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
-            "resolved IP must be 127.0.0.1 (rewrite_loopback from unspecified)"
+            "resolved IP must be 127.0.0.1 (advertised_server from unspecified)"
         );
     }
 

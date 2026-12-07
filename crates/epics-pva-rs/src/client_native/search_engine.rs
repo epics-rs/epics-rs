@@ -89,7 +89,7 @@ use super::decode::{
     PeerRole, SearchResponse, SegmentAssembler, decode_search_response, try_parse_frame_role,
 };
 use super::server_conn::{
-    Progress, Stalled, accept_connection_validated, answer_connection_validation,
+    Progress, ReadSide, Stalled, accept_connection_validated, answer_connection_validation,
     heartbeat_timeout, read_handshake_init, wait_for_validated, within_progress,
 };
 use crate::frame_rx::FrameRx;
@@ -3248,12 +3248,17 @@ async fn ns_run_once(
     //
     // `tcp_timeout` bounds the dial, the handshake and the idle circuit, as
     // pvxs's one `tcpTimeout` does for every connection.
-    let (mut reader, writer) = super::server_conn::dial_pva(ns_addr, tcp_timeout)
+    let (reader, writer) = super::server_conn::dial_pva(ns_addr, tcp_timeout)
         .await
         .map_err(std::io::Error::other)?;
     let stall_after = writer.writer_owns_stall().then_some(tcp_timeout);
     let (mut writer, written) = Progress::new(writer);
     let clock = LivenessClock::System;
+    let ReadSide {
+        mut reader,
+        last_rx: arrived,
+        ..
+    } = ReadSide::plain(reader, &clock);
 
     // `None` message cap = pvxs-parity unbounded; the handshake read is
     // deadlined by `tcp_timeout`.
@@ -3266,7 +3271,7 @@ async fn ns_run_once(
     // client handshake helpers so the NS sees the same "ca"-preferred user/host
     // identity a regular server connection presents, instead of forced anonymous.
     let (mut byte_order, validation) =
-        read_handshake_init(&mut reader, &mut rx, &clock, tcp_timeout)
+        read_handshake_init(&mut reader, &mut rx, &clock, &arrived, tcp_timeout)
             .await
             .map_err(std::io::Error::other)?;
     let reply = answer_connection_validation(
@@ -3278,7 +3283,7 @@ async fn ns_run_once(
     )
     .map_err(std::io::Error::other)?;
     ns_write_all(&mut writer, &written, &reply, stall_after).await?;
-    wait_for_validated(ns_addr, &mut reader, &mut rx, &clock, tcp_timeout)
+    wait_for_validated(ns_addr, &mut reader, &mut rx, &clock, &arrived, tcp_timeout)
         .await
         .map_err(std::io::Error::other)?;
 

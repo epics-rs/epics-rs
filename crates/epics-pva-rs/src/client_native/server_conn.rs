@@ -360,6 +360,93 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Progress<W> {
     }
 }
 
+/// A circuit's write side: what its tasks write through, and the count of
+/// bytes the socket took, which [`within_progress`] watches. Counted at the
+/// socket, as pvxs times the socket's bufferevent (clientconn.cpp:71-72):
+/// TLS takes plaintext and sends ciphertext out of step with it.
+pub(super) struct WriteSide {
+    writer: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+    written: Arc<AtomicU64>,
+    /// False when a pump below the writer owns the stall.
+    owns_stall: bool,
+}
+
+impl WriteSide {
+    /// A plain circuit's: the transport's write half, counted.
+    pub(super) fn plain(transport: DynWrite) -> Self {
+        let owns_stall = transport.writer_owns_stall();
+        let (counted, written) = Progress::new(transport);
+        Self {
+            writer: Box::new(counted),
+            written,
+            owns_stall,
+        }
+    }
+}
+
+/// A reader that stamps `last_rx` with `clock`'s time on every read that
+/// brings bytes.
+struct Arrivals<R> {
+    inner: R,
+    clock: LivenessClock,
+    last_rx: Arc<AtomicU64>,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Arrivals<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.last_rx.store(self.clock.now_nanos(), Ordering::SeqCst);
+        }
+        res
+    }
+}
+
+/// A circuit's read side: what its reader reads, and the time of the last
+/// byte the socket gave, on `clock`, which every read deadline runs from.
+/// Stamped at the socket, as pvxs times the socket's bufferevent
+/// (clientconn.cpp:71-72): beneath TLS, a record still arriving yields no
+/// plaintext.
+pub(super) struct ReadSide {
+    pub(super) reader: DynRead,
+    pub(super) last_rx: Arc<AtomicU64>,
+    pub(super) clock: LivenessClock,
+}
+
+impl ReadSide {
+    /// A plain circuit's: the transport's read half, stamped.
+    pub(super) fn plain(transport: DynRead, clock: &LivenessClock) -> Self {
+        let last_rx = Arc::new(AtomicU64::new(clock.now_nanos()));
+        Self {
+            reader: Box::new(Arrivals {
+                inner: transport,
+                clock: clock.clone(),
+                last_rx: last_rx.clone(),
+            }),
+            last_rx,
+            clock: clock.clone(),
+        }
+    }
+}
+
+/// Ready once `tcp_timeout` passes with no byte in: pvxs's bufferevent read
+/// timeout, which every byte the socket gives restarts.
+async fn read_idle(clock: &LivenessClock, last_rx: &AtomicU64, tcp_timeout: Duration) {
+    let tcp_nanos = crate::liveness_clock::nanos(tcp_timeout);
+    loop {
+        let due = last_rx.load(Ordering::SeqCst).saturating_add(tcp_nanos);
+        if clock.now_nanos() >= due {
+            return;
+        }
+        clock.sleep_until(due).await;
+    }
+}
+
 /// A write that let `tcp_timeout` pass without moving a byte.
 #[derive(Debug)]
 pub(super) struct Stalled;
@@ -671,10 +758,10 @@ async fn dial_blocking(
 /// is the backend, which is why `realtime-pva-ioc` still panicked on its first
 /// dial after the UDP seam was fixed.
 ///
-/// The returned halves are the same `DynRead`/`DynWrite` the TLS path produces,
-/// which is the whole reason the client needed no protocol change to gain a
-/// second transport: `ServerConn::run_handshake_and_spawn` cannot tell them
-/// apart.
+/// The TLS path layers over these same halves, and each transport hands
+/// `ServerConn::run_handshake_and_spawn` the same `DynRead`/`DynWrite`, which
+/// is the whole reason the client needed no protocol change to gain a second
+/// transport.
 ///
 /// # The bound
 ///
@@ -707,6 +794,54 @@ pub(crate) async fn dial_pva(
     }
 }
 
+/// The TLS handshake over a dialed transport, returning the circuit's halves
+/// above TLS, each counted or stamped beneath it, and the server's identity
+/// from the verified chain (pvxs `Connected::cred`, which `pvxinfo -v`
+/// reports; rustls exposes it only on the unsplit stream). The handshake is
+/// bounded as the circuit is, by `tcp_timeout` with no byte in.
+#[cfg(feature = "tls")]
+async fn tls_over(
+    reader: DynRead,
+    writer: DynWrite,
+    server_name: rustls::pki_types::ServerName<'static>,
+    tls: &crate::auth::TlsClientConfig,
+    tcp_timeout: Duration,
+    clock: &LivenessClock,
+) -> PvaResult<(ReadSide, WriteSide, Option<crate::auth::X509Credentials>)> {
+    let owns_stall = writer.writer_owns_stall();
+    let (counted, written) = Progress::new(writer);
+    let ReadSide {
+        reader, last_rx, ..
+    } = ReadSide::plain(reader, clock);
+    let connector = tokio_rustls::TlsConnector::from(tls.config.clone());
+    let tls_stream = tokio::select! {
+        biased;
+        res = connector.connect(server_name, tokio::io::join(reader, counted)) => {
+            res.map_err(PvaError::Io)?
+        }
+        () = read_idle(clock, &last_rx, tcp_timeout) => return Err(PvaError::Timeout),
+    };
+    let server_identity = tls_stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(crate::auth::x509_credentials_from_chain);
+    let (reader, writer) = tokio::io::split(tls_stream);
+    Ok((
+        ReadSide {
+            reader: Box::new(reader),
+            last_rx,
+            clock: clock.clone(),
+        },
+        WriteSide {
+            writer: Box::new(writer),
+            written,
+            owns_stall,
+        },
+        server_identity,
+    ))
+}
+
 impl ServerConn {
     /// Open a plain TCP connection, run the handshake, and start
     /// background tasks.
@@ -734,13 +869,12 @@ impl ServerConn {
         Self::run_handshake_and_spawn(
             reactor,
             target,
-            reader,
-            writer,
+            ReadSide::plain(reader, &liveness_clock),
+            WriteSide::plain(writer),
             None,
             user,
             host,
             conn,
-            liveness_clock,
         )
         .await
     }
@@ -779,13 +913,12 @@ impl ServerConn {
         Self::run_handshake_and_spawn(
             reactor,
             target,
-            reader,
-            writer,
+            ReadSide::plain(reader, &LivenessClock::System),
+            WriteSide::plain(writer),
             None,
             user,
             host,
             conn,
-            LivenessClock::System,
         )
         .await
     }
@@ -805,44 +938,29 @@ impl ServerConn {
         host: &[u8],
         conn: ConnConfig,
     ) -> PvaResult<Arc<Self>> {
-        let connector = tokio_rustls::TlsConnector::from(tls.config.clone());
         let dnsname = rustls::pki_types::ServerName::try_from(server_name.to_string())
             .map_err(|e| PvaError::Protocol(format!("invalid TLS server name: {e}")))?;
         // The plain circuit's dial, which a build with no tokio reactor can
         // run, as pvxs has one connect for both (clientconn.cpp:58-80).
         let (reader, writer) = dial_pva(target, conn.tcp_timeout).await?;
-        let stream = tokio::io::join(reader, writer);
-        let tls_stream = timeout(conn.tcp_timeout, connector.connect(dnsname, stream))
-            .await
-            .map_err(|_| PvaError::Timeout)?
-            .map_err(PvaError::Io)?;
-
-        // Derive the *server*'s X.509 identity from the verified
-        // certificate chain before the stream is split — rustls only
-        // exposes `peer_certificates()` on the whole `TlsStream`. The
-        // chain has already passed the client-side verifier, so this
-        // is the cryptographically-checked server identity that pvxs
-        // `pvxinfo -v` reports (`Connected::cred`).
-        let server_identity = {
-            let (_, tls_conn) = tls_stream.get_ref();
-            tls_conn
-                .peer_certificates()
-                .and_then(crate::auth::x509_credentials_from_chain)
-        };
-
-        let (reader, writer) = tokio::io::split(tls_stream);
-        let reader: DynRead = Box::new(reader);
-        let writer: DynWrite = Box::new(writer);
+        let (read, write, server_identity) = tls_over(
+            reader,
+            writer,
+            dnsname,
+            &tls,
+            conn.tcp_timeout,
+            &LivenessClock::System,
+        )
+        .await?;
         Self::run_handshake_and_spawn(
             reactor,
             target,
-            reader,
-            writer,
+            read,
+            write,
             server_identity,
             user,
             host,
             conn,
-            LivenessClock::System,
         )
         .await
     }
@@ -850,30 +968,44 @@ impl ServerConn {
     /// Internal: takes already-split read/write halves, runs the handshake,
     /// then spawns the reader/writer/heartbeat tasks. Used by both
     /// [`Self::connect`] and [`Self::connect_tls`].
-    #[allow(clippy::too_many_arguments)] // the `reactor` and the liveness clock are the 8th and 9th
+    #[allow(clippy::too_many_arguments)] // the `reactor` is the 8th
     async fn run_handshake_and_spawn(
         reactor: &epics_base_rs::runtime::task::Reactor,
         target: SocketAddr,
-        mut reader: DynRead,
-        writer: DynWrite,
+        read: ReadSide,
+        write: WriteSide,
         server_identity: Option<crate::auth::X509Credentials>,
         user: &[u8],
         host: &[u8],
         conn: ConnConfig,
-        liveness_clock: LivenessClock,
     ) -> PvaResult<Arc<Self>> {
         let ConnConfig {
             tcp_timeout,
             max_message_size,
         } = conn;
+        let ReadSide {
+            mut reader,
+            last_rx: last_rx_nanos,
+            clock: liveness_clock,
+        } = read;
         // Step 1+2: read handshake frames until we get CONNECTION_VALIDATION.
         let mut rx = FrameRx::new(PeerRole::Client, max_message_size);
-        let (byte_order, validation) =
-            read_handshake_init(&mut reader, &mut rx, &liveness_clock, tcp_timeout).await?;
+        let (byte_order, validation) = read_handshake_init(
+            &mut reader,
+            &mut rx,
+            &liveness_clock,
+            &last_rx_nanos,
+            tcp_timeout,
+        )
+        .await?;
 
         // Step 3: send our CONNECTION_VALIDATION reply on the (still-not-spawned) writer.
-        let stall_after = writer.writer_owns_stall().then_some(tcp_timeout);
-        let (mut writer_owned, written) = Progress::new(writer);
+        let WriteSide {
+            writer: mut writer_owned,
+            written,
+            owns_stall,
+        } = write;
+        let stall_after = owns_stall.then_some(tcp_timeout);
         let reply = answer_connection_validation(target, &validation, byte_order, user, host)?;
         // Flushed, as every write here is: a TLS stream may keep ciphertext
         // its write accepted the plaintext for until a flush sends it.
@@ -886,7 +1018,15 @@ impl ServerConn {
         .map_err(PvaError::Io)?;
 
         // Step 4: wait for CONNECTION_VALIDATED.
-        wait_for_validated(target, &mut reader, &mut rx, &liveness_clock, tcp_timeout).await?;
+        wait_for_validated(
+            target,
+            &mut reader,
+            &mut rx,
+            &liveness_clock,
+            &last_rx_nanos,
+            tcp_timeout,
+        )
+        .await?;
 
         // Spawn background tasks.
         let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -899,7 +1039,6 @@ impl ServerConn {
         // many readers.
         let out_order = Arc::new(AtomicBool::new(byte_order.is_big()));
         let alive = Arc::new(AtomicBool::new(true));
-        let last_rx_nanos = Arc::new(AtomicU64::new(liveness_clock.now_nanos()));
         let bytes_rx = Arc::new(AtomicU64::new(0));
         let bytes_tx = Arc::new(AtomicU64::new(0));
         let by_ioid: Arc<DashMap<u32, IoidSlot>> = Arc::new(DashMap::new());
@@ -1014,17 +1153,11 @@ impl ServerConn {
             // self-contained frames, so a 0xFE reference can never be
             // decoded before the 0xFD define that fills its slot.
             let mut reader_type_cache = crate::pvdata::encode::TypeCache::new();
-            // pvxs's bufferevent read timeout: `tcp_timeout` after the last
-            // byte read. One sleep, re-armed only when it expires, for where
-            // the last byte has moved the deadline since, so a busy circuit
-            // arms no timer per read.
-            let tcp_nanos = crate::liveness_clock::nanos(tcp_timeout);
-            let due = || {
-                last_rx_reader
-                    .load(Ordering::SeqCst)
-                    .saturating_add(tcp_nanos)
-            };
-            let mut deadline = std::pin::pin!(reader_clock.sleep_until(due()));
+            // One sleep, re-armed only when it expires, for where the last
+            // byte has moved the deadline since, so a busy circuit arms no
+            // timer per read.
+            let mut idle =
+                std::pin::pin!(read_idle(&reader_clock, &last_rx_reader, tcp_timeout));
             loop {
                 // A teardown from another task outranks input already
                 // waiting: pvxs routes nothing once `cleanup` has run.
@@ -1044,7 +1177,6 @@ impl ServerConn {
                             if circuit.cancel.is_cancelled() {
                                 break;
                             }
-                            last_rx_reader.store(reader_clock.now_nanos(), Ordering::SeqCst);
                             // count bytes read off the socket.
                             bytes_rx_reader.fetch_add(n as u64, Ordering::Relaxed);
                             // split frame-parse result. `Ok(None)`
@@ -1138,13 +1270,9 @@ impl ServerConn {
                         }
                         Err(_) => break,
                     },
-                    () = deadline.as_mut() => {
-                        let due = due();
-                        if reader_clock.now_nanos() >= due {
-                            log_timeout(target);
-                            break;
-                        }
-                        deadline.set(reader_clock.sleep_until(due));
+                    () = idle.as_mut() => {
+                        log_timeout(target);
+                        break;
                     }
                 }
             }
@@ -1795,11 +1923,12 @@ pub(super) async fn read_handshake_init<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     rx: &mut FrameRx,
     clock: &LivenessClock,
+    last_rx: &AtomicU64,
     tcp_timeout: Duration,
 ) -> PvaResult<(ByteOrder, Frame)> {
     let mut byte_order = ByteOrder::Little;
     loop {
-        let frame = read_one_frame(reader, rx, clock, tcp_timeout).await?;
+        let frame = read_one_frame(reader, rx, clock, last_rx, tcp_timeout).await?;
         if frame.header.flags.is_control() {
             if frame.header.command == ControlCommand::SetByteOrder.code() {
                 byte_order = frame.header.flags.byte_order();
@@ -1817,10 +1946,11 @@ pub(super) async fn wait_for_validated<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     rx: &mut FrameRx,
     clock: &LivenessClock,
+    last_rx: &AtomicU64,
     tcp_timeout: Duration,
 ) -> PvaResult<()> {
     loop {
-        let frame = read_one_frame(reader, rx, clock, tcp_timeout).await?;
+        let frame = read_one_frame(reader, rx, clock, last_rx, tcp_timeout).await?;
         if frame.header.flags.is_control() {
             continue;
         }
@@ -1830,12 +1960,13 @@ pub(super) async fn wait_for_validated<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-/// The next handshake frame, each read bounded by `tcp_timeout`, so the bound
-/// runs from the server's last byte as pvxs's bufferevent read timeout does.
+/// The next handshake frame, bounded by [`read_idle`] on `last_rx`, the
+/// stamp of `reader`'s socket.
 async fn read_one_frame<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     rx: &mut FrameRx,
     clock: &LivenessClock,
+    last_rx: &AtomicU64,
     tcp_timeout: Duration,
 ) -> PvaResult<Frame> {
     loop {
@@ -1845,7 +1976,7 @@ async fn read_one_frame<R: tokio::io::AsyncRead + Unpin>(
         let n = tokio::select! {
             biased;
             n = rx.read_from(reader) => n?,
-            () = clock.sleep(tcp_timeout) => return Err(PvaError::Timeout),
+            () = read_idle(clock, last_rx, tcp_timeout) => return Err(PvaError::Timeout),
         };
         if n.is_none() {
             return Err(PvaError::Protocol("server closed during handshake".into()));
@@ -2698,6 +2829,7 @@ pub(crate) mod tests {
             &mut reader,
             &mut rx,
             &LivenessClock::System,
+            &AtomicU64::new(LivenessClock::System.now_nanos()),
             Duration::from_secs(1),
         )
         .await;
@@ -4058,8 +4190,11 @@ pub(crate) mod tests {
         let conn = ServerConn::run_handshake_and_spawn(
             &crate::test_reactor(),
             ROUTER_PEER,
-            Box::new(rd),
-            Box::new(wr),
+            ReadSide::plain(
+                Box::new(rd),
+                &LivenessClock::Manual(Arc::new(crate::liveness_clock::ManualClock::default())),
+            ),
+            WriteSide::plain(Box::new(wr)),
             None,
             b"op",
             b"box",
@@ -4067,7 +4202,6 @@ pub(crate) mod tests {
                 tcp_timeout: Duration::from_secs(30),
                 max_message_size: None,
             },
-            LivenessClock::Manual(Arc::new(crate::liveness_clock::ManualClock::default())),
         )
         .await
         .unwrap();
@@ -4197,11 +4331,14 @@ pub(crate) mod tests {
         let connect = ServerConn::run_handshake_and_spawn(
             &reactor,
             ROUTER_PEER,
-            Box::new(rd),
-            Box::new(HeldUntilFlush {
+            ReadSide::plain(
+                Box::new(rd),
+                &LivenessClock::Manual(Arc::new(crate::liveness_clock::ManualClock::default())),
+            ),
+            WriteSide::plain(Box::new(HeldUntilFlush {
                 inner: wr,
                 held: Vec::new(),
-            }),
+            })),
             None,
             b"op",
             b"box",
@@ -4209,7 +4346,6 @@ pub(crate) mod tests {
                 tcp_timeout: Duration::from_secs(30),
                 max_message_size: None,
             },
-            LivenessClock::Manual(Arc::new(crate::liveness_clock::ManualClock::default())),
         );
         let conn = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, connect)
             .await
@@ -4677,8 +4813,8 @@ pub(crate) mod tests {
         let conn = ServerConn::run_handshake_and_spawn(
             &crate::test_reactor(),
             "127.0.0.1:5075".parse().unwrap(),
-            Box::new(reader),
-            Box::new(writer),
+            ReadSide::plain(Box::new(reader), &LivenessClock::Manual(clock.clone())),
+            WriteSide::plain(Box::new(writer)),
             None,
             b"op",
             b"box",
@@ -4686,7 +4822,6 @@ pub(crate) mod tests {
                 tcp_timeout: TCP_TIMEOUT,
                 max_message_size: None,
             },
-            LivenessClock::Manual(clock.clone()),
         )
         .await
         .unwrap();
@@ -6070,5 +6205,313 @@ pub(crate) mod tests {
         .await;
         assert!(res.is_err(), "a closed peer completed a TLS handshake");
         server.join().unwrap();
+    }
+
+    /// A self-signed `localhost` server, and a client that trusts it.
+    #[cfg(feature = "tls")]
+    fn localhost_tls() -> (rustls::ServerConfig, crate::auth::TlsClientConfig) {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+        let server_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key.into())
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_cfg = crate::auth::TlsClientConfig {
+            config: Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            ),
+        };
+        (server_cfg, client_cfg)
+    }
+
+    /// Every read deadline of a `pvas://` circuit runs from the socket's last
+    /// byte, not the last whole TLS record: a TLS handshake, a validation and
+    /// a record each arriving slower than `tcp_timeout` keep the circuit up,
+    /// as pvxs's socket bufferevent does.
+    #[cfg(feature = "tls")]
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, in-memory pipe).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tls_session_arriving_slower_than_tcp_timeout_stays_up() {
+        use std::pin::Pin;
+        use std::sync::Mutex;
+        use std::task::{Context, Poll, Waker};
+        use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+        /// What the server may still send, and the bytes sent.
+        #[derive(Default)]
+        struct Meter {
+            allowed: usize,
+            sent: u64,
+            waiting: Option<Waker>,
+        }
+        /// The server's write half, passing on only what its meter allows.
+        struct Metered<W>(W, Arc<Mutex<Meter>>);
+        impl<W: AsyncWrite + Unpin> AsyncWrite for Metered<W> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                let meter = self.1.clone();
+                let mut m = meter.lock().unwrap();
+                if m.allowed == 0 {
+                    m.waiting = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                let room = m.allowed.min(buf.len());
+                let res = Pin::new(&mut self.0).poll_write(cx, &buf[..room]);
+                if let Poll::Ready(Ok(n)) = res {
+                    m.allowed -= n;
+                    m.sent += n as u64;
+                }
+                res
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.0).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.0).poll_shutdown(cx)
+            }
+        }
+        /// The client's read half, counting the bytes it takes.
+        struct Counted<R>(R, Arc<AtomicU64>);
+        impl<R: AsyncRead + Unpin> AsyncRead for Counted<R> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let before = buf.filled().len();
+                let res = Pin::new(&mut self.0).poll_read(cx, buf);
+                self.1
+                    .fetch_add((buf.filled().len() - before) as u64, Ordering::SeqCst);
+                res
+            }
+        }
+
+        const TCP_TIMEOUT: Duration = Duration::from_secs(40);
+        let (server_cfg, client_cfg) = localhost_tls();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let meter = Arc::new(Mutex::new(Meter::default()));
+        let server_meter = meter.clone();
+        let server = tokio::spawn(async move {
+            let (rd, wr) = tokio::io::split(server_io);
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+            // A client that gave up ends the server here; the client side
+            // reports why.
+            let Ok(mut tls) = acceptor
+                .accept(tokio::io::join(rd, Metered(wr, server_meter)))
+                .await
+            else {
+                return;
+            };
+            let hello = [set_byte_order(), validation_request(&["anonymous"])].concat();
+            if tls.write_all(&hello).await.is_err() || tls.flush().await.is_err() {
+                return;
+            }
+            read_validation_reply(&mut tls).await;
+            if tls.write_all(&validated(&[0xFF])).await.is_err() || tls.flush().await.is_err() {
+                return;
+            }
+            // Two records of a frame the client drains unread.
+            let mut frame = Vec::new();
+            PvaHeader::application(true, ByteOrder::Little, 0x7F, 20_000).write_into(&mut frame);
+            frame.resize(frame.len() + 20_000, 0);
+            let _ = tls.write_all(&frame).await;
+            let _ = tls.flush().await;
+        });
+
+        let clock = Arc::new(crate::liveness_clock::ManualClock::default());
+        let read = Arc::new(AtomicU64::new(0));
+        let (rd, wr) = tokio::io::split(client_io);
+        let liveness = LivenessClock::Manual(clock.clone());
+        let mut connect = tokio::spawn({
+            let read = read.clone();
+            async move {
+                let (read, write, identity) = tls_over(
+                    Box::new(Counted(rd, read)),
+                    Box::new(wr),
+                    rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                    &client_cfg,
+                    TCP_TIMEOUT,
+                    &liveness,
+                )
+                .await?;
+                ServerConn::run_handshake_and_spawn(
+                    &crate::test_reactor(),
+                    ROUTER_PEER,
+                    read,
+                    write,
+                    identity,
+                    b"op",
+                    b"box",
+                    ConnConfig {
+                        tcp_timeout: TCP_TIMEOUT,
+                        max_message_size: None,
+                    },
+                )
+                .await
+            }
+        });
+
+        // Sixteen bytes at a time, and half a `tcp_timeout` once they are
+        // read: no plaintext arrives within a whole `tcp_timeout`. The server
+        // always has bytes to send while the client reads, so the wait ends
+        // on their arrival or on the client stopping (`gone`).
+        let trickle = async |gone: &dyn Fn() -> bool| {
+            let sent = {
+                let mut m = meter.lock().unwrap();
+                m.allowed += 16;
+                if let Some(w) = m.waiting.take() {
+                    w.wake();
+                }
+                m.sent
+            };
+            let arrived = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+                loop {
+                    let now = meter.lock().unwrap().sent;
+                    if now > sent && read.load(Ordering::SeqCst) == now {
+                        break true;
+                    }
+                    if gone() {
+                        break false;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the server's next bytes never reached a reading client");
+            if arrived {
+                clock.advance(TCP_TIMEOUT / 2);
+            }
+        };
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let conn = loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the trickled handshake never completed"
+            );
+            if connect.is_finished() {
+                break (&mut connect)
+                    .await
+                    .unwrap()
+                    .expect("a handshake still arriving was timed out");
+            }
+            trickle(&|| connect.is_finished()).await;
+        };
+        for _ in 0..4 {
+            trickle(&|| !conn.is_alive()).await;
+        }
+        assert!(
+            conn.idle_for() < TCP_TIMEOUT && conn.is_alive(),
+            "a record still arriving was timed out at the last whole record, {:?} ago",
+            conn.idle_for()
+        );
+        server.abort();
+    }
+
+    /// A `pvas://` circuit's write progress counts the ciphertext its
+    /// socket took, so a slow link moving the final TLS flush is not a stall.
+    #[cfg(feature = "tls")]
+    // RTEMS-EXEC-MODEL-ALLOW(1): unverified - written for the exec-backend
+    // suite (hand-built test runtime, in-memory pipe), not yet run there.
+    #[tokio::test]
+    async fn tls_write_progress_counts_what_the_socket_took() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+        /// The server's end of the pipe, counting the bytes it reads.
+        struct Counting(tokio::io::DuplexStream, Arc<AtomicU64>);
+        impl AsyncRead for Counting {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let before = buf.filled().len();
+                let res = Pin::new(&mut self.0).poll_read(cx, buf);
+                let n = buf.filled().len() - before;
+                self.1.fetch_add(n as u64, Ordering::SeqCst);
+                res
+            }
+        }
+        impl AsyncWrite for Counting {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(&mut self.0).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.0).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.0).poll_shutdown(cx)
+            }
+        }
+
+        let (server_cfg, client_cfg) = localhost_tls();
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let received = Arc::new(AtomicU64::new(0));
+        let server_received = received.clone();
+        let server = tokio::spawn(async move {
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+            let mut tls = acceptor
+                .accept(Counting(server_io, server_received))
+                .await
+                .unwrap();
+            let mut buf = vec![0u8; 8192];
+            while tls.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+        });
+        let (rd, wr) = tokio::io::split(client_io);
+        let (_reader, mut write, _) = tls_over(
+            Box::new(rd),
+            Box::new(wr),
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+            &client_cfg,
+            fact_budget::FACT_BUDGET,
+            &LivenessClock::System,
+        )
+        .await
+        .unwrap();
+        let plaintext = vec![7u8; 100_000];
+        write.writer.write_all(&plaintext).await.unwrap();
+        write.writer.flush().await.unwrap();
+        let written = write.written.clone();
+        let settled = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while written.load(Ordering::SeqCst) != received.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(
+            settled.is_ok(),
+            "counted {} bytes for the {} the socket took ({} plaintext)",
+            written.load(Ordering::SeqCst),
+            received.load(Ordering::SeqCst),
+            plaintext.len()
+        );
+        drop(write);
+        server.abort();
     }
 }

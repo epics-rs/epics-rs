@@ -3839,11 +3839,18 @@ where
         Err(e) => return Err(td.invalid(e)),
     };
     op.answered();
+    // A reply carrying FINISH ends the op on the server, which pvxs then
+    // does not destroy (`clientmon.cpp:743-753`).
+    let last = init.subcmd & 0x10 != 0;
     if !init.status.is_success() {
         // A non-success INIT Status is data, not a wire fault: pvxs sets
         // `update.exc = RemoteError` and leaves the circuit alive
         // (clientmon.cpp:612-614).
-        return Err(td.refused(PvaError::RemoteError(init.status)));
+        let e = PvaError::RemoteError(init.status);
+        return Err(if last { td.remote(e) } else { td.refused(e) });
+    }
+    if last {
+        return td.finished();
     }
     let intro = match reply_type(init.introspection, "MONITOR") {
         Ok(d) => Arc::new(d),

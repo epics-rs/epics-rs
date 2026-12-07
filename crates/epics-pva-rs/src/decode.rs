@@ -583,38 +583,10 @@ pub fn decode_op_response_cached(
         .map_err(|e| PvaError::Decode(e.to_string()))?;
     let subcmd = cur.get_u8().map_err(|e| PvaError::Decode(e.to_string()))?;
 
-    // MONITOR FINISH (subcmd & 0x10) — the server signals end-of-stream with a
-    // Status after ioid/subcmd, and MAY append one last update after it
-    // ([`monitor_finish_body`], pvxs `clientmon.cpp:504-511`). With a body, the
-    // frame is decoded as ordinary MONITOR data (the cursor is parked at the
-    // changed BitSet and the FINISH status carried down); without one it is the
-    // status-only end of stream.
-    //
-    // This FINISH shape is MONITOR-specific: for GET/PUT/RPC the same bit is
-    // the "last request" marker that pvxs echoes on an otherwise normal data
-    // response (`serverget.cpp:83,112-116`) and the client decodes by
-    // `cmd`/`init`/`get` bits (`clientget.cpp:405-452`).
-    let mut finish_status = None;
-    if cmd == Command::Monitor && subcmd & 0x10 != 0 {
-        let (status, body) =
-            monitor_finish_body(&frame.payload, order).map_err(PvaError::Decode)?;
-        match body {
-            None => {
-                return Ok(OpResponse::Status(OpStatusResponse {
-                    ioid,
-                    subcmd,
-                    status,
-                }));
-            }
-            Some(start) => {
-                cur.set_position(start as u64);
-                finish_status = Some(status);
-            }
-        }
-    }
-
+    // INIT before FINISH, as pvxs reads both bits and gates on `init` first
+    // (clientmon.cpp:491-546): a MONITOR 0x18 is an INIT, which a running
+    // subscription refuses, never a clean end of stream.
     if subcmd & 0x08 != 0 {
-        // INIT phase
         let status =
             Status::decode(&mut cur, order).map_err(|e| PvaError::Decode(e.to_string()))?;
         if !status.is_success() {
@@ -643,6 +615,36 @@ pub fn decode_op_response_cached(
             field_name: String::new(),
             introspection: intro,
         }));
+    }
+
+    // MONITOR FINISH (subcmd & 0x10) — the server signals end-of-stream with a
+    // Status after ioid/subcmd, and MAY append one last update after it
+    // ([`monitor_finish_body`], pvxs `clientmon.cpp:504-511`). With a body, the
+    // frame is decoded as ordinary MONITOR data (the cursor is parked at the
+    // changed BitSet and the FINISH status carried down); without one it is the
+    // status-only end of stream.
+    //
+    // This FINISH shape is MONITOR-specific: for GET/PUT/RPC the same bit is
+    // the "last request" marker that pvxs echoes on an otherwise normal data
+    // response (`serverget.cpp:83,112-116`) and the client decodes by
+    // `cmd`/`init`/`get` bits (`clientget.cpp:405-452`).
+    let mut finish_status = None;
+    if cmd == Command::Monitor && subcmd & 0x10 != 0 {
+        let (status, body) =
+            monitor_finish_body(&frame.payload, order).map_err(PvaError::Decode)?;
+        match body {
+            None => {
+                return Ok(OpResponse::Status(OpStatusResponse {
+                    ioid,
+                    subcmd,
+                    status,
+                }));
+            }
+            Some(start) => {
+                cur.set_position(start as u64);
+                finish_status = Some(status);
+            }
+        }
     }
 
     // PUT data response without GetBack (subcmd & 0x40 == 0):
@@ -821,19 +823,7 @@ pub fn flatten_type_cache_markers(
             let Some(subcmd) = peek_u8(&frame.payload, 4) else {
                 return;
             };
-            // MONITOR FINISH (MONITOR-specific) ends the op. It may still
-            // carry one last update ([`monitor_finish_body`]) whose `any`
-            // payloads can hold 0xFD/0xFE markers, so flatten that body
-            // BEFORE dropping the introspection the walk needs — otherwise
-            // the trailing update reaches the per-op decoder with markers
-            // and an empty cache. For GET/PUT the same 0x10 bit is the
-            // last-request marker on an otherwise normal DATA response, so
-            // it must NOT short-circuit.
-            if cmd == Command::Monitor && subcmd & 0x10 != 0 {
-                flatten_op_data_value(frame, order, cache, cmd, subcmd, ioid, introspection);
-                introspection.remove(&ioid);
-                return;
-            }
+            // INIT first, as `decode_op_response_cached` reads it.
             if subcmd & 0x08 != 0 {
                 // INIT: flatten the single introspection descriptor and
                 // capture it for the matching DATA frame(s) when it can
@@ -850,6 +840,19 @@ pub fn flatten_type_cache_markers(
                         }
                     }
                 }
+                return;
+            }
+            // MONITOR FINISH (MONITOR-specific) ends the op. It may still
+            // carry one last update ([`monitor_finish_body`]) whose `any`
+            // payloads can hold 0xFD/0xFE markers, so flatten that body
+            // BEFORE dropping the introspection the walk needs — otherwise
+            // the trailing update reaches the per-op decoder with markers
+            // and an empty cache. For GET/PUT the same 0x10 bit is the
+            // last-request marker on an otherwise normal DATA response, so
+            // it must NOT short-circuit.
+            if cmd == Command::Monitor && subcmd & 0x10 != 0 {
+                flatten_op_data_value(frame, order, cache, cmd, subcmd, ioid, introspection);
+                introspection.remove(&ioid);
                 return;
             }
             // DATA: flatten markers inside the value using captured intro.
@@ -2110,6 +2113,38 @@ mod tests {
                 assert_eq!(s.subcmd, 0x10);
             }
             other => panic!("expected Status (MONITOR FINISH), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_monitor_frame_with_init_and_finish_bits_is_an_init() {
+        use crate::proto::WriteExt;
+        use crate::pvdata::ScalarType;
+
+        let order = ByteOrder::Little;
+        let intro = FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+        };
+        let mut payload = Vec::new();
+        payload.put_u32(7, order);
+        payload.put_u8(0x18);
+        Status::ok().write_into(order, &mut payload);
+        crate::pvdata::encode::encode_type_desc(&intro, order, &mut payload);
+        let header =
+            PvaHeader::application(true, order, Command::Monitor.code(), payload.len() as u32);
+        let mut frame = Frame {
+            header,
+            payload: payload.into(),
+        };
+        let mut cache = crate::pvdata::encode::TypeCache::new();
+        let captured = dashmap::DashMap::new();
+        captured.insert(7, intro.clone());
+        flatten_type_cache_markers(&mut frame, &mut cache, &captured);
+        assert!(captured.contains_key(&7), "an INIT is not an end of stream");
+        match decode_op_response(&frame, None).unwrap() {
+            OpResponse::Init(i) => assert_eq!(i.introspection, Some(intro)),
+            other => panic!("expected Init, got {other:?}"),
         }
     }
 

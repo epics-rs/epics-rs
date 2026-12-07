@@ -100,12 +100,12 @@ fn echo_request() -> Vec<u8> {
 }
 
 /// Serves the one circuit the client opens, and writes each frame `pokes`
-/// hands it. `refuse_init` answers MONITOR INIT with an error Status.
+/// hands it. `init` is how it answers MONITOR INIT.
 async fn serve_conn(
     mut sock: tokio::net::TcpStream,
     mut pokes: mpsc::UnboundedReceiver<Vec<u8>>,
     seen: mpsc::UnboundedSender<Seen>,
-    refuse_init: bool,
+    init: Init,
 ) {
     let mut hello = Vec::new();
     PvaHeader::control(true, ORDER, ControlCommand::SetByteOrder.code(), 0).write_into(&mut hello);
@@ -172,12 +172,21 @@ async fn serve_conn(
                 p.put_u32(ioid, ORDER);
                 if subcmd & 0x08 != 0 {
                     let _ = seen.send(Seen::MonitorInit { ioid });
-                    p.put_u8(0x08);
-                    if refuse_init {
-                        Status::error("monitor refused").write_into(ORDER, &mut p);
-                    } else {
-                        Status::ok().write_into(ORDER, &mut p);
-                        epics_pva_rs::pvdata::encode::encode_type_desc(&pv_type(), ORDER, &mut p);
+                    match init {
+                        #[cfg(tokio_backend)]
+                        Init::Refused(subcmd) => {
+                            p.put_u8(subcmd);
+                            Status::error("monitor refused").write_into(ORDER, &mut p);
+                        }
+                        Init::Typed(subcmd) => {
+                            p.put_u8(subcmd);
+                            Status::ok().write_into(ORDER, &mut p);
+                            epics_pva_rs::pvdata::encode::encode_type_desc(
+                                &pv_type(),
+                                ORDER,
+                                &mut p,
+                            );
+                        }
                     }
                     Some(app_frame(Command::Monitor.code(), p))
                 } else if subcmd & 0x40 != 0 {
@@ -214,10 +223,18 @@ struct Held {
     seen: mpsc::UnboundedReceiver<Seen>,
 }
 
+/// How the server answers MONITOR INIT, under which subcmd.
+#[derive(Clone, Copy)]
+enum Init {
+    Typed(u8),
+    #[cfg(tokio_backend)]
+    Refused(u8),
+}
+
 /// A client of a scripted server that writes what `pokes` hands it.
 async fn scripted(
     pokes: mpsc::UnboundedReceiver<Vec<u8>>,
-    refuse_init: bool,
+    init: Init,
 ) -> (PvaClient, mpsc::UnboundedReceiver<Seen>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -226,7 +243,7 @@ async fn scripted(
     let (seen_tx, seen) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         if let Ok((sock, _)) = listener.accept().await {
-            serve_conn(sock, pokes, seen_tx, refuse_init).await;
+            serve_conn(sock, pokes, seen_tx, init).await;
         }
     });
     let client = PvaClient::builder()
@@ -257,7 +274,7 @@ async fn frames_until_destroy(seen: &mut mpsc::UnboundedReceiver<Seen>, ioid: u3
 /// A subscription whose first callback is running and held, on a server
 /// that writes what `pokes` hands it.
 async fn held_subscription(pokes: mpsc::UnboundedReceiver<Vec<u8>>) -> Held {
-    let (client, mut seen) = scripted(pokes, false).await;
+    let (client, mut seen) = scripted(pokes, Init::Typed(0x08)).await;
 
     let (entered_tx, entered) = oneshot::channel();
     let (release, held) = std::sync::mpsc::channel::<()>();
@@ -375,7 +392,7 @@ async fn a_monitor_stopped_after_its_channel_is_destroyed_sends_no_destroy() {
 #[cfg(tokio_backend)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dropped_monitor_future_destroys_its_op() {
-    let (client, mut seen) = scripted(mpsc::unbounded_channel().1, false).await;
+    let (client, mut seen) = scripted(mpsc::unbounded_channel().1, Init::Typed(0x08)).await;
     let (first_tx, first) = oneshot::channel();
     let mut first_tx = Some(first_tx);
     let mut monitor =
@@ -411,7 +428,7 @@ async fn a_dropped_monitor_future_destroys_its_op() {
 #[cfg(tokio_backend)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_monitor_init_destroys_its_op() {
-    let (client, mut seen) = scripted(mpsc::unbounded_channel().1, true).await;
+    let (client, mut seen) = scripted(mpsc::unbounded_channel().1, Init::Refused(0x08)).await;
     let end = tokio::time::timeout(
         FACT_BUDGET,
         client.pvmonitor_events("MON:PV", None, MonitorEventMask::default(), |_| {}),
@@ -432,4 +449,46 @@ async fn a_refused_monitor_init_destroys_its_op() {
          op a non-final reply ended, clientmon.cpp:743-753): {frames:?}"
     );
     drop(client);
+}
+
+/// A monitor whose INIT reply carries FINISH, which ends the op on the
+/// server: refused, it ends with the RemoteError, and typed, it ends clean,
+/// neither with a DESTROY_REQUEST (pvxs sends one only for a non-final reply,
+/// `clientmon.cpp:743-753`).
+#[cfg(tokio_backend)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_monitor_ended_by_its_init_reply_is_not_destroyed() {
+    for (init, refused) in [(Init::Refused(0x18), true), (Init::Typed(0x18), false)] {
+        let (client, mut seen) = scripted(mpsc::unbounded_channel().1, init).await;
+        let run = || client.pvmonitor_events("MON:PV", None, MonitorEventMask::default(), |_| {});
+        let end = tokio::time::timeout(FACT_BUDGET, run())
+            .await
+            .expect("the monitor never ended at its final INIT reply");
+        assert_eq!(
+            matches!(end, Err(PvaError::RemoteError(_))),
+            refused,
+            "{end:?}"
+        );
+        if !refused {
+            end.expect("a typed final INIT ends the monitor clean");
+        }
+        let Ok(Seen::MonitorInit { ioid }) = seen.try_recv() else {
+            panic!("the server saw no MONITOR INIT first");
+        };
+        // The next monitor's INIT goes out on the circuit's one send queue,
+        // after any DESTROY_REQUEST the first queued as it ended.
+        let barrier = fact_budget::barrier::until_async(
+            "a monitor whose INIT reply carried FINISH sent DESTROY_REQUEST",
+            |f| *f == Seen::Destroy { sid: SID, ioid },
+            |f| matches!(f, Seen::MonitorInit { .. }),
+            async |remaining| {
+                tokio::time::timeout(remaining, seen.recv())
+                    .await
+                    .ok()
+                    .flatten()
+            },
+        );
+        let _ = tokio::join!(tokio::time::timeout(FACT_BUDGET, run()), barrier);
+        drop(client);
+    }
 }

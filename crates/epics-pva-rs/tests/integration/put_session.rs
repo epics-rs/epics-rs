@@ -338,6 +338,40 @@ async fn a_non_value_leaf_goes_out_alone() {
     drop(client);
 }
 
+/// A value that does not convert into the op's type goes nowhere, where it
+/// went out as 0.0, as pvxs `copyIn` throws `NoConvert` for it
+/// (`data.cpp:442-463`); the session stays open for the next put.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_that_does_not_convert_is_not_sent() {
+    let (addr, mut seen) = spawn_server(Exec::Answer).await;
+    let client = client(addr);
+    let mut session = client.pvput_open("PS:PV", None).await.unwrap();
+    let PvField::Structure(mut text) = value(0.0, 0) else {
+        unreachable!()
+    };
+    text.fields[0].1 = PvField::Scalar(ScalarValue::String("abc".into()));
+    let got = session.put(&PvField::Structure(text), &bits(&[1])).await;
+    assert!(
+        matches!(got, Err(PutError::FixValue(PvaError::InvalidValue(_)))),
+        "{got:?}"
+    );
+    session.put(&value(2.0, 0), &bits(&[1])).await.unwrap();
+
+    let Seen::PutInit { ioid, .. } = next(&mut seen).await else {
+        panic!("expected the PUT INIT first");
+    };
+    assert_eq!(
+        next(&mut seen).await,
+        Seen::PutExec {
+            ioid,
+            changed: vec![1],
+            value: 2.0f64.to_le_bytes().to_vec(),
+        }
+    );
+    drop(session);
+    drop(client);
+}
+
 /// A circuit lost before a put's completion answers `Disconnected`, as a
 /// put that went out: it may have been applied.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

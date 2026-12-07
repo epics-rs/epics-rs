@@ -1665,6 +1665,66 @@ fn encode_marked(
     }
 }
 
+/// A PUT delta as [`encode_pv_field_with_bitset`] emits it, each field
+/// `bitset` marks holding what pvxs `copyIn` makes of `value`'s field in the
+/// op's type (`data.cpp:536-772`), so one that does not convert is refused
+/// where the encoder would send a zero, an empty array or a null. A marked
+/// member the value lacks goes out at its default, as the prototype holds
+/// it. `Err` is the field the value fails, as `copyIn` words it.
+#[cfg(feature = "client")]
+pub(crate) fn encode_put_delta(
+    value: &PvField,
+    desc: &FieldDesc,
+    bitset: &crate::proto::BitSet,
+    order: ByteOrder,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if bitset.any_in(0..desc.total_bits()) {
+        put_marked(value, desc, Some(bitset), 0, order, out)?;
+    }
+    Ok(())
+}
+
+/// [`encode_put_delta`] of a subtree with some bit set; `None` marks all of it.
+#[cfg(feature = "client")]
+fn put_marked(
+    value: &PvField,
+    desc: &FieldDesc,
+    bitset: Option<&crate::proto::BitSet>,
+    bit_offset: usize,
+    order: ByteOrder,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let FieldDesc::Structure { fields, .. } = desc else {
+        let copied =
+            super::copied_in(desc, None, None, value).ok_or_else(|| unconverted(desc, value))?;
+        encode_pv_field(&copied, desc, order, out);
+        return Ok(());
+    };
+    let PvField::Structure(s) = value else {
+        return Err(unconverted(desc, value));
+    };
+    let bitset = bitset.filter(|b| !b.get(bit_offset));
+    let mut child_bit = bit_offset + 1;
+    for (i, (name, child_desc)) in fields.iter().enumerate() {
+        let span = child_desc.total_bits();
+        if bitset.is_none_or(|b| b.any_in(child_bit..child_bit + span)) {
+            match member_at(s, i, name) {
+                Some(child) => put_marked(child, child_desc, bitset, child_bit, order, out)?,
+                None => encode_pv_field(&default_value_for(child_desc), child_desc, order, out),
+            }
+        }
+        child_bit += span;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "client")]
+#[cold]
+fn unconverted(desc: &FieldDesc, value: &PvField) -> String {
+    format!("Unable to assign {desc} with {}", value.descriptor())
+}
+
 /// Decode a `PvField` matching `desc`, consulting `bitset` to know which
 /// fields are actually present on the wire.
 ///

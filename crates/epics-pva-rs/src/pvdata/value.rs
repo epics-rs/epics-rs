@@ -958,10 +958,19 @@ fn copy_in(dst: &FieldDesc, cur: Option<&PvField>, src: Src<'_>) -> Result<PvFie
                 desc: None,
                 value: PvField::Null,
             },
-            _ => VariantValue {
-                desc: Some(src.ty().ok_or(Miss::NoConvert)?.into_owned()),
-                value: src.value(),
-            },
+            _ => {
+                let ty = src.ty().ok_or(Miss::NoConvert)?.into_owned();
+                // An undeclared array is typed by its first element, which
+                // the rest must convert into.
+                let value = match src {
+                    Src::Plain(None, _) | Src::Struct(None, _) => copy_in(&ty, None, src)?,
+                    _ => src.value(),
+                };
+                VariantValue {
+                    desc: Some(ty),
+                    value,
+                }
+            }
         }))),
         FieldDesc::StructureArray { struct_id, fields } => {
             let (decl, arr) = array_src(src)?;

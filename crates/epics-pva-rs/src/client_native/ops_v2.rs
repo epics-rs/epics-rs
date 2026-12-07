@@ -32,9 +32,7 @@ use crate::codec::PvaCodec;
 use crate::error::{PvaError, PvaResult};
 use crate::proto::{BitSet, ByteOrder, Command, PvaHeader, QosFlags, WriteExt};
 use crate::pv_request::{build_pv_request_fields, build_pv_request_value_only};
-use crate::pvdata::encode::{
-    default_value_for, encode_pv_field, encode_pv_field_with_bitset, encode_type_desc,
-};
+use crate::pvdata::encode::{default_value_for, encode_pv_field, encode_type_desc};
 use crate::pvdata::{
     FieldDesc, PvField, PvStructure, RpcReply, ScalarType, ScalarValue, UnionItem, VariantValue,
 };
@@ -1081,7 +1079,7 @@ where
         present: Option<&PvField>,
     ) -> PvaResult<Vec<u8>> {
         let (value, changed) = (self.delta)(intro, present)?;
-        Ok(put_data_frame(sid, ioid, order, intro, &value, &changed))
+        put_data_frame(sid, ioid, order, intro, &value, &changed)
     }
 
     fn exec_reply(
@@ -1311,7 +1309,7 @@ fn put_data_frame(
     intro: &FieldDesc,
     value: &PvField,
     changed: &BitSet,
-) -> Vec<u8> {
+) -> PvaResult<Vec<u8>> {
     let mut payload = crate::proto::FrameBuf::new();
     payload.put_u32(sid, order);
     payload.put_u32(ioid, order);
@@ -1320,8 +1318,9 @@ fn put_data_frame(
     // pvxs `from_wire_valid` (serverget.cpp:451) decodes a BitSet delta —
     // only the fields whose bit is set. Encode consistently so a desync
     // does not corrupt the server-side decode.
-    encode_pv_field_with_bitset(value, intro, changed, 0, order, &mut payload);
-    payload.seal(false, order, Command::Put.code())
+    crate::pvdata::encode::encode_put_delta(value, intro, changed, order, &mut payload)
+        .map_err(PvaError::InvalidValue)?;
+    Ok(payload.seal(false, order, Command::Put.code()))
 }
 
 /// A PUT's completion reply. The outer error is a reply that faulted the
@@ -1940,9 +1939,9 @@ impl PutOp {
             ..
         } = self;
 
-        let frame = put_data_frame(sid, ioid, order, &intro, value, changed);
         // A `?` here drops `held`, which sends DESTROY and releases the
         // ioid — the same finalizer every abandoned op reaches.
+        let frame = put_data_frame(sid, ioid, order, &intro, value, changed)?;
         server.send_for_channel(sid, frame).await?;
         Ok(PutSent {
             server,
@@ -2126,8 +2125,9 @@ impl PutSession {
     /// so exactly the marked leaves are sent; returns the completion status
     /// and leaves the op open for the next put.
     pub async fn put(&mut self, value: &PvField, changed: &BitSet) -> Result<(), PutError> {
+        let frame = put_data_frame(self.sid, self.ioid, self.order, &self.intro, value, changed)
+            .map_err(PutError::FixValue)?;
         self.read_past_unanswered().await?;
-        let frame = put_data_frame(self.sid, self.ioid, self.order, &self.intro, value, changed);
         self.send_request(frame, Unanswered::Put)?;
         let done = self
             .take_reply()
@@ -2205,13 +2205,18 @@ impl PutSession {
 }
 
 /// A failed [`PutSession::put`], by whether its DATA went out: one that did
-/// not can be retried on a reopened session without writing twice.
+/// not can be retried without writing twice.
 #[derive(Debug, thiserror::Error)]
 pub enum PutError {
     /// Nothing went out: the op ended first, with its channel or circuit,
-    /// and the session is spent.
+    /// and the session is spent. A reopened session can take the put.
     #[error(transparent)]
     NotSent(PvaError),
+    /// Nothing went out and the session stays open: the value does not
+    /// convert into the op's type (pvxs `copyIn` throws `NoConvert`,
+    /// `data.cpp:442-463`). A value that does can be put on this session.
+    #[error(transparent)]
+    FixValue(PvaError),
     /// DATA was queued on the circuit: the server refused the put, or its
     /// answer was lost and the put may have been applied.
     #[error(transparent)]
@@ -2221,7 +2226,7 @@ pub enum PutError {
 impl From<PutError> for PvaError {
     fn from(e: PutError) -> Self {
         match e {
-            PutError::NotSent(e) | PutError::Sent(e) => e,
+            PutError::NotSent(e) | PutError::FixValue(e) | PutError::Sent(e) => e,
         }
     }
 }
@@ -5838,7 +5843,7 @@ fn build_put_struct_element(desc: &FieldDesc, value_str: &str) -> PvaResult<PvFi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pvdata::encode::{decode_pv_field, encode_pv_field};
+    use crate::pvdata::encode::{decode_pv_field, encode_pv_field, encode_pv_field_with_bitset};
     use std::io::Cursor;
 
     /// Monitor `-F delta` must mark only the leaves the server flagged
@@ -8896,6 +8901,187 @@ mod tests {
             other => panic!("expected structure, got {other:?}"),
         }
         assert_round_trips(&desc, &v);
+    }
+
+    /// A marked field goes out as pvxs `copyIn` makes it of the value
+    /// (`data.cpp:536-772`): an empty array of any kind clears, a structure
+    /// selects the union member of its type, a scalar the first member it
+    /// converts into, and an `any` takes an array whose elements all convert
+    /// into its first one's type.
+    #[test]
+    fn put_data_frame_sends_what_copy_in_makes_of_a_marked_field() {
+        let int = |x: i32| PvField::Scalar(ScalarValue::Int(x));
+        let pt = |id: &str, a: &str, b: &str| FieldDesc::Structure {
+            struct_id: id.into(),
+            fields: vec![
+                (a.into(), FieldDesc::Scalar(ScalarType::Int)),
+                (b.into(), FieldDesc::Scalar(ScalarType::Int)),
+            ]
+            .into(),
+        };
+        let structs = FieldDesc::Union {
+            struct_id: String::new(),
+            variants: vec![
+                ("p".into(), pt("p_t", "a", "b")),
+                ("q".into(), pt("q_t", "x", "y")),
+            ],
+        };
+        let scalars = FieldDesc::Union {
+            struct_id: String::new(),
+            variants: vec![
+                ("d".into(), FieldDesc::Scalar(ScalarType::Double)),
+                ("i".into(), FieldDesc::Scalar(ScalarType::Int)),
+            ],
+        };
+        let sent = |field: FieldDesc, value: PvField| {
+            let desc = FieldDesc::Structure {
+                struct_id: "s".into(),
+                fields: vec![("value".into(), field.clone())].into(),
+            };
+            let mut s = PvStructure::new("s");
+            s.fields.push(("value".into(), value));
+            let mut changed = BitSet::new();
+            changed.set(1);
+            let frame = put_data_frame(
+                1,
+                2,
+                ByteOrder::Little,
+                &desc,
+                &PvField::Structure(s),
+                &changed,
+            )?;
+            let mut cur = Cursor::new(&frame[17..]);
+            let marks = BitSet::decode(&mut cur, ByteOrder::Little).unwrap();
+            match crate::pvdata::encode::decode_pv_field_with_bitset(
+                &desc,
+                &marks,
+                0,
+                &mut cur,
+                ByteOrder::Little,
+            )
+            .unwrap()
+            {
+                PvField::Structure(mut s) => Ok(s.fields.remove(0).1),
+                other => panic!("not a structure: {other:?}"),
+            }
+        };
+        let empty = || PvField::ScalarArray(Vec::new());
+        let mut q = PvStructure::new("");
+        q.fields.push(("x".into(), int(1)));
+        q.fields.push(("y".into(), int(2)));
+        let mut q_sent = q.clone();
+        q_sent.struct_id = "q_t".into();
+        let cases = [
+            (
+                "empty into struct[]",
+                sent(
+                    FieldDesc::StructureArray {
+                        struct_id: "p_t".into(),
+                        fields: Vec::new().into(),
+                    },
+                    empty(),
+                ),
+                PvField::StructureArray(Vec::new()),
+            ),
+            (
+                "empty into union[]",
+                sent(
+                    FieldDesc::UnionArray {
+                        struct_id: String::new(),
+                        variants: Vec::new(),
+                    },
+                    empty(),
+                ),
+                PvField::UnionArray(Vec::new()),
+            ),
+            (
+                "structure into a union of structures",
+                sent(structs, PvField::Structure(q)),
+                PvField::Union {
+                    selector: 1,
+                    variant_name: "q".into(),
+                    value: Box::new(PvField::Structure(q_sent)),
+                },
+            ),
+            (
+                "int into a union of double and int",
+                sent(scalars, int(1)),
+                PvField::Union {
+                    selector: 0,
+                    variant_name: "d".into(),
+                    value: Box::new(PvField::Scalar(ScalarValue::Double(1.0))),
+                },
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (what, got, want) in cases {
+            match got {
+                Ok(got) if got == want => {}
+                got => wrong.push(format!("{what}: {got:?}")),
+            }
+        }
+        let mixed = PvField::ScalarArray(vec![
+            ScalarValue::Double(1.0),
+            ScalarValue::String("x".into()),
+        ]);
+        match sent(FieldDesc::Variant, mixed) {
+            Err(PvaError::InvalidValue(_)) => {}
+            got => wrong.push(format!("mixed array into an any: {got:?}")),
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A marked leaf whose value does not convert into its field is
+    /// refused, where the encoder sent a zero or an empty array; pvxs
+    /// `copyIn` throws `NoConvert` (`data.cpp:442-463`, `:614-659`). One
+    /// that converts goes out converted, and an unmarked one is not read.
+    #[test]
+    fn put_data_frame_refuses_a_marked_leaf_that_does_not_convert() {
+        let desc = FieldDesc::Structure {
+            struct_id: "s".into(),
+            fields: vec![
+                ("value".into(), FieldDesc::Scalar(ScalarType::Double)),
+                ("arr".into(), FieldDesc::ScalarArray(ScalarType::Int)),
+            ]
+            .into(),
+        };
+        let frame = |value: PvField, arr: PvField, bit: usize| {
+            let mut s = PvStructure::new("s");
+            s.fields.push(("value".into(), value));
+            s.fields.push(("arr".into(), arr));
+            let mut changed = BitSet::new();
+            changed.set(bit);
+            put_data_frame(
+                1,
+                2,
+                ByteOrder::Little,
+                &desc,
+                &PvField::Structure(s),
+                &changed,
+            )
+        };
+        let text = |t: &str| PvField::Scalar(ScalarValue::String(t.into()));
+        let ints = PvField::ScalarArray(vec![ScalarValue::Int(1)]);
+        let refused = [
+            ("text into a double", frame(text("abc"), ints.clone(), 1)),
+            ("scalar into an int[]", frame(text("1"), text("1"), 2)),
+            (
+                "unparsable element",
+                frame(
+                    text("1"),
+                    PvField::ScalarArray(vec![ScalarValue::String("x".into())]),
+                    2,
+                ),
+            ),
+        ];
+        for (what, got) in refused {
+            assert!(
+                matches!(got, Err(PvaError::InvalidValue(_))),
+                "{what}: {got:?}"
+            );
+        }
+        frame(PvField::Scalar(ScalarValue::Int(3)), text("unread"), 1).unwrap();
+        frame(text("2.5"), ints, 1).unwrap();
     }
 
     /// Regression: the PUT EXEC DATA frame must encode a BitSet *delta*

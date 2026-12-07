@@ -1,5 +1,7 @@
 //! pvxs `Value::copyIn` into a field, for the client's put.
 
+use std::borrow::Cow;
+
 use super::{Src, copy_in, same_type};
 use crate::pvdata::{FieldDesc, PvField, PvStructure, value_matches_descriptor};
 
@@ -15,8 +17,18 @@ pub(crate) fn copy_in_field(
     src_ty: Option<&FieldDesc>,
     src: &PvField,
 ) -> Option<PvField> {
+    copied_in(dst, cur, src_ty, src).map(Cow::into_owned)
+}
+
+/// [`copy_in_field`], borrowing `src` when it copies in as itself.
+pub(crate) fn copied_in<'a>(
+    dst: &FieldDesc,
+    cur: Option<&PvField>,
+    src_ty: Option<&FieldDesc>,
+    src: &'a PvField,
+) -> Option<Cow<'a, PvField>> {
     if src_ty.is_none_or(|t| t == dst) && copies_as_is(src, dst) {
-        return Some(src.clone());
+        return Some(Cow::Borrowed(src));
     }
     // A scalar array is copied by its elements' type whatever it is
     // declared, so it is not walked for one.
@@ -24,7 +36,7 @@ pub(crate) fn copy_in_field(
         (!matches!(dst, FieldDesc::ScalarArray(_)) && value_matches_descriptor(src, dst).is_ok())
             .then_some(dst)
     });
-    copy_in(dst, cur, Src::of(src_ty, src)).ok()
+    copy_in(dst, cur, Src::of(src_ty, src)).ok().map(Cow::Owned)
 }
 
 /// Whether `v`, of type `d`, copies into a field of type `d` as itself:

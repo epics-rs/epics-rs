@@ -327,8 +327,8 @@ impl DeliveryTask {
         Fut::Output: Send + 'static,
     {
         Ok(channel
-            .reactor()
-            .spawn_on(channel.callbacks()?, drain(DeliveryTask(()))))
+            .callbacks()?
+            .spawn(channel.reactor(), drain(DeliveryTask(()))))
     }
 }
 

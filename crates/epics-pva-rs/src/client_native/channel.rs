@@ -649,7 +649,7 @@ pub struct ConnectionPool {
     /// run on, started by the first drain. One per client, as pvxs runs a
     /// context's callbacks on that context's worker: a callback that blocks
     /// stalls its own client's delivery, never another client's.
-    callbacks: std::sync::OnceLock<ClientThread>,
+    callbacks: parking_lot::Mutex<ClientThreadSlot>,
     /// The channels with `connect()` registrations, keyed by CID, so
     /// `PvaClient::close` reaches a forced-server one that is not in the
     /// client's map, as pvxs reaches every channel of each circuit
@@ -661,14 +661,60 @@ pub struct ConnectionPool {
     /// would share the callback pool's Medium band with the IOC's callbacks.
     /// On tokio the runtime is the executor.
     #[cfg(exec_backend)]
-    tasks: std::sync::OnceLock<ClientThread>,
+    tasks: parking_lot::Mutex<ClientThreadSlot>,
+}
+
+/// One of a client's threads: started by its first user and released as its
+/// client closes, after which none starts again.
+#[derive(Default)]
+enum ClientThreadSlot {
+    #[default]
+    Unstarted,
+    Running(Arc<ClientThread>),
+    Released,
 }
 
 /// One of a client's threads, with the id of its one worker once the first
-/// task it runs has recorded it.
-struct ClientThread {
-    exec: epics_base_rs::runtime::background::DedicatedExecutor,
+/// task it runs has recorded it. It ends when its client and every task on it
+/// let go, so a close does not cut short the work it hands that thread.
+pub(crate) struct ClientThread {
+    /// Taken only by its drop.
+    exec: Option<epics_base_rs::runtime::background::DedicatedExecutor>,
     worker: Arc<std::sync::OnceLock<std::thread::ThreadId>>,
+}
+
+impl ClientThread {
+    fn exec(&self) -> &epics_base_rs::runtime::background::DedicatedExecutor {
+        self.exec.as_ref().expect("taken only by its drop")
+    }
+
+    /// Runs `future` on this thread, with `reactor` entered, holding the
+    /// thread until it ends.
+    pub(crate) fn spawn<F>(
+        self: &Arc<Self>,
+        reactor: &Reactor,
+        future: F,
+    ) -> epics_base_rs::runtime::background::JoinFuture<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let thread = Arc::clone(self);
+        reactor.spawn_on(self.exec(), async move {
+            let _thread = thread;
+            future.await
+        })
+    }
+}
+
+/// The client's threads are released, never joined: the last holder is often
+/// a task on the thread itself.
+impl Drop for ClientThread {
+    fn drop(&mut self) {
+        if let Some(exec) = self.exec.take() {
+            exec.release();
+        }
+    }
 }
 
 /// RAII guard for the single-flight gate slot in
@@ -721,14 +767,17 @@ impl Drop for RemoveSlotOnDrop<'_> {
     }
 }
 
-/// The thread in `cell`, started now if it is not yet. A start that fails
-/// leaves `cell` empty for the next caller, where a `LazyLock` would poison.
-fn start_once<'a>(
-    cell: &'a std::sync::OnceLock<ClientThread>,
+/// The thread in `slot`, started now if it is not yet. A start that fails
+/// leaves `slot` unstarted for the next caller; a released one starts no more.
+fn start_once(
+    slot: &parking_lot::Mutex<ClientThreadSlot>,
     name: &str,
-) -> std::io::Result<&'a ClientThread> {
-    if let Some(thread) = cell.get() {
-        return Ok(thread);
+) -> std::io::Result<Arc<ClientThread>> {
+    let mut slot = slot.lock();
+    match &*slot {
+        ClientThreadSlot::Running(thread) => return Ok(Arc::clone(thread)),
+        ClientThreadSlot::Released => return Err(std::io::Error::other("client closed")),
+        ClientThreadSlot::Unstarted => {}
     }
     let exec = epics_base_rs::runtime::background::DedicatedExecutor::new(
         name,
@@ -747,24 +796,12 @@ fn start_once<'a>(
             }
         },
     ));
-    if let Err(lost) = cell.set(ClientThread { exec, worker }) {
-        lost.exec.release();
-    }
-    Ok(cell.get_or_init(|| unreachable!("set just above")))
-}
-
-/// The client's threads are released, never joined: the last handle of a
-/// dropped client can go on any thread, among them one its callback waits on.
-impl Drop for ConnectionPool {
-    fn drop(&mut self) {
-        if let Some(callbacks) = self.callbacks.take() {
-            callbacks.exec.release();
-        }
-        #[cfg(exec_backend)]
-        if let Some(tasks) = self.tasks.take() {
-            tasks.exec.release();
-        }
-    }
+    let thread = Arc::new(ClientThread {
+        exec: Some(exec),
+        worker,
+    });
+    *slot = ClientThreadSlot::Running(Arc::clone(&thread));
+    Ok(thread)
 }
 
 impl ConnectionPool {
@@ -775,29 +812,42 @@ impl ConnectionPool {
     /// The client's callback thread, which [`Self::bind`] starts before the
     /// client builds a channel. A pool a channel was built on without `bind`
     /// starts it here, failing the caller that needed it.
-    fn callbacks(&self) -> std::io::Result<&epics_base_rs::runtime::background::DedicatedExecutor> {
-        start_once(&self.callbacks, "PVAC-cb").map(|t| &t.exec)
+    fn callbacks(&self) -> std::io::Result<Arc<ClientThread>> {
+        start_once(&self.callbacks, "PVAC-cb")
     }
 
     /// Blocks until the callback thread has run what is queued on it, as pvxs
     /// `ContextImpl::close` syncs its worker (`client.cpp:730-733`). On that
     /// thread it returns at once: what is queued runs after the caller.
     pub(crate) fn sync_callbacks(&self) {
-        let Some(thread) = self.callbacks.get() else {
-            return;
+        let thread = match &*self.callbacks.lock() {
+            ClientThreadSlot::Running(thread) => Arc::clone(thread),
+            ClientThreadSlot::Unstarted | ClientThreadSlot::Released => return,
         };
         if thread.worker.get() == Some(&std::thread::current().id()) {
             return;
         }
         let (ran, done) = std::sync::mpsc::channel::<()>();
         drop(epics_base_rs::runtime::background::spawn_future(
-            &thread.exec.handle(),
+            &thread.exec().handle(),
             epics_base_rs::runtime::background::CallbackPriority::Medium,
             async move {
                 let _ = ran.send(());
             },
         ));
         let _ = done.recv();
+    }
+
+    /// Drops the client's hold on its threads as its close ends, as pvxs's
+    /// context threads end with the context, not with the operations that
+    /// outlive it (`client.cpp:1385-1393`); none starts again. The callback
+    /// thread runs on until the monitors and connects on it have ended.
+    pub(crate) fn release_threads(&self) {
+        // Out of the locks: the last hold's drop cancels the tasks parked on
+        // its thread, whose destructors may take them.
+        let _callbacks = std::mem::replace(&mut *self.callbacks.lock(), ClientThreadSlot::Released);
+        #[cfg(exec_backend)]
+        let _tasks = std::mem::replace(&mut *self.tasks.lock(), ClientThreadSlot::Released);
     }
 
     /// Removes and returns the channels with `connect()` registrations.
@@ -814,7 +864,7 @@ impl ConnectionPool {
     #[cfg(exec_backend)]
     pub(crate) fn bind(&self, reactor: Reactor) -> std::io::Result<Reactor> {
         start_once(&self.callbacks, "PVAC-cb")?;
-        Ok(reactor.with_executor(&start_once(&self.tasks, "PVACTASK")?.exec))
+        Ok(reactor.with_executor(start_once(&self.tasks, "PVACTASK")?.exec()))
     }
 
     /// See the `exec_backend` twin: the runtime is the executor here.
@@ -1267,9 +1317,7 @@ impl Channel {
     }
 
     /// The executor this channel's client runs its monitor drains on.
-    pub(crate) fn callbacks(
-        &self,
-    ) -> std::io::Result<&epics_base_rs::runtime::background::DedicatedExecutor> {
+    pub(crate) fn callbacks(&self) -> std::io::Result<Arc<ClientThread>> {
         self.pool.callbacks()
     }
 
@@ -2061,12 +2109,13 @@ impl Channel {
     /// Registers `connector` (pvxs `ConnectBuilder::exec`,
     /// `client.cpp:268-283`): it is told the channel's state now and then each
     /// edge, and the channel resolves itself while it is unbound and has
-    /// connectors. Fails if the callback thread its edges run on cannot start.
+    /// connectors. Returns the callback thread its edges run on, or fails if
+    /// that cannot start.
     pub(crate) fn add_connector(
         self: &Arc<Self>,
         connector: &Arc<Connector>,
-    ) -> std::io::Result<()> {
-        self.callbacks()?;
+    ) -> std::io::Result<Arc<ClientThread>> {
+        let callbacks = self.callbacks()?;
         let mut c = self.link.connectors.lock();
         self.pool
             .watched
@@ -2079,7 +2128,7 @@ impl Channel {
         if c.bound.is_none() {
             c.resolve(self);
         }
-        Ok(())
+        Ok(callbacks)
     }
 
     /// pvxs `~ConnectImpl` (`client.cpp:255-267`): no edge is recorded for
@@ -2099,17 +2148,13 @@ impl Channel {
     /// Runs `connector` on the client's callback thread with the client's
     /// runtime entered, as its monitor drains run, so a callback can use it.
     fn deliver(&self, connector: &Arc<Connector>) {
-        let callbacks = &self
-            .pool
-            .callbacks
-            .get()
-            .expect("add_connector started the callback thread")
-            .exec;
+        // add_connector started the thread; none is left once the client
+        // closed, which told every connector first.
+        let Ok(callbacks) = self.pool.callbacks() else {
+            return;
+        };
         let connector = Arc::clone(connector);
-        drop(
-            self.reactor
-                .spawn_on(callbacks, async move { connector.run() }),
-        );
+        drop(callbacks.spawn(&self.reactor, async move { connector.run() }));
     }
 
     /// Wait until the channel transitions out of its current `Active` state
@@ -3009,6 +3054,68 @@ mod tests {
             peer_version: crate::proto::PVA_VERSION,
         };
         (server, hit)
+    }
+
+    /// A closed client's threads end though a channel of it is still held,
+    /// as an op holds its channel, as pvxs's context threads end with the
+    /// context and not with its operations (`client.cpp:1385-1393`).
+    #[epics_macros_rs::epics_test]
+    async fn a_closed_client_releases_its_threads_while_a_channel_is_held() {
+        let threads = || {
+            epics_base_rs::runtime::task::thread_report()
+                .into_iter()
+                .filter(|t| matches!(t.name(), "PVAC-cb" | "PVACTASK"))
+                .count()
+        };
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let held = client.channel("HELD:CHANNEL:PV").await.unwrap();
+        assert!(threads() > 0, "the client started no thread");
+        client.close();
+        drop(client);
+        let start = std::time::Instant::now();
+        while threads() > 0 {
+            assert!(
+                start.elapsed() < fact_budget::FACT_BUDGET,
+                "a held channel kept the closed client's threads"
+            );
+            epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(held);
+    }
+
+    /// A task parked on the callback thread as its client closes, as a
+    /// monitor drain is, runs to its end, and the thread ends after it.
+    #[epics_macros_rs::epics_test]
+    async fn a_closed_client_keeps_its_callback_thread_for_a_task_on_it() {
+        let callback_threads = || {
+            epics_base_rs::runtime::task::thread_report()
+                .into_iter()
+                .filter(|t| t.name() == "PVAC-cb")
+                .count()
+        };
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel("PARKED:TASK:PV").await.unwrap();
+        let (wake, parked) = tokio::sync::oneshot::channel::<()>();
+        let task = ch.callbacks().unwrap().spawn(ch.reactor(), parked);
+        client.close();
+        drop(client);
+        wake.send(()).unwrap();
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, task)
+            .await
+            .expect("the task never ended")
+            .expect("the close cancelled a task on the callback thread")
+            .unwrap();
+        let start = std::time::Instant::now();
+        while callback_threads() > 0 {
+            assert!(
+                start.elapsed() < fact_budget::FACT_BUDGET,
+                "the callback thread outlived its last task"
+            );
+            epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(ch);
     }
 
     /// A client whose searches go to `sink` alone, so only a test answers.

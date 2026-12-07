@@ -28,7 +28,7 @@ use parking_lot::RwLock;
 use crate::error::{PvaError, PvaResult};
 use crate::pvdata::{FieldDesc, PvField, RpcReply};
 
-use super::channel::{Channel, ConnectCb, ConnectionPool, Connector};
+use super::channel::{Channel, ClientThread, ConnectCb, ConnectionPool, Connector};
 use super::ops_v2::{
     MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, PutSession, RpcArg,
     SubscriptionHandle, get_exec_reply, monitor_values, op_get, op_monitor_events,
@@ -418,6 +418,7 @@ impl ClientInner {
 impl Drop for ClientInner {
     fn drop(&mut self) {
         self.close();
+        self.pool.release_threads();
     }
 }
 
@@ -1283,7 +1284,9 @@ impl PvaClient {
     /// It returns once every `connect()`'s `on_disconnect` for the close has
     /// run, as pvxs runs them during close and then syncs its callback worker
     /// (src/client.cpp:718-733). Called from one of this client's callbacks it
-    /// does not wait: those run after the caller's.
+    /// does not wait: those run after the caller's. Then it lets go of the
+    /// client's threads, which an operation outliving the client does not
+    /// keep; the callback thread ends once the monitors and connects on it have.
     ///
     /// Mirrors pvxs `Context::close` (src/client.cpp:422). Idempotent. Dropping
     /// the last clone of the client runs it too, as pvxs `~Pvt` does
@@ -1291,6 +1294,7 @@ impl PvaClient {
     pub fn close(&self) {
         self.inner.close();
         self.inner.pool.sync_callbacks();
+        self.inner.pool.release_threads();
     }
 
     pub async fn pvget_full(&self, pv_name: &str) -> PvaResult<PvGetResult> {
@@ -2658,10 +2662,11 @@ impl<'a> ConnectBuilder<'a> {
             None => self.client.channel(&self.pv_name).await?,
         };
         let connector = Arc::new(Connector::new(self.on_connect, self.on_disconnect));
-        ch.add_connector(&connector)?;
+        let callbacks = Arc::downgrade(&ch.add_connector(&connector)?);
         Ok(ConnectHandle {
             ch,
             connector,
+            callbacks,
             sync_cancel: self.sync_cancel,
         })
     }
@@ -2688,6 +2693,11 @@ impl<'a> ConnectBuilder<'a> {
 pub struct ConnectHandle {
     ch: Arc<Channel>,
     connector: Arc<Connector>,
+    /// The thread its callbacks run on, which each run holds: gone, none is
+    /// queued or running. Weak, so a handle kept past its client's close
+    /// does not keep the thread, as a pvxs `Connect` does not keep its
+    /// context's worker.
+    callbacks: std::sync::Weak<ClientThread>,
     sync_cancel: bool,
 }
 
@@ -2707,10 +2717,9 @@ impl ConnectHandle {
         self.connector.stop();
         self.ch.remove_connector(&self.connector);
         // One worker runs the callback thread's queue in order, so this runs
-        // after any run of the connector queued before it; with no thread
-        // nothing is queued.
-        if let Ok(callbacks) = self.ch.callbacks() {
-            let _ = self.ch.reactor().spawn_on(callbacks, async {}).await;
+        // after any run of the connector queued before it.
+        if let Some(callbacks) = self.callbacks.upgrade() {
+            let _ = callbacks.spawn(self.ch.reactor(), async {}).await;
         }
     }
 }
@@ -3340,7 +3349,7 @@ mod tests {
     async fn hold_callback_thread(ch: &Arc<Channel>) -> std::sync::mpsc::Sender<()> {
         let (release, held) = std::sync::mpsc::channel::<()>();
         let (started, running) = tokio::sync::oneshot::channel();
-        drop(ch.reactor().spawn_on(ch.callbacks().unwrap(), async move {
+        drop(ch.callbacks().unwrap().spawn(ch.reactor(), async move {
             let _ = started.send(());
             let _ = held.recv();
         }));
@@ -3355,7 +3364,7 @@ mod tests {
     async fn callback_thread_drained(ch: &Arc<Channel>) {
         epics_base_rs::runtime::task::timeout(
             fact_budget::FACT_BUDGET,
-            ch.reactor().spawn_on(ch.callbacks().unwrap(), async {}),
+            ch.callbacks().unwrap().spawn(ch.reactor(), async {}),
         )
         .await
         .expect("the callback thread never drained")

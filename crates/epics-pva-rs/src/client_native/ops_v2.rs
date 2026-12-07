@@ -1767,6 +1767,9 @@ pub struct PutOp {
     present: Option<(PvField, BitSet)>,
     /// `None` for `op_put_begin_unbounded`'s op.
     op_timeout: Option<Duration>,
+    /// Held as pvxs's `OperationBase::chan` is (`clientimpl.h:50`): the
+    /// cache sweep collects only a channel no op holds.
+    channel: Arc<Channel>,
 }
 
 impl std::fmt::Debug for PutOp {
@@ -1871,6 +1874,7 @@ async fn op_put_begin_attempt(
         intro,
         present,
         op_timeout: commit_timeout,
+        channel: channel.clone(),
     })
 }
 
@@ -1908,6 +1912,7 @@ impl PutOp {
             order,
             intro,
             op_timeout,
+            channel,
             ..
         } = self;
 
@@ -1923,6 +1928,7 @@ impl PutOp {
             held,
             intro,
             op_timeout,
+            _channel: channel,
         })
     }
 
@@ -1969,6 +1975,8 @@ pub struct PutSent {
     intro: Arc<FieldDesc>,
     /// `None` for `op_put_begin_unbounded`'s op.
     op_timeout: Option<Duration>,
+    /// See [`PutOp`]'s.
+    _channel: Arc<Channel>,
 }
 
 impl std::fmt::Debug for PutSent {
@@ -2030,6 +2038,7 @@ pub async fn op_put_open(
         held,
         order,
         intro,
+        channel,
         ..
     } = op;
     Ok(PutSession {
@@ -2041,6 +2050,7 @@ pub async fn op_put_open(
         order,
         intro,
         unanswered: None,
+        _channel: channel,
     })
 }
 
@@ -2062,6 +2072,8 @@ pub struct PutSession {
     /// [`PutSession::send_request`] and [`PutSession::take_reply`], each in
     /// the same step as the send or the take it records.
     unanswered: Option<Unanswered>,
+    /// See [`PutOp`]'s.
+    _channel: Arc<Channel>,
 }
 
 /// Which request a [`PutSession`] left unanswered.

@@ -410,6 +410,24 @@ async fn a_put_after_its_channel_ended_is_not_sent() {
     drop(client);
 }
 
+/// An open session and an uncommitted two-phase put hold their channel, as
+/// a pvxs op holds `chan` (`clientimpl.h:50`): two cache sweeps, which
+/// collect a channel nothing holds, leave both usable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_put_keeps_its_channel_through_cache_sweeps() {
+    let (addr, _seen) = spawn_server(Exec::Answer).await;
+    let client = client(addr);
+    let mut session = client.pvput_open("PS:PV", None).await.unwrap();
+    let begun = client.pvput_begin("PS:PV", None, false).await.unwrap();
+    for _ in 0..2 {
+        client.cache_clear("PS:PV").await;
+    }
+    session.put(&value(1.0, 0), &bits(&[1])).await.unwrap();
+    begun.commit(&value(2.0, 0), &bits(&[1])).await.unwrap();
+    drop(session);
+    drop(client);
+}
+
 /// A put whose future was dropped after its DATA went out leaves its
 /// completion — here a refusal — to the next put, which reads past it to
 /// its own.

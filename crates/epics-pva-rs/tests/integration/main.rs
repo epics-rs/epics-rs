@@ -19,6 +19,7 @@ mod a_monitor_waiting_to_reconnect_ends_at_close;
 mod a_polling_loop_backs_off_like_a_monitor;
 mod a_put_resolves_after_its_monitor_callback;
 mod a_put_resolves_beside_its_own_monitor_future;
+mod a_pvalink_put_skips_an_absent_field;
 mod a_ready_put_reply_is_not_held_behind_a_slow_put;
 mod a_text_put_into_a_structured_value_is_refused;
 mod a_typed_value_put_leaves_absent_members_alone;

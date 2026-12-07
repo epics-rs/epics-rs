@@ -420,12 +420,17 @@ async fn send_put(client: &PvaClient, pv_name: &str, sending: Sending) {
         let intro = put.introspection().clone();
         let assignments: Vec<(String, PutLeaf)> = queued
             .into_iter()
-            .map(|(field, sp)| {
+            .filter_map(|(field, sp)| {
+                let path = effective_typed_put_path(&intro, &field);
+                // A link whose field the target lacks is left out, unreported,
+                // and its siblings' writes still go, as `linkBuildPut` skips
+                // it (`pvxs/ioc/pvalink_channel.cpp:145`).
+                intro.bit_for_path(&path)?;
                 let leaf = match sp.value {
                     QueuedPut::Field(f) => PutLeaf::Typed(f),
                     QueuedPut::Str(s) => PutLeaf::Str(s),
                 };
-                (effective_typed_put_path(&intro, &field), leaf)
+                Some((path, leaf))
             })
             .collect();
         put.commit_fields_onto_present(&assignments).await

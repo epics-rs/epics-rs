@@ -114,6 +114,10 @@ pub struct ConnConfig {
 /// GET/PUT/RPC register a `Gpr`, GET_FIELD an `Info`. MONITOR registers a
 /// `Monitor` — a BOUNDED, tail-squashing backlog.
 ///
+/// An entry holds its IOID from `claim_ioid` until the op's owner releases
+/// it (`forget_ioid`) or the circuit ends: the owner releases by number, so
+/// a number freed earlier could be claimed by a new op that release ends.
+///
 /// The bound belongs to MONITOR alone. Every other slot answers a request
 /// the client itself sent, so its frame count is fixed by the op; a
 /// MONITOR is the one slot the *server* drives, and an unbounded channel
@@ -137,6 +141,9 @@ pub(crate) enum IoidSlot {
     /// `queueSize` with pvxs's tail squash
     /// ([`crate::client_native::monitor_queue`]).
     Monitor(crate::client_native::monitor_queue::MonitorSink),
+    /// An op its channel's end took (`end_sid`): routes nothing, as pvxs
+    /// erases the op from `opByIOID` (`client.cpp:198-203`).
+    Ended,
 }
 
 /// A GET, PUT or RPC op as its replies find it: pvxs `GPROp::state`
@@ -1267,7 +1274,11 @@ impl ServerConn {
                                     // Stored under the slot's guard: `forget_ioid`
                                     // removes the slot before the descriptor, so a
                                     // descriptor stored here is removed with it.
-                                    if let Some(_slot) = circuit.by_ioid.get(&ioid) {
+                                    if circuit
+                                        .by_ioid
+                                        .get(&ioid)
+                                        .is_some_and(|slot| !matches!(*slot, IoidSlot::Ended))
+                                    {
                                         circuit.op_introspection.insert(ioid, desc);
                                     }
                                 }
@@ -1615,8 +1626,7 @@ impl ServerConn {
     }
 
     /// Route the circuit's next IOID no op holds to `slot`, as pvxs skips
-    /// the IOIDs in `opByIOID` (client.cpp:132-135): a process-wide counter
-    /// wrapped onto a live monitor and replaced its slot.
+    /// the IOIDs in `opByIOID` (client.cpp:132-135).
     fn claim_ioid(&self, sid: u32, expected_cmd: u8, slot: IoidSlot) -> u32 {
         let ioid = loop {
             let ioid = self.next_ioid.fetch_add(1, Ordering::Relaxed);
@@ -1633,9 +1643,8 @@ impl ServerConn {
     /// Queue one more reply slot behind a [`Self::register_ioid_twoshot`]
     /// ioid's, for a request the op adds after its INIT reply: a PUT's
     /// `GetOPut` readback. Queue it before sending that request, so its
-    /// reply finds a slot. An ioid whose entry is gone (the server
-    /// destroyed the channel) gets a closed receiver, which its await reads
-    /// as a lost connection.
+    /// reply finds a slot. An ioid whose op its channel's end took gets a
+    /// closed receiver, which its await reads as a lost connection.
     pub(crate) fn queue_ioid_reply(&self, ioid: u32) -> oneshot::Receiver<Reply> {
         let (tx, rx) = oneshot::channel();
         // `entry`, not `get_mut`: a second `get_mut` caller takes the
@@ -1701,11 +1710,11 @@ impl ServerConn {
     pub(crate) fn make_ioid_reusable(&self, ioid: u32) -> bool {
         // `entry`, not `get_mut`, as in `queue_ioid_reply`.
         match self.circuit.by_ioid.entry(ioid) {
-            dashmap::Entry::Occupied(mut entry) => {
+            dashmap::Entry::Occupied(mut entry) if matches!(entry.get(), IoidSlot::Gpr(_)) => {
                 entry.insert(IoidSlot::Gpr(GprOp::new(false, ReplyTo::Armed(None))));
                 true
             }
-            dashmap::Entry::Vacant(_) => false,
+            _ => false,
         }
     }
 
@@ -2368,10 +2377,10 @@ fn route_frame(
         return Ok(());
     };
     // Before the command check, as pvxs finds no op to check it against.
-    if let IoidSlot::Gpr(op) = entry.value()
-        && op.state == GprState::Done
-    {
-        return Ok(());
+    match entry.value() {
+        IoidSlot::Gpr(op) if op.state == GprState::Done => return Ok(()),
+        IoidSlot::Ended => return Ok(()),
+        _ => {}
     }
     // verify the incoming frame's command matches the
     // command the IOID was opened with. Mirrors pvxs
@@ -2405,6 +2414,7 @@ fn route_frame(
         IoidSlot::Monitor(sink) => {
             sink.push(frame, fence.issue());
         }
+        IoidSlot::Ended => {}
     }
     Ok(())
 }
@@ -2586,7 +2596,8 @@ fn register_channel(
 /// refused (`chan_stats` is the gate) before any op of the SID is woken, the
 /// order pvxs `Channel::disconnect` keeps (`client.cpp:188-203`), so a woken
 /// op runs again on the channel's next binding. An op so unbound
-/// sends no DESTROY_REQUEST (`take_binding` finds nothing). `destroy_channel`
+/// sends no DESTROY_REQUEST (`take_binding` finds nothing), and its IOID
+/// stays [`IoidSlot::Ended`] until its owner releases it. `destroy_channel`
 /// goes out through the caller's `send` behind the SID's last op frame, as
 /// pvxs sends it for every end of an `Active` channel on a live circuit
 /// (`client.cpp:176-186`), and counts in the channel's tx once queued
@@ -2611,9 +2622,9 @@ fn end_sid(
         }
         let detached = ioid_to_sid.detach(sid);
         for ioid in &detached {
-            // A stale `ioid_to_cmd` entry would make a late frame on the IOID
-            // trip the command-mismatch gate and cancel the circuit.
-            by_ioid.remove(ioid);
+            if let Some(mut slot) = by_ioid.get_mut(ioid) {
+                *slot = IoidSlot::Ended;
+            }
             ioid_to_cmd.remove(ioid);
         }
         detached.len()
@@ -3473,21 +3484,22 @@ pub(crate) mod tests {
             rx_c.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
-        assert!(!by_ioid.contains_key(&1001));
-        assert!(!by_ioid.contains_key(&1002));
-        assert!(by_ioid.contains_key(&1003));
+        for ioid in [1001u32, 1002] {
+            assert!(matches!(
+                by_ioid.get(&ioid).as_deref(),
+                Some(IoidSlot::Ended)
+            ));
+        }
+        assert!(matches!(
+            by_ioid.get(&1003).as_deref(),
+            Some(IoidSlot::Gpr(_))
+        ));
         assert!(ioid_to_sid.sid_of(1001).is_none());
         assert!(ioid_to_sid.sid_of(1003).is_some());
     }
 
-    /// `CMD_DESTROY_CHANNEL` cleanup must remove ALL three IOID maps —
-    /// `by_ioid`, `ioid_to_sid`, AND `ioid_to_cmd` — for every IOID belonging
-    /// to the destroyed sid, the same owner boundary as `unregister_ioid`.
-    ///
-    /// A leaked `ioid_to_cmd` expectation sends a late frame on a destroyed
-    /// IOID into the command-mismatch gate (which consults `ioid_to_cmd`
-    /// before the `by_ioid` lookup), cancelling the whole TCP connection if
-    /// its command differs from the stale entry.
+    /// `CMD_DESTROY_CHANNEL` unbinds each IOID of the destroyed sid and
+    /// drops its command expectation, leaving a slot that routes nothing.
     #[test]
     fn destroy_channel_drops_ioid_to_cmd_entries() {
         let (circuit, writer_tx) = fresh_router();
@@ -3548,9 +3560,11 @@ pub(crate) mod tests {
         )
         .expect("a well-formed frame routes");
 
-        // All three maps cleared for the destroyed sid's IOIDs.
         for ioid in [2001u32, 2002u32] {
-            assert!(!by_ioid.contains_key(&ioid), "by_ioid leaked {ioid}");
+            assert!(matches!(
+                by_ioid.get(&ioid).as_deref(),
+                Some(IoidSlot::Ended)
+            ));
             assert!(
                 ioid_to_sid.sid_of(ioid).is_none(),
                 "ioid_to_sid leaked {ioid}"
@@ -6736,5 +6750,68 @@ pub(crate) mod tests {
             conn.circuit.ioid_to_cmd.get(&live).map(|c| *c),
             Some(Command::Get.code())
         );
+    }
+
+    /// The commands of the frames the client sent before its next
+    /// DESTROY_CHANNEL.
+    async fn sent_before_destroy_channel(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let (mut buf, mut tmp, mut sent) = (Vec::new(), [0u8; 4096], Vec::new());
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            loop {
+                while let Ok(Some((frame, n))) = try_parse_frame_role(&buf, PeerRole::Server) {
+                    buf.drain(..n);
+                    match frame.header.command {
+                        _ if frame.header.flags.is_control() => {}
+                        c if c == Command::DestroyChannel.code() => return,
+                        c => sent.push(c),
+                    }
+                }
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "the client closed the circuit");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        })
+        .await
+        .expect("the client sent no DESTROY_CHANNEL");
+        sent
+    }
+
+    /// The server's DESTROY_CHANNEL leaves its ops' IOIDs held until each
+    /// op's owner releases it, so a wrapped counter cannot give one to a new
+    /// op that the stale owner's release would end.
+    // RTEMS-EXEC-MODEL-ALLOW(1): unverified - written for the exec-backend
+    // suite (hand-built test runtime, mock TCP server), not yet run there.
+    #[tokio::test]
+    async fn a_destroyed_channels_op_holds_its_ioid_until_released() {
+        use tokio::io::AsyncWriteExt;
+        let (conn, mut sock) = validated_circuit().await;
+        let _old = register(&conn, 1, &ChanStat::new("OLD"));
+        let (stale, _stale_replies) = conn.register_ioid_stream(1, Command::Put.code());
+        let order = ByteOrder::Little;
+        let mut bytes = Vec::new();
+        PvaHeader::application(true, order, Command::DestroyChannel.code(), 8)
+            .write_into(&mut bytes);
+        bytes.put_u32(1, order);
+        bytes.put_u32(1, order);
+        sock.write_all(&bytes).await.unwrap();
+        assert!(sent_before_destroy_channel(&mut sock).await.is_empty());
+
+        let _new = register(&conn, 2, &ChanStat::new("NEW"));
+        conn.next_ioid.store(stale, Ordering::Relaxed);
+        let (fresh, _fresh_replies) = conn.register_ioid_stream(2, Command::Put.code());
+        conn.cancel_op(stale);
+        sock.write_all(&unclaimed_create_reply(3)).await.unwrap();
+        assert_eq!(
+            sent_before_destroy_channel(&mut sock).await,
+            Vec::<u8>::new(),
+            "the stale owner's release sent a request"
+        );
+        assert_ne!(fresh, stale);
+        assert!(matches!(
+            conn.circuit.by_ioid.get(&fresh).as_deref(),
+            Some(IoidSlot::Gpr(_))
+        ));
+        assert!(!conn.circuit.by_ioid.contains_key(&stale));
     }
 }

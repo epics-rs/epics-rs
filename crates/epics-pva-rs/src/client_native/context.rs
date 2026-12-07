@@ -11,9 +11,6 @@
 //!   channel instance.
 //! - [`super::ops_v2`] — GET / PUT / MONITOR / RPC; MONITOR transparently
 //!   re-issues INIT + START on every reconnect.
-//!
-//! Public API stays compatible with the previous shape so existing callers
-//! (pvget-rs, pvput-rs, pvmonitor-rs, pvinfo-rs) keep working.
 
 // (1 search-timeout test gated out on the exec backend below; §4.2 UDP search,
 // stage 3.)
@@ -1185,9 +1182,8 @@ impl PvaClient {
     }
 
     /// Terminal shutdown: move the context to a Stopped state. Drops the
-    /// channel cache and closes pooled connections, and — unlike the
-    /// previous behavior — **refuses** all subsequent operations rather
-    /// than transparently re-resolving. After `close()`, every
+    /// channel cache and closes pooled connections, and **refuses** all
+    /// subsequent operations rather than transparently re-resolving. After `close()`, every
     /// `pvget` / `pvput` / `monitor` / `connect` fails with
     /// `Protocol("context closed")` and no new socket is opened, matching
     /// pvxs `Channel::build()`'s refusal once the context has left
@@ -1890,12 +1886,8 @@ impl PvaClient {
 
     /// Fetch the channel's introspection (FieldDesc) using PVA's
     /// dedicated GET_FIELD message — cheaper than [`Self::pvget`]
-    /// because no value bytes are transferred. Previously
-    /// it was implemented as a full GET that discarded the value;
-    /// now uses the proper introspection-only path matching pvxs
-    /// `Context::info(name).exec()`. Critical for large NTNDArray /
-    /// NTTable PVs where pvinfo() was paying a multi-MiB transfer
-    /// cost just to discover the shape.
+    /// because no value bytes are transferred, which matters for large
+    /// NTNDArray / NTTable PVs. Matches pvxs `Context::info(name).exec()`.
     pub async fn pvinfo(&self, pv_name: &str) -> PvaResult<FieldDesc> {
         let ch = self.channel(pv_name).await?;
         crate::client_native::ops_v2::op_get_field(&ch, "", self.inner.config.timeout).await
@@ -2316,7 +2308,7 @@ impl PvaClient {
     /// handed to `on_result(idx, result)` the instant *its* task
     /// completes — in completion order, not after the whole batch joins.
     /// `idx` is the PV's position in `pv_names` so the caller can recover
-    /// the name. A slow or missing PV no longer blocks its siblings from
+    /// the name. A slow or missing PV does not block its siblings from
     /// starting *or* from being reported, and the batch is bounded by one
     /// timeout instead of N.
     ///
@@ -2684,13 +2676,11 @@ impl Drop for ConnectHandle {
 mod tests {
     use super::*;
 
-    // PVX-42: the default monitor must be non-pipelined, matching pvxs
+    // The default monitor must be non-pipelined, matching pvxs
     // `MonitorBuilder` (`clientmon.cpp:50` `pipeline=false`). The builder
     // default `pipeline_size` is the single origin of the default-path
     // `MonitorFlow::window(..)` decision, so pinning it to 0 keeps every
     // default monitor INIT a plain `0x08` (no credit trailer / ACKs).
-    // Pre-fix this defaulted to DEFAULT_PIPELINE_SIZE (4) → every default
-    // subscription went out pipelined (`0x88`).
     #[test]
     fn default_monitor_is_non_pipelined() {
         let b = PvaClientBuilder::new();
@@ -2994,7 +2984,7 @@ mod tests {
         );
     }
 
-    // Regression: a client built with both `share_udp(true)` and a
+    // A client built with both `share_udp(true)` and a
     // non-empty `name_servers` list must keep its name servers, which only
     // its own engine carries.
     #[epics_macros_rs::epics_test]
@@ -3130,16 +3120,11 @@ mod tests {
         }
     }
 
-    /// Regression at the *context* layer: a one-shot client op
-    /// against a never-resolving server must fail at the operation-level
-    /// timeout, NOT hang. This is the bypass the 200 ms
-    /// `MULTI_SERVER_WINDOW` removal exposed — `pvconnect` (connect-and-
-    /// return) and `pvget*`/`pvput*` (then a byte-order pre-read before
-    /// encoding the pvRequest) each awaited a bare `ensure_active()`, which has no
-    /// timeout once the inner cap is gone. The fix routes every one-shot
-    /// resolve through `ops_v2::ensure_active_with_op_timeout`. Pre-fix
-    /// these hung indefinitely (the original symptom was four pvalink
-    /// `b4_*` tests timing out at 120 s in epics-bridge-rs).
+    /// At the *context* layer: a one-shot client op against a
+    /// never-resolving server must fail at the operation-level timeout, NOT
+    /// hang. `ensure_active()` has no timeout of its own, so `pvconnect`
+    /// and `pvget*`/`pvput*` resolve through
+    /// `ops_v2::ensure_active_with_op_timeout`.
     ///
     /// Companion to `channel::tests::initial_search_failure_is_owned_by_op_timeout_not_200ms`,
     /// which guards the same invariant at the `ensure_active` layer; this
@@ -3247,7 +3232,7 @@ mod tests {
             .expect("connect builder");
 
         // No pvget/pvput/monitor is issued. The initial on_disconnect
-        // must still fire promptly. Pre-fix `fired` stayed 0 forever.
+        // must still fire promptly.
         epics_base_rs::runtime::task::timeout(Duration::from_secs(2), async {
             loop {
                 if fired.load(Ordering::SeqCst) >= 1 {

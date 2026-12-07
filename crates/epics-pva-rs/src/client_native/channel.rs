@@ -581,11 +581,11 @@ pub struct ConnectionPool {
     ///
     /// pvxs keys the same map `std::weak_ptr<Connection>` (`clientimpl.h:299`)
     /// for exactly this reason, and `Context::report` skips an entry whose weak
-    /// no longer locks (`client.cpp:470-474`). A strong entry here kept an idle
+    /// no longer locks (`client.cpp:470-474`). A strong entry would keep an idle
     /// zero-channel circuit — socket, reader, writer and heartbeat task — alive
-    /// until `close()`, and kept reporting it as a client connection, because no
-    /// side path (`cacheClear`, `Channel::close`, the cache GC sweep) released
-    /// the entry.
+    /// until `close()`, and report it as a client connection, because no side
+    /// path (`cacheClear`, `Channel::close`, the cache GC sweep) releases the
+    /// entry.
     inner: parking_lot::Mutex<
         std::collections::HashMap<std::net::SocketAddr, std::sync::Weak<ServerConn>>,
     >,
@@ -1443,9 +1443,6 @@ impl Channel {
                         // the re-search parks in the furthest future bucket —
                         // one ring revolution, ~30 s — instead of riding the
                         // ≤1 s tick (pvxs 084336bb, `clientconn.cpp:376-381`).
-                        // With the previous Reconnect placement a server that
-                        // answered SEARCH instantly and then refused CREATE was
-                        // re-asked about once a second, forever.
                         Entry::Reason(SearchReason::CreateRefused)
                     } else {
                         self.ring_entry()
@@ -2157,10 +2154,9 @@ mod tests {
     /// `close()` must route through `set_state` so the SID-close
     /// hook (`ServerConn::router.by_sid_close`) is unregistered when
     /// leaving Active. A direct `state.write()` would leak the entry
-    /// until the connection itself dies (review finding #5).
+    /// until the connection itself dies.
     // `async` because `make_channel` reads the executor a `Channel` spawns
-    // its ops on; that also retires the nested runtime this body used to
-    // build for the one `ensure_active().await`.
+    // its ops on.
     #[epics_macros_rs::epics_test]
     async fn close_transitions_to_closed_via_set_state() {
         let ch = Arc::new(make_channel());
@@ -2203,12 +2199,11 @@ mod tests {
         assert!(!pool.is_shutdown());
     }
 
-    /// Regression: a fresh channel's initial search must NOT
-    /// fail with "no servers found" at the 200 ms `MULTI_SERVER_WINDOW`.
-    /// The inner cap is gone; `ensure_active` stays pending until a
-    /// SEARCH_RESPONSE arrives or the caller's operation-level timeout
-    /// fires. We assert the failure lands at the *operation* timeout,
-    /// not the old 200 ms ceiling.
+    /// A fresh channel's initial search must NOT
+    /// fail with "no servers found" at the 200 ms `MULTI_SERVER_WINDOW`:
+    /// `ensure_active` stays pending until a SEARCH_RESPONSE arrives or the
+    /// caller's operation-level timeout fires, so the failure lands at the
+    /// *operation* timeout.
     ///
     /// Companion to `search_engine::reconnect_find_does_not_complete_without_response`,
     /// which guards the same invariant for the `Reconnect` reason at the
@@ -2264,10 +2259,8 @@ mod tests {
             Err(_) => "timed out — still pending".to_string(),
         };
 
-        // Pre-fix: ensure_active returned Ok(Err("no servers found")) at
-        // ~200 ms, so the outer timeout never fired and `elapsed` was far
-        // below `op_timeout`. Post-fix: find() stays pending, so the
-        // outer timeout owns the failure at ~op_timeout.
+        // find() stays pending, so the outer timeout owns the failure at
+        // ~op_timeout.
         assert!(
             res.is_err(),
             "ensure_active resolved before the op timeout — the 200 ms \
@@ -2334,7 +2327,7 @@ mod tests {
         );
     }
 
-    /// Panic-safety + no-double-dial-under-churn regression.
+    /// Panic-safety and no double dial under churn.
     ///
     /// 1. Panic-safety: if `ServerConn::connect` panics, the
     ///    `RemoveSlotOnDrop` RAII guard must still remove the gate slot

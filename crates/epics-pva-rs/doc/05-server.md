@@ -164,9 +164,10 @@ executor (pvxs `PVXTCP`), apart from the `PVASTASK` monitor tasks.
 
 On accept, the server sends `SetByteOrder` + `CONNECTION_VALIDATION`
 request advertising `["ca", "anonymous"]`. The client replies with a
-chosen method + payload. `parse_client_credentials` (`tcp.rs:213`)
-extracts `user`, `host`, and `roles` (POSIX groups for the `ca`
-method). The resolved `ClientCredentials` is passed to the
+chosen method + payload. `parse_client_credentials` (`tcp.rs`) takes
+the `ca` method's `user`; the host is the peer address, and the roles
+are the account's groups in the server's own database
+(`auth::osd_get_roles`). The resolved `ClientCredentials` is passed to the
 optional `auth_complete` hook configured on `PvaServerConfig`. ACL
 gating belongs in this hook; the protocol-level layer always
 `Status::ok()`s.

@@ -41,9 +41,9 @@ struct {
 as pvxs `buildCAMethod` builds it (`client.cpp:513-516`); neither client
 sends the user's groups.
 
-`server_native/tcp.rs::parse_client_credentials` extracts `user` and
-`host` only. It deliberately does **not** read the wire `groups`/`roles`
-field: trusting client-advertised roles would let any client self-assign
+`server_native/tcp.rs::parse_client_credentials` takes only `user`: the
+ACF host is the connection's peer address. It does **not** read a wire
+`groups`/`roles` field: trusting client-advertised roles would let any client self-assign
 group membership to satisfy an ACF `member group:X` rule (ACL bypass).
 Instead the server re-derives the account's roles itself from the local
 passwd/group database (`auth::osd_get_roles`, mirroring pvxs

@@ -2276,7 +2276,7 @@ impl PvaClient {
 
         // Phase 2: queue the GETs back to back, each through its channel's
         // send gate; a circuit's writer drains what is queued into one
-        // write, and the reader routes each reply to its ioid's Reusable
+        // write, and the reader routes each reply to its ioid's armed
         // slot. A refused send closes its receiver, so Phase 3 runs that
         // GET again.
         for get in &mut gets {

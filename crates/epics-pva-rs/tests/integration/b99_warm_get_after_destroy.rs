@@ -1,7 +1,7 @@
 //! B99: a warm GET whose channel the server destroys runs again at once.
 //!
-//! The warm GET's reply sender lives only in its op's
-//! `IoidSlot::Reusable` entry in `by_ioid` (`arm_ioid_reusable`). A server
+//! The warm GET's reply sender lives only in its op's entry in `by_ioid`
+//! (`arm_ioid_reusable`). A server
 //! DESTROY_CHANNEL makes `end_sid` remove that entry, which drops the
 //! sender, so the GET reads `Disconnected` and runs again on the channel's
 //! next binding instead of waiting out its op timeout, as pvxs

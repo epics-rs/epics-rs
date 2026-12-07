@@ -681,9 +681,9 @@ impl<'a> OneShotOp for OneShotGet<'a> {
     }
 
     /// Cache (sid, ioid, intro, pvRequest) so the next GET on this channel
-    /// with the same INIT pvRequest can take the warm path: the TwoShot slot
-    /// becomes a Reusable slot the warm path arms, and the server keeps the
-    /// binding alive for our reuse.
+    /// with the same INIT pvRequest can take the warm path: the op's slot is
+    /// re-armed for it, and the server keeps the binding alive for our
+    /// reuse.
     fn keep(
         &self,
         channel: &Arc<Channel>,
@@ -4579,11 +4579,10 @@ async fn recv_monitor_init(
     }
 }
 
-/// Single-shot variant of [`await_reply`] for the new TwoShot ioid
-/// router path. Avoids the per-op `unbounded_channel` allocation —
-/// the reader task pops oneshots FIFO from `IoidSlot::TwoShot`'s
-/// VecDeque, so each pipelined GET / PUT response lands directly on
-/// a stack-allocated oneshot future.
+/// Single-shot variant of [`await_reply`]. Avoids the per-op
+/// `unbounded_channel` allocation — the reader task pops oneshots FIFO
+/// from the op's `ReplyTo::Each` VecDeque, so each GET / PUT response
+/// lands directly on a stack-allocated oneshot future.
 async fn await_oneshot_frame(
     rx: tokio::sync::oneshot::Receiver<Reply>,
 ) -> PvaResult<super::decode::Frame> {

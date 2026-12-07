@@ -548,6 +548,11 @@ impl ExceptionHook {
         self.handler.write().take()
     }
 
+    /// The lane it raises exceptions on.
+    pub(crate) fn lane(&self) -> &CallbackLane {
+        &self.lane
+    }
+
     /// The job that raises `exc`, on the lane.
     fn raise(self: &Arc<Self>, exc: CaException) -> impl FnOnce() + Send + 'static {
         let hook = self.clone();
@@ -594,13 +599,14 @@ pub(crate) fn dispatch_exception(slot: &CaExceptionSlot, exc: CaException) {
 }
 
 /// [`dispatch_exception`] for an exception circuit `queue` raises, after
-/// the callbacks the circuit queued before it and none of another's.
+/// the callbacks the circuit queued before it and none of another's, and
+/// before those it queues after ([`CallbackLane::raise_on`]).
 pub(crate) fn dispatch_circuit_exception(
     slot: &CaExceptionSlot,
     queue: &Arc<LaneQueue>,
     exc: CaException,
 ) {
-    slot.lane.run_on(queue, slot.raise(exc));
+    slot.lane.raise_on(queue, slot.raise(exc));
 }
 
 /// libca's default exception handler: `ca_client_context::vSignal`
@@ -818,8 +824,8 @@ impl<T> Answer<T> {
         Self { result, after }
     }
 
-    /// A reply made here rather than read off a circuit (a local refusal, a
-    /// disconnect): no update precedes it.
+    /// A reply made here rather than read off a circuit (a local refusal):
+    /// no update precedes it.
     pub(crate) fn local(result: CaResult<T>) -> Self {
         Self {
             result,
@@ -927,9 +933,15 @@ impl Drop for Delivery {
 
 /// A reply's position in its circuit's [`DeliveryFence`]; `None` when no
 /// update was outstanding.
+#[derive(Clone)]
 pub(crate) struct FencePoint(Option<(Arc<DeliveryFence>, u64)>);
 
 impl FencePoint {
+    /// Behind nothing: settled at once.
+    pub(crate) fn none() -> Self {
+        Self(None)
+    }
+
     async fn reached(self) {
         let Some((fence, at)) = self.0 else {
             return;
@@ -1191,15 +1203,17 @@ impl OpenIo {
         (reads, writes)
     }
 
+    /// Fail each with `Disconnected`, settled at `after`.
     fn fail(
         reads: impl IntoIterator<Item = ReadWaiter>,
         writes: impl IntoIterator<Item = WriteReplyTx>,
+        after: FencePoint,
     ) {
         for waiter in reads {
-            waiter.send(Answer::local(Err(CaError::Disconnected)));
+            waiter.send(Answer::new(Err(CaError::Disconnected), after.clone()));
         }
         for tx in writes {
-            let _ = tx.send(Answer::local(Err(CaError::Disconnected)));
+            let _ = tx.send(Answer::new(Err(CaError::Disconnected), after.clone()));
         }
     }
 }
@@ -1513,13 +1527,14 @@ impl CircuitIo {
         }
     }
 
-    /// Fail the IO of `cids` with `Disconnected`; the circuit stays up.
-    pub(crate) fn fail_io_of(&self, cids: &std::collections::HashSet<u32>) {
+    /// Fail the IO of `cids` with `Disconnected`, settled at `after`; the
+    /// circuit stays up.
+    pub(crate) fn fail_io_of(&self, cids: &std::collections::HashSet<u32>, after: FencePoint) {
         let (reads, writes) = match &mut *self.table.lock() {
             IoTable::Open(open) => open.extract_of(cids),
             IoTable::Closed => return,
         };
-        OpenIo::fail(reads, writes);
+        OpenIo::fail(reads, writes, after);
     }
 
     /// Whether [`close`](Self::close) has not run yet.
@@ -1527,9 +1542,9 @@ impl CircuitIo {
         matches!(*self.table.lock(), IoTable::Open(_))
     }
 
-    /// The circuit is gone: fail every IO it holds and refuse new ones.
-    /// Idempotent.
-    pub(crate) fn close(&self) {
+    /// The circuit is gone: fail every IO it holds, settled at `after`,
+    /// and refuse new ones. Idempotent.
+    pub(crate) fn close(&self, after: FencePoint) {
         let IoTable::Open(open) = std::mem::replace(&mut *self.table.lock(), IoTable::Closed)
         else {
             return;
@@ -1538,6 +1553,7 @@ impl CircuitIo {
         OpenIo::fail(
             open.reads.into_values().filter_map(ReadIo::into_get),
             open.writes.into_values().map(|(_, tx)| tx),
+            after,
         );
     }
 
@@ -1957,7 +1973,10 @@ mod send_backlog_tests {
 
     #[test]
     fn a_waiting_request_fails_once_the_circuit_is_lost() {
-        let losses: [fn(&CircuitIo); 2] = [|io| io.set_unresponsive(true), |io| io.close()];
+        let losses: [fn(&CircuitIo); 2] = [
+            |io| io.set_unresponsive(true),
+            |io| io.close(FencePoint::none()),
+        ];
         for lose in losses {
             let (io, _frames) = queued(SEND_BACKLOG_WAIT_ABOVE + 1);
             let mut wait = pin!(io.send_backlog_drained());
@@ -2873,7 +2892,7 @@ pub(crate) fn dispatch_server_exception(
     ticket: ExceptionTicket,
 ) {
     let raise = slot.raise(exc);
-    slot.lane.run_on(queue, move || {
+    slot.lane.raise_on(queue, move || {
         raise();
         drop(ticket);
     });

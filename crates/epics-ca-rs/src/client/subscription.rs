@@ -2272,7 +2272,7 @@ mod tests {
         let log = Arc::new(StdMutex::new(Vec::new()));
         let calls = log.clone();
         let mut reg = SubscriptionRegistry::new();
-        let (conn_tx, mut conn_rx) = ConnEvents::new(16, 256, lane);
+        let (conn_tx, mut conn_rx) = ConnEvents::new(16, 256, lane.clone());
         reg.add(long_record(
             1,
             Consumer::callback(
@@ -2323,6 +2323,7 @@ mod tests {
             &mut channels,
             &mut reg,
             &snapshots,
+            &lane,
             crate::client::DisconnectKind::CircuitGone,
             |_| true,
             |_| {},

@@ -1960,7 +1960,7 @@ pub(super) mod close {
 
     impl Drop for Owner {
         fn drop(&mut self) {
-            self.0.close();
+            self.0.close(crate::client::types::FencePoint::none());
         }
     }
 
@@ -10437,7 +10437,7 @@ mod reply_circuit_isolation_tests {
         for kind in KINDS {
             let a = CircuitIo::new();
             let (on_a, frame) = install(&a, kind, 91);
-            a.close();
+            a.close(crate::client::types::FencePoint::none());
             assert!(
                 on_a.settled_disconnected().await,
                 "{kind}: the close fails A's IO"

@@ -3958,7 +3958,7 @@ async fn run_coordinator(
                         let mut affected = HashSet::with_capacity(1);
                         affected.insert(cid);
                         if let Some(circuit) = removed.as_ref().and_then(|ch| ch.link.circuit()) {
-                            circuit.fail_io_of(&affected);
+                            circuit.fail_io_of(&affected, lane.point(circuit.queue()));
                         }
                     }
                     CoordRequest::GetWatchdogDelay { cid, reply } => {
@@ -4495,6 +4495,7 @@ async fn run_coordinator(
                             &mut channels,
                             &mut subscriptions,
                             &snapshots,
+                            lane,
                             DisconnectKind::Unresponsive,
                             connected_on,
                             |_| {},
@@ -4685,6 +4686,7 @@ fn disconnect_channels(
     channels: &mut HashMap<u32, ChannelInner>,
     subscriptions: &mut SubscriptionRegistry,
     snapshots: &ChannelSnapshots,
+    lane: &callbacks::CallbackLane,
     kind: DisconnectKind,
     select: impl Fn(&ChannelInner) -> bool,
     mut per_channel: impl FnMut(&mut ChannelInner),
@@ -4724,7 +4726,7 @@ fn disconnect_channels(
         }
     }
     for circuit in circuits {
-        circuit.fail_io_of(&affected_set);
+        circuit.fail_io_of(&affected_set, lane.point(circuit.queue()));
     }
 
     for cid in &affected {
@@ -4798,6 +4800,7 @@ fn handle_server_disconnect(
         channels,
         subscriptions,
         snapshots,
+        exception_slot.lane(),
         DisconnectKind::CircuitGone,
         |ch| ch.cid == cid && ch.link.installed_on(circuit),
         |ch| {
@@ -4919,10 +4922,10 @@ fn handle_disconnect(
         );
     }
 
-    // The circuit's own IO fails next, ahead of its channels' connection
-    // callbacks, and none registers on it after (C `tcpiiu::disconnectAllIO`
-    // under `cac::destroyIIU`).
-    io.close();
+    // The circuit's own IO fails next, after the exception and ahead of its
+    // channels' connection callbacks, and none registers on it after (C
+    // `tcpiiu::disconnectAllIO` under `cac::destroyIIU`).
+    io.close(exception_slot.lane().point(io.queue()));
 
     for ch in channels.values_mut() {
         if matches!(&ch.link, Link::Connecting(on) if Arc::ptr_eq(on, io)) {
@@ -4933,6 +4936,7 @@ fn handle_disconnect(
         channels,
         subscriptions,
         snapshots,
+        exception_slot.lane(),
         DisconnectKind::CircuitGone,
         |ch| ch.link.circuit().is_some_and(|on| Arc::ptr_eq(on, io)),
         |ch| schedule_reconnect(ch, search_tx),
@@ -6174,7 +6178,7 @@ mod waiter_drain_tests {
 
         let mut affected = HashSet::new();
         affected.insert(42u32);
-        io.fail_io_of(&affected);
+        io.fail_io_of(&affected, FencePoint::none());
         assert_eq!(io.pending_sub_updates(), vec![sub_99]);
         assert_ne!(sub_42, sub_99);
 
@@ -6216,7 +6220,7 @@ mod waiter_drain_tests {
         io.insert_write(20, 2, wtx);
 
         let affected: HashSet<u32> = HashSet::new();
-        io.fail_io_of(&affected);
+        io.fail_io_of(&affected, FencePoint::none());
 
         assert!(io.pending_reads().contains(&10));
         assert!(io.pending_writes().contains(&20));
@@ -6257,8 +6261,8 @@ mod waiter_drain_tests {
         // and leave the receiver's Ok intact.
         let mut affected = HashSet::new();
         affected.insert(7u32);
-        io.fail_io_of(&affected);
-        io.close();
+        io.fail_io_of(&affected, FencePoint::none());
+        io.close(FencePoint::none());
 
         let result = rrx.await.expect("oneshot still alive").settle().await;
         assert!(matches!(
@@ -6289,7 +6293,7 @@ mod waiter_drain_tests {
         )
         .expect("an open circuit takes the get");
 
-        io.close();
+        io.close(FencePoint::none());
         assert!(matches!(
             pending.await.expect("answered").settle().await,
             Err(CaError::Disconnected)
@@ -7163,6 +7167,7 @@ mod disconnect_transition_tests {
             &mut channels,
             &mut subscriptions,
             &snapshots,
+            &callbacks::CallbackLane::inline(),
             DisconnectKind::Unresponsive,
             |ch| ch.state() == ChannelState::Connected,
             |_| {},
@@ -7246,6 +7251,7 @@ mod disconnect_transition_tests {
             &mut channels,
             &mut subscriptions,
             &snapshots,
+            &callbacks::CallbackLane::inline(),
             DisconnectKind::CircuitGone,
             |ch| ch.cid == 42,
             |_| {},
@@ -7289,6 +7295,7 @@ mod disconnect_transition_tests {
                 &mut channels,
                 &mut subscriptions,
                 &snapshots,
+                &callbacks::CallbackLane::inline(),
                 kind,
                 |ch| ch.cid == 42,
                 |_| {},
@@ -7436,7 +7443,7 @@ mod deadline_tests {
     #[tokio::test(start_paused = true)]
     async fn a_get_racing_a_disconnect_fails_instead_of_timing_out() {
         let (ch, _frames) = connected();
-        circuit(&ch).close();
+        circuit(&ch).close(FencePoint::none());
         let got = task::timeout(BOUND, ch.get_with_timeout(AN_HOUR)).await;
         assert!(matches!(got, Ok(Err(CaError::Disconnected))), "{got:?}");
         let many = task::timeout(
@@ -7533,7 +7540,7 @@ mod deadline_tests {
         assert!(matches!(first[..], [Ok(_)]), "{first:?}");
         assert!(ch.cached_read.lock().is_some(), "the read is cached");
 
-        circuit(&ch).fail_io_of(&HashSet::from([ch.cid]));
+        circuit(&ch).fail_io_of(&HashSet::from([ch.cid]), FencePoint::none());
 
         let next = get_one_answered(&ch, &mut frames, 2.5).await;
         assert!(
@@ -7703,7 +7710,7 @@ mod deadline_tests {
     #[tokio::test(start_paused = true)]
     async fn a_put_racing_a_disconnect_fails_instead_of_timing_out() {
         let (ch, _frames) = connected();
-        circuit(&ch).close();
+        circuit(&ch).close(FencePoint::none());
         let one = EpicsValue::Double(1.0);
         let put = task::timeout(BOUND, ch.put_with_timeout(&one, AN_HOUR)).await;
         assert!(matches!(put, Ok(Err(CaError::Disconnected))), "{put:?}");
@@ -7740,12 +7747,12 @@ mod deadline_tests {
         let closed_under = ask(&ch).await;
         assert_eq!(next_command(&mut frames), Some(CA_PROTO_READ_NOTIFY));
         assert!(closed_under.lock().unwrap().is_empty());
-        circuit(&ch).close();
-        circuit(&ch).close();
+        circuit(&ch).close(FencePoint::none());
+        circuit(&ch).close(FencePoint::none());
         once(&closed_under, "closed under it");
 
         let (ch, _frames) = connected();
-        circuit(&ch).close();
+        circuit(&ch).close(FencePoint::none());
         once(&ask(&ch).await, "closed before it");
 
         let (ch, frames) = connected();
@@ -7760,7 +7767,7 @@ mod deadline_tests {
     #[tokio::test]
     async fn an_ordered_get_answers_out_of_its_circuits_admission() {
         let (ch, _frames) = connected();
-        circuit(&ch).close();
+        circuit(&ch).close(FencePoint::none());
         let (tx, answered) = std::sync::mpsc::channel();
         let again = ch.clone();
         std::thread::spawn(move || {
@@ -7840,7 +7847,7 @@ mod deadline_tests {
             answer_read(&io, &mut frames)
         );
         assert!(matches!(many[..], [Ok(_)]), "{many:?}");
-        io.close();
+        io.close(FencePoint::none());
         let many = task::timeout(BOUND, CaChannel::get_many_with_timeout(chans, AN_HOUR))
             .await
             .expect("get_many_with_timeout ended");
@@ -7861,7 +7868,7 @@ mod deadline_tests {
         );
         assert!(matches!(many[..], [Ok(_)]), "{many:?}");
 
-        old.close();
+        old.close(FencePoint::none());
         let (write_tx, mut frames) = mpsc::unbounded_channel();
         let new = types::CircuitIo::new();
         ch.snapshots.get_mut(&ch.cid).unwrap().writer =
@@ -7881,7 +7888,7 @@ mod deadline_tests {
         let (ch, _rx) = connected();
         let mut get = Box::pin(ch.get_callback(DBR_TIME_DOUBLE, 1).expect("sent"));
         assert!(task::timeout(AN_HOUR, &mut get).await.is_err());
-        circuit(&ch).fail_io_of(&HashSet::from([ch.cid]));
+        circuit(&ch).fail_io_of(&HashSet::from([ch.cid]), FencePoint::none());
         assert!(matches!(get.await, Err(CaError::Disconnected)));
     }
 

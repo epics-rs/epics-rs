@@ -2034,7 +2034,11 @@ where
         let mut circuit_minor: u16 = 11;
         loop {
             watchdog.note_iteration();
-            body_policy.make_room(addr, &mut accumulated, &mut awaiting);
+            // No room even to read: the circuit ends, as the data circuit's
+            // does (`tcpiiu.cpp:580-586`), and the name server is redialled.
+            if !body_policy.make_room(addr, &mut accumulated, &mut awaiting) {
+                break;
+            }
             tokio::select! {
                 // C `recvDog.sendTimeoutNotify` (`tcpRecvWatchdog.cpp:
                 // 200-214`), as on the data circuit, but without the

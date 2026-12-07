@@ -673,52 +673,81 @@ pub fn spawn_ca_monitor(
         };
         // `%p` of the channel; an address, so the future stays `Send`.
         let chan_id = std::sync::Arc::as_ptr(&channel).cast::<()>() as usize;
-        loop {
-            match channel.next_connection().await {
-                Some(Connection::Connected) => break,
-                Some(Connection::Disconnected) => {}
-                None => return,
+        let (requests, mut requested) = tokio::sync::mpsc::unbounded_channel();
+        let connect_callback = {
+            let (channel, trace, pv_name, cell) =
+                (channel.clone(), trace.clone(), pv_name.clone(), cell.clone());
+            let connected_once = std::sync::atomic::AtomicBool::new(false);
+            move |state| match state {
+                Connection::Connected => {
+                    if connected_once.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        return;
+                    }
+                    let (Some(native_type), Some(element_count)) =
+                        (channel.native_type(), channel.element_count())
+                    else {
+                        return;
+                    };
+                    let dbf_type = native_type as u16;
+                    trace.print(
+                        None,
+                        None,
+                        0,
+                        TraceMask::FLOW,
+                        format_args!(
+                            "PVAttribute:connectCallback: Connect event, PV={pv_name}, chanId={chan_id:#x}, dbfType={dbf_type}, elementCount={element_count}, dbrType={}\n",
+                            dbr_type.chtype()
+                        ),
+                    );
+                    let Some((wire_type, count, data_type)) =
+                        dbr_type.request(native_type, element_count)
+                    else {
+                        trace.print(
+                            None,
+                            None,
+                            0,
+                            TraceMask::ERROR,
+                            format_args!(
+                                "PVAttribute:connectCallback: unknown DBF type = {dbf_type}\n"
+                            ),
+                        );
+                        return;
+                    };
+                    trace.print(
+                        None,
+                        None,
+                        0,
+                        TraceMask::FLOW,
+                        format_args!(
+                            "PVAttribute:connectCallback: Connect event, PV={pv_name}, chanId={chan_id:#x}, type={}\n",
+                            data_type as i32
+                        ),
+                    );
+                    let _ = requests.send((wire_type, count, data_type));
+                }
+                Connection::Disconnected => {
+                    trace.print(
+                        None,
+                        None,
+                        0,
+                        TraceMask::FLOW,
+                        format_args!(
+                            "PVAttribute:connectCallback: Disconnect event, PV={pv_name}, chanId={chan_id:#x}\n"
+                        ),
+                    );
+                    // C keeps the value from before the outage; no IOC vouches
+                    // for it until the first value after the reconnect.
+                    cell.set(NDAttrValue::Undefined);
+                }
             }
-        }
-        let (Some(native_type), Some(element_count)) =
-            (channel.native_type(), channel.element_count())
-        else {
+        };
+        // Called where the monitor's events are, in its place among them.
+        let Ok(_connection) = channel.subscribe_connection(Box::new(connect_callback)) else {
             return;
         };
-        let dbf_type = native_type as u16;
-        trace.print(
-            None,
-            None,
-            0,
-            TraceMask::FLOW,
-            format_args!(
-                "PVAttribute:connectCallback: Connect event, PV={pv_name}, chanId={chan_id:#x}, dbfType={dbf_type}, elementCount={element_count}, dbrType={}\n",
-                dbr_type.chtype()
-            ),
-        );
-        let Some((wire_type, count, data_type)) = dbr_type.request(native_type, element_count)
-        else {
-            trace.print(
-                None,
-                None,
-                0,
-                TraceMask::ERROR,
-                format_args!("PVAttribute:connectCallback: unknown DBF type = {dbf_type}\n"),
-            );
+        let Some((wire_type, count, data_type)) = requested.recv().await else {
             return;
         };
-        trace.print(
-            None,
-            None,
-            0,
-            TraceMask::FLOW,
-            format_args!(
-                "PVAttribute:connectCallback: Connect event, PV={pv_name}, chanId={chan_id:#x}, type={}\n",
-                data_type as i32
-            ),
-        );
-        // The disconnect arrives among the values, so a reconnect's first
-        // value always lands after the outage's Undefined.
         let on_event = move |event: epics_ca_rs::CaResult<Snapshot>| {
             let status = match event {
                 Ok(snapshot) => {
@@ -734,19 +763,9 @@ pub fn spawn_ca_monitor(
                 }
                 Err(e) => e.to_eca_status(epics_ca_rs::CaOp::Read),
             };
+            // libca keeps a disconnect from C's callback
+            // (`oldSubscription::exception`); the connection handler has it.
             if status == ECA_DISCONN {
-                trace.print(
-                    None,
-                    None,
-                    0,
-                    TraceMask::FLOW,
-                    format_args!(
-                        "PVAttribute:connectCallback: Disconnect event, PV={pv_name}, chanId={chan_id:#x}\n"
-                    ),
-                );
-                // C keeps the value from before the outage; no IOC vouches
-                // for it until the first value after the reconnect.
-                cell.set(NDAttrValue::Undefined);
                 return;
             }
             trace.print(
@@ -770,8 +789,9 @@ pub fn spawn_ca_monitor(
         else {
             return;
         };
-        // The subscription lives as long as the channel's connection edges.
-        while channel.next_connection().await.is_some() {}
+        // Held until aborted: the handler keeps the sender, so this wait
+        // keeps its waker.
+        while requested.recv().await.is_some() {}
     })
 }
 

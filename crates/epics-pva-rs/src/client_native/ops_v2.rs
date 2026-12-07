@@ -1389,10 +1389,14 @@ pub async fn op_put_field(
 
 /// Clone the sub-value at a dotted path out of a value tree.
 fn value_at_path(root: &PvField, parts: &[&str]) -> Option<PvField> {
+    field_at_path(root, parts).cloned()
+}
+
+fn field_at_path<'a>(root: &'a PvField, parts: &[&str]) -> Option<&'a PvField> {
     match parts.split_first() {
-        None => Some(root.clone()),
+        None => Some(root),
         Some((head, tail)) => match root {
-            PvField::Structure(s) => s.get_field(head).and_then(|c| value_at_path(c, tail)),
+            PvField::Structure(s) => s.get_field(head).and_then(|c| field_at_path(c, tail)),
             _ => None,
         },
     }
@@ -4794,7 +4798,8 @@ fn assign_fields(
         let (path, leaf) = &assignments[i];
         let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
         let desc = field_desc_at_path(intro, &parts).ok_or_else(|| missing(path))?;
-        let Some(pv) = leaf_into_field(desc, leaf, bit, &mut changed)? else {
+        let cur = field_at_path(&value, &parts);
+        let Some(pv) = leaf_into_field(desc, cur, leaf, bit, &mut changed)? else {
             continue;
         };
         assign_at_path(&mut value, intro, &parts, pv);
@@ -4802,26 +4807,31 @@ fn assign_fields(
     Ok((value, changed))
 }
 
-/// What `leaf` assigns into a field of shape `desc` at `bit`, marking in
-/// `changed` each leaf it writes: pvxs `Value::copyIn` on the field a PUT
-/// addresses, which the put builder rethrows for a named field
-/// (`clientget.cpp:31-38`). A structure takes no scalar, array or text
-/// (`data.cpp:765`), so naming one is an error, never its defaults. Text
-/// parses as the CLI does; typed pvData as [`typed_into_field`].
+/// What `leaf` assigns into a field of shape `desc` at `bit`, holding
+/// `cur`, marking in `changed` each leaf it writes: pvxs `Value::copyIn` on
+/// the field a PUT addresses, which the put builder rethrows for a named
+/// field (`clientget.cpp:31-38`). A structure takes no scalar, array or
+/// text (`data.cpp:765`), so naming one is an error, never its defaults.
+/// Text parses as the CLI does, into a union as [`build_put_union`] puts
+/// it; typed pvData as [`typed_into_field`].
 fn leaf_into_field(
     desc: &FieldDesc,
+    cur: Option<&PvField>,
     leaf: &PutLeaf,
     bit: usize,
     changed: &mut BitSet,
 ) -> PvaResult<Option<PvField>> {
     match leaf {
         PutLeaf::Str(text) => {
-            let pv = build_put_value(desc, text)?;
+            let pv = match desc {
+                FieldDesc::Union { .. } => build_put_union(desc, cur, text)?,
+                _ => build_put_value(desc, text)?,
+            };
             changed.set(bit);
             Ok(Some(pv))
         }
-        PutLeaf::Typed(pv) => typed_into_field(desc, pv, None, bit, changed),
-        PutLeaf::Declared(ty, pv) => typed_into_field(desc, pv, Some(ty), bit, changed),
+        PutLeaf::Typed(pv) => typed_into_field(desc, cur, pv, None, bit, changed),
+        PutLeaf::Declared(ty, pv) => typed_into_field(desc, cur, pv, Some(ty), bit, changed),
     }
 }
 
@@ -4840,6 +4850,7 @@ fn struct_refuses(source: &FieldDesc) -> PvaError {
 fn members_into(
     struct_id: &str,
     fields: &[(String, FieldDesc)],
+    cur: Option<&PvField>,
     src: &PvStructure,
     src_ty: Option<&FieldDesc>,
     bit: usize,
@@ -4865,10 +4876,14 @@ fn members_into(
                 None
             }
         });
+        let child_cur = match cur {
+            Some(PvField::Structure(c)) => c.get_field(name),
+            _ => None,
+        };
         let value = match (child, member) {
             (Some(FieldDesc::Structure { struct_id, fields }), PvField::Structure(s)) => {
                 PvField::Structure(members_into(
-                    struct_id, fields, s, member_ty, child_bit, changed,
+                    struct_id, fields, child_cur, s, member_ty, child_bit, changed,
                 )?)
             }
             (_, PvField::Structure(s)) => match first_leaf(s) {
@@ -4877,7 +4892,7 @@ fn members_into(
             },
             (None, _) => return Err(absent(name)),
             (Some(child), _) => {
-                match typed_into_field(child, member, member_ty, child_bit, changed)? {
+                match typed_into_field(child, child_cur, member, member_ty, child_bit, changed)? {
                     Some(v) => v,
                     None => continue,
                 }
@@ -4901,6 +4916,7 @@ fn first_leaf(s: &PvStructure) -> Option<&str> {
 /// ([`members_into`]), a leaf as [`typed_leaf_into_field`] converts it.
 fn typed_into_field(
     desc: &FieldDesc,
+    cur: Option<&PvField>,
     pv: &PvField,
     src_ty: Option<&FieldDesc>,
     bit: usize,
@@ -4908,12 +4924,12 @@ fn typed_into_field(
 ) -> PvaResult<Option<PvField>> {
     match (desc, pv) {
         (FieldDesc::Structure { struct_id, fields }, PvField::Structure(src)) => {
-            members_into(struct_id, fields, src, src_ty, bit, changed)
+            members_into(struct_id, fields, cur, src, src_ty, bit, changed)
                 .map(|s| Some(PvField::Structure(s)))
         }
         (FieldDesc::Structure { .. }, _) => Err(struct_refuses(&pv.descriptor())),
         _ => {
-            let out = typed_leaf_into_field(desc, pv, src_ty)?;
+            let out = typed_leaf_into_field(desc, cur, pv, src_ty)?;
             if out.is_some() {
                 changed.set(bit);
             }
@@ -4927,23 +4943,25 @@ fn typed_into_field(
 /// (`pvalink_channel.cpp:147-178`): an array field takes the array, a
 /// scalar field the first element converted (`data.cpp:535-593`), and
 /// `None` for an empty array, which pvxs skips. A scalar field takes no
-/// compound (`data.cpp:518-532`); any other field takes `pv` as pvxs
-/// `copyIn` copies it ([`copy_in_field`](crate::pvdata::copy_in_field)),
-/// a scalar into an array field as the one-element array a pvalink's
-/// put queue holds (`pvalink_channel.cpp:149`).
+/// compound (`data.cpp:518-532`); any other field, holding `cur`, takes
+/// `pv` as pvxs `copyIn` copies it
+/// ([`copy_in_field`](crate::pvdata::copy_in_field)), a scalar into an
+/// array field as the one-element array a pvalink's put queue holds
+/// (`pvalink_channel.cpp:149`).
 fn typed_leaf_into_field(
     desc: &FieldDesc,
+    cur: Option<&PvField>,
     pv: &PvField,
     src_ty: Option<&FieldDesc>,
 ) -> PvaResult<Option<PvField>> {
     let FieldDesc::Scalar(t) = desc else {
         if let (FieldDesc::ScalarArray(_), PvField::Scalar(sv)) = (desc, pv) {
             let one = PvField::ScalarArray(vec![sv.clone()]);
-            return crate::pvdata::copy_in_field(desc, None, &one)
+            return crate::pvdata::copy_in_field(desc, cur, None, &one)
                 .map(Some)
                 .ok_or_else(|| refused(desc, &one));
         }
-        return crate::pvdata::copy_in_field(desc, src_ty, pv)
+        return crate::pvdata::copy_in_field(desc, cur, src_ty, pv)
             .map(Some)
             .ok_or_else(|| refused(desc, pv));
     };
@@ -5409,18 +5427,25 @@ fn build_put_value(desc: &FieldDesc, value_str: &str) -> PvaResult<PvField> {
         // pvxs `copyIn` takes no text into a structure (`data.cpp:765`);
         // filling one member would send the rest at their defaults.
         FieldDesc::Structure { .. } => Err(struct_refuses(&FieldDesc::Scalar(ScalarType::String))),
-        FieldDesc::Union { variants, .. } => build_put_union(variants, value_str),
-        FieldDesc::UnionArray { variants, .. } => {
+        FieldDesc::Union { .. } => build_put_union(desc, None, value_str),
+        FieldDesc::UnionArray {
+            struct_id,
+            variants,
+        } => {
             // Element-per-token: each `;`-separated token becomes one
             // union element built via `build_put_union`. An empty input
             // is a legal zero-length array.
+            let element = FieldDesc::Union {
+                struct_id: struct_id.clone(),
+                variants: variants.clone(),
+            };
             let mut items = Vec::new();
             for tok in value_str
                 .split(';')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let elem = build_put_union(variants, tok)?;
+                let elem = build_put_union(&element, None, tok)?;
                 match elem {
                     PvField::Union {
                         selector,
@@ -5480,55 +5505,17 @@ fn build_put_value(desc: &FieldDesc, value_str: &str) -> PvaResult<PvField> {
     }
 }
 
-/// Build a union PUT value. The variant is selected either
-/// explicitly — `value_str` of the form `variantName=payload` (or
-/// `variantName:payload`) — or implicitly by picking the first variant
-/// whose descriptor the bare payload parses against. An empty
-/// `value_str` produces the null union (`selector == -1`).
-fn build_put_union(variants: &[(String, FieldDesc)], value_str: &str) -> PvaResult<PvField> {
-    let trimmed = value_str.trim();
-    if trimmed.is_empty() {
-        return Ok(PvField::Union {
-            selector: -1,
-            variant_name: String::new(),
-            value: Box::new(PvField::Null),
-        });
-    }
-
-    // Explicit `name=payload` / `name:payload` selection. The split
-    // point is the first `=` or `:`; a leading variant name that itself
-    // contains neither is required for the explicit form to engage.
-    let explicit = trimmed
-        .find(['=', ':'])
-        .map(|i| (trimmed[..i].trim(), trimmed[i + 1..].trim()));
-    if let Some((name, payload)) = explicit {
-        if let Some(idx) = variants.iter().position(|(n, _)| n == name) {
-            let (_, vdesc) = &variants[idx];
-            let value = build_put_value(vdesc, payload)?;
-            return Ok(PvField::Union {
-                selector: idx as i32,
-                variant_name: name.to_string(),
-                value: Box::new(value),
-            });
-        }
-        // Name not found — fall through to implicit matching against the
-        // whole `value_str` so e.g. a timestamp "1:2:3" still parses.
-    }
-
-    // Implicit: first variant the bare payload builds against cleanly.
-    for (idx, (name, vdesc)) in variants.iter().enumerate() {
-        if let Ok(value) = build_put_value(vdesc, trimmed) {
-            return Ok(PvField::Union {
-                selector: idx as i32,
-                variant_name: name.clone(),
-                value: Box::new(value),
-            });
-        }
-    }
-    Err(PvaError::InvalidValue(format!(
-        "value '{value_str}' does not match any union variant; \
-         use 'variantName=value' to select explicitly"
-    )))
+/// A union PUT value from text: pvxs `copyIn` of a string into the put's
+/// union holding `cur`, which converts it into the member `cur` selects,
+/// else selects the first member it converts into (`data.cpp:708-727`).
+/// The text is never split and never null.
+fn build_put_union(
+    union: &FieldDesc,
+    cur: Option<&PvField>,
+    value_str: &str,
+) -> PvaResult<PvField> {
+    let text = PvField::Scalar(ScalarValue::String(value_str.into()));
+    crate::pvdata::copy_in_field(union, cur, None, &text).ok_or_else(|| refused(union, &text))
 }
 
 /// Build a variant ("any") PUT value. pvxs `put.cpp:135` assigns the text
@@ -7189,7 +7176,8 @@ mod tests {
             for (path, leaf) in assignments {
                 let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
                 let desc = field_desc_at_path(intro, &parts).unwrap();
-                if let Some(pv) = leaf_into_field(desc, leaf, 0, &mut BitSet::new()).unwrap() {
+                if let Some(pv) = leaf_into_field(desc, None, leaf, 0, &mut BitSet::new()).unwrap()
+                {
                     let mut slot = &mut value;
                     for part in &parts {
                         let PvField::Structure(s) = slot else {
@@ -7391,6 +7379,51 @@ mod tests {
         .unwrap();
         assert_eq!(value_at_path(&value, &["alarm", "severity"]), Some(int(1)));
         assert_eq!(value_at_path(&value, &["alarm", "status"]), Some(int(3)));
+    }
+
+    /// A union the readback holds selected takes a scalar or text into that
+    /// member (data.cpp:724-727), as pvalink's `linkBuildPut` assigns into
+    /// its readback (`pvalink_channel.cpp:147-178`); one nothing selects
+    /// takes it into the first member it converts into (`:708-719`).
+    #[test]
+    fn a_scalar_onto_a_readback_union_goes_into_its_selected_member() {
+        let s = |n: &str| n.to_string();
+        let intro = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![(
+                s("value"),
+                FieldDesc::Union {
+                    struct_id: String::new(),
+                    variants: vec![
+                        (s("s"), FieldDesc::Scalar(ScalarType::String)),
+                        (s("d"), FieldDesc::Scalar(ScalarType::Double)),
+                    ],
+                },
+            )]
+            .into(),
+        };
+        let d = |v: f64| PvField::Union {
+            selector: 1,
+            variant_name: s("d"),
+            value: Box::new(PvField::Scalar(ScalarValue::Double(v))),
+        };
+        let mut base = PvStructure::new("");
+        base.fields.push((s("value"), d(1.0)));
+        let base = PvField::Structure(base);
+        let two_and_a_half = PvField::Scalar(ScalarValue::Double(2.5));
+        for leaf in [
+            PutLeaf::Typed(two_and_a_half.clone()),
+            PutLeaf::Str(s("2.5")),
+        ] {
+            let (value, _) =
+                assign_fields(&intro, base.clone(), BitSet::new(), &[(s("value"), leaf)]).unwrap();
+            assert_eq!(value_at_path(&value, &["value"]), Some(d(2.5)));
+        }
+        let (value, _) =
+            build_field_delta(&intro, &[(s("value"), PutLeaf::Typed(two_and_a_half))]).unwrap();
+        let Some(PvField::Union { selector: 0, .. }) = value_at_path(&value, &["value"]) else {
+            panic!("an unselected union takes 2.5 into `s`: {value:?}")
+        };
     }
 
     /// A typed structure leaf the prototype lacks, at any depth (under a
@@ -7925,42 +7958,24 @@ mod tests {
         }
     }
 
+    /// Text is never split on a member name: pvxs `copyIn` gives the whole
+    /// string to the first member it converts into (`data.cpp:708-719`).
     #[test]
-    fn put_union_explicit_variant_selection() {
+    fn put_union_text_is_not_split_on_a_member_name() {
         let desc = union_desc();
-        let v = build_put_value(&desc, "doubleValue=2.5").unwrap();
-        match &v {
-            PvField::Union {
-                selector,
-                variant_name,
-                value,
-            } => {
-                assert_eq!(*selector, 1);
-                assert_eq!(variant_name, "doubleValue");
-                assert_eq!(**value, PvField::Scalar(ScalarValue::Double(2.5)));
+        for text in ["doubleValue=2.5", "stringValue:hello world", "d:n/a"] {
+            let v = build_put_value(&desc, text).unwrap();
+            match &v {
+                PvField::Union {
+                    selector, value, ..
+                } => {
+                    assert_eq!(*selector, 2, "{text}");
+                    assert_eq!(**value, PvField::Scalar(ScalarValue::String(text.into())));
+                }
+                other => panic!("expected union, got {other:?}"),
             }
-            other => panic!("expected union, got {other:?}"),
+            assert_round_trips(&desc, &v);
         }
-        assert_round_trips(&desc, &v);
-    }
-
-    #[test]
-    fn put_union_explicit_colon_form() {
-        let desc = union_desc();
-        let v = build_put_value(&desc, "stringValue:hello world").unwrap();
-        match &v {
-            PvField::Union {
-                selector, value, ..
-            } => {
-                assert_eq!(*selector, 2);
-                assert_eq!(
-                    **value,
-                    PvField::Scalar(ScalarValue::String("hello world".into()))
-                );
-            }
-            other => panic!("expected union, got {other:?}"),
-        }
-        assert_round_trips(&desc, &v);
     }
 
     #[test]
@@ -7975,11 +7990,21 @@ mod tests {
         assert_round_trips(&desc, &v);
     }
 
+    /// Empty text selects the first member it converts into, as any text
+    /// does; it is not a null union.
     #[test]
-    fn put_union_empty_is_null() {
+    fn put_union_empty_text_selects_the_string_member() {
         let desc = union_desc();
         let v = build_put_value(&desc, "").unwrap();
-        assert!(matches!(v, PvField::Union { selector: -1, .. }));
+        match &v {
+            PvField::Union {
+                selector, value, ..
+            } => {
+                assert_eq!(*selector, 2);
+                assert_eq!(**value, PvField::Scalar(ScalarValue::String("".into())));
+            }
+            other => panic!("expected union, got {other:?}"),
+        }
         assert_round_trips(&desc, &v);
     }
 
@@ -8110,7 +8135,7 @@ mod tests {
                 ("s".into(), FieldDesc::Scalar(ScalarType::String)),
             ],
         };
-        let v = build_put_value(&desc, "i=1; s=hi; 2").unwrap();
+        let v = build_put_value(&desc, "1; hi; 2").unwrap();
         match &v {
             PvField::UnionArray(items) => {
                 assert_eq!(items.len(), 3);
@@ -8170,7 +8195,7 @@ mod tests {
             ]
             .into(),
         };
-        let (v, _) = build_put_value_mode(&desc, PlainValue::Text("intValue=99"), None).unwrap();
+        let (v, _) = build_put_value_mode(&desc, PlainValue::Text("99"), None).unwrap();
         match &v {
             PvField::Structure(s) => match s.get_field("value") {
                 Some(PvField::Union {

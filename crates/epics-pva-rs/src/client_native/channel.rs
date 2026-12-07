@@ -664,6 +664,13 @@ pub struct ConnectionPool {
     tasks: parking_lot::Mutex<ClientThreadSlot>,
 }
 
+/// A connection's `(peer, bytes_rx, bytes_tx, alive, channels)` in
+/// [`ConnectionPool::connection_byte_reports`].
+pub type ConnectionByteReport = (std::net::SocketAddr, u64, u64, bool, Vec<ChannelByteReport>);
+
+/// A channel's `(name, sid, bytes_rx, bytes_tx)` in a [`ConnectionByteReport`].
+pub type ChannelByteReport = (String, u32, u64, u64);
+
 /// One of a client's threads: started by its first user and released as its
 /// client closes, after which none starts again.
 #[derive(Default)]
@@ -891,17 +898,7 @@ impl ConnectionPool {
     /// each `Report::Connection::channels` (src/client.cpp:495-496). When `zero`
     /// is true both the connection and the per-channel counters are reset
     /// after the read (pvxs `report(bool zero)` delta semantics).
-    #[allow(clippy::type_complexity)]
-    pub fn connection_byte_reports(
-        &self,
-        zero: bool,
-    ) -> Vec<(
-        std::net::SocketAddr,
-        u64,
-        u64,
-        bool,
-        Vec<(String, u32, u64, u64)>,
-    )> {
+    pub fn connection_byte_reports(&self, zero: bool) -> Vec<ConnectionByteReport> {
         // An expired weak is a circuit whose last channel and operation are
         // gone, so it is not a connection this client holds — pvxs `report`
         // skips the entry for the same reason (`client.cpp:470-474`).

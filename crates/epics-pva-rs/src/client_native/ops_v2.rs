@@ -4929,7 +4929,8 @@ fn typed_into_field(
 /// `None` for an empty array, which pvxs skips. A scalar field takes no
 /// compound (`data.cpp:518-532`); any other field takes `pv` as pvxs
 /// `copyIn` copies it ([`copy_in_field`](crate::pvdata::copy_in_field)),
-/// a scalar into an array field as a one-element array.
+/// a scalar into an array field as the one-element array a pvalink's
+/// put queue holds (`pvalink_channel.cpp:149`).
 fn typed_leaf_into_field(
     desc: &FieldDesc,
     pv: &PvField,
@@ -4937,7 +4938,10 @@ fn typed_leaf_into_field(
 ) -> PvaResult<Option<PvField>> {
     let FieldDesc::Scalar(t) = desc else {
         if let (FieldDesc::ScalarArray(_), PvField::Scalar(sv)) = (desc, pv) {
-            return Ok(Some(PvField::ScalarArray(vec![sv.clone()])));
+            let one = PvField::ScalarArray(vec![sv.clone()]);
+            return crate::pvdata::copy_in_field(desc, None, &one)
+                .map(Some)
+                .ok_or_else(|| refused(desc, &one));
         }
         return crate::pvdata::copy_in_field(desc, src_ty, pv)
             .map(Some)
@@ -6868,6 +6872,25 @@ mod tests {
 
             let boolean = nt(FieldDesc::Scalar(ScalarType::Boolean));
             assert!(put(&boolean, PvField::Scalar(ScalarValue::Double(1.0))).is_err());
+        }
+
+        /// A scalar into an array field is converted to the element type,
+        /// and one that does not convert is refused rather than put as 0.
+        #[test]
+        fn typed_scalar_into_an_array_field_converts_or_is_refused() {
+            let intro = FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalarArray:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::ScalarArray(ScalarType::Double))].into(),
+            };
+            let put = |pv: PvField| {
+                build_field_delta(&intro, &[("value".to_string(), PutLeaf::Typed(pv))])
+            };
+            let (value, _) = put(PvField::Scalar(ScalarValue::Int(3))).unwrap();
+            assert_eq!(
+                value_at_path(&value, &["value"]),
+                Some(PvField::ScalarArray(vec![ScalarValue::Double(3.0)]))
+            );
+            assert!(put(PvField::Scalar(ScalarValue::String("abc".into()))).is_err());
         }
 
         /// A union or `any` field is no structure: it still takes a

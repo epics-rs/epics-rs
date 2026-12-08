@@ -1518,7 +1518,6 @@ mod chan_table {
     // suspended on this channel, and a second copy of those guards would let a
     // dropped clone cancel a wait the live channel still needs. Nothing clones
     // a channel — the read loop owns the one instance and hands out `&`/`&mut`.
-    #[allow(dead_code)]
     pub(super) struct ChannelState {
         pub(super) name: RecordName,
         pub(super) cid: u32,
@@ -1909,7 +1908,6 @@ async fn catch_handler_panic<T>(fut: impl std::future::Future<Output = T>) -> Re
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 struct OpState {
     intro: Arc<FieldDesc>,
     kind: OpKind,
@@ -1936,21 +1934,6 @@ struct OpState {
     /// Pulsed when `monitor_window` transitions from 0 → >0 so the
     /// subscriber loop can wake up and resume emission.
     monitor_window_notify: Option<Arc<tokio::sync::Notify>>,
-    /// MONITOR pause flag. pvxs subcmd `0x04` (without the
-    /// `0x40` start bit) signals "stop emitting events but keep the
-    /// op alive"; pvxs `Subscription::pause(true)` uses this. The
-    /// subscriber task checks before emit and skips when `true`.
-    /// Pulsed via the same notify as the credit window so the loop
-    /// wakes on resume.
-    monitor_paused: Arc<std::sync::atomic::AtomicBool>,
-    /// pulsed on RESUME so the subscriber loop wakes and
-    /// flushes the value it squashed while paused — for both pipelined
-    /// and non-pipelined monitors (the credit `monitor_window_notify`
-    /// is `None` for non-pipelined, so resume needs its own wake). pvxs
-    /// keeps posting into the monitor queue while Idle and drains it on
-    /// START (`servermon.cpp:211-220,671-688`); the Rust equivalent is
-    /// "hold the squashed latest value, emit on resume".
-    monitor_resume: Arc<tokio::sync::Notify>,
     /// Per-PV pipeline-window watermark levels
     /// `(low, high)` for this monitor op (from
     /// [`crate::server_native::ChannelSource::monitor_watermarks`]), or
@@ -2528,7 +2511,6 @@ impl MonitorStartControl {
         }
     }
 
-    #[cfg(tokio_backend)]
     /// True iff the most recent edge set this monitor Executing — a real
     /// MONITOR START not yet followed by STOP/PAUSE/CANCEL. The subscriber's
     /// emit gate follows this same state via the `monitor_exec` watch; this
@@ -6404,8 +6386,6 @@ fn non_monitor_op_state(intro: Arc<FieldDesc>, kind: OpKind, mask: BitSet) -> Op
         mask,
         monitor_window: None,
         monitor_window_notify: None,
-        monitor_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        monitor_resume: Arc::new(tokio::sync::Notify::new()),
         monitor_wm: None,
         monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         monitor_op_id: next_op_id(),
@@ -6867,20 +6847,13 @@ async fn handle_destroy_channel(
 /// `MonitorOp` (and the source's onSubscribe state) stays alive so a
 /// later START restores Executing without re-issuing the subscription.
 ///
-/// Cancel-vs-destroy refactor: previously the Rust handler
-/// dropped `monitor_abort` and cleared `monitor_started`, which aborted
-/// the subscriber task and forced a full re-spawn on the next START.
-/// That heavy path: (1) re-subscribed at the source, potentially
-/// dropping queued events between cancel and START, and (2) re-took the
-/// type/ACL/filter setup cost. Mirroring pvxs, we now flip
-/// `monitor_paused=true` and keep the subscriber task alive. The
-/// subscriber loop already gates emission on `monitor_paused`, so this
-/// suspends events without tearing the task down. The matching
-/// START (subcmd 0x44 — start | process) clears `monitor_paused` via
-/// the existing resume path at handle_op, transitioning back to
-/// Executing without a re-subscribe. DESTROY (`CMD_DESTROY_REQUEST`)
-/// still removes the op outright, dropping `monitor_abort` and
-/// aborting the task — the only path that releases source-side state.
+/// A MONITOR's subscriber task stays alive: the op's
+/// [`MonitorStartControl`] takes the Executing→Idle edge, which the
+/// subscriber's emit gate follows, and the next START (subcmd 0x44) turns
+/// it back to Executing without a re-subscribe. DESTROY
+/// (`CMD_DESTROY_REQUEST`) still removes the op outright, dropping
+/// `monitor_abort` and aborting the task — the only path that releases
+/// source-side state.
 fn handle_cancel_request(frame: &Frame, channels: &mut ChannelTable) -> PvaResult<()> {
     // Decode with the frame's own header order (pvxs conn.cpp:195-198).
     let order = frame.order();
@@ -6923,8 +6896,6 @@ fn handle_cancel_request(frame: &Frame, channels: &mut ChannelTable) -> PvaResul
             // single start-control owner so `notify_monitor_start(false)`
             // fires once (no-op if already paused / never started);
             // DESTROY's terminal stop comes from `Drop`.
-            op.monitor_paused
-                .store(true, std::sync::atomic::Ordering::Relaxed);
             if let Some(ctl) = &op.monitor_start_ctl {
                 ctl.set(false);
             }
@@ -7817,8 +7788,6 @@ async fn handle_op(
             mask,
             monitor_window,
             monitor_window_notify,
-            monitor_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            monitor_resume: Arc::new(tokio::sync::Notify::new()),
             monitor_wm,
             monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             monitor_op_id: next_op_id(),
@@ -8443,7 +8412,7 @@ async fn handle_op(
             // `onHighMark`, `onStart`, or any state change. A malformed
             // combined frame — `0xC4` (ACK|START) or `0x84` (ACK|STOP) with no
             // ACK `u32` — must therefore NOT fire `notify_monitor_start` or
-            // mutate `monitor_paused`/the resume waiters before this decode.
+            // move the Executing edge before this decode.
             // Hoisting the decode above the START/STOP block makes those side
             // effects unreachable on a bad ACK. `cur` is consumed by nothing
             // else in this arm, so this is the sole frame-payload read; a
@@ -8548,12 +8517,9 @@ async fn handle_op(
             // accrued into the op's bounded FIFO), so START/STOP here only flip
             // the Executing edge on the op's single start-control owner; the
             // subscriber's emit gate (its `monitor_exec` watch) follows that
-            // edge. `monitor_paused` mirrors the Idle/paused state for the
-            // cancel-parity tests.
+            // edge.
             if let Some(op) = ch.ops().get(&ioid) {
                 if is_stop {
-                    op.monitor_paused
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     // Executing->Idle: the consumer suspends emission, holding
                     // the FIFO (up to queueSize) for the next START. The op's
                     // single start-control owner fires notify_monitor_start(false)
@@ -8562,8 +8528,6 @@ async fn handle_op(
                         ctl.set(false);
                     }
                 } else if is_start {
-                    op.monitor_paused
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
                     // Idle->Executing on EVERY start. `MonitorStartControl::set`
                     // is edge-triggered (only fires the source edge + watch
                     // publish on a real transition), so a redundant START on an
@@ -15378,8 +15342,6 @@ mod tests {
                 mask: BitSet::new(),
                 monitor_window: Some(window),
                 monitor_window_notify: Some(Arc::new(tokio::sync::Notify::new())),
-                monitor_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                monitor_resume: Arc::new(tokio::sync::Notify::new()),
                 monitor_wm: None,
                 monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
                 monitor_op_id: next_op_id(),
@@ -15645,15 +15607,13 @@ mod tests {
 
     #[cfg(tokio_backend)]
     /// Build a single started MONITOR op for the ACK validate-order tests.
-    /// `paused` is the caller-held `monitor_paused` handle (so it can assert
-    /// on it after the call); `executing` fires the initial Idle->Executing
+    /// `executing` fires the initial Idle->Executing
     /// edge on `monitor_start_ctl` (recording "start:true" — callers clear the
     /// log after build when they need a clean slate); `wm`, when set, also
     /// seeds the watermark sequence to the "below high" (drained) parity so an
     /// ACK refill can cross HIGH.
     fn ack_order_channels(
         ids: (u32, u32),
-        paused: Arc<std::sync::atomic::AtomicBool>,
         executing: bool,
         window: Arc<std::sync::atomic::AtomicU32>,
         wm: Option<(usize, usize)>,
@@ -15669,8 +15629,6 @@ mod tests {
         op.monitor_started = true;
         op.monitor_window = Some(window);
         op.monitor_window_notify = Some(Arc::new(tokio::sync::Notify::new()));
-        op.monitor_paused = paused;
-        op.monitor_resume = Arc::new(tokio::sync::Notify::new());
         op.monitor_wm = wm;
         // even parity = "below high" (a drained window awaiting refill), odd =
         // "above" (full window). `cross_watermark` fires HIGH only from the
@@ -15711,16 +15669,24 @@ mod tests {
         channels
     }
 
+    fn monitor_executing(channels: &ChannelTable, sid: u32, ioid: u32) -> bool {
+        channels
+            .get(&sid)
+            .and_then(|c| c.ops().get(&ioid))
+            .and_then(|op| op.monitor_start_ctl.as_ref())
+            .expect("a MONITOR op with its start control")
+            .is_executing()
+    }
+
     #[cfg(tokio_backend)]
     /// A truncated `0xC4` (ACK|START) frame with no ACK `u32` must be a
-    /// connection-fatal Decode error with NO START side effect: `monitor_paused`
-    /// stays paused and `notify_monitor_start` never fires. pvxs
+    /// connection-fatal Decode error with NO START side effect: the monitor
+    /// stays Idle and `notify_monitor_start` never fires. pvxs
     /// (servermon.cpp:599-608) reads/validates the ACK count before any op
-    /// lookup or `onStart`. Pre-fix the START block ran first, clearing the
-    /// pause and firing `notify_monitor_start(true)` before the decode error.
+    /// lookup or `onStart`.
     #[epics_macros_rs::epics_test]
     async fn monitor_combined_ack_start_truncated_no_side_effect() {
-        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use std::sync::atomic::AtomicU32;
         let order = ByteOrder::Little;
         let (sid, ioid) = (3u32, 88u32);
         let intro = three_field_intro();
@@ -15731,18 +15697,10 @@ mod tests {
             log: log.clone(),
         });
         let window = Arc::new(AtomicU32::new(0));
-        // paused=true so a real START would resume (observable); ctl Idle
-        // (executing=false) so a real START would fire notify_monitor_start.
-        let paused = Arc::new(AtomicBool::new(true));
-        let mut channels = ack_order_channels(
-            (sid, ioid),
-            paused.clone(),
-            false,
-            window.clone(),
-            None,
-            &src,
-            &intro,
-        );
+        // ctl Idle (executing=false) so a real START would fire
+        // notify_monitor_start.
+        let mut channels =
+            ack_order_channels((sid, ioid), false, window.clone(), None, &src, &intro);
         log.lock().clear();
 
         let (tx, _rx) = test_srv_tx(8);
@@ -15785,8 +15743,8 @@ mod tests {
             "expected a Decode (connection-reset) error, got {err:?}"
         );
         assert!(
-            paused.load(Ordering::Relaxed),
-            "a rejected ACK|START must NOT clear monitor_paused before the decode error"
+            !monitor_executing(&channels, sid, ioid),
+            "a rejected ACK|START must NOT start the monitor before the decode error"
         );
         assert!(
             log.lock().is_empty(),
@@ -15797,13 +15755,11 @@ mod tests {
 
     #[cfg(tokio_backend)]
     /// A truncated `0x84` (ACK|STOP) frame with no ACK `u32` must be a
-    /// connection-fatal Decode error with NO STOP side effect: `monitor_paused`
-    /// stays cleared and `notify_monitor_start(false)` never fires. Pre-fix the
-    /// STOP block stored `monitor_paused=true` and fired the stop edge before
-    /// the decode error.
+    /// connection-fatal Decode error with NO STOP side effect: the monitor
+    /// stays Executing and `notify_monitor_start(false)` never fires.
     #[epics_macros_rs::epics_test]
     async fn monitor_combined_ack_stop_truncated_no_side_effect() {
-        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use std::sync::atomic::AtomicU32;
         let order = ByteOrder::Little;
         let (sid, ioid) = (3u32, 88u32);
         let intro = three_field_intro();
@@ -15814,18 +15770,10 @@ mod tests {
             log: log.clone(),
         });
         let window = Arc::new(AtomicU32::new(0));
-        // paused=false and ctl Executing (executing=true) so a real STOP would
-        // pause and fire notify_monitor_start(false).
-        let paused = Arc::new(AtomicBool::new(false));
-        let mut channels = ack_order_channels(
-            (sid, ioid),
-            paused.clone(),
-            true,
-            window.clone(),
-            None,
-            &src,
-            &intro,
-        );
+        // ctl Executing (executing=true) so a real STOP would pause and fire
+        // notify_monitor_start(false).
+        let mut channels =
+            ack_order_channels((sid, ioid), true, window.clone(), None, &src, &intro);
         log.lock().clear(); // drop the build-time "start:true" edge
 
         let (tx, _rx) = test_srv_tx(8);
@@ -15868,8 +15816,8 @@ mod tests {
             "expected a Decode (connection-reset) error, got {err:?}"
         );
         assert!(
-            !paused.load(Ordering::Relaxed),
-            "a rejected ACK|STOP must NOT set monitor_paused before the decode error"
+            monitor_executing(&channels, sid, ioid),
+            "a rejected ACK|STOP must NOT stop the monitor before the decode error"
         );
         assert!(
             log.lock().is_empty(),
@@ -15881,11 +15829,10 @@ mod tests {
     #[cfg(tokio_backend)]
     /// A well-formed `0xC4` (ACK|START) refills the window AND resumes, and
     /// pvxs (servermon.cpp:643-689) applies ACK refill THEN START, so the
-    /// `onHighMark` (Resume watermark) precedes `onStart`. Pre-fix the START
-    /// block ran first, reversing the order to [start, watermark].
+    /// `onHighMark` (Resume watermark) precedes `onStart`.
     #[epics_macros_rs::epics_test]
     async fn monitor_combined_ack_start_wellformed_acks_before_start() {
-        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use std::sync::atomic::{AtomicU32, Ordering};
         let order = ByteOrder::Little;
         let (sid, ioid) = (3u32, 88u32);
         let intro = three_field_intro();
@@ -15895,13 +15842,11 @@ mod tests {
             value: three_field_value(0, 0, 0),
             log: log.clone(),
         });
-        // Drained window (0) with high=0 so any refill crosses HIGH; paused so
-        // START is a real resume; ctl Idle so the resume fires onStart(true).
+        // Drained window (0) with high=0 so any refill crosses HIGH; ctl Idle
+        // so START is a real resume and fires onStart(true).
         let window = Arc::new(AtomicU32::new(0));
-        let paused = Arc::new(AtomicBool::new(true));
         let mut channels = ack_order_channels(
             (sid, ioid),
-            paused.clone(),
             false,
             window.clone(),
             Some((0, 0)),
@@ -15952,7 +15897,7 @@ mod tests {
             "ACK must refill the window by the decoded count"
         );
         assert!(
-            !paused.load(Ordering::Relaxed),
+            monitor_executing(&channels, sid, ioid),
             "a well-formed START must resume the monitor"
         );
         assert_eq!(
@@ -16352,9 +16297,9 @@ mod tests {
     async fn cancel_request_pauses_monitor_without_aborting() {
         // cancel-vs-destroy parity: pvxs serverconn.cpp:262-289
         // transitions Executing→Idle and fires onCancel, but the
-        // underlying op + subscription stay alive. Our model: flip
-        // `monitor_paused` so the subscriber suspends emission, leaving
-        // the abort guard untouched so the spawned task survives.
+        // underlying op + subscription stay alive. Our model: take the
+        // Executing→Idle edge on the op's start control, leaving the abort
+        // guard untouched so the spawned task survives.
         let order = ByteOrder::Little;
         let sid: u32 = 7;
         let ioid: u32 = 99;
@@ -16376,9 +16321,16 @@ mod tests {
         // Taking the entry is what starts the subscriber, as in the writer.
         wire.recv().await.expect("the hosting entry");
         let abort = Arc::new(abort);
-        let paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let source: DynSource = Arc::new(crate::server_native::SharedSource::new());
+        let (exec_tx, _exec_rx) = tokio::sync::watch::channel(false);
+        let ctl = Arc::new(MonitorStartControl::new(
+            source.clone(),
+            "dut".into(),
+            bfr12_anon_ctx(),
+            exec_tx,
+        ));
+        ctl.set(true);
         let mut channels = ChannelTable::new();
         let mut ops = HashMap::new();
         ops.insert(
@@ -16391,8 +16343,6 @@ mod tests {
                 mask: BitSet::new(),
                 monitor_window: None,
                 monitor_window_notify: None,
-                monitor_paused: paused.clone(),
-                monitor_resume: Arc::new(tokio::sync::Notify::new()),
                 monitor_wm: None,
                 monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
                 monitor_op_id: next_op_id(),
@@ -16402,7 +16352,7 @@ mod tests {
                 pv_request: None,
                 monitor_options: crate::server_native::source::MonitorOptions::default(),
                 data_task_abort: None,
-                monitor_start_ctl: None,
+                monitor_start_ctl: Some(ctl),
                 exec_state: ExecState::Idle,
                 last_request: false,
                 put_sink: None,
@@ -16430,8 +16380,8 @@ mod tests {
         handle_cancel_request(&frame, &mut channels).expect("well-formed CancelRequest");
 
         // pvxs parity: op stays in the map, started flag stays set, abort
-        // guard stays attached, pause flag flips on. Subsequent START
-        // (subcmd 0x44) flips pause off via handle_op's resume path.
+        // guard stays attached, and the monitor goes Idle. A later START
+        // (subcmd 0x44) turns it back to Executing.
         let op = channels
             .get(&sid)
             .and_then(|c| c.ops().get(&ioid))
@@ -16445,8 +16395,8 @@ mod tests {
             "abort guard must stay — cancel preserves subscriber task"
         );
         assert!(
-            paused.load(std::sync::atomic::Ordering::Relaxed),
-            "monitor_paused must flip on so the subscriber suspends emission"
+            !monitor_executing(&channels, sid, ioid),
+            "cancel must take the Idle edge the subscriber's emit gate follows"
         );
 
         // Drop our test-side abort handle so the spawned task can exit
@@ -20012,8 +19962,6 @@ mod tests {
                 mask: BitSet::new(),
                 monitor_window: None,
                 monitor_window_notify: None,
-                monitor_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                monitor_resume: Arc::new(tokio::sync::Notify::new()),
                 monitor_wm: None,
                 monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
                 monitor_op_id: next_op_id(),

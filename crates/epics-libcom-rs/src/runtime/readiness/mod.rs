@@ -1009,8 +1009,8 @@ impl Drop for Poller {
     }
 }
 
-/// The poller a client's sockets share, started on first use and replaced
-/// when it stops, at most once per
+/// The poller a client's or a server's sockets share, started on first use
+/// and replaced when it stops, at most once per
 /// [`RestartPause`](crate::runtime::restart::RestartPause). A [`get`](Self::get) in
 /// the pause waits for it to end, so the pause slows its callers and fails
 /// none of them.
@@ -1022,8 +1022,15 @@ pub struct PollerSlot {
 
 struct SlotState {
     pause: crate::runtime::restart::RestartPause,
-    /// The last start's poller, `None` when it failed.
-    poller: Option<Arc<Poller>>,
+    held: Held,
+}
+
+enum Held {
+    /// No start yet, or the last one failed.
+    Nothing,
+    Poller(Arc<Poller>),
+    /// [`PollerSlot::close`]d: no poller starts again.
+    Closed,
 }
 
 impl PollerSlot {
@@ -1033,14 +1040,43 @@ impl PollerSlot {
             priority,
             state: Mutex::new(SlotState {
                 pause: crate::runtime::restart::RestartPause::new(),
-                poller: None,
+                held: Held::Nothing,
             }),
+        }
+    }
+
+    /// A slot whose first poller is started now, so that one that will not
+    /// start is the caller's error.
+    pub fn started(
+        name: &'static str,
+        priority: crate::runtime::task::ThreadPriority,
+    ) -> io::Result<Self> {
+        let mut slot = Self::new(name, priority);
+        let state = slot
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pause.start(None);
+        state.held = Held::Poller(Poller::new(name, priority)?);
+        Ok(slot)
+    }
+
+    /// Stop the poller, and start none again: a [`get`](Self::get) from now
+    /// on fails.
+    pub fn close(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Held::Poller(poller) = std::mem::replace(&mut state.held, Held::Closed) {
+            poller.shutdown();
         }
     }
 
     /// The running poller, or a new one. In the pause after one that stopped
     /// or would not start, this waits for the pause to end; the caller's own
-    /// timeout is what bounds that wait. An error is a start that failed.
+    /// timeout is what bounds that wait. An error is a start that failed, or
+    /// the slot [`close`](Self::close)d.
     pub async fn get(&self) -> io::Result<Arc<Poller>> {
         loop {
             match self.running_or_start() {
@@ -1057,14 +1093,17 @@ impl PollerSlot {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let ran = match &state.poller {
-            Some(poller) => match poller.stopped() {
+        let ran = match &state.held {
+            Held::Poller(poller) => match poller.stopped() {
                 None => return Ok(Ok(Arc::clone(poller))),
                 Some(stopped) => state.pause.started_at().map(|at| {
                     crate::runtime::task::Instant::from(stopped).saturating_duration_since(at)
                 }),
             },
-            None => None,
+            Held::Nothing => None,
+            Held::Closed => {
+                return Ok(Err(io::Error::other("readiness poller slot is closed")));
+            }
         };
         let left = state.pause.left();
         if !left.is_zero() {
@@ -1072,7 +1111,10 @@ impl PollerSlot {
         }
         let pause = state.pause.start(ran);
         let started = Poller::new(self.name, self.priority);
-        state.poller = started.as_ref().ok().cloned();
+        state.held = match &started {
+            Ok(poller) => Held::Poller(Arc::clone(poller)),
+            Err(_) => Held::Nothing,
+        };
         match (&started, ran) {
             (Err(e), _) => crate::stderr_println!(
                 "epics-rs: readiness poller {} cannot start: {e}; the next try no sooner \
@@ -2185,6 +2227,10 @@ mod tests {
 
     fn stop(poller: &Poller) {
         poller.shutdown();
+        wait_stopped(poller);
+    }
+
+    fn wait_stopped(poller: &Poller) {
         let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while poller.stopped().is_none() {
             assert!(
@@ -2204,7 +2250,7 @@ mod tests {
         let state = &mut *state;
         let start = state.pause.last_mut().expect("a start");
         start.at = start.at.checked_sub(d).expect("rewind");
-        if let Some(poller) = &state.poller {
+        if let Held::Poller(poller) = &state.held {
             let mut armed = poller.inner.armed();
             armed.stopped = armed.stopped.map(|at| at.checked_sub(d).expect("rewind"));
         }
@@ -2313,6 +2359,21 @@ mod tests {
             started_at(&slot) >= pause_ends,
             "the start waited for the pause"
         );
+    }
+
+    /// A slot started at construction hands out that poller, and a closed
+    /// one stops it and starts no other, however long after.
+    #[test]
+    fn zc_a_closed_slot_starts_no_poller() {
+        let slot = PollerSlot::started("RDTZC", ThreadPriority::CaServerHigh).expect("started");
+        let first = get_now(&slot).expect("no pause").expect("the first poller");
+        slot.close();
+        wait_stopped(&first);
+        elapse(&slot, RESTART_PAUSE_MAX);
+        get_now(&slot)
+            .expect("a closed slot does not wait")
+            .err()
+            .expect("a closed slot starts nothing");
     }
 
     /// A start that fails is an attempt: the one after it waits its pause.

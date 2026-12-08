@@ -97,21 +97,25 @@ impl Backend for PollBackend {
         changes: &[Change],
         closing: &mut Vec<Leaving>,
         ready: &mut Vec<(RawFd, Interest)>,
+        refused: &mut Vec<(Change, io::Error)>,
     ) -> io::Result<()> {
-        // Checked before anything is applied, as the `select` backend checks:
-        // `poll` skips an entry whose fd is negative, so taking one would be
-        // an interest that never wakes.
-        if let Some(change) = changes.iter().find(|c| c.fd < 0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("fd {} cannot be waited on", change.fd),
-            ));
-        }
         let mut entries = self
             .entries
             .lock()
             .expect("readiness poll entries poisoned");
         for change in changes {
+            // `poll` skips an entry whose fd is negative, so taking one would
+            // be an interest that never wakes.
+            if change.fd < 0 {
+                refused.push((
+                    *change,
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("fd {} cannot be waited on", change.fd),
+                    ),
+                ));
+                continue;
+            }
             entries.apply(change);
         }
         // The sockets given back with this changelist leave here — closed, or
@@ -120,9 +124,10 @@ impl Backend for PollBackend {
         closing.clear();
 
         let fds = &mut entries.fds;
+        let timeout = if refused.is_empty() { -1 } else { 0 };
         // SAFETY: `fds` backs the pointer for `fds.len()` entries for the
         // whole call; a timeout of -1 blocks until an entry is ready.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -196,6 +201,7 @@ mod tests {
                 &[a, b, c].map(|fd| change(fd, Action::Arm)),
                 &mut Vec::new(),
                 &mut ready,
+                &mut Vec::new(),
             )
             .expect("wait");
         let mut want = vec![a, b, c];
@@ -203,14 +209,24 @@ mod tests {
         assert_eq!(sorted(std::mem::take(&mut ready)), want);
 
         backend
-            .wait(&[change(a, Action::Disarm)], &mut Vec::new(), &mut ready)
+            .wait(
+                &[change(a, Action::Disarm)],
+                &mut Vec::new(),
+                &mut ready,
+                &mut Vec::new(),
+            )
             .expect("wait");
         let mut want = vec![b, c];
         want.sort_unstable();
         assert_eq!(sorted(std::mem::take(&mut ready)), want);
 
         backend
-            .wait(&[change(c, Action::Disarm)], &mut Vec::new(), &mut ready)
+            .wait(
+                &[change(c, Action::Disarm)],
+                &mut Vec::new(),
+                &mut ready,
+                &mut Vec::new(),
+            )
             .expect("wait");
         assert_eq!(sorted(ready), [b]);
     }

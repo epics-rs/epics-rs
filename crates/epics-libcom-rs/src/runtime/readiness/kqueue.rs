@@ -269,25 +269,20 @@ impl Backend for KqueueBackend {
         changes: &[Change],
         closing: &mut Vec<Leaving>,
         ready: &mut Vec<(RawFd, Interest)>,
+        refused: &mut Vec<(Change, io::Error)>,
     ) -> io::Result<()> {
-        // Checked before anything is submitted: a half-applied changelist
-        // would leave the caller's armed set and the kqueue disagreeing, and
-        // there is no path back from that.
-        for change in changes {
-            check_fd(change.fd)?;
-        }
-
         let mut bufs = self.bufs.lock().expect("readiness kqueue buffers poisoned");
         let Bufs {
             changes: submit,
             events,
         } = &mut *bufs;
         submit.clear();
-        submit.extend(
-            changes
-                .iter()
-                .map(|c| KEvent::change(c.fd, c.interest, c.action)),
-        );
+        for change in changes {
+            match check_fd(change.fd) {
+                Ok(()) => submit.push(KEvent::change(change.fd, change.interest, change.action)),
+                Err(e) => refused.push((*change, e)),
+            }
+        }
         // libevent grows its event list to the change list's length before
         // every dispatch, and this is the same guard for the same reason: the
         // kernel reports a failed change as an `EV_ERROR` entry only if there
@@ -309,10 +304,11 @@ impl Backend for KqueueBackend {
         closing.clear();
 
         // SAFETY: both buffers outlive the call; a null timeout is the
-        // documented "block until an event" argument. Submitting the
-        // changelist here rather than in a call of its own is what satisfies
-        // the `Backend::wait` MUST: `kevent` applies every change before it
-        // begins to wait, so an interrupted wait has still taken them.
+        // documented "block until an event" argument. A change handed again
+        // after a failed call is the `Backend::wait` MUST's no-op: an
+        // `EV_ADD` of a registered filter modifies it in place, and an
+        // `EV_DELETE` of one already gone is an `EV_ERROR` the walk below
+        // skips.
         let rc = unsafe {
             kevent(
                 self.kq,

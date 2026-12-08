@@ -12,6 +12,7 @@ use std::cell::Cell;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
+use epics_base_rs::runtime::env::nss_entry;
 use epics_base_rs::runtime::scanf::{self, ScanTarget};
 
 /// One listening endpoint, fully resolved. The localhost-vs-any-interface
@@ -208,18 +209,36 @@ fn parse_unix(rest: &str) -> Result<UnixEndpoint, String> {
 /// (`acceptFactory.cc:256-262`). Unknown user → error, mirroring C's
 /// `exit(1)`.
 fn resolve_user(name: &str) -> Result<(u32, u32), String> {
-    match nix::unistd::User::from_name(name) {
-        Ok(Some(u)) => Ok((u.uid.as_raw(), u.gid.as_raw())),
-        _ => Err(format!("Unknown user '{name}'")),
+    let unknown = || format!("Unknown user '{name}'");
+    let cname = std::ffi::CString::new(name).map_err(|_| unknown())?;
+    let lookup = |pw, buf, len, out| {
+        // SAFETY: `cname` is NUL-terminated, and `nss_entry` passes its own
+        // live `pw`, `buf` of `len` bytes, and `out`.
+        unsafe { libc::getpwnam_r(cname.as_ptr(), pw, buf, len, out) }
+    };
+    // SAFETY: `getpwnam_r` fills its entry as `nss_entry` requires.
+    match unsafe { nss_entry(lookup, |pw: &libc::passwd| (pw.pw_uid, pw.pw_gid)) } {
+        Ok(Some(ids)) => Ok(ids),
+        Ok(None) => Err(unknown()),
+        Err(e) => Err(format!("User '{name}': {e}")),
     }
 }
 
 /// Resolve a group name to a gid via `getgrnam` (`acceptFactory.cc:266-271`).
 /// Unknown group → error.
 fn resolve_group(name: &str) -> Result<u32, String> {
-    match nix::unistd::Group::from_name(name) {
-        Ok(Some(g)) => Ok(g.gid.as_raw()),
-        _ => Err(format!("Unknown group '{name}'")),
+    let unknown = || format!("Unknown group '{name}'");
+    let cname = std::ffi::CString::new(name).map_err(|_| unknown())?;
+    let lookup = |gr, buf, len, out| {
+        // SAFETY: `cname` is NUL-terminated, and `nss_entry` passes its own
+        // live `gr`, `buf` of `len` bytes, and `out`.
+        unsafe { libc::getgrnam_r(cname.as_ptr(), gr, buf, len, out) }
+    };
+    // SAFETY: `getgrnam_r` fills its entry as `nss_entry` requires.
+    match unsafe { nss_entry(lookup, |gr: &libc::group| gr.gr_gid) } {
+        Ok(Some(gid)) => Ok(gid),
+        Ok(None) => Err(unknown()),
+        Err(e) => Err(format!("Group '{name}': {e}")),
     }
 }
 
@@ -306,6 +325,24 @@ mod tests {
     fn unix_unknown_user_errors() {
         let err = parse_endpoint("unix:nosuchuser_zzqq:::/run/x.sock", false).unwrap_err();
         assert!(err.contains("Unknown user"), "{err}");
+    }
+
+    #[test]
+    fn unix_group_prefix_resolves_to_gid() {
+        let gid = nix::unistd::getgid();
+        let group = nix::unistd::Group::from_gid(gid)
+            .unwrap()
+            .expect("current group has a group entry");
+        let spec = format!("unix::{}::/run/ioc.sock", group.name);
+        let u = unix(&parse_endpoint(&spec, false).unwrap()).clone();
+        assert_eq!(u.uid, None);
+        assert_eq!(u.gid, Some(gid.as_raw()));
+    }
+
+    #[test]
+    fn unix_unknown_group_errors() {
+        let err = parse_endpoint("unix::nosuchgroup_zzqq::/run/x.sock", false).unwrap_err();
+        assert!(err.contains("Unknown group"), "{err}");
     }
 
     #[test]

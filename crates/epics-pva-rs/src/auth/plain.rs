@@ -5,6 +5,8 @@
 //! pvxs `buildCAMethod`; callers can override via
 //! `client_native::PvaClientBuilder`, as can the host.
 
+#[cfg(local_account_db)]
+use epics_base_rs::runtime::env::{LookupBufError, grow_lookup_buffer, nss_entry};
 /// pvxs `buildCAMethod` (src/client.cpp:519-532) sends these literals in the
 /// `ca` credential when the OS user / hostname lookup fails — `nobody`
 /// for an unresolved user, `invalidhost.` for an unresolved host. PVA ACF
@@ -37,7 +39,24 @@ pub fn authnz_default_user() -> PvString {
 }
 
 /// Run `getgrouplist(3)` for `name`/`basegid`, returning `basegid` plus
-/// every supplementary group id.
+/// every supplementary group id. pvxs grows the list without limit
+/// (`osgroups.cpp:86-113`); this returns `basegid` alone once the list
+/// outgrows [`LOOKUP_BUF_MAX`](epics_base_rs::runtime::env::LOOKUP_BUF_MAX).
+#[cfg(local_account_db)]
+fn getgrouplist_ids(name: &std::ffi::CStr, basegid: libc::gid_t) -> Vec<libc::gid_t> {
+    group_list(basegid, |groups, ngroups| {
+        // SAFETY: `name` is NUL-terminated; `group_list` passes its own
+        // buffer of `*ngroups` elements, of which libc writes at most that
+        // many and (on glibc) updates `*ngroups`.
+        unsafe { libc::getgrouplist(name.as_ptr(), basegid as _, groups as *mut _, ngroups) }
+    })
+    .unwrap_or_else(|e| {
+        tracing::warn!(user = ?name, error = %e, "group list lookup failed; primary group only");
+        vec![basegid]
+    })
+}
+
+/// The `getgrouplist(3)` loop over the call `lookup` makes.
 ///
 /// The required buffer size is not portably knowable up front: glibc
 /// updates `*ngroups` to the real count on overflow, but Darwin does NOT
@@ -48,7 +67,10 @@ pub fn authnz_default_user() -> PvString {
 /// single grow-and-retry loses the Darwin case for any account in more
 /// groups than the initial guess, silently dropping its extra roles.
 #[cfg(local_account_db)]
-fn getgrouplist_ids(name: &std::ffi::CStr, basegid: libc::gid_t) -> Vec<libc::gid_t> {
+fn group_list(
+    basegid: libc::gid_t,
+    lookup: impl Fn(*mut libc::c_int, *mut libc::c_int) -> libc::c_int,
+) -> Result<Vec<libc::gid_t>, LookupBufError> {
     // Darwin binds the groups pointer as `*mut c_int`, Linux as
     // `*mut gid_t` (u32); use a raw `c_int` buffer and cast on the way
     // out so the signature matches both platforms. The buffer is seeded
@@ -58,17 +80,7 @@ fn getgrouplist_ids(name: &std::ffi::CStr, basegid: libc::gid_t) -> Vec<libc::gi
     loop {
         let mut ngroups: libc::c_int = groups.len() as libc::c_int;
         let len = ngroups;
-        // SAFETY: `name` is NUL-terminated; `groups` is a writable buffer of
-        // `ngroups` elements; the kernel writes at most that many and (on
-        // glibc) updates `ngroups`.
-        let rc = unsafe {
-            libc::getgrouplist(
-                name.as_ptr(),
-                basegid as _,
-                groups.as_mut_ptr() as *mut _,
-                &mut ngroups,
-            )
-        };
+        let rc = lookup(groups.as_mut_ptr(), &mut ngroups);
         if rc >= 0 && ngroups >= 0 && ngroups <= len {
             // Success: `ngroups` entries written.
             groups.truncate(ngroups as usize);
@@ -79,63 +91,41 @@ fn getgrouplist_ids(name: &std::ffi::CStr, basegid: libc::gid_t) -> Vec<libc::gi
             break;
         } else if ngroups == len {
             // Too small, count not updated (Darwin): double and retry.
-            groups.resize(groups.len().saturating_mul(2), -1);
+            grow_lookup_buffer(&mut groups, (len as usize).saturating_mul(2), -1)?;
         } else if ngroups > len {
             // Too small, count holds the real size: resize and retry.
-            groups.resize(ngroups as usize, -1);
+            grow_lookup_buffer(&mut groups, ngroups as usize, -1)?;
         } else {
             // Too small, but the count shrank — give up (keep `basegid`).
             break;
         }
     }
-    gids
-}
-
-/// What `read` takes from the entry a reentrant NSS `lookup` fills; `None`
-/// for an unknown entry or a failed lookup. The buffer doubles on `ERANGE`
-/// until the entry fits or cannot be allocated, as glibc's `getpwnam` and
-/// `getgrgid`, which pvxs calls (osgroups.cpp:55,122), grow theirs: a
-/// group entry carries its whole member list.
-#[cfg(local_account_db)]
-fn nss_entry<E, R>(
-    lookup: impl Fn(*mut E, *mut libc::c_char, libc::size_t, *mut *mut E) -> libc::c_int,
-    read: impl FnOnce(&E) -> R,
-) -> Option<R> {
-    let mut buf = vec![0 as libc::c_char; 1024];
-    loop {
-        let mut entry = std::mem::MaybeUninit::<E>::uninit();
-        let mut out: *mut E = std::ptr::null_mut();
-        let rc = lookup(entry.as_mut_ptr(), buf.as_mut_ptr(), buf.len(), &mut out);
-        if rc == libc::ERANGE && buf.try_reserve_exact(buf.len()).is_ok() {
-            buf.resize(buf.len() * 2, 0);
-            continue;
-        }
-        if rc != 0 || out.is_null() {
-            return None;
-        }
-        // SAFETY: a non-null `out` is `entry`, filled with pointers into
-        // `buf`, which outlives `read`.
-        return Some(read(unsafe { &*out }));
-    }
+    Ok(gids)
 }
 
 /// A passwd entry's name and primary group through the reentrant lookup
 /// `lookup` calls; `None` for an unknown account. pvxs calls `getpwnam`
 /// (osgroups.cpp:55), whose static result two threads here share.
+///
+/// # Safety
+///
+/// `lookup` is a `getpw*_r` call, as [`nss_entry`] requires.
 #[cfg(local_account_db)]
-fn passwd_entry(
+unsafe fn passwd_entry(
     lookup: impl Fn(
         *mut libc::passwd,
         *mut libc::c_char,
         libc::size_t,
         *mut *mut libc::passwd,
     ) -> libc::c_int,
-) -> Option<(std::ffi::CString, libc::gid_t)> {
-    nss_entry(lookup, |pw: &libc::passwd| {
+) -> Result<Option<(std::ffi::CString, libc::gid_t)>, LookupBufError> {
+    let read = |pw: &libc::passwd| {
         // SAFETY: the lookup points `pw_name` at a NUL-terminated name.
         let name = unsafe { std::ffi::CStr::from_ptr(pw.pw_name) };
         (name.to_owned(), pw.pw_gid)
-    })
+    };
+    // SAFETY: the caller's contract is `nss_entry`'s.
+    unsafe { nss_entry(lookup, read) }
 }
 
 /// `getgrgid_r(3)` each gid into its `gr_name` (osgroups.cpp:120-124); a gid
@@ -145,15 +135,19 @@ fn group_names(gids: &[libc::gid_t]) -> Vec<PvString> {
     let names: Vec<std::ffi::CString> = gids
         .iter()
         .filter_map(|&gid| {
-            nss_entry(
-                |gr, buf, len, out| {
-                    // SAFETY: `nss_entry` passes its own live `gr`, `buf` of
-                    // `len` bytes, and `out`.
-                    unsafe { libc::getgrgid_r(gid, gr, buf, len, out) }
-                },
-                // SAFETY: the lookup points `gr_name` at a NUL-terminated name.
-                |gr: &libc::group| unsafe { std::ffi::CStr::from_ptr(gr.gr_name) }.to_owned(),
-            )
+            let lookup = |gr, buf, len, out| {
+                // SAFETY: `nss_entry` passes its own live `gr`, `buf` of
+                // `len` bytes, and `out`.
+                unsafe { libc::getgrgid_r(gid, gr, buf, len, out) }
+            };
+            // SAFETY: the lookup points `gr_name` at a NUL-terminated name.
+            let read =
+                |gr: &libc::group| unsafe { std::ffi::CStr::from_ptr(gr.gr_name) }.to_owned();
+            // SAFETY: `getgrgid_r` fills its entry as `nss_entry` requires.
+            unsafe { nss_entry(lookup, read) }.unwrap_or_else(|e| {
+                tracing::warn!(gid, error = %e, "group lookup failed; no role for it");
+                None
+            })
         })
         .collect();
     roles_from_gr_names(names.iter().map(|n| n.as_c_str()))
@@ -185,11 +179,17 @@ pub fn posix_groups() -> Vec<PvString> {
         // SAFETY: getuid cannot fail.
         let uid = unsafe { libc::getuid() };
         // No passwd entry means no groups.
-        let Some((user_cstr, primary)) = passwd_entry(|pw, buf, len, out| {
+        let lookup = |pw, buf, len, out| {
             // SAFETY: `passwd_entry` passes its own live `pw`, `buf` of
             // `len` bytes, and `out`.
             unsafe { libc::getpwuid_r(uid, pw, buf, len, out) }
-        }) else {
+        };
+        // SAFETY: `getpwuid_r` fills its entry as `nss_entry` requires.
+        let entry = unsafe { passwd_entry(lookup) }.unwrap_or_else(|e| {
+            tracing::warn!(uid, error = %e, "passwd lookup failed; no groups");
+            None
+        });
+        let Some((user_cstr, primary)) = entry else {
             return Vec::new();
         };
         if user_cstr.is_empty() {
@@ -243,11 +243,21 @@ pub fn osd_get_roles(account: &[u8]) -> Vec<PvString> {
         let account_cstr = CString::new(&account[..len]).expect("NUL-free prefix");
         // An account unknown locally: pvxs returns {account} ("don't know
         // who this is").
-        let Some((name_cstr, pw_gid)) = passwd_entry(|pw, buf, len, out| {
+        let lookup = |pw, buf, len, out| {
             // SAFETY: `account_cstr` is NUL-terminated, and `passwd_entry`
             // passes its own live `pw`, `buf` of `len` bytes, and `out`.
             unsafe { libc::getpwnam_r(account_cstr.as_ptr(), pw, buf, len, out) }
-        }) else {
+        };
+        // SAFETY: `getpwnam_r` fills its entry as `nss_entry` requires.
+        let entry = unsafe { passwd_entry(lookup) }.unwrap_or_else(|e| {
+            tracing::warn!(
+                account = ?account_cstr,
+                error = %e,
+                "passwd lookup failed; the account is its only role"
+            );
+            None
+        });
+        let Some((name_cstr, pw_gid)) = entry else {
             return vec![PvString::from(account)];
         };
 
@@ -316,7 +326,7 @@ mod tests {
         // Both halves of the capability must exist: the implementation and the
         // no-database fallback. A count check rather than a mere `contains`, so
         // deleting one arm and leaving the other cannot pass.
-        assert_eq!(prod.matches("#[cfg(local_account_db)]").count(), 7);
+        assert_eq!(prod.matches("#[cfg(local_account_db)]").count(), 8);
         assert_eq!(prod.matches("#[cfg(not(local_account_db))]").count(), 2);
     }
 
@@ -455,36 +465,39 @@ mod tests {
         assert_eq!(osd_get_roles(b"root\0x"), osd_get_roles(b"root"));
     }
 
-    /// An entry whose lookup needs a buffer of several MiB, as a group with
-    /// tens of thousands of members does, is still read: glibc's
-    /// `getgrgid`, which pvxs calls (osgroups.cpp:122), has no size limit.
+    /// The group list outgrows its buffer at
+    /// [`LOOKUP_BUF_MAX`](epics_base_rs::runtime::env::LOOKUP_BUF_MAX), whether
+    /// libc leaves the count as it was (Darwin) or reports one far past the
+    /// bound (glibc).
     #[cfg(local_account_db)]
     #[test]
-    fn an_entry_that_needs_several_mebibytes_is_read() {
-        const NEEDS: usize = 4 << 20;
-        let name = nss_entry(
-            |gr: *mut libc::group, buf: *mut libc::c_char, len, out: *mut *mut libc::group| {
-                if len < NEEDS {
-                    return libc::ERANGE;
-                }
-                // SAFETY: `nss_entry` passes its own live `gr`, `buf` of
-                // `len` bytes, and `out`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(c"staff".as_ptr(), buf, 6);
-                    gr.write(libc::group {
-                        gr_name: buf,
-                        gr_passwd: std::ptr::null_mut(),
-                        gr_gid: 0,
-                        gr_mem: std::ptr::null_mut(),
-                    });
-                    *out = gr;
-                }
-                0
-            },
-            // SAFETY: the lookup points `gr_name` at a NUL-terminated name.
-            |gr: &libc::group| unsafe { std::ffi::CStr::from_ptr(gr.gr_name) }.to_owned(),
+    fn a_group_list_that_never_fits_is_refused_at_the_bound() {
+        let gid = std::mem::size_of::<libc::c_int>();
+        let largest = std::cell::Cell::new(0);
+        let unchanged = group_list(0, |_, ngroups| {
+            // SAFETY: `group_list` passes its own live count.
+            largest.set(unsafe { *ngroups });
+            -1
+        });
+        assert_eq!(unchanged, Err(LookupBufError::Outgrown));
+        assert_eq!(
+            largest.get() as usize * gid,
+            epics_base_rs::runtime::env::LOOKUP_BUF_MAX,
+            "a count left unchanged doubles up to the bound"
         );
-        assert_eq!(name.as_deref(), Some(c"staff"));
+        let calls = std::cell::Cell::new(0);
+        let reported = group_list(0, |_, ngroups| {
+            calls.set(calls.get() + 1);
+            // SAFETY: `group_list` passes its own live count.
+            unsafe { *ngroups = libc::c_int::MAX };
+            -1
+        });
+        assert_eq!(reported, Err(LookupBufError::Outgrown));
+        assert_eq!(
+            calls.get(),
+            1,
+            "a reported count past the bound is refused before allocating it"
+        );
     }
 
     /// A group name that is not UTF-8 is still a role, byte for byte.

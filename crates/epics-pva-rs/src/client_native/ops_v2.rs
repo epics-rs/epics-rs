@@ -2230,8 +2230,9 @@ impl From<PutError> for PvaError {
 /// / data exceptions thrown from `Subscription::pop()` (client.h:209).
 #[derive(Debug, Clone)]
 pub enum MonitorEvent {
-    /// Channel just transitioned to Active and the server has
-    /// confirmed our INIT/START. Fires once per connect cycle. Carries
+    /// The channel reached Active and the monitor's INIT is going out,
+    /// unanswered, as pvxs queues `Connected` when it sends INIT
+    /// (`clientmon.cpp:362-377`). Fires once per connect cycle. Carries
     /// the server endpoint so callers can report `Connected to <peer>`
     /// like pvxs (`tools/monitor.cpp:152`).
     Connected { peer: std::net::SocketAddr },
@@ -2302,9 +2303,10 @@ impl Default for MonitorEventMask {
 /// (`pvxs/ioc/pvalink_channel.cpp:335-373`), never from a subscription call returning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonitorConnEvent {
-    /// The subscription's channel reached Active and INIT/START were
-    /// confirmed. Fires once per connect cycle, carrying the server
-    /// endpoint (pvxs `tools/monitor.cpp:152`).
+    /// The subscription's channel reached Active and its INIT is going out,
+    /// unanswered, as in pvxs (`clientmon.cpp:362-377`). Fires once per
+    /// connect cycle, carrying the server endpoint (pvxs
+    /// `tools/monitor.cpp:152`).
     Connected { peer: std::net::SocketAddr },
     /// The subscription left Active without a clean end-of-stream: the
     /// circuit died (an invalid MONITOR frame resets it), the channel

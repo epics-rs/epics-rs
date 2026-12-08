@@ -23,14 +23,16 @@ pub enum PvaError {
     #[error("protocol error: {0}")]
     Protocol(String),
 
-    /// This side ran out of memory growing a buffer for an inbound message,
-    /// and shed the connection rather than dying.
+    /// This side could not accommodate a connection: it ran out of memory
+    /// growing a buffer for an inbound message, and shed the connection
+    /// rather than dying; or a dial could not get the socket, poller or
+    /// threads it needed, which is no server's failure.
     ///
-    /// Distinct from [`PvaError::Protocol`] on purpose: a protocol error says
-    /// the *peer* sent something wrong, this says *we* could not accommodate
-    /// something the peer was entitled to send. Conflating them would put a
-    /// capacity problem in the bucket an operator reads as "that client is
-    /// broken".
+    /// Distinct from [`PvaError::Protocol`] and [`PvaError::Io`] on purpose:
+    /// those say the *peer* or the network failed, this says *we* could not
+    /// accommodate something the peer was entitled to. Conflating them would
+    /// put a capacity problem in the bucket an operator reads as "that client
+    /// is broken", and hold the server off for it.
     ///
     /// The alternative is not a different error — it is `handle_alloc_error`,
     /// which aborts the whole IOC. pvxs cannot abort here: every bufferevent

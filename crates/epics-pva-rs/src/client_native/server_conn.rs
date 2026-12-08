@@ -659,20 +659,33 @@ async fn connect_on_poller(
 ) -> PvaResult<epics_base_rs::runtime::readiness::ReadyStream> {
     #[cfg(feature = "bringup-probes")]
     PVA_DIAL_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // The wait for a poller in its restart pause is part of the connect,
-    // under the same bound.
-    let connect = async {
-        let poller = client_poller()
-            .await
-            .map_err(epics_base_rs::runtime::socket::ConnectError::Local)?;
-        poller.connect(target).await
-    };
-    match timeout(tcp_timeout, connect).await {
+    // Before the connect's bound, not under it: a poller's restart pause is
+    // this process's, and a long one must not end as the server's timeout.
+    let poller = client_poller().await.map_err(|e| cannot_dial(target, e))?;
+    match timeout(tcp_timeout, poller.connect(target)).await {
         Err(_) => Err(PvaError::Timeout),
-        Ok(Err(e)) if e.error().kind() == std::io::ErrorKind::TimedOut => Err(PvaError::Timeout),
-        Ok(Err(e)) => Err(PvaError::Io(e.into_error())),
+        Ok(Err(e)) => Err(dial_failed(target, e)),
         Ok(Ok(stream)) => Ok(stream),
     }
+}
+
+/// A connect that did not connect, as the error the channel paces its next
+/// try by: this process's own failure is never the server's.
+fn dial_failed(
+    target: SocketAddr,
+    failed: epics_base_rs::runtime::socket::ConnectError,
+) -> PvaError {
+    use epics_base_rs::runtime::socket::ConnectError;
+    match failed {
+        ConnectError::Local(e) => cannot_dial(target, e),
+        ConnectError::Remote(e) if e.kind() == std::io::ErrorKind::TimedOut => PvaError::Timeout,
+        ConnectError::Remote(e) => PvaError::Io(e),
+    }
+}
+
+/// A dial this process could not make: no socket, poller or thread for it.
+fn cannot_dial(target: SocketAddr, why: impl std::fmt::Display) -> PvaError {
+    PvaError::ResourceExhausted(format!("cannot dial {target}: {why}"))
 }
 
 /// The blocking pump transport's connect, for [`dial_blocking`]:
@@ -685,7 +698,7 @@ async fn connect_on_poller(
 #[cfg(unix)]
 async fn dial_stream(target: SocketAddr, tcp_timeout: Duration) -> PvaResult<std::net::TcpStream> {
     let stream = connect_on_poller(target, tcp_timeout).await?;
-    stream.detach().await.map_err(PvaError::Io)
+    stream.detach().await.map_err(|e| cannot_dial(target, e))
 }
 
 /// The blocking pump transport's connect where there is no readiness poller:
@@ -698,23 +711,21 @@ async fn dial_stream(target: SocketAddr, tcp_timeout: Duration) -> PvaResult<std
 async fn dial_stream(target: SocketAddr, tcp_timeout: Duration) -> PvaResult<std::net::TcpStream> {
     #[cfg(feature = "bringup-probes")]
     PVA_DIAL_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dialed_rx = PVA_DIAL_POOL.dial(target).map_err(PvaError::Io)?;
+    let dialed_rx = PVA_DIAL_POOL
+        .dial(target)
+        .map_err(|e| cannot_dial(target, e))?;
     let stream = match timeout(tcp_timeout, dialed_rx).await {
         // The dial fails now; the worker finishes under the OS connect ladder
         // and closes whatever it opens.
         Err(_) => return Err(PvaError::Timeout),
         Ok(Ok(Ok(s))) => s,
-        Ok(Ok(Err(e))) => {
-            return Err(match e.error().kind() {
-                std::io::ErrorKind::TimedOut => PvaError::Timeout,
-                _ => PvaError::Io(e.into_error()),
-            });
-        }
+        Ok(Ok(Err(e))) => return Err(dial_failed(target, e)),
         // The thread ended without sending: it panicked.
         Ok(Err(_)) => {
-            return Err(PvaError::Io(std::io::Error::other(
-                "circuit dial thread ended without a result",
-            )));
+            return Err(cannot_dial(
+                target,
+                "the circuit dial thread ended without a result",
+            ));
         }
     };
     Ok(stream)
@@ -760,7 +771,7 @@ async fn dial_blocking(
             ..PumpConfig::default()
         },
     )
-    .map_err(PvaError::Io)?;
+    .map_err(|e| cannot_dial(target, e))?;
     Ok((Box::new(reader), Box::new(writer)))
 }
 
@@ -810,10 +821,13 @@ pub(crate) async fn dial_pva(
 ) -> PvaResult<(DynRead, DynWrite)> {
     #[cfg(not(any(exec_backend, pva_blocking_client)))]
     {
-        let stream = timeout(tcp_timeout, tokio::net::TcpStream::connect(target))
-            .await
-            .map_err(|_| PvaError::Timeout)?
-            .map_err(PvaError::Io)?;
+        let stream = timeout(
+            tcp_timeout,
+            epics_base_rs::runtime::socket::tcp_connect_tokio(target),
+        )
+        .await
+        .map_err(|_| PvaError::Timeout)?
+        .map_err(|e| dial_failed(target, e))?;
         stream.set_nodelay(true).ok();
         let (reader, writer) = stream.into_split();
         Ok((Box::new(reader), Box::new(writer)))
@@ -5250,6 +5264,46 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    mod dial_failure_tests {
+        use super::*;
+
+        /// A dial this process cannot make is `ResourceExhausted`, which the
+        /// channel holds off for itself; a refusal is the server's `Io`. The
+        /// fd limit is the process's, so it runs in a process of its own.
+        #[test]
+        fn a_dial_with_no_socket_left_is_no_servers_failure() {
+            if own_process::rerun_with_env::<&str>(&[]) {
+                return;
+            }
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let held = named_port::HeldPort::closed_tcp();
+            let refused_at = SocketAddr::from(([127, 0, 0, 1], held.port));
+            epics_base_rs::runtime::task::test_block_on(async move {
+                // The first dial starts what every dial shares.
+                dial_pva(addr, fact_budget::FACT_BUDGET)
+                    .await
+                    .expect("a listener answers");
+                let refused = dial_pva(refused_at, fact_budget::FACT_BUDGET).await;
+                assert!(
+                    matches!(refused, Err(PvaError::Io(_))),
+                    "{:?}",
+                    refused.err()
+                );
+                let no_fd = {
+                    let _held = own_process::NoFdLeft::hold();
+                    dial_pva(addr, fact_budget::FACT_BUDGET).await
+                };
+                assert!(
+                    matches!(no_fd, Err(PvaError::ResourceExhausted(_))),
+                    "{:?}",
+                    no_fd.err()
+                );
+            });
+        }
+    }
+
     /// The dial seam must never occupy a callback-band worker.
     ///
     /// Exec-backend-only: the callback band being pinned is the exec
@@ -5518,6 +5572,47 @@ pub(crate) mod tests {
                 .recv_timeout(fact_budget::FACT_BUDGET)
                 .expect("the dial resolves");
             assert!(connected, "the dial after the stop connects");
+        }
+
+        /// A dial whose poller is in its restart pause waits it out before
+        /// its `tcp_timeout` starts: a pause longer than the timeout ends in
+        /// a connect, not in the server's `Timeout`. Shutting the process's
+        /// poller down is this test's alone to do, so it runs in its own
+        /// process.
+        #[test]
+        fn a_dial_waits_out_the_poller_pause_before_its_timeout() {
+            if own_process::rerun_with_env::<&str>(&[]) {
+                return;
+            }
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            // The second stop in a row starts a pause of a second.
+            for _ in 0..2 {
+                let stopped = client_poller_now();
+                stopped.shutdown();
+                while stopped.stopped().is_none() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the poller never stopped"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let (dial_tx, dial_rx) = std::sync::mpsc::channel();
+            crate::test_reactor().spawn(async move {
+                // not-a-wait: the bound under test, shorter than the pause.
+                let tcp_timeout = Duration::from_millis(100);
+                let _ = dial_tx.send(connect_on_poller(addr, tcp_timeout).await.map(|_| ()));
+            });
+            let dialed = dial_rx
+                .recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("the dial resolves");
+            assert!(
+                dialed.is_ok(),
+                "the dial after the pause connects: {dialed:?}"
+            );
         }
 
         /// A dial against a live listener that answers succeeds and the

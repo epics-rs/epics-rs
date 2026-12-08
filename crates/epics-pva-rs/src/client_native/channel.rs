@@ -111,10 +111,10 @@ pub struct Channel {
     /// first server, it pops the next alternative before falling back to
     /// a fresh UDP search.
     alternatives: parking_lot::Mutex<Vec<Candidate>>,
-    /// Earliest instant at which a forced-server channel's `ensure_active`
-    /// may attempt a fresh connect, set per failure class (see
-    /// `reconnect_holdoff`). A searched channel is held off in the search
-    /// ring instead.
+    /// Earliest instant at which `ensure_active` may attempt a fresh connect,
+    /// set per failure class (see `reconnect_holdoff`): a forced-server
+    /// channel's, or either kind's after a local dial failure. A searched
+    /// channel is otherwise held off in the search ring.
     holdoff_until: parking_lot::Mutex<Option<std::time::Instant>>,
     /// What the bindings of the channel's SIDs share.
     link: Arc<Link>,
@@ -1155,6 +1155,14 @@ const DIRECT_RECONNECT_HOLDOFF: std::time::Duration = std::time::Duration::from_
 /// circuit-rebuild cadence.
 const DIRECT_REFUSAL_HOLDOFF: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a channel waits after a dial this process could not make, on
+/// either resolver. pvxs paces none: a socket it cannot open throws out of
+/// `Connection::build` (clientconn.cpp:62, evhelper.cpp:401-409) before the
+/// channel leaves its search bucket, so the ring's own backoff paces the next
+/// reply. Here the search has ended by then, so a wait of the ring's own scale
+/// stands in, and no server's holdoff is taken for it.
+const LOCAL_FAILURE_HOLDOFF: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// How a single candidate attempt failed inside `ensure_active`. pvxs
 /// paces reconnect differently for a Connecting-stage TCP failure, a
 /// `CREATE_CHANNEL` refusal and a circuit lost while Creating, so they must
@@ -1163,6 +1171,9 @@ const DIRECT_REFUSAL_HOLDOFF: std::time::Duration = std::time::Duration::from_se
 enum FailureClass {
     /// TCP connect failed before `CREATE_CHANNEL` was sent.
     Connect,
+    /// This process could not make the dial ([`PvaError::ResourceExhausted`]):
+    /// no server is to blame.
+    Local,
     /// The server answered `CREATE_CHANNEL` with an error status.
     CreateRefusal,
     /// The circuit dropped while `CREATE_CHANNEL` was in flight, including
@@ -1194,6 +1205,8 @@ enum Holdoff {
 ///   the re-search (clientconn.cpp:368-378).
 /// - direct, TCP failure → [`DIRECT_RECONNECT_HOLDOFF`], pvxs's flat
 ///   connection-layer 2 s (clientconn.cpp:26-32).
+/// - either, a dial this process could not make → [`LOCAL_FAILURE_HOLDOFF`],
+///   no server's holdoff.
 /// - direct, `CREATE_CHANNEL` refusal → [`DIRECT_REFUSAL_HOLDOFF`], the one
 ///   deviation (clientconn.cpp:386-392).
 /// - circuit lost while Creating: `Channel::disconnect` gives a Creating
@@ -1202,6 +1215,7 @@ enum Holdoff {
 ///   searched, [`DIRECT_RECONNECT_HOLDOFF`] when direct.
 fn reconnect_holdoff(class: Option<FailureClass>, is_direct: bool) -> Option<Holdoff> {
     match class {
+        Some(FailureClass::Local) => Some(Holdoff::Wait(LOCAL_FAILURE_HOLDOFF)),
         Some(FailureClass::Connect) if is_direct => Some(Holdoff::Wait(DIRECT_RECONNECT_HOLDOFF)),
         Some(FailureClass::Connect) => Some(Holdoff::Ring),
         Some(FailureClass::CreateRefusal) if is_direct => {
@@ -1215,6 +1229,14 @@ fn reconnect_holdoff(class: Option<FailureClass>, is_direct: bool) -> Option<Hol
         // No candidate: the search engine dropped the find. Unreachable for
         // a direct resolver, whose candidate list is never empty.
         None => Some(Holdoff::Ring),
+    }
+}
+
+/// Whose failure a dial that did not connect was, by its error's type.
+fn dial_failure_class(e: &PvaError) -> FailureClass {
+    match e {
+        PvaError::ResourceExhausted(_) => FailureClass::Local,
+        _ => FailureClass::Connect,
     }
 }
 
@@ -1546,8 +1568,9 @@ impl Channel {
                 return Ok(live);
             }
 
-            // A forced-server channel sleeps out the holdoff its last failure
-            // armed; a searched one waits in the ring instead.
+            // Sleep out the wait the last failure armed: a forced-server
+            // channel's, or a local dial failure's. A searched channel's
+            // server failure waits in the ring instead.
             let now = std::time::Instant::now();
             let wait = {
                 let mut h = self.holdoff_until.lock();
@@ -1711,9 +1734,10 @@ impl Channel {
             {
                 Ok(server) => server,
                 Err(e) => {
+                    let class = dial_failure_class(&e);
+                    saw_connect_failure |= class == FailureClass::Connect;
+                    last_failure = Some(class);
                     last_err = Some(e);
-                    last_failure = Some(FailureClass::Connect);
-                    saw_connect_failure = true;
                     continue;
                 }
             };
@@ -2337,6 +2361,31 @@ mod tests {
         );
         // No classified failure → the conservative searched default.
         assert_eq!(reconnect_holdoff(None, false), Some(Holdoff::Ring));
+        // A dial this process could not make → its own wait, on either
+        // resolver, and not the server's ring placement or 2 s.
+        for is_direct in [false, true] {
+            assert_eq!(
+                reconnect_holdoff(Some(FailureClass::Local), is_direct),
+                Some(Holdoff::Wait(LOCAL_FAILURE_HOLDOFF))
+            );
+        }
+    }
+
+    /// A dial failure is the server's unless the dial says this process
+    /// could not make it.
+    #[test]
+    fn a_dial_this_process_could_not_make_is_no_servers_failure() {
+        assert_eq!(
+            dial_failure_class(&PvaError::ResourceExhausted("cannot dial".into())),
+            FailureClass::Local
+        );
+        for e in [
+            PvaError::Io(std::io::ErrorKind::ConnectionRefused.into()),
+            PvaError::Timeout,
+            PvaError::Protocol("handshake".into()),
+        ] {
+            assert_eq!(dial_failure_class(&e), FailureClass::Connect, "{e}");
+        }
     }
 
     #[test]

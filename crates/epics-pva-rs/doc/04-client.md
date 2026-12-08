@@ -63,16 +63,23 @@ revolution (~30s), for a `CREATE_CHANNEL` refusal. An op that arrives during
 the holdoff joins that search rather than waiting on a clock of its own. A
 forced-server channel has no ring: pvxs rebuilds its circuit and the `reconn`
 flag arms a flat 2s timer before `startConnecting()`
-(`DIRECT_RECONNECT_HOLDOFF`, `clientconn.cpp:26-32`). Only such a channel
-sets `holdoff_until`, and its next `ensure_active` sleeps out the remainder
-before retrying; a successful Active clears it, so the next disconnect
-re-derives its own pacing.
+(`DIRECT_RECONNECT_HOLDOFF`, `clientconn.cpp:26-32`). A dial this process
+could not make (`PvaError::ResourceExhausted`: no socket, poller or thread
+for it, or a connect this host ran short for or refused) is no server's
+failure, and either kind waits
+`LOCAL_FAILURE_HOLDOFF` (10s) instead. Only a forced-server channel or a
+local failure sets `holdoff_until`, and the next `ensure_active` sleeps out
+the remainder before retrying; a successful Active clears it, so the next
+disconnect re-derives its own pacing.
 
-One deviation remains: a refused *direct* `CREATE_CHANNEL`. pvxs drops it
+Two deviations remain. A refused *direct* `CREATE_CHANNEL`: pvxs drops it
 and retries only on the next circuit rebuild (`clientconn.cpp:386-392`),
 which our pooled reconnect may never produce, so `DIRECT_REFUSAL_HOLDOFF`
-substitutes a long fixed wait for that unbounded one. Neither the holdoffs
-nor the deviation affects wire behaviour.
+substitutes a long fixed wait for that unbounded one. A local dial failure:
+pvxs's `Connection::build` throws before the channel leaves its search
+bucket (`clientconn.cpp:62`), so its ring paces the next reply; here the
+search has ended by then, and `LOCAL_FAILURE_HOLDOFF` stands in. Neither the
+holdoffs nor the deviations affect wire behaviour.
 
 Multi-server failover: `find_all` collects every responder for a PV
 within `MULTI_SERVER_WINDOW` (200ms). The fastest is tried first; the

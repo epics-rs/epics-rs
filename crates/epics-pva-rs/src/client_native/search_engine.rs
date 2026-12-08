@@ -1264,6 +1264,8 @@ struct Rebinding<S> {
     what: &'static str,
     state: parking_lot::Mutex<Bound<S>>,
     bind: Box<dyn Fn() -> BindFuture<S> + Send + Sync>,
+    /// Given each socket bound again, before anything receives on it.
+    adopt: Box<dyn Fn(&Arc<S>) + Send + Sync>,
 }
 
 type BindFuture<S> = std::pin::Pin<Box<dyn std::future::Future<Output = Option<S>> + Send>>;
@@ -1298,7 +1300,13 @@ impl<S: Send + Sync + 'static> Rebinding<S> {
                 serving: Serving::Yes,
             }),
             bind: Box::new(move || Box::pin(bind())),
+            adopt: Box::new(|_| {}),
         }
+    }
+
+    fn adopting(mut self, adopt: impl Fn(&Arc<S>) + Send + Sync + 'static) -> Self {
+        self.adopt = Box::new(adopt);
+        self
     }
 
     fn current(&self) -> Arc<S> {
@@ -1374,9 +1382,11 @@ impl<S: Send + Sync + 'static> Rebinding<S> {
                 );
                 continue;
             };
-            bound.socket = Arc::new(socket);
+            let socket = Arc::new(socket);
+            bound.socket = Arc::clone(&socket);
             bound.serving = Serving::Yes;
             drop(bound);
+            (self.adopt)(&socket);
             warn!(
                 "PVA search engine: the {} is bound again; the next no sooner than {pause:?} \
                  after it",

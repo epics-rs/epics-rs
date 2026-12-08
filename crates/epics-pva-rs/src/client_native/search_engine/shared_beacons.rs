@@ -19,7 +19,6 @@ use epics_base_rs::runtime::task::Reactor;
 
 use super::{
     BeaconListener, McastJoins, PVA_BEACON_UDP_PRIORITY, bind_beacon_udp, bind_beacon_udp_v6,
-    recv_from_v6,
 };
 
 /// One beacon datagram, as every listener receives it.
@@ -189,7 +188,7 @@ impl Io {
                 l.forward_unicast_search(&buf[..d.n], d.src, d.pktinfo);
                 Ok((d.n, d.src))
             }
-            CollectorSocket::V6(s) => recv_from_v6(Some(s), buf).await,
+            CollectorSocket::V6(s) => s.recv(buf).await.map(|d| (d.n, d.src)),
         }
     }
 }

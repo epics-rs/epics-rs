@@ -625,7 +625,9 @@ static PVA_CIRCUIT_POOL: std::sync::LazyLock<epics_base_rs::runtime::worker_pool
 /// keeps it on the context's worker (`client.cpp:1386`). The blocking pump
 /// transport connects on it too, on every unix build.
 ///
-/// The sockets bound on one that stopped stay stopped.
+/// One that stops is replaced, at most once per restart pause. Its sockets
+/// are not moved to the next: a circuit on it fails and dials again, and the
+/// search engine binds its UDP sockets again.
 #[cfg(unix)]
 pub(super) async fn client_poller()
 -> std::io::Result<Arc<epics_base_rs::runtime::readiness::Poller>> {

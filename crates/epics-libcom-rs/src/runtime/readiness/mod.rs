@@ -1010,36 +1010,31 @@ impl Drop for Poller {
 }
 
 /// The poller a client's sockets share, started on first use and replaced
-/// when it stops. Each start is a thread, which RTEMS keeps 128 B of, so
-/// after a start that failed or did not last the next waits a pause,
-/// doubling from `RESTART_PAUSE_MIN` to `RESTART_PAUSE_MAX`; a poller
-/// that ran for the longest pause before it stopped starts the doubling again.
-/// A [`get`](Self::get) in the pause waits for it to end, so the pause slows
-/// its callers and fails none of them.
+/// when it stops, at most once per
+/// [`RestartPause`](crate::runtime::restart::RestartPause). A [`get`](Self::get) in
+/// the pause waits for it to end, so the pause slows its callers and fails
+/// none of them.
 pub struct PollerSlot {
     name: &'static str,
     priority: crate::runtime::task::ThreadPriority,
-    last: Mutex<Option<Start>>,
+    state: Mutex<SlotState>,
 }
 
-/// The last start tried.
-struct Start {
-    at: std::time::Instant,
-    /// How long after `at` the next start may be tried.
-    pause: std::time::Duration,
-    /// `None` when the start failed.
+struct SlotState {
+    pause: crate::runtime::restart::RestartPause,
+    /// The last start's poller, `None` when it failed.
     poller: Option<Arc<Poller>>,
 }
-
-const RESTART_PAUSE_MIN: std::time::Duration = std::time::Duration::from_secs(1);
-const RESTART_PAUSE_MAX: std::time::Duration = std::time::Duration::from_secs(64);
 
 impl PollerSlot {
     pub const fn new(name: &'static str, priority: crate::runtime::task::ThreadPriority) -> Self {
         Self {
             name,
             priority,
-            last: Mutex::new(None),
+            state: Mutex::new(SlotState {
+                pause: crate::runtime::restart::RestartPause::new(),
+                poller: None,
+            }),
         }
     }
 
@@ -1058,38 +1053,26 @@ impl PollerSlot {
     /// The running poller or the start of a new one, else how long the pause
     /// before that start still lasts.
     fn running_or_start(&self) -> Result<io::Result<Arc<Poller>>, std::time::Duration> {
-        let mut last = self
-            .last
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (pause, ran) = match last.as_ref() {
-            None => (std::time::Duration::ZERO, None),
-            Some(start) => {
-                let ran = match &start.poller {
-                    Some(poller) => match poller.stopped() {
-                        None => return Ok(Ok(Arc::clone(poller))),
-                        Some(stopped) => Some(stopped.saturating_duration_since(start.at)),
-                    },
-                    None => None,
-                };
-                let waited = start.at.elapsed();
-                if waited < start.pause {
-                    return Err(start.pause - waited);
-                }
-                let pause = match ran {
-                    Some(ran) if ran >= RESTART_PAUSE_MAX => RESTART_PAUSE_MIN,
-                    _ => (start.pause * 2).clamp(RESTART_PAUSE_MIN, RESTART_PAUSE_MAX),
-                };
-                (pause, ran)
-            }
+        let ran = match &state.poller {
+            Some(poller) => match poller.stopped() {
+                None => return Ok(Ok(Arc::clone(poller))),
+                Some(stopped) => state.pause.started_at().map(|at| {
+                    crate::runtime::task::Instant::from(stopped).saturating_duration_since(at)
+                }),
+            },
+            None => None,
         };
-        let at = std::time::Instant::now();
+        let left = state.pause.left();
+        if !left.is_zero() {
+            return Err(left);
+        }
+        let pause = state.pause.start(ran);
         let started = Poller::new(self.name, self.priority);
-        *last = Some(Start {
-            at,
-            pause,
-            poller: started.as_ref().ok().cloned(),
-        });
+        state.poller = started.as_ref().ok().cloned();
         match (&started, ran) {
             (Err(e), _) => crate::stderr_println!(
                 "epics-rs: readiness poller {} cannot start: {e}; the next try no sooner \
@@ -2212,13 +2195,16 @@ mod tests {
         }
     }
 
+    use crate::runtime::restart::{RESTART_PAUSE_MAX, RESTART_PAUSE_MIN};
+
     /// `d` passes: the last start and its poller's stop move `d` into the
     /// past, so how long the poller ran is unchanged.
     fn elapse(slot: &PollerSlot, d: std::time::Duration) {
-        let mut last = slot.last.lock().expect("slot");
-        let start = last.as_mut().expect("a start");
+        let mut state = slot.state.lock().expect("slot");
+        let state = &mut *state;
+        let start = state.pause.last_mut().expect("a start");
         start.at = start.at.checked_sub(d).expect("rewind");
-        if let Some(poller) = &start.poller {
+        if let Some(poller) = &state.poller {
             let mut armed = poller.inner.armed();
             armed.stopped = armed.stopped.map(|at| at.checked_sub(d).expect("rewind"));
         }
@@ -2226,8 +2212,8 @@ mod tests {
 
     /// The poller ran for `d` before it stopped.
     fn ran_for(slot: &PollerSlot, d: std::time::Duration) {
-        let mut last = slot.last.lock().expect("slot");
-        let start = last.as_mut().expect("a start");
+        let mut state = slot.state.lock().expect("slot");
+        let start = state.pause.last_mut().expect("a start");
         start.at = start.at.checked_sub(d).expect("rewind");
     }
 
@@ -2243,20 +2229,21 @@ mod tests {
         }
     }
 
-    fn started_at(slot: &PollerSlot) -> std::time::Instant {
-        slot.last
+    fn started_at(slot: &PollerSlot) -> crate::runtime::task::Instant {
+        slot.state
             .lock()
             .expect("slot")
-            .as_ref()
+            .pause
+            .started_at()
             .expect("a start")
-            .at
     }
 
     fn pause(slot: &PollerSlot) -> std::time::Duration {
-        slot.last
+        slot.state
             .lock()
             .expect("slot")
-            .as_ref()
+            .pause
+            .last_mut()
             .expect("a start")
             .pause
     }

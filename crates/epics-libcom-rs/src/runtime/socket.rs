@@ -243,6 +243,141 @@ impl From<SetupError> for TcpConnectError {
     }
 }
 
+/// A dial that did not connect, by whose failure it was: the call that
+/// failed decides, and for the connect itself its errno and when it came
+/// ([`of_connect`](Self::of_connect), [`of_deferred`](Self::of_deferred)),
+/// never the error's text.
+#[derive(Debug)]
+pub enum ConnectError {
+    /// This process could not make the socket or wait on it: `socket()` or
+    /// its setup, a readiness poller that refused it or stopped, or a
+    /// connect this host ran short for or refused.
+    Local(io::Error),
+    /// The connect failed at the peer or on the way to it.
+    Remote(io::Error),
+}
+
+/// The errnos that make a connect this host's failure: it ran short of a
+/// local port, buffers (RTEMS mbufs), memory or descriptors, or refused the
+/// connect (`EPERM`, `EACCES`: a local firewall). libbsd keeps no `errno.h`
+/// of its own, so RTEMS reports newlib's numbers, which are libc's there.
+#[cfg(unix)]
+const LOCAL_CONNECT_ERRNOS: [i32; 8] = [
+    libc::EADDRNOTAVAIL,
+    libc::EAGAIN,
+    libc::ENOBUFS,
+    libc::ENOMEM,
+    libc::EMFILE,
+    libc::ENFILE,
+    libc::EPERM,
+    libc::EACCES,
+];
+/// Winsock has no `EPERM`, `ENFILE` or `EAGAIN` for a connect: its
+/// `WSAEWOULDBLOCK` is the connect in progress.
+#[cfg(windows)]
+const LOCAL_CONNECT_ERRNOS: [i32; 5] = {
+    use windows_sys::Win32::Networking::WinSock as ws;
+    [
+        ws::WSAEADDRNOTAVAIL,
+        ws::WSAENOBUFS,
+        ws::WSA_NOT_ENOUGH_MEMORY,
+        ws::WSAEMFILE,
+        ws::WSAEACCES,
+    ]
+};
+
+/// The local errnos that are the path's instead when they come after the
+/// connect started. The Linux kernel (Linux, Android) reports an ICMPv6
+/// "administratively prohibited" as `EACCES`; that mapping is not checked
+/// against kernel source here. The BSD stacks map no ICMP to `EACCES` or
+/// `EPERM` (rtems-libbsd: admin-prohibited is `ECONNREFUSED`,
+/// `icmp6.c:416-417`, `ip_icmp.c:431-434`), so a late one there is a local
+/// filter refusing a retransmitted SYN (`tcp_output.c:1693-1695`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const PATH_ERRNOS_WHEN_DEFERRED: [i32; 1] = [libc::EACCES];
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const PATH_ERRNOS_WHEN_DEFERRED: [i32; 0] = [];
+
+impl ConnectError {
+    /// The failure `connect()` returned, by its errno: [`Local`](Self::Local)
+    /// when this host ran short or refused it, else [`Remote`](Self::Remote),
+    /// as a refusal, a timeout or an unreachable peer or network is.
+    pub fn of_connect(e: io::Error) -> Self {
+        match e.raw_os_error() {
+            Some(code) if LOCAL_CONNECT_ERRNOS.contains(&code) => Self::Local(e),
+            _ => Self::Remote(e),
+        }
+    }
+
+    /// The failure a connect reported after it started, `SO_ERROR`'s: as
+    /// [`of_connect`](Self::of_connect), but for the errnos that are the
+    /// path's by then.
+    pub fn of_deferred(e: io::Error) -> Self {
+        match e.raw_os_error() {
+            Some(code) if PATH_ERRNOS_WHEN_DEFERRED.contains(&code) => Self::Remote(e),
+            _ => Self::of_connect(e),
+        }
+    }
+
+    pub fn error(&self) -> &io::Error {
+        match self {
+            Self::Local(e) | Self::Remote(e) => e,
+        }
+    }
+
+    pub fn into_error(self) -> io::Error {
+        match self {
+            Self::Local(e) | Self::Remote(e) => e,
+        }
+    }
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error().fmt(f)
+    }
+}
+
+impl std::error::Error for ConnectError {}
+
+/// A non-blocking connect to `remote` on the tokio reactor, failing as
+/// [`tcp_connect_nonblocking`] and `readiness::Poller::connect` do: the
+/// socket and its registration are this process's, the connect's own end the
+/// remote's.
+#[cfg(tokio_backend)]
+pub async fn tcp_connect_tokio(remote: SocketAddr) -> Result<tokio::net::TcpStream, ConnectError> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(remote),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .map_err(ConnectError::Local)?;
+    socket.set_nonblocking(true).map_err(ConnectError::Local)?;
+    if let Err(e) = socket.connect(&remote.into()) {
+        #[cfg(unix)]
+        let in_progress = matches!(e.raw_os_error(), Some(libc::EINPROGRESS | libc::EINTR));
+        #[cfg(not(unix))]
+        let in_progress = e.kind() == io::ErrorKind::WouldBlock;
+        if !in_progress {
+            return Err(ConnectError::of_connect(e));
+        }
+    }
+    let stream =
+        tokio::net::TcpStream::from_std(TcpStream::from(socket)).map_err(ConnectError::Local)?;
+    stream.writable().await.map_err(ConnectError::Local)?;
+    match stream.take_error() {
+        Ok(None) => Ok(stream),
+        Ok(Some(e)) => Err(ConnectError::of_deferred(e)),
+        Err(e) => Err(ConnectError::Local(e)),
+    }
+}
+
+/// `socket()`, then a blocking `connect()` to `remote` with no deadline but
+/// the OS's: what a dial thread runs.
+pub fn tcp_connect_blocking(remote: SocketAddr) -> Result<TcpStream, ConnectError> {
+    sys::tcp_connect_blocking(remote)
+}
+
 /// Which readiness [`poll_ready`] waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Readiness {
@@ -379,16 +514,20 @@ pub fn tcp_connect(
 /// The caller learns the outcome from writability and `SO_ERROR`, as
 /// `readiness::Poller::connect` does.
 #[cfg(unix)]
-pub fn tcp_connect_nonblocking(remote: SocketAddr) -> io::Result<TcpStream> {
+pub fn tcp_connect_nonblocking(remote: SocketAddr) -> Result<TcpStream, ConnectError> {
     let family = if remote.is_ipv6() {
         libc::AF_INET6
     } else {
         libc::AF_INET
     };
-    let socket = TcpStream::from(os_socket(family, libc::SOCK_STREAM, libc::IPPROTO_TCP)?);
-    socket.set_nonblocking(true)?;
+    let socket = TcpStream::from(
+        os_socket(family, libc::SOCK_STREAM, libc::IPPROTO_TCP).map_err(ConnectError::Local)?,
+    );
+    socket.set_nonblocking(true).map_err(ConnectError::Local)?;
     match sys::connect(&socket, remote) {
-        Err(e) if !matches!(e.raw_os_error(), Some(libc::EINPROGRESS | libc::EINTR)) => Err(e),
+        Err(e) if !matches!(e.raw_os_error(), Some(libc::EINPROGRESS | libc::EINTR)) => {
+            Err(ConnectError::of_connect(e))
+        }
         _ => Ok(socket),
     }
 }
@@ -568,7 +707,7 @@ mod sys {
     //! Hosted: `socket2` owns the pre-bind option surface; the connect deadline
     //! is C's `poll(POLLOUT)` under `USE_POLL`.
 
-    use super::{SetupError, SetupStep, SocketOptions, TcpConnectError};
+    use super::{ConnectError, SetupError, SetupStep, SocketOptions, TcpConnectError};
     use std::io;
     use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
     use std::time::Duration;
@@ -805,6 +944,19 @@ mod sys {
         socket2::SockRef::from(socket).connect(&remote.into())
     }
 
+    pub(super) fn tcp_connect_blocking(remote: SocketAddr) -> Result<TcpStream, ConnectError> {
+        let socket = socket2::Socket::new(
+            socket2::Domain::for_address(remote),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .map_err(ConnectError::Local)?;
+        socket
+            .connect(&remote.into())
+            .map_err(ConnectError::of_connect)?;
+        Ok(socket.into())
+    }
+
     pub(super) struct AcceptWaker {
         socket: socket2::Socket,
         target: SocketAddr,
@@ -847,7 +999,7 @@ mod sys {
     //! Shapes follow `epics-ca-rs::server::blocking`, which is the
     //! proven-on-target version of this sequence.
 
-    use super::{SetupError, SetupStep, SocketOptions, TcpConnectError};
+    use super::{ConnectError, SetupError, SetupStep, SocketOptions, TcpConnectError};
     use std::io;
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
     use std::os::fd::{FromRawFd, IntoRawFd, RawFd};
@@ -1080,6 +1232,19 @@ mod sys {
     pub(super) fn enable_keepalive(sock: &TcpStream) -> io::Result<()> {
         use std::os::fd::AsRawFd;
         set_bool_opt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_KEEPALIVE)
+    }
+
+    pub(super) fn tcp_connect_blocking(remote: SocketAddr) -> Result<TcpStream, ConnectError> {
+        let family = if remote.is_ipv6() {
+            libc::AF_INET6
+        } else {
+            libc::AF_INET
+        };
+        let socket = TcpStream::from(
+            os_socket(family, libc::SOCK_STREAM, libc::IPPROTO_TCP).map_err(ConnectError::Local)?,
+        );
+        connect(&socket, remote).map_err(ConnectError::of_connect)?;
+        Ok(socket)
     }
 
     pub(super) fn connect(socket: &TcpStream, remote: SocketAddr) -> io::Result<()> {
@@ -1525,6 +1690,159 @@ mod tests {
             Duration::from_secs(5),
         );
         assert!(r.is_err());
+    }
+
+    /// The decided split of a connect's errno: this host running short or
+    /// refusing is local whenever it comes, but for a late `EACCES` on the
+    /// Linux kernel, which is the path's; a refusal, a timeout, an unreachable
+    /// peer or network is the remote end's.
+    #[test]
+    fn a_connect_errno_is_local_only_when_this_host_ran_short_or_refused() {
+        #[cfg(unix)]
+        let (local, local_until_deferred, remote): (&[i32], &[i32], &[i32]) = (
+            &[
+                libc::EADDRNOTAVAIL,
+                libc::EAGAIN,
+                libc::ENOBUFS,
+                libc::ENOMEM,
+                libc::EMFILE,
+                libc::ENFILE,
+                libc::EPERM,
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                libc::EACCES,
+            ],
+            &[
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                libc::EACCES,
+            ],
+            &[
+                libc::ECONNREFUSED,
+                libc::ETIMEDOUT,
+                libc::EHOSTUNREACH,
+                libc::ENETUNREACH,
+            ],
+        );
+        #[cfg(windows)]
+        let (local, local_until_deferred, remote): (&[i32], &[i32], &[i32]) = {
+            use windows_sys::Win32::Networking::WinSock as ws;
+            (
+                &[
+                    ws::WSAEADDRNOTAVAIL,
+                    ws::WSAENOBUFS,
+                    ws::WSA_NOT_ENOUGH_MEMORY,
+                    ws::WSAEMFILE,
+                    ws::WSAEACCES,
+                ],
+                &[],
+                &[
+                    ws::WSAECONNREFUSED,
+                    ws::WSAETIMEDOUT,
+                    ws::WSAEHOSTUNREACH,
+                    ws::WSAENETUNREACH,
+                ],
+            )
+        };
+        let is_local = |got: &ConnectError| matches!(got, ConnectError::Local(_));
+        for (codes, at_connect, deferred) in [
+            (local, true, true),
+            (local_until_deferred, true, false),
+            (remote, false, false),
+        ] {
+            for &code in codes {
+                let got = ConnectError::of_connect(io::Error::from_raw_os_error(code));
+                assert_eq!(is_local(&got), at_connect, "connect() {code}: {got:?}");
+                let got = ConnectError::of_deferred(io::Error::from_raw_os_error(code));
+                assert_eq!(is_local(&got), deferred, "SO_ERROR {code}: {got:?}");
+            }
+        }
+    }
+
+    /// A tokio dial's refusal is the remote end's, and one that connects
+    /// carries bytes.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn tcp_connect_tokio_blames_a_refusal_on_the_remote_end() {
+        let refused = tcp_connect_tokio(localhost(DEAD_PORT)).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(ConnectError::Remote(e)) if e.kind() == io::ErrorKind::ConnectionRefused
+            ),
+            "{:?}",
+            refused.err()
+        );
+        let listener = tcp_listener(localhost(0), SocketOptions::default(), 8).unwrap();
+        let mut stream = tcp_connect_tokio(listener.local_addr().unwrap())
+            .await
+            .expect("a listener answers");
+        let (mut server, _) = listener.accept().unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut stream, b"hi")
+            .await
+            .unwrap();
+        let mut got = [0u8; 2];
+        std::io::Read::read_exact(&mut server, &mut got).unwrap();
+        assert_eq!(&got, b"hi");
+    }
+
+    /// A tokio dial that cannot open its socket is this process's failure.
+    #[cfg(all(tokio_backend, unix))]
+    #[test]
+    fn tcp_connect_tokio_blames_a_socket_it_cannot_open_on_this_process() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = tcp_listener(localhost(0), SocketOptions::default(), 8).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let got = {
+            let _held = own_process::NoFdLeft::hold();
+            runtime.block_on(tcp_connect_tokio(addr))
+        };
+        assert!(
+            matches!(&got, Err(ConnectError::Local(e)) if e.raw_os_error() == Some(libc::EMFILE)),
+            "{:?}",
+            got.err()
+        );
+    }
+
+    /// A blocking dial's refusal is the remote end's.
+    #[test]
+    fn tcp_connect_blocking_blames_a_refusal_on_the_remote_end() {
+        let refused = tcp_connect_blocking(localhost(DEAD_PORT));
+        assert!(
+            matches!(
+                &refused,
+                Err(ConnectError::Remote(e)) if e.kind() == io::ErrorKind::ConnectionRefused
+            ),
+            "{:?}",
+            refused.err()
+        );
+        let listener = tcp_listener(localhost(0), SocketOptions::default(), 8).unwrap();
+        tcp_connect_blocking(listener.local_addr().unwrap()).expect("a listener answers");
+    }
+
+    /// A blocking dial that cannot open its socket is this process's failure.
+    /// The fd limit is the process's, so it runs in a process of its own.
+    #[cfg(unix)]
+    #[test]
+    fn tcp_connect_blocking_blames_a_socket_it_cannot_open_on_this_process() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let listener = tcp_listener(localhost(0), SocketOptions::default(), 8).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let got = {
+            let _held = own_process::NoFdLeft::hold();
+            tcp_connect_blocking(addr)
+        };
+        assert!(
+            matches!(&got, Err(ConnectError::Local(e)) if e.raw_os_error() == Some(libc::EMFILE)),
+            "{:?}",
+            got.err()
+        );
     }
 
     /// The refusal arrives through `SO_ERROR` after `connect()` said

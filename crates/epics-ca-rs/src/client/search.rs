@@ -1155,7 +1155,7 @@ impl SearchEngineState {
         // drop the multiply-defined tracker only on Cancel /
         // channel destruction. A new CREATE_CHAN for the same cid
         // (which only happens via reuse after cancel) is a fresh
-        // lifecycle. NOT cleared on `ConnectResult{success:true}`
+        // lifecycle. NOT cleared on `Connected`
         // alone — that path calls `mark_connected`, so
         // the duplicate-detect window stays open for the channel's
         // connected lifetime (matches libca
@@ -1171,7 +1171,7 @@ impl SearchEngineState {
     fn mark_connected(&mut self, _cid: u32) {
         // Intentionally a no-op today — the `resolved` entry is
         // already kept past Found. The helper exists so the
-        // coordinator's `ConnectResult{success:true}` path can
+        // coordinator's `Connected` path can
         // declare intent (vs. silently calling `remove_channel`).
     }
 }
@@ -1893,7 +1893,7 @@ async fn run_nameserver_connection(
         else {
             return;
         };
-        let Some((stream, _bytes_pending_in_os)) = dialled else {
+        let Ok((stream, _bytes_pending_in_os)) = dialled else {
             // `dial_ca` already logged the OS error.
             tracing::debug!(
                 target: "epics_ca_rs::client::search",
@@ -2453,7 +2453,7 @@ fn handle_request(state: &mut SearchEngineState, req: SearchRequest, now: Instan
             let slot = match reason {
                 _ if governed => Slot::Governed,
                 SearchReason::Initial | SearchReason::Reconnect => state.enlist_from(0, cid, now),
-                SearchReason::Refused => Slot::Governed,
+                SearchReason::Refused | SearchReason::Undialable => Slot::Governed,
             };
             state
                 .pending
@@ -2465,40 +2465,36 @@ fn handle_request(state: &mut SearchEngineState, req: SearchRequest, now: Instan
         #[cfg(ca_beacon_monitor)]
         SearchRequest::BeaconAnomaly => state.beacon_anomaly(now),
 
-        SearchRequest::ConnectResult {
-            cid,
-            success,
-            server_addr,
-        } => {
-            if success {
-                // take this cid out of the *search* state
-                // (pending, its rung or bucket, attempts) but KEEP the
-                // multiply-defined `resolved` entry so a late SEARCH
-                // reply from a second IOC announcing the same PV
-                // still triggers ECA_DBLCHNL. libca
-                // `cac.cpp:621-641` runs the duplicate-detect for
-                // the connected-channel lifetime, not just until
-                // first CREATE_CHAN ack.
-                state.take_pending(cid);
-                state.attempts.remove(&cid);
-                state.mark_connected(cid);
-                state.penalty.remove(&server_addr);
-                state.breakers.record_success(server_addr);
-            } else {
-                state.penalty.insert(
-                    server_addr,
-                    PenaltyEntry {
-                        until: epics_base_rs::runtime::time::deadline_from_now(PENALTY_DURATION),
-                    },
-                );
-                let was_open = state.breakers.is_open(server_addr);
-                state.breakers.record_failure(server_addr);
-                if !was_open && state.breakers.is_open(server_addr) {
-                    tracing::warn!(server = %server_addr, "circuit breaker tripped OPEN");
-                    metrics::counter!("ca_client_circuit_breaker_open_total",
-                        "server" => server_addr.to_string())
-                    .increment(1);
-                }
+        SearchRequest::Connected { cid, server_addr } => {
+            // take this cid out of the *search* state
+            // (pending, its rung or bucket, attempts) but KEEP the
+            // multiply-defined `resolved` entry so a late SEARCH
+            // reply from a second IOC announcing the same PV
+            // still triggers ECA_DBLCHNL. libca
+            // `cac.cpp:621-641` runs the duplicate-detect for
+            // the connected-channel lifetime, not just until
+            // first CREATE_CHAN ack.
+            state.take_pending(cid);
+            state.attempts.remove(&cid);
+            state.mark_connected(cid);
+            state.penalty.remove(&server_addr);
+            state.breakers.record_success(server_addr);
+        }
+
+        SearchRequest::DialFailed { server_addr } => {
+            state.penalty.insert(
+                server_addr,
+                PenaltyEntry {
+                    until: epics_base_rs::runtime::time::deadline_from_now(PENALTY_DURATION),
+                },
+            );
+            let was_open = state.breakers.is_open(server_addr);
+            state.breakers.record_failure(server_addr);
+            if !was_open && state.breakers.is_open(server_addr) {
+                tracing::warn!(server = %server_addr, "circuit breaker tripped OPEN");
+                metrics::counter!("ca_client_circuit_breaker_open_total",
+                    "server" => server_addr.to_string())
+                .increment(1);
             }
         }
         // Address-list variants are intercepted by
@@ -2723,7 +2719,7 @@ fn handle_search_response(
                 // when the diagnostic matters most. Emit
                 // does not consume any reply state, so it is safe to
                 // fire even on stale/penalized datagrams. Note:
-                // resolved entries live past `ConnectResult{success}`
+                // resolved entries live past `Connected`
                 // for the channel's connected lifetime.
                 if let Some(resolved) = state.resolved.get_mut(&cid) {
                     if resolved.server != server_addr && !resolved.reported.contains(&server_addr) {
@@ -4503,9 +4499,8 @@ mod tests {
         );
         handle_request(
             &mut state,
-            SearchRequest::ConnectResult {
+            SearchRequest::Connected {
                 cid: 1,
-                success: true,
                 server_addr: server,
             },
             Instant::now(),
@@ -4521,9 +4516,7 @@ mod tests {
         schedule_initial(&mut state, 1, "PV:1");
         handle_request(
             &mut state,
-            SearchRequest::ConnectResult {
-                cid: 1,
-                success: false,
+            SearchRequest::DialFailed {
                 server_addr: server,
             },
             Instant::now(),
@@ -4617,16 +4610,19 @@ mod tests {
         assert_eq!(held, N as usize, "searches lost from the ring");
     }
 
-    /// A refused channel sits in no list, whatever re-schedules it, until
-    /// the governor's tick puts it on the first early rung as a new search.
+    /// A refused or undialable channel sits in no list, whatever
+    /// re-schedules it, until the governor's tick puts it on the first early
+    /// rung as a new search.
     #[test]
     fn a_refused_channel_waits_for_the_governor() {
+        for first in [SearchReason::Refused, SearchReason::Undialable] {
+            governed_until_the_tick(first);
+        }
+    }
+
+    fn governed_until_the_tick(first: SearchReason) {
         let mut state = SearchEngineState::new();
-        for reason in [
-            SearchReason::Refused,
-            SearchReason::Reconnect,
-            SearchReason::Initial,
-        ] {
+        for reason in [first, SearchReason::Reconnect, SearchReason::Initial] {
             handle_request(
                 &mut state,
                 SearchRequest::Schedule {
@@ -6125,16 +6121,15 @@ mod tests {
         }
         handle_request(
             &mut state,
-            SearchRequest::ConnectResult {
+            SearchRequest::Connected {
                 cid,
-                success: true,
                 server_addr: server_a,
             },
             Instant::now(),
         );
         assert!(
             state.resolved.contains_key(&cid),
-            "resolved entry kept past ConnectResult{{success}}"
+            "resolved entry kept past Connected"
         );
 
         // 2. Server A disconnects — coordinator enqueues a reconnect

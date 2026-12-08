@@ -1525,14 +1525,14 @@ impl RecvBodyPolicy {
 /// making that one step is what stops a caller from forgetting it and
 /// silently disabling libca's flow control (`fd_recv_queue_probe`).
 ///
-/// `None` on failure, with the reason logged: the search engine retries the
-/// address on its own cadence, which is what C's `disconnectNotify` + `break`
-/// leaves to the same layer.
+/// On failure the reason is logged and its class returned: the search engine
+/// retries the address on its own cadence, which is what C's
+/// `disconnectNotify` + `break` leaves to the same layer.
 #[cfg(not(any(exec_backend, ca_blocking_client)))]
 pub(super) async fn dial_ca(
     server_addr: SocketAddr,
     _conn_tmo: Duration,
-) -> Option<(CaCircuit, OsRecvQueueProbe)> {
+) -> Result<(CaCircuit, OsRecvQueueProbe), DialError> {
     // No application-level connect deadline. C `tcpRecvThread::connect`
     // (`tcpiiu.cpp:606-661`) issues a *blocking* `::connect()` and lets the
     // OS TCP stack bound it — on Linux that is tcp_syn_retries, ~130 s of
@@ -1540,17 +1540,18 @@ pub(super) async fn dial_ca(
     // server whose handshake takes longer than that (SYN-lossy path,
     // congested WAN link) permanently unreachable from the port while a C
     // client on the same wire connects fine.
-    let stream = match TcpStream::connect(server_addr).await {
+    let stream = match epics_base_rs::runtime::socket::tcp_connect_tokio(server_addr).await {
         Ok(s) => s,
         Err(e) => {
+            let (failure, e) = blame_connect(e);
             tracing::warn!(server = %server_addr, error = %e, "TCP connect failed");
-            return None;
+            return Err(failure);
         }
     };
     let _ = stream.set_nodelay(true);
     set_circuit_keepalive(&stream);
     let probe = recv_queue_probe_for(&stream);
-    Some((stream, probe))
+    Ok((stream, probe))
 }
 
 /// See the hosted definition.
@@ -1558,8 +1559,19 @@ pub(super) async fn dial_ca(
 pub(super) async fn dial_ca(
     server_addr: SocketAddr,
     conn_tmo: Duration,
-) -> Option<(CaCircuit, OsRecvQueueProbe)> {
+) -> Result<(CaCircuit, OsRecvQueueProbe), DialError> {
     dial_blocking(server_addr, conn_tmo).await
+}
+
+/// Whose failure a dial that left no circuit was, which decides whether the
+/// server is penalised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DialError {
+    /// The server refused or never answered the connect, or failed TLS.
+    Server,
+    /// This process could not dial: no readiness poller, no thread for the
+    /// connect or the circuit's pumps, its own TLS setup, or a panic.
+    Local,
 }
 
 /// The blocking dial: connect, set the options, start the two pumps.
@@ -1577,7 +1589,7 @@ pub(super) async fn dial_ca(
 async fn dial_blocking(
     server_addr: SocketAddr,
     conn_tmo: Duration,
-) -> Option<(CaCircuit, OsRecvQueueProbe)> {
+) -> Result<(CaCircuit, OsRecvQueueProbe), DialError> {
     use epics_base_rs::runtime::blocking_io::{PumpConfig, SendStallOwner, drive_socket_blocking};
 
     #[cfg(feature = "bringup-probes")]
@@ -1602,7 +1614,7 @@ async fn dial_blocking(
     {
         let outcome = match &dialed {
             Ok(_) => "connected".to_string(),
-            Err(e) => format!("error:{e}"),
+            Err((_, e)) => format!("error:{e}"),
         };
         tracing::info!(
             "DIALPROBE resolve n={attempt} target={server_addr} \
@@ -1612,9 +1624,9 @@ async fn dial_blocking(
     }
     let stream = match dialed {
         Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(server = %server_addr, error = %e, "TCP connect failed");
-            return None;
+        Err((failure, e)) => {
+            tracing::warn!(server = %server_addr, error = %e, ?failure, "TCP connect failed");
+            return Err(failure);
         }
     };
     set_circuit_keepalive(&stream);
@@ -1645,18 +1657,37 @@ async fn dial_blocking(
         Ok(halves) => halves,
         Err(e) => {
             tracing::warn!(server = %server_addr, error = %e, "circuit pump threads failed to start");
-            return None;
+            return Err(DialError::Local);
         }
     };
-    Some((PumpedCircuit { reader, writer }, probe))
+    Ok((PumpedCircuit { reader, writer }, probe))
 }
 
 /// [`dial_blocking`]'s connect, on [`ca_poller`]: no thread waits on it, so
 /// any number of servers that never answer hold nothing another dial needs,
 /// and dropping it closes the socket.
+///
+/// Only the connect's own failure is the server's; a poller that is down or
+/// refuses the socket, or a socket this process cannot open, is its own.
 #[cfg(all(any(exec_backend, ca_blocking_client), unix))]
-async fn connect_circuit(server_addr: SocketAddr) -> std::io::Result<std::net::TcpStream> {
-    ca_poller()?.connect(server_addr).await?.detach().await
+async fn connect_circuit(
+    server_addr: SocketAddr,
+) -> Result<std::net::TcpStream, (DialError, std::io::Error)> {
+    let poller = ca_poller().map_err(|e| (DialError::Local, e))?;
+    let stream = poller.connect(server_addr).await.map_err(blame_connect)?;
+    stream.detach().await.map_err(|e| (DialError::Local, e))
+}
+
+/// Whose failure a connect that did not connect was, as
+/// [`ConnectError`](epics_base_rs::runtime::socket::ConnectError) decides.
+fn blame_connect(
+    failed: epics_base_rs::runtime::socket::ConnectError,
+) -> (DialError, std::io::Error) {
+    use epics_base_rs::runtime::socket::ConnectError;
+    match failed {
+        ConnectError::Local(e) => (DialError::Local, e),
+        ConnectError::Remote(e) => (DialError::Server, e),
+    }
 }
 
 /// [`dial_blocking`]'s connect where there is no readiness poller: a blocking
@@ -1665,20 +1696,27 @@ async fn connect_circuit(server_addr: SocketAddr) -> std::io::Result<std::net::T
 /// server until the OS gives up, so `MAX_DIAL_WORKERS` of them queue every
 /// further dial.
 #[cfg(all(any(exec_backend, ca_blocking_client), not(unix)))]
-async fn connect_circuit(server_addr: SocketAddr) -> std::io::Result<std::net::TcpStream> {
+async fn connect_circuit(
+    server_addr: SocketAddr,
+) -> Result<std::net::TcpStream, (DialError, std::io::Error)> {
     let dialed = CA_DIAL_POOL.dial(server_addr).map_err(|e| {
-        std::io::Error::new(
-            e.kind(),
-            format!("cannot start the circuit dial thread: {e}"),
+        (
+            DialError::Local,
+            std::io::Error::new(
+                e.kind(),
+                format!("cannot start the circuit dial thread: {e}"),
+            ),
         )
     })?;
     // A worker that ends without sending panicked; the search engine
     // re-offers the address.
-    dialed.await.unwrap_or_else(|_| {
-        Err(std::io::Error::other(
-            "the circuit dial thread ended without a result",
-        ))
-    })
+    match dialed.await {
+        Ok(connected) => connected.map_err(blame_connect),
+        Err(_) => Err((
+            DialError::Local,
+            std::io::Error::other("the circuit dial thread ended without a result"),
+        )),
+    }
 }
 
 /// Capture the OS receive-queue probe for a socket that is about to be split.
@@ -1843,8 +1881,8 @@ type DeadCircuit = (CircuitKey, std::sync::Arc<CircuitIo>);
 /// whether a circuit's end is a close ([`close::Report`]).
 pub(super) mod close {
     use super::{
-        CircuitIo, CircuitKey, DeadCircuit, DialedCircuit, ServerConnection, TransportEvent, mpsc,
-        rides,
+        CircuitIo, CircuitKey, DeadCircuit, DialError, DialedCircuit, ServerConnection,
+        TransportEvent, mpsc, rides,
     };
     use epics_base_rs::runtime::background::facility::{contain, contain_future};
     use epics_base_rs::runtime::task::{Reactor, TaskHandle};
@@ -1921,8 +1959,13 @@ pub(super) mod close {
     enum End {
         Live,
         /// The server, the socket or the dial ended it: a pump returned or
-        /// panicked, the manager retired it, or the dial failed.
+        /// panicked, the manager retired it, or the server failed the dial.
         Closed,
+        /// This process could not build it ([`DialError::Local`]). It closes
+        /// as `Closed` does, and its channels wait for the disconnect
+        /// governor: libca has no retry for this at all, the channel it
+        /// found left in no search list (`cac.cpp:647-660`).
+        NotBuilt,
         /// Its client let go of it while it was live: a pump cancelled, or
         /// the circuit table dropped whole. It differs from a close only in
         /// raising no [`TransportEvent::TcpClosed`].
@@ -1966,6 +2009,9 @@ pub(super) mod close {
         fn end(&self, end: End) {
             let mut current = self.end.lock();
             if *current == End::Live {
+                if end == End::NotBuilt {
+                    self.io.govern_on_close();
+                }
                 *current = end;
             }
         }
@@ -1974,7 +2020,7 @@ pub(super) mod close {
     impl Drop for Report {
         fn drop(&mut self) {
             let circuit = Owner(self.io.clone());
-            if *self.end.get_mut() == End::Closed {
+            if matches!(*self.end.get_mut(), End::Closed | End::NotBuilt) {
                 let (server_addr, priority) = self.key;
                 let _ = self.event_tx.send(TransportEvent::TcpClosed {
                     server_addr,
@@ -2002,15 +2048,18 @@ pub(super) mod close {
     /// exception in connect (`tcpiiu.cpp:444`) precedes the send thread
     /// (`:458`), so the shutdown ends at `initiateAbortShutdown`
     /// (`:847-849`) and `destroyIIU` (`:229`) never runs.
-    pub(super) async fn dial<F>(report: Arc<Report>, dial: F) -> Option<DialedCircuit>
+    pub(super) async fn dial<F>(report: Arc<Report>, dial: F) -> Result<DialedCircuit, DialError>
     where
-        F: Future<Output = Option<DialedCircuit>>,
+        F: Future<Output = Result<DialedCircuit, DialError>>,
     {
         let dialed = contain_future(std::panic::AssertUnwindSafe(dial))
             .await
-            .unwrap_or(None);
-        if dialed.is_none() {
-            report.end(End::Closed);
+            .unwrap_or(Err(DialError::Local));
+        if let Err(failure) = dialed {
+            report.end(match failure {
+                DialError::Server => End::Closed,
+                DialError::Local => End::NotBuilt,
+            });
         }
         dialed
     }
@@ -2204,7 +2253,7 @@ pub(crate) async fn run_transport_manager(
     // the concurrency, the completion pairing and the abort-on-drop.
     let mut pending_connects: epics_base_rs::runtime::task::TaskSet<(
         CircuitKey,
-        Option<DialedCircuit>,
+        Result<DialedCircuit, DialError>,
     )> = epics_base_rs::runtime::task::TaskSet::new();
     // Commands waiting on a pending connect. Keyed by the command's
     // target circuit. CreateChannel is the only command that *causes*
@@ -2355,7 +2404,7 @@ pub(crate) async fn run_transport_manager(
                     .map(|(_, queued)| queued)
                     .unwrap_or_default();
                 match result {
-                    Some(dialed) => {
+                    Ok(dialed) => {
                         close::store(&mut connections, &reactor, &circuit_dead_tx, dialed);
                         // libca bhe-on-connect parity: announce the
                         // fresh circuit so the coordinator can ask the
@@ -2369,21 +2418,20 @@ pub(crate) async fn run_transport_manager(
                             process_command(queued_cmd, &mut connections, &event_tx);
                         }
                     }
-                    None => {
+                    Err(failure) => {
                         // Connect failed. The dial's `close::Report` has
                         // closed the circuit while the queued creates still
                         // ride it, as C's receive thread runs
                         // `cac::destroyIIU` on a failed connect
-                        // (`tcpiiu.cpp:436-450`); then a DialFailed per
-                        // queued CreateChannel puts the server in the search
-                        // penalty box.
-                        for queued_cmd in queued {
-                            if let TransportCommand::CreateChannel { cid, .. } = queued_cmd {
-                                let _ = event_tx.send(TransportEvent::DialFailed {
-                                    cid,
-                                    server_addr: circuit.0,
-                                });
-                            }
+                        // (`tcpiiu.cpp:436-450`), so its channels search
+                        // again, at once after a server's failure, which
+                        // also puts it in the search penalty box, and on the
+                        // governor's tick after this process's.
+                        drop(queued);
+                        if failure == DialError::Server {
+                            let _ = event_tx.send(TransportEvent::DialFailed {
+                                server_addr: circuit.0,
+                            });
                         }
                     }
                 }
@@ -2857,7 +2905,7 @@ async fn connect_server(
     #[cfg(feature = "experimental-rust-tls")] tls: Option<&ClientTlsConfig>,
     #[cfg(feature = "experimental-rust-tls")] tls_server_name: Option<&str>,
     #[cfg(feature = "experimental-rust-tls")] tls_handshake_tmo: Duration,
-) -> Option<DialedCircuit> {
+) -> Result<DialedCircuit, DialError> {
     let circuit: CircuitKey = (server_addr, priority);
     tracing::debug!(server = %server_addr, "establishing TCP virtual circuit");
     #[cfg(all(test, feature = "client"))]
@@ -2922,7 +2970,7 @@ async fn connect_server(
             Ok(n) => n,
             Err(e) => {
                 tracing::warn!(server = %server_addr, error = %e, "invalid TLS server name");
-                return None;
+                return Err(DialError::Local);
             }
         };
         let connector = TlsConnector::from(tls_cfg.clone());
@@ -2947,12 +2995,12 @@ async fn connect_server(
                 Ok(Ok(s)) => s,
                 Ok(Err(e)) => {
                     tracing::warn!(server = %server_addr, error = %e, "TLS handshake failed");
-                    return None;
+                    return Err(DialError::Server);
                 }
                 Err(_) => {
                     tracing::warn!(server = %server_addr,
                     timeout = ?tls_handshake_tmo, "TLS handshake timed out");
-                    return None;
+                    return Err(DialError::Server);
                 }
             };
         tracing::debug!(server = %server_addr, "TLS handshake complete");
@@ -3057,7 +3105,7 @@ async fn connect_server(
 
     #[cfg(all(test, feature = "client"))]
     dial_hold::wait(server_addr, dial_hold::At::End).await;
-    Some(DialedCircuit {
+    Ok(DialedCircuit {
         writer: direct,
         #[cfg(ca_beacon_monitor)]
         beacon_arrival_tx,
@@ -5243,11 +5291,19 @@ mod circuit_bound_command_tests {
     }
 
     /// A dial that fails or panics closes its circuit once, before the
-    /// manager fails the creates queued on it; a dial its client let go of
-    /// closes nothing.
+    /// manager fails the creates queued on it; a panic is this process's
+    /// failure, not the server's, so its channels wait for the governor. A
+    /// dial its client let go of closes nothing.
     #[tokio::test]
     async fn a_failed_dial_closes_its_circuit_once() {
-        for panics in [false, true] {
+        for (panics, failure, resume) in [
+            (
+                false,
+                DialError::Server,
+                crate::client::types::Resume::Search,
+            ),
+            (true, DialError::Local, crate::client::types::Resume::Govern),
+        ] {
             let io = CircuitIo::new();
             let (event_tx, events) = mpsc::unbounded_channel();
             let report = close::Report::new(event_tx, key(), io.clone());
@@ -5255,10 +5311,11 @@ mod circuit_bound_command_tests {
                 if panics {
                     panic!("a deliberate dial panic");
                 }
-                None
+                Err(DialError::Server)
             })
             .await;
-            assert!(dialed.is_none());
+            assert!(matches!(dialed, Err(f) if f == failure), "panics: {panics}");
+            assert_eq!(io.resume(), resume, "panics: {panics}");
             assert_eq!(closes(events, &io).await, 1, "panics: {panics}");
         }
 
@@ -5281,8 +5338,8 @@ mod circuit_bound_command_tests {
     async fn a_close_no_coordinator_takes_fails_its_circuits_io() {
         let io = CircuitIo::new();
         let report = close::Report::new(mpsc::unbounded_channel().0, key(), io.clone());
-        let dialed = close::dial(report, async { None }).await;
-        assert!(dialed.is_none());
+        let dialed = close::dial(report, async { Err(DialError::Server) }).await;
+        assert!(dialed.is_err());
         assert!(!io.is_open());
     }
 
@@ -5293,7 +5350,11 @@ mod circuit_bound_command_tests {
         let io = CircuitIo::new();
         let (event_tx, events) = mpsc::unbounded_channel();
         let report = close::Report::new(event_tx, key(), io.clone());
-        assert!(close::dial(report, async { None }).await.is_none());
+        assert!(
+            close::dial(report, async { Err(DialError::Server) })
+                .await
+                .is_err()
+        );
         assert!(io.is_open(), "the coordinator fails what it reads itself");
         drop(events);
         assert!(!io.is_open());
@@ -8051,8 +8112,40 @@ mod connect_deadline_tests {
             "connect must still be in the OS's hands after 10 minutes of virtual time; \
              it resolved instead ({:?}), which means an application-level deadline fired \
              (C tcpiiu.cpp:606-661 has none)",
-            outcome.map(|c| c.is_some())
+            outcome.map(|c| c.is_ok())
         );
+    }
+}
+
+#[cfg(all(test, not(any(exec_backend, ca_blocking_client)), target_os = "linux"))]
+mod hosted_dial_tests {
+    use super::*;
+
+    /// The hosted dial blames the server only for the connect's own failure:
+    /// a refusal is the server's, a socket it cannot open this process's.
+    #[test]
+    fn a_hosted_dial_blames_the_server_only_for_its_own_failure() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let held = named_port::HeldPort::closed_tcp();
+        let refused = runtime.block_on(dial_ca(
+            SocketAddr::from(([127, 0, 0, 1], held.port)),
+            Duration::from_secs(5),
+        ));
+        assert_eq!(refused.err(), Some(DialError::Server));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let no_fd = {
+            let _held = own_process::NoFdLeft::hold();
+            runtime.block_on(dial_ca(addr, Duration::from_secs(5)))
+        };
+        assert_eq!(no_fd.err(), Some(DialError::Local));
     }
 }
 
@@ -8221,7 +8314,7 @@ mod dial_tests {
         epics_base_rs::runtime::task::Reactor::current()
             .expect("the exec backend's executor is process-global")
             .spawn(async move {
-                let _ = tx.send(dial_ca(addr, TEST_CONN_TMO).await.is_some());
+                let _ = tx.send(dial_ca(addr, TEST_CONN_TMO).await.is_ok());
             });
         rx
     }
@@ -8337,6 +8430,106 @@ mod dial_tests {
             .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("the dial resolves");
         assert!(connected, "the dial after the stop connects");
+    }
+
+    /// `connect_circuit` toward `addr` on the executor.
+    fn spawn_connect(
+        addr: SocketAddr,
+    ) -> std::sync::mpsc::Receiver<Result<std::net::TcpStream, (DialError, std::io::Error)>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        epics_base_rs::runtime::task::Reactor::current()
+            .expect("the exec backend's executor is process-global")
+            .spawn(async move {
+                let _ = tx.send(connect_circuit(addr).await);
+            });
+        rx
+    }
+
+    /// A connect whose socket cannot be opened, or that its poller stops
+    /// watching, is this process's failure; a refusal is the server's. The
+    /// fd limit and the poller are the process's, so it runs in its own.
+    #[test]
+    fn a_connect_blames_the_server_only_for_its_own_failure() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let blame = |rx: std::sync::mpsc::Receiver<_>| match rx
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the connect resolves")
+        {
+            Ok(_) => panic!("the connect connected"),
+            Err((failure, e)) => (failure, e),
+        };
+
+        let held = named_port::HeldPort::closed_tcp();
+        let (failure, e) = blame(spawn_connect(SocketAddr::from(([127, 0, 0, 1], held.port))));
+        assert_eq!(failure, DialError::Server, "{e}");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let poller = ca_poller().expect("poller");
+        // Every fd below the lowest free one is open, so a limit at it fails
+        // the connect's socket.
+        let no_fd = {
+            let _held = own_process::NoFdLeft::hold();
+            spawn_connect(addr).recv_timeout(fact_budget::FACT_BUDGET)
+        };
+        match no_fd.expect("the connect resolves") {
+            Err((DialError::Local, e)) => assert_eq!(e.raw_os_error(), Some(libc::EMFILE)),
+            Err((failure, e)) => panic!("{failure:?}: {e}"),
+            Ok(_) => panic!("a connect with no fd left connected"),
+        }
+
+        let (unanswered, _held, _fillers) = syn_blackhole();
+        let parked = spawn_connect(unanswered);
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while poller.armed_fds() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the connect never parked"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        poller.shutdown();
+        let (failure, e) = blame(parked);
+        assert_eq!(failure, DialError::Local, "{e}");
+    }
+
+    /// A dial while the poller is down is this process's failure, not the
+    /// server's: the second stop starts the pause, and a live server's dial
+    /// in it blames nothing.
+    #[test]
+    fn a_dial_while_the_poller_is_down_blames_no_server() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        for _ in 0..2 {
+            let poller = ca_poller().expect("poller");
+            poller.shutdown();
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while poller.stopped().is_none() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the poller never stopped"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(ca_poller().is_err(), "the pause holds");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = std::sync::mpsc::channel();
+        epics_base_rs::runtime::task::Reactor::current()
+            .expect("the exec backend's executor is process-global")
+            .spawn(async move {
+                let _ = tx.send(dial_ca(addr, TEST_CONN_TMO).await.err());
+            });
+        let failure = rx
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the dial resolves");
+        assert_eq!(failure, Some(DialError::Local));
     }
 
     /// A dial dropped mid-connect closes its socket: nothing else holds it.
@@ -9122,11 +9315,11 @@ mod circuit_retirement_tests {
         );
     }
 
-    /// A dial that panics has failed: the circuit closes once, then every
-    /// create queued on it fails on it, and its key is free for the next
+    /// A dial that panics has failed: the circuit closes once, the server is
+    /// not blamed for this process's panic, and its key is free for the next
     /// dial. C leaks a circuit whose connect throws (see the dial task).
     #[epics_macros_rs::epics_test]
-    async fn a_panicking_dial_fails_its_creates_and_frees_its_key() {
+    async fn a_panicking_dial_closes_once_blames_no_server_and_frees_its_key() {
         a_dial_that_panics_at(super::dial_panic::Stage::Dial).await;
     }
 
@@ -9156,34 +9349,52 @@ mod circuit_retirement_tests {
         start.send(()).unwrap();
 
         let mut closed = Vec::new();
-        // Each failed create, with the closes seen before it.
         let mut failed = Vec::new();
-        while failed.len() < 2 {
+        while closed.is_empty() {
             match timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await {
                 Ok(Some(TransportEvent::TcpClosed { circuit, .. })) => closed.push(circuit),
-                Ok(Some(TransportEvent::DialFailed { cid, server_addr })) => {
-                    failed.push((cid, server_addr, closed.len()))
-                }
+                Ok(Some(TransportEvent::DialFailed { server_addr })) => failed.push(server_addr),
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => break,
             }
         }
-        assert_eq!(closed.len(), 1, "the panicked dial closes its circuit once");
-        assert_eq!(
-            failed,
-            [(1, addr, 1), (2, addr, 1)],
-            "both queued creates fail, after the close"
-        );
 
-        cmd_tx.send(create(3)).unwrap();
+        // A create sent before the manager has read the failed dial joins it
+        // and closes with it; one queued on another circuit is the next
+        // dial's, after anything the failed one reported.
+        let mut on_the_next_dial = false;
+        while !on_the_next_dial {
+            cmd_tx.send(create(3)).unwrap();
+            on_the_next_dial = loop {
+                match timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await {
+                    Ok(Some(TransportEvent::CreateQueued { cid: 3, circuit })) => {
+                        break !closed.iter().any(|c| Arc::ptr_eq(c.io(), &circuit));
+                    }
+                    Ok(Some(TransportEvent::TcpClosed { circuit, .. })) => closed.push(circuit),
+                    Ok(Some(TransportEvent::DialFailed { server_addr })) => {
+                        failed.push(server_addr)
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => panic!("create 3 was never queued"),
+                }
+            };
+        }
         let redialed = loop {
             match timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await {
                 Ok(Some(TransportEvent::ServerConnected { .. })) => break true,
+                Ok(Some(TransportEvent::DialFailed { server_addr })) => failed.push(server_addr),
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => break false,
             }
         };
         assert!(redialed, "the key is free, so the next create dials again");
+        assert_eq!(closed.len(), 1, "the panicked dial closes its circuit once");
+        assert_eq!(
+            closed[0].io().resume(),
+            crate::client::types::Resume::Govern,
+            "its creates wait for the governor"
+        );
+        assert_eq!(failed, [], "a panic in this process blames no server");
     }
 
     /// A circuit whose reader dies while its dial is still returning closes
@@ -9234,9 +9445,10 @@ mod circuit_retirement_tests {
         assert!(closed, "a circuit whose reader died is closed once stored");
     }
 
-    /// A refused dial closes its circuit once, before its creates fail on it.
+    /// A refused dial closes its circuit once, then is reported failed once,
+    /// however many creates it carried.
     #[epics_macros_rs::epics_test]
-    async fn a_refused_dial_closes_its_circuit_once_before_failing_its_creates() {
+    async fn a_refused_dial_closes_its_circuit_then_fails_once() {
         let held = named_port::HeldPort::closed_tcp();
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], held.port));
         let start = super::dial_hold::plant(addr, super::dial_hold::At::Start);
@@ -9254,25 +9466,30 @@ mod circuit_retirement_tests {
         start.send(()).unwrap();
         let mut closed = Vec::new();
         let mut failed = Vec::new();
-        // Past the second failure too, so a second close would be seen.
+        // Past the failure too, so a second close or failure would be seen.
         let mut wait = Duration::from_secs(5);
         while let Ok(Some(ev)) = timeout(wait, event_rx.recv()).await {
             match ev {
                 TransportEvent::TcpClosed { circuit, .. } => closed.push(circuit),
-                TransportEvent::DialFailed { cid, server_addr } => {
-                    failed.push((cid, server_addr, closed.len()))
+                TransportEvent::DialFailed { server_addr } => {
+                    failed.push((server_addr, closed.len()))
                 }
                 _ => {}
             }
-            if failed.len() == 2 {
+            if !failed.is_empty() {
                 wait = Duration::from_millis(300);
             }
         }
         assert_eq!(closed.len(), 1, "the refused dial closes its circuit once");
         assert_eq!(
+            closed[0].io().resume(),
+            crate::client::types::Resume::Search,
+            "its creates search again at once"
+        );
+        assert_eq!(
             failed,
-            [(1, addr, 1), (2, addr, 1)],
-            "both queued creates fail, after the close"
+            [(addr, 1)],
+            "the refused dial is reported once, after the close, whatever it carried"
         );
     }
 }

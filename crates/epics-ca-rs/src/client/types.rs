@@ -1157,6 +1157,19 @@ pub(crate) struct CircuitIo {
     /// `CA_PROTO_VERSION` declares its own (`:2196-2199`).
     server_minor: AtomicU16,
     send: SendBacklog,
+    /// How its channels search again once it closes, which its close decides
+    /// before that close is sent.
+    resume: parking_lot::Mutex<Resume>,
+}
+
+/// How a closed circuit's channels search again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Resume {
+    /// At once: the server, the socket or its connect ended the circuit.
+    Search,
+    /// On the disconnect governor's tick: this process could not build the
+    /// circuit, so a dial at once would fail the same way.
+    Govern,
 }
 
 enum IoTable {
@@ -1265,7 +1278,18 @@ impl CircuitIo {
             watchdog_expiry: parking_lot::Mutex::new(None),
             server_minor: AtomicU16::new(minor),
             send: SendBacklog::new(),
+            resume: parking_lot::Mutex::new(Resume::Search),
         })
+    }
+
+    /// See [`Resume`].
+    pub(crate) fn resume(&self) -> Resume {
+        *self.resume.lock()
+    }
+
+    /// Its close's alone to call, before the close is sent.
+    pub(crate) fn govern_on_close(&self) {
+        *self.resume.lock() = Resume::Govern;
     }
 
     pub(crate) fn queue(&self) -> &Arc<LaneQueue> {
@@ -2365,7 +2389,7 @@ mod id_alloc_tests {
 /// `Initial` and `Reconnect` searches start on the engine's
 /// early rungs (libca's round-trip-scaled timers below the ring's tick) and
 /// join its pvxs-style 30-bucket ring only if those go unanswered; a
-/// `Refused` one waits for the disconnect governor.
+/// `Refused` or `Undialable` one waits for the disconnect governor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SearchReason {
     /// Fresh channel creation.
@@ -2374,6 +2398,9 @@ pub(crate) enum SearchReason {
     Reconnect,
     /// The server refused the channel it announced; it would refuse again.
     Refused,
+    /// The server answered but this process could not dial it; a dial at once
+    /// would fail the same way ([`Resume::Govern`]).
+    Undialable,
 }
 
 pub(crate) enum SearchRequest {
@@ -2389,12 +2416,12 @@ pub(crate) enum SearchRequest {
     /// whole engine (`SearchEngineState::beacon_anomaly`).
     #[cfg(ca_beacon_monitor)]
     BeaconAnomaly,
-    /// Feedback from coordinator about TCP connection outcome.
-    ConnectResult {
-        cid: u32,
-        success: bool,
-        server_addr: SocketAddr,
-    },
+    /// A channel connected to `server_addr`: its search ends and the server
+    /// leaves the penalty box.
+    Connected { cid: u32, server_addr: SocketAddr },
+    /// A dial to `server_addr` failed: one failure, however many channels
+    /// waited on it.
+    DialFailed { server_addr: SocketAddr },
     /// Append a unicast address to the search engine's working
     /// address list. Mirrors libca
     /// `addAddrToChannelAccessAddressList` (iocinf.cpp:45). The
@@ -2653,10 +2680,8 @@ pub(crate) enum TransportEvent {
         ticket: ExceptionTicket,
     },
     AccessRightsChanged(Box<AccessRightsUpdate>),
-    /// A create queued on a circuit whose dial failed.
+    /// A dial to `server_addr` failed, reported once whatever it carried.
     DialFailed {
-        cid: u32,
-        /// The server dialed, which the channel may no longer name.
         server_addr: SocketAddr,
     },
     /// The server's `CA_PROTO_CREATE_CH_FAIL`: it refused this one channel.

@@ -23,7 +23,8 @@
 //!
 //! Fds 1 and 2 are the process's too. On unix, [`FdRedirect`] points one at
 //! another descriptor and [`FdCapture`] at a temp file, each until it drops,
-//! and both refuse any process but the child.
+//! and both refuse any process but the child. So is the fd limit:
+//! [`NoFdLeft`] holds it where the next descriptor made fails `EMFILE`.
 
 use std::ffi::OsStr;
 use std::process::Command;
@@ -32,7 +33,7 @@ use std::thread;
 #[cfg(unix)]
 mod fd;
 #[cfg(unix)]
-pub use fd::{FdCapture, FdRedirect};
+pub use fd::{FdCapture, FdRedirect, NoFdLeft};
 
 /// Set on the child to the name of the one test it runs.
 const CHILD: &str = "OWN_PROCESS_TEST";

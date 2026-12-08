@@ -946,12 +946,18 @@ impl Poller {
     /// its `SO_ERROR`. No thread waits on the connect, and dropping the future
     /// closes the socket, which abandons it. A bound sooner than the OS's is
     /// the caller's: pvxs's write timeout (clientconn.cpp:71-72), none in
-    /// libca (tcpiiu.cpp:606-661).
+    /// libca (tcpiiu.cpp:606-661). A socket this poller refuses, or an arm
+    /// refused because it stopped, is a [`ConnectError::Local`].
+    ///
+    /// [`ConnectError::Local`]: crate::runtime::socket::ConnectError::Local
     pub async fn connect(
         self: &Arc<Self>,
         remote: std::net::SocketAddr,
-    ) -> io::Result<ReadyStream> {
-        let stream = self.stream(crate::runtime::socket::tcp_connect_nonblocking(remote)?)?;
+    ) -> Result<ReadyStream, crate::runtime::socket::ConnectError> {
+        let socket = crate::runtime::socket::tcp_connect_nonblocking(remote)?;
+        let stream = self
+            .stream(socket)
+            .map_err(crate::runtime::socket::ConnectError::Local)?;
         std::future::poll_fn(|cx| stream.inner.poll_connected(cx)).await?;
         Ok(stream)
     }
@@ -1225,9 +1231,15 @@ impl StreamInner {
     /// connect's error is `SO_ERROR`; its success is a peer, which
     /// `getpeername` reports where a wake alone would not prove one (the
     /// poller's retirement wakes every parked task).
-    fn poll_connected(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
-        if let Some(e) = self.stream.take_error()? {
-            return std::task::Poll::Ready(Err(e));
+    fn poll_connected(
+        &self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), crate::runtime::socket::ConnectError>> {
+        use crate::runtime::socket::ConnectError;
+        match self.stream.take_error() {
+            Ok(None) => {}
+            Ok(Some(e)) => return std::task::Poll::Ready(Err(ConnectError::of_deferred(e))),
+            Err(e) => return std::task::Poll::Ready(Err(ConnectError::Local(e))),
         }
         // SAFETY: `sockaddr_storage` is plain-old-data, for which all-zero is
         // a valid value.
@@ -1247,11 +1259,11 @@ impl StreamInner {
         }
         let e = io::Error::last_os_error();
         if e.raw_os_error() != Some(libc::ENOTCONN) {
-            return std::task::Poll::Ready(Err(e));
+            return std::task::Poll::Ready(Err(ConnectError::of_deferred(e)));
         }
         match self.arm(Interest::Write, cx.waker()) {
             Ok(()) => std::task::Poll::Pending,
-            Err(e) => std::task::Poll::Ready(Err(e)),
+            Err(e) => std::task::Poll::Ready(Err(ConnectError::Local(e))),
         }
     }
 
@@ -2481,8 +2493,8 @@ mod tests {
         assert_eq!(&got, b"hi");
     }
 
-    /// A refusal is the connect's error, whether `connect()` returns it or
-    /// `SO_ERROR` does after the wait.
+    /// A refusal is the connect's error, the remote end's, whether
+    /// `connect()` returns it or `SO_ERROR` does after the wait.
     #[tokio::test]
     async fn t_a_refused_connect_fails_with_the_refusal() {
         let poller = Poller::new("RDTB", ThreadPriority::CaServerHigh).expect("poller");
@@ -2493,7 +2505,42 @@ mod tests {
             .await
             .expect("the connect resolves");
         assert!(
-            matches!(&got, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused),
+            matches!(
+                &got,
+                Err(crate::runtime::socket::ConnectError::Remote(e))
+                    if e.kind() == io::ErrorKind::ConnectionRefused
+            ),
+            "{:?}",
+            got.err()
+        );
+    }
+
+    /// A connect that cannot open its socket is this process's failure.
+    #[test]
+    fn ta_a_connect_with_no_socket_left_is_local() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let poller = Poller::new("RDTTA", ThreadPriority::CaServerHigh).expect("poller");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        // The socket is made on the first poll, which then has its answer.
+        let got = {
+            let _held = own_process::NoFdLeft::hold();
+            let mut connect = std::pin::pin!(poller.connect(addr));
+            connect
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(Waker::noop()))
+        };
+        let std::task::Poll::Ready(got) = got else {
+            panic!("a connect with no fd left waits");
+        };
+        assert!(
+            matches!(
+                &got,
+                Err(crate::runtime::socket::ConnectError::Local(e))
+                    if e.raw_os_error() == Some(libc::EMFILE)
+            ),
             "{:?}",
             got.err()
         );

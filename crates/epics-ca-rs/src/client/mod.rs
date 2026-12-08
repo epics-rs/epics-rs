@@ -4132,7 +4132,7 @@ async fn run_coordinator(
                             if circuit.is_open() {
                                 ch.link = Link::Connecting(circuit);
                             } else {
-                                requeue_create(ch, &search_tx);
+                                requeue_create(ch, &search_tx, circuit.resume());
                             }
                         }
                     }
@@ -4200,7 +4200,7 @@ async fn run_coordinator(
 
                             // Clear the diagnostic counter SYNCHRONOUSLY here,
                             // before any waiter wakes or Connected fires. The
-                            // search task also clears via SearchRequest::ConnectResult
+                            // search task also clears via SearchRequest::Connected
                             // below, but that's an async hop — without this
                             // synchronous remove, a caller awakened by the
                             // Connected event and immediately calling
@@ -4258,11 +4258,7 @@ async fn run_coordinator(
                             }
 
                             // Notify search engine of successful connect (clears penalty).
-                            let _ = search_tx.send(SearchRequest::ConnectResult {
-                                cid,
-                                success: true,
-                                server_addr,
-                            });
+                            let _ = search_tx.send(SearchRequest::Connected { cid, server_addr });
                         } else if let Some(sid) = sid {
                             // Below CA 4.4 the reply names no sid to clear
                             // (`cac.cpp:1164-1168`).
@@ -4422,12 +4418,8 @@ async fn run_coordinator(
                     }
                     // The dial's close already sent the channel back to
                     // search; the server goes in the penalty box.
-                    TransportEvent::DialFailed { cid, server_addr } => {
-                        let _ = search_tx.send(SearchRequest::ConnectResult {
-                            cid,
-                            success: false,
-                            server_addr,
-                        });
+                    TransportEvent::DialFailed { server_addr } => {
+                        let _ = search_tx.send(SearchRequest::DialFailed { server_addr });
                     }
                     TransportEvent::CreateChFail { cid, circuit } => {
                         handle_create_ch_fail(&mut channels, &search_tx, cid, &circuit, &snapshots);
@@ -4855,9 +4847,13 @@ fn create_found(
 /// Back to search with no callback, as C's `tcpiiu::disconnectAllChannels`
 /// hands a channel still waiting on its create reply to
 /// `installDisconnectedChannel` alone (`tcpiiu.cpp:1822-1833`).
-fn requeue_create(ch: &mut ChannelInner, search_tx: &mpsc::UnboundedSender<SearchRequest>) {
+fn requeue_create(
+    ch: &mut ChannelInner,
+    search_tx: &mpsc::UnboundedSender<SearchRequest>,
+    resume: types::Resume,
+) {
     ch.link = searching_again(ch);
-    schedule_reconnect(ch, search_tx);
+    schedule_search_again(ch, search_tx, resume);
 }
 
 /// The link of a channel whose create was lost or refused: `Disconnected`
@@ -4894,13 +4890,20 @@ fn handle_create_ch_fail(
     }
 }
 
-fn schedule_reconnect(ch: &ChannelInner, search_tx: &mpsc::UnboundedSender<SearchRequest>) {
+fn schedule_search_again(
+    ch: &ChannelInner,
+    search_tx: &mpsc::UnboundedSender<SearchRequest>,
+    resume: types::Resume,
+) {
     // A `Reconnect` starts on the search engine's first early rung and
     // joins its 30-bucket ring only if the early rungs go unanswered.
     let _ = search_tx.send(SearchRequest::Schedule {
         cid: ch.cid,
         pv_name: ch.pv_name.clone(),
-        reason: SearchReason::Reconnect,
+        reason: match resume {
+            types::Resume::Search => SearchReason::Reconnect,
+            types::Resume::Govern => SearchReason::Undialable,
+        },
     });
 }
 
@@ -4946,9 +4949,10 @@ fn handle_disconnect(
     // `tcpiiu::disconnectAllIO` under `cac::destroyIIU`).
     io.close(exception_slot.lane().point(io.queue()));
 
+    let resume = io.resume();
     for ch in channels.values_mut() {
         if matches!(&ch.link, Link::Connecting(on) if Arc::ptr_eq(on, io)) {
-            requeue_create(ch, search_tx);
+            requeue_create(ch, search_tx, resume);
         }
     }
     let affected_cids = disconnect_channels(
@@ -4958,7 +4962,7 @@ fn handle_disconnect(
         exception_slot.lane(),
         DisconnectKind::CircuitGone,
         |ch| ch.link.circuit().is_some_and(|on| Arc::ptr_eq(on, io)),
-        |ch| schedule_reconnect(ch, search_tx),
+        |ch| schedule_search_again(ch, search_tx, resume),
     );
     if !affected_cids.is_empty() {
         diag.disconnections.fetch_add(1, Ordering::Relaxed);
@@ -8875,7 +8879,6 @@ mod review_race_tests {
 
     fn dial_failed() -> TransportEvent {
         TransportEvent::DialFailed {
-            cid: 1,
             server_addr: addr(),
         }
     }
@@ -8926,17 +8929,13 @@ mod review_race_tests {
         out
     }
 
-    /// `(searches scheduled, failed-connect penalties)` sent for cid 1.
+    /// `(searches scheduled for cid 1, failed-dial penalties)`.
     fn searches(r: &mut Rig) -> (usize, usize) {
         let (mut scheduled, mut penalties) = (0, 0);
         while let Ok(req) = r.search_rx.try_recv() {
             match req {
                 SearchRequest::Schedule { cid: 1, .. } => scheduled += 1,
-                SearchRequest::ConnectResult {
-                    cid: 1,
-                    success: false,
-                    ..
-                } => penalties += 1,
+                SearchRequest::DialFailed { .. } => penalties += 1,
                 _ => {}
             }
         }
@@ -8998,6 +8997,39 @@ mod review_race_tests {
         assert_eq!(searches(&mut r), (1, 1));
     }
 
+    /// A circuit this process could not build sends its creates to the
+    /// disconnect governor, whether the coordinator reads the create before
+    /// the close or after it.
+    #[epics_macros_rs::epics_test]
+    async fn an_unbuilt_circuits_creates_wait_for_the_governor() {
+        for create_first in [true, false] {
+            let mut r = rig();
+            let _conn_rx = register_found(&mut r).await;
+            while r.search_rx.try_recv().is_ok() {}
+            let a = types::CircuitIo::new();
+            a.govern_on_close();
+            if create_first {
+                r.event_tx.send(queued(&a)).unwrap();
+                r.event_tx.send(closed(&a)).unwrap();
+            } else {
+                r.event_tx.send(closed(&a)).unwrap();
+                r.event_tx.send(queued(&a)).unwrap();
+            }
+            r.settle().await;
+            let mut reasons = Vec::new();
+            while let Ok(req) = r.search_rx.try_recv() {
+                if let SearchRequest::Schedule { cid: 1, reason, .. } = req {
+                    reasons.push(reason);
+                }
+            }
+            assert_eq!(
+                reasons,
+                [SearchReason::Undialable],
+                "create first: {create_first}"
+            );
+        }
+    }
+
     /// The failed dial's server is penalised, not the one the channel found
     /// again before the failure was read.
     #[epics_macros_rs::epics_test]
@@ -9024,12 +9056,7 @@ mod review_race_tests {
         r.settle().await;
         let mut penalised = Vec::new();
         while let Ok(req) = r.search_rx.try_recv() {
-            if let SearchRequest::ConnectResult {
-                success: false,
-                server_addr,
-                ..
-            } = req
-            {
+            if let SearchRequest::DialFailed { server_addr } = req {
                 penalised.push(server_addr);
             }
         }
@@ -9051,12 +9078,7 @@ mod review_race_tests {
         r.settle().await;
         let mut penalised = Vec::new();
         while let Ok(req) = r.search_rx.try_recv() {
-            if let SearchRequest::ConnectResult {
-                success: false,
-                server_addr,
-                ..
-            } = req
-            {
+            if let SearchRequest::DialFailed { server_addr } = req {
                 penalised.push(server_addr);
             }
         }
@@ -9089,9 +9111,8 @@ mod review_race_tests {
         while let Ok(req) = r.search_rx.try_recv() {
             sent.push(match req {
                 SearchRequest::Schedule { cid, reason, .. } => format!("schedule {cid} {reason:?}"),
-                SearchRequest::ConnectResult { cid, success, .. } => {
-                    format!("connect result {cid} {success}")
-                }
+                SearchRequest::Connected { cid, .. } => format!("connected {cid}"),
+                SearchRequest::DialFailed { server_addr } => format!("dial failed {server_addr}"),
                 _ => continue,
             });
         }

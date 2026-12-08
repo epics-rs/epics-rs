@@ -59,15 +59,18 @@ Source: `client/state.rs::ChannelState`, plus the transitions in
 ### Reconnection backoff
 
 `handle_disconnect` (`client/mod.rs`) sends every channel of the lost
-circuit back to search through `schedule_reconnect` as
-`SearchRequest::Schedule { reason: SearchReason::Reconnect }`.
+circuit back to search through `schedule_search_again` as
+`SearchRequest::Schedule { reason: SearchReason::Reconnect }`, or
+`Undialable` for a circuit this process could not build.
 A `Reconnect` search starts on the first early rung with no holdoff,
 after pvxs `Channel::disconnect` (libca's `installDisconnectedChannel`
 holds it on the disconnect governor instead), climbs the rungs while
 unanswered and then follows `escalated_due` in the bucket ring
-like any other search. Only a `Refused` search (a create reply with a
-bad native type) waits on the disconnect governor (`Slot::Governed`,
-released onto the first rung every `DISCONNECT_GOVERNOR_PERIOD`).
+like any other search. A `Refused` search (the server's
+`CA_PROTO_CREATE_CH_FAIL`, or a create reply with a bad native type)
+and an `Undialable` one wait on the disconnect governor
+(`Slot::Governed`, released onto the first rung every
+`DISCONNECT_GOVERNOR_PERIOD`).
 
 ## Search lifecycle
 
@@ -100,7 +103,7 @@ Sources:
 - Initial: `CaClient::create_channel_expanded` →
   `SearchRequest::Schedule { reason: Initial }`
 - Reconnect: `handle_disconnect` / `requeue_create` →
-  `schedule_reconnect` → `SearchRequest::Schedule { reason: Reconnect }`
+  `schedule_search_again` → `SearchRequest::Schedule { reason: Reconnect }`
 - Beacon anomaly: `CoordRequest::ForceRescanServer` →
   `SearchRequest::BeaconAnomaly`, one for the engine; the ring's
   searches move to the tail of rung 8 in the order the ring would send
@@ -112,6 +115,9 @@ Sources:
 - Refused: the server's `CA_PROTO_CREATE_CH_FAIL` for one channel
   (`handle_create_ch_fail`), or a create reply with a bad native type →
   `SearchRequest::Schedule { reason: Refused }` → `Slot::Governed`
+  until the next governor tick
+- Undialable: a dial this process failed →
+  `SearchRequest::Schedule { reason: Undialable }` → `Slot::Governed`
   until the next governor tick
 
 ## Connect sequence (client + server, success path)

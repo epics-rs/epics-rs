@@ -661,8 +661,8 @@ async fn connect_on_poller(
     let poller = client_poller().map_err(PvaError::Io)?;
     match timeout(tcp_timeout, poller.connect(target)).await {
         Err(_) => Err(PvaError::Timeout),
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => Err(PvaError::Timeout),
-        Ok(Err(e)) => Err(PvaError::Io(e)),
+        Ok(Err(e)) if e.error().kind() == std::io::ErrorKind::TimedOut => Err(PvaError::Timeout),
+        Ok(Err(e)) => Err(PvaError::Io(e.into_error())),
         Ok(Ok(stream)) => Ok(stream),
     }
 }
@@ -697,9 +697,9 @@ async fn dial_stream(target: SocketAddr, tcp_timeout: Duration) -> PvaResult<std
         Err(_) => return Err(PvaError::Timeout),
         Ok(Ok(Ok(s))) => s,
         Ok(Ok(Err(e))) => {
-            return Err(match e.kind() {
+            return Err(match e.error().kind() {
                 std::io::ErrorKind::TimedOut => PvaError::Timeout,
-                _ => PvaError::Io(e),
+                _ => PvaError::Io(e.into_error()),
             });
         }
         // The thread ended without sending: it panicked.

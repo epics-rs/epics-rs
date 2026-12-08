@@ -686,66 +686,13 @@ async fn dial_stream(target: SocketAddr, tcp_timeout: Duration) -> PvaResult<std
 }
 
 /// The blocking pump transport's connect where there is no readiness poller:
-/// on a pooled dial thread, the caller parked on a oneshot. A dial toward a
-/// host that never answers holds its worker until the OS gives up, so
-/// `MAX_DIAL_WORKERS` of them queue every other dial behind them.
-///
-/// # Why the connect gets a thread
-///
-/// The connect is a *blocking* syscall bounded by `tcp_timeout`, and every
-/// caller of this function is a task. On the exec
-/// backend a task runs on a cooperative callback-band worker shared with every
-/// other future on its band, so running the connect inline parks the band for
-/// the whole bound: ~40 s per attempt on a name server that does not answer.
-///
-/// So the connect takes a dial thread — the CA client's `dial_blocking` shape
-/// (`epics-ca-rs/src/client/transport.rs`) — at the same band as the two pumps
-/// it precedes, and the caller parks on a oneshot instead: the receiver
-/// registers the task's waker, the send from the dial thread wakes it, and the
-/// band worker is released for the whole dial.
-///
-/// # Why the thread is borrowed and not created
-///
-/// The dial thread comes from [`PVA_DIAL_POOL`], a permanent set of at most
-/// `MAX_DIAL_WORKERS` workers, and is returned to it when the connect resolves.
-/// A thread per attempt would be unbounded in thread *creations*, and
-/// creations are the cost on RTEMS: every `std::thread` leaks 128 B there
-/// permanently (its TLS key is freed before the key's destructor runs). A
-/// search engine whose name server is down redials roughly every 10 s for as
-/// long as the IOC runs, so per-attempt creation would leak with no ceiling.
-/// See `runtime::blocking_io::DialPool`.
-///
-/// A worker is still the **single finalizer** for the socket it opens: a
-/// receiver dropped by an aborted caller only makes the send fail, and the
-/// fresh socket is dropped — and closed — right there, before the worker takes
-/// its next request.
-///
-/// # Why the thread's connect is plain-blocking, and where the bound lives
-///
-/// The thread issues `TcpStream::connect`, **not** `connect_timeout`: the
-/// plain blocking connect is the CA client's proven on-target dial, C parity
-/// with `tcpiiu.cpp`'s blocking `::connect()`, and a thread that owns its
-/// blocking needs no poll machinery.
-///
-/// The bound (`tcp_timeout`, which pvxs's bufferevent write timeout puts on its
-/// non-blocking connect, clientconn.cpp:71-74) therefore sits on the awaiting
-/// side: `runtime::task::timeout` around the oneshot — the timer mechanism
-/// the exec backend already runs everywhere on target — fails the *dial* at
-/// the deadline while the thread keeps blocking
-/// under the OS's own connect ladder — 75 s on the RTEMS target this dial is
-/// written for (libbsd `TCPTV_KEEP_INIT`, `75 * hz`, measured), ~130 s on a
-/// Linux host (`tcp_syn_retries`). A
-/// timed-out dial's worker stays inside the connect until that OS bound, still
-/// the socket's single finalizer: if the connect completes after the caller
-/// gave up, the failed send drops the fresh socket. The occupancy is bounded
-/// (`MAX_DIAL_WORKERS` for the whole process, and past that dials queue and
-/// still fail at their own bound) and only occurs on a blackholed peer — a
-/// refused or reachable peer resolves the connect promptly.
+/// a blocking `connect` on a [`PVA_DIAL_POOL`] worker, so the caller's
+/// executor worker is not held for the OS ladder. `tcp_timeout` (pvxs's write
+/// timeout on its connect, clientconn.cpp:71-74) fails the dial at its bound
+/// while the worker stays in the connect until the OS gives up, so
+/// `MAX_DIAL_WORKERS` unanswered hosts queue every other dial behind them.
 #[cfg(not(unix))]
 async fn dial_stream(target: SocketAddr, tcp_timeout: Duration) -> PvaResult<std::net::TcpStream> {
-    // Plain blocking `connect` on a pooled worker; the application bound is
-    // applied by the awaiting side below. See "Why the thread's connect is
-    // plain-blocking" above.
     #[cfg(feature = "bringup-probes")]
     PVA_DIAL_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dialed_rx = PVA_DIAL_POOL.dial(target).map_err(PvaError::Io)?;
@@ -5262,18 +5209,15 @@ pub(crate) mod tests {
         }
 
         /// One poll of `dial`, on no task. A dial's first poll issues its
-        /// `connect()` on the poller, or hands it to a pool worker, so dials
-        /// polled once are out before any dial polled after them.
+        /// `connect()` on the poller, so dials polled once are out before any
+        /// dial polled after them.
         pub(super) fn pending<F: Future>(dial: &mut std::pin::Pin<Box<F>>) -> bool {
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             dial.as_mut().poll(&mut cx).is_pending()
         }
 
-        /// As many unanswered blocking-transport dials as the dial pool had
-        /// workers leave a live server's dial unqueued, as they do for
-        /// `dial_ready`: on the pool the four held every worker until the OS
-        /// gave up, and the live dial queued behind them failed at its own
-        /// bound.
+        /// `MAX_DIAL_WORKERS` unanswered blocking-transport dials leave a
+        /// live server's dial unqueued, as they do for `dial_ready`.
         #[epics_macros_rs::epics_test]
         async fn unanswered_dials_leave_a_live_blocking_dial_unqueued() {
             let holes: Vec<_> = (0..MAX_DIAL_WORKERS).map(|_| syn_blackhole()).collect();
@@ -5304,13 +5248,6 @@ pub(crate) mod tests {
     }
 
     /// The dial seam must never occupy a callback-band worker.
-    ///
-    /// Measured (gdb all-thread dump of the host-linux `realtime-pva-ioc`): the
-    /// single `cbMedium` worker sat in `poll(timeout=39999)` under
-    /// `TcpStream::connect_timeout` ← `dial_blocking` ← `ns_task` — a
-    /// synchronous dial to a SYN-blackholed name server held the band for
-    /// ~40 s per attempt, starving everything scheduled on Medium (one
-    /// occupant on a band = broad delivery starvation).
     ///
     /// Exec-backend-only: the callback band being pinned is the exec
     /// executor's. `dial_pva` here connects on the readiness poller, and the
@@ -5495,12 +5432,8 @@ pub(crate) mod tests {
             );
         }
 
-        /// Boundary: the dial's bound (`tcp_timeout`)
-        /// still applies with the plain-blocking connect — it is enforced by
-        /// the awaiting side's `timeout`, not by the (target-broken)
-        /// `connect_timeout` poll path, so a blackholed dial fails the
-        /// caller at the deadline even while the dial thread is still
-        /// blocking under the OS connect ladder.
+        /// Boundary: a blackholed dial fails at its bound (`tcp_timeout`),
+        /// not at the end of the OS connect ladder.
         #[test]
         fn dial_times_out_at_the_application_bound() {
             let (addr, _listener, _fillers) = syn_blackhole();
@@ -5527,10 +5460,9 @@ pub(crate) mod tests {
         }
 
         /// A dial against a live listener that answers succeeds and the
-        /// returned halves carry bytes — the plain-blocking connect path,
-        /// end to end. (SYN-ACK latency proper cannot be injected on
-        /// loopback without privileges; delayed *completion* is covered by
-        /// `dial_completing_after_syn_retry_is_usable`.)
+        /// returned halves carry bytes. (SYN-ACK latency proper cannot be
+        /// injected on loopback without privileges; delayed *completion* is
+        /// covered by `dial_completing_after_syn_retry_is_usable`.)
         #[test]
         fn dial_to_live_listener_succeeds() {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -5571,11 +5503,9 @@ pub(crate) mod tests {
             acceptor.join().expect("acceptor thread");
         }
 
-        /// As many dials toward hosts that never answer as the dial pool has
-        /// workers leave a live server's dial unqueued: pvxs connects on its
-        /// loop (clientconn.cpp:74), and so does `dial_ready`. On the pool the
-        /// four held every worker until the OS gave up, and the live dial
-        /// queued behind them failed at its own bound.
+        /// `MAX_DIAL_WORKERS` dials toward hosts that never answer leave a
+        /// live server's dial unqueued: pvxs connects on its loop
+        /// (clientconn.cpp:74), and so does `dial_ready`.
         #[test]
         fn unanswered_dials_leave_a_live_dial_unqueued() {
             let holes: Vec<_> = (0..MAX_DIAL_WORKERS).map(|_| syn_blackhole()).collect();

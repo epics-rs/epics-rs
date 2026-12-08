@@ -2822,11 +2822,11 @@ enum RawMonitorFrameKind {
     /// stream.
     FinishOk,
     /// FINISH carrying a success Status AND one last update after it
-    /// (`decode::monitor_finish_body`, pvxs `clientmon.cpp:504-511`). The
+    /// (`decode::monitor_finish_body`, pvxs `clientmon.cpp:557-566`). The
     /// caller forwards `payload[body_start..]` — the same
     /// `changed | value | overrun` shape a DATA body has — and then ends the
     /// stream, matching pvxs queueing the update ahead of its `Finished()`
-    /// marker (`clientmon.cpp:692-707`).
+    /// marker (`clientmon.cpp:715-724`).
     FinishData { body_start: usize },
     /// An INVALID MONITOR frame: a truncated frame (shorter than `ioid +
     /// subcmd`), a FINISH whose required Status cannot be decoded, a second
@@ -3629,13 +3629,13 @@ where
             RawMonitorFrameKind::Data => (5, false),
             // FINISH carrying a last update: relay the body, then end — pvxs
             // queues the update before its `Finished()` marker
-            // (`clientmon.cpp:504-511,692-707`), so a downstream subscriber
+            // (`clientmon.cpp:557-566,715-724`), so a downstream subscriber
             // must see it rather than have it dropped with the frame.
             RawMonitorFrameKind::FinishData { body_start } => (body_start, true),
             // The owner's release unpublishes the op on FINISH
             // so a later `pause()` / `resume()` / `drop()` doesn't act on a
             // (sid, ioid) the client has already unregistered and the server
-            // has already finalised. pvxs `clientmon.cpp:720-729` treats
+            // has already finalised. pvxs `clientmon.cpp:743-754` treats
             // FINISH as the operation-owner cleanup path: state→Done, IOID
             // maps erased, no DESTROY sent.
             RawMonitorFrameKind::FinishOk => {
@@ -3706,7 +3706,7 @@ where
                 // A FINISH frame that carried a trailing update decodes as
                 // DATA with the final bit still set. pvxs queues that update
                 // and then appends the `Finished()` marker
-                // (`clientmon.cpp:504-511,701-707`): the subscriber sees the
+                // (`clientmon.cpp:557-566,715-724`): the subscriber sees the
                 // last value, then end-of-stream.
                 let last = d.subcmd & 0x10 != 0;
                 // pvxs renders a monitor delta from the update's own changed
@@ -4207,7 +4207,7 @@ impl MonitorTeardown<'_> {
     }
 
     /// Clean end of stream (FINISH with a success Status): the server ended
-    /// the op (`clientmon.cpp:720-729`).
+    /// the op (`clientmon.cpp:743-754`).
     fn finished(&self, at: Finish) -> Result<Finish, MonitorEnd> {
         self.op.ended_by_server();
         self.release();
@@ -9218,7 +9218,7 @@ mod tests {
     }
 
     /// R6-35: a FINISH frame whose Status is followed by more bytes carries one
-    /// last monitor update. pvxs decodes it (`clientmon.cpp:504-511`:
+    /// last monitor update. pvxs decodes it (`clientmon.cpp:557-566`:
     /// `else if(!final || !M.empty())`) and queues it before the `Finished()`
     /// marker, so the raw-forwarding loop must relay that body downstream
     /// instead of dropping the frame as a bare end-of-stream.

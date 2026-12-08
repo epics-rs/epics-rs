@@ -101,8 +101,10 @@
 //! `kqueue`: that backend closes the socket before the `kevent` call carrying
 //! the delete, because the same call also blocks and a close after it would
 //! wait for the next wake-up; `close(2)` drops the knotes itself, so the
-//! delete then finds nothing, and the backend ignores that. `select` closes
-//! after clearing the bits and before blocking, which is the order its
+//! delete then finds nothing, and the backend ignores that. A socket handed
+//! back to [`ReadyStream::detach`] is not closed, so it leaves after the
+//! `kevent` that deletes its knotes, and that call does not block. `select`
+//! closes after clearing the bits and before blocking, which is the order its
 //! kernel-side scan needs.
 //!
 //! New registrations arriving while the thread is blocked in the syscall are
@@ -371,7 +373,7 @@ trait Backend: Send + Sync + 'static {
     /// `select` closes them after the bits are cleared, which is the order its
     /// scan needs; `kqueue` closes them before the `kevent` that carries the
     /// deletes, which then miss harmlessly, because that call is also the one
-    /// that blocks.
+    /// that blocks, and hands a detached one back after a call that does not.
     fn wait(
         &self,
         changes: &[Change],

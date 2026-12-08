@@ -298,14 +298,23 @@ impl Backend for KqueueBackend {
         // `kevent` that carries their deletes rather than after it, because
         // that one call is also the one that blocks. `close(2)` drops the
         // knotes itself, so the deletes below then miss — the `EV_ERROR` the
-        // result walk ignores. A socket handed to its detach instead is still
-        // open for those deletes, and nothing can arm its number before them:
-        // only this thread drains an arm.
-        closing.clear();
+        // result walk ignores. A socket handed back to its detach stays open,
+        // so it leaves after the deletes, and a call carrying one returns
+        // without blocking.
+        closing.retain(|leaving| leaving.back.is_some());
+        let now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let timeout: *const libc::timespec = if closing.is_empty() && refused.is_empty() {
+            std::ptr::null()
+        } else {
+            &now
+        };
 
-        // SAFETY: both buffers outlive the call; a null timeout is the
-        // documented "block until an event" argument. A change handed again
-        // after a failed call is the `Backend::wait` MUST's no-op: an
+        // SAFETY: both buffers and `now` outlive the call; a null timeout is
+        // the documented "block until an event" argument. A change handed
+        // again after a failed call is the `Backend::wait` MUST's no-op: an
         // `EV_ADD` of a registered filter modifies it in place, and an
         // `EV_DELETE` of one already gone is an `EV_ERROR` the walk below
         // skips.
@@ -316,12 +325,13 @@ impl Backend for KqueueBackend {
                 submit.len() as libc::c_int,
                 events.as_mut_ptr(),
                 events.len() as libc::c_int,
-                std::ptr::null(),
+                timeout,
             )
         };
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
+        closing.clear();
 
         for event in &events[..rc as usize] {
             if event.flags & EV_ERROR != 0 {

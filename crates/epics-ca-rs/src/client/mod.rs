@@ -3957,8 +3957,12 @@ async fn run_coordinator(
                         // get left on the channel's circuit.
                         let mut affected = HashSet::with_capacity(1);
                         affected.insert(cid);
-                        if let Some(circuit) = removed.as_ref().and_then(|ch| ch.link.circuit()) {
-                            circuit.fail_io_of(&affected, lane.point(circuit.queue()));
+                        if let Some(ch) = removed.as_ref()
+                            && let Some(circuit) = ch.link.circuit()
+                        {
+                            let view = ch.conn_tx.view();
+                            let point = lane.point_of(circuit.queue(), [view.lane()]);
+                            circuit.fail_io_of(&affected, point);
                         }
                     }
                     CoordRequest::GetWatchdogDelay { cid, reply } => {
@@ -4705,8 +4709,13 @@ fn disconnect_channels(
             circuits.push(circuit);
         }
     }
+    let views: Vec<_> = affected
+        .iter()
+        .filter_map(|cid| Some(channels.get(cid)?.conn_tx.view()))
+        .collect();
     for circuit in circuits {
-        circuit.fail_io_of(&affected_set, lane.point(circuit.queue()));
+        let point = lane.point_of(circuit.queue(), views.iter().map(|view| view.lane()));
+        circuit.fail_io_of(&affected_set, point);
     }
 
     for cid in &affected {

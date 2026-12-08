@@ -599,12 +599,9 @@ mod ioc {
             "C6 seq={seq} links={} circuits={conns:?}",
             resolver.link_count(),
         );
-        // The §13 dial-pool bound, and the heap it was said to stop eating.
-        // Both on one line so a console reader can see the attempt count that
-        // the worker count is bounded *against* — a worker count of 1 proves
-        // nothing next to an attempt count of 1.
-        let (dial_workers, dial_attempts, dial_queued, dial_dialing) =
-            epics_ca_rs::client::dial_pool_probe();
+        // Dial attempts beside the heap: a redial that costs memory shows as
+        // MEM_USED climbing with the count.
+        let dial_attempts = epics_ca_rs::client::dial_attempts();
         // Each field carries its own -1: a target can measure one and not the
         // other, and blanking a reading it has because of one it has not is
         // how a probe line loses the number the run was for.
@@ -612,8 +609,7 @@ mod ioc {
         let mem_free = mem.free.map_or(-1, |v| v as i64);
         let mem_used = mem.used.map_or(-1, |v| v as i64);
         println!(
-            "C6 seq={seq} dialpool workers={dial_workers} attempts={dial_attempts} \
-             queued={dial_queued} dialing={dial_dialing} \
+            "C6 seq={seq} dial attempts={dial_attempts} \
              MEM_FREE={mem_free} MEM_USED={mem_used}",
         );
         // The monitor queue's collapse counter, beside MEM_USED because the two

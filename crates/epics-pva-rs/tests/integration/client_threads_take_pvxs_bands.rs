@@ -203,13 +203,7 @@ async fn every_client_thread_takes_its_pvxs_band() {
 
     // The thread backend's executors and poller; tokio runs those as tasks.
     let expected: &[&str] = if cfg!(exec_backend) {
-        &[
-            "PVAC-cb",
-            "PVACTASK",
-            "PVACPOLL",
-            "PVAC-dial",
-            "PVAC-beacon",
-        ]
+        &["PVAC-cb", "PVACTASK", "PVACPOLL", "PVAC-beacon"]
     } else {
         &["PVAC-cb", "PVAC-beacon"]
     };

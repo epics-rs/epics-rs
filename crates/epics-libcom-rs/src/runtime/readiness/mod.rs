@@ -25,9 +25,10 @@
 //! > waker, and only the task that then observed `WouldBlock` may arm it
 //! > again.
 //! > **MUST NOT** any path remove an fd from the armed set other than
-//! > `StreamInner`'s `Drop` and the one-shot removal above — and no fd may
-//! > be closed while the kernel is still watching it, which is why the poll
-//! > thread is the one that closes it.
+//! > `Inner::let_go` (`StreamInner`'s `Drop`, [`ReadyStream::detach`]) and
+//! > the one-shot removal above — and no fd may be closed while the kernel is
+//! > still watching it, which is why the poll thread is the one that closes
+//! > it, or hands it back.
 //!
 //! The first half is what keeps the poll thread from spinning: a
 //! level-triggered backend reports a readable socket on every wait until the
@@ -177,7 +178,7 @@ impl Backend for ActiveBackend {
     fn wait(
         &self,
         changes: &[Change],
-        closing: &mut Vec<OwnedFd>,
+        closing: &mut Vec<Leaving>,
         ready: &mut Vec<(RawFd, Interest)>,
     ) -> io::Result<()> {
         match self {
@@ -337,13 +338,13 @@ fn admit(_fd: RawFd) -> io::Result<()> {
 /// [`Backend::interrupt`], which is called from whichever thread arms an
 /// interest.
 trait Backend: Send + Sync + 'static {
-    /// Apply `changes`, close every socket in `closing`, then wait until at
-    /// least one watched interest is ready and push the ready ones into
-    /// `ready`. Returns without error and with an empty `ready` when only
-    /// [`Backend::interrupt`] fired.
+    /// Apply `changes`, drop every [`Leaving`] in `closing` (closing its
+    /// socket or handing it back), then wait until at least one watched
+    /// interest is ready and push the ready ones into `ready`. Returns without
+    /// error and with an empty `ready` when only [`Backend::interrupt`] fired.
     ///
-    /// > **MUST** every change is applied and every socket in `closing` is
-    /// > closed before the call can block, so a `wait` that fails with
+    /// > **MUST** every change is applied and every [`Leaving`] in `closing`
+    /// > is dropped before the call can block, so a `wait` that fails with
     /// > [`io::ErrorKind::Interrupted`] has still taken both.
     ///
     /// That is what lets [`poll_loop`] treat `Interrupted` as "go round
@@ -362,7 +363,7 @@ trait Backend: Send + Sync + 'static {
     fn wait(
         &self,
         changes: &[Change],
-        closing: &mut Vec<OwnedFd>,
+        closing: &mut Vec<Leaving>,
         ready: &mut Vec<(RawFd, Interest)>,
     ) -> io::Result<()>;
 
@@ -394,9 +395,43 @@ impl Direction {
 struct Slot {
     read: Direction,
     write: Direction,
-    /// The socket, once its last handle is dropped, held until the delete the
-    /// kernel is owed for it goes out — see [`Inner::disarm_all`].
-    closing: Option<OwnedFd>,
+    /// The socket, once its last handle is dropped or detached, held until
+    /// the delete the kernel is owed for it goes out — see [`Inner::let_go`].
+    closing: Option<Leaving>,
+}
+
+/// A socket leaving the poller. Dropping it is its last act there, and the
+/// backends drop it once the kernel no longer watches it: it closes the
+/// socket, or hands it back to [`ReadyStream::detach`] — whose caller, if it
+/// has gone, gets it closed after all.
+struct Leaving {
+    socket: ManuallyDrop<OwnedFd>,
+    back: Option<tokio::sync::oneshot::Sender<OwnedFd>>,
+}
+
+impl Leaving {
+    fn close(socket: OwnedFd) -> Self {
+        Self {
+            socket: ManuallyDrop::new(socket),
+            back: None,
+        }
+    }
+
+    fn fd(&self) -> RawFd {
+        self.socket.as_raw_fd()
+    }
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        // SAFETY: taken exactly once, here, and `self.socket` is never read
+        // again — `drop` is the last code to see `self`.
+        let socket = unsafe { ManuallyDrop::take(&mut self.socket) };
+        if let Some(back) = self.back.take() {
+            // A refused send returns the socket, and dropping it closes it.
+            let _ = back.send(socket);
+        }
+    }
 }
 
 impl Slot {
@@ -473,19 +508,24 @@ impl Inner {
         self.backend.interrupt()
     }
 
-    /// Take a socket back: drop every interest on it and close it once the
-    /// kernel is no longer watching it. The one path that removes an fd
-    /// besides the one-shot removal in the poll loop — see the module
-    /// invariant.
+    /// [`Inner::let_go`] for a socket that is closed.
+    fn disarm_all(&self, socket: OwnedFd) {
+        self.let_go(Leaving::close(socket));
+    }
+
+    /// Take a socket back: drop every interest on it and drop the [`Leaving`]
+    /// — close the socket or hand it back — once the kernel is no longer
+    /// watching it. The one path that removes an fd besides the one-shot
+    /// removal in the poll loop — see the module invariant.
     ///
-    /// The close is the poll thread's when the kernel holds a registration for
+    /// The drop is the poll thread's when the kernel holds a registration for
     /// the fd — the socket rides in the slot until the delete goes out — and
     /// immediate when it does not: an fd the kernel was never told about, or
     /// one on a poller whose thread is gone. `shutdown` is read under the
     /// armed lock because [`Inner::retire`] sets it under the same lock, so
     /// the two cannot both miss the socket.
-    fn disarm_all(&self, socket: OwnedFd) {
-        let fd = socket.as_raw_fd();
+    fn let_go(&self, socket: Leaving) {
+        let fd = socket.fd();
         let close_now = {
             let mut armed = self.armed.lock().expect("readiness armed set poisoned");
             if self.shutdown.load(Ordering::Acquire) {
@@ -564,7 +604,7 @@ impl Inner {
     /// the [`Backend::wait`] MUST: the only failure that leaves this poller
     /// running is `Interrupted`, and that one happens after the changelist is
     /// in.
-    fn drain_changes(&self, out: &mut Vec<Change>, closing: &mut Vec<OwnedFd>) {
+    fn drain_changes(&self, out: &mut Vec<Change>, closing: &mut Vec<Leaving>) {
         out.clear();
         debug_assert!(
             closing.is_empty(),
@@ -682,6 +722,22 @@ impl Poller {
         })
     }
 
+    /// Connect to `remote` through this poller, as pvxs connects on its loop
+    /// with libevent's `bufferevent_socket_connect` (clientconn.cpp:74): a
+    /// non-blocking `connect()`, a wait for the socket to turn writable, then
+    /// its `SO_ERROR`. No thread waits on the connect, and dropping the future
+    /// closes the socket, which abandons it. A bound sooner than the OS's is
+    /// the caller's: pvxs's write timeout (clientconn.cpp:71-72), none in
+    /// libca (tcpiiu.cpp:606-661).
+    pub async fn connect(
+        self: &Arc<Self>,
+        remote: std::net::SocketAddr,
+    ) -> io::Result<ReadyStream> {
+        let stream = self.stream(crate::runtime::socket::tcp_connect_nonblocking(remote)?)?;
+        std::future::poll_fn(|cx| stream.inner.poll_connected(cx)).await?;
+        Ok(stream)
+    }
+
     /// Wrap a datagram socket so its owner can receive and send on it through
     /// this poller, with no thread of its own.
     pub fn datagram(self: &Arc<Self>, socket: std::net::UdpSocket) -> io::Result<ReadyDatagram> {
@@ -719,7 +775,7 @@ impl Drop for Poller {
 fn poll_loop(inner: &Arc<Inner>) {
     let mut ready: Vec<(RawFd, Interest)> = Vec::new();
     let mut changes: Vec<Change> = Vec::new();
-    let mut closing: Vec<OwnedFd> = Vec::new();
+    let mut closing: Vec<Leaving> = Vec::new();
     while !inner.shutdown.load(Ordering::Acquire) {
         inner.drain_changes(&mut changes, &mut closing);
         ready.clear();
@@ -776,6 +832,19 @@ impl Drop for StreamInner {
 }
 
 impl StreamInner {
+    /// The poller and the socket, without the hand-off `Drop` would make.
+    fn into_parts(self) -> (Arc<Poller>, TcpStream) {
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: `this` is never dropped, and each field is moved out of it
+        // exactly once, here.
+        unsafe {
+            (
+                std::ptr::read(&this.poller),
+                ManuallyDrop::take(&mut this.stream),
+            )
+        }
+    }
+
     fn arm(&self, interest: Interest, waker: &Waker) -> io::Result<()> {
         self.poller
             .inner
@@ -838,6 +907,40 @@ impl StreamInner {
         }
     }
 
+    /// Ready once the connect [`Poller::connect`] began has ended. The
+    /// connect's error is `SO_ERROR`; its success is a peer, which
+    /// `getpeername` reports where a wake alone would not prove one (the
+    /// poller's retirement wakes every parked task).
+    fn poll_connected(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        if let Some(e) = self.stream.take_error()? {
+            return std::task::Poll::Ready(Err(e));
+        }
+        // SAFETY: `sockaddr_storage` is plain-old-data, for which all-zero is
+        // a valid value.
+        let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        // SAFETY: `peer` and `len` outlive the call, and `len` is `peer`'s
+        // size. The address is not read: only whether there is one.
+        let rc = unsafe {
+            libc::getpeername(
+                self.stream.as_raw_fd(),
+                std::ptr::addr_of_mut!(peer).cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::ENOTCONN) {
+            return std::task::Poll::Ready(Err(e));
+        }
+        match self.arm(Interest::Write, cx.waker()) {
+            Ok(()) => std::task::Poll::Pending,
+            Err(e) => std::task::Poll::Ready(Err(e)),
+        }
+    }
+
     fn poll_shutdown(&self) -> std::task::Poll<io::Result<()>> {
         match self.stream.shutdown(std::net::Shutdown::Write) {
             Ok(()) => std::task::Poll::Ready(Ok(())),
@@ -876,6 +979,27 @@ impl ReadyStream {
     /// (`SO_SNDBUF`, keepalive).
     pub fn socket(&self) -> &TcpStream {
         &self.inner.stream
+    }
+
+    /// The socket back from the poller, blocking again, for a transport that
+    /// drives it from threads of its own after [`Poller::connect`] made it.
+    ///
+    /// It comes back once the kernel no longer watches it, so its new owner
+    /// may close it at once; dropping this future before then closes it.
+    pub async fn detach(self) -> io::Result<TcpStream> {
+        let (poller, socket) = Arc::into_inner(self.inner)
+            .expect("an unsplit ReadyStream is its socket's only handle")
+            .into_parts();
+        let (back, returned) = tokio::sync::oneshot::channel();
+        poller.inner.let_go(Leaving {
+            socket: ManuallyDrop::new(socket.into()),
+            back: Some(back),
+        });
+        let socket = TcpStream::from(returned.await.map_err(|_| {
+            io::Error::other("the readiness poller dropped a socket it was handing back")
+        })?);
+        socket.set_nonblocking(false)?;
+        Ok(socket)
     }
 }
 
@@ -1680,5 +1804,95 @@ mod tests {
             ]
         );
         assert_eq!(closing.len(), 1, "one socket behind the two deletes");
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(3): checked - the connect and detach tests park a
+    // tokio task on the poller as the eight above do, and pass in the
+    // exec-backend suite.
+    /// A connect parks on the poller and the stream it yields carries bytes.
+    #[tokio::test]
+    async fn s_a_connect_completes_on_the_poller_and_carries_bytes() {
+        let poller = Poller::new("RDTA", ThreadPriority::CaServerHigh).expect("poller");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let mut stream = tokio::time::timeout(fact_budget::FACT_BUDGET, poller.connect(addr))
+            .await
+            .expect("the connect resolves")
+            .expect("a listener answers");
+        let (mut server, _) = listener.accept().expect("accept");
+        stream.write_all(b"hi").await.expect("write");
+        let mut got = [0u8; 2];
+        server.read_exact(&mut got).expect("read");
+        assert_eq!(&got, b"hi");
+    }
+
+    /// A refusal is the connect's error, whether `connect()` returns it or
+    /// `SO_ERROR` does after the wait.
+    #[tokio::test]
+    async fn t_a_refused_connect_fails_with_the_refusal() {
+        let poller = Poller::new("RDTB", ThreadPriority::CaServerHigh).expect("poller");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        drop(listener);
+        let got = tokio::time::timeout(fact_budget::FACT_BUDGET, poller.connect(addr))
+            .await
+            .expect("the connect resolves");
+        assert!(
+            matches!(&got, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused),
+            "{:?}",
+            got.err()
+        );
+    }
+
+    /// A detach owes the kernel the delete of an interest it holds, and the
+    /// socket comes back only after it went out — blocking again.
+    #[tokio::test]
+    async fn u_a_detach_returns_the_socket_blocking_once_the_poller_let_go() {
+        let poller = Poller::new("RDTC", ThreadPriority::CaServerHigh).expect("poller");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let mut stream = tokio::time::timeout(fact_budget::FACT_BUDGET, poller.connect(addr))
+            .await
+            .expect("the connect resolves")
+            .expect("a listener answers");
+        let (mut server, _) = listener.accept().expect("accept");
+        let fd = stream.socket().as_raw_fd();
+        let registered = || {
+            let armed = poller.inner.armed.lock().unwrap();
+            armed
+                .slots
+                .get(&fd)
+                .is_some_and(|slot| slot.read.registered)
+        };
+        {
+            let mut byte = [0u8; 1];
+            let mut read = std::pin::pin!(stream.read(&mut byte));
+            let first = std::future::poll_fn(|cx| std::task::Poll::Ready(read.as_mut().poll(cx)));
+            assert!(first.await.is_pending(), "nothing was sent");
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while !registered() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the read never registered"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        let mut socket = stream.detach().await.expect("detach");
+        assert!(
+            !poller.inner.armed.lock().unwrap().slots.contains_key(&fd),
+            "the socket came back with its delete still owed"
+        );
+        assert!(
+            !socket2::SockRef::from(&socket)
+                .nonblocking()
+                .expect("O_NONBLOCK"),
+            "the socket came back non-blocking"
+        );
+        server.write_all(b"hi").expect("write");
+        let mut got = [0u8; 2];
+        socket.read_exact(&mut got).expect("read");
+        assert_eq!(&got, b"hi");
     }
 }

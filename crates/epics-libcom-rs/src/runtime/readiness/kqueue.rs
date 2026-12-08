@@ -91,11 +91,10 @@
 //! not worth arguing about on a quiet one.
 
 use std::io;
-use std::os::fd::OwnedFd;
 use std::os::fd::RawFd;
 use std::sync::Mutex;
 
-use super::{Action, Backend, Change, Interest, check_fd};
+use super::{Action, Backend, Change, Interest, Leaving, check_fd};
 
 /// `sys/event.h:35,36,45`.
 const EVFILT_READ: i16 = -1;
@@ -268,7 +267,7 @@ impl Backend for KqueueBackend {
     fn wait(
         &self,
         changes: &[Change],
-        closing: &mut Vec<OwnedFd>,
+        closing: &mut Vec<Leaving>,
         ready: &mut Vec<(RawFd, Interest)>,
     ) -> io::Result<()> {
         // Checked before anything is submitted: a half-applied changelist
@@ -304,7 +303,9 @@ impl Backend for KqueueBackend {
         // `kevent` that carries their deletes rather than after it, because
         // that one call is also the one that blocks. `close(2)` drops the
         // knotes itself, so the deletes below then miss — the `EV_ERROR` the
-        // result walk ignores.
+        // result walk ignores. A socket handed to its detach instead is still
+        // open for those deletes, and nothing can arm its number before them:
+        // only this thread drains an arm.
         closing.clear();
 
         // SAFETY: both buffers outlive the call; a null timeout is the

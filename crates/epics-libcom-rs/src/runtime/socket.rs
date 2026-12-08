@@ -371,6 +371,28 @@ pub fn tcp_connect(
     sys::tcp_connect(remote, local, opts, timeout)
 }
 
+/// A non-blocking TCP socket whose `connect()` to `remote` has begun:
+/// libevent's `evutil_socket_connect_`, which pvxs's
+/// `bufferevent_socket_connect` runs (clientconn.cpp:74). Returned connected
+/// or still connecting (`EINPROGRESS`, or `EINTR`, after which the connect
+/// goes on); any other `connect()` failure, a refusal included, is the error.
+/// The caller learns the outcome from writability and `SO_ERROR`, as
+/// `readiness::Poller::connect` does.
+#[cfg(unix)]
+pub fn tcp_connect_nonblocking(remote: SocketAddr) -> io::Result<TcpStream> {
+    let family = if remote.is_ipv6() {
+        libc::AF_INET6
+    } else {
+        libc::AF_INET
+    };
+    let socket = TcpStream::from(os_socket(family, libc::SOCK_STREAM, libc::IPPROTO_TCP)?);
+    socket.set_nonblocking(true)?;
+    match sys::connect(&socket, remote) {
+        Err(e) if !matches!(e.raw_os_error(), Some(libc::EINPROGRESS | libc::EINTR)) => Err(e),
+        _ => Ok(socket),
+    }
+}
+
 /// A dial held ready to wake an `accept()` blocked on one listener, the
 /// self-connect a server's stop wakes its accept loop with.
 ///
@@ -778,6 +800,11 @@ mod sys {
         socket2::SockRef::from(sock).set_keepalive(true)
     }
 
+    #[cfg(unix)]
+    pub(super) fn connect(socket: &TcpStream, remote: SocketAddr) -> io::Result<()> {
+        socket2::SockRef::from(socket).connect(&remote.into())
+    }
+
     pub(super) struct AcceptWaker {
         socket: socket2::Socket,
         target: SocketAddr,
@@ -1053,6 +1080,14 @@ mod sys {
     pub(super) fn enable_keepalive(sock: &TcpStream) -> io::Result<()> {
         use std::os::fd::AsRawFd;
         set_bool_opt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_KEEPALIVE)
+    }
+
+    pub(super) fn connect(socket: &TcpStream, remote: SocketAddr) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let fd = socket.as_raw_fd();
+        // SAFETY: `with_sockaddr` passes an initialised address of the
+        // length it gives, and `fd` is `socket`'s, open for the call.
+        with_sockaddr(remote, |sa, len| unsafe { libc::connect(fd, sa, len) })
     }
 
     /// RTEMS: plain blocking connect, no deadline.

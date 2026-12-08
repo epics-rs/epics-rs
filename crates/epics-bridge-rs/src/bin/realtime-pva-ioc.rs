@@ -550,18 +550,15 @@ mod ioc {
                 d.links.iter().map(|l| &l.record).collect::<Vec<_>>(),
             );
         }
-        // The §9.11 dial-pool bound, and the heap it was said to stop eating.
-        // Both on one line so a console reader can see the attempt count that
-        // the worker count is bounded *against* — a worker count of 1 proves
-        // nothing next to an attempt count of 1.
-        let (dial_workers, dial_attempts) =
-            epics_pva_rs::client_native::server_conn::dial_pool_probe();
+        // Dial attempts beside the heap: a redial that costs memory shows as
+        // MEM_USED climbing with the count.
+        let dial_attempts = epics_pva_rs::client_native::server_conn::dial_attempts();
         // Each field carries its own -1 — see the same site in `realtime-ca-ioc`.
         let mem = epics_rtems_boot::stats::mem_usage();
         let mem_free = mem.free.map_or(-1, |v| v as i64);
         let mem_used = mem.used.map_or(-1, |v| v as i64);
         println!(
-            "STAGE5 seq={seq} dialpool workers={dial_workers} attempts={dial_attempts} \
+            "STAGE5 seq={seq} dial attempts={dial_attempts} \
              MEM_FREE={mem_free} MEM_USED={mem_used}",
         );
         for rec in ["RTEMS:PVA:DOWN", "RTEMS:PVA:DOWN2", "RTEMS:PVA:UPLNK"] {

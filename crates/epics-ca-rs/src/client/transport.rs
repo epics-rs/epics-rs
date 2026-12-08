@@ -239,7 +239,8 @@ const CAC_SEND_PRIORITY: epics_base_rs::runtime::task::ThreadPriority =
         epics_base_rs::runtime::task::ThreadPriority::Medium.value() + 1,
     );
 
-/// Every TCP dial this client makes, on a bounded set of permanent threads.
+/// Every TCP dial this client makes where there is no readiness poller, on a
+/// bounded set of permanent threads.
 ///
 /// One pool for the process, at `CAC_RECV_PRIORITY` — the band C's own
 /// `CAC-TCP-recv` connect runs on (`tcpiiu.cpp:677`), and the band of the
@@ -251,9 +252,25 @@ const CAC_SEND_PRIORITY: epics_base_rs::runtime::task::ThreadPriority =
 /// dials are stuck but no longer *which server* is not answering — the trade
 /// for bounding the count, the same one the PVA pool makes. The server stays
 /// in the `tracing::warn!` on every failure arm below.
-#[cfg(any(exec_backend, ca_blocking_client))]
+#[cfg(all(any(exec_backend, ca_blocking_client), not(unix)))]
 static CA_DIAL_POOL: epics_base_rs::runtime::blocking_io::DialPool =
     epics_base_rs::runtime::blocking_io::DialPool::new("CAC-dial", CAC_RECV_PRIORITY);
+
+/// The readiness poller every CA circuit connects on, one thread for the
+/// process, at the band of C's `CAC-TCP-recv` connect (`tcpiiu.cpp:677`).
+#[cfg(all(any(exec_backend, ca_blocking_client), unix))]
+fn ca_poller() -> std::io::Result<&'static std::sync::Arc<epics_base_rs::runtime::readiness::Poller>>
+{
+    // A start that fails is the next caller's to retry; a `LazyLock` would
+    // poison.
+    static POLLER: std::sync::OnceLock<std::sync::Arc<epics_base_rs::runtime::readiness::Poller>> =
+        std::sync::OnceLock::new();
+    if let Some(poller) = POLLER.get() {
+        return Ok(poller);
+    }
+    let started = epics_base_rs::runtime::readiness::Poller::new("CACPOLL", CAC_RECV_PRIORITY)?;
+    Ok(POLLER.get_or_init(|| started))
+}
 
 /// The pumps for every CA circuit, borrowed from a set of permanent threads, so
 /// a client that reconnects to the same server over and over reuses threads
@@ -279,34 +296,18 @@ static CA_CIRCUIT_POOL: std::sync::LazyLock<epics_base_rs::runtime::worker_pool:
         )
     });
 
-/// BRING-UP PROBE: dial attempts submitted to [`CA_DIAL_POOL`] since boot.
-///
-/// The denominator of the on-target bound measurement. `worker_count()` alone
-/// cannot distinguish "bounded" from "never dialled twice", so the rig needs
-/// the attempt count next to it — and on a target with no shell and no
-/// reachable `caget` the only place to read either is the serial console.
+/// BRING-UP PROBE: circuit dial attempts since boot. On a target with no
+/// shell and no reachable `caget` the serial console is the only place to
+/// read it.
 #[cfg(all(feature = "bringup-probes", any(exec_backend, ca_blocking_client)))]
 static CA_DIAL_ATTEMPTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// BRING-UP PROBE: `(workers created, dial attempts submitted, dials queued,
-/// workers dialing)` for the CA client's dial pool.
-///
-/// Behind `bringup-probes` with the rest of the measurement rig: a default
-/// image compiles neither the counter nor this accessor.
-///
-/// The last two are what make the `MAX_DIAL_WORKERS` bound readable rather
-/// than inferable: at the bound the worker count stops climbing, and the only
-/// way to tell that from "no more dials were offered" is that `queued` is
-/// non-zero while `dialing` sits at the bound.
+/// BRING-UP PROBE: the client's circuit dial attempts since boot, for
+/// `realtime-ca-ioc`'s console reporter. A default image compiles neither the
+/// counter nor this accessor.
 #[cfg(all(feature = "bringup-probes", any(exec_backend, ca_blocking_client)))]
-pub fn dial_pool_probe() -> (usize, usize, usize, usize) {
-    let (queued, dialing) = CA_DIAL_POOL.queue_depth();
-    (
-        CA_DIAL_POOL.worker_count(),
-        CA_DIAL_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed),
-        queued,
-        dialing,
-    )
+pub fn dial_attempts() -> usize {
+    CA_DIAL_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Apply the circuit keepalive ladder to a connected socket.
@@ -1565,80 +1566,22 @@ pub(super) async fn dial_ca(
     server_addr: SocketAddr,
     conn_tmo: Duration,
 ) -> Option<(CaCircuit, OsRecvQueueProbe)> {
-    dial_blocking(&CA_DIAL_POOL, server_addr, conn_tmo).await
+    dial_blocking(server_addr, conn_tmo).await
 }
 
-/// The blocking dial: connect on a thread of its own, set the options, start
-/// the two pumps.
+/// The blocking dial: connect, set the options, start the two pumps.
 ///
-/// # Why the connect gets a thread
-///
-/// It is a *blocking* `::connect()` with **no application-level deadline** —
-/// C's exact shape (`tcpiiu.cpp:606-661`), and the property
+/// The connect is C's: **no application-level deadline**
+/// (`tcpiiu.cpp:606-661`), the property
 /// `connect_deadline_tests::tcp_connect_has_no_application_level_deadline`
-/// pins for both transports. Which OS bound applies is the *target's*
-/// question, not the host's: this arm is the RTEMS/blocking one, where libbsd
-/// ends an unanswered handshake at `TCPTV_KEEP_INIT` (`75 * hz`), measured at
-/// 75 s. A Linux host instead runs `tcp_syn_retries`, ~130 s of exponentially
-/// backed-off SYNs — that is the figure for the async arm above, not for this
-/// one.
-///
-/// Running that on the calling task's worker would park it for the whole
-/// ladder. On this target the caller is a cooperative-executor worker shared
-/// with every other future on its callback band — record-processing tails
-/// included — so one unreachable server would stall the band for the full
-/// 75 s.
-/// C does not have that problem because its connect is already on the
-/// circuit's own `CAC-TCP-recv` thread (`tcpiiu.cpp:677`), created before the
-/// connect rather than after it.
-///
-/// So the connect takes a thread here too, at the same band C's receive thread
-/// takes — but a *borrowed* one, not a created one.
-///
-/// # Why the thread is borrowed and not created
-///
-/// The first cut created the thread per attempt and let it exit, which reads
-/// as strictly cheaper than C's permanent per-circuit `CAC-TCP-recv`: fewer
-/// live threads, one `std::thread` TLS-key allocation (128 B on RTEMS,
-/// measured) more per attempt. That accounting is wrong in the term that
-/// matters. On RTEMS the 128 B is *never returned* — the TLS key is freed
-/// before the key's destructor runs — so the cost is per thread **creation**,
-/// and C's permanent thread pays it exactly once per circuit while a
-/// per-attempt thread pays it once per *attempt*. `run_nameserver_connection`
-/// (`client/search.rs`) redials a failed address every `EPICS_CA_CONN_TMO`
-/// (30 s) indefinitely, which is C's own cadence and is not going to change,
-/// so a name server that is down leaked without a ceiling for as long as the
-/// IOC ran.
-///
-/// The dial thread therefore comes from `pool` — [`CA_DIAL_POOL`] for every
-/// circuit `dial_ca` opens, at most `MAX_DIAL_WORKERS` permanent workers for
-/// the whole process — and is returned to it when the connect resolves. The bound is by construction:
-/// past the first dial at each concurrency level there is nothing left to
-/// create, whatever the redial cadence. See `runtime::blocking_io::DialPool`.
-///
-/// A worker is still the socket's single finalizer: a receiver dropped by an
-/// aborted caller only makes the send fail, and the fresh socket is dropped —
-/// and closed — right there, before the worker takes its next request.
-///
-/// # What the pool does *not* do
-///
-/// It adds no deadline. R7-19 (`connect_deadline_tests`) is unchanged: the
-/// worker issues a plain blocking `::connect()` and the awaiting side below
-/// applies no bound of its own, so the OS remains the only thing that ends a
-/// dial — C's shape (`tcpiiu.cpp:606-661`). The consequence, stated rather
-/// than papered over: a worker pinned against a SYN-blackholed server is held
-/// for the OS ladder — 75 s on the RTEMS target (libbsd `TCPTV_KEEP_INIT`),
-/// ~130 s on a Linux host (`tcp_syn_retries`) — and with every worker so
-/// pinned a further dial waits in the queue instead of connecting at once.
-/// That is a latency regression only in a case the contract already permits
-/// the full ladder for, and it
-/// takes `MAX_DIAL_WORKERS` *distinct* blackholed servers dialed at once to
-/// reach — a circuit is dialed once per address at a time
-/// (`connect_server`'s map lookup), so the re-offer loop cannot produce it by
-/// retrying one address.
+/// pins for both transports, so the OS ends an unanswered one — libbsd's
+/// `TCPTV_KEEP_INIT` (`75 * hz`, measured at 75 s) on the RTEMS target,
+/// `tcp_syn_retries` (~130 s) on a Linux host. libca waits it out on the
+/// circuit's own `CAC-TCP-recv` thread (`tcpiiu.cpp:677`), so a server that
+/// never answers holds nothing another circuit's connect needs;
+/// [`connect_circuit`] keeps that.
 #[cfg(any(exec_backend, ca_blocking_client))]
 async fn dial_blocking(
-    pool: &'static epics_base_rs::runtime::blocking_io::DialPool,
     server_addr: SocketAddr,
     conn_tmo: Duration,
 ) -> Option<(CaCircuit, OsRecvQueueProbe)> {
@@ -1646,17 +1589,8 @@ async fn dial_blocking(
 
     #[cfg(feature = "bringup-probes")]
     let attempt = CA_DIAL_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let dialed_rx = match pool.dial(server_addr) {
-        Ok(rx) => rx,
-        Err(e) => {
-            tracing::warn!(server = %server_addr, error = %e, "cannot start the circuit dial thread");
-            return None;
-        }
-    };
-    // BRING-UP PROBE: how long one dial holds a worker, reported at submit and
-    // at resolve so a console reader can pair them. The pair is what
-    // distinguishes a dial that was pinned in the OS connect ladder from one
-    // that waited in the pool's queue behind four that were.
+    // BRING-UP PROBE: how long one dial takes, reported at submit and
+    // at resolve so a console reader can pair them.
     //
     // Through `tracing`, not a print. The feature is a whole-crate switch but
     // the probe has one audience — the IOC console, where `realtime-ca-ioc`
@@ -1669,20 +1603,13 @@ async fn dial_blocking(
     #[cfg(feature = "bringup-probes")]
     let submitted = std::time::Instant::now();
     #[cfg(feature = "bringup-probes")]
-    {
-        let (workers, _, queued, dialing) = dial_pool_probe();
-        tracing::info!(
-            "DIALPROBE submit n={attempt} target={server_addr} \
-             workers={workers} queued={queued} dialing={dialing}"
-        );
-    }
-    let dialed = dialed_rx.await;
+    tracing::info!("DIALPROBE submit n={attempt} target={server_addr}");
+    let dialed = connect_circuit(server_addr).await;
     #[cfg(feature = "bringup-probes")]
     {
         let outcome = match &dialed {
-            Ok(Ok(_)) => "connected".to_string(),
-            Ok(Err(e)) => format!("error:{e}"),
-            Err(_) => "worker-gone".to_string(),
+            Ok(_) => "connected".to_string(),
+            Err(e) => format!("error:{e}"),
         };
         tracing::info!(
             "DIALPROBE resolve n={attempt} target={server_addr} \
@@ -1691,15 +1618,9 @@ async fn dial_blocking(
         );
     }
     let stream = match dialed {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
+        Ok(s) => s,
+        Err(e) => {
             tracing::warn!(server = %server_addr, error = %e, "TCP connect failed");
-            return None;
-        }
-        Err(_) => {
-            // The thread ended without sending: it panicked. Nothing to
-            // retry here — the search engine re-offers the address.
-            tracing::warn!(server = %server_addr, "circuit dial thread ended without a result");
             return None;
         }
     };
@@ -1735,6 +1656,78 @@ async fn dial_blocking(
         }
     };
     Some((PumpedCircuit { reader, writer }, probe))
+}
+
+/// [`dial_blocking`]'s connect, on [`ca_poller`]: no thread waits on it, so
+/// any number of servers that never answer hold nothing another dial needs,
+/// and dropping it closes the socket.
+#[cfg(all(any(exec_backend, ca_blocking_client), unix))]
+async fn connect_circuit(server_addr: SocketAddr) -> std::io::Result<std::net::TcpStream> {
+    ca_poller()?.connect(server_addr).await?.detach().await
+}
+
+/// [`dial_blocking`]'s connect where there is no readiness poller: a blocking
+/// `::connect()` on a [`CA_DIAL_POOL`] worker, the caller parked on a oneshot.
+///
+/// # Why the connect gets a thread
+///
+/// Running it on the calling task's worker would park that worker for the
+/// whole OS ladder, and the caller is a cooperative-executor worker shared
+/// with every other future on its callback band — record-processing tails
+/// included. C does not have that problem because its connect is already on
+/// the circuit's own `CAC-TCP-recv` thread (`tcpiiu.cpp:677`), created before
+/// the connect rather than after it.
+///
+/// So the connect takes a thread here too, at the same band C's receive thread
+/// takes — but a *borrowed* one, not a created one.
+///
+/// # Why the thread is borrowed and not created
+///
+/// The first cut created the thread per attempt and let it exit, which reads
+/// as strictly cheaper than C's permanent per-circuit `CAC-TCP-recv`: fewer
+/// live threads, one `std::thread` TLS-key allocation (128 B on RTEMS,
+/// measured) more per attempt. That accounting is wrong in the term that
+/// matters. On RTEMS the 128 B is *never returned* — the TLS key is freed
+/// before the key's destructor runs — so the cost is per thread **creation**,
+/// and C's permanent thread pays it exactly once per circuit while a
+/// per-attempt thread pays it once per *attempt*. `run_nameserver_connection`
+/// (`client/search.rs`) redials a failed address every `EPICS_CA_CONN_TMO`
+/// (30 s) indefinitely, which is C's own cadence and is not going to change,
+/// so a name server that is down leaked without a ceiling for as long as the
+/// IOC ran.
+///
+/// The dial thread therefore comes from [`CA_DIAL_POOL`], at most
+/// `MAX_DIAL_WORKERS` permanent workers for the whole process, and is returned
+/// to it when the connect resolves. See `runtime::blocking_io::DialPool`.
+///
+/// A worker is still the socket's single finalizer: a receiver dropped by an
+/// aborted caller only makes the send fail, and the fresh socket is dropped —
+/// and closed — right there, before the worker takes its next request.
+///
+/// # What the pool does *not* do
+///
+/// It adds no deadline, so a worker pinned against a SYN-blackholed server is
+/// held for the OS ladder, and with every worker so pinned a further dial
+/// waits in the queue instead of connecting at once — libca's per-circuit
+/// thread would not. It takes `MAX_DIAL_WORKERS` *distinct* blackholed servers
+/// dialed at once to reach — a circuit is dialed once per address at a time
+/// (`connect_server`'s map lookup) — and only a build with no readiness poller
+/// has it.
+#[cfg(all(any(exec_backend, ca_blocking_client), not(unix)))]
+async fn connect_circuit(server_addr: SocketAddr) -> std::io::Result<std::net::TcpStream> {
+    let dialed = CA_DIAL_POOL.dial(server_addr).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("cannot start the circuit dial thread: {e}"),
+        )
+    })?;
+    // A worker that ends without sending panicked; the search engine
+    // re-offers the address.
+    dialed.await.unwrap_or_else(|_| {
+        Err(std::io::Error::other(
+            "the circuit dial thread ended without a result",
+        ))
+    })
 }
 
 /// Capture the OS receive-queue probe for a socket that is about to be split.
@@ -8177,7 +8170,7 @@ mod blocking_read_room_tests {
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
         let addr = listener.local_addr().unwrap();
-        let (mut circuit, _probe) = dial_blocking(&CA_DIAL_POOL, addr, TEST_CONN_TMO)
+        let (mut circuit, _probe) = dial_blocking(addr, TEST_CONN_TMO)
             .await
             .expect("the dial connects");
         let (mut server, _) = listener.accept().expect("accept");
@@ -8200,18 +8193,18 @@ mod blocking_read_room_tests {
     }
 }
 
-/// The dial seam borrows its thread from a bounded pool rather than creating
-/// one per attempt.
+/// A circuit's connect holds no thread, so servers that never answer hold
+/// nothing another dial needs — libca's isolation, which connects each circuit
+/// on its own `CAC-TCP-recv` thread (`tcpiiu.cpp:677`).
 ///
-/// `exec_backend`-gated because that is where `dial_blocking` exists at all —
-/// the hosted arm of `dial_ca` is `tokio::net::TcpStream::connect` and has no
-/// thread to bound. Linux-only for the same reason as
-/// `connect_deadline_tests` above: the blackhole relies on Linux answering an
-/// overflowing SYN with silence.
+/// `exec_backend`-gated because that is where `dial_ca` connects on
+/// `ca_poller`; the hosted arm is `tokio::net::TcpStream::connect`.
+/// Linux-only for the same reason as `connect_deadline_tests` above: the
+/// blackhole relies on Linux answering an overflowing SYN with silence.
 #[cfg(all(test, exec_backend, target_os = "linux"))]
-mod dial_pool_tests {
+mod dial_tests {
     use super::*;
-    use epics_base_rs::runtime::blocking_io::{DialPool, MAX_DIAL_WORKERS};
+    use epics_base_rs::runtime::blocking_io::MAX_DIAL_WORKERS;
 
     /// A local address whose SYNs the kernel drops, with saturation
     /// *verified* rather than assumed.
@@ -8261,65 +8254,36 @@ mod dial_pool_tests {
         }
     }
 
-    /// Every thread created for a dial on the pool named `prefix`, whatever
-    /// shape the dial seam has.
-    ///
-    /// `"CAC-connect <addr>"` too, on purpose: it is the per-attempt thread the
-    /// pool replaced, so the bound below is asserted against the old shape as
-    /// well as the new one. (`comm` is truncated to 15 bytes, so both are
-    /// matched on their stable prefix.)
-    fn dial_threads(prefix: &str) -> usize {
+    fn threads() -> usize {
         std::fs::read_dir("/proc/self/task")
             .expect("task dir")
-            .filter(|e| {
-                let Ok(e) = e else { return false };
-                std::fs::read_to_string(e.path().join("comm"))
-                    .is_ok_and(|c| c.starts_with("CAC-connect") || c.starts_with(prefix))
-            })
             .count()
     }
 
-    /// The bound the dial seam owes the target: **N dial attempts must not
-    /// cost N threads.**
+    /// `dial_ca` toward `addr` on the executor; the receiver says whether it
+    /// connected, once it resolves.
+    fn spawn_dial(addr: SocketAddr) -> std::sync::mpsc::Receiver<bool> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        epics_base_rs::runtime::task::Reactor::current()
+            .expect("the exec backend's executor is process-global")
+            .spawn(async move {
+                let _ = tx.send(dial_ca(addr, TEST_CONN_TMO).await.is_some());
+            });
+        rx
+    }
+
+    /// N unanswered dials create no thread. On RTEMS every `std::thread`
+    /// creation leaks 128 B that is never returned, and
+    /// `run_nameserver_connection` redials a failed address every
+    /// `EPICS_CA_CONN_TMO` for as long as the IOC runs.
     ///
-    /// Every `std::thread` leaks 128 B permanently on RTEMS — its TLS key is
-    /// freed before the key's destructor runs — so the cost that matters is
-    /// thread *creations*, not threads alive. `run_nameserver_connection`
-    /// redials a failed address every `EPICS_CA_CONN_TMO` (30 s) for as long
-    /// as the IOC runs, which is C's own cadence; under a per-attempt dial
-    /// thread that is a leak with no ceiling.
-    ///
-    /// **The 200 ms bound below is the test's, not the client's.** R7-19
-    /// (`connect_deadline_tests::tcp_connect_has_no_application_level_deadline`)
-    /// is the standing rule that the *client* imposes no deadline on a
-    /// connect, and this change does not touch it. The bound is here only to
-    /// make the attempts sequential: without one a blackholed CA dial never
-    /// resolves, so there would be no "next attempt" to count.
-    ///
-    /// The dials are aimed at a blackhole rather than at a refused port for a
-    /// reason that is easy to get wrong. The production leak path — a name
-    /// server that is *down* — refuses instantly, and a per-attempt thread
-    /// serving it exits before this test could sample `/proc`, so counting
-    /// live threads there would report ~0 and pass on the broken code. Under
-    /// a blackhole every per-attempt thread is still pinned under the OS
-    /// connect ladder and is countable, which makes the creation count
-    /// observable by proxy.
-    ///
-    /// Fails on the per-attempt shape (12 live `CAC-connect` threads, one per
-    /// attempt); passes on the pool (at most `MAX_DIAL_WORKERS`, and past the
-    /// first four every further attempt queues).
+    /// The 200 ms bound is the test's, not the client's (R7-19): without one
+    /// a blackholed dial never resolves, so there is no next attempt.
     #[test]
-    fn sequential_unanswered_dials_do_not_grow_the_dial_thread_count() {
-        // Long enough to outgrow the bound it asserts, whatever the bound is
-        // set to.
+    fn sequential_unanswered_dials_create_no_thread() {
         const DIALS: usize = MAX_DIAL_WORKERS * 3;
-        const PREFIX: &str = "CAC-dial-seq";
-        static POOL: DialPool = DialPool::new(PREFIX, CAC_RECV_PRIORITY);
-
         let (addr, _listener, _fillers) = syn_blackhole();
-        let before = dial_threads(PREFIX);
-
-        for i in 0..DIALS {
+        let dial_once = || {
             let (tx, rx) = std::sync::mpsc::channel();
             epics_base_rs::runtime::task::Reactor::current()
                 .expect("the exec backend's executor is process-global")
@@ -8327,104 +8291,88 @@ mod dial_pool_tests {
                     let _ = tx.send(
                         epics_base_rs::runtime::task::timeout(
                             Duration::from_millis(200),
-                            dial_blocking(&POOL, addr, TEST_CONN_TMO),
+                            dial_ca(addr, TEST_CONN_TMO),
                         )
                         .await
                         .is_err(),
                     );
                 });
-            let timed_out = rx
-                .recv_timeout(Duration::from_secs(3))
-                .unwrap_or_else(|e| panic!("attempt {i} must resolve at the test's bound: {e}"));
+            rx.recv_timeout(Duration::from_secs(3))
+                .expect("the attempt resolves at the test's bound")
+        };
+        // The first starts the poller and whatever else starts on first use.
+        assert!(dial_once(), "a dial toward a blackhole must not resolve");
+        let before = threads();
+        for i in 0..DIALS {
             assert!(
-                timed_out,
+                dial_once(),
                 "attempt {i} toward a blackhole must still be in the OS's \
                  hands at the test's 200 ms bound"
             );
         }
-
-        let after = dial_threads(PREFIX);
+        let after = threads();
         assert!(
-            after <= before + MAX_DIAL_WORKERS,
-            "{DIALS} sequential dial attempts created {} dial threads (from \
-             {before} to {after}); the dial seam must borrow from a bounded \
-             set of at most {MAX_DIAL_WORKERS} permanent workers, not create \
-             one per attempt — on RTEMS each creation leaks 128 B that is \
-             never returned",
-            after - before
+            after <= before,
+            "{DIALS} unanswered dials took the thread count from {before} to {after}"
         );
     }
 
-    /// Boundary: an abandoned dial leaks no socket, and costs no worker.
-    ///
-    /// A caller that goes away mid-dial leaves the pool in one of exactly two
-    /// states, and **both are correct** — which is why this test branches
-    /// rather than assuming one of them:
-    ///
-    /// * the worker was already inside its `connect`, so a socket exists and
-    ///   the worker must be its single finalizer — its send to the dropped
-    ///   receiver fails and the fresh socket is dropped, and closed, before
-    ///   it takes its next request;
-    /// * the worker only reached the request *after* the caller had gone, saw
-    ///   `Sender::is_closed()` and skipped the connect, so no socket was ever
-    ///   opened.
-    ///
-    /// An earlier draft asserted the first unconditionally and hung under a
-    /// loaded suite roughly half the time: between the single `poll` and the
-    /// `drop` this test does a `/proc` scan, which is milliseconds of window
-    /// for the worker to not yet have popped the request, and the blocking
-    /// `accept` then waited forever for a connection that was correctly never
-    /// made. Which branch is taken is genuinely a scheduling race, so it is
-    /// the assertion that has to accommodate it — not a sleep.
-    ///
-    /// The worker itself deliberately does *not* retire either way; that is
-    /// the bound. So the tail asserts the stronger property unconditionally:
-    /// the same worker goes on to serve the next dial.
+    /// More unanswered dials than the dial pool held do not queue a live one.
     #[test]
-    fn abandoned_dial_leaks_no_socket_and_returns_its_worker() {
+    fn unanswered_dials_leave_a_live_dial_unqueued() {
+        let blackholes: Vec<_> = (0..MAX_DIAL_WORKERS).map(|_| syn_blackhole()).collect();
+        // A dial's first poll issues its `connect()` on the poller, or hands
+        // it to a pool worker, so these are out before the live one.
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut hung: Vec<_> = blackholes
+            .iter()
+            .map(|(addr, ..)| Box::pin(dial_ca(*addr, TEST_CONN_TMO)))
+            .collect();
+        for dial in &mut hung {
+            assert!(
+                dial.as_mut().poll(&mut cx).is_pending(),
+                "a dial toward a blackhole must be pending"
+            );
+        }
+
+        let live = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let live_addr = live.local_addr().expect("addr");
+        let acceptor = std::thread::spawn(move || live.accept().expect("accept").0);
+        let connected = spawn_dial(live_addr)
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .unwrap_or_else(|_| {
+                panic!("the live dial waited behind {MAX_DIAL_WORKERS} unanswered ones")
+            });
+        assert!(connected, "a dial to a live listener must connect");
+        for dial in &mut hung {
+            assert!(
+                dial.as_mut().poll(&mut cx).is_pending(),
+                "a blackholed dial resolved, so it held nothing"
+            );
+        }
+        drop(acceptor.join().expect("acceptor"));
+    }
+
+    /// A dial dropped mid-connect closes its socket: nothing else holds it.
+    #[test]
+    fn a_dropped_dial_closes_its_connecting_socket() {
         use std::future::Future;
-        static POOL: DialPool = DialPool::new("CAC-dial-abn", CAC_RECV_PRIORITY);
 
         let (addr, listener, fillers) = syn_blackhole();
-        let mut fut = Box::pin(dial_blocking(&POOL, addr, TEST_CONN_TMO));
+        let mut fut = Box::pin(dial_ca(addr, TEST_CONN_TMO));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        // The first poll submits the dial and parks on the oneshot.
         assert!(
             fut.as_mut().poll(&mut cx).is_pending(),
-            "a dial toward a blackhole must be pending, not resolved on the \
-             caller's thread"
+            "a dial toward a blackhole must be pending"
         );
-        // Read the pool's own count, not `/proc`. A thread's OS name is set by
-        // the *child* — `std`'s `Builder::name` is applied inside the spawned
-        // closure — so between `pthread_create` returning to `dial()` and the
-        // worker's first instruction the thread exists under its parent's
-        // `comm` and a `/proc` scan reports 0. `dial()` runs to completion
-        // inside this very poll, so that window is exactly where the sample
-        // below falls, and under a loaded suite the child loses the race often
-        // enough to fail the run. `worker_count()` is incremented under the
-        // pool's lock on *this* thread before `dial()` returns, so it states
-        // the same fact — one worker now owns this connect — with no dependency
-        // on when the child is scheduled.
-        assert_eq!(
-            POOL.worker_count(),
-            1,
-            "the first poll must have handed the connect to a dial worker"
-        );
-
-        // The caller goes away mid-dial.
         drop(fut);
 
-        // Un-blackhole: drain the fillers so that, if the worker did enter its
-        // connect, the abandoned dial's SYN retry (~1 s, ~3 s) completes.
+        // Un-blackhole: a socket left open would now complete on its SYN retry
+        // (~1 s, ~3 s).
         for _ in 0..fillers.len() {
             let _ = listener.accept().expect("drain a filler");
         }
         drop(fillers);
-
-        // `accept` honours `SO_RCVTIMEO` on Linux, so this is the branch
-        // discriminator: a connection means the worker was mid-connect, and
-        // `WouldBlock` past the SYN ladder's first two retries means it
-        // skipped. Either way nothing may be left open.
         listener
             .set_read_timeout(Some(Duration::from_secs(6)))
             .expect("accept timeout");
@@ -8435,48 +8383,13 @@ mod dial_pool_tests {
                     .expect("read timeout");
                 use std::io::Read;
                 let mut buf = [0u8; 1];
-                let n = (&ours).read(&mut buf).expect("read on the abandoned dial");
-                assert_eq!(
-                    n, 0,
-                    "the worker was inside its connect, so it owns the socket \
-                     it opened and must close it once its receiver is gone"
-                );
+                let n = (&ours).read(&mut buf).expect("read on the dropped dial");
+                assert_eq!(n, 0, "the dropped dial's socket must be closed");
             }
-            Err(e) if epics_base_rs::runtime::blocking_io::is_socket_timeout(e.kind()) => {
-                // The worker reached the request after the caller had gone and
-                // skipped the connect: no socket was opened, so there is none
-                // to finalise.
-            }
-            Err(e) => panic!("accept on the abandoned dial: {e}"),
+            // Closed in SYN-SENT, so no retry ever came.
+            Err(e) if epics_base_rs::runtime::blocking_io::is_socket_timeout(e.kind()) => {}
+            Err(e) => panic!("accept on the dropped dial: {e}"),
         }
-
-        // …and it is back in service rather than retired: the next dial is
-        // served without a second thread being created.
-        let live = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let live_addr = live.local_addr().expect("addr");
-        let acceptor = std::thread::spawn(move || live.accept().expect("accept").0);
-        let (tx, rx) = std::sync::mpsc::channel();
-        epics_base_rs::runtime::task::Reactor::current()
-            .expect("the exec backend's executor is process-global")
-            .spawn(async move {
-                let _ = tx.send(
-                    dial_blocking(&POOL, live_addr, TEST_CONN_TMO)
-                        .await
-                        .is_some(),
-                );
-            });
-        assert!(
-            rx.recv_timeout(Duration::from_secs(6))
-                .expect("the next dial must resolve"),
-            "a dial to a live listener must succeed"
-        );
-        assert_eq!(
-            POOL.worker_count(),
-            1,
-            "the worker that finalised the abandoned socket must serve the \
-             next dial, not be replaced by a fresh thread"
-        );
-        drop(acceptor.join().expect("acceptor"));
     }
 }
 

@@ -48,10 +48,9 @@ qsrv-core = ["dep:epics-pva-rs", "dep:serde", "dep:serde_json"]
 # binary's rig rides its own crate's feature.
 #
 # It IS forwarded to `epics-pva-rs`, because that is not a second binary's rig
-# but this one's client half: the `PVA_DIAL_POOL` whose `MAX_DIAL_WORKERS`
-# bound §9.11 asks to be measured on target lives there, and its probe
-# accessor has to be compiled by the same flag that compiles the reporter
-# thread which prints it.
+# but this one's client half: the dial-attempt counter the reporter thread
+# prints lives there, and has to be compiled by the same flag that compiles
+# that thread.
 bringup-probes = ["epics-pva-rs?/bringup-probes"]
 # `realtime-pva-ioc` registers the do-nothing aSub subroutine `benchNoop` that
 # the record benches' x-asub-link.db names, as softIoc loads it from a .so.

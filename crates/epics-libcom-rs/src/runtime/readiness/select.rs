@@ -42,12 +42,11 @@
 //! is the design the changelist exists to retire.
 
 use std::io;
-use std::os::fd::OwnedFd;
 use std::os::fd::RawFd;
 use std::sync::Mutex;
 
 use super::wake_pipe::WakePipe;
-use super::{Action, Backend, Change, FD_CAPACITY, Interest, check_fd};
+use super::{Action, Backend, Change, FD_CAPACITY, Interest, Leaving, check_fd};
 
 const WORD_BITS: usize = usize::BITS as usize;
 const WORDS: usize = FD_CAPACITY / WORD_BITS;
@@ -180,7 +179,7 @@ impl Backend for SelectBackend {
     fn wait(
         &self,
         changes: &[Change],
-        closing: &mut Vec<OwnedFd>,
+        closing: &mut Vec<Leaving>,
         ready: &mut Vec<(RawFd, Interest)>,
     ) -> io::Result<()> {
         // Checked before anything is applied: a half-applied changelist would
@@ -211,8 +210,9 @@ impl Backend for SelectBackend {
             }
             (*read, *write, *nfds)
         };
-        // The sockets given back with this changelist close here, with their
-        // bits already clear, so the `select` below never names a closed fd.
+        // The sockets given back with this changelist leave here — closed, or
+        // handed to their detach — with their bits already clear, so the
+        // `select` below never names a closed fd.
         // It would refuse one: `EBADF` at entry on Linux, and on every rescan
         // under the BSD `kern_select` libbsd carries, where a wake-up walks
         // the sets again.
@@ -433,7 +433,7 @@ mod tests {
             interest: Interest::Read,
             action: Action::Disarm,
         };
-        let mut closing = vec![std::os::fd::OwnedFd::from(server)];
+        let mut closing = vec![Leaving::close(std::os::fd::OwnedFd::from(server))];
         ready.clear();
         backend.interrupt().expect("interrupt");
         backend

@@ -259,17 +259,10 @@ static CA_DIAL_POOL: epics_base_rs::runtime::blocking_io::DialPool =
 /// The readiness poller every CA circuit connects on, one thread for the
 /// process, at the band of C's `CAC-TCP-recv` connect (`tcpiiu.cpp:677`).
 #[cfg(all(any(exec_backend, ca_blocking_client), unix))]
-fn ca_poller() -> std::io::Result<&'static std::sync::Arc<epics_base_rs::runtime::readiness::Poller>>
-{
-    // A start that fails is the next caller's to retry; a `LazyLock` would
-    // poison.
-    static POLLER: std::sync::OnceLock<std::sync::Arc<epics_base_rs::runtime::readiness::Poller>> =
-        std::sync::OnceLock::new();
-    if let Some(poller) = POLLER.get() {
-        return Ok(poller);
-    }
-    let started = epics_base_rs::runtime::readiness::Poller::new("CACPOLL", CAC_RECV_PRIORITY)?;
-    Ok(POLLER.get_or_init(|| started))
+fn ca_poller() -> std::io::Result<std::sync::Arc<epics_base_rs::runtime::readiness::Poller>> {
+    static POLLER: epics_base_rs::runtime::readiness::PollerSlot =
+        epics_base_rs::runtime::readiness::PollerSlot::new("CACPOLL", CAC_RECV_PRIORITY);
+    POLLER.get()
 }
 
 /// The pumps for every CA circuit, borrowed from a set of permanent threads, so
@@ -8314,6 +8307,34 @@ mod dial_tests {
             );
         }
         drop(acceptor.join().expect("acceptor"));
+    }
+
+    /// A poller whose thread stopped fails every arm, so `ca_poller` starts
+    /// another and the next dial connects on it. Shutting the process's
+    /// poller down is this test's alone to do, so it runs in its own process.
+    #[test]
+    fn a_stopped_ca_poller_is_replaced_for_the_next_dial() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let stopped = ca_poller().expect("poller");
+        stopped.shutdown();
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while stopped.stopped().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the poller never stopped"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let next = ca_poller().expect("poller");
+        assert!(!std::sync::Arc::ptr_eq(&stopped, &next));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let connected = spawn_dial(listener.local_addr().expect("addr"))
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the dial resolves");
+        assert!(connected, "the dial after the stop connects");
     }
 
     /// A dial dropped mid-connect closes its socket: nothing else holds it.

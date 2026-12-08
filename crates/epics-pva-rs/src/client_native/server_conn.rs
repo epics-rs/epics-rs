@@ -624,18 +624,13 @@ static PVA_CIRCUIT_POOL: std::sync::LazyLock<epics_base_rs::runtime::worker_pool
 /// runs on its client's own thread, so the socket work stays there as pvxs
 /// keeps it on the context's worker (`client.cpp:1386`). The blocking pump
 /// transport connects on it too, on every unix build.
+///
+/// The sockets bound on one that stopped stay stopped.
 #[cfg(unix)]
-pub(super) fn client_poller()
--> std::io::Result<&'static Arc<epics_base_rs::runtime::readiness::Poller>> {
-    // A start that fails is the next caller's to retry; a `LazyLock` would
-    // poison.
-    static POLLER: std::sync::OnceLock<Arc<epics_base_rs::runtime::readiness::Poller>> =
-        std::sync::OnceLock::new();
-    if let Some(poller) = POLLER.get() {
-        return Ok(poller);
-    }
-    let started = epics_base_rs::runtime::readiness::Poller::new("PVACPOLL", PVA_CLIENT_PRIORITY)?;
-    Ok(POLLER.get_or_init(|| started))
+pub(super) fn client_poller() -> std::io::Result<Arc<epics_base_rs::runtime::readiness::Poller>> {
+    static POLLER: epics_base_rs::runtime::readiness::PollerSlot =
+        epics_base_rs::runtime::readiness::PollerSlot::new("PVACPOLL", PVA_CLIENT_PRIORITY);
+    POLLER.get()
 }
 
 /// BRING-UP PROBE: dial attempts since boot on the poller or the dial pool,
@@ -5462,6 +5457,45 @@ pub(crate) mod tests {
                  the OS connect ladder",
                 started.elapsed()
             );
+        }
+
+        /// A poller whose thread stopped fails every arm, so `client_poller`
+        /// starts another and the next dial connects on it. Shutting the
+        /// process's poller down is this test's alone to do, so it runs in
+        /// its own process.
+        #[test]
+        fn a_stopped_client_poller_is_replaced_for_the_next_dial() {
+            if own_process::rerun_with_env::<&str>(&[]) {
+                return;
+            }
+            let stopped = client_poller().expect("poller");
+            stopped.shutdown();
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while stopped.stopped().is_none() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the poller never stopped"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let next = client_poller().expect("poller");
+            assert!(!Arc::ptr_eq(&stopped, &next));
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let (dial_tx, dial_rx) = std::sync::mpsc::channel();
+            crate::test_reactor().spawn(async move {
+                let _ = dial_tx.send(
+                    connect_on_poller(addr, fact_budget::FACT_BUDGET)
+                        .await
+                        .is_ok(),
+                );
+            });
+            let connected = dial_rx
+                .recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("the dial resolves");
+            assert!(connected, "the dial after the stop connects");
         }
 
         /// A dial against a live listener that answers succeeds and the

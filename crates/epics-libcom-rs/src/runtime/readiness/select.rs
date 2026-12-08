@@ -99,9 +99,18 @@ struct Sets {
 /// a refusal to deliver or a closed fd to find.
 #[repr(C)]
 struct TimeVal {
-    tv_sec: libc::c_long,
+    tv_sec: libc::time_t,
     tv_usec: libc::c_long,
 }
+
+/// The kernel's `struct timeval` is newlib's 64-bit `time_t` and a `long`: 16
+/// bytes with `tv_usec` at 8 on armv7 too (`arm-rtems6-gcc`). A `long`
+/// `tv_sec` would make it 8, and the kernel would read `tv_usec` past its end.
+#[cfg(target_os = "rtems")]
+const _: () = {
+    assert!(std::mem::size_of::<TimeVal>() == 16);
+    assert!(std::mem::offset_of!(TimeVal, tv_usec) == 8);
+};
 
 unsafe extern "C" {
     /// POSIX `select(2)`, declared against this file's own [`FdSet`] so no

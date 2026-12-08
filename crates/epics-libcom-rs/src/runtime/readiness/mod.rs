@@ -618,6 +618,9 @@ impl Inner {
                         for interest in [Interest::Read, Interest::Write] {
                             let cell = slot.direction(interest);
                             cell.waker = None;
+                            // The socket's, so it leaves with it: kept, it
+                            // would fail the next socket to take this fd.
+                            cell.refused = None;
                             cell.pending = cell.registered.then_some(Action::Disarm);
                         }
                         if slot.is_dirty() {
@@ -777,12 +780,16 @@ impl Inner {
                 let Some(slot) = armed.slots.get_mut(&change.fd) else {
                     continue;
                 };
+                // A socket let go has no handle left to fail.
+                let let_go = slot.closing.is_some();
                 let cell = slot.direction(change.interest);
                 cell.registered = false;
                 if change.action == Action::Arm {
                     cell.pending = None;
                     woken.extend(cell.waker.take());
-                    cell.refused = Some(error);
+                    if !let_go {
+                        cell.refused = Some(error);
+                    }
                 }
                 if slot.closing.is_some() && !slot.is_dirty() {
                     leaving.extend(armed.slots.remove(&change.fd).and_then(|s| s.closing));
@@ -2001,6 +2008,43 @@ mod tests {
             fd,
             interest,
             action,
+        }
+    }
+
+    /// A refusal leaves with its socket though the socket's other direction
+    /// was still registered, whether it came before the socket was let go or
+    /// while its arm was in flight after: the next socket on that fd arms.
+    #[test]
+    fn a_refusal_leaves_with_its_socket() {
+        for refused_after_let_go in [false, true] {
+            let inner = bare_inner();
+            let (server, _client) = pair();
+            let fd = server.as_raw_fd();
+            let (mut changes, mut closing) = (Vec::new(), Vec::new());
+            arm(&inner, fd, Interest::Read);
+            arm(&inner, fd, Interest::Write);
+            inner.drain_changes(&mut changes, &mut closing);
+            let refusal = || {
+                vec![(
+                    change(fd, Interest::Write, Action::Arm),
+                    io::Error::from_raw_os_error(libc::ENOMEM),
+                )]
+            };
+            if !refused_after_let_go {
+                inner.refuse(&mut refusal());
+            }
+            inner.disarm_all(OwnedFd::from(server));
+            if refused_after_let_go {
+                inner.refuse(&mut refusal());
+            }
+            inner.drain_changes(&mut changes, &mut closing);
+            assert_eq!(closing.len(), 1, "the socket leaves with its delete");
+            closing.clear();
+            inner
+                .arm(fd, Interest::Write, std::task::Waker::noop())
+                .unwrap_or_else(|e| {
+                    panic!("refused after let_go {refused_after_let_go}: the next socket: {e}")
+                });
         }
     }
 

@@ -334,6 +334,13 @@ impl Backend for KqueueBackend {
         closing.clear();
 
         for event in &events[..rc as usize] {
+            // A filter this module never arms is dropped: waking a task for
+            // an event it did not ask for would have it re-arm forever.
+            let interest = match event.filter {
+                EVFILT_READ => Interest::Read,
+                EVFILT_WRITE => Interest::Write,
+                _ => continue,
+            };
             if event.flags & EV_ERROR != 0 {
                 // A delete that missed is the ordinary case, not a defect.
                 // The socket it names was closed just above, before this
@@ -342,25 +349,21 @@ impl Backend for KqueueBackend {
                 // to delete and the kernel says ENOENT or EBADF. libevent
                 // skips exactly these.
                 //
-                // A failed *add* is the opposite: a task is parked behind it.
-                // Reporting it as readiness is what gets that task its own
-                // syscall and its own error, with the connection context to
-                // act on it; this thread could only fail the whole poller,
-                // which would take every other connection with it.
-                if event.udata.is_null() {
-                    continue;
+                // A failed *add* has a task parked behind it, and the kernel
+                // refuses the same add again: reported as readiness, the task
+                // re-arms into the refusal and spins. It is refused as
+                // `check_fd` refuses one, so only its own handle fails, once,
+                // and not the poller with every other connection.
+                if !event.udata.is_null() {
+                    let change = Change {
+                        fd: event.ident as RawFd,
+                        interest,
+                        action: Action::Arm,
+                    };
+                    refused.push((change, io::Error::from_raw_os_error(event.data as i32)));
                 }
-            } else if event.filter == EVFILT_USER {
                 continue;
             }
-            let interest = match event.filter {
-                EVFILT_READ => Interest::Read,
-                EVFILT_WRITE => Interest::Write,
-                // A filter this module never arms. Dropping it is right:
-                // waking a task for an event it did not ask for would have it
-                // re-arm forever.
-                _ => continue,
-            };
             ready.push((event.ident as RawFd, interest));
         }
         Ok(())

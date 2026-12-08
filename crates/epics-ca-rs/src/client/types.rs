@@ -71,11 +71,10 @@ impl DirectServerWriter {
     /// counts each of them once.
     pub(crate) fn send_frame(&self, frame: Vec<u8>) -> CaResult<()> {
         let len = frame.len();
-        self.io.send.largest.fetch_max(len, Ordering::SeqCst);
-        self.io.send.bytes.fetch_add(len, Ordering::SeqCst);
+        self.io.send.queued(len);
         if self.write_tx.send(frame).is_err() {
             // Nothing will drain it: the writer that would has ended.
-            self.io.send.bytes.fetch_sub(len, Ordering::SeqCst);
+            self.io.send.unqueued(&[len]);
             return Err(CaError::Disconnected);
         }
         Ok(())
@@ -86,10 +85,14 @@ impl DirectServerWriter {
 /// a request waiting for them to drain needs to know.
 pub(crate) struct SendBacklog {
     bytes: AtomicUsize,
-    /// The largest frame [`Self::cap`] allows for: one of the largest array
-    /// this client takes, or a larger one the circuit has queued, as a send
-    /// is not bounded by `EPICS_CA_MAX_ARRAY_BYTES`.
-    largest: AtomicUsize,
+    /// The largest frame [`Self::cap`] allows for while none longer is
+    /// queued: one of the largest array this client takes.
+    floor: usize,
+    /// The lengths of the queued frames longer than `floor`, each counted
+    /// once per frame, as a send is not bounded by `EPICS_CA_MAX_ARRAY_BYTES`.
+    /// A frame joins it before its bytes and leaves it after them, so the cap
+    /// never leaves out a frame the bytes count.
+    long: parking_lot::Mutex<std::collections::BTreeMap<usize, usize>>,
     /// C `tcpiiu::unresponsiveCircuit`, which fails the wait
     /// (`tcpiiu.cpp:1727-1736`).
     unresponsive: AtomicBool,
@@ -105,7 +108,8 @@ impl SendBacklog {
     fn new() -> Self {
         Self {
             bytes: AtomicUsize::new(0),
-            largest: AtomicUsize::new(crate::protocol::max_array_bytes_buffer()),
+            floor: crate::protocol::max_array_bytes_buffer(),
+            long: Default::default(),
             unresponsive: AtomicBool::new(false),
             changed: Default::default(),
             admission: parking_lot::Mutex::new(()),
@@ -115,12 +119,46 @@ impl SendBacklog {
     /// Queued bytes past which a request that cannot wait is refused with
     /// `ECA_ALLOCMEM`, where libca queues it until an allocation fails
     /// (`oldChannelNotify.cpp:530-532`): twice what waiting requests leave
-    /// queued, [`SEND_BACKLOG_WAIT_ABOVE`] and one largest frame, so no
-    /// frame, the one being written included, reaches it alone.
+    /// queued, [`SEND_BACKLOG_WAIT_ABOVE`] and the largest frame still
+    /// queued, so no frame, the one being written included, reaches it alone.
     fn cap(&self) -> usize {
+        let largest = self
+            .long
+            .lock()
+            .last_key_value()
+            .map_or(self.floor, |(&len, _)| len);
         SEND_BACKLOG_WAIT_ABOVE
-            .saturating_add(self.largest.load(Ordering::SeqCst))
+            .saturating_add(largest)
             .saturating_mul(2)
+    }
+
+    fn queued(&self, len: usize) {
+        if len > self.floor {
+            *self.long.lock().entry(len).or_default() += 1;
+        }
+        self.bytes.fetch_add(len, Ordering::SeqCst);
+    }
+
+    /// The frames of these lengths, each joined by [`Self::queued`], have
+    /// left the queue.
+    fn unqueued(&self, frames: &[usize]) {
+        self.drained(frames.iter().sum());
+        for &len in frames.iter().filter(|&&len| len > self.floor) {
+            if let std::collections::btree_map::Entry::Occupied(mut n) = self.long.lock().entry(len)
+            {
+                *n.get_mut() -= 1;
+                if *n.get() == 0 {
+                    n.remove();
+                }
+            }
+        }
+    }
+
+    fn drained(&self, bytes: usize) {
+        let before = self.bytes.fetch_sub(bytes, Ordering::SeqCst);
+        if before > SEND_BACKLOG_RESUME_AT && before - bytes <= SEND_BACKLOG_RESUME_AT {
+            self.changed.notify_waiters();
+        }
     }
 }
 
@@ -1244,13 +1282,16 @@ impl CircuitIo {
         self.send.cap()
     }
 
-    /// `bytes` queued through [`DirectServerWriter::send_frame`] are on the
-    /// wire.
+    /// The frames of these lengths, queued through
+    /// [`DirectServerWriter::send_frame`], are on the wire.
+    pub(crate) fn wrote(&self, frames: &[usize]) {
+        self.send.unqueued(frames);
+    }
+
+    /// `bytes` of the queue are on the wire, a frame's part or several.
+    #[cfg(test)]
     pub(crate) fn sent(&self, bytes: usize) {
-        let before = self.send.bytes.fetch_sub(bytes, Ordering::SeqCst);
-        if before > SEND_BACKLOG_RESUME_AT && before - bytes <= SEND_BACKLOG_RESUME_AT {
-            self.send.changed.notify_waiters();
-        }
+        self.send.drained(bytes);
     }
 
     /// C `tcpiiu::unresponsiveCircuit`, as the circuit's liveness owner sets
@@ -2033,7 +2074,7 @@ mod send_backlog_tests {
     /// Frames, none larger than a new circuit's largest, filling its cap.
     fn at_cap() -> Vec<usize> {
         let io = CircuitIo::new();
-        let (frame, cap) = (io.send.largest.load(Ordering::SeqCst), io.send.cap());
+        let (frame, cap) = (io.send.floor, io.send.cap());
         let mut frames = vec![frame; cap / frame];
         frames.extend((cap % frame != 0).then_some(cap % frame));
         frames
@@ -2072,6 +2113,40 @@ mod send_backlog_tests {
                 assert_eq!(after, before + 8);
             }
         }
+    }
+
+    /// The cap allows for the largest frame still queued: a long frame
+    /// raises it only until written, and of two equal ones the one left
+    /// keeps it raised. A frame the closed writer refused raises nothing.
+    #[test]
+    fn the_cap_follows_the_largest_frame_still_queued() {
+        let huge = 4 * CircuitIo::new().send.cap();
+        let past_cap = [at_cap(), vec![1]].concat();
+        for (long, refused_as_written) in [
+            (vec![huge], vec![false, true]),
+            (vec![huge, huge], vec![true, false, true]),
+        ] {
+            let (io, _frames) = queued_frames(&[long.clone(), past_cap.clone()].concat());
+            for (written, refused) in refused_as_written.into_iter().enumerate() {
+                if written > 0 {
+                    io.wrote(&[huge]);
+                }
+                let (request, _, _) = from_a_callback(io.clone());
+                assert_eq!(
+                    matches!(request, Poll::Ready(Err(Refused::Full))),
+                    refused,
+                    "{written} of {} written: {request:?}",
+                    long.len()
+                );
+            }
+        }
+
+        let io = CircuitIo::new();
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(rx);
+        let writer = DirectServerWriter::new(tx, io.clone());
+        assert!(writer.send_frame(vec![0; huge]).is_err());
+        assert_eq!(io.send.cap(), CircuitIo::new().send.cap());
     }
 
     /// A request that cannot wait on a circuit that is lost or unresponsive

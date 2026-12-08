@@ -3322,8 +3322,11 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     // permanently dead one is closed by the RECEIVE watchdog (echo timeout in
     // `read_loop`).
     let mut batch = Vec::with_capacity(4096);
+    let mut lens = Vec::new();
     let mut next = rx.recv().await;
     while let Some(frame) = next.take() {
+        lens.clear();
+        lens.push(frame.len());
         let bytes = if frame.len() >= WRITE_BATCH {
             &frame
         } else {
@@ -3335,6 +3338,7 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
                     break;
                 }
                 batch.extend_from_slice(&more);
+                lens.push(more.len());
             }
             &batch
         };
@@ -3345,7 +3349,7 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
             // practice this arm is the dead socket.
             SendEnd::Dead | SendEnd::Abandoned => return,
         }
-        io.sent(bytes.len());
+        io.wrote(&lens);
         if next.is_none() {
             next = rx.recv().await;
         }

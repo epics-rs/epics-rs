@@ -4316,11 +4316,7 @@ async fn run_coordinator(
                                 "CA client library: Ignored conn resp with bad native data type {data_type} for \"{}\"",
                                 ch.pv_name
                             );
-                            ch.link = if ch.last_connected_at.is_some() {
-                                Link::Disconnected
-                            } else {
-                                Link::Searching
-                            };
+                            ch.link = searching_again(ch);
                             let _ = search_tx.send(SearchRequest::Schedule {
                                 cid,
                                 pv_name: ch.pv_name.clone(),
@@ -4429,23 +4425,8 @@ async fn run_coordinator(
                             server_addr,
                         });
                     }
-                    // C `cac::verifyAndDisconnectChan` (`cac.cpp:1173-1196`):
-                    // only this channel leaves, for the disconnect governor;
-                    // the server's other channels and their searches are
-                    // untouched.
                     TransportEvent::CreateChFail { cid, circuit } => {
-                        if let Some(ch) = channels
-                            .get_mut(&cid)
-                            .filter(|ch| ch.link.awaits_reply_on(&circuit))
-                        {
-                            ch.link = Link::Disconnected;
-                            ch.announce(&snapshots, state::Announce::Disconnected);
-                            let _ = search_tx.send(SearchRequest::Schedule {
-                                cid,
-                                pv_name: ch.pv_name.clone(),
-                                reason: SearchReason::Refused,
-                            });
-                        }
+                        handle_create_ch_fail(&mut channels, &search_tx, cid, &circuit, &snapshots);
                     }
                     TransportEvent::TcpClosed { server_addr, priority, circuit: closed } => {
                         let circuit = (server_addr, priority);
@@ -4866,12 +4847,42 @@ fn create_found(
 /// hands a channel still waiting on its create reply to
 /// `installDisconnectedChannel` alone (`tcpiiu.cpp:1822-1833`).
 fn requeue_create(ch: &mut ChannelInner, search_tx: &mpsc::UnboundedSender<SearchRequest>) {
-    ch.link = if ch.last_connected_at.is_some() {
+    ch.link = searching_again(ch);
+    schedule_reconnect(ch, search_tx);
+}
+
+/// The link of a channel whose create was lost or refused: `Disconnected`
+/// only for one that has been connected.
+fn searching_again(ch: &ChannelInner) -> Link {
+    if ch.last_connected_at.is_some() {
         Link::Disconnected
     } else {
         Link::Searching
-    };
-    schedule_reconnect(ch, search_tx);
+    }
+}
+
+/// C `cac::verifyAndDisconnectChan` (`cac.cpp:1173-1196`): only this channel
+/// leaves, for the disconnect governor; the server's other channels and their
+/// searches are untouched.
+fn handle_create_ch_fail(
+    channels: &mut HashMap<u32, ChannelInner>,
+    search_tx: &mpsc::UnboundedSender<SearchRequest>,
+    cid: u32,
+    circuit: &Arc<CircuitIo>,
+    snapshots: &ChannelSnapshots,
+) {
+    if let Some(ch) = channels
+        .get_mut(&cid)
+        .filter(|ch| ch.link.awaits_reply_on(circuit))
+    {
+        ch.link = searching_again(ch);
+        ch.announce(snapshots, state::Announce::Disconnected);
+        let _ = search_tx.send(SearchRequest::Schedule {
+            cid,
+            pv_name: ch.pv_name.clone(),
+            reason: SearchReason::Refused,
+        });
+    }
 }
 
 fn schedule_reconnect(ch: &ChannelInner, search_tx: &mpsc::UnboundedSender<SearchRequest>) {
@@ -6742,6 +6753,30 @@ mod disconnect_transition_tests {
         ch.announce_connected(&ChannelSnapshots::default(), None);
         let conn_rx = ch.conn_tx.view().subscribe();
         (ch, conn_rx)
+    }
+
+    /// A refused create leaves a channel that never connected searching, and
+    /// one that has connected before disconnected.
+    #[test]
+    fn a_refused_create_is_disconnected_only_for_a_channel_that_connected() {
+        let snapshots = ChannelSnapshots::default();
+        let (search_tx, _search_rx) = mpsc::unbounded_channel();
+        for (connected_before, after) in [
+            (false, ChannelState::Searching),
+            (true, ChannelState::Disconnected),
+        ] {
+            let (mut ch, _conn_rx) = connected_channel(42, 0);
+            let circuit = types::CircuitIo::new();
+            ch.link = Link::Connecting(circuit.clone());
+            ch.last_connected_at = connected_before.then(std::time::Instant::now);
+            let mut channels = HashMap::from([(42u32, ch)]);
+            handle_create_ch_fail(&mut channels, &search_tx, 42, &circuit, &snapshots);
+            assert_eq!(
+                channels[&42].state(),
+                after,
+                "connected before: {connected_before}"
+            );
+        }
     }
 
     fn drain_events(rx: &mut broadcast::Receiver<ConnectionEvent>) -> Vec<ConnectionEvent> {

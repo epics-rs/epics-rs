@@ -8213,6 +8213,7 @@ mod dial_tests {
     }
 
     fn threads() -> usize {
+        own_process::assert_alone("a thread count");
         std::fs::read_dir("/proc/self/task")
             .expect("task dir")
             .count()
@@ -8239,6 +8240,10 @@ mod dial_tests {
     /// a blackholed dial never resolves, so there is no next attempt.
     #[test]
     fn sequential_unanswered_dials_create_no_thread() {
+        // `threads` counts the process, so the process is this test's own.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         const DIALS: usize = MAX_DIAL_WORKERS * 3;
         let (addr, _listener, _fillers) = syn_blackhole();
         let dial_once = || {

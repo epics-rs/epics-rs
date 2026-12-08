@@ -5386,6 +5386,7 @@ pub(crate) mod tests {
         }
 
         fn threads() -> usize {
+            own_process::assert_alone("a thread count");
             std::fs::read_dir("/proc/self/task")
                 .expect("task dir")
                 .count()
@@ -5400,6 +5401,10 @@ pub(crate) mod tests {
         /// alive to be counted: a refusal would let it go before the count.
         #[test]
         fn sequential_failed_blocking_dials_create_no_thread() {
+            // `threads` counts the process, so the process is this test's own.
+            if own_process::rerun_with_env::<&str>(&[]) {
+                return;
+            }
             const DIALS: usize = MAX_DIAL_WORKERS * 3;
 
             let (addr, _listener, _fillers) = syn_blackhole();

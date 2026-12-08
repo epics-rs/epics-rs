@@ -4420,32 +4420,33 @@ async fn run_coordinator(
                             ch.announce(&snapshots, state::Announce::Rights(access));
                         }
                     }
-                    TransportEvent::ChannelCreateFailed { cid, circuit } => {
-                        if let Some(ch) = channels.get_mut(&cid) {
-                            let server_addr = ch.server_addr;
-                            // Keep connect waiters pending. ChannelCreateFailed
-                            // only means this specific attempt/server failed;
-                            // the channel will immediately re-search and may
-                            // still connect before the caller's timeout. A
-                            // failed dial's close already sent it back to
-                            // search, so only the penalty remains.
-                            if ch.link.awaits_reply_on(&circuit) {
-                                ch.link = Link::Disconnected;
-                                ch.announce(&snapshots, state::Announce::Disconnected);
-                                let _ = search_tx.send(SearchRequest::Schedule {
-                                    cid,
-                                    pv_name: ch.pv_name.clone(),
-                                    reason: SearchReason::Reconnect,
-                                });
-                            }
-                            // Notify search engine of failed connect (penalty box).
-                            if let Some(addr) = server_addr {
-                                let _ = search_tx.send(SearchRequest::ConnectResult {
-                                    cid,
-                                    success: false,
-                                    server_addr: addr,
-                                });
-                            }
+                    // The dial's close already sent the channel back to
+                    // search; the server goes in the penalty box.
+                    TransportEvent::DialFailed { cid } => {
+                        if let Some(addr) = channels.get(&cid).and_then(|ch| ch.server_addr) {
+                            let _ = search_tx.send(SearchRequest::ConnectResult {
+                                cid,
+                                success: false,
+                                server_addr: addr,
+                            });
+                        }
+                    }
+                    // C `cac::verifyAndDisconnectChan` (`cac.cpp:1173-1196`):
+                    // only this channel leaves, for the disconnect governor;
+                    // the server's other channels and their searches are
+                    // untouched.
+                    TransportEvent::CreateChFail { cid, circuit } => {
+                        if let Some(ch) = channels
+                            .get_mut(&cid)
+                            .filter(|ch| ch.link.awaits_reply_on(&circuit))
+                        {
+                            ch.link = Link::Disconnected;
+                            ch.announce(&snapshots, state::Announce::Disconnected);
+                            let _ = search_tx.send(SearchRequest::Schedule {
+                                cid,
+                                pv_name: ch.pv_name.clone(),
+                                reason: SearchReason::Refused,
+                            });
                         }
                     }
                     TransportEvent::TcpClosed { server_addr, priority, circuit: closed } => {
@@ -8830,8 +8831,12 @@ mod review_race_tests {
         }
     }
 
-    fn failed(io: &Arc<CircuitIo>) -> TransportEvent {
-        TransportEvent::ChannelCreateFailed {
+    fn dial_failed() -> TransportEvent {
+        TransportEvent::DialFailed { cid: 1 }
+    }
+
+    fn create_ch_fail(io: &Arc<CircuitIo>) -> TransportEvent {
+        TransportEvent::CreateChFail {
             cid: 1,
             circuit: io.clone(),
         }
@@ -8876,16 +8881,12 @@ mod review_race_tests {
         out
     }
 
-    /// `(reconnect searches, failed-connect penalties)` sent for cid 1.
+    /// `(searches scheduled, failed-connect penalties)` sent for cid 1.
     fn searches(r: &mut Rig) -> (usize, usize) {
-        let (mut reconnects, mut penalties) = (0, 0);
+        let (mut scheduled, mut penalties) = (0, 0);
         while let Ok(req) = r.search_rx.try_recv() {
             match req {
-                SearchRequest::Schedule {
-                    cid: 1,
-                    reason: SearchReason::Reconnect,
-                    ..
-                } => reconnects += 1,
+                SearchRequest::Schedule { cid: 1, .. } => scheduled += 1,
                 SearchRequest::ConnectResult {
                     cid: 1,
                     success: false,
@@ -8894,7 +8895,7 @@ mod review_race_tests {
                 _ => {}
             }
         }
-        (reconnects, penalties)
+        (scheduled, penalties)
     }
 
     /// C counts a create-pending channel in `tcpiiu::channelCount`, so
@@ -8945,23 +8946,70 @@ mod review_race_tests {
         let a = types::CircuitIo::new();
         r.event_tx.send(queued(&a)).unwrap();
         r.event_tx.send(closed(&a)).unwrap();
-        r.event_tx.send(failed(&a)).unwrap();
+        r.event_tx.send(dial_failed()).unwrap();
         r.settle().await;
         assert_eq!(r.raised.lock().clone(), vec![crate::protocol::ECA_DISCONN]);
         assert_eq!(heard(&mut conn_rx), vec![]);
         assert_eq!(searches(&mut r), (1, 1));
     }
 
+    /// A server's CREATE_CH_FAIL is one channel's (`cac::verifyAndDisconnectChan`,
+    /// `cac.cpp:1173-1196`): that channel goes to the disconnect governor, and
+    /// the server is not reported failed, so another channel's search reply
+    /// from it still creates.
+    #[epics_macros_rs::epics_test]
+    async fn a_refused_create_governs_its_channel_and_leaves_the_server_open() {
+        let mut r = rig();
+        let _conn_rx = register_found(&mut r).await;
+        let (conn_tx, _conn_rx2) =
+            state::ConnEvents::new(16, 256, callbacks::CallbackLane::inline());
+        r.coord_tx
+            .send(CoordRequest::RegisterChannel {
+                cid: 2,
+                pv_name: "RACE:PV".into(),
+                priority: 0,
+                conn_tx,
+            })
+            .unwrap();
+        let a = types::CircuitIo::new();
+        r.event_tx.send(queued(&a)).unwrap();
+        r.event_tx.send(create_ch_fail(&a)).unwrap();
+        r.settle().await;
+        let mut sent = Vec::new();
+        while let Ok(req) = r.search_rx.try_recv() {
+            sent.push(match req {
+                SearchRequest::Schedule { cid, reason, .. } => format!("schedule {cid} {reason:?}"),
+                SearchRequest::ConnectResult { cid, success, .. } => {
+                    format!("connect result {cid} {success}")
+                }
+                _ => continue,
+            });
+        }
+        assert_eq!(sent, ["schedule 1 Refused"]);
+
+        r.found_tx
+            .send(SearchResponse::Found {
+                cid: 2,
+                server_addr: addr(),
+                set_up: types::ReplySetUp::CURRENT,
+            })
+            .unwrap();
+        assert!(matches!(
+            r.command().await,
+            Some(TransportCommand::CreateChannel { cid: 2, .. })
+        ));
+    }
+
     /// Only the circuit carrying the create answers it (C
-    /// `tcpiiu::connectNotify`): a reply, refusal or failure read on another
-    /// open circuit leaves the channel waiting for its own.
+    /// `tcpiiu::connectNotify`): a reply, or a refusal by either side, read on
+    /// another open circuit leaves the channel waiting for its own.
     #[epics_macros_rs::epics_test]
     async fn only_the_circuit_carrying_a_create_answers_it() {
         let mut r = rig();
         let mut conn_rx = register_found(&mut r).await;
         let (a, b) = (types::CircuitIo::new(), types::CircuitIo::new());
         r.event_tx.send(queued(&b)).unwrap();
-        r.event_tx.send(failed(&a)).unwrap();
+        r.event_tx.send(create_ch_fail(&a)).unwrap();
         r.event_tx
             .send(TransportEvent::ChannelRefused {
                 cid: 1,
@@ -8975,7 +9023,7 @@ mod review_race_tests {
         r.event_tx.send(created(&a, 5)).unwrap();
         r.settle().await;
         assert_eq!(heard(&mut conn_rx), vec![]);
-        assert_eq!(searches(&mut r), (0, 1));
+        assert_eq!(searches(&mut r), (0, 0));
         assert!(r.snapshots.get(&1).is_none(), "connected on A");
         r.event_tx.send(created(&b, 9)).unwrap();
         r.settle().await;

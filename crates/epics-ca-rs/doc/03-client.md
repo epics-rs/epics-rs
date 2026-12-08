@@ -133,8 +133,8 @@ each circuit's close owner, the transport manager, emits exactly once:
      expiry (see `05-state-machines.md`, "Reconnection backoff")
 4. Mark all subscriptions for the affected cids as `needs_restore = true`
 
-A failed dial reports its close first, then a `ChannelCreateFailed`
-per queued create, which only puts the server in the penalty box.
+A failed dial reports its close first, then a `DialFailed` per
+queued create, which only puts the server in the penalty box.
 
 On reconnection (`TransportEvent::ChannelCreated`), a reply whose
 circuit is already closed is ignored: the close sent the channel back
@@ -316,7 +316,7 @@ the circuit's `CircuitIo`; the rest go to the coordinator as a
 | WRITE_NOTIFY | Completes the put-callback `io.claim_write(ioid)` returns |
 | EVENT_ADD | `MonitorData` |
 | ECHO / READ_SYNC | (just resets liveness, no event) |
-| CREATE_CH_FAIL | `ChannelCreateFailed` |
+| CREATE_CH_FAIL | `CreateChFail` |
 | ERROR | Fails the echoed request's get or put-callback, or sends `MonitorStatusError` for an EVENT_ADD; then `raise_server_exception` |
 | SERVER_DISCONN | `ServerDisconnect` |
 

@@ -109,7 +109,8 @@ Sources:
   frames per try, or faster where `RequestLine::floor` must to send every
   one within the ring's 15-tick window; every other search keeps its
   place
-- Refused: a create reply with a bad native type →
+- Refused: the server's `CA_PROTO_CREATE_CH_FAIL` for one channel
+  (`handle_create_ch_fail`), or a create reply with a bad native type →
   `SearchRequest::Schedule { reason: Refused }` → `Slot::Governed`
   until the next governor tick
 

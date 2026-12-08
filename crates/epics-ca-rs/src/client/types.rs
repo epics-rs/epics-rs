@@ -2653,10 +2653,14 @@ pub(crate) enum TransportEvent {
         ticket: ExceptionTicket,
     },
     AccessRightsChanged(Box<AccessRightsUpdate>),
-    ChannelCreateFailed {
+    /// A create queued on a circuit whose dial failed.
+    DialFailed {
         cid: u32,
-        /// The circuit the create was on: one that refused it, or one whose
-        /// dial failed.
+    },
+    /// The server's `CA_PROTO_CREATE_CH_FAIL`: it refused this one channel.
+    CreateChFail {
+        cid: u32,
+        /// The circuit that carried the create.
         circuit: Arc<CircuitIo>,
     },
     TcpClosed {

@@ -2204,7 +2204,6 @@ pub(crate) async fn run_transport_manager(
     // the concurrency, the completion pairing and the abort-on-drop.
     let mut pending_connects: epics_base_rs::runtime::task::TaskSet<(
         CircuitKey,
-        std::sync::Arc<CircuitIo>,
         Option<DialedCircuit>,
     )> = epics_base_rs::runtime::task::TaskSet::new();
     // Commands waiting on a pending connect. Keyed by the command's
@@ -2328,7 +2327,7 @@ pub(crate) async fn run_transport_manager(
                             // A dial that panics has failed, and still hands
                             // its key back.
                             let conn = close::dial(report, dial).await;
-                            (circuit, io, conn)
+                            (circuit, conn)
                         });
                         // Queue this CreateChannel so its
                         // CREATE_CHAN frame goes out once the
@@ -2345,7 +2344,7 @@ pub(crate) async fn run_transport_manager(
                 process_command(cmd, &mut connections, &event_tx);
             }
             Some(joined) = pending_connects.join_next() => {
-                let (circuit, io, result) = match joined {
+                let (circuit, result) = match joined {
                     Ok(v) => v,
                     // Cancelled, not panicked: the dial catches its own
                     // panic.
@@ -2375,15 +2374,12 @@ pub(crate) async fn run_transport_manager(
                         // closed the circuit while the queued creates still
                         // ride it, as C's receive thread runs
                         // `cac::destroyIIU` on a failed connect
-                        // (`tcpiiu.cpp:436-450`); then a ChannelCreateFailed
-                        // per queued CreateChannel puts the server in the
-                        // search penalty box.
+                        // (`tcpiiu.cpp:436-450`); then a DialFailed per
+                        // queued CreateChannel puts the server in the search
+                        // penalty box.
                         for queued_cmd in queued {
                             if let TransportCommand::CreateChannel { cid, .. } = queued_cmd {
-                                let _ = event_tx.send(TransportEvent::ChannelCreateFailed {
-                                    cid,
-                                    circuit: io.clone(),
-                                });
+                                let _ = event_tx.send(TransportEvent::DialFailed { cid });
                             }
                         }
                     }
@@ -4123,7 +4119,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     }
                 }
                 CA_PROTO_CREATE_CH_FAIL => {
-                    let _ = event_tx.send(TransportEvent::ChannelCreateFailed {
+                    let _ = event_tx.send(TransportEvent::CreateChFail {
                         cid: hdr.cid,
                         circuit: writer.io.clone(),
                     });
@@ -4395,7 +4391,7 @@ mod read_barrier {
     }
 
     pub(super) fn is_answer(ev: &TransportEvent) -> bool {
-        matches!(ev, TransportEvent::ChannelCreateFailed { cid: CID, .. })
+        matches!(ev, TransportEvent::CreateChFail { cid: CID, .. })
     }
 }
 
@@ -9162,20 +9158,17 @@ mod circuit_retirement_tests {
         while failed.len() < 2 {
             match timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await {
                 Ok(Some(TransportEvent::TcpClosed { circuit, .. })) => closed.push(circuit),
-                Ok(Some(TransportEvent::ChannelCreateFailed { cid, circuit })) => {
-                    failed.push((cid, circuit, closed.len()))
-                }
+                Ok(Some(TransportEvent::DialFailed { cid })) => failed.push((cid, closed.len())),
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => break,
             }
         }
         assert_eq!(closed.len(), 1, "the panicked dial closes its circuit once");
         assert_eq!(
-            failed.iter().map(|f| (f.0, f.2)).collect::<Vec<_>>(),
+            failed,
             [(1, 1), (2, 1)],
             "both queued creates fail, after the close"
         );
-        assert!(failed.iter().all(|f| Arc::ptr_eq(&f.1, closed[0].io())));
 
         cmd_tx.send(create(3)).unwrap();
         let redialed = loop {
@@ -9261,9 +9254,7 @@ mod circuit_retirement_tests {
         while let Ok(Some(ev)) = timeout(wait, event_rx.recv()).await {
             match ev {
                 TransportEvent::TcpClosed { circuit, .. } => closed.push(circuit),
-                TransportEvent::ChannelCreateFailed { cid, circuit } => {
-                    failed.push((cid, circuit, closed.len()))
-                }
+                TransportEvent::DialFailed { cid } => failed.push((cid, closed.len())),
                 _ => {}
             }
             if failed.len() == 2 {
@@ -9272,11 +9263,10 @@ mod circuit_retirement_tests {
         }
         assert_eq!(closed.len(), 1, "the refused dial closes its circuit once");
         assert_eq!(
-            failed.iter().map(|f| (f.0, f.2)).collect::<Vec<_>>(),
+            failed,
             [(1, 1), (2, 1)],
             "both queued creates fail, after the close"
         );
-        assert!(failed.iter().all(|f| Arc::ptr_eq(&f.1, closed[0].io())));
     }
 }
 

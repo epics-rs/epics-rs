@@ -4422,14 +4422,12 @@ async fn run_coordinator(
                     }
                     // The dial's close already sent the channel back to
                     // search; the server goes in the penalty box.
-                    TransportEvent::DialFailed { cid } => {
-                        if let Some(addr) = channels.get(&cid).and_then(|ch| ch.server_addr) {
-                            let _ = search_tx.send(SearchRequest::ConnectResult {
-                                cid,
-                                success: false,
-                                server_addr: addr,
-                            });
-                        }
+                    TransportEvent::DialFailed { cid, server_addr } => {
+                        let _ = search_tx.send(SearchRequest::ConnectResult {
+                            cid,
+                            success: false,
+                            server_addr,
+                        });
                     }
                     // C `cac::verifyAndDisconnectChan` (`cac.cpp:1173-1196`):
                     // only this channel leaves, for the disconnect governor;
@@ -8832,7 +8830,10 @@ mod review_race_tests {
     }
 
     fn dial_failed() -> TransportEvent {
-        TransportEvent::DialFailed { cid: 1 }
+        TransportEvent::DialFailed {
+            cid: 1,
+            server_addr: addr(),
+        }
     }
 
     fn create_ch_fail(io: &Arc<CircuitIo>) -> TransportEvent {
@@ -8951,6 +8952,71 @@ mod review_race_tests {
         assert_eq!(r.raised.lock().clone(), vec![crate::protocol::ECA_DISCONN]);
         assert_eq!(heard(&mut conn_rx), vec![]);
         assert_eq!(searches(&mut r), (1, 1));
+    }
+
+    /// The failed dial's server is penalised, not the one the channel found
+    /// again before the failure was read.
+    #[epics_macros_rs::epics_test]
+    async fn a_failed_dial_penalises_the_server_it_dialed() {
+        let mut r = rig();
+        let _conn_rx = register_found(&mut r).await;
+        let a = types::CircuitIo::new();
+        r.event_tx.send(queued(&a)).unwrap();
+        r.event_tx.send(closed(&a)).unwrap();
+        r.settle().await;
+        let elsewhere: SocketAddr = "127.0.0.2:5064".parse().unwrap();
+        r.found_tx
+            .send(SearchResponse::Found {
+                cid: 1,
+                server_addr: elsewhere,
+                set_up: types::ReplySetUp::CURRENT,
+            })
+            .unwrap();
+        assert!(matches!(
+            r.command().await,
+            Some(TransportCommand::CreateChannel { cid: 1, server_addr, .. }) if server_addr == elsewhere
+        ));
+        r.event_tx.send(dial_failed()).unwrap();
+        r.settle().await;
+        let mut penalised = Vec::new();
+        while let Ok(req) = r.search_rx.try_recv() {
+            if let SearchRequest::ConnectResult {
+                success: false,
+                server_addr,
+                ..
+            } = req
+            {
+                penalised.push(server_addr);
+            }
+        }
+        assert_eq!(penalised, [addr()]);
+    }
+
+    /// A failed dial penalises its server even when the channel whose create
+    /// it carried was dropped first.
+    #[epics_macros_rs::epics_test]
+    async fn a_failed_dial_penalises_its_server_after_the_channel_is_dropped() {
+        let mut r = rig();
+        let _conn_rx = register_found(&mut r).await;
+        r.coord_tx
+            .send(CoordRequest::DropChannel { cid: 1 })
+            .unwrap();
+        r.settle().await;
+        while r.search_rx.try_recv().is_ok() {}
+        r.event_tx.send(dial_failed()).unwrap();
+        r.settle().await;
+        let mut penalised = Vec::new();
+        while let Ok(req) = r.search_rx.try_recv() {
+            if let SearchRequest::ConnectResult {
+                success: false,
+                server_addr,
+                ..
+            } = req
+            {
+                penalised.push(server_addr);
+            }
+        }
+        assert_eq!(penalised, [addr()]);
     }
 
     /// A server's CREATE_CH_FAIL is one channel's (`cac::verifyAndDisconnectChan`,

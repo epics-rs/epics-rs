@@ -2379,7 +2379,10 @@ pub(crate) async fn run_transport_manager(
                         // penalty box.
                         for queued_cmd in queued {
                             if let TransportCommand::CreateChannel { cid, .. } = queued_cmd {
-                                let _ = event_tx.send(TransportEvent::DialFailed { cid });
+                                let _ = event_tx.send(TransportEvent::DialFailed {
+                                    cid,
+                                    server_addr: circuit.0,
+                                });
                             }
                         }
                     }
@@ -9158,7 +9161,9 @@ mod circuit_retirement_tests {
         while failed.len() < 2 {
             match timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await {
                 Ok(Some(TransportEvent::TcpClosed { circuit, .. })) => closed.push(circuit),
-                Ok(Some(TransportEvent::DialFailed { cid })) => failed.push((cid, closed.len())),
+                Ok(Some(TransportEvent::DialFailed { cid, server_addr })) => {
+                    failed.push((cid, server_addr, closed.len()))
+                }
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => break,
             }
@@ -9166,7 +9171,7 @@ mod circuit_retirement_tests {
         assert_eq!(closed.len(), 1, "the panicked dial closes its circuit once");
         assert_eq!(
             failed,
-            [(1, 1), (2, 1)],
+            [(1, addr, 1), (2, addr, 1)],
             "both queued creates fail, after the close"
         );
 
@@ -9254,7 +9259,9 @@ mod circuit_retirement_tests {
         while let Ok(Some(ev)) = timeout(wait, event_rx.recv()).await {
             match ev {
                 TransportEvent::TcpClosed { circuit, .. } => closed.push(circuit),
-                TransportEvent::DialFailed { cid } => failed.push((cid, closed.len())),
+                TransportEvent::DialFailed { cid, server_addr } => {
+                    failed.push((cid, server_addr, closed.len()))
+                }
                 _ => {}
             }
             if failed.len() == 2 {
@@ -9264,7 +9271,7 @@ mod circuit_retirement_tests {
         assert_eq!(closed.len(), 1, "the refused dial closes its circuit once");
         assert_eq!(
             failed,
-            [(1, 1), (2, 1)],
+            [(1, addr, 1), (2, addr, 1)],
             "both queued creates fail, after the close"
         );
     }

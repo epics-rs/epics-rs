@@ -2656,6 +2656,8 @@ pub(crate) enum TransportEvent {
     /// A create queued on a circuit whose dial failed.
     DialFailed {
         cid: u32,
+        /// The server dialed, which the channel may no longer name.
+        server_addr: SocketAddr,
     },
     /// The server's `CA_PROTO_CREATE_CH_FAIL`: it refused this one channel.
     CreateChFail {

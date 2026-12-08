@@ -25,7 +25,9 @@ use tokio::sync::{mpsc, oneshot};
 use epics_pva_rs::client_native::context::PvaClient;
 use epics_pva_rs::client_native::ops_v2::SubscriptionHandle;
 #[cfg(tokio_backend)]
-use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
+use epics_pva_rs::client_native::ops_v2::{
+    MonitorConnEvent, MonitorEvent, MonitorEventMask, MonitorTermination,
+};
 #[cfg(tokio_backend)]
 use epics_pva_rs::error::PvaError;
 use epics_pva_rs::proto::{
@@ -496,4 +498,63 @@ async fn a_monitor_ended_by_its_init_reply_is_not_destroyed() {
         let _ = tokio::join!(tokio::time::timeout(FACT_BUDGET, run()), barrier);
         drop(client);
     }
+}
+
+/// A monitor whose INIT reply carries FINISH: its event stream reports the
+/// connection and no `Finished`, as pvxs pushes `Connected` as it sends INIT
+/// and queues `Finished()` only for a final reply past INIT
+/// (`clientmon.cpp:371-377`, `:677-681`, `:719-724`), while a handle's
+/// connection state still leaves `Connected` through `Finished`.
+#[cfg(tokio_backend)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_monitor_ended_by_its_init_reply_reports_no_finished_event() {
+    let (client, _seen) = scripted(mpsc::unbounded_channel().1, Init::Typed(0x18)).await;
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let mask = MonitorEventMask {
+        mask_connected: false,
+        mask_disconnected: false,
+    };
+    tokio::time::timeout(
+        FACT_BUDGET,
+        client.pvmonitor_events("MON:PV", None, mask, move |ev| {
+            sink.lock().unwrap().push(ev)
+        }),
+    )
+    .await
+    .expect("the monitor never ended at its final INIT reply")
+    .expect("a typed final INIT ends the monitor clean");
+    let events = std::mem::take(&mut *events.lock().unwrap());
+    assert!(
+        matches!(events[..], [MonitorEvent::Connected { .. }]),
+        "{events:?}"
+    );
+    drop(client);
+
+    let (client, _seen) = scripted(mpsc::unbounded_channel().1, Init::Typed(0x18)).await;
+    let conn = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = conn.clone();
+    let handle = tokio::time::timeout(
+        FACT_BUDGET,
+        client.pvmonitor_handle("MON:PV", |_, _| {}, move |ev| sink.lock().unwrap().push(ev)),
+    )
+    .await
+    .expect("the handle monitor never opened")
+    .expect("the handle monitor opens");
+    let end = tokio::time::timeout(FACT_BUDGET, handle.wait_terminal())
+        .await
+        .expect("the handle monitor never ended at its final INIT reply");
+    assert!(matches!(end, MonitorTermination::Ended), "{end:?}");
+    let conn = std::mem::take(&mut *conn.lock().unwrap());
+    assert!(
+        matches!(
+            conn[..],
+            [
+                MonitorConnEvent::Connected { .. },
+                MonitorConnEvent::Finished
+            ]
+        ),
+        "{conn:?}"
+    );
+    drop(client);
 }

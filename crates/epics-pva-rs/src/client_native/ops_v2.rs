@@ -2253,7 +2253,8 @@ pub enum MonitorEvent {
     /// Channel left Active (TCP closed, op error, channel closed).
     Disconnected,
     /// Server signalled end-of-stream via subcmd=0x10 (no further
-    /// updates will arrive for this monitor).
+    /// updates will arrive for this monitor). Not sent when the INIT reply
+    /// carries the FINISH, as pvxs sends none then.
     Finished,
 }
 
@@ -2265,9 +2266,9 @@ pub struct MonitorEventMask {
     pub mask_connected: bool,
     /// When true, suppress [`MonitorEvent::Disconnected`]. It does NOT
     /// suppress [`MonitorEvent::Finished`]: pvxs gates only the
-    /// `Disconnect()` push on `maskDiscon` (clientmon.cpp:397) and pushes
-    /// `Finished()` unconditionally on a clean end-of-stream
-    /// (clientmon.cpp:706).
+    /// `Disconnect()` push on `maskDiscon` (clientmon.cpp:409), and pushes
+    /// `Finished()` for a clean end-of-stream past INIT whatever it says
+    /// (`:719-724`).
     pub mask_disconnected: bool,
 }
 
@@ -3049,13 +3050,14 @@ trait MonitorCycle {
         sid: u32,
         on: &'a DeliveryTask,
         state: Option<Arc<SubscriptionState>>,
-    ) -> impl std::future::Future<Output = Result<(), MonitorEnd>> + Send + 'a;
+    ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>> + Send + 'a;
 
     /// The cycle about to run is active on `peer`.
     fn connected(&mut self, peer: std::net::SocketAddr);
 
-    /// The server ended the stream cleanly; the session ends `Ok`.
-    fn finished(&mut self);
+    /// The server ended the stream cleanly, on the reply `at`; the session
+    /// ends `Ok`.
+    fn finished(&mut self, at: Finish);
 
     /// The subscription left Active: cancelled, or the circuit was lost.
     fn disconnected(&mut self);
@@ -3108,8 +3110,8 @@ where
         }
         cycle.connected(server.addr);
         match cycle.run(server, sid, &on, state.clone()).await {
-            Ok(()) => {
-                cycle.finished();
+            Ok(at) => {
+                cycle.finished(at);
                 return Ok(());
             }
             Err(MonitorEnd::ChannelClosed) => {
@@ -3157,7 +3159,7 @@ where
         sid: u32,
         on: &'a DeliveryTask,
         state: Option<Arc<SubscriptionState>>,
-    ) -> impl std::future::Future<Output = Result<(), MonitorEnd>> + Send + 'a {
+    ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>> + Send + 'a {
         run_raw_monitor_loop(
             server,
             sid,
@@ -3176,7 +3178,7 @@ where
         self.conn.enter_connected(peer);
     }
 
-    fn finished(&mut self) {
+    fn finished(&mut self, _: Finish) {
         self.conn.leave_finished();
     }
 
@@ -3211,7 +3213,7 @@ where
         sid: u32,
         on: &'a DeliveryTask,
         state: Option<Arc<SubscriptionState>>,
-    ) -> impl std::future::Future<Output = Result<(), MonitorEnd>> + Send + 'a {
+    ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>> + Send + 'a {
         let callback = &mut self.callback;
         // Adapt the public `FnMut(&FieldDesc, &PvField)` callback to the inner
         // loop's marked-set-carrying signature; these whole-PV / raw / handle
@@ -3241,7 +3243,7 @@ where
         self.conn.enter_connected(peer);
     }
 
-    fn finished(&mut self) {
+    fn finished(&mut self, _: Finish) {
         self.conn.leave_finished();
     }
 
@@ -3276,7 +3278,7 @@ where
         sid: u32,
         on: &'a DeliveryTask,
         state: Option<Arc<SubscriptionState>>,
-    ) -> impl std::future::Future<Output = Result<(), MonitorEnd>> + Send + 'a {
+    ) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>> + Send + 'a {
         let callback = &mut self.callback;
         let data = move |intro: &Arc<FieldDesc>,
                          value: PvField,
@@ -3304,13 +3306,13 @@ where
         }
     }
 
-    fn finished(&mut self) {
-        // pvxs pushes `Finished()` unconditionally on a clean
-        // end-of-stream (clientmon.cpp:701-707); only the
-        // `Disconnect()` push is gated by `maskDiscon`
-        // (clientmon.cpp:397). A caller that set mask_disconnected
-        // must still receive the legitimate end-of-stream.
-        (self.callback)(MonitorEvent::Finished);
+    fn finished(&mut self, at: Finish) {
+        // pvxs pushes `Finished()` on a clean end-of-stream past INIT whatever
+        // `maskDiscon` says (clientmon.cpp:409, :719-724), and none for a
+        // FINISH on the INIT reply (:677-681).
+        if let Finish::InStream = at {
+            (self.callback)(MonitorEvent::Finished);
+        }
     }
 
     fn disconnected(&mut self) {
@@ -3519,7 +3521,7 @@ fn run_raw_monitor_loop<F>(
     flow: MonitorFlow,
     deliver: Deliver<'_, F>,
     state: Option<Arc<SubscriptionState>>,
-) -> impl std::future::Future<Output = Result<(), MonitorEnd>>
+) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>>
 where
     F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send,
 {
@@ -3582,7 +3584,7 @@ enum FrameStep {
     /// the stream ends after it.
     Delivered { srv_squash: bool, last: bool },
     /// The subscription ended, already routed through the teardown owner.
-    End(Result<(), MonitorEnd>),
+    End(Result<Finish, MonitorEnd>),
 }
 
 /// The per-frame classify-and-deliver step: the only part of a MONITOR cycle
@@ -3636,7 +3638,9 @@ where
             // has already finalised. pvxs `clientmon.cpp:720-729` treats
             // FINISH as the operation-owner cleanup path: state→Done, IOID
             // maps erased, no DESTROY sent.
-            RawMonitorFrameKind::FinishOk => return Ok(FrameStep::End(td.finished())),
+            RawMonitorFrameKind::FinishOk => {
+                return Ok(FrameStep::End(td.finished(Finish::InStream)));
+            }
             // Remote error status on a well-formed FINISH — op-local, the
             // circuit keeps serving its other channels.
             RawMonitorFrameKind::FinishError(e) => return Ok(FrameStep::End(Err(td.remote(e)))),
@@ -3734,7 +3738,7 @@ where
             }
             Ok(OpResponse::Status(s)) => {
                 if s.status.is_success() {
-                    return Ok(FrameStep::End(td.finished()));
+                    return Ok(FrameStep::End(td.finished(Finish::InStream)));
                 }
                 // A non-success Status on a well-formed frame is data, not a
                 // wire fault: pvxs delivers it as a per-subscription
@@ -3786,7 +3790,7 @@ async fn run_monitor_engine<S>(
     on: &DeliveryTask,
     state: Option<Arc<SubscriptionState>>,
     mut sink: S,
-) -> Result<(), MonitorEnd>
+) -> Result<Finish, MonitorEnd>
 where
     S: FrameSink + Send,
 {
@@ -3868,7 +3872,7 @@ where
         return Err(if last { td.remote(e) } else { td.refused(e) });
     }
     if last {
-        return td.finished();
+        return td.finished(Finish::AtInit);
     }
     let intro = match reply_type(init.introspection, "MONITOR") {
         Ok(d) => Arc::new(d),
@@ -3969,7 +3973,7 @@ where
         if last {
             // The update was this stream's last; finish exactly as a
             // status-only FINISH does (no ACK — the op is over).
-            return td.finished();
+            return td.finished(Finish::InStream);
         }
         if acking && events_since_ack >= flow.ack_at {
             let ack = codec.build_monitor_ack(sid, ioid, events_since_ack);
@@ -4146,6 +4150,16 @@ where
     .await
 }
 
+/// Which reply carried the FINISH, with a success Status, that ended a cycle.
+#[derive(Debug)]
+enum Finish {
+    /// The INIT reply, for which pvxs queues no `Finished()`
+    /// (`clientmon.cpp:677-681` against `:719-724`).
+    AtInit,
+    /// A later reply.
+    InStream,
+}
+
 /// How a MONITOR loop ended.
 ///
 /// pvxs splits monitor failures into two classes and the port must not blur
@@ -4194,10 +4208,10 @@ impl MonitorTeardown<'_> {
 
     /// Clean end of stream (FINISH with a success Status): the server ended
     /// the op (`clientmon.cpp:720-729`).
-    fn finished(&self) -> Result<(), MonitorEnd> {
+    fn finished(&self, at: Finish) -> Result<Finish, MonitorEnd> {
         self.op.ended_by_server();
         self.release();
-        Ok(())
+        Ok(at)
     }
 
     /// The subscriber cancelled (`stop()` / handle dropped).
@@ -4312,7 +4326,7 @@ fn run_monitor_loop<F>(
     flow: MonitorFlow,
     deliver: Deliver<'_, F>,
     state: Option<Arc<SubscriptionState>>,
-) -> impl std::future::Future<Output = Result<(), MonitorEnd>>
+) -> impl std::future::Future<Output = Result<Finish, MonitorEnd>>
 where
     F: FnMut(&Arc<FieldDesc>, PvField, Option<std::collections::HashSet<String>>) + Send,
 {

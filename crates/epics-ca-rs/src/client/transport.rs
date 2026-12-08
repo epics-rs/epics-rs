@@ -1667,52 +1667,10 @@ async fn connect_circuit(server_addr: SocketAddr) -> std::io::Result<std::net::T
 }
 
 /// [`dial_blocking`]'s connect where there is no readiness poller: a blocking
-/// `::connect()` on a [`CA_DIAL_POOL`] worker, the caller parked on a oneshot.
-///
-/// # Why the connect gets a thread
-///
-/// Running it on the calling task's worker would park that worker for the
-/// whole OS ladder, and the caller is a cooperative-executor worker shared
-/// with every other future on its callback band — record-processing tails
-/// included. C does not have that problem because its connect is already on
-/// the circuit's own `CAC-TCP-recv` thread (`tcpiiu.cpp:677`), created before
-/// the connect rather than after it.
-///
-/// So the connect takes a thread here too, at the same band C's receive thread
-/// takes — but a *borrowed* one, not a created one.
-///
-/// # Why the thread is borrowed and not created
-///
-/// The first cut created the thread per attempt and let it exit, which reads
-/// as strictly cheaper than C's permanent per-circuit `CAC-TCP-recv`: fewer
-/// live threads, one `std::thread` TLS-key allocation (128 B on RTEMS,
-/// measured) more per attempt. That accounting is wrong in the term that
-/// matters. On RTEMS the 128 B is *never returned* — the TLS key is freed
-/// before the key's destructor runs — so the cost is per thread **creation**,
-/// and C's permanent thread pays it exactly once per circuit while a
-/// per-attempt thread pays it once per *attempt*. `run_nameserver_connection`
-/// (`client/search.rs`) redials a failed address every `EPICS_CA_CONN_TMO`
-/// (30 s) indefinitely, which is C's own cadence and is not going to change,
-/// so a name server that is down leaked without a ceiling for as long as the
-/// IOC ran.
-///
-/// The dial thread therefore comes from [`CA_DIAL_POOL`], at most
-/// `MAX_DIAL_WORKERS` permanent workers for the whole process, and is returned
-/// to it when the connect resolves. See `runtime::blocking_io::DialPool`.
-///
-/// A worker is still the socket's single finalizer: a receiver dropped by an
-/// aborted caller only makes the send fail, and the fresh socket is dropped —
-/// and closed — right there, before the worker takes its next request.
-///
-/// # What the pool does *not* do
-///
-/// It adds no deadline, so a worker pinned against a SYN-blackholed server is
-/// held for the OS ladder, and with every worker so pinned a further dial
-/// waits in the queue instead of connecting at once — libca's per-circuit
-/// thread would not. It takes `MAX_DIAL_WORKERS` *distinct* blackholed servers
-/// dialed at once to reach — a circuit is dialed once per address at a time
-/// (`connect_server`'s map lookup) — and only a build with no readiness poller
-/// has it.
+/// `::connect()` on a [`CA_DIAL_POOL`] worker, so the caller's executor
+/// worker is not held for the OS ladder. A worker stays with an unanswered
+/// server until the OS gives up, so `MAX_DIAL_WORKERS` of them queue every
+/// further dial.
 #[cfg(all(any(exec_backend, ca_blocking_client), not(unix)))]
 async fn connect_circuit(server_addr: SocketAddr) -> std::io::Result<std::net::TcpStream> {
     let dialed = CA_DIAL_POOL.dial(server_addr).map_err(|e| {
@@ -8317,12 +8275,12 @@ mod dial_tests {
         );
     }
 
-    /// More unanswered dials than the dial pool held do not queue a live one.
+    /// `MAX_DIAL_WORKERS` unanswered dials do not queue a live one.
     #[test]
     fn unanswered_dials_leave_a_live_dial_unqueued() {
         let blackholes: Vec<_> = (0..MAX_DIAL_WORKERS).map(|_| syn_blackhole()).collect();
-        // A dial's first poll issues its `connect()` on the poller, or hands
-        // it to a pool worker, so these are out before the live one.
+        // A dial's first poll issues its `connect()` on the poller, so these
+        // are out before the live one.
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         let mut hung: Vec<_> = blackholes
             .iter()

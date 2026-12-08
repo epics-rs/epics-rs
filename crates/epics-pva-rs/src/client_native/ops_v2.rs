@@ -2198,6 +2198,7 @@ impl PutSession {
 /// A failed [`PutSession::put`], by whether its DATA went out: one that did
 /// not can be retried without writing twice.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum PutError {
     /// Nothing went out: the op ended first, with its channel or circuit,
     /// and the session is spent. A reopened session can take the put.

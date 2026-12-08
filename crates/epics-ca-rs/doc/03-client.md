@@ -123,7 +123,9 @@ each circuit's close owner, the transport manager, emits exactly once:
    any channel callback.
 2. Every channel creating on `circuit` goes back to search with no
    callback (libca `tcpiiu::disconnectAllChannels` hands it to
-   `installDisconnectedChannel` alone).
+   `installDisconnectedChannel` alone), on the disconnect governor's
+   tick if this process could not build the circuit
+   (`Resume::Govern`).
 3. For every channel installed on `circuit` (libca `cac::destroyIIU`
    takes only the dying iiu's channels):
    - Mark `state = Disconnected`
@@ -133,8 +135,14 @@ each circuit's close owner, the transport manager, emits exactly once:
      expiry (see `05-state-machines.md`, "Reconnection backoff")
 4. Mark all subscriptions for the affected cids as `needs_restore = true`
 
-A failed dial reports its close first, then a `ChannelCreateFailed`
-per queued create, which only puts the server in the penalty box.
+A dial the server failed reports its close first, then one `DialFailed`,
+however many creates it carried, which only puts the server in the
+penalty box. A dial this process failed (no socket, a poller that
+refused it, a connect this host ran short for or refused, no pump
+thread, its own TLS setup, a panic) reports its close alone, and its
+creates wait for the disconnect governor (`SearchReason::Undialable`);
+libca leaves such a channel in no search list at all
+(`cac.cpp:647-660`).
 
 On reconnection (`TransportEvent::ChannelCreated`), a reply whose
 circuit is already closed is ignored: the close sent the channel back
@@ -170,19 +178,20 @@ The search engine combines several layered policies:
    (`RoundTripEstimate`, C `rtteMean` + 4 `rtteMeanDev`) starts at
    32 ms, and each timed reply (`take_found`) updates it.
 2. **Frames per try** — a rung's expiry packs its waiting cids into at
-   most `frames_per_try` datagrams and leaves the rest in line. When
-   the round it rates lost a reply, the cids that round held in line
-   which the rung, sending this round's count a period, would reach only
-   after `RING_SPILL_WINDOW` (15) ticks go to the ring, which sends them
-   sooner; a cid that joined since waits through one round first.
+   most `frames_per_try` datagrams, or as many as `RequestLine::floor`
+   needs, and leaves the rest in line. The floor is worked out afresh
+   at each expiry from the cids then in line: enough, at the rung's
+   current period, to send each within `RING_SPILL_WINDOW` (15) ticks
+   of joining the rung, whatever the round-trip estimate does; a cid
+   leaves a rung's line only when sent.
    `rate_last_round` doubles that figure after a fully answered round,
    up to the congestion threshold and then by `1 / frames_per_try` a
    round while below `MAX_TRIES_PER_FRAME` (64); after any loss it
    halves the threshold and restarts from one frame, as C
    `searchTimer::expire` does. A reply that completes a fully answered
    round expires its rung at once when cids are still waiting.
-3. **Bucket ring** — a search the top rung leaves unanswered, or one a
-   rung hands over as above, moves to the current bucket of a ring of
+3. **Bucket ring** — a search the top rung leaves unanswered moves to
+   the current bucket of a ring of
    `N_SEARCH_BUCKETS` (30), after pvxs `tickSearch`. Each tick sends
    the current bucket; each search sent bumps its `attempt`, and
    `escalated_due` makes it due `min(attempt, 30)` buckets ahead. `SearchRing::insert` spills a
@@ -203,12 +212,12 @@ The search engine combines several layered policies:
    where they are, so new channels on the first rung go first. Once the
    server answers, rung 8 doubles its datagrams each round trip and
    sends the next round at once.
-5. **Disconnect governor** — a `Refused` search waits in
+5. **Disconnect governor** — a `Refused` or `Undialable` search waits in
    `Slot::Governed`, in no rung or bucket, until the free-running
    `DISCONNECT_GOVERNOR_PERIOD` (10 s) tick puts it back on the first
    rung (`release_governed`), as C's `disconnectGovernorTimer` does. A
    governed search stays governed whatever re-schedules it.
-6. **Penalty box and breaker** — after a failed TCP `CreateChannel`,
+6. **Penalty box and breaker** — after a dial the server failed,
    the server address is in penalty for `PENALTY_DURATION` (30 s);
    repeated failures trip its `CircuitBreakerRegistry` entry open with
    a doubling cooldown. `handle_search_response` ignores replies from a
@@ -315,7 +324,7 @@ the circuit's `CircuitIo`; the rest go to the coordinator as a
 | WRITE_NOTIFY | Completes the put-callback `io.claim_write(ioid)` returns |
 | EVENT_ADD | `MonitorData` |
 | ECHO / READ_SYNC | (just resets liveness, no event) |
-| CREATE_CH_FAIL | `ChannelCreateFailed` |
+| CREATE_CH_FAIL | `CreateChFail` |
 | ERROR | Fails the echoed request's get or put-callback, or sends `MonitorStatusError` for an EVENT_ADD; then `raise_server_exception` |
 | SERVER_DISCONN | `ServerDisconnect` |
 

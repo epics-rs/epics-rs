@@ -94,7 +94,7 @@ use std::io;
 use std::os::fd::RawFd;
 use std::sync::Mutex;
 
-use super::{Action, Backend, Change, Interest, Leaving, check_fd};
+use super::{Action, Backend, Change, Interest, Leaving, WakeFailures, check_fd};
 
 /// `sys/event.h:35,36,45`.
 const EVFILT_READ: i16 = -1;
@@ -212,10 +212,11 @@ pub(super) struct KqueueBackend {
     /// [`KqueueBackend::wait`]; the lock is what lets that be true behind the
     /// `&self` the trait takes, and it is never contended.
     bufs: Mutex<Bufs>,
+    wake_failures: WakeFailures,
 }
 
 impl KqueueBackend {
-    pub(super) fn new() -> io::Result<Self> {
+    pub(super) fn new(poller: &str) -> io::Result<Self> {
         // SAFETY: no arguments, no pointers.
         let kq = unsafe { kqueue() };
         if kq < 0 {
@@ -227,6 +228,7 @@ impl KqueueBackend {
                 changes: Vec::new(),
                 events: vec![KEvent::zeroed(); EVENTS_PER_WAIT],
             }),
+            wake_failures: WakeFailures::new(poller),
         };
         let wake = KEvent::set(WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0);
         backend.apply(&[wake])?;
@@ -269,25 +271,20 @@ impl Backend for KqueueBackend {
         changes: &[Change],
         closing: &mut Vec<Leaving>,
         ready: &mut Vec<(RawFd, Interest)>,
+        refused: &mut Vec<(Change, io::Error)>,
     ) -> io::Result<()> {
-        // Checked before anything is submitted: a half-applied changelist
-        // would leave the caller's armed set and the kqueue disagreeing, and
-        // there is no path back from that.
-        for change in changes {
-            check_fd(change.fd)?;
-        }
-
         let mut bufs = self.bufs.lock().expect("readiness kqueue buffers poisoned");
         let Bufs {
             changes: submit,
             events,
         } = &mut *bufs;
         submit.clear();
-        submit.extend(
-            changes
-                .iter()
-                .map(|c| KEvent::change(c.fd, c.interest, c.action)),
-        );
+        for change in changes {
+            match check_fd(change.fd) {
+                Ok(()) => submit.push(KEvent::change(change.fd, change.interest, change.action)),
+                Err(e) => refused.push((*change, e)),
+            }
+        }
         // libevent grows its event list to the change list's length before
         // every dispatch, and this is the same guard for the same reason: the
         // kernel reports a failed change as an `EV_ERROR` entry only if there
@@ -303,16 +300,25 @@ impl Backend for KqueueBackend {
         // `kevent` that carries their deletes rather than after it, because
         // that one call is also the one that blocks. `close(2)` drops the
         // knotes itself, so the deletes below then miss — the `EV_ERROR` the
-        // result walk ignores. A socket handed to its detach instead is still
-        // open for those deletes, and nothing can arm its number before them:
-        // only this thread drains an arm.
-        closing.clear();
+        // result walk ignores. A socket handed back to its detach stays open,
+        // so it leaves after the deletes, and a call carrying one returns
+        // without blocking.
+        closing.retain(|leaving| leaving.back.is_some());
+        let wait = if closing.is_empty() && refused.is_empty() {
+            super::WAIT_BOUND
+        } else {
+            std::time::Duration::ZERO
+        };
+        let timeout = libc::timespec {
+            tv_sec: wait.as_secs() as libc::time_t,
+            tv_nsec: wait.subsec_nanos() as libc::c_long,
+        };
 
-        // SAFETY: both buffers outlive the call; a null timeout is the
-        // documented "block until an event" argument. Submitting the
-        // changelist here rather than in a call of its own is what satisfies
-        // the `Backend::wait` MUST: `kevent` applies every change before it
-        // begins to wait, so an interrupted wait has still taken them.
+        // SAFETY: both buffers and `timeout` outlive the call. A change handed
+        // again after a failed call is the `Backend::wait` MUST's no-op: an
+        // `EV_ADD` of a registered filter modifies it in place, and an
+        // `EV_DELETE` of one already gone is an `EV_ERROR` the walk below
+        // skips.
         let rc = unsafe {
             kevent(
                 self.kq,
@@ -320,14 +326,22 @@ impl Backend for KqueueBackend {
                 submit.len() as libc::c_int,
                 events.as_mut_ptr(),
                 events.len() as libc::c_int,
-                std::ptr::null(),
+                &timeout,
             )
         };
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
+        closing.clear();
 
         for event in &events[..rc as usize] {
+            // A filter this module never arms is dropped: waking a task for
+            // an event it did not ask for would have it re-arm forever.
+            let interest = match event.filter {
+                EVFILT_READ => Interest::Read,
+                EVFILT_WRITE => Interest::Write,
+                _ => continue,
+            };
             if event.flags & EV_ERROR != 0 {
                 // A delete that missed is the ordinary case, not a defect.
                 // The socket it names was closed just above, before this
@@ -336,33 +350,32 @@ impl Backend for KqueueBackend {
                 // to delete and the kernel says ENOENT or EBADF. libevent
                 // skips exactly these.
                 //
-                // A failed *add* is the opposite: a task is parked behind it.
-                // Reporting it as readiness is what gets that task its own
-                // syscall and its own error, with the connection context to
-                // act on it; this thread could only fail the whole poller,
-                // which would take every other connection with it.
-                if event.udata.is_null() {
-                    continue;
+                // A failed *add* has a task parked behind it, and the kernel
+                // refuses the same add again: reported as readiness, the task
+                // re-arms into the refusal and spins. It is refused as
+                // `check_fd` refuses one, so only its own handle fails, once,
+                // and not the poller with every other connection.
+                if !event.udata.is_null() {
+                    let change = Change {
+                        fd: event.ident as RawFd,
+                        interest,
+                        action: Action::Arm,
+                    };
+                    refused.push((change, io::Error::from_raw_os_error(event.data as i32)));
                 }
-            } else if event.filter == EVFILT_USER {
                 continue;
             }
-            let interest = match event.filter {
-                EVFILT_READ => Interest::Read,
-                EVFILT_WRITE => Interest::Write,
-                // A filter this module never arms. Dropping it is right:
-                // waking a task for an event it did not ask for would have it
-                // re-arm forever.
-                _ => continue,
-            };
             ready.push((event.ident as RawFd, interest));
         }
         Ok(())
     }
 
-    fn interrupt(&self) -> io::Result<()> {
+    fn interrupt(&self) {
         let trigger = KEvent::set(WAKE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER);
-        self.apply(&[trigger])
+        match self.apply(&[trigger]) {
+            Ok(()) => self.wake_failures.went_out(),
+            Err(e) => self.wake_failures.failed(&e),
+        }
     }
 }
 
@@ -388,6 +401,9 @@ const _: () = {
     assert!(offset_of!(KEvent, data) == 16);
     assert!(offset_of!(KEvent, udata) == 24);
     assert!(offset_of!(KEvent, ext) == 32);
+    // `arm-rtems6-gcc`: newlib's 64-bit `time_t`, then a `long`.
+    assert!(size_of::<libc::timespec>() == 16);
+    assert!(offset_of!(libc::timespec, tv_nsec) == 8);
 };
 
 /// `EV_CLEAR` is the edge-triggered flag the module doc bans for socket

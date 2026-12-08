@@ -18,8 +18,8 @@ use epics_base_rs::net::search_udp::SearchUdpSocketV6;
 use epics_base_rs::runtime::task::Reactor;
 
 use super::{
-    BeaconListener, McastJoins, PVA_BEACON_UDP_PRIORITY, bind_beacon_udp, bind_beacon_udp_v6,
-    recv_from_v6,
+    BeaconListener, McastJoins, PVA_BEACON_UDP_PRIORITY, Rebinding, bind_beacon_udp,
+    bind_beacon_udp_v6,
 };
 
 /// One beacon datagram, as every listener receives it.
@@ -39,7 +39,7 @@ pub(super) struct Subscription {
 impl Subscription {
     #[cfg(all(test, tokio_backend))]
     pub(super) fn local_addrs(&self) -> Vec<SocketAddr> {
-        match &self.collector.io.socket {
+        match &*self.collector.io.socket.current() {
             CollectorSocket::V4(l) => l.socket.local_addrs(),
             CollectorSocket::V6(s) => s.local_addrs(),
         }
@@ -103,20 +103,23 @@ async fn collector(family: Family, port: u16) -> Option<Arc<Collector>> {
         return Some(collector);
     }
     let reactor = reactor()?;
-    // Bound there: on tokio a socket joins the runtime it is made in.
-    let socket = reactor
-        .spawn(async move {
-            match family {
-                Family::V4 => bind_beacon_udp(port, &[]).map(CollectorSocket::V4),
-                Family::V6 => bind_beacon_udp_v6(port, &[]).map(CollectorSocket::V6),
-            }
-        })
-        .await
-        .ok()??;
+    // Bound there, and bound again there by `receive`: on tokio a socket
+    // joins the runtime it is made in.
+    let bind = move || async move {
+        match family {
+            Family::V4 => bind_beacon_udp(port, &[]).await.map(CollectorSocket::V4),
+            Family::V6 => bind_beacon_udp_v6(port, &[]).await.map(CollectorSocket::V6),
+        }
+    };
+    let socket = reactor.spawn(bind()).await.ok()??;
+    let groups: Arc<Mutex<Groups>> = Arc::default();
+    let rejoin = Arc::clone(&groups);
     let io = Arc::new(Io {
-        socket,
+        socket: Rebinding::new("shared beacon socket", socket, bind).adopting(move |socket| {
+            rejoin.lock().join_missing(socket, Group::join);
+        }),
         listeners: Mutex::new(Vec::new()),
-        joined: Mutex::new(Vec::new()),
+        groups,
     });
     let stop = CancellationToken::new();
     reactor.spawn(receive(Arc::clone(&io), stop.clone()));
@@ -138,10 +141,42 @@ impl Drop for Collector {
 }
 
 struct Io {
-    socket: CollectorSocket,
+    socket: Rebinding<CollectorSocket>,
     listeners: Mutex<Vec<(u64, mpsc::Sender<BeaconDatagram>)>>,
-    /// Never left, as pvxs never leaves one (`udp_collector.cpp:208`).
-    joined: Mutex<Vec<Group>>,
+    groups: Arc<Mutex<Groups>>,
+}
+
+/// The multicast groups listeners asked for, none ever left, as pvxs never
+/// leaves one (`udp_collector.cpp:208`), and which of them joined on the
+/// socket `on`.
+#[derive(Default)]
+struct Groups {
+    wanted: Vec<Group>,
+    on: Weak<CollectorSocket>,
+    joined: Vec<Group>,
+}
+
+impl Groups {
+    /// Join on `socket` each wanted group not joined on it yet. One that
+    /// fails stays out of `joined`, so the next listener or socket bound
+    /// again tries it, as pvxs's `addListener` retries a group it could not
+    /// join (`udp_collector.cpp:186-197`).
+    fn join_missing(
+        &mut self,
+        socket: &Arc<CollectorSocket>,
+        join: impl Fn(&Group, &CollectorSocket) -> bool,
+    ) {
+        let on = Arc::downgrade(socket);
+        if !self.on.ptr_eq(&on) {
+            self.on = on;
+            self.joined.clear();
+        }
+        for group in &self.wanted {
+            if !self.joined.contains(group) && join(group, socket) {
+                self.joined.push(*group);
+            }
+        }
+    }
 }
 
 enum CollectorSocket {
@@ -149,47 +184,64 @@ enum CollectorSocket {
     V6(SearchUdpSocketV6),
 }
 
-#[derive(PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Group {
     V4(Ipv4Addr, Ipv4Addr),
     V6(Ipv6Addr, u32),
 }
 
-impl Io {
-    /// Join the groups of `joins` this socket's family carries and it has
-    /// not joined yet, as pvxs's `addListener` does (`udp_collector.cpp:186-197`).
-    fn join(&self, joins: &McastJoins) {
-        let mut joined = self.joined.lock();
-        match &self.socket {
-            CollectorSocket::V4(l) => {
-                for &(group, iface) in &joins.v4 {
-                    let g = Group::V4(group, iface);
-                    if !joined.contains(&g) && l.socket.join_multicast_v4(group, iface).is_ok() {
-                        joined.push(g);
-                    }
-                }
+impl Group {
+    /// Join this group on `socket`, if it is of the socket's family.
+    fn join(&self, socket: &CollectorSocket) -> bool {
+        match (self, socket) {
+            (Self::V4(group, iface), CollectorSocket::V4(l)) => {
+                l.socket.join_multicast_v4(*group, *iface).is_ok()
             }
-            CollectorSocket::V6(s) => {
-                for &(group, index) in &joins.v6 {
-                    let g = Group::V6(group, index);
-                    if !joined.contains(&g) && s.join_multicast_v6(group, index).is_ok() {
-                        joined.push(g);
-                    }
-                }
+            (Self::V6(group, index), CollectorSocket::V6(s)) => {
+                s.join_multicast_v6(*group, *index).is_ok()
             }
+            _ => false,
         }
     }
+}
 
-    async fn recv(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        match &self.socket {
-            CollectorSocket::V4(l) => {
-                let d = l.socket.recv(buf).await?;
-                // Once per datagram, here, rather than once per client.
-                #[cfg(not(epics_embedded_target))]
-                l.forward_unicast_search(&buf[..d.n], d.src, d.pktinfo);
-                Ok((d.n, d.src))
+impl Io {
+    /// Want the groups of `joins` this socket's family carries, and join
+    /// those not joined yet, as pvxs's `addListener` does
+    /// (`udp_collector.cpp:186-197`). A socket bound again is current before
+    /// it joins under `groups`, so a group wanted meanwhile joins on it here
+    /// or there.
+    fn join(&self, joins: &McastJoins) {
+        let mut groups = self.groups.lock();
+        let socket = self.socket.current();
+        let asked: Vec<Group> = match &*socket {
+            CollectorSocket::V4(_) => joins.v4.iter().map(|&(g, i)| Group::V4(g, i)).collect(),
+            CollectorSocket::V6(_) => joins.v6.iter().map(|&(g, i)| Group::V6(g, i)).collect(),
+        };
+        for group in asked {
+            if !groups.wanted.contains(&group) {
+                groups.wanted.push(group);
             }
-            CollectorSocket::V6(s) => recv_from_v6(Some(s), buf).await,
+        }
+        groups.join_missing(&socket, Group::join);
+    }
+
+    /// The next datagram, binding the socket again whenever it stops for good.
+    async fn recv(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        loop {
+            let socket = self.socket.current();
+            let received = match &*socket {
+                CollectorSocket::V4(l) => l.socket.recv(buf).await.map(|d| {
+                    // Once per datagram, here, rather than once per client.
+                    #[cfg(not(epics_embedded_target))]
+                    l.forward_unicast_search(&buf[..d.n], d.src, d.pktinfo);
+                    (d.n, d.src)
+                }),
+                CollectorSocket::V6(s) => s.recv(buf).await.map(|d| (d.n, d.src)),
+            };
+            if let Some(received) = self.socket.received(&socket, received).await {
+                return received;
+            }
         }
     }
 }
@@ -201,13 +253,8 @@ async fn receive(io: Arc<Io>, stop: CancellationToken) {
             () = stop.cancelled() => return,
             res = io.recv(&mut buf) => res,
         };
-        let (n, from) = match res {
-            Ok(received) => received,
-            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
-                tracing::warn!("shared PVA beacon receive stopped: {e}");
-                return;
-            }
-            Err(_) => continue,
+        let Ok((n, from)) = res else {
+            continue;
         };
         let datagram = BeaconDatagram {
             bytes: Arc::from(&buf[..n]),
@@ -373,43 +420,125 @@ mod tests {
         );
     }
 
-    /// A collector whose socket's poller has stopped ends its receive loop
-    /// rather than re-polling a receive that fails at once.
+    /// A collector whose socket's poller stopped binds it again, joins its
+    /// groups on the new socket, and its listeners hear the new socket.
     #[cfg(all(exec_backend, unix))]
     #[test]
-    fn a_collector_whose_poller_stopped_ends_its_receive_loop() {
+    fn a_collector_whose_poller_stopped_binds_again_and_rejoins() {
+        use super::super::BeaconUdpSocket;
+        use epics_base_rs::runtime::readiness::Poller;
         use epics_base_rs::runtime::task::ThreadPriority;
-        use std::future::Future;
-        use std::task::{Context, Waker};
-        let poller =
-            epics_base_rs::runtime::readiness::Poller::new("TPOLL", ThreadPriority::Medium)
-                .expect("poller");
-        let socket = super::super::BeaconUdpSocket::bind_on(0, &poller).expect("beacon socket");
-        let io = Arc::new(Io {
-            socket: CollectorSocket::V4(BeaconListener {
+        let stopping = Poller::new("TPOLL", ThreadPriority::Medium).expect("poller");
+        let next = Poller::new("TPOLL2", ThreadPriority::Medium).expect("poller");
+        let listener = |socket| {
+            CollectorSocket::V4(BeaconListener {
                 socket,
                 #[cfg(not(epics_embedded_target))]
                 forward: None,
-            }),
+            })
+        };
+        let socket = BeaconUdpSocket::bind_on(0, &stopping).expect("beacon socket");
+        let bind = move || {
+            let next = Arc::clone(&next);
+            async move { BeaconUdpSocket::bind_on(0, &next).ok().map(listener) }
+        };
+        let groups: Arc<Mutex<Groups>> = Arc::default();
+        let rejoin = Arc::clone(&groups);
+        let io = Arc::new(Io {
+            socket: Rebinding::new("test beacon socket", listener(socket), bind)
+                .adopting(move |socket| rejoin.lock().join_missing(socket, Group::join)),
             listeners: Mutex::new(Vec::new()),
-            joined: Mutex::new(Vec::new()),
+            groups,
         });
-        poller.shutdown();
-        let (ended_tx, ended) = std::sync::mpsc::channel();
-        // A thread of its own, never joined: a loop that does not yield
-        // would hold the test's.
-        std::thread::spawn(move || {
-            let mut receive = std::pin::pin!(receive(io, CancellationToken::new()));
-            let poll = receive
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()));
-            let _ = ended_tx.send(poll.is_ready());
+        let group = Group::V4(Ipv4Addr::new(239, 255, 7, 7), Ipv4Addr::LOCALHOST);
+        let Group::V4(addr, iface) = group else {
+            unreachable!()
+        };
+        io.join(&McastJoins {
+            v4: vec![(addr, iface)],
+            v6: Vec::new(),
         });
+        let (tx, mut rx) = mpsc::channel(8);
+        io.listeners.lock().push((0, tx));
+        let old = io.socket.current();
+        stopping.shutdown();
+        let stop = CancellationToken::new();
+        Reactor::current()
+            .expect("the exec backend's executor is process-global")
+            .spawn(receive(Arc::clone(&io), stop.clone()));
+
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while Arc::ptr_eq(&io.socket.current(), &old) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the socket was never bound again"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let new = io.socket.current();
         assert!(
-            ended
-                .recv_timeout(fact_budget::FACT_BUDGET)
-                .expect("one poll of the receive loop returns"),
-            "the receive loop ends"
+            !group.join(&new),
+            "the group is joined on the new socket already"
+        );
+        let CollectorSocket::V4(l) = &*new else {
+            unreachable!()
+        };
+        let port = l.socket.local_addrs()[0].port();
+        let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("sender");
+        sender
+            .send_to(b"after the stop", (Ipv4Addr::LOCALHOST, port))
+            .expect("send");
+        let got = epics_base_rs::runtime::task::test_block_on(
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, rx.recv()),
+        )
+        .expect("the listener hears the new socket")
+        .expect("a datagram");
+        assert_eq!(&*got.bytes, b"after the stop");
+        stop.cancel();
+    }
+
+    /// Of the groups wanted, those joined on the socket are not joined on it
+    /// again, one whose join failed is tried again, and a socket bound
+    /// again joins them all afresh.
+    #[epics_macros_rs::epics_test]
+    async fn a_group_whose_join_failed_is_tried_again() {
+        let bind = || async {
+            Arc::new(CollectorSocket::V4(
+                bind_beacon_udp(0, &[]).await.expect("beacon socket"),
+            ))
+        };
+        let (old, new) = (bind().await, bind().await);
+        let joins = Group::V4(Ipv4Addr::new(239, 255, 7, 7), Ipv4Addr::LOCALHOST);
+        let fails = Group::V4(Ipv4Addr::new(239, 255, 7, 8), Ipv4Addr::LOCALHOST);
+        let mut groups = Groups {
+            wanted: vec![joins, fails],
+            ..Groups::default()
+        };
+        let failing = std::cell::Cell::new(true);
+        let tried = std::cell::RefCell::new(Vec::new());
+        let join = |group: &Group, _: &CollectorSocket| {
+            tried.borrow_mut().push(*group);
+            *group != fails || !failing.get()
+        };
+        groups.join_missing(&old, join);
+        assert_eq!(tried.take(), [joins, fails]);
+        groups.join_missing(&old, join);
+        assert_eq!(tried.take(), [fails], "only the failed join is tried again");
+        failing.set(false);
+        groups.join_missing(&old, join);
+        groups.join_missing(&old, join);
+        assert_eq!(
+            tried.take(),
+            [fails],
+            "a join that went through is not tried again"
+        );
+        failing.set(true);
+        groups.join_missing(&new, join);
+        groups.join_missing(&new, join);
+        assert_eq!(
+            tried.take(),
+            [joins, fails, fails],
+            "the socket bound again joins every group, and retries the one that failed"
         );
     }
 

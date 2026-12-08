@@ -415,11 +415,24 @@ pub fn ca_local_host_name() -> Vec<u8> {
 /// whose fallback each caller picks (libca `""`, pvxs `"nobody"`).
 pub fn user_name() -> Option<Vec<u8>> {
     #[cfg(all(unix, not(epics_embedded_target)))]
-    let name = passwd_name(|pw, buf, len, out| {
-        // SAFETY: `passwd_name` passes its own live `pw`, `buf` of `len`
-        // bytes, and `out`.
-        unsafe { libc::getpwuid_r(libc::getuid(), pw, buf, len, out) }
-    })?;
+    let name = {
+        let lookup = |pw, buf, len, out| {
+            // SAFETY: `nss_entry` passes its own live `pw`, `buf` of `len`
+            // bytes, and `out`.
+            unsafe { libc::getpwuid_r(libc::getuid(), pw, buf, len, out) }
+        };
+        let read = |pw: &libc::passwd| {
+            // SAFETY: `getpwuid_r` points `pw_name` at a NUL-terminated name.
+            unsafe { std::ffi::CStr::from_ptr(pw.pw_name) }
+                .to_bytes()
+                .to_vec()
+        };
+        // SAFETY: `getpwuid_r` fills its entry as `nss_entry` requires.
+        unsafe { nss_entry(lookup, read) }.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "passwd lookup failed; no user name");
+            None
+        })?
+    };
     #[cfg(windows)]
     let name = {
         let mut buf = [0u8; 256];
@@ -445,36 +458,97 @@ pub fn user_name() -> Option<Vec<u8>> {
     (!name.is_empty() && name.len() + 1 < 256).then_some(name)
 }
 
-/// The name in the passwd entry `lookup` fills. The buffer doubles on
-/// `ERANGE` until the entry fits or cannot be allocated, as glibc's
-/// `getpwuid`, which C calls, grows its own.
+/// Most bytes an account-database lookup buffer grows to. glibc's
+/// `getpwuid` and `getgrgid`, which C calls, grow theirs without limit, so an
+/// NSS module that keeps answering "too small" would take the host's memory.
+/// This leaves room for a group of over a million members.
 #[cfg(all(unix, not(epics_embedded_target)))]
-fn passwd_name(
-    lookup: impl Fn(
-        *mut libc::passwd,
-        *mut libc::c_char,
-        libc::size_t,
-        *mut *mut libc::passwd,
-    ) -> libc::c_int,
-) -> Option<Vec<u8>> {
+pub const LOOKUP_BUF_MAX: usize = 64 << 20;
+
+/// Why [`grow_lookup_buffer`] could not grow an account-database lookup
+/// buffer.
+#[cfg(all(unix, not(epics_embedded_target)))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LookupBufError {
+    /// The entry wants more room than [`LOOKUP_BUF_MAX`] allows.
+    Outgrown,
+    /// Growing the buffer to `.0` bytes found no memory.
+    OutOfMemory(usize),
+}
+
+#[cfg(all(unix, not(epics_embedded_target)))]
+impl std::fmt::Display for LookupBufError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Outgrown => write!(
+                f,
+                "entry outgrew the {LOOKUP_BUF_MAX}-byte lookup buffer limit"
+            ),
+            Self::OutOfMemory(to) => {
+                write!(f, "out of memory growing a lookup buffer to {to} bytes")
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, not(epics_embedded_target)))]
+impl std::error::Error for LookupBufError {}
+
+/// Grows a lookup buffer to `len` elements, the new ones `fill`, within
+/// [`LOOKUP_BUF_MAX`] bytes. A `len` within its length leaves it as it is.
+#[cfg(all(unix, not(epics_embedded_target)))]
+pub fn grow_lookup_buffer<T: Clone>(
+    buf: &mut Vec<T>,
+    len: usize,
+    fill: T,
+) -> Result<(), LookupBufError> {
+    if len <= buf.len() {
+        return Ok(());
+    }
+    let bytes = len.saturating_mul(std::mem::size_of::<T>());
+    if bytes > LOOKUP_BUF_MAX {
+        return Err(LookupBufError::Outgrown);
+    }
+    if buf.try_reserve_exact(len - buf.len()).is_err() {
+        return Err(LookupBufError::OutOfMemory(bytes));
+    }
+    buf.resize(len, fill);
+    Ok(())
+}
+
+/// What `read` takes from the entry a reentrant account lookup
+/// (`getpwuid_r`, `getpwnam_r`, `getgrgid_r`, `getgrnam_r`) fills; `None` for
+/// an unknown entry or a failed lookup. The buffer doubles on `ERANGE` until
+/// the entry fits, as glibc's non-reentrant forms grow theirs (a group entry
+/// carries its whole member list), or outgrows [`LOOKUP_BUF_MAX`].
+///
+/// # Safety
+///
+/// `lookup(entry, buf, len, result)` must behave as those calls do: when it
+/// returns 0 with `*result` non-null, `*result` is `entry`, filled with
+/// pointers into the `len` bytes at `buf`.
+#[cfg(all(unix, not(epics_embedded_target)))]
+pub unsafe fn nss_entry<E, R>(
+    lookup: impl Fn(*mut E, *mut libc::c_char, libc::size_t, *mut *mut E) -> libc::c_int,
+    read: impl FnOnce(&E) -> R,
+) -> Result<Option<R>, LookupBufError> {
     let mut buf = vec![0 as libc::c_char; 1024];
     loop {
-        let mut pw = std::mem::MaybeUninit::<libc::passwd>::uninit();
-        let mut out: *mut libc::passwd = std::ptr::null_mut();
-        let rc = lookup(pw.as_mut_ptr(), buf.as_mut_ptr(), buf.len(), &mut out);
-        if rc == libc::ERANGE && buf.try_reserve_exact(buf.len()).is_ok() {
-            buf.resize(buf.len() * 2, 0);
+        let mut entry = std::mem::MaybeUninit::<E>::uninit();
+        let mut out: *mut E = std::ptr::null_mut();
+        let rc = lookup(entry.as_mut_ptr(), buf.as_mut_ptr(), buf.len(), &mut out);
+        if rc == libc::ERANGE {
+            let doubled = buf.len().saturating_mul(2);
+            grow_lookup_buffer(&mut buf, doubled, 0)?;
             continue;
         }
         if rc != 0 || out.is_null() {
-            return None;
+            return Ok(None);
         }
-        // SAFETY: a non-null `out` is `pw`, filled with pointers into `buf`.
-        return Some(
-            unsafe { std::ffi::CStr::from_ptr((*out).pw_name) }
-                .to_bytes()
-                .to_vec(),
-        );
+        // SAFETY: by the caller's contract a non-null `out` is `entry`,
+        // filled with pointers into `buf`, which outlives `read`.
+        return Ok(Some(read(unsafe { &*out })));
     }
 }
 
@@ -893,11 +967,11 @@ mod tests {
     #[test]
     fn a_passwd_entry_that_needs_several_mebibytes_is_read() {
         const NEEDS: usize = 4 << 20;
-        let name = passwd_name(|pw, buf, len, out| {
+        let lookup = |pw: *mut libc::passwd, buf: *mut libc::c_char, len, out: *mut *mut _| {
             if len < NEEDS {
                 return libc::ERANGE;
             }
-            // SAFETY: `passwd_name` passes its own live `pw`, `buf` of `len`
+            // SAFETY: `nss_entry` passes its own live `pw`, `buf` of `len`
             // bytes, and `out`; the entry is zeroed before its name is set.
             unsafe {
                 std::ptr::copy_nonoverlapping(c"op".as_ptr(), buf, 3);
@@ -906,8 +980,50 @@ mod tests {
                 *out = pw;
             }
             0
-        });
-        assert_eq!(name.as_deref(), Some(&b"op"[..]));
+        };
+        // SAFETY: `lookup` fills its entry as `nss_entry` requires, and
+        // points `pw_name` at a NUL-terminated name.
+        let name = unsafe {
+            nss_entry(lookup, |pw| {
+                std::ffi::CStr::from_ptr(pw.pw_name).to_bytes().to_vec()
+            })
+        };
+        assert_eq!(name, Ok(Some(b"op".to_vec())));
+    }
+
+    /// An NSS module that answers "too small" at every size is refused at
+    /// [`LOOKUP_BUF_MAX`], having tried that size, instead of growing into
+    /// the host's memory.
+    #[cfg(all(unix, not(epics_embedded_target)))]
+    #[test]
+    fn an_entry_that_never_fits_is_refused_at_the_bound() {
+        let largest = std::cell::Cell::new(0);
+        // SAFETY: the lookup never reports an entry.
+        let got = unsafe {
+            nss_entry(
+                |_: *mut libc::group, _, len, _| {
+                    largest.set(len);
+                    libc::ERANGE
+                },
+                |_| (),
+            )
+        };
+        assert_eq!(got, Err(LookupBufError::Outgrown));
+        assert_eq!(largest.get(), LOOKUP_BUF_MAX);
+    }
+
+    /// A lookup buffer only grows: a length at or below its own keeps every
+    /// element, and a longer one appends `fill`.
+    #[cfg(all(unix, not(epics_embedded_target)))]
+    #[test]
+    fn a_lookup_buffer_never_shrinks() {
+        let mut buf = vec![7u8; 8];
+        assert_eq!(grow_lookup_buffer(&mut buf, 4, 0), Ok(()));
+        assert_eq!(buf, [7; 8]);
+        assert_eq!(grow_lookup_buffer(&mut buf, 8, 0), Ok(()));
+        assert_eq!(buf, [7; 8]);
+        assert_eq!(grow_lookup_buffer(&mut buf, 10, 0), Ok(()));
+        assert_eq!(buf, [7, 7, 7, 7, 7, 7, 7, 7, 0, 0]);
     }
 
     /// A Windows process has a user, so a CA client there is not nameless.

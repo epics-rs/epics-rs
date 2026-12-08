@@ -101,6 +101,45 @@ fn read(sink: &tempfile::NamedTempFile) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// `RLIMIT_NOFILE` at the lowest free descriptor until this drops, so the
+/// next descriptor the process makes fails `EMFILE`: every one below it is
+/// open. The limit is put back on every exit, a panic included.
+#[must_use = "the limit is put back when this drops"]
+pub struct NoFdLeft {
+    saved: libc::rlimit,
+}
+
+impl NoFdLeft {
+    /// Panics, before the limit changes, in any process but the one
+    /// [`rerun_with_env`](crate::rerun_with_env) started for the calling test.
+    pub fn hold() -> Self {
+        assert!(
+            crate::in_own_process(),
+            "fd limit lowered outside a process of its own: call rerun_with_env first"
+        );
+        let lowest = std::fs::File::open("/dev/null")
+            .expect("open /dev/null")
+            .as_raw_fd();
+        // SAFETY: plain-old-data out-parameter and argument.
+        let saved = unsafe {
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            let saved = limit;
+            limit.rlim_cur = lowest as libc::rlim_t;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+            saved
+        };
+        Self { saved }
+    }
+}
+
+impl Drop for NoFdLeft {
+    fn drop(&mut self) {
+        // SAFETY: plain-old-data argument.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &self.saved) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +197,29 @@ mod tests {
         // SAFETY: reads the flags of a descriptor the guard owns.
         let flags = unsafe { libc::fcntl(redirect.saved.as_raw_fd(), libc::F_GETFD) };
         assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "{flags}");
+    }
+
+    /// The next descriptor made fails `EMFILE` until the guard drops.
+    #[test]
+    fn no_fd_left_fails_the_next_descriptor_until_it_drops() {
+        if rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let held = NoFdLeft::hold();
+        let refused = std::fs::File::open("/dev/null").map(drop);
+        assert_eq!(
+            refused.as_ref().map_err(std::io::Error::raw_os_error),
+            Err(Some(libc::EMFILE)),
+            "{refused:?}"
+        );
+        drop(held);
+        std::fs::File::open("/dev/null").expect("the limit is back");
+    }
+
+    #[test]
+    #[should_panic(expected = "fd limit lowered outside a process of its own")]
+    fn a_shared_process_keeps_its_fd_limit() {
+        let _held = NoFdLeft::hold();
     }
 
     #[test]

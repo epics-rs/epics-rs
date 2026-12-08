@@ -43,12 +43,14 @@ searched + CREATE refusal     → ring, furthest bucket       (~30s)
 direct   + TCP failure        → DIRECT_RECONNECT_HOLDOFF    (2s)
 direct   + circuit lost       → DIRECT_RECONNECT_HOLDOFF    (2s)
 direct   + CREATE refusal     → DIRECT_REFUSAL_HOLDOFF      (10s)
+either   + local dial failure → LOCAL_FAILURE_HOLDOFF       (10s)
 ```
 
 A searched channel's search re-enters the ring once, at the failure, and an
-op that comes during the holdoff joins it. Only a direct channel sets
-`holdoff_until`: while `holdoff_until > now`, its `ensure_active()` sleeps
-out the remainder before its next attempt. A successful `Active` transition
+op that comes during the holdoff joins it. Only a direct channel or a local
+dial failure (`PvaError::ResourceExhausted`) sets `holdoff_until`: while
+`holdoff_until > now`, `ensure_active()` sleeps out the remainder before its
+next attempt. A successful `Active` transition
 clears it.
 
 ## Search backoff

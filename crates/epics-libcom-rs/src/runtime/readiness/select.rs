@@ -94,14 +94,23 @@ struct Sets {
     nfds: libc::c_int,
 }
 
-/// `struct timeval`. Declared for the same reason as [`FdSet`]; this backend
-/// always passes a null pointer (block until something is ready), so the
-/// layout is carried for the signature rather than used.
+/// `struct timeval`. Declared for the same reason as [`FdSet`]; a wait passes
+/// [`WAIT_BOUND`](super::WAIT_BOUND), or zero when it has a refusal to
+/// deliver or a closed fd to find.
 #[repr(C)]
 struct TimeVal {
-    tv_sec: libc::c_long,
+    tv_sec: libc::time_t,
     tv_usec: libc::c_long,
 }
+
+/// The kernel's `struct timeval` is newlib's 64-bit `time_t` and a `long`: 16
+/// bytes with `tv_usec` at 8 on armv7 too (`arm-rtems6-gcc`). A `long`
+/// `tv_sec` would make it 8, and the kernel would read `tv_usec` past its end.
+#[cfg(target_os = "rtems")]
+const _: () = {
+    assert!(std::mem::size_of::<TimeVal>() == 16);
+    assert!(std::mem::offset_of!(TimeVal, tv_usec) == 8);
+};
 
 unsafe extern "C" {
     /// POSIX `select(2)`, declared against this file's own [`FdSet`] so no
@@ -125,8 +134,8 @@ pub(super) struct SelectBackend {
 }
 
 impl SelectBackend {
-    pub(super) fn new() -> io::Result<Self> {
-        let wake = WakePipe::new()?;
+    pub(super) fn new(poller: &str) -> io::Result<Self> {
+        let wake = WakePipe::new(poller)?;
         let fd = wake.read_fd();
         if (fd as usize) >= FD_CAPACITY {
             return Err(io::Error::other(format!(
@@ -181,23 +190,17 @@ impl Backend for SelectBackend {
         changes: &[Change],
         closing: &mut Vec<Leaving>,
         ready: &mut Vec<(RawFd, Interest)>,
+        refused: &mut Vec<(Change, io::Error)>,
     ) -> io::Result<()> {
-        // Checked before anything is applied: a half-applied changelist would
-        // leave the caller's armed set and these sets disagreeing, and there
-        // is no path back from that.
-        for change in changes {
-            check_fd(change.fd)?;
-        }
-
-        // The sets `select` is handed are destroyed by it, so it gets a copy;
-        // the originals are this backend's record of what it is waiting on.
-        // Applying the changes before the copy is what satisfies the
-        // `Backend::wait` MUST — nothing here can block, so an interrupted
-        // `select` below has already taken them.
-        let (mut read_set, mut write_set, nfds) = {
+        // A change handed again sets or clears a bit already so.
+        {
             let mut sets = self.sets.lock().expect("readiness select sets poisoned");
             let Sets { read, write, nfds } = &mut **sets;
             for change in changes {
+                if let Err(e) = check_fd(change.fd) {
+                    refused.push((*change, e));
+                    continue;
+                }
                 let set = match change.interest {
                     Interest::Read => &mut *read,
                     Interest::Write => &mut *write,
@@ -208,8 +211,7 @@ impl Backend for SelectBackend {
                 }
                 *nfds = (*nfds).max(change.fd + 1);
             }
-            (*read, *write, *nfds)
-        };
+        }
         // The sockets given back with this changelist leave here — closed, or
         // handed to their detach — with their bits already clear, so the
         // `select` below never names a closed fd.
@@ -218,21 +220,44 @@ impl Backend for SelectBackend {
         // the sets again.
         closing.clear();
 
-        // SAFETY: both sets outlive the call and are `nfds`-bit addressable by
-        // construction (every fd was range-checked above); the null timeout is
-        // the documented "block indefinitely" argument.
-        let rc = unsafe {
-            select(
-                nfds,
-                &mut read_set,
-                &mut write_set,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
+        let (read_set, write_set, nfds) = loop {
+            // The sets `select` is handed are destroyed by it, so it gets a
+            // copy; the originals are this backend's record of what it is
+            // waiting on.
+            let (mut read_set, mut write_set, nfds) = {
+                let sets = self.sets.lock().expect("readiness select sets poisoned");
+                (sets.read, sets.write, sets.nfds)
+            };
+            let wait = if refused.is_empty() {
+                super::WAIT_BOUND
+            } else {
+                std::time::Duration::ZERO
+            };
+            let mut timeout = TimeVal {
+                tv_sec: wait.as_secs() as libc::time_t,
+                tv_usec: wait.subsec_micros() as libc::c_long,
+            };
+            // SAFETY: both sets and `timeout` outlive the call, and the sets
+            // are `nfds`-bit addressable by construction (every fd was
+            // range-checked above).
+            let rc = unsafe {
+                select(
+                    nfds,
+                    &mut read_set,
+                    &mut write_set,
+                    std::ptr::null_mut(),
+                    &mut timeout,
+                )
+            };
+            if rc >= 0 {
+                break (read_set, write_set, nfds);
+            }
+            let e = io::Error::last_os_error();
+            // `EBADF` names no fd, so each watched one is asked.
+            if e.raw_os_error() != Some(libc::EBADF) || !self.refuse_closed(refused) {
+                return Err(e);
+            }
         };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
 
         let wake = self.wake.read_fd();
         if read_set.is_set(wake) {
@@ -244,9 +269,69 @@ impl Backend for SelectBackend {
         Ok(())
     }
 
-    fn interrupt(&self) -> io::Result<()> {
+    fn interrupt(&self) {
         self.wake.interrupt()
     }
+}
+
+impl SelectBackend {
+    /// Take every closed fd out of the sets, each watched direction refused
+    /// with `EBADF`. Whether any was found.
+    fn refuse_closed(&self, refused: &mut Vec<(Change, io::Error)>) -> bool {
+        let mut sets = self.sets.lock().expect("readiness select sets poisoned");
+        let Sets { read, write, nfds } = &mut **sets;
+        let mut found = false;
+        for fd in 0..*nfds {
+            let watched = [
+                (Interest::Read, read.is_set(fd)),
+                (Interest::Write, write.is_set(fd)),
+            ];
+            if !watched.iter().any(|&(_, on)| on) || !is_closed(fd) {
+                continue;
+            }
+            found = true;
+            for (interest, on) in watched {
+                if !on {
+                    continue;
+                }
+                match interest {
+                    Interest::Read => read.clear(fd),
+                    Interest::Write => write.clear(fd),
+                }
+                refused.push((
+                    Change {
+                        fd,
+                        interest,
+                        action: Action::Arm,
+                    },
+                    io::Error::from_raw_os_error(libc::EBADF),
+                ));
+            }
+        }
+        found
+    }
+}
+
+/// Whether `select` refuses `fd` alone, as a closed one.
+fn is_closed(fd: RawFd) -> bool {
+    let mut set = FdSet::zeroed();
+    set.set(fd);
+    let mut now = TimeVal {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    // SAFETY: the set outlives the call and holds `fd + 1` bits; the zero
+    // timeout makes it a poll that does not block.
+    let rc = unsafe {
+        select(
+            fd + 1,
+            &mut set,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut now,
+        )
+    };
+    rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
 }
 
 #[cfg(test)]
@@ -273,20 +358,31 @@ mod tests {
         const { assert!(WORDS * WORD_BITS == FD_CAPACITY) };
     }
 
-    /// A change naming an fd past the set's width is refused before
-    /// anything is applied, rather than dropped: a dropped interest is a
-    /// connection that hangs forever.
+    /// A change naming an fd past the set's width is refused, rather than
+    /// dropped — a dropped interest is a connection that hangs forever — and
+    /// refused alone: the batch's other changes are applied.
     #[test]
-    fn an_fd_past_capacity_is_refused_rather_than_dropped() {
-        let backend = SelectBackend::new().expect("backend");
-        let err = backend
+    fn an_fd_past_capacity_is_refused_alone() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let backend = SelectBackend::new("test").expect("backend");
+        let (mut client, server) = pair();
+        client.write_all(b"x").expect("peer write");
+        let past = arm(FD_CAPACITY as RawFd + 1, Interest::Read);
+        let (mut ready, mut refused) = (Vec::new(), Vec::new());
+        backend
             .wait(
-                &[arm(FD_CAPACITY as RawFd + 1, Interest::Read)],
+                &[past, arm(server.as_raw_fd(), Interest::Read)],
                 &mut Vec::new(),
-                &mut Vec::new(),
+                &mut ready,
+                &mut refused,
             )
-            .expect_err("a fd past capacity must be an error, not a silent skip");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            .expect("one change cannot fail the wait");
+        assert_eq!(ready, [(server.as_raw_fd(), Interest::Read)]);
+        let [(change, err)] = refused.as_slice() else {
+            panic!("refused {refused:?}");
+        };
+        assert_eq!((*change, err.kind()), (past, io::ErrorKind::InvalidInput));
     }
 
     fn arm(fd: RawFd, interest: Interest) -> Change {
@@ -302,7 +398,7 @@ mod tests {
     /// all.
     #[test]
     fn a_registration_outlives_the_wait_that_placed_it() {
-        let backend = SelectBackend::new().expect("backend");
+        let backend = SelectBackend::new("test").expect("backend");
         let (mut a, b) = {
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
             let addr = listener.local_addr().expect("local_addr");
@@ -317,7 +413,12 @@ mod tests {
         a.write_all(b"x").expect("peer write");
         let mut ready = Vec::new();
         backend
-            .wait(&[arm(fd, Interest::Read)], &mut Vec::new(), &mut ready)
+            .wait(
+                &[arm(fd, Interest::Read)],
+                &mut Vec::new(),
+                &mut ready,
+                &mut Vec::new(),
+            )
             .expect("first wait");
         assert_eq!(ready, [(fd, Interest::Read)]);
 
@@ -325,7 +426,7 @@ mod tests {
         // empty changelist must not mean an empty registration set.
         ready.clear();
         backend
-            .wait(&[], &mut Vec::new(), &mut ready)
+            .wait(&[], &mut Vec::new(), &mut ready, &mut Vec::new())
             .expect("second wait");
         assert_eq!(
             ready,
@@ -341,28 +442,52 @@ mod tests {
             interest: Interest::Read,
             action: Action::Disarm,
         };
-        backend.interrupt().expect("interrupt");
+        backend.interrupt();
         backend
-            .wait(&[disarm], &mut Vec::new(), &mut ready)
+            .wait(&[disarm], &mut Vec::new(), &mut ready, &mut Vec::new())
             .expect("third wait");
         assert!(ready.is_empty(), "the disarmed fd is gone: {ready:?}");
     }
 
     #[test]
     fn an_interrupt_breaks_a_blocked_wait() {
-        let backend = std::sync::Arc::new(SelectBackend::new().expect("backend"));
+        use std::sync::atomic::Ordering;
+        let backend = std::sync::Arc::new(SelectBackend::new("test").expect("backend"));
         let waker = std::sync::Arc::clone(&backend);
+        #[cfg(target_os = "linux")]
+        let (select, waiter) = (
+            super::super::tests::wait_syscall(SelectBackend::new("ref").expect("backend")),
+            super::super::tests::this_thread(),
+        );
         let handle = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            waker.interrupt().expect("interrupt");
+            #[cfg(target_os = "linux")]
+            {
+                let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+                while super::super::tests::blocked_in(waiter) != Some(select) {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the wait never blocked"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+            waker.interrupt();
         });
-        let mut ready = Vec::new();
-        // No armed fd at all: the only thing that can end this wait is the
-        // self-pipe.
-        backend
-            .wait(&[], &mut Vec::new(), &mut ready)
-            .expect("wait");
-        assert!(ready.is_empty());
+        // No armed fd at all: the self-pipe ends a wait, or its bound. A wait
+        // drains the pipe only when it found it readable, so the loop ends on
+        // the wait the interrupt's own byte ended.
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while backend.wake.drained.load(Ordering::Relaxed) == 0 {
+            let mut ready = Vec::new();
+            backend
+                .wait(&[], &mut Vec::new(), &mut ready, &mut Vec::new())
+                .expect("wait");
+            assert!(ready.is_empty());
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no wait took the interrupt's wake"
+            );
+        }
         handle.join().expect("join");
     }
 
@@ -375,36 +500,55 @@ mod tests {
         (client, server)
     }
 
-    /// The fact the deferred close is built on, pinned: a closed fd left in
-    /// the set is `EBADF` from the kernel, not a quiet skip. Linux checks at
-    /// entry; libbsd's `kern_select` also on every rescan, which no host test
-    /// can reach.
+    /// A closed fd left in the set is `EBADF` from the kernel — Linux checks
+    /// at entry; libbsd's `kern_select` also on every rescan, which no host
+    /// test can reach — and the error names no fd. The backend finds the
+    /// closed one, refuses it with `EBADF`, and goes on waiting on the rest.
     ///
     /// The closed number has to stay free until the wait, and the process's
     /// next `socket` or `accept` takes it, so this runs in a process of its
     /// own.
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_kernel_refuses_a_closed_fd_left_in_the_set() {
+    fn a_closed_fd_left_in_the_set_is_refused_alone() {
+        use std::io::Write;
         use std::os::fd::AsRawFd;
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let backend = SelectBackend::new().expect("backend");
+        let backend = SelectBackend::new("test").expect("backend");
         let (_client, server) = pair();
+        let (mut live_client, live) = pair();
         let fd = server.as_raw_fd();
         let mut ready = Vec::new();
-        backend.interrupt().expect("interrupt");
+        backend.interrupt();
         backend
-            .wait(&[arm(fd, Interest::Read)], &mut Vec::new(), &mut ready)
+            .wait(
+                &[
+                    arm(fd, Interest::Read),
+                    arm(live.as_raw_fd(), Interest::Read),
+                ],
+                &mut Vec::new(),
+                &mut ready,
+                &mut Vec::new(),
+            )
             .expect("registered");
 
         drop(server);
-        backend.interrupt().expect("interrupt");
-        let err = backend
-            .wait(&[], &mut Vec::new(), &mut ready)
-            .expect_err("a closed fd in the set must not be silently skipped");
-        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+        live_client.write_all(b"x").expect("peer write");
+        ready.clear();
+        let mut refused = Vec::new();
+        backend
+            .wait(&[], &mut Vec::new(), &mut ready, &mut refused)
+            .expect("a closed fd cannot fail the wait");
+        assert_eq!(ready, [(live.as_raw_fd(), Interest::Read)]);
+        let [(change, err)] = refused.as_slice() else {
+            panic!("refused {refused:?}");
+        };
+        assert_eq!(
+            (*change, err.raw_os_error()),
+            (arm(fd, Interest::Read), Some(libc::EBADF))
+        );
     }
 
     /// The order the invariant needs, on this backend: the delete clears the
@@ -415,14 +559,19 @@ mod tests {
     fn a_socket_given_back_with_its_delete_closes_after_the_bit_clears() {
         use std::io::Write;
         use std::os::fd::AsRawFd;
-        let backend = SelectBackend::new().expect("backend");
+        let backend = SelectBackend::new("test").expect("backend");
         let (mut client, server) = pair();
         let fd = server.as_raw_fd();
         let socket = SocketId::of(&server);
         let mut ready = Vec::new();
         client.write_all(b"x").expect("peer write");
         backend
-            .wait(&[arm(fd, Interest::Read)], &mut Vec::new(), &mut ready)
+            .wait(
+                &[arm(fd, Interest::Read)],
+                &mut Vec::new(),
+                &mut ready,
+                &mut Vec::new(),
+            )
             .expect("registered");
         assert_eq!(ready, [(fd, Interest::Read)]);
 
@@ -435,9 +584,9 @@ mod tests {
         };
         let mut closing = vec![Leaving::close(std::os::fd::OwnedFd::from(server))];
         ready.clear();
-        backend.interrupt().expect("interrupt");
+        backend.interrupt();
         backend
-            .wait(&[disarm], &mut closing, &mut ready)
+            .wait(&[disarm], &mut closing, &mut ready, &mut Vec::new())
             .expect("the bit is clear before the fd is closed");
         assert!(closing.is_empty(), "the backend took the close");
         assert!(!socket.is_open(), "and performed it before blocking");

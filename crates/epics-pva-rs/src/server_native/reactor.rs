@@ -89,7 +89,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use epics_base_rs::runtime::accept::AcceptBackoff;
-use epics_base_rs::runtime::readiness::Poller;
+use epics_base_rs::runtime::readiness::PollerSlot;
 use epics_base_rs::runtime::task::{Reactor, TaskAbortHandle, enter_ioc_thread};
 use tracing::{debug, warn};
 
@@ -270,7 +270,9 @@ impl Drop for ConnSlot {
 ///
 /// The counterpart of [`super::blocking::BlockingPvaServer`] for targets that
 /// have no tokio reactor but can afford one of their own — which is both
-/// embedded triples, since [`Poller`] needs nothing but `select(2)`.
+/// embedded triples, since
+/// [`Poller`](epics_base_rs::runtime::readiness::Poller) needs nothing but
+/// `select(2)`.
 ///
 /// TLS is not served: plain TCP only, as the blocking driver, so every
 /// connection is registered with `tls = false` and authenticates through
@@ -283,7 +285,7 @@ pub struct ReactorPvaServer {
     peers: Arc<PeerRegistry>,
     channel_invalidator: ChannelInvalidator,
     connections: Arc<ConnTable>,
-    poller: Arc<Poller>,
+    poller: Arc<PollerSlot>,
     /// The executor connection futures spawn onto — see
     /// [`pva_executor`](super::blocking::pva_executor). `None` on
     /// `tokio_backend`, where the runtime is the executor.
@@ -337,7 +339,7 @@ impl ReactorPvaServer {
         let channel_invalidator = ChannelInvalidator::new();
         source.set_channel_invalidator(channel_invalidator.clone());
         // `PVASPOLL`: RTEMS truncates thread names at 16 bytes.
-        let poller = Poller::new("PVASPOLL", PVA_SERVER_PRIORITY)?;
+        let poller = Arc::new(PollerSlot::started("PVASPOLL", PVA_SERVER_PRIORITY)?);
         // Started here, not on first accept: a server that cannot run its
         // connections is a `bind` failure, like a poll thread that will not
         // start.
@@ -516,7 +518,9 @@ impl ReactorPvaServer {
         }
     }
 
-    /// Register the socket with the poller and spawn its connection task.
+    /// Spawn the socket's connection task, which registers it with the
+    /// poller: in the pause after a poller stopped, that waits for the next,
+    /// which the accept loop must not.
     ///
     /// Admission is a plain read-then-compare because the accept loop is the
     /// count's only producer: nothing else can raise it between the two
@@ -553,9 +557,7 @@ impl ReactorPvaServer {
             Admit::Stopped => return Ok(()),
         };
 
-        let ready = self.poller.stream(stream)?;
-        let tx_limit = tx_limit_bytes(ready.socket());
-        let (reader, writer) = ready.split();
+        let tx_limit = tx_limit_bytes(&stream);
 
         let source = self.source.clone();
         let config = self.config.clone();
@@ -571,9 +573,18 @@ impl ReactorPvaServer {
             local_port,
         };
         let conn_reactor = reactor.clone();
+        let poller = Arc::clone(&self.poller);
         let id = slot.id();
         let handle = reactor.spawn(async move {
             let _slot = slot;
+            let ready = match async { register(&poller, poller.get().await?, stream).await }.await {
+                Ok(ready) => ready,
+                Err(e) => {
+                    warn!(?peer, error = %e, "reactor PVA server: connection not started");
+                    return;
+                }
+            };
+            let (reader, writer) = ready.split();
             let outcome = handle_connection_io(
                 conn_reactor,
                 source,
@@ -597,9 +608,10 @@ impl ReactorPvaServer {
     ///
     /// Three operations, in the order that leaves nothing parked:
     /// stopping the listeners returns the accept loop, `ConnTable::stop` aborts every
-    /// live connection task, and only then is the poll thread stopped — a task
-    /// that survives the abort finds its next `arm` refused and unwinds through
-    /// its own error path rather than parking on a dead poller.
+    /// live connection task, and only then is the poller slot closed — a task
+    /// that survives the abort finds its next `arm` refused, or no poller to
+    /// register with, and unwinds through its own error path rather than
+    /// parking on a dead poller or starting another.
     ///
     /// Returns once the aborts are issued; a connection observes cancellation
     /// at its next suspension point, so a caller that must see them gone
@@ -608,7 +620,24 @@ impl ReactorPvaServer {
         self.shutdown.store(true, Ordering::Release);
         self.listeners.stop();
         self.connections.stop();
-        self.poller.shutdown();
+        self.poller.close();
+    }
+}
+
+/// `stream` registered on `poller`, or, when that stopped between being
+/// handed out and taking the socket, on the one the slot replaces it with.
+async fn register(
+    slot: &PollerSlot,
+    mut poller: Arc<epics_base_rs::runtime::readiness::Poller>,
+    mut stream: std::net::TcpStream,
+) -> std::io::Result<epics_base_rs::runtime::readiness::ReadyStream> {
+    loop {
+        let ready = poller.stream(stream)?;
+        if poller.stopped().is_none() {
+            return Ok(ready);
+        }
+        stream = ready.detach().await?;
+        poller = slot.get().await?;
     }
 }
 
@@ -980,5 +1009,71 @@ mod tests {
             client.close();
         }
         stop_and_join(&server, accept);
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): drives a real client against a running
+    // server, as the eight above, and passes in the exec-backend suite
+    // (measured: `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p
+    // epics-pva-rs -E 'test(/server_native::reactor::/)'`, 10/10).
+    /// A server whose poller stopped serves the next connection on another,
+    /// as a client's poller is replaced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_server_whose_poller_stopped_serves_on_another() {
+        let order = ByteOrder::Little;
+        let (server, accept) = start_server(isolated_config());
+        let stopped = server.poller.get().await.expect("the poller");
+        stopped.shutdown();
+        eventually("the poller stops", || stopped.stopped().is_some());
+
+        let mut client = TestClient::connect(server.local_addr().expect("addr"));
+        client.send(&app_frame(
+            Command::CreateChannel,
+            order,
+            create_channel_payload(22, "dut", order),
+        ));
+        let body = client.read_until(Command::CreateChannel);
+        let mut cur = Cursor::new(&body[..]);
+        assert_eq!(cur.get_u32(order).expect("cid"), 22, "cid echoed");
+        let replaced = server.poller.get().await.expect("the poller");
+        assert!(
+            !Arc::ptr_eq(&stopped, &replaced),
+            "served on another poller"
+        );
+
+        stop_and_join(&server, accept);
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): a real socket pair through two real
+    // pollers, as the test above.
+    /// A connection handed a poller that stopped before it took the socket
+    /// reads through the poller that replaces it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_connection_handed_a_stopped_poller_reads_through_its_replacement() {
+        use std::io::Write;
+        use tokio::io::AsyncReadExt;
+        let slot = PollerSlot::started("TPOLL", PVA_SERVER_PRIORITY).expect("the poller");
+        let stopped = slot.get().await.expect("the poller");
+        stopped.shutdown();
+        eventually("the poller stops", || stopped.stopped().is_some());
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listen");
+        let mut client =
+            std::net::TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let (accepted, _) = listener.accept().expect("accept");
+
+        let mut ready = register(&slot, Arc::clone(&stopped), accepted)
+            .await
+            .expect("registered");
+        let mut got = [0u8; 4];
+        // The read is polled first, so it waits on a poller before the bytes
+        // arrive.
+        let (read, ()) = tokio::join!(ready.read_exact(&mut got), async {
+            client.write_all(b"ping").expect("write");
+        });
+        read.expect("the read goes through the replacement");
+        assert_eq!(&got, b"ping");
+        assert!(!Arc::ptr_eq(
+            &stopped,
+            &slot.get().await.expect("the poller")
+        ));
     }
 }

@@ -354,7 +354,8 @@ impl DialPool {
     }
 
     /// Submit a dial. The returned receiver resolves with whatever the worker's
-    /// `connect` returned.
+    /// [`tcp_connect_blocking`](crate::runtime::socket::tcp_connect_blocking)
+    /// returned.
     ///
     /// The error is a thread-creation failure, and only that: it is returned
     /// *before* the request is queued, so a caller that sees it knows no dial is
@@ -362,13 +363,15 @@ impl DialPool {
     pub fn dial(
         &'static self,
         target: SocketAddr,
-    ) -> io::Result<oneshot::Receiver<io::Result<TcpStream>>> {
+    ) -> io::Result<oneshot::Receiver<Result<TcpStream, crate::runtime::socket::ConnectError>>>
+    {
         let (reply, rx) = oneshot::channel();
         self.pool.submit(Box::new(move |release| {
             // The caller gave up while this request sat in the queue. Opening a
             // socket nobody can receive would only make this worker its
             // finalizer for no reason.
-            let dialed = (!reply.is_closed()).then(|| TcpStream::connect(target));
+            let dialed =
+                (!reply.is_closed()).then(|| crate::runtime::socket::tcp_connect_blocking(target));
             release();
             if let Some(dialed) = dialed {
                 // Single finalizer: a failed send drops the `TcpStream` here,

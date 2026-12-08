@@ -100,8 +100,9 @@ async fn interop_r1_pipeline_option_visible_to_pvxs_server() {
     // says nothing about the MONITOR INIT. The connection transitions are
     // recorded alongside the event count because the two stalls have
     // different causes and the message has to name which one happened:
-    // no `Connected` means INIT/START never completed, `Connected` with
-    // no data means the server accepted the subscription and sent nothing.
+    // no `Connected` means the channel never reached Active and no INIT
+    // went out; `Connected` with no data means INIT went out and no update
+    // came back.
     let events = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let events_cb = events.clone();
     let conn = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));

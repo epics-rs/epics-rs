@@ -81,8 +81,7 @@ released onto the first rung every `DISCONNECT_GOVERNOR_PERIOD`).
               │  early rung i        │◀──┐ next expiry
               │  expire → req, resp  │───┘ → climb_to(i + 1)
               └──────────┬───────────┘
-                         │ the top rung unanswered, or past what
-                         │ the rung sends within 15 ticks
+                         │ the top rung unanswered
                          ▼
               ┌──────────────────────┐
               │  buckets[slot]       │◀──┐ no response
@@ -106,8 +105,10 @@ Sources:
   `SearchRequest::BeaconAnomaly`, one for the engine; the ring's
   searches move to the tail of rung 8 in the order the ring would send
   them (`SearchEngineState::beacon_anomaly`), but one an earlier anomaly
-  moved that nothing has sent since, and the resends are paced by that
-  rung's frames per try; every other search keeps its place
+  moved that nothing has sent since; that rung resends them at its
+  frames per try, or faster where `RequestLine::floor` must to send every
+  one within the ring's 15-tick window; every other search keeps its
+  place
 - Refused: a create reply with a bad native type →
   `SearchRequest::Schedule { reason: Refused }` → `Slot::Governed`
   until the next governor tick

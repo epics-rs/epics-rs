@@ -170,19 +170,20 @@ The search engine combines several layered policies:
    (`RoundTripEstimate`, C `rtteMean` + 4 `rtteMeanDev`) starts at
    32 ms, and each timed reply (`take_found`) updates it.
 2. **Frames per try** — a rung's expiry packs its waiting cids into at
-   most `frames_per_try` datagrams and leaves the rest in line. When
-   the round it rates lost a reply, the cids that round held in line
-   which the rung, sending this round's count a period, would reach only
-   after `RING_SPILL_WINDOW` (15) ticks go to the ring, which sends them
-   sooner; a cid that joined since waits through one round first.
+   most `frames_per_try` datagrams, or as many as `RequestLine::floor`
+   needs, and leaves the rest in line. The floor is worked out afresh
+   at each expiry from the cids then in line: enough, at the rung's
+   current period, to send each within `RING_SPILL_WINDOW` (15) ticks
+   of joining the rung, whatever the round-trip estimate does; a cid
+   leaves a rung's line only when sent.
    `rate_last_round` doubles that figure after a fully answered round,
    up to the congestion threshold and then by `1 / frames_per_try` a
    round while below `MAX_TRIES_PER_FRAME` (64); after any loss it
    halves the threshold and restarts from one frame, as C
    `searchTimer::expire` does. A reply that completes a fully answered
    round expires its rung at once when cids are still waiting.
-3. **Bucket ring** — a search the top rung leaves unanswered, or one a
-   rung hands over as above, moves to the current bucket of a ring of
+3. **Bucket ring** — a search the top rung leaves unanswered moves to
+   the current bucket of a ring of
    `N_SEARCH_BUCKETS` (30), after pvxs `tickSearch`. Each tick sends
    the current bucket; each search sent bumps its `attempt`, and
    `escalated_due` makes it due `min(attempt, 30)` buckets ahead. `SearchRing::insert` spills a

@@ -627,10 +627,11 @@ static PVA_CIRCUIT_POOL: std::sync::LazyLock<epics_base_rs::runtime::worker_pool
 ///
 /// The sockets bound on one that stopped stay stopped.
 #[cfg(unix)]
-pub(super) fn client_poller() -> std::io::Result<Arc<epics_base_rs::runtime::readiness::Poller>> {
+pub(super) async fn client_poller()
+-> std::io::Result<Arc<epics_base_rs::runtime::readiness::Poller>> {
     static POLLER: epics_base_rs::runtime::readiness::PollerSlot =
         epics_base_rs::runtime::readiness::PollerSlot::new("PVACPOLL", PVA_CLIENT_PRIORITY);
-    POLLER.get()
+    POLLER.get().await
 }
 
 /// BRING-UP PROBE: dial attempts since boot on the poller or the dial pool,
@@ -658,8 +659,15 @@ async fn connect_on_poller(
 ) -> PvaResult<epics_base_rs::runtime::readiness::ReadyStream> {
     #[cfg(feature = "bringup-probes")]
     PVA_DIAL_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let poller = client_poller().map_err(PvaError::Io)?;
-    match timeout(tcp_timeout, poller.connect(target)).await {
+    // The wait for a poller in its restart pause is part of the connect,
+    // under the same bound.
+    let connect = async {
+        let poller = client_poller()
+            .await
+            .map_err(epics_base_rs::runtime::socket::ConnectError::Local)?;
+        poller.connect(target).await
+    };
+    match timeout(tcp_timeout, connect).await {
         Err(_) => Err(PvaError::Timeout),
         Ok(Err(e)) if e.error().kind() == std::io::ErrorKind::TimedOut => Err(PvaError::Timeout),
         Ok(Err(e)) => Err(PvaError::Io(e.into_error())),
@@ -5459,6 +5467,20 @@ pub(crate) mod tests {
             );
         }
 
+        /// [`client_poller`] out of its restart pause, which resolves on its
+        /// first poll.
+        fn client_poller_now() -> Arc<epics_base_rs::runtime::readiness::Poller> {
+            use std::future::Future;
+            let mut get = std::pin::pin!(client_poller());
+            match get
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(got) => got.expect("poller"),
+                std::task::Poll::Pending => panic!("the poller is in its restart pause"),
+            }
+        }
+
         /// A poller whose thread stopped fails every arm, so `client_poller`
         /// starts another and the next dial connects on it. Shutting the
         /// process's poller down is this test's alone to do, so it runs in
@@ -5468,7 +5490,7 @@ pub(crate) mod tests {
             if own_process::rerun_with_env::<&str>(&[]) {
                 return;
             }
-            let stopped = client_poller().expect("poller");
+            let stopped = client_poller_now();
             stopped.shutdown();
             let deadline =
                 epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
@@ -5479,7 +5501,7 @@ pub(crate) mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(1));
             }
-            let next = client_poller().expect("poller");
+            let next = client_poller_now();
             assert!(!Arc::ptr_eq(&stopped, &next));
 
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");

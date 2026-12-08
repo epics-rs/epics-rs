@@ -431,10 +431,10 @@ impl BeaconRx {
             };
         }
         Self::Own {
-            v4: bind_beacon_udp(config.broadcast_port, &joins.v4),
+            v4: bind_beacon_udp(config.broadcast_port, &joins.v4).await,
             // pvxs `client.cpp:640-651` pairs the wildcard beacon listener
             // with one on `[::]`. None when the host has no v6.
-            v6: bind_beacon_udp_v6(config.broadcast_port, &joins.v6),
+            v6: bind_beacon_udp_v6(config.broadcast_port, &joins.v6).await,
         }
     }
 }
@@ -490,10 +490,10 @@ impl SearchTransport {
             }
         }
 
-        let search_socket = bind_ephemeral_udp()?;
+        let search_socket = bind_ephemeral_udp().await?;
         // Optional v6 send/recv socket alongside the v4 one, absent when the
         // host has no usable IPv6 stack.
-        let search_socket_v6 = bind_search_udp_v6();
+        let search_socket_v6 = bind_search_udp_v6().await;
         // pvxs `Config::expand` (`config.cpp:640-643`): the address list's
         // groups join only under `autoAddrList`, on every external interface.
         let joins =
@@ -1120,10 +1120,11 @@ impl SearchEngine {
 /// the `IPV6_V6ONLY`-before-bind ordering and receives on the pump thread the
 /// v4 SEARCH socket uses, so the embedded targets reach this path like any
 /// other.
-fn bind_search_udp_v6() -> Option<SearchUdpSocketV6> {
+async fn bind_search_udp_v6() -> Option<SearchUdpSocketV6> {
     #[cfg(all(exec_backend, unix))]
-    let bound =
-        super::server_conn::client_poller().and_then(|p| SearchUdpSocketV6::bind_search_on(&p));
+    let bound = super::server_conn::client_poller()
+        .await
+        .and_then(|p| SearchUdpSocketV6::bind_search_on(&p));
     #[cfg(not(all(exec_backend, unix)))]
     let bound = SearchUdpSocketV6::bind_search("PVAC-UDP6", PVA_SEARCH_UDP_PRIORITY);
     match bound {
@@ -1139,9 +1140,10 @@ fn bind_search_udp_v6() -> Option<SearchUdpSocketV6> {
 ///
 /// Best-effort, as the v4 beacon listener is: a failed bind leaves
 /// fast-reconnect to the v4 socket.
-fn bind_beacon_udp_v6(port: u16, joins: &[(Ipv6Addr, u32)]) -> Option<SearchUdpSocketV6> {
+async fn bind_beacon_udp_v6(port: u16, joins: &[(Ipv6Addr, u32)]) -> Option<SearchUdpSocketV6> {
     #[cfg(all(exec_backend, unix))]
     let bound = super::server_conn::client_poller()
+        .await
         .and_then(|p| SearchUdpSocketV6::bind_beacon_on(port, &p));
     #[cfg(not(all(exec_backend, unix)))]
     let bound = SearchUdpSocketV6::bind_beacon(port, "PVAC-BEACON6", PVA_BEACON_UDP_PRIORITY);
@@ -1187,7 +1189,7 @@ const PVA_BEACON_UDP_PRIORITY: epics_base_rs::runtime::task::ThreadPriority =
         epics_base_rs::runtime::task::ThreadPriority::CaServerLow.value() - 4,
     );
 
-fn bind_ephemeral_udp() -> PvaResult<SearchUdpSocket> {
+async fn bind_ephemeral_udp() -> PvaResult<SearchUdpSocket> {
     // SEARCH packets embed a `response_port` that IOCs reply unicast
     // to. With per-NIC sockets we want every NIC's reply port to be
     // identical so the IOC's response lands on the right
@@ -1206,6 +1208,7 @@ fn bind_ephemeral_udp() -> PvaResult<SearchUdpSocket> {
     // limited-broadcast / multicast fanout egress.
     #[cfg(all(exec_backend, unix))]
     let bound = super::server_conn::client_poller()
+        .await
         .and_then(|p| SearchUdpSocket::bind_ephemeral_on(true, &p));
     #[cfg(not(all(exec_backend, unix)))]
     let bound = SearchUdpSocket::bind_ephemeral(true, "PVAC-UDP", PVA_SEARCH_UDP_PRIORITY);
@@ -1344,10 +1347,11 @@ fn bind_lo_forward() -> Option<LoForward> {
     }
 }
 
-fn bind_beacon_udp(port: u16, joins: &[(Ipv4Addr, Ipv4Addr)]) -> Option<BeaconListener> {
+async fn bind_beacon_udp(port: u16, joins: &[(Ipv4Addr, Ipv4Addr)]) -> Option<BeaconListener> {
     #[cfg(all(exec_backend, unix))]
-    let bound =
-        super::server_conn::client_poller().and_then(|p| BeaconUdpSocket::bind_on(port, &p));
+    let bound = super::server_conn::client_poller()
+        .await
+        .and_then(|p| BeaconUdpSocket::bind_on(port, &p));
     #[cfg(not(all(exec_backend, unix)))]
     let bound = BeaconUdpSocket::bind(port, "PVAC-beacon", PVA_BEACON_UDP_PRIORITY);
     let sock = match bound {
@@ -5930,6 +5934,7 @@ mod tests {
         let (_holder, port) = hold_v6_beacon_port();
 
         let sock = bind_beacon_udp_v6(port, &[])
+            .await
             .expect("v6 beacon socket must bind on a host with IPv6 enabled");
         assert_eq!(
             local_port_v6(&sock),
@@ -7221,7 +7226,7 @@ mod tests {
         // The interface list is irrelevant to the bundle — bind the
         // search socket the way `spawn_inner` does and require a
         // non-loopback bind addr to be present.
-        let sock = bind_ephemeral_udp().expect("search socket bind");
+        let sock = bind_ephemeral_udp().await.expect("search socket bind");
         let addrs = sock.local_addrs();
         assert!(
             addrs.iter().any(|a| !a.ip().is_loopback()),

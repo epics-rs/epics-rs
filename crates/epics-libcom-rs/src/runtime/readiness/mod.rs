@@ -1007,6 +1007,8 @@ impl Drop for Poller {
 /// after a start that failed or did not last the next waits a pause,
 /// doubling from `RESTART_PAUSE_MIN` to `RESTART_PAUSE_MAX`; a poller
 /// that ran for the longest pause before it stopped starts the doubling again.
+/// A [`get`](Self::get) in the pause waits for it to end, so the pause slows
+/// its callers and fails none of them.
 pub struct PollerSlot {
     name: &'static str,
     priority: crate::runtime::task::ThreadPriority,
@@ -1034,9 +1036,21 @@ impl PollerSlot {
         }
     }
 
-    /// The running poller, or a new one; an error while the pause after a
-    /// stopped or failed one lasts.
-    pub fn get(&self) -> io::Result<Arc<Poller>> {
+    /// The running poller, or a new one. In the pause after one that stopped
+    /// or would not start, this waits for the pause to end; the caller's own
+    /// timeout is what bounds that wait. An error is a start that failed.
+    pub async fn get(&self) -> io::Result<Arc<Poller>> {
+        loop {
+            match self.running_or_start() {
+                Ok(got) => return got,
+                Err(left) => crate::runtime::task::sleep(left).await,
+            }
+        }
+    }
+
+    /// The running poller or the start of a new one, else how long the pause
+    /// before that start still lasts.
+    fn running_or_start(&self) -> Result<io::Result<Arc<Poller>>, std::time::Duration> {
         let mut last = self
             .last
             .lock()
@@ -1046,18 +1060,14 @@ impl PollerSlot {
             Some(start) => {
                 let ran = match &start.poller {
                     Some(poller) => match poller.stopped() {
-                        None => return Ok(Arc::clone(poller)),
+                        None => return Ok(Ok(Arc::clone(poller))),
                         Some(stopped) => Some(stopped.saturating_duration_since(start.at)),
                     },
                     None => None,
                 };
                 let waited = start.at.elapsed();
                 if waited < start.pause {
-                    return Err(io::Error::other(format!(
-                        "readiness poller {} is down; the next start in {:?}",
-                        self.name,
-                        start.pause - waited
-                    )));
+                    return Err(start.pause - waited);
                 }
                 let pause = match ran {
                     Some(ran) if ran >= RESTART_PAUSE_MAX => RESTART_PAUSE_MIN,
@@ -1086,7 +1096,7 @@ impl PollerSlot {
             ),
             (Ok(_), None) => {}
         }
-        started
+        Ok(started)
     }
 }
 
@@ -2177,6 +2187,27 @@ mod tests {
         start.at = start.at.checked_sub(d).expect("rewind");
     }
 
+    /// What `get` gives on its first poll, `None` while it waits.
+    fn get_now(slot: &PollerSlot) -> Option<io::Result<Arc<Poller>>> {
+        let mut get = std::pin::pin!(slot.get());
+        match get
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(Waker::noop()))
+        {
+            std::task::Poll::Ready(got) => Some(got),
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    fn started_at(slot: &PollerSlot) -> std::time::Instant {
+        slot.last
+            .lock()
+            .expect("slot")
+            .as_ref()
+            .expect("a start")
+            .at
+    }
+
     fn pause(slot: &PollerSlot) -> std::time::Duration {
         slot.last
             .lock()
@@ -2193,19 +2224,24 @@ mod tests {
     #[test]
     fn z_a_poller_that_keeps_stopping_is_replaced_at_most_once_per_pause() {
         let slot = PollerSlot::new("RDTZ", ThreadPriority::CaServerHigh);
-        let first = slot.get().expect("first");
-        assert!(Arc::ptr_eq(&first, &slot.get().expect("running")));
+        let first = get_now(&slot).expect("no pause").expect("first");
+        let running = get_now(&slot).expect("no pause").expect("running");
+        assert!(Arc::ptr_eq(&first, &running));
         stop(&first);
-        let mut poller = slot.get().expect("the first stop is replaced at once");
+        let mut poller = get_now(&slot)
+            .expect("the first stop is replaced at once")
+            .expect("replaced");
         assert!(!Arc::ptr_eq(&first, &poller));
         assert_eq!(pause(&slot), RESTART_PAUSE_MIN);
 
         let mut expected = RESTART_PAUSE_MIN;
         for _ in 0..8 {
             stop(&poller);
-            assert!(slot.get().is_err(), "no start inside the pause");
+            assert!(get_now(&slot).is_none(), "a get in the pause waits");
             elapse(&slot, pause(&slot));
-            poller = slot.get().expect("a start after the pause");
+            poller = get_now(&slot)
+                .expect("a start after the pause")
+                .expect("started");
             expected = (expected * 2).min(RESTART_PAUSE_MAX);
             assert_eq!(pause(&slot), expected);
         }
@@ -2216,9 +2252,36 @@ mod tests {
 
         stop(&poller);
         ran_for(&slot, RESTART_PAUSE_MAX);
-        slot.get()
-            .expect("a start after a poller that ran the longest pause");
+        get_now(&slot)
+            .expect("a start after a poller that ran the longest pause")
+            .expect("started");
         assert_eq!(pause(&slot), RESTART_PAUSE_MIN);
+    }
+
+    /// A get in the pause resolves by itself once the pause ends, with the
+    /// one poller the pause allows: concurrent waiters share it.
+    #[test]
+    fn zb_a_get_in_the_pause_waits_for_it_to_end() {
+        let slot = PollerSlot::new("RDTZB", ThreadPriority::CaServerHigh);
+        for _ in 0..2 {
+            stop(&get_now(&slot).expect("no pause").expect("started"));
+        }
+        assert!(get_now(&slot).is_none(), "the second stop starts a pause");
+        let pause_ends = started_at(&slot)
+            .checked_add(pause(&slot))
+            .expect("pause end");
+        let [a, b] = crate::runtime::task::test_block_on(crate::runtime::task::timeout(
+            fact_budget::FACT_BUDGET,
+            async { tokio::join!(slot.get(), slot.get()) },
+        ))
+        .map(|got| [got.0, got.1])
+        .expect("a get in the pause resolves")
+        .map(|got| got.expect("started after the pause"));
+        assert!(Arc::ptr_eq(&a, &b), "one start for both waiters");
+        assert!(
+            started_at(&slot) >= pause_ends,
+            "the start waited for the pause"
+        );
     }
 
     /// A start that fails is an attempt: the one after it waits its pause.
@@ -2241,17 +2304,21 @@ mod tests {
             saved
         };
         for attempt in ["the first start", "the retry a first failure allows"] {
-            let failed = slot.get().err().expect(attempt);
+            let failed = get_now(&slot)
+                .expect(attempt)
+                .err()
+                .expect("the start fails");
             assert_eq!(failed.raw_os_error(), Some(libc::EMFILE), "{attempt}");
         }
-        let refused = slot.get().err().expect("no start inside the pause");
-        assert_eq!(refused.raw_os_error(), None, "a start was tried: {refused}");
+        assert!(get_now(&slot).is_none(), "no start inside the pause");
         // SAFETY: as above.
         unsafe {
             assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &saved), 0);
         }
         elapse(&slot, RESTART_PAUSE_MIN);
-        slot.get().expect("a start after the pause");
+        get_now(&slot)
+            .expect("a start after the pause")
+            .expect("started");
     }
 
     /// A refusal a wait recorded reaches its handle whatever the wait then

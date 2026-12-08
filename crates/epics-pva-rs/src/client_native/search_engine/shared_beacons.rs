@@ -107,8 +107,8 @@ async fn collector(family: Family, port: u16) -> Option<Arc<Collector>> {
     let socket = reactor
         .spawn(async move {
             match family {
-                Family::V4 => bind_beacon_udp(port, &[]).map(CollectorSocket::V4),
-                Family::V6 => bind_beacon_udp_v6(port, &[]).map(CollectorSocket::V6),
+                Family::V4 => bind_beacon_udp(port, &[]).await.map(CollectorSocket::V4),
+                Family::V6 => bind_beacon_udp_v6(port, &[]).await.map(CollectorSocket::V6),
             }
         })
         .await

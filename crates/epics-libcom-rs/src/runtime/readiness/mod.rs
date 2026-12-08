@@ -51,7 +51,9 @@
 //! is the one-shot removal for every direction at once. `Inner::refuse` is
 //! the one-shot removal of an arm the kernel refused, and so never watched,
 //! and the end of the `let_go` of a socket behind one, whose delete has
-//! nothing left to remove.
+//! nothing left to remove. `Inner::retire`, run as the poll thread stops, is
+//! both for every fd: it wakes each parked task, and closes each socket a
+//! `let_go` left for a delete, now that no wait is left to watch it.
 //!
 //! One-shot arming is also what makes registering *after* a `WouldBlock` race-
 //! free. Between the failed read and the arm, the peer may have sent the byte
@@ -111,12 +113,12 @@
 //! what `Backend::interrupt` is for; it is the only reason this module needs
 //! a self-pipe (`select`, `poll`) or a user event (`kqueue`).
 
-// RTEMS-EXEC-MODEL-ALLOW(9): the nine poller tests park a `tokio::spawn`ed
+// RTEMS-EXEC-MODEL-ALLOW(10): the ten poller tests park a `tokio::spawn`ed
 // task on a `ReadyStream` half or a `ReadyDatagram`, so the property under test is that the poller
 // wakes a tokio task — the tokio flavor is the subject, not an accident. They
 // run on the driver `#[tokio::test]` builds and pass in the exec-backend suite
 // (measured: `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run
-// -p epics-libcom-rs -E 'test(/runtime::readiness::/)'`, 31/31).
+// -p epics-libcom-rs -E 'test(/runtime::readiness::/)'`, 34/34).
 
 use std::collections::HashMap;
 use std::io;
@@ -484,10 +486,15 @@ struct Armed {
     /// slot that went idle before the drain is skipped there, which is cheaper
     /// than searching this vector to remove it.
     dirty: Vec<RawFd>,
+    /// When the poll thread stopped, set by [`Inner::retire`] alone: no poll
+    /// thread will drain this set again, so nothing may be armed in it or
+    /// left in it.
+    stopped: Option<std::time::Instant>,
 }
 
 struct Inner {
     armed: Mutex<Armed>,
+    /// Asked by [`Poller::shutdown`]: the poll loop stops at its next turn.
     shutdown: AtomicBool,
     backend: ActiveBackend,
     /// The errno the next wait fails with after the backend's call, 0 for
@@ -498,6 +505,9 @@ struct Inner {
     /// backend, which is the failure that applies nothing.
     #[cfg(test)]
     failing_waits: std::sync::atomic::AtomicUsize,
+    /// Panic the poll thread's next drain, with the armed set's lock held.
+    #[cfg(test)]
+    panic_in_drain: AtomicBool,
 }
 
 /// What the poll thread carries from one wait to the next.
@@ -528,18 +538,28 @@ enum Turned {
 const WAIT_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 
 impl Inner {
+    /// The armed set, whether or not a panic poisoned its lock: after one,
+    /// [`Inner::retire`] still has to sweep it, and every handle still has to
+    /// be refused rather than panic.
+    fn armed(&self) -> std::sync::MutexGuard<'_, Armed> {
+        self.armed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Arm `(fd, interest)` with `waker`, replacing whatever waker that
     /// direction held.
     fn arm(&self, fd: RawFd, interest: Interest, waker: &Waker) -> io::Result<()> {
-        if self.shutdown.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "readiness poller is shut down",
-            ));
-        }
         {
-            let mut armed = self.armed.lock().expect("readiness armed set poisoned");
-            let Armed { slots, dirty } = &mut *armed;
+            let mut armed = self.armed();
+            // Under the lock, so a waker stored here is one `retire` sweeps.
+            if armed.stopped.is_some() || self.shutdown.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "readiness poller is shut down",
+                ));
+            }
+            let Armed { slots, dirty, .. } = &mut *armed;
             let slot = slots.entry(fd).or_default();
             let was_dirty = slot.is_dirty();
             let cell = slot.direction(interest);
@@ -580,17 +600,17 @@ impl Inner {
     /// The drop is the poll thread's when the kernel holds a registration for
     /// the fd — the socket rides in the slot until the delete goes out — and
     /// immediate when it does not: an fd the kernel was never told about, or
-    /// one on a poller whose thread is gone. `shutdown` is read under the
-    /// armed lock because [`Inner::retire`] sets it under the same lock, so
-    /// the two cannot both miss the socket.
+    /// one on a poller whose thread is gone. `stopped` is read under the lock
+    /// [`Inner::retire`] sets it under, so the two cannot both miss the
+    /// socket.
     fn let_go(&self, socket: Leaving) {
         let fd = socket.fd();
         let close_now = {
-            let mut armed = self.armed.lock().expect("readiness armed set poisoned");
-            if self.shutdown.load(Ordering::Acquire) {
+            let mut armed = self.armed();
+            if armed.stopped.is_some() {
                 Some(socket)
             } else {
-                let Armed { slots, dirty } = &mut *armed;
+                let Armed { slots, dirty, .. } = &mut *armed;
                 match slots.get_mut(&fd) {
                     None => Some(socket),
                     Some(slot) => {
@@ -629,8 +649,8 @@ impl Inner {
     /// Take the waker for one ready interest and stop watching that direction
     /// — the one-shot half of the module invariant, kernel side included.
     fn take_ready(&self, fd: RawFd, interest: Interest) -> Option<Waker> {
-        let mut armed = self.armed.lock().expect("readiness armed set poisoned");
-        let Armed { slots, dirty } = &mut *armed;
+        let mut armed = self.armed();
+        let Armed { slots, dirty, .. } = &mut *armed;
         let slot = slots.get_mut(&fd)?;
         let was_dirty = slot.is_dirty();
         let cell = slot.direction(interest);
@@ -646,9 +666,7 @@ impl Inner {
 
     /// How many fds hold at least one waker. See [`Poller::armed_fds`].
     fn armed_fds(&self) -> usize {
-        self.armed
-            .lock()
-            .expect("readiness armed set poisoned")
+        self.armed()
             .slots
             .values()
             .filter(|slot| slot.has_waker())
@@ -668,8 +686,12 @@ impl Inner {
             closing.is_empty(),
             "Inner::turn drains only once the last batch's sockets are dropped"
         );
-        let mut armed = self.armed.lock().expect("readiness armed set poisoned");
-        let Armed { slots, dirty } = &mut *armed;
+        let mut armed = self.armed();
+        #[cfg(test)]
+        if self.panic_in_drain.swap(false, Ordering::AcqRel) {
+            panic!("the test's panic in the poll loop");
+        }
+        let Armed { slots, dirty, .. } = &mut *armed;
         for fd in dirty.drain(..) {
             let Some(slot) = slots.get_mut(&fd) else {
                 continue;
@@ -750,7 +772,7 @@ impl Inner {
         let mut woken = Vec::new();
         let mut leaving = Vec::new();
         {
-            let mut armed = self.armed.lock().expect("readiness armed set poisoned");
+            let mut armed = self.armed();
             for (change, error) in refused.drain(..) {
                 let Some(slot) = armed.slots.get_mut(&change.fd) else {
                     continue;
@@ -801,8 +823,8 @@ impl Inner {
     /// and wake it.
     fn wake_parked(&self) {
         let woken: Vec<Waker> = {
-            let mut armed = self.armed.lock().expect("readiness armed set poisoned");
-            let Armed { slots, dirty } = &mut *armed;
+            let mut armed = self.armed();
+            let Armed { slots, dirty, .. } = &mut *armed;
             let mut woken = Vec::new();
             slots.retain(|&fd, slot| {
                 let was_dirty = slot.is_dirty();
@@ -825,33 +847,37 @@ impl Inner {
         }
     }
 
-    /// The poll thread's last act, after [`Poller::shutdown`]: shut the
-    /// poller, wake every parked task, and close every socket held for a
-    /// delete that will now never go out — the kernel stops watching when the
-    /// thread stops waiting.
+    /// The poll thread's finalizer, run on its every exit, shutdown or
+    /// unwind ([`poll_loop`]): mark the poller stopped, close every socket held
+    /// for a delete that will now never go out — the kernel stops watching
+    /// when the thread stops waiting — and wake every parked task.
     ///
-    /// `shutdown` is stored under the armed lock so that a concurrent
-    /// [`Inner::disarm_all`] either sees it set and closes its socket itself,
-    /// or has stored the socket in a slot this sweep takes. A task woken here
-    /// re-polls its socket, sees `WouldBlock` and re-arms, and it is the
-    /// refused re-arm that hands it the error it unwinds on.
+    /// `stopped` is set under the armed lock, so a concurrent [`Inner::arm`] or
+    /// [`Inner::let_go`] either sees it, or left its waker or socket in a
+    /// slot this sweep takes. A task woken here re-polls its socket, sees
+    /// `WouldBlock` and re-arms, and the refused re-arm is the error it
+    /// unwinds on.
     fn retire(&self) {
-        let mut armed = self.armed.lock().expect("readiness armed set poisoned");
-        self.shutdown.store(true, Ordering::Release);
-        let Armed { slots, dirty } = &mut *armed;
-        dirty.clear();
-        for (_, slot) in slots.drain() {
-            let Slot {
-                read,
-                write,
-                closing,
-            } = slot;
-            for cell in [read, write] {
-                if let Some(w) = cell.waker {
-                    w.wake();
-                }
+        let woken: Vec<Waker> = {
+            let mut armed = self.armed();
+            armed.stopped.get_or_insert_with(std::time::Instant::now);
+            let Armed { slots, dirty, .. } = &mut *armed;
+            dirty.clear();
+            let mut woken = Vec::new();
+            for (_, slot) in slots.drain() {
+                let Slot {
+                    read,
+                    write,
+                    closing,
+                } = slot;
+                woken.extend(read.waker);
+                woken.extend(write.waker);
+                drop(closing);
             }
-            drop(closing);
+            woken
+        };
+        for waker in woken {
+            waker.wake();
         }
     }
 }
@@ -888,6 +914,8 @@ impl Poller {
             failing_after_backend: std::sync::atomic::AtomicI32::new(0),
             #[cfg(test)]
             failing_waits: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            panic_in_drain: AtomicBool::new(false),
         });
         let thread_inner = Arc::clone(&inner);
         crate::runtime::task::spawn_dedicated_thread(
@@ -962,10 +990,22 @@ impl Drop for Poller {
     }
 }
 
-/// The poll thread. A failed wait does not end it: the poller serves its
-/// sockets until [`Poller::shutdown`].
+/// The poll thread. It serves its sockets until [`Poller::shutdown`], a wait
+/// no retry clears ([`Turned::Broken`]), or a panic unwinds it.
 fn poll_loop(inner: &Arc<Inner>) {
+    /// [`Inner::retire`] on every exit, the unwinding one included.
+    struct Retire<'a>(&'a Inner);
+    impl Drop for Retire<'_> {
+        fn drop(&mut self) {
+            self.0.retire();
+        }
+    }
+
     let mut turn = Turn::default();
+    // Declared after `turn`, so it runs first: a socket a failed wait left in
+    // `turn.closing` closes after the sweep, when the kernel is watching
+    // nothing.
+    let _retire = Retire(inner);
     let mut failing = false;
     while !inner.shutdown.load(Ordering::Acquire) {
         match inner.turn(&mut turn) {
@@ -987,9 +1027,6 @@ fn poll_loop(inner: &Arc<Inner>) {
             }
         }
     }
-    inner.retire();
-    // A socket a failed wait left in `turn.closing` closes with it, after the
-    // sweep, when the kernel is watching nothing.
 }
 
 /// The socket and the poller it is registered with — the state every handle
@@ -1794,6 +1831,35 @@ mod tests {
         assert_eq!(&got, b"hi");
     }
 
+    /// The poll thread's exit is one finalizer on every path: a panic in the
+    /// loop, here with the armed set's lock held, fails the read parked on
+    /// the poller, and a registration made after it is refused at its first
+    /// poll.
+    #[tokio::test]
+    async fn v_a_poll_thread_that_panics_fails_the_parked_and_the_new() {
+        let poller = Poller::new("RDTE", ThreadPriority::CaServerHigh).expect("poller");
+        let (server, _client) = pair();
+        let read = parked_read(&poller, server).await;
+
+        poller.inner.panic_in_drain.store(true, Ordering::Release);
+        poller.inner.backend.interrupt().expect("interrupt");
+        let err = tokio::time::timeout(fact_budget::FACT_BUDGET, read)
+            .await
+            .expect("the parked read resolves")
+            .expect("join")
+            .expect_err("a read parked on a dead poller fails");
+        assert_eq!(err.kind(), io::ErrorKind::Other, "{err}");
+
+        let (server, _client) = pair();
+        let mut stream = poller.stream(server).expect("stream");
+        let mut byte = [0u8; 1];
+        let mut read = std::pin::pin!(stream.read(&mut byte));
+        match std::future::poll_fn(|cx| std::task::Poll::Ready(read.as_mut().poll(cx))).await {
+            std::task::Poll::Ready(Err(e)) => assert_eq!(e.kind(), io::ErrorKind::Other, "{e}"),
+            other => panic!("a read on a dead poller did not fail at once: {other:?}"),
+        }
+    }
+
     /// The armed set and its changelist, without a poll thread to race the
     /// assertions. `Inner::drain_changes` is the poll thread's first act on
     /// every turn, so calling it by hand is calling the same code.
@@ -1804,6 +1870,7 @@ mod tests {
             backend: ActiveBackend::new("RDTC").expect("backend"),
             failing_after_backend: std::sync::atomic::AtomicI32::new(0),
             failing_waits: std::sync::atomic::AtomicUsize::new(0),
+            panic_in_drain: AtomicBool::new(false),
         })
     }
 

@@ -18,11 +18,19 @@ use std::io;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::WakeFailures;
+
 pub(super) struct WakePipe {
     /// `[read end, write end]`.
     fds: [RawFd; 2],
     /// Whether a wake byte may be sitting in the pipe. See the module doc.
     pending: AtomicBool,
+    failures: WakeFailures,
+    #[cfg(test)]
+    failing_writes: std::sync::atomic::AtomicUsize,
+    /// Wake bytes [`WakePipe::drain`] has taken.
+    #[cfg(test)]
+    pub(super) drained: std::sync::atomic::AtomicUsize,
 }
 
 /// Close-on-exec, as C `epicsSocketCreate` makes every descriptor it opens,
@@ -47,10 +55,15 @@ fn pipe() -> io::Result<[RawFd; 2]> {
 }
 
 impl WakePipe {
-    pub(super) fn new() -> io::Result<Self> {
+    pub(super) fn new(poller: &str) -> io::Result<Self> {
         Ok(Self {
             fds: pipe()?,
             pending: AtomicBool::new(false),
+            failures: WakeFailures::new(poller),
+            #[cfg(test)]
+            failing_writes: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            drained: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -72,6 +85,10 @@ impl WakePipe {
                     sink.len(),
                 )
             };
+            #[cfg(test)]
+            if n > 0 {
+                self.drained.fetch_add(n as usize, Ordering::Relaxed);
+            }
             // A short read means the pipe is empty; anything else (including
             // EAGAIN on a platform that made the pipe non-blocking for us)
             // ends the drain too.
@@ -90,11 +107,31 @@ impl WakePipe {
         self.pending.store(false, Ordering::Release);
     }
 
-    pub(super) fn interrupt(&self) -> io::Result<()> {
+    pub(super) fn interrupt(&self) {
         if self.pending.swap(true, Ordering::AcqRel) {
             // A byte is already on its way; a second one would say the same
             // thing and could fill the pipe.
-            return Ok(());
+            return;
+        }
+        match self.write_byte() {
+            Ok(()) => self.failures.went_out(),
+            Err(e) => {
+                // Left up over a pipe no wait finds readable, the flag would
+                // suppress every later interrupt.
+                self.pending.store(false, Ordering::Release);
+                self.failures.failed(&e);
+            }
+        }
+    }
+
+    fn write_byte(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if self
+            .failing_writes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(io::Error::from_raw_os_error(libc::ENOMEM));
         }
         let byte = 1u8;
         // SAFETY: `self.fds[1]` is our open pipe write end; `byte` backs the
@@ -106,10 +143,19 @@ impl WakePipe {
                 1,
             )
         };
-        if n != 1 {
-            return Err(io::Error::last_os_error());
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
         }
-        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl WakePipe {
+    /// Fail the next `n` writes, as a pipe out of memory would.
+    pub(super) fn fail_writes(&self, n: usize) {
+        self.failing_writes.store(n, Ordering::Release);
     }
 }
 
@@ -141,14 +187,14 @@ mod tests {
     fn an_interrupt_that_races_the_drain_is_never_lost() {
         use std::sync::Arc;
 
-        let wake = Arc::new(WakePipe::new().expect("pipe"));
+        let wake = Arc::new(WakePipe::new("test").expect("pipe"));
         let done = Arc::new(AtomicBool::new(false));
         let hammer = {
             let wake = Arc::clone(&wake);
             let done = Arc::clone(&done);
             std::thread::spawn(move || {
                 for _ in 0..20_000 {
-                    wake.interrupt().expect("interrupt");
+                    wake.interrupt();
                 }
                 done.store(true, Ordering::Release);
             })
@@ -178,18 +224,42 @@ mod tests {
         );
     }
 
+    /// A write that fails lowers the flag again: left up over a pipe nothing
+    /// was written to, it would suppress every later interrupt.
+    #[test]
+    fn a_failed_write_leaves_the_next_interrupt_to_write() {
+        let wake = WakePipe::new("test").expect("pipe");
+        let readable = || {
+            let mut pfd = libc::pollfd {
+                fd: wake.read_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` backs the pointer for the whole call.
+            let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+            rc > 0 && pfd.revents & libc::POLLIN != 0
+        };
+        let reported = || wake.failures.reported.load(Ordering::Relaxed) != 0;
+        wake.fail_writes(1);
+        wake.interrupt();
+        assert!(!readable());
+        assert!(reported(), "the failure is reported");
+        wake.interrupt();
+        assert!(readable(), "the interrupt after a failed one writes");
+        assert!(!reported(), "and ends the run");
+    }
+
     #[test]
     fn interrupt_writes_once_until_the_drain_clears_it() {
-        let wake = WakePipe::new().expect("pipe");
-        wake.interrupt().expect("first interrupt writes");
+        let wake = WakePipe::new("test").expect("pipe");
+        wake.interrupt();
         assert!(wake.pending.load(Ordering::Acquire));
         // Second and third are suppressed: one byte is the whole message.
-        wake.interrupt().expect("second interrupt is a no-op");
-        wake.interrupt().expect("third interrupt is a no-op");
+        wake.interrupt();
+        wake.interrupt();
         wake.drain();
         assert!(!wake.pending.load(Ordering::Acquire));
-        wake.interrupt()
-            .expect("interrupt writes again after a drain");
+        wake.interrupt();
         assert!(wake.pending.load(Ordering::Acquire));
     }
 }

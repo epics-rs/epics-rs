@@ -170,9 +170,9 @@ impl ActiveBackend {
     fn new(poller: &str) -> io::Result<Self> {
         let (usable, why) = rtems_kqueue_usable();
         let (backend, name) = if usable {
-            (Self::Kqueue(kqueue::KqueueBackend::new()?), "kqueue")
+            (Self::Kqueue(kqueue::KqueueBackend::new(poller)?), "kqueue")
         } else {
-            (Self::Select(select::SelectBackend::new()?), "select")
+            (Self::Select(select::SelectBackend::new(poller)?), "select")
         };
         crate::stderr_println!("epics-rs: readiness poller {poller}: {name} backend ({why})");
         Ok(backend)
@@ -180,8 +180,8 @@ impl ActiveBackend {
 
     /// No choice to report: `poll` is the only backend off RTEMS.
     #[cfg(not(target_os = "rtems"))]
-    fn new(_poller: &str) -> io::Result<Self> {
-        Ok(Self::Poll(poll::PollBackend::new()?))
+    fn new(poller: &str) -> io::Result<Self> {
+        Ok(Self::Poll(poll::PollBackend::new(poller)?))
     }
 }
 
@@ -203,7 +203,7 @@ impl Backend for ActiveBackend {
         }
     }
 
-    fn interrupt(&self) -> io::Result<()> {
+    fn interrupt(&self) {
         match self {
             #[cfg(target_os = "rtems")]
             Self::Select(b) => b.interrupt(),
@@ -352,8 +352,9 @@ fn admit(_fd: RawFd) -> io::Result<()> {
 trait Backend: Send + Sync + 'static {
     /// Apply `changes`, drop every [`Leaving`] in `closing` (closing its
     /// socket or handing it back), then wait until at least one watched
-    /// interest is ready and push the ready ones into `ready`. Returns without
-    /// error and with an empty `ready` when only [`Backend::interrupt`] fired.
+    /// interest is ready, for at most [`WAIT_BOUND`], and push the ready ones
+    /// into `ready`. Returns without error and with an empty `ready` when only
+    /// [`Backend::interrupt`] fired or the bound passed.
     ///
     /// > **MUST** a change the backend cannot apply goes into `refused` with
     /// > its error, and the others are applied: an `Err` is the wait's own
@@ -384,8 +385,13 @@ trait Backend: Send + Sync + 'static {
         refused: &mut Vec<(Change, io::Error)>,
     ) -> io::Result<()>;
 
-    /// Break a concurrent [`Backend::wait`] out of its syscall.
-    fn interrupt(&self) -> io::Result<()>;
+    /// Break a concurrent [`Backend::wait`] out of its syscall, if it can. A
+    /// wake that does not go out fails nobody, as libevent's `event_add`
+    /// ignores a failed `evthread_notify_base` (pvxs
+    /// `bundle/libevent/event.c:2822-2823`): the change behind it waits in the
+    /// armed set for the poll thread's next turn, at most [`WAIT_BOUND`] away,
+    /// and [`WakeFailures`] reports it.
+    fn interrupt(&self);
 }
 
 /// One direction on one fd: who to wake, what the kernel has been told, and
@@ -537,6 +543,64 @@ enum Turned {
 /// failure costs each parked task in latency, and the poll thread in wake-ups.
 const WAIT_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// The longest one wait blocks, so the poll thread turns at least this often:
+/// an arm whose wake did not go out ([`Backend::interrupt`]) is taken within
+/// it, at the cost of an idle poll thread waking this often.
+const WAIT_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often a run of wakes that do not go out is reported while it lasts.
+const WAKE_FAILURE_REPEAT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The report of wakes that did not go out ([`Backend::interrupt`]), each of
+/// which costs the poller's I/O up to [`WAIT_BOUND`]: the first of a run, then
+/// at most one per [`WAKE_FAILURE_REPEAT`] while the run goes on.
+struct WakeFailures {
+    poller: String,
+    since: std::time::Instant,
+    /// When the current run was last reported, in whole seconds after
+    /// `since`, plus one; 0 while wakes go out.
+    reported: std::sync::atomic::AtomicU64,
+}
+
+impl WakeFailures {
+    fn new(poller: &str) -> Self {
+        Self {
+            poller: poller.to_owned(),
+            since: std::time::Instant::now(),
+            reported: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// The wake went out, which ends a run.
+    fn went_out(&self) {
+        if self.reported.load(Ordering::Relaxed) != 0 {
+            self.reported.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn failed(&self, e: &io::Error) {
+        if self.report_at(self.since.elapsed().as_secs() + 1) {
+            crate::stderr_println!(
+                "epics-rs: readiness poller {} cannot wake its thread, so its I/O \
+                 waits up to {WAIT_BOUND:?} a turn: {e}",
+                self.poller
+            );
+        }
+    }
+
+    /// Whether a failure at `now`, in [`WakeFailures::reported`]'s seconds, is
+    /// reported.
+    fn report_at(&self, now: u64) -> bool {
+        let last = self.reported.load(Ordering::Relaxed);
+        // Another thread's report can be newer than this failure's `now`.
+        let due = last == 0 || now.saturating_sub(last) >= WAKE_FAILURE_REPEAT.as_secs();
+        due && self
+            .reported
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+}
+
 impl Inner {
     /// The armed set, whether or not a panic poisoned its lock: after one,
     /// [`Inner::retire`] still has to sweep it, and every handle still has to
@@ -584,7 +648,8 @@ impl Inner {
                 dirty.push(fd);
             }
         }
-        self.backend.interrupt()
+        self.backend.interrupt();
+        Ok(())
     }
 
     /// [`Inner::let_go`] for a socket that is closed.
@@ -646,7 +711,7 @@ impl Inner {
         // when the poll thread next drains. Waking it now is what holds that
         // window to the wait already in flight rather than to whenever some
         // other fd is next armed.
-        let _ = self.backend.interrupt();
+        self.backend.interrupt();
     }
 
     /// Take the waker for one ready interest and stop watching that direction
@@ -989,7 +1054,7 @@ impl Poller {
     /// Stop the poll thread. Idempotent.
     pub fn shutdown(&self) {
         self.inner.shutdown.store(true, Ordering::Release);
-        let _ = self.inner.backend.interrupt();
+        self.inner.backend.interrupt();
     }
 
     /// How many fds currently hold at least one armed interest. Test and
@@ -1922,7 +1987,7 @@ mod tests {
         let read = parked_read(&poller, server).await;
 
         poller.inner.failing_waits.store(3, Ordering::Release);
-        poller.inner.backend.interrupt().expect("interrupt");
+        poller.inner.backend.interrupt();
         let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while poller.inner.failing_waits.load(Ordering::Acquire) > 0 {
             assert!(
@@ -1960,7 +2025,7 @@ mod tests {
             .inner
             .failing_waits
             .store(usize::MAX, Ordering::Release);
-        poller.inner.backend.interrupt().expect("interrupt");
+        poller.inner.backend.interrupt();
         let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while poller.inner.failing_waits.load(Ordering::Acquire) == usize::MAX {
             assert!(
@@ -1990,7 +2055,7 @@ mod tests {
         let read = parked_read(&poller, server).await;
 
         poller.inner.panic_in_drain.store(true, Ordering::Release);
-        poller.inner.backend.interrupt().expect("interrupt");
+        poller.inner.backend.interrupt();
         let err = tokio::time::timeout(fact_budget::FACT_BUDGET, read)
             .await
             .expect("the parked read resolves")
@@ -2034,6 +2099,31 @@ mod tests {
             interest,
             action,
         }
+    }
+
+    /// A run of wakes that do not go out is reported at its first failure,
+    /// then once per [`WAKE_FAILURE_REPEAT`] while it lasts; a wake that goes
+    /// out ends the run.
+    #[test]
+    fn a_run_of_failed_wakes_is_reported_first_then_once_a_minute() {
+        let failures = WakeFailures::new("test");
+        let repeat = WAKE_FAILURE_REPEAT.as_secs();
+        assert!(failures.report_at(1), "the first of a run");
+        assert!(!failures.report_at(2));
+        assert!(!failures.report_at(repeat));
+        assert!(failures.report_at(1 + repeat), "a period on");
+        assert!(!failures.report_at(2 + repeat));
+        failures.went_out();
+        assert!(failures.report_at(3 + repeat), "the first of the next run");
+    }
+
+    /// A failure timed before another thread's report, which it sees, is
+    /// inside that report's period.
+    #[test]
+    fn a_failure_older_than_the_last_report_is_not_reported() {
+        let failures = WakeFailures::new("test");
+        assert!(failures.report_at(5));
+        assert!(!failures.report_at(4));
     }
 
     /// A refusal leaves with its socket though the socket's other direction
@@ -2204,7 +2294,7 @@ mod tests {
         inner.failing_waits.store(1, Ordering::Release);
         assert!(matches!(inner.turn(&mut turn), Turned::Retry(_)));
 
-        inner.backend.interrupt().expect("interrupt");
+        inner.backend.interrupt();
         assert!(matches!(inner.turn(&mut turn), Turned::Waited));
         assert!(
             turn.ready.is_empty(),
@@ -2510,7 +2600,7 @@ mod tests {
             limit.rlim_cur = 1;
             assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
         }
-        poller.inner.backend.interrupt().expect("interrupt");
+        poller.inner.backend.interrupt();
         parked_rx
             .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("the parked read is woken");
@@ -2518,6 +2608,147 @@ mod tests {
             std::task::Poll::Ready(Err(e)) => assert_eq!(e.kind(), io::ErrorKind::Other, "{e}"),
             other => panic!("the read on a stopped poller did not fail: {other:?}"),
         }
+    }
+
+    /// A wake that does not go out fails no arm: the arm waits in the set
+    /// for the poll thread's next turn, which the next interrupt still brings.
+    #[cfg(not(target_os = "rtems"))]
+    #[test]
+    fn an_arm_whose_wake_fails_is_taken_on_the_next_turn() {
+        let inner = bare_inner();
+        let ActiveBackend::Poll(backend) = &inner.backend;
+        let wait_broken = || {
+            let mut pfd = libc::pollfd {
+                fd: backend.wake().read_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` backs the pointer for the whole call.
+            unsafe { libc::poll(&mut pfd, 1, 0) > 0 }
+        };
+        let (server, mut client) = pair();
+        let (parked, parked_rx) = signal();
+
+        backend.wake().fail_writes(1);
+        inner
+            .arm(server.as_raw_fd(), Interest::Read, &parked)
+            .expect("an arm whose wake failed is still an arm");
+        assert!(!wait_broken());
+        inner.backend.interrupt();
+        assert!(wait_broken(), "the next interrupt breaks the wait");
+
+        client.write_all(b"x").expect("write");
+        assert!(matches!(inner.turn(&mut Turn::default()), Turned::Waited));
+        parked_rx
+            .try_recv()
+            .expect("the turn takes the arm and wakes its task");
+        inner.disarm_all(server.into());
+    }
+
+    /// An arm whose wake failed, on an idle poller whose thread is already
+    /// waiting, is taken all the same: no event ends that wait, so the
+    /// [`WAIT_BOUND`] it was started with must.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_idle_poller_takes_an_arm_whose_wake_failed() {
+        let poller = Poller::new("RDTI", ThreadPriority::CaServerHigh).expect("poller");
+        let (server, mut client) = pair();
+        let stream = poller.stream(server).expect("stream");
+        let poll = wait_syscall(ActiveBackend::new("RDTR").expect("backend"));
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !waiting_in("RDTI", poll) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the poll thread never waited"
+            );
+            std::thread::yield_now();
+        }
+
+        let ActiveBackend::Poll(backend) = &poller.inner.backend;
+        backend.wake().fail_writes(1);
+        let (parked, parked_rx) = signal();
+        let mut cx = std::task::Context::from_waker(&parked);
+        let mut byte = [0u8; 1];
+        let mut buf = tokio::io::ReadBuf::new(&mut byte);
+        assert!(stream.inner.poll_read(&mut cx, &mut buf).is_pending());
+        client.write_all(b"x").expect("write");
+        parked_rx
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the bound ends the wait the failed wake could not");
+    }
+
+    /// Whether this process's thread named `name` sleeps in syscall `nr`.
+    #[cfg(target_os = "linux")]
+    fn waiting_in(name: &str, nr: libc::c_long) -> bool {
+        std::fs::read_dir("/proc/self/task")
+            .expect("/proc/self/task")
+            .filter_map(Result::ok)
+            .filter(|task| {
+                std::fs::read_to_string(task.path().join("comm"))
+                    .is_ok_and(|comm| comm.trim_end() == name)
+            })
+            .any(|task| {
+                task.file_name()
+                    .to_str()
+                    .and_then(|tid| tid.parse().ok())
+                    .and_then(blocked_in)
+                    == Some(nr)
+            })
+    }
+
+    /// The syscall a thread blocked in `backend`'s wait sleeps in, which the
+    /// arch and libc pick (`poll`, `ppoll`, `ppoll_time64`; `select`,
+    /// `pselect6`): read off a thread blocked in a wait of its own.
+    #[cfg(target_os = "linux")]
+    pub(super) fn wait_syscall<B: Backend + Send + Sync + 'static>(backend: B) -> libc::c_long {
+        let backend = Arc::new(backend);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let (backend, stop) = (Arc::clone(&backend), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                tid_tx.send(this_thread()).expect("send");
+                while !stop.load(Ordering::Acquire) {
+                    backend
+                        .wait(&[], &mut Vec::new(), &mut Vec::new(), &mut Vec::new())
+                        .expect("wait");
+                }
+            })
+        };
+        let tid = tid_rx.recv().expect("the waiter's tid");
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let nr = loop {
+            if let Some(nr) = blocked_in(tid) {
+                break nr;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the reference waiter never blocked"
+            );
+            std::thread::yield_now();
+        };
+        stop.store(true, Ordering::Release);
+        backend.interrupt();
+        waiter.join().expect("join");
+        nr
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn this_thread() -> libc::pid_t {
+        // SAFETY: `gettid` takes no arguments and cannot fail.
+        unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t }
+    }
+
+    /// The syscall thread `tid` of this process sleeps in, if it sleeps.
+    #[cfg(target_os = "linux")]
+    pub(super) fn blocked_in(tid: libc::pid_t) -> Option<libc::c_long> {
+        std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall"))
+            .ok()?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+            .filter(|&nr| nr >= 0)
     }
 
     /// The poll thread's exit sweep: a parked task is woken, its next arm is

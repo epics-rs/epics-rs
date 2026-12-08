@@ -94,7 +94,7 @@ use std::io;
 use std::os::fd::RawFd;
 use std::sync::Mutex;
 
-use super::{Action, Backend, Change, Interest, Leaving, check_fd};
+use super::{Action, Backend, Change, Interest, Leaving, WakeFailures, check_fd};
 
 /// `sys/event.h:35,36,45`.
 const EVFILT_READ: i16 = -1;
@@ -212,10 +212,11 @@ pub(super) struct KqueueBackend {
     /// [`KqueueBackend::wait`]; the lock is what lets that be true behind the
     /// `&self` the trait takes, and it is never contended.
     bufs: Mutex<Bufs>,
+    wake_failures: WakeFailures,
 }
 
 impl KqueueBackend {
-    pub(super) fn new() -> io::Result<Self> {
+    pub(super) fn new(poller: &str) -> io::Result<Self> {
         // SAFETY: no arguments, no pointers.
         let kq = unsafe { kqueue() };
         if kq < 0 {
@@ -227,6 +228,7 @@ impl KqueueBackend {
                 changes: Vec::new(),
                 events: vec![KEvent::zeroed(); EVENTS_PER_WAIT],
             }),
+            wake_failures: WakeFailures::new(poller),
         };
         let wake = KEvent::set(WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0);
         backend.apply(&[wake])?;
@@ -302,18 +304,17 @@ impl Backend for KqueueBackend {
         // so it leaves after the deletes, and a call carrying one returns
         // without blocking.
         closing.retain(|leaving| leaving.back.is_some());
-        let now = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        let timeout: *const libc::timespec = if closing.is_empty() && refused.is_empty() {
-            std::ptr::null()
+        let wait = if closing.is_empty() && refused.is_empty() {
+            super::WAIT_BOUND
         } else {
-            &now
+            std::time::Duration::ZERO
+        };
+        let timeout = libc::timespec {
+            tv_sec: wait.as_secs() as libc::time_t,
+            tv_nsec: wait.subsec_nanos() as libc::c_long,
         };
 
-        // SAFETY: both buffers and `now` outlive the call; a null timeout is
-        // the documented "block until an event" argument. A change handed
+        // SAFETY: both buffers and `timeout` outlive the call. A change handed
         // again after a failed call is the `Backend::wait` MUST's no-op: an
         // `EV_ADD` of a registered filter modifies it in place, and an
         // `EV_DELETE` of one already gone is an `EV_ERROR` the walk below
@@ -325,7 +326,7 @@ impl Backend for KqueueBackend {
                 submit.len() as libc::c_int,
                 events.as_mut_ptr(),
                 events.len() as libc::c_int,
-                timeout,
+                &timeout,
             )
         };
         if rc < 0 {
@@ -369,9 +370,12 @@ impl Backend for KqueueBackend {
         Ok(())
     }
 
-    fn interrupt(&self) -> io::Result<()> {
+    fn interrupt(&self) {
         let trigger = KEvent::set(WAKE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER);
-        self.apply(&[trigger])
+        match self.apply(&[trigger]) {
+            Ok(()) => self.wake_failures.went_out(),
+            Err(e) => self.wake_failures.failed(&e),
+        }
     }
 }
 
@@ -397,6 +401,9 @@ const _: () = {
     assert!(offset_of!(KEvent, data) == 16);
     assert!(offset_of!(KEvent, udata) == 24);
     assert!(offset_of!(KEvent, ext) == 32);
+    // `arm-rtems6-gcc`: newlib's 64-bit `time_t`, then a `long`.
+    assert!(size_of::<libc::timespec>() == 16);
+    assert!(offset_of!(libc::timespec, tv_nsec) == 8);
 };
 
 /// `EV_CLEAR` is the edge-triggered flag the module doc bans for socket

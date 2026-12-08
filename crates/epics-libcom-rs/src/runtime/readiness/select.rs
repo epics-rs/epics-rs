@@ -95,8 +95,8 @@ struct Sets {
 }
 
 /// `struct timeval`. Declared for the same reason as [`FdSet`]; a wait passes
-/// a null pointer (block until something is ready), or a zero one when it has
-/// a refusal to deliver or a closed fd to find.
+/// [`WAIT_BOUND`](super::WAIT_BOUND), or zero when it has a refusal to
+/// deliver or a closed fd to find.
 #[repr(C)]
 struct TimeVal {
     tv_sec: libc::time_t,
@@ -134,8 +134,8 @@ pub(super) struct SelectBackend {
 }
 
 impl SelectBackend {
-    pub(super) fn new() -> io::Result<Self> {
-        let wake = WakePipe::new()?;
+    pub(super) fn new(poller: &str) -> io::Result<Self> {
+        let wake = WakePipe::new(poller)?;
         let fd = wake.read_fd();
         if (fd as usize) >= FD_CAPACITY {
             return Err(io::Error::other(format!(
@@ -228,26 +228,25 @@ impl Backend for SelectBackend {
                 let sets = self.sets.lock().expect("readiness select sets poisoned");
                 (sets.read, sets.write, sets.nfds)
             };
-            let mut now = TimeVal {
-                tv_sec: 0,
-                tv_usec: 0,
-            };
-            let timeout: *mut TimeVal = if refused.is_empty() {
-                std::ptr::null_mut()
+            let wait = if refused.is_empty() {
+                super::WAIT_BOUND
             } else {
-                &mut now
+                std::time::Duration::ZERO
             };
-            // SAFETY: both sets and `now` outlive the call, and the sets are
-            // `nfds`-bit addressable by construction (every fd was
-            // range-checked above); the null timeout is the documented "block
-            // indefinitely" argument.
+            let mut timeout = TimeVal {
+                tv_sec: wait.as_secs() as libc::time_t,
+                tv_usec: wait.subsec_micros() as libc::c_long,
+            };
+            // SAFETY: both sets and `timeout` outlive the call, and the sets
+            // are `nfds`-bit addressable by construction (every fd was
+            // range-checked above).
             let rc = unsafe {
                 select(
                     nfds,
                     &mut read_set,
                     &mut write_set,
                     std::ptr::null_mut(),
-                    timeout,
+                    &mut timeout,
                 )
             };
             if rc >= 0 {
@@ -270,7 +269,7 @@ impl Backend for SelectBackend {
         Ok(())
     }
 
-    fn interrupt(&self) -> io::Result<()> {
+    fn interrupt(&self) {
         self.wake.interrupt()
     }
 }
@@ -366,7 +365,7 @@ mod tests {
     fn an_fd_past_capacity_is_refused_alone() {
         use std::io::Write;
         use std::os::fd::AsRawFd;
-        let backend = SelectBackend::new().expect("backend");
+        let backend = SelectBackend::new("test").expect("backend");
         let (mut client, server) = pair();
         client.write_all(b"x").expect("peer write");
         let past = arm(FD_CAPACITY as RawFd + 1, Interest::Read);
@@ -399,7 +398,7 @@ mod tests {
     /// all.
     #[test]
     fn a_registration_outlives_the_wait_that_placed_it() {
-        let backend = SelectBackend::new().expect("backend");
+        let backend = SelectBackend::new("test").expect("backend");
         let (mut a, b) = {
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
             let addr = listener.local_addr().expect("local_addr");
@@ -443,7 +442,7 @@ mod tests {
             interest: Interest::Read,
             action: Action::Disarm,
         };
-        backend.interrupt().expect("interrupt");
+        backend.interrupt();
         backend
             .wait(&[disarm], &mut Vec::new(), &mut ready, &mut Vec::new())
             .expect("third wait");
@@ -452,19 +451,43 @@ mod tests {
 
     #[test]
     fn an_interrupt_breaks_a_blocked_wait() {
-        let backend = std::sync::Arc::new(SelectBackend::new().expect("backend"));
+        use std::sync::atomic::Ordering;
+        let backend = std::sync::Arc::new(SelectBackend::new("test").expect("backend"));
         let waker = std::sync::Arc::clone(&backend);
+        #[cfg(target_os = "linux")]
+        let (select, waiter) = (
+            super::super::tests::wait_syscall(SelectBackend::new("ref").expect("backend")),
+            super::super::tests::this_thread(),
+        );
         let handle = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            waker.interrupt().expect("interrupt");
+            #[cfg(target_os = "linux")]
+            {
+                let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+                while super::super::tests::blocked_in(waiter) != Some(select) {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the wait never blocked"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+            waker.interrupt();
         });
-        let mut ready = Vec::new();
-        // No armed fd at all: the only thing that can end this wait is the
-        // self-pipe.
-        backend
-            .wait(&[], &mut Vec::new(), &mut ready, &mut Vec::new())
-            .expect("wait");
-        assert!(ready.is_empty());
+        // No armed fd at all: the self-pipe ends a wait, or its bound. A wait
+        // drains the pipe only when it found it readable, so the loop ends on
+        // the wait the interrupt's own byte ended.
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while backend.wake.drained.load(Ordering::Relaxed) == 0 {
+            let mut ready = Vec::new();
+            backend
+                .wait(&[], &mut Vec::new(), &mut ready, &mut Vec::new())
+                .expect("wait");
+            assert!(ready.is_empty());
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no wait took the interrupt's wake"
+            );
+        }
         handle.join().expect("join");
     }
 
@@ -493,12 +516,12 @@ mod tests {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let backend = SelectBackend::new().expect("backend");
+        let backend = SelectBackend::new("test").expect("backend");
         let (_client, server) = pair();
         let (mut live_client, live) = pair();
         let fd = server.as_raw_fd();
         let mut ready = Vec::new();
-        backend.interrupt().expect("interrupt");
+        backend.interrupt();
         backend
             .wait(
                 &[
@@ -536,7 +559,7 @@ mod tests {
     fn a_socket_given_back_with_its_delete_closes_after_the_bit_clears() {
         use std::io::Write;
         use std::os::fd::AsRawFd;
-        let backend = SelectBackend::new().expect("backend");
+        let backend = SelectBackend::new("test").expect("backend");
         let (mut client, server) = pair();
         let fd = server.as_raw_fd();
         let socket = SocketId::of(&server);
@@ -561,7 +584,7 @@ mod tests {
         };
         let mut closing = vec![Leaving::close(std::os::fd::OwnedFd::from(server))];
         ready.clear();
-        backend.interrupt().expect("interrupt");
+        backend.interrupt();
         backend
             .wait(&[disarm], &mut closing, &mut ready, &mut Vec::new())
             .expect("the bit is clear before the fd is closed");

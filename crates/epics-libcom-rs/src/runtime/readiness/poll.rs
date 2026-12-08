@@ -74,8 +74,8 @@ impl Entries {
 }
 
 impl PollBackend {
-    pub(super) fn new() -> io::Result<Self> {
-        let wake = WakePipe::new()?;
+    pub(super) fn new(poller: &str) -> io::Result<Self> {
+        let wake = WakePipe::new(poller)?;
         let fds = vec![libc::pollfd {
             fd: wake.read_fd(),
             events: libc::POLLIN,
@@ -124,9 +124,13 @@ impl Backend for PollBackend {
         closing.clear();
 
         let fds = &mut entries.fds;
-        let timeout = if refused.is_empty() { -1 } else { 0 };
+        let timeout = if refused.is_empty() {
+            super::WAIT_BOUND.as_millis() as libc::c_int
+        } else {
+            0
+        };
         // SAFETY: `fds` backs the pointer for `fds.len()` entries for the
-        // whole call; a timeout of -1 blocks until an entry is ready.
+        // whole call.
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if rc < 0 {
             return Err(io::Error::last_os_error());
@@ -151,8 +155,15 @@ impl Backend for PollBackend {
         Ok(())
     }
 
-    fn interrupt(&self) -> io::Result<()> {
+    fn interrupt(&self) {
         self.wake.interrupt()
+    }
+}
+
+#[cfg(test)]
+impl PollBackend {
+    pub(super) fn wake(&self) -> &WakePipe {
+        &self.wake
     }
 }
 
@@ -192,7 +203,7 @@ mod tests {
     /// through `c`'s stale index past the end.
     #[test]
     fn a_disarm_keeps_the_entry_moved_into_its_place() {
-        let backend = PollBackend::new().expect("backend");
+        let backend = PollBackend::new("test").expect("backend");
         let pairs = [readable(), readable(), readable()];
         let [a, b, c] = [0, 1, 2].map(|i| pairs[i].0.as_raw_fd());
         let mut ready = Vec::new();

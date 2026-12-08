@@ -3749,7 +3749,6 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
 
         let mut offset = 0;
         awaiting = 0;
-        let mut admission = super::types::ReadAdmission::default();
         loop {
             // The shared framing step (`next_frame`) — "await more bytes" and
             // "this peer is definitively malformed" are its answer, not this
@@ -4261,7 +4260,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // libca raises it inside `executeResponse`
                     // (`cac.cpp:1082-1119`) before the next response, and a
                     // tool like `caput` exits on that readback. Past the
-                    // circuit's share of queued reads it is folded and
+                    // circuit's bound of queued exceptions it is folded and
                     // counted, so the loop never waits on user code.
                     let frame = super::types::ServerErrorFrame {
                         eca_status,
@@ -4277,7 +4276,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         // (`cac::writeExcep`, `cac.cpp:1053`).
                         let channel =
                             (exception.op == super::types::CaOp::Put).then_some(echo.available);
-                        if let Some((ticket, folded)) = exceptions.admit(&mut admission) {
+                        if let Some((ticket, folded)) = exceptions.admit() {
                             if folded > 0 {
                                 let _ = event_tx.send(TransportEvent::ServerException {
                                     exception: Box::new(exceptions.folded_exception(folded)),
@@ -9942,9 +9941,8 @@ mod reply_fence_tests {
         frame
     }
 
-    /// A burst of server exceptions past the circuit's share of queued reads
-    /// is handed on whole: the gate admits its reads, not each exception, as
-    /// libca raises every one (`cac.cpp:1082-1119`).
+    /// A burst of server exceptions within the circuit's bound is handed on
+    /// whole, as libca raises every one (`cac.cpp:1082-1119`).
     #[tokio::test]
     async fn a_burst_of_server_exceptions_is_handed_on_whole() {
         let (mut client, mut event_rx, _in_flight, io) = circuit();
@@ -9971,39 +9969,37 @@ mod reply_fence_tests {
         assert_eq!(raised, 100);
     }
 
-    /// A circuit with its share of reads queued and none raised folds the
-    /// next read's exceptions and reads on, and raises their count as its
-    /// reading ends.
+    /// A circuit with its bound of exceptions queued and none raised folds
+    /// the next and reads on, and raises their count as its reading ends.
     #[tokio::test]
-    async fn exceptions_past_the_share_are_folded_and_the_circuit_reads_on() {
+    async fn exceptions_past_the_bound_are_folded_and_the_circuit_reads_on() {
+        use super::super::types::PENDING_EXCEPTIONS_PER_CIRCUIT;
         let (mut client, mut event_rx, _in_flight, io) = circuit();
-        let mut held = Vec::new();
-        for n in 0..40 {
-            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-            io.insert_read(
-                IOID + n,
-                super::super::types::ReadWaiter::OneShot {
-                    cid: 0x2A,
-                    mode: super::super::types::ReadReplyMode::Plain,
-                    reply_tx,
-                },
-            );
-            let read = [
-                write_refused(),
-                frame(CA_PROTO_READ_NOTIFY, IOID + n, Some(2.5)),
-            ];
-            send(&mut client, &read).await;
-            let answer = tokio::time::timeout(fact_budget::FACT_BUDGET, reply_rx)
-                .await
-                .expect("the read loop waited for an exception handler")
-                .expect("answered, not dropped");
-            held.push(answer);
-        }
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        io.insert_read(
+            IOID,
+            super::super::types::ReadWaiter::OneShot {
+                cid: 0x2A,
+                mode: super::super::types::ReadReplyMode::Plain,
+                reply_tx,
+            },
+        );
+        let mut frames = vec![write_refused(); PENDING_EXCEPTIONS_PER_CIRCUIT + 8];
+        frames.push(frame(CA_PROTO_READ_NOTIFY, IOID, Some(2.5)));
+        send(&mut client, &frames).await;
+        let _answer = tokio::time::timeout(fact_budget::FACT_BUDGET, reply_rx)
+            .await
+            .expect("the read loop waited for an exception handler")
+            .expect("answered, not dropped");
         let mut raised = Vec::new();
         while let Ok(event) = event_rx.try_recv() {
             raised.push(event);
         }
-        assert_eq!(raised.len(), 32, "the circuit's share is handed on");
+        assert_eq!(
+            raised.len(),
+            PENDING_EXCEPTIONS_PER_CIRCUIT,
+            "the circuit's bound is handed on"
+        );
         drop(client);
         let folded = tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv())
             .await

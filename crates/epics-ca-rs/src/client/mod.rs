@@ -6782,10 +6782,7 @@ mod disconnect_transition_tests {
             source: types::ExceptionSite::NullFile,
         };
 
-        let admit = || {
-            let mut read = types::ReadAdmission::default();
-            gate.admit(&mut read).expect("within the circuit's share").0
-        };
+        let admit = || gate.admit().expect("within the circuit's bound").0;
         let open = exception(CaOp::Put);
         raise_server_exception(&channels, &slot, open, Some(42), admit(), &queue);
         let gone = exception(CaOp::Put);

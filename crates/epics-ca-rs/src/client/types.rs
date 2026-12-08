@@ -2817,40 +2817,25 @@ pub(crate) fn server_exception(err: ServerErrorFrame) -> Option<CaException> {
     })
 }
 
-/// The reads whose server exceptions one circuit may have queued on the
-/// lane. Past it the circuit folds a read's exceptions into a count rather
-/// than queue them: without a bound a server answering a stream of failing
-/// requests while a callback blocks would grow the lane without limit, and
-/// the read loop that waited for room instead, as libca's receive thread
-/// waits for the callback lock (`tcpiiu.cpp:502`), would read no reply,
-/// echo or watchdog notice until the callbacks ahead of it drained, not
-/// one batch. A read's exceptions are admitted together, so a burst that
-/// arrives in one read is raised whole, as libca raises each
-/// (`cac.cpp:1082-1119`).
-const PENDING_EXCEPTION_READS_PER_CIRCUIT: usize = 32;
+/// Exceptions a circuit may hold queued and unraised; past it they are only
+/// counted, so a blocked callback neither grows the lane nor stalls the read
+/// loop. 32 bytes is the shortest `CA_PROTO_ERROR`: eight default reads fit.
+pub(crate) const PENDING_EXCEPTIONS_PER_CIRCUIT: usize = 8 * crate::protocol::COM_BUF_SIZE / 32;
 
-/// A circuit's reads with server exceptions queued and not yet all raised,
-/// and the exceptions it folded since it last admitted a read.
+/// A circuit's server exceptions queued and not yet raised, and those it
+/// folded since it last admitted one.
 pub(crate) struct ExceptionGate {
     server_addr: SocketAddr,
     pending: AtomicUsize,
     folded: AtomicU64,
 }
 
-/// The place in its circuit's [`ExceptionGate`] that one read's exceptions
-/// hold, given back once the last of them has been raised.
-pub(crate) type ExceptionTicket = Arc<ReadPlace>;
+/// The place in its circuit's [`ExceptionGate`] that one exception holds,
+/// with the folded count raised ahead of it, given back once both have been
+/// raised.
+pub(crate) type ExceptionTicket = Arc<ExceptionPlace>;
 
-pub(crate) struct ReadPlace(Arc<ExceptionGate>);
-
-/// One read's answer from the gate, asked at its first exception.
-#[derive(Default)]
-pub(crate) enum ReadAdmission {
-    #[default]
-    Unasked,
-    Admitted(ExceptionTicket),
-    Folded,
-}
+pub(crate) struct ExceptionPlace(Arc<ExceptionGate>);
 
 impl ExceptionGate {
     pub(crate) fn new(server_addr: SocketAddr) -> Arc<Self> {
@@ -2861,46 +2846,32 @@ impl ExceptionGate {
         })
     }
 
-    /// The ticket for an exception of the read `read` answers for, and the
-    /// count folded before that read, to be raised ahead of it; `None`, the
-    /// exception counted folded, for a read that came while
-    /// [`PENDING_EXCEPTION_READS_PER_CIRCUIT`] reads were queued.
-    pub(crate) fn admit(
-        self: &Arc<Self>,
-        read: &mut ReadAdmission,
-    ) -> Option<(ExceptionTicket, u64)> {
-        let mut folded_before = 0;
-        if let ReadAdmission::Unasked = read {
-            let admitted = self
-                .pending
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                    (n < PENDING_EXCEPTION_READS_PER_CIRCUIT).then_some(n + 1)
-                })
-                .is_ok();
-            *read = if admitted {
-                folded_before = self.folded.swap(0, Ordering::AcqRel);
-                ReadAdmission::Admitted(Arc::new(ReadPlace(self.clone())))
-            } else {
-                ReadAdmission::Folded
-            };
+    /// The ticket for one exception, and the count folded before it, to be
+    /// raised ahead of it; `None`, the exception counted folded, while
+    /// [`PENDING_EXCEPTIONS_PER_CIRCUIT`] are queued.
+    pub(crate) fn admit(self: &Arc<Self>) -> Option<(ExceptionTicket, u64)> {
+        let admitted = self
+            .pending
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < PENDING_EXCEPTIONS_PER_CIRCUIT).then_some(n + 1)
+            })
+            .is_ok();
+        if !admitted {
+            self.folded.fetch_add(1, Ordering::AcqRel);
+            metrics::counter!("ca_client_exceptions_folded_total").increment(1);
+            return None;
         }
-        match read {
-            ReadAdmission::Admitted(ticket) => Some((ticket.clone(), folded_before)),
-            _ => {
-                self.folded.fetch_add(1, Ordering::AcqRel);
-                metrics::counter!("ca_client_exceptions_folded_total").increment(1);
-                None
-            }
-        }
+        let folded_before = self.folded.swap(0, Ordering::AcqRel);
+        Some((Arc::new(ExceptionPlace(self.clone())), folded_before))
     }
 
-    /// The count folded since the last read admitted, with a ticket to
+    /// The count folded since the last exception admitted, with a ticket to
     /// raise it under as the circuit's reading ends; `None` when none was.
     pub(crate) fn end(self: &Arc<Self>) -> Option<(ExceptionTicket, u64)> {
         let folded = self.folded.swap(0, Ordering::AcqRel);
         (folded > 0).then(|| {
             self.pending.fetch_add(1, Ordering::AcqRel);
-            (Arc::new(ReadPlace(self.clone())), folded)
+            (Arc::new(ExceptionPlace(self.clone())), folded)
         })
     }
 
@@ -2921,7 +2892,7 @@ impl ExceptionGate {
     }
 }
 
-impl Drop for ReadPlace {
+impl Drop for ExceptionPlace {
     fn drop(&mut self) {
         self.0.pending.fetch_sub(1, Ordering::AcqRel);
     }
@@ -2931,29 +2902,23 @@ impl Drop for ReadPlace {
 mod exception_gate_tests {
     use super::*;
 
-    /// A read's exceptions take one place, however many. A circuit holding
-    /// its full share of reads folds the next read's, and raises their
-    /// count ahead of the next read it admits once one is raised.
+    /// Each exception takes a place, however many one read carries. A
+    /// circuit with every place held folds the next, and raises their count
+    /// ahead of the next it admits once one is raised.
     #[test]
-    fn the_gate_admits_a_read_whole_and_raises_what_it_folds() {
+    fn the_gate_bounds_queued_exceptions_and_raises_what_it_folds() {
         let gate = ExceptionGate::new("127.0.0.1:5064".parse().unwrap());
-        let mut held: Vec<_> = (0..PENDING_EXCEPTION_READS_PER_CIRCUIT)
-            .map(|_| {
-                let mut read = ReadAdmission::default();
-                (0..100)
-                    .map(|_| gate.admit(&mut read).expect("within its share").0)
-                    .collect::<Vec<_>>()
-            })
+        let mut held: Vec<_> = (0..PENDING_EXCEPTIONS_PER_CIRCUIT)
+            .map(|_| gate.admit().expect("within the bound").0)
             .collect();
-        let mut late = ReadAdmission::default();
-        assert!(gate.admit(&mut late).is_none(), "admitted past its share");
-        assert!(gate.admit(&mut late).is_none(), "a folded read admitted");
+        assert!(gate.admit().is_none(), "admitted past the bound");
+        assert!(gate.admit().is_none(), "admitted past the bound");
         drop(held.pop());
-        let mut next = ReadAdmission::default();
-        let (_ticket, folded) = gate
-            .admit(&mut next)
-            .expect("a raised read frees its place");
-        assert_eq!(folded, 2, "the folded count is raised ahead of the read");
+        let (_ticket, folded) = gate.admit().expect("a raised exception frees its place");
+        assert_eq!(
+            folded, 2,
+            "the folded count is raised ahead of the exception"
+        );
         assert!(gate.end().is_none(), "the count raised twice");
     }
 }

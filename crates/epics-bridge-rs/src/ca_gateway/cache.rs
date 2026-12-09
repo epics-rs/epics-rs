@@ -102,6 +102,11 @@ pub struct GwPvEntry {
     /// `pv->propMonitor()` on `vc->needPosting() && client_mask ==
     /// DBE_PROPERTY` under `-no_cache` (`gatePv.cc:1749-1752`).
     pub prop_interest: Vec<u32>,
+    /// Synthetic IDs of downstream clients with an open monitor selecting
+    /// `DBE_LOG` on this PV, which hold the upstream log monitor open in
+    /// archive mode (C `-archive`, gatePv.cc:1707-1712, 1742-1747,
+    /// 1812-1818). Empty unless the gateway runs in archive mode.
+    pub log_interest: Vec<u32>,
     /// When the current state was entered. Used by cleanup to evict
     /// PVs that have been Inactive/Dead/Disconnect for too long.
     pub state_since: Instant,
@@ -126,6 +131,7 @@ impl GwPvEntry {
             subscribers: Vec::new(),
             monitor_interest: Vec::new(),
             prop_interest: Vec::new(),
+            log_interest: Vec::new(),
             state_since: Instant::now(),
             event_count: 0,
             total_alive: Duration::ZERO,
@@ -234,6 +240,31 @@ impl GwPvEntry {
     /// How many downstream `DBE_PROPERTY` monitors are open on this PV.
     pub fn property_interest_count(&self) -> usize {
         self.prop_interest.len()
+    }
+
+    /// Record a downstream monitor selecting `DBE_LOG` opening on this PV.
+    /// `true` when it is the first, the edge that opens the upstream log
+    /// monitor; a sid already counted changes nothing.
+    pub fn add_log_interest(&mut self, sid: u32) -> bool {
+        if self.log_interest.contains(&sid) {
+            return false;
+        }
+        self.log_interest.push(sid);
+        self.log_interest.len() == 1
+    }
+
+    /// Record a downstream monitor closing on this PV. `true` when it was
+    /// the last selecting `DBE_LOG`, the edge that drops the upstream log
+    /// monitor; a sid not counted changes nothing.
+    pub fn remove_log_interest(&mut self, sid: u32) -> bool {
+        let before = self.log_interest.len();
+        self.log_interest.retain(|s| *s != sid);
+        before != self.log_interest.len() && self.log_interest.is_empty()
+    }
+
+    /// How many downstream monitors selecting `DBE_LOG` are open on this PV.
+    pub fn log_interest_count(&self) -> usize {
+        self.log_interest.len()
     }
 
     /// Update cached snapshot from a new upstream event.
@@ -616,6 +647,21 @@ mod tests {
             !e.remove_property_interest(2),
             "removing from an empty set is a no-op"
         );
+    }
+
+    /// The log monitor opens on the first `DBE_LOG` monitor and drops with
+    /// the last; a duplicate or an uncounted sid is no edge.
+    #[test]
+    fn log_interest_edge_transitions() {
+        let mut e = GwPvEntry::new_connecting("TEMP");
+        assert!(e.add_log_interest(1), "the first is the open edge");
+        assert!(!e.add_log_interest(2), "a second is no edge");
+        assert!(!e.add_log_interest(2), "a duplicate is no edge");
+        assert!(!e.remove_log_interest(999), "an uncounted sid is no edge");
+        assert!(!e.remove_log_interest(1), "one of two is no edge");
+        assert_eq!(e.log_interest_count(), 1);
+        assert!(e.remove_log_interest(2), "the last is the drop edge");
+        assert!(!e.remove_log_interest(2), "an empty set is no edge");
     }
 
     /// Value interest and property interest are independent refcounts: a

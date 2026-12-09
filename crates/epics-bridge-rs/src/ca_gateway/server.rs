@@ -242,6 +242,15 @@ pub struct GatewayConfig {
     /// the raw `CaChannel::subscribe()` default would add. Build from a
     /// `-mask` spec string with [`resolve_event_mask`].
     pub event_mask: u16,
+    /// Archive mode (C `-archive`, `gateResources.h` `archiveMode`): a
+    /// downstream monitor selecting `DBE_LOG` is served from an upstream
+    /// `DBE_LOG` monitor of its own, opened while one is open, so it sees
+    /// the IOC's archive deadband (`ADEL`) rather than every change; and an
+    /// upstream value event posts `DBE_VALUE`, with `DBE_ALARM` only when
+    /// its status or severity changed (gatePv.cc:1446-1459, 1467-1530).
+    /// Off by default, where every upstream value event posts
+    /// `DBE_VALUE | DBE_LOG | DBE_ALARM`.
+    pub archive: bool,
     /// Optional TLS server config for downstream connections.
     /// Available with the `ca-gateway-tls` feature.
     #[cfg(feature = "ca-gateway-tls")]
@@ -310,6 +319,7 @@ impl Default for GatewayConfig {
             read_only: false,
             cache_mode: CacheMode::default(),
             event_mask: DEFAULT_EVENT_MASK,
+            archive: false,
             #[cfg(feature = "ca-gateway-tls")]
             tls: None,
             #[cfg(feature = "ca-gateway-tls")]
@@ -345,7 +355,8 @@ impl std::fmt::Debug for GatewayConfig {
             .field("reconnect_inhibit", &self.reconnect_inhibit)
             .field("read_only", &self.read_only)
             .field("cache_mode", &self.cache_mode)
-            .field("event_mask", &self.event_mask);
+            .field("event_mask", &self.event_mask)
+            .field("archive", &self.archive);
         #[cfg(feature = "ca-gateway-tls")]
         {
             d.field("tls", &self.tls.as_ref().map(|_| "<ServerConfig>"));
@@ -404,6 +415,39 @@ pub fn resolve_event_mask(spec: Option<&str>) -> u16 {
     match spec.map(parse_event_mask) {
         Some(m) if m != 0 => m,
         _ => DEFAULT_EVENT_MASK,
+    }
+}
+
+/// A downstream monitor closed: drop each upstream monitor it was the last
+/// to hold open. A close carries no mask, so every interest is withdrawn by
+/// `msid`; one it never held is no edge.
+#[cfg(tokio_backend)]
+async fn withdraw_monitor(
+    cache: &RwLock<PvCache>,
+    upstream: &UpstreamManager,
+    pv_name: &[u8],
+    msid: u32,
+) {
+    let (became_empty, prop_became_empty, log_became_empty) = match cache.read().await.get(pv_name)
+    {
+        Some(entry) => {
+            let mut e = entry.write().await;
+            (
+                e.remove_monitor_interest(msid),
+                e.remove_property_interest(msid),
+                e.remove_log_interest(msid),
+            )
+        }
+        None => (false, false, false),
+    };
+    if became_empty {
+        upstream.release_monitor(pv_name);
+    }
+    if prop_became_empty {
+        upstream.release_prop_monitor(pv_name);
+    }
+    if log_became_empty {
+        upstream.release_log_monitor(pv_name);
     }
 }
 
@@ -591,6 +635,7 @@ impl GatewayServer {
             // the gateway subscribes with this explicit mask instead of the
             // CaChannel default that would also request DBE_LOG.
             event_mask: config.event_mask,
+            archive: config.archive,
             beacon_anomaly: beacon_anomaly.clone(),
             // B10: forward the upstream-side TLS config so the
             // gateway's CaClient to the real IOC can also use TLS,
@@ -1130,15 +1175,17 @@ impl GatewayServer {
         let conn_handle = if let Some(mut rx) = conn_rx {
             let stats_for_conn = stats.clone();
             let cache_for_conn = self.cache.clone();
-            // No-cache: the connection-event owner is also the owner of
-            // the lazy upstream-monitor lifetime — it calls
-            // `ensure_monitor`/`release_monitor` on the first/last
-            // downstream monitor. Cached mode never touches these.
+            // The connection-event owner is also the owner of the lazy
+            // upstream-monitor lifetimes — it calls `ensure_*`/`release_*`
+            // on the first/last downstream monitor holding one open: the
+            // value and property monitors in no-cache mode, the log monitor
+            // in archive mode.
             let upstream_for_conn = self.upstream.clone();
             let cache_mode = self.config.cache_mode;
+            let archive = self.config.archive;
             Some(reactor.spawn(async move {
                 use super::downstream::ConnEventRecv;
-                use epics_ca_rs::protocol::DBE_PROPERTY;
+                use epics_ca_rs::protocol::{DBE_LOG, DBE_PROPERTY};
                 use epics_ca_rs::server::ServerConnectionEvent;
                 use std::collections::HashMap;
                 use std::collections::hash_map::DefaultHasher;
@@ -1161,13 +1208,14 @@ impl GatewayServer {
                     std::net::SocketAddr,
                     Vec<(std::sync::Arc<[u8]>, u32)>,
                 > = HashMap::new();
-                // No-cache: per-peer OPEN-MONITOR registry, parallel to
+                // Per-peer OPEN-MONITOR registry, parallel to
                 // `peer_channels` but keyed on `EVENT_ADD`/`EVENT_CANCEL`
                 // (sub_id) rather than CREATE/CLEAR (cid) — a plain caget
                 // opens a channel but no monitor. Drives the lazy upstream
-                // monitor and is drained on a hard `Disconnected` so a
+                // monitors and is drained on a hard `Disconnected` so a
                 // peer that vanishes without `EVENT_CANCEL` still releases
-                // its monitor interest. Stays empty in cached mode.
+                // its monitor interest. Holds only the monitors that hold
+                // an upstream monitor open.
                 let mut peer_monitors: HashMap<
                     std::net::SocketAddr,
                     Vec<(std::sync::Arc<[u8]>, u32)>,
@@ -1207,32 +1255,19 @@ impl GatewayServer {
                                     }
                                 }
                             }
-                            // No-cache safety net: a hard close may skip
+                            // Safety net: a hard close may skip
                             // EVENT_CANCEL, so drain this peer's open
-                            // monitors and drop the upstream monitor for
-                            // any PV that hit zero monitor interest.
+                            // monitors and drop the upstream monitors no
+                            // monitor holds open any more.
                             if let Some(monitors) = peer_monitors.remove(&addr) {
                                 for (pv_name, msid) in monitors {
-                                    // Withdraw both interests by sid — the
-                                    // property removal is a no-op for a
-                                    // value-only subscription (see
-                                    // SubscriptionClosed).
-                                    let (became_empty, prop_became_empty) =
-                                        match cache_for_conn.read().await.get(&pv_name) {
-                                            Some(entry) => {
-                                                let mut e = entry.write().await;
-                                                let v = e.remove_monitor_interest(msid);
-                                                let p = e.remove_property_interest(msid);
-                                                (v, p)
-                                            }
-                                            None => (false, false),
-                                        };
-                                    if became_empty {
-                                        upstream_for_conn.release_monitor(&pv_name);
-                                    }
-                                    if prop_became_empty {
-                                        upstream_for_conn.release_prop_monitor(&pv_name);
-                                    }
+                                    withdraw_monitor(
+                                        &cache_for_conn,
+                                        &upstream_for_conn,
+                                        &pv_name,
+                                        msid,
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -1255,52 +1290,49 @@ impl GatewayServer {
                                 }
                             }
                         }
-                        // No-cache lazy upstream monitor: the FIRST
-                        // downstream monitor (`EVENT_ADD`) on a PV creates
-                        // the upstream subscription; the LAST monitor
-                        // (`EVENT_CANCEL` / teardown) drops it. Cached mode
-                        // ignores these — its monitor is always present.
-                        // Mirrors C ca-gateway no-cache `vc->needPosting()`
-                        // gating `pv->monitor()` (gatePv.cc:1737-1753).
+                        // Lazy upstream monitors: the FIRST downstream
+                        // monitor (`EVENT_ADD`) holding one open on a PV
+                        // creates it; the LAST (`EVENT_CANCEL` / teardown)
+                        // drops it. No-cache, every monitor holds the value
+                        // monitor and one selecting DBE_PROPERTY the
+                        // property monitor too — C no-cache `needPosting()`
+                        // and `client_mask == DBE_PROPERTY`
+                        // (gatePv.cc:1737-1753, gateVc.cc:1222-1223).
+                        // Archive mode, one selecting DBE_LOG holds the log
+                        // monitor — C `client_mask == DBE_LOG`
+                        // (gatePv.cc:1707-1712, 1742-1747, 1812-1818).
                         ServerConnectionEvent::SubscriptionOpened {
                             peer,
                             pv_name,
                             sub_id,
                             mask,
                         } => {
-                            if cache_mode.is_no_cache() {
+                            let no_cache = cache_mode.is_no_cache();
+                            let log = archive && mask & DBE_LOG != 0;
+                            if no_cache || log {
                                 let msid = synthetic_sid(peer, &pv_name, sub_id);
-                                // A DBE_PROPERTY subscription also satisfies
-                                // C `needPosting()`, so it enables BOTH the
-                                // value and the property monitor — add value
-                                // interest unconditionally, property interest
-                                // only when the property bit is set.
-                                let (became_first, prop_became_first) =
+                                let (became_first, prop_became_first, log_became_first) =
                                     match cache_for_conn.read().await.get(&pv_name) {
                                         Some(entry) => {
                                             let mut e = entry.write().await;
-                                            let v = e.add_monitor_interest(msid);
-                                            // Mirrors C `getCB` [NO_CACHE]
-                                            // `propMonitor()` gate on
-                                            // `client_mask == DBE_PROPERTY`,
-                                            // set from the EVENT_ADD mask's
-                                            // DBE_PROPERTY bit
-                                            // (gateVc.cc:1222-1223,
-                                            // gatePv.cc:1749-1752).
-                                            let p = if mask & DBE_PROPERTY != 0 {
-                                                e.add_property_interest(msid)
-                                            } else {
-                                                false
-                                            };
-                                            (v, p)
+                                            (
+                                                no_cache && e.add_monitor_interest(msid),
+                                                no_cache
+                                                    && mask & DBE_PROPERTY != 0
+                                                    && e.add_property_interest(msid),
+                                                log && e.add_log_interest(msid),
+                                            )
                                         }
-                                        None => (false, false),
+                                        None => (false, false, false),
                                     };
                                 if became_first {
                                     upstream_for_conn.ensure_monitor(&pv_name);
                                 }
                                 if prop_became_first {
                                     upstream_for_conn.ensure_prop_monitor(&pv_name);
+                                }
+                                if log_became_first {
+                                    upstream_for_conn.ensure_log_monitor(&pv_name);
                                 }
                                 peer_monitors.entry(peer).or_default().push((pv_name, msid));
                             }
@@ -1309,28 +1341,10 @@ impl GatewayServer {
                             peer,
                             pv_name,
                             sub_id,
-                        } if cache_mode.is_no_cache() => {
+                        } if cache_mode.is_no_cache() || archive => {
                             let msid = synthetic_sid(peer, &pv_name, sub_id);
-                            // Close carries no mask, so withdraw both
-                            // interests by sid — `remove_property_interest`
-                            // is a no-op for a value-only subscription
-                            // whose sid was never added to `prop_interest`.
-                            let (became_empty, prop_became_empty) =
-                                match cache_for_conn.read().await.get(&pv_name) {
-                                    Some(entry) => {
-                                        let mut e = entry.write().await;
-                                        let v = e.remove_monitor_interest(msid);
-                                        let p = e.remove_property_interest(msid);
-                                        (v, p)
-                                    }
-                                    None => (false, false),
-                                };
-                            if became_empty {
-                                upstream_for_conn.release_monitor(&pv_name);
-                            }
-                            if prop_became_empty {
-                                upstream_for_conn.release_prop_monitor(&pv_name);
-                            }
+                            withdraw_monitor(&cache_for_conn, &upstream_for_conn, &pv_name, msid)
+                                .await;
                             if let Some(monitors) = peer_monitors.get_mut(&peer) {
                                 monitors.retain(|(p, s)| !(*p == pv_name && *s == msid));
                                 if monitors.is_empty() {

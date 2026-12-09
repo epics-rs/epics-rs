@@ -161,6 +161,13 @@ struct Args {
     #[arg(long)]
     ca_mask: Option<String>,
 
+    /// CA gateway: archive mode (C `-archive`). A downstream monitor
+    /// selecting DBE_LOG gets the IOC's DBE_LOG events from an upstream
+    /// DBE_LOG monitor of its own, so the record's archive deadband (ADEL)
+    /// applies, instead of every value change.
+    #[arg(long)]
+    ca_archive: bool,
+
     /// CA gateway: stats PV namespace (C `-prefix`). The `:` separator is
     /// inserted automatically (`<prefix>:<name>`); pass the bare namespace.
     /// Defaults to the host name (fallback `gateway`); an explicit empty
@@ -453,6 +460,7 @@ async fn run_ca_gateway(args: &Args, stop: Stop) -> Result<(), String> {
         // unrecognised spec keeps DBE_VALUE|DBE_ALARM, never the
         // DBE_LOG-bearing CaChannel subscribe() default.
         event_mask: epics_bridge_rs::ca_gateway::resolve_event_mask(args.ca_mask.as_deref()),
+        archive: args.ca_archive,
         #[cfg(feature = "ca-gateway-tls")]
         tls: None,
         // B10: the dual-gateway binary does not yet expose upstream

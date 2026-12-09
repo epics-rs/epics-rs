@@ -537,6 +537,10 @@ pub(crate) enum LogData {
     /// `dbfl_type_ref` with a `dtor`: a copy a filter made (`arr`), freed
     /// with the log.
     Owned(Box<EpicsValue>),
+    /// A value posted alone, which the field does not hold, to a monitor
+    /// that would read the field at delivery. It stands for the field, so
+    /// the queue keeps the latest one as it keeps one [`Self::Ref`].
+    Held(Box<EpicsValue>),
 }
 
 impl LogData {
@@ -551,6 +555,12 @@ impl LogData {
 
     pub(crate) fn is_ref(&self) -> bool {
         matches!(self, Self::Ref)
+    }
+
+    /// Whether a later log of the field takes this one's place in the queue
+    /// rather than queueing behind it.
+    pub(crate) fn latest_only(&self) -> bool {
+        matches!(self, Self::Ref | Self::Held(_))
     }
 }
 
@@ -717,7 +727,8 @@ pub enum LogValue<'a> {
     /// A scalar no wider than C's `union native_value`, by value
     /// (`dbfl_type_val`).
     Val(EpicsValue),
-    /// A copy the log holds: a filter's (`arr`), or a consumer's read.
+    /// A copy the log holds: a filter's (`arr`), a consumer's read, or a
+    /// value posted alone.
     Owned(&'a EpicsValue),
     /// No copy: read the live field at delivery (`dbfl_type_ref`).
     Ref,
@@ -771,7 +782,7 @@ impl MonitorEvent {
     pub fn value(&self) -> LogValue<'_> {
         match &self.log.value {
             LogData::Val(v) => LogValue::Val(v.value()),
-            LogData::Owned(v) => LogValue::Owned(v),
+            LogData::Owned(v) | LogData::Held(v) => LogValue::Owned(v),
             LogData::Ref => LogValue::Ref,
         }
     }
@@ -831,7 +842,7 @@ impl MonitorEvent {
     pub fn replace_value(&mut self, value: EpicsValue) -> EpicsValue {
         match std::mem::replace(&mut self.log.value, LogData::holding(value)) {
             LogData::Val(v) => v.value(),
-            LogData::Owned(v) => *v,
+            LogData::Owned(v) | LogData::Held(v) => *v,
             LogData::Ref => {
                 debug_assert!(false, "replace_value on a log read at delivery");
                 EpicsValue::Long(0)
@@ -888,7 +899,7 @@ impl MonitorEvent {
     pub(crate) fn into_value(self) -> Option<EpicsValue> {
         match self.log.value {
             LogData::Val(v) => Some(v.value()),
-            LogData::Owned(v) => Some(*v),
+            LogData::Owned(v) | LogData::Held(v) => Some(*v),
             LogData::Ref => None,
         }
     }
@@ -1051,13 +1062,41 @@ impl Subscriber {
         origin: u64,
         mask: crate::server::recgbl::EventMask,
     ) {
-        use crate::server::database::filters::FilteredMonitorEvent;
         let value = match (self.sink.kind(), value) {
             (crate::server::event_queue::LogKind::Val, Some(value)) => {
                 NativeValue::of(value).map_or(LogData::Ref, LogData::Val)
             }
             _ => LogData::Ref,
         };
+        self.post_log(burst, head, value, origin, mask);
+    }
+
+    /// [`Self::post`] of a value the PV does not store, which a log read at
+    /// delivery would not find: each log holds it.
+    pub(crate) fn post_held(
+        &self,
+        burst: &mut PostBurst,
+        head: &LogHead,
+        value: &EpicsValue,
+        origin: u64,
+        mask: crate::server::recgbl::EventMask,
+    ) {
+        let value = match (self.sink.kind(), NativeValue::of(value)) {
+            (crate::server::event_queue::LogKind::Val, Some(v)) => LogData::Val(v),
+            _ => LogData::Held(Box::new(value.clone())),
+        };
+        self.post_log(burst, head, value, origin, mask);
+    }
+
+    fn post_log(
+        &self,
+        burst: &mut PostBurst,
+        head: &LogHead,
+        value: LogData,
+        origin: u64,
+        mask: crate::server::recgbl::EventMask,
+    ) {
+        use crate::server::database::filters::FilteredMonitorEvent;
         let parts = LogParts {
             head,
             value,
@@ -1127,6 +1166,14 @@ impl Subscriber {
             PostOutcome::Appended { .. } => true,
         }
     }
+}
+
+/// Whether a post's value is the one the PV stores, which a log may read at
+/// delivery, or one posted alone, which each log holds.
+#[derive(Clone, Copy)]
+enum Posted {
+    Stored,
+    Alone,
 }
 
 /// Monitors [`ProcessVariable::remove_subscriber`] took off the list. Its
@@ -1775,6 +1822,19 @@ impl ProcessVariable {
     /// monitors. Mirrors `gateVcData::setEventData` + `vcPostEvent` in the
     /// C ca-gateway: the incoming `dbr_time_xxx` GDD carries all three fields.
     pub fn set_snapshot(&self, snapshot: Snapshot) {
+        use crate::server::recgbl::EventMask;
+        // C gateway fires postEvent(VALUE|ALARM|LOG) for every
+        // upstream event (gateVc.cc:374-376); match it so DBE_LOG
+        // archivers and DBE_ALARM-only monitors receive gateway snapshot posts.
+        self.set_snapshot_as(
+            snapshot,
+            EventMask::VALUE | EventMask::LOG | EventMask::ALARM,
+        );
+    }
+
+    /// [`Self::set_snapshot`] posting to the monitors that select `post`
+    /// alone, as C ca-gateway's `vcPostEvent(mask)` does.
+    pub fn set_snapshot_as(&self, snapshot: Snapshot, post: crate::server::recgbl::EventMask) {
         {
             let mut val = self.value.write();
             *val = snapshot.value.clone();
@@ -1786,22 +1846,36 @@ impl ProcessVariable {
             timestamp: snapshot.timestamp,
             user_tag: snapshot.user_tag,
         });
-        self.notify_subscribers_from_snapshot(snapshot);
+        self.deliver(post, snapshot, 0, Posted::Stored);
+    }
+
+    /// Post `snapshot` to the monitors that select `post`, leaving the
+    /// stored value, alarm and time as they are.
+    pub fn post_snapshot(&self, snapshot: Snapshot, post: crate::server::recgbl::EventMask) {
+        self.deliver(post, snapshot, 0, Posted::Alone);
     }
 
     /// Single delivery owner: emit `snapshot` to every live subscriber
     /// whose `DBE_*` mask intersects `post`.
     ///
     /// Every emission path ([`Self::notify_subscribers`] value posts,
-    /// [`Self::post_alarm`], [`Self::notify_subscribers_from_snapshot`]
-    /// gateway posts, [`Self::post_property`]) routes through here so the
-    /// mask gate (`caEventMask & pevent->select`, `dbEvent.c:896-900`),
-    /// the per-subscriber channel-filter chain, and the slow-consumer
+    /// [`Self::post_alarm`], [`Self::set_snapshot_as`] and
+    /// [`Self::post_snapshot`] gateway posts, [`Self::post_property`])
+    /// routes through here so the mask gate (`caEventMask &
+    /// pevent->select`, `dbEvent.c:896-900`), the per-subscriber
+    /// channel-filter chain, and the slow-consumer
     /// coalesce-overflow accounting are applied identically — one event
     /// class differs per caller, nothing else. The snapshot is built once
     /// by the caller (one timestamp per logical event); each subscriber gets
-    /// a fixed field log of it, a wide value read at delivery.
-    fn deliver(&self, post: crate::server::recgbl::EventMask, snapshot: Snapshot, origin: u64) {
+    /// a fixed field log of it, a wide value read at delivery only when it
+    /// is the one the PV stores.
+    fn deliver(
+        &self,
+        post: crate::server::recgbl::EventMask,
+        snapshot: Snapshot,
+        origin: u64,
+        posted: Posted,
+    ) {
         // A pending PV's only event is the one `make_ready` gives.
         if self.is_pending() {
             return;
@@ -1838,7 +1912,10 @@ impl ProcessVariable {
             // or replaces this monitor's last entry in place when it is in
             // flow control or nearly full.
             let head = head.get_or_insert_with(|| LogHead::of(&snapshot));
-            sub.post(&mut burst, head, Some(&snapshot.value), origin, mask);
+            match posted {
+                Posted::Stored => sub.post(&mut burst, head, Some(&snapshot.value), origin, mask),
+                Posted::Alone => sub.post_held(&mut burst, head, &snapshot.value, origin, mask),
+            }
         }
     }
 
@@ -1855,7 +1932,12 @@ impl ProcessVariable {
         let value = self.value.read().clone();
         let snapshot = Snapshot::new(value, status, severity, crate::runtime::time::now_wall());
         // ALARM|LOG so DBE_LOG (archiver) subscribers receive alarm events.
-        self.deliver(EventMask::ALARM | EventMask::LOG, snapshot, 0);
+        self.deliver(
+            EventMask::ALARM | EventMask::LOG,
+            snapshot,
+            0,
+            Posted::Stored,
+        );
     }
 
     /// Post a `DBE_PROPERTY` monitor event carrying the decoded upstream
@@ -1879,7 +1961,7 @@ impl ProcessVariable {
     /// `DBE_PROPERTY` subscribers receive them.
     pub async fn post_property(&self, snapshot: Snapshot) {
         use crate::server::recgbl::EventMask;
-        self.deliver(EventMask::PROPERTY, snapshot, 0);
+        self.deliver(EventMask::PROPERTY, snapshot, 0, Posted::Stored);
     }
 
     /// Notify all subscribers of a new value, tagged with the writer's
@@ -1888,23 +1970,11 @@ impl ProcessVariable {
         use crate::server::recgbl::EventMask;
         let snapshot = Snapshot::new(value, 0, 0, crate::runtime::time::now_wall());
         // VALUE|LOG so DBE_LOG (archiver) subscribers receive value events.
-        self.deliver(EventMask::VALUE | EventMask::LOG, snapshot, origin);
-    }
-
-    /// Notify all subscribers using a pre-built Snapshot (value + alarm +
-    /// timestamp). Used by `set_snapshot` to propagate the upstream alarm
-    /// and IOC timestamp without synthesising a new zero-alarm local-time
-    /// snapshot. A field log carries no metadata: the reader takes the
-    /// installed metadata at delivery.
-    fn notify_subscribers_from_snapshot(&self, snapshot: Snapshot) {
-        use crate::server::recgbl::EventMask;
-        // C gateway fires postEvent(VALUE|ALARM|LOG) for every
-        // upstream event (gateVc.cc:374-376); match it so DBE_LOG
-        // archivers and DBE_ALARM-only monitors receive gateway snapshot posts.
         self.deliver(
-            EventMask::VALUE | EventMask::LOG | EventMask::ALARM,
+            EventMask::VALUE | EventMask::LOG,
             snapshot,
-            0,
+            origin,
+            Posted::Stored,
         );
     }
 
@@ -2383,9 +2453,9 @@ mod mask_gate_tests {
 
     /// C `db_post_events` stamps the field log with `caEventMask &
     /// pevent->select` (`dbEvent.c:896-900`), not with the poster's mask.
-    /// `set_snapshot` posts `VALUE|LOG|ALARM` (the gateway-parity class set
-    /// at `notify_subscribers_from_snapshot`), so a `DBE_VALUE`-only
-    /// subscriber must see `DBE_VALUE` alone on the delivered event.
+    /// `set_snapshot` posts `VALUE|LOG|ALARM` (the gateway-parity class
+    /// set), so a `DBE_VALUE`-only subscriber must see `DBE_VALUE` alone
+    /// on the delivered event.
     #[epics_macros_rs::epics_test]
     async fn delivered_mask_is_narrowed_to_the_subscriber_select() {
         use crate::server::recgbl::EventMask;
@@ -2413,6 +2483,113 @@ mod mask_gate_tests {
             EventMask::ALARM,
             "narrowed for an ALARM-only sub"
         );
+    }
+
+    /// `set_snapshot_as` reaches only the monitors that select its classes,
+    /// and `post_snapshot` reaches them without storing what it posts.
+    #[epics_macros_rs::epics_test]
+    async fn a_snapshot_post_reaches_only_the_classes_it_names() {
+        use crate::server::recgbl::EventMask;
+        let pv = pv();
+        let mut value = pv
+            .add_subscriber(1, DbFieldType::Double, DBE_VALUE)
+            .expect("subscriber added");
+        let mut log = pv
+            .add_subscriber(2, DbFieldType::Double, DBE_LOG)
+            .expect("subscriber added");
+
+        pv.set_snapshot_as(snapshot(), EventMask::VALUE);
+        let ev = value.try_recv().expect("the VALUE monitor hears it");
+        assert_eq!(ev.value().as_value(), Some(&EpicsValue::Double(2.0)));
+        assert!(log.try_recv().is_err(), "the LOG monitor does not");
+
+        let logged = Snapshot::new(
+            EpicsValue::Double(3.0),
+            0,
+            0,
+            std::time::SystemTime::UNIX_EPOCH,
+        );
+        pv.post_snapshot(logged, EventMask::LOG);
+        let ev = log.try_recv().expect("the LOG monitor hears it");
+        assert_eq!(ev.value().as_value(), Some(&EpicsValue::Double(3.0)));
+        assert!(value.try_recv().is_err(), "the VALUE monitor does not");
+        assert_eq!(pv.snapshot().value, EpicsValue::Double(2.0));
+    }
+
+    /// A waveform's `DBE_LOG` post of a value older than the one it stores
+    /// reaches the LOG monitor with the posted value, not the stored one a
+    /// log read at delivery would find.
+    #[epics_macros_rs::epics_test]
+    async fn a_waveform_log_post_delivers_the_value_it_posts() {
+        use crate::server::recgbl::EventMask;
+        let wave = |v: f64| EpicsValue::DoubleArray(vec![v; 4].into());
+        let pv = Arc::new(ProcessVariable::new("test:wave", wave(0.0)));
+        let mut log = pv
+            .add_subscriber(1, DbFieldType::Double, DBE_LOG)
+            .expect("subscriber added");
+
+        pv.set_snapshot_as(
+            Snapshot::new(wave(2.0), 0, 0, std::time::SystemTime::UNIX_EPOCH),
+            EventMask::VALUE,
+        );
+        pv.post_snapshot(
+            Snapshot::new(wave(1.0), 0, 0, std::time::SystemTime::UNIX_EPOCH),
+            EventMask::LOG,
+        );
+        let ev = log.try_recv().expect("the LOG monitor hears it");
+        assert_eq!(ev.value().as_value(), Some(&wave(1.0)));
+        assert_eq!(pv.snapshot().value, wave(2.0));
+    }
+
+    /// However many `DBE_LOG` posts a waveform monitor's consumer has not
+    /// taken, the monitor holds one copy, of the latest.
+    #[epics_macros_rs::epics_test]
+    async fn a_waveform_monitor_holds_one_copy_of_its_log_posts() {
+        use crate::server::recgbl::EventMask;
+        let wave = |v: f64| EpicsValue::DoubleArray(vec![v; 4].into());
+        let pv = Arc::new(ProcessVariable::new("test:wave", wave(0.0)));
+        let mut log = pv
+            .add_subscriber(1, DbFieldType::Double, DBE_LOG)
+            .expect("subscriber added");
+
+        for v in 1..=1000 {
+            pv.post_snapshot(
+                Snapshot::new(wave(f64::from(v)), 0, 0, std::time::SystemTime::UNIX_EPOCH),
+                EventMask::LOG,
+            );
+        }
+        let ev = log.try_recv().expect("the LOG monitor hears it");
+        assert_eq!(ev.value().as_value(), Some(&wave(1000.0)));
+        assert!(log.try_recv().is_err(), "one entry");
+    }
+
+    /// A waveform monitor taking stored and log posts keeps the later of
+    /// two: a log post's own value over a stored post, and the stored value,
+    /// read at delivery, over a log post.
+    #[epics_macros_rs::epics_test]
+    async fn a_waveform_monitor_keeps_the_later_of_a_stored_and_a_log_post() {
+        use crate::server::recgbl::EventMask;
+        let wave = |v: f64| EpicsValue::DoubleArray(vec![v; 4].into());
+        let at = |v: f64| Snapshot::new(wave(v), 0, 0, std::time::SystemTime::UNIX_EPOCH);
+        let pv = Arc::new(ProcessVariable::new("test:wave", wave(0.0)));
+        let mut both = pv
+            .add_subscriber(1, DbFieldType::Double, DBE_VALUE | DBE_LOG)
+            .expect("subscriber added");
+
+        pv.set_snapshot_as(at(1.0), EventMask::VALUE);
+        pv.post_snapshot(at(2.0), EventMask::LOG);
+        let ev = both.try_recv().expect("the monitor hears them");
+        assert_eq!(ev.value().as_value(), Some(&wave(2.0)));
+        assert_eq!(ev.mask(), EventMask::VALUE | EventMask::LOG);
+        assert!(both.try_recv().is_err(), "one entry");
+
+        pv.post_snapshot(at(3.0), EventMask::LOG);
+        pv.set_snapshot_as(at(4.0), EventMask::VALUE);
+        let ev = both.try_recv().expect("the monitor hears them");
+        assert_eq!(ev.value().as_value(), None, "read at delivery");
+        assert_eq!(ev.mask(), EventMask::VALUE | EventMask::LOG);
+        assert!(both.try_recv().is_err(), "one entry");
+        assert_eq!(pv.snapshot().value, wave(4.0));
     }
 
     /// The consequence the narrowing exists for: a `.{dbnd}` pre-chain
@@ -2464,6 +2641,36 @@ mod mask_gate_tests {
             "sub-deadband update must stay dropped; the poster's DBE_ALARM \
              bit is not part of a DBE_VALUE-only subscription"
         );
+    }
+
+    /// `dbnd` passes every log post of a string PV, numeric text or not,
+    /// and keeps no baseline from it: a string log is never C's
+    /// `dbfl_type_val`, the only kind `dbnd.c:75` deadbands.
+    #[epics_macros_rs::epics_test]
+    async fn dbnd_passes_every_log_post_of_a_string_pv() {
+        use crate::server::database::filters::parser::parse_filter_chain;
+        use crate::server::recgbl::EventMask;
+        let text = |s: &str| EpicsValue::String(s.into());
+        let pv = Arc::new(ProcessVariable::new("test:si", text("1.0")));
+        let mut rx = pv
+            .attach(
+                &EventUser::new(),
+                1,
+                DbFieldType::String,
+                DBE_LOG,
+                no_context(),
+                parse_filter_chain(r#"{"dbnd":{"abs":5}}"#),
+            )
+            .expect("subscriber added");
+
+        for s in ["1.0", "3.0"] {
+            pv.post_snapshot(
+                Snapshot::new(text(s), 0, 0, std::time::SystemTime::UNIX_EPOCH),
+                EventMask::LOG,
+            );
+            let ev = rx.try_recv().expect("the post passes");
+            assert_eq!(ev.value().as_value(), Some(&text(s)));
+        }
     }
 
     // --- Regression: set_snapshot must reach DBE_LOG and DBE_ALARM-only subs ---

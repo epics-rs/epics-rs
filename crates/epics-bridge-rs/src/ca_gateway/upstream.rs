@@ -52,13 +52,14 @@ use epics_base_rs::runtime::sync::broadcast;
 use epics_base_rs::runtime::task::TaskHandle;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::pv::{PvWrite, WriteContext, WriteDone, WriteForward, WriteHook};
+use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::AlarmAck;
 use epics_base_rs::server::snapshot::{DbrClass, Snapshot};
 use epics_base_rs::types::{
     DBR_PUT_ACKS, DBR_PUT_ACKT, DbFieldType, EpicsValue, PvString, RecordName,
 };
 use epics_ca_rs::client::{AccessRights, CaChannel, CaClient, ConnectionEvent, MonitorHandle};
-use epics_ca_rs::protocol::{DBE_PROPERTY, ECA_DISCONN, ECA_DISCONNCHID};
+use epics_ca_rs::protocol::{DBE_LOG, DBE_PROPERTY, ECA_DISCONN, ECA_DISCONNCHID};
 #[cfg(tokio_backend)]
 use epics_ca_rs::server::AccessRightsNotifier;
 use tokio::sync::{RwLock, watch};
@@ -220,20 +221,24 @@ struct UpstreamSubscription {
     /// `asg`/`asl` capture that left hooks enforcing the identity
     /// resolved at first subscription forever.
     acl: PvAclCell,
-    /// The `PvTask`: the shadow PV's lives and both upstream monitors.
+    /// The `PvTask`: the shadow PV's lives and its upstream monitors.
     /// Aborted on drop (when the subscription is removed via
     /// `unsubscribe`).
     task: AbortOnDrop,
-    /// [`CacheMode::NoCache`]: the upstream monitors downstream clients
-    /// hold open, which the task follows. `None` in [`CacheMode::Cached`],
-    /// where both are always armed.
+    /// The upstream monitors downstream clients hold open, which the task
+    /// follows: the value and property ones in [`CacheMode::NoCache`], the
+    /// log one in archive mode. `None` when neither applies — cached and
+    /// not archiving, where the value and property monitors are always
+    /// armed and no log monitor is.
     wants: Option<Arc<Wants>>,
 }
 
-/// The no-cache upstream monitors downstream clients hold open, as C
-/// no-cache `getCB` arms `monitor()` and `propMonitor()` only on
-/// `needPosting()` (gatePv.cc:1737-1753): `ensure_*` sets a bit, `release_*`
-/// clears it, and the PV's task arms or drops the monitor to match.
+/// The upstream monitors downstream clients hold open, as C no-cache
+/// `getCB` arms `monitor()` and `propMonitor()` only on `needPosting()`
+/// (gatePv.cc:1737-1753) and archive mode arms `logMonitor()` only for a
+/// client selecting `DBE_LOG` (:1707-1712, 1742-1747, 1812-1818):
+/// `ensure_*` sets a bit, `release_*` clears it, and the PV's task arms or
+/// drops each monitor it follows to match.
 #[derive(Default)]
 struct Wants {
     bits: std::sync::atomic::AtomicU8,
@@ -243,6 +248,7 @@ struct Wants {
 impl Wants {
     const VALUE: u8 = 1;
     const PROPERTY: u8 = 2;
+    const LOG: u8 = 4;
 
     fn set(&self, bit: u8, on: bool) {
         use std::sync::atomic::Ordering::AcqRel;
@@ -333,11 +339,20 @@ impl Follower {
     fn new(wanted: bool, monitor: Option<MonitorHandle>, hold: Hold) -> Self {
         Self {
             wanted,
-            stopped: false,
             monitor,
+            hold,
+            ..Self::unwanted()
+        }
+    }
+
+    fn unwanted() -> Self {
+        Self {
+            wanted: false,
+            stopped: false,
+            monitor: None,
             backoff: MIN_BACKOFF,
             retry_at: None,
-            hold,
+            hold: Hold::default(),
             flood: Flood::default(),
         }
     }
@@ -600,6 +615,9 @@ pub struct UpstreamManagerConfig {
     /// instead of the `CaChannel::subscribe()` default that adds
     /// `DBE_LOG`.
     pub event_mask: u16,
+    /// Archive mode (C `-archive`): `DBE_LOG` monitors downstream are
+    /// served from an upstream `DBE_LOG` monitor of their own.
+    pub archive: bool,
     pub beacon_anomaly: Arc<super::beacon::BeaconAnomaly>,
     /// B10: optional TLS client config for the upstream `CaClient`
     /// circuits to the real IOC. `None` keeps upstream traffic
@@ -620,15 +638,38 @@ pub struct UpstreamManagerConfig {
 struct Round {
     value: bool,
     property: bool,
+    log: bool,
+}
+
+/// The upstream monitors of one PV.
+#[cfg(tokio_backend)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Monitor {
+    Value,
+    Property,
+    Log,
+}
+
+#[cfg(tokio_backend)]
+impl Monitor {
+    const ALL: [Self; 3] = [Self::Value, Self::Property, Self::Log];
+
+    fn want(self) -> u8 {
+        match self {
+            Self::Value => Wants::VALUE,
+            Self::Property => Wants::PROPERTY,
+            Self::Log => Wants::LOG,
+        }
+    }
 }
 
 /// One task per upstream PV — C `gatePvData` on its one callback thread:
 /// the one consumer of the channel's connection events (`connectCB`,
 /// `accessCB`), the only writer of the shadow PV's [`ShadowLife`], and the
-/// value and property monitors that follow the lives (`monitor()`,
-/// `propMonitor()`, `eventCB`, `propEventCB`). A death drops both monitors
-/// and a revival arms them in the same step, so no event of an ended life
-/// is ever read.
+/// value, property and log monitors that follow the lives (`monitor()`,
+/// `propMonitor()`, `logMonitor()`, `eventCB`, `propEventCB`,
+/// `logEventCB`). A death drops every monitor and a revival arms them in
+/// the same step, so no event of an ended life is ever read.
 #[cfg(tokio_backend)]
 struct PvTask {
     channel: std::sync::Weak<CaChannel>,
@@ -651,8 +692,15 @@ struct PvTask {
     stats: Arc<Stats>,
     /// Upstream monitor event mask (C `-mask`), for every value subscribe.
     event_mask: u16,
+    /// Archive mode (C `-archive`): downstream `DBE_LOG` monitors hold the
+    /// log monitor open, and the value monitor posts no `DBE_LOG`.
+    archive: bool,
     value: Follower,
     property: Follower,
+    log: Follower,
+    /// The log monitor's next event is the one CA sends as it subscribes:
+    /// the current value, not a change past the archive deadband.
+    log_initial: bool,
     /// The control get the last property event triggered; the property
     /// monitor is not read again until it ends.
     refresh: Option<Refresh>,
@@ -685,6 +733,7 @@ impl PvTask {
                 .retry_at
                 .into_iter()
                 .chain(self.property.retry_at)
+                .chain(self.log.retry_at)
                 .min();
             tokio::select! {
                 biased;
@@ -721,6 +770,10 @@ impl PvTask {
                     round.property = true;
                     self.property_event(result);
                 }
+                result = next_event(&mut self.log.monitor, &self.log.flood), if self.log.reading() && !round.log => {
+                    round.log = true;
+                    self.log_event(result).await;
+                }
                 result = refreshed(&mut self.refresh), if self.refresh.is_some() => {
                     self.refresh = None;
                     Box::pin(self.property_refreshed(result)).await;
@@ -735,7 +788,7 @@ impl PvTask {
                 () = released(&mut self.property.hold), if held(&self.property.hold) => {
                     self.property.hold = Hold::default();
                 }
-                () = std::future::ready(()), if round.value || round.property => {
+                () = std::future::ready(()), if round.value || round.property || round.log => {
                     round = Round::default();
                 }
             }
@@ -777,7 +830,7 @@ impl PvTask {
     /// retires every downstream channel with `CA_PROTO_SERVER_DISCONN` and
     /// drops the GETs parked on a pending one unanswered; while it is gone
     /// the name answers does-not-exist, C's `pverDoesNotExistHere` (`:622`).
-    /// Both upstream monitors go with it, as `death` unmonitors
+    /// Every upstream monitor goes with it, as `death` unmonitors
     /// (`:658-661`).
     async fn death(&mut self) {
         if let ShadowLife::Dead(_) = self.life {
@@ -790,6 +843,7 @@ impl PvTask {
         self.life.die();
         self.value.monitor = None;
         self.property.monitor = None;
+        self.log.monitor = None;
         self.refresh = None;
     }
 
@@ -856,8 +910,9 @@ impl PvTask {
             }
             self.life.revive();
         }
-        self.subscribe(false).await;
-        self.subscribe(true).await;
+        for monitor in Monitor::ALL {
+            self.subscribe(monitor).await;
+        }
     }
 
     /// The revival's control get, bounded by `ctrl_timeout`.
@@ -871,22 +926,42 @@ impl PvTask {
             .ok()
     }
 
-    /// Arm the value or the property monitor of the current life, if it is
-    /// wanted and not armed, backing off, or given up. Autosize (wire
-    /// count=0) with the configured `-mask`, or `DBE_PROPERTY`, as
-    /// ca-gateway's `ca_create_subscription(eventType(), 0, chID, mask, ...)`
-    /// (gatePv.cc:765-774).
-    async fn subscribe(&mut self, property: bool) {
-        let (follower, mask) = if property {
-            (&self.property, DBE_PROPERTY)
-        } else {
-            (&self.value, self.event_mask)
+    fn follower(&mut self, monitor: Monitor) -> &mut Follower {
+        match monitor {
+            Monitor::Value => &mut self.value,
+            Monitor::Property => &mut self.property,
+            Monitor::Log => &mut self.log,
+        }
+    }
+
+    /// Whether downstream monitors hold `monitor` open, rather than the
+    /// PV's lives alone (cached value and property) or nothing (the log
+    /// monitor outside archive mode).
+    fn follows_wants(&self, monitor: Monitor) -> bool {
+        match monitor {
+            Monitor::Value | Monitor::Property => !self.cached,
+            Monitor::Log => self.archive,
+        }
+    }
+
+    /// Arm a monitor of the current life, if it is wanted and not armed,
+    /// backing off, or given up. Autosize (wire count=0) with the
+    /// configured `-mask`, `DBE_PROPERTY` or `DBE_LOG`, as ca-gateway's
+    /// `ca_create_subscription(eventType(), 0, chID, mask, ...)`
+    /// (gatePv.cc:765-774, 816-817).
+    async fn subscribe(&mut self, monitor: Monitor) {
+        let mask = match monitor {
+            Monitor::Value => self.event_mask,
+            Monitor::Property => DBE_PROPERTY,
+            Monitor::Log => DBE_LOG,
         };
+        let armed = self.life.armed().is_some();
+        let follower = self.follower(monitor);
         let due = follower.wanted
             && !follower.stopped
             && follower.monitor.is_none()
             && follower.retry_at.is_none()
-            && self.life.armed().is_some();
+            && armed;
         if !due {
             return;
         }
@@ -898,18 +973,18 @@ impl PvTask {
         // unless the cache entry was evicted meanwhile (nobody cares anymore).
         let evicted = matches!(result, Err(ref e) if !matches!(e, CaError::Shutdown))
             && self.cache.read().await.get(&self.name).is_none();
-        let follower = if property {
-            &mut self.property
-        } else {
-            &mut self.value
-        };
+        if monitor == Monitor::Log {
+            self.log_initial = result.is_ok();
+        }
+        let name = self.name.clone();
+        let follower = self.follower(monitor);
         match result {
-            Ok(monitor) => follower.monitor = Some(monitor),
+            Ok(handle) => follower.monitor = Some(handle),
             // Coordinator gone — retrying would spin forever.
             Err(CaError::Shutdown) => {
                 tracing::debug!(
-                    pv = %self.name,
-                    property,
+                    pv = %name,
+                    ?monitor,
                     "ca-gateway-rs: CA coordinator gone, stopping upstream monitor"
                 );
                 follower.stopped = true;
@@ -922,69 +997,63 @@ impl PvTask {
     /// A backoff ended: re-subscribe, unless the cache entry was evicted.
     async fn retry(&mut self) {
         let now = epics_base_rs::runtime::task::Instant::now();
-        for property in [false, true] {
-            let follower = if property {
-                &mut self.property
-            } else {
-                &mut self.value
-            };
+        for monitor in Monitor::ALL {
+            let follower = self.follower(monitor);
             if !follower.retry_at.is_some_and(|at| at <= now) {
                 continue;
             }
             follower.retry_at = None;
             if self.cache.read().await.get(&self.name).is_none() {
-                if property {
-                    self.property.stopped = true;
-                } else {
-                    self.value.stopped = true;
-                }
+                self.follower(monitor).stopped = true;
                 continue;
             }
-            self.subscribe(property).await;
+            self.subscribe(monitor).await;
         }
     }
 
-    /// No-cache: arm a monitor a downstream client now holds open, and drop
-    /// one the last such client released.
+    /// Arm a monitor a downstream client now holds open, and drop one the
+    /// last such client released.
     async fn follow_wants(&mut self) {
         let Some(wants) = self.wants.clone() else {
             return;
         };
-        for property in [false, true] {
-            let on = wants.has(if property {
-                Wants::PROPERTY
-            } else {
-                Wants::VALUE
-            });
-            let follower = if property {
-                &mut self.property
-            } else {
-                &mut self.value
-            };
+        for monitor in Monitor::ALL {
+            if !self.follows_wants(monitor) {
+                continue;
+            }
+            let on = wants.has(monitor.want());
+            let follower = self.follower(monitor);
             if on == follower.wanted {
                 continue;
             }
             if !on {
                 follower.release();
-                if property {
+                if monitor == Monitor::Property {
                     self.refresh = None;
                 }
                 continue;
             }
             follower.wanted = true;
-            if property {
+            if monitor == Monitor::Property {
                 self.initial_property = true;
             }
-            self.subscribe(property).await;
+            self.subscribe(monitor).await;
         }
     }
 
-    /// C `eventCB` (gatePv.cc:1432-1441): the value event goes to the
+    /// C `eventCB` (gatePv.cc:1432-1459): the value event goes to the
     /// gateway cache and the shadow PV — readying a pending one.
     async fn value_event(&mut self, snapshot: Snapshot) {
         self.stats.record_event();
+        let alarm = (snapshot.alarm.status, snapshot.alarm.severity);
+        let mut alarm_changed = true;
         if let Some(entry) = self.cache.read().await.get(&self.name) {
-            entry.write().await.update(snapshot.clone());
+            let mut entry = entry.write().await;
+            alarm_changed = entry
+                .cached
+                .as_ref()
+                .is_none_or(|old| (old.alarm.status, old.alarm.severity) != alarm);
+            entry.update(snapshot.clone());
         }
         // A pending life's first event readies the PV; the next ones post to
         // it.
@@ -997,16 +1066,64 @@ impl PvTask {
         // fan-out (C++ gateServer::postEventCount), so `postEventCount`
         // stays consistent with `clientEventCount`, which counts successes —
         // a failed post (e.g. shadow PV missing) forwarded nothing.
-        match self.db.put_pv_and_post_snapshot(&self.name, snapshot).await {
-            Ok(()) => self.stats.record_post_event(),
-            Err(e) => tracing::debug!(
+        let post = self.value_post(alarm_changed);
+        match self.db.find_pv(&self.name) {
+            Some(pv) => {
+                pv.set_snapshot_as(snapshot, post);
+                self.stats.record_post_event();
+            }
+            None => tracing::debug!(
                 pv = %self.name,
-                error = %e,
-                "ca-gateway-rs: shadow put_pv_and_post_snapshot failed; \
-                 postEventCount not incremented"
+                "ca-gateway-rs: no shadow PV to post to; postEventCount not incremented"
             ),
         }
         self.value.backoff = MIN_BACKOFF;
+    }
+
+    /// The classes a value event posts. Archive mode leaves `DBE_LOG` to
+    /// the log monitor and adds `DBE_ALARM` on a status or severity change
+    /// alone (gatePv.cc:1446-1452); otherwise every class.
+    fn value_post(&self, alarm_changed: bool) -> EventMask {
+        match (self.archive, alarm_changed) {
+            (false, _) => EventMask::VALUE | EventMask::LOG | EventMask::ALARM,
+            (true, true) => EventMask::VALUE | EventMask::ALARM,
+            (true, false) => EventMask::VALUE,
+        }
+    }
+
+    /// C `logEventCB` (gatePv.cc:1467-1530): a `DBE_LOG` event goes to the
+    /// downstream `DBE_LOG` monitors alone. Unlike C it does not replace the
+    /// stored value: the value monitor owns that, and the two queues are
+    /// read in no common order, so an older log event could overwrite a
+    /// newer value. The subscription's initial event is dropped when
+    /// cached, as the shadow holds that value and each monitor took it at
+    /// its `EVENT_ADD`; no-cache, the shadow's may be older.
+    async fn log_event(&mut self, result: Option<CaResult<Snapshot>>) {
+        let snapshot = match result {
+            Some(Ok(snapshot)) => snapshot,
+            // A disconnect is the death the connection events report.
+            Some(Err(_)) => return,
+            None => {
+                self.log.monitor = None;
+                self.log.back_off();
+                return;
+            }
+        };
+        self.stats.record_event();
+        if std::mem::take(&mut self.log_initial) && self.cached {
+            return;
+        }
+        match self.db.find_pv(&self.name) {
+            Some(pv) => {
+                pv.post_snapshot(snapshot, EventMask::LOG);
+                self.stats.record_post_event();
+            }
+            None => tracing::debug!(
+                pv = %self.name,
+                "ca-gateway-rs: no shadow PV to post a log event to"
+            ),
+        }
+        self.log.backoff = MIN_BACKOFF;
     }
 
     /// C `propEventCB` (gatePv.cc:1534-1607). The `DBE_PROPERTY`
@@ -1251,6 +1368,8 @@ pub struct UpstreamManager {
     /// unless `-mask l` was configured. Mirrors ca-gateway passing
     /// `GR->eventMask()` to `ca_create_subscription` (gatePv.cc:771-774).
     event_mask: u16,
+    /// Archive mode (C `-archive`), for every PV's task.
+    archive: bool,
     /// Test-only pause between the rights seed and the watcher's first read,
     /// where a rights event must not be lost.
     #[cfg(test)]
@@ -1354,6 +1473,7 @@ impl UpstreamManager {
             metadata_seed_timeout: Duration::from_millis(500),
             cache_mode: cfg.cache_mode,
             event_mask: cfg.event_mask,
+            archive: cfg.archive,
             #[cfg(test)]
             watch_gate: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -1800,7 +1920,7 @@ impl UpstreamManager {
             Some((value, property)) => (ShadowLife::Pending(0), Some(value), Some(property)),
             None => (ShadowLife::Alive(0), None, None),
         };
-        let wants = (!cached).then(Arc::<Wants>::default);
+        let wants = (!cached || self.archive).then(Arc::<Wants>::default);
         let (value_hold, property_hold) = self.holds();
         let task = AbortOnDrop(
             self.reactor.spawn(
@@ -1818,8 +1938,11 @@ impl UpstreamManager {
                     cached,
                     stats: self.write_env.stats.clone(),
                     event_mask: self.event_mask,
+                    archive: self.archive,
                     value: Follower::new(cached, value, value_hold),
                     property: Follower::new(cached, property, property_hold),
+                    log: Follower::unwanted(),
+                    log_initial: false,
                     refresh: None,
                     initial_property: true,
                     seed_succeeded,
@@ -1908,8 +2031,23 @@ impl UpstreamManager {
         self.want(served_name, Wants::PROPERTY, false);
     }
 
-    /// No-cache: whether a downstream monitor of kind `bit` is open on
-    /// `served_name`. A no-op for a cached or evicted PV.
+    /// Archive mode: open the upstream `DBE_LOG` monitor for `served_name`
+    /// while its PV lives. Called on the first downstream monitor selecting
+    /// `DBE_LOG`; idempotent, and a no-op outside archive mode.
+    pub fn ensure_log_monitor(&self, served_name: &[u8]) {
+        self.want(served_name, Wants::LOG, true);
+    }
+
+    /// Archive mode: drop the upstream `DBE_LOG` monitor for `served_name`,
+    /// as the last downstream monitor selecting `DBE_LOG` closes.
+    /// Idempotent.
+    pub fn release_log_monitor(&self, served_name: &[u8]) {
+        self.want(served_name, Wants::LOG, false);
+    }
+
+    /// Whether a downstream monitor of kind `bit` is open on `served_name`.
+    /// A no-op for an evicted PV, or one whose task follows no monitor's
+    /// wants.
     fn want(&self, served_name: &[u8], bit: u8, on: bool) {
         if let Some(wants) = self
             .subs
@@ -2923,6 +3061,7 @@ mod tests {
             cache_mode,
             connect_timeout,
             event_mask: crate::ca_gateway::server::DEFAULT_EVENT_MASK,
+            archive: false,
             beacon_anomaly: env.beacon_anomaly.clone(),
             #[cfg(feature = "ca-gateway-tls")]
             upstream_tls: None,
@@ -2960,6 +3099,7 @@ mod tests {
             cache_mode: CacheMode::Cached,
             connect_timeout: Duration::from_secs(1),
             event_mask: crate::ca_gateway::server::DEFAULT_EVENT_MASK,
+            archive: false,
             beacon_anomaly: env.beacon_anomaly.clone(),
             #[cfg(feature = "ca-gateway-tls")]
             upstream_tls: None,
@@ -3007,6 +3147,7 @@ mod tests {
             cache_mode: CacheMode::Cached,
             connect_timeout: Duration::from_secs(1),
             event_mask: crate::ca_gateway::server::DEFAULT_EVENT_MASK,
+            archive: false,
             beacon_anomaly: env.beacon_anomaly.clone(),
             upstream_tls: Some(tls),
             upstream_tls_server_name: Some("ioc.example.com".to_string()),
@@ -3398,6 +3539,7 @@ ASG(NewGroup) {
             cache_mode: CacheMode::Cached,
             connect_timeout: NO_CONNECT_DEADLINE,
             event_mask: crate::ca_gateway::server::DEFAULT_EVENT_MASK,
+            archive: false,
             beacon_anomaly: env.beacon_anomaly.clone(),
             #[cfg(feature = "ca-gateway-tls")]
             upstream_tls: None,
@@ -3556,6 +3698,7 @@ ASG(NewGroup) {
             cache_mode: CacheMode::Cached,
             connect_timeout: NO_CONNECT_DEADLINE,
             event_mask: crate::ca_gateway::server::DEFAULT_EVENT_MASK,
+            archive: false,
             beacon_anomaly: env.beacon_anomaly.clone(),
             #[cfg(feature = "ca-gateway-tls")]
             upstream_tls: None,
@@ -4714,8 +4857,11 @@ ASG(NewGroup) {
             cached: true,
             stats: Arc::new(Stats::new(String::new())),
             event_mask: epics_ca_rs::protocol::DBE_VALUE | epics_ca_rs::protocol::DBE_ALARM,
+            archive: false,
             value,
             property,
+            log: Follower::unwanted(),
+            log_initial: false,
             refresh: None,
             initial_property: true,
             seed_succeeded: true,
@@ -5699,6 +5845,156 @@ ASG(NewGroup) {
         mgr.shutdown().await;
     }
 
+    /// What a downstream `EVENT_ADD` with `mask` on the shadow PV of `name`
+    /// takes: its first value, then each event.
+    #[cfg(tokio_backend)]
+    fn shadow_monitor(
+        db: &PvDatabase,
+        name: &str,
+        sid: u32,
+        mask: u16,
+    ) -> epics_base_rs::server::event_queue::EventReader {
+        db.find_pv(name)
+            .expect("shadow PV")
+            .add_monitor_on(
+                &epics_base_rs::server::event_queue::EventUser::new(),
+                sid,
+                DbFieldType::Double,
+                mask,
+                epics_base_rs::server::event_queue::no_context(),
+                epics_base_rs::server::database::filters::FilterChain::new(),
+            )
+            .expect("shadow monitor")
+    }
+
+    /// The values `rx` takes up to and including `last`.
+    #[cfg(tokio_backend)]
+    async fn values_through(
+        rx: &mut epics_base_rs::server::event_queue::EventReader,
+        last: f64,
+    ) -> Vec<f64> {
+        fact_budget::barrier::until_async(
+            "the monitor's last value",
+            |_| false,
+            |&v: &f64| v == last,
+            async |remaining| {
+                let ev = tokio::time::timeout(remaining, rx.recv()).await.ok()??;
+                match ev.value().as_value() {
+                    Some(EpicsValue::Double(v)) => Some(*v),
+                    other => panic!("a double, got {other:?}"),
+                }
+            },
+        )
+        .await
+    }
+
+    /// An `ai` with ADEL 5 and MDEL 0 upstream, written 1..=12 then 20:
+    /// every write is a DBE_VALUE event and 6, 12 and 20 are DBE_LOG ones.
+    /// Returns what a VALUE monitor and a LOG monitor on the shadow PV take
+    /// in cached mode, archiving or not, once both have taken 20.
+    #[cfg(tokio_backend)]
+    async fn archived_counter(archive: bool) -> (Vec<f64>, Vec<f64>) {
+        use epics_ca_rs::protocol::{DBE_LOG, DBE_VALUE};
+        let name = "AR:cnt";
+        let server = CaServer::builder()
+            .port(0)
+            .db_string(
+                &format!("record(ai, \"{name}\") {{ field(ADEL, \"5\") field(MDEL, \"0\") }}"),
+                &HashMap::new(),
+            )
+            .expect("db")
+            .build()
+            .await
+            .expect("CA server");
+        let port = server.udp_port();
+        let upstream_db = server.database().clone();
+        let _server = tokio::spawn(async move { server.run().await });
+        let watchers = || {
+            upstream_db
+                .get_record(name)
+                .expect("upstream record")
+                .read()
+                .subscriber_count("VAL")
+        };
+
+        pin_env(port);
+        let db = Arc::new(PvDatabase::new());
+        let mut mgr = pinned_manager(db.clone()).await;
+        mgr.archive = archive;
+        mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+            .await
+            .expect("upstream connects");
+        let pv = db.find_pv(name).expect("shadow PV");
+        until("the first value readies the shadow PV", || !pv.is_pending()).await;
+
+        let mut value = shadow_monitor(&db, name, 1, DBE_VALUE);
+        let mut log = shadow_monitor(&db, name, 2, DBE_LOG);
+        mgr.ensure_log_monitor(name.as_bytes());
+        if archive {
+            until("a DBE_LOG monitor opens the upstream log monitor", || {
+                watchers() == 3
+            })
+            .await;
+        } else {
+            upstream_caught_up(&mgr, name).await;
+            assert_eq!(watchers(), 2, "no log monitor outside archive mode");
+        }
+
+        for v in (1..=12).chain([20]) {
+            mgr.put(name, &EpicsValue::Double(f64::from(v)))
+                .await
+                .expect("upstream put");
+        }
+        let taken = (
+            values_through(&mut value, 20.0).await,
+            values_through(&mut log, 20.0).await,
+        );
+        // Both monitors have taken 20, the last event of each upstream
+        // monitor, so nothing either posts is still on its way.
+        assert!(value.try_recv().is_err(), "nothing after 20");
+        assert!(log.try_recv().is_err(), "nothing after 20");
+
+        mgr.release_log_monitor(name.as_bytes());
+        until("the last DBE_LOG monitor drops the log monitor", || {
+            watchers() == 2
+        })
+        .await;
+        mgr.shutdown().await;
+        taken
+    }
+
+    /// Archive mode: a DBE_LOG monitor takes the IOC's archive deadband
+    /// (C `-archive`: `0 6 12` for a `camonitor -m l`), not every change,
+    /// and its first value once — the log monitor's own initial event is
+    /// dropped. A DBE_VALUE monitor still takes every change.
+    // Same in-process `CaServer` gate as the tests above.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn archive_mode_gives_a_log_monitor_the_archive_deadband() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let every: Vec<f64> = (0..=12).chain([20]).map(f64::from).collect();
+        let (value, log) = archived_counter(true).await;
+        assert_eq!(value, every);
+        assert_eq!(log, [0.0, 6.0, 12.0, 20.0]);
+    }
+
+    /// Without archive mode a DBE_LOG monitor takes every change, as
+    /// before, and a DBE_VALUE monitor is unchanged.
+    // Same in-process `CaServer` gate as the tests above.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_archive_mode_a_log_monitor_takes_every_change() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let every: Vec<f64> = (0..=12).chain([20]).map(f64::from).collect();
+        let (value, log) = archived_counter(false).await;
+        assert_eq!(value, every);
+        assert_eq!(log, every);
+    }
+
     /// Cached mode regression: the monitors are eager (armed at
     /// `ensure_subscribed`) and `ensure_monitor`/`release_monitor` are
     /// no-ops — the persistent monitor must outlive any single downstream
@@ -5788,6 +6084,7 @@ ASG(NewGroup) {
             cache_mode: CacheMode::Cached,
             connect_timeout: Duration::from_millis(150),
             event_mask: crate::ca_gateway::server::DEFAULT_EVENT_MASK,
+            archive: false,
             beacon_anomaly: env.beacon_anomaly.clone(),
             #[cfg(feature = "ca-gateway-tls")]
             upstream_tls: None,

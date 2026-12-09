@@ -39,6 +39,7 @@ async fn manager(db: Arc<PvDatabase>) -> UpstreamManager {
         // host. `bound` below is the hang guard.
         connect_timeout: Duration::MAX,
         event_mask: resolve_event_mask(None),
+        archive: false,
         beacon_anomaly: Arc::new(BeaconAnomaly::new()),
         #[cfg(feature = "ca-gateway-tls")]
         upstream_tls: None,

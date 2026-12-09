@@ -126,6 +126,13 @@ struct Args {
     #[arg(long)]
     mask: Option<String>,
 
+    /// Archive mode (C `-archive`). A downstream monitor selecting DBE_LOG
+    /// gets the IOC's DBE_LOG events from an upstream DBE_LOG monitor of
+    /// its own, so the record's archive deadband (ADEL) applies, instead
+    /// of every value change.
+    #[arg(long)]
+    archive: bool,
+
     /// Disable statistics PV publication.
     #[arg(long)]
     no_stats: bool,
@@ -318,7 +325,14 @@ fn build_upstream_tls(args: &Args) -> Result<Option<epics_ca_rs::tls::TlsConfig>
 
 #[cfg(tokio_backend)]
 async fn run_once(config: GatewayConfig) -> Result<(), String> {
-    tracing::info!("ca-gateway-rs: starting");
+    tracing::info!(
+        archive_monitor = if config.archive {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        "ca-gateway-rs: starting"
+    );
     let server = GatewayServer::build(config)
         .await
         .map_err(|e| format!("build failed: {e}"))?;
@@ -443,6 +457,7 @@ async fn async_main(args: Args, workers: NonZeroUsize) -> ExitCode {
         // DBE_VALUE|DBE_ALARM default rather than the DBE_LOG-bearing
         // CaChannel subscribe() default.
         event_mask: epics_bridge_rs::ca_gateway::resolve_event_mask(args.mask.as_deref()),
+        archive: args.archive,
         #[cfg(feature = "ca-gateway-tls")]
         tls: build_tls(&args).unwrap_or_else(|e| {
             tracing::error!(error = %e, "ca-gateway-rs: TLS init failed");

@@ -51,7 +51,9 @@
 //!   subscription's entries copy no value: the consumer reads the field at
 //!   delivery, so a queued one is never stale and a second is never queued
 //!   (`dbEvent.c:794-800`). That is what bounds the queue in **bytes**: a
-//!   1 MiB waveform monitor costs one fixed-size entry, as in C.
+//!   1 MiB waveform monitor costs one fixed-size entry, as in C. A value
+//!   posted alone, which the field does not hold, takes that entry's place,
+//!   so such a monitor holds at most one copy.
 //!
 //! # The two decisions, each in exactly one place
 //!
@@ -273,8 +275,9 @@ pub enum PostOutcome {
     Appended { first_event: bool },
     /// C replace branch (`dbEvent.c:812-827`): the monitor already had an entry
     /// queued and the queue is in flow control or within `EVENTSPERQUE` of full,
-    /// so `*pLastLog` was overwritten. The displaced value is never delivered —
-    /// one lost monitor event (C `nreplace`).
+    /// or one of two latest-only logs holds a value, so `*pLastLog` was
+    /// overwritten. The displaced value is never delivered — one lost monitor
+    /// event (C `nreplace`).
     Replaced,
     /// C early-drop branch (`dbEvent.c:794-800`): this monitor's last entry
     /// and the post both read the field at delivery, so the post adds
@@ -962,7 +965,11 @@ impl EvQue {
             }
             // C: `db_delete_field_log(*pLastLog); *pLastLog = pLog;` — the
             // ring does not grow and the earlier distinct entries stay put.
-            Some(last) if flow_on || ring_space <= q.replace_threshold => {
+            Some(last)
+                if (log.value().latest_only() && last.log.value.latest_only())
+                    || flow_on
+                    || ring_space <= q.replace_threshold =>
+            {
                 last.log = log.into_log_or(last.log.mask());
                 sub.nreplace += 1;
                 PostOutcome::Replaced

@@ -73,7 +73,13 @@ qsrv = [
 # QSRV daemon binary (qsrv-rs)
 qsrv-bin = ["qsrv", "dep:clap"]
 # CA fan-out gateway (C++ ca-gateway equivalent)
-ca-gateway = ["dep:epics-ca-rs", "epics-ca-rs/client", "dep:regex"]
+ca-gateway = [
+    "dep:epics-ca-rs",
+    "epics-ca-rs/client",
+    "dep:regex",
+    "dep:futures-util",
+    "dep:tokio-util",
+]
 # CA gateway daemon binary (ca-gateway-rs)
 ca-gateway-bin = ["ca-gateway", "dep:clap", "dep:tracing-subscriber"]
 # CA gateway with TLS termination on the downstream side. Clients
@@ -186,6 +192,8 @@ serde_json = { workspace = true, optional = true }
 parking_lot = "0.12"
 arc-swap = "1"
 regex = { version = "1", optional = true }
+futures-util = { version = "0.3", optional = true, default-features = false, features = ["std"] }
+tokio-util = { version = "0.7", optional = true, default-features = false }
 clap = { version = "4", features = ["derive"], optional = true }
 toml = { version = "0.8", optional = true }
 

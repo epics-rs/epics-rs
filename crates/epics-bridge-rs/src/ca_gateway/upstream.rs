@@ -44,6 +44,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(tokio_backend)]
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -327,17 +329,20 @@ fn held(_: &Hold) -> bool {
     false
 }
 
-/// Ends when a held monitor is released, or its releaser dropped.
-#[cfg(test)]
-async fn released(hold: &mut Hold) {
-    if let Some(release) = hold {
-        let _ = release.await;
+/// Ready when a held monitor is released, or its releaser dropped.
+#[cfg(all(test, tokio_backend))]
+fn poll_released(hold: &mut Hold, due: &mut Due, wait: Wait) -> Poll<()> {
+    match hold {
+        Some(release) => due.poll(wait, false, |cx| {
+            std::future::Future::poll(std::pin::Pin::new(release), cx).map(drop)
+        }),
+        None => Poll::Pending,
     }
 }
 
-#[cfg(not(test))]
-async fn released(_: &mut Hold) {
-    std::future::pending().await
+#[cfg(all(not(test), tokio_backend))]
+fn poll_released(_: &mut Hold, _: &mut Due, _: Wait) -> Poll<()> {
+    Poll::Pending
 }
 
 /// Test seam: an event a monitor reads at once, every time — a queue that is
@@ -371,7 +376,7 @@ struct Follower {
     /// evicted — until it is wanted anew.
     stopped: bool,
     /// The subscription of the current life; `None` while dead.
-    monitor: Option<MonitorHandle>,
+    monitor: Option<Listening>,
     backoff: Duration,
     retry_at: Option<epics_base_rs::runtime::task::Instant>,
     hold: Hold,
@@ -383,7 +388,7 @@ impl Follower {
     fn new(wanted: bool, monitor: Option<MonitorHandle>, hold: Hold) -> Self {
         Self {
             wanted,
-            monitor,
+            monitor: monitor.map(listen),
             hold,
             ..Self::unwanted()
         }
@@ -422,52 +427,259 @@ impl Follower {
         self.backoff = MIN_BACKOFF;
         self.retry_at = None;
     }
+
+    fn poll_event(&mut self, due: &mut Due, wait: Wait) -> Poll<Option<CaResult<Snapshot>>> {
+        if let Some(event) = flood_event(&self.flood) {
+            return Poll::Ready(Some(Ok(event.clone())));
+        }
+        let Some(listening) = &mut self.monitor else {
+            return Poll::Pending;
+        };
+        let (monitor, event) = std::task::ready!(listening.poll(due, wait));
+        listening.set(next_of(monitor));
+        Poll::Ready(event)
+    }
 }
 
-/// The next event of `monitor`; never, with none.
+/// What a [`PvTask`] waits on, each with its own wake bit.
 #[cfg(tokio_backend)]
-async fn next_event(
-    monitor: &mut Option<MonitorHandle>,
-    flood: &Flood,
-) -> Option<CaResult<Snapshot>> {
-    if let Some(event) = flood_event(flood) {
-        return Some(Ok(event.clone()));
+#[derive(Clone, Copy)]
+enum Wait {
+    Connection,
+    Value,
+    Property,
+    Log,
+    Refresh,
+    Retry,
+    Wants,
+    ValueHold,
+    PropertyHold,
+}
+
+#[cfg(tokio_backend)]
+impl Wait {
+    const ALL: [Self; 9] = [
+        Self::Connection,
+        Self::Value,
+        Self::Property,
+        Self::Log,
+        Self::Refresh,
+        Self::Retry,
+        Self::Wants,
+        Self::ValueHold,
+        Self::PropertyHold,
+    ];
+
+    fn bit(self) -> u16 {
+        1 << self as u16
     }
-    match monitor {
-        Some(monitor) => monitor.recv().await,
-        None => std::future::pending().await,
+
+    /// The waker it is polled with. The monitors each have their own; the
+    /// rest share one, as an event on any of them is rare.
+    fn waker(self) -> usize {
+        match self {
+            Self::Value => 0,
+            Self::Property => 1,
+            Self::Log => 2,
+            _ => 3,
+        }
     }
+}
+
+/// The waits that woke a [`PvTask`] since its last pass.
+#[cfg(tokio_backend)]
+#[derive(Default)]
+struct Wakes {
+    task: futures_util::task::AtomicWaker,
+    woken: std::sync::atomic::AtomicU16,
+}
+
+/// Marks due every wait polled with it.
+#[cfg(tokio_backend)]
+struct WaitWaker {
+    wakes: Arc<Wakes>,
+    bits: u16,
+}
+
+#[cfg(tokio_backend)]
+impl std::task::Wake for WaitWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.wakes
+            .woken
+            .fetch_or(self.bits, std::sync::atomic::Ordering::Release);
+        self.wakes.task.wake();
+    }
+}
+
+/// A [`PvTask`]'s waits, each polled with its own waker and only when due:
+/// woken since its last poll, or never polled. An event on one monitor so
+/// polls that monitor alone, not the connection events and the other
+/// monitors, whose every poll takes locks no other PV touches.
+#[cfg(tokio_backend)]
+struct Due {
+    wakes: Arc<Wakes>,
+    wakers: [std::task::Waker; 4],
+    due: u16,
+}
+
+#[cfg(tokio_backend)]
+impl Due {
+    fn new() -> Self {
+        let wakes = Arc::new(Wakes::default());
+        Self {
+            wakers: std::array::from_fn(|waker| {
+                let bits = Wait::ALL
+                    .into_iter()
+                    .filter(|wait| wait.waker() == waker)
+                    .fold(0, |bits, wait| bits | wait.bit());
+                Arc::new(WaitWaker {
+                    wakes: wakes.clone(),
+                    bits,
+                })
+                .into()
+            }),
+            wakes,
+            due: u16::MAX,
+        }
+    }
+
+    /// Start a pass: any wait wakes the task from here on, and those woken
+    /// so far are due.
+    fn begin(&mut self, cx: &Context<'_>) {
+        self.wakes.task.register(cx.waker());
+        self.due |= self
+            .wakes
+            .woken
+            .swap(0, std::sync::atomic::Ordering::Acquire);
+    }
+
+    fn poll<T>(
+        &mut self,
+        wait: Wait,
+        fresh: bool,
+        poll: impl FnOnce(&mut Context<'_>) -> Poll<T>,
+    ) -> Poll<T> {
+        if !fresh && self.due & wait.bit() == 0 {
+            return Poll::Pending;
+        }
+        self.due &= !wait.bit();
+        poll(&mut Context::from_waker(&self.wakers[wait.waker()]))
+    }
+}
+
+/// A wait that owns what it waits on, so it stays armed from one pass of its
+/// [`PvTask`] to the next.
+#[cfg(tokio_backend)]
+struct Armed<T> {
+    future: tokio_util::sync::ReusableBoxFuture<'static, T>,
+    polled: bool,
+}
+
+#[cfg(tokio_backend)]
+impl<T> Armed<T> {
+    fn new(future: impl std::future::Future<Output = T> + Send + 'static) -> Self {
+        Self {
+            future: tokio_util::sync::ReusableBoxFuture::new(future),
+            polled: false,
+        }
+    }
+
+    fn set(&mut self, future: impl std::future::Future<Output = T> + Send + 'static) {
+        self.future.set(future);
+        self.polled = false;
+    }
+
+    fn poll(&mut self, due: &mut Due, wait: Wait) -> Poll<T> {
+        let fresh = !std::mem::replace(&mut self.polled, true);
+        due.poll(wait, fresh, |cx| self.future.poll(cx))
+    }
+}
+
+/// A monitor's subscription, its next event awaited.
+#[cfg(tokio_backend)]
+type Listening = Armed<(MonitorHandle, Option<CaResult<Snapshot>>)>;
+
+#[cfg(tokio_backend)]
+fn listen(monitor: MonitorHandle) -> Listening {
+    Armed::new(next_of(monitor))
+}
+
+#[cfg(tokio_backend)]
+async fn next_of(mut monitor: MonitorHandle) -> (MonitorHandle, Option<CaResult<Snapshot>>) {
+    let event = monitor.recv().await;
+    (monitor, event)
+}
+
+#[cfg(tokio_backend)]
+type ConnectionWait = Armed<(
+    broadcast::Receiver<ConnectionEvent>,
+    Result<ConnectionEvent, broadcast::error::RecvError>,
+)>;
+
+#[cfg(tokio_backend)]
+async fn next_connection(
+    mut events: broadcast::Receiver<ConnectionEvent>,
+) -> (
+    broadcast::Receiver<ConnectionEvent>,
+    Result<ConnectionEvent, broadcast::error::RecvError>,
+) {
+    let event = events.recv().await;
+    (events, event)
+}
+
+#[cfg(tokio_backend)]
+async fn wants_changed(wants: Arc<Wants>) -> Arc<Wants> {
+    wants.changed.notified().await;
+    wants
 }
 
 /// A property event's control get in flight, and whether that event was
 /// life 0's initial one.
-type Refresh = (
-    std::pin::Pin<Box<dyn std::future::Future<Output = CaResult<Snapshot>> + Send>>,
-    bool,
-);
-
 #[cfg(tokio_backend)]
-async fn refreshed(refresh: &mut Option<Refresh>) -> (CaResult<Snapshot>, bool) {
-    match refresh {
-        Some((get, initial)) => (get.as_mut().await, *initial),
-        None => std::future::pending().await,
-    }
+type Refresh = (Armed<CaResult<Snapshot>>, bool);
+
+/// The waits of a [`PvTask`] that are not its monitors' or its refresh's.
+#[cfg(tokio_backend)]
+struct Waits {
+    due: Due,
+    connection: ConnectionWait,
+    /// The earliest backoff deadline, and the sleep armed for it.
+    retry: Option<(epics_base_rs::runtime::task::Instant, Armed<()>)>,
+    wants: Option<Armed<Arc<Wants>>>,
 }
 
 #[cfg(tokio_backend)]
-async fn sleep_until(deadline: Option<epics_base_rs::runtime::task::Instant>) {
-    match deadline {
-        Some(deadline) => epics_base_rs::runtime::task::sleep_until(deadline).await,
-        None => std::future::pending().await,
+impl Waits {
+    fn arm_retry(&mut self, at: Option<epics_base_rs::runtime::task::Instant>) {
+        match at {
+            Some(at) if self.retry.as_ref().is_some_and(|(armed, _)| *armed == at) => {}
+            Some(at) => {
+                self.retry = Some((
+                    at,
+                    Armed::new(epics_base_rs::runtime::task::sleep_until(at)),
+                ))
+            }
+            None => self.retry = None,
+        }
     }
 }
 
+/// What woke a [`PvTask`].
 #[cfg(tokio_backend)]
-async fn wants_changed(wants: Option<&Wants>) {
-    match wants {
-        Some(wants) => wants.changed.notified().await,
-        None => std::future::pending().await,
-    }
+enum Input {
+    Connection(Result<ConnectionEvent, broadcast::error::RecvError>),
+    Value(Option<CaResult<Snapshot>>),
+    Property(Option<CaResult<Snapshot>>),
+    Log(Option<CaResult<Snapshot>>),
+    Refreshed(CaResult<Snapshot>, bool),
+    Retry,
+    WantsChanged,
+    ValueReleased,
+    PropertyReleased,
 }
 
 /// One registration of the shadow PV: C `gatePvData` between `life()` and
@@ -685,6 +897,13 @@ struct Round {
     log: bool,
 }
 
+#[cfg(tokio_backend)]
+impl Round {
+    fn any(&self) -> bool {
+        self.value || self.property || self.log
+    }
+}
+
 /// The upstream monitors of one PV.
 #[cfg(tokio_backend)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -766,76 +985,138 @@ struct PvTask {
 
 #[cfg(tokio_backend)]
 impl PvTask {
-    async fn run(mut self, mut events: broadcast::Receiver<ConnectionEvent>) {
-        // A monitor's queue holding an event is ready without yielding, so
-        // each monitor reads at most one event per round, and a round ends
-        // when no other arm is ready.
+    async fn run(mut self, events: broadcast::Receiver<ConnectionEvent>) {
+        let mut waits = Waits {
+            due: Due::new(),
+            connection: Armed::new(next_connection(events)),
+            retry: None,
+            wants: self
+                .wants
+                .clone()
+                .map(|wants| Armed::new(wants_changed(wants))),
+        };
         let mut round = Round::default();
         loop {
-            let retry_at = self
-                .value
-                .retry_at
-                .into_iter()
-                .chain(self.property.retry_at)
-                .chain(self.log.retry_at)
-                .min();
-            tokio::select! {
-                biased;
+            waits.arm_retry(
+                self.value
+                    .retry_at
+                    .into_iter()
+                    .chain(self.property.retry_at)
+                    .chain(self.log.retry_at)
+                    .min(),
+            );
+            let input =
+                std::future::poll_fn(|cx| self.poll_input(&mut waits, &mut round, cx)).await;
+            match input {
                 // The connection and refresh paths are boxed: their futures,
                 // a revival's control get above all, would otherwise size
                 // every PV's task.
-                event = events.recv() => {
+                Input::Connection(event) => {
                     if !Box::pin(self.connection(event)).await {
                         break;
                     }
                 }
-                result = next_event(&mut self.value.monitor, &self.value.flood), if self.value.reading() && !round.value => {
-                    round.value = true;
-                    match result {
-                        Some(Ok(snapshot)) => self.value_event(snapshot).await,
-                        // A CA subscription survives a disconnect: it parks
-                        // one `Disconnected` here and resumes with the circuit.
-                        // That death drops the subscription, so an event the
-                        // server held across an unresponsive window lands on
-                        // a cancelled subid. Any other error is a lost update.
-                        Some(Err(_)) => {}
-                        // The subscription itself ended within this life —
-                        // cancelled, or the CA coordinator shut down:
-                        // re-subscribe after the backoff.
-                        None => {
-                            self.value.monitor = None;
-                            self.value.back_off();
-                        }
+                Input::Value(result) => match result {
+                    Some(Ok(snapshot)) => self.value_event(snapshot).await,
+                    // A CA subscription survives a disconnect: it parks
+                    // one `Disconnected` here and resumes with the circuit.
+                    // That death drops the subscription, so an event the
+                    // server held across an unresponsive window lands on
+                    // a cancelled subid. Any other error is a lost update.
+                    Some(Err(_)) => {}
+                    // The subscription itself ended within this life —
+                    // cancelled, or the CA coordinator shut down:
+                    // re-subscribe after the backoff.
+                    None => {
+                        self.value.monitor = None;
+                        self.value.back_off();
                     }
-                }
-                result = next_event(&mut self.property.monitor, &self.property.flood),
-                    if self.property.reading() && self.refresh.is_none() && !round.property =>
-                {
-                    round.property = true;
-                    self.property_event(result);
-                }
-                result = next_event(&mut self.log.monitor, &self.log.flood), if self.log.reading() && !round.log => {
-                    round.log = true;
-                    self.log_event(result).await;
-                }
-                result = refreshed(&mut self.refresh), if self.refresh.is_some() => {
+                },
+                Input::Property(result) => self.property_event(result),
+                Input::Log(result) => self.log_event(result).await,
+                Input::Refreshed(result, initial) => {
                     self.refresh = None;
-                    Box::pin(self.property_refreshed(result)).await;
+                    Box::pin(self.property_refreshed((result, initial))).await;
                 }
-                () = sleep_until(retry_at), if retry_at.is_some() => self.retry().await,
-                () = wants_changed(self.wants.as_deref()), if self.wants.is_some() => {
-                    self.follow_wants().await;
-                }
-                () = released(&mut self.value.hold), if held(&self.value.hold) => {
-                    self.value.hold = Hold::default();
-                }
-                () = released(&mut self.property.hold), if held(&self.property.hold) => {
-                    self.property.hold = Hold::default();
-                }
-                () = std::future::ready(()), if round.value || round.property || round.log => {
-                    round = Round::default();
-                }
+                Input::Retry => self.retry().await,
+                Input::WantsChanged => self.follow_wants().await,
+                Input::ValueReleased => self.value.hold = Hold::default(),
+                Input::PropertyReleased => self.property.hold = Hold::default(),
             }
+        }
+    }
+
+    /// The first ready wait in priority order, polling only the due ones.
+    /// A monitor's queue holding an event is ready at once, so each monitor
+    /// reads at most one event a round, and a round ends when no other wait
+    /// is ready.
+    fn poll_input(
+        &mut self,
+        waits: &mut Waits,
+        round: &mut Round,
+        cx: &mut Context<'_>,
+    ) -> Poll<Input> {
+        let Waits {
+            due,
+            connection,
+            retry,
+            wants,
+        } = waits;
+        due.begin(cx);
+        loop {
+            if let Poll::Ready((events, event)) = connection.poll(due, Wait::Connection) {
+                connection.set(next_connection(events));
+                return Poll::Ready(Input::Connection(event));
+            }
+            if self.value.reading()
+                && !round.value
+                && let Poll::Ready(event) = self.value.poll_event(due, Wait::Value)
+            {
+                round.value = true;
+                return Poll::Ready(Input::Value(event));
+            }
+            if self.property.reading()
+                && self.refresh.is_none()
+                && !round.property
+                && let Poll::Ready(event) = self.property.poll_event(due, Wait::Property)
+            {
+                round.property = true;
+                return Poll::Ready(Input::Property(event));
+            }
+            if self.log.reading()
+                && !round.log
+                && let Poll::Ready(event) = self.log.poll_event(due, Wait::Log)
+            {
+                round.log = true;
+                return Poll::Ready(Input::Log(event));
+            }
+            if let Some((get, initial)) = &mut self.refresh
+                && let Poll::Ready(result) = get.poll(due, Wait::Refresh)
+            {
+                return Poll::Ready(Input::Refreshed(result, *initial));
+            }
+            if let Some((_, sleep)) = retry
+                && sleep.poll(due, Wait::Retry).is_ready()
+            {
+                *retry = None;
+                return Poll::Ready(Input::Retry);
+            }
+            if let Some(changed) = wants
+                && let Poll::Ready(wants) = changed.poll(due, Wait::Wants)
+            {
+                changed.set(wants_changed(wants));
+                return Poll::Ready(Input::WantsChanged);
+            }
+            if poll_released(&mut self.value.hold, due, Wait::ValueHold).is_ready() {
+                return Poll::Ready(Input::ValueReleased);
+            }
+            if poll_released(&mut self.property.hold, due, Wait::PropertyHold).is_ready() {
+                return Poll::Ready(Input::PropertyReleased);
+            }
+            if !round.any() {
+                return Poll::Pending;
+            }
+            *round = Round::default();
         }
     }
 
@@ -1025,7 +1306,7 @@ impl PvTask {
         let name = self.name.clone();
         let follower = self.follower(monitor);
         match result {
-            Ok(handle) => follower.monitor = Some(handle),
+            Ok(handle) => follower.monitor = Some(listen(handle)),
             // Coordinator gone — retrying would spin forever.
             Err(CaError::Shutdown) => {
                 tracing::debug!(
@@ -1202,7 +1483,7 @@ impl PvTask {
             drop(channel);
             reply?.await
         };
-        self.refresh = Some((Box::pin(get), initial));
+        self.refresh = Some((Armed::new(get), initial));
     }
 
     /// `setPvData` and `propertyEventMask()` posting for the control get a
@@ -2762,6 +3043,48 @@ mod tests {
             "[1e+20, 0.5]"
         );
     }
+    /// A pass of a [`PvTask`] polls a wait that was just armed and then only
+    /// once something woke it; the waits the woken one shares a waker with
+    /// come along, the others stay unpolled.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_pass_polls_only_the_waits_that_woke_it() {
+        #[derive(Default)]
+        struct Probe {
+            polls: std::sync::atomic::AtomicUsize,
+            waker: parking_lot::Mutex<Option<std::task::Waker>>,
+        }
+        fn armed(probe: &Arc<Probe>) -> Armed<()> {
+            let probe = probe.clone();
+            Armed::new(std::future::poll_fn(move |cx| {
+                probe.polls.fetch_add(1, Ordering::Relaxed);
+                *probe.waker.lock() = Some(cx.waker().clone());
+                Poll::Pending
+            }))
+        }
+        let waits = [Wait::Value, Wait::Property, Wait::Refresh, Wait::Retry];
+        let probes: [Arc<Probe>; 4] = Default::default();
+        let mut armed = probes.each_ref().map(armed);
+        let mut due = Due::new();
+        let mut pass = || {
+            due.begin(&Context::from_waker(std::task::Waker::noop()));
+            for (wait, armed) in waits.iter().zip(&mut armed) {
+                assert!(armed.poll(&mut due, *wait).is_pending());
+            }
+            probes
+                .each_ref()
+                .map(|probe| probe.polls.load(Ordering::Relaxed))
+        };
+        let wake = |at: usize| probes[at].waker.lock().take().unwrap().wake();
+
+        assert_eq!(pass(), [1, 1, 1, 1]);
+        assert_eq!(pass(), [1, 1, 1, 1]);
+        wake(0);
+        assert_eq!(pass(), [2, 1, 1, 1]);
+        wake(3);
+        assert_eq!(pass(), [2, 1, 2, 2]);
+    }
+
     // Only the eight gated tests below host a real async CA server, so the
     // import carries their predicate — otherwise it is unused on the exec
     // backend.

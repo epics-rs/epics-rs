@@ -137,6 +137,17 @@ impl SearchUdpSocket {
         self.0.recv(buf).await
     }
 
+    /// A reply datagram already queued, without waiting: `WouldBlock` when
+    /// there is none. The host build and the exec backend's poller-bound
+    /// socket (`bind_ephemeral_on`) read the socket itself, so a task that
+    /// has not yielded since the datagram arrived still sees it. The exec
+    /// backend's [`Self::bind_ephemeral`] socket reads its receive thread's
+    /// queue, which holds a datagram only once the thread has taken it from
+    /// the socket. Errors otherwise as [`Self::recv`].
+    pub fn try_recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
+        self.0.try_recv(buf)
+    }
+
     /// Send one datagram to one destination.
     pub async fn send_to(&self, buf: &[u8], dest: SocketAddr) -> io::Result<usize> {
         self.0.send_to(buf, dest).await
@@ -711,6 +722,11 @@ impl SearchUdpSocketV6 {
         self.0.recv(buf).await
     }
 
+    /// A datagram already queued, as [`SearchUdpSocket::try_recv`].
+    pub fn try_recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
+        self.0.try_recv(buf)
+    }
+
     /// Send one datagram to one destination.
     pub async fn send_to(&self, buf: &[u8], dest: SocketAddr) -> io::Result<usize> {
         self.0.send_to(buf, dest).await
@@ -776,13 +792,12 @@ mod sys {
 
         pub(super) async fn recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
             let (meta, drops) = self.0.recv_with_meta_with_drops(buf).await?;
-            Ok(SearchDatagram {
-                n: meta.n,
-                src: meta.src,
-                iface_ip: Some(meta.iface_ip),
-                pktinfo: meta.dst_ip.map(|d| (d, meta.ifindex.unwrap_or(0))),
-                drops,
-            })
+            Ok(datagram(meta, drops))
+        }
+
+        pub(super) fn try_recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
+            let (meta, drops) = self.0.recv_queued_with_drops(buf)?;
+            Ok(datagram(meta, drops))
         }
 
         pub(super) async fn send_to(&self, buf: &[u8], dest: SocketAddr) -> io::Result<usize> {
@@ -834,6 +849,16 @@ mod sys {
         }
     }
 
+    fn datagram(meta: crate::net::async_udp_v4::RecvMeta, drops: u32) -> SearchDatagram {
+        SearchDatagram {
+            n: meta.n,
+            src: meta.src,
+            iface_ip: Some(meta.iface_ip),
+            pktinfo: meta.dst_ip.map(|d| (d, meta.ifindex.unwrap_or(0))),
+            drops,
+        }
+    }
+
     pub(super) struct SockV6(std::sync::Arc<tokio::net::UdpSocket>);
 
     impl SockV6 {
@@ -880,20 +905,29 @@ mod sys {
 
         pub(super) async fn recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
             let (n, src) = self.0.recv_from(buf).await?;
-            Ok(SearchDatagram {
-                n,
-                src,
-                // `IP_PKTINFO` attribution is the v4 bundle's; a single v6
-                // socket reports no receiving NIC, the same `None` the exec
-                // arm reports for the same reason.
-                iface_ip: None,
-                pktinfo: None,
-                drops: 0,
-            })
+            Ok(datagram_v6(n, src))
+        }
+
+        pub(super) fn try_recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
+            let (n, src) = crate::net::async_udp_v4::recv_now(&self.0, buf)?;
+            Ok(datagram_v6(n, src))
         }
 
         pub(super) async fn send_to(&self, buf: &[u8], dest: SocketAddr) -> io::Result<usize> {
             self.0.send_to(buf, dest).await
+        }
+    }
+
+    fn datagram_v6(n: usize, src: SocketAddr) -> SearchDatagram {
+        SearchDatagram {
+            n,
+            src,
+            // `IP_PKTINFO` attribution is the v4 bundle's; a single v6
+            // socket reports no receiving NIC, the same `None` the exec
+            // arm reports for the same reason.
+            iface_ip: None,
+            pktinfo: None,
+            drops: 0,
         }
     }
 
@@ -1154,22 +1188,40 @@ mod sys {
                     });
                 }
             };
-            let Some((bytes, src, pktinfo)) = p.rx.lock().await.recv().await else {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "SEARCH receive pump stopped",
-                ));
-            };
-            // Truncate as `recvfrom(2)` truncates.
-            let n = bytes.len().min(buf.len());
-            buf[..n].copy_from_slice(&bytes[..n]);
-            Ok(SearchDatagram {
-                n,
-                src,
-                iface_ip: None,
-                pktinfo,
-                drops: 0,
-            })
+            match p.rx.lock().await.recv().await {
+                Some(pumped) => Ok(copied(pumped, buf)),
+                None => Err(pump_stopped()),
+            }
+        }
+
+        pub(super) fn try_recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
+            match self {
+                Self::Pump(p) => {
+                    let Ok(mut rx) = p.rx.try_lock() else {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    };
+                    match rx.try_recv() {
+                        Ok(pumped) => Ok(copied(pumped, buf)),
+                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                            Err(io::ErrorKind::WouldBlock.into())
+                        }
+                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                            Err(pump_stopped())
+                        }
+                    }
+                }
+                #[cfg(unix)]
+                Self::Ready(r) => {
+                    let (n, src, pktinfo) = recv_with_pktinfo(r.socket(), buf)?;
+                    Ok(SearchDatagram {
+                        n,
+                        src,
+                        iface_ip: None,
+                        pktinfo,
+                        drops: 0,
+                    })
+                }
+            }
         }
 
         /// Every send on either arm. The Ready arm's socket is non-blocking,
@@ -1385,9 +1437,30 @@ mod sys {
             self.0.recv(buf).await
         }
 
+        pub(super) fn try_recv(&self, buf: &mut [u8]) -> io::Result<SearchDatagram> {
+            self.0.try_recv(buf)
+        }
+
         pub(super) async fn send_to(&self, buf: &[u8], dest: SocketAddr) -> io::Result<usize> {
             self.0.send_to(buf, dest).await
         }
+    }
+
+    /// A pumped datagram in `buf`, truncated as `recvfrom(2)` truncates.
+    fn copied((bytes, src, pktinfo): Pumped, buf: &mut [u8]) -> SearchDatagram {
+        let n = bytes.len().min(buf.len());
+        buf[..n].copy_from_slice(&bytes[..n]);
+        SearchDatagram {
+            n,
+            src,
+            iface_ip: None,
+            pktinfo,
+            drops: 0,
+        }
+    }
+
+    fn pump_stopped() -> io::Error {
+        io::Error::new(io::ErrorKind::BrokenPipe, "SEARCH receive pump stopped")
     }
 
     /// An ephemeral `AF_INET6` datagram socket on `[::]`, with `IPV6_V6ONLY`

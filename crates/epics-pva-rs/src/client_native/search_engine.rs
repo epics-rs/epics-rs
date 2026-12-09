@@ -41,7 +41,7 @@ use std::time::Duration;
 // same receive pump.
 use crate::config::Endpoint;
 use crate::server_native::search_engine::McastJoins;
-use epics_base_rs::net::search_udp::{SearchUdpSocket, SearchUdpSocketV6};
+use epics_base_rs::net::search_udp::{SearchDatagram, SearchUdpSocket, SearchUdpSocketV6};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 // The periodic/one-shot timers come from the `runtime::task` seam, NOT from
@@ -115,6 +115,10 @@ const NS_TX_MAX_QUEUED_BYTES: usize = 64 * 1024;
 /// datagram per channel. Mirrors `ContextImpl::scheduleInitialSearch`
 /// (`src/client.cpp:761-771`).
 const INITIAL_SEARCH_DELAY: Duration = Duration::from_millis(10);
+
+/// pvxs `onSearchS`'s bound (`src/client.cpp:1026-1030`): how many datagrams
+/// one socket is read for before the engine turns to anything else.
+const SEARCH_RX_BATCH: usize = 40;
 
 /// How old the interface sample behind the SEARCH destinations may grow
 /// before a burst samples the host again: pvxs's `IfMapDaemon` period
@@ -2130,14 +2134,26 @@ async fn run_engine(
                     // independent: a name-servers-only engine packs no UDP
                     // frame at all but still forwards the burst to every
                     // name server.
+                    let mut replies = Replies {
+                        buf: &mut search_buf,
+                        pending: &mut pending,
+                        beacons: &beacons,
+                        ignore_guids: &ignore_guids,
+                        subscribers: &mut subscribers,
+                        poke: false,
+                    };
                     send_searches(
                         &mut transport,
                         &mut search_frame,
                         &entries,
                         &ns_senders,
+                        &mut replies,
                         &mut search_send_errs,
                     )
                     .await;
+                    if replies.poke {
+                        maybe_poke(&mut next_tick, &mut fast_ticks_remaining, &mut last_poke);
+                    }
                 }
                 initial_deadline = None;
             }
@@ -2228,19 +2244,32 @@ async fn run_engine(
                 // datagrams (channel count once per datagram) and
                 // broadcast each; reuse the packed names for name-server
                 // forwarding with the response port zeroed.
+                // A poke a reply read meanwhile asks for is made once this
+                // tick has set the timer, as pvxs reads it after `tickSearch`.
+                let mut poked_by_replies = false;
                 if !to_send.is_empty() {
                     // UDP broadcast (nothing at all without a UDP
                     // transport) and TCP name-server forward are
                     // independent: an engine with no UDP still retries
                     // every bucket over its name servers.
+                    let mut replies = Replies {
+                        buf: &mut search_buf,
+                        pending: &mut pending,
+                        beacons: &beacons,
+                        ignore_guids: &ignore_guids,
+                        subscribers: &mut subscribers,
+                        poke: false,
+                    };
                     send_searches(
                         &mut transport,
                         &mut search_frame,
                         &to_send,
                         &ns_senders,
+                        &mut replies,
                         &mut search_send_errs,
                     )
                     .await;
+                    poked_by_replies = replies.poke;
                 }
 
                 // Phase 3: re-arm each sent search into its next retry
@@ -2276,6 +2305,9 @@ async fn run_engine(
                 }
                 next_tick =
                     deadline_from_now(if poked { BUCKET_INTERVAL_FAST } else { BUCKET_INTERVAL });
+                if poked_by_replies {
+                    maybe_poke(&mut next_tick, &mut fast_ticks_remaining, &mut last_poke);
+                }
             }
         }
     }
@@ -2476,15 +2508,88 @@ impl UdpBurst<'_> {
     }
 }
 
+impl UdpBurst<'_> {
+    /// The replies already queued on either socket, as many from each as
+    /// pvxs reads per wakeup.
+    fn drain(&self, replies: &mut Replies<'_>) {
+        if let Some(s) = &self.v4 {
+            replies.drain(SEARCH_RX_BATCH, |buf| s.try_recv(buf));
+        }
+        if let Some(Some(s)) = &self.v6 {
+            replies.drain(SEARCH_RX_BATCH, |buf| s.try_recv(buf));
+        }
+    }
+}
+
+/// What a SEARCH_RESPONSE datagram updates, and the buffer it is read into.
+struct Replies<'a> {
+    buf: &'a mut [u8],
+    pending: &'a mut HashMap<u32, Pending>,
+    beacons: &'a Arc<BeaconTracker>,
+    ignore_guids: &'a IgnoreGuids,
+    subscribers: &'a mut Vec<mpsc::UnboundedSender<Discovered>>,
+    /// A reply asked for a poke, which the owner of the search timer makes.
+    poke: bool,
+}
+
+impl Replies<'_> {
+    /// Every message in the first `n` bytes of `buf`: pvxs packs many
+    /// SEARCH_RESPONSE messages into one datagram.
+    fn apply(&mut self, n: usize, peer: SocketAddr) {
+        let ignore_guids = self.ignore_guids.read();
+        let mut pos = 0usize;
+        while pos < n {
+            let consumed = handle_search_response(
+                &self.buf[pos..n],
+                self.pending,
+                self.beacons,
+                &ignore_guids,
+                self.subscribers,
+                &mut self.poke,
+                peer,
+            );
+            if consumed == 0 {
+                break;
+            }
+            pos = pos.saturating_add(consumed);
+        }
+    }
+
+    /// Reads by `try_recv`, `limit` times at most, until `WouldBlock`, and
+    /// applies every datagram read. Any other error was the read's to report
+    /// and went with it, as an ICMP error does, so the datagrams queued
+    /// behind it are read too. Returns how many it applied.
+    fn drain(
+        &mut self,
+        limit: usize,
+        try_recv: impl Fn(&mut [u8]) -> std::io::Result<SearchDatagram>,
+    ) -> usize {
+        let mut applied = 0;
+        for _ in 0..limit {
+            match try_recv(&mut *self.buf) {
+                Ok(d) => {
+                    self.apply(d.n, d.src);
+                    applied += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {}
+            }
+        }
+        applied
+    }
+}
+
 /// pvxs `tickSearch`'s send loop (`src/client.cpp:1063-1240`): `entries` go
 /// out in as few datagrams as fit [`MAX_SEARCH_PAYLOAD`], each packed once
 /// into `frame` and sent to every UDP destination, then to every name
-/// server.
+/// server. The replies already queued are read after each datagram, so a
+/// long burst does not leave them to overflow the socket.
 async fn send_searches(
     transport: &mut SearchTransport,
     frame: &mut SearchFrame,
     entries: &[(u32, String)],
     name_servers: &[NsHandle],
+    replies: &mut Replies<'_>,
     send_errs: &mut HashSet<SocketAddr>,
 ) {
     let udp = transport.udp_burst();
@@ -2503,6 +2608,9 @@ async fn send_searches(
             udp.send(frame, send_errs).await;
         }
         ns_forward(name_servers, frame);
+        if let Some(udp) = &udp {
+            udp.drain(replies);
+        }
         rest = &rest[packed..];
     }
 }
@@ -3467,6 +3575,38 @@ mod tests {
         )
     }
 
+    /// The engine state [`Replies`] updates, owned by a test.
+    struct ReplyState {
+        buf: Vec<u8>,
+        pending: HashMap<u32, Pending>,
+        beacons: Arc<BeaconTracker>,
+        ignore_guids: IgnoreGuids,
+        subscribers: Vec<mpsc::UnboundedSender<Discovered>>,
+    }
+
+    impl ReplyState {
+        fn new() -> Self {
+            Self {
+                buf: vec![0u8; 64 * 1024],
+                pending: HashMap::new(),
+                beacons: BeaconTracker::new(),
+                ignore_guids: IgnoreGuids::default(),
+                subscribers: Vec::new(),
+            }
+        }
+
+        fn replies(&mut self) -> Replies<'_> {
+            Replies {
+                buf: &mut self.buf,
+                pending: &mut self.pending,
+                beacons: &self.beacons,
+                ignore_guids: &self.ignore_guids,
+                subscribers: &mut self.subscribers,
+                poke: false,
+            }
+        }
+    }
+
     fn broadcast_nic(ip: Ipv4Addr, bcast: Ipv4Addr) -> IfaceV4 {
         IfaceV4 {
             name: format!("fake-{ip}"),
@@ -3548,6 +3688,7 @@ mod tests {
             &mut SearchFrame::new(&PvaCodec::new()),
             &entries,
             &[],
+            &mut ReplyState::new().replies(),
             &mut HashSet::new(),
         )
         .await;
@@ -7948,6 +8089,7 @@ mod tests {
             &mut SearchFrame::new(&codec),
             &entries,
             std::slice::from_ref(&name_server),
+            &mut ReplyState::new().replies(),
             &mut HashSet::new(),
         )
         .await;
@@ -7977,6 +8119,136 @@ mod tests {
         }
         assert!(rest.is_empty(), "{} names never went out", rest.len());
         assert!(datagrams > 1, "the burst fit one datagram");
+    }
+
+    /// A read that fails, as one does once for an ICMP error, does not end
+    /// a drain: the reply queued behind it is applied, and only `WouldBlock`
+    /// or the read limit stops it.
+    #[test]
+    fn a_failed_read_leaves_the_replies_behind_it_to_the_drain() {
+        let mut state = ReplyState::new();
+        let (tx, mut answered) = oneshot::channel::<SearchHit>();
+        state.pending.insert(
+            1,
+            Pending {
+                pv_name: "PV1".into(),
+                responder: Responder::Single(tx.into()),
+                n_search: 1,
+                bucket: Some(0),
+            },
+        );
+        let reply = crate::server_native::search::build_search_response_proto(
+            [0xAB; 12],
+            SEARCH_SEQ,
+            5075,
+            &[1],
+            ByteOrder::Little,
+            "tcp",
+        );
+        let reads = std::cell::RefCell::new(std::collections::VecDeque::from([
+            Err(std::io::ErrorKind::ConnectionRefused),
+            Ok(reply),
+        ]));
+        let applied = state.replies().drain(SEARCH_RX_BATCH, |buf| {
+            match reads.borrow_mut().pop_front() {
+                Some(Ok(bytes)) => {
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    Ok(SearchDatagram {
+                        n: bytes.len(),
+                        src: SocketAddr::from((Ipv4Addr::LOCALHOST, 5076)),
+                        iface_ip: None,
+                        pktinfo: None,
+                        drops: 0,
+                    })
+                }
+                Some(Err(kind)) => Err(kind.into()),
+                None => Err(std::io::ErrorKind::WouldBlock.into()),
+            }
+        });
+        assert_eq!(applied, 1);
+        assert!(answered.try_recv().is_ok(), "the reply was not applied");
+
+        let failed = std::cell::Cell::new(0);
+        let applied = state.replies().drain(SEARCH_RX_BATCH, |_| {
+            failed.set(failed.get() + 1);
+            Err(std::io::ErrorKind::ConnectionRefused.into())
+        });
+        assert_eq!((applied, failed.get()), (0, SEARCH_RX_BATCH));
+    }
+
+    /// A burst reads the replies queued while it sends: more than one read
+    /// takes are all applied by the time it ends, with no receive between.
+    #[epics_macros_rs::epics_test]
+    async fn a_burst_reads_the_replies_that_arrive_while_it_sends() {
+        let server = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("server");
+        let mut transport = SearchTransport::Udp(Box::new(UdpTransport {
+            search_socket: Rebinding::new(
+                "test search socket",
+                bind_ephemeral_udp().await.expect("search socket"),
+                || async { None },
+            ),
+            search_socket_v6: None,
+            beacons: Beacons::none(),
+            destinations: SearchDestinations::new(
+                SearchAddrList {
+                    extra_targets: vec![Endpoint::from(server.local_addr().expect("server addr"))],
+                    client_interfaces: Vec::new(),
+                    broadcast_port: 0,
+                    auto_addr_list: false,
+                },
+                HostIfaces {
+                    v4: Vec::new(),
+                    names: Default::default(),
+                },
+            ),
+        }));
+        let reply_to = match &transport {
+            SearchTransport::Udp(u) => SocketAddr::from((Ipv4Addr::LOCALHOST, u.response_port())),
+            SearchTransport::NameServersOnly => unreachable!(),
+        };
+        let queued = 3 * SEARCH_RX_BATCH;
+        let mut state = ReplyState::new();
+        let mut awaiting = Vec::new();
+        for sid in 0..queued as u32 {
+            let (tx, rx) = oneshot::channel::<SearchHit>();
+            awaiting.push(rx);
+            state.pending.insert(
+                sid,
+                Pending {
+                    pv_name: format!("PV{sid}"),
+                    responder: Responder::Single(tx.into()),
+                    n_search: 1,
+                    bucket: Some(0),
+                },
+            );
+            let reply = crate::server_native::search::build_search_response_proto(
+                [0xAB; 12],
+                SEARCH_SEQ,
+                5075,
+                &[sid],
+                ByteOrder::Little,
+                "tcp",
+            );
+            server.send_to(&reply, reply_to).expect("queue a reply");
+        }
+        let entries: Vec<(u32, String)> = (0..400)
+            .map(|i| (1000 + i, format!("PV:LONGISH:NAME:NUMBER:{i:05}")))
+            .collect();
+        send_searches(
+            &mut transport,
+            &mut SearchFrame::new(&PvaCodec::new()),
+            &entries,
+            &[],
+            &mut state.replies(),
+            &mut HashSet::new(),
+        )
+        .await;
+        let answered = awaiting
+            .iter_mut()
+            .filter_map(|rx| rx.try_recv().ok())
+            .count();
+        assert_eq!(answered, queued, "replies left unread by the burst");
+        assert!(state.pending.is_empty());
     }
 
     /// How a SEARCH reached the local server's socket.

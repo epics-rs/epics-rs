@@ -108,6 +108,20 @@ impl NicSocket {
             Some(self.iface_ip)
         }
     }
+
+    fn meta(&self, n: usize, src: SocketAddr) -> RecvMeta {
+        RecvMeta {
+            n,
+            src,
+            dst_ip: self.dest(),
+            ifindex: if self.ifindex == 0 {
+                None
+            } else {
+                Some(self.ifindex)
+            },
+            iface_ip: self.iface_ip,
+        }
+    }
 }
 
 impl std::fmt::Debug for NicSocket {
@@ -711,18 +725,7 @@ impl AsyncUdpV4 {
                     }
                     match try_recv(&nic.sock, buf) {
                         Ok((n, src, drops)) => {
-                            let meta = RecvMeta {
-                                n,
-                                src,
-                                dst_ip: nic.dest(),
-                                ifindex: if nic.ifindex == 0 {
-                                    None
-                                } else {
-                                    Some(nic.ifindex)
-                                },
-                                iface_ip: nic.iface_ip,
-                            };
-                            return Poll::Ready(Ok((meta, drops)));
+                            return Poll::Ready(Ok((nic.meta(n, src), drops)));
                         }
                         // Readiness was stale and is now cleared; the next
                         // `poll_recv_ready` registers the waker.
@@ -948,6 +951,27 @@ impl AsyncUdpV4 {
     pub async fn recv_with_meta_with_drops(&self, buf: &mut [u8]) -> io::Result<(RecvMeta, u32)> {
         self.recv_first(buf, try_recv_with_drop_count).await
     }
+
+    /// [`Self::recv_with_meta_with_drops`] without waiting: the first NIC
+    /// socket in index order with a datagram queued, or `WouldBlock`. Each
+    /// socket is read itself, whatever the reactor last saw of its
+    /// readiness, so a task that has not yielded still sees what arrived.
+    /// A socket whose read fails, as one does once for an ICMP error, is
+    /// passed over for the rest; its error is returned only when none of
+    /// them has a datagram.
+    pub fn recv_queued_with_drops(&self, buf: &mut [u8]) -> io::Result<(RecvMeta, u32)> {
+        let mut failed = None;
+        for nic in &self.sockets {
+            match recv_now_with_drop_count(&nic.sock, buf) {
+                Ok((n, src, drops)) => return Ok((nic.meta(n, src), drops)),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        Err(failed.unwrap_or_else(|| io::ErrorKind::WouldBlock.into()))
+    }
 }
 
 /// The source address the routing table picks for `dest`: `connect(2)` on a
@@ -1040,57 +1064,68 @@ fn try_recv_with_drop_count(
     sock: &UdpSocket,
     buf: &mut [u8],
 ) -> io::Result<(usize, SocketAddr, u32)> {
+    sock.try_io(tokio::io::Interest::READABLE, || {
+        recv_now_with_drop_count(sock, buf)
+    })
+}
+
+/// One recvmsg on the non-blocking socket itself with the `SO_RXQ_OVFL`
+/// cmsg value, or `WouldBlock`; the reactor's readiness is neither read
+/// nor cleared.
+#[cfg(target_os = "linux")]
+fn recv_now_with_drop_count(
+    sock: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(usize, SocketAddr, u32)> {
     use std::os::fd::AsRawFd;
     let raw_fd = sock.as_raw_fd();
-    sock.try_io(tokio::io::Interest::READABLE, || {
-        // SAFETY: the iovec / msghdr / cmsghdr scaffolding is
-        // local to this closure and does not outlive recvmsg.
-        // The destination buffers are borrowed for the duration
-        // of the call.
-        unsafe {
-            let mut storage: libc::sockaddr_storage = std::mem::zeroed();
-            let mut iov = libc::iovec {
-                iov_base: buf.as_mut_ptr() as *mut libc::c_void,
-                iov_len: buf.len(),
-            };
-            // CMSG_SPACE(4) padded for alignment — one 32-bit
-            // SO_RXQ_OVFL value is the only ancillary we ask for.
-            let mut cbuf = [0u8; 64];
-            let mut msg: libc::msghdr = std::mem::zeroed();
-            msg.msg_name = &mut storage as *mut _ as *mut libc::c_void;
-            msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            msg.msg_iov = &mut iov;
-            msg.msg_iovlen = 1;
-            msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
-            msg.msg_controllen = cbuf.len() as _;
+    // SAFETY: the iovec / msghdr / cmsghdr scaffolding is
+    // local to this block and does not outlive recvmsg.
+    // The destination buffers are borrowed for the duration
+    // of the call.
+    unsafe {
+        let mut storage: libc::sockaddr_storage = std::mem::zeroed();
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+            iov_len: buf.len(),
+        };
+        // CMSG_SPACE(4) padded for alignment — one 32-bit
+        // SO_RXQ_OVFL value is the only ancillary we ask for.
+        let mut cbuf = [0u8; 64];
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_name = &mut storage as *mut _ as *mut libc::c_void;
+        msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_controllen = cbuf.len() as _;
 
-            let n = libc::recvmsg(raw_fd, &mut msg, 0);
-            if n < 0 {
-                return Err(io::Error::last_os_error());
-            }
-
-            // Decode the source address.
-            let src = sockaddr_storage_to_socketaddr(&storage, msg.msg_namelen)?;
-
-            // Walk the cmsg list for SOL_SOCKET / SO_RXQ_OVFL.
-            let mut drops: u32 = 0;
-            let mut cmsg_ptr = libc::CMSG_FIRSTHDR(&msg);
-            while !cmsg_ptr.is_null() {
-                let cmsg = &*cmsg_ptr;
-                if cmsg.cmsg_level == libc::SOL_SOCKET
-                    && cmsg.cmsg_type == libc::SO_RXQ_OVFL
-                    && cmsg.cmsg_len as usize
-                        >= libc::CMSG_LEN(std::mem::size_of::<u32>() as u32) as usize
-                {
-                    let data_ptr = libc::CMSG_DATA(cmsg_ptr) as *const u32;
-                    drops = std::ptr::read_unaligned(data_ptr);
-                }
-                cmsg_ptr = libc::CMSG_NXTHDR(&msg, cmsg_ptr);
-            }
-
-            Ok((n as usize, src, drops))
+        let n = libc::recvmsg(raw_fd, &mut msg, 0);
+        if n < 0 {
+            return Err(io::Error::last_os_error());
         }
-    })
+
+        // Decode the source address.
+        let src = sockaddr_storage_to_socketaddr(&storage, msg.msg_namelen)?;
+
+        // Walk the cmsg list for SOL_SOCKET / SO_RXQ_OVFL.
+        let mut drops: u32 = 0;
+        let mut cmsg_ptr = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg_ptr.is_null() {
+            let cmsg = &*cmsg_ptr;
+            if cmsg.cmsg_level == libc::SOL_SOCKET
+                && cmsg.cmsg_type == libc::SO_RXQ_OVFL
+                && cmsg.cmsg_len as usize
+                    >= libc::CMSG_LEN(std::mem::size_of::<u32>() as u32) as usize
+            {
+                let data_ptr = libc::CMSG_DATA(cmsg_ptr) as *const u32;
+                drops = std::ptr::read_unaligned(data_ptr);
+            }
+            cmsg_ptr = libc::CMSG_NXTHDR(&msg, cmsg_ptr);
+        }
+
+        Ok((n as usize, src, drops))
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1099,6 +1134,30 @@ fn try_recv_with_drop_count(
     buf: &mut [u8],
 ) -> io::Result<(usize, SocketAddr, u32)> {
     sock.try_recv_from(buf).map(|(n, src)| (n, src, 0))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn recv_now_with_drop_count(
+    sock: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(usize, SocketAddr, u32)> {
+    recv_now(sock, buf).map(|(n, src)| (n, src, 0))
+}
+
+/// One `recvfrom` on the non-blocking socket itself, or `WouldBlock`; the
+/// reactor's readiness is neither read nor cleared.
+pub(crate) fn recv_now(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    // SAFETY: `recv_from` writes only initialised bytes, so viewing the
+    // initialised `buf` as `MaybeUninit` cannot de-initialise it.
+    let uninit = unsafe { &mut *(buf as *mut [u8] as *mut [std::mem::MaybeUninit<u8>]) };
+    let (n, src) = socket2::SockRef::from(sock).recv_from(uninit)?;
+    let src = src.as_socket().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a datagram from a non-IP source",
+        )
+    })?;
+    Ok((n, src))
 }
 
 #[cfg(target_os = "linux")]
@@ -2009,6 +2068,55 @@ mod tests {
         assert_eq!(
             drops, 0,
             "freshly-bound socket must report 0 drops; got {drops}"
+        );
+    }
+
+    /// A socket whose read fails is passed over for the rest: a datagram
+    /// queued on a later socket is read past an ICMP error on an earlier one,
+    /// and the error comes back only when no socket has a datagram.
+    // RTEMS-EXEC-MODEL-ALLOW(1): does not build under
+    // `EPICS_RS_BUILD_EXEC_BACKEND=thread`, where `net::async_udp_v4` is
+    // compiled out (`#[cfg(tokio_backend)]`); its sockets need tokio's reactor.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn recv_queued_with_drops_reads_past_a_failing_socket() {
+        use crate::runtime::socket::{Readiness, poll_ready};
+        let bundle = AsyncUdpV4::from_sockets(vec![lo_nic(1), lo_nic(2)]);
+        let (failing, later) = (&*bundle.sockets[0].sock, &*bundle.sockets[1].sock);
+        let ready = |sock: &UdpSocket| {
+            poll_ready(sock, Readiness::Readable, Some(fact_budget::FACT_BUDGET)).unwrap()
+        };
+        let nobody = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        failing.connect(nobody).await.unwrap();
+        let refused = || async {
+            failing.send(b"to nobody").await.unwrap();
+            assert!(ready(failing), "no ICMP error came back");
+        };
+        let mut buf = [0u8; 64];
+
+        refused().await;
+        let client = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        client
+            .send_to(b"reply", later.local_addr().unwrap())
+            .unwrap();
+        assert!(ready(later), "the reply never arrived");
+        let (meta, _) = bundle
+            .recv_queued_with_drops(&mut buf)
+            .expect("the later socket's datagram");
+        assert_eq!((&buf[..meta.n], meta.ifindex), (&b"reply"[..], Some(2)));
+
+        refused().await;
+        let kind = |r: io::Result<(RecvMeta, u32)>| r.map(|_| ()).unwrap_err().kind();
+        assert_eq!(
+            kind(bundle.recv_queued_with_drops(&mut buf)),
+            io::ErrorKind::ConnectionRefused
+        );
+        assert_eq!(
+            kind(bundle.recv_queued_with_drops(&mut buf)),
+            io::ErrorKind::WouldBlock
         );
     }
 }

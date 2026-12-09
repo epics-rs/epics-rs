@@ -1771,7 +1771,7 @@ pub fn decode_pv_field_with_bitset(
             if !bitset.any_in(bit_offset..bit_offset + desc.total_bits()) {
                 return Ok(default_value_for(desc));
             }
-            let mut s = PvStructure::new(struct_id);
+            let mut s = structure_with_room(struct_id, fields.len());
             // First child bit = root bit + 1.
             let mut child_bit = bit_offset + 1;
             for (name, child) in fields {
@@ -1816,7 +1816,7 @@ pub fn decode_pv_field_with_bitset_cached(
             if !bitset.any_in(bit_offset..bit_offset + desc.total_bits()) {
                 return Ok(default_value_for(desc));
             }
-            let mut s = PvStructure::new(struct_id);
+            let mut s = structure_with_room(struct_id, fields.len());
             let mut child_bit = bit_offset + 1;
             for (name, child) in fields {
                 let v = decode_pv_field_with_bitset_cached(
@@ -2327,7 +2327,7 @@ pub fn fill_unmarked_from_prior(
                 PvField::Structure(s) => Some(s),
                 _ => None,
             };
-            let mut out = PvStructure::new(struct_id);
+            let mut out = structure_with_room(struct_id, fields.len());
             let mut child_bit = bit_offset + 1;
             for (name, child_desc) in fields {
                 // Take this child's decoded value out of the moved
@@ -2490,7 +2490,7 @@ fn decode_pv_field_at_depth(
             PvField::ScalarArray(items)
         }
         FieldDesc::Structure { struct_id, fields } => {
-            let mut s = PvStructure::new(struct_id);
+            let mut s = structure_with_room(struct_id, fields.len());
             for (name, child_desc) in fields {
                 let v = decode_pv_field_at_depth(child_desc, cur, order, cache, depth + 1)?;
                 s.fields.push((name.clone(), v));
@@ -2677,6 +2677,15 @@ fn decode_pv_field_at_depth(
     })
 }
 
+/// An empty structure with room for `n` fields, so pushing every field of a
+/// descriptor allocates the list once.
+fn structure_with_room(struct_id: &str, n: usize) -> PvStructure {
+    PvStructure {
+        struct_id: struct_id.to_owned(),
+        fields: Vec::with_capacity(n),
+    }
+}
+
 /// Default-zero value for a descriptor — used to fill missing fields when a
 /// caller-supplied `PvStructure` is sparser than its descriptor.
 pub fn default_value_for(desc: &FieldDesc) -> PvField {
@@ -2684,7 +2693,7 @@ pub fn default_value_for(desc: &FieldDesc) -> PvField {
         FieldDesc::Scalar(st) => PvField::Scalar(zero_scalar(*st)),
         FieldDesc::ScalarArray(_) => PvField::ScalarArray(Vec::new()),
         FieldDesc::Structure { struct_id, fields } => {
-            let mut s = PvStructure::new(struct_id);
+            let mut s = structure_with_room(struct_id, fields.len());
             for (name, child) in fields {
                 s.fields.push((name.clone(), default_value_for(child)));
             }
@@ -5073,5 +5082,103 @@ mod tests {
             f64::to_be_bytes,
             f64::to_le_bytes,
         );
+    }
+
+    /// A value holding only its marked leaves encodes the bytes the whole
+    /// default tree with those leaves assigned does: an unmarked member is
+    /// never read, and a marked one it lacks encodes as its default.
+    #[test]
+    fn a_sparse_value_encodes_as_the_full_tree() {
+        use crate::proto::BitSet;
+        let leaf = |t| FieldDesc::Scalar(t);
+        let st = |id: &str, fields: Vec<(&str, FieldDesc)>| FieldDesc::Structure {
+            struct_id: id.to_string(),
+            fields: fields
+                .into_iter()
+                .map(|(n, d)| (n.to_string(), d))
+                .collect::<Vec<_>>()
+                .into(),
+        };
+        let desc = st(
+            "top",
+            vec![
+                ("value", leaf(ScalarType::Double)),
+                (
+                    "alarm",
+                    st(
+                        "alarm_t",
+                        vec![
+                            ("severity", leaf(ScalarType::Int)),
+                            ("message", leaf(ScalarType::String)),
+                        ],
+                    ),
+                ),
+                (
+                    "timeStamp",
+                    st(
+                        "time_t",
+                        vec![
+                            ("secondsPastEpoch", leaf(ScalarType::Long)),
+                            ("userTag", leaf(ScalarType::Int)),
+                        ],
+                    ),
+                ),
+            ],
+        );
+        let sparse_of = |fields: Vec<(&str, PvField)>| {
+            let mut s = PvStructure::new("top");
+            s.fields = fields
+                .into_iter()
+                .map(|(n, v)| (n.to_string(), v))
+                .collect();
+            PvField::Structure(s)
+        };
+        let mut user_tag = PvStructure::new("time_t");
+        user_tag
+            .fields
+            .push(("userTag".into(), PvField::Scalar(ScalarValue::Int(7))));
+        let value = || PvField::Scalar(ScalarValue::Double(1.5));
+        let mut full = default_value_for(&desc);
+        let PvField::Structure(f) = &mut full else {
+            unreachable!()
+        };
+        f.fields[0].1 = value();
+        let PvField::Structure(ts) = &mut f.fields[2].1 else {
+            unreachable!()
+        };
+        ts.fields[1].1 = PvField::Scalar(ScalarValue::Int(7));
+        let bits = |of: &[usize]| {
+            let mut b = BitSet::new();
+            of.iter().for_each(|&i| b.set(i));
+            b
+        };
+        let encode = |v: &PvField, bs: &BitSet| {
+            let mut out = Vec::new();
+            encode_pv_field_with_bitset(v, &desc, bs, 0, ByteOrder::Little, &mut out);
+            out
+        };
+        // value is bit 1, alarm 2-4, timeStamp 5, userTag 7.
+        for (marks, sparse) in [
+            (vec![1], sparse_of(vec![("value", value())])),
+            (
+                vec![1, 7],
+                sparse_of(vec![
+                    ("value", value()),
+                    ("timeStamp", PvField::Structure(user_tag.clone())),
+                ]),
+            ),
+            (vec![1, 3], sparse_of(vec![("value", value())])),
+            (
+                vec![2, 7],
+                sparse_of(vec![("timeStamp", PvField::Structure(user_tag.clone()))]),
+            ),
+            (
+                vec![5],
+                sparse_of(vec![("timeStamp", PvField::Structure(user_tag.clone()))]),
+            ),
+        ] {
+            let bs = bits(&marks);
+            assert_eq!(encode(&sparse, &bs), encode(&full, &bs), "marks {marks:?}");
+        }
     }
 }

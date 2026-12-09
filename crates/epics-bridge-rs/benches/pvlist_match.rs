@@ -1,7 +1,9 @@
 //! Lookups per second against a synthetic 5,040-rule pvlist, in each
-//! gateway's dialect: `cold` matches 10,000 distinct names once each on a
-//! freshly loaded list, `storm` matches them three times over, as a connect
-//! storm does (search, create, client retry); and the time to load the list.
+//! gateway's dialect, with 10%, 50% and all of its rules starting `.*` so that
+//! no literal prefix files them: `cold` matches 10,000 distinct names once
+//! each on a freshly loaded list, `storm` matches them three times over, as a
+//! connect storm does (search, create, client retry); and the time to load the
+//! list.
 
 use std::hint::black_box;
 use std::net::SocketAddr;
@@ -18,7 +20,7 @@ fn prefix(p: usize) -> String {
     format!("S{:02}{}{}:", p % 40 + 1, SYSTEMS[(p / 40) % 7], p / 280)
 }
 
-fn pvlist_text(syntax: PvListSyntax) -> String {
+fn pvlist_text(syntax: PvListSyntax, unprefixed_percent: usize) -> String {
     let (group, backref) = match syntax.patterns {
         epics_bridge_rs::pvlist::PatternSyntax::GnuBre => (r"\(.*\)", r"\1"),
         epics_bridge_rs::pvlist::PatternSyntax::PythonRe => ("(.*)", r"\1"),
@@ -26,17 +28,18 @@ fn pvlist_text(syntax: PvListSyntax) -> String {
     let mut text = String::from(".* ALLOW\n");
     for k in 0..RULES - 1 {
         let p = prefix(k / 6);
-        let line = if k % 100 == 99 {
-            format!(".*:X{k}:.* DENY")
+        let lead = if (k / 6 * unprefixed_percent) % 100 < unprefixed_percent {
+            ".*"
         } else {
-            match k % 6 {
-                0 => format!("{p}.* ALLOW ASG{} 1", k % 8),
-                1 => format!("{p}.*:SP DENY"),
-                2 => format!("{p}{group} ALIAS U{p}{backref}"),
-                3 => format!("{p}[0-9]+:.* ALLOW"),
-                4 => format!(r"{p}.*\.VAL ALLOW"),
-                _ => format!("{p}.* DENY FROM 10.0.{}.1", k % 250),
-            }
+            ""
+        };
+        let line = match k % 6 {
+            0 => format!("{lead}{p}.* ALLOW ASG{} 1", k % 8),
+            1 => format!("{lead}{p}.*:SP DENY"),
+            2 => format!("{lead}{p}{group} ALIAS U{p}{backref}"),
+            3 => format!("{lead}{p}[0-9]+:.* ALLOW"),
+            4 => format!(r"{lead}{p}.*\.VAL ALLOW"),
+            _ => format!("{lead}{p}.* DENY FROM 10.0.{}.1", k % 250),
         };
         text.push_str(&line);
         text.push('\n');
@@ -110,12 +113,15 @@ fn main() {
         ("ca-gateway", PvListSyntax::CA_GATEWAY),
         ("p4p", PvListSyntax::P4P),
     ] {
-        let text = pvlist_text(syntax);
-        let load = load_time(syntax, &text).as_millis();
-        println!("{dialect:<10} load  {load:>14} ms (median of {RUNS})");
-        for (scenario, passes) in [("cold", 1), ("storm", 3)] {
-            let rate = lookups_per_second(syntax, &text, &names, passes);
-            println!("{dialect:<10} {scenario:<5} {rate:>14} lookups/s (median of {RUNS})");
+        for unprefixed_percent in [10, 50, 100] {
+            let text = pvlist_text(syntax, unprefixed_percent);
+            let case = format!("{dialect} {unprefixed_percent:>3}%");
+            let load = load_time(syntax, &text).as_millis();
+            println!("{case:<15} load  {load:>10} ms (median of {RUNS})");
+            for (scenario, passes) in [("cold", 1), ("storm", 3)] {
+                let rate = lookups_per_second(syntax, &text, &names, passes);
+                println!("{case:<15} {scenario:<5} {rate:>10} lookups/s (median of {RUNS})");
+            }
         }
     }
 }

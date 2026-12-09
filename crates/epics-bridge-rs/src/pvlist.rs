@@ -61,7 +61,7 @@ use std::path::Path;
 
 use epics_base_rs::types::RecordName;
 use parking_lot::Mutex;
-use regex::bytes::Regex;
+use regex::bytes::{Regex, RegexSet, RegexSetBuilder};
 use regex_syntax::hir::literal::Extractor;
 
 use crate::error::{BridgeError, BridgeResult};
@@ -397,18 +397,56 @@ impl PvListEntry {
 
 /// The rules of one kind a name can match, filed by the literals every match
 /// of a rule's pattern starts with: a name is tried only against the rules
-/// filed under its own prefixes and those whose patterns have no such
-/// literal, so precedence, the rule's place in the file, is unchanged.
+/// filed under its own prefixes and against the sets the rules with no such
+/// literal are compiled into, so precedence, the rule's place in the file, is
+/// unchanged.
 #[derive(Debug, Default)]
 struct RuleIndex {
     by_prefix: HashMap<Box<[u8]>, Vec<usize>>,
     prefix_lengths: Vec<usize>,
-    unprefixed: Vec<usize>,
+    unprefixed: Vec<UnprefixedRules>,
+}
+
+/// Consecutive rules no literal prefix files: a set of them tested in one
+/// pass, or one rule tried on its own where no set holding it would compile.
+#[derive(Debug)]
+enum UnprefixedRules {
+    Set { set: RegexSet, rules: Vec<usize> },
+    One(usize),
+}
+
+impl UnprefixedRules {
+    fn last(&self) -> usize {
+        match self {
+            Self::Set { rules, .. } => rules[rules.len() - 1],
+            Self::One(rule) => *rule,
+        }
+    }
+
+    /// The rules matching `name`, in file order.
+    fn matching(&self, entries: &[PvListEntry], name: &[u8]) -> Vec<usize> {
+        match self {
+            Self::Set { set, rules } => set.matches(name).iter().map(|i| rules[i]).collect(),
+            Self::One(rule) => {
+                if entries[*rule].pattern().is_match(name) {
+                    vec![*rule]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
 }
 
 impl RuleIndex {
+    /// The most rules one set holds: past a few dozen, a set's lazy DFA builds
+    /// new states for nearly every name, and one set of 5,040 rules matched
+    /// slower than trying them one by one.
+    const SET_RULES: usize = 48;
+
     fn new(entries: &[PvListEntry], kind: fn(&PvListEntry) -> bool) -> Self {
         let mut index = Self::default();
+        let mut unprefixed = Vec::new();
         for (rule, entry) in entries.iter().enumerate().filter(|(_, e)| kind(e)) {
             match literal_prefixes(entry.pattern()) {
                 Some(prefixes) => {
@@ -416,29 +454,96 @@ impl RuleIndex {
                         index.by_prefix.entry(prefix).or_default().push(rule);
                     }
                 }
-                None => index.unprefixed.push(rule),
+                None => unprefixed.push(rule),
             }
         }
         let lengths: BTreeSet<usize> = index.by_prefix.keys().map(|p| p.len()).collect();
         index.prefix_lengths = lengths.into_iter().collect();
+        for rules in unprefixed.chunks(Self::SET_RULES) {
+            rule_sets(entries, rules, &mut index.unprefixed);
+        }
         index
     }
 
-    /// The rules `name` may match, the last in the file first.
-    fn candidates(&self, name: &[u8]) -> Vec<usize> {
-        let mut rules = self.unprefixed.clone();
+    /// The rules whose patterns match `name`, the last in the file first.
+    fn matching<'a>(&'a self, entries: &'a [PvListEntry], name: &'a [u8]) -> Matching<'a> {
+        let mut filed = Vec::new();
         for &len in self
             .prefix_lengths
             .iter()
             .take_while(|&&len| len <= name.len())
         {
-            if let Some(filed) = self.by_prefix.get(&name[..len]) {
-                rules.extend(filed);
+            if let Some(rules) = self.by_prefix.get(&name[..len]) {
+                filed.extend(rules);
             }
         }
-        rules.sort_unstable_by(|a, b| b.cmp(a));
-        rules.dedup();
-        rules
+        filed.sort_unstable();
+        filed.dedup();
+        Matching {
+            entries,
+            name,
+            filed,
+            unopened: &self.unprefixed,
+            matched: Vec::new(),
+        }
+    }
+}
+
+/// [`RuleIndex::matching`]: the rules filed under the name's prefixes, tried
+/// one by one, merged with the matches of the unprefixed rules, whose sets
+/// run only once the next rule to yield could be one of theirs.
+struct Matching<'a> {
+    entries: &'a [PvListEntry],
+    name: &'a [u8],
+    filed: Vec<usize>,
+    unopened: &'a [UnprefixedRules],
+    matched: Vec<usize>,
+}
+
+impl Iterator for Matching<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        loop {
+            let filed = self.filed.last().copied();
+            let matched = self.matched.last().copied();
+            if let Some((rules, before)) = self.unopened.split_last()
+                && Some(rules.last()) > filed.max(matched)
+            {
+                let mut opened = rules.matching(self.entries, self.name);
+                opened.append(&mut self.matched);
+                self.matched = opened;
+                self.unopened = before;
+            } else if matched > filed {
+                return self.matched.pop();
+            } else {
+                let rule = self.filed.pop()?;
+                if self.entries[rule].pattern().is_match(self.name) {
+                    return Some(rule);
+                }
+            }
+        }
+    }
+}
+
+/// Compiles `rules` into one set, halving them while a set would exceed the
+/// regex crate's size limit.
+fn rule_sets(entries: &[PvListEntry], rules: &[usize], sets: &mut Vec<UnprefixedRules>) {
+    if let [rule] = rules {
+        sets.push(UnprefixedRules::One(*rule));
+        return;
+    }
+    let patterns = rules.iter().map(|&rule| entries[rule].pattern().as_str());
+    match RegexSetBuilder::new(patterns).build() {
+        Ok(set) => sets.push(UnprefixedRules::Set {
+            set,
+            rules: rules.to_vec(),
+        }),
+        Err(_) => {
+            let (low, high) = rules.split_at(rules.len() / 2);
+            rule_sets(entries, low, sets);
+            rule_sets(entries, high, sets);
+        }
     }
 }
 
@@ -784,13 +889,9 @@ impl PvList {
     /// rules are [`Self::admit`]'s, under the `EVALUATION ORDER`.
     fn hosts_denying(&self, name: &[u8]) -> Vec<String> {
         self.host_denies
-            .candidates(name)
-            .into_iter()
+            .matching(&self.entries, name)
             .filter_map(|rule| match &self.entries[rule] {
-                PvListEntry::Deny {
-                    pattern,
-                    from_hosts,
-                } if pattern.is_match(name) => Some(from_hosts),
+                PvListEntry::Deny { from_hosts, .. } => Some(from_hosts),
                 _ => None,
             })
             .flatten()
@@ -804,22 +905,17 @@ impl PvList {
         // every parsed rule at the head of its allow or deny `tsSLList`
         // (tsSLList.h:62) and `findEntryInList` returns the first hit from the
         // head (gateAs.cc:386-410), the documented bottom-to-top precedence
-        // (Gateway.html:694-696,746-747). `RuleIndex::candidates` lists the
+        // (Gateway.html:694-696,746-747). `RuleIndex::matching` lists the
         // last rule first. Host-targeted DENY FROM rules do not participate
         // here. Under ALLOW, DENY a matching DENY refuses the name whatever
         // ALLOW matches; under DENY, ALLOW the ALLOW decides alone.
         if self.order == EvaluationOrder::AllowDeny
-            && self
-                .denies
-                .candidates(name)
-                .into_iter()
-                .any(|rule| self.entries[rule].pattern().is_match(name))
+            && self.denies.matching(&self.entries, name).next().is_some()
         {
             return None;
         }
         self.grants
-            .candidates(name)
-            .into_iter()
+            .matching(&self.entries, name)
             .find_map(|rule| self.entries[rule].grant(name))
     }
 
@@ -2712,8 +2808,25 @@ mod tests {
         (admitted, hosts)
     }
 
+    /// `list` decides every name in `names` for every host as the plain scan.
+    fn assert_decides_as_scanned(list: &PvList, text: &str, names: &[Vec<u8>]) {
+        let hosts = ["10.0.0.0", "10.0.0.1", "10.0.0.2", "10.0.0.3"].map(PolicyHost::for_test);
+        for name in names {
+            let (admitted, denying) = scanned(list, name);
+            for host in &hosts {
+                let refused = denying.iter().any(|h| h == host.as_str());
+                assert_eq!(list.is_host_denied(name, host), refused, "{text}{name:?}");
+                let want = if refused { None } else { admitted.clone() };
+                assert_eq!(list.match_name_for_host(name, host), want, "{text}{name:?}");
+            }
+            assert_eq!(list.match_name(name), admitted, "{text}{name:?}");
+        }
+    }
+
     /// Generated lists of overlapping prefixes, in both dialects and both
-    /// evaluation orders, decide every name as the plain scan does.
+    /// evaluation orders, with none, about half or all of their patterns led
+    /// by `.*` so that no literal prefix files them, decide every name as the
+    /// plain scan does.
     #[test]
     fn the_rule_index_decides_as_the_plain_scan() {
         const PREFIXES: [&str; 10] = [
@@ -2733,46 +2846,74 @@ mod tests {
             .flat_map(|p| SUFFIXES.iter().map(move |x| format!("{p}{x}").into_bytes()))
             .chain([b"S1:\xff".to_vec()])
             .collect();
-        let hosts = ["10.0.0.0", "10.0.0.1", "10.0.0.2", "10.0.0.3"].map(PolicyHost::for_test);
-        let mut compared = 0;
-        for round in 0..400 {
+        for round in 0..240 {
             let syntax = [PvListSyntax::CA_GATEWAY, PvListSyntax::P4P][round % 2];
             let p4p = syntax == PvListSyntax::P4P;
+            let led_quarters = [0, 2, 4][(round / 4) % 3];
             let mut text = String::from(["", "EVALUATION ORDER DENY, ALLOW\n"][(round / 2) % 2]);
-            for k in 0..next(30) + 1 {
+            for k in 0..next(100) + 1 {
                 let p = PREFIXES[next(PREFIXES.len())];
                 let q = PREFIXES[next(PREFIXES.len())];
-                let line = match (next(9), p4p) {
-                    (0, _) => format!("{p}.* ALLOW G{k}"),
-                    (1, _) => format!("{p}.* DENY"),
-                    (2, false) => format!("{p}\\(.*\\) ALIAS A{k}:\\1"),
-                    (2, true) => format!("{p}(.*) ALIAS A{k}:\\1"),
-                    (3, _) => format!(".*{q}.* DENY"),
-                    (4, _) => format!("{p}[0-9]* ALLOW G{k}"),
-                    (5, _) => format!("{p}.* DENY FROM 10.0.0.{}", k % 4),
-                    (6, false) => format!("\\({p}\\|{q}\\).* ALLOW G{k}"),
-                    (6, true) => format!("(?:{p}|{q}).* ALLOW G{k}"),
-                    (7, false) => format!(".* ALLOW G{k}"),
-                    (7, true) => format!("(?i:{p}).* ALLOW G{k}"),
-                    _ => format!("{p} ALIAS A{k}"),
+                let (pattern, action) = match (next(9), p4p) {
+                    (0, _) => (format!("{p}.*"), format!("ALLOW G{k}")),
+                    (1, _) => (format!("{p}.*"), "DENY".to_string()),
+                    (2, false) => (format!("{p}\\(.*\\)"), format!("ALIAS A{k}:\\1")),
+                    (2, true) => (format!("{p}(.*)"), format!("ALIAS A{k}:\\1")),
+                    (3, _) => (format!(".*{q}.*"), "DENY".to_string()),
+                    (4, _) => (format!("{p}[0-9]*"), format!("ALLOW G{k}")),
+                    (5, _) => (format!("{p}.*"), format!("DENY FROM 10.0.0.{}", k % 4)),
+                    (6, false) => (format!("\\({p}\\|{q}\\).*"), format!("ALLOW G{k}")),
+                    (6, true) => (format!("(?:{p}|{q}).*"), format!("ALLOW G{k}")),
+                    (7, false) => (".*".to_string(), format!("ALLOW G{k}")),
+                    (7, true) => (format!("(?i:{p}).*"), format!("ALLOW G{k}")),
+                    _ => (p.to_string(), format!("ALIAS A{k}")),
                 };
-                text.push_str(&line);
-                text.push('\n');
+                let lead = if next(4) < led_quarters { ".*" } else { "" };
+                text.push_str(&format!("{lead}{pattern} {action}\n"));
             }
             let list = parse_pvlist(&text, syntax).unwrap();
-            for name in &names {
-                let (admitted, denying) = scanned(&list, name);
-                for host in &hosts {
-                    let refused = denying.iter().any(|h| h == host.as_str());
-                    assert_eq!(list.is_host_denied(name, host), refused, "{text}{name:?}");
-                    let want = if refused { None } else { admitted.clone() };
-                    assert_eq!(list.match_name_for_host(name, host), want, "{text}{name:?}");
-                }
-                assert_eq!(list.match_name(name), admitted, "{text}{name:?}");
-                compared += 1;
-            }
+            assert_decides_as_scanned(&list, &text, &names);
         }
-        assert_eq!(compared, 400 * names.len());
+    }
+
+    /// Prefix-less rules too large to share one set are compiled into
+    /// several, or tried alone, and decide every name as the plain scan does.
+    #[test]
+    fn prefix_less_rules_too_large_for_one_set_decide_as_the_plain_scan() {
+        let text = [
+            r".*\w{60}B ALLOW G1",
+            r".*\w{60}(C) ALIAS X:\1",
+            r".*\w{60}D ALLOW G3",
+            r".*\w{150}A ALLOW G0",
+            r".*\w{150}E ALLOW G4",
+            r".*\w{60}F ALLOW G5",
+            r".*\w{60}A ALLOW G6",
+            r".*\w{150}D DENY",
+            r".*\w{60}E DENY FROM 10.0.0.1",
+        ]
+        .join("\n");
+        let list = parse_p4p(&text).unwrap();
+        let grants = &list.grants.unprefixed;
+        assert!(
+            grants
+                .iter()
+                .any(|rules| matches!(rules, UnprefixedRules::Set { .. }))
+        );
+        assert!(
+            grants
+                .iter()
+                .any(|rules| matches!(rules, UnprefixedRules::One(_)))
+        );
+        let names: Vec<Vec<u8>> = [59, 60, 149, 150, 151]
+            .into_iter()
+            .flat_map(|n| ["x", "\u{e9}"].map(|w| w.repeat(n)))
+            .flat_map(|word| {
+                "ABCDEFG"
+                    .chars()
+                    .map(move |c| format!("{word}{c}").into_bytes())
+            })
+            .collect();
+        assert_decides_as_scanned(&list, &text, &names);
     }
 
     fn parse_p4p(content: &str) -> BridgeResult<PvList> {

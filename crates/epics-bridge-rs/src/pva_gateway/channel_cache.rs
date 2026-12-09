@@ -1447,10 +1447,6 @@ impl ChannelCache {
     /// the channel is already connected upstream. A channel not yet held is
     /// opened and answered `false`; the client's next search finds it
     /// connected. pva2pva `ChannelCache::lookup` (`chancache.cpp:166-206`).
-    ///
-    /// Never waits on the upstream: the UDP responder answers every name of
-    /// every datagram in turn, so one upstream round trip here stalls all of
-    /// them.
     pub async fn answer_search(&self, pv_name: &str) -> bool {
         let mut map = self.entries.lock().await;
         self.hold(&mut map, pv_name).await.is_ok()

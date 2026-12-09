@@ -893,6 +893,26 @@ impl GatewayChannelSource {
         self.subscriber_count.load(Ordering::Relaxed)
     }
 
+    fn subscriber_slot(&self, name: &str) -> Option<SubscriberSlot> {
+        let reserved =
+            self.subscriber_count
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
+                    (live < self.max_subscribers).then_some(live + 1)
+                });
+        match reserved {
+            Ok(_) => Some(SubscriberSlot(self.subscriber_count.clone())),
+            Err(live) => {
+                tracing::warn!(
+                    pv = %name,
+                    live,
+                    cap = self.max_subscribers,
+                    "pva-gateway: subscriber cap reached, refusing"
+                );
+                None
+            }
+        }
+    }
+
     /// Internal raw-subscribe helper behind `subscribe_raw` and the
     /// `_checked` / `_seeded` raw monitors.
     async fn subscribe_raw_inner(
@@ -915,18 +935,9 @@ impl GatewayChannelSource {
                 return Ok(None);
             }
         }
-        // bump counter before spawning forwarder.
-        let prev = self.subscriber_count.fetch_add(1, Ordering::Relaxed);
-        if prev >= self.max_subscribers {
-            self.subscriber_count.fetch_sub(1, Ordering::Relaxed);
-            tracing::warn!(
-                pv = %name,
-                live = prev,
-                cap = self.max_subscribers,
-                "pva-gateway: raw subscriber cap reached, refusing"
-            );
+        let Some(slot) = self.subscriber_slot(name) else {
             return Ok(None);
-        }
+        };
         // Single-seed: the connect-time value is returned as the
         // SubscriptionSeed seed (a decoded `PvField`, since the server
         // encodes the START frame through the regular path even on the
@@ -935,24 +946,17 @@ impl GatewayChannelSource {
         // once on start(); `subscribe_raw` takes the seed and the receiver
         // together, so no event is in both.
         let gate = self.policy.gate.clone();
-        let (initial_decoded, initial_order, mut bcast) = match cache
+        let (initial_decoded, initial_order, mut bcast) = cache
             .subscribe_raw(name, pv_request, self.connect_timeout, || {
                 gate.acl_version()
             })
             .await
-        {
-            Ok(subscribed) => subscribed,
-            Err(error) => {
-                self.subscriber_count.fetch_sub(1, Ordering::Relaxed);
-                return Err(monitor_refusal(error));
-            }
-        };
+            .map_err(monitor_refusal)?;
         let rights_at = bcast.rights_at();
         // The monitor's own queue, as pvxs sizes one by its queueSize
         // (`servermon.cpp:533-543`): the forwarder never waits on the
         // downstream, so an overload squashes here and nowhere behind it.
         let (outbox, ring) = MonitorRing::bounded(queue_size as usize);
-        let slot = SubscriberSlot(self.subscriber_count.clone());
         let forwarder = cache.reactor().spawn(async move {
             let _slot = slot;
             // updates-only: the cached snapshot is delivered once via the
@@ -1041,35 +1045,19 @@ impl GatewayChannelSource {
         queue_size: u32,
         item: fn(epics_pva_rs::server_native::MonitorUpdate) -> Option<T>,
     ) -> Result<Option<(Option<SourceRead>, MonitorRing<T>, u64)>, OpError> {
-        // Gateway-wide subscriber cap.
-        let prev = self.subscriber_count.fetch_add(1, Ordering::Relaxed);
-        if prev >= self.max_subscribers {
-            self.subscriber_count.fetch_sub(1, Ordering::Relaxed);
-            tracing::warn!(
-                pv = %name,
-                live = prev,
-                cap = self.max_subscribers,
-                "pva-gateway: subscriber cap reached, refusing"
-            );
+        let Some(slot) = self.subscriber_slot(name) else {
             return Ok(None);
-        }
+        };
         let gate = self.policy.gate.clone();
-        let (initial, mut bcast_rx) = match cache
+        let (initial, mut bcast_rx) = cache
             .subscribe(name, pv_request, self.connect_timeout, || {
                 gate.acl_version()
             })
             .await
-        {
-            Ok(subscribed) => subscribed,
-            Err(error) => {
-                self.subscriber_count.fetch_sub(1, Ordering::Relaxed);
-                return Err(monitor_refusal(error));
-            }
-        };
+            .map_err(monitor_refusal)?;
         let rights_at = bcast_rx.rights_at();
         // The monitor's own queue: see `subscribe_raw_inner`.
         let (outbox, ring) = MonitorRing::bounded(queue_size as usize);
-        let slot = SubscriberSlot(self.subscriber_count.clone());
         let forwarder = cache.reactor().spawn(async move {
             let _slot = slot;
             // updates-only: the connect-time `initial` snapshot is
@@ -1124,9 +1112,10 @@ impl GatewayChannelSource {
     }
 }
 
-/// A forwarder's place in `max_subscribers`, given back when its task's
-/// future drops, whether it ran to an end or was aborted before its first
-/// poll.
+/// A monitor's place in `max_subscribers`, taken before its upstream lookup
+/// and held by its forwarder: given back when the open is refused or
+/// cancelled, or when the forwarder's future drops, whether it ran to an end
+/// or was aborted before its first poll.
 struct SubscriberSlot(Arc<AtomicUsize>);
 
 impl Drop for SubscriberSlot {
@@ -4225,5 +4214,94 @@ ASG(DEFAULT) {
             mk(63.0),
             "the re-frame must carry the snapshot AS OF THE LAG"
         );
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked to pass on the exec backend under
+    // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
+    // --features pva-gateway`.
+    /// A monitor whose open is cancelled while it waits on its upstream INIT
+    /// gives back its subscriber slot, on the decoded and the raw path alike.
+    #[tokio::test]
+    async fn a_monitor_cancelled_during_its_lookup_gives_back_its_slot() {
+        let src = make_source();
+        for raw in [false, true] {
+            src.cache.insert_unanswered_test_entry("Q:PV").await;
+            let mut open = Box::pin(async {
+                if raw {
+                    src.subscribe_raw(b"Q:PV").await.map(drop)
+                } else {
+                    src.subscribe(b"Q:PV").await.map(drop)
+                }
+            });
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while src.cache.init_waiters("Q:PV").await == 0 {
+                std::future::poll_fn(|cx| {
+                    let polled = std::future::Future::poll(open.as_mut(), cx);
+                    assert!(
+                        polled.is_pending(),
+                        "the open waits on the INIT (raw {raw})"
+                    );
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                assert!(
+                    Instant::now() < deadline,
+                    "the open never waited on the INIT (raw {raw})"
+                );
+                epics_base_rs::runtime::task::yield_now().await;
+            }
+            drop(open);
+            assert_eq!(src.live_subscribers(), 0, "raw {raw}");
+        }
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked to pass on the exec backend under
+    // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
+    // --features pva-gateway`.
+    /// A monitor closing while another is refused at the cap leaves its
+    /// place to the next: the refused one never takes a place of its own.
+    #[tokio::test]
+    async fn a_monitor_refused_at_the_cap_holds_no_place_in_it() {
+        use tracing_subscriber::layer::SubscriberExt;
+        struct OnEvent(Box<dyn Fn() + Send + Sync>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for OnEvent {
+            fn on_event(
+                &self,
+                _: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                (self.0)();
+            }
+        }
+        let mut src = make_source();
+        src.max_subscribers = 1;
+        let src = Arc::new(src);
+        let open = Arc::new(parking_lot::Mutex::new(src.subscriber_slot("A")));
+        assert!(open.lock().is_some(), "the first monitor takes the place");
+        let next = Arc::new(parking_lot::Mutex::new(None));
+        let close_then_open = {
+            let (src, open, next) = (src.clone(), open.clone(), next.clone());
+            move || {
+                if open.lock().take().is_some() {
+                    let admitted = src.subscriber_slot("C").is_some();
+                    *next.lock() = Some(admitted);
+                }
+            }
+        };
+        let refused = tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(OnEvent(Box::new(close_then_open))),
+            || src.subscriber_slot("B"),
+        );
+        assert!(
+            refused.is_none(),
+            "the second monitor is refused at the cap"
+        );
+        assert_eq!(
+            *next.lock(),
+            Some(true),
+            "a monitor opened after the first closed, during the refusal, is admitted"
+        );
+        assert_eq!(src.live_subscribers(), 0);
     }
 }

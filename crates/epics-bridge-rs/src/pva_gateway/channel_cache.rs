@@ -2265,6 +2265,30 @@ impl ChannelCache {
     /// several pvRequest variants without a live upstream IOC.
     #[cfg(test)]
     pub(crate) async fn insert_test_variant(&self, pv_name: &str, req_key: Vec<u8>) {
+        let entry = self.insert_parked(pv_name, req_key).await;
+        // The parked variant's INIT is accepted, so a lookup resolves it at
+        // once without a live upstream IOC.
+        entry.fanout.initialized(entry.fanout.live_subscription());
+    }
+
+    /// Test-only: insert a synthetic, parked default-fanout entry for
+    /// `pv_name` whose INIT is never answered, so a lookup waits on it.
+    #[cfg(test)]
+    pub(crate) async fn insert_unanswered_test_entry(&self, pv_name: &str) {
+        self.insert_parked(pv_name, Vec::new()).await;
+    }
+
+    /// Test-only: the lookups waiting on `pv_name`'s default-fanout INIT.
+    #[cfg(test)]
+    pub(crate) async fn init_waiters(&self, pv_name: &str) -> usize {
+        let map = self.entries.lock().await;
+        map.get(pv_name)
+            .and_then(|channel| channel.monitors.get(&Vec::<u8>::new()))
+            .map_or(0, |entry| entry.waiting.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    async fn insert_parked(&self, pv_name: &str, req_key: Vec<u8>) -> Arc<UpstreamEntry> {
         let task = self.reactor.spawn(std::future::pending::<()>());
         let entry = Arc::new(UpstreamEntry {
             pv_name: pv_name.to_string(),
@@ -2273,16 +2297,14 @@ impl ChannelCache {
             drop_poke: parking_lot::Mutex::new(false),
             waiting: AtomicUsize::new(0),
         });
-        // The parked variant's INIT is accepted, so a lookup resolves it at
-        // once without a live upstream IOC.
-        entry.fanout.initialized(entry.fanout.live_subscription());
         self.entries
             .lock()
             .await
             .entry(pv_name.to_string())
             .or_insert_with(ChannelEntry::new)
             .monitors
-            .insert(req_key, entry);
+            .insert(req_key, entry.clone());
+        entry
     }
 
     /// Test-only: insert a synthetic connected hold (no monitor variant) for

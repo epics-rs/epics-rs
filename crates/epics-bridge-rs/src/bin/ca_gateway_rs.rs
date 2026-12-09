@@ -13,7 +13,7 @@
 // lints this file in full.
 #![cfg_attr(exec_backend, allow(dead_code, unused_imports))]
 
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -195,6 +195,12 @@ struct Args {
     #[arg(long, default_value_t = 10)]
     restart_delay: u64,
 
+    /// Tokio worker threads [default: TOKIO_WORKER_THREADS if set, else 1].
+    /// One worker costs the least CPU per update; in tests, 12 workers
+    /// connected 10,000 PVs no faster than 4 and spent more CPU per update.
+    #[arg(long)]
+    workers: Option<NonZeroUsize>,
+
     /// Server certificate chain (PEM). Required for TLS termination.
     /// Pair with --tls-key. Available with `--features ca-gateway-tls`.
     #[cfg(feature = "ca-gateway-tls")]
@@ -352,12 +358,17 @@ fn main() -> ExitCode {
         }
     }
 
-    // One worker, reactor-style — see qsrv_rs.rs: the default per-CPU
-    // pool migrates the mostly-serial serving work across idle workers,
-    // costing ~35 µs of extra CPU per op on a 96-core host. Multi-thread
-    // flavor is kept so `block_on_sync` works from runtime tasks.
+    let workers = match epics_bridge_rs::runtime_workers::gateway_workers(args.workers) {
+        Ok(n) => n,
+        Err(e) => {
+            epics_base_rs::stderr_println!("ca-gateway-rs: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Multi-thread flavor even at one worker, so `block_on_sync` works from
+    // runtime tasks.
     let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
+        .worker_threads(workers.get())
         .enable_all()
         .build()
     {
@@ -367,11 +378,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(async_main(args))
+    runtime.block_on(async_main(args, workers))
 }
 
 #[cfg(tokio_backend)]
-async fn async_main(args: Args) -> ExitCode {
+async fn async_main(args: Args, workers: NonZeroUsize) -> ExitCode {
     // Initialize structured logging — RUST_LOG controls verbosity. The
     // gateway's hot paths (cache eviction, command processing, signal
     // handler, conn-event dispatch) all emit via `tracing` so a
@@ -382,6 +393,10 @@ async fn async_main(args: Args) -> ExitCode {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .try_init();
+    tracing::info!(
+        workers = workers.get(),
+        "ca-gateway-rs: tokio worker threads"
+    );
 
     let config = GatewayConfig {
         pvlist_path: args.pvlist.clone(),

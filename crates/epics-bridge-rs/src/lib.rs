@@ -139,6 +139,8 @@ pub mod ca_gateway;
 pub mod putlog;
 #[cfg(any(feature = "ca-gateway", feature = "pva-gateway"))]
 pub mod pvlist;
+#[cfg(any(feature = "ca-gateway", feature = "pva-gateway"))]
+pub mod runtime_workers;
 
 #[cfg(feature = "pvalink")]
 pub mod pvalink;

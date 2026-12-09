@@ -65,7 +65,7 @@
 
 use std::fs;
 use std::net::IpAddr;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -141,6 +141,12 @@ struct Args {
     /// downstream search to hit the fast path.
     #[arg(long = "prefetch", num_args = 1.., value_delimiter = ',')]
     prefetch: Vec<String>,
+
+    /// Tokio worker threads [default: TOKIO_WORKER_THREADS if set, else 1].
+    /// One worker costs the least CPU per update; in tests, 12 workers
+    /// connected 10,000 PVs no faster than 4 and spent more CPU per update.
+    #[arg(long)]
+    workers: Option<NonZeroUsize>,
 
     /// Bump tracing verbosity. Repeat for more (`-v` info, `-vv`
     /// debug, `-vvv` trace).
@@ -681,17 +687,39 @@ impl ResolvedConfig {
     }
 }
 
-// One worker, reactor-style — the shape pva2pva forwards from (a single
-// event loop). The default per-CPU pool migrates the mostly-serial
-// serving work across idle workers, costing ~35 µs of extra CPU per op
-// on a 96-core host. Multi-thread flavor is kept so `block_on_sync`
-// works from runtime tasks.
 #[cfg(tokio_backend)]
-#[tokio::main(worker_threads = 1)]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let args = Args::parse();
     init_tracing(args.verbose);
+    let workers = match epics_bridge_rs::runtime_workers::gateway_workers(args.workers) {
+        Ok(n) => n,
+        Err(e) => {
+            epics_base_rs::stderr_println!("pva-gateway-rs: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    tracing::info!(
+        workers = workers.get(),
+        "pva-gateway-rs: tokio worker threads"
+    );
+    // Multi-thread flavor even at one worker, so `block_on_sync` works from
+    // runtime tasks.
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers.get())
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            epics_base_rs::stderr_println!("pva-gateway-rs: failed to build tokio runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(async_main(args))
+}
 
+#[cfg(tokio_backend)]
+async fn async_main(args: Args) -> ExitCode {
     // Single owner of EPICS_PVA_GW_* resolution (type default < env <
     // explicit CLI flag), shared by both run modes.
     let resolved = ResolvedConfig::from_args(&args);

@@ -22,7 +22,8 @@
 //! dual-gateway-rs --no-pva  # CA only (equivalent to ca-gateway-rs)
 //! ```
 //!
-//! Each half runs on its own thread with its own one-worker runtime, as
+//! Each half runs on its own thread with its own runtime, one worker
+//! unless `--ca-workers` / `--pva-workers` say otherwise, as
 //! `ca-gateway-rs` and `pva-gateway-rs` do, so a busy half cannot take
 //! the other's core. Lifecycle: the first half to exit, or Ctrl-C, asks
 //! every half to stop; each runs its own clean shutdown, and the exit
@@ -36,7 +37,7 @@
 
 use std::future::Future;
 use std::net::IpAddr;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::ExitCode;
@@ -118,6 +119,13 @@ struct Args {
     /// `EPICS_CAS_INTF_ADDR_LIST`. Space-separated.
     #[arg(long)]
     ca_sip: Option<String>,
+
+    /// CA gateway: tokio worker threads [default: TOKIO_WORKER_THREADS if
+    /// set, else 1]. One worker costs the least CPU per update; in tests,
+    /// 12 workers connected 10,000 PVs no faster than 4 and spent more CPU
+    /// per update.
+    #[arg(long)]
+    ca_workers: Option<NonZeroUsize>,
 
     /// CA gateway: downstream ignore-address list (C `-signore`), sets
     /// `EPICS_CAS_IGNORE_ADDR_LIST`. Space-separated.
@@ -223,6 +231,13 @@ struct Args {
     /// take `EPICS_PVA_GW_CONNECT_TMO`, then the 5 s default.
     #[arg(long)]
     pva_connect_timeout_secs: Option<u64>,
+
+    /// PVA gateway: tokio worker threads [default: TOKIO_WORKER_THREADS if
+    /// set, else 1]. One worker costs the least CPU per update; in tests,
+    /// 12 workers connected 10,000 PVs no faster than 4 and spent more CPU
+    /// per update.
+    #[arg(long)]
+    pva_workers: Option<NonZeroUsize>,
 
     /// PVA cache cleanup interval in seconds. Omit to take
     /// `EPICS_PVA_GW_CLEANUP_INTERVAL`, then the 30 s default.
@@ -794,6 +809,14 @@ fn main() -> ExitCode {
         epics_base_rs::stderr_println!("dual-gateway-rs: {e}");
         return ExitCode::FAILURE;
     }
+    let workers = epics_bridge_rs::runtime_workers::gateway_workers;
+    let (ca_workers, pva_workers) = match (workers(args.ca_workers), workers(args.pva_workers)) {
+        (Ok(ca), Ok(pva)) => (ca, pva),
+        (Err(e), _) | (_, Err(e)) => {
+            epics_base_rs::stderr_println!("dual-gateway-rs: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     // Apply the CA gateway's split network routing (-sip/-signore/-cip/-cport)
     // by exporting the EPICS env vars C's `startEverything` sets
@@ -825,23 +848,27 @@ fn main() -> ExitCode {
     tracing::info!(
         ca_enabled = !args.no_ca,
         pva_enabled = !args.no_pva,
+        ca_workers = ca_workers.get(),
+        pva_workers = pva_workers.get(),
         "dual-gateway-rs: starting"
     );
     let args = Arc::new(args);
     let ca = (!args.no_ca).then(|| {
         let args = Arc::clone(&args);
-        half(move |stop| async move { run_ca_gateway(&args, stop).await })
+        let body = half(move |stop| async move { run_ca_gateway(&args, stop).await });
+        (ca_workers, body)
     });
     let pva = (!args.no_pva).then(|| {
         let args = Arc::clone(&args);
-        half(move |stop| async move {
+        let body = half(move |stop| async move {
             // `PvaServer::run`'s own SIGINT arm only returns Ok, so dropping
             // the gateway here is the shutdown the standalone bin gets.
             tokio::select! {
                 r = run_pva_gateway(&args) => r,
                 () = stop.requested() => Ok(()),
             }
-        })
+        });
+        (pva_workers, body)
     });
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -882,14 +909,12 @@ where
     Box::new(move |stop| -> HalfFuture { Box::pin(body(stop)) })
 }
 
-/// One worker, reactor-style — see qsrv_rs.rs: the default per-CPU
-/// pool migrates the mostly-serial serving work across idle workers,
-/// costing ~35 µs of extra CPU per op on a 96-core host. Multi-thread
-/// flavor is kept so `block_on_sync` works from runtime tasks.
+/// Multi-thread flavor even at one worker, so `block_on_sync` works from
+/// runtime tasks.
 #[cfg(tokio_backend)]
-fn half_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+fn half_runtime(workers: NonZeroUsize) -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
+        .worker_threads(workers.get())
         .enable_all()
         .build()
 }
@@ -962,8 +987,8 @@ impl Verdict {
 /// and a half's panic is resumed here.
 #[cfg(tokio_backend)]
 fn serve(
-    ca: Option<HalfBody>,
-    pva: Option<HalfBody>,
+    ca: Option<(NonZeroUsize, HalfBody)>,
+    pva: Option<(NonZeroUsize, HalfBody)>,
     ctrl_c: impl Future<Output = ()>,
 ) -> Result<(), String> {
     let setup_failed = |e: String| {
@@ -974,8 +999,12 @@ fn serve(
         let coordinator = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let ca = ca.map(|b| half_runtime().map(|rt| (rt, b))).transpose()?;
-        let pva = pva.map(|b| half_runtime().map(|rt| (rt, b))).transpose()?;
+        let ca = ca
+            .map(|(n, b)| half_runtime(n).map(|rt| (rt, b)))
+            .transpose()?;
+        let pva = pva
+            .map(|(n, b)| half_runtime(n).map(|rt| (rt, b)))
+            .transpose()?;
         std::io::Result::Ok((coordinator, ca, pva))
     };
     let (coordinator, ca, pva) =
@@ -1299,8 +1328,9 @@ mod tests {
     ) -> mpsc::Receiver<std::thread::Result<Result<(), String>>> {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
+            let one = |b| (NonZeroUsize::MIN, b);
             let served = epics_base_rs::runtime::background::facility::contain(
-                std::panic::AssertUnwindSafe(|| serve(ca, pva, ctrl_c)),
+                std::panic::AssertUnwindSafe(|| serve(ca.map(one), pva.map(one), ctrl_c)),
             );
             let _ = tx.send(served);
         });

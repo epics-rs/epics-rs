@@ -150,7 +150,7 @@ takes:
 | key | meaning |
 |-----|---------|
 | `access` | ACF for the proxied PVs; absent, nothing is checked here |
-| `pvlist` | names served per client, ALIAS upstream names, ASG and ASL (default 1, as C ca-gateway; p4p uses 0) |
+| `pvlist` | names served per client, ALIAS upstream names, ASG and ASL (default 0, as p4p; the CA gateway's is C ca-gateway's 1) |
 | `putlog` | file for one p4p-format line per PUT a `TRAPWRITE` rule grants |
 | `acf_client` | client the ACF's `INP` channels are read through; default the server's first client |
 

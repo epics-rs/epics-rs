@@ -45,6 +45,9 @@
 //!   pvlist-reload prune) use [`PvList::match_name`], which by design
 //!   sees only global (`FROM`-less) DENY rules — a host-targeted deny
 //!   must not remove a PV that is still admissible for other hosts.
+//! - A rule that names no usable ASL gets the level the caller's
+//!   [`PvListSyntax`] gives: ca-gateway's `lev=1` for the CA gateway, p4p's
+//!   `0` for the PVA gateway, whose pvlist files are p4p's.
 
 // RTEMS-EXEC-MODEL-ALLOW(7): checked - these run and pass in the exec-backend
 // suite.
@@ -70,14 +73,33 @@ pub enum EvaluationOrder {
     DenyAllow,
 }
 
-/// One rule in a `.pvlist` file.
+/// What a pvlist file means where it is silent, which differs between the
+/// gateways whose files a gateway reads: each passes its own to
+/// [`parse_pvlist`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PvListSyntax {
+    /// The level of a rule that names no ASL, or one without an integer
+    /// prefix.
+    pub default_asl: i32,
+}
+
+impl PvListSyntax {
+    /// C ca-gateway's: every rule starts at `int lev=1` (`gateAs.cc`).
+    pub const CA_GATEWAY: Self = Self { default_asl: 1 };
+    /// p4p's: `asl = int(parts[n] if len(parts)>n else '0')`
+    /// (`asLib/pvlist.py`).
+    pub const P4P: Self = Self { default_asl: 0 };
+}
+
+/// One rule in a `.pvlist` file. `asl` is the rule's level, the
+/// [`PvListSyntax::default_asl`] it was parsed with when it names none.
 #[derive(Debug, Clone)]
 pub enum PvListEntry {
     /// `pattern ALLOW [asg [asl]]`
     Allow {
         pattern: Regex,
         asg: Option<String>,
-        asl: Option<i32>,
+        asl: i32,
     },
     /// `pattern DENY [FROM host ...]`
     Deny {
@@ -89,7 +111,7 @@ pub enum PvListEntry {
         pattern: Regex,
         target_template: Vec<u8>,
         asg: Option<String>,
-        asl: Option<i32>,
+        asl: i32,
     },
 }
 
@@ -131,26 +153,10 @@ pub struct PvListMatch {
     pub resolved_name: RecordName,
     /// Access security group (from rule), if specified.
     pub asg: Option<String>,
-    /// Access security level (from rule), if specified.
-    pub asl: Option<i32>,
+    /// Access security level of the rule.
+    pub asl: i32,
     /// Whether this came from an Alias rule.
     pub is_alias: bool,
-}
-
-impl PvListMatch {
-    /// Access-security level for this match, applying the C ca-gateway
-    /// default of **1** when the rule omitted the ASL field. In
-    /// `gateAs.cc` every rule carries `int lev=1`: an omitted ASG, an
-    /// omitted ASL, or an unparseable level all fall back to 1, and the
-    /// implicit `.* allow` rule (no pvlist file) is created at level 1.
-    /// AS activates a rule iff `client_asl <= rule.level`, so defaulting
-    /// to 0 — as the call sites previously did via `unwrap_or(0)` —
-    /// applies a superset of rules, over-permitting a level-0 WRITE/READ
-    /// grant that C would deny. Centralising the default here keeps every
-    /// consumer from re-deriving it (and re-introducing the `0` bug).
-    pub fn effective_asl(&self) -> i32 {
-        self.asl.unwrap_or(1)
-    }
 }
 
 /// A parsed `.pvlist` file.
@@ -493,7 +499,7 @@ fn expand_template(pattern: &Regex, input: &[u8], template: &[u8]) -> Vec<u8> {
 /// invalid branch). The only hard error is an I/O failure reading the file,
 /// which lives in [`parse_pvlist_file`]; this string parser therefore always
 /// returns `Ok`.
-pub fn parse_pvlist(content: impl AsRef<[u8]>) -> BridgeResult<PvList> {
+pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeResult<PvList> {
     let mut list = PvList::new();
 
     // C reads the file with `fgets` and matches the pattern as `char`, so a
@@ -541,7 +547,7 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>) -> BridgeResult<PvList> {
         // Pattern rule: pattern KEYWORD [args...]. A malformed rule (missing
         // keyword, bad regex, missing ALIAS target, unknown command) is
         // skipped, not fatal — C drops just that rule and keeps the rest.
-        match parse_rule_line(line, lineno + 1) {
+        match parse_rule_line(line, lineno + 1, syntax) {
             Ok(entry) => list.entries.push(entry),
             Err(e) => tracing::warn!(
                 line = lineno + 1,
@@ -555,9 +561,9 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>) -> BridgeResult<PvList> {
 }
 
 /// Parse a `.pvlist` file from disk.
-pub fn parse_pvlist_file(path: &Path) -> BridgeResult<PvList> {
+pub fn parse_pvlist_file(path: &Path, syntax: PvListSyntax) -> BridgeResult<PvList> {
     let content = std::fs::read(path)?;
-    parse_pvlist(&content)
+    parse_pvlist(&content, syntax)
 }
 
 fn strip_comment(line: &[u8]) -> &[u8] {
@@ -583,7 +589,7 @@ fn text_token(token: &[u8], what: &str, lineno: usize) -> BridgeResult<String> {
     })
 }
 
-fn parse_rule_line(line: &[u8], lineno: usize) -> BridgeResult<PvListEntry> {
+fn parse_rule_line(line: &[u8], lineno: usize, syntax: PvListSyntax) -> BridgeResult<PvListEntry> {
     let mut tokens = words(line);
 
     let pattern_str = tokens
@@ -603,7 +609,7 @@ fn parse_rule_line(line: &[u8], lineno: usize) -> BridgeResult<PvListEntry> {
         // and remain accepted for legacy pvlist files). Rejecting them broke
         // load/reload of C-compatible pvlist files that use the older syntax.
         b"ALLOW" | b"PATTERN" | b"PV" => {
-            let (asg, asl) = parse_asg_asl(&mut tokens, lineno)?;
+            let (asg, asl) = parse_asg_asl(&mut tokens, lineno, syntax.default_asl)?;
             Ok(PvListEntry::Allow { pattern, asg, asl })
         }
         b"DENY" => {
@@ -655,7 +661,7 @@ fn parse_rule_line(line: &[u8], lineno: usize) -> BridgeResult<PvListEntry> {
                     "line {lineno}: ALIAS requires a target name"
                 ))
             })?;
-            let (asg, asl) = parse_asg_asl(&mut tokens, lineno)?;
+            let (asg, asl) = parse_asg_asl(&mut tokens, lineno, syntax.default_asl)?;
             Ok(PvListEntry::Alias {
                 pattern,
                 target_template: target.to_vec(),
@@ -710,8 +716,8 @@ fn parse_order_directive<'a>(
 
 /// C `sscanf(token, "%d", &lev)` through libcom's glibc `%d`: trailing bytes
 /// are ignored (`0junk` → `0`, `-1tail` → `-1`) and an overflow is
-/// `(int) strtol`'s. `None` is no conversion, where the caller applies C's
-/// `lev=1` fallback.
+/// `(int) strtol`'s. `None` is no conversion, where the caller keeps the
+/// default level, as C keeps `lev`.
 fn sscanf_int_prefix(token: &[u8]) -> Option<i32> {
     use epics_base_rs::runtime::stdlib::{long_to_int, scanf_long};
     let (v, _) = scanf_long(token, 10)?;
@@ -731,25 +737,23 @@ fn sscanf_int_prefix(token: &[u8]) -> Option<i32> {
 ///
 /// - The ASL token is read **only** when an ASG token precedes it (C reads
 ///   `asl` inside the `if(asg)` block); a bare `pattern ALLOW` carries no ASG
-///   and no ASL.
+///   and the default level.
 /// - The ASL token is read with C `sscanf("%d")` prefix semantics (see
 ///   [`sscanf_int_prefix`]): a leading signed decimal prefix is consumed and
 ///   trailing bytes are ignored, so `0junk` installs level 0, `1foo` level 1,
-///   and `-1tail` level -1. Only a token with **no** integer prefix falls back
-///   to **level 1** (`sscanf(...)!=1 → lev=1`) instead of aborting. A single
-///   typo such as `PV.* ALLOW BeamGroup typo` keeps serving `PV.*` at ASL 1 in
-///   C; an earlier whole-token `s.parse::<i32>()` both rejected the pvlist on a
-///   typo and mis-rejected a valid C prefix like `0junk`. The omitted-ASL and
-///   no-prefix cases both resolve to 1 — `Some(1)` here for the no-prefix case
-///   records the explicit fallback, `None` for the omitted case defaults to 1
-///   via [`PvListMatch::effective_asl`].
+///   and `-1tail` level -1. Only a token with **no** integer prefix keeps the
+///   default level (`sscanf(...)!=1` leaves `lev` as initialised) instead of
+///   aborting. A single typo such as `PV.* ALLOW BeamGroup typo` keeps serving
+///   `PV.*` in C; an earlier whole-token `s.parse::<i32>()` both rejected the
+///   pvlist on a typo and mis-rejected a valid C prefix like `0junk`.
 ///
 /// Genuine syntax errors C also rejects (a missing ALIAS target) remain hard
 /// errors at their call site, not here.
 fn parse_asg_asl<'a>(
     tokens: &mut impl Iterator<Item = &'a [u8]>,
     lineno: usize,
-) -> BridgeResult<(Option<String>, Option<i32>)> {
+    default_asl: i32,
+) -> BridgeResult<(Option<String>, i32)> {
     let asg = tokens
         .next()
         .map(|t| text_token(t, "access security group", lineno))
@@ -759,13 +763,13 @@ fn parse_asg_asl<'a>(
             tracing::warn!(
                 line = lineno,
                 token = %String::from_utf8_lossy(s),
-                "pvlist: ASL token has no integer prefix — falling back to level 1 \
-                 (C gateAs.cc:611 sscanf!=1 → lev=1)"
+                "pvlist: ASL token has no integer prefix — keeping the default level \
+                 {default_asl} (C gateAs.cc:611 sscanf!=1 leaves lev)"
             );
-            1
+            default_asl
         })
     });
-    Ok((asg, asl))
+    Ok((asg, asl.unwrap_or(default_asl)))
 }
 
 fn build_pattern(pat: &[u8], lineno: usize) -> BridgeResult<Regex> {
@@ -980,50 +984,29 @@ fn push_byte(out: &mut String, b: u8) {
 mod tests {
     use super::*;
 
-    /// an omitted `.pvlist` ASL must default to C ca-gateway's
-    /// `int lev=1` (gateAs.cc), not 0. The call sites previously used
-    /// `unwrap_or(0)`, which over-permitted: AS activates a rule iff
-    /// `client_asl <= rule.level`, so a level-0 default applies a
-    /// superset of rules — a level-0 WRITE/READ grant C would deny.
-    #[test]
-    fn effective_asl_defaults_to_one_when_omitted() {
-        let base = PvListMatch {
-            resolved_name: "PV".into(),
-            asg: None,
-            asl: None,
-            is_alias: false,
-        };
-        assert_eq!(base.effective_asl(), 1, "omitted ASL → 1 (C default)");
-        assert_eq!(
-            PvListMatch {
-                asl: Some(2),
-                ..base.clone()
-            }
-            .effective_asl(),
-            2,
-            "explicit ASL preserved"
-        );
-        assert_eq!(
-            PvListMatch {
-                asl: Some(0),
-                ..base.clone()
-            }
-            .effective_asl(),
-            0,
-            "explicit level-0 preserved (only the omitted case defaults to 1)"
-        );
+    fn parse_ca(content: impl AsRef<[u8]>) -> BridgeResult<PvList> {
+        parse_pvlist(content, PvListSyntax::CA_GATEWAY)
+    }
 
-        // Integration: an ALLOW rule with an ASG but no ASL token parses
-        // to asl=None and resolves to level 1.
-        let list = parse_pvlist("PV.*  ALLOW  grp\n").unwrap();
-        let m = list.match_name("PV:x").expect("ALLOW match");
-        assert_eq!(m.asl, None, "ASG-only rule leaves ASL unset");
-        assert_eq!(m.effective_asl(), 1);
+    /// A rule naming no ASL takes its syntax's default: ca-gateway's
+    /// `int lev=1` (gateAs.cc), p4p's `0`. AS activates a rule iff
+    /// `client_asl <= rule.level`, so the two defaults grant different
+    /// rule sets; an explicit level is kept under either.
+    #[test]
+    fn an_omitted_asl_is_the_syntax_default() {
+        for (syntax, want) in [(PvListSyntax::CA_GATEWAY, 1), (PvListSyntax::P4P, 0)] {
+            let list =
+                parse_pvlist("PV.* ALLOW\nGRP.* ALLOW grp\nLVL.* ALLOW grp 2\n", syntax).unwrap();
+            let asl = |name: &str| list.match_name(name).expect(name).asl;
+            assert_eq!(asl("PV:x"), want, "{syntax:?}: bare ALLOW");
+            assert_eq!(asl("GRP:x"), want, "{syntax:?}: ASG without ASL");
+            assert_eq!(asl("LVL:x"), 2, "{syntax:?}: explicit ASL");
+        }
     }
 
     #[test]
     fn parse_empty() {
-        let list = parse_pvlist("").unwrap();
+        let list = parse_ca("").unwrap();
         assert_eq!(list.order, EvaluationOrder::AllowDeny);
         assert!(list.entries.is_empty());
     }
@@ -1036,16 +1019,16 @@ mod tests {
             # Another one
 
         "#;
-        let list = parse_pvlist(content).unwrap();
+        let list = parse_ca(content).unwrap();
         assert!(list.entries.is_empty());
     }
 
     #[test]
     fn parse_evaluation_order() {
-        let list = parse_pvlist("EVALUATION ORDER DENY, ALLOW").unwrap();
+        let list = parse_ca("EVALUATION ORDER DENY, ALLOW").unwrap();
         assert_eq!(list.order, EvaluationOrder::DenyAllow);
 
-        let list = parse_pvlist("EVALUATION ORDER ALLOW, DENY").unwrap();
+        let list = parse_ca("EVALUATION ORDER ALLOW, DENY").unwrap();
         assert_eq!(list.order, EvaluationOrder::AllowDeny);
     }
 
@@ -1057,31 +1040,31 @@ mod tests {
     fn parse_evaluation_order_case_and_delimiter_tolerant() {
         // Documented uppercase comma form still works.
         assert_eq!(
-            parse_pvlist("EVALUATION ORDER ALLOW, DENY").unwrap().order,
+            parse_ca("EVALUATION ORDER ALLOW, DENY").unwrap().order,
             EvaluationOrder::AllowDeny
         );
         // Lower case.
         assert_eq!(
-            parse_pvlist("evaluation order deny, allow").unwrap().order,
+            parse_ca("evaluation order deny, allow").unwrap().order,
             EvaluationOrder::DenyAllow
         );
         // Whitespace-only operand separator (no comma).
         assert_eq!(
-            parse_pvlist("EVALUATION ORDER DENY ALLOW").unwrap().order,
+            parse_ca("EVALUATION ORDER DENY ALLOW").unwrap().order,
             EvaluationOrder::DenyAllow
         );
         assert_eq!(
-            parse_pvlist("evaluation order allow deny").unwrap().order,
+            parse_ca("evaluation order allow deny").unwrap().order,
             EvaluationOrder::AllowDeny
         );
         // No-comma, no-space (single token "ALLOW,DENY").
         assert_eq!(
-            parse_pvlist("EVALUATION ORDER ALLOW,DENY").unwrap().order,
+            parse_ca("EVALUATION ORDER ALLOW,DENY").unwrap().order,
             EvaluationOrder::AllowDeny
         );
         // The leading word is an ignored pattern token in C — any word works.
         assert_eq!(
-            parse_pvlist("FOO ORDER ALLOW DENY").unwrap().order,
+            parse_ca("FOO ORDER ALLOW DENY").unwrap().order,
             EvaluationOrder::AllowDeny
         );
 
@@ -1091,19 +1074,19 @@ mod tests {
         // (gateAs.cc:581-586,593-597).
         // With no preceding ORDER line the default (AllowDeny) is retained.
         assert_eq!(
-            parse_pvlist("EVALUATION ORDER ALLOW ALLOW").unwrap().order,
+            parse_ca("EVALUATION ORDER ALLOW ALLOW").unwrap().order,
             EvaluationOrder::AllowDeny,
             "invalid ORDER operands leave default order unchanged"
         );
         assert_eq!(
-            parse_pvlist("EVALUATION ORDER ALLOW").unwrap().order,
+            parse_ca("EVALUATION ORDER ALLOW").unwrap().order,
             EvaluationOrder::AllowDeny,
             "missing ORDER operand leaves default order unchanged"
         );
 
         // `ORDER` as the *first* token is NOT a directive — it is a pattern
         // named "ORDER" with keyword ALLOW (matches C: pattern, then cmd).
-        let list = parse_pvlist("ORDER ALLOW").unwrap();
+        let list = parse_ca("ORDER ALLOW").unwrap();
         assert_eq!(list.entries.len(), 1);
         assert!(matches!(list.entries[0], PvListEntry::Allow { .. }));
         assert_eq!(list.order, EvaluationOrder::AllowDeny, "order unchanged");
@@ -1111,17 +1094,17 @@ mod tests {
 
     #[test]
     fn parse_simple_allow() {
-        let list = parse_pvlist("Beam:.* ALLOW").unwrap();
+        let list = parse_ca("Beam:.* ALLOW").unwrap();
         assert_eq!(list.entries.len(), 1);
         assert!(matches!(list.entries[0], PvListEntry::Allow { .. }));
     }
 
     #[test]
     fn parse_allow_with_asg_asl() {
-        let list = parse_pvlist("Beam:.* ALLOW BeamGroup 2").unwrap();
+        let list = parse_ca("Beam:.* ALLOW BeamGroup 2").unwrap();
         if let PvListEntry::Allow { asg, asl, .. } = &list.entries[0] {
             assert_eq!(asg.as_deref(), Some("BeamGroup"));
-            assert_eq!(*asl, Some(2));
+            assert_eq!(*asl, 2);
         } else {
             panic!("expected Allow");
         }
@@ -1129,13 +1112,13 @@ mod tests {
 
     #[test]
     fn parse_deny() {
-        let list = parse_pvlist("test.* DENY").unwrap();
+        let list = parse_ca("test.* DENY").unwrap();
         assert!(matches!(list.entries[0], PvListEntry::Deny { .. }));
     }
 
     #[test]
     fn parse_deny_from_hosts() {
-        let list = parse_pvlist("test.* DENY FROM bad.host evil.host").unwrap();
+        let list = parse_ca("test.* DENY FROM bad.host evil.host").unwrap();
         if let PvListEntry::Deny { from_hosts, .. } = &list.entries[0] {
             assert_eq!(from_hosts, &["bad.host", "evil.host"]);
         } else {
@@ -1150,7 +1133,7 @@ mod tests {
     #[test]
     fn parse_deny_from_comma_separated_hosts() {
         // No spaces around the comma.
-        let list = parse_pvlist("test.* DENY FROM bad1.example,bad2.example").unwrap();
+        let list = parse_ca("test.* DENY FROM bad1.example,bad2.example").unwrap();
         if let PvListEntry::Deny { from_hosts, .. } = &list.entries[0] {
             assert_eq!(from_hosts, &["bad1.example", "bad2.example"]);
         } else {
@@ -1159,7 +1142,7 @@ mod tests {
 
         // Space after the comma → split_whitespace already separates the
         // second host; comma-stripping must not leave a trailing comma.
-        let list = parse_pvlist("test.* DENY FROM bad1.example, bad2.example").unwrap();
+        let list = parse_ca("test.* DENY FROM bad1.example, bad2.example").unwrap();
         if let PvListEntry::Deny { from_hosts, .. } = &list.entries[0] {
             assert_eq!(from_hosts, &["bad1.example", "bad2.example"]);
         } else {
@@ -1168,7 +1151,7 @@ mod tests {
 
         // Mixed: leading-comma token and a three-host comma list with a
         // stray space — every host is recovered, no empty entries.
-        let list = parse_pvlist("test.* DENY FROM h1,h2 ,h3").unwrap();
+        let list = parse_ca("test.* DENY FROM h1,h2 ,h3").unwrap();
         if let PvListEntry::Deny { from_hosts, .. } = &list.entries[0] {
             assert_eq!(from_hosts, &["h1", "h2", "h3"]);
         } else {
@@ -1184,7 +1167,7 @@ mod tests {
     #[test]
     fn parse_deny_optional_from_keyword() {
         // No FROM: first token is a host.
-        let list = parse_pvlist("PV.* DENY host1 host2").unwrap();
+        let list = parse_ca("PV.* DENY host1 host2").unwrap();
         if let PvListEntry::Deny { from_hosts, .. } = &list.entries[0] {
             assert_eq!(from_hosts, &["host1", "host2"]);
         } else {
@@ -1193,7 +1176,7 @@ mod tests {
 
         // FROM present (case-insensitive) is consumed, not stored as a host.
         for kw in ["FROM", "from", "From"] {
-            let list = parse_pvlist(format!("PV.* DENY {kw} host1 host2")).unwrap();
+            let list = parse_ca(format!("PV.* DENY {kw} host1 host2")).unwrap();
             if let PvListEntry::Deny { from_hosts, .. } = &list.entries[0] {
                 assert_eq!(from_hosts, &["host1", "host2"], "{kw} consumed");
             } else {
@@ -1203,7 +1186,7 @@ mod tests {
 
         // No-FROM combined with comma tokenization (host splitting still
         // applies without the keyword).
-        let list = parse_pvlist("PV.* DENY h1,h2 ,h3").unwrap();
+        let list = parse_ca("PV.* DENY h1,h2 ,h3").unwrap();
         if let PvListEntry::Deny { from_hosts, .. } = &list.entries[0] {
             assert_eq!(from_hosts, &["h1", "h2", "h3"]);
         } else {
@@ -1211,7 +1194,7 @@ mod tests {
         }
 
         // Bare DENY stays a global deny (empty host set).
-        let list = parse_pvlist("PV.* DENY").unwrap();
+        let list = parse_ca("PV.* DENY").unwrap();
         if let PvListEntry::Deny { from_hosts, .. } = &list.entries[0] {
             assert!(from_hosts.is_empty(), "bare DENY is global");
         } else {
@@ -1220,7 +1203,7 @@ mod tests {
 
         // `DENY FROM` with no following host is also a global deny (FROM
         // consumed, nothing left) — matches C (hname==NULL → deny_list).
-        let list = parse_pvlist("PV.* DENY FROM").unwrap();
+        let list = parse_ca("PV.* DENY FROM").unwrap();
         if let PvListEntry::Deny { from_hosts, .. } = &list.entries[0] {
             assert!(from_hosts.is_empty(), "DENY FROM with no host is global");
         } else {
@@ -1230,7 +1213,7 @@ mod tests {
 
     #[test]
     fn parse_alias() {
-        let list = parse_pvlist(r"ps([0-9]) ALIAS PSCurrent\1.ai PSGroup 1").unwrap();
+        let list = parse_ca(r"ps([0-9]) ALIAS PSCurrent\1.ai PSGroup 1").unwrap();
         if let PvListEntry::Alias {
             target_template,
             asg,
@@ -1240,7 +1223,7 @@ mod tests {
         {
             assert_eq!(target_template, br"PSCurrent\1.ai");
             assert_eq!(asg.as_deref(), Some("PSGroup"));
-            assert_eq!(*asl, Some(1));
+            assert_eq!(*asl, 1);
         } else {
             panic!("expected Alias");
         }
@@ -1260,7 +1243,7 @@ mod tests {
             # Block test PVs
             test.*        DENY
         "#;
-        let list = parse_pvlist(content).unwrap();
+        let list = parse_ca(content).unwrap();
         assert_eq!(list.entries.len(), 3);
     }
 
@@ -1270,8 +1253,8 @@ mod tests {
         // to the next line (gateAs.cc:627-629) — the malformed line is dropped,
         // not a whole-file abort. parse_rule_line still reports the error; the
         // file parser skips it.
-        assert!(parse_rule_line(b"foo BAD", 1).is_err());
-        let list = parse_pvlist("foo BAD").unwrap();
+        assert!(parse_rule_line(b"foo BAD", 1, PvListSyntax::CA_GATEWAY).is_err());
+        let list = parse_ca("foo BAD").unwrap();
         assert!(list.entries.is_empty(), "unknown command line skipped");
     }
 
@@ -1285,7 +1268,7 @@ mod tests {
     /// and an alias target carries non-UTF-8 bytes through.
     #[test]
     fn patterns_and_aliases_match_name_bytes() {
-        let list = parse_pvlist(
+        let list = parse_ca(
             b"nu\xc3\xa9:.* ALLOW\n\
               lat\xe9b ALLOW\n\
               one.b ALLOW\n\
@@ -1306,12 +1289,12 @@ mod tests {
     #[test]
     fn parse_pattern_and_pv_are_allow_synonyms() {
         for kw in ["PATTERN", "PV", "pattern", "pv"] {
-            let list = parse_pvlist(format!("PV.* {kw} BeamGroup 2")).unwrap();
+            let list = parse_ca(format!("PV.* {kw} BeamGroup 2")).unwrap();
             assert_eq!(list.entries.len(), 1, "{kw}: one entry");
             match &list.entries[0] {
                 PvListEntry::Allow { asg, asl, .. } => {
                     assert_eq!(asg.as_deref(), Some("BeamGroup"), "{kw}: ASG");
-                    assert_eq!(*asl, Some(2), "{kw}: ASL");
+                    assert_eq!(*asl, 2, "{kw}: ASL");
                 }
                 other => panic!("{kw}: expected Allow, got {other:?}"),
             }
@@ -1327,10 +1310,9 @@ mod tests {
 
         // Default ASG/ASL (no tokens) — PATTERN with bare pattern is admitted
         // at the C level-1 default, same as bare ALLOW.
-        let list = parse_pvlist("Beam:.* PATTERN").unwrap();
+        let list = parse_ca("Beam:.* PATTERN").unwrap();
         let m = list.match_name("Beam:x").expect("admitted");
-        assert_eq!(m.asl, None);
-        assert_eq!(m.effective_asl(), 1);
+        assert_eq!(m.asl, 1);
     }
 
     #[test]
@@ -1338,8 +1320,8 @@ mod tests {
         // Bad pattern: C's gateAsEntry::init() fails, the entry is deleted and
         // the loop continues (gateAs.cc:619-620). parse_rule_line reports the
         // error; the file parser skips just that line.
-        assert!(parse_rule_line(b"[invalid ALLOW", 1).is_err());
-        let list = parse_pvlist("[invalid ALLOW").unwrap();
+        assert!(parse_rule_line(b"[invalid ALLOW", 1, PvListSyntax::CA_GATEWAY).is_err());
+        let list = parse_ca("[invalid ALLOW").unwrap();
         assert!(list.entries.is_empty(), "invalid-regex line skipped");
     }
 
@@ -1348,8 +1330,8 @@ mod tests {
         // Missing ALIAS real-name target: C logs "missing real name in ALIAS
         // command" and `continue`s (gateAs.cc:602-605). parse_rule_line reports
         // the error; the file parser skips just that line, not the whole file.
-        assert!(parse_rule_line(b"foo ALIAS", 1).is_err());
-        let list = parse_pvlist("foo ALIAS").unwrap();
+        assert!(parse_rule_line(b"foo ALIAS", 1, PvListSyntax::CA_GATEWAY).is_err());
+        let list = parse_ca("foo ALIAS").unwrap();
         assert!(list.entries.is_empty(), "ALIAS-missing-target line skipped");
     }
 
@@ -1379,7 +1361,7 @@ mod tests {
             [invalid ALLOW
             A5:.* ALLOW
         "#;
-        let list = parse_pvlist(content).unwrap();
+        let list = parse_ca(content).unwrap();
 
         // The six valid ALLOW lines (one before and one after each malformed
         // family) all load; the five malformed lines contribute nothing.
@@ -1415,29 +1397,29 @@ mod tests {
     #[test]
     fn parse_invalid_asl_falls_back_to_level_one() {
         // ALLOW with a non-integer ASL: parses, ASG kept, level → 1.
-        let list = parse_pvlist("PV.* ALLOW BeamGroup typo").unwrap();
+        let list = parse_ca("PV.* ALLOW BeamGroup typo").unwrap();
         match &list.entries[0] {
             PvListEntry::Allow { asg, asl, .. } => {
                 assert_eq!(asg.as_deref(), Some("BeamGroup"), "ASG preserved");
-                assert_eq!(*asl, Some(1), "unparseable ASL → level 1");
+                assert_eq!(*asl, 1, "unparseable ASL → level 1");
             }
             other => panic!("expected Allow, got {other:?}"),
         }
-        assert_eq!(list.match_name("PV:x").expect("served").effective_asl(), 1);
+        assert_eq!(list.match_name("PV:x").expect("served").asl, 1);
 
         // Same fallback for the legacy PATTERN/PV synonyms and for ALIAS.
         for kw in ["PATTERN", "PV"] {
-            let list = parse_pvlist(format!("PV.* {kw} grp xyz")).unwrap();
+            let list = parse_ca(format!("PV.* {kw} grp xyz")).unwrap();
             match &list.entries[0] {
-                PvListEntry::Allow { asl, .. } => assert_eq!(*asl, Some(1), "{kw}"),
+                PvListEntry::Allow { asl, .. } => assert_eq!(*asl, 1, "{kw}"),
                 other => panic!("{kw}: expected Allow, got {other:?}"),
             }
         }
-        let list = parse_pvlist(r"ps([0-9]) ALIAS PSCurrent\1.ai PSGroup oops").unwrap();
+        let list = parse_ca(r"ps([0-9]) ALIAS PSCurrent\1.ai PSGroup oops").unwrap();
         match &list.entries[0] {
             PvListEntry::Alias { asg, asl, .. } => {
                 assert_eq!(asg.as_deref(), Some("PSGroup"));
-                assert_eq!(*asl, Some(1), "ALIAS unparseable ASL → level 1");
+                assert_eq!(*asl, 1, "ALIAS unparseable ASL → level 1");
             }
             other => panic!("expected Alias, got {other:?}"),
         }
@@ -1445,9 +1427,9 @@ mod tests {
         // A valid ASL is still parsed exactly; only the unparseable case falls
         // back. Level 0 (more permissive) must NOT be silently produced from a
         // valid "0" token by the fallback path.
-        let list = parse_pvlist("PV.* ALLOW grp 0").unwrap();
+        let list = parse_ca("PV.* ALLOW grp 0").unwrap();
         match &list.entries[0] {
-            PvListEntry::Allow { asl, .. } => assert_eq!(*asl, Some(0), "valid 0 preserved"),
+            PvListEntry::Allow { asl, .. } => assert_eq!(*asl, 0, "valid 0 preserved"),
             other => panic!("expected Allow, got {other:?}"),
         }
 
@@ -1457,8 +1439,8 @@ mod tests {
         // rule. parse_rule_line rejects it; the file parser skips the line,
         // leaving no entry, distinct from the unparseable-ASL case above which
         // keeps the rule at level 1.
-        assert!(parse_rule_line(b"foo ALIAS", 1).is_err());
-        let list = parse_pvlist("foo ALIAS").unwrap();
+        assert!(parse_rule_line(b"foo ALIAS", 1, PvListSyntax::CA_GATEWAY).is_err());
+        let list = parse_ca("foo ALIAS").unwrap();
         assert!(
             list.entries.is_empty(),
             "missing ALIAS target is skipped, not installed at level 1"
@@ -1483,22 +1465,21 @@ mod tests {
             ("99999999999", if lp64 { 1_215_752_191 } else { i32::MAX }),
             ("\u{b}5", 5),
         ] {
-            let list = parse_pvlist(format!("PV.* ALLOW grp {token}")).unwrap();
+            let list = parse_ca(format!("PV.* ALLOW grp {token}")).unwrap();
             let PvListEntry::Allow { asl, .. } = &list.entries[0] else {
                 panic!("{token:?}: expected Allow");
             };
-            assert_eq!(*asl, Some(want), "{token:?}");
+            assert_eq!(*asl, want, "{token:?}");
         }
     }
 
     #[test]
     fn parse_asl_numeric_prefix_matches_c_sscanf() {
         for (token, want) in [("0junk", 0), ("1foo", 1), ("-1tail", -1), ("2tail", 2)] {
-            let list = parse_pvlist(format!("PV.* ALLOW grp {token}")).unwrap();
+            let list = parse_ca(format!("PV.* ALLOW grp {token}")).unwrap();
             match &list.entries[0] {
                 PvListEntry::Allow { asl, .. } => assert_eq!(
-                    *asl,
-                    Some(want),
+                    *asl, want,
                     "ASL token {token:?} must take its C sscanf %d prefix {want}"
                 ),
                 other => panic!("{token}: expected Allow, got {other:?}"),
@@ -1508,10 +1489,10 @@ mod tests {
         // No integer prefix → C sscanf returns 0 → level-1 fallback. A bare
         // sign with no digit (`+`) also has no prefix.
         for token in ["typo", "+", "junk7"] {
-            let list = parse_pvlist(format!("PV.* ALLOW grp {token}")).unwrap();
+            let list = parse_ca(format!("PV.* ALLOW grp {token}")).unwrap();
             match &list.entries[0] {
                 PvListEntry::Allow { asl, .. } => {
-                    assert_eq!(*asl, Some(1), "no-prefix ASL token {token:?} → level 1")
+                    assert_eq!(*asl, 1, "no-prefix ASL token {token:?} → level 1")
                 }
                 other => panic!("{token}: expected Allow, got {other:?}"),
             }
@@ -1520,7 +1501,7 @@ mod tests {
 
     #[test]
     fn match_simple_allow() {
-        let list = parse_pvlist("Beam:.* ALLOW").unwrap();
+        let list = parse_ca("Beam:.* ALLOW").unwrap();
         let m = list.match_name("Beam:current").unwrap();
         assert_eq!(m.resolved_name, "Beam:current");
         assert!(!m.is_alias);
@@ -1531,7 +1512,7 @@ mod tests {
     #[test]
     fn match_deny_overrides_allow() {
         // ALLOW, DENY order: DENY overrides
-        let list = parse_pvlist(
+        let list = parse_ca(
             r#"
                 EVALUATION ORDER ALLOW, DENY
                 .*  ALLOW
@@ -1546,7 +1527,7 @@ mod tests {
     #[test]
     fn match_allow_overrides_deny() {
         // DENY, ALLOW order: ALLOW overrides
-        let list = parse_pvlist(
+        let list = parse_ca(
             r#"
                 EVALUATION ORDER DENY, ALLOW
                 .*    DENY
@@ -1565,7 +1546,7 @@ mod tests {
         // ALLOW,DENY order. A `DENY FROM bad.host` rule must NOT reject
         // every host at host-less search; before FR-10 it folded into
         // `match_name`'s deny set and denied everyone.
-        let list = parse_pvlist(
+        let list = parse_ca(
             r#"
                 EVALUATION ORDER ALLOW, DENY
                 PV.*  ALLOW
@@ -1579,7 +1560,7 @@ mod tests {
         );
 
         // A global (FROM-less) DENY still denies host-lessly.
-        let g = parse_pvlist(
+        let g = parse_ca(
             r#"
                 EVALUATION ORDER ALLOW, DENY
                 PV.*  ALLOW
@@ -1595,7 +1576,7 @@ mod tests {
 
     #[test]
     fn fr10_match_name_for_host_denies_only_listed_host_allow_deny() {
-        let list = parse_pvlist(
+        let list = parse_ca(
             r#"
                 EVALUATION ORDER ALLOW, DENY
                 PV.*  ALLOW
@@ -1629,7 +1610,7 @@ mod tests {
         // ALLOW rule for the listed host (C `gateAs::findEntry` checks
         // the deny_from_table before the normal allow/deny decision),
         // while a different host is still admitted by the ALLOW rule.
-        let list = parse_pvlist(
+        let list = parse_ca(
             r#"
                 EVALUATION ORDER DENY, ALLOW
                 PV.*  DENY FROM bad.host
@@ -1653,7 +1634,7 @@ mod tests {
         // the listed host regardless of ASCII case. (Without an ALLOW
         // rule, ALLOW,DENY order is default-deny — so the ALLOW is
         // needed to isolate the case-insensitive host match.)
-        let list = parse_pvlist(
+        let list = parse_ca(
             r#"
                 PV.*  ALLOW
                 PV.*  DENY FROM Bad.Host
@@ -1681,7 +1662,7 @@ mod tests {
     /// broad rule at the top.
     #[test]
     fn match_specific_rule_below_general_rule_wins() {
-        let list = parse_pvlist(
+        let list = parse_ca(
             r#"
                 EVALUATION ORDER ALLOW, DENY
                 .*       ALLOW DEFAULT 1
@@ -1693,19 +1674,19 @@ mod tests {
         // The specific rule sits below the general one and must win.
         let m = list.match_name("SEC:hv").expect("SEC:hv allowed");
         assert_eq!(m.asg.as_deref(), Some("Secure"), "bottom-most rule's ASG");
-        assert_eq!(m.asl, Some(0), "bottom-most rule's ASL");
+        assert_eq!(m.asl, 0, "bottom-most rule's ASL");
 
         // A name only the general rule matches still resolves to it.
         let g = list.match_name("OTHER:x").expect("OTHER:x allowed");
         assert_eq!(g.asg.as_deref(), Some("DEFAULT"));
-        assert_eq!(g.asl, Some(1));
+        assert_eq!(g.asl, 1);
     }
 
     /// Alias precedence is also bottom-to-top: a specific ALIAS placed
     /// below a general ALIAS must win, carrying its own target + ASG/ASL.
     #[test]
     fn match_specific_alias_below_general_alias_wins() {
-        let list = parse_pvlist(
+        let list = parse_ca(
             r#"
                 EVALUATION ORDER ALLOW, DENY
                 \(.*\)        ALIAS general_\1 GenGrp 1
@@ -1718,7 +1699,7 @@ mod tests {
         assert!(m.is_alias);
         assert_eq!(m.resolved_name, "secure_hv", "bottom-most alias target");
         assert_eq!(m.asg.as_deref(), Some("SecGrp"));
-        assert_eq!(m.asl, Some(0));
+        assert_eq!(m.asl, 0);
     }
 
     /// A specific DENY below a general ALLOW must win under ALLOW,DENY
@@ -1726,7 +1707,7 @@ mod tests {
     /// the general ALLOW covers is still served.
     #[test]
     fn match_specific_deny_below_general_allow_wins() {
-        let list = parse_pvlist(
+        let list = parse_ca(
             r#"
                 EVALUATION ORDER ALLOW, DENY
                 .*       ALLOW
@@ -1741,18 +1722,18 @@ mod tests {
     #[test]
     fn match_alias_with_backreference() {
         // BRE grouping `\(...\)` — ca-gateway's default dialect.
-        let list = parse_pvlist(r"ps\([0-9]\) ALIAS PSCurrent\1.ai PSGroup 1").unwrap();
+        let list = parse_ca(r"ps\([0-9]\) ALIAS PSCurrent\1.ai PSGroup 1").unwrap();
         let m = list.match_name("ps3").unwrap();
         assert!(m.is_alias);
         assert_eq!(m.resolved_name, "PSCurrent3.ai");
         assert_eq!(m.asg.as_deref(), Some("PSGroup"));
-        assert_eq!(m.asl, Some(1));
+        assert_eq!(m.asl, 1);
     }
 
     #[test]
     fn match_alias_multiple_groups() {
         // BRE grouping with two capture groups.
-        let list = parse_pvlist(r"\([a-z]*\):\([0-9]*\) ALIAS \1_record\2.VAL").unwrap();
+        let list = parse_ca(r"\([a-z]*\):\([0-9]*\) ALIAS \1_record\2.VAL").unwrap();
         let m = list.match_name("temp:7").unwrap();
         assert_eq!(m.resolved_name, "temp_record7.VAL");
     }
@@ -1765,7 +1746,7 @@ mod tests {
     #[test]
     fn bre_grouping_matches_shipped_upstream_examples() {
         // pvlist_bre.txt:6 — gateway: prefix → ioc: prefix.
-        let list = parse_pvlist(r"gateway:\(.*\) ALIAS ioc:\1").unwrap();
+        let list = parse_ca(r"gateway:\(.*\) ALIAS ioc:\1").unwrap();
         let m = list
             .match_name("gateway:HV:voltage")
             .expect("BRE alias matches");
@@ -1773,7 +1754,7 @@ mod tests {
         assert_eq!(m.resolved_name, "ioc:HV:voltage");
 
         // example/GATEWAY.pvlist:80 — ps\([0-9]\) → PSCurrent\1.ai
-        let list = parse_pvlist(r"ps\([0-9]\) ALIAS PSCurrent\1.ai PowerSupply 1").unwrap();
+        let list = parse_ca(r"ps\([0-9]\) ALIAS PSCurrent\1.ai PowerSupply 1").unwrap();
         let m = list.match_name("ps7").expect("BRE alias matches");
         assert_eq!(m.resolved_name, "PSCurrent7.ai");
         // The unescaped form must NOT match the digit — bare parens are literal.
@@ -1789,7 +1770,7 @@ mod tests {
     /// such a rule is a literal-paren match with an empty `\1`).
     #[test]
     fn bare_parens_are_literal_in_bre() {
-        let list = parse_pvlist(r"weird(.*) ALLOW").unwrap();
+        let list = parse_ca(r"weird(.*) ALLOW").unwrap();
         // Bare `(.*)`  ==  literal `(`, `.*`, literal `)`.
         assert!(
             list.match_name("weird(abc)").is_some(),
@@ -1806,12 +1787,12 @@ mod tests {
     /// regex precedence, mean `^a` OR `b$` in either dialect).
     #[test]
     fn bre_alternation_and_literal_pipe() {
-        let list = parse_pvlist(r"\(foo\|bar\) ALLOW").unwrap();
+        let list = parse_ca(r"\(foo\|bar\) ALLOW").unwrap();
         assert!(list.match_name("foo").is_some(), "BRE \\| alternates");
         assert!(list.match_name("bar").is_some(), "BRE \\| alternates");
         assert!(list.match_name("foobar").is_none());
 
-        let list = parse_pvlist(r"a|b ALLOW").unwrap();
+        let list = parse_ca(r"a|b ALLOW").unwrap();
         assert!(list.match_name("a|b").is_some(), "bare | is literal");
         assert!(list.match_name("a").is_none(), "bare | does not alternate");
     }
@@ -1827,7 +1808,7 @@ mod tests {
     /// over-matched `foobar` (prefix) and `xxbar` (suffix) — names C rejects.
     #[test]
     fn bre_ungrouped_alternation_is_whole_string_anchored() {
-        let list = parse_pvlist(r"foo\|bar ALLOW").unwrap();
+        let list = parse_ca(r"foo\|bar ALLOW").unwrap();
         assert!(
             list.match_name("foo").is_some(),
             "left branch matches the whole name"
@@ -1848,7 +1829,7 @@ mod tests {
         // The wrapper is NON-capturing, so positional ALIAS backreferences are
         // unchanged: a top-level alternation of two capture groups still
         // expands `\1`/`\2` to groups 1 and 2 (the absent branch expands to "").
-        let aliases = parse_pvlist(r"dev:\(.*\)\|sys:\(.*\) ALIAS out:\1\2").unwrap();
+        let aliases = parse_ca(r"dev:\(.*\)\|sys:\(.*\) ALIAS out:\1\2").unwrap();
         let m = aliases
             .match_name("dev:hv")
             .expect("left branch alias matches");
@@ -1866,7 +1847,7 @@ mod tests {
     #[test]
     fn in_pattern_backreference_is_rejected() {
         // parse_rule_line still produces the clear back-reference diagnostic...
-        let err = parse_rule_line(br"\(.*\)\1 ALLOW", 1).unwrap_err();
+        let err = parse_rule_line(br"\(.*\)\1 ALLOW", 1, PvListSyntax::CA_GATEWAY).unwrap_err();
         let msg = format!("{err}");
         assert!(
             msg.contains("back-reference"),
@@ -1876,14 +1857,14 @@ mod tests {
         // whole-file abort — C compiles BRE `\1` fine, so dropping just this
         // line keeps the Rust port's reload behaviour C-compatible for the
         // valid siblings.
-        let list = parse_pvlist(r"\(.*\)\1 ALLOW").unwrap();
+        let list = parse_ca(r"\(.*\)\1 ALLOW").unwrap();
         assert!(list.entries.is_empty(), "back-reference line skipped");
     }
 
     #[test]
     fn pattern_anchored() {
         // Pattern is implicitly anchored — partial matches should fail
-        let list = parse_pvlist("foo ALLOW").unwrap();
+        let list = parse_ca("foo ALLOW").unwrap();
         assert!(list.match_name("foo").is_some());
         assert!(list.match_name("foobar").is_none());
         assert!(list.match_name("xfoo").is_none());
@@ -1902,7 +1883,7 @@ mod tests {
     /// An IP literal in DENY FROM is preserved verbatim after resolve_hosts.
     #[tokio::test]
     async fn resolve_hosts_ip_literal_unchanged() {
-        let mut list = parse_pvlist(
+        let mut list = parse_ca(
             r#"
             PV.* ALLOW
             PV.* DENY FROM 192.0.2.1
@@ -1925,7 +1906,7 @@ mod tests {
     /// leave it: dotted decimal, its port cut off (gateAs.cc:489-496).
     #[tokio::test]
     async fn resolve_hosts_stores_c_a_to_ip_addr_dotted_ip() {
-        let mut list = parse_pvlist("PV.* DENY FROM 1.2.3.4:5 010.0.0.1 16909060").unwrap();
+        let mut list = parse_ca("PV.* DENY FROM 1.2.3.4:5 010.0.0.1 16909060").unwrap();
         list.resolve_hosts().await;
         let PvListEntry::Deny { from_hosts, .. } = &list.entries[0] else {
             panic!("expected Deny");
@@ -1937,7 +1918,7 @@ mod tests {
     /// the peer. Uses `localhost` which resolves reliably in CI.
     #[tokio::test]
     async fn resolve_hosts_hostname_resolves_to_ip() {
-        let mut list = parse_pvlist(
+        let mut list = parse_ca(
             r#"
             PV.* ALLOW
             PV.* DENY FROM localhost
@@ -1975,7 +1956,7 @@ mod tests {
     /// that would deny strictly more peers than C.
     #[tokio::test]
     async fn resolve_hosts_hostname_keeps_single_ipv4() {
-        let mut list = parse_pvlist("PV.* DENY FROM localhost").unwrap();
+        let mut list = parse_ca("PV.* DENY FROM localhost").unwrap();
         list.resolve_hosts().await;
         let PvListEntry::Deny { from_hosts, .. } = &list.entries[0] else {
             panic!("expected Deny");
@@ -2001,7 +1982,7 @@ mod tests {
     /// matching canonical C (`gateAs.cc:540-556`).
     #[tokio::test]
     async fn resolve_hosts_unresolvable_dropped() {
-        let mut list = parse_pvlist(
+        let mut list = parse_ca(
             r#"
             PV.* ALLOW
             PV.* DENY FROM this.hostname.definitely.does.not.exist.invalid
@@ -2039,7 +2020,7 @@ mod tests {
     /// IPv6-only deny C cannot express.
     #[tokio::test]
     async fn resolve_hosts_ipv6_literal_dropped() {
-        let mut list = parse_pvlist(
+        let mut list = parse_ca(
             r#"
             PV.* ALLOW
             PV.* DENY FROM ::1
@@ -2070,7 +2051,7 @@ mod tests {
     /// token survives, the rule stays host-targeted (NOT a global deny).
     #[tokio::test]
     async fn resolve_hosts_mixed_ipv4_ipv6_keeps_only_ipv4() {
-        let mut list = parse_pvlist(
+        let mut list = parse_ca(
             r#"
             PV.* ALLOW
             PV.* DENY FROM 192.0.2.1 ::1
@@ -2107,7 +2088,7 @@ mod tests {
     /// `PolicyHost`, which only a peer address can produce.
     #[test]
     fn a_claimed_host_cannot_select_which_deny_row_applies() {
-        let list = parse_pvlist(
+        let list = parse_ca(
             "EVALUATION ORDER ALLOW, DENY\n             .* ALLOW\n             SECRET:.* DENY FROM 192.0.2.7\n",
         )
         .expect("pvlist parses");

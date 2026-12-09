@@ -165,9 +165,8 @@ reads `INP` channels through its PVA upstream client. In code these are
 
 The pvlist goes through the CA gateway's parser
 (`epics_bridge_rs::pvlist`), so C ca-gateway rules apply where p4p
-differs: both `EVALUATION ORDER`s work, a malformed line is skipped
-rather than fatal, and a line without an ASL gets 1 where p4p gives 0,
-so a `RULE(0, …)` grants nothing to its names. Search and channel
+differs: both `EVALUATION ORDER`s work and a malformed line is skipped
+rather than fatal. A line without an ASL gets p4p's 0. Search and channel
 creation match against the client's address, so `DENY FROM host`
 withholds a name from that host only; host names resolve when the file
 loads. `ALIAS` maps the downstream name to the upstream name for every

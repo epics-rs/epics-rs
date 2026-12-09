@@ -477,7 +477,7 @@ impl GatewayServer {
     pub async fn build(config: GatewayConfig) -> BridgeResult<Self> {
         // Load .pvlist
         let pvlist = if let Some(path) = &config.pvlist_path {
-            let mut p = super::pvlist::parse_pvlist_file(path)?;
+            let mut p = super::pvlist::parse_pvlist_file(path, super::PVLIST_SYNTAX)?;
             p.resolve_hosts().await;
             p
         } else if let Some(content) = &config.pvlist_content {
@@ -486,7 +486,7 @@ impl GatewayServer {
             // serves nothing. This is the documented "deny-all" escape
             // hatch — distinct from *no* pvlist config at all (the `else`
             // arm below), which C ca-gateway treats as serve-everything.
-            let mut p = super::pvlist::parse_pvlist(content)?;
+            let mut p = super::pvlist::parse_pvlist(content, super::PVLIST_SYNTAX)?;
             p.resolve_hosts().await;
             p
         } else {
@@ -509,7 +509,7 @@ impl GatewayServer {
                      gateway.pvlist from the working directory \
                      (parity with gateResources.cc:318-321)"
                 );
-                let mut p = super::pvlist::parse_pvlist_file(default_path)?;
+                let mut p = super::pvlist::parse_pvlist_file(default_path, super::PVLIST_SYNTAX)?;
                 p.resolve_hosts().await;
                 p
             } else {
@@ -520,10 +520,10 @@ impl GatewayServer {
                 );
                 // Reuse the parser so the implicit rule is byte-for-byte the
                 // structure of a hand-written `.* ALLOW` line: an anchored
-                // `^.*$` regex, default ASG, and ASL 1 (via
-                // `PvListMatch::effective_asl`). No host tokens, so
-                // `resolve_hosts()` is a no-op and is skipped.
-                super::pvlist::parse_pvlist(".* ALLOW")?
+                // `^.*$` regex, default ASG, and ca-gateway's default ASL 1.
+                // No host tokens, so `resolve_hosts()` is a no-op and is
+                // skipped.
+                super::pvlist::parse_pvlist(".* ALLOW", super::PVLIST_SYNTAX)?
             }
         };
         let pvlist = Arc::new(ArcSwap::from_pointee(pvlist));
@@ -777,7 +777,7 @@ impl GatewayServer {
                                             &name,
                                             &m.resolved_name,
                                             m.asg.clone(),
-                                            m.effective_asl(),
+                                            m.asl,
                                         )
                                         .await
                                         .is_ok()
@@ -936,7 +936,7 @@ impl GatewayServer {
             // serve under the preload-file name (which may be
             // an alias) while connecting to the resolved real PV.
             self.upstream
-                .ensure_subscribed(name, &m.resolved_name, m.asg.clone(), m.effective_asl())
+                .ensure_subscribed(name, &m.resolved_name, m.asg.clone(), m.asl)
                 .await?;
             count += 1;
         }

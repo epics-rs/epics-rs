@@ -9,7 +9,10 @@ use super::channel_cache::ChannelCache;
 use super::error::{GwError, GwResult};
 use super::source::GatewayChannelSource;
 use crate::acf_inp::InpClient;
-use crate::pvlist::{PvList, parse_pvlist};
+use crate::pvlist::{PvList, PvListSyntax, parse_pvlist};
+
+/// The PVA gateway reads p4p's pvlist files.
+pub(crate) const PVLIST_SYNTAX: PvListSyntax = PvListSyntax::P4P;
 
 /// The files a gateway's policy is read from; `<prefix>:reload` re-reads them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,7 +47,7 @@ impl GatewayPolicy {
         };
         let pvlist = match &files.pvlist {
             Some(path) => {
-                let mut list = parse_pvlist(read(path, "pvlist").await?)
+                let mut list = parse_pvlist(read(path, "pvlist").await?, PVLIST_SYNTAX)
                     .map_err(|e| GwError::Other(format!("pvlist '{}': {e}", path.display())))?;
                 list.resolve_hosts().await;
                 Some(Arc::new(list))

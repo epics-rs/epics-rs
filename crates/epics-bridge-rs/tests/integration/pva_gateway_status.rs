@@ -412,6 +412,46 @@ async fn as_test_reports_the_pvlist_and_acf_rights() {
     );
 }
 
+/// The PVA gateway reads p4p pvlists: a rule naming no ASL, and the
+/// implicit rule when there is no pvlist, are at p4p's level 0, so a
+/// `RULE(0, ...)` grants there and not at an explicit level 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn as_test_reports_p4p_default_level() {
+    let us = upstream();
+    let acf = "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(0, WRITE)\n}\n";
+    let (listed, _listed_dir) = policy(acf, ".* ALLOW\nST:B ALLOW DEFAULT 1\n").await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("gw.acf"), acf).unwrap();
+    let unlisted = GatewayPolicy::load(PolicyFiles {
+        access: Some(dir.path().join("gw.acf")),
+        pvlist: None,
+    })
+    .await
+    .expect("ACF loads");
+
+    for (policy, label) in [(listed, "pvlist"), (unlisted, "no pvlist")] {
+        let gw = gateway(&us, &[("down", "GW:")], policy);
+        let alice = client(&gw, "down", "alice");
+        let r = as_test(&alice, &[("pv", "ST:A")]).await.expect(label);
+        assert_eq!(scalar(path(&r, "asl")), &ScalarValue::Int(0), "{label}");
+        assert_eq!(
+            scalar(path(&r, "permission.put")),
+            &ScalarValue::Boolean(true),
+            "{label}: RULE(0, WRITE) applies at level 0"
+        );
+    }
+
+    let (listed, _listed_dir) = policy(acf, ".* ALLOW\nST:B ALLOW DEFAULT 1\n").await;
+    let gw = gateway(&us, &[("down", "GW:")], listed);
+    let alice = client(&gw, "down", "alice");
+    let r = as_test(&alice, &[("pv", "ST:B")]).await.expect("ST:B");
+    assert_eq!(scalar(path(&r, "asl")), &ScalarValue::Int(1));
+    assert_eq!(
+        scalar(path(&r, "permission.put")),
+        &ScalarValue::Boolean(false)
+    );
+}
+
 /// `asDebug` lists every ACF input with its value and whether it holds one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn as_debug_lists_each_acf_input() {

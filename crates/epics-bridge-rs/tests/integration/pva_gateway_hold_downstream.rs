@@ -123,7 +123,8 @@ async fn cleaner_runs(gw: &PvaGateway, n: u64) {
 
 fn pvlist(text: &str) -> Option<Arc<epics_bridge_rs::pvlist::PvList>> {
     Some(Arc::new(
-        epics_bridge_rs::pvlist::parse_pvlist(text).expect("pvlist parses"),
+        epics_bridge_rs::pvlist::parse_pvlist(text, epics_bridge_rs::pvlist::PvListSyntax::P4P)
+            .expect("pvlist parses"),
     ))
 }
 

@@ -73,7 +73,7 @@ pub struct PvReportEntry {
     pub events: u64,
     /// AS group from the matched pvlist rule; `None` renders as `DEFAULT`.
     pub asg: Option<String>,
-    /// Effective AS level (pvlist `effective_asl`, C-default 1).
+    /// AS level of the matched pvlist rule.
     pub asl: i32,
     /// Alias target, when the matched rule rewrote the name.
     pub resolved_name: Option<String>,
@@ -210,7 +210,7 @@ pub fn render_r3(
                     "  {:<30} {:<16} {:>3}\n",
                     pattern.as_str(),
                     asg_label(asg),
-                    asl.unwrap_or(1),
+                    asl,
                 ));
             }
             PvListEntry::Alias {
@@ -223,7 +223,7 @@ pub fn render_r3(
                     "  {:<30} {:<16} {:>3} {}\n",
                     pattern.as_str(),
                     asg_label(asg),
-                    asl.unwrap_or(1),
+                    asl,
                     String::from_utf8_lossy(target_template),
                 ));
             }
@@ -400,13 +400,13 @@ mod tests {
                 PvListEntry::Allow {
                     pattern: Regex::new("^(?:BEAM:.*)$").unwrap(),
                     asg: Some("RWGROUP".to_string()),
-                    asl: Some(1),
+                    asl: 1,
                 },
                 PvListEntry::Alias {
                     pattern: Regex::new("^(?:GW:(.*))$").unwrap(),
                     target_template: b"UPSTREAM:$1".to_vec(),
                     asg: None,
-                    asl: None,
+                    asl: 1,
                 },
                 // Global (FROM-less) deny.
                 PvListEntry::Deny {

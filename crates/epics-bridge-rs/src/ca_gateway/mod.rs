@@ -75,6 +75,9 @@ pub use downstream::{ConnEventRecv, ConnEventReplay, DownstreamServer, Replaying
 pub use master::{RestartPolicy, SuperviseError, supervise};
 pub use putlog::{PutLog, PutLogLine, PutLogScope, PutOutcome};
 pub use pvlist::{EvaluationOrder, PvList, PvListEntry, PvListMatch};
+
+/// The CA gateway reads ca-gateway's `.pvlist` files.
+pub(crate) const PVLIST_SYNTAX: pvlist::PvListSyntax = pvlist::PvListSyntax::CA_GATEWAY;
 pub use routing::routing_env_pairs;
 #[cfg(tokio_backend)]
 pub use server::ShutdownHandle;

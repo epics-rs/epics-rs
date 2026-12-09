@@ -305,12 +305,8 @@ impl CommandHandler {
             };
             let entry = entry_arc.read().await;
             let (asg, asl, resolved_name) = match pvlist.match_name(&name) {
-                Some(m) => (
-                    m.asg.clone(),
-                    m.effective_asl(),
-                    Some(m.resolved_name.to_string()),
-                ),
-                None => (None, 1, None),
+                Some(m) => (m.asg.clone(), m.asl, Some(m.resolved_name.to_string())),
+                None => (None, super::PVLIST_SYNTAX.default_asl, None),
             };
             out.push(PvReportEntry {
                 name: entry.name.to_string(),
@@ -338,7 +334,7 @@ impl CommandHandler {
             Some(p) => p,
             None => return Ok(None),
         };
-        let mut new = parse_pvlist_file(path)?;
+        let mut new = parse_pvlist_file(path, super::PVLIST_SYNTAX)?;
         new.resolve_hosts().await;
         let count = new.entries.len();
         let new_arc = Arc::new(new);
@@ -374,7 +370,7 @@ impl CommandHandler {
                         pruned += 1;
                     }
                     Some(m) => {
-                        let asl = m.effective_asl();
+                        let asl = m.asl;
                         if upstream.update_acl(&name, m.asg, asl) {
                             acl_changed = true;
                         }
@@ -684,6 +680,31 @@ mod tests {
 
         let _ = std::fs::remove_file(&acf_path);
         let _ = std::fs::remove_file(&pvl_path);
+    }
+
+    /// The CA gateway reads ca-gateway pvlist files: a rule naming no ASL
+    /// is at C's `lev=1`, not p4p's 0 the PVA gateway uses.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_pvlist_rule_without_asl_is_level_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let pvl_path = dir.path().join("gw.pvlist");
+        std::fs::write(&pvl_path, "Beam.*  ALLOW\nGrp.*  ALLOW grp\n").unwrap();
+        let pvlist = Arc::new(ArcSwap::from_pointee(PvList::new()));
+        let handler = CommandHandler::new(
+            Arc::new(RwLock::new(PvCache::new())),
+            pvlist.clone(),
+            Arc::new(AccessSlot::new(AccessConfig::allow_all())),
+            Some(pvl_path),
+            None,
+        );
+        handler
+            .dispatch(GatewayCommand::ReloadPvList)
+            .await
+            .unwrap();
+        let list = pvlist.load();
+        assert_eq!(list.match_name("Beam:x").expect("Beam").asl, 1);
+        assert_eq!(list.match_name("Grp:x").expect("Grp").asl, 1);
     }
 
     #[cfg(tokio_backend)]

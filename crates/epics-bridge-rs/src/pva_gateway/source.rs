@@ -175,18 +175,18 @@ fn value_overrun_paths(value: &PvField) -> Vec<String> {
 }
 
 /// The ASG and ASL the gateway's ACF check uses for `name`. With no pvlist,
-/// and for a name the pvlist refuses, that is ca-gateway's implicit
-/// `.* ALLOW`: the `DEFAULT` group at [`PvListMatch::effective_asl`]'s level.
+/// and for a name the pvlist refuses, that is p4p's implicit `.* ALLOW`: the
+/// `DEFAULT` group at the pvlist's default level.
 fn asg_asl(pvlist: Option<&PvList>, name: &[u8]) -> (String, u8) {
     let m = pvlist
         .and_then(|list| list.match_name(name))
         .unwrap_or_else(|| PvListMatch {
             resolved_name: name.into(),
             asg: None,
-            asl: None,
+            asl: super::policy::PVLIST_SYNTAX.default_asl,
             is_alias: false,
         });
-    let asl = m.effective_asl().clamp(0, u8::MAX.into()) as u8;
+    let asl = m.asl.clamp(0, u8::MAX.into()) as u8;
     (m.asg.unwrap_or_else(|| "DEFAULT".to_string()), asl)
 }
 
@@ -2426,7 +2426,9 @@ ASG(DEFAULT) {
     }
 
     fn pvlist(text: &str) -> Option<Arc<PvList>> {
-        Some(Arc::new(crate::pvlist::parse_pvlist(text).unwrap()))
+        Some(Arc::new(
+            crate::pvlist::parse_pvlist(text, crate::pva_gateway::policy::PVLIST_SYNTAX).unwrap(),
+        ))
     }
 
     /// The gateway no longer hard-codes the ASG name to
@@ -3194,11 +3196,11 @@ ASG(LOCKED) {
 
     /// A rule applies iff the channel's ASL is at most the rule's level, so
     /// the pvlist ASL decides between `RULE(0, WRITE)` and `RULE(1, READ)`.
-    /// An omitted ASL, and no pvlist at all, is ca-gateway's level 1: a
-    /// level-0 grant does not apply there.
+    /// An omitted ASL, and no pvlist at all, is p4p's level 0: a level-0
+    /// grant applies there, and only an explicit level 1 withholds it.
     #[cfg(tokio_backend)]
     #[tokio::test]
-    async fn pvlist_asl_zero_reaches_level_zero_rules_and_the_default_is_one() {
+    async fn pvlist_asl_decides_level_zero_rules_and_the_default_is_zero() {
         let src = make_source();
         src.set_acf(Some(
             parse_acf("ASG(DEFAULT) {\n RULE(1, READ)\n RULE(0, WRITE)\n}\n").unwrap(),
@@ -3206,14 +3208,17 @@ ASG(LOCKED) {
         .await;
         let ctx = make_ctx("h", "anyone", "anonymous");
 
-        assert_eq!(check(&src, "B:X", &ctx).await.level(), AccessLevel::Read);
-
-        src.set_pvlist(pvlist(".* ALLOW\nA:.* ALLOW DEFAULT 0\n"));
         assert_eq!(
-            check(&src, "A:X", &ctx).await.level(),
+            check(&src, "B:X", &ctx).await.level(),
             AccessLevel::ReadWrite
         );
-        assert_eq!(check(&src, "B:X", &ctx).await.level(), AccessLevel::Read);
+
+        src.set_pvlist(pvlist(".* ALLOW\nA:.* ALLOW DEFAULT 1\n"));
+        assert_eq!(check(&src, "A:X", &ctx).await.level(), AccessLevel::Read);
+        assert_eq!(
+            check(&src, "B:X", &ctx).await.level(),
+            AccessLevel::ReadWrite
+        );
     }
 
     /// The search responder awaits each name on the thread that reads its
@@ -3266,7 +3271,11 @@ ASG(LOCKED) {
     #[tokio::test]
     async fn deny_from_refuses_only_the_named_peer() {
         let src = make_source();
-        let mut list = crate::pvlist::parse_pvlist(".* ALLOW\nGW:PV DENY FROM 10.1.2.3\n").unwrap();
+        let mut list = crate::pvlist::parse_pvlist(
+            ".* ALLOW\nGW:PV DENY FROM 10.1.2.3\n",
+            crate::pva_gateway::policy::PVLIST_SYNTAX,
+        )
+        .unwrap();
         list.resolve_hosts().await;
         src.set_pvlist(Some(Arc::new(list)));
         let denied: SocketAddr = "10.1.2.3:40000".parse().unwrap();

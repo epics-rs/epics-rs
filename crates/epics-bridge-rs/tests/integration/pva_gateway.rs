@@ -3091,8 +3091,11 @@ async fn a_trapwrite_put_writes_one_p4p_audit_line() {
     ))
     .await;
     src.set_pvlist(Some(Arc::new(
-        epics_bridge_rs::pvlist::parse_pvlist(".* ALLOW\nGW:\\(.*\\) ALIAS US:\\1 TRAPPED\n")
-            .unwrap(),
+        epics_bridge_rs::pvlist::parse_pvlist(
+            ".* ALLOW\nGW:\\(.*\\) ALIAS US:\\1 TRAPPED\n",
+            epics_bridge_rs::pvlist::PvListSyntax::P4P,
+        )
+        .unwrap(),
     )));
     let ctx = ctx_from("127.0.0.1:1234", "alice", "ca");
 

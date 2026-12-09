@@ -228,7 +228,7 @@ async fn an_operator_drop_closes_a_channel_opened_under_an_alias() {
     let (_us, us_addr) = upstream("US:ALIASED");
     let (gw, ds) = gateway(Arc::new(client(us_addr)), Duration::from_secs(60));
     gw.source()
-        .set_pvlist(pvlist(".* ALLOW\nGW:\\(.*\\) ALIAS US:\\1\n"));
+        .set_pvlist(pvlist(".* ALLOW\nGW:(.*) ALIAS US:\\1\n"));
     let (_h, mut rx) = watch(&ds, "GW:ALIASED").await;
     assert!(wait_for(&mut rx, "up").await, "the alias never connected");
     assert!(

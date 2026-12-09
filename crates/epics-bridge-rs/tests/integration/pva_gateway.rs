@@ -3092,7 +3092,7 @@ async fn a_trapwrite_put_writes_one_p4p_audit_line() {
     .await;
     src.set_pvlist(Some(Arc::new(
         epics_bridge_rs::pvlist::parse_pvlist(
-            ".* ALLOW\nGW:\\(.*\\) ALIAS US:\\1 TRAPPED\n",
+            ".* ALLOW\nGW:(.*) ALIAS US:\\1 TRAPPED\n",
             epics_bridge_rs::pvlist::PvListSyntax::P4P,
         )
         .unwrap(),
@@ -3246,7 +3246,7 @@ async fn a_pvlist_deny_from_refuses_the_named_peer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pvlist_alias_routes_to_the_upstream_name() {
     let (_us, us_addr, _pv) = spawn_upstream("US:REAL", 12.25);
-    let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\nGW:\\(.*\\) ALIAS US:\\1\n").await;
+    let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\nGW:(.*) ALIAS US:\\1\n").await;
     let ds = gw.client_config();
 
     assert_eq!(

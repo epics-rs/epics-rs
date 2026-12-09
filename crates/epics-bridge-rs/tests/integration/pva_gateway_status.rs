@@ -165,7 +165,7 @@ const OPEN_ACF: &str = "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\n";
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bandwidth_tables_group_the_interval_by_upstream_pv_and_host() {
     let us = upstream();
-    let (policy, _dir) = policy(OPEN_ACF, "ST:.* ALLOW\nAL:\\(.*\\) ALIAS ST:\\1\n").await;
+    let (policy, _dir) = policy(OPEN_ACF, "ST:.* ALLOW\nAL:(.*) ALIAS ST:\\1\n").await;
     let gw = gateway(&us, &[("down", "GW:")], policy);
     let alice = client(&gw, "down", "alice");
     for _ in 0..3 {
@@ -515,7 +515,7 @@ async fn threads_describes_the_process_threads() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn statsdb_holds_each_update() {
     let us = upstream();
-    let (policy, dir) = policy(OPEN_ACF, "ST:.* ALLOW\nAL:\\(.*\\) ALIAS ST:\\1\n").await;
+    let (policy, dir) = policy(OPEN_ACF, "ST:.* ALLOW\nAL:(.*) ALIAS ST:\\1\n").await;
     let path = dir.path().join("stats.db");
     let upstream_client = PvaClient::builder()
         .server_addr(us.tcp_addr())

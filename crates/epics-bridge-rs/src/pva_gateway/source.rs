@@ -3297,7 +3297,7 @@ ASG(LOCKED) {
     #[tokio::test]
     async fn alias_maps_the_downstream_name_to_the_upstream_name() {
         let src = make_source();
-        src.set_pvlist(pvlist(".* ALLOW\nGW:\\(.*\\) ALIAS IOC:\\1\n"));
+        src.set_pvlist(pvlist(".* ALLOW\nGW:(.*) ALIAS IOC:\\1\n"));
         let peer: SocketAddr = "10.9.9.9:40000".parse().unwrap();
         assert_eq!(
             src.upstream_of(b"GW:TEMP", Some(peer)).as_deref(),

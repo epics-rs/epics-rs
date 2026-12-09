@@ -215,7 +215,7 @@ pub fn render_r3(
             }
             PvListEntry::Alias {
                 pattern,
-                target_template,
+                target,
                 asg,
                 asl,
             } => {
@@ -224,7 +224,7 @@ pub fn render_r3(
                     pattern.as_str(),
                     asg_label(asg),
                     asl,
-                    String::from_utf8_lossy(target_template),
+                    String::from_utf8_lossy(target.template()),
                 ));
             }
             PvListEntry::Deny { .. } => {}
@@ -393,33 +393,15 @@ mod tests {
     }
 
     fn sample_pvlist() -> PvList {
-        use regex::bytes::Regex;
-        PvList {
-            order: EvaluationOrder::DenyAllow,
-            entries: vec![
-                PvListEntry::Allow {
-                    pattern: Regex::new("^(?:BEAM:.*)$").unwrap(),
-                    asg: Some("RWGROUP".to_string()),
-                    asl: 1,
-                },
-                PvListEntry::Alias {
-                    pattern: Regex::new("^(?:GW:(.*))$").unwrap(),
-                    target_template: b"UPSTREAM:$1".to_vec(),
-                    asg: None,
-                    asl: 1,
-                },
-                // Global (FROM-less) deny.
-                PvListEntry::Deny {
-                    pattern: Regex::new("^(?:SECRET:.*)$").unwrap(),
-                    from_hosts: vec![],
-                },
-                // Host-targeted deny (from_hosts hold resolved addresses).
-                PvListEntry::Deny {
-                    pattern: Regex::new("^(?:LOCAL:.*)$").unwrap(),
-                    from_hosts: vec!["10.0.0.5".to_string()],
-                },
-            ],
-        }
+        crate::pvlist::parse_pvlist(
+            "EVALUATION ORDER DENY, ALLOW\n\
+             BEAM:.* ALLOW RWGROUP 1\n\
+             GW:\\(.*\\) ALIAS UPSTREAM:$1\n\
+             SECRET:.* DENY\n\
+             LOCAL:.* DENY FROM 10.0.0.5\n",
+            super::super::PVLIST_SYNTAX,
+        )
+        .unwrap()
     }
 
     #[test]

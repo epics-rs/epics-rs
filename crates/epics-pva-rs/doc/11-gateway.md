@@ -163,10 +163,25 @@ reads `INP` channels through its PVA upstream client. In code these are
 `PvaGatewayConfig::policy` (`GatewayPolicy::load`), `putlog` and
 `inp_client`.
 
-The pvlist goes through the CA gateway's parser
-(`epics_bridge_rs::pvlist`), so C ca-gateway rules apply where p4p
-differs: both `EVALUATION ORDER`s work and a malformed line is skipped
-rather than fatal. A line without an ASL gets p4p's 0. Search and channel
+The pvlist is read in p4p's syntax (`PvListSyntax::P4P`): patterns
+are Python `re`, matched against the whole name read as UTF-8, and an
+`ALIAS` target expands as p4p's does, `\N` being the rule's group N and
+`\g<0>` the name. A line without an ASL gets 0, and a malformed line
+refuses the file, as in p4p. So does a pattern the `regex` crate cannot
+match as Python does: lookaround, backreferences, conditional and atomic
+groups, possessive repeats, `\N{...}`, `\b`/`\B` outside `(?a:...)`,
+`(?a:...)` ignoring case, a global `(?flags)` (p4p's joined pattern
+refuses those on Python 3.11 and later) and, ignoring case, a range past
+U+FFFF. So does an `ALIAS` target p4p cannot expand, one naming a
+group of p4p's joined pattern (`\g<N>`, or `\N` after a backslash), or
+one naming a group inside a repeat that can run more than once, or any
+group of a pattern that repeats more than once something that can match
+nothing: there Python and the `regex` crate can capture different text.
+Where p4p's parser differs otherwise, C ca-gateway's rules remain: both
+`EVALUATION ORDER`s work, `#` starts a comment anywhere on a line, an
+ASL with no integer prefix gets 0, and `PATTERN`/`PV` are synonyms of
+`ALLOW`. A `$` inside a pattern does not match before a name's final
+newline as Python's does. Search and channel
 creation match against the client's address, so `DENY FROM host`
 withholds a name from that host only; host names resolve when the file
 loads. `ALIAS` maps the downstream name to the upstream name for every

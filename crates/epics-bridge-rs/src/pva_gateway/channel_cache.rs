@@ -136,8 +136,10 @@ struct EntryState {
     /// — the ROOT bit, "all changed" (`moncache.cpp:304-312`). See
     /// `monitor_seed`, the one owner of that rule.
     ///
-    /// Downstream may have been served it, so whatever removes it sends a
-    /// boundary in its byte order.
+    /// Downstream may have been served it, so the end of its subscription
+    /// removes it with a boundary ([`Fanout::end`]); a lost connection
+    /// removes it without one, the downstream channels' close standing for
+    /// it ([`Fanout::disconnected`]).
     latest: Option<Snapshot>,
     /// The descriptor `latest` was decoded under: the `Arc` the client hands
     /// every frame of that upstream INIT cycle. Each INIT allocates a new
@@ -147,9 +149,9 @@ struct EntryState {
     /// whether one was among them (`FanoutRx::resync`).
     boundaries: u64,
     /// The id of the upstream subscription whose callbacks act on this
-    /// fan-out ([`Fanout::open_subscription`]). A frame that fails to decode
-    /// moves it past every id handed out, so no subscription is live until
-    /// the monitor task opens the next.
+    /// fan-out ([`Fanout::open_subscription`]). Its end ([`Fanout::end`]) or
+    /// a frame that fails to decode moves it past every id handed out, so no
+    /// subscription is live until the monitor task opens the next.
     subscription: u64,
 }
 
@@ -507,12 +509,12 @@ fn apply_monitor_event(
 /// "a boundary reaches every downstream monitor" invariant: a downstream
 /// monitor takes the raw fast path only with a full field mask, no
 /// pipeline, and no server-side filter — otherwise it is on the decoded
-/// path. A boundary (upstream descriptor change or disconnect) MUST reach
-/// it on whichever stream it subscribed, or it keeps serving values under
-/// the stale INIT descriptor. Both emit sites — the
-/// descriptor-change branch of [`Fanout::publish`] and
-/// `signal_disconnect_boundary` — route through here so neither can notify
-/// one stream and silently drop the other. Called under `publish`.
+/// path. A boundary (upstream descriptor change or the end of the upstream
+/// subscription) MUST reach it on whichever stream it subscribed, or it
+/// keeps serving values under the stale INIT descriptor. Every emit site —
+/// [`Fanout::publish`] and [`Fanout::end`] — routes through here so none
+/// can notify one stream and silently drop the other. Called under
+/// `publish`.
 fn broadcast_boundary(fanout: &Fanout, byte_order: epics_pva_rs::proto::ByteOrder) {
     fanout.state.write().boundaries += 1;
     let _ = fanout.tx_raw.send(crate::pva_gateway::source::RawEvent {
@@ -525,45 +527,43 @@ fn broadcast_boundary(fanout: &Fanout, byte_order: epics_pva_rs::proto::ByteOrde
 }
 
 impl Fanout {
-    /// Surface an upstream disconnect to downstream monitors as a
-    /// subscription boundary, mirroring pva2pva `moncache.cpp:212-235`
-    /// (`MonitorCacheEntry`'s lost upstream → downstream *unlisten* / MONITOR
-    /// FINISH, **not** a fabricated alarm value). Reuses the same empty
-    /// `type_changed` marker the descriptor-change path emits (the
-    /// `outcome.type_changed` branch of [`Fanout::publish`]) via
-    /// [`broadcast_boundary`], so the boundary reaches BOTH raw and decoded
-    /// downstream subscribers: the native server turns it into MONITOR FINISH
-    /// (`server_native/tcp.rs` `build_monitor_finish`) so each downstream
-    /// re-opens with a fresh INIT.
-    ///
-    /// Also clears the cached snapshot (`state.latest`): after
-    /// the boundary there is no live value, so a subscriber attaching during
-    /// the outage waits for the reconnect's first frame instead of being
-    /// served stale data flagged live.
-    ///
-    /// Idempotent within one outage *by construction*: it no-ops when no
-    /// snapshot is cached, and the first call clears it — so repeated
-    /// re-subscribe failures during a single outage emit FINISH at most once,
-    /// while the next reconnect event repopulates the snapshot, re-arming the
-    /// boundary for the following disconnect. This invariant replaces the
-    /// former `disconnected_alarm_sent` flag.
-    ///
-    /// A no-op unless `sub` is the live subscription.
-    fn signal_disconnect_boundary(&self, sub: SubscriptionId) {
+    /// Subscription `sub` lost its upstream connection: its snapshot is no
+    /// longer live, so a subscriber attaching during the outage waits for
+    /// the reconnect's first frame. Nothing is sent downstream. A downstream
+    /// monitor learns of the loss from its channel's close
+    /// ([`Downstream::lose`]), on which its client re-creates it, as p4p
+    /// masks its upstream monitor's disconnect for the upstream connect to
+    /// close the downstream channels (`pvxs_gw.cpp:111-123`, `:692`). A
+    /// boundary here would end each downstream monitor for good: a client
+    /// takes the MONITOR FINISH it becomes as end-of-stream (pvxs
+    /// `clientmon.cpp:743-744`).
+    fn disconnected(&self, sub: SubscriptionId) {
         let _held = self.publish.lock();
-        if self.state.read().subscription == sub.0 {
-            self.revoke();
+        let mut state = self.state.write();
+        if state.subscription == sub.0 {
+            state.latest = None;
         }
     }
 
-    /// Revoke the cached snapshot with a boundary. Called under `publish`.
-    fn revoke(&self) {
-        // No cached snapshot ⇒ nothing was delivered downstream this connection
-        // cycle (or the boundary already fired and cleared it): nothing to revoke.
-        let Some(snapshot) = self.state.write().latest.take() else {
-            return;
+    /// Subscription `sub` ended, never to deliver again: its snapshot is
+    /// revoked and every downstream monitor on it ends with a boundary
+    /// (MONITOR FINISH), as p4p finishes its downstream monitors on an
+    /// upstream `Finished` (`pvxs_gw.cpp:626-641`). It ends once: no later
+    /// callback of `sub` acts on this fan-out.
+    fn end(&self, sub: SubscriptionId) {
+        let _held = self.publish.lock();
+        let order = {
+            let mut state = self.state.write();
+            if state.subscription != sub.0 {
+                return;
+            }
+            state.subscription += 1;
+            state
+                .latest
+                .take()
+                .map_or(epics_pva_rs::proto::ByteOrder::Little, |s| s.order)
         };
-        broadcast_boundary(self, snapshot.order);
+        broadcast_boundary(self, order);
     }
 }
 
@@ -1562,35 +1562,31 @@ impl ChannelCache {
                             Published::Stale => {}
                         }
                     };
-                // The upstream monitor's CONNECTION-STATE stream — where
-                // this task learns that the upstream came or went.
-                //
-                // It must not be inferred from the subscription handle
-                // terminating: `spawn_raw_frames_handle` re-subscribes
-                // INTERNALLY on `MonitorEnd::ConnectionLost` (announce, sleep
-                // 200 ms, loop), so a plain upstream loss never makes the
-                // handle's task return and the boundary below never fired —
-                // downstream monitors kept being served the cached value of a
-                // dead IOC at NoAlarm.
-                // pva2pva surfaces a lost upstream as downstream *unlisten*
-                // (`moncache.cpp:212-235`); `signal_disconnect_boundary` is
-                // that unlisten and is idempotent per outage, so calling it
-                // from both observers (here and after the terminal end
-                // below) fires it exactly once — the same two-observer,
-                // one-owner shape `inp_disconnect_scan` has in pvalink.
+                // The upstream monitor's connection-state stream, not the
+                // handle's end, says the upstream went: the handle
+                // re-subscribes internally on a lost circuit and does not
+                // return.
                 let fanout_conn = fanout_for_task.clone();
                 let pv_name_conn = pv_name_owned.clone();
                 let conn_cb = move |ev: epics_pva_rs::client_native::ops_v2::MonitorConnEvent| {
                     use epics_pva_rs::client_native::ops_v2::MonitorConnEvent;
                     match ev {
                         MonitorConnEvent::Connected { .. } => {}
-                        MonitorConnEvent::Disconnected | MonitorConnEvent::Finished => {
+                        MonitorConnEvent::Disconnected => {
                             tracing::debug!(
                                 pv = %pv_name_conn,
-                                "pva-gateway: upstream monitor left the connected state — \
-                                 revoking the cached value with a monitor-unlisten boundary"
+                                "pva-gateway: upstream monitor lost its connection — \
+                                 revoking the cached value"
                             );
-                            fanout_conn.signal_disconnect_boundary(sub);
+                            fanout_conn.disconnected(sub);
+                        }
+                        MonitorConnEvent::Finished => {
+                            tracing::debug!(
+                                pv = %pv_name_conn,
+                                "pva-gateway: upstream monitor finished — \
+                                 ending the downstream monitors on it"
+                            );
+                            fanout_conn.end(sub);
                         }
                     }
                 };
@@ -1635,12 +1631,7 @@ impl ChannelCache {
                             backoff_ms = backoff.as_millis() as u64,
                             "pva-gateway: raw upstream monitor failed to start, will retry"
                         );
-                        // Upstream unreachable: revoke any cached value via a
-                        // monitor-unlisten boundary so downstream monitors
-                        // reopen instead of observing stale data at NoAlarm.
-                        // Idempotent per outage (clears the snapshot), so a
-                        // backoff retry storm emits FINISH at most once.
-                        fanout_for_task.signal_disconnect_boundary(sub);
+                        fanout_for_task.end(sub);
                         // guard removed — cleanup_tick aborts via AbortOnDrop.
                         epics_base_rs::runtime::task::sleep(backoff).await;
                         backoff = std::cmp::min(backoff * 2, max_backoff);
@@ -1661,16 +1652,9 @@ impl ChannelCache {
                         () = restart.notified() => None,
                     }
                 };
-                // The subscription ended for good, which is also a departure
-                // from the connected state: surface it to downstream PVA
-                // monitors as a subscription boundary (MONITOR FINISH →
-                // reopen), mirroring pva2pva moncache.cpp unlisten rather than
-                // fabricating an INVALID alarm value. Idempotent per outage,
-                // so this is a no-op when `conn_cb` already fired for the same
-                // outage. The gateway's own loop re-subscribes; the first real
-                // upstream event after reconnect repopulates the snapshot via
-                // the normal monitor callback path.
-                fanout_for_task.signal_disconnect_boundary(sub);
+                // The subscription ended for good, so the downstream monitors
+                // on it end; the loop re-subscribes for later ones.
+                fanout_for_task.end(sub);
                 match raw_result {
                     Some(epics_pva_rs::client_native::ops_v2::MonitorTermination::Failed(e)) => {
                         tracing::warn!(
@@ -2600,13 +2584,13 @@ mod tests {
             "a frame with no decoded subscriber",
         );
 
-        fanout.signal_disconnect_boundary(sub);
+        fanout.disconnected(sub);
         let cycle = Arc::new(desc_a);
         publish(&cycle, a(3.0, 1, "re", "t3"), &[0]);
         publish(&cycle, a(4.0, 0, "", ""), &[1]);
         assert_seeds(a(4.0, 1, "re", "t3"), "a reconnect of the same type");
 
-        fanout.signal_disconnect_boundary(sub);
+        fanout.disconnected(sub);
         let cycle = Arc::new(desc_b);
         publish(&cycle, b(7, "mm"), &[0]);
         assert_seeds(b(7, "mm"), "a type change replaces the merged state");
@@ -2832,16 +2816,14 @@ mod tests {
     }
 
     /// A boundary among the dropped events still ends the subscriber, even
-    /// when the reconnect has refilled the snapshot since.
+    /// when the next subscription has refilled the snapshot since.
     #[tokio::test]
     async fn a_boundary_among_dropped_events_ends_the_receiver() {
         let entry = parked_entry(4);
         let cycle = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         publish_double(&entry, &cycle, 0.0);
         let (_, mut rx) = entry.subscribe();
-        entry
-            .fanout
-            .signal_disconnect_boundary(entry.fanout.live_subscription());
+        entry.fanout.end(entry.fanout.live_subscription());
         for i in 1..=10 {
             publish_double(&entry, &cycle, f64::from(i));
         }
@@ -2906,47 +2888,55 @@ mod tests {
         );
     }
 
-    /// On upstream disconnect the gateway emits a monitor-unlisten boundary
-    /// (empty `type_changed` marker) and clears the cached snapshot — it
-    /// does NOT fabricate an INVALID alarm value. Mirrors pva2pva
-    /// `moncache.cpp:212-235` (lost upstream → downstream FINISH). The
-    /// boundary MUST land on BOTH the raw and the decoded fanout streams: a
-    /// field-masked / pipelined downstream monitor rides the decoded stream
-    /// and would otherwise miss the disconnect boundary (the defect this
-    /// closes, on the disconnect arm).
+    /// A lost connection revokes the snapshot and ends no subscriber: the
+    /// downstream channels' close tells each downstream monitor, and a
+    /// boundary would end it for good. The reconnect's frames reach the same
+    /// subscribers.
     #[test]
-    fn disconnect_emits_unlisten_boundary_and_clears_snapshot() {
+    fn a_lost_connection_revokes_the_snapshot_and_ends_no_subscriber() {
         let fanout = Fanout::new(8);
-        fanout.state.write().latest = Some(Snapshot {
-            value: PvField::Scalar(ScalarValue::Double(1.0)),
-            order: ByteOrder::Big,
-        });
-        let mut rx = fanout.tx.subscribe();
-        let mut rx_raw = fanout.tx_raw.subscribe();
+        let sub = fanout.open_subscription();
+        let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        let frame = |v: f64| {
+            bytes::Bytes::from(encode_body(
+                &desc,
+                &PvField::Scalar(ScalarValue::Double(v)),
+                &[0],
+            ))
+        };
+        fanout.publish(sub, "X", &desc, frame(1.0), ByteOrder::Little);
+        let (_, mut rx, _) = fanout.subscribe();
+        let (_, _, mut rx_raw, _) = fanout.subscribe_raw();
 
-        fanout.signal_disconnect_boundary(fanout.live_subscription());
+        fanout.disconnected(sub);
+        assert!(rx.try_recv().is_err(), "no decoded boundary on a loss");
+        assert!(rx_raw.try_recv().is_err(), "no raw boundary on a loss");
+        assert!(
+            fanout.subscribe().0.is_none(),
+            "nothing is served as live after the loss"
+        );
 
-        let ev = rx_raw.try_recv().expect("raw boundary event emitted");
-        assert!(ev.type_changed, "must be a subscription-boundary marker");
-        assert!(ev.body.is_empty(), "boundary marker carries no body");
-        assert_eq!(ev.byte_order, ByteOrder::Big);
-        let dev = rx.try_recv().expect("decoded boundary event emitted");
-        assert!(
-            dev.type_changed,
-            "decoded fanout must also carry the boundary"
+        assert_eq!(
+            fanout.publish(sub, "X", &desc, frame(2.0), ByteOrder::Little),
+            Published::Folded
         );
-        assert!(
-            fanout.state.read().latest.is_none(),
-            "state.latest cleared on disconnect"
+        let update = rx.try_recv().expect("the reconnect's frame");
+        assert!(!update.type_changed);
+        assert_eq!(
+            *update.value,
+            PvField::Scalar(ScalarValue::Double(2.0)),
+            "the subscriber resumes on the reconnect"
         );
+        assert!(!rx_raw.try_recv().expect("the raw frame").type_changed);
     }
 
     /// A retype leaves a snapshot under the new descriptor, served to a
-    /// subscriber that attaches after the type-change boundary, so a
-    /// disconnect right after it revokes that snapshot with a boundary in
-    /// the retyped upstream's byte order.
+    /// subscriber that attaches after the type-change boundary, so the end of
+    /// the subscription right after it revokes that snapshot with a boundary
+    /// in the retyped upstream's byte order, on BOTH streams: a field-masked
+    /// / pipelined downstream monitor rides the decoded one.
     #[test]
-    fn a_disconnect_after_a_retype_revokes_the_retyped_snapshot() {
+    fn an_end_after_a_retype_revokes_the_retyped_snapshot() {
         let fanout = Fanout::new(8);
         let sub = fanout.open_subscription();
         let double = Arc::new(FieldDesc::Scalar(ScalarType::Double));
@@ -2974,61 +2964,40 @@ mod tests {
         );
         assert_eq!(order, Some(ByteOrder::Big));
 
-        fanout.signal_disconnect_boundary(sub);
+        fanout.end(sub);
         assert!(rx.try_recv().expect("decoded boundary").type_changed);
         let raw = rx_raw.try_recv().expect("raw boundary");
         assert!(raw.type_changed && raw.body.is_empty());
         assert_eq!(raw.byte_order, ByteOrder::Big);
         assert!(
             fanout.subscribe().0.is_none(),
-            "nothing is served as live after the disconnect"
+            "nothing is served as live after the end"
         );
     }
 
-    /// Idempotent per outage by construction (replaces the former
-    /// `disconnected_alarm_sent` flag): no snapshot ⇒ no emission, and the
-    /// first call clears the snapshot so a retry storm cannot re-emit.
+    /// A subscription ends its subscribers once, whether or not a loss took
+    /// its snapshot first, as a remote error after a lost connection does;
+    /// later callbacks of it are inert.
     #[test]
-    fn disconnect_boundary_is_idempotent_per_outage() {
+    fn a_subscription_ends_once() {
         let fanout = Fanout::new(8);
+        let sub = fanout.open_subscription();
         let mut rx = fanout.tx.subscribe();
         let mut rx_raw = fanout.tx_raw.subscribe();
 
-        // No cached snapshot ⇒ nothing to revoke ⇒ no emission on either stream.
-        fanout.signal_disconnect_boundary(fanout.live_subscription());
-        assert!(
-            rx_raw.try_recv().is_err(),
-            "no raw boundary without a prior snapshot"
-        );
-        assert!(
-            rx.try_recv().is_err(),
-            "no decoded boundary without a prior snapshot"
-        );
+        fanout.disconnected(sub);
+        fanout.end(sub);
+        assert!(rx.try_recv().expect("decoded boundary").type_changed);
+        assert!(rx_raw.try_recv().expect("raw boundary").type_changed);
 
-        // Arm with a snapshot, fire once — both streams get exactly one.
-        fanout.state.write().latest = Some(Snapshot {
-            value: PvField::Scalar(ScalarValue::Double(9.0)),
-            order: ByteOrder::Little,
-        });
-        fanout.signal_disconnect_boundary(fanout.live_subscription());
-        assert!(
-            rx_raw.try_recv().is_ok(),
-            "first disconnect emits a raw boundary"
-        );
-        assert!(
-            rx.try_recv().is_ok(),
-            "first disconnect emits a decoded boundary"
-        );
-
-        // Second call within one outage: snapshot already cleared, no-op on both.
-        fanout.signal_disconnect_boundary(fanout.live_subscription());
-        assert!(
-            rx_raw.try_recv().is_err(),
-            "second call within one outage must not re-emit raw"
-        );
-        assert!(
-            rx.try_recv().is_err(),
-            "second call within one outage must not re-emit decoded"
+        fanout.end(sub);
+        assert!(rx.try_recv().is_err(), "a second end sends nothing");
+        assert!(rx_raw.try_recv().is_err(), "a second end sends nothing");
+        let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+        let frame = encode_body(&desc, &PvField::Scalar(ScalarValue::Double(1.0)), &[0]);
+        assert_eq!(
+            fanout.publish(sub, "X", &desc, frame.into(), ByteOrder::Little),
+            Published::Stale
         );
     }
 

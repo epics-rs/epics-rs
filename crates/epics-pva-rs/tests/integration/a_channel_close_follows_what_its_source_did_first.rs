@@ -9,6 +9,11 @@
 //! (`sharedpv.cpp:394-415`: subscribers dropped, then each channel closed)
 //! writes MONITOR FINISH and then DESTROY_CHANNEL.
 //!
+//! The same holds for an op the client ends: pvxs runs the `reply` or `post`
+//! the source made before the client's DESTROY_REQUEST, CANCEL_REQUEST or
+//! MONITOR destroy reached the loop, and the frames the loop writes after
+//! it come later (`serverconn.cpp:262-319`).
+//!
 //! Each case drives a scripted source from one thread with no wait between
 //! its two actions, and reads the wire with a raw client, so the sequence
 //! recorded is exactly what the server wrote. Every run at 1 and at 4
@@ -130,6 +135,7 @@ enum Seen {
     PutDone,
     GetDone,
     Destroyed,
+    Echo,
 }
 
 /// A raw PVA client on one channel: what it reads is what the server wrote.
@@ -252,8 +258,31 @@ impl Wire {
         self.send(&get);
     }
 
-    /// The events on the channel through its DESTROY_CHANNEL and for a
-    /// moment after it.
+    /// `frame`, then an ECHO whose reply marks what the server wrote after it.
+    fn send_then_echo(&mut self, mut frame: Vec<u8>) {
+        PvaHeader::application(false, ByteOrder::Little, Command::Echo.code(), 0)
+            .write_into(&mut frame);
+        self.send(&frame);
+    }
+
+    fn cancel(&self, ioid: u32) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.put_u32(self.sid, ByteOrder::Little);
+        p.put_u32(ioid, ByteOrder::Little);
+        let mut out = Vec::new();
+        PvaHeader::application(
+            false,
+            ByteOrder::Little,
+            Command::CancelRequest.code(),
+            p.len() as u32,
+        )
+        .write_into(&mut out);
+        out.extend_from_slice(&p);
+        out
+    }
+
+    /// The events on the channel through its DESTROY_CHANNEL or the ECHO
+    /// reply, and for a moment after it.
     fn record(&mut self) -> Vec<Seen> {
         let mut seen = Vec::new();
         let mut deadline = Instant::now() + FACT_BUDGET;
@@ -271,6 +300,9 @@ impl Wire {
             } else if cmd == Command::DestroyChannel.code() {
                 deadline = Instant::now() + Duration::from_millis(25);
                 Seen::Destroyed
+            } else if cmd == Command::Echo.code() {
+                deadline = Instant::now() + Duration::from_millis(25);
+                Seen::Echo
             } else {
                 continue;
             };
@@ -297,16 +329,28 @@ enum Case {
     FinishThenInvalidate,
     PutThenClose,
     GetThenClose,
+    UpdateThenDestroy,
+    UpdateThenDestroyBit,
+    PutThenCancel,
+    GetThenDestroy,
 }
 
+/// How long a source's task keeps its worker after acting, while the client
+/// ends the op.
+const HOLD: Duration = Duration::from_millis(50);
+
 impl Case {
-    const ALL: [Case; 6] = [
+    const ALL: [Case; 10] = [
         Case::UpdateThenClose,
         Case::FinishThenClose,
         Case::UpdateThenInvalidate,
         Case::FinishThenInvalidate,
         Case::PutThenClose,
         Case::GetThenClose,
+        Case::UpdateThenDestroy,
+        Case::UpdateThenDestroyBit,
+        Case::PutThenCancel,
+        Case::GetThenDestroy,
     ];
 
     fn expected(self) -> &'static [Seen] {
@@ -315,6 +359,20 @@ impl Case {
             Case::FinishThenClose | Case::FinishThenInvalidate => &[Seen::Finish, Seen::Destroyed],
             Case::PutThenClose => &[Seen::PutDone, Seen::Destroyed],
             Case::GetThenClose => &[Seen::GetDone, Seen::Destroyed],
+            Case::UpdateThenDestroy | Case::UpdateThenDestroyBit => &[Seen::Update, Seen::Echo],
+            Case::PutThenCancel => &[Seen::PutDone, Seen::Echo],
+            Case::GetThenDestroy => &[Seen::GetDone, Seen::Echo],
+        }
+    }
+
+    /// The client's end of the op, for a case the client ends.
+    fn client_end(self, wire: &Wire) -> Option<Vec<u8>> {
+        match self {
+            Case::UpdateThenDestroy => Some(wire.codec.build_destroy_request(wire.sid, 1)),
+            Case::UpdateThenDestroyBit => Some(wire.codec.build_monitor_destroy(wire.sid, 1)),
+            Case::PutThenCancel => Some(wire.cancel(2)),
+            Case::GetThenDestroy => Some(wire.codec.build_destroy_request(wire.sid, 3)),
+            _ => None,
         }
     }
 
@@ -332,11 +390,11 @@ impl Case {
         let mut wire = Wire::connect(addr);
         wait_for(script, |h| h.control.is_some());
         match self {
-            Case::PutThenClose => {
+            Case::PutThenClose | Case::PutThenCancel => {
                 wire.start_put();
                 wait_for(script, |h| h.put.is_some());
             }
-            Case::GetThenClose => {
+            Case::GetThenClose | Case::GetThenDestroy => {
                 script.held().hold_get = true;
                 wire.start_get();
                 wait_for(script, |h| h.get.is_some());
@@ -347,25 +405,43 @@ impl Case {
             }
         }
         let (case, script_on_rt) = (self, script.clone());
-        rt.block_on(rt.spawn(async move { case.act(&script_on_rt) }))
-            .expect("the source's actions");
+        match self.client_end(&wire) {
+            None => {
+                rt.block_on(rt.spawn(async move { case.act(&script_on_rt) }))
+                    .expect("the source's actions");
+            }
+            Some(end) => {
+                let (acted, has_acted) = std::sync::mpsc::channel();
+                let source = rt.spawn(async move {
+                    case.act(&script_on_rt);
+                    let _ = acted.send(());
+                    std::thread::sleep(HOLD);
+                });
+                has_acted.recv().expect("the source acted");
+                wire.send_then_echo(end);
+                rt.block_on(source).expect("the source's task");
+            }
+        }
         wire.record()
     }
 
-    /// The source's two actions, back to back on a runtime worker as a
-    /// source's own task would take them.
+    /// The source's actions, back to back on a runtime worker as a source's
+    /// own task would take them.
     fn act(self, script: &Script) {
         let mut held = script.held();
         match self {
-            Case::UpdateThenClose | Case::UpdateThenInvalidate => {
+            Case::UpdateThenClose
+            | Case::UpdateThenInvalidate
+            | Case::UpdateThenDestroy
+            | Case::UpdateThenDestroyBit => {
                 let monitor = held.monitor.as_ref().expect("monitor");
                 monitor.try_send(value(2.0)).expect("post");
             }
             Case::FinishThenClose | Case::FinishThenInvalidate => drop(held.monitor.take()),
-            Case::PutThenClose => {
+            Case::PutThenClose | Case::PutThenCancel => {
                 let _ = held.put.take().expect("put").send(());
             }
-            Case::GetThenClose => {
+            Case::GetThenClose | Case::GetThenDestroy => {
                 let _ = held.get.take().expect("get").send(());
             }
         }
@@ -375,7 +451,14 @@ impl Case {
                 .as_ref()
                 .expect("invalidator")
                 .publish(Arc::from(vec![RecordName::from(PV)])),
-            _ => held.control.as_ref().expect("control").close(),
+            Case::UpdateThenClose
+            | Case::FinishThenClose
+            | Case::PutThenClose
+            | Case::GetThenClose => held.control.as_ref().expect("control").close(),
+            Case::UpdateThenDestroy
+            | Case::UpdateThenDestroyBit
+            | Case::PutThenCancel
+            | Case::GetThenDestroy => {}
         }
     }
 }

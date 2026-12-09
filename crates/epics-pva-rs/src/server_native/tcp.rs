@@ -803,6 +803,12 @@ struct ParkedOp {
     wait: Option<OpEnd>,
 }
 
+impl ParkedOp {
+    fn end_wait(&self) -> Option<OpEnded> {
+        self.wait.as_ref().map(OpEnd::end)
+    }
+}
+
 /// What a parked op waits for, and what it resumes from.
 #[derive(Debug)]
 enum ParkedFor {
@@ -938,6 +944,15 @@ impl Drop for OpEnd {
 
 /// [`OpEnd::end`].
 struct OpEnded(Arc<OpEndState>);
+
+/// Wait out every producer in `ends`. The read loop goes on only after
+/// this, so a frame an ended producer sends precedes the frames the loop
+/// sends next.
+async fn all_ended(ends: Vec<OpEnded>) {
+    for ended in ends {
+        ended.await;
+    }
+}
 
 impl std::future::Future for OpEnded {
     type Output = ();
@@ -1623,8 +1638,8 @@ mod chan_table {
     use std::ops::{Deref, DerefMut};
 
     use super::{
-        Arc, ByteOrder, ChannelControl, ClientCredentials, DynSource, FieldDesc, OpEnd, OpEnded,
-        OpState, ParkedOp, PvField, RecordName,
+        Arc, ByteOrder, ChannelControl, ClientCredentials, DynSource, FieldDesc, OpEnded, OpState,
+        ParkedOp, PvField, RecordName,
     };
 
     // Not `Clone`: `parked` owns the end handles for the descriptor waits
@@ -1782,10 +1797,18 @@ mod chan_table {
         pub(super) fn end_tasks(&self) -> Vec<OpEnded> {
             self.ops
                 .values()
-                .flat_map(|op| [op.monitor_end.as_deref(), op.data_task_end.as_deref()])
-                .chain(self.parked.values().map(|p| p.wait.as_ref()))
-                .flatten()
-                .map(OpEnd::end)
+                .flat_map(OpState::end_tasks)
+                .chain(self.parked.values().filter_map(ParkedOp::end_wait))
+                .collect()
+        }
+
+        /// [`Self::end_tasks`] for the one op `ioid`.
+        pub(super) fn end_op_tasks(&self, ioid: u32) -> Vec<OpEnded> {
+            self.ops
+                .get(&ioid)
+                .into_iter()
+                .flat_map(OpState::end_tasks)
+                .chain(self.parked.get(&ioid).and_then(ParkedOp::end_wait))
                 .collect()
         }
 
@@ -2154,6 +2177,17 @@ struct OpState {
     /// ([`ChannelSource::open_put`](crate::server_native::ChannelSource::open_put));
     /// `None` sends every PUT through `put_delta_checked`.
     put_sink: Option<OpPutSink>,
+}
+
+impl OpState {
+    /// Ask this op's producers to end; each [`OpEnded`] resolves after that
+    /// producer's last poll.
+    fn end_tasks(&self) -> impl Iterator<Item = OpEnded> + '_ {
+        [self.monitor_end.as_deref(), self.data_task_end.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(OpEnd::end)
+    }
 }
 
 /// A PUT op's [`PutSink`](crate::server_native::PutSink). The op holds it
@@ -6271,10 +6305,10 @@ pub(super) async fn handle_connection_io(
                     handle_tcp_search(claims, &frame, &tx, &config, peer, local_port).await?;
                 }
                 Some(Command::DestroyRequest) => {
-                    handle_destroy_request(&frame, &mut channels)?;
+                    handle_destroy_request(&frame, &mut channels).await?;
                 }
                 Some(Command::CancelRequest) => {
-                    handle_cancel_request(&frame, &mut channels)?;
+                    handle_cancel_request(&frame, &mut channels).await?;
                 }
                 Some(Command::Message) => {
                     handle_message(&frame, &channels, &peer)?;
@@ -6840,9 +6874,7 @@ async fn finalize_channel_destroy(
     // `close_channel` delivers `onClose` with the channel's stored
     // open-time credential, not `ctx.cred` (the connection's current
     // identity) — pinned.
-    for ended in ch.end_tasks() {
-        ended.await;
-    }
+    all_ended(ch.end_tasks()).await;
     close_channel(ch, ctx.peer);
 
     // Client-initiated DESTROY: pvxs `handle_DESTROY_CHANNEL()` erases the
@@ -6976,7 +7008,7 @@ async fn handle_destroy_channel(
 /// (`CMD_DESTROY_REQUEST`) still removes the op outright, dropping
 /// `monitor_end` and ending the task — the only path that releases
 /// source-side state.
-fn handle_cancel_request(frame: &Frame, channels: &mut ChannelTable) -> PvaResult<()> {
+async fn handle_cancel_request(frame: &Frame, channels: &mut ChannelTable) -> PvaResult<()> {
     // Decode with the frame's own header order (pvxs conn.cpp:195-198).
     let order = frame.order();
     let mut cur = frame.cursor();
@@ -7005,6 +7037,12 @@ fn handle_cancel_request(frame: &Frame, channels: &mut ChannelTable) -> PvaResul
             return Ok(());
         }
     };
+    if let Some(op) = channels.get(&osid).and_then(|ch| ch.ops().get(&ioid))
+        && op.kind != OpKind::Monitor
+        && op.exec_state == ExecState::Executing
+    {
+        all_ended(op.end_tasks().collect()).await;
+    }
     if let Some(mut ch) = channels.get_mut(&osid)
         && let Some(op) = ch.op_mut(&ioid)
     {
@@ -7043,12 +7081,13 @@ fn handle_cancel_request(frame: &Frame, channels: &mut ChannelTable) -> PvaResul
             //      completion, so the sticky marker only takes effect on a
             //      genuine re-EXEC's reply — clearing it here would leak an op
             //      pvxs would have released;
-            //   4. drop the end guard — ending the spawned task both
-            //      prevents its late reply AND drops the in-flight source
-            //      future, which is the Rust structured-concurrency
-            //      equivalent of pvxs `ExecOp::onCancel`
-            //      (`serverget.cpp:266-321`): cancelling the task cancels
-            //      the source call, with no separate source-facing hook.
+            //   4. drop the end guard, the task having had its last poll
+            //      above — what the source finished before the cancel went
+            //      out, and the in-flight source future is dropped, which is
+            //      the Rust structured-concurrency equivalent of pvxs
+            //      `ExecOp::onCancel` (`serverget.cpp:266-321`): cancelling
+            //      the task cancels the source call, with no separate
+            //      source-facing hook.
             op.exec_state = ExecState::Idle;
             op.monitor_op_id = next_op_id();
             op.data_task_end = None;
@@ -7113,7 +7152,7 @@ fn handle_message(frame: &Frame, channels: &ChannelTable, peer: &SocketAddr) -> 
     Ok(())
 }
 
-fn handle_destroy_request(frame: &Frame, channels: &mut ChannelTable) -> PvaResult<()> {
+async fn handle_destroy_request(frame: &Frame, channels: &mut ChannelTable) -> PvaResult<()> {
     // Decode with the frame's own header order (pvxs conn.cpp:195-198).
     let order = frame.order();
     let mut cur = frame.cursor();
@@ -7132,10 +7171,13 @@ fn handle_destroy_request(frame: &Frame, channels: &mut ChannelTable) -> PvaResu
     // connection — rather than only inside the frame's SID — destroys the op a
     // mis-addressed DESTROY would otherwise leak.
     let _ = sid;
-    if let Some(osid) = channels.ioid_owner(ioid)
-        && let Some(mut ch) = channels.get_mut(&osid)
-    {
-        // Removing the op drops `monitor_end`, which ends the subscriber.
+    let Some(osid) = channels.ioid_owner(ioid) else {
+        return Ok(());
+    };
+    if let Some(ch) = channels.get(&osid) {
+        all_ended(ch.end_op_tasks(ioid)).await;
+    }
+    if let Some(mut ch) = channels.get_mut(&osid) {
         ch.remove_op(ioid);
         // A DESTROY on an op still parked for its descriptor cancels the
         // wait — pvxs's `conn->onClose` erasing it from `pending` /
@@ -8664,14 +8706,15 @@ async fn handle_op(
             // pvxs `servermon.cpp:691-708`: the destroy bit (`0x10`) on any
             // non-INIT MONITOR frame frees the op exactly like the dedicated
             // DESTROY_REQUEST command — pvAccessCPP "will accept destroy in
-            // any !INIT message". Removing the op from `ch.ops` drops its
-            // `monitor_end` (ending the subscriber task once the last
-            // clone falls) and `monitor_start_ctl` (firing the gateway's
-            // pause vote withdraw); no reply is emitted. Checked after
+            // any !INIT message". The subscriber has its last poll first,
+            // then removing the op from `ch.ops` drops `monitor_start_ctl`
+            // (firing the gateway's pause vote withdraw); no reply is
+            // emitted. Checked after
             // ack/start so a combined frame starts-then-destroys, and the
             // IOID is now free for a fresh INIT (the duplicate-live-op guard
             // no longer trips).
             if is_destroy {
+                all_ended(ch.end_op_tasks(ioid)).await;
                 ch.remove_op(ioid);
             }
         }
@@ -16543,7 +16586,9 @@ mod tests {
         payload.put_u32(sid, order);
         payload.put_u32(ioid, order);
         let frame = synth_frame(Command::CancelRequest, order, payload);
-        handle_cancel_request(&frame, &mut channels).expect("well-formed CancelRequest");
+        handle_cancel_request(&frame, &mut channels)
+            .await
+            .expect("well-formed CancelRequest");
 
         // pvxs parity: op stays in the map, started flag stays set, abort
         // guard stays attached, and the monitor goes Idle. A later START
@@ -16660,7 +16705,9 @@ mod tests {
         payload.put_u32(sid, order);
         payload.put_u32(ioid, order);
         let frame = synth_frame(Command::CancelRequest, order, payload);
-        handle_cancel_request(&frame, &mut channels).expect("well-formed CancelRequest");
+        handle_cancel_request(&frame, &mut channels)
+            .await
+            .expect("well-formed CancelRequest");
 
         let mut ch = channels.get_mut(&sid).expect("channel survives cancel");
         let op = ch
@@ -16714,8 +16761,8 @@ mod tests {
     /// preserve the marker, the stale canceled task's late completion must be
     /// ignored by the ABA guard, and the re-EXEC's completion must remove the
     /// op because the sticky marker survived.
-    #[test]
-    fn cancel_preserves_last_request_so_next_exec_completion_destroys_op() {
+    #[epics_macros_rs::epics_test]
+    async fn cancel_preserves_last_request_so_next_exec_completion_destroys_op() {
         let order = ByteOrder::Little;
         let sid: u32 = 9;
         let ioid: u32 = 123;
@@ -16752,7 +16799,9 @@ mod tests {
         payload.put_u32(sid, order);
         payload.put_u32(ioid, order);
         let frame = synth_frame(Command::CancelRequest, order, payload);
-        handle_cancel_request(&frame, &mut channels).expect("well-formed CancelRequest");
+        handle_cancel_request(&frame, &mut channels)
+            .await
+            .expect("well-formed CancelRequest");
 
         // The op survives Idle with the sticky marker preserved and a fresh
         // op-instance id.
@@ -22516,7 +22565,9 @@ mod tests {
         payload.put_u32(2, order);
         payload.put_u32(ioid, order);
         let frame = synth_frame(Command::DestroyRequest, order, payload);
-        handle_destroy_request(&frame, &mut channels).expect("DESTROY_REQUEST ok");
+        handle_destroy_request(&frame, &mut channels)
+            .await
+            .expect("DESTROY_REQUEST ok");
 
         assert!(
             !channels.get(&1).unwrap().ops().contains_key(&ioid),
@@ -24028,6 +24079,7 @@ mod bfr15_tests {
 
         // DESTROY_REQUEST removes the op → drops its OpEnd → ends the task.
         handle_destroy_request(&destroy_frame(sid, ioid, order), &mut channels)
+            .await
             .expect("DESTROY_REQUEST ok");
         wait_for(&get_cancelled, 1).await;
         assert!(

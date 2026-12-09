@@ -301,16 +301,29 @@ impl Outbox {
     /// Await `next`, first asking for a flush if `next` has to wait and
     /// `owed` says frames were pushed since the last one. `owed` is cleared
     /// once the flush is asked for.
+    ///
+    /// `next` has to wait only once the tasks already scheduled have run: the
+    /// first pending poll yields to them instead of flushing. C starts the
+    /// event task a priority level below the CA server's
+    /// (`caservertask.c:1508-1515`), so the posts a scan makes reach it
+    /// together and leave in one send; a consumer polled straight after each
+    /// post would send each alone.
     pub(crate) async fn flush_before_waiting<F: std::future::Future>(
         &self,
         owed: &mut bool,
         next: F,
     ) -> F::Output {
         let mut next = std::pin::pin!(next);
+        let mut yielded = false;
         std::future::poll_fn(|cx| {
             let polled = std::future::Future::poll(next.as_mut(), cx);
-            if polled.is_pending() && std::mem::take(owed) {
-                self.flush();
+            if polled.is_pending() && *owed {
+                if std::mem::replace(&mut yielded, true) {
+                    *owed = false;
+                    self.flush();
+                } else {
+                    cx.waker().wake_by_ref();
+                }
             }
             polled
         })

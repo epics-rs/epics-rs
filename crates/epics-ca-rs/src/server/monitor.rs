@@ -392,8 +392,23 @@ mod tests {
             epics_base_rs::runtime::task::TaskHandle<()>,
             epics_base_rs::server::event_queue::EventReader,
         ) {
+            let (task, mut readers) =
+                start_circuit_of(std::slice::from_ref(pv), denied, stats, outbox);
+            (task, readers.pop().expect("one monitor"))
+        }
+
+        /// [`start_circuit`] with one monitor on each of `pvs`, all on the
+        /// one circuit.
+        fn start_circuit_of(
+            pvs: &[Arc<ProcessVariable>],
+            denied: bool,
+            stats: &Arc<ServerStats>,
+            outbox: Outbox,
+        ) -> (
+            epics_base_rs::runtime::task::TaskHandle<()>,
+            Vec<epics_base_rs::server::event_queue::EventReader>,
+        ) {
             let user = Arc::new(epics_base_rs::server::event_queue::EventUser::new());
-            let target = crate::server::tcp::ChannelTarget::SimplePv(pv.clone());
             let db = Arc::new(epics_base_rs::server::database::PvDatabase::new());
             if denied {
                 db.acf().store(Some(Arc::new(
@@ -403,27 +418,35 @@ mod tests {
                     .unwrap(),
                 )));
             }
-            let context: epics_base_rs::server::event_queue::DeliveryContext =
-                Arc::new(crate::server::tcp::CircuitMonitor {
-                    rights: Arc::new(crate::server::tcp::ChannelRights::new(
-                        Arc::new(crate::server::tcp::CircuitRights::new(&db)),
-                        target.clone(),
-                    )),
-                    target,
-                    db,
-                    cid: 0,
-                    sub_id: 1,
-                    data_type: DBR_DOUBLE,
-                    data_count: 0,
-                    gate: crate::server::outbox::MonitorGate::open(),
-                    stage: crate::server::DeliveryStage::plain(),
-                    req_hdr: crate::protocol::CaHeader::new(crate::protocol::CA_PROTO_EVENT_ADD),
-                    stats: Some(stats.clone()),
-                    ended: AtomicBool::new(false),
-                });
-            let reader = pv
-                .add_subscriber_on(&user, 1, DbFieldType::Double, DBE_VALUE, &context)
-                .expect("subscriber added");
+            let readers = pvs
+                .iter()
+                .zip(1..)
+                .map(|(pv, sub_id)| {
+                    let target = crate::server::tcp::ChannelTarget::SimplePv(pv.clone());
+                    let context: epics_base_rs::server::event_queue::DeliveryContext =
+                        Arc::new(crate::server::tcp::CircuitMonitor {
+                            rights: Arc::new(crate::server::tcp::ChannelRights::new(
+                                Arc::new(crate::server::tcp::CircuitRights::new(&db)),
+                                target.clone(),
+                            )),
+                            target,
+                            db: db.clone(),
+                            cid: 0,
+                            sub_id,
+                            data_type: DBR_DOUBLE,
+                            data_count: 0,
+                            gate: crate::server::outbox::MonitorGate::open(),
+                            stage: crate::server::DeliveryStage::plain(),
+                            req_hdr: crate::protocol::CaHeader::new(
+                                crate::protocol::CA_PROTO_EVENT_ADD,
+                            ),
+                            stats: Some(stats.clone()),
+                            ended: AtomicBool::new(false),
+                        });
+                    pv.add_subscriber_on(&user, sub_id, DbFieldType::Double, DBE_VALUE, &context)
+                        .expect("subscriber added")
+                })
+                .collect();
             let reactor = epics_base_rs::runtime::task::Reactor::current()
                 .expect("the test driver enters an executor");
             let task = reactor.spawn(crate::server::tcp::run_circuit_monitors(
@@ -431,7 +454,61 @@ mod tests {
                 outbox,
                 crate::server::tcp::CircuitMinor::new(crate::protocol::CA_MINOR_VERSION),
             ));
-            (task, reader)
+            (task, readers)
+        }
+
+        /// The sizes of the sends the next `n` frames leave `drain` in: the
+        /// frames between one flush request and the next.
+        #[cfg(tokio_backend)]
+        async fn sends(drain: &mut OutboxDrain, n: usize) -> Vec<usize> {
+            use crate::server::outbox::Drained;
+            let (mut sends, mut frames, mut unsent) = (Vec::new(), 0, 0);
+            while frames < n || unsent > 0 {
+                let next =
+                    epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, drain.recv())
+                        .await
+                        .expect("the circuit sends its frames")
+                        .expect("the outbox is open");
+                match next {
+                    Drained::Frame(_) => (frames, unsent) = (frames + 1, unsent + 1),
+                    Drained::Flush | Drained::FlushAck(_) if unsent > 0 => {
+                        sends.push(std::mem::take(&mut unsent))
+                    }
+                    Drained::Flush | Drained::FlushAck(_) => {}
+                }
+            }
+            sends
+        }
+
+        /// Posts made by tasks scheduled together leave in one send: the
+        /// event task runs after them, as C's runs a priority level below
+        /// the CA server's (`caservertask.c:1508-1515`). One worker, so the
+        /// posters and the event task share the run queue whose LIFO slot
+        /// would run the event task straight after each post.
+        #[cfg(tokio_backend)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+        async fn posts_from_tasks_scheduled_together_leave_in_one_send() {
+            let pvs: Vec<_> = (0..4)
+                .map(|i| {
+                    Arc::new(ProcessVariable::new(
+                        format!("c:pv{i}"),
+                        EpicsValue::Double(0.0),
+                    ))
+                })
+                .collect();
+            let stats = Arc::new(ServerStats::default());
+            let (outbox, mut drain) = live_outbox();
+            let (task, _readers) = start_circuit_of(&pvs, false, &stats, outbox);
+            tokio::spawn({
+                let pvs = pvs.clone();
+                async move {
+                    for pv in pvs {
+                        tokio::spawn(async move { pv.set(EpicsValue::Double(1.0)) });
+                    }
+                }
+            });
+            assert_eq!(sends(&mut drain, pvs.len()).await, [pvs.len()]);
+            task.abort();
         }
 
         /// Poll `counter` until it reaches `want`, driving the

@@ -1,11 +1,11 @@
 //! Lookups per second against a synthetic 5,040-rule pvlist, in each
 //! gateway's dialect: `cold` matches 10,000 distinct names once each on a
 //! freshly loaded list, `storm` matches them three times over, as a connect
-//! storm does (search, create, client retry).
+//! storm does (search, create, client retry); and the time to load the list.
 
 use std::hint::black_box;
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use epics_bridge_rs::pvlist::{PolicyHost, PvList, PvListSyntax, parse_pvlist};
 
@@ -69,22 +69,39 @@ fn names() -> Vec<Vec<u8>> {
         .collect()
 }
 
+fn median<T: Ord>(mut runs: Vec<T>) -> T {
+    runs.sort();
+    runs.swap_remove(runs.len() / 2)
+}
+
 fn lookups_per_second(syntax: PvListSyntax, text: &str, names: &[Vec<u8>], passes: usize) -> u64 {
     let host = PolicyHost::from_peer(SocketAddr::from(([10, 0, 0, 9], 5064)));
-    let mut rates: Vec<u64> = (0..RUNS)
-        .map(|_| {
-            let list: PvList = parse_pvlist(text, syntax).unwrap();
-            let start = Instant::now();
-            for _ in 0..passes {
-                for name in names {
-                    black_box(list.match_name_for_host(black_box(name), &host));
+    median(
+        (0..RUNS)
+            .map(|_| {
+                let list: PvList = parse_pvlist(text, syntax).unwrap();
+                let start = Instant::now();
+                for _ in 0..passes {
+                    for name in names {
+                        black_box(list.match_name_for_host(black_box(name), &host));
+                    }
                 }
-            }
-            ((names.len() * passes) as f64 / start.elapsed().as_secs_f64()) as u64
-        })
-        .collect();
-    rates.sort();
-    rates[RUNS / 2]
+                ((names.len() * passes) as f64 / start.elapsed().as_secs_f64()) as u64
+            })
+            .collect(),
+    )
+}
+
+fn load_time(syntax: PvListSyntax, text: &str) -> Duration {
+    median(
+        (0..RUNS)
+            .map(|_| {
+                let start = Instant::now();
+                black_box(parse_pvlist(text, syntax).unwrap());
+                start.elapsed()
+            })
+            .collect(),
+    )
 }
 
 fn main() {
@@ -94,6 +111,8 @@ fn main() {
         ("p4p", PvListSyntax::P4P),
     ] {
         let text = pvlist_text(syntax);
+        let load = load_time(syntax, &text).as_millis();
+        println!("{dialect:<10} load  {load:>14} ms (median of {RUNS})");
         for (scenario, passes) in [("cold", 1), ("storm", 3)] {
             let rate = lookups_per_second(syntax, &text, &names, passes);
             println!("{dialect:<10} {scenario:<5} {rate:>14} lookups/s (median of {RUNS})");

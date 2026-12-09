@@ -56,12 +56,13 @@
 // RTEMS-EXEC-MODEL-ALLOW(8): checked - these run and pass in the exec-backend
 // suite.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use epics_base_rs::types::RecordName;
 use parking_lot::Mutex;
 use regex::bytes::Regex;
+use regex_syntax::hir::literal::Extractor;
 
 use crate::error::{BridgeError, BridgeResult};
 
@@ -244,8 +245,7 @@ impl PatternSyntax {
             Self::PythonRe => {
                 let text = std::str::from_utf8(pat).map_err(|_| fail("not UTF-8"))?;
                 let python = python_re::translate(text).map_err(|e| fail(&e))?;
-                let regex = regex::bytes::RegexBuilder::new(&python.source)
-                    .build()
+                let regex = compile_rule(&python.source)
                     .map_err(|e| fail(&format!("the regex crate refuses its translation: {e}")))?;
                 Ok(RulePattern {
                     regex,
@@ -362,6 +362,106 @@ impl PvListEntry {
     fn is_global_deny(&self) -> bool {
         matches!(self, Self::Deny { from_hosts, .. } if from_hosts.is_empty())
     }
+
+    fn is_host_deny(&self) -> bool {
+        matches!(self, Self::Deny { from_hosts, .. } if !from_hosts.is_empty())
+    }
+
+    fn is_grant(&self) -> bool {
+        matches!(self, Self::Allow { .. } | Self::Alias { .. })
+    }
+
+    fn grant(&self, name: &[u8]) -> Option<PvListMatch> {
+        match self {
+            Self::Allow { pattern, asg, asl } => pattern.is_match(name).then(|| PvListMatch {
+                resolved_name: name.into(),
+                asg: asg.clone(),
+                asl: *asl,
+                is_alias: false,
+            }),
+            Self::Alias {
+                pattern,
+                target,
+                asg,
+                asl,
+            } => pattern.captures(name).map(|captures| PvListMatch {
+                resolved_name: target.expand(&captures).into(),
+                asg: asg.clone(),
+                asl: *asl,
+                is_alias: true,
+            }),
+            Self::Deny { .. } => None,
+        }
+    }
+}
+
+/// The rules of one kind a name can match, filed by the literals every match
+/// of a rule's pattern starts with: a name is tried only against the rules
+/// filed under its own prefixes and those whose patterns have no such
+/// literal, so precedence, the rule's place in the file, is unchanged.
+#[derive(Debug, Default)]
+struct RuleIndex {
+    by_prefix: HashMap<Box<[u8]>, Vec<usize>>,
+    prefix_lengths: Vec<usize>,
+    unprefixed: Vec<usize>,
+}
+
+impl RuleIndex {
+    fn new(entries: &[PvListEntry], kind: fn(&PvListEntry) -> bool) -> Self {
+        let mut index = Self::default();
+        for (rule, entry) in entries.iter().enumerate().filter(|(_, e)| kind(e)) {
+            match literal_prefixes(entry.pattern()) {
+                Some(prefixes) => {
+                    for prefix in prefixes {
+                        index.by_prefix.entry(prefix).or_default().push(rule);
+                    }
+                }
+                None => index.unprefixed.push(rule),
+            }
+        }
+        let lengths: BTreeSet<usize> = index.by_prefix.keys().map(|p| p.len()).collect();
+        index.prefix_lengths = lengths.into_iter().collect();
+        index
+    }
+
+    /// The rules `name` may match, the last in the file first.
+    fn candidates(&self, name: &[u8]) -> Vec<usize> {
+        let mut rules = self.unprefixed.clone();
+        for &len in self
+            .prefix_lengths
+            .iter()
+            .take_while(|&&len| len <= name.len())
+        {
+            if let Some(filed) = self.by_prefix.get(&name[..len]) {
+                rules.extend(filed);
+            }
+        }
+        rules.sort_unstable_by(|a, b| b.cmp(a));
+        rules.dedup();
+        rules
+    }
+}
+
+/// The literals one of which starts every match of `pattern`, read as
+/// [`compile_rule`] compiled it, or `None` when a match can start with
+/// anything.
+fn literal_prefixes(pattern: &Regex) -> Option<Vec<Box<[u8]>>> {
+    let hir = regex_syntax::ParserBuilder::new()
+        .utf8(false)
+        .build()
+        .parse(pattern.as_str())
+        .ok()?;
+    let prefixes = Extractor::new().extract(&hir);
+    let literals = prefixes.literals()?;
+    if literals.iter().any(|literal| literal.as_bytes().is_empty()) {
+        return None;
+    }
+    Some(
+        literals
+            .iter()
+            .map(|literal| literal.as_bytes().into())
+            .collect(),
+    )
 }
 
 /// Result of matching a PV name against the rule list.
@@ -386,6 +486,9 @@ pub struct PvListMatch {
 pub struct PvList {
     order: EvaluationOrder,
     entries: Vec<PvListEntry>,
+    grants: RuleIndex,
+    denies: RuleIndex,
+    host_denies: RuleIndex,
     decisions: DecisionCache,
 }
 
@@ -547,6 +650,9 @@ impl PvList {
     fn from_rules(order: EvaluationOrder, entries: Vec<PvListEntry>) -> Self {
         Self {
             order,
+            grants: RuleIndex::new(&entries, PvListEntry::is_grant),
+            denies: RuleIndex::new(&entries, PvListEntry::is_global_deny),
+            host_denies: RuleIndex::new(&entries, PvListEntry::is_host_deny),
             entries,
             decisions: DecisionCache::default(),
         }
@@ -677,13 +783,14 @@ impl PvList {
     /// The hosts of every `DENY FROM` rule matching `name`. Untargeted DENY
     /// rules are [`Self::admit`]'s, under the `EVALUATION ORDER`.
     fn hosts_denying(&self, name: &[u8]) -> Vec<String> {
-        self.entries
-            .iter()
-            .filter_map(|entry| match entry {
+        self.host_denies
+            .candidates(name)
+            .into_iter()
+            .filter_map(|rule| match &self.entries[rule] {
                 PvListEntry::Deny {
                     pattern,
                     from_hosts,
-                } if !from_hosts.is_empty() && pattern.is_match(name) => Some(from_hosts),
+                } if pattern.is_match(name) => Some(from_hosts),
                 _ => None,
             })
             .flatten()
@@ -692,63 +799,28 @@ impl PvList {
     }
 
     fn admit(&self, name: &[u8]) -> Option<PvListMatch> {
-        // Select the LAST-in-file matching ALLOW (or ALIAS) and the
-        // LAST-in-file matching global DENY, each from its own list.
-        // C ca-gateway keeps separate allow/deny `tsSLList`s and inserts
-        // every parsed rule at the HEAD (`tsSLList::add` — "add to the
-        // beginning of the list", tsSLList.h:62), then `findEntryInList`
-        // iterates from the head and returns the first hit
-        // (gateAs.cc:386-410). Head-insertion + front-iteration means the
-        // rule nearest the BOTTOM of the file wins — the documented
-        // bottom-to-top precedence (Gateway.html:694-696,746-747) where a
-        // later, more-specific rule overrides an earlier general one.
-        // Forward `.find()` selected the TOP-most match and inverted that
-        // precedence; `.rev().find()` reproduces C's bottom-most selection
-        // per list. Host-targeted DENY FROM rules do not participate here.
-        let allow_decision = self.entries.iter().rev().find_map(|e| match e {
-            PvListEntry::Allow { pattern, asg, asl } => {
-                pattern.is_match(name).then(|| PvListMatch {
-                    resolved_name: name.into(),
-                    asg: asg.clone(),
-                    asl: *asl,
-                    is_alias: false,
-                })
-            }
-            PvListEntry::Alias {
-                pattern,
-                target,
-                asg,
-                asl,
-            } => pattern.captures(name).map(|captures| PvListMatch {
-                resolved_name: target.expand(&captures).into(),
-                asg: asg.clone(),
-                asl: *asl,
-                is_alias: true,
-            }),
-            PvListEntry::Deny { .. } => None,
-        });
-        let deny_match = self
-            .entries
-            .iter()
-            .rev()
-            .find(|e| e.is_global_deny() && e.pattern().is_match(name));
-
-        match self.order {
-            EvaluationOrder::AllowDeny => {
-                // ALLOW first, DENY can override
-                if deny_match.is_some() {
-                    None
-                } else {
-                    allow_decision
-                }
-            }
-            EvaluationOrder::DenyAllow => {
-                // DENY first, ALLOW can override.
-                // - allow rule matches → grant (overrides any DENY)
-                // - allow rule misses → deny (whether or not a DENY rule matched)
-                allow_decision
-            }
+        // The rule nearest the BOTTOM of the file wins, among ALLOW and
+        // ALIAS rules and among global DENY rules each: C ca-gateway inserts
+        // every parsed rule at the head of its allow or deny `tsSLList`
+        // (tsSLList.h:62) and `findEntryInList` returns the first hit from the
+        // head (gateAs.cc:386-410), the documented bottom-to-top precedence
+        // (Gateway.html:694-696,746-747). `RuleIndex::candidates` lists the
+        // last rule first. Host-targeted DENY FROM rules do not participate
+        // here. Under ALLOW, DENY a matching DENY refuses the name whatever
+        // ALLOW matches; under DENY, ALLOW the ALLOW decides alone.
+        if self.order == EvaluationOrder::AllowDeny
+            && self
+                .denies
+                .candidates(name)
+                .into_iter()
+                .any(|rule| self.entries[rule].pattern().is_match(name))
+        {
+            return None;
         }
+        self.grants
+            .candidates(name)
+            .into_iter()
+            .find_map(|rule| self.entries[rule].grant(name))
     }
 
     /// Host-aware name admission for downstream CA search/create
@@ -1115,13 +1187,15 @@ fn build_pattern(pat: &[u8], lineno: usize) -> BridgeResult<Regex> {
     //
     // Unicode is off, so `.` and a bracket match one byte, as GNU regex does
     // in the C locale ca-gateway runs in.
-    let anchored = format!("^(?:{translated})$");
-    regex::bytes::RegexBuilder::new(&anchored)
-        .unicode(false)
-        .build()
-        .map_err(|e| {
-            BridgeError::GroupConfigError(format!("line {lineno}: invalid regex '{shown}': {e}"))
-        })
+    compile_rule(&format!("(?-u)^(?:{translated})$")).map_err(|e| {
+        BridgeError::GroupConfigError(format!("line {lineno}: invalid regex '{shown}': {e}"))
+    })
+}
+
+/// Every rule's regex, built with the builder's defaults so that its source
+/// holds all its flags and [`literal_prefixes`] reads it as compiled.
+fn compile_rule(source: &str) -> Result<Regex, regex::Error> {
+    regex::bytes::RegexBuilder::new(source).build()
 }
 
 /// Translate a GNU basic-regular-expression (`re_syntax_options == 0`) pattern
@@ -2575,6 +2649,130 @@ mod tests {
         );
         assert!(!generations.current.contains_key(&b"FLOOD:0"[..]));
         assert!(!generations.previous.contains_key(&b"FLOOD:0"[..]));
+    }
+
+    /// The rule nearest the bottom of the file decides, whatever literal
+    /// its pattern starts with: a later rule with a shorter prefix, or none,
+    /// overrides an earlier one with a longer prefix, and the reverse.
+    #[test]
+    fn the_last_matching_rule_decides_whatever_its_prefix() {
+        let decided = |text: &str, name: &str| {
+            let m = parse_ca(text).unwrap().match_name(name)?;
+            Some((m.resolved_name.to_vec(), m.asg))
+        };
+        let grant = |name: &str, asg: &str| Some((name.as_bytes().to_vec(), Some(asg.to_string())));
+        assert_eq!(
+            decided("ST:A.* ALIAS X:\\0 A\nST:.* ALLOW B\n", "ST:A1"),
+            grant("ST:A1", "B")
+        );
+        assert_eq!(
+            decided("ST:.* ALLOW B\nST:A.* ALIAS X:\\0 A\n", "ST:A1"),
+            grant("X:ST:A1", "A")
+        );
+        assert_eq!(
+            decided("ST:A.* ALLOW A\n.* ALLOW G\n", "ST:A1"),
+            grant("ST:A1", "G")
+        );
+        assert_eq!(
+            decided(".* ALLOW G\nST:A.* ALLOW A\n", "ST:A1"),
+            grant("ST:A1", "A")
+        );
+        assert_eq!(
+            decided(".* ALLOW G\nST:A.* DENY\n.*1 ALLOW\n", "ST:A1"),
+            None
+        );
+        let deny_allow = "EVALUATION ORDER DENY, ALLOW\n.* ALLOW G\nST:.* DENY\nST:A.* ALLOW A\n";
+        assert_eq!(decided(deny_allow, "ST:A1"), grant("ST:A1", "A"));
+        assert_eq!(decided(deny_allow, "ST:B1"), grant("ST:B1", "G"));
+    }
+
+    /// What the plain scan over every rule decides, as `PvList` decided
+    /// before `RuleIndex`: the last matching ALLOW or ALIAS rule, refused
+    /// under ALLOW, DENY by any matching global DENY, and the hosts of every
+    /// matching DENY FROM rule.
+    fn scanned(list: &PvList, name: &[u8]) -> (Option<PvListMatch>, Vec<String>) {
+        let grant = list.entries.iter().rev().find_map(|e| e.grant(name));
+        let denied = list
+            .entries
+            .iter()
+            .any(|e| e.is_global_deny() && e.pattern().is_match(name));
+        let admitted = match list.order {
+            EvaluationOrder::AllowDeny if denied => None,
+            _ => grant,
+        };
+        let hosts = list
+            .entries
+            .iter()
+            .filter(|e| e.pattern().is_match(name))
+            .flat_map(|e| match e {
+                PvListEntry::Deny { from_hosts, .. } => from_hosts.clone(),
+                _ => Vec::new(),
+            })
+            .collect();
+        (admitted, hosts)
+    }
+
+    /// Generated lists of overlapping prefixes, in both dialects and both
+    /// evaluation orders, decide every name as the plain scan does.
+    #[test]
+    fn the_rule_index_decides_as_the_plain_scan() {
+        const PREFIXES: [&str; 10] = [
+            "S", "S1", "S1:", "S1:A", "S1:AB", "S12", "T", "T:", "s1:", "\u{e9}:",
+        ];
+        const SUFFIXES: [&str; 7] = ["", "x", "1", "A1", ":A", "Bx", "\u{e9}"];
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let names: Vec<Vec<u8>> = PREFIXES
+            .iter()
+            .chain(&["", "U", "s", "S1:a"])
+            .flat_map(|p| SUFFIXES.iter().map(move |x| format!("{p}{x}").into_bytes()))
+            .chain([b"S1:\xff".to_vec()])
+            .collect();
+        let hosts = ["10.0.0.0", "10.0.0.1", "10.0.0.2", "10.0.0.3"].map(PolicyHost::for_test);
+        let mut compared = 0;
+        for round in 0..400 {
+            let syntax = [PvListSyntax::CA_GATEWAY, PvListSyntax::P4P][round % 2];
+            let p4p = syntax == PvListSyntax::P4P;
+            let mut text = String::from(["", "EVALUATION ORDER DENY, ALLOW\n"][(round / 2) % 2]);
+            for k in 0..next(30) + 1 {
+                let p = PREFIXES[next(PREFIXES.len())];
+                let q = PREFIXES[next(PREFIXES.len())];
+                let line = match (next(9), p4p) {
+                    (0, _) => format!("{p}.* ALLOW G{k}"),
+                    (1, _) => format!("{p}.* DENY"),
+                    (2, false) => format!("{p}\\(.*\\) ALIAS A{k}:\\1"),
+                    (2, true) => format!("{p}(.*) ALIAS A{k}:\\1"),
+                    (3, _) => format!(".*{q}.* DENY"),
+                    (4, _) => format!("{p}[0-9]* ALLOW G{k}"),
+                    (5, _) => format!("{p}.* DENY FROM 10.0.0.{}", k % 4),
+                    (6, false) => format!("\\({p}\\|{q}\\).* ALLOW G{k}"),
+                    (6, true) => format!("(?:{p}|{q}).* ALLOW G{k}"),
+                    (7, false) => format!(".* ALLOW G{k}"),
+                    (7, true) => format!("(?i:{p}).* ALLOW G{k}"),
+                    _ => format!("{p} ALIAS A{k}"),
+                };
+                text.push_str(&line);
+                text.push('\n');
+            }
+            let list = parse_pvlist(&text, syntax).unwrap();
+            for name in &names {
+                let (admitted, denying) = scanned(&list, name);
+                for host in &hosts {
+                    let refused = denying.iter().any(|h| h == host.as_str());
+                    assert_eq!(list.is_host_denied(name, host), refused, "{text}{name:?}");
+                    let want = if refused { None } else { admitted.clone() };
+                    assert_eq!(list.match_name_for_host(name, host), want, "{text}{name:?}");
+                }
+                assert_eq!(list.match_name(name), admitted, "{text}{name:?}");
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 400 * names.len());
     }
 
     fn parse_p4p(content: &str) -> BridgeResult<PvList> {

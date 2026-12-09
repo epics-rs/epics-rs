@@ -31,7 +31,7 @@ use crate::pvdata::{FieldDesc, PvField, RpcReply};
 use super::channel::{Channel, ClientThread, ConnectCb, ConnectionPool, Connector};
 use super::ops_v2::{
     MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, PutSession, RpcArg,
-    SubscriptionHandle, get_exec_reply, monitor_values, op_get, op_monitor_events,
+    SubscriptionHandle, get_exec_reply, monitor_values, op_get_value, op_monitor_events,
     op_monitor_handle, op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request,
     op_put, op_rpc, sentinel_all_fields, take_cached_get,
 };
@@ -842,8 +842,7 @@ impl PvaClient {
     /// known endpoint without affecting the cache for that PV name.
     pub async fn pvget_from(&self, pv_name: &str, server: SocketAddr) -> PvaResult<PvField> {
         let ch = self.channel_with_forced(pv_name, Some(server)).await?;
-        let (_, v) = op_get(&ch, &[], self.inner.config.timeout).await?;
-        Ok(v)
+        op_get_value(&ch, self.inner.config.timeout).await
     }
 
     /// Same as [`Self::pvput`] but pins the operation to `server`.
@@ -859,8 +858,7 @@ impl PvaClient {
 
     pub async fn pvget(&self, pv_name: &str) -> PvaResult<PvField> {
         let ch = self.channel(pv_name).await?;
-        let (_, v) = op_get(&ch, &[], self.inner.config.timeout).await?;
-        Ok(v)
+        op_get_value(&ch, self.inner.config.timeout).await
     }
 
     /// [`Self::pvget`] keeping the reply's marked leaves — the GET a PVA
@@ -967,7 +965,7 @@ impl PvaClient {
     /// ```
     pub async fn pvget_typed<T: crate::nt::TypedNT>(&self, pv_name: &str) -> PvaResult<T> {
         let ch = self.channel(pv_name).await?;
-        let (_, v) = op_get(&ch, &[], self.inner.config.timeout).await?;
+        let v = op_get_value(&ch, self.inner.config.timeout).await?;
         T::from_pv_field(&v).map_err(|e| crate::error::PvaError::InvalidValue(e.to_string()))
     }
 
@@ -2301,7 +2299,7 @@ impl PvaClient {
                 } = match get {
                     Get::Failed(e) => return Err(e),
                     Get::Cold(channel) => {
-                        return op_get(&channel, &[], remaining()).await.map(|(_, v)| v);
+                        return op_get_value(&channel, remaining()).await;
                     }
                     Get::Warm(req) => req,
                 };
@@ -2327,7 +2325,7 @@ impl PvaClient {
                     // puts a GET back on its channel (clientget.cpp:380-404).
                     Err(PvaError::Disconnected) => {
                         drop(warm);
-                        op_get(&channel, &[], remaining()).await.map(|(_, v)| v)
+                        op_get_value(&channel, remaining()).await
                     }
                     Err(e) => Err(e),
                 }

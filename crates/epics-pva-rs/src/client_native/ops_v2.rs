@@ -475,6 +475,17 @@ pub async fn op_get(
         .map(|r| (Arc::unwrap_or_clone(r.desc), r.value))
 }
 
+/// [`op_get`] for a caller that keeps only the value, which leaves the op's
+/// shared descriptor uncopied.
+pub(crate) async fn op_get_value(
+    channel: &Arc<Channel>,
+    op_timeout: Duration,
+) -> PvaResult<PvField> {
+    op_get_inner(channel, &[], None, op_timeout)
+        .await
+        .map(|r| r.value)
+}
+
 /// [`op_get`] keeping the reply's marked leaves — for a caller that
 /// re-frames the value with a changed-bitset of its own (the PVA gateway).
 pub async fn op_get_marked(

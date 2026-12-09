@@ -1080,8 +1080,6 @@ impl ServerConn {
         let bytes_rx = Arc::new(AtomicU64::new(0));
         let bytes_tx = Arc::new(AtomicU64::new(0));
         let by_ioid: Arc<DashMap<u32, IoidSlot>> = Arc::new(DashMap::new());
-        // The reader alone issues tickets and points, so only it holds this.
-        let fence_reader = DeliveryFence::new();
         let by_cid: Arc<DashMap<u32, CidWaiter>> = Arc::new(DashMap::new());
         let by_sid_close: Arc<DashMap<u32, CloseEntry>> = Arc::new(DashMap::new());
         let ioid_to_sid: Arc<IoidBindings> = Arc::default();
@@ -1163,6 +1161,7 @@ impl ServerConn {
             ioid_to_cmd,
             op_introspection,
             chan_stats,
+            fence: DeliveryFence::new(),
         });
         let circuit = ReaderCircuit(Arc::clone(&shared));
         let last_rx_reader = last_rx_nanos.clone();
@@ -1297,11 +1296,12 @@ impl ServerConn {
                                     }
                                 }
                                 let cmd = dispatch_frame.header.command;
-                                if let Err(FrameFault(reason)) = route_frame(dispatch_frame, target, &circuit, &fence_reader, &writer_tx_reader) {
+                                if let Err(FrameFault(reason)) = route_frame(dispatch_frame, target, &circuit, &writer_tx_reader) {
                                     warn!(cmd, reason, "PVA client router: server sent an invalid frame, closing circuit");
                                     return;
                                 }
                             }
+                            circuit.fence.flush();
                         }
                         Err(e @ PvaError::ResourceExhausted(_)) => {
                             warn!(error = %e, "PVA client reader: closing");
@@ -1701,8 +1701,11 @@ impl ServerConn {
         limit: usize,
         pipeline: bool,
     ) -> (u32, crate::client_native::monitor_queue::MonitorStream) {
-        let (sink, backlog) =
-            crate::client_native::monitor_queue::MonitorSink::new(limit, pipeline);
+        let (sink, backlog) = crate::client_native::monitor_queue::MonitorSink::new(
+            limit,
+            pipeline,
+            &self.circuit.fence,
+        );
         let ioid = self.claim_ioid(sid, expected_cmd, IoidSlot::Monitor(sink));
         (ioid, backlog)
     }
@@ -1812,10 +1815,7 @@ impl ServerConn {
             taken,
             codec.build_destroy_channel(sid, cid),
             |frame| self.try_send(frame),
-            &self.circuit.by_ioid,
-            &self.circuit.ioid_to_sid,
-            &self.circuit.ioid_to_cmd,
-            &self.circuit.chan_stats,
+            &self.circuit,
         );
     }
 
@@ -2121,6 +2121,9 @@ struct Circuit {
     /// aggregate — the per-channel counters are a subset, exactly as pvxs
     /// keeps both `Connection::statTx` and `Channel::statTx`.
     chan_stats: Arc<DashMap<u32, Arc<ChanStat>>>,
+    /// Hands the monitor updates the reader routes to their subscriptions,
+    /// and holds each reply until the updates routed before it are handed on.
+    fence: Arc<DeliveryFence>,
 }
 
 impl Circuit {
@@ -2139,15 +2142,7 @@ impl Circuit {
             .into_iter()
             .filter_map(|sid| self.by_sid_close.remove(&sid))
         {
-            end_sid(
-                taken,
-                Vec::new(),
-                |_| false,
-                &self.by_ioid,
-                &self.ioid_to_sid,
-                &self.ioid_to_cmd,
-                &self.chan_stats,
-            );
+            end_sid(taken, Vec::new(), |_| false, self);
         }
         // Dropping the per-ioid and per-cid senders wakes every other waiter
         // with a lost connection. Captured introspection goes with the
@@ -2200,16 +2195,15 @@ fn route_frame(
     frame: Frame,
     peer: SocketAddr,
     circuit: &Circuit,
-    fence: &Arc<DeliveryFence>,
     writer_tx: &mpsc::UnboundedSender<Vec<u8>>,
 ) -> Result<(), FrameFault> {
     let Circuit {
         by_ioid,
         by_cid,
         by_sid_close,
-        ioid_to_sid,
         ioid_to_cmd,
         chan_stats,
+        fence,
         ..
     } = circuit;
     let cmd = frame.header.command;
@@ -2256,10 +2250,7 @@ fn route_frame(
             taken,
             codec.build_destroy_channel(sid, cid),
             |frame| writer_tx.send(frame).is_ok(),
-            by_ioid,
-            ioid_to_sid,
-            ioid_to_cmd,
-            chan_stats,
+            circuit,
         );
         tracing::warn!(
             sid,
@@ -2415,7 +2406,7 @@ fn route_frame(
             }
         }
         IoidSlot::Monitor(sink) => {
-            sink.push(frame, fence.issue());
+            sink.push(frame);
         }
         IoidSlot::Ended => {}
     }
@@ -2610,12 +2601,17 @@ fn end_sid(
     (sid, binding): (u32, CloseEntry),
     destroy_channel: Vec<u8>,
     send: impl FnOnce(Vec<u8>) -> bool,
-    by_ioid: &DashMap<u32, IoidSlot>,
-    ioid_to_sid: &IoidBindings,
-    ioid_to_cmd: &DashMap<u32, u8>,
-    chan_stats: &DashMap<u32, Arc<ChanStat>>,
+    circuit: &Circuit,
 ) -> usize {
-    binding.end(|| {
+    let Circuit {
+        by_ioid,
+        ioid_to_sid,
+        ioid_to_cmd,
+        chan_stats,
+        fence,
+        ..
+    } = circuit;
+    binding.end(fence, || {
         let chan = chan_stats.remove(&sid);
         let len = destroy_channel.len() as u64;
         if send(destroy_channel)
@@ -3132,6 +3128,7 @@ pub(crate) mod tests {
             ioid_to_cmd: Arc::default(),
             op_introspection: Arc::default(),
             chan_stats: Arc::default(),
+            fence: DeliveryFence::new(),
         };
         (circuit, writer_tx)
     }
@@ -3159,14 +3156,7 @@ pub(crate) mod tests {
             payload: payload.into(),
         };
 
-        route_frame(
-            frame,
-            ROUTER_PEER,
-            &circuit,
-            &DeliveryFence::new(),
-            &writer_tx,
-        )
-        .expect("a well-formed frame routes");
+        route_frame(frame, ROUTER_PEER, &circuit, &writer_tx).expect("a well-formed frame routes");
         assert!(flag.is_destroyed());
         assert!(!by_sid_close.contains_key(&sid));
     }
@@ -3210,7 +3200,6 @@ pub(crate) mod tests {
             },
             ROUTER_PEER,
             &circuit,
-            &DeliveryFence::new(),
             &writer_tx,
         )
         .expect("a well-formed frame routes");
@@ -3258,7 +3247,6 @@ pub(crate) mod tests {
             },
             ROUTER_PEER,
             &circuit,
-            &DeliveryFence::new(),
             &writer_tx,
         )
         .expect("a well-formed frame routes");
@@ -3340,7 +3328,6 @@ pub(crate) mod tests {
             },
             ROUTER_PEER,
             &circuit,
-            &DeliveryFence::new(),
             &writer_tx,
         )
         .expect("a well-formed frame routes");
@@ -3389,14 +3376,8 @@ pub(crate) mod tests {
             }
         };
         for _ in 0..2 {
-            route_frame(
-                destroy(),
-                ROUTER_PEER,
-                &circuit,
-                &DeliveryFence::new(),
-                &writer_tx,
-            )
-            .expect("a well-formed frame routes");
+            route_frame(destroy(), ROUTER_PEER, &circuit, &writer_tx)
+                .expect("a well-formed frame routes");
         }
         let codec = crate::codec::PvaCodec { big_endian: false };
         assert_eq!(
@@ -3465,7 +3446,6 @@ pub(crate) mod tests {
             },
             ROUTER_PEER,
             &circuit,
-            &DeliveryFence::new(),
             &writer_tx,
         )
         .expect("a well-formed frame routes");
@@ -3553,7 +3533,6 @@ pub(crate) mod tests {
             },
             ROUTER_PEER,
             &circuit,
-            &DeliveryFence::new(),
             &writer_tx,
         )
         .expect("a well-formed frame routes");
@@ -3629,7 +3608,6 @@ pub(crate) mod tests {
             },
             ROUTER_PEER,
             &circuit,
-            &DeliveryFence::new(),
             &writer_tx,
         );
 
@@ -3700,7 +3678,6 @@ pub(crate) mod tests {
                 },
                 PEER,
                 &circuit,
-                &DeliveryFence::new(),
                 &writer_tx,
             )
             .is_ok();
@@ -3745,7 +3722,6 @@ pub(crate) mod tests {
                 },
                 ROUTER_PEER,
                 &circuit,
-                &DeliveryFence::new(),
                 &writer_tx,
             )
             .is_err()
@@ -3849,7 +3825,6 @@ pub(crate) mod tests {
             },
             ROUTER_PEER,
             &circuit,
-            &DeliveryFence::new(),
             &writer_tx,
         )
         .expect("a well-formed frame routes");
@@ -3894,7 +3869,6 @@ pub(crate) mod tests {
                 },
                 ROUTER_PEER,
                 &circuit,
-                &DeliveryFence::new(),
                 &writer_tx,
             )
             .expect("a well-formed frame routes");
@@ -5779,15 +5753,7 @@ pub(crate) mod tests {
                 payload: payload.into(),
             }
         };
-        let route = |frame: Frame| {
-            route_frame(
-                frame,
-                ROUTER_PEER,
-                &circuit,
-                &DeliveryFence::new(),
-                &writer_tx,
-            )
-        };
+        let route = |frame: Frame| route_frame(frame, ROUTER_PEER, &circuit, &writer_tx);
         let request = |subcmd: u8| {
             if let Some(mut entry) = by_ioid.get_mut(&ioid)
                 && let IoidSlot::Gpr(op) = entry.value_mut()
@@ -5842,15 +5808,23 @@ pub(crate) mod tests {
     /// it is handed on, as pvxs runs the update's and the reply's callbacks
     /// on one loop in wire order. Revert-verify: routing the reply with no
     /// fence point fails it.
-    #[epics_macros_rs::epics_test]
-    async fn a_reply_settles_after_the_monitor_frame_routed_before_it() {
+    #[test]
+    fn a_reply_settles_after_the_monitor_frame_routed_before_it() {
+        struct Count(Arc<std::sync::atomic::AtomicUsize>);
+        impl crate::client_native::monitor_queue::Deliver for Count {
+            fn deliver(&mut self, _: &Frame) -> bool {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+            fn closed(&mut self) {}
+        }
         let (circuit, writer_tx) = fresh_router();
         let Circuit {
             by_ioid,
             ioid_to_cmd,
+            fence,
             ..
         } = &circuit;
-        let fence = DeliveryFence::new();
         let order = ByteOrder::Little;
         let route = |ioid: u32, cmd: Command| {
             let mut payload = Vec::new();
@@ -5867,12 +5841,14 @@ pub(crate) mod tests {
                 },
                 ROUTER_PEER,
                 &circuit,
-                &fence,
                 &writer_tx,
             )
             .expect("a well-formed frame routes")
         };
-        let (sink, monitor) = crate::client_native::monitor_queue::MonitorSink::new(4, false);
+        let (sink, monitor) =
+            crate::client_native::monitor_queue::MonitorSink::new(4, false, fence);
+        let handed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        monitor.attach_unrun(Box::new(Count(handed.clone())));
         by_ioid.insert(1, IoidSlot::Monitor(sink));
         ioid_to_cmd.insert(1, Command::Monitor.code());
         let (tx, mut rx) = mpsc::unbounded_channel::<Reply>();
@@ -5892,9 +5868,8 @@ pub(crate) mod tests {
                 .is_ready()
         };
         assert!(!poll(), "the update is still queued");
-        let (_, delivered) = monitor.recv().await.expect("the update");
-        assert!(!poll(), "taken is not yet handed on");
-        drop(delivered);
+        fence.hand_on_ready();
+        assert_eq!(handed.load(Ordering::SeqCst), 1);
         assert!(poll());
     }
 

@@ -31,15 +31,19 @@
 //! The queue holds RAW frames so the raw-forward path (a gateway) never
 //! decodes in steady state; the merge decodes only on overflow.
 //!
-//! Each frame rides with its place in the connection's [`DeliveryFence`],
-//! which a reply routed after it waits on.
+//! From its cycle's START on, a backlog's frames are handed on by its
+//! circuit's [`DeliveryFence`]: one task on the client's callback thread that
+//! runs each cycle's [`Deliver`] step in the order the reader routed the
+//! frames, woken once per read, and that a reply routed after a frame waits
+//! on.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::task::{Poll, Waker};
+use std::sync::{Arc, Weak};
+use std::task::{Context, Poll, Waker};
 
 use epics_base_rs::runtime::background::JoinFuture;
+use epics_base_rs::runtime::task::Reactor;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -48,7 +52,7 @@ use crate::proto::PvaHeader;
 use crate::pvdata::FieldDesc;
 use crate::pvdata::monitor_squash::{MonitorBody, Squashed, squash_monitor_bodies};
 
-use super::channel::Channel;
+use super::channel::{Channel, ClientThread};
 
 /// Offset of the MONITOR body (`changed | value | overrun`) inside an
 /// application frame payload: `ioid` (4) + `subcmd` (1).
@@ -103,7 +107,7 @@ struct Armed {
 }
 
 struct Inner {
-    q: VecDeque<(Frame, Delivery)>,
+    q: VecDeque<Frame>,
     /// pvxs `MonitorOp::queueSize` (`clientmon.cpp:52`, set from
     /// `record._options.queueSize` at `:763-766`).
     limit: usize,
@@ -120,7 +124,27 @@ struct Inner {
     /// queue can grow: it holds the INIT reply and nothing else, which
     /// pvxs does not queue either.
     armed: Option<Armed>,
-    closed: bool,
+    taker: Taker,
+    life: Life,
+}
+
+/// Who takes a backlog's frames.
+enum Taker {
+    /// The cycle's own task, until its START: the INIT reply.
+    Cycle,
+    /// The circuit's [`DeliveryFence`], from START on, through the step
+    /// attached then.
+    Fence,
+}
+
+/// Which ends of a backlog are still there.
+enum Life {
+    Open,
+    /// The routing slot is gone: nothing more arrives.
+    Closed,
+    /// The cycle is gone: what it never took is discarded, and so is what
+    /// arrives later.
+    Abandoned,
 }
 
 impl Inner {
@@ -134,12 +158,14 @@ impl Inner {
         }
     }
 
-    /// A squash drops the new frame's ticket: the tail keeps its own, which
-    /// is older, so a reply routed after either still waits for the merge.
-    fn push(&mut self, frame: Frame, delivery: Delivery) {
-        if !is_data(&frame) || self.pipeline || self.q.len() < self.limit {
-            self.q.push_back((frame, delivery));
-            return;
+    /// `true` when `frame` took a place of its own; `false` when it merged
+    /// into the tail, whose place is older, so a reply routed after either
+    /// still waits for the merge. A consumer that `waits` is behind no
+    /// update, so nothing merges for it.
+    fn push(&mut self, frame: Frame, waits: bool) -> bool {
+        if !is_data(&frame) || self.pipeline || waits || self.q.len() < self.limit {
+            self.q.push_back(frame);
+            return true;
         }
         // Full. pvxs squashes onto `queue.back()` only when that entry
         // holds a value (`mon->queue.back().val`); a control tail is not
@@ -150,12 +176,12 @@ impl Inner {
         let mergeable = self
             .armed
             .clone()
-            .filter(|_| self.q.back().is_some_and(|(tail, _)| is_data(tail)));
+            .filter(|_| self.q.back().is_some_and(is_data));
         let Some(Armed { intro, counters }) = mergeable else {
-            self.q.push_back((frame, delivery));
-            return;
+            self.q.push_back(frame);
+            return true;
         };
-        let (tail, _) = self.q.back().expect("filtered on `back().is_some_and`");
+        let tail = self.q.back().expect("filtered on `back().is_some_and`");
         let merged = squash_monitor_bodies(
             &intro,
             MonitorBody {
@@ -170,9 +196,9 @@ impl Inner {
         );
         match merged {
             Ok(Squashed::Newer) => {
-                let tail = self.q.back_mut().expect("filtered on `back().is_some_and`");
-                tail.0 = frame;
+                *self.q.back_mut().expect("filtered on `back().is_some_and`") = frame;
                 counters.n_squash.fetch_add(1, Ordering::Relaxed);
+                false
             }
             Ok(Squashed::Body(body)) => {
                 let mut payload = Vec::with_capacity(BODY_AT + body.len());
@@ -184,12 +210,12 @@ impl Inner {
                     frame.header.command,
                     payload.len() as u32,
                 );
-                let tail = self.q.back_mut().expect("filtered on `back().is_some_and`");
-                tail.0 = Frame {
+                *self.q.back_mut().expect("filtered on `back().is_some_and`") = Frame {
                     header,
                     payload: payload.into(),
                 };
                 counters.n_squash.fetch_add(1, Ordering::Relaxed);
+                false
             }
             Err(reason) => {
                 // A malformed body cannot be merged. Deliver it: the drain
@@ -198,29 +224,56 @@ impl Inner {
                 // (`clientmon.cpp:596`). Swallowing it here would hide an
                 // upstream wire fault behind a squash.
                 tracing::debug!(%reason, "monitor squash skipped — malformed body");
-                self.q.push_back((frame, delivery));
+                self.q.push_back(frame);
+                true
             }
         }
     }
 }
 
+/// One cycle's per-frame step, attached to its backlog from START until the
+/// cycle ends, and run by the circuit's [`DeliveryFence`] on the client's
+/// callback thread.
+pub(crate) trait Deliver: Send {
+    /// Hands `frame` on; `false` once the cycle has ended, which detaches
+    /// the step.
+    fn deliver(&mut self, frame: &Frame) -> bool;
+
+    /// The routing slot closed behind the last frame handed on: the cycle
+    /// has lost its circuit.
+    fn closed(&mut self);
+}
+
+/// What the fence takes for one ready entry.
+enum Next {
+    Frame { frame: Frame, then_closed: bool },
+    Closed,
+    Abandoned,
+}
+
 /// Bounded, tail-squashing backlog for one MONITOR IOID.
 pub(crate) struct MonitorBacklog {
     inner: Mutex<Inner>,
+    /// Wakes the cycle's task while it waits for the INIT reply.
     notify: Notify,
+    step: Mutex<Option<Box<dyn Deliver>>>,
+    fence: Arc<DeliveryFence>,
 }
 
 impl MonitorBacklog {
-    fn new(limit: usize, pipeline: bool) -> Self {
+    fn new(limit: usize, pipeline: bool, fence: &Arc<DeliveryFence>) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 q: VecDeque::new(),
                 limit: limit.max(1),
                 pipeline,
                 armed: None,
-                closed: false,
+                taker: Taker::Cycle,
+                life: Life::Open,
             }),
             notify: Notify::new(),
+            step: Mutex::new(None),
+            fence: Arc::clone(fence),
         }
     }
 
@@ -233,53 +286,151 @@ impl MonitorBacklog {
         g.publish_depth();
     }
 
-    /// Producer side, called from the connection reader task.
-    fn push(&self, frame: Frame, delivery: Delivery) {
-        {
-            let mut g = self.inner.lock();
-            if g.closed {
-                return;
+    /// Producer side, called from the connection reader task. A frame that
+    /// takes a place of its own while the fence takes this backlog's frames
+    /// is the fence's next entry; the reader wakes the fence once the read
+    /// is routed. While the fence's task waits for that wake, the read's
+    /// frames all take places of their own: pvxs hands each update to its
+    /// callback as it routes it (`clientmon.cpp:756`), so only a consumer
+    /// still busy with earlier updates is behind.
+    fn push(self: &Arc<Self>, frame: Frame) {
+        let mut g = self.inner.lock();
+        if !matches!(g.life, Life::Open) {
+            return;
+        }
+        match g.taker {
+            Taker::Fence => {
+                let mut ready = self.fence.ready.lock();
+                if g.push(frame, ready.parked.is_some()) {
+                    ready.append(Arc::clone(self));
+                }
             }
-            g.push(frame, delivery);
-            g.publish_depth();
-            if let Some(armed) = &g.armed {
-                armed
-                    .counters
-                    .max_queue
-                    .fetch_max(g.q.len() as u32, Ordering::Relaxed);
+            Taker::Cycle => {
+                g.push(frame, false);
             }
         }
-        self.notify.notify_one();
+        g.publish_depth();
+        if let Some(armed) = &g.armed {
+            armed
+                .counters
+                .max_queue
+                .fetch_max(g.q.len() as u32, Ordering::Relaxed);
+        }
+        if let Taker::Cycle = g.taker {
+            drop(g);
+            self.notify.notify_one();
+        }
     }
 
-    /// End of stream — the consumer's next [`Self::recv`] returns `None`.
-    fn close(&self) {
-        self.inner.lock().closed = true;
-        self.notify.notify_one();
+    /// End of stream: the cycle's next [`Self::recv`] returns `None`, or,
+    /// once a step is attached, the step is told after what is queued.
+    fn close(self: &Arc<Self>) {
+        let mut g = self.inner.lock();
+        if !matches!(g.life, Life::Open) {
+            return;
+        }
+        g.life = Life::Closed;
+        match g.taker {
+            Taker::Fence => {
+                self.fence.append(Arc::clone(self));
+                drop(g);
+                self.fence.flush();
+            }
+            Taker::Cycle => {
+                drop(g);
+                self.notify.notify_one();
+            }
+        }
     }
 
-    /// The consumer is gone: what it never took, and what arrives later,
-    /// is discarded, releasing its tickets.
+    /// The cycle is gone: what it never took, and what arrives later, is
+    /// discarded, and its step is never run again.
     fn abandon(&self) {
         let queued = {
             let mut g = self.inner.lock();
-            g.closed = true;
+            g.life = Life::Abandoned;
             let queued = std::mem::take(&mut g.q);
             g.publish_depth();
             queued
         };
         drop(queued);
+        // A step the fence is running is dropped by the fence instead.
+        let step = self.step.try_lock().and_then(|mut s| s.take());
+        drop(step);
     }
 
-    /// Pop the oldest frame, waiting for one. `None` once the backlog is
-    /// closed AND drained, matching an `mpsc::UnboundedReceiver` whose
-    /// senders have dropped. The consumer drops the [`Delivery`] once it
-    /// has handed the frame on.
+    /// From now on the circuit's fence hands this backlog's frames to `step`,
+    /// those already queued first. Called before START, so no update can have
+    /// arrived for the cycle's task to take.
+    fn attach(self: &Arc<Self>, step: Box<dyn Deliver>) {
+        *self.step.lock() = Some(step);
+        let mut g = self.inner.lock();
+        g.taker = Taker::Fence;
+        for _ in 0..g.q.len() {
+            self.fence.append(Arc::clone(self));
+        }
+        if matches!(g.life, Life::Closed) {
+            self.fence.append(Arc::clone(self));
+        }
+        drop(g);
+        self.fence.flush();
+    }
+
+    /// One ready entry: the oldest frame, handed to the step.
+    fn hand_on(&self) {
+        let next = {
+            let mut g = self.inner.lock();
+            let frame = g.q.pop_front();
+            if frame.is_some() {
+                g.publish_depth();
+            }
+            match (frame, &g.life) {
+                (_, Life::Abandoned) => Next::Abandoned,
+                (Some(frame), life) => Next::Frame {
+                    frame,
+                    then_closed: matches!(life, Life::Closed) && g.q.is_empty(),
+                },
+                (None, Life::Closed) => Next::Closed,
+                (None, Life::Open) => return,
+            }
+        };
+        let mut slot = self.step.lock();
+        let Some(step) = slot.as_mut() else {
+            return;
+        };
+        let ended = match next {
+            Next::Frame { frame, then_closed } => {
+                if !step.deliver(&frame) {
+                    true
+                } else if then_closed {
+                    step.closed();
+                    true
+                } else {
+                    // The cycle may have gone while its callback ran.
+                    matches!(self.inner.lock().life, Life::Abandoned)
+                }
+            }
+            Next::Closed => {
+                step.closed();
+                true
+            }
+            Next::Abandoned => true,
+        };
+        if ended {
+            let step = slot.take();
+            drop(slot);
+            drop(step);
+        }
+    }
+
+    /// Pop the oldest frame, waiting for one: the cycle's task takes the
+    /// INIT reply this way. `None` once the backlog is closed AND drained,
+    /// matching an `mpsc::UnboundedReceiver` whose senders have dropped.
     ///
     /// Cancel-safe: the waiter is registered before the queue is
     /// inspected, so a frame pushed in between cannot be missed, and
     /// `Notify::notify_one` stores a permit when no waiter is parked.
-    pub(crate) async fn recv(&self) -> Option<(Frame, Delivery)> {
+    pub(crate) async fn recv(&self) -> Option<Frame> {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -289,22 +440,12 @@ impl MonitorBacklog {
                     g.publish_depth();
                     return Some(f);
                 }
-                if g.closed {
+                if !matches!(g.life, Life::Open) {
                     return None;
                 }
             }
             notified.await;
         }
-    }
-
-    /// [`Self::recv`], returned on the frame's [`Delivery::turn`]. Dropped
-    /// while it waits, it discards the popped frame, which is what a
-    /// cancelled drain loop wants. The turn is held until the caller drops
-    /// the `Delivery`, hence the [`DeliveryTask`] proof.
-    pub(crate) async fn recv_in_turn(&self, _on: &DeliveryTask) -> Option<(Frame, Delivery)> {
-        let (frame, delivery) = self.recv().await?;
-        delivery.turn().await;
-        Some((frame, delivery))
     }
 
     /// `(n_cli_squash, max_queue, n_queue)` as this backlog counts them.
@@ -326,13 +467,19 @@ impl MonitorBacklog {
 pub(crate) struct MonitorSink(Arc<MonitorBacklog>);
 
 impl MonitorSink {
-    pub(crate) fn new(limit: usize, pipeline: bool) -> (Self, MonitorStream) {
-        let q = Arc::new(MonitorBacklog::new(limit, pipeline));
+    /// A backlog whose frames `fence`, its circuit's, hands on once a step
+    /// is attached.
+    pub(crate) fn new(
+        limit: usize,
+        pipeline: bool,
+        fence: &Arc<DeliveryFence>,
+    ) -> (Self, MonitorStream) {
+        let q = Arc::new(MonitorBacklog::new(limit, pipeline, fence));
         (Self(q.clone()), MonitorStream(q))
     }
 
-    pub(crate) fn push(&self, frame: Frame, delivery: Delivery) {
-        self.0.push(frame, delivery);
+    pub(crate) fn push(&self, frame: Frame) {
+        self.0.push(frame);
     }
 }
 
@@ -342,10 +489,24 @@ impl Drop for MonitorSink {
     }
 }
 
-/// Consumer handle, owned by the subscription's drain loop. Dropping it
-/// abandons the backlog, so a loop that ends on any path cannot leave
-/// tickets behind for a reply to wait on while its slot stays registered.
+/// Consumer handle, owned by the subscription's cycle. Dropping it abandons
+/// the backlog, so a cycle that ends on any path leaves no step running and
+/// nothing queued for a reply to wait on.
 pub(crate) struct MonitorStream(Arc<MonitorBacklog>);
+
+impl MonitorStream {
+    /// See [`MonitorBacklog::attach`]; `on` runs the circuit's fence, if it
+    /// is not running yet.
+    pub(crate) fn attach(&self, step: Box<dyn Deliver>, on: &DeliveryTask) {
+        on.run_fence(&self.0.fence);
+        self.0.attach(step);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_unrun(&self, step: Box<dyn Deliver>) {
+        self.0.attach(step);
+    }
+}
 
 impl std::ops::Deref for MonitorStream {
     type Target = MonitorBacklog;
@@ -361,20 +522,23 @@ impl Drop for MonitorStream {
     }
 }
 
-/// Proof that its holder runs on a client-owned task, the only place a
-/// monitor frame may hold its [`Delivery::turn`] through a user callback.
-/// Replies wait on those turns, so a drain polled by the caller's own future
-/// would stall every reply that caller awaits; pvxs runs the callbacks on
-/// its client worker for the same reason.
-pub(crate) struct DeliveryTask(());
+/// A client's callback thread, held by the task that drains a subscription
+/// there: the only place a monitor callback runs. Replies wait on the
+/// callbacks of the updates routed before them, so a callback run by the
+/// caller's own future would stall every reply that caller awaits; pvxs runs
+/// the callbacks on its client worker for the same reason.
+pub(crate) struct DeliveryTask {
+    thread: Arc<ClientThread>,
+    reactor: Reactor,
+}
 
 impl DeliveryTask {
     /// Spawn `drain` on `channel`'s client callback thread, handing it the
-    /// proof, with the channel's reactor still the one its timers and sockets
-    /// use. That thread is neither a runtime worker nor one a circuit's
-    /// reader, writer or heartbeat runs on, so a callback that blocks stalls
-    /// its client's other deliveries but no circuit's I/O nor the runtime's
-    /// I/O and time drivers. Fails if that thread cannot start.
+    /// thread, with the channel's reactor still the one its timers and
+    /// sockets use. That thread is neither a runtime worker nor one a
+    /// circuit's reader, writer or heartbeat runs on, so a callback that
+    /// blocks stalls its client's other deliveries but no circuit's I/O nor
+    /// the runtime's I/O and time drivers. Fails if that thread cannot start.
     pub(crate) fn spawn<D, Fut>(
         channel: &Channel,
         drain: D,
@@ -384,117 +548,182 @@ impl DeliveryTask {
         Fut: std::future::Future + Send + 'static,
         Fut::Output: Send + 'static,
     {
-        Ok(channel
-            .callbacks()?
-            .spawn(channel.reactor(), drain(DeliveryTask(()))))
+        let thread = channel.callbacks()?;
+        let on = DeliveryTask {
+            thread: Arc::clone(&thread),
+            reactor: channel.reactor().clone(),
+        };
+        Ok(thread.spawn(channel.reactor(), drain(on)))
+    }
+
+    /// Starts `fence`'s task on this thread, once.
+    fn run_fence(&self, fence: &Arc<DeliveryFence>) {
+        if std::mem::replace(&mut fence.ready.lock().started, true) {
+            return;
+        }
+        drop(
+            self.thread
+                .spawn(&self.reactor, deliver_ready(Arc::downgrade(fence))),
+        );
     }
 }
 
-/// A connection's monitor frames, as tickets the reader issues when it
-/// routes one into a backlog and the drain loops release once the frame is
-/// handed to its callback or discarded. pvxs runs every op's callbacks on
-/// one loop thread in wire order; here the subscriptions drain on their own
-/// tasks, so a drain loop calls back on its ticket's [`Delivery::turn`] and
-/// a reply waits for its [`FencePoint`]. A squash or an abandoned backlog
-/// releases tickets out of turn, so the fence keeps the outstanding set
-/// rather than a count.
+/// A circuit's monitor delivery: one task on the client's callback thread
+/// hands every attached backlog's frames to its step in the order the
+/// reader routed them, as pvxs runs every op's callbacks on one loop thread
+/// in wire order. The reader appends an entry per frame it queues and wakes
+/// the task once per read, not per frame; the task takes every entry at once,
+/// handing each on in the order appended. A reply
+/// routed after an entry waits until the task has handed it on.
 pub(crate) struct DeliveryFence {
-    tickets: Mutex<Tickets>,
+    ready: Mutex<Ready>,
+    /// Entries handed on, every one in the order appended.
+    handed: AtomicU64,
+    /// The lowest point a reply waits for since `released` last woke the
+    /// replies; `u64::MAX` while none does.
+    awaited: AtomicU64,
     released: Notify,
 }
 
 #[derive(Default)]
-struct Tickets {
-    next: u64,
-    /// Each outstanding ticket, with the waker of a loop awaiting its turn.
-    outstanding: BTreeMap<u64, Option<Waker>>,
+struct Ready {
+    entries: VecDeque<Arc<MonitorBacklog>>,
+    appended: u64,
+    /// The task, while it waits for entries.
+    parked: Option<Waker>,
+    started: bool,
+}
+
+impl Ready {
+    fn append(&mut self, backlog: Arc<MonitorBacklog>) {
+        self.entries.push_back(backlog);
+        self.appended += 1;
+    }
 }
 
 impl DeliveryFence {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            tickets: Mutex::new(Tickets::default()),
+            ready: Mutex::new(Ready::default()),
+            handed: AtomicU64::new(0),
+            awaited: AtomicU64::new(u64::MAX),
             released: Notify::new(),
         })
     }
 
-    /// A ticket for a monitor frame the reader routes now.
-    pub(crate) fn issue(self: &Arc<Self>) -> Delivery {
-        let mut t = self.tickets.lock();
-        let seq = t.next;
-        t.next += 1;
-        t.outstanding.insert(seq, None);
-        Delivery {
-            fence: self.clone(),
-            seq,
+    fn append(&self, backlog: Arc<MonitorBacklog>) {
+        self.ready.lock().append(backlog);
+    }
+
+    /// Wakes the task if entries wait for it: once per read.
+    pub(crate) fn flush(&self) {
+        let parked = {
+            let mut r = self.ready.lock();
+            if r.entries.is_empty() {
+                return;
+            }
+            r.parked.take()
+        };
+        if let Some(task) = parked {
+            task.wake();
         }
     }
 
-    /// The place of a reply the reader routes now: behind every ticket
-    /// issued so far.
+    /// The place of a reply the reader routes now: behind every entry
+    /// appended so far.
     pub(crate) fn point(self: &Arc<Self>) -> FencePoint {
-        let t = self.tickets.lock();
-        if t.outstanding.is_empty() {
+        let at = self.ready.lock().appended;
+        if self.handed.load(Ordering::Acquire) >= at {
             return FencePoint(None);
         }
-        FencePoint(Some((self.clone(), t.next)))
+        FencePoint(Some((self.clone(), at)))
     }
-}
 
-/// A monitor frame's ticket in its connection's [`DeliveryFence`].
-pub(crate) struct Delivery {
-    fence: Arc<DeliveryFence>,
-    seq: u64,
-}
-
-impl Delivery {
-    /// Once this is the connection's oldest outstanding ticket: every frame
-    /// read before it has been handed on or discarded.
-    pub(crate) async fn turn(&self) {
-        std::future::poll_fn(|cx| {
-            let mut t = self.fence.tickets.lock();
-            if t.outstanding.first_key_value().map(|(&seq, _)| seq) == Some(self.seq) {
-                return Poll::Ready(());
+    /// Every entry appended so far into `batch`, or the task's waker kept
+    /// until there is one.
+    fn take(&self, batch: &mut VecDeque<Arc<MonitorBacklog>>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut r = self.ready.lock();
+        if r.entries.is_empty() {
+            if !r.parked.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                r.parked = Some(cx.waker().clone());
             }
-            let waiter = t
-                .outstanding
-                .get_mut(&self.seq)
-                .expect("a live ticket is outstanding");
-            *waiter = Some(cx.waker().clone());
-            Poll::Pending
-        })
-        .await
+            return Poll::Pending;
+        }
+        r.parked = None;
+        std::mem::swap(&mut r.entries, batch);
+        Poll::Ready(())
     }
-}
 
-impl Drop for Delivery {
-    fn drop(&mut self) {
-        let mut t = self.fence.tickets.lock();
-        let oldest = t.outstanding.first_key_value().map(|(&seq, _)| seq) == Some(self.seq);
-        t.outstanding.remove(&self.seq);
-        if !oldest {
+    /// One poll of the task: the entries appended so far handed on, then the
+    /// task parked, or queued again behind the thread's other tasks when the
+    /// reader appended more meanwhile.
+    fn hand_on_once(&self, batch: &mut VecDeque<Arc<MonitorBacklog>>, cx: &mut Context<'_>) {
+        if self.take(batch, cx).is_pending() {
             return;
         }
-        // The turn passes to the new oldest ticket alone, and a point waits
-        // on the oldest only.
-        let next = t
-            .outstanding
-            .first_entry()
-            .and_then(|mut e| e.get_mut().take());
-        drop(t);
-        if let Some(next) = next {
-            next.wake();
+        self.hand_on(batch);
+        let mut r = self.ready.lock();
+        if r.entries.is_empty() {
+            r.parked = Some(cx.waker().clone());
+        } else {
+            drop(r);
+            cx.waker().wake_by_ref();
         }
-        self.fence.released.notify_waiters();
     }
+
+    fn hand_on(&self, batch: &mut VecDeque<Arc<MonitorBacklog>>) {
+        for backlog in batch.drain(..) {
+            backlog.hand_on();
+            let handed = self.handed.fetch_add(1, Ordering::SeqCst) + 1;
+            if handed >= self.awaited.load(Ordering::SeqCst) {
+                self.awaited.store(u64::MAX, Ordering::SeqCst);
+                self.released.notify_waiters();
+            }
+        }
+    }
+
+    /// Hands on every entry appended so far, as the task does once woken.
+    #[cfg(test)]
+    pub(crate) fn hand_on_ready(&self) {
+        let mut batch = std::mem::take(&mut self.ready.lock().entries);
+        self.hand_on(&mut batch);
+    }
+}
+
+/// A dropped fence ends its task, which holds it only while it hands on.
+impl Drop for DeliveryFence {
+    fn drop(&mut self) {
+        if let Some(task) = self.ready.get_mut().parked.take() {
+            task.wake();
+        }
+    }
+}
+
+async fn deliver_ready(fence: Weak<DeliveryFence>) {
+    let mut batch = VecDeque::new();
+    std::future::poll_fn(|cx| match fence.upgrade() {
+        Some(f) => {
+            f.hand_on_once(&mut batch, cx);
+            Poll::Pending
+        }
+        None => Poll::Ready(()),
+    })
+    .await
 }
 
 /// A reply's place in its connection's [`DeliveryFence`]; `None` when no
-/// monitor frame was outstanding as it was routed.
+/// entry was waiting to be handed on as it was routed.
+#[derive(Clone, Default)]
 pub(crate) struct FencePoint(Option<(Arc<DeliveryFence>, u64)>);
 
 impl FencePoint {
-    /// Once every ticket issued before this point is released.
+    pub(crate) fn is_reached(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|(fence, at)| fence.handed.load(Ordering::Acquire) >= *at)
+    }
+
+    /// Once every entry appended before this point is handed on.
     pub(crate) async fn reached(self) {
         let Some((fence, at)) = self.0 else {
             return;
@@ -503,13 +732,8 @@ impl FencePoint {
             let released = fence.released.notified();
             let mut released = std::pin::pin!(released);
             released.as_mut().enable();
-            if fence
-                .tickets
-                .lock()
-                .outstanding
-                .first_key_value()
-                .is_none_or(|(&oldest, _)| oldest >= at)
-            {
+            fence.awaited.fetch_min(at, Ordering::SeqCst);
+            if fence.handed.load(Ordering::SeqCst) >= at {
                 return;
             }
             released.await;
@@ -601,15 +825,61 @@ mod tests {
         )
     }
 
-    fn armed(limit: usize, pipeline: bool) -> (MonitorSink, MonitorStream) {
-        let (sink, q) = MonitorSink::new(limit, pipeline);
+    fn armed_on(
+        fence: &Arc<DeliveryFence>,
+        limit: usize,
+        pipeline: bool,
+    ) -> (MonitorSink, MonitorStream) {
+        let (sink, q) = MonitorSink::new(limit, pipeline, fence);
         q.arm(Arc::new(intro()), Arc::default());
         (sink, q)
     }
 
-    /// A ticket no reply waits on.
-    fn untracked() -> Delivery {
-        DeliveryFence::new().issue()
+    fn armed(limit: usize, pipeline: bool) -> (MonitorSink, MonitorStream) {
+        armed_on(&DeliveryFence::new(), limit, pipeline)
+    }
+
+    /// What a step was handed, in order, tagged with the step's name.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<String>>>);
+
+    impl Log {
+        fn step(&self, name: &'static str) -> Box<dyn Deliver> {
+            Box::new(Recorder {
+                name,
+                log: self.clone(),
+                ends_after: usize::MAX,
+            })
+        }
+
+        fn taken(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock())
+        }
+    }
+
+    struct Recorder {
+        name: &'static str,
+        log: Log,
+        ends_after: usize,
+    }
+
+    impl Deliver for Recorder {
+        fn deliver(&mut self, frame: &Frame) -> bool {
+            let entry = match frame.payload.get(4) {
+                Some(0x00) => {
+                    let (_, a, b, c) = read(frame);
+                    format!("{} {a}{b}{c}", self.name)
+                }
+                _ => format!("{} control", self.name),
+            };
+            self.log.0.lock().push(entry);
+            self.ends_after -= 1;
+            self.ends_after > 0
+        }
+
+        fn closed(&mut self) {
+            self.log.0.lock().push(format!("{} closed", self.name));
+        }
     }
 
     /// Poll `f` once: is it ready?
@@ -625,7 +895,7 @@ mod tests {
     fn backlog_bounds_at_queue_size_and_squashes_the_tail() {
         let (sink, q) = armed(4, false);
         for i in 1..=20 {
-            sink.push(data(&["a"], (i, 0, 0)), untracked());
+            sink.push(data(&["a"], (i, 0, 0)));
         }
         let (n_squash, max_queue, n_queue) = q.counters();
         assert_eq!(n_queue, 4, "the backlog must stop at queueSize");
@@ -639,11 +909,11 @@ mod tests {
     #[test]
     fn the_squashed_tail_carries_the_union_of_the_merged_leaves() {
         let (sink, q) = armed(1, false);
-        sink.push(data(&["a"], (1, 0, 0)), untracked());
-        sink.push(data(&["b"], (0, 2, 0)), untracked());
-        sink.push(data(&["c"], (0, 0, 3)), untracked());
+        sink.push(data(&["a"], (1, 0, 0)));
+        sink.push(data(&["b"], (0, 2, 0)));
+        sink.push(data(&["c"], (0, 0, 3)));
         assert_eq!(q.counters(), (2, 1, 1));
-        let (f, _) = q.inner.lock().q.pop_front().expect("one entry");
+        let f = q.inner.lock().q.pop_front().expect("one entry");
         let (changed, a, b, c) = read(&f);
         assert_eq!(
             changed,
@@ -658,14 +928,14 @@ mod tests {
     #[test]
     fn a_control_frame_is_appended_past_the_bound_and_never_squashed() {
         let (sink, q) = armed(2, false);
-        sink.push(data(&["a"], (1, 0, 0)), untracked());
-        sink.push(data(&["a"], (2, 0, 0)), untracked());
-        sink.push(frame(0x10, Vec::new()), untracked()); // FINISH, queue already full
-        sink.push(data(&["a"], (3, 0, 0)), untracked()); // tail is the FINISH
+        sink.push(data(&["a"], (1, 0, 0)));
+        sink.push(data(&["a"], (2, 0, 0)));
+        sink.push(frame(0x10, Vec::new())); // FINISH, queue already full
+        sink.push(data(&["a"], (3, 0, 0))); // tail is the FINISH
         assert_eq!(q.counters().0, 0);
         let g = q.inner.lock();
         assert_eq!(g.q.len(), 4, "the FINISH and the post-FINISH DATA append");
-        assert_eq!(g.q[2].0.payload[4], 0x10, "the FINISH survives in place");
+        assert_eq!(g.q[2].payload[4], 0x10, "the FINISH survives in place");
     }
 
     /// pvxs disables the squash under `pipeline` (`clientmon.cpp:686`) —
@@ -675,7 +945,7 @@ mod tests {
     fn pipeline_disables_the_squash() {
         let (sink, q) = armed(2, true);
         for i in 1..=6 {
-            sink.push(data(&["a"], (i, 0, 0)), untracked());
+            sink.push(data(&["a"], (i, 0, 0)));
         }
         let (n_squash, _, n_queue) = q.counters();
         assert_eq!((n_squash, n_queue), (0, 6));
@@ -688,7 +958,7 @@ mod tests {
     #[epics_macros_rs::epics_test]
     async fn dropping_the_sink_drains_then_ends_recv() {
         let (sink, q) = armed(4, false);
-        sink.push(data(&["a"], (1, 0, 0)), untracked());
+        sink.push(data(&["a"], (1, 0, 0)));
         drop(sink);
         assert!(q.recv().await.is_some(), "queued frames drain first");
         assert!(q.recv().await.is_none(), "then the stream ends");
@@ -699,108 +969,334 @@ mod tests {
     /// drain loop rejects on that first frame.
     #[test]
     fn an_unarmed_backlog_appends_rather_than_merging() {
-        let (sink, q) = MonitorSink::new(1, false);
-        sink.push(data(&["a"], (1, 0, 0)), untracked());
-        sink.push(data(&["b"], (0, 2, 0)), untracked());
+        let (sink, q) = MonitorSink::new(1, false, &DeliveryFence::new());
+        sink.push(data(&["a"], (1, 0, 0)));
+        sink.push(data(&["b"], (0, 2, 0)));
         let (n_squash, _, n_queue) = q.counters();
         assert_eq!((n_squash, n_queue), (0, 2));
     }
 
-    /// A reply waits for the tickets issued before its point and for no
-    /// ticket issued after it.
+    /// Frames of several subscriptions reach their steps in the order the
+    /// reader routed them, each subscription's in its own order, and a reply
+    /// routed after them waits until the last is handed on.
     #[test]
-    fn a_point_waits_for_the_tickets_issued_before_it_only() {
+    fn a_fence_hands_frames_on_in_wire_order_then_releases_the_reply() {
         let fence = DeliveryFence::new();
-        let before = fence.issue();
-        let point = fence.point();
-        let _after = fence.issue();
-        let mut reached = std::pin::pin!(point.reached());
+        let log = Log::default();
+        let (sink_a, a) = armed_on(&fence, 4, false);
+        let (sink_b, b) = armed_on(&fence, 4, false);
+        a.attach_unrun(log.step("a"));
+        b.attach_unrun(log.step("b"));
+        sink_a.push(data(&["a"], (1, 0, 0)));
+        sink_b.push(data(&["a"], (2, 0, 0)));
+        sink_a.push(data(&["a"], (3, 0, 0)));
+        let mut reached = std::pin::pin!(fence.point().reached());
+        sink_b.push(data(&["a"], (4, 0, 0)));
         assert!(!ready(reached.as_mut()));
-        drop(before);
+        fence.hand_on_ready();
+        assert_eq!(log.taken(), ["a 100", "b 200", "a 300", "b 400"]);
         assert!(ready(reached.as_mut()));
     }
 
-    /// Subscriptions drain on their own tasks, so tickets release out of
-    /// order; a younger release does not let the point past an older one.
+    /// A reply is released as the fence passes its point, not once the rest
+    /// of the batch's callbacks have run.
     #[test]
-    fn a_point_holds_until_its_oldest_ticket_releases() {
+    fn a_reply_is_released_before_the_callbacks_behind_its_point() {
+        struct Sees(Arc<Woken>, Arc<AtomicU32>);
+        impl Deliver for Sees {
+            fn deliver(&mut self, _: &Frame) -> bool {
+                let woken = self.0.0.load(std::sync::atomic::Ordering::SeqCst);
+                self.1.store(woken as u32, Ordering::SeqCst);
+                true
+            }
+            fn closed(&mut self) {}
+        }
         let fence = DeliveryFence::new();
-        let older = fence.issue();
-        let younger = fence.issue();
+        let woken = Arc::new(Woken::default());
+        let seen = Arc::new(AtomicU32::new(0));
+        let (sink_a, a) = armed_on(&fence, 4, false);
+        let (sink_b, b) = armed_on(&fence, 4, false);
+        a.attach_unrun(Log::default().step("a"));
+        b.attach_unrun(Box::new(Sees(woken.clone(), seen.clone())));
+        sink_a.push(data(&["a"], (1, 0, 0)));
         let mut reached = std::pin::pin!(fence.point().reached());
-        drop(younger);
-        assert!(!ready(reached.as_mut()));
-        drop(older);
+        sink_b.push(data(&["a"], (2, 0, 0)));
+        let waker = Waker::from(woken.clone());
+        assert!(
+            reached
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        fence.hand_on_ready();
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            1,
+            "the reply was woken before the callback behind its point ran"
+        );
         assert!(ready(reached.as_mut()));
+    }
+
+    /// A squash past the bound takes no place of its own: the merged tail is
+    /// handed on once, at its own older place, and a reply routed after the
+    /// merge waits for it. Revert-verify: appending an entry per squash
+    /// hands the tail on twice.
+    #[test]
+    fn a_squash_adds_no_entry_and_the_merge_is_handed_on_at_the_tails_place() {
+        let fence = DeliveryFence::new();
+        let log = Log::default();
+        let (sink, q) = armed_on(&fence, 1, false);
+        q.attach_unrun(log.step("q"));
+        sink.push(data(&["a"], (1, 0, 0)));
+        sink.push(data(&["b"], (0, 2, 0)));
+        let mut reached = std::pin::pin!(fence.point().reached());
+        assert_eq!(q.counters().0, 1, "the second frame squashed");
+        assert!(!ready(reached.as_mut()));
+        fence.hand_on_ready();
+        assert_eq!(log.taken(), ["q 120"]);
+        assert!(ready(reached.as_mut()));
+    }
+
+    /// A closed slot is reported to the step once, after what it queued.
+    #[test]
+    fn a_closed_backlog_tells_its_step_after_the_frames_it_held() {
+        let fence = DeliveryFence::new();
+        let log = Log::default();
+        let (sink, q) = armed_on(&fence, 4, false);
+        q.attach_unrun(log.step("q"));
+        sink.push(data(&["a"], (1, 0, 0)));
+        sink.push(data(&["a"], (2, 0, 0)));
+        drop(sink);
+        fence.hand_on_ready();
+        assert_eq!(log.taken(), ["q 100", "q 200", "q closed"]);
+        fence.hand_on_ready();
+        assert!(log.taken().is_empty(), "closed is told once");
+    }
+
+    /// A step that reports its cycle ended is detached: what is queued
+    /// behind it, and its slot's close, reach no one.
+    #[test]
+    fn a_step_that_ends_is_detached() {
+        let fence = DeliveryFence::new();
+        let log = Log::default();
+        let (sink, q) = armed_on(&fence, 4, false);
+        q.attach_unrun(Box::new(Recorder {
+            name: "q",
+            log: log.clone(),
+            ends_after: 1,
+        }));
+        sink.push(data(&["a"], (1, 0, 0)));
+        sink.push(data(&["a"], (2, 0, 0)));
+        drop(sink);
+        fence.hand_on_ready();
+        assert_eq!(log.taken(), ["q 100"]);
+    }
+
+    /// A cycle that ends leaves nothing for a reply to wait on and its step
+    /// runs no more: what it never took, and what is routed to its
+    /// still-registered slot afterwards, is discarded.
+    #[test]
+    fn dropping_the_stream_discards_what_is_queued_and_its_step() {
+        let fence = DeliveryFence::new();
+        let log = Log::default();
+        let (sink, q) = armed_on(&fence, 4, false);
+        q.attach_unrun(log.step("q"));
+        sink.push(data(&["a"], (1, 0, 0)));
+        let mut reached = std::pin::pin!(fence.point().reached());
+        drop(q);
+        sink.push(data(&["a"], (2, 0, 0)));
+        fence.hand_on_ready();
+        assert!(log.taken().is_empty());
+        assert!(ready(reached.as_mut()));
+    }
+
+    /// A stream dropped by its own step's callback cannot take the running
+    /// step; the fence drops it once the callback returns. Revert-verify:
+    /// skipping the re-check after `deliver` keeps the step attached.
+    #[test]
+    fn a_stream_dropped_while_its_step_runs_detaches_the_step_after() {
+        struct DropsStream {
+            stream: Arc<Mutex<Option<MonitorStream>>>,
+            handed: Arc<AtomicU32>,
+            _held: Arc<()>,
+        }
+        impl Deliver for DropsStream {
+            fn deliver(&mut self, _: &Frame) -> bool {
+                self.handed.fetch_add(1, Ordering::Relaxed);
+                let stream = self.stream.lock().take();
+                drop(stream);
+                true
+            }
+            fn closed(&mut self) {}
+        }
+        let fence = DeliveryFence::new();
+        let (sink, q) = armed_on(&fence, 4, false);
+        let stream = Arc::new(Mutex::new(None));
+        let handed = Arc::new(AtomicU32::new(0));
+        let held = Arc::new(());
+        q.attach_unrun(Box::new(DropsStream {
+            stream: stream.clone(),
+            handed: handed.clone(),
+            _held: held.clone(),
+        }));
+        *stream.lock() = Some(q);
+        sink.push(data(&["a"], (1, 0, 0)));
+        fence.hand_on_ready();
+        assert_eq!(Arc::strong_count(&held), 1);
+        sink.push(data(&["a"], (2, 0, 0)));
+        fence.hand_on_ready();
+        assert_eq!(handed.load(Ordering::Relaxed), 1);
+    }
+
+    /// The reader wakes the fence's task once per read, not per frame, and
+    /// only while entries wait. Revert-verify: waking in `push` wakes it per
+    /// frame.
+    #[test]
+    fn the_fence_is_woken_once_per_flush_with_entries() {
+        let fence = DeliveryFence::new();
+        let (sink, q) = armed_on(&fence, 4, false);
+        q.attach_unrun(Log::default().step("q"));
+        fence.hand_on_ready();
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(woken.clone());
+        let mut batch = VecDeque::new();
+        let mut cx = Context::from_waker(&waker);
+        assert!(fence.take(&mut batch, &mut cx).is_pending());
+        fence.flush();
+        assert_eq!(woken.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        sink.push(data(&["a"], (1, 0, 0)));
+        sink.push(data(&["a"], (2, 0, 0)));
+        assert_eq!(woken.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        fence.flush();
+        fence.flush();
+        assert_eq!(woken.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(fence.take(&mut batch, &mut cx).is_ready());
+        assert_eq!(batch.len(), 2);
+    }
+
+    /// A read routed while the fence's task waits is handed on whole: its
+    /// updates are behind no busy consumer. Revert-verify: bounding them at
+    /// queueSize hands on two, the second merging four.
+    #[test]
+    fn a_read_routed_while_the_task_waits_is_handed_on_whole() {
+        let fence = DeliveryFence::new();
+        let log = Log::default();
+        let (sink, q) = armed_on(&fence, 2, false);
+        q.attach_unrun(log.step("q"));
+        let mut batch = VecDeque::new();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(fence.take(&mut batch, &mut cx).is_pending());
+        for i in 1..=5 {
+            sink.push(data(&["a"], (i, 0, 0)));
+        }
+        fence.flush();
+        assert!(fence.take(&mut batch, &mut cx).is_ready());
+        fence.hand_on(&mut batch);
+        assert_eq!(log.taken(), ["q 100", "q 200", "q 300", "q 400", "q 500"]);
+        assert_eq!(q.counters().0, 0);
+    }
+
+    /// Updates routed while the task hands on earlier ones squash past
+    /// queueSize, and a task that took entries before the read's wake is
+    /// busy. Revert-verify: leaving the task parked once `take` returns
+    /// entries lets its backlog grow past queueSize.
+    #[test]
+    fn updates_routed_while_the_task_hands_on_squash_past_queue_size() {
+        let fence = DeliveryFence::new();
+        let log = Log::default();
+        let (sink, q) = armed_on(&fence, 2, false);
+        q.attach_unrun(log.step("q"));
+        let mut batch = VecDeque::new();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(fence.take(&mut batch, &mut cx).is_pending());
+        sink.push(data(&["a"], (1, 0, 0)));
+        assert!(fence.take(&mut batch, &mut cx).is_ready());
+        for i in 2..=5 {
+            sink.push(data(&["a"], (i, 0, 0)));
+        }
+        assert_eq!(q.counters(), (3, 2, 2));
+        fence.hand_on(&mut batch);
+        fence.hand_on_ready();
+        assert_eq!(log.taken(), ["q 100", "q 500"]);
+    }
+
+    /// A circuit whose updates never stop leaves its client's callback thread
+    /// to the thread's other tasks: another circuit's update is handed on, and
+    /// the close's sync with the thread returns. Revert-verify: handing on
+    /// every batch in one poll never lets either run.
+    #[epics_macros_rs::epics_test]
+    async fn a_saturated_circuit_leaves_the_callback_thread_to_the_others() {
+        use fact_budget::FACT_BUDGET;
+        struct Refeeds(Arc<Mutex<Option<(MonitorSink, Arc<DeliveryFence>)>>>);
+        impl Deliver for Refeeds {
+            fn deliver(&mut self, _: &Frame) -> bool {
+                if let Some((sink, fence)) = &*self.0.lock() {
+                    sink.push(data(&["a"], (1, 0, 0)));
+                    fence.flush();
+                }
+                true
+            }
+            fn closed(&mut self) {}
+        }
+
+        let pool = super::super::channel::ConnectionPool::new();
+        let on = DeliveryTask {
+            thread: pool.callbacks().expect("callback thread"),
+            reactor: crate::test_reactor(),
+        };
+        let busy = DeliveryFence::new();
+        let (sink, saturated) = armed_on(&busy, 4, false);
+        sink.push(data(&["a"], (1, 0, 0)));
+        let refeed = Arc::new(Mutex::new(Some((sink, busy.clone()))));
+        saturated.attach(Box::new(Refeeds(refeed.clone())), &on);
+
+        let other = DeliveryFence::new();
+        let log = Log::default();
+        let (sink, q) = armed_on(&other, 4, false);
+        q.attach(log.step("q"), &on);
+        sink.push(data(&["a"], (2, 0, 0)));
+        let point = other.point();
+        other.flush();
+        epics_base_rs::runtime::task::timeout(FACT_BUDGET, point.reached())
+            .await
+            .expect("the other circuit's update is handed on");
+        assert_eq!(log.taken(), ["q 200"]);
+
+        let (synced_tx, synced) = tokio::sync::oneshot::channel();
+        let closing = Arc::clone(&pool);
+        std::thread::spawn(move || {
+            closing.sync_callbacks();
+            let _ = synced_tx.send(());
+        });
+        epics_base_rs::runtime::task::timeout(FACT_BUDGET, synced)
+            .await
+            .expect("the close's sync returns")
+            .expect("synced");
+        drop(refeed.lock().take());
+    }
+
+    /// A fence nothing holds any more ends the task waiting on it.
+    #[test]
+    fn dropping_the_fence_wakes_its_task() {
+        let fence = DeliveryFence::new();
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(woken.clone());
+        let mut batch = VecDeque::new();
+        assert!(
+            fence
+                .take(&mut batch, &mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(fence);
+        assert_eq!(woken.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[derive(Default)]
-    struct Woken(std::sync::atomic::AtomicBool);
+    struct Woken(std::sync::atomic::AtomicUsize);
 
     impl std::task::Wake for Woken {
         fn wake(self: Arc<Self>) {
-            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-    }
-
-    /// A ticket's turn comes once every older ticket releases, in any
-    /// order, and the release that makes it the oldest wakes it; a younger
-    /// release does not. Revert-verify: waking only the points fails it.
-    #[test]
-    fn a_turn_comes_when_every_older_ticket_releases() {
-        let fence = DeliveryFence::new();
-        let older = fence.issue();
-        let middle = fence.issue();
-        let last = fence.issue();
-        let woken = Arc::new(Woken::default());
-        let waker = Waker::from(woken.clone());
-        let mut turn = std::pin::pin!(last.turn());
-        let mut poll = || {
-            turn.as_mut()
-                .poll(&mut std::task::Context::from_waker(&waker))
-                .is_ready()
-        };
-        assert!(!poll());
-        drop(middle);
-        assert!(!woken.0.swap(false, std::sync::atomic::Ordering::SeqCst));
-        assert!(!poll());
-        drop(older);
-        assert!(woken.0.swap(false, std::sync::atomic::Ordering::SeqCst));
-        assert!(poll());
-    }
-
-    /// A squash releases the merged frame's ticket and the tail keeps its
-    /// own, the older, so a reply routed between the two still waits for
-    /// the tail. Revert-verify: putting the merged frame's ticket on the
-    /// tail fails it.
-    #[epics_macros_rs::epics_test]
-    async fn a_squash_keeps_the_tails_ticket() {
-        let fence = DeliveryFence::new();
-        let (sink, q) = armed(1, false);
-        sink.push(data(&["a"], (1, 0, 0)), fence.issue());
-        let mut reached = std::pin::pin!(fence.point().reached());
-        sink.push(data(&["b"], (0, 2, 0)), fence.issue());
-        assert_eq!(q.counters().0, 1, "the second frame squashed");
-        assert!(!ready(reached.as_mut()));
-        let (_, delivered) = q.recv().await.expect("the merged tail");
-        assert!(!ready(reached.as_mut()), "taken is not yet handed on");
-        drop(delivered);
-        assert!(ready(reached.as_mut()));
-    }
-
-    /// A drain loop that ends leaves nothing for a reply to wait on: what
-    /// it never took, and what is routed to its still-registered slot
-    /// afterwards, is discarded.
-    #[test]
-    fn dropping_the_stream_discards_its_tickets() {
-        let fence = DeliveryFence::new();
-        let (sink, q) = armed(4, false);
-        sink.push(data(&["a"], (1, 0, 0)), fence.issue());
-        let mut reached = std::pin::pin!(fence.point().reached());
-        assert!(!ready(reached.as_mut()));
-        drop(q);
-        assert!(ready(reached.as_mut()));
-        sink.push(data(&["a"], (2, 0, 0)), fence.issue());
-        assert!(fence.tickets.lock().outstanding.is_empty());
     }
 }

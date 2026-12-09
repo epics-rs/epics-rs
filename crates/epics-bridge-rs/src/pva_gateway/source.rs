@@ -3278,18 +3278,25 @@ ASG(LOCKED) {
 
     /// The search responder awaits each name on the thread that reads its
     /// socket, so the pvlist is matched elsewhere: the first poll of a
-    /// SEARCH for a name the pvlist has not decided yet is still pending.
+    /// SEARCH for a name the pvlist has not decided yet leaves its match on
+    /// the lane.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn a_searchs_first_poll_matches_no_pvlist() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let src = make_source();
         src.set_pvlist(pvlist(".* DENY\n"));
+        let lane = MatchLane::pva_gateway().hold();
         let mut search =
             std::pin::pin!(src.searchable_from(b"GW:PV", "10.1.2.3:5076".parse().unwrap()));
         let first = search
             .as_mut()
             .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
         assert!(first.is_pending(), "matched on the first poll");
+        assert_eq!(lane.waiting(), 1, "the SEARCH's match waits on the lane");
+        drop(lane);
         assert!(!search.await);
     }
 
@@ -3329,6 +3336,105 @@ ASG(LOCKED) {
         let reply = decode_search_response(&frame).unwrap();
         assert!(reply.found);
         assert_eq!(reply.cids, [7]);
+    }
+
+    /// What `lookup` answers on its first poll, the one poll the search
+    /// responder gives it before looking it up in the background.
+    #[cfg(tokio_backend)]
+    fn on_the_spot(lookup: impl std::future::Future<Output = bool>) -> Option<bool> {
+        let lookup = std::pin::pin!(tokio::task::unconstrained(lookup));
+        match lookup.poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+            std::task::Poll::Ready(found) => Some(found),
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    /// A reloaded list decides every name afresh: a name the old list had
+    /// decided, and answered on the spot, is refused once a reload denies
+    /// it, on SEARCH and CREATE alike.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_denying_a_decided_name_refuses_it() {
+        let (upstream, _pv) = writable_upstream("US:A");
+        let src = source_pinned_at(upstream.tcp_addr());
+        let ctx = make_ctx("", "", "anonymous");
+        let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
+        src.store_policy(None, pvlist(".* ALLOW\n")).await;
+        assert!(src.searchable_from(b"US:A", peer).await);
+        assert_eq!(on_the_spot(src.searchable_from(b"US:A", peer)), Some(true));
+
+        src.store_policy(None, pvlist(".* ALLOW\nUS:A DENY\n"))
+            .await;
+        assert_ne!(
+            on_the_spot(src.searchable_from(b"US:A", peer)),
+            Some(true),
+            "answered from the list the reload replaced"
+        );
+        assert!(!src.searchable_from(b"US:A", peer).await);
+        assert!(!src.has_pv_checked(b"US:A", ctx).await);
+    }
+
+    /// A match on the lane when a reload lands answers from the list it
+    /// began on, so the CREATE it serves is told the name exists; the
+    /// channel then opens under the new list, which closes it, and the
+    /// next CREATE is refused.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_match_in_flight_across_a_reload_opens_no_channel() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (upstream, _pv) = writable_upstream("US:A");
+        let src = source_pinned_at(upstream.tcp_addr());
+        let ctx = make_ctx("", "", "anonymous");
+        src.store_policy(None, pvlist(".* ALLOW\n")).await;
+
+        let lane = MatchLane::pva_gateway().hold();
+        let create = tokio::spawn({
+            let (src, ctx) = (src.clone(), ctx.clone());
+            async move { src.has_pv_checked(b"US:A", ctx).await }
+        });
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while lane.waiting() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the match reached the lane");
+        src.store_policy(None, pvlist(".* ALLOW\nUS:A DENY\n"))
+            .await;
+        drop(lane);
+        assert!(
+            create.await.unwrap(),
+            "the match answered from the list it began on"
+        );
+
+        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        src.notify_channel_open(b"US:A", &ctx, &ChannelControl::new(1, tx));
+        assert_eq!(closed.try_recv().ok().map(|c| c.sid()), Some(1));
+        assert!(!src.has_pv_checked(b"US:A", ctx).await);
+    }
+
+    /// A reload that allows a name the old list had decided to refuse
+    /// answers it, and its channel stays open.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_allowing_a_refused_name_answers_it() {
+        let (upstream, _pv) = writable_upstream("US:B");
+        let src = source_pinned_at(upstream.tcp_addr());
+        let ctx = make_ctx("", "", "anonymous");
+        let peer: SocketAddr = "10.1.2.3:5076".parse().unwrap();
+        src.store_policy(None, pvlist(".* ALLOW\nUS:B DENY\n"))
+            .await;
+        assert!(!src.searchable_from(b"US:B", peer).await);
+        assert_eq!(on_the_spot(src.searchable_from(b"US:B", peer)), Some(false));
+
+        src.store_policy(None, pvlist(".* ALLOW\n")).await;
+        assert!(src.searchable_from(b"US:B", peer).await);
+        assert!(src.has_pv_checked(b"US:B", ctx.clone()).await);
+        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        src.notify_channel_open(b"US:B", &ctx, &ChannelControl::new(1, tx));
+        assert!(closed.try_recv().is_err(), "the allowed channel was closed");
     }
 
     /// A name the pvlist refuses is answered for no peer and never reaches

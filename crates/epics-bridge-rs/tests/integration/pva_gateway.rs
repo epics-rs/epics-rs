@@ -3285,6 +3285,89 @@ async fn a_pvlist_alias_routes_to_the_upstream_name() {
     assert!(!cached.iter().any(|n| n == "GW:REAL"), "{cached:?}");
 }
 
+/// Swap `text`, read as the gateway reads a pvlist, into `gw`.
+fn reload_pvlist(gw: &PvaGateway, text: &str) {
+    gw.source().set_pvlist(Some(Arc::new(
+        epics_bridge_rs::pvlist::parse_pvlist(text, epics_bridge_rs::pvlist::PvListSyntax::P4P)
+            .unwrap(),
+    )));
+}
+
+/// A reload that denies a name refuses the next GET of it, and ends the
+/// monitor open on it, as a revoked READ would, by the upstream's next
+/// update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_denying_a_name_refuses_its_get_and_ends_its_monitor() {
+    let (_us, us_addr, us_pv) = spawn_upstream("US:LIVE", 3.5);
+    let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\n").await;
+    let ds = gw.client_config();
+    assert_eq!(
+        get_double(ds.pvget_full("US:LIVE").await.expect("allowed get")),
+        3.5
+    );
+    let (seen, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let monitor = ds.clone();
+    tokio::spawn(async move {
+        monitor
+            .pvmonitor_events("US:LIVE", None, MonitorEventMask::default(), move |ev| {
+                let _ = seen.send(ev);
+            })
+            .await
+    });
+    tokio::time::timeout(FACT_BUDGET, async {
+        while !matches!(
+            events.recv().await.expect("the monitor ended unread"),
+            MonitorEvent::Data { .. }
+        ) {}
+    })
+    .await
+    .expect("the monitor's first value");
+
+    reload_pvlist(&gw, ".* ALLOW\nUS:LIVE DENY\n");
+    ds.pvget_full("US:LIVE")
+        .await
+        .expect_err("a GET of the denied name");
+    us_pv.try_post(nt_double_value(4.5));
+    let after = tokio::time::timeout(FACT_BUDGET, async {
+        let mut after = Vec::new();
+        while let Some(event) = events.recv().await {
+            let ended = matches!(event, MonitorEvent::Finished | MonitorEvent::Disconnected);
+            after.push(event);
+            if ended {
+                break;
+            }
+        }
+        after
+    })
+    .await
+    .expect("the monitor outlived the reload");
+    assert!(matches!(after[..], [MonitorEvent::Finished]), "{after:?}");
+}
+
+/// A reload that allows a name the gateway refused serves it. The client
+/// asked again is a new one: a refused direct CREATE holds its client off
+/// for `DIRECT_REFUSAL_HOLDOFF`, which no reload shortens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_allowing_a_name_serves_it() {
+    let (_us, us_addr, _pv) = spawn_upstream("US:LATER", 6.25);
+    let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\nUS:LATER DENY\n").await;
+    gw.client_config()
+        .pvget_full("US:LATER")
+        .await
+        .expect_err("a GET of the denied name");
+
+    reload_pvlist(&gw, ".* ALLOW\n");
+    assert_eq!(
+        get_double(
+            gw.client_config()
+                .pvget_full("US:LATER")
+                .await
+                .expect("served after the reload")
+        ),
+        6.25
+    );
+}
+
 /// An `InpClient` whose inputs subscribe but never post.
 struct SilentInput;
 

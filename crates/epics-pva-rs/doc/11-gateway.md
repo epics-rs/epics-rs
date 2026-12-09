@@ -188,9 +188,9 @@ bound). `EVALUATION ORDER DENY, ALLOW` logs p4p's warning and changes
 nothing, so a matching `DENY` always refuses; `EVALUATION ORDER` takes
 p4p's spelling only, capitals with `, ` between the two. p4p reads the
 file bottom up and skips a line whose pattern text an `ALLOW` or `ALIAS`
-line below it has, so a `DENY` above such a line denies nothing. Where p4p's
-parser differs otherwise, C ca-gateway's rules remain: `PATTERN`/`PV`
-are synonyms of `ALLOW`. A `$` inside a pattern does not match before a name's final
+line below it has, so a `DENY` above such a line denies nothing.
+`PATTERN` and `PV`, ca-gateway's synonyms of `ALLOW`, are unknown
+commands, as in p4p. A `$` inside a pattern does not match before a name's final
 newline as Python's does. Search and channel
 creation match against the client's address, so `DENY FROM host`
 withholds a name from that host only; host names resolve when the file

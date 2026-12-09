@@ -99,6 +99,7 @@ pub struct PvListSyntax {
     pub asl_word: AslWord,
     pub order_line: OrderLine,
     pub repeated_pattern: RepeatedPattern,
+    pub allow_commands: AllowCommands,
 }
 
 impl PvListSyntax {
@@ -111,6 +112,7 @@ impl PvListSyntax {
         asl_word: AslWord::IntegerPrefix,
         order_line: OrderLine::Either,
         repeated_pattern: RepeatedPattern::Rule,
+        allow_commands: AllowCommands::AllowPatternPv,
     };
     /// p4p's: `asl = int(parts[n] if len(parts)>n else '0')`
     /// (`asLib/pvlist.py`).
@@ -122,7 +124,35 @@ impl PvListSyntax {
         asl_word: AslWord::PythonInt,
         order_line: OrderLine::AllowDenyOnly,
         repeated_pattern: RepeatedPattern::Skipped,
+        allow_commands: AllowCommands::Allow,
     };
+}
+
+/// The commands that allow a pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowCommands {
+    /// ca-gateway's: `ALLOW`, and `PATTERN` and `PV`, which predate it
+    /// (`gateAs.cc:617-621`).
+    AllowPatternPv,
+    /// p4p's: `ALLOW` alone; `PATTERN` and `PV` are unknown commands, which
+    /// refuse the file.
+    Allow,
+}
+
+impl AllowCommands {
+    fn allows(self, command: &[u8]) -> bool {
+        match self {
+            Self::AllowPatternPv => matches!(command, b"ALLOW" | b"PATTERN" | b"PV"),
+            Self::Allow => command == b"ALLOW",
+        }
+    }
+
+    fn known(self) -> &'static str {
+        match self {
+            Self::AllowPatternPv => "ALLOW/PATTERN/PV/DENY/ALIAS",
+            Self::Allow => "ALLOW/DENY/ALIAS",
+        }
+    }
 }
 
 /// What a line does whose pattern text is that of an ALLOW or ALIAS rule
@@ -1269,7 +1299,7 @@ fn parse_rule(
         // therefore plain synonyms for ALLOW (they predate the ALLOW keyword
         // and remain accepted for legacy pvlist files). Rejecting them broke
         // load/reload of C-compatible pvlist files that use the older syntax.
-        b"ALLOW" | b"PATTERN" | b"PV" => {
+        command if syntax.allow_commands.allows(command) => {
             let pattern = syntax.patterns.allow(pattern, pattern_str, lineno)?;
             let (asg, asl) = parse_asg_asl(&mut tokens, lineno, syntax)?;
             Ok(PvListEntry::Allow { pattern, asg, asl })
@@ -1335,8 +1365,9 @@ fn parse_rule(
             })
         }
         other => Err(BridgeError::GroupConfigError(format!(
-            "line {lineno}: unknown keyword '{}', expected ALLOW/PATTERN/PV/DENY/ALIAS",
-            String::from_utf8_lossy(other)
+            "line {lineno}: unknown keyword '{}', expected {}",
+            String::from_utf8_lossy(other),
+            syntax.allow_commands.known()
         ))),
     }
 }
@@ -1810,6 +1841,27 @@ mod tests {
             err.contains("line 1") && err.contains("missing keyword"),
             "{err}"
         );
+    }
+
+    /// p4p knows `ALLOW` alone: `PATTERN` and `PV`, ca-gateway's older
+    /// synonyms of it, refuse a p4p file as unknown commands, unless a grant
+    /// below repeats the pattern, which skips the line unread.
+    #[test]
+    fn p4p_refuses_pattern_and_pv() {
+        for command in ["PATTERN", "PV", "pattern", "Pv"] {
+            let text = format!("A {command} G 1\n");
+            assert_eq!(parse_ca(&text).unwrap().match_name("A").unwrap().asl, 1);
+            let err = refusal(&text);
+            assert!(
+                err.contains(&format!(
+                    "line 1: unknown keyword '{}', expected ALLOW/DENY/ALIAS",
+                    command.to_ascii_uppercase()
+                )),
+                "{err}"
+            );
+        }
+        let list = parse_p4p("A PATTERN\nA ALLOW\n").unwrap();
+        assert_eq!(served(&list, "A"), Some(b"A".to_vec()));
     }
 
     #[test]

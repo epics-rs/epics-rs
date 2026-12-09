@@ -184,9 +184,11 @@ character itself (a target keeps the backslash), so a `DENY` copied from
 a ca-gateway pvlist stops denying what it meant to.
 As in p4p, only a `#` first on a line starts a comment, and an ASL
 Python's `int` cannot read refuses the file (one past 32 bits takes the
-bound). Where p4p's parser differs otherwise, C ca-gateway's rules
-remain: both `EVALUATION ORDER`s work, and `PATTERN`/`PV` are synonyms
-of `ALLOW`. A `$` inside a pattern does not match before a name's final
+bound). `EVALUATION ORDER DENY, ALLOW` logs p4p's warning and changes
+nothing, so a matching `DENY` always refuses; `EVALUATION ORDER` takes
+p4p's spelling only, capitals with `, ` between the two. Where p4p's
+parser differs otherwise, C ca-gateway's rules remain: `PATTERN`/`PV`
+are synonyms of `ALLOW`. A `$` inside a pattern does not match before a name's final
 newline as Python's does. Search and channel
 creation match against the client's address, so `DENY FROM host`
 withholds a name from that host only; host names resolve when the file

@@ -97,6 +97,7 @@ pub struct PvListSyntax {
     pub malformed_line: MalformedLine,
     pub comments: Comments,
     pub asl_word: AslWord,
+    pub order_line: OrderLine,
 }
 
 impl PvListSyntax {
@@ -107,6 +108,7 @@ impl PvListSyntax {
         malformed_line: MalformedLine::Skip,
         comments: Comments::Anywhere,
         asl_word: AslWord::IntegerPrefix,
+        order_line: OrderLine::Either,
     };
     /// p4p's: `asl = int(parts[n] if len(parts)>n else '0')`
     /// (`asLib/pvlist.py`).
@@ -116,7 +118,84 @@ impl PvListSyntax {
         malformed_line: MalformedLine::RefuseFile,
         comments: Comments::Leading,
         asl_word: AslWord::PythonInt,
+        order_line: OrderLine::AllowDenyOnly,
     };
+}
+
+/// Which lines set the [`EvaluationOrder`], and to what.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderLine {
+    /// ca-gateway's: a line whose second word is `ORDER`, either order.
+    Either,
+    /// p4p's: `EVALUATION ORDER A, B` in capitals, a comma then whitespace
+    /// between. `ALLOW, DENY` and `DENY, ALLOW` both leave ALLOW, DENY,
+    /// the latter with p4p's warning, since p4p never reads its
+    /// `allowfirst`; another pair refuses the file. Any other spelling is a
+    /// rule line, with the command `ORDER` p4p refuses.
+    AllowDenyOnly,
+}
+
+impl OrderLine {
+    /// The order `line` sets, or `None` when it is not an ORDER line.
+    fn read(self, line: &[u8], lineno: usize) -> Option<BridgeResult<EvaluationOrder>> {
+        match self {
+            // C ca-gateway does not special-case an "EVALUATION ORDER"
+            // prefix: it tokenizes every line uniformly into a pattern token
+            // + a command token, then matches the command with
+            // `strcasecmp(cmd,"ORDER")` (gateAs.cc:530-536,579). So the
+            // leading word ("EVALUATION") is just an ignored pattern token,
+            // the command and operands are matched case-insensitively, and
+            // the two operands are tokenized with `strtok(NULL,", \t\n")`
+            // (gateAs.cc:581-582) — comma and whitespace are interchangeable
+            // separators. Detecting the directive by "second token == ORDER"
+            // (rather than a literal uppercase prefix) reproduces that and
+            // keeps the requirement that a leading word precede ORDER, so
+            // `ORDER ALLOW DENY` is still a normal rule line (pattern
+            // "ORDER", keyword "ALLOW") exactly as in C.
+            Self::Either => {
+                let mut head = words(line);
+                head.next();
+                head.next()
+                    .is_some_and(|cmd| cmd.eq_ignore_ascii_case(b"ORDER"))
+                    .then(|| parse_order_directive(head, lineno))
+            }
+            Self::AllowDenyOnly => {
+                let (first, second) = p4p_order_words(line)?;
+                Some(match (first, second) {
+                    (b"ALLOW", b"DENY") => Ok(EvaluationOrder::AllowDeny),
+                    (b"DENY", b"ALLOW") => {
+                        tracing::warn!(
+                            line = lineno,
+                            "pvlist: Ignoring \"EVALUATION ORDER DENY, ALLOW\".  Only ALLOW, \
+                             DENY is implemented."
+                        );
+                        Ok(EvaluationOrder::AllowDeny)
+                    }
+                    _ => Err(BridgeError::GroupConfigError(format!(
+                        "line {lineno}: Invalid order: ('{}', '{}')",
+                        String::from_utf8_lossy(first),
+                        String::from_utf8_lossy(second)
+                    ))),
+                })
+            }
+        }
+    }
+}
+
+/// The two words of p4p's
+/// `^\s*EVALUATION\s+ORDER\s+([A-Z]+),\s+([A-Z]+)\s*$` on a stripped line.
+fn p4p_order_words(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    fn after_space(text: &[u8]) -> Option<&[u8]> {
+        let rest = text.trim_ascii_start();
+        (rest.len() < text.len()).then_some(rest)
+    }
+    let capitals = |text: &[u8]| !text.is_empty() && text.iter().all(u8::is_ascii_uppercase);
+    let rest = after_space(line.strip_prefix(b"EVALUATION")?)?;
+    let rest = after_space(rest.strip_prefix(b"ORDER")?)?;
+    let comma = rest.iter().position(|b| *b == b',')?;
+    let first = &rest[..comma];
+    let second = after_space(&rest[comma + 1..])?;
+    (capitals(first) && capitals(second)).then_some((first, second))
 }
 
 /// How a rule's ASL word reads.
@@ -1062,29 +1141,11 @@ pub fn parse_pvlist(content: impl AsRef<[u8]>, syntax: PvListSyntax) -> BridgeRe
             continue;
         }
 
-        // ORDER directive. C ca-gateway does not special-case an
-        // "EVALUATION ORDER" prefix: it tokenizes every line uniformly into a
-        // pattern token + a command token, then matches the command with
-        // `strcasecmp(cmd,"ORDER")` (gateAs.cc:530-536,579). So the leading
-        // word ("EVALUATION") is just an ignored pattern token, the command
-        // and operands are matched case-insensitively, and the two operands
-        // are tokenized with `strtok(NULL,", \t\n")` (gateAs.cc:581-582) —
-        // comma and whitespace are interchangeable separators. Detecting the
-        // directive by "second token == ORDER" (rather than a literal
-        // uppercase prefix) reproduces that and keeps the requirement that a
-        // leading word precede ORDER, so `ORDER ALLOW DENY` is still a normal
-        // rule line (pattern "ORDER", keyword "ALLOW") exactly as in C.
-        let mut head = words(line);
-        let _pattern_tok = head.next();
-        if head
-            .next()
-            .is_some_and(|cmd| cmd.eq_ignore_ascii_case(b"ORDER"))
-        {
-            // `head` now yields the operand tokens (after the pattern token and
-            // the ORDER command). A malformed ORDER line is skipped and leaves
-            // `order` unchanged (C falls through without reassigning
-            // `eval_order`, gateAs.cc:593-597).
-            match parse_order_directive(head, lineno + 1) {
+        if let Some(read) = syntax.order_line.read(line, lineno + 1) {
+            // A malformed ORDER line is skipped and leaves `order` unchanged
+            // (C falls through without reassigning `eval_order`,
+            // gateAs.cc:593-597).
+            match read {
                 Ok(parsed) => order = parsed,
                 Err(e) => syntax.malformed_line.reject(
                     e,
@@ -1640,6 +1701,45 @@ mod tests {
         assert_eq!(served(&list, "A#"), Some(b"A#".to_vec()));
         assert_eq!(served(&list, "A"), None);
         assert_eq!(served(&list, "B"), None);
+    }
+
+    /// p4p implements only ALLOW, DENY: `DENY, ALLOW` logs its warning and a
+    /// matching DENY still refuses, where ca-gateway lets ALLOW decide.
+    /// Only `EVALUATION ORDER` in capitals with `, ` between the two is an
+    /// ORDER line; p4p refuses any other spelling as a rule of command
+    /// `ORDER`, and any other pair.
+    #[test]
+    fn p4p_ignores_evaluation_order_deny_allow() {
+        let text = ".* ALLOW\nSECRET:.* DENY\nEVALUATION ORDER DENY, ALLOW\n";
+        let ca = parse_ca(text).unwrap();
+        assert_eq!(ca.order, EvaluationOrder::DenyAllow);
+        assert!(served(&ca, "SECRET:X").is_some());
+
+        let mut list = None;
+        let log = crate::logged(|| list = Some(parse_p4p(text)));
+        let list = list.unwrap().unwrap();
+        assert_eq!(list.order, EvaluationOrder::AllowDeny);
+        assert_eq!(served(&list, "SECRET:X"), None);
+        assert_eq!(served(&list, "OPEN"), Some(b"OPEN".to_vec()));
+        assert!(
+            log.contains(
+                r#"Ignoring "EVALUATION ORDER DENY, ALLOW".  Only ALLOW, DENY is implemented."#
+            ) && log.contains("line=3"),
+            "{log}"
+        );
+
+        let spaced = parse_p4p("EVALUATION  ORDER   ALLOW,   DENY  \n.* ALLOW").unwrap();
+        assert_eq!(spaced.order, EvaluationOrder::AllowDeny);
+        for (line, why) in [
+            ("EVALUATION ORDER FOO, BAR", "Invalid order: ('FOO', 'BAR')"),
+            ("EVALUATION ORDER ALLOW,DENY", "unknown keyword 'ORDER'"),
+            ("evaluation order ALLOW, DENY", "unknown keyword 'ORDER'"),
+            ("X ORDER ALLOW, DENY", "unknown keyword 'ORDER'"),
+            ("EVALUATION ORDER ALLOW, DENY, X", "unknown keyword 'ORDER'"),
+        ] {
+            let err = refusal(line);
+            assert!(err.contains(why) && err.contains("line 1"), "{line}: {err}");
+        }
     }
 
     #[test]

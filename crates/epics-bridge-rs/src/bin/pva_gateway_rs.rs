@@ -542,6 +542,11 @@ fn config_warnings(cfg: &GatewayConfigFile) -> Vec<String> {
     }
     for s in &cfg.servers {
         let entry = format!("server '{}': ", s.name);
+        if s.clients.is_empty() {
+            warnings.push(format!(
+                "Warning: {entry}no clients, so it serves no upstream PVs"
+            ));
+        }
         if cfg.version <= 1 && matches!(s.interface, Some(Interface::List(_))) {
             warnings.push(format!(
                 "Warning: {entry}interface list should specify JSON scheme version 2"
@@ -685,12 +690,6 @@ fn validate(cfg: &GatewayConfigFile) -> Result<(), String> {
         }
         let entry = format!("server '{}'", a.name);
         pass_through_is_text(&entry, &a.other, SERVER_PASS_THROUGH)?;
-        if a.clients.is_empty() {
-            return Err(format!(
-                "server '{}' must reference at least one client",
-                a.name
-            ));
-        }
         for needed in a.clients.iter().chain(&a.acf_client) {
             if !cfg.clients.iter().any(|c| &c.name == needed) {
                 return Err(format!(
@@ -1334,15 +1333,19 @@ mod tests {
     }
 
     #[test]
-    fn server_with_no_clients_rejected() {
+    fn a_status_only_server_loads_with_warnings() {
         let cfg = parse_config(
-            r#"{"version":1,"clients":[{"name":"c","provider":"pva"}],
-                "servers":[{"name":"s","clients":[]}]}"#,
+            r#"{"version":2,"clients":[{"name":"c","provider":"pva"}],
+                "servers":[{"name":"s","clients":[],"statusprefix":"sts:"}]}"#,
         )
         .expect("parse");
+        validate(&cfg).expect("p4p's status-only server loads");
         assert_eq!(
-            validate(&cfg).unwrap_err(),
-            "server 's' must reference at least one client"
+            config_warnings(&cfg),
+            [
+                "Warning: server 's': no clients, so it serves no upstream PVs",
+                "Warning: server 's': key 'statusprefix' is not implemented, ignored",
+            ]
         );
     }
 

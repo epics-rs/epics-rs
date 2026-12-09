@@ -68,7 +68,7 @@
 //! # Ok(()) }
 //! ```
 
-// RTEMS-EXEC-MODEL-ALLOW(2): this file does not build on the exec backend —
+// RTEMS-EXEC-MODEL-ALLOW(3): this file does not build on the exec backend —
 // `pva_gateway/mod.rs` declares it under `#[cfg(tokio_backend)] pub mod
 // multi_gateway;`, because each downstream owns a `PvaServer`, which needs a
 // reactor.
@@ -168,7 +168,8 @@ impl MultiTenantPvaGatewayBuilder {
 
     /// Register a downstream tenant. `upstream_labels` lists the
     /// upstreams to proxy in priority order — earlier labels are tried
-    /// first when a downstream search arrives. `control_prefix`, when
+    /// first when a downstream search arrives; with none, the downstream
+    /// proxies no PV, as p4p's status-only server. `control_prefix`, when
     /// `Some`, exposes diagnostic PVs scoped to *this* downstream only
     /// (each downstream's stats are independent).
     pub fn add_downstream(
@@ -337,12 +338,6 @@ impl MultiTenantPvaGatewayBuilder {
                     )));
                 }
             }
-            if a.upstream_labels.is_empty() {
-                return Err(GwError::Other(format!(
-                    "downstream '{}' must reference at least one upstream",
-                    a.label
-                )));
-            }
         }
         // Build a cache per upstream. Sized identically — the per-PV
         // entry is per-client so the budgets don't share.
@@ -394,19 +389,24 @@ impl MultiTenantPvaGatewayBuilder {
             // multi-tenant deployment cannot silently lose access
             // control. The audit sink is shared (`Arc`) across the
             // downstream's proxies.
-            let acf_label = ds.acf_client.as_ref().unwrap_or(&ds.upstream_labels[0]);
-            let acf_client = self
-                .upstreams
-                .iter()
-                .find(|u| &u.label == acf_label)
-                .ok_or_else(|| {
-                    GwError::Other(format!(
-                        "downstream '{}' acf_client names unknown upstream label '{acf_label}'",
-                        ds.label
-                    ))
-                })?;
-            let inputs: Arc<dyn InpClient> =
-                Arc::new(PvaInpClient::new(PvaClient::clone(&acf_client.client)));
+            let inputs = match ds.acf_client.as_ref().or(ds.upstream_labels.first()) {
+                Some(acf_label) => {
+                    let acf_client = self
+                        .upstreams
+                        .iter()
+                        .find(|u| &u.label == acf_label)
+                        .ok_or_else(|| {
+                            GwError::Other(format!(
+                                "downstream '{}' acf_client names unknown upstream label '{acf_label}'",
+                                ds.label
+                            ))
+                        })?;
+                    let inputs: Arc<dyn InpClient> =
+                        Arc::new(PvaInpClient::new(PvaClient::clone(&acf_client.client)));
+                    Some(inputs)
+                }
+                None => None,
+            };
             let acl_cfg = ds.acl.clone().unwrap_or_default();
             let audit_sink: Arc<dyn AuditSink> =
                 ds.audit.clone().unwrap_or_else(|| Arc::new(NoopAudit));
@@ -419,7 +419,7 @@ impl MultiTenantPvaGatewayBuilder {
             for (i, (label, cache)) in sources.iter().enumerate() {
                 let mut src = match gw_sources.first() {
                     Some(first) => GatewayChannelSource::new(cache.clone()).share_policy(first),
-                    None => ds.policy.source(cache.clone(), Some(inputs.clone())),
+                    None => ds.policy.source(cache.clone(), inputs.clone()),
                 };
                 src.connect_timeout = self.connect_timeout;
                 src.max_subscribers = self.max_subscribers;
@@ -573,5 +573,17 @@ mod tests {
             "an upstream the downstream does not proxy still reads the inputs"
         );
         assert!(build("nope").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_downstream_may_proxy_no_upstream() {
+        let client = Arc::new(PvaClient::builder().build());
+        let gw = MultiTenantPvaGatewayBuilder::new()
+            .add_upstream("up", client)
+            .add_downstream("status", PvaServerConfig::isolated(), &[], None)
+            .start(&crate::test_reactor())
+            .expect("a downstream with no upstream starts");
+        assert!(gw.downstream("status").is_some());
+        gw.stop_all();
     }
 }
